@@ -10,6 +10,7 @@ On a Linux server or VM (Debian, Ubuntu or Fedora), run:
 ```sh
 git clone https://github.com/BokyApps/BokyBot.git && sudo sh BokyBot/deploy/install.sh
 ```
+OR, just let your agent (Claude Code, Codex, Antigravity, Grok, whatever) set it up for you.
 
 The installer sets up Docker if needed, asks how your devices will reach the
 Hub, starts it, and prints the address to open. The first person to open a new
