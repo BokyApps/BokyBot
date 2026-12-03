@@ -1,0 +1,791 @@
+/**
+ * SV-03: the text and form helpers the Secret Vault section shares. Pure, so every rule
+ * below is testable without a DOM.
+ *
+ * Three things it must hold (docs/design/secret-vault.md, "The Settings section"):
+ * - a value never appears in a list, a search result or an error sentence: validating a
+ *   draft returns a fixed sentence naming the field, never the text that failed;
+ * - a form is checked against the protocol's own schemas before it is sent, so the Hub
+ *   never spends a step-up on a call it would refuse;
+ * - a Bitwarden export maps onto our passkey values without guesswork (their field names
+ *   are ours), and anything that isn't an ECDSA P-256 credential is skipped.
+ */
+import {
+  type Bot,
+  type BotId,
+  type CapabilitySlot,
+  type Device,
+  DeviceId as DeviceIdSchema,
+  ErrorCode,
+  MAX_TERMINAL_SECRET_CHARS,
+  SecretHost,
+  type VaultBots,
+  type VaultItem,
+  type VaultItemFields,
+  VaultItemFields as VaultItemFieldsSchema,
+  type VaultItemType,
+  type VaultTypedItemType,
+  type VaultValues,
+  VaultValues as VaultValuesSchema,
+  vaultService,
+} from "@bokybot/protocol";
+
+// ── Labels and a row's one line ─────────────────────────────────────────────────
+
+export const VAULT_TYPE_TEXT: Record<VaultItemType, string> = {
+  api_key: "API key",
+  login: "Login",
+  passkey: "Passkey",
+  card: "Card",
+  sudo: "Sudo password",
+};
+
+export const VAULT_TYPE_ICON: Record<VaultItemType, string> = {
+  api_key: "🔑",
+  login: "🔐",
+  passkey: "🪪",
+  card: "💳",
+  sudo: "💻",
+};
+
+export const VAULT_POWER_LABELS: Record<CapabilitySlot, string> = {
+  stt: "Speech to text",
+  tts: "Text to speech",
+  image: "Image generation",
+  video: "Video generation",
+  x_search: "X search",
+  web_search: "Web search",
+};
+
+/**
+ * The row's secondary line: what the Hub worked out, the sites, the passkey's site, the
+ * card, or the device a sudo password is for (by name when `devices` knows it).
+ */
+export function vaultSubtitle(
+  item: VaultItem,
+  devices: readonly Pick<Device, "id" | "name">[] = [],
+): string {
+  switch (item.type) {
+    case "api_key": {
+      // SV-11: a key is a name and a key; this is the one read-only line that says what the
+      // Hub made of it. The hosts are the item's own, so a site a person approved later is
+      // listed too; the catalogue only supplies the service's name. An unknown key has no
+      // site until a person approves the first use.
+      const hosts = item.hosts ?? [];
+      if (item.service !== undefined && item.service !== "custom") {
+        const service = vaultService(item.service);
+        if (service !== undefined) {
+          return hosts.length > 0
+            ? `Works with ${service.name} (${hosts.join(", ")})`
+            : `Works with ${service.name}`;
+        }
+      }
+      return hosts.length > 0
+        ? `Works with ${hosts.join(", ")}`
+        : "Works with: not used yet";
+    }
+    case "login":
+      return item.sites?.map((s) => s.host).join(", ") ?? "No sites";
+    case "passkey":
+      return item.rpId ?? "Passkey";
+    case "card":
+      return item.brand !== undefined && item.last4 !== undefined
+        ? `${item.brand} •••• ${item.last4}`
+        : "Card";
+    case "sudo": {
+      const device = devices.find((d) => d.id === item.device);
+      return device !== undefined
+        ? `Sudo on ${device.name}`
+        : "Sudo on a device that is no longer paired";
+    }
+  }
+}
+
+/** "All bots", or the names of the ones that may use the item. */
+export function vaultBotsText(item: VaultItem, bots: readonly Bot[]): string {
+  if (item.bots === "all") return "All bots";
+  const names = item.bots
+    .map((id) => bots.find((b) => b.id === id)?.name)
+    .filter((n): n is string => n !== undefined);
+  if (names.length > 0) return names.join(", ");
+  return item.bots.length === 1 ? "1 bot" : `${item.bots.length} bots`;
+}
+
+function humanize(ms: number): string {
+  const minutes = Math.max(0, Math.round(ms / 60_000));
+  if (minutes < 1) return "under a minute";
+  if (minutes < 120) return `${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h`;
+  return `${Math.round(hours / 24)} days`;
+}
+
+/** "expires in 9 min", or undefined when it never expires. */
+export function vaultExpiryText(
+  expiresAt: number | undefined,
+  now: number,
+): string | undefined {
+  if (expiresAt === undefined) return undefined;
+  if (expiresAt <= now) return "expired";
+  return `expires in ${humanize(expiresAt - now)}`;
+}
+
+// ── Search and filters ──────────────────────────────────────────────────────────
+
+export type VaultTypeFilter = VaultItemType | "all";
+export type VaultStatusFilter = "all" | "active" | "revoked" | "expiring";
+
+/** "Expiring soon" is within a day, the shortest horizon the design names. */
+export const EXPIRING_SOON_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A case-insensitive match over what is not sealed: the name, the service and the site
+ * hosts. A value, a user name and a note are never searched (their text is sealed).
+ */
+export function vaultMatchesQuery(item: VaultItem, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (q === "") return true;
+  const service = item.service
+    ? (vaultService(item.service)?.name ?? item.service)
+    : undefined;
+  return [
+    item.name,
+    service,
+    item.rpId,
+    ...(item.sites ?? []).map((s) => s.host),
+    ...(item.hosts ?? []),
+  ].some((part) => part?.toLowerCase().includes(q) === true);
+}
+
+export function vaultMatchesStatus(
+  item: VaultItem,
+  filter: VaultStatusFilter,
+  now: number,
+): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "active":
+      return item.status === "active";
+    case "revoked":
+      return item.status === "revoked";
+    case "expiring":
+      return (
+        item.status === "active" &&
+        item.expiresAt !== undefined &&
+        item.expiresAt > now &&
+        item.expiresAt - now <= EXPIRING_SOON_MS
+      );
+  }
+}
+
+/** `botId` is a `BotId`, or "all" for no bot filter. An "all bots" item matches every bot. */
+export function vaultMatchesBot(
+  item: VaultItem,
+  botId: BotId | "all",
+): boolean {
+  if (botId === "all") return true;
+  return item.bots === "all" || item.bots.includes(botId);
+}
+
+// ── Expiry ──────────────────────────────────────────────────────────────────────
+
+export type VaultExpiryKind =
+  | "never"
+  | "10m"
+  | "1h"
+  | "1d"
+  | "1w"
+  | "30d"
+  | "date";
+
+export interface VaultExpiryChoice {
+  kind: VaultExpiryKind;
+  /** `yyyy-mm-dd` for `date`. */
+  date: string;
+}
+
+export const DEFAULT_EXPIRY: VaultExpiryChoice = { kind: "never", date: "" };
+
+export const VAULT_EXPIRY_OPTIONS: readonly {
+  kind: VaultExpiryKind;
+  label: string;
+}[] = [
+  { kind: "never", label: "Never" },
+  { kind: "10m", label: "10 minutes" },
+  { kind: "1h", label: "1 hour" },
+  { kind: "1d", label: "1 day" },
+  { kind: "1w", label: "1 week" },
+  { kind: "30d", label: "30 days" },
+  { kind: "date", label: "A date…" },
+];
+
+const FIXED_SECONDS: Record<
+  Exclude<VaultExpiryKind, "never" | "date">,
+  number
+> = {
+  "10m": 10 * 60,
+  "1h": 60 * 60,
+  "1d": 24 * 60 * 60,
+  "1w": 7 * 24 * 60 * 60,
+  "30d": 30 * 24 * 60 * 60,
+};
+
+const MAX_EXPIRY_SECONDS = 5 * 366 * 24 * 3600;
+
+export type VaultExpiryResult =
+  | { ok: true; value: number | null }
+  | { ok: false; error: string };
+
+/**
+ * The seconds from `now` a draft asked for, `null` for never. The Hub makes the actual
+ * `expiresAt` from its own clock, so a browser clock that is wrong can't stretch a
+ * 10-minute secret into a day.
+ */
+export function vaultExpiresIn(
+  choice: VaultExpiryChoice,
+  now: number,
+): VaultExpiryResult {
+  if (choice.kind === "never") return { ok: true, value: null };
+  if (choice.kind !== "date") {
+    return { ok: true, value: FIXED_SECONDS[choice.kind] };
+  }
+  if (choice.date === "")
+    return { ok: false, error: "Choose a date for the expiry." };
+  // The end of that day, in the browser's own zone: what a person means by "until then".
+  const at = Date.parse(`${choice.date}T23:59:59`);
+  if (!Number.isFinite(at))
+    return { ok: false, error: "Choose a date for the expiry." };
+  const seconds = Math.round((at - now) / 1000);
+  if (seconds <= 0) return { ok: false, error: "Choose a date in the future." };
+  if (seconds > MAX_EXPIRY_SECONDS)
+    return { ok: false, error: "Choose a date within five years." };
+  return { ok: true, value: Math.max(60, seconds) };
+}
+
+// ── Add and edit forms ──────────────────────────────────────────────────────────
+
+export interface VaultFormBase {
+  name: string;
+  /** "all", or the bots chosen. */
+  bots: VaultBots;
+  expiry: VaultExpiryChoice;
+}
+
+export interface VaultApiKeyDraft extends VaultFormBase {
+  /** SV-11: only a name and a key. The Hub detects the service and derives the rest. */
+  key: string;
+}
+
+/** One site as the edit form edits it, so each keeps its own match rule. */
+export interface VaultSiteDraft {
+  host: string;
+  match: "domain" | "host";
+}
+
+export interface VaultLoginDraft extends VaultFormBase {
+  /** The sites, separated by commas or new lines. */
+  sites: string;
+  match: "domain" | "host";
+  /**
+   * Edit only: one row per site, so a rename doesn't widen an exact-host site to its
+   * subdomains (or narrow a domain site). When set it wins over `sites`/`match`.
+   */
+  siteList?: readonly VaultSiteDraft[];
+  username: string;
+  password: string;
+  totp: string;
+  note: string;
+}
+
+export interface VaultCardDraft extends VaultFormBase {
+  cardholderName: string;
+  number: string;
+  /** `01`…`12`. */
+  expMonth: string;
+  /** `2030`, `30`, or the four digits the card shows. */
+  expYear: string;
+  code: string;
+  note: string;
+}
+
+/** SV-12: a device's sudo password. */
+export interface VaultSudoDraft extends VaultFormBase {
+  /** The device's id, or "" before one is chosen. */
+  device: string;
+  password: string;
+}
+
+export type VaultDraft =
+  | VaultApiKeyDraft
+  | VaultLoginDraft
+  | VaultCardDraft
+  | VaultSudoDraft;
+
+/** The types a person types into the Vault's own form: a chat card's, plus sudo (SV-12). */
+export type VaultFormType = VaultTypedItemType | "sudo";
+
+export type VaultPayloadResult =
+  | {
+      ok: true;
+      type: VaultFormType;
+      fields: VaultItemFields;
+      values: VaultValues;
+      /** `null` is "keep it until deleted"; `undefined` is "leave the expiry alone". */
+      expiresIn: number | null | undefined;
+    }
+  | { ok: false; error: string };
+
+export const VAULT_NAME_ERROR =
+  "Enter a name (up to 128 characters, with no hidden characters).";
+export const VAULT_BOTS_ERROR = "Choose at least one bot.";
+export const VAULT_KEY_ERROR = "Enter a key.";
+export const VAULT_LOGIN_VALUE_ERROR = "Enter a user name or a password.";
+export const VAULT_SITES_ERROR =
+  "Enter at least one site, like example.com, one per line or comma-separated.";
+export const VAULT_CARD_NUMBER_ERROR =
+  "Enter the card number: 12 to 19 digits, spaces allowed.";
+export const VAULT_CARD_EXPIRY_ERROR =
+  "Enter the card's expiry month and year.";
+export const VAULT_CARD_CODE_ERROR = "Enter a 3- or 4-digit CVC.";
+export const VAULT_SUDO_DEVICE_ERROR = "Choose the device.";
+export const VAULT_SUDO_PASSWORD_ERROR = "Enter the sudo password.";
+export const VAULT_NOTE_ERROR =
+  "That note is too long: keep it under 16 000 characters.";
+
+/** Splits a hosts/sites field on commas and whitespace and lowercases each part. */
+export function splitHosts(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part !== "");
+}
+
+function botsValue(bots: VaultBots): VaultBots {
+  return bots === "all" ? "all" : [...bots];
+}
+
+function nameAndBots(
+  draft: VaultFormBase,
+): { ok: true; fields: VaultItemFields } | { ok: false; error: string } {
+  const bots = botsValue(draft.bots);
+  if (bots !== "all" && bots.length === 0)
+    return { ok: false, error: VAULT_BOTS_ERROR };
+  const parsed = VaultItemFieldsSchema.safeParse({
+    name: draft.name,
+    bots,
+  });
+  return parsed.success
+    ? { ok: true, fields: parsed.data }
+    : { ok: false, error: VAULT_NAME_ERROR };
+}
+
+function expiryOf(
+  draft: VaultFormBase,
+  now: number,
+  keep: boolean,
+):
+  | { ok: true; value: number | null | undefined }
+  | { ok: false; error: string } {
+  // An unrelated edit must not turn a precise `expiresAt` into a new TTL: the Hub keeps
+  // the item's own time when `expiresIn` is absent.
+  if (keep) return { ok: true, value: undefined };
+  return vaultExpiresIn(draft.expiry, now);
+}
+
+export interface VaultPayloadOptions {
+  /** An update: the expiry picker was not touched, so `expiresIn` is left out. */
+  keepExpiry?: boolean;
+}
+
+/**
+ * Validates a draft against the protocol's schemas and returns what `vault.add` or
+ * `vault.update` sends. Every failure is a fixed sentence naming the field; none repeats
+ * the text that failed, which may be a credential.
+ */
+export function vaultPayload(
+  type: VaultFormType,
+  draft: VaultDraft,
+  now: number,
+  options: VaultPayloadOptions = {},
+): VaultPayloadResult {
+  const base = nameAndBots(draft);
+  if (!base.ok) return base;
+  const expiry = expiryOf(draft, now, options.keepExpiry === true);
+  if (!expiry.ok) return expiry;
+  switch (type) {
+    case "api_key": {
+      const d = draft as VaultApiKeyDraft;
+      if (d.key === "") return { ok: false, error: VAULT_KEY_ERROR };
+      // SV-11: no service, hosts, env name, use-for or note is asked for or sent. The
+      // name and key are the whole item; the Hub works the rest out (`items/detect.ts`).
+      const values = VaultValuesSchema.safeParse({
+        type: "api_key",
+        key: d.key,
+      });
+      if (!values.success) return { ok: false, error: VAULT_KEY_ERROR };
+      return {
+        ok: true,
+        type,
+        fields: base.fields,
+        values: values.data,
+        expiresIn: expiry.value,
+      };
+    }
+    case "login": {
+      const d = draft as VaultLoginDraft;
+      if (d.username === "" && d.password === "")
+        return { ok: false, error: VAULT_LOGIN_VALUE_ERROR };
+      if (d.note.length > 16 * 1024)
+        return { ok: false, error: VAULT_NOTE_ERROR };
+      const hosts = splitHosts(d.sites);
+      const siteEntries =
+        d.siteList !== undefined
+          ? d.siteList.map((site) => ({
+              host: site.host.trim().toLowerCase(),
+              match: site.match,
+            }))
+          : hosts.map((host) => ({ host, match: d.match }));
+      if (
+        siteEntries.length === 0 ||
+        siteEntries.some((site) => site.host === "")
+      )
+        return { ok: false, error: VAULT_SITES_ERROR };
+      if (siteEntries.some((site) => !SecretHost.safeParse(site.host).success))
+        return { ok: false, error: VAULT_SITES_ERROR };
+      const fields = VaultItemFieldsSchema.safeParse({
+        ...base.fields,
+        sites: siteEntries,
+      });
+      if (!fields.success) return { ok: false, error: VAULT_SITES_ERROR };
+      const values = VaultValuesSchema.safeParse({
+        type: "login",
+        ...(d.username !== "" ? { username: d.username } : {}),
+        ...(d.password !== "" ? { password: d.password } : {}),
+        ...(d.totp !== "" ? { totp: d.totp } : {}),
+        ...(d.note !== "" ? { note: d.note } : {}),
+      });
+      if (!values.success) return { ok: false, error: VAULT_LOGIN_VALUE_ERROR };
+      return {
+        ok: true,
+        type,
+        fields: fields.data,
+        values: values.data,
+        expiresIn: expiry.value,
+      };
+    }
+    case "card": {
+      const d = draft as VaultCardDraft;
+      if (d.note.length > 16 * 1024)
+        return { ok: false, error: VAULT_NOTE_ERROR };
+      const number = d.number.trim();
+      if (!/^[0-9][0-9 -]{10,24}[0-9]$/.test(number))
+        return { ok: false, error: VAULT_CARD_NUMBER_ERROR };
+      const digits = number.replace(/[ -]/g, "");
+      if (digits.length < 12 || digits.length > 19)
+        return { ok: false, error: VAULT_CARD_NUMBER_ERROR };
+      if (!/^(0?[1-9]|1[0-2])$/.test(d.expMonth))
+        return { ok: false, error: VAULT_CARD_EXPIRY_ERROR };
+      if (!/^(20)?[0-9]{2}$/.test(d.expYear))
+        return { ok: false, error: VAULT_CARD_EXPIRY_ERROR };
+      if (d.code !== "" && !/^[0-9]{3,4}$/.test(d.code))
+        return { ok: false, error: VAULT_CARD_CODE_ERROR };
+      const values = VaultValuesSchema.safeParse({
+        type: "card",
+        ...(d.cardholderName !== ""
+          ? { cardholderName: d.cardholderName }
+          : {}),
+        number,
+        expMonth: d.expMonth,
+        expYear: d.expYear,
+        ...(d.code !== "" ? { code: d.code } : {}),
+        ...(d.note !== "" ? { note: d.note } : {}),
+      });
+      if (!values.success) return { ok: false, error: VAULT_CARD_EXPIRY_ERROR };
+      return {
+        ok: true,
+        type,
+        fields: base.fields,
+        values: values.data,
+        expiresIn: expiry.value,
+      };
+    }
+    case "sudo": {
+      const d = draft as VaultSudoDraft;
+      const device = DeviceIdSchema.safeParse(d.device);
+      if (!device.success) return { ok: false, error: VAULT_SUDO_DEVICE_ERROR };
+      if (d.password === "" || d.password.length > MAX_TERMINAL_SECRET_CHARS)
+        return { ok: false, error: VAULT_SUDO_PASSWORD_ERROR };
+      const values = VaultValuesSchema.safeParse({
+        type: "sudo",
+        password: d.password,
+      });
+      if (!values.success)
+        return { ok: false, error: VAULT_SUDO_PASSWORD_ERROR };
+      return {
+        ok: true,
+        type,
+        fields: { ...base.fields, device: device.data },
+        values: values.data,
+        expiresIn: expiry.value,
+      };
+    }
+  }
+}
+
+/**
+ * SV-12: the devices a sudo password may be saved for: the user's own, not revoked. The
+ * Hub refuses any other, so the form doesn't offer one.
+ */
+export function vaultSudoDevices(
+  devices: readonly Device[],
+  userId: string | undefined,
+): readonly Device[] {
+  if (userId === undefined) return [];
+  return devices.filter(
+    (d) => d.userId === userId && d.revokedAt === undefined,
+  );
+}
+
+// ── A Bitwarden JSON export's passkeys ─────────────────────────────────────────
+
+export interface BitwardenPasskey {
+  fields: VaultItemFields;
+  values: VaultValues;
+}
+
+export type BitwardenImport =
+  | { ok: true; passkeys: BitwardenPasskey[]; skipped: number }
+  | { ok: false; error: string };
+
+/** Bitwarden encodes keys as standard base64; the protocol uses base64url. */
+function toBase64Url(value: unknown): string | undefined {
+  if (typeof value !== "string" || value === "") return undefined;
+  return value
+    .replace(/\s+/g, "")
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+/**
+ * Bitwarden's `parseCredentialId` (libs/common/src/platform/services/fido2/
+ * credential-id-utils.ts; their export model is fido2-credential.export.ts). An export
+ * writes the id as either `b64.<base64url>` or a legacy GUID, whose 16 bytes are the id.
+ * Porting the logic is fine under AGPL-3.0 (the source is GPL-3.0); the source is named
+ * here so the next reader can check it.
+ */
+function parseCredentialId(value: unknown): string | undefined {
+  if (typeof value !== "string" || value === "") return undefined;
+  if (value.startsWith("b64.")) return toBase64Url(value.slice(4));
+  if (GUID.test(value)) {
+    const hex = value.replaceAll("-", "");
+    const bytes = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) {
+      bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return bytesToBase64Url(bytes);
+  }
+  // Only the two forms above are Bitwarden's; try plain base64url and let the schema
+  // refuse it if it isn't one.
+  return toBase64Url(value);
+}
+
+/** A counter is digits in an export, but a hand-edited file may have a number. */
+function parseCounter(value: unknown): number {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "string" && /^[0-9]+$/.test(value.trim()))
+    return Number(value.trim());
+  return 0;
+}
+
+/** `discoverable` is "true"/"false" in an export; a boolean is accepted too. */
+function parseDiscoverable(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") return value.trim().toLowerCase() !== "false";
+  return true;
+}
+
+interface BitwardenCredential {
+  credentialId?: unknown;
+  keyAlgorithm?: unknown;
+  keyCurve?: unknown;
+  keyValue?: unknown;
+  rpId?: unknown;
+  userHandle?: unknown;
+  userName?: unknown;
+  counter?: unknown;
+  discoverable?: unknown;
+}
+
+/**
+ * Reads a Bitwarden JSON export and returns one passkey item per `login.fido2Credentials[]`
+ * entry. Our field names are Bitwarden's, so the mapping is direct; a credential that is
+ * not ECDSA P-256 (WebAuthn's ES256) is skipped, because the vault only holds those.
+ */
+export function bitwardenPasskeys(text: string): BitwardenImport {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {
+      ok: false,
+      error: "That file isn't JSON. Choose a Bitwarden export.",
+    };
+  }
+  const items = (parsed as { items?: unknown }).items;
+  if (!Array.isArray(items))
+    return {
+      ok: false,
+      error: "That file isn't a Bitwarden export: it has no items.",
+    };
+  const passkeys: BitwardenPasskey[] = [];
+  let skipped = 0;
+  for (const entry of items) {
+    const record = entry as {
+      name?: unknown;
+      login?: { fido2Credentials?: unknown };
+    };
+    const credentials = record.login?.fido2Credentials;
+    if (!Array.isArray(credentials)) continue;
+    for (const credential of credentials as BitwardenCredential[]) {
+      const algorithm = String(credential.keyAlgorithm ?? "");
+      const curve = String(credential.keyCurve ?? "P-256");
+      if (algorithm !== "ECDSA" || curve !== "P-256") {
+        skipped++;
+        continue;
+      }
+      const credentialId = parseCredentialId(credential.credentialId);
+      const keyValue = toBase64Url(credential.keyValue);
+      const rpId =
+        typeof credential.rpId === "string"
+          ? credential.rpId.toLowerCase()
+          : undefined;
+      if (
+        credentialId === undefined ||
+        keyValue === undefined ||
+        rpId === undefined
+      ) {
+        skipped++;
+        continue;
+      }
+      const name =
+        (typeof record.name === "string" && record.name.trim() !== ""
+          ? record.name
+          : typeof credential.userName === "string" &&
+              credential.userName.trim() !== ""
+            ? `${credential.userName} passkey`
+            : "Imported passkey") || "Imported passkey";
+      const fields = VaultItemFieldsSchema.safeParse({ name, bots: "all" });
+      const values = VaultValuesSchema.safeParse({
+        type: "passkey",
+        credentialId,
+        keyValue,
+        rpId,
+        ...(toBase64Url(credential.userHandle) !== undefined
+          ? { userHandle: toBase64Url(credential.userHandle) }
+          : {}),
+        ...(typeof credential.userName === "string"
+          ? { userName: credential.userName }
+          : {}),
+        counter: parseCounter(credential.counter),
+        discoverable: parseDiscoverable(credential.discoverable),
+      });
+      if (!fields.success || !values.success) {
+        skipped++;
+        continue;
+      }
+      passkeys.push({ fields: fields.data, values: values.data });
+    }
+  }
+  if (passkeys.length === 0 && skipped === 0)
+    return {
+      ok: false,
+      error: "That export has no passkeys in it.",
+    };
+  return { ok: true, passkeys, skipped };
+}
+
+// ── Errors, clipboard and step-up text ─────────────────────────────────────────
+
+/** Fixed sentences for a failed vault call (AGENTS.md §4: never the value). */
+export function vaultErrorText(error: unknown): string {
+  switch ((error as { code?: unknown }).code) {
+    case ErrorCode.NotFound:
+      return "That item no longer exists.";
+    case ErrorCode.Conflict:
+      return "A saved secret from before the Vault can't be edited. Delete it instead.";
+    case ErrorCode.InvalidParams:
+      return "The Hub refused one of those fields. Check them and try again.";
+    case ErrorCode.ReauthRequired:
+      return "Sign in with your account to see or change a value.";
+    default:
+      return "That didn't go through. Try again.";
+  }
+}
+
+export const VAULT_REVEAL_REAUTH_REASON =
+  "Showing a value in your vault needs a recent sign-in.";
+export const VAULT_EDIT_REAUTH_REASON =
+  "Editing a vault item needs a recent sign-in.";
+
+export const VAULT_CARD_WARNING =
+  "A bot that can use a card can be tricked into spending. Every payment asks you first, but only add a card you're prepared to lose, ideally a virtual or limited one.";
+
+export const VAULT_SUDO_HELP =
+  "Bots with Full access on this device use it when sudo asks, instead of asking you for it in chat. You still approve root commands as the device's approval rules say, and a bot never sees the password.";
+
+export const VAULT_PASSKEY_HELP =
+  "Bots create passkeys when they sign up on a site. You can also import one from a Bitwarden JSON export.";
+
+export interface ClipboardLike {
+  writeText(text: string): Promise<void>;
+  readText?(): Promise<string>;
+}
+
+/**
+ * Copies a value and, if the clipboard can be read and still holds it, empties it after
+ * `clearAfterMs`. A browser that can't read the clipboard keeps the value rather than risk
+ * overwriting something the user copied since. Returns whether the copy happened.
+ */
+export async function copyWithClear(
+  clipboard: ClipboardLike | undefined,
+  value: string,
+  clearAfterMs: number,
+  schedule: (run: () => void, ms: number) => unknown = setTimeout,
+): Promise<boolean> {
+  if (!clipboard) return false;
+  try {
+    await clipboard.writeText(value);
+  } catch {
+    return false;
+  }
+  if (!clipboard.readText) return true;
+  schedule(() => {
+    void (async () => {
+      try {
+        if ((await clipboard.readText?.()) !== value) return;
+        await clipboard.writeText("");
+      } catch {
+        // Reading or writing may be refused; the copy simply stays.
+      }
+    })();
+  }, clearAfterMs);
+  return true;
+}
+
+/** The TOTP countdown: how many seconds a code is still good for. */
+export function totpSecondsLeft(validUntil: number, now: number): number {
+  return Math.max(0, Math.ceil((validUntil - now) / 1000));
+}

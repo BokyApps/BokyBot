@@ -1,0 +1,28 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "NanoGPT web search",
+  "service": "nanogpt",
+  "slot": "web_search",
+  "hosts": ["nano-gpt.com"],
+  "auth": { "kind": "bearer" },
+  "models": { "default": "default", "static": ["default"] },
+  "request": {
+    "method": "POST",
+    "path": "/api/web",
+    "encoding": "json",
+    "body": {
+      "query": "{{query}}",
+      "provider": "linkup",
+      "outputType": "searchResults"
+    }
+  },
+  "response": {
+    "results": {
+      "from": "$.data[*]",
+      "title": "$.title",
+      "url": "$.url",
+      "snippet": "$.content"
+    },
+    "error": "$.error.message"
+  }
+}

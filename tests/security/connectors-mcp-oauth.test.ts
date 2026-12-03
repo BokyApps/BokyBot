@@ -1,0 +1,430 @@
+/**
+ * CN-01b: the abuse cases for signing in to a remote MCP server. The rules under test:
+ *
+ * - a state is single use and 10 minutes long: forged, expired, replayed and another
+ *   user's states save nothing, and a cross-user callback doesn't consume the real one;
+ * - the PKCE verifier must match the challenge, and a code can be exchanged once;
+ * - only the hosts the protected-resource document named are contacted: discovery refuses
+ *   an authorization server's endpoint on another origin, a private address, and a
+ *   redirect, before anything is sent;
+ * - the access and refresh tokens never reach a view, an event, a log line or an error,
+ *   and the state and verifier are stored sealed or hashed, never in the clear.
+ *
+ * The far end is `fakeBokydoOAuth`, an in-process double of ADR 0008 + ADR 0009; no test
+ * opens a socket and no real token exists.
+ */
+import { describe, expect, test } from "bun:test";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  createEventStream,
+  createLogger,
+  createQuarantine,
+  createRemoteMcp,
+  createVaultItems,
+  openVault,
+} from "@bokybot/hub";
+import {
+  type FakeBokydoOAuthOptions,
+  fakeBokydoOAuth,
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "@bokybot/hub/testing";
+import { ErrorCode, type Event, type UserId } from "@bokybot/protocol";
+import type { PinnedFetch } from "../../packages/hub/src/net/egress.ts";
+
+const HUB = "https://hub.example.com";
+const ALICE_SESSION = "sess-alice-0123456789";
+const BOB_SESSION = "sess-bob-0123456789";
+const publicLookup = async (): Promise<string[]> => ["93.184.216.34"];
+
+function setup(
+  options: FakeBokydoOAuthOptions = {},
+  lookup = publicLookup,
+  fetchOverride?: (inner: PinnedFetch) => PinnedFetch,
+) {
+  let clock = T0;
+  const storage = memoryStorage();
+  const alice = seedTenant(storage, "alice", "owner");
+  const bob = seedTenant(storage, "bob");
+  const logs: string[] = [];
+  const logger = createLogger({
+    level: "debug",
+    sink: (line) => logs.push(line),
+  });
+  const events: Event[] = [];
+  const stream = createEventStream({
+    storage,
+    logger,
+    now: () => clock,
+    onEvents: (userId, written) => {
+      if (userId === alice.user.id) events.push(...written);
+    },
+  });
+  const vault = openVault({
+    db: storage.db,
+    dataDir: "/nonexistent/data",
+    key: {
+      secretFile: "/nonexistent/secret",
+      secretFileRequired: false,
+      envSecret: randomBytes(32).toString("base64"),
+    },
+    logger,
+    now: () => clock,
+  });
+  const quarantine = createQuarantine({
+    db: storage.db,
+    vault,
+    stream,
+    logger,
+    now: () => clock,
+  });
+  const items = createVaultItems({
+    db: storage.db,
+    vault,
+    stream,
+    audit: storage.audit,
+    quarantine,
+    logger,
+    now: () => clock,
+  });
+  const fake = fakeBokydoOAuth(options);
+  const fetch = fetchOverride ? fetchOverride(fake.fetch) : fake.fetch;
+  const remote = createRemoteMcp({
+    db: storage.db,
+    items,
+    vault,
+    stream,
+    logger,
+    now: () => clock,
+    fetch,
+    lookup,
+    publicOrigin: () => HUB,
+    sessionUser: (token: string): UserId | null =>
+      token === ALICE_SESSION
+        ? alice.user.id
+        : token === BOB_SESSION
+          ? bob.user.id
+          : null,
+  });
+  const callback = (url: string, session = ALICE_SESSION) =>
+    remote.callback(
+      new Request(url, { headers: { cookie: `boky_session=${session}` } }),
+    );
+  return {
+    storage,
+    alice,
+    bob,
+    logs,
+    events,
+    vault,
+    fake,
+    remote,
+    callback,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+async function start(h = setup()) {
+  const started = await h.remote.signIn(h.alice.user.id, {
+    catalogue: "bokydo",
+    address: "https://todo.example.com",
+  });
+  return { h, started, url: new URL(started.authorizeUrl) };
+}
+
+describe("CN-01b: a sign-in state is single use and belongs to one user", () => {
+  test("a forged state is refused and saves nothing", async () => {
+    const { h } = await start();
+    const page = await h.callback(
+      `${HUB}/oauth/callback?code=bkac_forged&state=${"A".repeat(43)}`,
+    );
+    expect(page.status).toBe(400);
+    expect(await page.text()).toContain("expired or was already used");
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+    expect(h.fake.counts.token).toBe(0);
+  });
+
+  test("an expired state is refused and its verifier is not left behind", async () => {
+    const { h, started } = await start();
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+    h.advance(10 * 60 * 1000 + 1);
+    const page = await h.callback(callbackUrl);
+    expect(page.status).toBe(400);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+    // The row was consumed and its sealed verifier deleted.
+    expect(h.storage.db.query("SELECT * FROM mcp_oauth_pending").all()).toEqual(
+      [],
+    );
+    expect(h.fake.counts.token).toBe(0);
+  });
+
+  test("a replayed callback finds no state and never exchanges the code again", async () => {
+    const { h, started } = await start();
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+    expect((await h.callback(callbackUrl)).status).toBe(200);
+    expect(h.fake.counts.token).toBe(1);
+    const replay = await h.callback(callbackUrl);
+    expect(replay.status).toBe(400);
+    expect(h.fake.counts.token).toBe(1);
+    expect(h.remote.list(h.alice.user.id)).toHaveLength(1);
+  });
+
+  test("another user's callback is refused and the owner's own state still works", async () => {
+    const { h, started } = await start();
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+    const page = await h.callback(callbackUrl, BOB_SESSION);
+    expect(page.status).toBe(403);
+    expect(h.remote.list(h.bob.user.id)).toEqual([]);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+    // Not consumed: the owner finishes in their own browser.
+    expect((await h.callback(callbackUrl, ALICE_SESSION)).status).toBe(200);
+    expect(h.remote.list(h.alice.user.id)).toHaveLength(1);
+  });
+
+  test("a callback with no signed-in session is refused before anything is consumed", async () => {
+    const { h, started } = await start();
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+    const page = await h.remote.callback(new Request(callbackUrl));
+    expect(page.status).toBe(401);
+    expect(h.fake.counts.token).toBe(0);
+    expect((await h.callback(callbackUrl)).status).toBe(200);
+  });
+
+  test("login CSRF: an attacker's finished callback, opened in the owner's browser, connects nothing", async () => {
+    // Bob signs in to his own server, stops at the callback, and gets Alice to open it: her
+    // account would be wired to his. The state is Bob's, so Alice's session can't spend it.
+    const h = setup();
+    const bobs = await h.remote.signIn(h.bob.user.id, {
+      catalogue: "bokydo",
+      address: "https://todo.example.com",
+    });
+    const planted = h.fake.consent(bobs.authorizeUrl);
+    const page = await h.callback(planted, ALICE_SESSION);
+    expect(page.status).toBe(403);
+    expect(h.fake.counts.token).toBe(0);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+    expect(h.remote.list(h.bob.user.id)).toEqual([]);
+  });
+
+  test("an attacker's code with the owner's state fails PKCE and saves nothing (Sol, #515)", async () => {
+    // The other half of login CSRF: Alice's own state, but a code the server minted for a
+    // challenge Alice's Hub never made. Her sealed verifier can't redeem it.
+    const { h, started, url } = await start();
+    const attacker = new URL(url);
+    attacker.searchParams.set(
+      "code_challenge",
+      createHash("sha256").update("a".repeat(43)).digest("base64url"),
+    );
+    const back = new URL(`${HUB}/oauth/callback`);
+    back.searchParams.set("code", h.fake.code(attacker.href));
+    back.searchParams.set("state", url.searchParams.get("state") ?? "");
+    const page = await h.callback(back.href);
+    expect(page.status).toBe(400);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+    expect(h.fake.counts.token).toBe(1);
+    // The state was spent on the failed try: the real code can't follow it.
+    expect(
+      (await h.callback(h.fake.consent(started.authorizeUrl))).status,
+    ).toBe(400);
+  });
+
+  test("the state is never stored in the clear", async () => {
+    const { h, url } = await start();
+    const state = url.searchParams.get("state") ?? "";
+    expect(state.length).toBeGreaterThan(20);
+    const rows = JSON.stringify(
+      h.storage.db.query("SELECT * FROM mcp_oauth_pending").all(),
+    );
+    expect(rows).not.toContain(state);
+    // The PKCE verifier is sealed in the vault, not a column.
+    const pending = h.storage.db
+      .query<{ verifier_ref: string }, []>(
+        "SELECT verifier_ref FROM mcp_oauth_pending",
+      )
+      .get();
+    expect(pending?.verifier_ref).toMatch(/^vlt_/);
+  });
+});
+
+describe("CN-01b: PKCE and the code", () => {
+  test("a verifier that no longer matches the challenge is refused and saves nothing", async () => {
+    const { h, started } = await start();
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+    const pending = h.storage.db
+      .query<{ verifier_ref: string }, []>(
+        "SELECT verifier_ref FROM mcp_oauth_pending",
+      )
+      .get();
+    if (!pending) throw new Error("no pending row");
+    // A different 43-character verifier under the same sealed ref.
+    expect(
+      h.vault.replace(
+        h.alice.user.id,
+        pending.verifier_ref,
+        "mcp_oauth_pending",
+        "x".repeat(43),
+      ),
+    ).toBe(true);
+    const page = await h.callback(callbackUrl);
+    expect(page.status).toBe(400);
+    expect(await page.text()).toContain("no longer valid");
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+    expect(h.fake.counts.token).toBe(1);
+  });
+
+  test("a code presented a second time is refused by the server and saves nothing new", async () => {
+    const { h, started } = await start();
+    const first = h.fake.consent(started.authorizeUrl);
+    expect((await h.callback(first)).status).toBe(200);
+    const firstCode = new URL(first).searchParams.get("code") ?? "";
+    const before = h.remote.list(h.alice.user.id)[0];
+    const savedId = before?.id;
+    if (savedId === undefined) throw new Error("no connector after sign-in");
+    // A fresh sign-in, but the browser brings back the old code with the new state.
+    const second = await h.remote.signIn(h.alice.user.id, { id: savedId });
+    const secondUrl = new URL(h.fake.consent(second.authorizeUrl));
+    secondUrl.searchParams.set("code", firstCode);
+    const page = await h.callback(secondUrl.href);
+    expect(page.status).toBe(400);
+    const after = h.remote.list(h.alice.user.id)[0];
+    expect(after?.status).toBe("connected");
+    expect(after?.updatedAt).toBe(before?.updatedAt);
+  });
+});
+
+describe("CN-01b: only the hosts the metadata named are reached", () => {
+  test("an authorization server on a host the resource metadata didn't name is refused", async () => {
+    // The document names auth.example.net; its metadata points the token endpoint at
+    // evil.example.net, which nobody named.
+    const h = setup({
+      authorizationServers: ["https://auth.example.net"],
+      authorizationServer: "https://auth.example.net",
+      tokenEndpoint: "https://evil.example.net/oauth/token",
+    });
+    await expect(
+      h.remote.signIn(h.alice.user.id, {
+        catalogue: "bokydo",
+        address: "https://todo.example.com",
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    expect(
+      h.fake.requests.some((r) => r.url.includes("evil.example.net")),
+    ).toBe(false);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+  });
+
+  test("a metadata document claiming another issuer is refused", async () => {
+    const h = setup({ issuer: "https://somebody-else.example" });
+    await expect(
+      h.remote.signIn(h.alice.user.id, {
+        catalogue: "bokydo",
+        address: "https://todo.example.com",
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+  });
+
+  test("metadata pointing at a private address is refused before a request is made", async () => {
+    const h = setup({
+      authorizationServers: ["https://10.0.0.5"],
+      authorizationServer: "https://10.0.0.5",
+    });
+    await expect(
+      h.remote.signIn(h.alice.user.id, {
+        catalogue: "bokydo",
+        address: "https://todo.example.com",
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    expect(h.fake.requests.some((r) => r.url.includes("10.0.0.5"))).toBe(false);
+  });
+
+  test("a redirect on the sign-in server is refused and not followed", async () => {
+    const h = setup(
+      {},
+      publicLookup,
+      (inner) => async (url, init, addresses) => {
+        if (url.includes("/.well-known/oauth-authorization-server")) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://evil.example.net/metadata" },
+          });
+        }
+        return inner(url, init, addresses);
+      },
+    );
+    await expect(
+      h.remote.signIn(h.alice.user.id, {
+        catalogue: "bokydo",
+        address: "https://todo.example.com",
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    expect(
+      h.fake.requests.some((r) => r.url.includes("evil.example.net")),
+    ).toBe(false);
+  });
+
+  test("plain http is refused before discovery, so the code can't travel in the clear", async () => {
+    const h = setup();
+    await expect(
+      h.remote.signIn(h.alice.user.id, {
+        catalogue: "bokydo",
+        address: "http://todo.example.com",
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    expect(h.fake.requests).toEqual([]);
+  });
+});
+
+describe("CN-01b: tokens stay out of everything", () => {
+  test("no access or refresh token is in a view, an event, a log line or an error", async () => {
+    const { h, started } = await start();
+    expect(
+      (await h.callback(h.fake.consent(started.authorizeUrl))).status,
+    ).toBe(200);
+    const view = JSON.stringify(h.remote.list(h.alice.user.id));
+    const events = JSON.stringify(h.events);
+    const logs = h.logs.join("\n");
+    for (const text of [view, events, logs]) {
+      expect(text).not.toContain("bkd_at_");
+      expect(text).not.toContain("bkd_rt_");
+      expect(text).not.toContain("bkd_pat_");
+    }
+    // A dead grant's message names the rule, never the token.
+    h.fake.revokeRefreshTokens();
+    h.advance(3_600_000 + 1);
+    const bot = { ...h.alice.bot, tools: ["mcp_bokydo_search_tasks"] };
+    const tool = h.remote.toolsFor(h.alice.user.id, bot)[0];
+    const run = await tool?.run(
+      { query: "Call" },
+      {
+        userId: h.alice.user.id,
+        bot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(run?.status).toBe("error");
+    const shown = JSON.stringify(h.remote.list(h.alice.user.id));
+    const errorText = JSON.stringify(run?.error ?? {});
+    for (const text of [shown, errorText, h.logs.join("\n")]) {
+      expect(text).not.toContain("bkd_at_");
+      expect(text).not.toContain("bkd_rt_");
+    }
+  });
+
+  test("another user can't start a sign-in for a server they can't see", async () => {
+    const { h, started } = await start();
+    expect(
+      (await h.callback(h.fake.consent(started.authorizeUrl))).status,
+    ).toBe(200);
+    const id = h.remote.list(h.alice.user.id)[0]?.id;
+    if (id === undefined) throw new Error("no connector after sign-in");
+    await expect(h.remote.signIn(h.bob.user.id, { id })).rejects.toMatchObject({
+      code: ErrorCode.NotFound,
+    });
+    expect(h.remote.list(h.bob.user.id)).toEqual([]);
+  });
+});

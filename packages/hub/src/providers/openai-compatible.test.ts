@@ -1,0 +1,1085 @@
+import { describe, expect, test } from "bun:test";
+import { fixtures, mockLlm } from "@bokybot/protocol/testing";
+import { createLlmProvider, ProviderSetupError } from "./factory.ts";
+import {
+  type OpenAiCompatibleOptions,
+  OpenAiCompatibleProvider,
+  ProviderConfigError,
+} from "./openai-compatible.ts";
+import { readSse, StreamLimitError } from "./sse.ts";
+import type { FetchLike, LlmEvent, LlmProvider, LlmRequest } from "./types.ts";
+
+const { collect } = mockLlm;
+const KEY = "sk-test-0123456789abcdef";
+const BASE = "https://llm.example/v1";
+
+// ── Helpers ─────────────────────────────────────────────────────────────────────
+
+interface Sent {
+  url: string;
+  init: RequestInit;
+  body: Record<string, unknown>;
+  headers: Record<string, string>;
+}
+
+/** A byte stream from `parts`, one chunk each; `hang` keeps it open until aborted. */
+function bytes(
+  parts: readonly string[],
+  opts: { hang?: boolean; signal?: AbortSignal | null } = {},
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let i = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const part = parts[i++];
+      if (part !== undefined) {
+        controller.enqueue(encoder.encode(part));
+        return;
+      }
+      if (!opts.hang) {
+        controller.close();
+        return;
+      }
+      return new Promise<void>((resolve) => {
+        const fail = () => {
+          controller.error(new DOMException("aborted", "AbortError"));
+          resolve();
+        };
+        if (opts.signal?.aborted) fail();
+        else opts.signal?.addEventListener("abort", fail, { once: true });
+      });
+    },
+  });
+}
+
+/** SSE frames for each chunk object, then `[DONE]` unless `done: false`. */
+function sse(chunks: readonly unknown[], done = true): string[] {
+  const frames = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`);
+  if (done) frames.push("data: [DONE]\n\n");
+  return frames;
+}
+
+interface FakeReply {
+  status?: number;
+  contentType?: string;
+  parts: readonly string[];
+  hang?: boolean;
+}
+
+function fakeFetch(reply: FakeReply | ((sent: Sent) => FakeReply)): {
+  fetch: FetchLike;
+  sent: Sent[];
+} {
+  const sent: Sent[] = [];
+  const fetch: FetchLike = async (url, init) => {
+    const headers = init.headers as Record<string, string>;
+    const record: Sent = {
+      url,
+      init,
+      body: JSON.parse(String(init.body)),
+      headers,
+    };
+    sent.push(record);
+    const r = typeof reply === "function" ? reply(record) : reply;
+    return new Response(
+      bytes(r.parts, { hang: r.hang ?? false, signal: init.signal ?? null }),
+      {
+        status: r.status ?? 200,
+        headers: { "content-type": r.contentType ?? "text/event-stream" },
+      },
+    );
+  };
+  return { fetch, sent };
+}
+
+function provider(
+  fetch: FetchLike,
+  extra: Partial<OpenAiCompatibleOptions> = {},
+): OpenAiCompatibleProvider {
+  let n = 0;
+  return new OpenAiCompatibleProvider({
+    baseUrl: BASE,
+    apiKey: KEY,
+    fetch,
+    newCallId: () => `call_gen${++n}`,
+    ...extra,
+  });
+}
+
+const ask: LlmRequest = {
+  model: "test-model",
+  messages: [{ role: "user", content: "hi" }],
+};
+
+function delta(d: Record<string, unknown>, finish: string | null = null) {
+  return { choices: [{ index: 0, delta: d, finish_reason: finish }] };
+}
+
+function text(events: readonly LlmEvent[], type: "text" | "reasoning") {
+  return events
+    .filter((e) => e.type === type)
+    .map((e) => (e as { text: string }).text)
+    .join("");
+}
+
+/** Every serialized error message, to assert that a value never leaks into one. */
+function errors(events: readonly LlmEvent[]): string[] {
+  return events.flatMap((e) => (e.type === "error" ? [e.message] : []));
+}
+
+/** The `LlmProvider` contract (mock-llm.ts) that every provider keeps. */
+function expectContract(events: readonly LlmEvent[]): void {
+  const terminal = events.findIndex(
+    (e) => e.type === "done" || e.type === "error",
+  );
+  expect(terminal).toBe(events.length - 1);
+  const usage = events.filter((e) => e.type === "usage");
+  expect(usage.length).toBeLessThanOrEqual(1);
+  if (usage.length === 1) {
+    expect(events.indexOf(usage[0] as LlmEvent)).toBeLessThan(terminal);
+  }
+}
+
+// ── Requests ────────────────────────────────────────────────────────────────────
+
+describe("H-04 request: what goes on the wire", () => {
+  test("posts the conversation, tools and usage request to /chat/completions with a bearer key", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([delta({ content: "ok" }, "stop")]),
+    });
+    await collect(
+      provider(fetch).stream({
+        model: "deepseek-chat",
+        messages: [
+          { role: "system", content: "be brief" },
+          { role: "user", content: "list ~ on the vm" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              { callId: "call_1", name: "files_list", args: { path: "~" } },
+            ],
+          },
+          { role: "tool", callId: "call_1", content: "notes/" },
+        ],
+        tools: [
+          {
+            name: "files_list",
+            description: "List a directory",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+      }),
+    );
+    const [req] = sent;
+    expect(req?.url).toBe("https://llm.example/v1/chat/completions");
+    expect(req?.init.method).toBe("POST");
+    expect(req?.init.redirect).toBe("error");
+    expect(req?.headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(req?.body).toEqual({
+      model: "deepseek-chat",
+      stream: true,
+      stream_options: { include_usage: true },
+      messages: [
+        { role: "system", content: "be brief" },
+        { role: "user", content: "list ~ on the vm" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_1",
+              type: "function",
+              function: { name: "files_list", arguments: '{"path":"~"}' },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_1", content: "notes/" },
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "files_list",
+            description: "List a directory",
+            parameters: { type: "object", properties: {} },
+          },
+        },
+      ],
+    });
+  });
+
+  test("images ride as image_url parts; a bad image fails before the network", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([delta({ content: "a cat" }, "stop")]),
+    });
+    await collect(
+      provider(fetch).stream({
+        model: "vision-model",
+        messages: [
+          {
+            role: "user",
+            content: "what is this?",
+            images: [
+              { mediaType: "image/png", data: new Uint8Array([1, 2, 3]) },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(sent[0]?.body.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "what is this?" },
+          {
+            type: "image_url",
+            image_url: { url: "data:image/png;base64,AQID" },
+          },
+        ],
+      },
+    ]);
+
+    const bad = fakeFetch({ parts: sse([delta({ content: "x" }, "stop")]) });
+    const events = await collect(
+      provider(bad.fetch).stream({
+        model: "vision-model",
+        messages: [
+          {
+            role: "user",
+            content: "what is this?",
+            images: [{ mediaType: "image/tiff", data: new Uint8Array([1]) }],
+          },
+        ],
+      }),
+    );
+    expect(events).toEqual([
+      { type: "error", message: "an image has an unsupported media type" },
+    ]);
+    expect(bad.sent).toHaveLength(0);
+  });
+
+  test("a keyless server gets no authorization header, and extra headers cannot replace the key", async () => {
+    const keyless = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(
+      provider(keyless.fetch, {
+        apiKey: undefined,
+        baseUrl: "http://192.168.1.20:11434/v1/",
+      }).stream(ask),
+    );
+    expect(keyless.sent[0]?.url).toBe(
+      "http://192.168.1.20:11434/v1/chat/completions",
+    );
+    expect(keyless.sent[0]?.headers.authorization).toBeUndefined();
+
+    const keyed = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(
+      provider(keyed.fetch, {
+        headers: { Authorization: "Bearer attacker", "X-Title": "BokyBot" },
+      }).stream(ask),
+    );
+    const headers = keyed.sent[0]?.headers ?? {};
+    expect(headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(headers.Authorization).toBeUndefined();
+    expect(headers["x-title"]).toBe("BokyBot");
+  });
+
+  test("exactly one User-Agent goes out, the owner's when set, so the provider never sees two", async () => {
+    // A lowercase default beside the owner's `User-Agent` reached the wire as two
+    // headers, joined into one comma list (BUG-10).
+    const userAgents = (sent: Sent | undefined) => {
+      const names = Object.keys(sent?.headers ?? {}).filter(
+        (n) => n.toLowerCase() === "user-agent",
+      );
+      return {
+        names,
+        wire: new Headers(sent?.init.headers).get("user-agent"),
+      };
+    };
+    const owned = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(
+      provider(owned.fetch, {
+        headers: { "User-Agent": "MyAgent/1.0" },
+      }).stream(ask),
+    );
+    expect(userAgents(owned.sent[0])).toEqual({
+      names: ["user-agent"],
+      wire: "MyAgent/1.0",
+    });
+
+    const plain = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(provider(plain.fetch).stream(ask));
+    expect(userAgents(plain.sent[0])).toEqual({
+      names: ["user-agent"],
+      wire: "BokyBot",
+    });
+  });
+
+  test("only OpenCode's host gets a session id, one per adapter, so no other provider sees it", async () => {
+    const other = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(provider(other.fetch).stream(ask));
+    expect(other.sent[0]?.headers["x-opencode-session"]).toBeUndefined();
+    expect(other.sent[0]?.headers["user-agent"]).toBe("BokyBot");
+
+    const go = fakeFetch(() => ({ parts: sse([delta({}, "stop")]) }));
+    const llm = provider(go.fetch, {
+      baseUrl: "https://opencode.ai/inference/go/v1",
+    });
+    await collect(llm.stream(ask));
+    await collect(llm.stream(ask));
+    const [first, second] = go.sent.map((s) => s.headers["x-opencode-session"]);
+    expect(first).toMatch(/^ses_[0-9a-f]{32}$/);
+    // Stable for the adapter's life (one run), as OpenCode asks, for prompt caching.
+    expect(second).toBe(first);
+  });
+
+  test("streamUsage: false leaves stream_options out for servers that reject it", async () => {
+    const { fetch, sent } = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(provider(fetch, { streamUsage: false }).stream(ask));
+    expect(sent[0]?.body.stream_options).toBeUndefined();
+  });
+
+  test("a named model's temperature reaches the request body; otherwise it is absent", async () => {
+    const withTemp = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(
+      provider(withTemp.fetch).stream({ ...ask, temperature: 0.2 }),
+    );
+    expect(withTemp.sent[0]?.body.temperature).toBe(0.2);
+
+    const without = fakeFetch({ parts: sse([delta({}, "stop")]) });
+    await collect(provider(without.fetch).stream(ask));
+    expect(without.sent[0]?.body.temperature).toBeUndefined();
+  });
+});
+
+describe("H-04 config: the key only goes where it is safe", () => {
+  test.each([
+    ["not a URL", "nope"],
+    ["a non-http scheme", "file:///etc/passwd"],
+    ["credentials in the URL", "https://user:pw@llm.example/v1"],
+    ["a query string", "https://llm.example/v1?key=x"],
+    ["plain http to a remote host with a key", "http://llm.example/v1"],
+    ["plain http to a LAN host with a key", "http://192.168.1.20:11434/v1"],
+  ])("refuses %s, and the error never contains the key", (_, baseUrl) => {
+    let caught: unknown;
+    try {
+      new OpenAiCompatibleProvider({ baseUrl, apiKey: KEY });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(ProviderConfigError);
+    expect(String((caught as Error).message)).not.toContain(KEY);
+  });
+
+  test("plain http is fine to loopback with a key, and to any host without one", () => {
+    expect(
+      () =>
+        new OpenAiCompatibleProvider({
+          baseUrl: "http://127.0.0.1:1234/v1",
+          apiKey: KEY,
+        }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new OpenAiCompatibleProvider({
+          baseUrl: "http://ollama.lan:11434/v1",
+        }),
+    ).not.toThrow();
+  });
+});
+
+// ── Streaming responses ─────────────────────────────────────────────────────────
+
+describe("H-04 stream: text, reasoning, usage and done", () => {
+  test("text deltas pass through in order, then usage, then done: stop", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({ role: "assistant", content: "" }),
+        delta({ content: "Hel" }),
+        delta({ content: "lo" }),
+        delta({}, "stop"),
+        { choices: [], usage: { prompt_tokens: 12, completion_tokens: 3 } },
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      { type: "text", text: "Hel" },
+      { type: "text", text: "lo" },
+      { type: "usage", inputTokens: 12, outputTokens: 3 },
+      { type: "done", reason: "stop" },
+    ]);
+  });
+
+  test.each([
+    ["reasoning_content (DeepSeek, xAI)", "reasoning_content"],
+    ["reasoning (OpenRouter, Ollama)", "reasoning"],
+  ])(
+    "%s becomes reasoning events, kept apart from the answer text",
+    async (_, field) => {
+      const { fetch } = fakeFetch({
+        parts: sse([
+          delta({ [field]: "The user wants " }),
+          delta({ [field]: "a greeting." }),
+          delta({ content: "Hi!" }),
+          delta({}, "stop"),
+        ]),
+      });
+      const events = await collect(provider(fetch).stream(ask));
+      expect(text(events, "reasoning")).toBe("The user wants a greeting.");
+      expect(text(events, "text")).toBe("Hi!");
+      expectContract(events);
+    },
+  );
+
+  test("an SSE frame split across network chunks, CRLF line ends and keep-alive comments still parse", async () => {
+    const frame = `data: ${JSON.stringify(delta({ content: "split ✓" }))}\r\n\r\n`;
+    const cut = frame.length - 9;
+    const { fetch } = fakeFetch({
+      parts: [
+        ": keep-alive\n\n",
+        frame.slice(0, cut),
+        frame.slice(cut),
+        "event: ignored\nid: 7\n",
+        `data: ${JSON.stringify(delta({}, "stop"))}\n\n`,
+        "data: [DONE]",
+      ],
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      { type: "text", text: "split ✓" },
+      { type: "done", reason: "stop" },
+    ]);
+  });
+
+  test("a stream that closes after finish_reason without [DONE] still ends with done", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([delta({ content: "x" }, "length")], false),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.at(-1)).toEqual({ type: "done", reason: "length" });
+  });
+
+  test("a stream cut off before the response finished is an error, not a silent done", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([delta({ content: "half an ans" })], false),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.at(-1)?.type).toBe("error");
+    expectContract(events);
+  });
+});
+
+describe("H-04 stream: tool calls", () => {
+  test("fragments keyed by index are reassembled into whole calls with parsed arguments", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_a",
+              type: "function",
+              function: { name: "files_list", arguments: "" },
+            },
+          ],
+        }),
+        delta({
+          tool_calls: [{ index: 0, function: { arguments: '{"path":' } }],
+        }),
+        delta({
+          tool_calls: [
+            {
+              index: 1,
+              id: "call_b",
+              type: "function",
+              function: { name: "shell", arguments: '{"cmd":"ls",' },
+            },
+          ],
+        }),
+        delta({ tool_calls: [{ index: 0, function: { arguments: '"~"}' } }] }),
+        delta({
+          tool_calls: [{ index: 1, function: { arguments: '"device":"vm"}' } }],
+        }),
+        delta({}, "tool_calls"),
+        { choices: [], usage: { prompt_tokens: 5, completion_tokens: 9 } },
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "files_list",
+        args: { path: "~" },
+      },
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "shell",
+        args: { cmd: "ls", device: "vm" },
+      },
+      { type: "usage", inputTokens: 5, outputTokens: 9 },
+      { type: "done", reason: "tool_calls" },
+    ]);
+  });
+
+  test("calls without an index (Gemini's layer) are told apart by id, and a repeated name is not doubled", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [
+            { id: "c1", function: { name: "shell", arguments: '{"cmd":"a"}' } },
+          ],
+        }),
+        delta({
+          tool_calls: [
+            { id: "c2", function: { name: "shell", arguments: '{"cmd":' } },
+          ],
+        }),
+        delta({
+          tool_calls: [
+            { id: "c2", function: { name: "shell", arguments: '"b"}' } },
+          ],
+        }),
+        delta({}, "tool_calls"),
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.filter((e) => e.type === "tool_call")).toEqual([
+      { type: "tool_call", callId: "c1", name: "shell", args: { cmd: "a" } },
+      { type: "tool_call", callId: "c2", name: "shell", args: { cmd: "b" } },
+    ]);
+  });
+
+  test("finish_reason stop with tool calls (some Ollama versions) still reports tool_calls", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [
+            {
+              index: 0,
+              id: "c1",
+              function: { name: "shell", arguments: "{}" },
+            },
+          ],
+        }),
+        delta({}, "stop"),
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.at(-1)).toEqual({ type: "done", reason: "tool_calls" });
+  });
+
+  test("empty arguments mean no arguments; a missing or unusable id gets a fresh one", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [
+            { index: 0, function: { name: "device_list", arguments: "" } },
+            {
+              index: 1,
+              id: "bad id\n<script>",
+              function: { name: "ping", arguments: " " },
+            },
+          ],
+        }),
+        delta({}, "tool_calls"),
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.filter((e) => e.type === "tool_call")).toEqual([
+      { type: "tool_call", callId: "call_gen1", name: "device_list", args: {} },
+      { type: "tool_call", callId: "call_gen2", name: "ping", args: {} },
+    ]);
+  });
+
+  test.each([
+    ["not JSON", '{"cmd": "rm -rf /'],
+    ["a JSON array", '["rm","-rf","/"]'],
+    ["a JSON string", '"rm -rf /"'],
+  ])(
+    "arguments that are %s are an error, never a call with guessed arguments",
+    async (_, args) => {
+      const { fetch } = fakeFetch({
+        parts: sse([
+          delta({
+            tool_calls: [
+              {
+                index: 0,
+                id: "c1",
+                function: { name: "shell", arguments: args },
+              },
+            ],
+          }),
+          delta({}, "tool_calls"),
+        ]),
+      });
+      const events = await collect(provider(fetch).stream(ask));
+      expect(events.some((e) => e.type === "tool_call")).toBe(false);
+      expect(events.at(-1)?.type).toBe("error");
+      expect(errors(events).join()).not.toContain("rm");
+      expectContract(events);
+    },
+  );
+
+  test("a call with no name is an error", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [{ index: 0, id: "c1", function: { arguments: "{}" } }],
+        }),
+        delta({}, "tool_calls"),
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.at(-1)?.type).toBe("error");
+  });
+
+  test("two calls sharing one id are an error: the tool results could not be told apart", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [
+            { index: 0, id: "dup", function: { name: "a", arguments: "{}" } },
+            { index: 1, id: "dup", function: { name: "b", arguments: "{}" } },
+          ],
+        }),
+        delta({}, "tool_calls"),
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.some((e) => e.type === "tool_call")).toBe(false);
+    expect(events.at(-1)?.type).toBe("error");
+  });
+
+  test("more tool calls than the cap is an error", async () => {
+    const calls = Array.from({ length: 4 }, (_, i) => ({
+      index: i,
+      id: `c${i}`,
+      function: { name: "ping", arguments: "{}" },
+    }));
+    const { fetch } = fakeFetch({
+      parts: sse([delta({ tool_calls: calls }), delta({}, "tool_calls")]),
+    });
+    const events = await collect(
+      provider(fetch, { limits: { maxToolCalls: 3 } }).stream(ask),
+    );
+    expect(events.some((e) => e.type === "tool_call")).toBe(false);
+    expect(events.at(-1)?.type).toBe("error");
+  });
+
+  test("arguments longer than the cap are an error", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({
+          tool_calls: [
+            {
+              index: 0,
+              id: "c1",
+              function: {
+                name: "files_write",
+                arguments: `{"data":"${"x".repeat(200)}"}`,
+              },
+            },
+          ],
+        }),
+        delta({}, "tool_calls"),
+      ]),
+    });
+    const events = await collect(
+      provider(fetch, { limits: { maxToolArgsLength: 100 } }).stream(ask),
+    );
+    expect(events.at(-1)?.type).toBe("error");
+  });
+});
+
+describe("H-04 stream: failures are events, and never echo the response or the key", () => {
+  test("an HTTP error names the status and a clean provider code, not the body", async () => {
+    const { fetch } = fakeFetch({
+      status: 401,
+      contentType: "application/json",
+      parts: [
+        JSON.stringify({
+          error: {
+            message: `Incorrect API key provided: ${KEY}`,
+            type: "invalid_request_error",
+            code: "invalid_api_key",
+          },
+        }),
+      ],
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      {
+        type: "error",
+        code: "bad_key",
+        message: "the provider answered HTTP 401 (invalid_api_key)",
+      },
+    ]);
+  });
+
+  test("a provider code that is free text is dropped rather than shown", async () => {
+    const { fetch } = fakeFetch({
+      status: 400,
+      contentType: "application/json",
+      parts: [
+        JSON.stringify({
+          error: { code: `bad key ${KEY}`, type: `<img src=x>` },
+        }),
+      ],
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      {
+        type: "error",
+        code: "http_error",
+        message: "the provider answered HTTP 400",
+      },
+    ]);
+  });
+
+  test("an error chunk after the 200 (OpenRouter) ends the stream with an error", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        delta({ content: "partial" }),
+        {
+          error: { code: "server_error", message: `upstream said ${KEY}` },
+          choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+        },
+        delta({ content: "never seen" }, "stop"),
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      { type: "text", text: "partial" },
+      {
+        type: "error",
+        code: "provider_error",
+        message: "the provider reported an error (server_error)",
+      },
+    ]);
+  });
+
+  test("HTTP 429 is rate_limited, so pools rotate past it", async () => {
+    const { fetch } = fakeFetch({
+      status: 429,
+      contentType: "application/json",
+      parts: [
+        JSON.stringify({
+          error: { code: "rate_limit_exceeded", message: "slow down" },
+        }),
+      ],
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      {
+        type: "error",
+        code: "rate_limited",
+        message: "the provider answered HTTP 429 (rate_limit_exceeded)",
+      },
+    ]);
+  });
+
+  test("a rate-limit-shaped error chunk is rate_limited", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([
+        {
+          error: { type: "overloaded_error", message: "busy" },
+        },
+      ]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      {
+        type: "error",
+        code: "rate_limited",
+        message: "the provider reported an error (overloaded_error)",
+      },
+    ]);
+  });
+
+  test("a content filter stop is a refused error, not a normal end", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse([delta({ content: "I" }, "content_filter")]),
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.at(-1)).toEqual({
+      type: "error",
+      code: "refused",
+      message: "the provider's content filter stopped the response",
+    });
+    expectContract(events);
+  });
+
+  test("a chunk that is not JSON is an error that does not quote it", async () => {
+    const { fetch } = fakeFetch({ parts: [`data: {oops ${KEY}\n\n`] });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe("error");
+    expect(errors(events).join()).not.toContain(KEY);
+    expect(errors(events).join()).not.toContain("oops");
+  });
+
+  test("a network failure is an error event; stream() itself never throws", async () => {
+    const fetch: FetchLike = async () => {
+      throw new TypeError(`connect ECONNREFUSED with ${KEY}`);
+    };
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      {
+        type: "error",
+        code: "unreachable",
+        message: "the request to the provider failed",
+      },
+    ]);
+  });
+
+  test("an unexpected content type is an error", async () => {
+    const { fetch } = fakeFetch({
+      contentType: "text/html",
+      parts: ["<html>"],
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events.at(-1)?.type).toBe("error");
+  });
+
+  test("an endless line with no newline is cut off at the line cap", async () => {
+    const { fetch } = fakeFetch({
+      parts: [`data: ${"a".repeat(64)}`, "a".repeat(64), "a".repeat(64)],
+      hang: true,
+    });
+    const events = await collect(
+      provider(fetch, { limits: { maxLineLength: 100 } }).stream(ask),
+    );
+    expect(events).toEqual([
+      {
+        type: "error",
+        code: "too_large",
+        message: "the provider response exceeded the line size limit",
+      },
+    ]);
+  });
+
+  test("a body over the byte cap is cut off", async () => {
+    const { fetch } = fakeFetch({
+      parts: sse(
+        Array.from({ length: 50 }, () => delta({ content: "xxxxxxxx" })),
+      ),
+    });
+    const events = await collect(
+      provider(fetch, { limits: { maxBodyBytes: 1000 } }).stream(ask),
+    );
+    expect(events.at(-1)).toEqual({
+      type: "error",
+      code: "too_large",
+      message: "the provider response exceeded the body size limit",
+    });
+  });
+});
+
+describe("H-04 stream: cancel and idle timeout", () => {
+  test("an already-aborted signal ends with done: cancelled and sends nothing", async () => {
+    const { fetch, sent } = fakeFetch({ parts: [] });
+    const controller = new AbortController();
+    controller.abort();
+    const events = await collect(
+      provider(fetch).stream({ ...ask, signal: controller.signal }),
+    );
+    expect(events).toEqual([{ type: "done", reason: "cancelled" }]);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("cancelling mid-stream ends promptly with done: cancelled and aborts the request", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([delta({ content: "thinking…" })], false),
+      hang: true,
+    });
+    const controller = new AbortController();
+    const events: LlmEvent[] = [];
+    for await (const event of provider(fetch).stream({
+      ...ask,
+      signal: controller.signal,
+    })) {
+      events.push(event);
+      if (event.type === "text") controller.abort();
+    }
+    expect(events).toEqual([
+      { type: "text", text: "thinking…" },
+      { type: "done", reason: "cancelled" },
+    ]);
+    expect(sent[0]?.init.signal?.aborted).toBe(true);
+  });
+
+  test("a server that goes silent is ended by the idle timeout with an error", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([delta({ content: "a" })], false),
+      hang: true,
+    });
+    const events = await collect(
+      provider(fetch, { idleTimeoutMs: 30 }).stream(ask),
+    );
+    expect(events).toEqual([
+      { type: "text", text: "a" },
+      {
+        type: "error",
+        code: "timeout",
+        message: "the provider sent nothing for 30 ms",
+      },
+    ]);
+    expect(sent[0]?.init.signal?.aborted).toBe(true);
+  });
+
+  test("a consumer that stops reading early aborts the request", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([delta({ content: "a" })], false),
+      hang: true,
+    });
+    for await (const _ of provider(fetch).stream(ask)) break;
+    expect(sent[0]?.init.signal?.aborted).toBe(true);
+  });
+});
+
+describe("H-04 stream: a server that ignores stream: true", () => {
+  test("a whole JSON completion is turned into the same events", async () => {
+    const { fetch } = fakeFetch({
+      contentType: "application/json; charset=utf-8",
+      parts: [
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: null,
+                reasoning_content: "need ls",
+                tool_calls: [
+                  {
+                    id: "c1",
+                    type: "function",
+                    function: { name: "shell", arguments: '{"cmd":"ls"}' },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 7, completion_tokens: 2 },
+        }),
+      ],
+    });
+    const events = await collect(provider(fetch).stream(ask));
+    expect(events).toEqual([
+      { type: "reasoning", text: "need ls" },
+      { type: "tool_call", callId: "c1", name: "shell", args: { cmd: "ls" } },
+      { type: "usage", inputTokens: 7, outputTokens: 2 },
+      { type: "done", reason: "tool_calls" },
+    ]);
+  });
+});
+
+// ── The SSE reader on its own ───────────────────────────────────────────────────
+
+describe("H-04 SSE reader", () => {
+  const limits = { maxLineLength: 1000, maxEventLength: 1000 };
+  async function* encoded(parts: readonly string[]) {
+    const encoder = new TextEncoder();
+    for (const part of parts) yield encoder.encode(part);
+  }
+
+  test("multi-line data joins with a newline, and a trailing event without a blank line is kept", async () => {
+    const out: string[] = [];
+    for await (const data of readSse(
+      encoded(["data: a\ndata: b\n\ndata:c"]),
+      limits,
+    )) {
+      out.push(data);
+    }
+    expect(out).toEqual(["a\nb", "c"]);
+  });
+
+  test("an event whose data lines add up past the cap is refused", async () => {
+    const many = `${"data: xxxxxxxxxx\n".repeat(20)}\n`;
+    const read = async () => {
+      for await (const _ of readSse(encoded([many]), {
+        maxLineLength: 1000,
+        maxEventLength: 100,
+      })) {
+        // drain
+      }
+    };
+    await expect(read()).rejects.toBeInstanceOf(StreamLimitError);
+  });
+});
+
+// ── The factory, and the mock through the same door ─────────────────────────────
+
+describe("H-04 factory: a stored Provider row becomes an LlmProvider", () => {
+  const row = fixtures.provider;
+
+  test("an openai-compatible row with its key streams through the adapter", async () => {
+    const { fetch, sent } = fakeFetch({
+      parts: sse([delta({ content: "hi" }, "stop")]),
+    });
+    const llm = createLlmProvider(row, { apiKey: KEY, fetch });
+    const events = await collect(llm.stream(ask));
+    expect(text(events, "text")).toBe("hi");
+    expect(sent[0]?.url).toBe("https://api.deepseek.com/v1/chat/completions");
+  });
+
+  test("the P-06 mock plugs in for kind mock, and keeps the same contract", async () => {
+    const mock = new mockLlm.MockLlm(
+      mockLlm.scripts.simpleAnswer("Hello.", { reasoning: "greet" }),
+    );
+    const llm: LlmProvider = createLlmProvider(
+      { ...row, kind: "mock", auth: "none" },
+      { mock },
+    );
+    const events = await collect(llm.stream(ask));
+    expect(text(events, "text")).toBe("Hello.");
+    expectContract(events);
+  });
+
+  test.each([
+    ["a disabled provider", { enabled: false }, { apiKey: KEY }, "disabled"],
+    [
+      "gemini, until it has an adapter",
+      { kind: "gemini" },
+      { apiKey: KEY },
+      "unsupported_kind",
+    ],
+    ["an api_key provider with no key", {}, {}, "missing_key"],
+    [
+      "a keyless provider handed a key",
+      { auth: "none" },
+      { apiKey: KEY },
+      "unexpected_key",
+    ],
+    [
+      "subscription sign-in, until H-17",
+      { auth: "oauth" },
+      {},
+      "unsupported_auth",
+    ],
+    ["no baseUrl", { baseUrl: undefined }, { apiKey: KEY }, "missing_base_url"],
+    [
+      "a key over plain http to a remote host",
+      { baseUrl: "http://api.example/v1" },
+      { apiKey: KEY },
+      "invalid_config",
+    ],
+    ["kind mock without a mock", { kind: "mock" }, {}, "missing_mock"],
+  ] as const)(
+    "refuses %s with a code, never the key",
+    (_, patch, deps, code) => {
+      let caught: unknown;
+      try {
+        createLlmProvider({ ...row, ...patch } as typeof row, deps);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(ProviderSetupError);
+      expect((caught as ProviderSetupError).code).toBe(code);
+      expect((caught as Error).message).not.toContain(KEY);
+    },
+  );
+});

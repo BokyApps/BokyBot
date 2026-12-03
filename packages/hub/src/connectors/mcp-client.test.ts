@@ -1,0 +1,287 @@
+/**
+ * CN-01a: the Hub's MCP client over Streamable HTTP, against `fakeMcpServer`. These tests
+ * pin the transport rules the card names: initialize offers 2025-11-25 and accepts the
+ * server's choice among known revisions; `tools/list` paginates and caps at 128; JSON and
+ * SSE answers both work, and the SSE reader takes the response matching the request id;
+ * an `Mcp-Session-Id` is kept; HTTPS and public addresses only; a redirect is refused;
+ * answers are capped by bytes and time; and a token never appears in an error.
+ */
+import { describe, expect, test } from "bun:test";
+import {
+  createMcpClient,
+  MAX_MCP_BODY,
+  McpClientError,
+  normalizeMcpUrl,
+  sseAnswer,
+} from "@bokybot/hub";
+import { type FakeMcpTool, fakeMcpServer } from "@bokybot/hub/testing";
+
+const TOKEN = "bkd_pat_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+const publicLookup = async (): Promise<string[]> => ["93.184.216.34"];
+
+const tool = (name: string, extra: Partial<FakeMcpTool> = {}): FakeMcpTool => ({
+  name,
+  title: name,
+  description: `The ${name} tool.`,
+  inputSchema: {
+    type: "object",
+    properties: { q: { type: "string", description: "A query." } },
+  },
+  ...extra,
+});
+
+function setup(
+  options: Parameters<typeof fakeMcpServer>[0] = {},
+  lookup = publicLookup,
+) {
+  const fake = fakeMcpServer({ tools: [tool("search")], ...options });
+  const client = createMcpClient({ fetch: fake.fetch, lookup });
+  return { fake, client };
+}
+
+const URL = "https://mcp.example.com/mcp";
+
+describe("CN-01a: a server address the Hub will call", () => {
+  test("a bare host becomes https and /mcp; a path is kept, a query and a user are refused", () => {
+    expect(normalizeMcpUrl("todo.example.com", "custom")).toEqual({
+      url: "https://todo.example.com/mcp",
+      host: "todo.example.com",
+      origin: "https://todo.example.com",
+    });
+    expect(
+      normalizeMcpUrl("https://todo.example.com/api/mcp", "custom"),
+    ).toEqual({
+      url: "https://todo.example.com/api/mcp",
+      host: "todo.example.com",
+      origin: "https://todo.example.com",
+    });
+    expect(normalizeMcpUrl("http://todo.example.com", "custom")).toEqual({
+      error: "an MCP server address must start with https://",
+    });
+    expect(
+      normalizeMcpUrl("https://user:pass@todo.example.com", "custom"),
+    ).toEqual({ error: "an address with a user or password is refused" });
+    expect(normalizeMcpUrl("https://todo.example.com?x=1", "custom")).toEqual({
+      error: "an address with a query or fragment is refused",
+    });
+  });
+
+  test("a private address is refused before any request opens a socket", async () => {
+    const { fake, client } = setup({ token: TOKEN }, async () => ["10.0.0.5"]);
+    await expect(client.connect(URL, TOKEN)).rejects.toMatchObject({
+      kind: "private",
+    });
+    expect(fake.requests).toHaveLength(0);
+  });
+});
+
+describe("CN-01a: initialize and tools/list", () => {
+  test("the client offers 2025-11-25, sends the token as a bearer header, and reads the tools", async () => {
+    const { fake, client } = setup({ token: TOKEN });
+    const session = await client.connect(URL, TOKEN);
+    expect(session.protocolVersion).toBe("2025-11-25");
+    expect(session.serverName).toBe("Fake MCP");
+    expect(session.tools).toHaveLength(1);
+    expect(session.tools[0]).toMatchObject({
+      name: "search",
+      title: "search",
+      description: "The search tool.",
+    });
+    const init = fake.requests[0];
+    expect(init?.headers.authorization).toBe(`Bearer ${TOKEN}`);
+    expect(init?.body).toMatchObject({
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25" },
+    });
+    // The initialized notification has no id and the server answers 202.
+    expect(fake.requests[1]?.body).toMatchObject({
+      method: "notifications/initialized",
+    });
+    expect(fake.requests[1]?.body).not.toHaveProperty("id");
+  });
+
+  test("the server's known revision is accepted; an unknown one is refused", async () => {
+    const accepted = setup({ token: TOKEN, protocolVersion: "2025-06-18" });
+    expect((await accepted.client.connect(URL, TOKEN)).protocolVersion).toBe(
+      "2025-06-18",
+    );
+    const refused = setup({ token: TOKEN, protocolVersion: "2099-01-01" });
+    await expect(refused.client.connect(URL, TOKEN)).rejects.toMatchObject({
+      kind: "protocol",
+    });
+  });
+
+  test("tools/list paginates with a cursor and caps at 128 tools", async () => {
+    const many = Array.from({ length: 200 }, (_, i) => tool(`tool_${i}`));
+    const paged = setup({ token: TOKEN, tools: many, pageSize: 7 });
+    const first = await paged.client.connect(URL, TOKEN);
+    expect(first.tools).toHaveLength(128);
+    const methods = paged.fake.requests.map(
+      (r) => (r.body as { method?: string } | undefined)?.method,
+    );
+    expect(methods.filter((m) => m === "tools/list").length).toBeGreaterThan(1);
+    expect(first.tools[0]?.name).toBe("tool_0");
+    expect(first.tools[127]?.name).toBe("tool_127");
+  });
+
+  test("an Mcp-Session-Id from initialize is sent on every later request", async () => {
+    const { fake, client } = setup({ token: TOKEN, sessionId: "sess_abc" });
+    const session = await client.connect(URL, TOKEN);
+    expect(session.tools).toHaveLength(1);
+    const list = fake.requests.find(
+      (r) =>
+        (r.body as { method?: string } | undefined)?.method === "tools/list",
+    );
+    expect(list?.headers["mcp-session-id"]).toBe("sess_abc");
+  });
+});
+
+describe("CN-01a: SSE answers", () => {
+  test("an SSE body answers with the event matching the request id, not the first", async () => {
+    const { client } = setup({ token: TOKEN, sse: true });
+    const session = await client.connect(URL, TOKEN);
+    expect(session.tools[0]?.name).toBe("search");
+  });
+
+  test("sseAnswer finds the matching id and ignores notifications and other ids", () => {
+    const body = [
+      'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/x"}',
+      "",
+      'data: {"jsonrpc":"2.0","id":"other","result":{}}',
+      "",
+      'data: {"jsonrpc":"2.0","id":7,"result":{"ok":true}}',
+      "",
+    ].join("\r\n");
+    expect(sseAnswer(body, 7)).toMatchObject({ id: 7 });
+    expect(() => sseAnswer(body, 8)).toThrow(McpClientError);
+  });
+});
+
+describe("CN-01a: failures are fixed sentences", () => {
+  test("a refused token is `auth`, and the token is not in the message", async () => {
+    const { client } = setup({ token: TOKEN });
+    const error = await client
+      .connect(URL, "bkd_pat_wrong_token_0123456789")
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(McpClientError);
+    expect((error as McpClientError).kind).toBe("auth");
+    expect(String((error as McpClientError).message)).not.toContain(
+      "bkd_pat_wrong_token_0123456789",
+    );
+  });
+
+  test("a redirect is refused rather than followed to another host", async () => {
+    const { client } = setup({
+      token: TOKEN,
+      redirect: "https://elsewhere.example.com/mcp",
+    });
+    await expect(client.connect(URL, TOKEN)).rejects.toMatchObject({
+      kind: "redirect",
+    });
+  });
+
+  test("an oversized answer is cut off at the byte cap", async () => {
+    const { client } = setup({ token: TOKEN, oversized: true });
+    await expect(client.connect(URL, TOKEN)).rejects.toMatchObject({
+      kind: "too_large",
+    });
+  });
+
+  test("a server that doesn't answer in time times out", async () => {
+    const fake = fakeMcpServer({ token: TOKEN, slowMs: 100 });
+    const client = createMcpClient({
+      fetch: fake.fetch,
+      lookup: publicLookup,
+      timeoutMs: 10,
+    });
+    await expect(client.connect(URL, TOKEN)).rejects.toMatchObject({
+      kind: "timeout",
+    });
+  });
+
+  test("a body that isn't JSON-RPC, or has no answer for the id, is `invalid`", async () => {
+    const client = createMcpClient({
+      fetch: async () =>
+        new Response("not json", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      lookup: publicLookup,
+    });
+    await expect(client.connect(URL, TOKEN)).rejects.toMatchObject({
+      kind: "invalid",
+    });
+  });
+
+  test("the byte cap is a real number larger than one tool list", () => {
+    expect(MAX_MCP_BODY).toBeGreaterThan(1024 * 1024);
+  });
+});
+
+describe("CN-01a: tools/call", () => {
+  test("a call joins its text parts and keeps isError", async () => {
+    const fake = fakeMcpServer({
+      token: TOKEN,
+      tools: [tool("search")],
+      call: () => ({ text: "a task", isError: true }),
+    });
+    const client = createMcpClient({ fetch: fake.fetch, lookup: publicLookup });
+    const result = await client.callTool(URL, TOKEN, "search", { q: "x" });
+    expect(result).toEqual({ isError: true, text: "a task" });
+    expect(fake.calls).toEqual([{ name: "search", args: { q: "x" } }]);
+  });
+
+  test("a tool the server doesn't have is a server error, not a crash", async () => {
+    const { client } = setup({ token: TOKEN });
+    await expect(
+      client.callTool(URL, TOKEN, "missing", {}),
+    ).rejects.toMatchObject({ kind: "server" });
+  });
+});
+
+describe("Sol's review of #504: an SSE answer on a stream that stays open", () => {
+  test("the matching event returns at once, though the server keeps the stream open", async () => {
+    const fake = fakeMcpServer({ token: TOKEN, tools: [tool("search")] });
+    let cancelled = false;
+    const fetchFn: typeof fake.fetch = async (url, init, addresses) => {
+      const body = JSON.parse(String(init.body)) as {
+        id?: number;
+        method: string;
+      };
+      if (body.method !== "tools/list") return fake.fetch(url, init, addresses);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\n\n',
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "search", inputSchema: { type: "object" } }] } })}\n\n`,
+            ),
+          );
+          // Never closed: a server that keeps the stream for later notifications.
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    const client = createMcpClient({
+      fetch: fetchFn,
+      lookup: publicLookup,
+      timeoutMs: 2_000,
+    });
+    const started = Date.now();
+    const session = await client.connect(URL, TOKEN);
+    expect(session.tools.map((t) => t.name)).toEqual(["search"]);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(cancelled).toBe(true);
+  });
+});

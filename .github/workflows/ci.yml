@@ -1,0 +1,185 @@
+# CI (D-01): the gate every PR has to pass.
+#
+# Four jobs:
+#   check      — Biome, tsc and the whole test suite on one runner, for fast feedback;
+#   platform   — the same on linux and windows, which is what the board's 🖥 tag asks of a task that
+#                touches paths, shells or the filesystem, and the only way N-04 and S-03 can be
+#                verified on Windows. macOS was in this matrix and found a real bug before the
+#                Apple pause of 2026-10-08 (PLAN.md §11) took it out; add `macos-latest` back to
+#                the matrix to resume it.
+#   container  — builds the Hub image and runs deploy/verify-image.sh against it, so D-02's
+#                properties are checked on every change rather than once, by hand.
+#   spike-s03  — installs the compiled node as a Windows Service and drives it (S-03), and
+#                cross-compiles it for every release target D-12 plans to ship.
+#
+# Actions are pinned by commit SHA rather than by tag (SEC-02), because a tag is a moving target
+# and this workflow runs on the default branch. `permissions` is read-only: nothing here writes
+# to the repository, so nothing here should be able to.
+#
+# Its first two runs found seven platform bugs, which is what the matrix exists for: Windows CRLF
+# breaking every file's formatting, macOS not being able to bind 127.0.0.2, POSIX path literals
+# and `URL.pathname` in tests, SIGTERM not existing on Windows, and a race in a protocol fixture.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same branch makes the previous run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The same Bun the Hub image is built on (deploy/Dockerfile) and S-03 measured, so CI cannot
+  # pass on a runtime the shipped artefacts do not use.
+  BUN_VERSION: 1.4.2
+
+jobs:
+  check:
+    name: Lint, typecheck and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - name: The bundled registry index verifies (H-52)
+        run: bun run scripts/sign-registry.ts --check
+      - run: bun test
+
+  platform:
+    name: Check and test on ${{ matrix.os }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      # One platform failing should not cancel the others: knowing whether it is *all* of them or
+      # only Windows is most of the diagnosis.
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: bokybot-node
+          - os: windows-latest
+            binary: bokybot-node.exe
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun test
+      # S-03's open question, answered on the platforms nobody here could test: does the node
+      # compile into one binary, and does it run? Two entrypoints are listed, not one:
+      # `files_grep` searches in a worker, and a compiled binary embeds only the workers it was
+      # told about (N-03). cli.ts alone gets you a node that starts and then answers every
+      # search with `grep_unavailable`. The artefact is not uploaded — D-11 and D-12 own what
+      # gets published — this only proves the build works here.
+      #
+      # `--root` is not decoration. Inside a compiled binary Bun gives every bundled module the
+      # executable as its `import.meta.url`, so the worker is found at a path relative to the
+      # binary's root rather than beside the file that spawns it — and it is only embedded there
+      # if the root matches the directory it lives in (oven-sh/bun#29124). Point the root at the
+      # worker's directory and the two line up; anything else and the worker is embedded but
+      # cannot be loaded, which is the failure the S-03 probe exists to catch.
+      - name: Compile the node binary
+        run: bun build --compile --root packages/node/src/files --outfile=${{ matrix.binary }} packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
+      - name: The compiled node runs
+        run: ./${{ matrix.binary }} --version
+
+  container:
+    name: Build the Hub image and verify it
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # The script brings its own Docker checks: non-root, the UI baked in, loopback-only
+      # publishing, a writable /data (and an unwritable one reported unhealthy), the volume
+      # surviving a restart, and the whole stack brought up through docker compose. It refuses to
+      # run if something else already answers on its port, and identifies our image by a string
+      # only our UI serves.
+      - run: ./deploy/verify-image.sh
+
+  # S-03's remaining question, the one the card left open. Everything above proves the node
+  # compiles and runs on Windows; a compiled Bun binary is still an ordinary executable that
+  # cannot serve the Service Control Manager itself, so "run it as a Windows Service" means
+  # "wrap it, and check the wrapper and the binary agree". The script installs the real node
+  # behind a pinned NSSM, starts it against a Hub address nothing listens on, watches it for
+  # long enough to catch a crash loop, and stops it again — always removing the service, so a
+  # runner is never left with one.
+  spike-s03:
+    name: "S-03: the compiled node as a Windows service"
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Compile, install, run, stop, remove
+        run: pwsh -NoProfile -File spikes/S-03/service/windows/verify-node-service.ps1 -RepoRoot ${{ github.workspace }}
+      # A node that compiles and runs as a service but cannot search is not a node. This proves
+      # the compiled artefact carries a loadable grep worker, which is the part a version string
+      # says nothing about. See packages/node/src/files/grep-probe.ts.
+      - name: The compiled node can search
+        shell: bash
+        run: |
+          bun build --compile --root packages/node/src/files --outfile=grep-probe \
+            packages/node/src/files/grep-probe.ts packages/node/src/files/grep-worker.ts
+          ./grep-probe
+
+  # The other half of D-12's size question: five targets, each about the size of a Bun runtime,
+  # and nobody here had cross-compiled them. An Ubuntu runner is enough — `--target` bundles the
+  # target's runtime — and the build does not have to run, only produce a binary of the right
+  # shape. The numbers go in the log for S-03's findings to quote.
+  spike-s03-targets:
+    name: "S-03: cross-compile the node for every release target"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - bun-linux-x64
+          - bun-linux-arm64
+          - bun-windows-x64
+          - bun-windows-arm64
+          - bun-darwin-arm64
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Build for ${{ matrix.target }}
+        run: |
+          out="dist/${{ matrix.target }}"
+          mkdir -p "$out"
+          # The root flag is load-bearing: the compiled worker is only loadable when the build
+          # root is the directory it lives in. See packages/node/src/files/grep-probe.ts.
+          bun build --compile --root packages/node/src/files --target=${{ matrix.target }} \
+            --outfile="$out/bokybot-node" \
+            packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
+      - name: The binary exists and has the right shape
+        run: |
+          dir="dist/${{ matrix.target }}"
+          # Bun appends .exe to a Windows target on its own, whatever --outfile said.
+          file="$dir/bokybot-node"
+          [ -f "$file" ] || file="$dir/bokybot-node.exe"
+          test -s "$file" || { echo "$dir holds no binary"; exit 1; }
+          # A standalone binary starts with its own loader. Too small means the target runtime
+          # did not get bundled and this is a script, not an executable.
+          size=$(stat -c %s "$file")
+          echo "${{ matrix.target }}: $(du -h "$file" | cut -f1)"
+          test "$size" -gt 20000000 || { echo "$file is only $size bytes"; exit 1; }

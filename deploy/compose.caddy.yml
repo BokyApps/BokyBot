@@ -1,0 +1,38 @@
+# D-10: Caddy terminates TLS for your domain and forwards to the Hub. Used through
+# COMPOSE_FILE in deploy/.env (install.sh sets it). Docs: https://caddyserver.com/docs/running
+services:
+  caddy:
+    # Pinned by digest: this container sees every token and cookie. To update, take the new
+    # tag's digest from Docker Hub (D-12 doesn't cover these images).
+    image: caddy:2.11.7@sha256:f2a1290d0463aad60660d4ec134943f183ee2a5f6c3eb7bf32dd984f2f020772
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      BOKY_DOMAIN: ${BOKY_DOMAIN:?set BOKY_DOMAIN in deploy/.env}
+    volumes:
+      # A directory, not the file: editors that replace the file would break a file mount.
+      - ./caddy:/etc/caddy:ro
+      # Certificates and keys: keep them, or Caddy asks for new ones on every start.
+      - caddy-data:/data
+      - caddy-config:/config
+    # SEC-26: this container sees every token and cookie, so it keeps the Hub's floor. Caddy
+    # runs as root in its image, so dropping every capability is what takes root's powers
+    # away; binding 80 and 443 is the one it needs back. Certificates and its autosaved config
+    # are on the two volumes, so the root filesystem can be read-only; /tmp is capped so a
+    # runaway write fails in the container instead of eating host RAM.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  caddy-data:
+  caddy-config:

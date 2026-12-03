@@ -1,0 +1,20 @@
+node_modules/
+dist/
+.env
+.env.*
+*.log
+.DS_Store
+coverage/
+# The compiled grep probe: CI writes it at the repo root; a local build may put it beside the source.
+/grep-probe
+/grep-probe.exe
+packages/node/src/files/grep-probe
+packages/node/src/files/grep-probe.exe
+# Scratch temp/cache dirs for `bun install` (TMPDIR=$PWD/.buntmp).
+.buntmp/
+.buninstall/
+# Local visual-proof screenshots (packages/ui `proof`).
+.proof/
+# Local gate receipts and keys (scripts/gate.ts): per-machine, never committed.
+.gate/
+security-report.md

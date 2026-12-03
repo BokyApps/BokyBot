@@ -1,0 +1,433 @@
+import { describe, expect, test } from "bun:test";
+import type { z } from "zod";
+import { fixtures as f } from "../testing/index.ts";
+import {
+  Approval,
+  ApprovalMode,
+  ApprovalScope,
+  AttachmentMediaType,
+  approvalPolicy,
+  Bot,
+  BotBrain,
+  brainId,
+  Conversation,
+  Device,
+  DeviceId,
+  DevicePolicy,
+  defaultDevicePolicy,
+  MAX_GROUP_BOTS,
+  Message,
+  newId,
+  normalizeBrain,
+  Provider,
+  policyMode,
+  Run,
+  SafetyPreset,
+  safetyPresetPolicy,
+  sandboxPathRefusal,
+  TraceStep,
+  TrustSource,
+  User,
+  UserId,
+} from "./index.ts";
+
+const roundTrip = <S extends z.ZodType>(schema: S, value: unknown) =>
+  schema.parse(JSON.parse(JSON.stringify(value)));
+
+describe("domain round-trips", () => {
+  const cases: [string, z.ZodType, unknown][] = [
+    ["User", User, f.owner],
+    ["User (member)", User, f.member],
+    ["Device (online)", Device, f.vm],
+    ["Device (offline)", Device, f.phone],
+    ["Provider", Provider, f.provider],
+    ["Bot", Bot, f.boss],
+    ["Conversation", Conversation, f.conversation],
+    ["Message (user)", Message, f.userMessage],
+    ["Message (assistant)", Message, f.answer],
+    ["Run", Run, f.run],
+    ["Approval", Approval, f.approval],
+    ...f.traceSteps.map((s): [string, z.ZodType, unknown] => [
+      `TraceStep ${s.kind}`,
+      TraceStep,
+      s,
+    ]),
+  ];
+  for (const [label, schema, value] of cases) {
+    test(label, () => expect(roundTrip(schema, value)).toEqual(value));
+  }
+});
+
+describe("every user-owned entity has a userId", () => {
+  const owned = { Device, Provider, Bot, Conversation, Message, Run, Approval };
+  for (const [label, schema] of Object.entries(owned)) {
+    test(label, () => expect(Object.keys(schema.shape)).toContain("userId"));
+  }
+  test("TraceStep (every variant)", () => {
+    for (const option of TraceStep.options)
+      expect(Object.keys(option.shape)).toContain("userId");
+  });
+});
+
+describe("ids", () => {
+  test("newId produces ids its schema accepts", () => {
+    expect(UserId.parse(newId("user"))).toMatch(/^usr_[0-9a-z]{26}$/);
+    expect(DeviceId.safeParse(newId("device")).success).toBe(true);
+  });
+  test("ids are unique", () => {
+    const seen = new Set(Array.from({ length: 1000 }, () => newId("run")));
+    expect(seen.size).toBe(1000);
+  });
+  test("a device id is not a user id", () => {
+    expect(UserId.safeParse(f.ids.pc).success).toBe(false);
+    expect(DeviceId.safeParse(f.ids.owner).success).toBe(false);
+  });
+  test("rejects malformed ids", () => {
+    for (const bad of [
+      "usr_",
+      "usr_abc",
+      "usr_abc-def-ghi",
+      "usr_../../etc",
+      "USR_abcdefgh",
+      ` usr_abcdefgh`,
+    ]) {
+      expect(UserId.safeParse(bad).success).toBe(false);
+    }
+  });
+});
+
+describe("defaults", () => {
+  test("device policy defaults to read-only auto", () => {
+    const { policy, ...rest } = f.vm;
+    const parsed = Device.parse(rest);
+    expect(parsed.policy).toEqual({
+      read: "auto",
+      write: "ask",
+      exec: "ask",
+      destructive: "ask",
+      autoWhenTainted: [],
+    });
+  });
+  test("default policy objects are never shared", () => {
+    const a = defaultDevicePolicy();
+    a.autoWhenTainted.push("exec");
+    a.exec = "auto";
+    expect(defaultDevicePolicy()).toEqual({
+      read: "auto",
+      write: "ask",
+      exec: "ask",
+      destructive: "ask",
+      autoWhenTainted: [],
+    });
+  });
+  test("manual is the paired-device default, and each mode reads back as itself", () => {
+    expect(approvalPolicy("manual")).toEqual(defaultDevicePolicy());
+    for (const m of ApprovalMode.options) {
+      expect(policyMode(approvalPolicy(m))).toBe(m);
+      expect(policyMode(DevicePolicy.parse(approvalPolicy(m)))).toBe(m);
+    }
+    expect(policyMode({ ...approvalPolicy("smart"), exec: "ask" })).toBe(
+      "custom",
+    );
+  });
+  test("smart still asks before a destructive call, and only yolo skips taint", () => {
+    expect(approvalPolicy("smart").destructive).toBe("ask");
+    expect(approvalPolicy("smart").autoWhenTainted).toEqual([]);
+    expect(approvalPolicy("manual").autoWhenTainted).toEqual([]);
+    expect(approvalPolicy("yolo").autoWhenTainted).toContain("exec");
+  });
+  test("runs start untainted", () => {
+    const { tainted, ...rest } = f.run;
+    expect(Run.parse(rest).tainted).toBe(false);
+  });
+  test("bots are personal by default", () => {
+    const { visibility, ...rest } = f.boss;
+    expect(Bot.parse(rest).visibility).toBe("personal");
+  });
+  test("a bot's sandbox defaults to sandboxed, never host (SB-02, INV-26)", () => {
+    const { sandbox, ...rest } = f.boss;
+    expect(sandbox).toEqual({ mode: "sandboxed" });
+    expect(Bot.parse(rest).sandbox).toEqual({ mode: "sandboxed" });
+    expect(Bot.safeParse({ ...rest, sandbox: { mode: "bogus" } }).success).toBe(
+      false,
+    );
+  });
+  test("a scoped sandbox carries its host folders and fills an empty list", () => {
+    const scoped = Bot.parse({
+      ...f.boss,
+      sandbox: {
+        mode: "scoped",
+        paths: [{ device: f.ids.vm, path: "/srv/projects", ro: false }],
+      },
+    });
+    expect(scoped.sandbox).toEqual({
+      mode: "scoped",
+      paths: [{ device: f.ids.vm, path: "/srv/projects", ro: false }],
+    });
+    expect(
+      Bot.parse({ ...f.boss, sandbox: { mode: "scoped" } }).sandbox,
+    ).toEqual({ mode: "scoped", paths: [] });
+  });
+});
+
+describe("sandboxPathRefusal (SB-02)", () => {
+  const ctx = {
+    home: "/var/lib/bokynode",
+    nodeHome: "/opt/bokynode/state",
+    hubDataDir: "/srv/bokybot/data",
+  };
+  test("a project folder, a vault inside a home and a folder beside the Hub's data may be mounted", () => {
+    for (const ok of [
+      "/srv/projects",
+      "/srv/projects/",
+      "/var/lib/bokynode/projects",
+      "/home/alex/projects",
+      "/Users/sarel/Documents/vault",
+      "/srv/bokybot/backups",
+      "/mnt/data",
+      "/srv/proc",
+      "/srv/dev/app",
+      "/private/tmp/work",
+    ]) {
+      expect([ok, sandboxPathRefusal(ok, ctx)]).toEqual([ok, null]);
+    }
+  });
+  test("each deny-listed folder, its parents and what sits inside it are refused, and the reason never holds the path", () => {
+    for (const bad of [
+      // relative, dotted or with a control character
+      "srv/projects",
+      "~/projects",
+      "/srv/projects/../../etc",
+      "/srv/./projects",
+      "/srv/pro\njects",
+      // `/`, $HOME and every parent of it, the reported one and the usual ones
+      "/",
+      "//",
+      "/var",
+      "/var/lib",
+      "/var/lib/bokynode",
+      "/home",
+      "/home/alex",
+      "/HOME/Sarel/",
+      "/Users/sarel",
+      "/root",
+      // ~/.ssh, anyone's, and what it holds
+      "/home/alex/.ssh",
+      "/home/alex/.SSH/id_ed25519",
+      "/srv/git/.ssh",
+      // /etc
+      "/etc",
+      "/etc/sudoers.d",
+      // the Docker socket, rootful and rootless, and Docker's data (the Hub's volume)
+      "/run",
+      "/run/docker.sock",
+      "/run/user/1000",
+      "/var/run/docker.sock",
+      "/home/alex/.docker/run/docker.sock",
+      "/var/lib/docker/volumes/hub-data",
+      "/home/alex/.local/share/docker",
+      // the node's config and state dir, the default and the configured one
+      "/home/alex/.config",
+      "/home/alex/.config/bokybot-node",
+      "/var/lib/bokynode/.config/bokybot-node/key",
+      "/opt/bokynode",
+      "/opt/bokynode/state/mcp.json",
+      // the Hub's data dir, and what contains it
+      "/srv/bokybot",
+      "/srv/bokybot/data",
+      "/srv/bokybot/data/vault.key",
+      // the kernel's views: /proc/<pid>/root re-roots to any path, /sys and /dev are devices
+      "/proc",
+      "/proc/1/root",
+      "/proc/self/root/etc",
+      "/sys",
+      "/dev",
+      "/dev/sda",
+      // macOS: realpath turns /etc and /var into /private/etc and /private/var
+      "/private",
+      "/private/etc",
+      "/private/var/run/docker.sock",
+      "/var/root",
+      "/private/var/root",
+      "/private/var/root/.ssh",
+      // snap Docker's data, and Podman's (rootful and rootless)
+      "/var/snap/docker",
+      "/var/lib/containers/storage",
+      "/home/alex/.local/share/containers",
+    ]) {
+      const why = sandboxPathRefusal(bad, ctx);
+      expect([bad, typeof why]).toEqual([bad, "string"]);
+      expect(why).not.toContain(bad.replace(/\/+$/, "") || "/x");
+    }
+  });
+  test("without a reported home, the usual homes still count, and a Windows-style home refuses nothing extra", () => {
+    expect(sandboxPathRefusal("/home/bob")).not.toBeNull();
+    expect(sandboxPathRefusal("/srv/projects")).toBeNull();
+    expect(
+      sandboxPathRefusal("/srv/projects", { home: "C:\\Users\\bob" }),
+    ).toBeNull();
+  });
+});
+
+describe("safety presets (DA-08)", () => {
+  test("each preset is a named device policy its own mode reads back as", () => {
+    expect(safetyPresetPolicy("cautious")).toEqual(defaultDevicePolicy());
+    expect(safetyPresetPolicy("balanced")).toEqual(approvalPolicy("smart"));
+    expect(safetyPresetPolicy("full_access")).toEqual(approvalPolicy("yolo"));
+  });
+  test("full access is the only preset that runs everything, cautious the strictest", () => {
+    expect(safetyPresetPolicy("full_access").destructive).toBe("auto");
+    expect(safetyPresetPolicy("balanced").destructive).toBe("ask");
+    expect(safetyPresetPolicy("cautious").destructive).toBe("ask");
+    expect(safetyPresetPolicy("cautious").exec).toBe("ask");
+    expect(safetyPresetPolicy("balanced").exec).toBe("auto");
+  });
+  test("an unknown preset name is rejected", () => {
+    expect(SafetyPreset.safeParse("safe").success).toBe(false);
+    expect(SafetyPreset.safeParse("full_access").success).toBe(true);
+  });
+  test("a bot may carry a preset and still round-trips", () => {
+    const bot = { ...f.boss, safetyPreset: "cautious" };
+    expect(Bot.parse(JSON.parse(JSON.stringify(bot))).safetyPreset).toBe(
+      "cautious",
+    );
+  });
+});
+
+describe("limits", () => {
+  test("rejects oversized message text", () => {
+    expect(
+      Message.safeParse({ ...f.answer, text: "x".repeat(64_001) }).success,
+    ).toBe(false);
+  });
+  test("rejects non-http provider URLs", () => {
+    expect(
+      Provider.safeParse({ ...f.provider, baseUrl: "file:///etc/passwd" })
+        .success,
+    ).toBe(false);
+  });
+  test("a conversation holds at most MAX_GROUP_BOTS participants", () => {
+    // The runtime cap is MAX_GROUP_BOTS, so the schema must refuse a ninth up front
+    // rather than accept it here and fail later with a confusing error (review 90 #1).
+    const ids = (n: number) =>
+      Array.from({ length: n }, (_, i) => `bot_${String(i).padStart(6, "0")}`);
+    expect(
+      Conversation.safeParse({
+        ...f.conversation,
+        participantBotIds: ids(MAX_GROUP_BOTS),
+      }).success,
+    ).toBe(true);
+    expect(
+      Conversation.safeParse({
+        ...f.conversation,
+        participantBotIds: ids(MAX_GROUP_BOTS + 1),
+      }).success,
+    ).toBe(false);
+  });
+  test("OB-62: a message may carry a context divider, and an unknown kind is refused", () => {
+    const divider = {
+      ...f.answer,
+      role: "system",
+      text: "",
+      boundary: { kind: "restart", label: "Boss restarted" },
+    };
+    expect(Message.parse(JSON.parse(JSON.stringify(divider))).boundary).toEqual(
+      { kind: "restart", label: "Boss restarted" },
+    );
+    expect(
+      Message.safeParse({
+        ...divider,
+        boundary: { kind: "forged", label: "x" },
+      }).success,
+    ).toBe(false);
+    expect(
+      Message.safeParse({
+        ...divider,
+        boundary: { kind: "brain", label: "x".repeat(201) },
+      }).success,
+    ).toBe(false);
+  });
+  test("unknown fields are stripped, not passed through", () => {
+    const parsed = User.parse({ ...f.owner, isAdmin: true }) as Record<
+      string,
+      unknown
+    >;
+    expect(parsed.isAdmin).toBeUndefined();
+  });
+});
+
+describe("DF-60 a DF-32 runtime brain names its harness account", () => {
+  test("without accountId it is refused by name; with one it reads as that account's harness brain, not the default one", () => {
+    const missing = BotBrain.safeParse({ kind: "runtime", runtimeId: "codex" });
+    expect(missing.error?.issues).toEqual([
+      expect.objectContaining({
+        path: ["accountId"],
+        message: "accountId: a runtime brain names its harness account",
+      }),
+    ]);
+    const brain = BotBrain.parse({
+      kind: "runtime",
+      runtimeId: "codex",
+      accountId: "work",
+      model: "gpt-5.5",
+    });
+    expect(normalizeBrain(brain)).toEqual({
+      kind: "harness",
+      runtimeId: "codex",
+      accountId: "work",
+      model: "gpt-5.5",
+    });
+    expect(brainId(brain)).toBe("harness:codex:work");
+    expect(
+      BotBrain.safeParse({ kind: "runtime", runtimeId: "codex", accountId: "" })
+        .success,
+    ).toBe(false);
+  });
+});
+
+describe("RA-25 a screen-control approval scope", () => {
+  test("the new scope validates and the old ones are unchanged", () => {
+    expect(ApprovalScope.parse("once")).toBe("once");
+    expect(ApprovalScope.parse("always_device")).toBe("always_device");
+    expect(ApprovalScope.parse("screen_session")).toBe("screen_session");
+    expect(ApprovalScope.safeParse("always").success).toBe(false);
+  });
+});
+
+describe("OB-47 protocol compatibility", () => {
+  // A deployed client parses events with the enum it was built with. An added value makes
+  // Zod reject the whole event, so the client drops it and reconnects: never widen these
+  // outside a protocol break, whatever a feature needs (Sol's OB-47 fix round).
+  test("the trust and attachment-media enums keep the values old clients parse", () => {
+    expect(TrustSource.options).toEqual([
+      "user",
+      "hub",
+      "model",
+      "web",
+      "file",
+      "shell",
+      "email",
+      "screen",
+      "mcp",
+      "skill",
+      "memory",
+      "node_info",
+      "other_user",
+    ]);
+    expect(AttachmentMediaType.options).toEqual([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/gif",
+      "audio/mpeg",
+      "audio/wav",
+      "audio/ogg",
+      "audio/webm",
+      "video/mp4",
+      "video/webm",
+      "application/pdf",
+      "application/zip",
+      "application/octet-stream",
+    ]);
+  });
+});

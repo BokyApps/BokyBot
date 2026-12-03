@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AA-05/AA-09: the favourite-bot widget. Resizable both ways from one cell (the avatar
+     alone) to a chat-sized panel. `targetCellWidth`/`targetCellHeight` are API 31+; a
+     launcher that ignores them falls back to the dp sizes, and `FavouriteBotWidget` picks
+     the layout by the actual cell: the avatar at 1×1, the avatar+name chip at 2×1, and the
+     chat panel (transcript, refresh, a composer that opens `WidgetChatActivity`) once the
+     cell is at least 180dp wide and 140dp tall — so a newly placed widget opens straight
+     into the chat layout, as the design asks. The configure activity is optional, so a
+     launcher may add the widget unconfigured and it then says "tap to choose". No
+     periodic update: a Hub's page pushes its bot list over the bridge, and the chat
+     refreshes on its own Refresh button. -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="dev.bokybot.app.widget.WidgetConfigActivity"
+    android:description="@string/widget_description"
+    android:initialLayout="@layout/widget_favourite_bot"
+    android:minHeight="40dp"
+    android:minResizeHeight="40dp"
+    android:minResizeWidth="40dp"
+    android:minWidth="40dp"
+    android:previewLayout="@layout/widget_favourite_bot_chat"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellHeight="3"
+    android:targetCellWidth="4"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen"
+    android:widgetFeatures="reconfigurable|configuration_optional" />

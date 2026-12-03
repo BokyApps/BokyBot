@@ -1,0 +1,24 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "Exa web search",
+  "service": "exa",
+  "slot": "web_search",
+  "hosts": ["api.exa.ai"],
+  "auth": { "kind": "header", "name": "x-api-key" },
+  "models": { "default": "default", "static": ["default"] },
+  "request": {
+    "method": "POST",
+    "path": "/search",
+    "encoding": "json",
+    "body": { "query": "{{query}}", "numResults": 5 }
+  },
+  "response": {
+    "results": {
+      "from": "$.results[*]",
+      "title": "$.title",
+      "url": "$.url",
+      "snippet": "$.text"
+    },
+    "error": "$.error"
+  }
+}

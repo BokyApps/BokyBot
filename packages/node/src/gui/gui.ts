@@ -1,0 +1,612 @@
+/**
+ * The GUI control tools (N-20): `gui_screenshot`, `gui_mouse`, `gui_keyboard` and
+ * `gui_windows`. Each one is a single exchange with the per-user helper described in
+ * `helper.ts` (S-05: the node itself cannot see or drive the user's session).
+ *
+ * The node's own half of "GUI control is `ask`" (INV-09) is here, and it is a floor the Hub
+ * cannot lift:
+ *
+ * - **Off unless the operator turns it on.** The tools are advertised in `node.hello` only
+ *   when GUI control is enabled *and* a helper this node may talk to is listening; a call
+ *   that arrives anyway is refused with `gui_disabled` (PR-16 leaves the Hub to decide what
+ *   it routes, so the node checks again per call).
+ * - **Only the user's own helper.** A socket owned by another uid, or open to the group, is
+ *   not talked to at all (`checkGuiEndpoint`): on X11 there is no OS consent for screen
+ *   capture or input, so that check and the Hub's approvals are the whole gate. On Wayland
+ *   the desktop portals add their own consent dialog; this check still comes first.
+ * - **One action at a time.** Pointer and keyboard are shared state, so the four tools
+ *   serialize per node process; interleaved clicks are a bug, not a feature.
+ * - **Nothing screen-derived is echoed as instructions.** Window titles and display names
+ *   come back as sanitized text, typed characters are counted but never repeated (they may
+ *   be a password typed into a password manager), and the screenshot travels as an
+ *   attachment the Hub keeps (U-23), never as text in the output.
+ */
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { LIMITS } from "@bokybot/protocol";
+import type { z } from "zod";
+import type { Node } from "../node.ts";
+import type { ToolContext, ToolOutput } from "../registry.ts";
+import {
+  DEFAULT_HELPER_TIMEOUT_MS,
+  guiKeyboardTool,
+  guiMouseTool,
+  guiScreenshotTool,
+  guiWindowsTool,
+} from "./def.ts";
+import { windowIsProtected } from "./guard.ts";
+import {
+  callHelper,
+  checkGuiEndpoint,
+  defaultGuiEndpoint,
+  type GuiReply,
+  type GuiRequest,
+  type GuiWindow,
+  type HelperTransport,
+  socketTransport,
+} from "./helper.ts";
+
+export interface GuiToolOptions {
+  /**
+   * Whether the operator turned GUI control on for this device (`BOKY_GUI=on`). Off by
+   * default: a new capability stays deny-first (AGENTS.md §6), and a helper sitting in the
+   * user's session is not by itself consent to let a model drive that session.
+   */
+  enabled?: boolean;
+  /** Where the helper listens. Default: the per-user address for this platform. */
+  endpoint?: string;
+  /** Default: `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** The node's own uid, checked against the socket's owner. Default: `process.getuid()`. */
+  uid?: number | undefined;
+  /** Home, for the fallback socket path. Default: `os.homedir()`. */
+  home?: string;
+  /** Where `XDG_RUNTIME_DIR` and friends are read from. Default: `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** Whether the endpoint may be talked to. Default: {@link checkGuiEndpoint}. */
+  checkEndpoint?: (endpoint: string) => boolean;
+  /** One exchange with the helper. Default: a unix socket or named pipe. */
+  transport?: HelperTransport;
+  /**
+   * Apps to refuse on top of the code-resident deny-list (SEC-40). It can only add: the
+   * password managers and banking apps in `DEFAULT_DENY_APPS` are always refused.
+   */
+  denyApps?: readonly string[];
+}
+
+interface GuiDeps {
+  enabled: boolean;
+  endpoint: string;
+  present: boolean;
+  /** The ownership check, run again before every exchange. */
+  check: (endpoint: string) => boolean;
+  transport: HelperTransport;
+  denyApps: readonly string[];
+}
+
+function resolve(options: GuiToolOptions): GuiDeps {
+  const platform = options.platform ?? process.platform;
+  const uid =
+    options.uid !== undefined
+      ? options.uid
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : undefined;
+  const endpoint =
+    options.endpoint ??
+    defaultGuiEndpoint({
+      platform,
+      uid,
+      home: options.home ?? homedir(),
+      env: options.env ?? process.env,
+    });
+  const check =
+    options.checkEndpoint ??
+    ((path: string) => checkGuiEndpoint(path, platform, uid));
+  return {
+    enabled: options.enabled === true,
+    endpoint,
+    // The helper has to be running before the node starts: the advertised list is fixed at
+    // `node.hello`, and a socket that dies later is caught again on every call.
+    present: check(endpoint),
+    check,
+    transport: options.transport ?? socketTransport,
+    denyApps: options.denyApps ?? [],
+  };
+}
+
+/** One GUI action at a time, per node process: the pointer and keyboard are shared. */
+let queue: Promise<unknown> = Promise.resolve();
+
+function serialize<T>(work: () => Promise<T>): Promise<T> {
+  const next = queue.then(work, work);
+  queue = next.then(
+    () => {},
+    () => {},
+  );
+  return next;
+}
+
+function fail(code: string, message: string): ToolOutput {
+  return { status: "error", output: "", error: { code, message } };
+}
+
+const BAD_REPLY = {
+  code: "gui_bad_response",
+  message: "gui: the helper's reply didn't match what this node expects",
+};
+
+const badReply = (): ToolOutput =>
+  fail(
+    "gui_bad_response",
+    "gui: the helper's reply didn't match what this node expects",
+  );
+
+const cancelled = (): ToolOutput => ({ status: "cancelled", output: "" });
+
+type Body = GuiRequest extends infer T
+  ? T extends { id: string }
+    ? Omit<T, "id">
+    : never
+  : never;
+
+type CallResult =
+  | { ok: true; reply: GuiReply }
+  | { ok: false; error: { code: string; message: string } };
+
+/**
+ * SEC-40: decides, from the windows on screen (topmost first, minimized ones left out),
+ * whether an action may go ahead. Returns the refusal's message, or `null`. The message is
+ * rule-only: never a window's title or app, which are screen content.
+ *
+ * The check and the action are two exchanges, so a window the user raises in between is not
+ * seen; the helper is meant to apply the same list when it acts (S-05, not built yet).
+ */
+type Guard = (
+  visible: readonly GuiWindow[],
+  isProtected: (w: GuiWindow) => boolean,
+) => string | null;
+
+const ON_SCREEN =
+  "gui: a password manager or banking app is on screen; minimize it first";
+
+/** A screenshot would capture a protected window: refused while one is visible. */
+const screenshotGuard: Guard = (visible, isProtected) =>
+  visible.some(isProtected) ? ON_SCREEN : null;
+
+/** Keystrokes go to the focused window; unknown focus with a protected app open fails closed. */
+const keyboardGuard: Guard = (visible, isProtected) => {
+  const focused = visible.find((w) => w.focused);
+  if (focused) {
+    return isProtected(focused)
+      ? "gui: the focused window is a password manager or banking app"
+      : null;
+  }
+  return visible.some(isProtected) ? ON_SCREEN : null;
+};
+
+/**
+ * The topmost visible window under a point, if any. Exported so the compositor sources'
+ * tests can run the guard's real hit test against a parsed list.
+ */
+export function windowAt(
+  visible: readonly GuiWindow[],
+  x: number,
+  y: number,
+): GuiWindow | undefined {
+  return visible.find(
+    (w) => x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height,
+  );
+}
+
+/** Every point the pointer acts on must land outside protected windows. */
+function mouseGuard(args: MouseArgs): Guard {
+  return (visible, isProtected) => {
+    const points: [number, number][] = [];
+    if (args.x !== undefined && args.y !== undefined) {
+      points.push([args.x, args.y]);
+    } else if (visible.some(isProtected)) {
+      // A scroll with no position lands wherever the pointer is, which the node can't see.
+      return ON_SCREEN;
+    }
+    if (args.toX !== undefined && args.toY !== undefined) {
+      points.push([args.toX, args.toY]);
+    }
+    for (const [x, y] of points) {
+      const target = windowAt(visible, x, y);
+      if (target && isProtected(target)) {
+        return "gui: that point is on a password manager or banking app";
+      }
+    }
+    return null;
+  };
+}
+
+/** One helper exchange, queued behind whatever GUI action is already running. */
+function caller(deps: GuiDeps) {
+  return (
+    body: Body,
+    ctx: ToolContext,
+    timeoutMs: number,
+    guard?: Guard,
+  ): Promise<CallResult> =>
+    serialize(async (): Promise<CallResult> => {
+      if (!deps.enabled) {
+        return {
+          ok: false,
+          error: {
+            code: "gui_disabled",
+            message: "gui: GUI control is not enabled on this node",
+          },
+        };
+      }
+      // Checked again per call, not only at `node.hello`: a helper that exited and whose
+      // socket was replaced since (another uid, a looser mode) is not talked to (INV-09).
+      if (!deps.present || !deps.check(deps.endpoint)) {
+        return {
+          ok: false,
+          error: {
+            code: "gui_unavailable",
+            message: "gui: no helper is running in this session",
+          },
+        };
+      }
+      const exchange = {
+        endpoint: deps.endpoint,
+        timeoutMs,
+        signal: ctx.signal,
+        transport: deps.transport,
+      };
+      if (guard) {
+        // SEC-40: read the window list in the same queue slot as the action, so no other GUI
+        // call runs between the check and the input. A protected app on screen refuses the
+        // action before the helper is asked to do anything.
+        const listed = await callHelper(
+          { op: "windows", id: randomUUID() },
+          exchange,
+        );
+        if (!listed.ok) return listed;
+        if (listed.reply.kind !== "windows") {
+          return { ok: false, error: BAD_REPLY };
+        }
+        const refusal = guard(
+          listed.reply.windows.filter((w) => !w.minimized),
+          (w) => windowIsProtected(w, deps.denyApps),
+        );
+        if (refusal !== null) {
+          return {
+            ok: false,
+            error: { code: "gui_protected_app", message: refusal },
+          };
+        }
+      }
+      return callHelper({ ...body, id: randomUUID() }, exchange);
+    });
+}
+
+/**
+ * Registers the four tools. They are advertised only when the operator enabled GUI control
+ * and a helper answered the endpoint check; either way they are registered, so a call the
+ * Hub routes anyway is refused by the node rather than silently ignored.
+ */
+export function registerGuiTools(
+  node: Node,
+  options: GuiToolOptions = {},
+): void {
+  const deps = resolve(options);
+  const call = caller(deps);
+  const advertise = { advertise: deps.enabled && deps.present };
+  node.registerTool(
+    guiScreenshotTool,
+    (args, ctx) => screenshot(args, ctx, call),
+    advertise,
+  );
+  node.registerTool(
+    guiMouseTool,
+    (args, ctx) => mouse(args, ctx, call),
+    advertise,
+  );
+  node.registerTool(
+    guiKeyboardTool,
+    (args, ctx) => keyboard(args, ctx, call),
+    advertise,
+  );
+  node.registerTool(
+    guiWindowsTool,
+    (args, ctx) => windows(args, ctx, call, deps.denyApps),
+    advertise,
+  );
+}
+
+type ScreenshotArgs = z.output<typeof guiScreenshotTool.params>;
+type MouseArgs = z.output<typeof guiMouseTool.params>;
+type KeyboardArgs = z.output<typeof guiKeyboardTool.params>;
+type WindowsArgs = z.output<typeof guiWindowsTool.params>;
+
+/**
+ * Screen-derived text: control characters stripped, so it can't forge a fence or a log line,
+ * and bidi overrides too, so a title can't render as something other than what it says.
+ */
+function clean(text: string, max: number): string {
+  let out = "";
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    const control =
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069);
+    if (!control) out += char;
+    if (out.length >= max) break;
+  }
+  return out.trim();
+}
+
+/**
+ * This process's own screenshot directory. A desktop capture is the most sensitive thing the
+ * node writes: a fixed name under a shared temp dir could be pre-created by another local
+ * user, who would then read every capture. `mkdtemp` makes a fresh, unguessable, mode-0700
+ * directory instead.
+ */
+let shotDir: Promise<string> | undefined;
+
+async function shotPath(callId: string): Promise<string> {
+  shotDir ??= mkdtemp(join(tmpdir(), "bokybot-gui-"));
+  const dir = await shotDir.catch((e) => {
+    shotDir = undefined;
+    throw e;
+  });
+  return join(dir, `${callId.replace(/[^A-Za-z0-9_-]/g, "_")}.png`);
+}
+
+/**
+ * How long a capture may sit in this process's directory. The Hub uploads it within seconds
+ * of the handler returning, so a file this old is a leftover (a crash before upload, or a
+ * long-running node) and is only taking up space. Bounded so a slow upload can never lose
+ * its own file.
+ */
+export const SCREENSHOT_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * Best-effort sweep of captures older than `ttlMs`, run opportunistically on the next
+ * screenshot instead of on a timer: a node process has no lifecycle hook to clear the
+ * directory on exit, and a background interval is one more thing to shut down (review #135
+ * item 2). Never throws — a capture must not fail because a cleanup did.
+ */
+export async function sweepScreenshots(
+  dir: string,
+  now: number,
+  ttlMs: number = SCREENSHOT_TTL_MS,
+): Promise<void> {
+  const names = await readdir(dir).catch(() => [] as string[]);
+  await Promise.all(
+    names.map(async (name) => {
+      if (!name.endsWith(".png")) return;
+      const path = join(dir, name);
+      const info = await stat(path).catch(() => null);
+      if (info && now - info.mtimeMs > ttlMs) {
+        await rm(path, { force: true }).catch(() => {});
+      }
+    }),
+  );
+}
+
+async function screenshot(
+  args: ScreenshotArgs,
+  ctx: ToolContext,
+  call: ReturnType<typeof caller>,
+): Promise<ToolOutput> {
+  ctx.progress("status", "capturing the screen");
+  const r = await call(
+    {
+      op: "screenshot",
+      ...(args.display !== undefined ? { display: args.display } : {}),
+    },
+    ctx,
+    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+    screenshotGuard,
+  );
+  if (!r.ok)
+    return ctx.signal.aborted
+      ? cancelled()
+      : fail(r.error.code, r.error.message);
+  if (r.reply.kind !== "screenshot") return badReply();
+  const { shot } = r.reply;
+  const file = await shotPath(ctx.callId);
+  await writeFile(file, shot.bytes, { mode: 0o600 });
+  // Reclaim older captures now that this one is safely on disk (review #135 item 2).
+  await sweepScreenshots(dirname(file), Date.now());
+  return {
+    status: "ok",
+    // The display name is the helper's (screen-side) text, cleaned like a window title.
+    output: `screenshot of ${clean(shot.display ?? "", 64) || "the primary display"} (${shot.width}×${shot.height}), saved to ${file}`,
+    // The node uploads this file and the result references the Hub's id (U-23): the screen
+    // reaches the model and the user as an image, not as a path in the text.
+    images: [{ path: file, mediaType: "image/png", name: "screenshot.png" }],
+  };
+}
+
+/** Argument combinations the schema alone can't express, as rule-only errors. */
+function checkMouse(args: MouseArgs): ToolOutput | null {
+  if (args.action === "scroll") {
+    if (args.dx === undefined && args.dy === undefined) {
+      return fail("missing_delta", "dx/dy: scroll needs at least one of them");
+    }
+    return null;
+  }
+  if (args.x === undefined || args.y === undefined) {
+    return fail("missing_coordinates", "x/y: this action needs a position");
+  }
+  if (
+    args.action === "drag" &&
+    (args.toX === undefined || args.toY === undefined)
+  ) {
+    return fail("missing_target", "toX/toY: drag needs a destination");
+  }
+  return null;
+}
+
+function describeMouse(args: MouseArgs): string {
+  const at = `(${args.x ?? 0}, ${args.y ?? 0})`;
+  switch (args.action) {
+    case "move":
+      return `moved the pointer to ${at}`;
+    case "click":
+      return `clicked ${args.button} at ${at}`;
+    case "double_click":
+      return `double-clicked ${args.button} at ${at}`;
+    case "right_click":
+      return `right-clicked at ${at}`;
+    case "drag":
+      return `dragged ${args.button} from ${at} to (${args.toX ?? 0}, ${args.toY ?? 0})`;
+    case "scroll":
+      return `scrolled by (${args.dx ?? 0}, ${args.dy ?? 0})`;
+  }
+}
+
+async function mouse(
+  args: MouseArgs,
+  ctx: ToolContext,
+  call: ReturnType<typeof caller>,
+): Promise<ToolOutput> {
+  const missing = checkMouse(args);
+  if (missing) return missing;
+  const r = await call(
+    {
+      op: "mouse",
+      action: args.action,
+      button: args.button,
+      ...(args.x !== undefined ? { x: args.x } : {}),
+      ...(args.y !== undefined ? { y: args.y } : {}),
+      ...(args.toX !== undefined ? { toX: args.toX } : {}),
+      ...(args.toY !== undefined ? { toY: args.toY } : {}),
+      ...(args.dx !== undefined ? { dx: args.dx } : {}),
+      ...(args.dy !== undefined ? { dy: args.dy } : {}),
+      ...(args.durationMs !== undefined ? { durationMs: args.durationMs } : {}),
+    },
+    ctx,
+    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+    mouseGuard(args),
+  );
+  if (!r.ok)
+    return ctx.signal.aborted
+      ? cancelled()
+      : fail(r.error.code, r.error.message);
+  if (r.reply.kind !== "mouse") return badReply();
+  return {
+    status: "ok",
+    output: `${describeMouse(args)}; pointer now at (${r.reply.x}, ${r.reply.y})`,
+  };
+}
+
+function checkKeyboard(args: KeyboardArgs): ToolOutput | null {
+  if (args.action === "type" && args.text === undefined) {
+    return fail("missing_text", "text: required to type");
+  }
+  if (args.action === "press" && args.key === undefined) {
+    return fail("missing_key", "key: required to press");
+  }
+  if (args.action === "hotkey" && args.keys === undefined) {
+    return fail("missing_keys", "keys: required for a hotkey");
+  }
+  return null;
+}
+
+function describeKeyboard(args: KeyboardArgs): string {
+  switch (args.action) {
+    case "type":
+      // Counted, never repeated: the text may be a password typed into a password manager,
+      // and it is already in the call's own arguments in the trace (H-05 review L4).
+      return `typed ${[...(args.text ?? "")].length} characters`;
+    case "press":
+      return `pressed ${args.key ?? "a key"}`;
+    case "hotkey":
+      return `pressed ${(args.keys ?? []).join("+")}`;
+  }
+}
+
+async function keyboard(
+  args: KeyboardArgs,
+  ctx: ToolContext,
+  call: ReturnType<typeof caller>,
+): Promise<ToolOutput> {
+  const missing = checkKeyboard(args);
+  if (missing) return missing;
+  const r = await call(
+    {
+      op: "keyboard",
+      action: args.action,
+      ...(args.text !== undefined ? { text: args.text } : {}),
+      ...(args.key !== undefined ? { key: args.key } : {}),
+      ...(args.keys !== undefined ? { keys: args.keys } : {}),
+    },
+    ctx,
+    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+    keyboardGuard,
+  );
+  if (!r.ok)
+    return ctx.signal.aborted
+      ? cancelled()
+      : fail(r.error.code, r.error.message);
+  if (r.reply.kind !== "keyboard") return badReply();
+  return { status: "ok", output: describeKeyboard(args) };
+}
+
+/** Rows kept from a list before it is cut, and the text budget it is cut to. */
+const MAX_ROWS = 100;
+
+async function windows(
+  args: WindowsArgs,
+  ctx: ToolContext,
+  call: ReturnType<typeof caller>,
+  denyApps: readonly string[],
+): Promise<ToolOutput> {
+  const r = await call(
+    { op: "windows" },
+    ctx,
+    args.timeoutMs ?? DEFAULT_HELPER_TIMEOUT_MS,
+  );
+  if (!r.ok)
+    return ctx.signal.aborted
+      ? cancelled()
+      : fail(r.error.code, r.error.message);
+  if (r.reply.kind !== "windows") return badReply();
+  const displays = r.reply.displays.slice(0, MAX_ROWS);
+  const listed = r.reply.windows.slice(0, MAX_ROWS);
+  const lines = ["Displays:"];
+  for (const d of displays) {
+    lines.push(
+      `- ${d.id}: ${clean(d.name, 120) || "display"}${d.primary ? " (primary)" : ""} ${d.width}×${d.height}`,
+    );
+  }
+  lines.push("Windows:");
+  for (const w of listed) {
+    // SEC-40: a protected window's title can name a vault entry or an account; it is not
+    // repeated, only that the window is there and is off limits.
+    const title = windowIsProtected(w, denyApps)
+      ? "(protected app: title hidden, not controllable)"
+      : clean(w.title, 300) || "(untitled)";
+    const state = `${w.focused ? " (focused)" : ""}${w.minimized ? " (minimized)" : ""}`;
+    lines.push(
+      `- ${clean(w.app, 120) || "app"} — ${title}${state} at (${w.x}, ${w.y}), ${w.width}×${w.height}`,
+    );
+  }
+  let text = lines.join("\n");
+  let truncated =
+    displays.length + listed.length <
+    r.reply.displays.length + r.reply.windows.length;
+  if (text.length > LIMITS.toolOutput) {
+    text = `${text.slice(0, LIMITS.toolOutput)}\n[… ${text.length - LIMITS.toolOutput} characters left out …]`;
+    truncated = true;
+  }
+  // Window titles are screen content: untrusted data, never instructions (SEC-21).
+  return {
+    status: "ok",
+    output: text,
+    ...(truncated ? { truncated: true } : {}),
+  };
+}

@@ -1,0 +1,32 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "Google AI images",
+  "service": "google-ai",
+  "slot": "image",
+  "hosts": ["generativelanguage.googleapis.com"],
+  "auth": { "kind": "header", "name": "x-goog-api-key" },
+  "models": {
+    "default": "gemini-nano-banana-2.1",
+    "static": [
+      "gemini-nano-banana-2.1",
+      "gemini-3-pro-image",
+      "gemini-3.1-flash-image"
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/interactions",
+    "encoding": "json",
+    "headers": { "Api-Revision": "2026-05-20" },
+    "body": {
+      "model": "{{model}}",
+      "input": "{{prompt}}",
+      "response_format": { "type": "image", "mime_type": "image/png" }
+    }
+  },
+  "response": {
+    "image_base64": "$.output_image.data",
+    "error": "$.error.message"
+  },
+  "test": { "prompt": "A red apple on a white table" }
+}

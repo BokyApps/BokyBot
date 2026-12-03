@@ -1,0 +1,40 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "NanoGPT video",
+  "service": "nanogpt",
+  "slot": "video",
+  "hosts": ["nano-gpt.com"],
+  "auth": { "kind": "bearer" },
+  "models": {
+    "default": "veo3-1-fast-video",
+    "static": ["veo3-1-fast-video", "veo3-1-video"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/generate-video",
+    "encoding": "json",
+    "body": {
+      "model": "{{model}}",
+      "prompt": "{{prompt}}",
+      "duration": "{{duration|8}}",
+      "aspect_ratio": "16:9"
+    }
+  },
+  "async": {
+    "id": "$.runId",
+    "poll": {
+      "method": "GET",
+      "path": "/api/generate-video/status?runId={{job.id}}&model={{model}}",
+      "encoding": "none"
+    },
+    "done": { "path": "$.data.status", "equals": ["COMPLETED"] },
+    "failed": { "path": "$.data.status", "equals": ["FAILED", "CANCELED"] },
+    "every_seconds": 3,
+    "max_seconds": 600
+  },
+  "response": {
+    "video_url": "$.data.output.video.url",
+    "error": "$.data.error"
+  },
+  "test": { "prompt": "A red apple rolling on a white table" }
+}

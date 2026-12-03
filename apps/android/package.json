@@ -1,0 +1,11 @@
+{
+  "name": "@bokybot/android",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "check": "cd . && ./gradlew assembleFossDebug assemblePlayDebug testFossDebugUnitTest guardFoss lintFossDebug",
+    "guard:foss": "bun run scripts/guard-foss.ts"
+  }
+}

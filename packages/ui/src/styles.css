@@ -1,0 +1,414 @@
+@import "tailwindcss";
+/* OB-U4 (Sarel 2026-11-03: "don't use system or browser fonts"): the UI's own fonts, bundled
+   and served from the Hub itself (CSP font-src 'self'), so every device shows the same text. */
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+/* Design tokens. Light is the default; dark applies via the OS setting or data-theme="dark". */
+:root {
+  --bg: #fafaf9;
+  --surface: #ffffff;
+  --surface-2: #f3f3f1;
+  --border: #e4e4e0;
+  --text: #1c1c1a;
+  --text-muted: #6b6b66;
+  --accent: #5b5bd6;
+  --accent-fg: #ffffff;
+  --danger: #d1403a;
+  --ok: #2f9e5f;
+  --radius: 14px;
+  --bubble-shadow: #c6ccd6;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111110;
+    --surface: #1a1a18;
+    --surface-2: #242421;
+    --border: #33332f;
+    --text: #ededea;
+    --text-muted: #9a9a93;
+    --accent: #8b8bf0;
+    --accent-fg: #111110;
+    --danger: #f0716b;
+    --ok: #4cc084;
+    --bubble-shadow: #34363e;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #111110;
+  --surface: #1a1a18;
+  --surface-2: #242421;
+  --border: #33332f;
+  --text: #ededea;
+  --text-muted: #9a9a93;
+  --accent: #8b8bf0;
+  --accent-fg: #111110;
+  --danger: #f0716b;
+  --ok: #4cc084;
+  --bubble-shadow: #34363e;
+  color-scheme: dark;
+}
+
+@theme inline {
+  /* OB-U4: Tailwind's font-sans and font-mono are the bundled fonts, never the system's. */
+  --font-sans: "Inter Variable", sans-serif;
+  --font-mono: "JetBrains Mono Variable", monospace;
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-fg: var(--text);
+  --color-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-danger: var(--danger);
+  --color-ok: var(--ok);
+  --radius-card: var(--radius);
+}
+
+/* OB-49 (Sarel 2026-11-11: "hovering over Show trace should show that it is clickable"):
+   Tailwind 4's preflight leaves `<button>` on the browser default cursor, so nothing in the
+   app looked pressable. Every enabled button and `role="button"` points; a disabled one says
+   it can't. Base layer, so a `cursor-*` utility on a specific element still wins. */
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+  button:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+/* DF-14: the page itself never scrolls, so a phone's address bar can't slide the app shell
+   away. Screens outside the shell (sign-in, setup, the key warning) scroll inside #root. */
+html,
+body {
+  overflow: hidden;
+}
+
+#root {
+  overflow-y: auto;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Inter Variable", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* U-12: a pixel avatar's current frame (`BotAvatar.tsx`), scaled without smoothing. */
+.pixel-sprite {
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+}
+
+/* U-12: a chat message as a pixel speech bubble: a notched 4px ink border, a light-blue
+   lower edge, a stepped tail towards the speaker's avatar and a hard drop shadow. The
+   bubble is white in both themes, so the text tokens inside it are the light theme's —
+   every token a card inside it can paint with, `--surface` included (live-testing fix 2:
+   a file card on `bg-surface` used to keep the dark theme's near-black surface under the
+   light theme's dark text, unreadable in the dark mode). */
+.pixel-bubble {
+  --text: #1c1c1a;
+  --text-muted: #5d5d58;
+  --bg: #f3f6fa;
+  --surface: #ffffff;
+  --surface-2: #eaf0f7;
+  --border: #d3dbe5;
+  --accent: #3b4fc4;
+  --ink: #14161c;
+  --sky: #8ec5f7;
+  position: relative;
+  margin: 4px 4px 28px;
+  background: #ffffff;
+  color: var(--text);
+  border-bottom: 8px solid var(--sky);
+  box-shadow:
+    0 -4px 0 var(--ink),
+    0 4px 0 var(--ink),
+    -4px 0 0 var(--ink),
+    4px 0 0 var(--ink),
+    8px 8px 0 var(--bubble-shadow);
+}
+/* OB-U1: keep the 4px tail grid in one rasterized image. Separate masks let the
+   theme-colored drop shadow stay crisp without laying out dozens of shadow boxes. */
+.pixel-bubble::after {
+  content: "";
+  position: absolute;
+  bottom: -32px;
+  /* OB-U1b: 4px taller, so its first row overlaps the sky edge: no gap above it. */
+  height: 28px;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  pointer-events: none;
+}
+.pixel-bubble::before {
+  content: "";
+  position: absolute;
+  bottom: -32px;
+  height: 24px;
+  background: var(--bubble-shadow);
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  mask-repeat: no-repeat;
+  mask-size: 100% 100%;
+  pointer-events: none;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-size: 100% 100%;
+}
+.pixel-bubble-bot::before {
+  left: 8px;
+  width: 24px;
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik0yMCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNMTYgOGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEyIDEyaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNOCAxNmg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMjBoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik00IDIwaDR2NGgtNHoiLz48L3N2Zz4=");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik0yMCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNMTYgOGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEyIDEyaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNOCAxNmg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMjBoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik00IDIwaDR2NGgtNHoiLz48L3N2Zz4=");
+}
+.pixel-bubble-bot::after {
+  left: 8px;
+  width: 24px;
+  background-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyOCIgdmlld0JveD0iMCAtNCAyNCAyOCIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIj48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNMCAtNGgyNHY0aC0yNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNMCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNNCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNOCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNMTIgMGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzhlYzVmNyIgZD0iTTE2IDBoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik0yMCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNMCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNNCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNOCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNMTIgNGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzE0MTYxYyIgZD0iTTE2IDRoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik0wIDhoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiM4ZWM1ZjciIGQ9Ik00IDhoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiM4ZWM1ZjciIGQ9Ik04IDhoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik0xMiA4aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNMCAxMmg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzhlYzVmNyIgZD0iTTQgMTJoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik04IDEyaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNMCAxNmg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzE0MTYxYyIgZD0iTTQgMTZoNHY0aC00eiIvPjwvc3ZnPg==");
+}
+.pixel-bubble-mine::before {
+  right: 4px;
+  width: 28px;
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyOCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI4IDI0IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik0yNCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNMjQgOGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTI0IDEyaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNMjQgMTZoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik0yMCAyMGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTI0IDIwaDR2NGgtNHoiLz48L3N2Zz4=");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyOCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI4IDI0IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik0yNCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNMjQgOGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTI0IDEyaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjZmZmIiBkPSJNMjQgMTZoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiNmZmYiIGQ9Ik0yMCAyMGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTI0IDIwaDR2NGgtNHoiLz48L3N2Zz4=");
+}
+.pixel-bubble-mine::after {
+  right: 4px;
+  width: 28px;
+  background-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyOCIgdmlld0JveD0iMCAtNCAyNCAyOCIgc2hhcGUtcmVuZGVyaW5nPSJjcmlzcEVkZ2VzIj48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNMCAtNGgyNHY0aC0yNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNMCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNNCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNOCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNMTIgMGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzhlYzVmNyIgZD0iTTE2IDBoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik0yMCAwaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNNCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNOCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNMTIgNGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzhlYzVmNyIgZD0iTTE2IDRoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik0yMCA0aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNOCA4aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjOGVjNWY3IiBkPSJNMTIgOGg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzhlYzVmNyIgZD0iTTE2IDhoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik0yMCA4aDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNMTIgMTJoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiM4ZWM1ZjciIGQ9Ik0xNiAxMmg0djRoLTR6Ii8+PHBhdGggZmlsbD0iIzE0MTYxYyIgZD0iTTIwIDEyaDR2NGgtNHoiLz48cGF0aCBmaWxsPSIjMTQxNjFjIiBkPSJNMTYgMTZoNHY0aC00eiIvPjxwYXRoIGZpbGw9IiMxNDE2MWMiIGQ9Ik0yMCAxNmg0djRoLTR6Ii8+PC9zdmc+");
+}
+
+/* OB-28 (Sarel 2026-11-07: "bars running out ... kinda look like health bars"): a usage
+   window as a pixel health bar. A 2px ink frame with the bubbles' hard drop shadow, ten
+   notched segments, and the life left draining right to left: green, then amber, then red. */
+/* OB-U5: ten fixed-width segments with a fixed 2px gap, so every gap is the same at any
+   zoom (a percentage gradient rounded some wider). Sarel 2026-11-15 ("thinner, about half
+   the size"): 5px tall with a 1px frame and a 2px shadow, half the old 9px, 2px and 4px. */
+.hp-bar {
+  --hp-ink: #14161c;
+  display: flex;
+  gap: 2px;
+  width: max-content;
+  height: 5px;
+  margin: 1px 3px 3px 1px;
+  background: var(--hp-ink);
+  box-shadow:
+    0 -1px 0 var(--hp-ink),
+    0 1px 0 var(--hp-ink),
+    -1px 0 0 var(--hp-ink),
+    1px 0 0 var(--hp-ink),
+    2px 2px 0 var(--bubble-shadow);
+}
+.hp-seg {
+  width: 22px;
+  height: 100%;
+  background: #2a2d36;
+}
+.hp-fill {
+  display: block;
+  height: 100%;
+  background-color: var(--hp-color);
+  /* A sprite's highlight along the top, a shade along the bottom. */
+  background-image:
+    linear-gradient(to bottom, rgb(255 255 255 / 0.4) 0 1px, transparent 1px),
+    linear-gradient(to top, rgb(0 0 0 / 0.25) 0 1px, transparent 1px);
+}
+.hp-high {
+  --hp-color: #3fbf5f;
+}
+.hp-mid {
+  --hp-color: #f2b632;
+}
+.hp-low {
+  --hp-color: #e5484d;
+}
+.hp-heart {
+  color: var(--hp-color);
+  image-rendering: pixelated;
+}
+
+/* OB-48: the chat box's icons. CSS masks, not inline <svg>: the XSS corpus test rejects every
+   <svg> element in the chat view, and an emoji renders as an empty box where the font has
+   no glyph for it. `currentColor` keeps them in the theme's text colour. */
+.icon-mask {
+  display: inline-block;
+  background-color: currentColor;
+  mask-repeat: no-repeat;
+  mask-position: center;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  -webkit-mask-size: contain;
+}
+.icon-paperclip {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTIxLjQgMTEuMSAxMi4yIDIwLjNhNiA2IDAgMCAxLTguNS04LjVsOS4yLTkuMmE0IDQgMCAwIDEgNS43IDUuN2wtOS4yIDkuMmEyIDIgMCAwIDEtMi44LTIuOGw4LjUtOC41Ii8+PC9zdmc+");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTIxLjQgMTEuMSAxMi4yIDIwLjNhNiA2IDAgMCAxLTguNS04LjVsOS4yLTkuMmE0IDQgMCAwIDEgNS43IDUuN2wtOS4yIDkuMmEyIDIgMCAwIDEtMi44LTIuOGw4LjUtOC41Ii8+PC9zdmc+");
+}
+.icon-file {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTE0IDJINmEyIDIgMCAwIDAtMiAydjE2YTIgMiAwIDAgMCAyIDJoMTJhMiAyIDAgMCAwIDItMlY4eiIvPjxwYXRoIGQ9Ik0xNCAydjZoNiIvPjwvc3ZnPg==");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTE0IDJINmEyIDIgMCAwIDAtMiAydjE2YTIgMiAwIDAgMCAyIDJoMTJhMiAyIDAgMCAwIDItMlY4eiIvPjxwYXRoIGQ9Ik0xNCAydjZoNiIvPjwvc3ZnPg==");
+}
+.icon-image {
+  mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iMiIvPjxjaXJjbGUgY3g9IjkiIGN5PSI5IiByPSIyIi8+PHBhdGggZD0ibTIxIDE1LTUtNUw1IDIxIi8+PC9zdmc+");
+  -webkit-mask-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iMiIvPjxjaXJjbGUgY3g9IjkiIGN5PSI5IiByPSIyIi8+PHBhdGggZD0ibTIxIDE1LTUtNUw1IDIxIi8+PC9zdmc+");
+}
+
+/* OB-56: the wiki page's visual editor. All of this lives in the stylesheet because the Hub's
+   CSP (style-src 'self') has no `unsafe-inline`: TipTap's `injectCSS` is off, and a table or
+   task item may not carry a style attribute either. Classes are static so Tailwind's scanner
+   sees them; the typography is plain CSS because it describes generated ProseMirror markup. */
+.wiki-editor {
+  min-height: 16rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 0.75rem;
+  overflow-x: auto;
+}
+.wiki-editor:focus-within {
+  border-color: var(--accent);
+}
+.wiki-prose {
+  min-height: 14rem;
+  outline: none;
+  color: var(--text);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.wiki-prose > * + * {
+  margin-top: 0.65rem;
+}
+.wiki-prose h1 {
+  font-size: 1.5rem;
+  font-weight: 650;
+  line-height: 1.25;
+}
+.wiki-prose h2 {
+  font-size: 1.25rem;
+  font-weight: 650;
+  line-height: 1.3;
+}
+.wiki-prose h3 {
+  font-size: 1.1rem;
+  font-weight: 650;
+}
+.wiki-prose p {
+  margin: 0;
+}
+.wiki-prose strong {
+  font-weight: 650;
+}
+.wiki-prose ul {
+  list-style: disc;
+  padding-left: 1.4rem;
+}
+.wiki-prose ol {
+  list-style: decimal;
+  padding-left: 1.4rem;
+}
+.wiki-prose li + li {
+  margin-top: 0.15rem;
+}
+.wiki-prose ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+.wiki-prose ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+.wiki-prose ul[data-type="taskList"] li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.wiki-prose ul[data-type="taskList"] input {
+  margin-top: 0.35rem;
+}
+.wiki-prose blockquote {
+  border-left: 3px solid var(--border);
+  color: var(--text-muted);
+  padding-left: 0.75rem;
+}
+.wiki-prose code {
+  border-radius: 4px;
+  background: var(--surface-2);
+  padding: 0.1rem 0.25rem;
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+.wiki-prose pre {
+  overflow-x: auto;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  padding: 0.75rem;
+}
+.wiki-prose pre code {
+  background: none;
+  padding: 0;
+  font-size: 0.85em;
+}
+.wiki-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1rem 0;
+}
+.wiki-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.wiki-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95em;
+}
+.wiki-prose th,
+.wiki-prose td {
+  border: 1px solid var(--border);
+  padding: 0.35rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+.wiki-prose th {
+  background: var(--surface-2);
+  font-weight: 650;
+}
+.wiki-prose th[data-align="center"],
+.wiki-prose td[data-align="center"] {
+  text-align: center;
+}
+.wiki-prose th[data-align="right"],
+.wiki-prose td[data-align="right"] {
+  text-align: right;
+}
+/* OB-56: a [[wikilink]] is a chip, not an anchor, so the visual editor never gives it an href
+   that could navigate while editing. A missing page is dashed and muted (OB-55 can offer to
+   create it); the link itself is still plain, escaped text. */
+.wiki-wikilink {
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--accent);
+  padding: 0 0.2rem;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+.wiki-wikilink-missing {
+  color: var(--text-muted);
+  text-decoration-style: dashed;
+}

@@ -1,0 +1,23 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "Brave web search",
+  "service": "brave",
+  "slot": "web_search",
+  "hosts": ["api.search.brave.com"],
+  "auth": { "kind": "header", "name": "X-Subscription-Token" },
+  "models": { "default": "default", "static": ["default"] },
+  "request": {
+    "method": "GET",
+    "path": "/res/v1/web/search?q={{query}}&count=5",
+    "encoding": "none"
+  },
+  "response": {
+    "results": {
+      "from": "$.web.results[*]",
+      "title": "$.title",
+      "url": "$.url",
+      "snippet": "$.description"
+    },
+    "error": "$.error.detail"
+  }
+}

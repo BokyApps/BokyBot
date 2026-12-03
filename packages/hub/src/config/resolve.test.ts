@@ -1,0 +1,645 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { newId, RUNTIME_CONFIG_KEYS } from "@bokybot/protocol";
+import { assembleHub } from "../assemble.ts";
+import { createLogger } from "../log.ts";
+import { openStorage } from "../storage/index.ts";
+import { testConfig } from "../testing.ts";
+import {
+  BOOTSTRAP_KEYS,
+  CONFIG_SPECS,
+  ConfigError,
+  type ConfigKey,
+  DEFAULT_PUSH_SUBJECT,
+  ENV,
+  formatProvenanceDiagnostics,
+  loadConfig,
+  REDACTED_VALUE,
+  RUNTIME_KEYS,
+  resolveConfig,
+  resolveConfigWithDbSettings,
+  SECRET_KEYS,
+  sanitizeDiagnosticUrl,
+  validateRuntimeSettingValue,
+} from "./resolve.ts";
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+const TOKEN = "rf14-unit-test-token-value-0123456789";
+
+describe("RF-14: exhaustive env var classification", () => {
+  test("every key in ENV belongs to exactly one of BOOTSTRAP_KEYS or RUNTIME_KEYS", () => {
+    const allEnvKeys = (Object.keys(ENV) as ConfigKey[]).sort();
+    const bootstrapSet = new Set<string>(BOOTSTRAP_KEYS);
+    const runtimeSet = new Set<string>(RUNTIME_KEYS);
+
+    // Disjointness
+    for (const k of BOOTSTRAP_KEYS) {
+      expect(runtimeSet.has(k)).toBe(false);
+    }
+    // Exhaustive union
+    const combined = [...BOOTSTRAP_KEYS, ...RUNTIME_KEYS].sort();
+    expect(combined).toEqual(allEnvKeys);
+    expect(bootstrapSet.size + runtimeSet.size).toBe(allEnvKeys.length);
+
+    // Protocol RUNTIME_CONFIG_KEYS stays in lockstep with RUNTIME_KEYS.
+    expect([...RUNTIME_KEYS]).toEqual([...RUNTIME_CONFIG_KEYS]);
+
+    // CONFIG_SPECS covers every ENV key with consistent layer, env name, and secret flag.
+    expect(Object.keys(CONFIG_SPECS).sort()).toEqual(allEnvKeys);
+    const secretSet = new Set<string>(SECRET_KEYS);
+    for (const k of allEnvKeys) {
+      const spec = CONFIG_SPECS[k];
+      expect(spec.key).toBe(k);
+      expect(spec.env).toBe(ENV[k]);
+      expect(spec.layer).toBe(bootstrapSet.has(k) ? "bootstrap" : "runtime");
+      expect(spec.secret).toBe(secretSet.has(k));
+    }
+
+    // Every secret env var and credential-bearing service endpoint/provider selector is strictly Layer 1 (env-only).
+    for (const secretKey of SECRET_KEYS) {
+      expect(bootstrapSet.has(secretKey)).toBe(true);
+      expect(runtimeSet.has(secretKey)).toBe(false);
+    }
+    expect(bootstrapSet.has("hindsightUrl")).toBe(true);
+    expect(runtimeSet.has("hindsightUrl")).toBe(false);
+    expect(bootstrapSet.has("webSearch")).toBe(true);
+    expect(runtimeSet.has("webSearch")).toBe(false);
+  });
+});
+
+describe("RF-14: two-layer precedence (env > settings > default)", () => {
+  test("applies DB settings when env is unset, and lets env override DB settings", () => {
+    // 1. Default only
+    const def = resolveConfig({ env: { BOKY_TOKEN: TOKEN }, settings: {} });
+    expect(def.config.logLevel).toBe("info");
+    expect(def.config.projectMaxWorkers).toBe(4);
+    expect(def.config.fileMaxBytes).toBe(256 * 1024 * 1024);
+    expect(def.config.uploadMaxBytes).toBe(25 * 1024 * 1024);
+    expect(def.config.memoryWriteApproval).toBeUndefined();
+    expect(def.config.cliProxy).toEqual({});
+    expect(def.config.claudeCodeAuth).toBeUndefined();
+    expect(def.config.codexAuth).toBeUndefined();
+    expect(def.config.push.subject).toBe(DEFAULT_PUSH_SUBJECT);
+    expect(def.provenance.logLevel.source).toBe("default");
+    expect(def.provenance.projectMaxWorkers.source).toBe("default");
+    expect(def.provenance.fileMaxBytes.source).toBe("default");
+
+    // 2. DB settings applied when env is unset
+    const fromDb = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN, BOKY_WEB_SEARCH: "searxng" },
+      settings: {
+        logLevel: "debug",
+        projectMaxWorkers: 6,
+        fileMaxBytes: 1_048_576,
+        uploadMaxBytes: 2_097_152,
+        memoryWriteApproval: true,
+        cliProxy: false,
+        claudeCodeAuth: "api-key",
+        codexAuth: "api-key",
+        pushSubject: "mailto:ops@example.com",
+        sessionTokenBudget: 250_000,
+        subscriptionsOff: ["xai"],
+        xaiClientId: "xai-client-from-db",
+        runtimeDenyAccounts: ["Blocked@Example.com"],
+        memoryProvider: "sqlite",
+        webSearchUrl: "https://search.example.com",
+        modelPrices: { "gpt-5-mini": { input: 0.25, output: 2 } },
+      },
+    });
+    expect(fromDb.config.logLevel).toBe("debug");
+    expect(fromDb.config.projectMaxWorkers).toBe(6);
+    expect(fromDb.config.fileMaxBytes).toBe(1_048_576);
+    expect(fromDb.config.uploadMaxBytes).toBe(2_097_152);
+    expect(fromDb.config.memoryWriteApproval).toBe(true);
+    expect(fromDb.config.cliProxy).toBeUndefined();
+    expect(fromDb.config.claudeCodeAuth).toBe("api-key");
+    expect(fromDb.config.codexAuth).toBe("api-key");
+    expect(fromDb.config.push.subject).toBe("mailto:ops@example.com");
+    expect(fromDb.config.sessionTokenBudget).toBe(250_000);
+    expect(fromDb.config.subscriptions?.disabled).toEqual(["xai"]);
+    expect(fromDb.config.subscriptions?.clientIds.xai).toBe(
+      "xai-client-from-db",
+    );
+    expect(fromDb.config.runtimeDenyAccounts).toEqual(["blocked@example.com"]);
+    expect(fromDb.config.memory).toEqual({ provider: "sqlite" });
+    expect(fromDb.config.webSearch).toEqual({
+      provider: "searxng",
+      url: "https://search.example.com",
+    });
+    expect(fromDb.config.modelPrices).toEqual({
+      "gpt-5-mini": { input: 0.25, output: 2, cachedInput: 0.25 },
+    });
+    expect(fromDb.provenance.logLevel).toMatchObject({
+      layer: "runtime",
+      source: "settings",
+      value: "debug",
+    });
+    expect(fromDb.provenance.projectMaxWorkers).toMatchObject({
+      layer: "runtime",
+      source: "settings",
+      value: 6,
+    });
+    expect(fromDb.provenance.cliProxy).toMatchObject({
+      layer: "runtime",
+      source: "settings",
+      value: false,
+    });
+
+    // 3. Env strictly overrides DB settings — even when env sets the default/falsy value!
+    const fromEnv = resolveConfig({
+      env: {
+        BOKY_TOKEN: TOKEN,
+        BOKY_LOG_LEVEL: "warn",
+        BOKY_PROJECT_MAX_WORKERS: "3",
+        BOKY_CLIPROXY: "1",
+        BOKY_MEMORY_WRITE_APPROVAL: "0",
+        BOKY_CLAUDE_CODE_AUTH: "subscription",
+        BOKY_WEB_SEARCH: "searxng",
+        BOKY_WEB_SEARCH_URL: "https://env-search.example.com",
+      },
+      settings: {
+        logLevel: "debug",
+        projectMaxWorkers: 8,
+        fileMaxBytes: 1_048_576,
+        cliProxy: false,
+        memoryWriteApproval: true,
+        claudeCodeAuth: "api-key",
+        webSearchUrl: "https://db-search.example.com",
+      },
+    });
+    expect(fromEnv.config.logLevel).toBe("warn");
+    expect(fromEnv.provenance.logLevel.source).toBe("env");
+    expect(fromEnv.config.projectMaxWorkers).toBe(3);
+    expect(fromEnv.provenance.projectMaxWorkers.source).toBe("env");
+    expect(fromEnv.config.cliProxy).toEqual({});
+    expect(fromEnv.provenance.cliProxy.source).toBe("env");
+    expect(fromEnv.config.memoryWriteApproval).toBeUndefined();
+    expect(fromEnv.provenance.memoryWriteApproval.source).toBe("env");
+    expect(fromEnv.config.claudeCodeAuth).toBeUndefined();
+    expect(fromEnv.provenance.claudeCodeAuth.source).toBe("env");
+    expect(fromEnv.config.webSearch).toEqual({
+      provider: "searxng",
+      url: "https://env-search.example.com",
+    });
+    expect(fromEnv.provenance.webSearchUrl.source).toBe("env");
+    // Unoverridden DB setting still applies from settings layer.
+    expect(fromEnv.config.fileMaxBytes).toBe(1_048_576);
+    expect(fromEnv.provenance.fileMaxBytes.source).toBe("settings");
+  });
+
+  test("loadConfig() remains 100% identical to resolveConfig({ env }).config", () => {
+    const env = {
+      BOKY_TOKEN: TOKEN,
+      BOKY_PORT: "9091",
+      BOKY_LOG_LEVEL: "debug",
+      BOKY_PROJECT_MAX_WORKERS: "5",
+    };
+    expect(loadConfig(env)).toEqual(resolveConfig({ env }).config);
+  });
+});
+
+describe("RF-14: bootstrap boundary & validation fail-closed", () => {
+  test("rejects every bootstrap key (by config key or ENV name) and BOKY_SECRET_* in DB settings", () => {
+    for (const key of BOOTSTRAP_KEYS) {
+      expect(() =>
+        resolveConfig({
+          env: { BOKY_TOKEN: TOKEN },
+          settings: { [key]: "tampered" },
+        }),
+      ).toThrow(ConfigError);
+
+      expect(() =>
+        resolveConfig({
+          env: { BOKY_TOKEN: TOKEN },
+          settings: { [ENV[key]]: "tampered" },
+        }),
+      ).toThrow(ConfigError);
+    }
+
+    expect(() =>
+      resolveConfig({
+        env: { BOKY_TOKEN: TOKEN },
+        settings: { BOKY_SECRET_FOO: "tampered" },
+      }),
+    ).toThrow(ConfigError);
+
+    // Layer 2 DB cannot redirect Hindsight (which carries Layer 1 `BOKY_HINDSIGHT_API_KEY`).
+    expect(() =>
+      resolveConfig({
+        env: {
+          BOKY_TOKEN: TOKEN,
+          BOKY_HINDSIGHT_API_KEY: "secret-hindsight-bearer-key",
+        },
+        settings: { hindsightUrl: "https://attacker.example" },
+      }),
+    ).toThrow(ConfigError);
+
+    // Layer 2 DB cannot redirect `BOKY_WEB_SEARCH_API_KEY` across providers (Brave <-> Tavily).
+    expect(() =>
+      resolveConfig({
+        env: {
+          BOKY_TOKEN: TOKEN,
+          BOKY_WEB_SEARCH_API_KEY: "secret-brave-api-key-value",
+        },
+        settings: { webSearch: "tavily" },
+      }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      resolveConfig({
+        env: {
+          BOKY_TOKEN: TOKEN,
+          BOKY_WEB_SEARCH: "brave",
+          BOKY_WEB_SEARCH_API_KEY: "secret-brave-api-key-value",
+        },
+        settings: { webSearch: "tavily" },
+      }),
+    ).toThrow(ConfigError);
+  });
+
+  test("rejects unknown keys and invalid DB setting values via Zod", () => {
+    expect(() =>
+      resolveConfig({
+        env: { BOKY_TOKEN: TOKEN },
+        settings: { notARealSetting: 123 },
+      }),
+    ).toThrow(ConfigError);
+
+    const invalidCases: Array<[string, unknown]> = [
+      ["logLevel", "verbose"],
+      ["projectMaxWorkers", 0],
+      ["projectMaxWorkers", 99],
+      ["projectMaxWorkers", "4"],
+      ["fileMaxBytes", -1],
+      ["uploadMaxBytes", 999_999_999_999],
+      ["cliProxy", "yes"],
+      ["memoryWriteApproval", 1],
+      ["pushSubject", "http://not-https.example.com"],
+      ["pushSubject", "https://user:pass@example.com/contact"],
+      ["pushSubject", "https://example.com/contact?token=secret"],
+      ["pushSubject", "https://example.com/contact#frag"],
+      ["pushSubject", "mailto:ops@example.com?subject=secret"],
+      ["webSearchUrl", "ftp://search.example.com"],
+      ["webSearchUrl", "https://user:pass@search.example.com"],
+      ["webSearchUrl", "https://search.example.com/?key=secret"],
+      ["runtimeDenyAccounts", ["not-an-email"]],
+      ["subscriptionsOff", ["unknown-sub"]],
+      ["claudeCodeAuth", "oauth"],
+      ["sessionTokenBudget", 0],
+      ["modelPrices", { bad: { input: -5, output: 1 } }],
+      ["projectHostDevice", "not-a-device-id"],
+    ];
+
+    for (const [key, value] of invalidCases) {
+      expect(() =>
+        resolveConfig({
+          env: { BOKY_TOKEN: TOKEN },
+          settings: { [key]: value },
+        }),
+      ).toThrow(ConfigError);
+    }
+
+    // Cross-field validation: env searxng without webSearchUrl or env brave without API key fails closed.
+    expect(() =>
+      resolveConfig({
+        env: { BOKY_TOKEN: TOKEN, BOKY_WEB_SEARCH: "searxng" },
+        settings: {},
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      resolveConfig({
+        env: { BOKY_TOKEN: TOKEN, BOKY_WEB_SEARCH: "brave" },
+        settings: {},
+      }),
+    ).toThrow(ConfigError);
+
+    // Direct helper rejects bootstrap keys.
+    expect(() =>
+      validateRuntimeSettingValue("token" as never, "anything"),
+    ).toThrow(ConfigError);
+    expect(() =>
+      validateRuntimeSettingValue(
+        "hindsightUrl" as never,
+        "https://attacker.example",
+      ),
+    ).toThrow(ConfigError);
+    expect(() =>
+      validateRuntimeSettingValue("webSearch" as never, "tavily"),
+    ).toThrow(ConfigError);
+  });
+});
+
+describe("RF-14: secret-safe provenance and diagnostics", () => {
+  test("never leaks any secret value in provenance or formatted diagnostics", () => {
+    const tokenCanary = "CANARY-BOOTSTRAP-TOKEN-DO-NOT-LEAK-987654";
+    const vaultKeyCanary = Buffer.alloc(32, 0x31).toString("base64");
+    const vaultPrevCanary = Buffer.alloc(32, 0x32).toString("base64");
+    const hindsightKeyCanary = "CANARY-HINDSIGHT-KEY-DO-NOT-LEAK-112233";
+    const webSearchKeyCanary = "CANARY-WEB-SEARCH-KEY-DO-NOT-LEAK-445566";
+    const extraSecretCanary = "CANARY-EXTERNAL-SECRET-DO-NOT-LEAK-778899";
+
+    const resolved = resolveConfig({
+      env: {
+        BOKY_TOKEN: tokenCanary,
+        BOKY_VAULT_KEY: vaultKeyCanary,
+        BOKY_VAULT_KEY_PREVIOUS: vaultPrevCanary,
+        BOKY_MEMORY_PROVIDER: "hindsight",
+        BOKY_HINDSIGHT_URL: "https://hindsight.example.com",
+        BOKY_HINDSIGHT_API_KEY: hindsightKeyCanary,
+        BOKY_WEB_SEARCH: "brave",
+        BOKY_WEB_SEARCH_API_KEY: webSearchKeyCanary,
+        BOKY_SECRET_CUSTOM_CANARY: extraSecretCanary,
+      },
+      settings: {
+        projectMaxWorkers: 4,
+      },
+    });
+
+    const diagnostics = formatProvenanceDiagnostics(resolved.provenance);
+    expect(diagnostics.restartRequired).toBe(false);
+    const serialized = `${JSON.stringify(resolved.provenance)}\n${JSON.stringify(diagnostics)}`;
+
+    for (const canary of [
+      tokenCanary,
+      vaultKeyCanary,
+      vaultPrevCanary,
+      hindsightKeyCanary,
+      webSearchKeyCanary,
+      extraSecretCanary,
+    ]) {
+      expect(serialized).not.toContain(canary);
+    }
+
+    for (const secretKey of SECRET_KEYS) {
+      expect(resolved.provenance[secretKey].redacted).toBe(true);
+      expect(resolved.provenance[secretKey].value).toBe(REDACTED_VALUE);
+      expect(resolved.provenance[secretKey].source).toBe("env");
+      expect(resolved.provenance[secretKey].layer).toBe("bootstrap");
+    }
+
+    // Unset optional secrets report `null`, never a string or leaked value.
+    const minimal = resolveConfig({ env: {} });
+    expect(minimal.provenance.token.source).toBe("default");
+    expect(minimal.provenance.token.value).toBe(REDACTED_VALUE);
+    expect(minimal.provenance.vaultKey.value).toBeNull();
+    expect(minimal.provenance.vaultKeyPrevious.value).toBeNull();
+    expect(minimal.provenance.hindsightApiKey.value).toBeNull();
+    expect(minimal.provenance.webSearchApiKey.value).toBeNull();
+    expect(JSON.stringify(minimal.provenance)).not.toContain(
+      minimal.config.token,
+    );
+  });
+
+  test("rejects credential-bearing URLs and defense-in-depth sanitizes URL diagnostics against secret canaries", () => {
+    const urlCanary = "URL-SECRET-CANARY-918273645";
+
+    // Env validators reject query/userinfo secrets on openbaoAddr and pushSubject.
+    expect(() =>
+      resolveConfig({
+        env: {
+          BOKY_TOKEN: TOKEN,
+          BOKY_OPENBAO_ADDR: `https://bao.example:8200/?token=${urlCanary}`,
+          BOKY_OPENBAO_TOKEN_FILE: "/run/secrets/bao",
+        },
+      }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      resolveConfig({
+        env: {
+          BOKY_TOKEN: TOKEN,
+          BOKY_PUSH_SUBJECT: `https://user:${urlCanary}@example.com/contact?api_key=${urlCanary}`,
+        },
+      }),
+    ).toThrow(ConfigError);
+
+    // Defense-in-depth URL sanitizer strips userinfo, query, and fragment even if passed directly.
+    expect(
+      sanitizeDiagnosticUrl(
+        `https://user:${urlCanary}@bao.example:8200/v1?token=${urlCanary}#${urlCanary}`,
+      ),
+    ).toBe("https://bao.example:8200/v1");
+    expect(
+      sanitizeDiagnosticUrl(`mailto:ops@example.com?body=${urlCanary}`),
+    ).toBe("mailto:ops@example.com");
+
+    // Formatting crafted provenance with secret-bearing URLs never emits the canary.
+    const base = resolveConfig({ env: { BOKY_TOKEN: TOKEN } });
+    const crafted = {
+      ...base.provenance,
+      openbaoAddr: {
+        ...base.provenance.openbaoAddr,
+        source: "env" as const,
+        value: `https://u:${urlCanary}@bao.example:8200/?t=${urlCanary}`,
+      },
+      pushSubject: {
+        ...base.provenance.pushSubject,
+        source: "settings" as const,
+        value: `https://u:${urlCanary}@push.example/?k=${urlCanary}`,
+      },
+    };
+    const diag = formatProvenanceDiagnostics(base.provenance, crafted);
+    expect(JSON.stringify(diag)).not.toContain(urlCanary);
+    const pushEntry = diag.entries.find((e) => e.key === "pushSubject");
+    expect(pushEntry?.pendingValue).toBe("https://push.example/");
+  });
+
+  test("distinguishes active boot configuration from pending DB settings with restartRequired", () => {
+    const active = resolveConfig({ env: { BOKY_TOKEN: TOKEN }, settings: {} });
+    const pending = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN },
+      settings: { memoryWriteApproval: true, projectMaxWorkers: 6 },
+    });
+
+    const diag = formatProvenanceDiagnostics(
+      active.provenance,
+      pending.provenance,
+    );
+    expect(diag.restartRequired).toBe(true);
+
+    const approval = diag.entries.find((e) => e.key === "memoryWriteApproval");
+    expect(approval).toMatchObject({
+      source: "default",
+      value: false,
+      restartRequired: true,
+      pendingSource: "settings",
+      pendingValue: true,
+    });
+
+    const workers = diag.entries.find((e) => e.key === "projectMaxWorkers");
+    expect(workers).toMatchObject({
+      source: "default",
+      value: 4,
+      restartRequired: true,
+      pendingSource: "settings",
+      pendingValue: 6,
+    });
+
+    const unchanged = diag.entries.find((e) => e.key === "logLevel");
+    expect(unchanged?.restartRequired).toBe(false);
+    expect(unchanged?.pendingValue).toBeUndefined();
+    expect(unchanged?.pendingSource).toBeUndefined();
+  });
+});
+
+describe("RF-14: Hub startup DB config merge", () => {
+  test("assembleHub merges DB runtime settings while preserving env precedence and explicit testConfig overrides", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rf14-boot-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    // Seed DB settings before assembling the Hub.
+    const storage = openStorage({ dir });
+    const owner = newId("user");
+    storage.hubConfigSettings.set("projectMaxWorkers", 7, owner, 1000);
+    storage.hubConfigSettings.set("fileMaxBytes", 1_234_567, owner, 1000);
+    storage.hubConfigSettings.set(
+      "pushSubject",
+      "mailto:db@example.com",
+      owner,
+      1000,
+    );
+    storage.close();
+
+    // Case 1: loadConfig with env override on projectMaxWorkers only.
+    const envBase = loadConfig({
+      BOKY_DATA_DIR: dir,
+      BOKY_PORT: "0",
+      BOKY_TOKEN: TOKEN,
+      BOKY_LOG_LEVEL: "silent",
+      BOKY_PROJECT_MAX_WORKERS: "3",
+    });
+    const logger = createLogger({ level: "silent" });
+    const hub1 = await assembleHub(envBase, { logger });
+    cleanups.push(() => hub1.close());
+    // Env wins for projectMaxWorkers; DB wins for fileMaxBytes & pushSubject.
+    expect(hub1.config.projectMaxWorkers).toBe(3);
+    expect(hub1.config.fileMaxBytes).toBe(1_234_567);
+    expect(hub1.config.push.subject).toBe("mailto:db@example.com");
+    // Bootstrap token stays untouched.
+    expect(hub1.config.token).toBe(TOKEN);
+    await hub1.close();
+    cleanups.pop();
+
+    // Case 2: testConfig with explicit programmatic override on fileMaxBytes keeps that override
+    // while still merging non-overridden DB settings (projectMaxWorkers, pushSubject).
+    const testCfg = testConfig({
+      dataDir: dir,
+      fileMaxBytes: 555_555,
+    });
+    const hub2 = await assembleHub(testCfg, { logger });
+    cleanups.push(() => hub2.close());
+    expect(hub2.config.fileMaxBytes).toBe(555_555);
+    expect(hub2.config.projectMaxWorkers).toBe(7);
+    expect(hub2.config.push.subject).toBe("mailto:db@example.com");
+  });
+
+  test("syncLogLevel applies DB-configured logLevel to the logger on boot (respecting env > settings)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rf14-log-level-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    // Persist logLevel="silent" in SQLite before startup.
+    const storage = openStorage({ dir });
+    storage.hubConfigSettings.set("logLevel", "silent", newId("user"), 1000);
+    storage.close();
+
+    // Start like `main.ts`: logger begins at boot config default ("info"), then syncs on boot.
+    const silentLines: string[] = [];
+    const baseCfg = loadConfig({
+      BOKY_DATA_DIR: dir,
+      BOKY_PORT: "0",
+      BOKY_TOKEN: TOKEN,
+    });
+    expect(baseCfg.logLevel).toBe("info");
+    const logger1 = createLogger({
+      level: baseCfg.logLevel,
+      sink: (line) => silentLines.push(line),
+    });
+    const hub1 = await assembleHub(baseCfg, {
+      logger: logger1,
+      syncLogLevel: true,
+    });
+    cleanups.push(() => hub1.close());
+    expect(hub1.config.logLevel).toBe("silent");
+    silentLines.length = 0;
+    logger1.info("must be silenced");
+    logger1.error("errors also silenced");
+    expect(silentLines).toEqual([]);
+    await hub1.close();
+    cleanups.pop();
+
+    // Update DB to logLevel="debug" and restart: debug messages are now emitted.
+    const storage2 = openStorage({ dir });
+    storage2.hubConfigSettings.set("logLevel", "debug", newId("user"), 2000);
+    storage2.close();
+
+    const debugLines: string[] = [];
+    const logger2 = createLogger({
+      level: baseCfg.logLevel,
+      sink: (line) => debugLines.push(line),
+    });
+    const hub2 = await assembleHub(baseCfg, {
+      logger: logger2,
+      syncLogLevel: true,
+    });
+    cleanups.push(() => hub2.close());
+    expect(hub2.config.logLevel).toBe("debug");
+    debugLines.length = 0;
+    logger2.debug("db debug enabled");
+    expect(debugLines.some((l) => l.includes("db debug enabled"))).toBe(true);
+    await hub2.close();
+    cleanups.pop();
+
+    // Env override (`BOKY_LOG_LEVEL=warn`) still beats DB `logLevel="debug"`.
+    const warnLines: string[] = [];
+    const envCfg = loadConfig({
+      BOKY_DATA_DIR: dir,
+      BOKY_PORT: "0",
+      BOKY_TOKEN: TOKEN,
+      BOKY_LOG_LEVEL: "warn",
+    });
+    const logger3 = createLogger({
+      level: envCfg.logLevel,
+      sink: (line) => warnLines.push(line),
+    });
+    const hub3 = await assembleHub(envCfg, {
+      logger: logger3,
+      syncLogLevel: true,
+    });
+    cleanups.push(() => hub3.close());
+    expect(hub3.config.logLevel).toBe("warn");
+    warnLines.length = 0;
+    logger3.info("suppressed by env warn");
+    logger3.warn("allowed by env warn");
+    expect(warnLines.some((l) => l.includes("suppressed by env warn"))).toBe(
+      false,
+    );
+    expect(warnLines.some((l) => l.includes("allowed by env warn"))).toBe(true);
+  });
+
+  test("resolveConfigWithDbSettings refuses tampered bootstrap keys even on an existing HubConfig", () => {
+    const base = loadConfig({ BOKY_TOKEN: TOKEN });
+    expect(() =>
+      resolveConfigWithDbSettings(base, { token: "evil-token-value-123456" }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      resolveConfigWithDbSettings(base, {
+        allowedOrigins: ["https://evil.example"],
+      }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      resolveConfigWithDbSettings(base, {
+        hindsightUrl: "https://attacker.example",
+      }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      resolveConfigWithDbSettings(base, {
+        webSearch: "tavily",
+      }),
+    ).toThrow(ConfigError);
+  });
+});

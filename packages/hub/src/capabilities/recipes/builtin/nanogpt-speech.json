@@ -1,0 +1,27 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "NanoGPT speech",
+  "service": "nanogpt",
+  "slot": "tts",
+  "hosts": ["nano-gpt.com"],
+  "auth": { "kind": "bearer" },
+  "models": {
+    "default": "gpt-4o-mini-tts",
+    "static": ["gpt-4o-mini-tts", "tts-1"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/audio/speech",
+    "encoding": "json",
+    "body": {
+      "model": "{{model}}",
+      "input": "{{text}}",
+      "voice": "{{voice|alloy}}",
+      "response_format": "mp3"
+    }
+  },
+  "response": {
+    "audio_binary": true,
+    "error": "$.error.message"
+  }
+}

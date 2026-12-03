@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BokyBot</string>
+
+    <string name="add_hub">Add Hub</string>
+    <string name="empty_title">Add your BokyBot Hub\'s address</string>
+    <string name="empty_body">The Hub is the address you open in a browser, like https://bokybot.example.com.</string>
+    <string name="hub_address">Hub address</string>
+    <string name="hub_name">Name (optional)</string>
+    <string name="hub_address_error">Enter the Hub\'s https address</string>
+    <string name="hub_duplicate_error">That Hub is already in the list</string>
+    <string name="hub_same_host_error">Another Hub in the list uses this host name. Two Hubs on one host would share a sign-in, so remove the other one first.</string>
+    <string name="hub_limit_error">The list is full (20 Hubs)</string>
+    <string name="hub_hint">https://bokybot.example.com</string>
+    <string name="hub_name_required">Give the Hub a name</string>
+    <string name="hub_menu">Hub menu</string>
+
+    <string name="action_rename">Rename</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_signin">Sign in with passkey</string>
+    <string name="rename_hub">Rename Hub</string>
+    <string name="remove_hub">Remove %1$s?</string>
+    <string name="remove_hub_body">This clears the Hub\'s sign-in on this phone. The Hub itself is unchanged.</string>
+    <string name="cancel">Cancel</string>
+    <string name="save">Save</string>
+    <string name="remove">Remove</string>
+    <string name="choose_hub">Choose a Hub</string>
+    <string name="no_hub">Add a Hub first</string>
+
+    <string name="retry">Retry</string>
+    <string name="hubs">Hubs</string>
+    <string name="error_title">Can\'t reach %1$s</string>
+    <string name="error_body">Check your connection and try again.</string>
+    <string name="error_tls">The Hub\'s certificate could not be verified.</string>
+    <string name="page_crashed">The page crashed. Open the Hub again.</string>
+
+    <string name="download_started">Downloading %1$s</string>
+    <string name="download_complete">Downloaded %1$s</string>
+    <string name="download_refused">Only downloads from this Hub are allowed</string>
+    <string name="download_failed">Download failed</string>
+    <string name="download_needs_storage">Downloads need storage permission</string>
+    <string name="download_channel">Downloads</string>
+    <string name="download_channel_description">Files saved from a Hub</string>
+
+    <string name="signin_refused">The Hub refused the sign-in</string>
+    <string name="signin_failed">Sign-in failed (%1$s)</string>
+    <string name="signin_unavailable">No browser is available to sign in</string>
+    <string name="signin_busy">Sign-in is already open</string>
+    <string name="signed_in">Signed in</string>
+
+    <string name="push_channel_messages">Messages</string>
+    <string name="push_channel_messages_body">Bot replies and notes</string>
+    <string name="push_channel_approvals">Approvals</string>
+    <string name="push_channel_approvals_body">Tool calls that wait for you</string>
+    <string name="push_channel_routines">Routines</string>
+    <string name="push_channel_routines_body">Routine results</string>
+    <string name="push_channel_activity">Activity</string>
+    <string name="push_channel_activity_body">Content-free push notices</string>
+    <string name="push_new_activity">New activity in %1$s</string>
+    <string name="push_you">You</string>
+    <string name="widget_name">Favourite bot</string>
+    <string name="widget_description">A bot\'s chat on your home screen: its avatar and name when small, its newest messages and a composer when large. Tap to open its chat.</string>
+    <string name="widget_not_found">Bot not found — tap to choose</string>
+    <string name="widget_tap_to_choose">Choose a bot for this widget</string>
+    <string name="widget_open_bot">Open %1$s on %2$s</string>
+    <string name="widget_config_title">Choose a bot</string>
+    <string name="widget_config_empty">Open a Hub in BokyBot first, so the app can see your bots</string>
+    <string name="widget_config_open_hubs">Open Hubs</string>
+
+    <!-- AA-09: the chat widget and its composer overlay. -->
+    <string name="widget_refresh">Refresh</string>
+    <string name="widget_open_app">Open in BokyBot</string>
+    <string name="widget_message_bot">Message %1$s…</string>
+    <string name="widget_say_hi">Say hi to %1$s…</string>
+    <string name="widget_sign_in">Sign in to chat</string>
+    <string name="widget_thinking">Thinking…</string>
+    <string name="widget_chat_you">You</string>
+    <string name="widget_chat_refused">The Hub refused this address</string>
+    <string name="widget_chat_unreachable">Can\'t reach %1$s</string>
+    <string name="widget_chat_send_failed">The message could not be sent</string>
+    <string name="widget_chat_busy">The bot is busy — try again in a moment</string>
+    <string name="widget_chat_send">Send</string>
+    <string name="widget_chat_open_full">Open full chat</string>
+    <string name="widget_chat_close">Close</string>
+    <string name="widget_chat_sign_in_button">Sign in to %1$s</string>
+    <string name="widget_chat_input_hint">Message %1$s</string>
+
+    <!-- AA-06: sharing into the app. -->
+    <string name="share_choose_hub">Share to a Hub</string>
+    <string name="share_add_hub_first">Add a Hub first, then share again</string>
+    <string name="share_preparing">Preparing the share…</string>
+    <string name="share_first_files">Only the first %1$d files were shared</string>
+    <plurals name="share_skipped_too_large">
+        <item quantity="one">Skipped %1$d file: too large or empty</item>
+        <item quantity="other">Skipped %1$d files: too large or empty</item>
+    </plurals>
+</resources>

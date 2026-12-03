@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AA-05: on API 31+ the widget takes its colours from the platform's Material You
+         palette, so it fits a themed launcher and follows day/night with it. -->
+    <color name="widget_background">@android:color/system_neutral1_50</color>
+    <color name="widget_text">@android:color/system_neutral1_900</color>
+    <color name="widget_text_secondary">@android:color/system_neutral1_700</color>
+    <color name="widget_avatar_background">@android:color/system_accent2_200</color>
+    <color name="widget_avatar_text">@android:color/system_neutral1_900</color>
+</resources>

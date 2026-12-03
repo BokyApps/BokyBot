@@ -1,0 +1,25 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "Groq transcription",
+  "service": "groq",
+  "slot": "stt",
+  "hosts": ["api.groq.com"],
+  "auth": { "kind": "bearer" },
+  "models": {
+    "default": "whisper-large-v3-turbo",
+    "static": ["whisper-large-v3-turbo", "whisper-large-v3"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/openai/v1/audio/transcriptions",
+    "encoding": "multipart",
+    "body": {
+      "model": "{{model}}",
+      "file": "{{audio}}"
+    }
+  },
+  "response": {
+    "text": "$.text",
+    "error": "$.error.message"
+  }
+}

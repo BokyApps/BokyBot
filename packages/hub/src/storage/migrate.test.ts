@@ -1,0 +1,2842 @@
+import { Database } from "bun:sqlite";
+import { beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { newId, type ProviderId, STARTER_BOT_PRESETS } from "@bokybot/protocol";
+import { MigrationError } from "./errors.ts";
+import { hubConfigSettingsRepo } from "./hub-config-settings.ts";
+import { hubSettingsRepo } from "./hub-settings.ts";
+import { checksum, migrate, schemaVersion } from "./migrate.ts";
+import {
+  LEGACY_MIGRATIONS,
+  MIGRATIONS,
+  type Migration,
+  V100_PLUS_MIGRATIONS,
+} from "./migrations.ts";
+import { runtimeSettingsRepo } from "./runtime-settings.ts";
+
+/** OB-89: version 102 drops `default_brain`; the tests of its history stop just before. */
+const BEFORE_V102 = MIGRATIONS.filter((m) => m.version < 102);
+
+const m1: Migration = {
+  version: 1,
+  name: "create_a",
+  sql: "CREATE TABLE a (id INTEGER PRIMARY KEY) STRICT;",
+};
+const m2: Migration = {
+  version: 2,
+  name: "create_b",
+  sql: "CREATE TABLE b (id INTEGER PRIMARY KEY) STRICT;",
+};
+const m3: Migration = {
+  version: 3,
+  name: "create_c",
+  sql: "CREATE TABLE c (id INTEGER PRIMARY KEY) STRICT;",
+};
+
+let db: Database;
+beforeEach(() => {
+  db = new Database(":memory:", { strict: true });
+  db.exec("PRAGMA foreign_keys = ON");
+});
+
+/** The stored Hub default brain as the pre-OB-89 repo read it: its JSON, or null. */
+const storedDefault = (): unknown => {
+  const row = db
+    .query<{ brain: string }, []>(
+      "SELECT brain FROM default_brain WHERE singleton = 1",
+    )
+    .get();
+  return row ? JSON.parse(row.brain) : null;
+};
+const setStoredDefault = (brain: unknown): void => {
+  db.exec("DELETE FROM default_brain");
+  if (brain !== null)
+    db.query("INSERT INTO default_brain (singleton, brain) VALUES (1, ?)").run(
+      JSON.stringify(brain),
+    );
+};
+
+const tables = () =>
+  (
+    db
+      .query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as { name: string }[]
+  ).map((r) => r.name);
+
+const history = () =>
+  db
+    .query(
+      "SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version",
+    )
+    .all() as {
+    version: number;
+    name: string;
+    checksum: string;
+    applied_at: number;
+  }[];
+
+describe("applying", () => {
+  test("applies the Hub's migrations to a fresh database and records them", () => {
+    const result = migrate(db);
+    expect(result.applied).toEqual(MIGRATIONS.map((m) => m.version));
+    expect(result.version).toBe(MIGRATIONS.length);
+    expect(schemaVersion(db)).toBe(MIGRATIONS.length);
+    expect(history().map((h) => h.name)).toEqual(MIGRATIONS.map((m) => m.name));
+    for (const [i, row] of history().entries()) {
+      expect(row.checksum).toMatch(/^[0-9a-f]{64}$/);
+      expect(row.checksum).toBe(checksum(MIGRATIONS[i] as Migration));
+    }
+  });
+
+  test("migrations are numbered 1..N and non-empty", () => {
+    MIGRATIONS.forEach((m, i) => {
+      expect(m.version).toBe(i + 1);
+      expect(m.name).toMatch(/^[a-z][a-z0-9_]*$/);
+      expect(m.sql.trim().length).toBeGreaterThan(0);
+    });
+  });
+
+  test("re-running is a no-op: nothing applied, history untouched", () => {
+    let t = 1000;
+    migrate(db, [m1, m2], () => t++);
+    const before = history();
+    const again = migrate(db, [m1, m2], () => t++);
+    expect(again).toEqual({ applied: [], version: 2 });
+    expect(history()).toEqual(before);
+  });
+
+  test("applies only what is pending, in order", () => {
+    migrate(db, [m1]);
+    expect(migrate(db, [m1, m2, m3]).applied).toEqual([2, 3]);
+    expect(tables()).toEqual(["a", "b", "c", "schema_migrations"]);
+  });
+
+  test("an empty database reports version 0", () => {
+    expect(schemaVersion(db)).toBe(0);
+  });
+});
+
+describe("transactions", () => {
+  test("a failing migration is rolled back completely; earlier ones stay applied", () => {
+    const broken: Migration = {
+      version: 2,
+      name: "half_done",
+      sql: "CREATE TABLE b (id INTEGER PRIMARY KEY) STRICT; INSERT INTO nope VALUES (1);",
+    };
+    expect(() => migrate(db, [m1, broken])).toThrow(MigrationError);
+    expect(() => migrate(db, [m1, broken])).toThrow(
+      /migration 2 \(half_done\) failed/,
+    );
+    expect(tables()).toEqual(["a", "schema_migrations"]); // b was rolled back
+    expect(history().map((h) => h.version)).toEqual([1]);
+
+    // Fixing it forward works.
+    expect(migrate(db, [m1, m2]).applied).toEqual([2]);
+  });
+
+  test("a failed run leaves no open transaction", () => {
+    const broken: Migration = { version: 1, name: "bad", sql: "NOT SQL" };
+    expect(() => migrate(db, [broken])).toThrow(MigrationError);
+    expect(db.inTransaction).toBe(false);
+  });
+});
+
+describe("refusals (all before anything changes)", () => {
+  test("a database newer than the code is refused with a clear error", () => {
+    migrate(db, [m1, m2, m3]);
+    const before = history();
+    const run = () => migrate(db, [m1, m2]);
+    expect(run).toThrow(MigrationError);
+    expect(run).toThrow(/version 3.*up to 2.*Upgrade/);
+    expect(history()).toEqual(before);
+    expect(tables()).toContain("c");
+  });
+
+  test("an edited, already-applied migration fails loudly", () => {
+    migrate(db, [m1, m2]);
+    const edited = {
+      ...m1,
+      sql: `${m1.sql}\nCREATE TABLE sneaky (x INTEGER);`,
+    };
+    const run = () => migrate(db, [edited, m2]);
+    expect(run).toThrow(MigrationError);
+    expect(run).toThrow(/migration 1 \(create_a\).*checksum/);
+    expect(tables()).not.toContain("sneaky");
+  });
+
+  test("even a whitespace edit is detected", () => {
+    migrate(db, [m1]);
+    expect(() => migrate(db, [{ ...m1, sql: `${m1.sql} ` }])).toThrow(
+      /checksum/,
+    );
+  });
+
+  test("a tampered stored checksum is detected", () => {
+    migrate(db, [m1, m2]);
+    db.query("UPDATE schema_migrations SET checksum = ? WHERE version = 2").run(
+      "0".repeat(64),
+    );
+    expect(() => migrate(db, [m1, m2])).toThrow(/migration 2.*checksum/);
+  });
+
+  test("a hole in the history is detected", () => {
+    migrate(db, [m1, m2]);
+    db.query("DELETE FROM schema_migrations WHERE version = 1").run();
+    expect(() => migrate(db, [m1, m2])).toThrow(/gap/);
+  });
+
+  test("a bad migration list is refused", () => {
+    expect(() => migrate(db, [m2])).toThrow(/numbered 1\.\.N/);
+    expect(() => migrate(db, [m1, m3])).toThrow(/numbered 1\.\.N/);
+    expect(() => migrate(db, [{ ...m1, sql: "  " }])).toThrow(/name and SQL/);
+    expect(tables()).toEqual([]);
+  });
+});
+
+describe("memory_provenance (SEC-25)", () => {
+  test("an old one-document profile is split into one note per line, blanks dropped, provenance unknown", () => {
+    const before = MIGRATIONS.slice(
+      0,
+      MIGRATIONS.findIndex((m) => m.name === "memory_provenance"),
+    );
+    migrate(db, before);
+    db.exec(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_a', 'A', 'owner', 1, 0)",
+    );
+    db.exec(
+      `INSERT INTO memories (user_id, scope, entry_key, content, source, created_at, updated_at)
+       VALUES ('usr_a', 'user', 'profile', '  Prefers tea.' || char(10) || char(10) || 'Lives in Phnom Penh.', 'model', 5, 6)`,
+    );
+    migrate(db, MIGRATIONS);
+    expect(
+      db
+        .query(
+          "SELECT entry_key, content, created_at, run_id, approved_at FROM memories ORDER BY entry_key",
+        )
+        .all(),
+    ).toEqual([
+      {
+        entry_key: "note:00000001",
+        content: "Prefers tea.",
+        created_at: 5,
+        run_id: null,
+        approved_at: null,
+      },
+      {
+        entry_key: "note:00000003",
+        content: "Lives in Phnom Penh.",
+        created_at: 5,
+        run_id: null,
+        approved_at: null,
+      },
+    ]);
+  });
+});
+
+describe("bot_sandbox (SB-02)", () => {
+  test("every bot that existed before the column was added becomes sandboxed, never host, and is flagged for its owner", () => {
+    const before = MIGRATIONS.slice(
+      0,
+      MIGRATIONS.findIndex((m) => m.name === "bot_sandbox"),
+    );
+    migrate(db, before);
+    db.exec(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_a', 'A', 'owner', 1, 0)",
+    );
+    db.exec(
+      `INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+       VALUES ('bot_a', 'usr_a', 'Boss', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 5, 6)`,
+    );
+    migrate(db, MIGRATIONS);
+    expect(
+      db
+        .query("SELECT sandbox, sandbox_migrated FROM bots WHERE id = 'bot_a'")
+        .get(),
+    ).toEqual({ sandbox: '{"mode":"sandboxed"}', sandbox_migrated: 1 });
+  });
+});
+
+describe("secret_sources (H-66)", () => {
+  test("a Hub already on main's card_approvals schema gains secret_sources on upgrade, without its checksums changing", () => {
+    // H-66 merged after main took 30..36; renumbering those would make a deployed Hub refuse
+    // its own history (a checksum mismatch) or skip the table, so H-66 appends instead.
+    const before = MIGRATIONS.slice(
+      0,
+      MIGRATIONS.findIndex((m) => m.name === "card_approvals") + 1,
+    );
+    migrate(db, before);
+    expect(tables()).not.toContain("secret_sources");
+    migrate(db, MIGRATIONS);
+    expect(tables()).toContain("secret_sources");
+    // Pinned by version, not "last": later migrations (H-71's review_failures) append after it.
+    expect(MIGRATIONS.find((m) => m.name === "secret_sources")?.version).toBe(
+      37,
+    );
+  });
+});
+
+describe("card_held (H-74)", () => {
+  const columns = (table: string): string[] =>
+    (
+      db.query(`SELECT name FROM pragma_table_info('${table}')`).all() as {
+        name: string;
+      }[]
+    ).map((c) => c.name);
+
+  test("a Hub already on main's model_trust schema gains card_held on upgrade, without its checksums changing", () => {
+    // Main took 41 (`card_runs`) and 42 (`model_trust`) after H-74 was cut, so H-74's column
+    // takes 43. Taking 41 would make every deployed Hub refuse its own history (a checksum
+    // mismatch on the migration it already applied), so the new one appends.
+    const before = MIGRATIONS.slice(
+      0,
+      MIGRATIONS.findIndex((m) => m.name === "model_trust") + 1,
+    );
+    migrate(db, before);
+    expect(columns("cards")).not.toContain("held");
+    migrate(db, MIGRATIONS);
+    expect(columns("cards")).toContain("held");
+    // Pinned by version, not "last": later migrations append after it.
+    expect(MIGRATIONS.find((m) => m.name === "card_held")?.version).toBe(43);
+  });
+});
+
+describe("card_review (H-75)", () => {
+  const columns = (table: string): string[] =>
+    (
+      db.query(`SELECT name FROM pragma_table_info('${table}')`).all() as {
+        name: string;
+      }[]
+    ).map((c) => c.name);
+
+  test("a Hub already on main's card_outcomes schema gains card_review on upgrade, without its checksums changing", () => {
+    // Main took 43 (`card_held`), 44 (`audit_summary`) and 45 (`card_outcomes`) after H-75
+    // was cut, so H-75's column takes 46. Taking an earlier number would make every deployed
+    // Hub refuse its own history (a checksum mismatch on a migration it already applied).
+    const before = MIGRATIONS.slice(
+      0,
+      MIGRATIONS.findIndex((m) => m.name === "card_outcomes") + 1,
+    );
+    migrate(db, before);
+    expect(columns("cards")).not.toContain("review");
+    migrate(db, MIGRATIONS);
+    expect(columns("cards")).toContain("review");
+    // Pinned by version, not "last": later migrations append after it.
+    expect(MIGRATIONS.find((m) => m.name === "card_review")?.version).toBe(46);
+  });
+});
+
+describe("bot_primary (D-03)", () => {
+  test("Boss becomes a flag per user: the receipt's bot through a rename, else the oldest live 'Boss', else the oldest live bot; never an archived one", () => {
+    const before = MIGRATIONS.slice(
+      0,
+      MIGRATIONS.findIndex((m) => m.name === "bot_primary"),
+    );
+    migrate(db, before);
+    const user = (id: string, at: number) =>
+      db.exec(
+        `INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('${id}', '${id}', 'member', ${at}, 0)`,
+      );
+    const bot = (
+      id: string,
+      userId: string,
+      name: string,
+      at: number,
+      archivedAt: number | null = null,
+    ) =>
+      db
+        .query(
+          `INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, archived_at)
+           VALUES (?, ?, ?, 'preset:boss', '', '[]', '[]', '"all"', 'personal', ?, ?, ?)`,
+        )
+        .run(id, userId, name, at, at, archivedAt);
+    // Renamed Boss: setup made it primary (the receipt), then the owner called it Chief, and a
+    // newer bot took the name "Boss".
+    user("usr_renamed", 1);
+    bot("bot_chief", "usr_renamed", "Chief", 10);
+    bot("bot_coder", "usr_renamed", "Coder", 11);
+    bot("bot_late_boss", "usr_renamed", "Boss", 12);
+    db.exec(
+      `INSERT INTO starter_bots (user_id, result) VALUES ('usr_renamed', '{"bots":[],"primaryBotId":"bot_chief"}')`,
+    );
+    // No Boss at all, from before receipts: the oldest live bot, not the archived carrier.
+    user("usr_noboss", 2);
+    bot("bot_carrier", "usr_noboss", "Project Mode", 5, 5);
+    bot("bot_helper", "usr_noboss", "Helper", 20);
+    bot("bot_writer", "usr_noboss", "Writer", 21);
+    // Two named "Boss" (one with stray case and spaces), and an older archived one.
+    user("usr_twoboss", 3);
+    bot("bot_old_boss", "usr_twoboss", "Boss", 30, 31);
+    bot("bot_misc", "usr_twoboss", "Misc", 32);
+    bot("bot_boss_a", "usr_twoboss", " boss ", 33);
+    bot("bot_boss_b", "usr_twoboss", "Boss", 34);
+    // Every bot archived: no Boss to give.
+    user("usr_gone", 4);
+    bot("bot_gone", "usr_gone", "Boss", 40, 41);
+
+    migrate(db, MIGRATIONS);
+    const primaries = db
+      .query(
+        "SELECT user_id, id FROM bots WHERE is_primary = 1 ORDER BY user_id",
+      )
+      .all();
+    expect(primaries).toEqual([
+      { user_id: "usr_noboss", id: "bot_helper" },
+      { user_id: "usr_renamed", id: "bot_chief" },
+      { user_id: "usr_twoboss", id: "bot_boss_a" },
+    ]);
+    // One Boss per user, held by the schema itself.
+    expect(() =>
+      db.exec("UPDATE bots SET is_primary = 1 WHERE id = 'bot_boss_b'"),
+    ).toThrow();
+    expect(MIGRATIONS.find((m) => m.name === "bot_primary")?.version).toBe(57);
+  });
+});
+
+describe("D-06 bot sharing", () => {
+  test("an existing Hub loses provider sharing without losing credentials or chats, and bot grants name only current members", () => {
+    migrate(db, MIGRATIONS.slice(0, 57));
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES
+      ('usr_owner', 'Owner', 'owner', 1, 0), ('usr_member', 'Member', 'member', 1, 0),
+      ('usr_disabled', 'Disabled', 'member', 1, 1);
+      INSERT INTO providers (id, user_id, scope, kind, name, auth, secret_ref, models, enabled, created_at)
+      VALUES ('prv_owner', 'usr_owner', 'hub', 'openai-compatible', 'Provider', 'api_key', 'vault:kept', '["m1"]', 1, 1);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at)
+      VALUES ('bot_family', 'usr_owner', 'Family', 'preset:home', 'kept', '{"providerId":"prv_owner","model":"m1"}', '[]', '[]', '[]', 'shared', 1, 1);
+      INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at)
+      VALUES ('cnv_member', 'usr_member', 'bot_family', 'Kept history', 2, 2);`);
+    expect(migrate(db).applied).toEqual(
+      MIGRATIONS.filter((m) => m.version > 57).map((m) => m.version),
+    );
+    expect(db.query("SELECT secret_ref FROM providers").get()).toEqual({
+      secret_ref: "vault:kept",
+    });
+    expect(
+      db
+        .query("PRAGMA table_info(providers)")
+        .all()
+        .some((r) => (r as { name: string }).name === "scope"),
+    ).toBe(false);
+    expect(
+      db.query("SELECT shared_with, instructions, model FROM bots").get(),
+    ).toEqual({
+      shared_with: '["usr_member"]',
+      instructions: "kept",
+      model: '{"providerId":"prv_owner","model":"m1"}',
+    });
+    // OB-61: the member's chat survives as their main chat with the shared bot, keeping its
+    // title, messages and bot link.
+    expect(
+      db.query("SELECT title, kind, bot_id FROM conversations").get(),
+    ).toEqual({ title: "Kept history", kind: "main", bot_id: "bot_family" });
+    expect(
+      db
+        .query(
+          "SELECT kind, detail FROM audit_log WHERE kind = 'provider.unshared'",
+        )
+        .all(),
+    ).toEqual([
+      { kind: "provider.unshared", detail: '{"providerId":"prv_owner"}' },
+    ]);
+    expect(migrate(db).applied).toEqual([]);
+    expect(
+      db
+        .query(
+          "SELECT count(*) AS n FROM audit_log WHERE kind = 'provider.unshared'",
+        )
+        .get(),
+    ).toEqual({ n: 1 });
+    db.exec(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_later', 'Later', 'member', 3, 0)",
+    );
+    expect(() =>
+      db.exec(
+        "INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at) VALUES ('cnv_probe', 'usr_later', 'bot_family', 'No grant', 3, 3)",
+      ),
+    ).toThrow("bot is not visible");
+  });
+});
+
+test("D-09 adds nullable effort defaults without changing existing bots, providers or chats", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 59),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_fixture', 'Owner', 'owner', 1, 0);
+    INSERT INTO providers (id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at)
+      VALUES ('prv_fixture', 'usr_fixture', 'openai-compatible', 'My provider', 'https://api.openai.com/v1', 'api_key', 'vault:fixture', '["gpt-5.2"]', 1, 1);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at, is_primary)
+      VALUES ('bot_fixture', 'usr_fixture', 'Renamed primary', 'preset:boss', 'Keep my instructions', '{"providerId":"prv_fixture","model":"gpt-5.2"}', '["shell"]', '[]', '"all"', 'personal', 1, 2, 1);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, archived_at)
+      VALUES ('bot_archived', 'usr_fixture', 'Old bot', 'preset:default', 'Keep this too', '[]', '[]', '[]', 'personal', 1, 2, 3);
+    INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at)
+      VALUES ('con_fixture', 'usr_fixture', 'bot_fixture', 'Existing chat', 1, 2);
+    INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
+      VALUES ('msg_fixture', 'usr_fixture', 'con_fixture', 'user', 'Keep my message', 1, 2);`);
+  const read = (table: string) =>
+    db
+      .query<Record<string, unknown>, []>(`SELECT * FROM ${table} ORDER BY id`)
+      .all();
+  const before = [
+    "users",
+    "providers",
+    "bots",
+    "conversations",
+    "messages",
+  ].map(read);
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version <= 63),
+  );
+  for (const [i, table] of [
+    "users",
+    "providers",
+    "bots",
+    "conversations",
+    "messages",
+  ].entries()) {
+    expect(
+      read(table).map(
+        ({ reasoning_effort: _effort, requested_by: _requestedBy, ...rest }) =>
+          rest,
+      ),
+    ).toEqual(before[i] ?? []);
+  }
+  expect(read("bots").map((row) => row.reasoning_effort)).toEqual([null, null]);
+  expect(db.query("SELECT * FROM reasoning_default").all()).toEqual([]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 63),
+    ).applied,
+  ).toEqual([]);
+});
+
+test("DF-17 upgrades preset Coder bots through migration 62 without changing custom tool lists or instructions", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 62),
+  );
+  const coder = STARTER_BOT_PRESETS.find((p) => p.id === "coder");
+  if (!coder) throw new Error("Coder preset missing");
+  // Presets as they were before migration 62: no project_propose, no wiki tools (OB-21).
+  // The preset's historical list, including `memory_update` (OB-59 removed it from the
+  // current preset, but migration 62's unchanged-preset check still counts 16 tools).
+  const oldTools = [
+    ...coder.tools.filter(
+      (t) =>
+        t !== "project_propose" && !t.startsWith("wiki_") && t !== "send_file",
+    ),
+    "memory_update",
+  ];
+  const oldInstructions = coder.instructions
+    .split("\n")
+    .filter((line) => !line.includes("project_propose"))
+    .join("\n");
+  db.exec(
+    "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_owner', 'Owner', 'owner', 1, 0)",
+  );
+  const insert =
+    db.query(`INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+    VALUES (?, 'usr_owner', 'Renamed Coder', ?, ?, ?, '[]', '"all"', 'personal', 1, 1)`);
+  insert.run(
+    "bot_preset",
+    "preset:coder",
+    oldInstructions,
+    JSON.stringify(oldTools),
+  );
+  insert.run(
+    "bot_instructions",
+    "preset:coder",
+    "Keep my instructions",
+    JSON.stringify(oldTools),
+  );
+  insert.run("bot_custom", "preset:coder", oldInstructions, '["shell"]');
+  insert.run(
+    "bot_other",
+    "preset:default",
+    oldInstructions,
+    JSON.stringify(oldTools),
+  );
+  const rows = () =>
+    db
+      .query<{ id: string; tools: string; instructions: string }, []>(
+        "SELECT id, tools, instructions FROM bots ORDER BY id",
+      )
+      .all();
+  const filteredTools = oldTools.filter((t) => t !== "memory_search");
+  insert.run(
+    "bot_filtered",
+    "preset:px1-a",
+    oldInstructions,
+    JSON.stringify(filteredTools),
+  );
+  db.query(
+    "INSERT INTO starter_bots (user_id, result) VALUES ('usr_owner', ?)",
+  ).run(
+    JSON.stringify({
+      bots: [
+        { id: "bot_filtered", name: "Coder", tools: filteredTools },
+        { id: "bot_custom", name: "Coder", tools: oldTools },
+      ],
+    }),
+  );
+  const before = rows();
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 63),
+    ).applied,
+  ).toEqual([62, 63]);
+  const after = rows();
+  for (const id of ["bot_custom", "bot_other"]) {
+    expect(after.find((b) => b.id === id)).toEqual(
+      before.find((b) => b.id === id),
+    );
+  }
+  for (const id of ["bot_preset", "bot_instructions"]) {
+    const bot = after.find((b) => b.id === id);
+    expect(JSON.parse(bot?.tools ?? "[]")).toEqual([
+      ...oldTools,
+      "project_propose",
+    ]);
+    expect(bot?.instructions).toBe(
+      id === "bot_preset" ? coder.instructions : "Keep my instructions",
+    );
+  }
+  expect(
+    JSON.parse(after.find((b) => b.id === "bot_filtered")?.tools ?? "[]"),
+  ).toEqual([...filteredTools, "project_propose"]);
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 63),
+    ).applied,
+  ).toEqual([]);
+  expect(rows()).toEqual(after);
+});
+
+test("DF-12 upgrades version 60 without changing bots, messages or runs, and refuses an unknown effort", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version <= 60),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_fixture', 'Owner', 'owner', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, is_primary)
+      VALUES ('bot_fixture', 'usr_fixture', 'Boss', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 1, 2, 1);
+    INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at)
+      VALUES ('con_fixture', 'usr_fixture', 'bot_fixture', 'Existing chat', 1, 2);
+    INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at, requested_by)
+      VALUES ('msg_fixture', 'usr_fixture', 'con_fixture', 'assistant', 'Keep my message', 1, 2, '{"botId":"bot_fixture","name":"Boss"}');
+    INSERT INTO runs (id, user_id, conversation_id, bot_id, status, trigger_kind, tainted, taint_sources, usage, started_at, finished_at)
+      VALUES ('run_fixture', 'usr_fixture', 'con_fixture', 'bot_fixture', 'succeeded', 'user', 1, '["shell"]', '{"inputTokens":3,"outputTokens":2}', 1, 2);`);
+  const read = () =>
+    db.query<Record<string, unknown>, []>("SELECT * FROM runs").all();
+  const before = read();
+  const botsBefore = db.query("SELECT * FROM bots").all();
+  const messagesBefore = db.query("SELECT * FROM messages").all();
+  expect(schemaVersion(db)).toBe(60);
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 63),
+    ),
+  ).toEqual({ applied: [61, 62, 63], version: 63 });
+  expect(db.query("SELECT * FROM bots").all()).toEqual(botsBefore);
+  expect(db.query("SELECT * FROM messages").all()).toEqual(messagesBefore);
+  expect(read().map(({ reasoning_effort: _effort, ...rest }) => rest)).toEqual(
+    before,
+  );
+  expect(read()[0]?.reasoning_effort).toBeNull();
+  expect(() => db.exec("UPDATE runs SET reasoning_effort = 'turbo'")).toThrow();
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 63),
+    ),
+  ).toEqual({ applied: [], version: 63 });
+});
+
+test("DF-15: a Hub already at 59 gains messages.requested_by on upgrade, and its messages keep their text", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version <= 59),
+  );
+  expect(schemaVersion(db)).toBe(59);
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_fixture', 'Owner', 'owner', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+      VALUES ('bot_fixture', 'usr_fixture', 'Boss', 'preset:boss', 'x', '[]', '[]', '"all"', 'personal', 1, 2);
+    INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at)
+      VALUES ('con_fixture', 'usr_fixture', 'bot_fixture', 'Existing chat', 1, 2);
+    INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
+      VALUES ('msg_fixture', 'usr_fixture', 'con_fixture', 'user', 'Keep my message', 1, 2);`);
+  const result = migrate(db);
+  expect(result.applied).toContain(
+    MIGRATIONS.find((m) => m.name === "message_requested_by")?.version ?? -1,
+  );
+  const cols = (
+    db.query("PRAGMA table_info(messages)").all() as { name: string }[]
+  ).map((c) => c.name);
+  expect(cols).toContain("requested_by");
+  expect(db.query("SELECT text, requested_by FROM messages").all()).toEqual([
+    { text: "Keep my message", requested_by: null },
+  ]);
+  // Pinned by version: main shipped 54 to 59 before DF-15.
+  expect(
+    MIGRATIONS.find((m) => m.name === "message_requested_by")?.version,
+  ).toBe(60);
+});
+
+test("DF-21 keepdata normalizes off on bots, runs and the Hub default, permits every canonical effort and preserves other columns", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version <= 62),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_owner', 'Owner', 'owner', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, reasoning_effort)
+      VALUES ('bot_old', 'usr_owner', 'Custom', 'preset:boss', 'Keep me', '[]', '[]', '"all"', 'personal', 1, 2, 'off');
+    INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at) VALUES ('con_old', 'usr_owner', 'bot_old', 'Old chat', 1, 2);
+    INSERT INTO runs (id, user_id, conversation_id, bot_id, status, trigger_kind, tainted, taint_sources, started_at, reasoning_effort)
+      VALUES ('run_old', 'usr_owner', 'con_old', 'bot_old', 'succeeded', 'user', 0, '[]', 1, 'off');
+    INSERT INTO reasoning_default (singleton, effort) VALUES (1, 'off');`);
+  const before = (table: string) =>
+    db.query<Record<string, unknown>, []>(`SELECT * FROM ${table}`).get();
+  const oldBot = before("bots");
+  const oldRun = before("runs");
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 63),
+    ).applied,
+  ).toEqual([63]);
+  expect(before("bots")).toEqual({ ...oldBot, reasoning_effort: "none" });
+  expect(before("runs")).toEqual({ ...oldRun, reasoning_effort: "none" });
+  expect(before("reasoning_default")?.effort).toBe("none");
+  for (const effort of [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+  ]) {
+    db.query("UPDATE bots SET reasoning_effort = ?").run(effort);
+    db.query("UPDATE runs SET reasoning_effort = ?").run(effort);
+    db.query("UPDATE reasoning_default SET effort = ?").run(effort);
+    expect(before("bots")?.reasoning_effort).toBe(effort);
+    expect(before("runs")?.reasoning_effort).toBe(effort);
+    expect(before("reasoning_default")?.effort).toBe(effort);
+  }
+  expect(() => db.exec("UPDATE bots SET reasoning_effort = 'turbo'")).toThrow();
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 63),
+    ).applied,
+  ).toEqual([]);
+});
+
+test("DF-25 preserves existing bots and attachments while adding unconfigured capability slots and bounded media types", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 65),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled, avatar) VALUES ('usr_owner', 'Owner', 'owner', 1, 0, 'preset:coder');
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+      VALUES ('bot_old', 'usr_owner', 'Custom', 'preset:boss', 'Keep me', '["shell"]', '[]', '"all"', 'personal', 1, 2);
+    INSERT INTO attachments (id, user_id, call_id, media_type, size, name, created_at)
+      VALUES ('att_old', 'usr_owner', 'call_old', 'image/png', 16, 'keep.png', 3);`);
+  const beforeHistory = history();
+  const beforeUsers = db.query("SELECT * FROM users").all();
+  const beforeBot = db
+    .query<Record<string, unknown>, []>("SELECT * FROM bots")
+    .get();
+  const beforeAttachment = db.query("SELECT * FROM attachments").get();
+  expect(MIGRATIONS.find((m) => m.name === "capabilities")?.version).toBe(65);
+  expect(migrate(db).applied).toEqual([
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+    84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    102, 103, 104, 105, 106, 107,
+  ]);
+  expect(history().slice(0, 64)).toEqual(beforeHistory);
+  expect(db.query("SELECT * FROM users").all()).toEqual(beforeUsers);
+  expect(db.query("SELECT * FROM bots").get()).toEqual({
+    ...beforeBot,
+    capabilities: null,
+    brain: '{"kind":"api"}',
+    // OB-41: the columns exist with no value, so an old row reads as absent.
+    personality: null,
+    backup_brain: null,
+    // SV-02 (version 83) offers `vault_list` to every bot, as 78 did the wiki tools.
+    tools: '["shell","vault_list"]',
+  });
+  expect(db.query("SELECT * FROM attachments").get()).toEqual({
+    ...(beforeAttachment as Record<string, unknown>),
+    // OB-47: every existing attachment was attached when it was created.
+    claimed_at: 3,
+  });
+  expect(db.query("SELECT * FROM capability_settings").all()).toEqual([]);
+  for (const media of [
+    "audio/mpeg",
+    "audio/wav",
+    "audio/ogg",
+    "audio/webm",
+    "video/mp4",
+    "video/webm",
+  ]) {
+    db.query("UPDATE attachments SET media_type = ?").run(media);
+    expect(
+      db
+        .query<{ media_type: string }, []>("SELECT media_type FROM attachments")
+        .get()?.media_type,
+    ).toBe(media);
+  }
+  expect(() =>
+    db.exec("UPDATE attachments SET media_type = 'text/html'"),
+  ).toThrow();
+  // OB-31 (version 80) raised the cap from 5 MiB to `LIMITS.fileBytes` for sent files.
+  expect(() => db.exec("UPDATE attachments SET size = 1073741825")).toThrow();
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(migrate(db).applied).toEqual([]);
+});
+
+test("DF-24 adds optional avatars without changing existing users and keeps them on migration reruns", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 64),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled, approval_mode)
+    VALUES ('usr_owner', 'Owner', 'owner', 1, 0, 'manual'),
+    ('usr_member', 'Member', 'member', 2, 1, NULL);`);
+  const before = db
+    .query<Record<string, unknown>, []>("SELECT * FROM users ORDER BY id")
+    .all();
+  expect(MIGRATIONS.find((m) => m.name === "user_avatar")?.version).toBe(64);
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 64),
+    ).applied,
+  ).toEqual([64]);
+  expect(db.query("SELECT * FROM users ORDER BY id").all()).toEqual(
+    before.map((user) => ({ ...user, avatar: null })),
+  );
+  db.query("UPDATE users SET avatar = ? WHERE id = ?").run(
+    "preset:coder",
+    "usr_owner",
+  );
+  expect(migrate(db).applied).toEqual([
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+    84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    102, 103, 104, 105, 106, 107,
+  ]);
+  expect(migrate(db).applied).toEqual([]);
+  expect(
+    db.query("SELECT avatar FROM users WHERE id = 'usr_owner'").get(),
+  ).toEqual({ avatar: "preset:coder" });
+});
+
+test("DF-29 keeps existing providers and their bot selections enabled through a keepdata upgrade", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 66),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);
+    INSERT INTO providers (id, user_id, kind, name, auth, models, enabled, created_at)
+      VALUES ('p', 'u', 'openai-compatible', 'Gateway', 'none', '["used","other"]', 1, 1);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at)
+      VALUES ('b', 'u', 'Boss', 'preset:boss', '', '{"providerId":"p","model":"used"}', '[]', '[]', '"all"', 'personal', 1, 1);`);
+  migrate(db);
+  expect(
+    db.query("SELECT models, model_filter FROM providers WHERE id = 'p'").get(),
+  ).toEqual({
+    models: '["used","other"]',
+    model_filter: '{"mode":"all_except","ids":[]}',
+  });
+  expect(db.query("SELECT model FROM bots WHERE id = 'b'").get()).toEqual({
+    model: '{"providerId":"p","model":"used"}',
+  });
+});
+
+test("DF-32 gives every existing bot an api brain with its own model and effort, and changes nothing else", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 68),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at, reasoning_effort)
+      VALUES ('b_full', 'u', 'Boss', 'preset:boss', 'Keep me', '{"providerId":"prv_a","model":"gpt-5"}', '["shell"]', '[]', '"all"', 'personal', 1, 2, 'high'),
+             ('b_model', 'u', 'Coder', 'preset:coder', '', '{"providerId":"prv_a","model":"m2"}', '[]', '[]', '"all"', 'personal', 1, 2, NULL),
+             ('b_bare', 'u', 'Helper', 'preset:boss', '', NULL, '[]', '[]', '"all"', 'personal', 1, 2, NULL);
+    UPDATE bots SET archived_at = 3 WHERE id = 'b_bare';`);
+  const bots = () =>
+    db
+      .query<Record<string, unknown>, []>("SELECT * FROM bots ORDER BY id")
+      .all();
+  const before = bots();
+  expect(MIGRATIONS.find((m) => m.name === "runtime_brains")?.version).toBe(68);
+  // Through 89: OB-66's purge (version 90) deletes the archived bot this test keeps.
+  const through89 = MIGRATIONS.filter((m) => m.version < 90);
+  expect(migrate(db, through89).applied).toEqual([
+    68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
+    87, 88, 89,
+  ]);
+  const brains: Record<string, unknown> = {
+    b_bare: { kind: "api" },
+    b_full: {
+      kind: "api",
+      providerId: "prv_a",
+      model: "gpt-5",
+      reasoning: "high",
+    },
+    b_model: { kind: "api", providerId: "prv_a", model: "m2" },
+  };
+  expect(bots()).toEqual(
+    before.map((b) => ({
+      ...b,
+      brain: expect.any(String),
+      personality: null,
+      backup_brain: null,
+      // SV-02 (version 83) offers `vault_list` to every bot that doesn't have it yet.
+      tools: JSON.stringify([
+        ...(JSON.parse(b.tools as string) as string[]),
+        "vault_list",
+      ]),
+    })),
+  );
+  for (const b of bots()) {
+    expect(JSON.parse(b.brain as string)).toEqual(brains[b.id as string]);
+  }
+  expect(db.query("SELECT * FROM runtime_sessions").all()).toEqual([]);
+  expect(() => db.exec("UPDATE bots SET brain = 'not json'")).toThrow();
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(migrate(db, through89).applied).toEqual([]);
+});
+
+test("DF-49 upgrades every Hub with Claude Code off, even one with Claude Code bots, and stores only known runtimes", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 69),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, brain)
+      VALUES ('b', 'u', 'Coder', 'preset:coder', '', '[]', '[]', '"all"', 'personal', 1, 2, '{"kind":"runtime","runtimeId":"claude-code"}');`);
+  expect(MIGRATIONS.find((m) => m.name === "runtime_settings")?.version).toBe(
+    69,
+  );
+  expect(migrate(db).applied).toEqual([
+    69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87,
+    88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
+    105, 106, 107,
+  ]);
+  const settings = runtimeSettingsRepo(db);
+  expect(settings.enabled("claude-code")).toBe(false);
+  settings.setEnabled("claude-code", true);
+  expect(settings.enabled("claude-code")).toBe(true);
+  settings.setEnabled("claude-code", false);
+  expect(settings.enabled("claude-code")).toBe(false);
+  expect(() =>
+    db.exec(
+      "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('acp:custom', 1)",
+    ),
+  ).toThrow();
+  expect(migrate(db).applied).toEqual([]);
+});
+
+test("OB-11 lets Grok have accounts and an owner switch, keeps every runtime row, and still refuses unknown runtimes", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 76),
+  );
+  db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('codex', 1), ('claude-code', 0);
+    INSERT INTO runtime_accounts (id, runtime_id, label, email, created_at)
+      VALUES ('default', 'codex', '', 'a@example.com', 1), ('work', 'claude-code', 'Work', NULL, 2);`);
+  const settingsBefore = db
+    .query("SELECT * FROM runtime_settings ORDER BY runtime_id")
+    .all();
+  const accountsBefore = db
+    .query("SELECT * FROM runtime_accounts ORDER BY runtime_id, id")
+    .all();
+  expect(MIGRATIONS.find((m) => m.name === "runtime_grok")?.version).toBe(76);
+  expect(migrate(db).applied).toEqual([
+    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94,
+    95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+  ]);
+  expect(
+    db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
+  ).toEqual(settingsBefore);
+  expect(
+    db.query("SELECT * FROM runtime_accounts ORDER BY runtime_id, id").all(),
+  ).toEqual(accountsBefore);
+  db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('grok', 1);
+    INSERT INTO runtime_accounts (id, runtime_id, created_at) VALUES ('default', 'grok', 3);`);
+  for (const sql of [
+    "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('acp:custom', 1)",
+    "INSERT INTO runtime_accounts (id, runtime_id, created_at) VALUES ('x', 'gemini', 1)",
+  ])
+    expect(() => db.exec(sql)).toThrow();
+});
+
+test("OB-21 gives the wiki tools to every bot that keeps memory, once, and leaves the rest alone", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 78),
+  );
+  db.exec(
+    "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_owner', 'Owner', 'owner', 1, 0)",
+  );
+  const insert =
+    db.query(`INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+    VALUES (?, 'usr_owner', ?, 'preset:default', '', ?, '[]', '"all"', 'personal', 1, 1)`);
+  insert.run("bot_memory", "Boss", '["shell","memory_search"]');
+  insert.run("bot_plain", "Plain", '["shell"]');
+  insert.run("bot_wiki", "Picked", '["memory_search","wiki_read"]');
+  expect(MIGRATIONS.find((m) => m.name === "wiki_tools")?.version).toBe(78);
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 78),
+    ).applied,
+  ).toEqual([78]);
+  const tools = (id: string) =>
+    JSON.parse(
+      db
+        .query<{ tools: string }, [string]>(
+          "SELECT tools FROM bots WHERE id = ?",
+        )
+        .get(id)?.tools ?? "null",
+    );
+  expect(tools("bot_memory")).toEqual([
+    "shell",
+    "memory_search",
+    "wiki_search",
+    "wiki_read",
+    "wiki_write",
+    "wiki_ingest",
+  ]);
+  expect(tools("bot_plain")).toEqual(["shell"]);
+  expect(tools("bot_wiki")).toEqual(["memory_search", "wiki_read"]);
+});
+
+test("OB-59 creates the profile-migration ledger and takes memory_update out of every bot's tools, once", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 86),
+  );
+  db.exec(
+    "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_owner', 'Owner', 'owner', 1, 0)",
+  );
+  const insert =
+    db.query(`INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+    VALUES (?, 'usr_owner', ?, 'preset:default', '', ?, '[]', '"all"', 'personal', 1, 1)`);
+  insert.run(
+    "bot_with",
+    "With",
+    '["shell","memory_update","memory_search","wiki_write"]',
+  );
+  insert.run("bot_only", "Only", '["memory_update"]');
+  insert.run("bot_without", "Without", '["shell","memory_search"]');
+  expect(migrate(db).applied).toEqual([
+    86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
+    104, 105, 106, 107,
+  ]);
+  const tools = (id: string) =>
+    JSON.parse(
+      db
+        .query<{ tools: string }, [string]>(
+          "SELECT tools FROM bots WHERE id = ?",
+        )
+        .get(id)?.tools ?? "null",
+    );
+  // OB-97 (v105) adds wiki_delete to a bot that can write the wiki.
+  expect(tools("bot_with")).toEqual([
+    "shell",
+    "memory_search",
+    "wiki_write",
+    "wiki_delete",
+  ]);
+  expect(tools("bot_only")).toEqual([]);
+  expect(tools("bot_without")).toEqual(["shell", "memory_search"]);
+  // The ledger exists and is empty until a Hub start moves a user's notes.
+  expect(db.query("SELECT * FROM profile_migrations").all()).toEqual([]);
+  expect(migrate(db).applied).toEqual([]);
+});
+
+test("OB-12 lets OpenCode have accounts and an owner switch and keeps every runtime row", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 77),
+  );
+  db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('grok', 1), ('codex', 0);
+    INSERT INTO runtime_accounts (id, runtime_id, label, email, created_at) VALUES ('default', 'grok', '', NULL, 1);`);
+  const before = [
+    db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
+    db.query("SELECT * FROM runtime_accounts ORDER BY runtime_id, id").all(),
+  ];
+  expect(MIGRATIONS.find((m) => m.name === "runtime_opencode")?.version).toBe(
+    77,
+  );
+  expect(migrate(db).applied).toEqual([
+    77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+  ]);
+  expect([
+    db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
+    db.query("SELECT * FROM runtime_accounts ORDER BY runtime_id, id").all(),
+  ]).toEqual(before);
+  db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('opencode', 1);
+    INSERT INTO runtime_accounts (id, runtime_id, created_at) VALUES ('default', 'opencode', 2);`);
+  expect(() =>
+    db.exec(
+      "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('gemini', 1)",
+    ),
+  ).toThrow();
+});
+
+test("OB-29 lets Command Code have accounts and an owner switch and keeps every runtime row", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 79),
+  );
+  db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('opencode', 1), ('codex', 0);
+    INSERT INTO runtime_accounts (id, runtime_id, label, email, created_at) VALUES ('default', 'opencode', 'Go', NULL, 1);`);
+  const before = [
+    db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
+    db.query("SELECT * FROM runtime_accounts ORDER BY runtime_id, id").all(),
+  ];
+  // The switch Settings flips: before version 79 this failed the CHECK.
+  expect(() =>
+    db.exec(
+      "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('commandcode', 1)",
+    ),
+  ).toThrow();
+  expect(
+    MIGRATIONS.find((m) => m.name === "runtime_commandcode")?.version,
+  ).toBe(79);
+  expect(migrate(db).applied).toEqual([
+    79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
+    98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+  ]);
+  expect([
+    db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
+    db.query("SELECT * FROM runtime_accounts ORDER BY runtime_id, id").all(),
+  ]).toEqual(before);
+  const settings = runtimeSettingsRepo(db);
+  settings.setEnabled("commandcode", true);
+  expect(settings.enabled("commandcode")).toBe(true);
+  db.exec(
+    "INSERT INTO runtime_accounts (id, runtime_id, created_at) VALUES ('default', 'commandcode', 2)",
+  );
+  expect(() =>
+    db.exec(
+      "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('gemini', 1)",
+    ),
+  ).toThrow();
+});
+
+test("OB-31 lets attachments be sent files up to 1 GiB, keeps every row, and gives send_file to every bot that keeps memory, once", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 80),
+  );
+  db.exec(
+    "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_owner', 'Owner', 'owner', 1, 0)",
+  );
+  db.exec(`INSERT INTO attachments (id, user_id, call_id, media_type, size, name, created_at)
+    VALUES ('att_old', 'usr_owner', 'call_1', 'image/png', 10, 'a.png', 1)`);
+  const insert =
+    db.query(`INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+    VALUES (?, 'usr_owner', ?, 'preset:default', '', ?, '[]', '"all"', 'personal', 1, 1)`);
+  insert.run("bot_memory", "Boss", '["shell","memory_search"]');
+  insert.run("bot_plain", "Plain", '["shell"]');
+  insert.run("bot_has", "Has", '["memory_search","send_file"]');
+  const before = db
+    .query(
+      "SELECT id, user_id, call_id, media_type, size, name, created_at FROM attachments",
+    )
+    .all();
+  // Before 80, a zip was refused.
+  expect(() =>
+    db.exec(
+      "INSERT INTO attachments VALUES ('att_zip', 'usr_owner', 'c', 'application/zip', 100, 'a.zip', 2)",
+    ),
+  ).toThrow();
+  expect(MIGRATIONS.find((m) => m.name === "attachment_files")?.version).toBe(
+    80,
+  );
+  expect(migrate(db).applied).toEqual([
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98,
+    99, 100, 101, 102, 103, 104, 105, 106, 107,
+  ]);
+  expect(
+    db
+      .query(
+        "SELECT id, user_id, call_id, media_type, size, name, created_at FROM attachments",
+      )
+      .all(),
+  ).toEqual(before);
+  // OB-47: the new text types are accepted; an HTML label is still refused.
+  expect(() =>
+    db.exec(
+      `INSERT INTO attachments (id, user_id, call_id, media_type, size, name, created_at, claimed_at)
+       VALUES ('att_text', 'usr_owner', 'upload', 'text/plain', 5, 'a.txt', 5, NULL),
+              ('att_json', 'usr_owner', 'upload', 'application/json', 5, 'a.json', 5, NULL)`,
+    ),
+  ).not.toThrow();
+  expect(() =>
+    db.exec(
+      "INSERT INTO attachments (id, user_id, call_id, media_type, size, name, created_at, claimed_at) VALUES ('att_html', 'usr_owner', 'upload', 'text/html', 5, 'x.html', 5, NULL)",
+    ),
+  ).toThrow();
+  db.exec(`INSERT INTO attachments VALUES ('att_zip', 'usr_owner', 'c', 'application/zip', 1073741824, 'a.zip', 2, 2),
+    ('att_any', 'usr_owner', 'c', 'application/octet-stream', 5, 'page.html', 3, 3),
+    ('att_pdf', 'usr_owner', 'c', 'application/pdf', 5, 'r.pdf', 4, 4)`);
+  // HTML is never its own type: it is stored as a plain file.
+  expect(() =>
+    db.exec(
+      "INSERT INTO attachments VALUES ('att_html', 'usr_owner', 'c', 'text/html', 5, 'x.html', 5)",
+    ),
+  ).toThrow();
+  const tools = (id: string) =>
+    JSON.parse(
+      db
+        .query<{ tools: string }, [string]>(
+          "SELECT tools FROM bots WHERE id = ?",
+        )
+        .get(id)?.tools ?? "null",
+    );
+  expect(tools("bot_memory")).toEqual([
+    "shell",
+    "memory_search",
+    "send_file",
+    "vault_list",
+  ]);
+  expect(tools("bot_plain")).toEqual(["shell", "vault_list"]);
+  expect(tools("bot_has")).toEqual([
+    "memory_search",
+    "send_file",
+    "vault_list",
+  ]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("DF-50 starts every Hub with no default brain, keeps one chosen, clears it, and stores only known runtimes", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 70),
+  );
+  expect(MIGRATIONS.find((m) => m.name === "default_brain")?.version).toBe(70);
+  expect(migrate(db, BEFORE_V102).applied).toEqual([
+    70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
+    89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+  ]);
+  expect(storedDefault()).toBeNull();
+  const claude = {
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+  } as const;
+  setStoredDefault(claude);
+  setStoredDefault(claude);
+  expect(storedDefault()).toEqual(claude);
+  expect(db.query("SELECT COUNT(*) AS n FROM default_brain").get()).toEqual({
+    n: 1,
+  });
+  setStoredDefault(null);
+  expect(storedDefault()).toBeNull();
+  // DF-57: the row is a JSON brain now; it is still one row, and still checked.
+  expect(() =>
+    db.exec("INSERT INTO default_brain (singleton, brain) VALUES (1, 'nope')"),
+  ).toThrow();
+  expect(() =>
+    db.exec(
+      `INSERT INTO default_brain (singleton, brain) VALUES (2, '{"kind":"api"}')`,
+    ),
+  ).toThrow();
+  expect(migrate(db, BEFORE_V102).applied).toEqual([]);
+});
+
+describe("DF-57 default brain and harness bots", () => {
+  const PRV = "prv_p6egyxc9yz9q85d0xharde65pm" as ProviderId;
+  /** A Hub at version 71, as Sarel's is: a Claude Code default, harness bots, a default model. */
+  const seed = (withDefaultBrain: boolean) => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 72),
+    );
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);
+      INSERT INTO providers (id, user_id, kind, name, auth, models, enabled, created_at)
+        VALUES ('prv_p6egyxc9yz9q85d0xharde65pm', 'u', 'openai-compatible', 'DeepSeek', 'none', '["deepseek-chat"]', 1, 1);
+      INSERT INTO default_model (singleton, provider_id, model) VALUES (1, 'prv_p6egyxc9yz9q85d0xharde65pm', 'deepseek-chat');
+      INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('claude-code', 1);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, brain, is_primary)
+        VALUES ('b_boss', 'u', 'Boss', 'preset:boss', '', '["shell"]', '[]', '"all"', 'personal', 1, 2, '{"kind":"runtime","runtimeId":"claude-code"}', 1),
+               ('b_coder', 'u', 'Coder', 'preset:coder', '', '[]', '[]', '"all"', 'personal', 1, 2, '{"kind":"runtime","runtimeId":"codex","model":"gpt-5.5","reasoning":"high"}', NULL);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at, brain)
+        VALUES ('b_api', 'u', 'Writer', 'preset:writer', '', '{"providerId":"prv_p6egyxc9yz9q85d0xharde65pm","model":"deepseek-chat"}', '[]', '[]', '"all"', 'personal', 1, 2, '{"kind":"api","providerId":"prv_p6egyxc9yz9q85d0xharde65pm","model":"deepseek-chat"}');`);
+    if (withDefaultBrain)
+      db.exec(
+        "INSERT INTO default_brain (singleton, runtime_id) VALUES (1, 'claude-code')",
+      );
+  };
+  const bots = () =>
+    db
+      .query<Record<string, unknown>, []>("SELECT * FROM bots ORDER BY id")
+      .all();
+
+  test("harness bots stay on their harness as its default account, a Claude Code default stays the default, and nothing else changes", () => {
+    seed(true);
+    const before = bots();
+    expect(
+      MIGRATIONS.find((m) => m.name === "default_brain_json")?.version,
+    ).toBe(72);
+    expect(migrate(db, BEFORE_V102).applied).toEqual([
+      72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+      90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    ]);
+    const brains: Record<string, unknown> = {
+      b_api: { kind: "api", providerId: PRV, model: "deepseek-chat" },
+      b_boss: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+      },
+      b_coder: {
+        kind: "harness",
+        runtimeId: "codex",
+        model: "gpt-5.5",
+        reasoning: "high",
+        accountId: "default",
+      },
+    };
+    // The brain column moved, and version 83 (SV-02) offers `vault_list` to every bot.
+    expect(bots()).toEqual(
+      before.map((b) => ({
+        ...b,
+        brain: expect.any(String),
+        personality: null,
+        backup_brain: null,
+        tools: JSON.stringify([
+          ...(JSON.parse(b.tools as string) as string[]),
+          "vault_list",
+        ]),
+      })),
+    );
+    for (const b of bots())
+      expect(JSON.parse(b.brain as string)).toEqual(brains[b.id as string]);
+    const settings = runtimeSettingsRepo(db);
+    expect(storedDefault()).toEqual({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+    });
+    expect(settings.enabled("claude-code")).toBe(true);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(migrate(db, BEFORE_V102).applied).toEqual([]);
+  });
+
+  test("with no default brain, the default model becomes an API default brain", () => {
+    seed(false);
+    migrate(db, BEFORE_V102);
+    expect(storedDefault()).toEqual({
+      kind: "api",
+      providerId: PRV,
+      model: "deepseek-chat",
+    });
+  });
+
+  test("a Hub with neither keeps no default", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 72),
+    );
+    migrate(db, BEFORE_V102);
+    expect(storedDefault()).toBeNull();
+  });
+});
+
+describe("DF-60 drops default_model and names every harness brain's account", () => {
+  const PRV = "prv_p6egyxc9yz9q85d0xharde65pm" as ProviderId;
+  const tableNames = () =>
+    db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all()
+      .map((t) => t.name);
+  /** Every row of every table but `skip`, so a test sees any other row that changed. */
+  // BE-01's seven tables are new in version 95 and empty in these pre-95 fixtures.
+  const BE01_TABLES = new Set([
+    "agentmail_accounts",
+    "agentmail_inboxes",
+    "agentmail_messages",
+    "agentmail_owner_addresses",
+    "agentmail_seen",
+    "agentmail_sends",
+    "agentmail_threads",
+  ]);
+  const snapshot = (skip: string[]) =>
+    Object.fromEntries(
+      tableNames()
+        .filter((t) => !skip.includes(t) && !BE01_TABLES.has(t))
+        .map((t) => {
+          const rows = db
+            .query(`SELECT * FROM "${t}" ORDER BY 1`)
+            .all() as Record<string, unknown>[];
+          return [
+            t,
+            t === "bots"
+              ? rows.map(
+                  ({ personality: _p, backup_brain: _b, ...rest }) => rest,
+                )
+              : // OB-62: a fixture made before version 88 has neither divider column.
+                t === "messages"
+                ? rows.map(
+                    ({
+                      boundary: _b,
+                      boundary_kind: _k,
+                      email: _email,
+                      ...rest
+                    }) => rest,
+                  )
+                : rows,
+          ];
+        }),
+    );
+  const count = (t: string) =>
+    (db.query(`SELECT COUNT(*) AS n FROM "${t}"`).get() as { n: number }).n;
+  const COUNTED = [
+    "users",
+    "bots",
+    "sessions",
+    "runtime_sessions",
+    "conversations",
+    "messages",
+    "runs",
+  ];
+  const counts = () => Object.fromEntries(COUNTED.map((t) => [t, count(t)]));
+  const brains = () =>
+    Object.fromEntries(
+      db
+        .query<{ id: string; brain: string | null }, []>(
+          "SELECT id, brain FROM bots ORDER BY id",
+        )
+        .all()
+        .map((b) => [b.id, b.brain === null ? null : JSON.parse(b.brain)]),
+    );
+  const botData = () =>
+    db
+      .query("SELECT * FROM bots ORDER BY id")
+      .all()
+      .map((row) => {
+        const {
+          brain: _brain,
+          personality: _personality,
+          backup_brain: _backup,
+          ...rest
+        } = row as Record<string, unknown>;
+        return rest;
+      });
+  const bot = (id: string, brain: string, model = "NULL") =>
+    `INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at, brain)
+      VALUES ('${id}', 'u', '${id}', 'preset:boss', '', ${model}, '["vault_list"]', '[]', '"all"', 'personal', 1, 2, '${brain}');`;
+  /** A user, a session, a provider, and a chat with a run on the Boss bot. */
+  const seedChat = () =>
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0),
+        ('m', 'Member', 'member', 1, 0);
+      INSERT INTO sessions (digest, user_id, created_at, last_seen_at, expires_at) VALUES ('d1', 'u', 1, 2, 3), ('d2', 'm', 1, 2, 3);
+      INSERT INTO providers (id, user_id, kind, name, auth, models, enabled, created_at)
+        VALUES ('${PRV}', 'u', 'openai-compatible', 'DeepSeek', 'none', '["deepseek-chat","deepseek-reasoner"]', 1, 1);
+      ${bot("b_api", `{"kind":"api","providerId":"${PRV}","model":"deepseek-chat"}`, `'{"providerId":"${PRV}","model":"deepseek-chat"}'`)}
+      ${bot("b_boss", '{"kind":"runtime","runtimeId":"claude-code"}')}
+      ${bot("b_codex", '{"kind":"runtime","runtimeId":"codex","model":"gpt-5.5","reasoning":"high"}')}
+      INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at) VALUES ('c1', 'u', 'b_boss', 'Hi', 1, 2);
+      INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
+        VALUES ('msg1', 'u', 'c1', 'user', 'Hi', 1, 1), ('msg2', 'u', 'c1', 'assistant', 'Hello', 1, 2);
+      INSERT INTO runs (id, user_id, conversation_id, bot_id, status, trigger_kind, tainted, taint_sources, started_at)
+        VALUES ('r1', 'u', 'c1', 'b_boss', 'finished', 'message', 0, '[]', 1);
+      INSERT INTO runtime_sessions (user_id, conversation_id, runtime_id, resume_id) VALUES ('u', 'c1', 'claude-code:b_boss', 'resume-1');`);
+  const HARNESS = (runtimeId: string, accountId = "default") => ({
+    kind: "harness" as const,
+    runtimeId,
+    accountId,
+  });
+
+  test("a pre-DF-57 Hub (version 71) keeps its default model as the default brain, every bot's brain and every row, and loses the table", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 72),
+    );
+    seedChat();
+    db.exec(
+      `INSERT INTO default_model (singleton, provider_id, model) VALUES (1, '${PRV}', 'deepseek-reasoner');`,
+    );
+    const before = counts();
+    const beforeBots = botData();
+    const others = snapshot([
+      "bots",
+      // OB-61 rewrites conversations (kind, expiry, a main chat's title).
+      "conversations",
+      "default_brain",
+      "default_model",
+      "connector_connections",
+      "schema_migrations",
+      // Version 73 names the Boss's session's account (DF-58).
+      "runtime_sessions",
+    ]);
+    expect(MIGRATIONS.find((m) => m.version === 74)).toMatchObject({
+      version: 74,
+      name: "drop_default_model",
+    });
+    expect(migrate(db, BEFORE_V102).applied).toEqual([
+      72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+      90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    ]);
+    expect(tableNames()).not.toContain("default_model");
+    expect(storedDefault()).toEqual({
+      kind: "api",
+      providerId: PRV,
+      model: "deepseek-reasoner",
+    });
+    expect(brains()).toEqual({
+      b_api: { kind: "api", providerId: PRV, model: "deepseek-chat" },
+      b_boss: HARNESS("claude-code"),
+      b_codex: {
+        ...HARNESS("codex"),
+        model: "gpt-5.5",
+        reasoning: "high",
+      },
+    });
+    expect(counts()).toEqual(before);
+    expect(botData()).toEqual(beforeBots);
+    expect(counts()).toEqual({
+      users: 2,
+      bots: 3,
+      sessions: 2,
+      runtime_sessions: 1,
+      conversations: 1,
+      messages: 2,
+      runs: 1,
+    });
+    expect(
+      snapshot([
+        "bots",
+        // OB-61 rewrites conversations (kind, expiry, a main chat's title).
+        "conversations",
+        "default_brain",
+        "connector_connections",
+        "schema_migrations",
+        "runtime_sessions",
+        // New in version 73, and empty.
+        "runtime_accounts",
+        // New in version 75 (DF-65), and empty.
+        "hub_settings",
+        // New in version 83 (SV-02), and empty.
+        "vault_items",
+        // New in version 86 (OB-59), and empty.
+        "profile_migrations",
+        // New in version 91 (OB-64), and empty.
+        "wiki_pending",
+        // New in version 93 (OB-78c), and empty.
+        "recipes",
+        "recipe_versions",
+        // New in version 94 (CN-09), and empty.
+        "composio_accounts",
+        "composio_links",
+        "composio_tool_risk",
+        // New in version 96 (CN-01a), and empty.
+        "mcp_connectors",
+        "mcp_connector_tool_risk",
+        // New in version 97 (OB-86), and empty.
+        "bot_order",
+        // New in version 98 (CN-01b), and empty.
+        "mcp_oauth_pending",
+        // New in version 100 (RF-14), and empty.
+        "hub_config_settings",
+        // New in version 101 (Approval Brain), and empty.
+        "approval_brain",
+      ]),
+    ).toEqual(others);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(migrate(db, BEFORE_V102).applied).toEqual([]);
+  });
+
+  test("a post-DF-59 Hub (version 73) keeps its default and named accounts, backfills a harness brain with no account to the default one, and changes no other row", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 74),
+    );
+    seedChat();
+    // A brain no RPC writes any more, but a hand edit or an old build could have left.
+    db.exec(`${bot("b_bare", '{"kind":"harness","runtimeId":"codex"}')}
+      ${bot("b_work", '{"kind":"harness","runtimeId":"codex","accountId":"work","model":"gpt-5.5"}')}
+      ${bot("b_legacy", '{"kind":"runtime","runtimeId":"codex","accountId":"work"}')}
+      INSERT INTO runtime_accounts (id, runtime_id, label, created_at) VALUES ('work', 'codex', 'Work', 1);
+      INSERT INTO default_brain (singleton, brain) VALUES (1, '{"kind":"harness","runtimeId":"codex","accountId":"work","model":"gpt-5.5"}');
+      INSERT INTO default_model (singleton, provider_id, model) VALUES (1, '${PRV}', 'deepseek-chat');`);
+    const before = counts();
+    const beforeBots = botData();
+    const others = snapshot([
+      "bots",
+      // OB-61 rewrites conversations (kind, expiry, a main chat's title).
+      "conversations",
+      "default_model",
+      "connector_connections",
+      "schema_migrations",
+    ]);
+    expect(migrate(db, BEFORE_V102).applied).toEqual([
+      74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91,
+      92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    ]);
+    expect(tableNames()).not.toContain("default_model");
+    // The default the owner chose wins over the leftover default model.
+    expect(storedDefault()).toEqual({
+      ...HARNESS("codex", "work"),
+      model: "gpt-5.5",
+    });
+    expect(brains()).toEqual({
+      b_api: { kind: "api", providerId: PRV, model: "deepseek-chat" },
+      b_bare: HARNESS("codex"),
+      b_boss: HARNESS("claude-code"),
+      b_codex: {
+        ...HARNESS("codex"),
+        model: "gpt-5.5",
+        reasoning: "high",
+      },
+      b_legacy: HARNESS("codex", "work"),
+      b_work: { ...HARNESS("codex", "work"), model: "gpt-5.5" },
+    });
+    expect(counts()).toEqual(before);
+    expect(botData()).toEqual(beforeBots);
+    // `hub_settings` is new in version 75 (DF-65), and empty.
+    expect(
+      snapshot([
+        "bots",
+        "connector_connections",
+        "schema_migrations",
+        "hub_settings",
+        "vault_items",
+        "profile_migrations",
+        // New in version 91 (OB-64), and empty.
+        "wiki_pending",
+        // New in version 93 (OB-78c), and empty.
+        "recipes",
+        "recipe_versions",
+        // New in version 94 (CN-09), and empty.
+        "composio_accounts",
+        "composio_links",
+        "composio_tool_risk",
+        // New in version 96 (CN-01a), and empty.
+        "mcp_connectors",
+        "mcp_connector_tool_risk",
+        // New in version 97 (OB-86), and empty.
+        "bot_order",
+        // New in version 98 (CN-01b), and empty.
+        "mcp_oauth_pending",
+        // New in version 100 (RF-14), and empty.
+        "hub_config_settings",
+        // New in version 101 (Approval Brain), and empty.
+        "approval_brain",
+        // OB-61 rewrites conversations (kind, expiry, a main chat's title).
+        "conversations",
+      ]),
+    ).toEqual(others);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(migrate(db, BEFORE_V102).applied).toEqual([]);
+  });
+
+  test("an API default migrated to version 73 and explicitly cleared stays cleared when the old table is dropped", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 72),
+    );
+    seedChat();
+    db.exec(
+      `INSERT INTO default_model (singleton, provider_id, model) VALUES (1, '${PRV}', 'deepseek-chat');`,
+    );
+    expect(
+      migrate(
+        db,
+        MIGRATIONS.filter((m) => m.version < 74),
+      ).applied,
+    ).toEqual([72, 73]);
+    expect(storedDefault()).toEqual({
+      kind: "api",
+      providerId: PRV,
+      model: "deepseek-chat",
+    });
+    // brain.default.set({ brain: null }) clears only the authoritative brain row.
+    setStoredDefault(null);
+    expect(storedDefault()).toBeNull();
+    expect(count("default_model")).toBe(1);
+    const before = snapshot([
+      "default_model",
+      "connector_connections",
+      "schema_migrations",
+      // OB-61 rewrites conversations (kind, expiry, a main chat's title).
+      "conversations",
+    ]);
+    expect(migrate(db, BEFORE_V102).applied).toEqual([
+      74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91,
+      92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    ]);
+    expect(storedDefault()).toBeNull();
+    expect(count("default_brain")).toBe(0);
+    expect(tableNames()).not.toContain("default_model");
+    expect(
+      snapshot([
+        "connector_connections",
+        "schema_migrations",
+        "hub_settings",
+        "vault_items",
+        "profile_migrations",
+        // New in version 91 (OB-64), and empty.
+        "wiki_pending",
+        // New in version 93 (OB-78c), and empty.
+        "recipes",
+        "recipe_versions",
+        // New in version 94 (CN-09), and empty.
+        "composio_accounts",
+        "composio_links",
+        "composio_tool_risk",
+        // New in version 96 (CN-01a), and empty.
+        "mcp_connectors",
+        "mcp_connector_tool_risk",
+        // New in version 97 (OB-86), and empty.
+        "bot_order",
+        // New in version 98 (CN-01b), and empty.
+        "mcp_oauth_pending",
+        // New in version 100 (RF-14), and empty.
+        "hub_config_settings",
+        // New in version 101 (Approval Brain), and empty.
+        "approval_brain",
+        "conversations",
+      ]),
+    ).toEqual(before);
+    expect(migrate(db, BEFORE_V102).applied).toEqual([]);
+  });
+
+  test("a stored DF-32 runtime default with no account becomes its harness's default account", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 74),
+    );
+    db.exec(
+      `INSERT INTO default_brain (singleton, brain) VALUES (1, '{"kind":"runtime","runtimeId":"claude-code","model":"opus"}');`,
+    );
+    migrate(db, BEFORE_V102);
+    const stored = db
+      .query<{ brain: string }, []>("SELECT brain FROM default_brain")
+      .get();
+    expect(stored && JSON.parse(stored.brain)).toEqual({
+      ...HARNESS("claude-code"),
+      model: "opus",
+    });
+    expect(storedDefault()).toEqual({
+      ...HARNESS("claude-code"),
+      model: "opus",
+    });
+  });
+});
+
+test("DF-65 adds the owner's switches as a new table, with every feature off and the runtime sandbox on, and changes no existing row", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 75),
+  );
+  db.exec(
+    "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('codex', 1);",
+  );
+  const dump = (name: string) =>
+    db.query(`SELECT * FROM ${name} ORDER BY rowid`).all();
+  const before = Object.fromEntries(tables().map((t) => [t, dump(t)]));
+  expect(MIGRATIONS.find((m) => m.name === "hub_settings")?.version).toBe(75);
+  expect(migrate(db).applied).toEqual([
+    75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
+    94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+  ]);
+  for (const [name, rows] of Object.entries(before)) {
+    // Version 102 (OB-89) drops the default brain's table and 104 (OB-96) the trusted-model
+    // list, both empty here.
+    if (
+      name === "schema_migrations" ||
+      name === "default_brain" ||
+      name === "model_trust"
+    )
+      continue;
+    expect(dump(name)).toEqual(rows);
+  }
+  expect(hubSettingsRepo(db).all()).toEqual({
+    features: {
+      sharing: false,
+      routines: false,
+      projects: false,
+      devices: false,
+    },
+    runtimeSandbox: true,
+  });
+  hubSettingsRepo(db).set("runtimeSandbox", false);
+  hubSettingsRepo(db).set("routines", true);
+  expect(hubSettingsRepo(db).get("runtimeSandbox")).toBe(false);
+  expect(hubSettingsRepo(db).get("routines")).toBe(true);
+  // Only the five known keys and 0/1 are stored.
+  expect(() =>
+    db.exec("INSERT INTO hub_settings (key, value) VALUES ('sandbox', 0)"),
+  ).toThrow();
+  expect(() =>
+    db.exec("INSERT INTO hub_settings (key, value) VALUES ('devices', 2)"),
+  ).toThrow();
+});
+
+test("AA-03 adds a subscription's content mode, existing rows read as content-free", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 82),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled)
+    VALUES ('usr_owner', 'Owner', 'owner', 1, 0);
+    INSERT INTO push_subscriptions
+      (id, user_id, session, endpoint, p256dh, auth, failures, created_at)
+    VALUES ('psh_old', 'usr_owner', 's1', 'https://push.example/old', 'B', 'A', 0, 1);`);
+  expect(MIGRATIONS.find((m) => m.version === 82)?.name).toBe(
+    "push_subscription_content",
+  );
+  expect(migrate(db).applied).toEqual([
+    82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+    101, 102, 103, 104, 105, 106, 107,
+  ]);
+  expect(
+    db
+      .query("SELECT content FROM push_subscriptions WHERE id = 'psh_old'")
+      .get(),
+  ).toEqual({ content: "none" });
+  // Only the two modes are storable.
+  expect(() =>
+    db.exec(
+      "UPDATE push_subscriptions SET content = 'everything' WHERE id = 'psh_old'",
+    ),
+  ).toThrow(/CHECK/);
+  expect(() =>
+    db.exec(
+      "UPDATE push_subscriptions SET content = 'preview' WHERE id = 'psh_old'",
+    ),
+  ).not.toThrow();
+});
+
+test("OB-61 makes the newest live one-bot chat per bot the main chat, and every other a never-expiring topic", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 89),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled)
+    VALUES ('usr_a', 'Alice', 'owner', 1, 0), ('usr_b', 'Bob', 'member', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+    VALUES ('bot_one', 'usr_a', 'Boss', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 1, 1),
+      ('bot_two', 'usr_a', 'Coder', 'preset:coder', '', '[]', '[]', '"all"', 'personal', 1, 1),
+      ('bot_shared', 'usr_a', 'Family', 'preset:home', '', '[]', '[]', '"all"', 'shared', 1, 1);
+    UPDATE bots SET shared_with = '["usr_b"]' WHERE id = 'bot_shared';
+    INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at, archived_at)
+    VALUES ('cnv_old', 'usr_a', 'bot_one', 'Old question', 1, 10, NULL),
+      ('cnv_new', 'usr_a', 'bot_one', 'Newest question', 2, 20, NULL),
+      ('cnv_gone', 'usr_a', 'bot_one', 'Archived question', 3, 30, 30),
+      ('cnv_group', 'usr_a', 'bot_one', 'With Coder', 4, 40, NULL),
+      ('cnv_other', 'usr_b', 'bot_shared', 'Member history', 5, 50, NULL);
+    INSERT INTO conversation_participant_bots (user_id, conversation_id, bot_id, position, added_at)
+    VALUES ('usr_a', 'cnv_old', 'bot_one', 0, 1), ('usr_a', 'cnv_new', 'bot_one', 0, 2),
+      ('usr_a', 'cnv_gone', 'bot_one', 0, 3), ('usr_a', 'cnv_group', 'bot_one', 0, 4),
+      ('usr_a', 'cnv_group', 'bot_two', 1, 4), ('usr_b', 'cnv_other', 'bot_shared', 0, 5);
+    INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
+    VALUES ('msg_old', 'usr_a', 'cnv_old', 'user', 'keep me', 1, 10);`);
+  expect(MIGRATIONS.find((m) => m.version === 89)?.name).toBe("topical_chats");
+  // Only 89 here: OB-66's purge (90) is its own test and would take cnv_gone.
+  const through89 = MIGRATIONS.filter((m) => m.version <= 89);
+  expect(migrate(db, through89).applied).toEqual([89]);
+  const rows = db
+    .query<
+      { id: string; kind: string; expiry_days: number | null; title: string },
+      []
+    >("SELECT id, kind, expiry_days, title FROM conversations ORDER BY id")
+    .all();
+  expect(rows).toEqual([
+    {
+      id: "cnv_gone",
+      kind: "topic",
+      expiry_days: null,
+      title: "Archived question",
+    },
+    { id: "cnv_group", kind: "topic", expiry_days: null, title: "With Coder" },
+    {
+      id: "cnv_new",
+      kind: "main",
+      expiry_days: null,
+      title: "Newest question",
+    },
+    { id: "cnv_old", kind: "topic", expiry_days: null, title: "Old question" },
+    {
+      id: "cnv_other",
+      kind: "main",
+      expiry_days: null,
+      title: "Member history",
+    },
+  ]);
+  // Nothing a user had disappears: the old topic keeps its message.
+  expect(
+    db.query("SELECT text FROM messages WHERE id = 'msg_old'").get(),
+  ).toEqual({ text: "keep me" });
+  // The database itself keeps one main chat per user and bot.
+  expect(() =>
+    db.exec(
+      `INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at, kind)
+       VALUES ('cnv_second', 'usr_a', 'bot_one', 'Boss', 60, 60, 'main')`,
+    ),
+  ).toThrow(/UNIQUE/);
+  // Idempotent: a rerun applies nothing and leaves every conversation as it is.
+  expect(
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 89),
+    ).applied,
+  ).toEqual([]);
+  expect(
+    db
+      .query(
+        "SELECT id, kind, expiry_days, title FROM conversations ORDER BY id",
+      )
+      .all(),
+  ).toEqual(rows);
+});
+
+test("OB-66 keeps a card run's record when the Project Mode bot it ran under is a live one the user made (Sol, #483)", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 90),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled)
+    VALUES ('usr_a', 'Alice', 'owner', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, archived_at)
+    VALUES ('bot_pm', 'usr_a', 'Project Mode', 'preset:default', '', '[]', '[]', '"all"', 'personal', 1, 1, NULL);
+    INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at, archived_at, kind, expiry_days)
+    VALUES ('cnv_card', 'usr_a', 'bot_pm', 'Card run', 1, 40, 40, 'topic', NULL),
+      ('cnv_old', 'usr_a', 'bot_pm', 'An archived chat', 1, 50, 50, 'topic', NULL);
+    INSERT INTO runs (id, user_id, conversation_id, bot_id, status, trigger_kind, tainted, taint_sources, started_at)
+    VALUES ('run_card', 'usr_a', 'cnv_card', 'bot_pm', 'succeeded', 'user', 1, '[]', 40);`);
+  // The outcome row is the card's own provenance; its project and card rows don't matter here.
+  db.exec("PRAGMA foreign_keys = OFF");
+  db.exec(`INSERT INTO card_outcomes (run_id, user_id, project_id, card_id, kind, created_at)
+    VALUES ('run_card', 'usr_a', 'prj_x', 'crd_x', 'done', 41)`);
+  db.exec("PRAGMA foreign_keys = ON");
+  expect(migrate(db).applied).toEqual([
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
+    107,
+  ]);
+  expect(
+    db.query("SELECT id, run_record FROM conversations ORDER BY id").all(),
+  ).toEqual([{ id: "cnv_card", run_record: 1 }]);
+  expect(db.query("SELECT id FROM runs").all()).toEqual([{ id: "run_card" }]);
+  expect(db.query("SELECT id FROM bots").all()).toEqual([{ id: "bot_pm" }]);
+});
+
+test("OB-66 purges archived chats and archived bots once, and keeps a card run's record", () => {
+  migrate(
+    db,
+    MIGRATIONS.filter((m) => m.version < 90),
+  );
+  db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled)
+    VALUES ('usr_a', 'Alice', 'owner', 1, 0), ('usr_b', 'Bob', 'member', 1, 0);
+    INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, archived_at)
+    VALUES ('bot_live', 'usr_a', 'Boss', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 1, 1, NULL),
+      ('bot_gone', 'usr_a', 'Old bot', 'preset:default', '', '[]', '[]', '"all"', 'shared', 1, 1, NULL),
+      ('bot_carrier', 'usr_a', 'Project Mode', 'preset:default', '', '[]', '[]', '"all"', 'personal', 1, 1, 5);
+    UPDATE bots SET shared_with = '["usr_b"]' WHERE id = 'bot_gone';
+    INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at, archived_at, kind, expiry_days)
+    VALUES ('cnv_archived', 'usr_a', 'bot_live', 'Old chat', 1, 10, 10, 'topic', NULL),
+      ('cnv_live', 'usr_a', 'bot_live', 'Live chat', 1, 20, NULL, 'main', NULL),
+      ('cnv_gone', 'usr_b', 'bot_gone', 'Chat with an archived bot', 1, 30, NULL, 'main', NULL),
+      ('cnv_card', 'usr_a', 'bot_carrier', 'Card run', 1, 40, 40, 'topic', NULL);
+    INSERT INTO conversation_participant_bots (user_id, conversation_id, bot_id, position, added_at)
+    VALUES ('usr_a', 'cnv_archived', 'bot_live', 0, 1),
+      ('usr_a', 'cnv_live', 'bot_live', 0, 1),
+      ('usr_b', 'cnv_gone', 'bot_gone', 0, 1),
+      ('usr_a', 'cnv_card', 'bot_carrier', 0, 1);
+    INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
+    VALUES ('msg_archived', 'usr_a', 'cnv_archived', 'user', 'gone', 1, 10),
+      ('msg_live', 'usr_a', 'cnv_live', 'user', 'kept', 1, 20),
+      ('msg_card', 'usr_a', 'cnv_card', 'user', 'the card text', 1, 40);
+    INSERT INTO runs (id, user_id, conversation_id, bot_id, status, trigger_kind, tainted, taint_sources, started_at)
+    VALUES ('run_gone', 'usr_b', 'cnv_gone', 'bot_gone', 'succeeded', 'user', 1, '[]', 30),
+      ('run_elsewhere', 'usr_a', 'cnv_live', 'bot_gone', 'succeeded', 'user', 1, '[]', 21);
+    INSERT INTO routines (id, user_id, bot_id, conversation_id, title, prompt, cron, timezone, enabled, next_run_at, created_at, updated_at)
+    VALUES ('rtn_gone', 'usr_b', 'bot_gone', 'cnv_gone', 'Cook', 'cook', '0 18 * * *', 'UTC', 1, 99, 1, 1);
+    INSERT INTO memories (user_id, scope, entry_key, bot_id, device_id, content, source, created_at, updated_at)
+    VALUES ('usr_b', 'bot_user', 'note', 'bot_gone', NULL, 'likes tea', 'user', 1, 1);
+    INSERT INTO audit_log (user_id, ts, kind, bot_id, status)
+    VALUES ('usr_a', 5, 'bot.deleted', 'bot_gone', 'done');
+    INSERT INTO events (user_id, seq, ts, type, conversation_id, data)
+    VALUES ('usr_a', 1, 10, 'message.created', 'cnv_archived', '{}'),
+      ('usr_a', 2, 40, 'message.created', 'cnv_card', '{}'),
+      ('usr_b', 1, 30, 'message.created', 'cnv_gone', '{}');
+    -- The bot is archived after the member's chat exists, as the old bot.delete did.
+    UPDATE bots SET archived_at = 5 WHERE id = 'bot_gone';`);
+  expect(MIGRATIONS.find((m) => m.version === 90)?.name).toBe(
+    "delete_outright",
+  );
+  expect(migrate(db).applied).toEqual([
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
+    107,
+  ]);
+  // Archived chats are gone with their messages and events; live ones stay.
+  expect(
+    db
+      .query("SELECT id FROM conversations ORDER BY id")
+      .all()
+      .map((r) => (r as { id: string }).id),
+  ).toEqual(["cnv_card", "cnv_live"]);
+  expect(db.query("SELECT id FROM messages ORDER BY id").all()).toEqual([
+    { id: "msg_card" },
+    { id: "msg_live" },
+  ]);
+  // The archived bot is gone with its chat and its run, routine and memory rows; a member's
+  // run of it in a live chat goes too. The Project Mode carrier stays for its card run.
+  expect(
+    db
+      .query("SELECT id FROM bots ORDER BY id")
+      .all()
+      .map((r) => (r as { id: string }).id),
+  ).toEqual(["bot_carrier", "bot_live"]);
+  expect(db.query("SELECT id FROM runs ORDER BY id").all()).toEqual([]);
+  expect(db.query("SELECT id FROM routines").all()).toEqual([]);
+  expect(db.query("SELECT user_id FROM memories").all()).toEqual([]);
+  expect(
+    db
+      .query(
+        "SELECT conversation_id, bot_id FROM conversation_participant_bots",
+      )
+      .all(),
+  ).toEqual([
+    { conversation_id: "cnv_card", bot_id: "bot_carrier" },
+    { conversation_id: "cnv_live", bot_id: "bot_live" },
+  ]);
+  // The card run's record stays, marked, with its message and event.
+  expect(
+    db
+      .query("SELECT run_record FROM conversations WHERE id = 'cnv_card'")
+      .get(),
+  ).toEqual({ run_record: 1 });
+  expect(
+    db
+      .query("SELECT type FROM events WHERE conversation_id = 'cnv_card'")
+      .all(),
+  ).toEqual([{ type: "message.created" }]);
+  expect(
+    db
+      .query("SELECT type FROM events WHERE conversation_id = 'cnv_archived'")
+      .all(),
+  ).toEqual([]);
+  // Audit rows survive (INV-20).
+  expect(db.query("SELECT kind, bot_id FROM audit_log").all()).toEqual([
+    { kind: "bot.deleted", bot_id: "bot_gone" },
+  ]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  // One-time: a rerun applies nothing and deletes nothing more.
+  expect(migrate(db).applied).toEqual([]);
+  expect(
+    db
+      .query("SELECT id FROM conversations ORDER BY id")
+      .all()
+      .map((r) => (r as { id: string }).id),
+  ).toEqual(["cnv_card", "cnv_live"]);
+});
+
+describe("RF-13: the frozen legacy block (v1..v99)", () => {
+  test("the legacy block is exactly v1..v99, and its pinned digest proves not one byte of its SQL drifted in the move", () => {
+    expect(LEGACY_MIGRATIONS.length).toBe(99);
+    expect(LEGACY_MIGRATIONS.map((m) => m.version)).toEqual(
+      Array.from({ length: 99 }, (_, i) => i + 1),
+    );
+    // sha256 over (version, name, checksum) of every legacy migration, in order — the
+    // same three fields a live Hub pins in schema_migrations. Pinned to the digest of
+    // the verbatim v1..v99 on main before the split into legacy-v0-v99.ts (RF-13), so
+    // any edit to a shipped migration fails here instead of at a deployed Hub's
+    // startup checksum check.
+    const digest = createHash("sha256");
+    for (const m of LEGACY_MIGRATIONS) {
+      digest.update(`${m.version}\n${m.name}\n${checksum(m)}\n`);
+    }
+    expect(digest.digest("hex")).toBe(
+      "89d1b8f3a1cf97f5ff6dd992e4aa6327a633c5ef27661d64d2339847a4592ae6",
+    );
+  });
+
+  test("the registry is the frozen block followed by the per-file v100+ list, and nothing else", () => {
+    expect(MIGRATIONS.slice(0, LEGACY_MIGRATIONS.length)).toEqual([
+      ...LEGACY_MIGRATIONS,
+    ]);
+    expect(MIGRATIONS.slice(LEGACY_MIGRATIONS.length)).toEqual([
+      ...V100_PLUS_MIGRATIONS,
+    ]);
+    expect(V100_PLUS_MIGRATIONS.every((m) => m.version >= 100)).toBe(true);
+  });
+});
+
+describe("RF-13: the per-file v100+ convention", () => {
+  /** The one file a v100+ migration may live in: vNNN_<name>.ts, zero-padded to 3 digits. */
+  const fileName = (m: Pick<Migration, "version" | "name">) =>
+    `v${String(m.version).padStart(3, "0")}_${m.name}.ts`;
+  const STRICT_FILE = /^v[0-9]{3,}_[a-z][a-z0-9_]*\.ts$/;
+  const INFRASTRUCTURE = new Set(["index.ts", "legacy-v0-v99.ts"]);
+
+  /** Convention violations, empty when the registry and the migrations/ directory agree. */
+  const violations = (
+    migrations: readonly Migration[],
+    files: readonly string[],
+  ): string[] => {
+    const found: string[] = [];
+    const registered = new Set(
+      migrations.filter((m) => m.version >= 100).map(fileName),
+    );
+    for (const m of migrations) {
+      if (m.version >= 100) {
+        const expected = fileName(m);
+        if (!STRICT_FILE.test(expected)) {
+          found.push(
+            `migration ${m.version} (${m.name}) has invalid filename ${expected}`,
+          );
+        } else if (!files.includes(expected)) {
+          found.push(
+            `migration ${m.version} (${m.name}) has no file ${expected}`,
+          );
+        }
+      }
+    }
+    for (const f of files) {
+      if (INFRASTRUCTURE.has(f)) continue;
+      if (!STRICT_FILE.test(f)) {
+        found.push(`${f} is not a vNNN_<name>.ts migration file`);
+      } else if (!registered.has(f)) {
+        found.push(`${f} is not registered in V100_PLUS_MIGRATIONS`);
+      }
+    }
+    return found;
+  };
+
+  test("the checker itself rejects missing, stray, mismatched, and any malformed non-infrastructure filenames", () => {
+    const v100: Migration = { version: 100, name: "widgets", sql: "SELECT 1;" };
+    // Registered, but its file was never created.
+    expect(violations([v100], ["index.ts"])).toEqual([
+      "migration 100 (widgets) has no file v100_widgets.ts",
+    ]);
+    // A file sits in migrations/ that no migration registered.
+    expect(
+      violations([v100], ["index.ts", "v100_widgets.ts", "v101_gadgets.ts"]),
+    ).toEqual(["v101_gadgets.ts is not registered in V100_PLUS_MIGRATIONS"]);
+    // A migration renamed without its file: both halves of the mismatch show.
+    expect(
+      violations([{ ...v100, name: "gadgets" }], ["v100_widgets.ts"]),
+    ).toEqual([
+      "migration 100 (gadgets) has no file v100_gadgets.ts",
+      "v100_widgets.ts is not registered in V100_PLUS_MIGRATIONS",
+    ]);
+    // Malformed / non-convention source modules — wrong padding, missing digits,
+    // uppercase prefix, or arbitrary helper module names — are all rejected.
+    expect(
+      violations(
+        [v100],
+        [
+          "index.ts",
+          "legacy-v0-v99.ts",
+          "v100_widgets.ts",
+          "v10_widgets.ts",
+          "v_bad.ts",
+          "widgets.ts",
+          "V100_widgets.ts",
+        ],
+      ),
+    ).toEqual([
+      "v10_widgets.ts is not a vNNN_<name>.ts migration file",
+      "v_bad.ts is not a vNNN_<name>.ts migration file",
+      "widgets.ts is not a vNNN_<name>.ts migration file",
+      "V100_widgets.ts is not a vNNN_<name>.ts migration file",
+    ]);
+  });
+
+  test("every v100+ migration has its file, and no stray or malformed file sits in migrations/", () => {
+    const files = readdirSync(join(import.meta.dir, "migrations")).filter(
+      (f) => f.endsWith(".ts") && !f.endsWith(".test.ts"),
+    );
+    expect(files).toContain("index.ts");
+    expect(files).toContain("legacy-v0-v99.ts");
+    expect(violations(MIGRATIONS, files)).toEqual([]);
+  });
+});
+
+describe("RF-13: upgrade chains from older checkpoints", () => {
+  /**
+   * sqlite_master's tables, indexes and triggers with their CREATE text, ignoring
+   * SQLite's own bookkeeping (autoindexes, the AUTOINCREMENT sequence table).
+   */
+  const schemaDump = (database: Database) =>
+    database
+      .query(
+        `SELECT type, name, sql FROM sqlite_master
+         WHERE name NOT LIKE 'sqlite_autoindex_%'
+           AND name <> 'sqlite_sequence'
+         ORDER BY type, name`,
+      )
+      .all();
+
+  const expectHealthy = (database: Database) => {
+    expect(database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(database.query("PRAGMA integrity_check").all()).toEqual([
+      { integrity_check: "ok" },
+    ]);
+  };
+
+  const freshDatabase = () => {
+    const fresh = new Database(":memory:", { strict: true });
+    fresh.exec("PRAGMA foreign_keys = ON");
+    migrate(fresh);
+    return fresh;
+  };
+
+  test("checkpoint A (v65): a Hub seeded before the later rebuilds upgrades to the same schema as a fresh Hub, keeping its rows", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 65),
+    );
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled, avatar) VALUES
+      ('usr_owner', 'Owner', 'owner', 1, 0, 'preset:coder'),
+      ('usr_member', 'Member', 'member', 1, 0, NULL);
+      INSERT INTO devices (id, user_id, name, kind, status, policy, created_at)
+        VALUES ('dev_laptop', 'usr_owner', 'Laptop', 'desktop', 'paired', '{}', 1);
+      INSERT INTO providers (id, user_id, kind, name, auth, secret_ref, models, enabled, created_at)
+        VALUES ('prv_a', 'usr_owner', 'openai-compatible', 'Kept provider', 'api_key', 'vault:kept', '["m1"]', 1, 1);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+        VALUES ('bot_boss', 'usr_owner', 'Boss', 'preset:boss', 'Keep me', '["shell"]', '[]', '"all"', 'personal', 1, 2);
+      INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at)
+        VALUES ('cnv_main', 'usr_owner', 'bot_boss', 'Kept title', 1, 2);
+      INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at)
+        VALUES ('msg_1', 'usr_owner', 'cnv_main', 'user', 'keep me', 1, 2);
+      INSERT INTO attachments (id, user_id, call_id, media_type, size, name, created_at)
+        VALUES ('att_1', 'usr_owner', 'call_1', 'image/png', 16, 'keep.png', 3);
+      INSERT INTO memories (user_id, scope, entry_key, bot_id, device_id, content, source, created_at, updated_at)
+        VALUES ('usr_owner', 'user', 'note:00000001', NULL, NULL, 'likes tea', 'user', 1, 2);`);
+    expect(schemaVersion(db)).toBe(65);
+    expect(migrate(db).applied).toEqual(
+      MIGRATIONS.filter((m) => m.version > 65).map((m) => m.version),
+    );
+    expectHealthy(db);
+    const fresh = freshDatabase();
+    expectHealthy(fresh);
+    expect(schemaDump(db)).toEqual(schemaDump(fresh));
+    fresh.close();
+    // Every seeded row is still there, carrying what later migrations did to it.
+    expect(
+      db.query("SELECT id, display_name, avatar FROM users ORDER BY id").all(),
+    ).toEqual([
+      { id: "usr_member", display_name: "Member", avatar: null },
+      { id: "usr_owner", display_name: "Owner", avatar: "preset:coder" },
+    ]);
+    expect(db.query("SELECT name FROM devices").get()).toEqual({
+      name: "Laptop",
+    });
+    expect(db.query("SELECT secret_ref FROM providers").get()).toEqual({
+      secret_ref: "vault:kept",
+    });
+    expect(
+      db.query("SELECT instructions, tools, brain, sandbox FROM bots").get(),
+    ).toEqual({
+      instructions: "Keep me",
+      // SV-02 (version 83) offers vault_list to every bot that doesn't have it yet.
+      tools: '["shell","vault_list"]',
+      // DF-32 (version 68): no model of its own, so a bare api brain.
+      brain: '{"kind":"api"}',
+      // NULL reads as sandboxed through the protocol default (SB-02); no migration
+      // after the seed touches the column.
+      sandbox: null,
+    });
+    expect(db.query("SELECT title, kind FROM conversations").get()).toEqual({
+      // OB-61 (version 89): the one live chat with that bot becomes the main chat.
+      title: "Kept title",
+      kind: "main",
+    });
+    expect(db.query("SELECT text FROM messages").get()).toEqual({
+      text: "keep me",
+    });
+    expect(
+      db.query("SELECT created_at, claimed_at FROM attachments").get(),
+    ).toEqual({
+      created_at: 3,
+      // OB-47 (version 84): every existing attachment was attached when created.
+      claimed_at: 3,
+    });
+    expect(db.query("SELECT content FROM memories").get()).toEqual({
+      content: "likes tea",
+    });
+  });
+
+  test("checkpoint B (v98): mcp_connectors rows seeded before the v99 OAuth rebuild survive it with their values and NULL OAuth state", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 98),
+    );
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled)
+      VALUES ('usr_owner', 'Owner', 'owner', 1, 0);
+      INSERT INTO mcp_connectors (id, user_id, catalogue_id, name, url, host, vault_ref, tools, tool_count, status, last_error, created_at, updated_at, last_used_at) VALUES
+        ('mc_bokydo', 'usr_owner', 'bokydo', 'BokyDo', 'https://mcp.example/bokydo', 'mcp.example', NULL, '["fetch"]', 1, 'connected', NULL, 1, 2, 3),
+        ('mc_custom', 'usr_owner', 'custom', 'Custom', 'https://mcp.example/c', 'mcp.example', 'vault:kept', '[]', 0, 'error', 'boom', 1, 2, NULL);
+      INSERT INTO mcp_connector_tool_risk (user_id, server_id, tool, risk, updated_at)
+        VALUES ('usr_owner', 'mc_custom', 'fetch', 'read', 5);`);
+    expect(schemaVersion(db)).toBe(98);
+    expect(migrate(db).applied).toEqual(
+      MIGRATIONS.filter((m) => m.version > 98).map((m) => m.version),
+    );
+    expectHealthy(db);
+    const fresh = freshDatabase();
+    expect(schemaDump(db)).toEqual(schemaDump(fresh));
+    fresh.close();
+    // The rebuild kept every column the connector had, and the OAuth half reads as
+    // "no grant" for a row that predates it (CN-01b's backfill is NULL, not a default).
+    expect(
+      db
+        .query(
+          `SELECT id, name, url, host, vault_ref, tools, tool_count, status,
+             last_error, created_at, updated_at, last_used_at,
+             oauth_ref, oauth_client_id, oauth_token_endpoint,
+             oauth_authorization_server, oauth_scopes, oauth_expires_at
+           FROM mcp_connectors ORDER BY id`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: "mc_bokydo",
+        name: "BokyDo",
+        url: "https://mcp.example/bokydo",
+        host: "mcp.example",
+        vault_ref: null,
+        tools: '["fetch"]',
+        tool_count: 1,
+        status: "connected",
+        last_error: null,
+        created_at: 1,
+        updated_at: 2,
+        last_used_at: 3,
+        oauth_ref: null,
+        oauth_client_id: null,
+        oauth_token_endpoint: null,
+        oauth_authorization_server: null,
+        oauth_scopes: null,
+        oauth_expires_at: null,
+      },
+      {
+        id: "mc_custom",
+        name: "Custom",
+        url: "https://mcp.example/c",
+        host: "mcp.example",
+        vault_ref: "vault:kept",
+        tools: "[]",
+        tool_count: 0,
+        status: "error",
+        last_error: "boom",
+        created_at: 1,
+        updated_at: 2,
+        last_used_at: null,
+        oauth_ref: null,
+        oauth_client_id: null,
+        oauth_token_endpoint: null,
+        oauth_authorization_server: null,
+        oauth_scopes: null,
+        oauth_expires_at: null,
+      },
+    ]);
+    // The risk table was never rebuilt, so its row is exactly as seeded.
+    expect(db.query("SELECT * FROM mcp_connector_tool_risk").all()).toEqual([
+      {
+        user_id: "usr_owner",
+        server_id: "mc_custom",
+        tool: "fetch",
+        risk: "read",
+        updated_at: 5,
+      },
+    ]);
+    expect(
+      db.query("SELECT COUNT(*) AS n FROM mcp_oauth_pending").get(),
+    ).toEqual({ n: 0 });
+  });
+});
+
+describe("RF-14: v100_hub_config_settings", () => {
+  test("upgrades cleanly from v99, enforces runtime-only CHECK + JSON constraints, and persists via hubConfigSettingsRepo", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 99),
+    );
+    expect(schemaVersion(db)).toBe(99);
+    expect(migrate(db).applied).toEqual([
+      100, 101, 102, 103, 104, 105, 106, 107,
+    ]);
+    expect(schemaVersion(db)).toBe(107);
+    expect(migrate(db).applied).toEqual([]);
+
+    const repo = hubConfigSettingsRepo(db, () => 1_700_000_000_000);
+    expect(repo.list()).toEqual([]);
+    expect(repo.all()).toEqual({});
+
+    const owner = newId("user");
+    repo.set("projectMaxWorkers", 4, owner, 100);
+    repo.set("memoryWriteApproval", true, owner, 200);
+    expect(repo.get("projectMaxWorkers")).toEqual({
+      key: "projectMaxWorkers",
+      value: 4,
+      updatedAt: 100,
+      updatedBy: owner,
+    });
+    expect(repo.all()).toEqual({
+      memoryWriteApproval: true,
+      projectMaxWorkers: 4,
+    });
+
+    // Update overwrites value, updatedAt, updatedBy in place.
+    repo.set("projectMaxWorkers", 6, owner, 300);
+    expect(repo.get("projectMaxWorkers")?.value).toBe(6);
+    expect(repo.get("projectMaxWorkers")?.updatedAt).toBe(300);
+    expect(repo.delete("projectMaxWorkers")).toBe(true);
+    expect(repo.get("projectMaxWorkers")).toBeNull();
+
+    // Direct SQLite tampering with Layer 1 bootstrap keys or invalid JSON fails closed.
+    for (const badKey of [
+      "token",
+      "BOKY_TOKEN",
+      "vaultKey",
+      "allowedOrigins",
+      "hindsightUrl",
+      "BOKY_HINDSIGHT_URL",
+      "webSearch",
+      "BOKY_WEB_SEARCH",
+      "host",
+      "dataDir",
+      "unknownKey",
+    ]) {
+      expect(() =>
+        db
+          .query(
+            "INSERT INTO hub_config_settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, ?)",
+          )
+          .run(badKey, '"tampered"', 1, owner),
+      ).toThrow();
+    }
+    expect(() =>
+      db
+        .query(
+          "INSERT INTO hub_config_settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, ?)",
+        )
+        .run("logLevel", "not-json{", 1, owner),
+    ).toThrow();
+  });
+});
+
+describe("v101_approval_brain", () => {
+  test("upgrades cleanly from v100, enforces singleton + JSON constraints, and persists via runtimeSettingsRepo", () => {
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 100),
+    );
+    expect(schemaVersion(db)).toBe(100);
+    expect(migrate(db).applied).toEqual([101, 102, 103, 104, 105, 106, 107]);
+    expect(schemaVersion(db)).toBe(107);
+    expect(migrate(db).applied).toEqual([]);
+
+    const settings = runtimeSettingsRepo(db);
+    expect(settings.approvalBrainRef()).toBeNull();
+
+    settings.setApprovalBrain({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+      model: "sonnet",
+    });
+    expect(settings.approvalBrainRef()).toEqual({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+      model: "sonnet",
+    });
+
+    settings.setApprovalBrain(null);
+    expect(settings.approvalBrainRef()).toBeNull();
+
+    // Singleton and JSON constraints fail closed on direct SQLite writes.
+    expect(() =>
+      db
+        .query("INSERT INTO approval_brain (singleton, brain) VALUES (2, '{}')")
+        .run(),
+    ).toThrow();
+    expect(() =>
+      db
+        .query(
+          "INSERT INTO approval_brain (singleton, brain) VALUES (1, 'not-json{')",
+        )
+        .run(),
+    ).toThrow();
+  });
+});
+
+describe("v102_drop_default_brain (OB-89)", () => {
+  const PRV = "prv_p6egyxc9yz9q85d0xharde65pm";
+  const GONE = "prv_0000000000000000000000gone";
+  /** A version-101 Hub: an owner, a provider, and bots with and without a brain of their own. */
+  const seed = (dflt: string | null) => {
+    migrate(db, BEFORE_V102);
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);
+      INSERT INTO providers (id, user_id, kind, name, auth, models, enabled, created_at)
+        VALUES ('${PRV}', 'u', 'openai-compatible', 'DeepSeek', 'none', '["deepseek-chat"]', 1, 1);
+      INSERT INTO model_presets (id, user_id, scope, name, provider_id, model, created_at)
+        VALUES ('mpr_p6egyxc9yz9q85d0xharde65pm', 'u', 'hub', 'Fast', '${PRV}', 'deepseek-chat', 1);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, brain)
+        VALUES ('b_bare', 'u', 'Bare', 'preset:default', '', '[]', '[]', '"all"', 'personal', 1, 1, '{"kind":"api"}'),
+               ('b_null', 'u', 'Null', 'preset:default', '', '[]', '[]', '"all"', 'personal', 1, 1, NULL),
+               ('b_harness', 'u', 'Coder', 'preset:coder', '', '[]', '[]', '"all"', 'personal', 1, 1, '{"kind":"harness","runtimeId":"codex","accountId":"work"}');
+      INSERT INTO bots (id, user_id, name, avatar, instructions, model, tools, skills, allowed_devices, visibility, created_at, updated_at, brain, reasoning_effort)
+        VALUES ('b_model', 'u', 'Writer', 'preset:writer', '', '{"providerId":"${PRV}","model":"deepseek-chat"}', '[]', '[]', '"all"', 'personal', 1, 1, '{"kind":"api","providerId":"${PRV}","model":"deepseek-chat"}', 'low'),
+               ('b_effort', 'u', 'Effort', 'preset:default', '', NULL, '[]', '[]', '"all"', 'personal', 1, 1, '{"kind":"api"}', 'low');
+      INSERT INTO bots (id, user_id, name, avatar, instructions, model_preset_id, tools, skills, allowed_devices, visibility, created_at, updated_at, brain)
+        VALUES ('b_preset', 'u', 'Preset', 'preset:default', '', 'mpr_p6egyxc9yz9q85d0xharde65pm', '[]', '[]', '"all"', 'personal', 1, 1, '{"kind":"api"}');`);
+    if (dflt !== null)
+      db.query(
+        "INSERT INTO default_brain (singleton, brain) VALUES (1, ?)",
+      ).run(dflt);
+  };
+  const rows = () =>
+    Object.fromEntries(
+      db
+        .query<
+          {
+            id: string;
+            brain: string | null;
+            model: string | null;
+            model_preset_id: string | null;
+            reasoning_effort: string | null;
+          },
+          []
+        >(
+          "SELECT id, brain, model, model_preset_id, reasoning_effort FROM bots ORDER BY id",
+        )
+        .all()
+        .map((r) => [
+          r.id,
+          {
+            brain: r.brain === null ? null : JSON.parse(r.brain),
+            model: r.model === null ? null : JSON.parse(r.model),
+            preset: r.model_preset_id,
+            effort: r.reasoning_effort,
+          },
+        ]),
+    );
+  const own = ["b_harness", "b_model", "b_preset"] as const;
+  const tableGone = () =>
+    expect(
+      db
+        .query(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'default_brain'",
+        )
+        .all(),
+    ).toEqual([]);
+
+  test("is the next migration, in its own file", () => {
+    expect(MIGRATIONS.find((m) => m.version === 102)?.name).toBe(
+      "drop_default_brain",
+    );
+  });
+
+  test("a harness default becomes the brain of every bot with nothing of its own, leaves every bot with its own brain, model or preset untouched, and the table goes", () => {
+    const harness = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+      model: "opus",
+      reasoning: "high",
+    };
+    seed(JSON.stringify(harness));
+    const before = rows();
+    expect(migrate(db).applied).toEqual([102, 103, 104, 105, 106, 107]);
+    const after = rows();
+    for (const id of ["b_bare", "b_null", "b_effort"])
+      expect(after[id]?.brain).toEqual(harness);
+    expect(after.b_bare?.model).toBeNull();
+    // A bot's own effort column is kept as it was; the harness brain carries its own.
+    expect(after.b_effort?.effort).toBe("low");
+    for (const id of own) expect(after[id]).toEqual(before[id]);
+    tableGone();
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(migrate(db).applied).toEqual([]);
+  });
+
+  test("an API default becomes each brainless bot's model and API brain, with the default's effort only where the bot had none", () => {
+    seed(
+      JSON.stringify({
+        kind: "api",
+        providerId: PRV,
+        model: "deepseek-chat",
+        reasoning: "high",
+      }),
+    );
+    const before = rows();
+    migrate(db);
+    const after = rows();
+    const model = { providerId: PRV, model: "deepseek-chat" };
+    for (const id of ["b_bare", "b_null"])
+      expect(after[id]).toEqual({
+        brain: { kind: "api", ...model, reasoning: "high" },
+        model,
+        preset: null,
+        effort: "high",
+      });
+    expect(after.b_effort).toEqual({
+      brain: { kind: "api", ...model, reasoning: "low" },
+      model,
+      preset: null,
+      effort: "low",
+    });
+    for (const id of own) expect(after[id]).toEqual(before[id]);
+    tableGone();
+  });
+
+  test("with no default, no bot changes and the table still goes", () => {
+    seed(null);
+    const before = rows();
+    migrate(db);
+    expect(rows()).toEqual(before);
+    tableGone();
+  });
+
+  test("an API default whose provider the owner turned off before upgrading writes nothing", () => {
+    seed(
+      JSON.stringify({ kind: "api", providerId: PRV, model: "deepseek-chat" }),
+    );
+    db.exec(`UPDATE providers SET enabled = 0 WHERE id = '${PRV}'`);
+    const before = rows();
+    migrate(db);
+    expect(rows()).toEqual(before);
+    tableGone();
+  });
+
+  test("an API default goes only to bots whose owner owns its provider, never to another user's brainless bot", () => {
+    const model = { providerId: PRV, model: "deepseek-chat" };
+    seed(JSON.stringify({ kind: "api", ...model }));
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('m', 'Member', 'member', 1, 0);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, brain)
+        VALUES ('b_member', 'm', 'Mine', 'preset:default', '', '[]', '[]', '"all"', 'personal', 1, 1, NULL);`);
+    migrate(db);
+    const after = rows();
+    expect(after.b_bare?.model).toEqual(model);
+    expect(after.b_member).toEqual({
+      brain: null,
+      model: null,
+      preset: null,
+      effort: null,
+    });
+    tableGone();
+  });
+
+  for (const [what, accountId, row, copied] of [
+    ["an account with no row", "gone", false, false],
+    ["an account with its row", "work", true, true],
+    ["the special pool account, with no row", "pool", false, true],
+    ["the special default account, with no row", "default", false, true],
+  ] as const)
+    test(`a harness default on ${what} ${copied ? "is" : "is not"} copied to brainless bots`, () => {
+      const harness = { kind: "harness", runtimeId: "codex", accountId };
+      seed(JSON.stringify(harness));
+      if (row)
+        db.exec(
+          `INSERT INTO runtime_accounts (runtime_id, id, created_at) VALUES ('codex', '${accountId}', 1)`,
+        );
+      const before = rows();
+      migrate(db);
+      const after = rows();
+      for (const id of ["b_bare", "b_null", "b_effort"])
+        expect(after[id]).toEqual(
+          copied
+            ? ({ ...before[id], brain: harness } as (typeof before)[string])
+            : before[id],
+        );
+      for (const id of own) expect(after[id]).toEqual(before[id]);
+      tableGone();
+    });
+
+  test("an API default whose provider row is gone writes nothing", () => {
+    seed(
+      JSON.stringify({ kind: "api", providerId: GONE, model: "deepseek-chat" }),
+    );
+    const before = rows();
+    migrate(db);
+    expect(rows()).toEqual(before);
+    tableGone();
+  });
+});
+
+describe("v103_secret_delivery (OB-92)", () => {
+  test("adds a nullable delivery column that takes only the four delivery states", () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    const cols = db
+      .query<{ name: string; notnull: number }, []>(
+        "PRAGMA table_info(secret_requests)",
+      )
+      .all();
+    expect(cols.find((c) => c.name === "delivery")).toMatchObject({
+      notnull: 0,
+    });
+    const sql = db
+      .query<{ sql: string }, []>(
+        "SELECT sql FROM sqlite_master WHERE name = 'secret_requests'",
+      )
+      .get()?.sql;
+    expect(sql).toContain("'submitting', 'entered', 'not_entered', 'unknown'");
+  });
+});
+
+describe("v104_drop_model_trust (OB-96)", () => {
+  test("drops the trusted-model list and clears every bot's untrusted-model tick, leaving the bot", () => {
+    const db = new Database(":memory:");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 104),
+    );
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);
+      INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, untrusted_model_ack)
+        VALUES ('b', 'u', 'SysAdmin', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 1, 2, 'x:free');`);
+    expect(migrate(db).applied).toEqual([104, 105, 106, 107]);
+    expect(
+      db
+        .query<{ n: number }, []>(
+          "SELECT count(*) AS n FROM sqlite_master WHERE name = 'model_trust'",
+        )
+        .get()?.n,
+    ).toBe(0);
+    expect(
+      db
+        .query<{ name: string; ack: string | null }, []>(
+          "SELECT name, untrusted_model_ack AS ack FROM bots WHERE id = 'b'",
+        )
+        .get(),
+    ).toEqual({ name: "SysAdmin", ack: null });
+    expect(migrate(db).applied).toEqual([]);
+  });
+});
+
+describe("v105_wiki_delete_tool (OB-97)", () => {
+  test("gives wiki_delete to every bot that can write the wiki, once, and to no other bot", () => {
+    const db = new Database(":memory:");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 105),
+    );
+    db.exec(
+      `INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);`,
+    );
+    const insert = db.query(
+      `INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+        VALUES (?, 'u', ?, 'preset:boss', '', ?, '[]', '"all"', 'personal', 1, 2)`,
+    );
+    insert.run("b_wiki", "Wiki", '["wiki_read","wiki_write"]');
+    insert.run("b_has", "Has", '["wiki_write","wiki_delete"]');
+    insert.run("b_none", "None", '["wiki_read","shell"]');
+    expect(migrate(db).applied).toEqual([105, 106, 107]);
+    const tools = (id: string) =>
+      JSON.parse(
+        db
+          .query<{ tools: string }, [string]>(
+            "SELECT tools FROM bots WHERE id = ?",
+          )
+          .get(id)?.tools ?? "null",
+      );
+    expect(tools("b_wiki")).toEqual(["wiki_read", "wiki_write", "wiki_delete"]);
+    expect(tools("b_has")).toEqual(["wiki_write", "wiki_delete"]);
+    expect(tools("b_none")).toEqual(["wiki_read", "shell"]);
+    expect(migrate(db).applied).toEqual([]);
+  });
+});
+
+describe("v106_runtime_antigravity (OB-99)", () => {
+  test("lets Antigravity hold a settings row and an account, keeps every existing row, and still refuses an unknown runtime", () => {
+    const db = new Database(":memory:");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 106),
+    );
+    db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('codex', 1);
+      INSERT INTO runtime_accounts (id, runtime_id, label, email, created_at) VALUES ('default', 'codex', 'Mine', 'a@b.c', 7);`);
+    expect(() =>
+      db.exec(
+        "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('antigravity', 1)",
+      ),
+    ).toThrow();
+    expect(migrate(db).applied).toEqual([106, 107]);
+    db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('antigravity', 1);
+      INSERT INTO runtime_accounts (id, runtime_id, label, created_at) VALUES ('default', 'antigravity', '', 8);`);
+    expect(
+      db
+        .query<{ id: string; enabled: number }, []>(
+          "SELECT runtime_id AS id, enabled FROM runtime_settings ORDER BY runtime_id",
+        )
+        .all(),
+    ).toEqual([
+      { id: "antigravity", enabled: 1 },
+      { id: "codex", enabled: 1 },
+    ]);
+    expect(
+      db
+        .query<{ label: string; email: string | null }, []>(
+          "SELECT label, email FROM runtime_accounts WHERE runtime_id = 'codex'",
+        )
+        .get(),
+    ).toEqual({ label: "Mine", email: "a@b.c" });
+    expect(() =>
+      db.exec(
+        "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('gemini', 1)",
+      ),
+    ).toThrow();
+    expect(migrate(db).applied).toEqual([]);
+  });
+});
+
+describe("v107_vault_sudo (SV-12)", () => {
+  test("lets the Vault hold a sudo item, keeps every existing item and index, and still refuses an unknown type", () => {
+    const db = new Database(":memory:");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version < 107),
+    );
+    db.exec(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_0123456789abcdefghjkmnpqrs', 'Ann', 'owner', 1, 0)",
+    );
+    const row = (id: string, type: string) =>
+      `INSERT INTO vault_items (id, user_id, type, name, fields, bots, status, source, bot_id, has_username, has_password, has_totp, has_note, rp_id, brand, last4, expires_at, created_at, updated_at, last_used_at) VALUES ('${id}', 'usr_0123456789abcdefghjkmnpqrs', '${type}', 'n', '{}', '"all"', 'active', 'settings', NULL, 0, 1, 0, 0, NULL, 'visa', '4242', 99, 2, 3, 4)`;
+    db.exec(row("vlt_0000000000000000000000000a", "card"));
+    expect(() =>
+      db.exec(row("vlt_0000000000000000000000000b", "sudo")),
+    ).toThrow();
+    const before = db.query("SELECT * FROM vault_items").all();
+    expect(migrate(db).applied).toEqual([107]);
+    expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
+    db.exec(row("vlt_0000000000000000000000000b", "sudo"));
+    expect(() =>
+      db.exec(row("vlt_0000000000000000000000000c", "ssh")),
+    ).toThrow();
+    expect(
+      db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'vault_items' AND name LIKE 'idx_%' ORDER BY name",
+        )
+        .all()
+        .map((r) => r.name),
+    ).toEqual(["idx_vault_items_expires", "idx_vault_items_user"]);
+  });
+});

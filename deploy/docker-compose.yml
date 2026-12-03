@@ -1,0 +1,161 @@
+# The Hub, one command (D-02). Run it from this directory:
+#
+#   docker compose up -d
+#   docker compose logs hub          # the generated bootstrap token is printed once, here
+#
+# then open the address in `BOKY_ALLOWED_ORIGINS` with the token in the **fragment**:
+#
+#   http://localhost:8080/#token=<token>
+#
+# A fragment is never sent to a server, which is why the token goes there and never in a query
+# string (docs/security/decisions.md).
+#
+# ── Exposure ─────────────────────────────────────────────────────────────────────
+# This file publishes the Hub on **127.0.0.1 only**. It is reachable from this host and from
+# nothing else on the network, which is the secure default (INV-09) and the reason the Hub is
+# told `BOKY_TLS_TERMINATED_UPSTREAM=1`: the published port is not on the network, so there is
+# no plaintext traffic for TLS to protect yet. The container itself must listen on 0.0.0.0 for
+# the published port to reach it at all — the *host* boundary is the line in `ports`.
+#
+# To reach the Hub from other machines, put a tunnel or a TLS proxy in front of it (Tailscale,
+# Cloudflare Tunnel or Caddy; D-10) and set BOKY_ALLOWED_ORIGINS to the origin that browser
+# will use. Never publish 0.0.0.0 without TLS in front: that would carry the bootstrap token in
+# the clear.
+services:
+  hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: bokybot/hub:dev
+    restart: unless-stopped
+    ports:
+      # host:container — loopback on the host, whatever the container binds. Change the host
+      # port with BOKY_HOST_PORT if 8080 is taken; the allowed origins below follow it.
+      - "127.0.0.1:${BOKY_HOST_PORT:-8080}:8080"
+    environment:
+      # Inside the container, listen on every interface so the published port can reach it.
+      BOKY_HOST: 0.0.0.0
+      # "I know this port is not on the network": see the exposure note above.
+      BOKY_TLS_TERMINATED_UPSTREAM: "1"
+      # Behind Caddy, a Cloudflare Tunnel or Tailscale Serve (D-10), every request comes from
+      # the proxy: 1 makes the Hub count the client's address from X-Forwarded-For instead, so
+      # one stranger can't lock everyone out of claim, sign-in and pairing. install.sh sets it
+      # for those; leave it 0 when nothing sits in front, or anyone could pick their address.
+      BOKY_TRUSTED_PROXY_HOPS: ${BOKY_TRUSTED_PROXY_HOPS:-0}
+      # The only origins a browser may open a WebSocket from. The Hub refuses every other one,
+      # so a tunnel or proxy needs its origin added here.
+      BOKY_ALLOWED_ORIGINS: ${BOKY_ALLOWED_ORIGINS:-http://localhost:${BOKY_HOST_PORT:-8080},http://127.0.0.1:${BOKY_HOST_PORT:-8080}}
+      # Put BOKY_TOKEN in a .env file beside this one to keep the same token across restarts.
+      # Without it the Hub generates a random token per start and prints it once to the log, so
+      # every paired node and browser session would need re-authenticating after a restart —
+      # including the automatic restarts `restart: unless-stopped` causes. Set it once, at the
+      # first start, before pairing anything.
+      BOKY_TOKEN: ${BOKY_TOKEN:-}
+      BOKY_LOG_LEVEL: ${BOKY_LOG_LEVEL:-info}
+      # Long-term recall (M-04): the Hindsight service below. Off until you turn it on; see
+      # the note on that service.
+      BOKY_MEMORY_PROVIDER: ${BOKY_MEMORY_PROVIDER:-none}
+      BOKY_HINDSIGHT_URL: http://hindsight:8888
+      BOKY_HINDSIGHT_API_KEY: ${HINDSIGHT_API_KEY:-}
+      # M-06: Hindsight's own extraction LLM (the bot's model is separate). Read here too, so
+      # the Hub validates the operator's choice and logs which model sees retained text; the
+      # Hindsight service below gets the same values. Any model is accepted.
+      #
+      # Passed empty when unset: the Hub's config schema supplies the default
+      # (`openai` / `gpt-5-mini`) and discloses the effective value. The Hindsight service
+      # below spells that same default out inline (`:-openai` / `:-gpt-5-mini`), because only
+      # the Hub has a config schema. Keep the two in step if the default ever moves.
+      HINDSIGHT_LLM_PROVIDER: ${HINDSIGHT_LLM_PROVIDER:-}
+      HINDSIGHT_LLM_MODEL: ${HINDSIGHT_LLM_MODEL:-}
+      # web_search (H-22): brave, tavily or searxng, set in the same .env. Off by default.
+      BOKY_WEB_SEARCH: ${BOKY_WEB_SEARCH:-none}
+      BOKY_WEB_SEARCH_URL: ${BOKY_WEB_SEARCH_URL:-}
+      BOKY_WEB_SEARCH_API_KEY: ${BOKY_WEB_SEARCH_API_KEY:-}
+      # Do NOT set BOKY_PORT here. The Hub always listens on 8080 *inside* the container: the
+      # port mapping above and the image's health check both assume it. To move the Hub on the
+      # host, set BOKY_HOST_PORT; a BOKY_PORT here would leave the published port dead while the
+      # container reported healthy.
+    volumes:
+      # The database, and later the event log and the vault. Back this up.
+      #
+      # A *named* volume inherits the image's ownership (uid 1000, `bun`), which is why this
+      # works with no setup. A bind mount does not: `./data:/data` keeps the host directory's
+      # owner, the container runs as uid 1000, and every write fails — the Hub still starts and
+      # reports healthy, so the failure only shows up on the first write. For a bind mount,
+      # chown it first (`sudo chown -R 1000:1000 ./data`), or add `user: "1000:1000"` here, and
+      # `:Z` on the mount if SELinux is enforcing.
+      - hub-data:/data
+    # H-46: lets a provider on this machine (Ollama) be reached as host.docker.internal. The
+    # Hub still refuses a private address unless the user confirms it (allowPrivateHost).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      # The image already runs as a non-root user; this closes the ways back up.
+      - no-new-privileges:true
+    # SEC-26 (T8.05, T4.04): the rest of the container hardening.
+    # A read-only root filesystem, so a compromised Hub cannot rewrite its own image or drop a
+    # payload on the host-writable layer. Everything the Hub writes lives in the /data volume;
+    # the two tmpfs mounts are the only writable places outside it (Bun's runtime and the voice
+    # tool both use /tmp; a scratch home keeps a stray write from failing under read-only).
+    # Both are size-capped: an unbounded tmpfs is host RAM, and a runaway write would exhaust
+    # the machine rather than fail in the container.
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+      - /home/bun:size=16m,uid=1000,gid=1000,mode=0700
+    # Dropped capabilities: the Hub binds a high port as an unprivileged user and needs none,
+    # so drop them all and let `no-new-privileges` stop anything regaining one. Nothing here
+    # mounts the Docker socket, and nothing should — a Hub that can talk to the Docker socket
+    # can own its host (INV-25, T8.05).
+    cap_drop:
+      - ALL
+
+  # Long-term memory (M-04, decided by Sarel 2026-10-09): Hindsight, open source (MIT), by
+  # Vectorize. The Hub keeps one memory bank per user in it and searches it with the
+  # `memory_search` tool; each finished conversation turn is sent here after the answer.
+  #
+  # It needs an LLM of its own to extract facts, so it is off until you give it one. Put
+  # these in the same .env as BOKY_TOKEN, then `docker compose --profile memory up -d`:
+  #   BOKY_MEMORY_PROVIDER=hindsight
+  #   HINDSIGHT_API_KEY        a long random string (`openssl rand -hex 32`): the Hub sends it,
+  #                            Hindsight checks it. Required: see below.
+  #   HINDSIGHT_LLM_PROVIDER   openai, anthropic, gemini, groq, deepseek, … (Hindsight's list;
+  #                            a local Ollama too, if Hindsight supports it)
+  #   HINDSIGHT_LLM_API_KEY    that provider's key (Hindsight may refuse to start without one)
+  #   HINDSIGHT_LLM_MODEL      any model; a small, cheap non-reasoning one is recommended
+  #                            (the default is gpt-5-mini, which the Hub flags as reasoning)
+  #
+  # The LLM above is Hindsight's own, not the bot's (a second egress independent of the
+  # bot's model — M-06). See the 2026-10-09 row in docs/security/decisions.md.
+  #
+  # No `ports`: nothing off this machine reaches it. That is not enough on its own, because
+  # the host (and anything a node runs on it) can reach a container's bridge address. It is
+  # configured to check an API key (`ApiKeyTenantExtension`); whether it refuses an empty key
+  # is on the real-Hindsight checklist (M-04). The Hub refuses a Hindsight beyond loopback
+  # without one. Its own UI (9999) is not published; publish it on 127.0.0.1 if you want to
+  # browse the banks.
+  hindsight:
+    profiles: [memory]
+    # Pinned by digest (0.10.3): memory is user data, and an upgrade should be a choice.
+    image: ghcr.io/vectorize-io/hindsight:0.10.3@sha256:b5da1a9aece1f53a15f12821fb1470f358ed6c74dfaa0c4b1a39c3f3ae93e002
+    restart: unless-stopped
+    environment:
+      HINDSIGHT_API_TENANT_EXTENSION: hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension
+      HINDSIGHT_API_TENANT_API_KEY: ${HINDSIGHT_API_KEY:-}
+      HINDSIGHT_API_LLM_PROVIDER: ${HINDSIGHT_LLM_PROVIDER:-openai}
+      HINDSIGHT_API_LLM_API_KEY: ${HINDSIGHT_LLM_API_KEY:-}
+      HINDSIGHT_API_LLM_MODEL: ${HINDSIGHT_LLM_MODEL:-gpt-5-mini}
+    volumes:
+      # Its embedded PostgreSQL: every user's memories. Back this up with hub-data.
+      - hindsight-data:/home/hindsight/.pg0
+    # SEC-26: its image runs as the unprivileged `hindsight` user, which needs no capabilities.
+    # Its root filesystem stays writable: it downloads models at run time (the image's
+    # HF_HUB_* settings), and it has not been tried read-only.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  hub-data:
+  hindsight-data:

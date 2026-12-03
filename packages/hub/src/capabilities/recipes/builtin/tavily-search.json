@@ -1,0 +1,24 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "Tavily web search",
+  "service": "tavily",
+  "slot": "web_search",
+  "hosts": ["api.tavily.com"],
+  "auth": { "kind": "bearer" },
+  "models": { "default": "default", "static": ["default"] },
+  "request": {
+    "method": "POST",
+    "path": "/search",
+    "encoding": "json",
+    "body": { "query": "{{query}}", "max_results": 5 }
+  },
+  "response": {
+    "results": {
+      "from": "$.results[*]",
+      "title": "$.title",
+      "url": "$.url",
+      "snippet": "$.content"
+    },
+    "error": "$.detail.error"
+  }
+}

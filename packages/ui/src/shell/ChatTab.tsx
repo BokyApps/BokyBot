@@ -1,0 +1,1058 @@
+import {
+  needsUserConfirmation,
+  type ScreenSessionGrant,
+} from "@bokybot/client";
+import {
+  useActiveRun,
+  useConnection,
+  useConnectionState,
+  useConversation,
+  useConversationApprovals,
+  useConversationBrowserHelps,
+  useConversationProjectProposals,
+  useConversationQuarantines,
+  useConversationScreenSessions,
+  useConversationSecretRequests,
+  useConversations,
+  useDevices,
+  useHubClient,
+  useHubSelector,
+  useMessages,
+  useRun,
+  useTrace,
+  useWaitingApprovals,
+} from "@bokybot/client/react";
+import {
+  type Approval,
+  type ApprovalScope,
+  type Attachment,
+  type Bot,
+  type BrowserHelp,
+  type Conversation,
+  type ConversationId,
+  type DeviceId,
+  type EmbedXPostResult,
+  ErrorCode,
+  type ProviderView,
+  RunId,
+  type SecretRequest,
+} from "@bokybot/protocol";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { scheduleBotsToNative } from "../android/android-bots.ts";
+import { useAndroidBridge } from "../android/android-bridge.ts";
+import type { PendingChatShare } from "../android/android-share.ts";
+import {
+  BOSS_CHAT_REQUESTED,
+  takeBossChatRequest,
+} from "../bots/boss-chat-request.ts";
+import { userAvatar } from "../bots/pixel-avatar.ts";
+import {
+  ApprovalCard,
+  approvalRespondParams,
+  decisionErrorText,
+  REAUTH_UNAVAILABLE,
+} from "../chat/ApprovalCard";
+import {
+  CONFIRM_CANCELLED,
+  CONFIRM_UNAVAILABLE,
+  DESTRUCTIVE_REASON,
+  useApprovalConfirm,
+} from "../chat/approval-confirm.ts";
+import { useChatVoice } from "../chat/ChatVoice.tsx";
+import { ChatView, type ComposerSeed, failedSinceSuccess } from "../chat/index";
+import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
+import { CONNECTION_NOTE } from "../devices/DevicesView";
+import { screenSessionKey } from "../devices/ScreenSessionNotice.tsx";
+import {
+  type ProjectOfferStatus,
+  type ProjectOfferView,
+  startProjectErrorText,
+} from "../projects/StartProjectCard.tsx";
+import {
+  KEEP_REAUTH_REASON,
+  useQuarantineActions,
+} from "../quarantine/QuarantinePanel.tsx";
+import { Reauth } from "../settings/AccountPanel";
+import { useFeature } from "../shared/features.tsx";
+import { readSeenRuns, writeSeenRuns } from "../shared/seen-runs.ts";
+import {
+  type SecretAnswer,
+  secretAnswerText,
+  secretErrorText,
+} from "../vault/SecretCard.tsx";
+import { conversationActivity } from "./activity.ts";
+import { useDesktopHandoffs } from "./desktop-handoff.ts";
+import { BarFooter } from "./NavBar";
+import { useNav } from "./nav-history.ts";
+import type { Tab } from "./tabs";
+import type { OpenRequest, ShellAuth } from "./types.ts";
+
+/** What a failed stop says (U-30): the Hub's own error text may quote the run. */
+const STOP_FAILED = "Could not stop the run. It may have already finished.";
+
+const NO_PROPOSALS: ReturnType<typeof useConversationProjectProposals> = [];
+
+/**
+ * The chat container: reads conversations, messages and the connection from the client SDK, and
+ * sends through `chatSend`. OB-81: the open conversation and the picked bot live in the nav
+ * state (`useNav`), so Back and Forward restore a chat without a second copy of the truth.
+ */
+export function ChatTab({
+  initialTraceRunId,
+  initialBots,
+  initialProviders,
+  initialComposer,
+  initialTopicForm,
+  initialBotsWidth,
+  initialXPosts,
+  xPostImage,
+  auth,
+  clock,
+  activeTab,
+  openRequest,
+  share,
+  onShareApplied,
+  onBossDraft,
+  pane,
+  onClosePane,
+  onOpenSettings,
+  onOpenRoutines,
+  onOpenProjects,
+  onOpenWiki,
+  onOpenProject,
+}: {
+  initialTraceRunId: string | undefined;
+  initialBots: readonly Bot[] | undefined;
+  initialProviders: readonly ProviderView[] | undefined;
+  initialComposer: ComposerSeed | undefined;
+  initialTopicForm: boolean | undefined;
+  initialBotsWidth: number | undefined;
+  initialXPosts?: Readonly<Record<string, EmbedXPostResult>> | undefined;
+  xPostImage?: ((attachment: Attachment) => string) | undefined;
+  auth: ShellAuth;
+  clock: (() => number) | undefined;
+  /** OB-44: the screen the bar is beside (Settings, Routines, Projects, Wiki, Chats). */
+  activeTab: Tab;
+  /** AA-02: a conversation or bot to open, from native or a deep link. */
+  openRequest?: OpenRequest | undefined;
+  /** AA-02: a share waiting for a chat. */
+  share?: PendingChatShare | undefined;
+  onShareApplied?: ((nonce: number) => void) | undefined;
+  /** OB-78d: a message for Boss, prefilled into the primary bot's main chat. */
+  onBossDraft?: ((text: string) => void) | undefined;
+  /** A screen shown where the conversation normally is (OB-44). */
+  pane?: ReactNode | undefined;
+  /** The pane's phone back button: the chat list. */
+  onClosePane?: (() => void) | undefined;
+  onOpenSettings: () => void;
+  onOpenRoutines: () => void;
+  onOpenProjects: () => void;
+  /** OB-55: the wiki, which every signed-in person has. */
+  onOpenWiki: () => void;
+  /** Opens a project's screen (U-34) once the Start project card made one (U-36). */
+  onOpenProject: (projectId: string) => void;
+}) {
+  const client = useHubClient();
+  const nav = useNav();
+  const currentUser = useConnection().user;
+  const me = currentUser?.id;
+  // OB-80: one stable embeds object for every bot message's cards.
+  const xPostEmbeds = useMemo(
+    () => ({
+      ...(initialXPosts === undefined ? {} : { initial: initialXPosts }),
+      ...(xPostImage === undefined ? {} : { srcFor: xPostImage }),
+      load: (url: string) => client.embedXPost(url),
+    }),
+    [client, initialXPosts, xPostImage],
+  );
+  // OB-44: the bar's footer is the owner's usage, then Settings, then the areas that keep a
+  // screen of their own: Wiki for everyone, and Routines and Projects while their switches are
+  // on.
+  const isOwner = currentUser?.role === "owner";
+  const routinesOn = useFeature("routines");
+  const projectsOn = useFeature("projects");
+  // OB-66: a deleted bot and its chats are gone, and an expired topic is deleted, so the
+  // live set is everything the sidebar can show. Card-run conversations are archived and
+  // never chats.
+  const conversations = useConversations();
+  const [bots, setBots] = useState<readonly Bot[]>(initialBots ?? []);
+  const [botsLoaded, setBotsLoaded] = useState(initialBots !== undefined);
+  /**
+   * OB-81: the open chat comes from the address bar's state. A bot pick is the bot's main
+   * chat when it has one (`#chats&bot=…` is that screen), and a draft waiting for its first
+   * message when it does not — exactly what picking the row did before, now restorable.
+   */
+  const navBot = nav?.state.botId as Bot["id"] | undefined;
+  const mainOfNavBot = navBot
+    ? conversations.find(
+        (c) =>
+          c.botId === navBot && c.kind === "main" && c.archivedAt === undefined,
+      )
+    : undefined;
+  const openId =
+    (nav?.state.conversationId as ConversationId | undefined) ??
+    mainOfNavBot?.id;
+  const picked =
+    navBot !== undefined && mainOfNavBot === undefined ? navBot : undefined;
+  const [traceRunId, setTraceRunId] = useState(initialTraceRunId);
+  const selected = useConversation(openId);
+  const messages = useMessages(selected?.id);
+  const activeRun = useActiveRun(selected?.id);
+  // F1: failed runs say why, live and after a reload (the store caches runs too).
+  const runIds = useHubSelector((s) =>
+    selected ? s.runIds[selected.id] : undefined,
+  );
+  const runs = useHubSelector((s) => s.runs);
+  const failedRuns = useMemo(
+    () => failedSinceSuccess((runIds ?? []).map((id) => runs[id])),
+    [runIds, runs],
+  );
+  const lastId = runIds?.at(-1);
+  const lastRun = lastId === undefined ? undefined : runs[lastId];
+  const allDevices = useDevices();
+  const devices = useFeature("devices") ? allDevices : [];
+  const traceRun = useRun(traceRunId);
+  const traceSteps = useTrace(traceRunId);
+  // Every run's steps, so each reply can show the devices it touched (U-15).
+  const stepsByRun = useHubSelector((s) => s.steps);
+  const connection = useConnectionState();
+  // The conversation's approvals (U-14): pending cards ask in the chat, decided ones
+  // show their outcome in the trace (OB-24). An approval only reaches this connection if this user decides it
+  // (H-13), so nothing about the decider rule can be fixed up here.
+  const approvals = useConversationApprovals(selected?.id);
+  // The approvals this user must decide that are in no conversation of theirs (U-14,
+  // OQ-01): a call on a device shared with the run's user is decided by the device's
+  // owner, whose chat never shows the sharee's conversation. Without a surface for them
+  // the ask sits unseen and expires to deny.
+  const waiting = useWaitingApprovals();
+  // RA-25: the open conversation's live screen-control grants, with the time left and Stop.
+  const screenSessions = useConversationScreenSessions(selected?.id);
+  // RD-01: the bot's browser pages waiting for this owner. Take over opens the live view;
+  // the help ends when the person presses Done or Cancel, or its ten minutes run out.
+  const browserHelps = useConversationBrowserHelps(selected?.id);
+  const [takeover, setTakeover] = useState<BrowserHelp>();
+  const closeTakeover = useCallback(() => setTakeover(undefined), []);
+  // A help that ended elsewhere (another tab drove it, or its time ran out) closes here.
+  useEffect(() => {
+    if (takeover === undefined) return;
+    if (browserHelps.some((help) => help.id === takeover.id)) return;
+    setTakeover(undefined);
+  }, [browserHelps, takeover]);
+  // RD-05: the desktop boxes waiting for this owner. Open desktop opens the box in its
+  // own tab through the same cookie flow Devices uses; Done, or the person closing that
+  // tab, hands control back and the bot carries on. The watcher that notices the tab
+  // closing is deliberately not scoped to the open chat (see desktop-handoff.ts).
+  const desktopHandoffs = useDesktopHandoffs(client, selected?.id);
+  const [busyScreenSessionKey, setBusyScreenSessionKey] = useState<string>();
+  const [screenSessionError, setScreenSessionError] = useState<
+    { key: string; message: string } | undefined
+  >();
+  const [busyApprovalId, setBusyApprovalId] = useState<Approval["id"]>();
+  const [approvalError, setApprovalError] = useState<
+    { id: Approval["id"]; message: string } | undefined
+  >();
+  // "Always for this device" changes a device's policy, so the Hub asks for a recent
+  // sign-in first (STEP_UP_WHEN, H-13): the confirmed decision retries once.
+  // SEC-30 (T3.09): a destructive approval asks for the same confirmation *before* the
+  // decision goes out, so a lost phone that is unlocked cannot approve `rm` from the lock
+  // screen.
+  const confirm = useApprovalConfirm();
+  // U-30: stopping a run from its live view. The failure stays a fixed sentence: the Hub's
+  // error text can quote the run, and none of it belongs in the DOM.
+  const [stoppingRunId, setStoppingRunId] = useState<string>();
+  const [stopError, setStopError] = useState<
+    { runId: string; message: string } | undefined
+  >();
+
+  const stopRun = async (runId: string) => {
+    setStoppingRunId(runId);
+    setStopError(undefined);
+    try {
+      await client.runCancel(RunId.parse(runId));
+    } catch {
+      setStopError({ runId, message: STOP_FAILED });
+    } finally {
+      // Only this run's own wait ends here: another stop started meanwhile keeps its.
+      setStoppingRunId((busy) => (busy === runId ? undefined : busy));
+    }
+  };
+
+  /**
+   * The decision that goes to the Hub. The params carry the approval's own `argsHash`, so
+   * the Hub can only ever apply the decision to the arguments the user was shown (H-13).
+   * A failure stays on the card as a fixed sentence; the Hub's error text can quote the
+   * call, and none of it belongs in the DOM.
+   */
+  const send = async (
+    approval: Approval,
+    decision: "approve" | "deny" | "self_entry",
+    scope: ApprovalScope,
+  ) => {
+    setBusyApprovalId(approval.id);
+    setApprovalError(undefined);
+    try {
+      await client.approvalRespond(
+        approvalRespondParams(approval, decision, scope),
+      );
+    } catch (e) {
+      if ((e as { code?: number }).code === ErrorCode.ReauthRequired && auth) {
+        // H-13's step-up: the Hub wants a recent sign-in. Ask for one and retry the
+        // decision once. The person has just proved who they are, so the destructive
+        // question is not asked again.
+        const ok = await confirm.ask();
+        if (ok) await send(approval, decision, scope);
+      } else {
+        // A reauth this session can't give still says why nothing happened.
+        const message = decisionErrorText(e) ?? REAUTH_UNAVAILABLE;
+        setApprovalError({ id: approval.id, message });
+      }
+    } finally {
+      // Only this card's own wait ends here: another card answered meanwhile keeps its.
+      setBusyApprovalId((busy) => (busy === approval.id ? undefined : busy));
+    }
+  };
+
+  /**
+   * Answers a card (U-14).
+   *
+   * SEC-30 (T3.09): a destructive call is approved only after the person confirmed it's
+   * them, so an unlocked phone cannot approve `rm` from the lock screen. A denial is
+   * never held back: refusing must always be possible.
+   */
+  const respond = async (
+    approval: Approval,
+    decision: "approve" | "deny" | "self_entry",
+    scope: ApprovalScope,
+  ) => {
+    if (needsUserConfirmation(approval, decision)) {
+      if (!auth) {
+        // No session to confirm with: nothing is sent, and the card says so.
+        setApprovalError({ id: approval.id, message: CONFIRM_UNAVAILABLE });
+        return;
+      }
+      const ok = await confirm.ask(DESTRUCTIVE_REASON);
+      if (!ok) {
+        // The person backed out of the confirmation: nothing was sent.
+        setApprovalError({ id: approval.id, message: CONFIRM_CANCELLED });
+        return;
+      }
+    }
+    await send(approval, decision, scope);
+  };
+
+  /**
+   * RA-25: Stop on a screen-control notice. The failure is a fixed sentence: the Hub's
+   * error text can name the device, and none of it belongs in the DOM.
+   */
+  const endScreenSession = async (session: ScreenSessionGrant) => {
+    const key = screenSessionKey(session);
+    setBusyScreenSessionKey(key);
+    setScreenSessionError(undefined);
+    try {
+      await client.screenSessionEnd({
+        deviceId: session.deviceId,
+        conversationId: session.conversationId,
+      });
+    } catch {
+      setScreenSessionError({
+        key,
+        message: "Screen control wasn't stopped. Try again.",
+      });
+    } finally {
+      // Only this notice's own wait ends here: another Stop started meanwhile keeps its.
+      setBusyScreenSessionKey((busy) => (busy === key ? undefined : busy));
+    }
+  };
+
+  // U-33: the conversation's secret requests. Only the run's own user gets the event
+  // (P-08), so a card here is this user's to answer.
+  const secretRequests = useConversationSecretRequests(selected?.id);
+  const [busySecretId, setBusySecretId] = useState<SecretRequest["id"]>();
+  const [secretError, setSecretError] = useState<
+    { id: SecretRequest["id"]; message: string } | undefined
+  >();
+
+  /**
+   * Submits or cancels a secret request. `answer` is an argument and nothing else: it goes
+   * into `secret.submit` and is not stored anywhere on the way (U-33, SV-04).
+   */
+  const answerSecret = async (
+    request: SecretRequest,
+    answer: SecretAnswer | undefined,
+  ) => {
+    setBusySecretId(request.id);
+    setSecretError(undefined);
+    try {
+      // An answered or expired request takes nothing and doesn't throw: its status says so
+      // (P-08). The fields are already empty, so say it, or the user thinks it was saved.
+      const result =
+        answer === undefined
+          ? await client.secretCancel(request.id)
+          : "secret" in answer
+            ? await client.secretSubmit({
+                requestId: request.id,
+                secret: answer.secret,
+              })
+            : await client.secretSubmit({
+                requestId: request.id,
+                values: answer.values,
+                ...(answer.name !== undefined ? { name: answer.name } : {}),
+                ...(answer.expiresIn !== undefined
+                  ? { expiresIn: answer.expiresIn }
+                  : {}),
+              });
+      const message = secretAnswerText(
+        request,
+        answer === undefined ? "cancel" : "submit",
+        result,
+      );
+      if (message !== undefined) setSecretError({ id: request.id, message });
+    } catch (e) {
+      setSecretError({ id: request.id, message: secretErrorText(e) });
+    } finally {
+      setBusySecretId((busy) => (busy === request.id ? undefined : busy));
+    }
+  };
+
+  // U-34: the held secrets a run of this conversation found. Only their owner gets the
+  // events (P-09); Keep's step-up parks the call below, as "always" does for approvals.
+  const quarantines = useConversationQuarantines(selected?.id);
+  const quarantine = useQuarantineActions(client, auth !== undefined, clock);
+
+  // U-36: the projects the chat bot proposed in this conversation. A proposal is not a
+  // project: nothing exists and nothing is spent until the owner taps Start (P-11).
+  const offered = useConversationProjectProposals(selected?.id);
+  // DF-65: no Start project card while projects are off.
+  const proposals = useFeature("projects") ? offered : NO_PROPOSALS;
+  // What this session did with each offer: started or cancelled, the project it made and
+  // the device it runs on. The proposal on the wire carries none of it.
+  const [offers, setOffers] = useState<
+    Record<
+      string,
+      {
+        status: ProjectOfferStatus;
+        projectId?: string | undefined;
+        deviceId?: DeviceId | undefined;
+      }
+    >
+  >({});
+  const [busyOfferId, setBusyOfferId] = useState<string>();
+  const [offerError, setOfferError] = useState<
+    { id: string; message: string } | undefined
+  >();
+  const projectOffers = useMemo(
+    () =>
+      proposals.map((p) => {
+        const state = offers[p.id];
+        return {
+          id: p.id,
+          goal: p.goal,
+          status: state?.status ?? "pending",
+          projectId: state?.projectId,
+          deviceId: state?.deviceId,
+        };
+      }),
+    [proposals, offers],
+  );
+  // H-72: the project may run on the Hub's own host, or on one of the owner's own
+  // devices. A device shared with the owner is not theirs to run a project on (INV-12).
+  const projectDevices = useMemo(
+    () => devices.filter((d) => d.userId === me && d.revokedAt === undefined),
+    [devices, me],
+  );
+
+  /**
+   * Starts the project behind an offer: the goal the bot understood, and the device the
+   * owner picked, if any. This is the only call that spends (P-11).
+   */
+  const startProject = async (offer: ProjectOfferView) => {
+    setBusyOfferId(offer.id);
+    setOfferError(undefined);
+    try {
+      const { project } = await client.projectCreate({
+        goal: offer.goal,
+        ...(offer.deviceId ? { workspace: { deviceId: offer.deviceId } } : {}),
+      });
+      setOffers((m) => ({
+        ...m,
+        [offer.id]: {
+          status: "started",
+          projectId: project.id,
+          deviceId: offer.deviceId,
+        },
+      }));
+    } catch (e) {
+      // A fixed sentence: the Hub's own message can quote the goal (AGENTS.md §4).
+      setOfferError({ id: offer.id, message: startProjectErrorText(e) });
+    } finally {
+      // Only this offer's own wait ends here: another offer started meanwhile keeps its.
+      setBusyOfferId((busy) => (busy === offer.id ? undefined : busy));
+    }
+  };
+
+  /** Cancels an offer. Nothing was created, so nothing is sent: it stops asking. */
+  const cancelProject = async (offer: ProjectOfferView) => {
+    setOffers((m) => ({
+      ...m,
+      [offer.id]: { status: "cancelled", deviceId: offer.deviceId },
+    }));
+  };
+
+  /** Picks where the project's sandbox runs (H-72): the Hub's host unless a device. */
+  const pickProjectDevice = (
+    offer: ProjectOfferView,
+    deviceId: DeviceId | undefined,
+  ) => {
+    setOffers((m) => ({
+      ...m,
+      [offer.id]: { status: m[offer.id]?.status ?? "pending", deviceId },
+    }));
+  };
+
+  // The bots, for the switcher (U-11). Asked again whenever the set of bots this user
+  // has conversations with changes (sharing a bot gives each member one, deleting a bot
+  // deletes its chats and sends `bot.changed`), and when the page comes back into view, so
+  // a bot made, renamed or removed in Settings or on another device is not left stale in the
+  // switcher.
+  const botKey = useHubSelector((s) => conversationBotKey(s.conversations));
+  // OB-03: a bot Boss made or changed reaches the switcher at once.
+  const botsVersion = useHubSelector((s) => s.botsVersion);
+  const [seen, setSeen] = useState(0);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const again = () => {
+      if (document.visibilityState !== "hidden") setSeen((n) => n + 1);
+    };
+    document.addEventListener("visibilitychange", again);
+    window.addEventListener("focus", again);
+    return () => {
+      document.removeEventListener("visibilitychange", again);
+      window.removeEventListener("focus", again);
+    };
+  }, []);
+  useEffect(() => {
+    // Read for its change only: each new value is a reason to ask again.
+    void botKey;
+    void seen;
+    void botsVersion;
+    if (initialBots) return;
+    let live = true;
+    void (async () => {
+      try {
+        const r = await client.botList();
+        if (live) {
+          setBots(r.bots);
+          setBotsLoaded(true);
+        }
+      } catch {
+        // No switcher then: the conversations this user already has still work.
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [client, initialBots, botKey, seen, botsVersion]);
+
+  /**
+   * OB-86: a dragged bot moves at once; the Hub stores the order for this user, so the
+   * phone and the desktop agree. A refused save reads the list again, putting the rows back
+   * where the Hub has them.
+   */
+  const reorderBots = useCallback(
+    (botIds: Bot["id"][]) => {
+      const place = new Map<string, number>(botIds.map((id, i) => [id, i]));
+      const at = (bot: Bot) => place.get(bot.id) ?? Number.MAX_SAFE_INTEGER;
+      setBots((current) => [...current].sort((a, b) => at(a) - at(b)));
+      void Promise.resolve()
+        .then(() => client.botReorder(botIds))
+        .catch(() => setSeen((n) => n + 1));
+    },
+    [client],
+  );
+
+  // AA-02: native caches the bot list for its widget picker and shortcuts. It is
+  // posted once after the list settles, and again on any change; hello must have
+  // answered (native caches it after any successful hello, widget or not).
+  const android = useAndroidBridge();
+  useEffect(() => {
+    if (!android?.helloed || !botsLoaded) return;
+    return scheduleBotsToNative(android.bridge, bots, conversations);
+  }, [android, bots, botsLoaded, conversations]);
+
+  /**
+   * OB-81: a chat this app just opened may not be in the store for a moment: a create's
+   * answer arrives before its event. Only an id the store never had is a correction, so an
+   * id this app opened is marked until the store carries it.
+   */
+  const fresh = useRef(new Set<string>());
+  const openedHere = useCallback((id: string | undefined) => {
+    if (id !== undefined) fresh.current.add(id);
+    return id;
+  }, []);
+
+  /**
+   * OB-61/OB-81: picking a bot opens its main chat — the user's one continuous chat with it.
+   * A bot whose main chat does not exist yet (first use) opens ready to compose; the first
+   * message, sent with `botId` and no `conversationId`, makes the main chat on the Hub.
+   * Topical chats are opened from the chats column, never by picking the bot. OB-81: it is a
+   * move like any other, so Back returns to the chat that was open before it — a drawer left
+   * beneath the new entry is the chat list Back should show.
+   */
+  const openBot = useCallback(
+    (botId: Bot["id"]) => {
+      // Picking the bot whose main chat is already open is not a move: a push here would
+      // make Back show the same chat twice (OB-81).
+      const main = conversations.find(
+        (c) =>
+          c.botId === botId && c.kind === "main" && c.archivedAt === undefined,
+      );
+      if (main !== undefined && nav?.state.conversationId === main.id) return;
+      setTraceRunId(undefined);
+      nav?.push({
+        screen: "chats",
+        botId,
+        conversationId: undefined,
+        overlay: undefined,
+        page: undefined,
+      });
+    },
+    [conversations, nav],
+  );
+
+  // AA-02: native's `open` and the fragment deep links both land here. A bot with
+  // no history opens a new chat exactly as picking it in the list does.
+  const handledOpen = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!openRequest || handledOpen.current === openRequest.nonce) return;
+    // A bot link resolves to that bot's newest conversation, so it waits for the synced
+    // store (Sol, AA-02 review): consumed on a cold start, it opened a fresh chat and the
+    // history that arrived a moment later was never looked at again.
+    if (
+      openRequest.conversationId === undefined &&
+      (connection !== "live" || !botsLoaded)
+    )
+      return;
+    handledOpen.current = openRequest.nonce;
+    if (openRequest.conversationId !== undefined) {
+      // The bridge and `fragmentDeepLink` validated the design doc's id shape.
+      setTraceRunId(undefined);
+      nav?.push({
+        screen: "chats",
+        overlay: undefined,
+        conversationId: openedHere(openRequest.conversationId),
+        botId: undefined,
+        page: undefined,
+      });
+      return;
+    }
+    if (openRequest.botId !== undefined)
+      openBot(openRequest.botId as Bot["id"]);
+  }, [botsLoaded, connection, nav, openBot, openedHere, openRequest]);
+
+  // OB-78d: a "Set up…" entry in Settings asked Boss. Once the bot list is here, open the
+  // primary bot's main chat (a bot with no history opens the new-chat draft) and let App
+  // close Settings and prefill the composer. A request that arrived before the list did
+  // stays pending until this effect runs with `botsLoaded`.
+  useEffect(() => {
+    // Wait for the replay: `openBot` picks the bot's main chat only once the conversations
+    // are here, and a request taken before then would open a fresh draft instead.
+    if (!botsLoaded || connection !== "live") return;
+    const ask = () => {
+      const text = takeBossChatRequest();
+      if (text === undefined) return;
+      const primary = bots.find((bot) => bot.primary) ?? bots[0];
+      if (!primary) return;
+      openBot(primary.id);
+      onBossDraft?.(text);
+    };
+    ask();
+    window.addEventListener(BOSS_CHAT_REQUESTED, ask);
+    return () => window.removeEventListener(BOSS_CHAT_REQUESTED, ask);
+  }, [bots, botsLoaded, connection, onBossDraft, openBot]);
+
+  // OB-81: an id the store does not know is not a chat. It is a state correction, so the
+  // entry is replaced rather than pushed, and the list shows as the design asks. A chat this
+  // app just opened is exempt until its event lands (see `fresh`).
+  useEffect(() => {
+    const id = nav?.state.conversationId;
+    if (id === undefined || connection !== "live") return;
+    if (conversations.some((conversation) => conversation.id === id)) {
+      fresh.current.delete(id);
+      return;
+    }
+    if (fresh.current.has(id)) return;
+    nav?.replace({ conversationId: undefined });
+  }, [connection, conversations, nav]);
+  const starting = selected ? undefined : bots.find((b) => b.id === picked);
+  const voice = useChatVoice(
+    selected?.botId ?? starting?.id,
+    connection === "live",
+  );
+
+  // U-12: the avatars' states. Closed chats keep their done badge until opened (OB-U3).
+  const hub = useHubSelector((s) => s);
+  // DF-15: a reply another bot asked for shows an unread dot until its chat is opened.
+  const seenRequested = useRef<Set<string> | null>(null);
+  const [unread, setUnread] = useState<Readonly<Record<string, true>>>({});
+  const selectedId = selected?.id;
+  useEffect(() => {
+    const current = new Map<string, string>();
+    for (const [conversationId, messages] of Object.entries(hub.messages)) {
+      const last = messages.all.findLast((m) => m.requestedBy !== undefined);
+      if (last) current.set(conversationId, last.id);
+    }
+    const ids = [...current.values()];
+    if (seenRequested.current === null) {
+      seenRequested.current = new Set(ids);
+      return;
+    }
+    const fresh: Record<string, true> = {};
+    for (const [conversationId, id] of current) {
+      if (!seenRequested.current.has(id) && conversationId !== selectedId)
+        fresh[conversationId] = true;
+    }
+    seenRequested.current = new Set([...seenRequested.current, ...ids]);
+    if (Object.keys(fresh).length > 0) {
+      setUnread((u) => ({ ...u, ...fresh }));
+    }
+  }, [hub.messages, selectedId]);
+  useEffect(() => {
+    if (!selectedId) return;
+    setUnread((u) => {
+      if (!u[selectedId]) return u;
+      const next = { ...u };
+      delete next[selectedId];
+      return next;
+    });
+  }, [selectedId]);
+  // OB-U3: the injected clock, and the seen record kept across reloads (`seen-runs.ts`).
+  const [initialSeen] = useState(() => readSeenRuns((clock ?? Date.now)()));
+  const since = initialSeen.since;
+  const [left, setLeft] = useState<Readonly<Record<string, string>>>(
+    initialSeen.left,
+  );
+  useEffect(() => {
+    writeSeenRuns({ since, left });
+  }, [since, left]);
+  const wasOpen = useRef(selected?.id);
+  useEffect(() => {
+    const was = wasOpen.current;
+    wasOpen.current = selected?.id;
+    const last = was && client.store.getState().runIds[was]?.at(-1);
+    if (was && was !== selected?.id && last)
+      setLeft((m) => ({ ...m, [was]: last }));
+  }, [client, selected?.id]);
+  const activity = useMemo(
+    () => conversationActivity(hub, since, left),
+    [hub, since, left],
+  );
+  const doneAnimationRunId = selected
+    ? activity[selected.id]?.run?.status === "succeeded" &&
+      !activity[selected.id]?.seen
+      ? activity[selected.id]?.run?.id
+      : undefined
+    : undefined;
+
+  // Confirming identity for a policy change (H-13): the conversation comes back after,
+  // with the approved decision retried exactly once. SEC-30 (T3.09): the same screen is
+  // the app's confirmation for a destructive approval, and the passkey path of it is the
+  // operating system's own check ("userVerification: required").
+  if (confirm.asking && auth) {
+    return (
+      <Reauth
+        api={auth.api}
+        totp={auth.totp}
+        {...(confirm.reason !== undefined ? { reason: confirm.reason } : {})}
+        onDone={confirm.done}
+      />
+    );
+  }
+
+  if (quarantine.stepUp && auth) {
+    return (
+      <Reauth
+        api={auth.api}
+        totp={auth.totp}
+        reason={KEEP_REAUTH_REASON}
+        onDone={quarantine.confirmed}
+      />
+    );
+  }
+
+  return (
+    <>
+      {/* U-14: the asks that are in no conversation of this user's (a call on a device
+          shared with the run's user, decided by the device's owner). They are answered
+          here, or they expire to deny. */}
+      {pane === undefined && waiting.length > 0 ? (
+        <section
+          aria-label="Waiting for you"
+          // `shrink-0`: the chat below scrolls, the waiting cards keep their height.
+          className="shrink-0 border-b border-border bg-surface px-4 py-3"
+        >
+          <h2 className="text-sm font-semibold">Waiting for you</h2>
+          <p className="text-xs text-muted">
+            A call on a device you own needs your decision.
+          </p>
+          <div className="mt-2 flex flex-col gap-2">
+            {waiting.map((approval) => (
+              <ApprovalCard
+                key={approval.id}
+                approval={approval}
+                deviceName={
+                  approval.deviceId
+                    ? devices.find((d) => d.id === approval.deviceId)?.name
+                    : undefined
+                }
+                busy={approval.id === busyApprovalId}
+                error={
+                  approvalError?.id === approval.id
+                    ? approvalError.message
+                    : undefined
+                }
+                onRespond={(a, decision, scope) => respond(a, decision, scope)}
+              />
+            ))}
+          </div>
+        </section>
+      ) : null}
+      <ChatView
+        providers={initialProviders}
+        voice={voice}
+        conversations={conversations}
+        selected={selected}
+        messages={messages}
+        bots={bots}
+        activeBotId={selected?.botId ?? starting?.id}
+        // OB-44/OB-81: picking a bot leaves the pane and opens its chat, as a history entry.
+        onSelectBot={(botId) => openBot(botId)}
+        starting={starting}
+        activity={activity}
+        initialComposer={initialComposer}
+        initialTopicForm={initialTopicForm}
+        initialBotsWidth={initialBotsWidth}
+        onReorderBots={reorderBots}
+        xPosts={xPostEmbeds}
+        doneAnimationRunId={doneAnimationRunId}
+        onDoneAnimationComplete={(runId) => {
+          if (selected?.id)
+            setLeft((current) => ({ ...current, [selected.id]: runId }));
+        }}
+        unread={unread}
+        userAvatar={currentUser?.avatar ?? (me ? userAvatar(me) : undefined)}
+        clock={clock}
+        // A trace belongs to the conversation it was opened from, so switching closes it.
+        // Opening one from the list, or going back to it, ends any new chat with a bot.
+        // OB-81: a chat pick is one entry. From a phone's drawer the drawer entry stays
+        // beneath it, so Back shows the list again; the header's back goes back instead of
+        // pushing a second list.
+        onSelect={(id) => {
+          setTraceRunId(undefined);
+          if (id === undefined) {
+            onClosePane?.();
+            return;
+          }
+          nav?.push({
+            screen: "chats" as const,
+            conversationId: openedHere(id),
+            botId: undefined,
+            overlay: undefined,
+            page: undefined,
+          });
+        }}
+        pane={pane}
+        onClosePane={onClosePane}
+        share={share}
+        onShareApplied={onShareApplied}
+        barFooter={(rail) => (
+          <BarFooter
+            client={client}
+            isOwner={isOwner}
+            rail={rail}
+            activeTab={activeTab}
+            routinesOn={routinesOn}
+            projectsOn={projectsOn}
+            onOpenWiki={onOpenWiki}
+            onOpenRoutines={onOpenRoutines}
+            onOpenProjects={onOpenProjects}
+            onOpenSettings={onOpenSettings}
+          />
+        )}
+        note={CONNECTION_NOTE[connection]}
+        activeRun={activeRun}
+        failedRuns={failedRuns}
+        lastRun={lastRun}
+        approvals={approvals}
+        onApproval={(approval, decision, scope) =>
+          respond(approval, decision, scope)
+        }
+        busyApprovalId={busyApprovalId}
+        approvalError={approvalError}
+        browserHelps={browserHelps}
+        onTakeOver={setTakeover}
+        desktopHelps={desktopHandoffs.helps}
+        onDesktopOpen={desktopHandoffs.open}
+        onDesktopDone={(help) => desktopHandoffs.finish(help, "done")}
+        openedDesktopHelpId={desktopHandoffs.openedId}
+        busyDesktopHelpId={desktopHandoffs.busyId}
+        desktopHelpError={desktopHandoffs.error}
+        screenSessions={screenSessions}
+        onEndScreenSession={endScreenSession}
+        busyScreenSessionKey={busyScreenSessionKey}
+        screenSessionError={screenSessionError}
+        secretRequests={secretRequests}
+        onSecretSubmit={answerSecret}
+        onSecretCancel={(request) => answerSecret(request, undefined)}
+        busySecretId={busySecretId}
+        secretError={secretError}
+        quarantines={quarantines}
+        onQuarantineKeep={quarantine.keep}
+        onQuarantineDiscard={quarantine.discard}
+        busyQuarantineId={quarantine.busyId}
+        quarantineError={quarantine.error}
+        projectOffers={projectOffers}
+        onStartProject={startProject}
+        onCancelProject={cancelProject}
+        busyProjectOfferId={busyOfferId}
+        projectOfferError={offerError}
+        onOpenProject={onOpenProject}
+        projectDevices={projectDevices}
+        onPickProjectDevice={pickProjectDevice}
+        devices={devices}
+        stepsByRun={stepsByRun}
+        trace={
+          traceRunId
+            ? { runId: traceRunId, run: traceRun, steps: traceSteps }
+            : undefined
+        }
+        onOpenTrace={setTraceRunId}
+        onStopRun={stopRun}
+        stoppingRunId={stoppingRunId}
+        stopError={
+          stopError && stopError.runId === traceRunId
+            ? stopError.message
+            : undefined
+        }
+        onOpenSettings={onOpenSettings}
+        // OB-61: a topical chat is a separate conversation, so it opens with fresh context.
+        // The Hub's event fills the store; setting its id here opens it at once.
+        onCreateTopic={async (botId, input) => {
+          const created = await client.conversationCreateTopic({
+            botId,
+            ...input,
+          });
+          setTraceRunId(undefined);
+          nav?.push({
+            screen: "chats" as const,
+            conversationId: openedHere(created.conversation.id as string),
+            botId: undefined,
+            overlay: undefined,
+            page: undefined,
+          });
+        }}
+        // OB-61: the title and expiry are the user's; the Hub refuses a main chat here.
+        onUpdateTopic={async (conversationId, input) => {
+          await client.conversationUpdate({ conversationId, ...input });
+        }}
+        // OB-66: a deleted chat is gone for good. When it was the open one, open the bot's
+        // main chat (or its fresh-chat draft when it has none yet). OB-81: the gone chat's
+        // entry is replaced, so Back never lands on a conversation that no longer exists.
+        onDeleteTopic={async (conversationId) => {
+          const gone = conversations.find((c) => c.id === conversationId);
+          await client.conversationDelete(conversationId);
+          if (openId !== conversationId) return;
+          setTraceRunId(undefined);
+          nav?.replace({
+            screen: "chats",
+            overlay: undefined,
+            conversationId: undefined,
+            botId: gone?.botId,
+            page: undefined,
+          });
+        }}
+        onRestart={(conversationId) =>
+          client.conversationRestart(conversationId)
+        }
+        // OB-50: the header's Brain button saves through `bot.update`; the picker reads the
+        // Hub's brain list from the same client. Only the caller's own bots show it.
+        me={me}
+        brainClient={client}
+        onChangeBrain={async (botId, brain) => {
+          const r = await client.botUpdate({ botId, brain });
+          setBots((current) =>
+            current.map((b) => (b.id === r.bot.id ? r.bot : b)),
+          );
+        }}
+        onSend={async (text, attachmentIds, clientMessageId) => {
+          // A conversation that is already open gets the message; otherwise the bot the
+          // caller switched to starts a new one, which then opens, so the reply lands in
+          // view and the next message goes to the same conversation instead of a new one.
+          // OB-48: the ids are uploads this client posted; the Hub claims them with the send.
+          // Sol, #461: a manual retry passes the same idempotency key, so a send the Hub
+          // accepted with a lost answer is not posted twice.
+          const attachments =
+            attachmentIds !== undefined && attachmentIds.length > 0
+              ? [...attachmentIds]
+              : undefined;
+          const key = clientMessageId !== undefined ? { clientMessageId } : {};
+          if (selected) {
+            await client.chatSend({
+              conversationId: selected.id,
+              text,
+              ...(attachments ? { attachments } : {}),
+              ...key,
+            });
+            return;
+          }
+          if (!starting) throw new Error("no conversation is open");
+          const sent = await client.chatSend({
+            botId: starting.id,
+            text,
+            ...(attachments ? { attachments } : {}),
+            ...key,
+          });
+          // OB-81: the first message turns the draft into a chat; one entry, so a message
+          // never adds a Back step of its own.
+          nav?.push({
+            screen: "chats",
+            overlay: undefined,
+            conversationId: openedHere(sent.conversationId),
+            botId: undefined,
+            page: undefined,
+          });
+        }}
+      />
+      {/* RD-01: the live view of a page the bot asked about. It opens the node's
+          screencast and closes when the person is done, could not help, or stops watching. */}
+      {takeover ? (
+        <TakeoverOverlay
+          client={client}
+          help={takeover}
+          botName={bots.find((b) => b.id === takeover.botId)?.name}
+          onClose={closeTakeover}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * The bots this user has live conversations with, as one string that changes only when that
+ * set does (U-11): the switcher asks for the bot list again on each change.
+ */
+function conversationBotKey(
+  conversations: Readonly<Record<string, Conversation>>,
+): string {
+  const ids = new Set<string>();
+  for (const c of Object.values(conversations)) {
+    if (c.archivedAt === undefined) ids.add(c.botId);
+  }
+  return [...ids].sort().join(",");
+}

@@ -1,0 +1,560 @@
+/**
+ * The Project Mode screen (U-39): the projects, and for the open one its board, progress and
+ * notes.
+ *
+ * A pure view over P-11's types: `App.tsx`'s `ProjectsTab` reads the store and passes the
+ * projects, the open project's cards and its notes down. Owner only in V1 (Sarel 2026-10-13):
+ * a member gets a short notice and no board, and `App.tsx` does not even offer the tab.
+ *
+ * Every model-written string — the goal, card titles and the orchestrator's notes — is
+ * untrusted text and is rendered as React text children, never as HTML (INV-21). The plan is
+ * the board itself (P-11 has no separate plan text); owner notes are not a P-11 field in V1.
+ *
+ * U-42 adds each tier's share of the cards and, given a client that can save it, the project's
+ * own team.
+ *
+ * U-40 puts the card's own controls on the board card: it opens the card's detail, and its
+ * tier is changed there, so the controls panel above does not repeat the board (U-41's
+ * review).
+ */
+import type {
+  Card,
+  CardNote,
+  DevTeam,
+  DevTier,
+  Project,
+  ProjectUpdateNote,
+} from "@bokybot/protocol";
+import { DevTier as DevTierSchema } from "@bokybot/protocol";
+import { type ReactNode, useRef, useState } from "react";
+import { visible } from "../shared/text.ts";
+import {
+  type HubStatusView,
+  ProjectDigest,
+  ProjectStatusStrip,
+} from "./ProjectStatus.tsx";
+import {
+  type ProjectTeamClient,
+  ProjectTeamPanel,
+  TierUsageBars,
+} from "./ProjectTeamPanel.tsx";
+import {
+  barWidth,
+  CARD_FOLDERS_UNTRUSTED,
+  COLUMN_LABEL,
+  COLUMNS,
+  CONTROL_FAILED,
+  columnCounts,
+  columnProgress,
+  overallProgress,
+  projectFolder,
+  STATUS_WORDS,
+} from "./projects.ts";
+
+/** Text that may be one long word wraps rather than widening the page (390 px). */
+const wraps = "min-w-0 wrap-anywhere";
+
+const cardStyle =
+  "rounded-card border border-border bg-surface p-3 flex flex-col gap-1 text-sm";
+
+/** The card's tier select: a control, so it keeps a touch target's height. */
+const tierSelect =
+  "min-h-11 rounded-card border border-border bg-bg px-2 py-1 text-xs text-fg";
+
+/** The five columns scroll sideways on a phone instead of squashing. */
+const board = "flex gap-3 overflow-x-auto pb-2";
+const column = "flex w-60 shrink-0 flex-col gap-2";
+
+export interface ProjectsPanelProps {
+  /** V1: only the Hub owner sees a board (Sarel 2026-10-13). */
+  owner: boolean;
+  /** Every project, newest first. */
+  projects: readonly Project[];
+  /** The open project, if any. */
+  selected: Project | undefined;
+  /** The open project's cards, oldest first. */
+  cards: readonly Card[];
+  /** The open project's orchestrator and reviewer notes, oldest first. */
+  notes: readonly CardNote[];
+  /** H-82's progress and digest notes, newest first (U-43). */
+  updates?: readonly ProjectUpdateNote[] | undefined;
+  /** H-85's liveness, for the status strip (U-43). */
+  hubStatus?: HubStatusView | undefined;
+  /** Injected in tests; defaults to the wall clock. */
+  now?: number | undefined;
+  /** H-90's lessons, rendered inside the digest view. */
+  lessons?: ReactNode;
+  onSelect: (projectId: string) => void;
+  /** A picked device's display name, so "where it runs" can name it (H-72). */
+  deviceName?: ((deviceId: string) => string | undefined) | undefined;
+  /** U-41's controls for the open project, shown under its status and progress. */
+  controls?: ReactNode;
+  /**
+   * What the project's team is saved with (U-42): `App.tsx` passes the real `HubClient`, whose
+   * `project.setTeam` (P-12) overlaps one project's team and leaves the owner's own alone.
+   */
+  teamClient?: ProjectTeamClient | undefined;
+  /** The owner's dev team (`devTeam.get`, U-35), for the team panel's "Your team" badges. */
+  devTeam?: DevTeam | undefined;
+  /** Tapping a card opens its detail (U-40). */
+  onOpenCard?: ((cardId: string) => void) | undefined;
+  /**
+   * The owner changes a card's tier from the board card itself (U-40, from U-41's review):
+   * the card is where the plan is, so its tier belongs there too.
+   */
+  onSetTier?:
+    | ((cardId: string, tier: DevTier) => void | Promise<void>)
+    | undefined;
+}
+
+export function ProjectsPanel({
+  owner,
+  projects,
+  selected,
+  cards,
+  notes,
+  updates = [],
+  hubStatus,
+  now = Date.now(),
+  lessons,
+  onSelect,
+  deviceName,
+  controls,
+  teamClient,
+  devTeam,
+  onOpenCard,
+  onSetTier,
+}: ProjectsPanelProps) {
+  // One tier change at a time (U-41): a second tap while the first is in flight would
+  // send a second call the Hub would refuse. The guard is a ref, not the state: two
+  // changes in one render would both read the old state.
+  const inFlight = useRef(false);
+  const [changing, setChanging] = useState(false);
+  const [tierError, setTierError] = useState<string | undefined>(undefined);
+  const setTier = async (cardId: string, tier: DevTier) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setChanging(true);
+    setTierError(undefined);
+    try {
+      await onSetTier?.(cardId, tier);
+    } catch {
+      // A fixed sentence, never the Hub's error text (AGENTS.md §4).
+      setTierError(CONTROL_FAILED);
+    } finally {
+      inFlight.current = false;
+      setChanging(false);
+    }
+  };
+
+  if (!owner) {
+    return (
+      <section className="flex flex-col gap-3">
+        <h1 className="text-xl font-semibold">Projects</h1>
+        <p className="text-sm text-muted">
+          Project Mode is the Hub owner's. A member has no projects to see,
+          start or steer.
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="flex min-w-0 flex-col gap-4">
+      <div>
+        <h1 className="text-xl font-semibold">Projects</h1>
+        <p className="mt-1 text-sm text-muted">
+          Projects a dev team of models is building for you. Start one from a
+          chat.
+        </p>
+      </div>
+
+      {projects.length === 0 ? (
+        <p className="text-sm text-muted">No projects yet.</p>
+      ) : (
+        <>
+          <ProjectList
+            projects={projects}
+            selectedId={selected?.id}
+            onSelect={onSelect}
+          />
+          {selected ? (
+            <ProjectBoard
+              project={selected}
+              cards={cards}
+              notes={notes}
+              updates={updates}
+              hubStatus={hubStatus}
+              now={now}
+              lessons={lessons}
+              deviceName={deviceName}
+              controls={controls}
+              teamClient={teamClient}
+              devTeam={devTeam}
+              onOpenCard={onOpenCard}
+              onSetTier={onSetTier ? setTier : undefined}
+              changing={changing}
+              tierError={tierError}
+            />
+          ) : null}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** The projects as a vertical list of tabs; the open one is marked for a screen reader. */
+function ProjectList({
+  projects,
+  selectedId,
+  onSelect,
+}: {
+  projects: readonly Project[];
+  selectedId: string | undefined;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <ul aria-label="Projects" className="flex flex-col gap-1">
+      {projects.map((project) => (
+        <li key={project.id} className="min-w-0">
+          <button
+            type="button"
+            onClick={() => onSelect(project.id)}
+            aria-current={project.id === selectedId ? "true" : undefined}
+            className={`flex w-full flex-col items-start gap-0.5 rounded-card border px-3 py-2 text-left text-sm ${
+              project.id === selectedId
+                ? "border-accent bg-surface-2 text-fg"
+                : "border-border text-muted"
+            }`}
+          >
+            <span className={`font-medium ${wraps}`} dir="auto">
+              {project.goal}
+            </span>
+            <span className="text-xs text-muted">
+              {STATUS_WORDS[project.status]}
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** One project: its status, where it runs, its progress and notes, then the live board. */
+function ProjectBoard({
+  project,
+  cards,
+  notes,
+  updates,
+  hubStatus,
+  now,
+  lessons,
+  deviceName,
+  controls,
+  teamClient,
+  devTeam,
+  onOpenCard,
+  onSetTier,
+  changing,
+  tierError,
+}: {
+  project: Project;
+  cards: readonly Card[];
+  notes: readonly CardNote[];
+  updates: readonly ProjectUpdateNote[];
+  hubStatus: HubStatusView | undefined;
+  now: number;
+  lessons: ReactNode;
+  deviceName: ((deviceId: string) => string | undefined) | undefined;
+  controls: ReactNode;
+  teamClient: ProjectTeamClient | undefined;
+  devTeam: DevTeam | undefined;
+  onOpenCard: ((cardId: string) => void) | undefined;
+  onSetTier: ((cardId: string, tier: DevTier) => void) | undefined;
+  changing: boolean;
+  tierError: string | undefined;
+}) {
+  const overall = overallProgress(cards);
+  const counts = columnCounts(cards);
+  const total = cards.length;
+  const device = project.workspace.deviceId;
+  const where = device
+    ? (deviceName?.(device) ?? "a device you picked")
+    : "the Hub's own host";
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className={`font-medium ${wraps}`} dir="auto">
+            {project.goal}
+          </h2>
+          <span className="text-xs text-muted">
+            {STATUS_WORDS[project.status]}
+          </span>
+        </div>
+
+        <ProjectStatusStrip
+          project={project}
+          cards={cards}
+          notes={notes}
+          hubStatus={hubStatus}
+          now={now}
+        />
+
+        <ProgressBar
+          label="Overall progress"
+          done={overall.done}
+          total={overall.total}
+          percent={overall.percent}
+        />
+
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs text-muted sm:grid-cols-5">
+          {COLUMNS.map((c) => {
+            const p = columnProgress(counts[c.id], total);
+            return (
+              <div key={c.id} className="flex min-w-0 flex-col gap-1">
+                <dt className="truncate">{c.label}</dt>
+                <dd className="flex flex-col gap-1 text-fg">
+                  <span>
+                    {p.count} of {p.total}
+                  </span>
+                  <div
+                    role="progressbar"
+                    aria-label={`${c.label} progress`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={p.percent}
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2"
+                  >
+                    <div
+                      className={`h-full rounded-full bg-accent ${barWidth(p.percent)}`}
+                    />
+                  </div>
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+      </div>
+
+      {controls}
+
+      <ProjectNotes project={project} notes={notes} where={where} />
+
+      <ProjectDigest updates={updates} notes={notes} lessons={lessons} />
+
+      <TierUsageBars cards={cards} turnsByTier={project.turnsByTier} />
+
+      {/* Keyed on the project: the panel's draft is initialized once from `project.team`, so
+          without a new key switching projects would show the last project's rows. */}
+      {teamClient ? (
+        <ProjectTeamPanel
+          key={project.id}
+          client={teamClient}
+          project={project}
+          team={devTeam}
+        />
+      ) : null}
+
+      <div className="flex min-w-0 flex-col gap-2">
+        <h3 className="font-medium">Board</h3>
+        {tierError ? (
+          <p role="alert" className="text-sm text-danger">
+            {tierError}
+          </p>
+        ) : null}
+        <div className={board}>
+          {COLUMNS.map((c) => {
+            const inColumn = cards.filter((item) => item.column === c.id);
+            return (
+              <section
+                key={c.id}
+                aria-label={COLUMN_LABEL[c.id]}
+                className={column}
+              >
+                <h4 className="text-sm font-medium">
+                  {c.label}{" "}
+                  <span className="text-muted">({inColumn.length})</span>
+                </h4>
+                <ul className="flex flex-col gap-2">
+                  {inColumn.map((item) => (
+                    <CardRow
+                      key={item.id}
+                      card={item}
+                      onOpen={onOpenCard}
+                      onSetTier={onSetTier}
+                      changing={changing}
+                    />
+                  ))}
+                </ul>
+              </section>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * One card on the board: its title, tier and whether it is waiting on the owner. The title is
+ * the button that opens the detail, so the card keeps its list semantics.
+ *
+ * The tier is a select, not a label (U-40, from U-41's review): the card is where the plan
+ * is, so changing its tier belongs here rather than in a second list of the same cards. A
+ * Complete card's tier is frozen (H-71), so it keeps the plain label the Hub would refuse to
+ * change.
+ */
+function CardRow({
+  card,
+  onOpen,
+  onSetTier,
+  changing,
+}: {
+  card: Card;
+  onOpen: ((cardId: string) => void) | undefined;
+  onSetTier: ((cardId: string, tier: DevTier) => void) | undefined;
+  changing: boolean;
+}) {
+  return (
+    <li className={cardStyle}>
+      {onOpen ? (
+        <button
+          type="button"
+          onClick={() => onOpen(card.id)}
+          className={`text-left font-medium ${wraps}`}
+          dir="auto"
+        >
+          {visible(card.title)}
+        </button>
+      ) : (
+        <span className={`font-medium ${wraps}`} dir="auto">
+          {visible(card.title)}
+        </span>
+      )}
+      <span className="flex flex-wrap items-center gap-2 text-xs text-muted">
+        {onSetTier && card.column !== "complete" ? (
+          <select
+            aria-label={`Tier of ${card.title}`}
+            className={tierSelect}
+            value={card.tier}
+            disabled={changing}
+            onChange={(e) => {
+              const tier = DevTierSchema.parse(e.target.value);
+              void onSetTier(card.id, tier);
+            }}
+          >
+            {DevTierSchema.options.map((tier) => (
+              <option key={tier} value={tier}>
+                {tier}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <span className="rounded-card bg-surface-2 px-2 py-0.5">
+            {card.tier}
+          </span>
+        )}
+        {card.needsYou ? (
+          <span className="rounded-card bg-danger px-2 py-0.5 text-accent-fg">
+            Needs you
+          </span>
+        ) : null}
+      </span>
+    </li>
+  );
+}
+
+/** The goal, the orchestrator's decisions (with why) and where the sandbox runs. */
+function ProjectNotes({
+  project,
+  notes,
+  where,
+}: {
+  project: Project;
+  notes: readonly CardNote[];
+  where: string;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-3 rounded-card border border-border bg-surface p-3 text-sm">
+      <h3 className="font-medium">Notes</h3>
+
+      <Note title="Goal">
+        <p className={wraps} dir="auto">
+          {project.goal}
+        </p>
+      </Note>
+
+      {notes.length > 0 ? (
+        <Note title="Orchestrator's decisions">
+          <ul className="flex flex-col gap-1">
+            {notes.map((note) => (
+              <li key={note.id} className="flex flex-col gap-0.5">
+                <span className={wraps} dir="auto">
+                  {note.text}
+                </span>
+                <span className={`text-xs text-muted ${wraps}`} dir="auto">
+                  Because: {note.reason}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </Note>
+      ) : null}
+
+      <Note title="Where it runs">
+        <p className={wraps}>
+          The sandbox runs on {where}. The project's folder is{" "}
+          <code className="break-all">{projectFolder(project.id)}</code>.
+        </p>
+        <p className={`text-xs text-muted ${wraps}`}>
+          {CARD_FOLDERS_UNTRUSTED}
+        </p>
+      </Note>
+    </div>
+  );
+}
+
+function Note({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <h4 className="text-xs font-medium text-muted">{title}</h4>
+      {children}
+    </div>
+  );
+}
+
+/** One bar, with its count in text and the value on a `progressbar` for assistive tech. */
+function ProgressBar({
+  label,
+  done,
+  total,
+  percent,
+}: {
+  label: string;
+  done: number;
+  total: number;
+  percent: number;
+}) {
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-baseline justify-between gap-2 text-xs text-muted">
+        <span>{label}</span>
+        <span>
+          {done} of {total} ({percent}%)
+        </span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
+        className="h-2 w-full overflow-hidden rounded-full bg-surface-2"
+      >
+        <div className={`h-full rounded-full bg-accent ${barWidth(percent)}`} />
+      </div>
+    </div>
+  );
+}

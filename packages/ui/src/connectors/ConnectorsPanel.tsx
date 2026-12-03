@@ -1,0 +1,2018 @@
+/**
+ * CN-04a: Settings → Connectors. A small tile grid: "Email account" and "Calendar feed",
+ * with room for more from the Hub's catalogue (the tiles are data, not markup).
+ *
+ * The product rule is dead simple: the email form asks for an address and an app password,
+ * and the Hub infers the servers. Provider help (where to make an app password) comes from
+ * the catalogue, matched by the address's domain; the "Server settings" disclosure appears
+ * only after inference fails. The calendar form takes the secret iCal address and says
+ * where to find it.
+ *
+ * Nothing here keeps a secret: the password and feed URL live in the two form fields until
+ * Connect, go to the Hub over the socket, and the form is cleared on success. Whatever the
+ * Hub sends back is untrusted text and is rendered as text (`visible`).
+ */
+import type { HubClient } from "@bokybot/client";
+import {
+  type ComposioLinkView,
+  type ComposioStatusView,
+  type ComposioToolkitView,
+  type ComposioToolView,
+  type ConnectorCatalogueEntry,
+  type ConnectorId,
+  type ConnectorProviderView,
+  type ConnectorView,
+  type McpCatalogueEntry,
+  type McpConnectorView,
+  RpcError,
+} from "@bokybot/protocol";
+import { useCallback, useEffect, useState } from "react";
+import { visible } from "../shared/text.ts";
+import { openWiki } from "../wiki/open-wiki.ts";
+
+export type ConnectorsPanelClient = Pick<
+  HubClient,
+  | "connectorList"
+  | "connectorConnect"
+  | "connectorDisconnect"
+  | "connectorTest"
+  | "composioStatus"
+  | "composioConnect"
+  | "composioDisconnect"
+  | "composioToolkits"
+  | "composioLink"
+  | "composioUnlink"
+  | "composioRisk"
+  | "mcpServerList"
+  | "mcpServerAdd"
+  | "mcpServerSignIn"
+  | "mcpServerRefresh"
+  | "mcpServerRemove"
+  | "mcpServerRisk"
+> & {
+  /**
+   * CN-01b: a finished sign-in arrives as `mcpServer.changed`, so the open Settings tab
+   * updates without a reload. Optional, so a static render or a small test can omit it.
+   */
+  subscribeEvents?: HubClient["subscribeEvents"];
+};
+
+export interface ConnectorsData {
+  connectors: readonly ConnectorView[];
+  catalogue: readonly ConnectorCatalogueEntry[];
+}
+
+/** CN-01a: remote MCP servers and the tiles under "MCP servers". */
+export interface McpServersData {
+  servers: readonly McpConnectorView[];
+  catalogue: readonly McpCatalogueEntry[];
+}
+
+/** CN-09: the optional tile's own state, with the last toolkit search on screen. */
+export interface ComposioData {
+  status: ComposioStatusView;
+  toolkits: readonly ComposioToolkitView[];
+  query: string;
+}
+
+const inputClass =
+  "min-h-11 w-full min-w-0 rounded-card border border-border bg-bg px-2 text-base text-fg";
+const labelClass = "flex flex-col gap-1 text-sm text-fg";
+const primaryClass =
+  "min-h-11 rounded-card bg-accent px-4 text-sm font-semibold text-accent-fg disabled:opacity-50";
+const quietClass =
+  "min-h-11 rounded-card border border-border px-4 text-sm text-fg disabled:opacity-50";
+
+function ErrorLine({ text }: { text: string | undefined }) {
+  return text !== undefined ? (
+    <p role="alert" className="text-sm text-danger">
+      {text}
+    </p>
+  ) : null;
+}
+
+function Note({ text }: { text: string | undefined }) {
+  return text !== undefined ? (
+    <p className="text-xs text-muted">{text}</p>
+  ) : null;
+}
+
+/** A link a Hub sent: https only, so a hostile catalogue can't make a javascript: link. */
+function externalUrl(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The provider a typed address names, from the catalogue's own domain lists. */
+function providerFor(
+  catalogue: readonly ConnectorCatalogueEntry[],
+  email: string,
+): ConnectorProviderView | undefined {
+  const at = email.lastIndexOf("@");
+  if (at === -1) return undefined;
+  const domain = email
+    .slice(at + 1)
+    .trim()
+    .toLowerCase();
+  if (domain === "") return undefined;
+  const emailTile = catalogue.find((tile) => tile.kind === "email");
+  return emailTile?.providers?.find((provider) =>
+    provider.domains.includes(domain),
+  );
+}
+
+/** The hint the Hub attaches when it couldn't infer servers, if this error has one. */
+function advancedHint(
+  error: unknown,
+): { provider?: ConnectorProviderView } | null {
+  if (!(error instanceof RpcError)) return null;
+  const data = error.data;
+  if (!data || typeof data !== "object") return null;
+  if ((data as { needsAdvanced?: unknown }).needsAdvanced !== true) return null;
+  const provider = (data as { provider?: unknown }).provider;
+  if (!provider || typeof provider !== "object") return {};
+  const p = provider as Partial<ConnectorProviderView>;
+  if (
+    typeof p.id === "string" &&
+    typeof p.name === "string" &&
+    Array.isArray(p.domains)
+  ) {
+    return { provider: p as ConnectorProviderView };
+  }
+  return {};
+}
+
+interface EmailDraft {
+  email: string;
+  password: string;
+  advanced: boolean;
+  imapHost: string;
+  imapPort: string;
+  smtpHost: string;
+  smtpPort: string;
+}
+
+const EMPTY_EMAIL: EmailDraft = {
+  email: "",
+  password: "",
+  advanced: false,
+  imapHost: "",
+  imapPort: "993",
+  smtpHost: "",
+  smtpPort: "465",
+};
+
+function EmailForm({
+  catalogue,
+  busy,
+  advancedNeeded,
+  hintProvider,
+  initialEmail,
+  onConnect,
+  onCancel,
+}: {
+  catalogue: readonly ConnectorCatalogueEntry[];
+  busy: boolean;
+  advancedNeeded: boolean;
+  hintProvider: ConnectorProviderView | undefined;
+  /** A static render (proof) starts with an address typed, to show the provider's help. */
+  initialEmail?: string;
+  onConnect: (draft: EmailDraft) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState<EmailDraft>({
+    ...EMPTY_EMAIL,
+    advanced: false,
+    ...(initialEmail !== undefined ? { email: initialEmail } : {}),
+  });
+  const provider = hintProvider ?? providerFor(catalogue, draft.email);
+  const unavailable = provider?.unavailable;
+  const helpUrl = externalUrl(provider?.helpUrl);
+  const advanced = draft.advanced || advancedNeeded;
+
+  return (
+    <form
+      className="mt-3 flex flex-col gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (unavailable === undefined) onConnect(draft);
+      }}
+    >
+      <label className={labelClass}>
+        <span className="text-xs text-muted">Email address</span>
+        <input
+          type="email"
+          required
+          value={draft.email}
+          autoComplete="username"
+          onChange={(e) => {
+            const value = e.currentTarget.value;
+            setDraft((d) => ({ ...d, email: value }));
+          }}
+          className={inputClass}
+        />
+      </label>
+      <label className={labelClass}>
+        <span className="text-xs text-muted">App password</span>
+        <input
+          type="password"
+          required
+          value={draft.password}
+          autoComplete="new-password"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          data-1p-ignore=""
+          data-lpignore="true"
+          data-bwignore=""
+          onChange={(e) => {
+            const value = e.currentTarget.value;
+            setDraft((d) => ({ ...d, password: value }));
+          }}
+          className={inputClass}
+        />
+      </label>
+      {provider?.unavailable !== undefined ? (
+        <p role="alert" className="text-sm text-danger">
+          {visible(provider.unavailable)}
+        </p>
+      ) : provider?.help !== undefined ? (
+        <p className="text-xs text-muted">
+          {visible(provider.help)}{" "}
+          {helpUrl !== undefined ? (
+            <a
+              href={helpUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="underline"
+            >
+              Open the page
+            </a>
+          ) : null}
+        </p>
+      ) : null}
+      <button
+        type="button"
+        className="self-start text-xs text-muted underline"
+        onClick={() => setDraft((d) => ({ ...d, advanced: !advanced }))}
+      >
+        Server settings
+      </button>
+      {advanced ? (
+        <div className="grid gap-2 rounded-card border border-border p-3 sm:grid-cols-2">
+          <Note
+            text={
+              advancedNeeded
+                ? "The Hub couldn't work out this mailbox's servers. Type them here."
+                : "Only needed when the Hub guesses wrong. IMAP 993, SMTP 465 or 587."
+            }
+          />
+          <label className={labelClass}>
+            <span className="text-xs text-muted">IMAP server</span>
+            <input
+              type="text"
+              required
+              value={draft.imapHost}
+              placeholder="imap.example.com"
+              onChange={(e) => {
+                const value = e.currentTarget.value;
+                setDraft((d) => ({ ...d, imapHost: value }));
+              }}
+              className={inputClass}
+            />
+          </label>
+          <label className={labelClass}>
+            <span className="text-xs text-muted">IMAP port</span>
+            <input
+              type="number"
+              required
+              min={1}
+              max={65535}
+              value={draft.imapPort}
+              onChange={(e) => {
+                const value = e.currentTarget.value;
+                setDraft((d) => ({ ...d, imapPort: value }));
+              }}
+              className={inputClass}
+            />
+          </label>
+          <label className={labelClass}>
+            <span className="text-xs text-muted">SMTP server</span>
+            <input
+              type="text"
+              required
+              value={draft.smtpHost}
+              placeholder="smtp.example.com"
+              onChange={(e) => {
+                const value = e.currentTarget.value;
+                setDraft((d) => ({ ...d, smtpHost: value }));
+              }}
+              className={inputClass}
+            />
+          </label>
+          <label className={labelClass}>
+            <span className="text-xs text-muted">SMTP port</span>
+            <input
+              type="number"
+              required
+              min={1}
+              max={65535}
+              value={draft.smtpPort}
+              onChange={(e) => {
+                const value = e.currentTarget.value;
+                setDraft((d) => ({ ...d, smtpPort: value }));
+              }}
+              className={inputClass}
+            />
+          </label>
+        </div>
+      ) : null}
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="submit"
+          disabled={busy || unavailable !== undefined}
+          className={primaryClass}
+        >
+          {busy ? "Connecting…" : "Connect"}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onCancel}
+          className={quietClass}
+        >
+          Cancel
+        </button>
+      </div>
+      <Note text="The password is saved in your Secret Vault. Bots never see it." />
+    </form>
+  );
+}
+
+function CalendarForm({
+  tile,
+  busy,
+  onConnect,
+  onCancel,
+}: {
+  tile: ConnectorCatalogueEntry;
+  busy: boolean;
+  onConnect: (url: string, name: string) => void;
+  onCancel: () => void;
+}) {
+  const [url, setUrl] = useState("");
+  const [name, setName] = useState("");
+  const helpUrl = externalUrl(tile.helpUrl);
+  return (
+    <form
+      className="mt-3 flex flex-col gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onConnect(url, name);
+      }}
+    >
+      <label className={labelClass}>
+        <span className="text-xs text-muted">Secret calendar address</span>
+        <input
+          type="url"
+          required
+          value={url}
+          placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"
+          onChange={(e) => setUrl(e.currentTarget.value)}
+          className={inputClass}
+        />
+      </label>
+      <label className={labelClass}>
+        <span className="text-xs text-muted">Name (optional)</span>
+        <input
+          type="text"
+          value={name}
+          placeholder="Family calendar"
+          onChange={(e) => setName(e.currentTarget.value)}
+          className={inputClass}
+        />
+      </label>
+      <Note text={tile.help} />
+      {helpUrl !== undefined ? (
+        <a
+          href={helpUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="self-start text-xs text-muted underline"
+        >
+          Open your calendar settings
+        </a>
+      ) : null}
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" disabled={busy} className={primaryClass}>
+          {busy ? "Connecting…" : "Connect"}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onCancel}
+          className={quietClass}
+        >
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * CN-09: the optional "Lots of apps (via Composio)" tile. It is its own small screen state
+ * because Composio has many linked apps and its own search; the phase-1 tiles stay a flat
+ * one-connection-each.
+ *
+ * The privacy trade-off is stated before the connect form, not in small print: Composio
+ * holds the app sign-ins and sees what bots fetch. The key is a password field and goes
+ * straight to the vault. A pending link shows the hosted sign-in as a link (never a
+ * `javascript:` URL) and polls the Hub for the active account.
+ */
+function ComposioTile({
+  client,
+  initial,
+  initialToolkits,
+}: {
+  client: ConnectorsPanelClient;
+  initial?: ComposioStatusView;
+  initialToolkits?: readonly ComposioToolkitView[];
+}) {
+  const [status, setStatus] = useState<ComposioStatusView | null>(
+    initial ?? null,
+  );
+  const [loadError, setLoadError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [key, setKey] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [query, setQuery] = useState("");
+  const [toolkits, setToolkits] = useState<readonly ComposioToolkitView[]>(
+    initialToolkits ?? [],
+  );
+  const [searched, setSearched] = useState(initialToolkits !== undefined);
+  const [pendingUrl, setPendingUrl] = useState<string>();
+  const [confirmingUnlink, setConfirmingUnlink] = useState<string>();
+
+  useEffect(() => {
+    if (initial) return;
+    let live = true;
+    client.composioStatus().then(
+      (result) => {
+        if (live) setStatus(result.status);
+      },
+      (reason: unknown) => {
+        if (!live) return;
+        setLoadError(
+          reason instanceof Error
+            ? visible(reason.message)
+            : "Composio's status couldn't be read",
+        );
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, initial]);
+
+  // A sign-in happens in another tab, so the only way to see it finish is to ask again.
+  useEffect(() => {
+    if (!status?.links.some((link) => link.status === "pending")) return;
+    let live = true;
+    const timer = setInterval(() => {
+      void client.composioStatus(true).then(
+        (result) => {
+          if (live) setStatus(result.status);
+        },
+        () => {},
+      );
+    }, 4000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [client, status?.links]);
+
+  const apply = (next: ComposioStatusView) => setStatus(next);
+  const replaceLink = (link: ComposioLinkView) => {
+    setStatus((current) =>
+      current
+        ? {
+            ...current,
+            links: current.links.some((l) => l.toolkit === link.toolkit)
+              ? current.links.map((l) =>
+                  l.toolkit === link.toolkit ? link : l,
+                )
+              : [...current.links, link],
+          }
+        : current,
+    );
+  };
+
+  const connect = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.composioConnect({ apiKey: key });
+      apply(result.status);
+      setKey("");
+      setEditing(false);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "Composio couldn't be connected",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const check = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.composioStatus(true);
+      apply(result.status);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "Composio couldn't be checked",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await client.composioDisconnect();
+      apply({ connected: false, links: [] });
+      setConfirming(false);
+      setToolkits([]);
+      setSearched(false);
+      setPendingUrl(undefined);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "Composio couldn't be disconnected",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const search = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.composioToolkits(query.trim());
+      setToolkits(result.toolkits);
+      setSearched(true);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "Composio's apps couldn't be searched",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const link = async (toolkit: string) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.composioLink(toolkit);
+      replaceLink(result.link);
+      const url = externalUrl(result.url);
+      if (url === undefined) {
+        setError("Composio returned a sign-in link the browser won't open.");
+      } else {
+        setPendingUrl(url);
+      }
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "that app's sign-in couldn't be started",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unlink = async (toolkit: string) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.composioUnlink(toolkit);
+      if (result.removed) {
+        setStatus((current) =>
+          current
+            ? {
+                ...current,
+                links: current.links.filter((l) => l.toolkit !== toolkit),
+              }
+            : current,
+        );
+      }
+      setConfirmingUnlink(undefined);
+      setPendingUrl(undefined);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "that app couldn't be unlinked",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const risk = async (link: ComposioLinkView, tool: ComposioToolView) => {
+    setError(undefined);
+    try {
+      const result = await client.composioRisk({
+        tool: tool.slug,
+        risk: tool.risk === "read" ? "write" : "read",
+      });
+      replaceLink({
+        ...link,
+        tools: (link.tools ?? []).map((t) =>
+          t.slug === result.tool.slug ? result.tool : t,
+        ),
+      });
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "that tool's setting couldn't be saved",
+      );
+    }
+  };
+
+  if (status === null) {
+    return (
+      <article
+        aria-label="Lots of apps (via Composio)"
+        className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
+      >
+        <div className="flex items-center gap-2">
+          <span aria-hidden="true" className="text-xl">
+            🔗
+          </span>
+          <h3 className="text-sm font-semibold">Lots of apps (via Composio)</h3>
+          <span className="rounded-card border border-border px-1 text-[10px] uppercase text-muted">
+            Optional
+          </span>
+        </div>
+        <ErrorLine text={loadError} />
+        {loadError === undefined ? (
+          <p className="mt-1 text-xs text-muted">Reading Composio…</p>
+        ) : null}
+      </article>
+    );
+  }
+
+  if (!status.connected) {
+    return (
+      <article
+        aria-label="Lots of apps (via Composio)"
+        className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
+      >
+        <div className="flex items-center gap-2">
+          <span aria-hidden="true" className="text-xl">
+            🔗
+          </span>
+          <h3 className="text-sm font-semibold">Lots of apps (via Composio)</h3>
+          <span className="rounded-card border border-border px-1 text-[10px] uppercase text-muted">
+            Optional
+          </span>
+        </div>
+        <p className="mt-1 text-xs text-muted">
+          Sign in to Gmail, Calendar, Drive, Notion, Slack and about a thousand
+          more apps with one key.
+        </p>
+        <p className="mt-2 rounded-card border border-border p-2 text-xs text-muted">
+          Uses Composio, a third-party service: it holds the sign-ins for the
+          apps you link and sees what your bots fetch. Google's sign-in screen
+          says “Composio”. Free for personal use: 10,000 tool calls a month and
+          10 linked accounts per app.
+        </p>
+        <ErrorLine text={error} />
+        {editing ? (
+          <form
+            className="mt-3 flex flex-col gap-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void connect();
+            }}
+          >
+            <label className={labelClass}>
+              <span className="text-xs text-muted">Composio API key</span>
+              <input
+                type="password"
+                required
+                value={key}
+                autoComplete="new-password"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                data-1p-ignore=""
+                data-lpignore="true"
+                data-bwignore=""
+                onChange={(event) => setKey(event.currentTarget.value)}
+                className={inputClass}
+              />
+            </label>
+            <p className="text-xs text-muted">
+              In Composio: sign in at app.composio.dev → Settings → Project
+              Settings → API Keys.{" "}
+              <a
+                href="https://app.composio.dev/"
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                Open Composio
+              </a>
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button type="submit" disabled={busy} className={primaryClass}>
+                {busy ? "Checking the key…" : "Connect"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setEditing(false);
+                  setKey("");
+                  setError(undefined);
+                }}
+                className={quietClass}
+              >
+                Cancel
+              </button>
+            </div>
+            <Note text="The key is saved in your Secret Vault, bound to Composio's API host. Bots never see it." />
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setEditing(true)}
+            className={`${primaryClass} mt-3 self-start`}
+          >
+            Connect
+          </button>
+        )}
+      </article>
+    );
+  }
+
+  const connected = new Set(status.links.map((link) => link.toolkit));
+  return (
+    <article
+      aria-label="Lots of apps (via Composio)"
+      className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4 sm:col-span-2"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span aria-hidden="true" className="text-xl">
+          🔗
+        </span>
+        <h3 className="text-sm font-semibold">Lots of apps (via Composio)</h3>
+        <span className="rounded-card border border-border px-1 text-[10px] uppercase text-muted">
+          Optional
+        </span>
+        <span className="text-xs text-muted">Connected to Composio</span>
+      </div>
+      <p className="mt-1 text-xs text-muted">
+        Composio, a third party, holds these app sign-ins and sees what your
+        bots fetch. Each app's tools are off for every bot until you tick them
+        in that bot's Tools.
+      </p>
+      <ErrorLine text={error} />
+      {status.status === "error" && status.lastError !== undefined ? (
+        <p role="alert" className="text-xs text-danger">
+          {visible(status.lastError)}
+        </p>
+      ) : null}
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void check()}
+          className={quietClass}
+        >
+          {busy ? "Checking…" : "Check for changes"}
+        </button>
+        {confirming ? (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void disconnect()}
+              className={primaryClass}
+            >
+              Yes, disconnect
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirming(false)}
+              className={quietClass}
+            >
+              Keep it
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setConfirming(true)}
+            className={quietClass}
+          >
+            Disconnect
+          </button>
+        )}
+      </div>
+
+      <form
+        className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void search();
+        }}
+      >
+        <label className={`${labelClass} min-w-0 flex-1`}>
+          <span className="text-xs text-muted">Link an app</span>
+          <input
+            type="search"
+            value={query}
+            placeholder="Gmail, Notion, Slack…"
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            className={inputClass}
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={busy}
+          className={`${primaryClass} self-start sm:self-auto`}
+        >
+          {busy ? "Searching…" : "Search apps"}
+        </button>
+      </form>
+      {pendingUrl !== undefined ? (
+        <p className="mt-2 rounded-card border border-border p-2 text-xs text-fg">
+          Finish signing in on the Composio page, then come back.{" "}
+          <a
+            href={pendingUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="underline"
+          >
+            Open the Composio sign-in
+          </a>
+        </p>
+      ) : null}
+      {searched ? (
+        <div className="mt-2 flex flex-col gap-1">
+          {toolkits.length === 0 ? (
+            <p className="text-xs text-muted">No apps match that search.</p>
+          ) : (
+            toolkits.slice(0, 12).map((toolkit) => (
+              <div
+                key={toolkit.slug}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border p-2"
+              >
+                <span className="min-w-0">
+                  <span className="block text-sm">{visible(toolkit.name)}</span>
+                  {toolkit.description !== undefined ? (
+                    <span className="block text-xs text-muted">
+                      {visible(toolkit.description)}
+                    </span>
+                  ) : null}
+                </span>
+                {connected.has(toolkit.slug) ? (
+                  <span className="text-xs text-muted">Linked</span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void link(toolkit.slug)}
+                    className={quietClass}
+                  >
+                    Link
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      ) : null}
+
+      <h4 className="mt-4 text-sm font-semibold">Linked apps</h4>
+      {status.links.length === 0 ? (
+        <p className="text-xs text-muted">
+          No apps linked yet. Search above and press Link.
+        </p>
+      ) : (
+        <div className="mt-2 flex flex-col gap-2">
+          {status.links.map((link) => (
+            <div
+              key={link.toolkit}
+              className="flex flex-col gap-1 rounded-card border border-border p-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0">
+                  <span className="block text-sm">{visible(link.name)}</span>
+                  <span className="block text-xs text-muted">
+                    {link.status === "connected"
+                      ? "Connected"
+                      : link.status === "pending"
+                        ? "Waiting for the Composio sign-in…"
+                        : visible(link.lastError ?? "Not connected")}
+                  </span>
+                </span>
+                {confirmingUnlink === link.toolkit ? (
+                  <span className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void unlink(link.toolkit)}
+                      className={primaryClass}
+                    >
+                      Yes, unlink
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmingUnlink(undefined)}
+                      className={quietClass}
+                    >
+                      Keep it
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmingUnlink(link.toolkit)}
+                    className={quietClass}
+                  >
+                    Unlink
+                  </button>
+                )}
+              </div>
+              {link.status === "error" && link.lastError !== undefined ? (
+                <p role="alert" className="text-xs text-danger">
+                  {visible(link.lastError)}
+                </p>
+              ) : null}
+              {link.tools !== undefined && link.tools.length > 0 ? (
+                <details className="mt-1">
+                  <summary className="cursor-pointer text-xs text-muted">
+                    {link.tools.length} tools · writes ask first
+                  </summary>
+                  <div className="mt-2 flex flex-col gap-1">
+                    {link.tools.slice(0, 40).map((tool) => (
+                      <label
+                        key={tool.slug}
+                        className="flex min-h-9 items-start gap-2 text-xs"
+                      >
+                        <input
+                          type="checkbox"
+                          className="mt-1 size-3.5"
+                          checked={tool.risk === "read"}
+                          disabled={busy}
+                          onChange={() => void risk(link, tool)}
+                        />
+                        <span className="flex min-w-0 flex-col">
+                          <span>{visible(tool.name)}</span>
+                          <span className="text-muted">
+                            {tool.risk === "read"
+                              ? "Reads without asking (you marked it read)"
+                              : "Asks first, like every write"}
+                          </span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </details>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
+    </article>
+  );
+}
+
+/** BokyDo's own mark (its favicon: a white check on #db4c3f), inlined as SVG. */
+function BokyDoMark() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 32 32" className="size-5 shrink-0">
+      <rect width="32" height="32" rx="8" fill="#db4c3f" />
+      <path
+        d="M9 16.5l4.5 4.5L23 11.5"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+/**
+ * CN-01a/CN-03: the MCP servers under Connectors. BokyDo is one tile; "Add an MCP server
+ * by address" is the power-user one. Both ask only what a person knows (the address, and
+ * a token when the server wants one), and the Hub works out the `/mcp` endpoint.
+ *
+ * A connected tile shows the address, its tool count, "Refresh tools" and Disconnect. The
+ * tool list marks each tool read or write; ticking one is the owner's deliberate
+ * loosening, and every server tool is off for every bot until the bot's Tools checklist
+ * names it.
+ */
+/**
+ * CN-01a/CN-03/CN-01b: the MCP servers under Connectors. BokyDo is one tile; "Add an MCP
+ * server by address" is the power-user one. The product rule is dead simple: BokyDo asks
+ * for its address and then **Sign in** — the browser goes to BokyDo's own consent page and
+ * comes back by itself. A personal access token stays as a small link for headless setups.
+ * The generic tile tries a sign-in first and only asks for a token when the server doesn't
+ * offer one.
+ *
+ * A connected tile shows the address, its tool count, "Refresh tools" and Disconnect; a
+ * server whose sign-in ended (a revoked or expired grant) shows **Sign in again**. The
+ * tool list marks each tool read or write; ticking one is the owner's deliberate
+ * loosening, and every server tool is off for every bot until the bot's Tools checklist
+ * names it.
+ */
+function McpServers({
+  client,
+  initial,
+  initialForm,
+}: {
+  client: ConnectorsPanelClient;
+  initial?: McpServersData;
+  /** A static render (proof) opens this tile's form. */
+  initialForm?: "bokydo" | "custom";
+}) {
+  const [data, setData] = useState<McpServersData | null>(initial ?? null);
+  const [loadError, setLoadError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [form, setForm] = useState<"bokydo" | "custom" | null>(
+    initialForm ?? null,
+  );
+  const [address, setAddress] = useState("");
+  const [token, setToken] = useState("");
+  const [clientId, setClientId] = useState("");
+  /** CN-01b: the form wants a token or a client id because the server said so. */
+  const [wants, setWants] = useState<"none" | "token" | "client_id">("none");
+  /** CN-01b: a sign-in is open in another tab; the event clears this. */
+  const [waiting, setWaiting] = useState(false);
+  const [confirming, setConfirming] = useState<ConnectorId | null>(null);
+
+  const read = useCallback(() => {
+    void client.mcpServerList().then(
+      (result) => {
+        setData({ servers: result.servers, catalogue: result.catalogue });
+        setLoadError(undefined);
+      },
+      (reason: unknown) => {
+        setLoadError(
+          reason instanceof Error
+            ? visible(reason.message)
+            : "the MCP servers couldn't be read",
+        );
+      },
+    );
+  }, [client]);
+
+  useEffect(() => {
+    if (initial) return;
+    let live = true;
+    client.mcpServerList().then(
+      (result) => {
+        if (!live) return;
+        setData({ servers: result.servers, catalogue: result.catalogue });
+      },
+      (reason: unknown) => {
+        if (!live) return;
+        setLoadError(
+          reason instanceof Error
+            ? visible(reason.message)
+            : "the MCP servers couldn't be read",
+        );
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, initial]);
+
+  // CN-01b: the browser finishes a sign-in in another tab, so the Hub says so with an
+  // event; the open Settings tab then re-reads its tiles without a reload.
+  useEffect(() => {
+    if (initial) return;
+    const stop = client.subscribeEvents?.((event) => {
+      if (event.type !== "mcpServer.changed") return;
+      setWaiting(false);
+      read();
+    });
+    return () => stop?.();
+  }, [client, initial, read]);
+
+  const replace = (server: McpConnectorView) => {
+    setData((current) => {
+      if (!current) return current;
+      const others = current.servers.filter(
+        (s) =>
+          s.id !== server.id &&
+          !(server.catalogueId === "bokydo" && s.catalogueId === "bokydo"),
+      );
+      return { ...current, servers: [server, ...others] };
+    });
+  };
+
+  /** Opens an authorize URL the Hub produced; only https, never a `javascript:` link. */
+  const openSignIn = (url: string): boolean => {
+    const href = externalUrl(url);
+    if (href === undefined) {
+      setError("The Hub returned a sign-in link the browser won't open.");
+      return false;
+    }
+    try {
+      window.open(href, "_blank", "noopener,noreferrer");
+    } catch {
+      // A browser that refuses the tab can still show the link; nothing is lost.
+    }
+    setWaiting(true);
+    return true;
+  };
+
+  const readProblem = (reason: unknown, fallback: string): string => {
+    if (reason instanceof RpcError) {
+      const data =
+        reason.data && typeof reason.data === "object"
+          ? (reason.data as { needsToken?: unknown; needsClientId?: unknown })
+          : {};
+      if (data.needsToken === true) setWants("token");
+      if (data.needsClientId === true) setWants("client_id");
+    }
+    return reason instanceof Error ? visible(reason.message) : fallback;
+  };
+
+  const closeForm = () => {
+    setForm(null);
+    setAddress("");
+    setToken("");
+    setClientId("");
+    setWants("none");
+    setError(undefined);
+  };
+
+  /** BokyDo's primary action: the normal MCP sign-in. */
+  const signIn = async (catalogue: "bokydo" | "custom") => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.mcpServerSignIn({
+        catalogue,
+        address: address.trim(),
+        ...(wants === "client_id" && clientId.trim() !== ""
+          ? { clientId: clientId.trim() }
+          : {}),
+      });
+      if (openSignIn(result.authorizeUrl)) closeForm();
+    } catch (reason) {
+      setError(readProblem(reason, "the sign-in couldn't be started"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /**
+   * The generic tile: connect as it is, let the Hub start a sign-in when the server asks
+   * for one, or send the token the person pasted.
+   */
+  const add = async (catalogue: "bokydo" | "custom") => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      if (wants === "client_id") {
+        await signIn(catalogue);
+        return;
+      }
+      if (wants === "token" && token === "") {
+        setError("Type the token this server gave you.");
+        return;
+      }
+      const result = await client.mcpServerAdd({
+        catalogue,
+        address: address.trim(),
+        ...(token !== "" ? { token } : {}),
+      });
+      if (result.server !== undefined) {
+        replace(result.server);
+        closeForm();
+        return;
+      }
+      if (
+        result.authorizeUrl !== undefined &&
+        openSignIn(result.authorizeUrl)
+      ) {
+        closeForm();
+        return;
+      }
+      setError("The Hub didn't answer with a server or a sign-in.");
+    } catch (reason) {
+      setError(readProblem(reason, "the server couldn't be connected"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** The connected tile's "Sign in again": the same flow, from the saved row. */
+  const reconnect = async (id: ConnectorId) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.mcpServerSignIn({ id });
+      openSignIn(result.authorizeUrl);
+    } catch (reason) {
+      setError(readProblem(reason, "the sign-in couldn't be started"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const refresh = async (id: ConnectorId) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.mcpServerRefresh(id);
+      replace(result.server);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "the server couldn't be checked",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (id: ConnectorId) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.mcpServerRemove(id);
+      if (result.removed) {
+        setData((current) =>
+          current
+            ? {
+                ...current,
+                servers: current.servers.filter((s) => s.id !== id),
+              }
+            : current,
+        );
+      }
+      setConfirming(null);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "the server couldn't be removed",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const risk = async (
+    server: McpConnectorView,
+    toolName: string,
+    current: "read" | "write",
+  ) => {
+    setError(undefined);
+    try {
+      const result = await client.mcpServerRisk({
+        id: server.id,
+        tool: toolName,
+        risk: current === "read" ? "write" : "read",
+      });
+      replace({
+        ...server,
+        tools: (server.tools ?? []).map((t) =>
+          t.name === result.tool.name ? result.tool : t,
+        ),
+      });
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "that tool's setting couldn't be saved",
+      );
+    }
+  };
+
+  const connectedTile = (server: McpConnectorView) => {
+    const entry = data?.catalogue.find((c) => c.id === server.catalogueId);
+    const signedOut = server.status === "needs_sign_in";
+    return (
+      <article
+        key={server.id}
+        aria-label={server.name}
+        className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
+      >
+        <div className="flex items-center gap-2">
+          {server.catalogueId === "bokydo" ? (
+            <BokyDoMark />
+          ) : (
+            <span aria-hidden="true" className="text-xl">
+              {entry?.icon ?? "🔌"}
+            </span>
+          )}
+          <h3 className="min-w-0 text-sm font-semibold">
+            {visible(server.name)}
+          </h3>
+        </div>
+        <p className="mt-1 break-all text-xs text-muted">
+          {signedOut ? "Signed out of " : "Connected to "}
+          {visible(server.address)}
+        </p>
+        {signedOut ? (
+          <p className="text-xs text-danger">
+            {visible(
+              server.lastError ?? "The sign-in has ended. Sign in again.",
+            )}
+          </p>
+        ) : (
+          <p className="text-xs text-muted">
+            {server.toolCount} {server.toolCount === 1 ? "tool" : "tools"} · off
+            for every bot until ticked in its Tools
+          </p>
+        )}
+        {!signedOut && server.status === "error" ? (
+          <p role="alert" className="text-xs text-danger">
+            {visible(server.lastError ?? "the last check failed")}
+          </p>
+        ) : null}
+        <div className="mt-2 flex flex-wrap gap-2">
+          {signedOut ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void reconnect(server.id)}
+              className={primaryClass}
+            >
+              {busy ? "Opening…" : "Sign in again"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void refresh(server.id)}
+              className={quietClass}
+            >
+              {busy ? "Checking…" : "Refresh tools"}
+            </button>
+          )}
+          {confirming === server.id ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void remove(server.id)}
+                className={primaryClass}
+              >
+                Yes, disconnect
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirming(null)}
+                className={quietClass}
+              >
+                Keep it
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirming(server.id)}
+              className={quietClass}
+            >
+              Disconnect
+            </button>
+          )}
+        </div>
+        {!signedOut && server.tools !== undefined && server.tools.length > 0 ? (
+          <details className="mt-2">
+            <summary className="cursor-pointer text-xs text-muted">
+              What each of the {server.tools.length} tools may do
+            </summary>
+            <div className="mt-2 flex flex-col gap-1">
+              {server.tools.slice(0, 64).map((tool) => (
+                <label
+                  key={tool.name}
+                  className="flex min-h-9 items-start gap-2 text-xs"
+                >
+                  <input
+                    type="checkbox"
+                    className="mt-1 size-3.5"
+                    checked={tool.risk === "read"}
+                    disabled={busy || tool.locked === true}
+                    onChange={() => void risk(server, tool.name, tool.risk)}
+                  />
+                  <span className="flex min-w-0 flex-col">
+                    <span>{visible(tool.title)}</span>
+                    <span className="text-muted">
+                      {tool.locked === true
+                        ? "Always asks: the server says it changes things"
+                        : tool.risk === "read"
+                          ? "Reads without asking (you marked it read)"
+                          : "Asks first, like every write"}
+                    </span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </details>
+        ) : null}
+      </article>
+    );
+  };
+
+  const formTile = (entry: McpCatalogueEntry) => {
+    const open = form === entry.id;
+    const tokenPath = wants === "token";
+    return (
+      <article
+        key={entry.id}
+        aria-label={entry.name}
+        className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
+      >
+        <div className="flex items-center gap-2">
+          {entry.id === "bokydo" ? (
+            <BokyDoMark />
+          ) : (
+            <span aria-hidden="true" className="text-xl">
+              {entry.icon}
+            </span>
+          )}
+          <h3 className="text-sm font-semibold">{visible(entry.name)}</h3>
+        </div>
+        <p className="mt-1 text-xs text-muted">{visible(entry.blurb)}</p>
+        <ErrorLine text={error} />
+        {open ? (
+          <form
+            className="mt-3 flex flex-col gap-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void (entry.id === "bokydo" && wants !== "token"
+                ? signIn(entry.id)
+                : add(entry.id));
+            }}
+          >
+            <label className={labelClass}>
+              <span className="text-xs text-muted">{entry.addressLabel}</span>
+              <input
+                type="url"
+                required
+                value={address}
+                placeholder={entry.addressHint}
+                onChange={(event) => setAddress(event.currentTarget.value)}
+                className={inputClass}
+              />
+            </label>
+            {tokenPath ? (
+              <>
+                <label className={labelClass}>
+                  <span className="text-xs text-muted">{entry.tokenLabel}</span>
+                  <input
+                    type="password"
+                    required
+                    value={token}
+                    autoComplete="new-password"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    data-1p-ignore=""
+                    data-lpignore="true"
+                    data-bwignore=""
+                    onChange={(event) => setToken(event.currentTarget.value)}
+                    className={inputClass}
+                  />
+                </label>
+                {entry.tokenHint !== undefined ? (
+                  <p className="text-xs text-muted">
+                    {visible(entry.tokenHint)}
+                  </p>
+                ) : null}
+                <Note text="The token is saved in your Secret Vault, bound to this server's address. Bots never see it." />
+              </>
+            ) : null}
+            {wants === "client_id" ? (
+              <>
+                <p role="alert" className="text-sm text-danger">
+                  This server needs a client id. Ask it for one, or use a
+                  personal access token instead.
+                </p>
+                <label className={labelClass}>
+                  <span className="text-xs text-muted">Client ID</span>
+                  <input
+                    type="text"
+                    required
+                    value={clientId}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(event) => setClientId(event.currentTarget.value)}
+                    className={inputClass}
+                  />
+                </label>
+              </>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              <button type="submit" disabled={busy} className={primaryClass}>
+                {busy
+                  ? "Connecting…"
+                  : wants === "client_id"
+                    ? "Sign in"
+                    : tokenPath
+                      ? "Connect with token"
+                      : entry.id === "bokydo"
+                        ? "Sign in"
+                        : "Connect"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={closeForm}
+                className={quietClass}
+              >
+                Cancel
+              </button>
+            </div>
+            {entry.signIn === true && !tokenPath && wants !== "client_id" ? (
+              <button
+                type="button"
+                className="self-start text-xs text-muted underline"
+                onClick={() => setWants("token")}
+              >
+                Use a personal access token instead
+              </button>
+            ) : null}
+            {entry.signIn === true && tokenPath ? (
+              <button
+                type="button"
+                className="self-start text-xs text-muted underline"
+                onClick={() => {
+                  setWants("none");
+                  setToken("");
+                }}
+              >
+                Sign in instead
+              </button>
+            ) : null}
+            {entry.signIn !== true && wants === "none" ? (
+              <button
+                type="button"
+                className="self-start text-xs text-muted underline"
+                onClick={() => setWants("token")}
+              >
+                Use a personal access token
+              </button>
+            ) : null}
+            {wants === "none" && entry.id === "bokydo" ? (
+              <Note text="You'll sign in on BokyDo's own page. BokyBot keeps the result in your Secret Vault, and bots never see it." />
+            ) : null}
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setForm(entry.id);
+              setWants("none");
+              setError(undefined);
+            }}
+            className={`${primaryClass} mt-3 self-start`}
+          >
+            {entry.signIn === true ? "Sign in" : "Connect"}
+          </button>
+        )}
+        {waiting && form === null ? (
+          <p className="mt-2 text-xs text-muted">
+            Finish signing in in the new tab. This screen updates when you come
+            back.
+          </p>
+        ) : null}
+      </article>
+    );
+  };
+
+  if (!data) {
+    return (
+      <section aria-label="MCP servers" className="flex flex-col gap-3">
+        <h2 className="text-base font-semibold">MCP servers</h2>
+        <ErrorLine text={loadError} />
+        {loadError === undefined ? (
+          <p className="text-sm text-muted">Reading MCP servers…</p>
+        ) : null}
+      </section>
+    );
+  }
+
+  const bokydo = data.catalogue.find((entry) => entry.id === "bokydo");
+  const custom = data.catalogue.find((entry) => entry.id === "custom");
+  const bokydoServer = data.servers.find(
+    (server) => server.catalogueId === "bokydo",
+  );
+  const customServers = data.servers.filter(
+    (server) => server.catalogueId === "custom",
+  );
+  return (
+    <section aria-label="MCP servers" className="flex min-w-0 flex-col gap-3">
+      <h2 className="text-base font-semibold">MCP servers</h2>
+      <p className="text-xs text-muted">
+        BokyDo and any MCP server you add. Each server's tools stay off until
+        you turn them on in a bot's Tools.
+      </p>
+      <ErrorLine text={error} />
+      {waiting ? (
+        <p className="text-xs text-muted">
+          Waiting for the sign-in to finish. Keep this tab open.
+        </p>
+      ) : null}
+      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+        {bokydoServer
+          ? connectedTile(bokydoServer)
+          : bokydo
+            ? formTile(bokydo)
+            : null}
+        {customServers.map((server) => connectedTile(server))}
+        {custom ? formTile(custom) : null}
+      </div>
+    </section>
+  );
+}
+export function ConnectorsSection({
+  client,
+  initial,
+  initialForm,
+  initialEmail,
+  initialComposio,
+  initialToolkits,
+  initialMcp,
+  initialMcpForm,
+}: {
+  client: ConnectorsPanelClient;
+  /** A static render (proof or a test) starts with this instead of asking the Hub. */
+  initial?: ConnectorsData;
+  /** A static render opens this tile's form (a click can't happen without JS). */
+  initialForm?: "email" | "calendar";
+  /** A static render types this address, so the provider's help is on screen. */
+  initialEmail?: string;
+  /** CN-09: a static render starts the Composio tile in this state. */
+  initialComposio?: ComposioStatusView;
+  /** CN-09: a static render shows these toolkit search results. */
+  initialToolkits?: readonly ComposioToolkitView[];
+  /** CN-01a: a static render starts the MCP tiles in this state. */
+  initialMcp?: McpServersData;
+  /** CN-01a: a static render opens this MCP form. */
+  initialMcpForm?: "bokydo" | "custom";
+}) {
+  const [data, setData] = useState<ConnectorsData | null>(initial ?? null);
+  const [loadError, setLoadError] = useState<string>();
+  const [form, setForm] = useState<"email" | "calendar" | null>(
+    initialForm ?? null,
+  );
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string>();
+  const [advancedNeeded, setAdvancedNeeded] = useState(false);
+  const [hintProvider, setHintProvider] = useState<ConnectorProviderView>();
+  const [confirming, setConfirming] = useState<ConnectorId | null>(null);
+  const [testing, setTesting] = useState<ConnectorId | null>(null);
+
+  useEffect(() => {
+    if (initial) return;
+    let live = true;
+    client.connectorList().then(
+      (result) => {
+        if (!live) return;
+        setData({
+          connectors: result.connectors,
+          catalogue: result.catalogue,
+        });
+      },
+      (error: unknown) => {
+        if (!live) return;
+        setLoadError(
+          error instanceof Error
+            ? visible(error.message)
+            : "the connectors couldn't be read",
+        );
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, initial]);
+
+  const replace = (connector: ConnectorView) => {
+    setData((current) => {
+      if (!current) return current;
+      const others = current.connectors.filter(
+        (c) => c.kind !== connector.kind,
+      );
+      return { ...current, connectors: [connector, ...others] };
+    });
+  };
+
+  const remove = (id: ConnectorId) => {
+    setData((current) =>
+      current
+        ? {
+            ...current,
+            connectors: current.connectors.filter((c) => c.id !== id),
+          }
+        : current,
+    );
+  };
+
+  const connectEmail = async (draft: EmailDraft) => {
+    setBusy(true);
+    setActionError(undefined);
+    try {
+      const result = await client.connectorConnect({
+        kind: "email",
+        email: draft.email.trim(),
+        appPassword: draft.password,
+        ...(draft.advanced || advancedNeeded
+          ? {
+              advanced: {
+                imapHost: draft.imapHost.trim().toLowerCase(),
+                imapPort: Number(draft.imapPort),
+                smtpHost: draft.smtpHost.trim().toLowerCase(),
+                smtpPort: Number(draft.smtpPort),
+              },
+            }
+          : {}),
+      });
+      replace(result.connector);
+      setForm(null);
+      setAdvancedNeeded(false);
+      setHintProvider(undefined);
+    } catch (error) {
+      const hint = advancedHint(error);
+      setAdvancedNeeded(hint !== null);
+      setHintProvider(hint?.provider);
+      setActionError(
+        error instanceof Error
+          ? visible(error.message)
+          : "the account couldn't be connected",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const connectCalendar = async (url: string, name: string) => {
+    setBusy(true);
+    setActionError(undefined);
+    try {
+      const result = await client.connectorConnect({
+        kind: "calendar",
+        url: url.trim(),
+        ...(name.trim() !== "" ? { name: name.trim() } : {}),
+      });
+      replace(result.connector);
+      setForm(null);
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? visible(error.message)
+          : "the calendar couldn't be connected",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async (id: ConnectorId) => {
+    setTesting(id);
+    setActionError(undefined);
+    try {
+      const result = await client.connectorTest(id);
+      replace(result.connector);
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? visible(error.message)
+          : "the connection couldn't be checked",
+      );
+    } finally {
+      setTesting(null);
+    }
+  };
+
+  const disconnect = async (id: ConnectorId) => {
+    setBusy(true);
+    setActionError(undefined);
+    try {
+      const result = await client.connectorDisconnect(id);
+      if (result.removed) remove(id);
+      setConfirming(null);
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? visible(error.message)
+          : "the connection couldn't be removed",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!data) {
+    return (
+      <section aria-label="Connectors" className="flex flex-col gap-3">
+        <h2 className="text-base font-semibold">Connectors</h2>
+        <ErrorLine text={loadError} />
+        {loadError === undefined ? (
+          <p className="text-sm text-muted">Reading connectors…</p>
+        ) : null}
+      </section>
+    );
+  }
+
+  return (
+    <section aria-label="Connectors" className="flex min-w-0 flex-col gap-3">
+      <h2 className="text-base font-semibold">Connectors</h2>
+      <p className="text-xs text-muted">
+        Accounts and feeds your bots can use. Each one is saved in your Secret
+        Vault, and you can turn it on for a bot in that bot's Tools.
+      </p>
+      <ErrorLine text={actionError} />
+      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+        {data.catalogue.map((tile) => {
+          const connected = data.connectors.find((c) => c.kind === tile.kind);
+          const open = form === tile.kind;
+          return (
+            <article
+              key={tile.kind}
+              aria-label={tile.name}
+              className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
+            >
+              <div className="flex items-center gap-2">
+                <span aria-hidden="true" className="text-xl">
+                  {tile.icon}
+                </span>
+                <h3 className="text-sm font-semibold">{visible(tile.name)}</h3>
+              </div>
+              <p className="mt-1 text-xs text-muted">{visible(tile.blurb)}</p>
+              {connected ? (
+                <div className="mt-3 flex min-w-0 flex-col gap-1">
+                  <p className="text-sm text-fg">
+                    <span className="text-xs text-muted">Connected as </span>
+                    {visible(connected.account)}
+                  </p>
+                  {connected.detail !== undefined ? (
+                    <p className="break-all text-xs text-muted">
+                      {visible(connected.detail)}
+                    </p>
+                  ) : null}
+                  <p className="text-xs text-muted">
+                    {visible(connected.label)}
+                  </p>
+                  {connected.status === "error" ? (
+                    <p role="alert" className="text-xs text-danger">
+                      {visible(connected.lastError ?? "the last check failed")}
+                    </p>
+                  ) : null}
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={testing !== null}
+                      onClick={() => void test(connected.id)}
+                      className={quietClass}
+                    >
+                      {testing === connected.id ? "Checking…" : "Test"}
+                    </button>
+                    {confirming === connected.id ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void disconnect(connected.id)}
+                          className={primaryClass}
+                        >
+                          Yes, disconnect
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirming(null)}
+                          className={quietClass}
+                        >
+                          Keep it
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirming(connected.id)}
+                        className={quietClass}
+                      >
+                        Disconnect
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : open ? (
+                tile.kind === "email" ? (
+                  <EmailForm
+                    catalogue={data.catalogue}
+                    busy={busy}
+                    advancedNeeded={advancedNeeded}
+                    hintProvider={hintProvider}
+                    {...(initialEmail !== undefined ? { initialEmail } : {})}
+                    onConnect={(draft) => void connectEmail(draft)}
+                    onCancel={() => {
+                      setForm(null);
+                      setActionError(undefined);
+                    }}
+                  />
+                ) : (
+                  <CalendarForm
+                    tile={tile}
+                    busy={busy}
+                    onConnect={(url, name) => void connectCalendar(url, name)}
+                    onCancel={() => {
+                      setForm(null);
+                      setActionError(undefined);
+                    }}
+                  />
+                )
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForm(tile.kind);
+                    setActionError(undefined);
+                    setAdvancedNeeded(false);
+                    setHintProvider(undefined);
+                  }}
+                  className={`${primaryClass} mt-3 self-start`}
+                >
+                  Connect
+                </button>
+              )}
+            </article>
+          );
+        })}
+      </div>
+      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+        <ComposioTile
+          client={client}
+          {...(initialComposio !== undefined
+            ? { initial: initialComposio }
+            : {})}
+          {...(initialToolkits !== undefined ? { initialToolkits } : {})}
+        />
+      </div>
+      <McpServers
+        client={client}
+        {...(initialMcp !== undefined ? { initial: initialMcp } : {})}
+        {...(initialMcpForm !== undefined
+          ? { initialForm: initialMcpForm }
+          : {})}
+      />
+      <button
+        type="button"
+        onClick={() => openWiki()}
+        className="self-start text-xs text-muted underline"
+      >
+        How connectors work (Wiki)
+      </button>
+    </section>
+  );
+}

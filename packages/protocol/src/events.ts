@@ -1,0 +1,303 @@
+import { z } from "zod";
+import { BrowserHelp } from "./browser-help.ts";
+import { LIMITS, Timestamp } from "./common.ts";
+import { McpConnectorView } from "./connectors.ts";
+import { DesktopDeviceView } from "./desktop.ts";
+import { DesktopHelp } from "./desktop-help.ts";
+import {
+  Approval,
+  Bot,
+  Conversation,
+  Device,
+  DeviceStatus,
+  Message,
+  Run,
+  TraceStep,
+} from "./domain.ts";
+import { HubSettings } from "./hub-settings.ts";
+import { BotId, ConversationId, DeviceId } from "./ids.ts";
+import {
+  Card,
+  CardNote,
+  Project,
+  ProjectProposal,
+  ProjectUpdateNote,
+} from "./projects.ts";
+import { RecipeView } from "./recipe.ts";
+import { RuntimeLogin } from "./runtimes.ts";
+import { SecretHandle, SecretQuarantine, SecretRequest } from "./secrets.ts";
+import { VaultItem } from "./vault.ts";
+
+/*
+ * The client event stream (P-01). The Hub appends every event to a per-user log and
+ * pushes it to that user's subscribed clients as an `event` notification.
+ *
+ * Resumability: `seq` strictly increases within one user's stream. It is not guaranteed
+ * to be contiguous, so clients must not treat a gap as data loss. A client keeps the last
+ * `seq` it applied and passes it to `client.subscribe` to resume.
+ *
+ * Events carry whole entities and act as upserts keyed by entity id, so applying the
+ * same event twice is harmless. Clients apply events in `seq` order and skip any `seq`
+ * they have already applied.
+ */
+
+const event = <T extends string, D extends z.ZodType>(type: T, data: D) =>
+  z.object({
+    seq: z.number().int().positive(),
+    ts: Timestamp,
+    type: z.literal(type),
+    data,
+  });
+
+export const ConversationCreated = event(
+  "conversation.created",
+  z.object({ conversation: Conversation }),
+);
+export const ConversationUpdated = event(
+  "conversation.updated",
+  z.object({ conversation: Conversation }),
+);
+export const ConversationDeleted = event(
+  "conversation.deleted",
+  z.object({ conversationId: ConversationId }),
+);
+export const MessageCreated = event(
+  "message.created",
+  z.object({ message: Message }),
+);
+/** A streamed assistant answer growing, or its `final` flag flipping to true. */
+export const MessageUpdated = event(
+  "message.updated",
+  z.object({ message: Message }),
+);
+export const RunStarted = event("run.started", z.object({ run: Run }));
+/** Status changes mid-run, e.g. to `awaiting_approval` and back. */
+export const RunUpdated = event("run.updated", z.object({ run: Run }));
+export const RunFinished = event("run.finished", z.object({ run: Run }));
+/** An upsert keyed by step id: a step is sent again when it ends. */
+export const TraceStepEvent = event(
+  "trace.step",
+  z.object({ step: TraceStep }),
+);
+export const ApprovalRequested = event(
+  "approval.requested",
+  z.object({ approval: Approval }),
+);
+export const ApprovalResolved = event(
+  "approval.resolved",
+  z.object({ approval: Approval }),
+);
+/** A bot asks the user for a secret (P-08): the chat shows a masked input card. */
+/**
+ * RD-01: the bot's browser needs its owner's hand (a CAPTCHA, a 2FA code, a login). Sent to
+ * the bot's owner only, and only while the run that asked is going. An upsert keyed by help
+ * id: `waiting` shows the card, `watching` says someone is driving, and a terminal status
+ * (`done`, `cancelled`, `expired`) makes the card go. Never carries what was typed.
+ */
+export const BrowserHelpEvent = event(
+  "browser.help",
+  z.object({ help: BrowserHelp }),
+);
+/**
+ * RD-05: the bot's desktop box needs its owner (a CAPTCHA, a 2FA code, a sign-in). Sent to
+ * the run's user only, and only while the run that asked is going. An upsert keyed by help
+ * id: `waiting` shows the card with its **Open desktop** button, and a terminal status
+ * (`done`, `cancelled`, `expired`) makes the card go. Carries only the bot's one-line
+ * reason; nothing the person did inside the desktop ever reaches an event.
+ */
+export const DesktopHelpEvent = event(
+  "desktop.help",
+  z.object({ help: DesktopHelp }),
+);
+export const SecretRequested = event(
+  "secret.requested",
+  z.object({ request: SecretRequest }),
+);
+/** Submitted, cancelled or expired. Like the request, it never carries the value. */
+export const SecretResolved = event(
+  "secret.resolved",
+  z.object({ request: SecretRequest }),
+);
+/** The Hub held a secret a run found and asks its owner about it (P-09). Never the value. */
+export const SecretQuarantined = event(
+  "secret.quarantined",
+  z.object({ quarantine: SecretQuarantine }),
+);
+/** Kept, discarded or expired. */
+export const SecretQuarantineResolved = event(
+  "secret.quarantineResolved",
+  z.object({ quarantine: SecretQuarantine }),
+);
+/** A vault item was added or changed (SV-02), to its owner only. Never a value. */
+export const VaultChanged = event(
+  "vault.changed",
+  z.object({ item: VaultItem }),
+);
+/** Vault items were deleted, expired or purged (SV-02), to their owner only. */
+export const VaultRemoved = event(
+  "vault.removed",
+  z.object({ ids: z.array(SecretHandle).max(LIMITS.list) }),
+);
+export const DeviceStatusEvent = event(
+  "device.status",
+  z.object({
+    deviceId: DeviceId,
+    status: DeviceStatus,
+    lastSeenAt: Timestamp.optional(),
+  }),
+);
+export const DeviceUpdated = event(
+  "device.updated",
+  z.object({ device: Device }),
+);
+/**
+ * RD-02: one device's desktop side changed (a box started, is pulling, stopped, was
+ * deleted, or its node came or went). Sent only to the device's owner: a shared user may
+ * see the device, never its desktops.
+ */
+export const DesktopUpdated = event(
+  "desktop.updated",
+  z.object({ desktop: DesktopDeviceView }),
+);
+/**
+ * RA-25: a screen-control grant was made or ended. `expiresAt` is when it ends, or null
+ * once it is over (stopped, expired or evicted). Sent only to the user whose bot may use
+ * the screen; the UI shows the time left and a Stop button.
+ */
+export const ScreenSessionChanged = event(
+  "screen_session.changed",
+  z.object({
+    deviceId: DeviceId,
+    botId: BotId,
+    conversationId: ConversationId,
+    expiresAt: Timestamp.nullable(),
+  }),
+);
+/**
+ * The chat bot proposed a project (H-68): the chat shows a Start project card. Nothing
+ * exists until the owner sends `project.create`.
+ */
+export const ProjectProposed = event(
+  "project.proposed",
+  z.object({ proposal: ProjectProposal }),
+);
+/** Created, its status, limits or team changed. An upsert keyed by project id. */
+export const ProjectUpdated = event(
+  "project.updated",
+  z.object({ project: Project, note: ProjectUpdateNote.optional() }),
+);
+/**
+ * A card added, moved, re-tiered or marked "needs you". Its run streams through the
+ * ordinary run and trace events.
+ */
+export const CardUpdated = event("card.updated", z.object({ card: Card }));
+/** An orchestrator's or reviewer's note on a card, with its reason. */
+export const CardNoteEvent = event("card.note", z.object({ note: CardNote }));
+
+/**
+ * H-89: the Hub's disk is nearly full (90% or more), so the owner has to free it. The
+ * alert says how full the disk is, never a path or a file name.
+ */
+export const JanitorAlert = z.object({
+  kind: z.literal("disk"),
+  /** How full the disk is, 0 to 100. */
+  usedPercent: z.number().min(0).max(100),
+  at: Timestamp,
+});
+export type JanitorAlert = z.infer<typeof JanitorAlert>;
+
+export const JanitorAlertEvent = event(
+  "janitor.alert",
+  z.object({
+    alert: JanitorAlert,
+  }),
+);
+
+/** DF-48: the owner's guided sign-in moved on. An upsert keyed by runtime id. */
+export const RuntimeLoginEvent = event(
+  "runtime.login",
+  z.object({ login: RuntimeLogin }),
+);
+
+/**
+ * OB-01: one of the user's bots was created or changed, by a client or by a bot's
+ * `create_bot`/`update_bot`. An upsert keyed by bot id, so every open client shows it at once.
+ */
+export const BotChanged = event("bot.changed", z.object({ bot: Bot }));
+
+/**
+ * OB-66: a bot was deleted outright. Sent to its owner, to every user it was shared with and
+ * to every user whose chat it was in, so each open client reads `bot.list` again and drops
+ * it. A bot's own `userId` is not carried, which is why this is its own tombstone rather
+ * than a `bot.changed` whose upsert would have to belong to the owner.
+ */
+export const BotDeleted = event("bot.deleted", z.object({ botId: BotId }));
+
+/**
+ * OB-78c: one of the owner's capability recipes changed: a draft was saved, a version was
+ * published, or real use marked it `broken` (the owner's one notification that it stopped
+ * working). An upsert keyed by recipe id; only ever sent to the recipe's owner.
+ */
+export const RecipeChanged = event(
+  "recipe.changed",
+  z.object({ recipe: RecipeView }),
+);
+
+/**
+ * CN-01b: one of the owner's remote MCP servers changed, from the browser finishing a
+ * sign-in on `/oauth/callback`. An upsert keyed by the connector id, so the open Settings
+ * tab replaces its tile without a reload; only ever sent to the connector's owner. It
+ * carries the same view `mcpServer.list` does, never a token.
+ */
+export const McpServerChanged = event(
+  "mcpServer.changed",
+  z.object({ server: McpConnectorView }),
+);
+
+export const HubSettingsChanged = event(
+  "hub.settings.changed",
+  z.object({ settings: HubSettings }),
+);
+
+export const Event = z.discriminatedUnion("type", [
+  ConversationCreated,
+  ConversationUpdated,
+  ConversationDeleted,
+  MessageCreated,
+  MessageUpdated,
+  RunStarted,
+  RunUpdated,
+  RunFinished,
+  TraceStepEvent,
+  ApprovalRequested,
+  ApprovalResolved,
+  BrowserHelpEvent,
+  DesktopHelpEvent,
+  SecretRequested,
+  SecretResolved,
+  SecretQuarantined,
+  SecretQuarantineResolved,
+  VaultChanged,
+  VaultRemoved,
+  DeviceStatusEvent,
+  DeviceUpdated,
+  DesktopUpdated,
+  ScreenSessionChanged,
+  ProjectProposed,
+  ProjectUpdated,
+  CardUpdated,
+  CardNoteEvent,
+  JanitorAlertEvent,
+  RuntimeLoginEvent,
+  RecipeChanged,
+  McpServerChanged,
+  HubSettingsChanged,
+  BotChanged,
+  BotDeleted,
+]);
+export type Event = z.infer<typeof Event>;
+export type EventType = Event["type"];
+export type EventOf<T extends EventType> = Extract<Event, { type: T }>;
+export const EVENT_TYPES = Event.options.map(
+  (o) => o.shape.type.value,
+) as EventType[];

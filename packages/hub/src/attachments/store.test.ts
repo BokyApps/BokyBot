@@ -1,0 +1,625 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type Attachment,
+  type AttachmentPutParams,
+  type DeviceId,
+  LIMITS,
+  MAX_ATTACHMENTS,
+  newId,
+  RpcError,
+  type ToolCallId,
+  type UserId,
+} from "@bokybot/protocol";
+import { fixtures } from "@bokybot/protocol/testing";
+import type { NodeConnection } from "../connection.ts";
+import { silentLogger } from "../log.ts";
+import { openStorage, type Storage } from "../storage/index.ts";
+import {
+  type AttachmentStore,
+  createAttachmentStore,
+  type PendingCallCheck,
+  sanitizeUploadName,
+  UPLOAD_TEXT_MAX_BYTES,
+  UPLOAD_TTL_MS,
+  uploadKind,
+  uploadMediaType,
+} from "./store.ts";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const c of cleanups.splice(0).reverse()) c();
+});
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** Bytes that pass the PNG magic check: the store reads the signature, never the pixels. */
+const png = (size = 16): Buffer =>
+  Buffer.concat([PNG_MAGIC, Buffer.alloc(Math.max(0, size - 8), 7)]);
+
+/** Every call is live unless a test says otherwise. */
+const live: PendingCallCheck = () => true;
+
+/** A connection is only asked who it is and whether it is still up. */
+function fakeConn(deviceId: DeviceId): NodeConnection {
+  return { identity: { deviceId }, closed: false } as unknown as NodeConnection;
+}
+
+function open(
+  options: { maxPerUser?: number; maxBytesPerUser?: number } = {},
+): {
+  dir: string;
+  storage: Storage;
+  store: AttachmentStore;
+  user: UserId;
+} {
+  const dir = mkdtempSync(join(tmpdir(), "boky-att-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const storage = openStorage({ dir, now: () => 1_000 });
+  cleanups.push(() => storage.close());
+  const user = newId("user");
+  storage.users.create({
+    id: user,
+    displayName: "Owner",
+    role: "owner",
+    createdAt: 1,
+  });
+  return {
+    dir,
+    storage,
+    user,
+    store: createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      now: () => 1_000,
+      ...(options.maxPerUser !== undefined
+        ? { maxPerUser: options.maxPerUser }
+        : {}),
+      ...(options.maxBytesPerUser !== undefined
+        ? { maxBytesPerUser: options.maxBytesPerUser }
+        : {}),
+    }),
+  };
+}
+
+/** A complete single-chunk upload, the shape most tests want. */
+function first(
+  callId: ToolCallId,
+  bytes: Buffer,
+  over: Partial<AttachmentPutParams> = {},
+): AttachmentPutParams {
+  return {
+    callId,
+    chunk: 0,
+    data: bytes.toString("base64"),
+    last: true,
+    mediaType: "image/png",
+    size: bytes.length,
+    ...over,
+  };
+}
+
+const ref = (id: string, size: number): Attachment => ({
+  id: id as Attachment["id"],
+  mediaType: "image/png",
+  size,
+});
+
+describe("attachment store (U-23)", () => {
+  test("a finished upload is stored and claimed by the run's user", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const bytes = png();
+    const put = await store.put(
+      conn,
+      first(callId, bytes, { name: "shot.png" }),
+      live,
+    );
+    expect(put.id).toMatch(/^att_/);
+    expect(put.received).toBe(bytes.length);
+
+    // The name is the upload's; the reference only has to name the media type and the size.
+    const claimed = await store.claim(user, conn.identity.deviceId, callId, [
+      { id: put.id, mediaType: "image/png", size: bytes.length },
+    ]);
+    expect(claimed).toEqual([
+      {
+        id: put.id,
+        mediaType: "image/png",
+        size: bytes.length,
+        name: "shot.png",
+      },
+    ]);
+    expect(store.get(user, put.id)?.size).toBe(bytes.length);
+    expect(readFileSync(store.fileFor(put.id)).equals(bytes)).toBe(true);
+  });
+
+  test("a claim for another device, another call, or a mismatched size is dropped", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const bytes = png();
+    const put = await store.put(conn, first(callId, bytes), live);
+    const good = ref(put.id, bytes.length);
+
+    expect(
+      await store.claim(user, fixtures.ids.pc as DeviceId, callId, [good]),
+    ).toEqual([]);
+    expect(
+      await store.claim(user, conn.identity.deviceId, newId("toolCall"), [
+        good,
+      ]),
+    ).toEqual([]);
+    expect(
+      await store.claim(user, conn.identity.deviceId, callId, [
+        { ...good, size: bytes.length + 1 },
+      ]),
+    ).toEqual([]);
+    // A dropped reference must not consume the upload: the honest claim still works.
+    expect(
+      await store.claim(user, conn.identity.deviceId, callId, [good]),
+    ).toHaveLength(1);
+  });
+
+  test("an upload whose declared media type doesn't match its bytes is dropped (U-23 review 7)", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    // A script or an SVG labelled `image/png`: the wire label is only a claim.
+    const bytes = Buffer.from("<svg onload=alert(1)>");
+    const put = await store.put(conn, first(callId, bytes), live);
+    const claimed = await store.claim(user, conn.identity.deviceId, callId, [
+      ref(put.id, bytes.length),
+    ]);
+    expect(claimed).toEqual([]);
+    expect(store.get(user, put.id)).toBeNull();
+    expect(existsSync(store.fileFor(put.id))).toBe(false);
+  });
+
+  test("an id is claimed once: a second claim gets nothing", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const bytes = png(10);
+    const put = await store.put(conn, first(callId, bytes), live);
+    const good = ref(put.id, bytes.length);
+    expect(
+      await store.claim(user, conn.identity.deviceId, callId, [good]),
+    ).toHaveLength(1);
+    expect(
+      await store.claim(user, conn.identity.deviceId, callId, [good]),
+    ).toEqual([]);
+  });
+
+  test("an upload whose bytes do not add up to the declared size leaves nothing", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const head = await store.put(
+      conn,
+      {
+        ...first(callId, png(16), { size: 16, last: false }),
+      },
+      live,
+    );
+    await expect(
+      store.put(
+        conn,
+        {
+          callId,
+          chunk: 1,
+          id: head.id,
+          data: Buffer.from("de").toString("base64"),
+          last: true,
+        },
+        live,
+      ),
+    ).rejects.toThrow();
+    expect(store.get(user, head.id)).toBeNull();
+  });
+
+  test("chunks must arrive in order and name an id the Hub issued", async () => {
+    const { store } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    await store.put(
+      conn,
+      { ...first(callId, png(16), { size: 16, last: false }) },
+      live,
+    );
+    await expect(
+      store.put(
+        conn,
+        {
+          callId,
+          chunk: 2,
+          id: newId("attachment"),
+          data: Buffer.from("f").toString("base64"),
+          last: true,
+        },
+        live,
+      ),
+    ).rejects.toThrow();
+  });
+
+  test("a media type off the allowlist, or over the size cap, is refused", async () => {
+    const { store } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    await expect(
+      store.put(
+        conn,
+        first(newId("toolCall"), png(), {
+          mediaType: "image/svg+xml" as never,
+        }),
+        live,
+      ),
+    ).rejects.toThrow();
+    await expect(
+      store.put(
+        conn,
+        first(newId("toolCall"), png(), {
+          size: LIMITS.attachmentBytes + 1,
+          last: false,
+        }),
+        live,
+      ),
+    ).rejects.toThrow();
+  });
+
+  test("a chunk for a call the Hub is not running is refused (U-23 review 4)", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    // The router's pending map is the gate: a call that never ran can't be parked on.
+    const nowhere: PendingCallCheck = (deviceId, id) =>
+      !(deviceId === conn.identity.deviceId && id === callId);
+    await expect(
+      store.put(conn, first(callId, png()), nowhere),
+    ).rejects.toBeInstanceOf(RpcError);
+    expect(
+      store.claim(user, conn.identity.deviceId, callId, []),
+    ).resolves.toEqual([]);
+  });
+
+  test("at most MAX_ATTACHMENTS uploads are staged for one call (U-23 review 4)", async () => {
+    const { store } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    for (let i = 0; i < MAX_ATTACHMENTS; i++) {
+      await store.put(conn, first(callId, png(9 + i)), live);
+    }
+    await expect(
+      store.put(conn, first(callId, png(32)), live),
+    ).rejects.toBeInstanceOf(RpcError);
+  });
+
+  test("a finished call's staged uploads are dropped, so they can never be claimed (U-23 review 4)", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const bytes = png();
+    const put = await store.put(conn, first(callId, bytes), live);
+    store.dropCall(callId);
+    expect(
+      await store.claim(user, conn.identity.deviceId, callId, [
+        ref(put.id, bytes.length),
+      ]),
+    ).toEqual([]);
+  });
+
+  test("a gone node's unfinished uploads are dropped", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const bytes = png();
+    const put = await store.put(conn, first(callId, bytes), live);
+    store.dropConnection(conn);
+    expect(
+      await store.claim(user, conn.identity.deviceId, callId, [
+        ref(put.id, bytes.length),
+      ]),
+    ).toEqual([]);
+  });
+
+  test("at the per-user cap the oldest image and its file are evicted, so the newest stores (U-23 review 2)", async () => {
+    const { store, user } = open({ maxPerUser: 1 });
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+
+    const firstCall = newId("toolCall");
+    const oldest = await store.put(conn, first(firstCall, png(10)), live);
+    await store.claim(user, conn.identity.deviceId, firstCall, [
+      ref(oldest.id, png(10).length),
+    ]);
+    expect(existsSync(store.fileFor(oldest.id))).toBe(true);
+
+    const secondCall = newId("toolCall");
+    const newest = await store.put(conn, first(secondCall, png(20)), live);
+    const claimed = await store.claim(
+      user,
+      conn.identity.deviceId,
+      secondCall,
+      [ref(newest.id, png(20).length)],
+    );
+    // The newest is kept; the oldest row and file are gone, so the cap never wedges.
+    expect(claimed).toHaveLength(1);
+    expect(store.get(user, newest.id)).not.toBeNull();
+    expect(store.get(user, oldest.id)).toBeNull();
+    expect(existsSync(store.fileFor(oldest.id))).toBe(false);
+    expect(existsSync(store.fileFor(newest.id))).toBe(true);
+  });
+
+  test("two claims finishing at once still keep the per-user cap (U-23 review 2)", async () => {
+    const { store, storage, user } = open({ maxPerUser: 1 });
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const firstCall = newId("toolCall");
+    const secondCall = newId("toolCall");
+    const oldest = await store.put(conn, first(firstCall, png(10)), live);
+    const newest = await store.put(conn, first(secondCall, png(20)), live);
+    const one = png(10).length;
+    const two = png(20).length;
+    // Both claims run concurrently: the eviction and the insert must not interleave across an
+    // await, or the user ends up one over the cap.
+    await Promise.all([
+      store.claim(user, conn.identity.deviceId, firstCall, [
+        ref(oldest.id, one),
+      ]),
+      store.claim(user, conn.identity.deviceId, secondCall, [
+        ref(newest.id, two),
+      ]),
+    ]);
+    expect(storage.attachments.count(user)).toBe(1);
+  });
+
+  test("remove deletes one stored image's row and file", async () => {
+    const { store, user } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const bytes = png();
+    const put = await store.put(conn, first(callId, bytes), live);
+    await store.claim(user, conn.identity.deviceId, callId, [
+      ref(put.id, bytes.length),
+    ]);
+    expect(await store.remove(user, put.id)).toBe(true);
+    expect(store.get(user, put.id)).toBeNull();
+    expect(existsSync(store.fileFor(put.id))).toBe(false);
+  });
+});
+
+describe("OB-31: files a bot sends", () => {
+  const stream = (text: string) =>
+    new Response(text).body as ReadableStream<Uint8Array>;
+  const send = (store: AttachmentStore, userId: UserId, text: string) =>
+    store.saveFile(userId, newId("toolCall"), {
+      source: stream(text),
+      size: text.length,
+      name: "f.txt",
+      maxBytes: 1000,
+    });
+
+  test("past the byte budget the oldest go first, until the new file fits", async () => {
+    const { store, storage, user: owner } = open({ maxBytesPerUser: 25 });
+    const a = await send(store, owner, "a".repeat(10));
+    const b = await send(store, owner, "b".repeat(10));
+    const c = await send(store, owner, "c".repeat(10));
+    expect(store.get(owner, a.id)).toBeNull();
+    expect(store.get(owner, b.id)).not.toBeNull();
+    expect(store.get(owner, c.id)).not.toBeNull();
+    expect(storage.attachments.bytes(owner)).toBe(20);
+    expect(existsSync(store.fileFor(a.id))).toBe(false);
+  });
+
+  test("a file that isn't the size it said, or is over the limit, stores nothing", async () => {
+    const { store, storage, user: owner } = open();
+    await expect(
+      store.saveFile(owner, newId("toolCall"), {
+        source: stream("longer than said"),
+        size: 4,
+        name: "f",
+        maxBytes: 1000,
+      }),
+    ).rejects.toThrow("changed while it was being sent");
+    await expect(
+      store.saveFile(owner, newId("toolCall"), {
+        source: stream("ab"),
+        size: 4,
+        name: "f",
+        maxBytes: 1000,
+      }),
+    ).rejects.toThrow("changed while it was being sent");
+    await expect(
+      store.saveFile(owner, newId("toolCall"), {
+        source: stream("x".repeat(20)),
+        size: 20,
+        name: "f",
+        maxBytes: 10,
+      }),
+    ).rejects.toThrow("too large");
+    expect(storage.attachments.count(owner)).toBe(0);
+  });
+
+  test("its type comes from its bytes: a PDF, a zip, and HTML as a plain file", async () => {
+    const { store, user: owner } = open();
+    expect((await send(store, owner, "%PDF-1.7 ...")).mediaType).toBe(
+      "application/pdf",
+    );
+    expect((await send(store, owner, "PK\x03\x04rest")).mediaType).toBe(
+      "application/zip",
+    );
+    expect((await send(store, owner, "<html><script>")).mediaType).toBe(
+      "application/octet-stream",
+    );
+  });
+});
+
+describe("OB-47: a person's uploads", () => {
+  function uploadStore(clock: { now: number }) {
+    const dir = mkdtempSync(join(tmpdir(), "boky-upload-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const storage = openStorage({ dir, now: () => clock.now });
+    cleanups.push(() => storage.close());
+    const user = newId("user");
+    const other = newId("user");
+    for (const [id, role] of [
+      [user, "owner"],
+      [other, "member"],
+    ] as const)
+      storage.users.create({
+        id,
+        displayName: id,
+        role,
+        createdAt: 1,
+      });
+    return {
+      dir,
+      storage,
+      user,
+      other,
+      store: createAttachmentStore({
+        dir,
+        attachments: storage.attachments,
+        logger: silentLogger,
+        now: () => clock.now,
+      }),
+    };
+  }
+
+  test("the bytes decide the type, and text is a plain download on the wire", () => {
+    // OB-47 fix round: text and JSON keep an internal kind but are `application/octet-stream`
+    // on the wire, so a deployed client never meets a media type it cannot parse.
+    expect(uploadKind(Buffer.from("hello\nworld\n"))).toBe("text/plain");
+    expect(uploadKind(Buffer.from('{"a":1}'))).toBe("application/json");
+    expect(uploadKind(Buffer.from("[1,2]"))).toBe("application/json");
+    expect(uploadMediaType(Buffer.from("hello\nworld\n"))).toBe(
+      "application/octet-stream",
+    );
+    expect(uploadMediaType(Buffer.from('{"a":1}'))).toBe(
+      "application/octet-stream",
+    );
+    expect(uploadMediaType(png())).toBe("image/png");
+    expect(uploadMediaType(Buffer.from("%PDF-1.7"))).toBe("application/pdf");
+    // OB-47: an SVG is text, never an image, whatever its bytes look like.
+    expect(
+      uploadKind(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')),
+    ).toBe("text/plain");
+    // A NUL means it is not text: it is a plain file.
+    expect(uploadKind(Buffer.from([0x68, 0x00, 0x69]))).toBe(
+      "application/octet-stream",
+    );
+  });
+
+  test("a name loses controls and separators, is bounded, and never becomes a path", () => {
+    expect(sanitizeUploadName("image-1.png")).toBe("image-1.png");
+    expect(sanitizeUploadName("../../etc/passwd")).toBe("....etcpasswd");
+    expect(sanitizeUploadName("a\u0000b\u001bc")).toBe("abc");
+    expect(sanitizeUploadName("")).toBe("file");
+    expect(sanitizeUploadName(".")).toBe("file");
+    expect(sanitizeUploadName("..")).toBe("file");
+    expect(sanitizeUploadName("x".repeat(200)).length).toBe(128);
+    // A name of astral characters is cut by UTF-16 units, never through a surrogate pair.
+    const emoji = sanitizeUploadName("😀".repeat(100));
+    expect(emoji.length).toBeLessThanOrEqual(128);
+    expect(/[\uD800-\uDBFF]$/.test(emoji)).toBe(false);
+  });
+
+  test("an upload waits unclaimed, and one message claims it exactly once", async () => {
+    const clock = { now: 1_000 };
+    const { store, user, other } = uploadStore(clock);
+    const bytes = Buffer.from("notes for the bot");
+    const saved = await store.saveUpload(user, {
+      bytes,
+      name: "notes.txt",
+    });
+    expect(saved).toMatchObject({
+      mediaType: "application/octet-stream",
+      size: bytes.length,
+      name: "notes.txt",
+    });
+    expect(store.get(user, saved.id)?.claimedAt).toBeNull();
+    expect((await store.read(user, saved.id))?.bytes).toEqual(
+      new Uint8Array(bytes),
+    );
+
+    // Another user can neither see nor claim it.
+    expect(store.get(other, saved.id)).toBeNull();
+    expect(store.claimUploads(other, [saved.id])).toBeNull();
+    expect(store.get(user, saved.id)?.claimedAt).toBeNull();
+
+    expect(store.claimUploads(user, [saved.id])).toEqual([saved]);
+    expect(store.get(user, saved.id)?.claimedAt).toBe(clock.now);
+    // A second claim of the same id fails, and it is not taken away again.
+    expect(store.claimUploads(user, [saved.id])).toBeNull();
+    expect(store.get(user, saved.id)?.claimedAt).toBe(clock.now);
+  });
+
+  test("a claim of several ids takes all or nothing", async () => {
+    const clock = { now: 1_000 };
+    const { store, user } = uploadStore(clock);
+    const first = await store.saveUpload(user, {
+      bytes: Buffer.from("one"),
+      name: "one.txt",
+    });
+    const second = await store.saveUpload(user, {
+      bytes: Buffer.from("two"),
+      name: "two.txt",
+    });
+    expect(
+      store.claimUploads(user, [first.id, newId("attachment")]),
+    ).toBeNull();
+    expect(store.get(user, first.id)?.claimedAt).toBeNull();
+    expect(store.get(user, second.id)?.claimedAt).toBeNull();
+    expect(store.claimUploads(user, [first.id, second.id])).toHaveLength(2);
+  });
+
+  test("unclaimed uploads older than a day are evicted; claimed ones stay", async () => {
+    const clock = { now: 1_000 };
+    const { store, user } = uploadStore(clock);
+    const stale = await store.saveUpload(user, {
+      bytes: Buffer.from("stale"),
+      name: "stale.txt",
+    });
+    const claimed = await store.saveUpload(user, {
+      bytes: Buffer.from("claimed"),
+      name: "claimed.txt",
+    });
+    expect(store.claimUploads(user, [claimed.id])).toHaveLength(1);
+
+    clock.now += UPLOAD_TTL_MS;
+    // Exactly 24 h old is not "older than 24 h"; one more millisecond is.
+    expect(await store.evictUnclaimed()).toBe(0);
+    clock.now += 1;
+    expect(await store.evictUnclaimed()).toBe(1);
+    expect(store.get(user, stale.id)).toBeNull();
+    expect(existsSync(store.fileFor(stale.id))).toBe(false);
+    expect(store.get(user, claimed.id)).not.toBeNull();
+  });
+
+  test("an image over the 5 MiB image cap, or text over the upload cap, stores nothing", async () => {
+    const clock = { now: 1_000 };
+    const { store, user, storage } = uploadStore(clock);
+    await expect(
+      store.saveUpload(user, {
+        bytes: png(LIMITS.attachmentBytes + 1),
+        name: "big.png",
+      }),
+    ).rejects.toThrow("image is too large");
+    await expect(
+      store.saveUpload(user, {
+        bytes: Buffer.from("x".repeat(100)),
+        name: "big.txt",
+        maxBytes: 50,
+      }),
+    ).rejects.toThrow("too large");
+    expect(storage.attachments.count(user)).toBe(0);
+  });
+
+  test("a text file has a 100 KB inline limit and an empty upload is refused", async () => {
+    const clock = { now: 1_000 };
+    const { store, user } = uploadStore(clock);
+    expect(UPLOAD_TEXT_MAX_BYTES).toBe(100 * 1024);
+    await expect(
+      store.saveUpload(user, { bytes: new Uint8Array(0), name: "empty.txt" }),
+    ).rejects.toThrow("too large");
+  });
+});

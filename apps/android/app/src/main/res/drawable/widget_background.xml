@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AA-05: the widget's rounded background. The colours follow day/night; on API 31+ the
+     system's own palette is used (values-v31 and values-night-v31), so the widget sits in
+     the launcher's Material You theme as well as in the app's. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners android:radius="16dp" />
+    <solid android:color="@color/widget_background" />
+</shape>

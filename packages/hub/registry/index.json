@@ -1,0 +1,51 @@
+{
+  "format": "bokybot-registry-index/1",
+  "keyId": "sha256:0d21e4d032e28a4047a85aa685bafcd748e78924ed14ba427a3028625ca1fea4",
+  "signature": "Y7UGqG3gGOhr03dTO8-f5lrzvclQo_HL0fQ8jUJ10VLslRAz3RBXs9E10NY7nLwNfcLtgrviX5HPBza6wc1TAg",
+  "index": {
+    "version": 1,
+    "issuedAt": 1791633413107,
+    "entries": [
+      {
+        "name": "disk-backup-checks",
+        "description": "Checking disk space, finding what grew, verifying backups exist and restore, and the order to act when a disk fills.",
+        "kind": "skill",
+        "source": {
+          "kind": "bundled"
+        }
+      },
+      {
+        "name": "docker-compose-ops",
+        "description": "Running, inspecting, updating and debugging the Hub's docker compose stack without taking down data or leaking secrets.",
+        "kind": "skill",
+        "source": {
+          "kind": "bundled"
+        }
+      },
+      {
+        "name": "git-workflows",
+        "description": "Everyday git habits for feature branches, safe rebasing, and writing commits the project accepts (signed, one task per branch).",
+        "kind": "skill",
+        "source": {
+          "kind": "bundled"
+        }
+      },
+      {
+        "name": "research-report-writing",
+        "description": "Turning investigation notes into a short report the reader can act on — findings first, evidence attached, open questions explicit.",
+        "kind": "skill",
+        "source": {
+          "kind": "bundled"
+        }
+      },
+      {
+        "name": "systemd-service-debugging",
+        "description": "Diagnosing user services with systemctl and journalctl — status, recent logs, restarts, and the common failure patterns.",
+        "kind": "skill",
+        "source": {
+          "kind": "bundled"
+        }
+      }
+    ]
+  }
+}

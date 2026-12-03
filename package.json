@@ -1,0 +1,36 @@
+{
+  "name": "bokybot",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "check": "biome check . && tsc --noEmit",
+    "fix": "biome check --write .",
+    "test": "bun test",
+    "gate": "bun run scripts/gate.ts",
+    "gate:install-hook": "sh scripts/pre-push-gate.sh --install"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2",
+    "@bokybot/client": "workspace:*",
+    "@bokybot/desktop": "workspace:*",
+    "@bokybot/hub": "workspace:*",
+    "@bokybot/mobile": "workspace:*",
+    "@bokybot/node": "workspace:*",
+    "@bokybot/protocol": "workspace:*",
+    "@types/bun": "latest",
+    "fast-check": "^4.10.1",
+    "typescript": "^5"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "tar": "8.1.0",
+    "uuid": "11.1.1",
+    "ws": "8.23.1"
+  }
+}

@@ -1,0 +1,744 @@
+import { describe, expect, test } from "bun:test";
+import {
+  type Bot,
+  defineTool,
+  type ProviderId,
+  type Run,
+  type ToolSpec,
+} from "@bokybot/protocol";
+import { z } from "zod";
+import { silentLogger } from "../../log.ts";
+import type {
+  RuntimeAdapter,
+  RuntimeEvent,
+  RuntimeSession,
+} from "../../runtimes/index.ts";
+import { runtimeLimits } from "../../runtimes/limits.ts";
+import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
+import { createEventStream } from "../../stream/index.ts";
+import { createCostAccounting } from "../cost/tracker.ts";
+import { DELEGATE_TOOL } from "../delegate.ts";
+import {
+  type FencedToolContent,
+  hubAuthored,
+  refusal,
+} from "../dispatch/tainted.ts";
+import { TurnState } from "../dispatch/turn-state.ts";
+import { createHistoryLoader } from "../runs/history.ts";
+import { createRunFinisher, createTextSanitizers } from "../runs/shared.ts";
+import type { AgentLoopOptions, Delegation } from "../runs/types.ts";
+import { HANDOFF_TOOL } from "../specialists.ts";
+import {
+  harnessOf,
+  runtimeSourceOf,
+  runtimeToolName,
+  waitForRuntimeLimit,
+} from "./helpers.ts";
+import { buildHarnessCallBridge, executeRuntime } from "./runner.ts";
+
+function makeToolSpec(name: string, params = z.object({})): ToolSpec {
+  return defineTool({
+    name,
+    description: `spec ${name}`,
+    params,
+    targetable: false,
+    risk: "read",
+  }).spec;
+}
+
+function makeFakeAdapter(
+  openSession: RuntimeAdapter["openSession"],
+): RuntimeAdapter {
+  return {
+    id: "claude",
+    detect: async () => ({ status: "system" }),
+    authStatus: async () => ({ status: "signed-in" }),
+    signIn: async function* () {
+      yield { kind: "done" };
+    },
+    models: async () => [],
+    usage: async () => null,
+    openSession,
+  };
+}
+
+function makeFakeSession(
+  resumeId: string,
+  events: () => AsyncIterable<RuntimeEvent>,
+): RuntimeSession {
+  return {
+    resumeId,
+    turn: () => events(),
+    setModel: async () => {},
+    close: async () => {},
+  };
+}
+
+describe("harness/helpers", () => {
+  test("harnessOf returns only the bot's own harness brain, never one for an API or brainless bot (OB-89)", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    // Bot with explicit harness brain
+    const harnessBot: Bot = {
+      ...alice.bot,
+      brain: { kind: "harness", runtimeId: "codex", accountId: "work" },
+    };
+    expect(harnessOf(harnessBot)).toEqual({
+      kind: "harness",
+      runtimeId: "codex",
+      accountId: "work",
+    });
+
+    // Bot with an explicit API model has no harness
+    const apiBot: Bot = {
+      ...alice.bot,
+      model: { providerId: "prov_1" as ProviderId, model: "claude-sonnet-4" },
+      brain: undefined,
+    };
+    expect(harnessOf(apiBot)).toBeUndefined();
+
+    // OB-89: a bot with no brain and no model borrows no harness (there is no Hub default)
+    const bareBot: Bot = {
+      ...alice.bot,
+      model: undefined,
+      modelPresetId: undefined,
+      brain: undefined,
+    };
+    expect(harnessOf(bareBot)).toBeUndefined();
+    expect(harnessOf({ ...bareBot, brain: { kind: "api" } })).toBeUndefined();
+  });
+
+  test("runtimeSourceOf classifies native tools into TrustSource categories", () => {
+    expect(runtimeSourceOf("WebFetch")).toBe("web");
+    expect(runtimeSourceOf("browser_open")).toBe("web");
+    expect(runtimeSourceOf("Read")).toBe("file");
+    expect(runtimeSourceOf("Grep")).toBe("file");
+    expect(runtimeSourceOf("mcp__db__query")).toBe("mcp");
+    expect(runtimeSourceOf("Bash")).toBe("shell");
+  });
+
+  test("runtimeToolName prefixes and sanitizes native tool names within 64 chars", () => {
+    expect(runtimeToolName("Bash")).toBe("runtime_bash");
+    expect(runtimeToolName("mcp:foo/bar-baz")).toBe("runtime_mcp_foo_bar_baz");
+    const longName = "x".repeat(100);
+    const out = runtimeToolName(longName);
+    expect(out.startsWith("runtime_")).toBe(true);
+    expect(out.length).toBe(64);
+  });
+
+  test("waitForRuntimeLimit marks run queued until reset and transitions back to running", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    let clock = 1_000;
+    const limits = runtimeLimits({ now: () => clock });
+    limits.hit("claude", clock + 20, "default");
+
+    const harnessBot: Bot = {
+      ...alice.bot,
+      brain: { kind: "harness", runtimeId: "claude", accountId: "default" },
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      clock += 30;
+    }, 5);
+    try {
+      const updated = await waitForRuntimeLimit({
+        storage,
+        stream,
+        limits,
+        userId: alice.user.id,
+        bot: harnessBot,
+        run: alice.run,
+        signal: controller.signal,
+      });
+      expect(updated.status).toBe("running");
+      expect(updated.waiting).toBeUndefined();
+      const transitions = storage.events
+        .list(alice.user.id)
+        .filter((ev) => ev.type === "run.updated")
+        .map((ev) =>
+          ev.type === "run.updated"
+            ? `${ev.data.run.status}:${ev.data.run.waiting?.runtimeId ?? "none"}`
+            : "",
+        );
+      expect(transitions).toEqual(["queued:claude", "running:none"]);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+});
+
+describe("harness/runner: buildHarnessCallBridge", () => {
+  function setupBridge(opts?: {
+    maxSubagentsPerTurn?: number;
+    maxSubagentsPerRun?: number;
+  }) {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const state = new TurnState({
+      taintSources: [],
+      turnsUsed: 0,
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+        cardRun: false,
+      },
+    });
+    const dispatched: string[] = [];
+    const refused: { code: string; tool?: string }[] = [];
+    const notes: string[] = [];
+    let handoffQueued = false;
+
+    const handoffSpec = makeToolSpec(
+      HANDOFF_TOOL,
+      z.object({ bot: z.string().min(1), task: z.string().min(1) }),
+    );
+    const delegateSpec = makeToolSpec(
+      DELEGATE_TOOL,
+      z.object({ bot: z.string().min(1), task: z.string().min(1) }),
+    );
+    const readSpec = makeToolSpec("notes_read");
+
+    const bridge = buildHarnessCallBridge({
+      userId: alice.user.id,
+      bot: alice.bot,
+      runId: alice.run.id,
+      enabled: [handoffSpec, delegateSpec, readSpec],
+      state,
+      pipeline: {
+        dispatchCall: async (call) => {
+          dispatched.push(call.name);
+          return hubAuthored(`ok:${call.name}`);
+        },
+        refusedRow: (code, tool) => {
+          refused.push({ code, ...(tool ? { tool } : {}) });
+        },
+      },
+      maxSubagentsPerTurn: opts?.maxSubagentsPerTurn ?? 1,
+      maxSubagentsPerRun: opts?.maxSubagentsPerRun ?? 2,
+      hasQueuedHandoff: () => handoffQueued,
+      executeGroupHandoff: async () => {
+        handoffQueued = true;
+        return hubAuthored("handed off");
+      },
+      tooManySubagents: () => refusal("too_many_calls", "too many subagents"),
+      note: (_level, text) => {
+        notes.push(text);
+      },
+    });
+
+    return { bridge, state, dispatched, refused, notes };
+  }
+
+  test("routes regular tools through ToolExecutionPipeline.dispatchCall", async () => {
+    const { bridge, dispatched } = setupBridge();
+    const res = await bridge("notes_read", {});
+    expect(res as string).toBe("ok:notes_read");
+    expect(dispatched).toEqual(["notes_read"]);
+  });
+
+  test("validates handoff arguments and enforces one handoff per run (DF-64b)", async () => {
+    const { bridge, refused, notes } = setupBridge();
+    const invalid = await bridge(HANDOFF_TOOL, { bot: "" });
+    expect(invalid as string).toContain("invalid_args");
+    expect(refused).toEqual([{ code: "invalid_args", tool: HANDOFF_TOOL }]);
+
+    const first = await bridge(HANDOFF_TOOL, {
+      bot: "bot_2",
+      task: "take over",
+    });
+    expect(first as string).toBe("handed off");
+
+    const second = await bridge(HANDOFF_TOOL, {
+      bot: "bot_3",
+      task: "take over again",
+    });
+    expect(second as string).toContain("too_many_calls");
+    expect(refused.at(-1)).toEqual({
+      code: "too_many_calls",
+      tool: HANDOFF_TOOL,
+    });
+    expect(notes.some((n) => n.includes("one handoff already happened"))).toBe(
+      true,
+    );
+  });
+
+  test("enforces per-run delegation cap and balances active delegation count", async () => {
+    const { bridge, state, dispatched, refused } = setupBridge({
+      maxSubagentsPerTurn: 1,
+      maxSubagentsPerRun: 1,
+    });
+    const first = await bridge(DELEGATE_TOOL, { bot: "bot_2", task: "first" });
+    expect(first as string).toBe("ok:delegate");
+    expect(state.subagentsStarted).toBe(1);
+    expect(state.delegating).toBe(0);
+
+    const second = await bridge(DELEGATE_TOOL, {
+      bot: "bot_2",
+      task: "second",
+    });
+    expect(second as string).toContain("too_many_calls");
+    expect(dispatched).toEqual([DELEGATE_TOOL]);
+    expect(refused).toEqual([{ code: "too_many_calls", tool: DELEGATE_TOOL }]);
+  });
+});
+
+describe("harness/runner: executeRuntime", () => {
+  function setupRuntimeEnv(opts?: {
+    adapter?: RuntimeAdapter;
+    folders?: { cwd: string; roots: string[]; workspace?: string } | null;
+    authorize?: AgentLoopOptions["authorize"];
+    hasQueuedHandoff?: boolean;
+    role?: "owner" | "member";
+    /** The Hub node's own `maxSandboxMode` (SB-04). */
+    ceiling?: "sandboxed" | "scoped" | "host";
+  }) {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", opts?.role ?? "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const sanitizers = createTextSanitizers({
+      logger: silentLogger,
+      quarantine: undefined,
+    });
+    const historyLoader = createHistoryLoader({
+      storage,
+      attachments: undefined,
+      historyLimit: 20,
+      held: sanitizers.held,
+    });
+    const cost = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 2_000,
+      sessionBudget: 0,
+      prices: undefined,
+    });
+    const finish = createRunFinisher({
+      storage,
+      stream,
+      now: () => T0 + 2_000,
+      scrubFit: sanitizers.scrubFit,
+      cost,
+      orderedBy: new Map(),
+    });
+    const activeBrain = {
+      kind: "harness" as const,
+      runtimeId: "claude" as const,
+      accountId: "default",
+    };
+    const bot: Bot = { ...alice.bot, brain: activeBrain };
+
+    const options: AgentLoopOptions = {
+      storage,
+      stream,
+      router: {
+        call: async () => {
+          throw new Error("unexpected router.call");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => null,
+      tools: [],
+      authorize:
+        opts?.authorize ??
+        (async () => ({
+          decision: "allow" as const,
+        })),
+      logger: silentLogger,
+      ...(opts?.ceiling
+        ? {
+            sandboxCeiling: (id) =>
+              id === alice.device.id ? opts.ceiling : undefined,
+          }
+        : {}),
+      ...(opts?.adapter
+        ? {
+            runtimes: {
+              registry: {
+                get: (id) => (id === "claude" ? opts.adapter : undefined),
+                list: () => (opts.adapter ? [opts.adapter] : []),
+              },
+              folders: () =>
+                opts.folders !== undefined
+                  ? opts.folders
+                  : {
+                      deviceId: alice.device.id,
+                      cwd: "/tmp/ws",
+                      roots: ["/tmp/ws"],
+                    },
+              dataDir: "/tmp/boky-data",
+            },
+          }
+        : {}),
+    };
+
+    const state = new TurnState({
+      taintSources: [],
+      turnsUsed: 0,
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+        cardRun: false,
+      },
+    });
+
+    return {
+      storage,
+      alice,
+      bot,
+      activeBrain,
+      state,
+      cost,
+      deps: {
+        options,
+        sanitizers,
+        historyLoader,
+        restarts: new Map(),
+        hasQueuedHandoff: () => opts?.hasQueuedHandoff ?? false,
+        maxRunMs: 10_000,
+        now: () => T0 + 1_000,
+        finish,
+      },
+    };
+  }
+
+  test("fails closed when runtime adapter or working folder is unavailable", async () => {
+    const env = setupRuntimeEnv();
+    const ended = await executeRuntime(
+      env.deps,
+      env.alice.user.id,
+      env.bot,
+      env.activeBrain,
+      env.alice.run,
+      new AbortController().signal,
+      () => false,
+      {
+        unattended: false,
+        state: env.state,
+        specs: [],
+        call: async () => hubAuthored("ok"),
+        devices: [],
+        roster: [],
+        devicePrompt: { list: "", reach: "" },
+        allowedDevices: "all",
+      },
+    );
+    expect(ended.status).toBe("failed");
+    expect(ended.error?.code).toBe("runtime_unavailable");
+  });
+
+  test("serializes native tool approvals so sticky taint propagates across concurrent asks, denies malformed asks, and writes trace + answer", async () => {
+    const seenTaints: boolean[] = [];
+    let releaseFirstAuth!: () => void;
+    let firstAuthStarted!: () => void;
+    const firstReady = new Promise<void>((r) => {
+      firstAuthStarted = r;
+    });
+
+    const adapter = makeFakeAdapter(async (sessionOpts) =>
+      makeFakeSession("sess_1", async function* () {
+        // Malformed ask fails closed without calling authorize.
+        const badVerdict = await sessionOpts.approve(
+          // biome-ignore lint/suspicious/noExplicitAny: intentionally malformed runtime request
+          { tool: "Bash", risk: "bogus" as any, args: {} },
+        );
+        expect(badVerdict).toBe("deny");
+
+        // Two overlapping asks: first is a non-ownFiles shell call, second must observe taint=true.
+        const p1 = sessionOpts.approve({
+          tool: "Bash",
+          risk: "exec",
+          args: { command: "echo hi" },
+        });
+        await firstReady;
+        const p2 = sessionOpts.approve({
+          tool: "WebFetch",
+          risk: "read",
+          args: { url: "https://example.com" },
+        });
+        releaseFirstAuth();
+        expect(await p1).toBe("allow");
+        expect(await p2).toBe("allow");
+
+        yield {
+          type: "tool_call",
+          id: "c1",
+          tool: "Bash",
+          args: { command: "echo hi" },
+          risk: "exec",
+        };
+        yield {
+          type: "tool_result",
+          id: "c1",
+          status: "ok",
+          output: "hi",
+        };
+        yield { type: "text", text: "All done from harness." };
+        yield {
+          type: "usage",
+          inputTokens: 12,
+          outputTokens: 8,
+        };
+        yield { type: "done" };
+      }),
+    );
+
+    const env = setupRuntimeEnv({
+      adapter,
+      authorize: async (req) => {
+        seenTaints.push(req.tainted);
+        if (seenTaints.length === 1) {
+          firstAuthStarted();
+          await new Promise<void>((r) => {
+            releaseFirstAuth = r;
+          });
+        }
+        return { decision: "allow" };
+      },
+    });
+
+    const ended = await executeRuntime(
+      env.deps,
+      env.alice.user.id,
+      env.bot,
+      env.activeBrain,
+      env.alice.run,
+      new AbortController().signal,
+      () => false,
+      {
+        unattended: false,
+        state: env.state,
+        specs: [],
+        call: async (): Promise<FencedToolContent> => hubAuthored("ok"),
+        devices: [],
+        roster: [],
+        devicePrompt: { list: "", reach: "" },
+        allowedDevices: "all",
+      },
+    );
+
+    expect(ended.status).toBe("succeeded");
+    expect(seenTaints).toEqual([false, true]);
+    expect(env.state.tainted).toBe(true);
+    expect(env.state.taintSources).toContain("shell");
+    expect(env.state.taintSources).toContain("web");
+
+    const messages = env.storage.messages.listByConversation(
+      env.alice.user.id,
+      env.alice.conversation.id,
+    );
+    expect(messages.at(-1)?.text).toBe("All done from harness.");
+    expect(ended.usage).toEqual({ inputTokens: 12, outputTokens: 8 });
+  });
+
+  test("records delegation report without posting an assistant message into chat", async () => {
+    const adapter = makeFakeAdapter(async () =>
+      makeFakeSession("sess_del", async function* () {
+        yield { type: "text", text: "Delegated harness report." };
+        yield { type: "done" };
+      }),
+    );
+
+    const env = setupRuntimeEnv({ adapter });
+    const spend = env.cost.createRunTracker(
+      env.alice.user.id,
+      env.alice.conversation.id,
+    ).spend;
+    const delegation: Delegation = {
+      task: "summarize repo",
+      allowedDevices: "all",
+      taint: ["web"],
+      unattended: false,
+      turns: { used: 0 },
+      spend,
+    };
+
+    const beforeCount = env.storage.messages.listByConversation(
+      env.alice.user.id,
+      env.alice.conversation.id,
+    ).length;
+
+    const ended: Run = await executeRuntime(
+      env.deps,
+      env.alice.user.id,
+      env.bot,
+      env.activeBrain,
+      env.alice.run,
+      new AbortController().signal,
+      () => false,
+      {
+        unattended: false,
+        state: env.state,
+        delegation,
+        specs: [],
+        call: async () => hubAuthored("ok"),
+        devices: [],
+        roster: [],
+        devicePrompt: { list: "", reach: "" },
+        allowedDevices: "all",
+      },
+    );
+
+    expect(ended.status).toBe("succeeded");
+    expect(delegation.report).toBe("Delegated harness report.");
+    expect(env.state.taintSources).toContain("web");
+    const afterCount = env.storage.messages.listByConversation(
+      env.alice.user.id,
+      env.alice.conversation.id,
+    ).length;
+    expect(afterCount).toBe(beforeCount);
+  });
+
+  test("succeeds cleanly on empty answer when a group handoff was queued (DF-64b)", async () => {
+    const adapter = makeFakeAdapter(async () =>
+      makeFakeSession("sess_ho", async function* () {
+        yield { type: "done" };
+      }),
+    );
+
+    const env = setupRuntimeEnv({ adapter, hasQueuedHandoff: true });
+    const ended = await executeRuntime(
+      env.deps,
+      env.alice.user.id,
+      env.bot,
+      env.activeBrain,
+      env.alice.run,
+      new AbortController().signal,
+      () => false,
+      {
+        unattended: false,
+        state: env.state,
+        specs: [],
+        call: async () => hubAuthored("ok"),
+        devices: [],
+        roster: [],
+        devicePrompt: { list: "", reach: "" },
+        allowedDevices: "all",
+      },
+    );
+    expect(ended.status).toBe("succeeded");
+  });
+
+  // OB-105 (Sarel 2026-11-28): the bot's own sandbox mode, not a Hub-wide switch, turns the
+  // harness's OS sandbox off, and only where INV-26 lets `host` stand.
+  describe("hostAccess follows the bot's own sandbox mode", () => {
+    async function opened(
+      run: { stored: Bot["sandbox"]; snapshot?: Bot["sandbox"] },
+      over: { visibility?: Bot["visibility"] } = {},
+      role: "owner" | "member" = "owner",
+      ceiling?: "sandboxed" | "scoped" | "host",
+    ) {
+      const seen: { hostAccess: boolean | undefined | "never opened" } = {
+        hostAccess: "never opened",
+      };
+      const adapter = makeFakeAdapter(async (spec) => {
+        seen.hostAccess = spec.hostAccess;
+        return makeFakeSession("sess_host", async function* () {
+          yield { type: "text", text: "ok" };
+          yield { type: "done" };
+        });
+      });
+      const env = setupRuntimeEnv({
+        adapter,
+        role,
+        ...(ceiling ? { ceiling } : {}),
+      });
+      env.storage.bots.update(env.alice.user.id, env.bot.id, {
+        sandbox: run.stored,
+        ...over,
+      });
+      const bot: Bot = {
+        ...env.bot,
+        ...over,
+        sandbox: run.snapshot ?? run.stored,
+      };
+      const ended = await executeRuntime(
+        env.deps,
+        env.alice.user.id,
+        bot,
+        env.activeBrain,
+        env.alice.run,
+        new AbortController().signal,
+        () => false,
+        {
+          unattended: false,
+          state: env.state,
+          specs: [],
+          call: async () => hubAuthored("ok"),
+          devices: [],
+          roster: [],
+          devicePrompt: { list: "", reach: "" },
+          allowedDevices: "all",
+        },
+      );
+      expect(ended.status).toBe("succeeded");
+      return seen.hostAccess;
+    }
+
+    test("the Hub owner's own host bot runs its harness with the sandbox off", async () => {
+      expect(await opened({ stored: { mode: "host" } })).toBe(true);
+    });
+
+    test("the Hub node's own sandbox ceiling below host keeps a host bot's harness sandboxed (SB-04, Sol #571)", async () => {
+      expect(
+        await opened({ stored: { mode: "host" } }, {}, "owner", "scoped"),
+      ).toBeUndefined();
+      expect(
+        await opened({ stored: { mode: "host" } }, {}, "owner", "host"),
+      ).toBe(true);
+    });
+
+    test("a sandboxed or scoped bot keeps the harness sandbox on", async () => {
+      expect(await opened({ stored: { mode: "sandboxed" } })).toBeUndefined();
+      expect(
+        await opened({ stored: { mode: "scoped", paths: [] } }),
+      ).toBeUndefined();
+    });
+
+    test("a shared host bot keeps the sandbox on (INV-26: a shared bot is never on the host)", async () => {
+      expect(
+        await opened({ stored: { mode: "host" } }, { visibility: "shared" }),
+      ).toBeUndefined();
+    });
+
+    test("a member's host bot keeps the sandbox on, since the Hub's machine is not theirs", async () => {
+      expect(
+        await opened({ stored: { mode: "host" } }, {}, "member"),
+      ).toBeUndefined();
+    });
+
+    test("a host run snapshot never widens a bot the owner has since put back in the sandbox", async () => {
+      expect(
+        await opened({
+          stored: { mode: "sandboxed" },
+          snapshot: { mode: "host" },
+        }),
+      ).toBeUndefined();
+    });
+
+    test("a narrowed run snapshot is never widened by the bot being on the host now", async () => {
+      expect(
+        await opened({
+          stored: { mode: "host" },
+          snapshot: { mode: "sandboxed" },
+        }),
+      ).toBeUndefined();
+    });
+  });
+});

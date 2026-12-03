@@ -1,0 +1,56 @@
+# Local Semgrep rules for SEC-02 (run by .github/workflows/security.yml alongside the registry packs).
+#
+# Each rule is deliberately narrow: a rule that flags everything gets muted, and a muted gate protects
+# nothing. They encode the three things this codebase must never do with text from a socket, a model or
+# a node (AGENTS.md §4, INV-21): execute it, render it as HTML, or let it pick a filesystem path.
+rules:
+  - id: bokybot-no-eval
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      eval() and new Function() turn text into code. Text from a socket, a model or a node is data; parse it
+      and check it instead (INV-21).
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: bokybot-no-dangerously-set-inner-html
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      dangerouslySetInnerHTML renders markup from data. Model and tool output must be rendered as text or
+      sanitized markdown (INV-21, AGENTS.md §4).
+    pattern: <$EL ... dangerouslySetInnerHTML={...} ...>...</$EL>
+
+  - id: bokybot-no-exec-template-string
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      A shell command built from a template string is command injection once any part of it is untrusted.
+      Use execFile or spawn with an argument array.
+    # The namespaced form is limited to receivers named like the module: `db.exec(`...`)` on a SQLite
+    # handle is a constant SQL string (packages/hub/src/storage/migrate.ts), not a shell.
+    pattern-either:
+      - pattern: exec(`...`)
+      - pattern: execSync(`...`)
+      - patterns:
+          - pattern-either:
+              - pattern: $CP.exec(`...`)
+              - pattern: $CP.execSync(`...`)
+          - metavariable-regex:
+              metavariable: $CP
+              regex: ^(cp|child_process|childProcess)$
+
+  - id: bokybot-path-from-request-input
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      A filesystem path built from req.* or params.* is path traversal waiting to happen. Resolve it against a
+      fixed root and reject anything that leaves it, or use an ID the server issued.
+    patterns:
+      - pattern-either:
+          - pattern: path.join(..., $ARG, ...)
+          - pattern: path.resolve(..., $ARG, ...)
+      - metavariable-regex:
+          metavariable: $ARG
+          regex: ^(req|params)\.

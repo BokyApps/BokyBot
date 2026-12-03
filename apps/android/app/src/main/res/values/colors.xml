@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AA-05: the widget's own palette, until API 31's system_* colours take over in
+         values-v31. These match Material 3's light surface and on-surface. -->
+    <color name="widget_background">#FFFDFBFF</color>
+    <color name="widget_text">#FF1C1B1F</color>
+    <color name="widget_text_secondary">#FF49454F</color>
+    <color name="widget_avatar_background">#FFD9D3E8</color>
+    <color name="widget_avatar_text">#FF1C1B1F</color>
+</resources>

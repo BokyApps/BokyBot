@@ -1,0 +1,21 @@
+# D-10: a Cloudflare Tunnel to the Hub: nothing on this machine is opened to the internet.
+# In the Cloudflare Zero Trust dashboard, create a tunnel, copy its token into deploy/.env as
+# TUNNEL_TOKEN, and give it a public hostname whose service URL is http://hub:8080. Docs: https://developers.cloudflare.com/tunnel/setup/
+services:
+  cloudflared:
+    # Pinned by digest: this container sees every token and cookie. To update, take the new
+    # tag's digest from Docker Hub (D-12 doesn't cover these images).
+    image: cloudflare/cloudflared:2026.10.0@sha256:9b49eed8f62806d5d45ddf59ecefb5710429598ea6d3fcccd2af938f621b2b07
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in deploy/.env}
+    # SEC-26: no capabilities, a read-only root filesystem, and no state but the tunnel token.
+    # /tmp is capped so a runaway write fails in the container instead of eating host RAM.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

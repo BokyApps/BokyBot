@@ -1,0 +1,143 @@
+/**
+ * PR-34 (threat model §7.4): no schema field holds a raw secret, except the auth and
+ * pairing handshakes. Secrets live in the Hub's vault and are referenced by `secretRef`.
+ */
+import { describe, expect, test } from "bun:test";
+import { toJSONSchema } from "zod";
+import {
+  Approval,
+  Bot,
+  ClientToHub,
+  Conversation,
+  Device,
+  Event,
+  HubToClient,
+  HubToNode,
+  Message,
+  type MethodTable,
+  NodeToHub,
+  Provider,
+  Routine,
+  Run,
+  SecretRequest,
+  TraceStep,
+  User,
+} from "./index.ts";
+
+describe("no raw secrets in the contract (PR-34)", () => {
+  const SECRET_NAME =
+    /^(token|secret|password|passphrase|api_?key|private_?key|access_?token|refresh_?token|session_?token|cookie|pairing_?code)$/i;
+  // The only places a raw credential may cross the wire: the auth handshakes, and a user
+  // handing the Hub a provider key (H-16) or a secret a bot asked for (P-08), which go
+  // straight into the vault and are never sent back (ProviderView has `hasKey` only, a
+  // SecretRequest no value at all). Logged in docs/security/decisions.md.
+  const ALLOWED = new Set([
+    "NodeToHub node.auth params .token",
+    "ClientToHub client.auth params .token",
+    "ClientToHub provider.add params .apiKey",
+    "ClientToHub provider.update params .apiKey",
+    // P-08: a secret the bot asked for, typed into the masked card; straight into the vault.
+    "ClientToHub secret.submit params .secret",
+    // OB-92: a sudo password from the secure card, sent once to the node that types it into
+    // that sudo. Never in a row, event or log; `tests/security/terminal-password.test.ts`.
+    "HubToNode terminal.secret params .secret",
+    // OB-95: a run-scoped sudo password, sent out-of-band on host `shell` / `terminal_*`
+    // calls only to a node advertising `shell.sudo`. Never in args, rows, events or logs;
+    // `tests/security/run-sudo.test.ts`.
+    "HubToNode tool.call params .secret",
+    // SV-01: a vault item's values, typed into Settings or a chat card, or shown to their
+    // owner after step-up. Never in an item, an event or the log; `vault.test.ts` pins
+    // every place `VaultValues` (key, card number, passkey key too) may appear.
+    "ClientToHub secret.submit params .password",
+    "ClientToHub vault.add params .password",
+    "ClientToHub vault.update params .password",
+    "ClientToHub vault.reveal result .password",
+    // CN-09: the optional Composio connector's project key, typed once into Settings and
+    // put straight into the vault bound to `backend.composio.dev`. No view, event, result
+    // or log carries it; `connectors/composio.test.ts` and the abuse cases pin that.
+    "ClientToHub composio.connect params .apiKey",
+    // BE-01: one AgentMail key, typed once into Bot settings → Email and put straight into
+    // the vault bound to `api.agentmail.to`/`ws.agentmail.to`. No view, event, result or
+    // log carries it; `connectors/agentmail.test.ts` and the abuse cases pin that.
+    "ClientToHub agentmail.connect params .apiKey",
+    // CN-01a: a remote MCP server's token, typed once into Settings and put straight into
+    // the vault bound to exactly that server's host. No view, event, result or log carries
+    // it; `connectors/mcp.test.ts` and its abuse cases pin that.
+    "ClientToHub mcpServer.add params .token",
+  ]);
+
+  function walk(schema: unknown, at: string, out: string[]) {
+    if (!schema || typeof schema !== "object") return;
+    const s = schema as Record<string, unknown>;
+    for (const key of ["properties", "$defs", "definitions"]) {
+      const props = s[key] as Record<string, unknown> | undefined;
+      if (props && typeof props === "object") {
+        for (const [name, sub] of Object.entries(props)) {
+          if (key === "properties" && SECRET_NAME.test(name))
+            out.push(`${at} .${name}`);
+          walk(sub, at, out);
+        }
+      }
+    }
+    for (const key of [
+      "items",
+      "additionalProperties",
+      "anyOf",
+      "oneOf",
+      "allOf",
+    ]) {
+      const v = s[key];
+      if (Array.isArray(v)) for (const sub of v) walk(sub, at, out);
+      else walk(v, at, out);
+    }
+  }
+
+  test("only the auth and pairing handshakes carry a raw credential", () => {
+    const found: string[] = [];
+    const domain = {
+      User,
+      Device,
+      Provider,
+      Bot,
+      Conversation,
+      Message,
+      Run,
+      TraceStep,
+      Approval,
+      Routine,
+      SecretRequest,
+      Event,
+    };
+    for (const [n, schema] of Object.entries(domain)) {
+      walk(
+        toJSONSchema(schema, { io: "input", unrepresentable: "any" }),
+        n,
+        found,
+      );
+    }
+    const tables: Record<string, MethodTable> = {
+      NodeToHub,
+      HubToNode,
+      ClientToHub,
+      HubToClient,
+    };
+    for (const [tn, table] of Object.entries(tables)) {
+      for (const [m, def] of Object.entries(table)) {
+        walk(
+          toJSONSchema(def.params, { io: "input", unrepresentable: "any" }),
+          `${tn} ${m} params`,
+          found,
+        );
+        if (def.kind === "request") {
+          walk(
+            toJSONSchema(def.result, { io: "output", unrepresentable: "any" }),
+            `${tn} ${m} result`,
+            found,
+          );
+        }
+      }
+    }
+    expect(found.filter((x) => !ALLOWED.has(x))).toEqual([]);
+    expect([...new Set(found)].sort()).toEqual([...ALLOWED].sort());
+  });
+});

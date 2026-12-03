@@ -1,0 +1,7 @@
+{
+  "uuid": "bokybot-windows@myburgh.rocks",
+  "name": "BokyBot window list",
+  "description": "Lets the BokyBot node see which windows are open, so it can refuse to touch password managers and banking apps.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/BokyApps/BokyBot"
+}

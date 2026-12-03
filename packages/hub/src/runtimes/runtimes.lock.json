@@ -1,0 +1,48 @@
+{
+  "claude-code": {
+    "version": "2.1.299",
+    "package": "@anthropic-ai/claude-code",
+    "integrity": "sha512-7pI5Pi+q0GHtX429SHGT0+IZgQ/2VlgcwRAHeDcH0vsumkF3tCHFp2vzKxp0uh8aytskZWHhmJ3kBi7ZfabywQ==",
+    "native": {
+      "linux-x64": "sha512-FnUWMvkaML+gSH7tK7KuWjCQfgbXX0kzEIzZabb3b73jeQESlNXEgmEgR1mvZRsyCb5O6hYUUTVqVQFY24wzhA==",
+      "linux-arm64": "sha512-QtDa6lyrLsdvAsHuJsY49CkWTc5fGwdmA2o8LkFd3Qn4e9Z+gRU5Z98oGhmqGOZ5RPve0JhheFqgGqxmvY1Uug==",
+      "linux-x64-musl": "sha512-ZFP/sjsyY/iXSG6j1fBnw84pYBEdirMXE0tOdMUtrcxkgGbDRhvlHEBivn6sFFckmaXM0WEl+AmjdxUtcw4DSg==",
+      "linux-arm64-musl": "sha512-b9mv2wUcpabFUA4wjpkGdlKG9Oo2Pt43SRaqOHJ06k+hCagmyieQtP+6XX3Il1FDJzYFbjI0rJl0BBLo1/VRbw=="
+    }
+  },
+  "codex": {
+    "version": "0.164.0",
+    "assets": {
+      "linux-x64": {
+        "sha256": "90dd0b03b28afcb7fa733a4f73b413db2916a47347efd43fb669cc1c774ee8e4",
+        "codeModeHost": {
+          "sha256": "feade7026436baa4e82e898050c7ef82a8adbd98163dc504771275b5ef224f2f"
+        }
+      },
+      "linux-arm64": {
+        "sha256": "29a507a2a3fd8f6cd94b96b762d281d299d15d7902dee6132d314b78cf9108eb",
+        "codeModeHost": {
+          "sha256": "0e0bdde24d5b31b05519693635baa9c4f2dc4fe7eee31c67b92155f190dd32d2"
+        }
+      }
+    }
+  },
+  "antigravity": {
+    "version": "1.5.14",
+    "build": "5302690847260672",
+    "assets": {
+      "linux-x64": {
+        "sha512": "83311d3f354567612dc16c1ae2ea9b503d6f6833aa4e138d39aa229da3f3bb99b0e4d7cca0bce4796b0060d6a51d8113eb7449ed5dc0e7900bf217107ea5bff9"
+      },
+      "linux-arm64": {
+        "sha512": "c9b29bba475f63a1a80161ae93ba72b221c7a586d9851e4d0061546704bab66d6b2760b25d716d191724fc7564f3246456ee151e28aa37af48dbcd72bdc6c463"
+      },
+      "linux-x64-musl": {
+        "sha512": "1da24922727c5b4e84369d0843575d7d6f180a1946e2dc4289171ad1e3ca92594e687724d1902a7d83e407f98f0a8d3b7c3e976f03680fd80dbed2d2da00c0ed"
+      },
+      "linux-arm64-musl": {
+        "sha512": "f6e35fc3dab2cd49fd4296ddee0841b9cc4c7020b6c6aaea6452c5b3452b0ad8d66451c9098e418ad6b2f6eabcc81cdf13105ed043903248b11d6fb24ae709ab"
+      }
+    }
+  }
+}

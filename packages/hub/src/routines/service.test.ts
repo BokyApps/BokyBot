@@ -1,0 +1,484 @@
+import { describe, expect, test } from "bun:test";
+import {
+  defineTool,
+  ErrorCode,
+  type Routine,
+  RpcError,
+  type Run,
+  type RunId,
+  type UserId,
+} from "@bokybot/protocol";
+import { mockLlm } from "@bokybot/protocol/testing";
+import { z } from "zod";
+import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
+import { createAgentLoop } from "../agent/loop.ts";
+import type { ClientConnection } from "../connection.ts";
+import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
+import { createEventStream } from "../stream/index.ts";
+import { captureLogs } from "../testing.ts";
+import type { HubTool, HubToolContext } from "../tools/types.ts";
+import { createRoutines } from "./index.ts";
+import { ROUTINE_MISSED_AFTER_MS } from "./service.ts";
+
+const { MockLlm, reply } = mockLlm;
+
+/** A Hub tool that writes, so the policy is asked about it. */
+const touch: HubTool = {
+  def: defineTool({
+    name: "touch",
+    description: "test",
+    params: z.object({}),
+    targetable: false,
+    risk: "write",
+  }),
+  source: "hub",
+  run: async () => ({ status: "ok", output: "touched", truncated: false }),
+};
+
+// 2026-10-09 is a Friday; 08:00 UTC.
+const FRIDAY_8 = Date.parse("2026-10-09T08:00:00Z");
+
+function setup(
+  script: mockLlm.Script = [reply({ text: "Disk is fine." })],
+  switches: { routines: boolean } = { routines: true },
+) {
+  let clock = FRIDAY_8;
+  const now = () => clock;
+  const storage = memoryStorage(now);
+  const owner = seedTenant(storage, "Sarel", "owner");
+  storage.bots.update(owner.user.id, owner.bot.id, { tools: ["touch"] });
+  const other = seedTenant(storage, "Anna");
+  // The seeded runs are "running"; finish them so they don't look like work in progress.
+  for (const t of [owner, other]) {
+    storage.runs.update(t.user.id, t.run.id, {
+      status: "succeeded",
+      finishedAt: T0 + 10,
+    });
+  }
+  const { logger, lines } = captureLogs();
+  const stream = createEventStream({ storage, logger });
+  const calls: CallToAuthorize[] = [];
+  const results: { userId: UserId; routine: Routine; run: Run }[] = [];
+  const llm = new MockLlm(script);
+  const agent = createAgentLoop({
+    storage,
+    stream,
+    router: {
+      call: async () => {
+        throw new Error("no node in this test");
+      },
+    },
+    devices: () => ({
+      handles: [],
+      online: [],
+      prompt: () => "",
+      resolve: () => null,
+    }),
+    provider: () => ({ llm, model: "m1" }),
+    tools: [],
+    hubTools: [touch],
+    authorize: (call): Authorization => {
+      calls.push(call);
+      return { decision: "allow" };
+    },
+    logger,
+    now,
+  });
+  const routines = createRoutines({
+    storage,
+    stream,
+    send: (u, p, o) => agent.send(u, p, o),
+    cancel: (u, r) => agent.cancel(u, r),
+    onResult: (userId, routine, run) => results.push({ userId, routine, run }),
+    active: () => switches.routines,
+    logger,
+    now,
+  });
+  const conn = (userId: UserId) =>
+    ({ identity: { userId } }) as unknown as ClientConnection;
+  // biome-ignore lint/suspicious/noExplicitAny: test-only dispatch across method types
+  type Dispatch = (conn: ClientConnection, params: unknown) => any;
+  const methods = (routines.handler.client.methods ?? {}) as Record<
+    string,
+    Dispatch
+  >;
+  const call = (userId: UserId, method: string, params: unknown) => {
+    const handle = methods[method];
+    if (!handle) throw new Error(`no ${method}`);
+    return handle(conn(userId), params);
+  };
+  const settle = async () => {
+    await routines.close();
+  };
+  return {
+    storage,
+    owner,
+    other,
+    routines,
+    agent,
+    llm,
+    calls,
+    results,
+    lines,
+    call,
+    settle,
+    setClock: (t: number) => {
+      clock = t;
+    },
+  };
+}
+
+const morning = (botId: string) => ({
+  botId,
+  title: "Morning VM check",
+  prompt: "Check the VM's disk space.",
+  cron: "0 7 * * MON-FRI",
+  timezone: "Africa/Johannesburg",
+});
+
+describe("routine methods (H-30)", () => {
+  test("create gives a routine its own conversation and its next run in its zone", () => {
+    const h = setup();
+    const { routine } = h.call(
+      h.owner.user.id,
+      "routine.create",
+      morning(h.owner.bot.id),
+    );
+    expect(routine.enabled).toBe(true);
+    // Monday 2026-10-12 07:00 in Johannesburg.
+    expect(routine.nextRunAt).toBe(Date.parse("2026-10-12T05:00:00Z"));
+    const conversation = h.storage.conversations.get(
+      h.owner.user.id,
+      routine.conversationId,
+    );
+    expect(conversation?.title).toBe("Routine: Morning VM check");
+    expect(conversation?.botId).toBe(h.owner.bot.id);
+    expect(h.call(h.owner.user.id, "routine.list", {}).routines).toEqual([
+      routine,
+    ]);
+  });
+
+  test("pause clears the next run, resume sets it again, edit reschedules", () => {
+    const h = setup();
+    const { routine } = h.call(
+      h.owner.user.id,
+      "routine.create",
+      morning(h.owner.bot.id),
+    );
+    const paused = h.call(h.owner.user.id, "routine.update", {
+      routineId: routine.id,
+      enabled: false,
+    }).routine;
+    expect(paused.enabled).toBe(false);
+    expect(paused.nextRunAt).toBeUndefined();
+    const resumed = h.call(h.owner.user.id, "routine.update", {
+      routineId: routine.id,
+      enabled: true,
+      cron: "30 18 * * *",
+    }).routine;
+    // Friday 18:30 in Johannesburg, today.
+    expect(resumed.nextRunAt).toBe(Date.parse("2026-10-09T16:30:00Z"));
+    expect(resumed.cron).toBe("30 18 * * *");
+    expect(
+      h.call(h.owner.user.id, "routine.delete", { routineId: routine.id }),
+    ).toEqual({ deleted: true });
+    expect(h.call(h.owner.user.id, "routine.list", {}).routines).toEqual([]);
+  });
+
+  test("an unreadable schedule is refused by field, before anything is stored", () => {
+    const h = setup();
+    const bad = [
+      { cron: "61 7 * * *", field: "minute" },
+      { timezone: "Mars/Olympus_Mons", field: "timezone" },
+      { cron: "*/2 * * * *", field: "every 5 minutes" },
+      { cron: "0 0 31 2 *", field: "never runs" },
+    ];
+    for (const { field, ...change } of bad) {
+      try {
+        h.call(h.owner.user.id, "routine.create", {
+          ...morning(h.owner.bot.id),
+          ...change,
+        });
+        throw new Error("accepted");
+      } catch (e) {
+        expect(e).toBeInstanceOf(RpcError);
+        expect((e as RpcError).code).toBe(ErrorCode.InvalidParams);
+        expect((e as RpcError).message).toContain(field);
+      }
+    }
+    expect(h.routines.repo.count(h.owner.user.id)).toBe(0);
+    expect(h.storage.conversations.list(h.owner.user.id)).toHaveLength(1);
+  });
+
+  test("a conversation with another bot can't hold the routine", () => {
+    const h = setup();
+    const second = h.storage.bots.create(h.owner.user.id, {
+      id: "bot_second0001" as never,
+      name: "Second",
+      avatar: "preset:boss",
+      instructions: "",
+      allowedDevices: "all",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    expect(() =>
+      h.call(h.owner.user.id, "routine.create", {
+        ...morning(second.id),
+        conversationId: h.owner.conversation.id,
+      }),
+    ).toThrow("conversationId");
+  });
+});
+
+describe("the scheduler (H-30)", () => {
+  async function dueRoutine(h: ReturnType<typeof setup>) {
+    const { routine } = h.call(h.owner.user.id, "routine.create", {
+      ...morning(h.owner.bot.id),
+      cron: "0 10 * * *",
+    });
+    // 10:00 Johannesburg is 08:00 UTC tomorrow; jump there.
+    const due = routine.nextRunAt as number;
+    h.setClock(due + 20_000);
+    return routine as Routine;
+  }
+
+  test("a due routine posts its prompt, runs as its bot, and records the result", async () => {
+    const h = setup();
+    const routine = await dueRoutine(h);
+    h.routines.tick();
+    await h.settle();
+    const [run] = h.storage.runs.list(h.owner.user.id, {
+      routineId: routine.id,
+    });
+    expect(run?.trigger).toBe("routine");
+    expect(run?.routineId).toBe(routine.id);
+    expect(run?.botId).toBe(h.owner.bot.id);
+    expect(run?.status).toBe("succeeded");
+    const messages = h.storage.messages.listByConversation(
+      h.owner.user.id,
+      routine.conversationId,
+    );
+    expect(messages.map((m) => [m.role, m.text])).toEqual([
+      ["user", "Check the VM's disk space."],
+      ["assistant", "Disk is fine."],
+    ]);
+    const after = h.routines.repo.get(h.owner.user.id, routine.id);
+    expect(after?.lastRunId).toBe(run?.id);
+    expect(after?.lastStatus).toBe("succeeded");
+    expect(after?.nextRunAt).toBe((routine.nextRunAt as number) + 86_400_000);
+    expect(h.results.map((r) => r.run.id)).toEqual([run?.id as RunId]);
+    expect(
+      h.call(h.owner.user.id, "routine.runs", { routineId: routine.id }).runs,
+    ).toEqual([run]);
+  });
+
+  test("a tick that runs twice at the same moment starts one run", async () => {
+    const h = setup();
+    const routine = await dueRoutine(h);
+    h.routines.tick();
+    h.routines.tick();
+    await h.settle();
+    expect(
+      h.storage.runs.list(h.owner.user.id, { routineId: routine.id }),
+    ).toHaveLength(1);
+  });
+
+  test("a run the Hub was down for is missed, not made up later", async () => {
+    const h = setup();
+    const routine = await dueRoutine(h);
+    h.setClock((routine.nextRunAt as number) + ROUTINE_MISSED_AFTER_MS + 1);
+    h.routines.tick();
+    await h.settle();
+    const after = h.routines.repo.get(h.owner.user.id, routine.id);
+    expect(after?.lastStatus).toBe("missed");
+    expect(after?.nextRunAt).toBeGreaterThan(routine.nextRunAt as number);
+    expect(
+      h.storage.runs.list(h.owner.user.id, { routineId: routine.id }),
+    ).toHaveLength(0);
+  });
+
+  // DF-65: the scope cut's `routines` switch.
+  test("with routines turned off a due routine does not fire and its row is left exactly as it was", async () => {
+    const switches = { routines: false };
+    const h = setup(undefined, switches);
+    const routine = await dueRoutine(h);
+    const before = h.routines.repo.get(h.owner.user.id, routine.id);
+    h.routines.tick();
+    h.routines.tick();
+    expect(
+      h.storage.runs.list(h.owner.user.id, { routineId: routine.id }),
+    ).toHaveLength(0);
+    expect(h.routines.repo.get(h.owner.user.id, routine.id)).toEqual(before);
+    // On again, the same tick runs it once.
+    switches.routines = true;
+    h.routines.tick();
+    await h.settle();
+    expect(
+      h.storage.runs.list(h.owner.user.id, { routineId: routine.id }),
+    ).toHaveLength(1);
+  });
+
+  test("routines turned back on after a long pause record the time they slept through as missed, not a burst of runs", async () => {
+    const switches = { routines: false };
+    const h = setup(undefined, switches);
+    const routine = await dueRoutine(h);
+    h.setClock((routine.nextRunAt as number) + 3 * 86_400_000);
+    h.routines.tick();
+    switches.routines = true;
+    h.routines.tick();
+    h.routines.tick();
+    await h.settle();
+    const after = h.routines.repo.get(h.owner.user.id, routine.id);
+    expect(after?.lastStatus).toBe("missed");
+    expect(after?.nextRunAt).toBeGreaterThan(
+      (routine.nextRunAt as number) + 3 * 86_400_000,
+    );
+    expect(
+      h.storage.runs.list(h.owner.user.id, { routineId: routine.id }),
+    ).toHaveLength(0);
+  });
+
+  test("a paused routine never runs, and a disabled user's routines don't either", async () => {
+    const h = setup();
+    const routine = await dueRoutine(h);
+    h.call(h.owner.user.id, "routine.update", {
+      routineId: routine.id,
+      enabled: false,
+    });
+    h.routines.tick();
+    const other = h.call(h.other.user.id, "routine.create", {
+      ...morning(h.other.bot.id),
+      cron: "0 10 * * *",
+    }).routine as Routine;
+    h.setClock((other.nextRunAt as number) + 1000);
+    h.storage.users.update(h.other.user.id, { disabled: true });
+    h.routines.tick();
+    await h.settle();
+    expect(
+      h.storage.runs.list(h.owner.user.id, { routineId: routine.id }),
+    ).toHaveLength(0);
+    expect(
+      h.storage.runs.list(h.other.user.id, { routineId: other.id }),
+    ).toHaveLength(0);
+    expect(h.routines.repo.get(h.other.user.id, other.id)?.lastStatus).toBe(
+      "skipped",
+    );
+  });
+
+  test("a routine whose conversation is busy is skipped, not queued", async () => {
+    const h = setup([
+      // The user's own run never answers until cancelled.
+      () => new Promise(() => {}),
+    ]);
+    const routine = await dueRoutine(h);
+    await h.agent.send(h.owner.user.id, {
+      conversationId: routine.conversationId,
+      text: "hello",
+    });
+    h.routines.tick();
+    await h.routines.close();
+    expect(h.routines.repo.get(h.owner.user.id, routine.id)?.lastStatus).toBe(
+      "skipped",
+    );
+    await h.agent.close();
+  });
+
+  test("a routine's calls reach the policy marked unattended; a user's never are", async () => {
+    const h = setup([
+      reply({ toolCalls: [{ name: "touch", args: {} }] }),
+      reply({ text: "done" }),
+      reply({ toolCalls: [{ name: "touch", args: {} }] }),
+      reply({ text: "done" }),
+    ]);
+    const routine = await dueRoutine(h);
+    h.routines.tick();
+    await h.settle();
+    const sent = await h.agent.send(h.owner.user.id, {
+      conversationId: h.owner.conversation.id,
+      text: "touch it",
+    });
+    await sent.done;
+    expect(h.calls.map((c) => c.unattended === true)).toEqual([true, false]);
+    expect(h.routines.repo.get(h.owner.user.id, routine.id)?.lastStatus).toBe(
+      "succeeded",
+    );
+  });
+});
+
+describe("the routines tool (H-30)", () => {
+  const ctx = (
+    h: ReturnType<typeof setup>,
+    extra: Partial<HubToolContext> = {},
+  ): HubToolContext => ({
+    userId: h.owner.user.id,
+    bot: h.owner.bot,
+    runId: h.owner.run.id,
+    tainted: false,
+    taintSources: [],
+    signal: new AbortController().signal,
+    ...extra,
+  });
+
+  test("the model's cron is checked like a client's, and the routine records the run that made it", async () => {
+    const h = setup();
+    const out = await h.routines.tool.run(
+      {
+        action: "create",
+        title: "Backups",
+        prompt: "Check last night's backup.",
+        cron: "0 7 * * MON-FRI",
+        timezone: "Europe/Amsterdam",
+      },
+      ctx(h),
+    );
+    expect(out.status).toBe("ok");
+    expect(out.output).toContain("Monday");
+    const [routine] = h.routines.repo.list(h.owner.user.id);
+    expect(routine?.createdInRunId).toBe(h.owner.run.id);
+    const bad = await h.routines.tool.run(
+      { action: "create", title: "x", prompt: "y", cron: "* * * * *" },
+      ctx(h),
+    );
+    expect(bad.status).toBe("error");
+    expect(bad.output).toContain("every 5 minutes");
+  });
+
+  test("without a timezone it uses the user's last one, or asks for it", async () => {
+    const h = setup();
+    const asked = await h.routines.tool.run(
+      { action: "create", title: "x", prompt: "y", cron: "0 7 * * *" },
+      ctx(h),
+    );
+    expect(asked.output).toContain("ask the user");
+    h.call(h.owner.user.id, "routine.create", morning(h.owner.bot.id));
+    const ok = await h.routines.tool.run(
+      { action: "create", title: "x", prompt: "y", cron: "0 8 * * *" },
+      ctx(h),
+    );
+    expect(ok.status).toBe("ok");
+    expect(ok.output).toContain("Africa/Johannesburg");
+  });
+
+  test("list, pause and delete see only this bot's routines", async () => {
+    const h = setup();
+    const { routine } = h.call(
+      h.owner.user.id,
+      "routine.create",
+      morning(h.owner.bot.id),
+    );
+    const list = await h.routines.tool.run({ action: "list" }, ctx(h));
+    expect(list.output).toContain(routine.id);
+    const paused = await h.routines.tool.run(
+      { action: "update", routineId: routine.id, enabled: false },
+      ctx(h),
+    );
+    expect(paused.output).toContain("paused");
+    const elsewhere = { ...h.owner.bot, id: "bot_elsewhere01" as never };
+    const hidden = await h.routines.tool.run(
+      { action: "delete", routineId: routine.id },
+      ctx(h, { bot: elsewhere }),
+    );
+    expect(hidden.status).toBe("error");
+    expect(h.routines.repo.count(h.owner.user.id)).toBe(1);
+  });
+});

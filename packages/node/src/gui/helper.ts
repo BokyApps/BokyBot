@@ -1,0 +1,532 @@
+/**
+ * The node's side of the node ↔ GUI helper channel (N-20, S-05).
+ *
+ * GUI control cannot live in the node: a service has no access to the user's session on any
+ * of the three operating systems (S-05 §1). So a small per-user helper runs *in* the session
+ * — on a desktop with the Tauri app (U-20) the app is the helper — and the node asks it for
+ * one screenshot, pointer event, keystroke or window list at a time over a **local socket**.
+ *
+ * - **One request, one connection.** No shared session state to keep consistent, and a call
+ *   that dies leaves nothing behind but a closed socket.
+ * - **Newline-delimited JSON, one line each way.** A reply that isn't one line, or whose id
+ *   isn't the request's, is refused: the helper is a separate binary a compromised one must
+ *   not be able to steer the node with.
+ * - **The helper's words are not the node's.** A reply is validated field by field and an
+ *   error is reported as one of a fixed set of rule-only messages; the helper's own text is
+ *   dropped (it can quote a window title, which is screen content).
+ * - **Bounded.** Line length, image size, list length and the exchange timeout are all
+ *   capped, so a runaway helper can't exhaust the node.
+ *
+ * The helper binary itself is not in this package (S-05: a separately signed per-user binary,
+ * or the U-20 desktop app): this module is the contract it has to answer, and everything a
+ * test needs to drive it without one.
+ */
+
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import type { ErrorInfo } from "@bokybot/protocol";
+import { z } from "zod";
+import {
+  type GuiButton,
+  type GuiKeyboardAction,
+  type GuiMouseAction,
+  MAX_HELPER_LINE_BYTES,
+  MAX_LISTED,
+  MAX_PNG_BYTES,
+} from "./def.ts";
+
+/**
+ * One request to the helper. `id` must come back untouched. The optional fields are
+ * written `| undefined` so a request read by the helper's own schema (which is the
+ * node's schema) is the same type: `exactOptionalPropertyTypes` is on.
+ */
+export type GuiRequest =
+  | { id: string; op: "screenshot"; display?: string | undefined }
+  | {
+      id: string;
+      op: "mouse";
+      action: GuiMouseAction;
+      x?: number | undefined;
+      y?: number | undefined;
+      toX?: number | undefined;
+      toY?: number | undefined;
+      dx?: number | undefined;
+      dy?: number | undefined;
+      button: GuiButton;
+      durationMs?: number | undefined;
+    }
+  | {
+      id: string;
+      op: "keyboard";
+      action: GuiKeyboardAction;
+      text?: string | undefined;
+      key?: string | undefined;
+      keys?: string[] | undefined;
+    }
+  | { id: string; op: "windows" };
+
+export interface HelperTransport {
+  /** One exchange: sends `req`, resolves the helper's reply. Rejects with a `GuiExchangeError`. */
+  request(
+    req: GuiRequest,
+    options: { endpoint: string; timeoutMs: number; signal: AbortSignal },
+  ): Promise<unknown>;
+}
+
+/** Why an exchange failed, in the codes the node reports. */
+export type GuiFailureCode =
+  | "gui_unavailable"
+  | "gui_timeout"
+  | "gui_bad_response"
+  | "gui_refused";
+
+export class GuiExchangeError extends Error {
+  constructor(
+    readonly failure: GuiFailureCode,
+    /** The helper's own code, for the refusals it is allowed to name. */
+    readonly helperCode?: string,
+  ) {
+    super(failure);
+    this.name = "GuiExchangeError";
+  }
+}
+
+const REQUEST_ID = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+
+const coord = z.number().int().min(0).max(100_000);
+
+const displaySchema = z.object({
+  id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/),
+  name: z.string().max(200),
+  width: coord,
+  height: coord,
+  primary: z.boolean(),
+});
+
+/**
+ * One window. The list is in stacking order, topmost first, so the node can tell which window
+ * a point lands on; `focused` marks the one that gets keystrokes and `minimized` the ones not
+ * on screen (SEC-40's deny-list reads all three). `app` must be filled in: a window with no
+ * app name counts as protected, so the deny-list fails closed on it.
+ */
+const windowSchema = z.object({
+  id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/),
+  title: z.string().max(400),
+  app: z.string().max(200),
+  x: coord,
+  y: coord,
+  width: coord,
+  height: coord,
+  focused: z.boolean().optional(),
+  minimized: z.boolean().optional(),
+});
+
+/** A PNG: base64 only, and no bigger than the Hub will keep (U-23). */
+const pngSchema = z
+  .string()
+  .max(Math.ceil(MAX_PNG_BYTES / 3) * 4 + 16)
+  .regex(/^[A-Za-z0-9+/]+={0,2}$/);
+
+const screenshotReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  display: z.string().max(64).optional(),
+  width: coord,
+  height: coord,
+  png: pngSchema,
+});
+
+const mouseReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  x: coord,
+  y: coord,
+});
+
+const keyboardReply = z.object({ id: REQUEST_ID, ok: z.literal(true) });
+
+const windowsReply = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(true),
+  displays: z.array(displaySchema).max(MAX_LISTED),
+  windows: z.array(windowSchema).max(MAX_LISTED),
+});
+
+/** The helper's refusal: a bounded code, whose message the node does not repeat. */
+const refusal = z.object({
+  id: REQUEST_ID,
+  ok: z.literal(false),
+  error: z.object({ code: z.string().regex(/^[a-z0-9_]{1,32}$/) }),
+});
+
+export interface GuiDisplay {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+export interface GuiWindow {
+  id: string;
+  title: string;
+  app: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** The window that gets keystrokes. */
+  focused?: boolean | undefined;
+  /** Not on screen right now: minimized, hidden, or on another workspace or activity. */
+  minimized?: boolean | undefined;
+}
+
+export interface GuiScreenshot {
+  display?: string;
+  width: number;
+  height: number;
+  /** Decoded PNG bytes, already size-checked. */
+  bytes: Uint8Array;
+}
+
+export type GuiReply =
+  | { kind: "screenshot"; shot: GuiScreenshot }
+  | { kind: "mouse"; x: number; y: number }
+  | { kind: "keyboard" }
+  | { kind: "windows"; displays: GuiDisplay[]; windows: GuiWindow[] };
+
+/** The refusals the helper may name, as the one message each becomes. */
+const REFUSALS: Record<string, string> = {
+  no_backend: "gui: this desktop session has no screen the helper can reach",
+  no_consent:
+    "gui: the desktop hasn't granted screen recording or input permission; approve the helper's prompt and try again",
+  no_window_list:
+    "gui: this desktop doesn't tell BokyBot which windows are open, so screen control stays off (on GNOME, run `bokybot-node gui-setup` and sign out and in again)",
+  display_not_found: "gui: no such display",
+  out_of_bounds: "gui: those coordinates are outside every display",
+  unsupported: "gui: the helper can't do that on this desktop",
+};
+
+/**
+ * One exchange with the helper, from a validated reply or a rule-only error. Never throws:
+ * every path here ends as an `ErrorInfo` the tool can report.
+ */
+export async function callHelper(
+  req: GuiRequest,
+  options: {
+    endpoint: string;
+    timeoutMs: number;
+    signal: AbortSignal;
+    transport: HelperTransport;
+  },
+): Promise<{ ok: true; reply: GuiReply } | { ok: false; error: ErrorInfo }> {
+  let raw: unknown;
+  try {
+    raw = await options.transport.request(req, {
+      endpoint: options.endpoint,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+    });
+  } catch (e) {
+    if (e instanceof GuiExchangeError) {
+      return { ok: false, error: failure(e) };
+    }
+    return {
+      ok: false,
+      error: {
+        code: "gui_unavailable",
+        message: "gui: no helper answered on this device",
+      },
+    };
+  }
+  return parseReply(req, raw);
+}
+
+function failure(e: GuiExchangeError): ErrorInfo {
+  switch (e.failure) {
+    case "gui_timeout":
+      return {
+        code: "gui_timeout",
+        message: "gui: the helper didn't answer in time",
+      };
+    case "gui_bad_response":
+      return {
+        code: "gui_bad_response",
+        message: "gui: the helper's reply didn't match what this node expects",
+      };
+    case "gui_refused":
+      return {
+        code: "gui_refused",
+        message:
+          REFUSALS[e.helperCode ?? ""] ?? "gui: the helper refused the request",
+      };
+    case "gui_unavailable":
+      return {
+        code: "gui_unavailable",
+        message: "gui: no helper is running in this session",
+      };
+  }
+}
+
+function parseReply(
+  req: GuiRequest,
+  raw: unknown,
+): { ok: true; reply: GuiReply } | { ok: false; error: ErrorInfo } {
+  const bad = (): { ok: false; error: ErrorInfo } => ({
+    ok: false,
+    error: failure(new GuiExchangeError("gui_bad_response")),
+  });
+  if (raw === null || typeof raw !== "object") return bad();
+  const refused = refusal.safeParse(raw);
+  if (refused.success) {
+    // A refusal for another request is not this request's answer.
+    if (refused.data.id !== req.id) return bad();
+    return {
+      ok: false,
+      error: failure(
+        new GuiExchangeError("gui_refused", refused.data.error.code),
+      ),
+    };
+  }
+  switch (req.op) {
+    case "screenshot": {
+      const r = screenshotReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      const bytes = decodePng(r.data.png);
+      if (bytes === null) return bad();
+      return {
+        ok: true,
+        reply: {
+          kind: "screenshot",
+          shot: {
+            ...(r.data.display !== undefined
+              ? { display: r.data.display }
+              : {}),
+            width: r.data.width,
+            height: r.data.height,
+            bytes,
+          },
+        },
+      };
+    }
+    case "mouse": {
+      const r = mouseReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return { ok: true, reply: { kind: "mouse", x: r.data.x, y: r.data.y } };
+    }
+    case "keyboard": {
+      const r = keyboardReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return { ok: true, reply: { kind: "keyboard" } };
+    }
+    case "windows": {
+      const r = windowsReply.safeParse(raw);
+      if (!r.success || r.data.id !== req.id) return bad();
+      return {
+        ok: true,
+        reply: {
+          kind: "windows",
+          displays: r.data.displays,
+          windows: r.data.windows,
+        },
+      };
+    }
+  }
+}
+
+/** PNG magic bytes: a helper that answers with something else is refused here, not uploaded. */
+const PNG_MAGIC = Uint8Array.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
+
+function decodePng(base64: string): Uint8Array | null {
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(Buffer.from(base64, "base64"));
+  } catch {
+    return null;
+  }
+  if (bytes.length === 0 || bytes.length > MAX_PNG_BYTES) return null;
+  for (let i = 0; i < PNG_MAGIC.length; i++) {
+    if (bytes[i] !== PNG_MAGIC[i]) return null;
+  }
+  return bytes;
+}
+
+// ── Where the helper listens ───────────────────────────────────────────────────
+
+export interface EndpointEnv {
+  /** `process.platform`, which is wider than the protocol's `Platform`. */
+  readonly platform: NodeJS.Platform;
+  /** The node's own uid. Absent on Windows. */
+  readonly uid: number | undefined;
+  /** The user's home, for the fallback path. Default: `os.homedir()`. */
+  readonly home: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}
+
+const set = (value: string | undefined): string | undefined =>
+  value === undefined || value === "" ? undefined : value;
+
+/**
+ * The per-user helper address (S-05 §2): a socket in the session's runtime directory where
+ * there is one (Linux, 0700 by spec), a per-user temp directory otherwise, and the user's
+ * own `~/.bokybot` as the last resort. On Windows, a named pipe scoped to the user.
+ */
+export function defaultGuiEndpoint(deps: EndpointEnv): string {
+  if (deps.platform === "win32") {
+    const user = (deps.env.USERNAME ?? deps.env.USER ?? "user").replace(
+      /[^A-Za-z0-9._-]/g,
+      "",
+    );
+    return `\\\\.\\pipe\\bokybot-gui-${user || "user"}`;
+  }
+  const runtime = set(deps.env.XDG_RUNTIME_DIR);
+  if (runtime) return join(runtime, "bokybot", "gui.sock");
+  const tmp = set(deps.env.TMPDIR);
+  if (tmp) return join(tmp, `bokybot-gui-${deps.uid ?? "user"}`, "gui.sock");
+  return join(deps.home, ".bokybot", "gui.sock");
+}
+
+/**
+ * Whether this node may talk to whatever is listening at `endpoint` (S-05 §2: "checks the
+ * peer's uid"). A local socket anyone may open is root-equivalent input for this machine, so
+ * on POSIX the file must be a socket, owned by this very uid, with no group or other access,
+ * in a directory nobody else can write. On Windows a pipe name is global, so any local
+ * process could create it first and be sent what the model types; until the node can check
+ * the pipe server's SID (SEC-40) it is refused, and GUI control stays off there.
+ */
+export function checkGuiEndpoint(
+  endpoint: string,
+  platform: NodeJS.Platform,
+  uid: number | undefined,
+): boolean {
+  if (platform === "win32") return false;
+  if (uid === undefined) return false;
+  let info: ReturnType<typeof statSync>;
+  try {
+    info = statSync(endpoint);
+  } catch {
+    return false;
+  }
+  if (!info.isSocket()) return false;
+  if (info.uid !== uid) return false;
+  // Mode 0600 is what the helper creates; anything group- or other-accessible is refused.
+  if ((info.mode & 0o077) !== 0) return false;
+  try {
+    const dir = statSync(join(endpoint, ".."));
+    // A writable directory lets anyone replace the socket with their own.
+    return (dir.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
+// ── The default transport ──────────────────────────────────────────────────────
+
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+/**
+ * One request over one connection: `Bun.connect` on a unix socket, or a named pipe on
+ * Windows (which `Bun.connect` takes through the same `unix` option). Every failure path
+ * destroys the socket, so a dead helper can't hold a call open.
+ */
+export const socketTransport: HelperTransport = {
+  request(req, { endpoint, timeoutMs, signal }) {
+    return new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      let received = 0;
+      let buffer = "";
+      let socket: import("bun").Socket<undefined> | undefined;
+      // A typed text near its cap is ~200 KB of JSON, more than one write may take: the rest
+      // goes out on `drain`, or the helper would wait for a line that never ends.
+      let pending: Uint8Array = new Uint8Array(0);
+      const flush = (s: import("bun").Socket<undefined>) => {
+        if (pending.byteLength === 0) return;
+        const wrote = s.write(pending);
+        if (wrote < 0) {
+          settle(new GuiExchangeError("gui_unavailable"));
+          return;
+        }
+        pending = pending.subarray(wrote);
+      };
+      const timer = setTimeout(() => {
+        settle(new GuiExchangeError("gui_timeout"));
+      }, timeoutMs);
+      const onAbort = () => settle(new GuiExchangeError("gui_timeout"));
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+      };
+      const settle = (error: GuiExchangeError) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        socket?.end();
+        reject(error);
+      };
+      const done = (line: string) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        socket?.end();
+        try {
+          resolve(JSON.parse(line) as unknown);
+        } catch {
+          reject(new GuiExchangeError("gui_bad_response"));
+        }
+      };
+
+      if (signal.aborted) {
+        cleanup();
+        reject(new GuiExchangeError("gui_timeout"));
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      Bun.connect({
+        unix: endpoint,
+        socket: {
+          open(s) {
+            // The call already timed out or was cancelled while connecting.
+            if (settled) {
+              s.end();
+              return;
+            }
+            socket = s;
+            pending = encoder.encode(`${JSON.stringify(req)}\n`);
+            flush(s);
+          },
+          drain(s) {
+            flush(s);
+          },
+          data(_s, chunk) {
+            received += chunk.byteLength;
+            if (received > MAX_HELPER_LINE_BYTES) {
+              settle(new GuiExchangeError("gui_bad_response"));
+              return;
+            }
+            buffer += decoder.decode(chunk, { stream: true });
+            const line = buffer.indexOf("\n");
+            if (line < 0) return;
+            const reply = buffer.slice(0, line);
+            // A second line means the helper didn't stop at one reply: refuse it all.
+            if (buffer.slice(line + 1).trim() !== "") {
+              settle(new GuiExchangeError("gui_bad_response"));
+              return;
+            }
+            done(reply);
+          },
+          error() {
+            settle(new GuiExchangeError("gui_unavailable"));
+          },
+          close() {
+            settle(new GuiExchangeError("gui_unavailable"));
+          },
+        },
+      }).catch(() => settle(new GuiExchangeError("gui_unavailable")));
+    });
+  },
+};

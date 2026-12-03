@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- AA-01: debug builds talk to a development Hub over cleartext, but only on the three
+         loopback names HubUrl allows. A release build has no network security config at all
+         and inherits android:usesCleartextTraffic="false". -->
+    <application android:networkSecurityConfig="@xml/network_security_config" />
+</manifest>

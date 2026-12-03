@@ -1,0 +1,36 @@
+# D-10: the Hub on your tailnet, at https://<TS_HOSTNAME>.<your-tailnet>.ts.net, reachable
+# only from your own Tailscale devices. Needs an auth key from the Tailscale admin console,
+# and HTTPS turned on for the tailnet (Tailscale Serve needs it).
+# Docs: https://tailscale.com/docs/features/containers/docker/how-to/connect-docker-container
+# and https://tailscale.com/docs/features/tailscale-serve
+services:
+  tailscale:
+    # Pinned by digest: this container sees every token and cookie. To update, take the new
+    # tag's digest from Docker Hub (D-12 doesn't cover these images).
+    image: tailscale/tailscale:v1.102.5@sha256:c507f3a2a6ab1cabd8d809b98edeb41edbd5c3fb6ad9632ffd098b4c7d0b4065
+    restart: unless-stopped
+    hostname: ${TS_HOSTNAME:-bokybot}
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?set TS_AUTHKEY in deploy/.env}
+      TS_HOSTNAME: ${TS_HOSTNAME:-bokybot}
+      # Without it, every restart would join the tailnet as a new machine.
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+      # Userspace networking: no /dev/net/tun or extra capabilities needed.
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./tailscale:/config:ro
+    # SEC-26: userspace networking needs no capabilities. State lives on the named volume, so
+    # the root filesystem can be read-only; /tmp is the one scratch space the daemon wants.
+    # It is capped so a runaway write fails in the container instead of eating host RAM.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  tailscale-state:

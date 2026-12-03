@@ -1,0 +1,181 @@
+import { describe, expect, test } from "bun:test";
+import { newId, type Usage } from "@bokybot/protocol";
+import { silentLogger } from "../../log.ts";
+import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
+import { createEventStream } from "../../stream/index.ts";
+import { parsePriceTable } from "../prices.ts";
+import { createCostAccounting } from "./tracker.ts";
+
+describe("cost/tracker: RunCostTracker and CostAccounting (DA-06, DA-07)", () => {
+  test("sums prior conversation runs with live usage and checks session token budget", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+
+    // Prior finished run spent 600 tokens (400 in / 200 out, 50 cached).
+    storage.runs.update(alice.user.id, alice.run.id, {
+      status: "succeeded",
+      finishedAt: T0 + 1_000,
+      usage: { inputTokens: 400, outputTokens: 200, cachedInputTokens: 50 },
+    });
+
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 2_000,
+      sessionBudget: 1_000,
+      prices: undefined,
+    });
+
+    const tracker = accounting.createRunTracker(
+      alice.user.id,
+      alice.conversation.id,
+    );
+    expect(tracker.sessionTokens()).toBe(600);
+    expect(tracker.checkBudget()).toBeNull();
+
+    tracker.addUsage(250, 100, 25);
+    expect(tracker.usage).toEqual({
+      inputTokens: 250,
+      outputTokens: 100,
+      cachedInputTokens: 25,
+    });
+    expect(tracker.sessionTokens()).toBe(950);
+    expect(tracker.sessionUsage()).toEqual({
+      inputTokens: 650,
+      outputTokens: 300,
+      cachedInputTokens: 75,
+    });
+    expect(tracker.checkBudget()).toBeNull();
+
+    // Reaching 1,000 triggers budget_exhausted.
+    tracker.addUsage(50, 0);
+    expect(tracker.sessionTokens()).toBe(1_000);
+    expect(tracker.checkBudget()?.code).toBe("budget_exhausted");
+  });
+
+  test("shares spend between a parent run and its delegated child (H-41 review 1)", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 2_000,
+      sessionBudget: 500,
+      prices: undefined,
+    });
+
+    const parent = accounting.createRunTracker(
+      alice.user.id,
+      alice.conversation.id,
+    );
+    parent.addUsage(100, 100);
+    expect(parent.sessionTokens()).toBe(200);
+
+    const child = accounting.createRunTracker(
+      alice.user.id,
+      alice.conversation.id,
+      parent.spend,
+    );
+    child.addUsage(200, 100);
+    // Child sees parent live spend (200) + its own spend (300) = 500 -> exhausted.
+    expect(child.sessionTokens()).toBe(500);
+    expect(child.checkBudget()?.code).toBe("budget_exhausted");
+
+    // Once child finishes, folding its usage into parent updates parent's total & budget.
+    parent.recordChildUsage(child.usage);
+    expect(parent.sessionTokens()).toBe(500);
+    expect(parent.checkBudget()?.code).toBe("budget_exhausted");
+  });
+
+  test("computes run/session/budget money when model is priced and undefined otherwise", () => {
+    const storage = memoryStorage();
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const prices = parsePriceTable(
+      JSON.stringify({ "test-model": { input: 2, output: 10 } }),
+    );
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0,
+      sessionBudget: 1_000_000,
+      prices,
+    });
+
+    const usage: Usage = { inputTokens: 500_000, outputTokens: 100_000 };
+    const money = accounting.costMoney(
+      { model: "test-model", session: usage },
+      usage,
+      600_000,
+    );
+    expect(money).toBeDefined();
+    expect(money?.run.total).toBeCloseTo(2.0, 6);
+    expect(money?.session.total).toBeCloseTo(2.0, 6);
+    expect(money?.budget).toBeCloseTo((2.0 / 600_000) * 1_000_000, 6);
+
+    expect(
+      accounting.costMoney(
+        { model: "unpriced-model", session: usage },
+        usage,
+        600_000,
+      ),
+    ).toBeUndefined();
+  });
+
+  test("noteCost writes a closing trace note sequentially and emits trace.step", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+
+    // Seed an existing trace step at index 2.
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      index: 2,
+      kind: "note",
+      level: "info",
+      text: "earlier",
+      runId: alice.run.id,
+      conversationId: alice.conversation.id,
+      startedAt: T0,
+      endedAt: T0,
+    });
+
+    const accounting = createCostAccounting({
+      storage,
+      stream,
+      logger: silentLogger,
+      now: () => T0 + 5_000,
+      sessionBudget: 2_000,
+      prices: undefined,
+    });
+
+    accounting.noteCost(
+      alice.user.id,
+      alice.run.id,
+      { inputTokens: 120, outputTokens: 80 },
+      500,
+    );
+
+    const steps = storage.traceSteps.listForRun(alice.user.id, alice.run.id);
+    const last = steps.at(-1);
+    expect(last?.index).toBe(3);
+    expect(last?.kind).toBe("note");
+    if (last?.kind === "note") {
+      expect(last.text).toBe(
+        "cost: this run 120 in / 80 out; this conversation 500 of its 2000 tokens",
+      );
+    }
+    const events = storage.events
+      .list(alice.user.id)
+      .filter((ev) => ev.type === "trace.step");
+    expect(events).toHaveLength(1);
+    if (events[0]?.type === "trace.step") {
+      expect(events[0].data.step.index).toBe(3);
+    }
+  });
+});

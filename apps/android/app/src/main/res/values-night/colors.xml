@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AA-05: dark fallbacks, for a launcher that does not serve API 31's system palette. -->
+    <color name="widget_background">#FF1C1B1F</color>
+    <color name="widget_text">#FFE6E1E5</color>
+    <color name="widget_text_secondary">#FFCAC4D0</color>
+    <color name="widget_avatar_background">#FF49454F</color>
+    <color name="widget_avatar_text">#FFE6E1E5</color>
+</resources>

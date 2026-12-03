@@ -1,0 +1,2 @@
+First F-Droid release of the BokyBot Android client (foss flavour):
+UnifiedPush notifications, no Google libraries.

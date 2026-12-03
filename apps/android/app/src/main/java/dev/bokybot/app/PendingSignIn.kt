@@ -1,0 +1,69 @@
+package dev.bokybot.app
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/**
+ * The sign-in attempt that is waiting in the Custom Tab (AA-01). It lives in memory while
+ * the activity does, but the browser may be the last thing the process remembers: keeping
+ * the state and the PKCE verifier here lets the callback complete after a process death, and
+ * it is cleared the moment it is used. App-private storage; the token is not here.
+ */
+class PendingSignIn(context: Context) {
+  private val prefs: SharedPreferences =
+    context.applicationContext.getSharedPreferences("signin", Context.MODE_PRIVATE)
+
+  fun save(hubId: String, state: String, verifier: String, startedAt: Long = System.currentTimeMillis()) {
+    prefs
+      .edit()
+      .putString(KEY_HUB, hubId)
+      .putString(KEY_STATE, state)
+      .putString(KEY_VERIFIER, verifier)
+      .putLong(KEY_STARTED, startedAt)
+      .apply()
+  }
+
+  fun hubId(now: Long = System.currentTimeMillis()): String? {
+    val hubId = prefs.getString(KEY_HUB, null) ?: return null
+    val started = prefs.getLong(KEY_STARTED, 0)
+    if (started <= 0 || now - started > MAX_AGE_MS) {
+      clear()
+      return null
+    }
+    return hubId
+  }
+
+  fun clearIfHub(hubId: String) {
+    if (prefs.getString(KEY_HUB, null) == hubId) clear()
+  }
+
+  /** The attempt, or null when this is another Hub's attempt or it has expired. */
+  fun read(hubId: String, now: Long = System.currentTimeMillis()): Attempt? {
+    if (prefs.getString(KEY_HUB, null) != hubId) return null
+    val state = prefs.getString(KEY_STATE, null) ?: return null
+    val verifier = prefs.getString(KEY_VERIFIER, null) ?: return null
+    val started = prefs.getLong(KEY_STARTED, 0)
+    if (started <= 0 || now - started > MAX_AGE_MS) {
+      // The Hub's one-time code lives five minutes; an older attempt can never complete.
+      clear()
+      return null
+    }
+    return Attempt(state, verifier, started)
+  }
+
+  fun clear() {
+    prefs.edit().remove(KEY_HUB).remove(KEY_STATE).remove(KEY_VERIFIER).remove(KEY_STARTED).apply()
+  }
+
+  data class Attempt(val state: String, val verifier: String, val startedAt: Long)
+
+  companion object {
+    /** Matches the Hub's `APP_CODE_TTL_MS`; a callback after this cannot be exchanged. */
+    const val MAX_AGE_MS = 5 * 60_000L
+
+    private const val KEY_HUB = "hub"
+    private const val KEY_STATE = "state"
+    private const val KEY_VERIFIER = "verifier"
+    private const val KEY_STARTED = "started"
+  }
+}

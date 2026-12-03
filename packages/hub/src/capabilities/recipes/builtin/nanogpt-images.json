@@ -1,0 +1,29 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "NanoGPT images",
+  "service": "nanogpt",
+  "slot": "image",
+  "hosts": ["nano-gpt.com"],
+  "auth": { "kind": "bearer" },
+  "models": {
+    "default": "gpt-image-1.5",
+    "static": ["gpt-image-1.5", "hidream", "flux-kontext"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/images/generations",
+    "encoding": "json",
+    "body": {
+      "model": "{{model}}",
+      "prompt": "{{prompt}}",
+      "n": 1,
+      "size": "{{size|1024x1024}}",
+      "response_format": "b64_json"
+    }
+  },
+  "response": {
+    "image_base64": "$.data[0].b64_json",
+    "error": "$.error.message"
+  },
+  "test": { "prompt": "A red apple on a white table" }
+}

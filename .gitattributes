@@ -1,0 +1,11 @@
+# Line endings, in the repository and in every checkout.
+#
+# CI runs on Windows as well as Linux and macOS (D-01), and the first Windows run failed
+# `biome check` with 135 formatting errors — one per file, because Windows git defaults to
+# `core.autocrlf=true`, so the checkout held CRLF while the repository holds LF and Biome compares
+# the two. Pinning it here rather than in each developer's git config is what makes the gate mean
+# the same thing on every machine, which is the only reason the Windows job means anything.
+#
+# `text=auto` still detects binaries and leaves them alone; shell scripts and the Dockerfile need
+# LF wherever they are checked out.
+* text=auto eol=lf

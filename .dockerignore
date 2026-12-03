@@ -1,0 +1,21 @@
+# The build context for deploy/Dockerfile (D-02): the repository root, minus everything the
+# build does not need. Keeping it small also keeps local state out of the image.
+.git
+.github
+.claude
+node_modules
+**/node_modules
+**/dist
+.proof
+.buntmp
+.buninstall
+spikes
+tests
+docs
+data
+*.log
+.env
+.env.*
+# RF-07: local gate receipts never enter an image; end-user builds have no gate history.
+.gate
+**/*.tsbuildinfo

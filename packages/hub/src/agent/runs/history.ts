@@ -1,0 +1,220 @@
+/**
+ * RF-11: Conversation history loading, attachment-aware user turn rendering,
+ * and image budget trimming (H-44, OB-47, OB-62, BE-01).
+ */
+
+import type {
+  ConversationId,
+  Message,
+  MessageId,
+  TrustSource,
+  UserId,
+} from "@bokybot/protocol";
+import type { AttachmentStore } from "../../attachments/store.ts";
+import type { LlmMessage } from "../../providers/index.ts";
+import type { HoldContext } from "../../quarantine/index.ts";
+import type { Storage } from "../../storage/index.ts";
+import { attachmentSection, loadAttachments } from "../attachments.ts";
+import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
+import { systemMessageFenceSource } from "./email.ts";
+
+export interface HistoryLoaderDeps {
+  storage: Pick<Storage, "messages" | "runs">;
+  attachments: Pick<AttachmentStore, "read"> | undefined;
+  historyLimit: number;
+  held: (text: string, found: HoldContext) => string;
+}
+
+export interface RenderedUserTurn {
+  content: string;
+  images: {
+    mediaType: string;
+    bytes: Uint8Array;
+    name: string;
+  }[];
+}
+
+export interface HistoryLoader {
+  /**
+   * The conversation so far as the model sees it: user messages and final answers only.
+   *
+   * OB-47: a message with attachments adds `file` taint, always, because the file is
+   * content the user chose and the model reads (INV-10). The message that starts this run is
+   * rendered by the caller (`renderModelUserTurn`); here it is left as plain text, and earlier
+   * messages name their attachments without resending their content. Images are read for
+   * every turn, oldest first, so an API brain keeps seeing the screenshots the conversation
+   * referred to.
+   */
+  loadHistory(
+    userId: UserId,
+    conversationId: ConversationId,
+    triggerMessageId?: MessageId,
+  ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }>;
+  /**
+   * OB-47: the triggering user message as this run's model reads it: the user's text, then
+   * each attachment in order with its content — a fenced text file, a note naming anything
+   * the model cannot open, and image bytes travelling beside the message.
+   */
+  renderModelUserTurn(
+    userId: UserId,
+    message: Message,
+    found: HoldContext,
+  ): Promise<RenderedUserTurn>;
+}
+
+export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
+  const { storage, attachments, historyLimit, held } = deps;
+
+  async function loadHistory(
+    userId: UserId,
+    conversationId: ConversationId,
+    triggerMessageId?: MessageId,
+  ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }> {
+    // OB-62: a restart divider is where this bot's context starts fresh: everything above
+    // the newest one is shown in the transcript but never reaches a model again (the query
+    // also keeps dividers out of the limit).
+    const all = storage.messages.historySince(userId, conversationId, {
+      limit: historyLimit,
+    });
+    const taint = new Set<TrustSource>();
+    const messages: LlmMessage[] = [];
+    for (const m of all) {
+      if (m.boundary) continue;
+      // A handoff's task is another model's words, not the Hub's instruction: it must
+      // never reach a later run's system prompt, or a prompt injection would spread to
+      // every bot in the conversation (INV-10, INV-11, INV-15). It is fenced as untrusted
+      // content in a user turn, and the run that wrote it taints this one.
+      if (m.role === "system") {
+        const source = m.runId ? storage.runs.get(userId, m.runId) : null;
+        // Mirror the assistant branch below: a handoff from a clean run carries no taint
+        // (review 90 #4). The task is still fenced as untrusted content in a user turn, so
+        // it can never become a later run's system prompt.
+        // A task whose source run is missing (no `runId`, or the run was deleted) must fail
+        // closed and taint: unlabelled content counts as untrusted (INV-15, review 90 #5).
+        if (!source || source.tainted) {
+          for (const t of source?.taintSources ?? []) taint.add(t);
+          if (!source || source.taintSources.length === 0) taint.add("model");
+        }
+        messages.push({
+          role: "user",
+          content: fenceUntrusted(
+            systemMessageFenceSource(m),
+            cleanUntrusted(m.text),
+          ),
+        });
+        continue;
+      }
+      const carriesFiles = (m.attachments?.length ?? 0) > 0;
+      if (m.role === "user") {
+        // OB-47: a file the user attached is content the model reads (INV-10), so every
+        // later run that sees this message is tainted too; it is their file (`file`), not a
+        // new trust source a deployed client would refuse.
+        if (carriesFiles) taint.add("file");
+        // The trigger message is filled in by `renderModelUserTurn`, which reads its attachments.
+        if (m.id === triggerMessageId) {
+          messages.push({ role: "user", content: m.text });
+          continue;
+        }
+        const loaded = carriesFiles
+          ? await loadAttachments(attachments, userId, m.attachments)
+          : [];
+        const section = carriesFiles
+          ? attachmentSection(loaded, { full: false })
+          : "";
+        const images = loaded.flatMap((one) =>
+          one.kind === "image" && one.bytes
+            ? [{ mediaType: one.meta.mediaType, data: one.bytes }]
+            : [],
+        );
+        messages.push({
+          role: "user",
+          content: [m.text, section].filter((s) => s !== "").join("\n\n"),
+          ...(images.length > 0 ? { images } : {}),
+        });
+        continue;
+      }
+      if (m.role === "assistant" && m.final) {
+        const source = m.runId ? storage.runs.get(userId, m.runId) : null;
+        if (source?.tainted) {
+          for (const t of source.taintSources) taint.add(t);
+          // A tainted run with no recorded source still taints: say where it came from.
+          if (source.taintSources.length === 0) taint.add("model");
+        }
+        const images = carriesFiles
+          ? (await loadAttachments(attachments, userId, m.attachments)).flatMap(
+              (one) =>
+                one.kind === "image" && one.bytes
+                  ? [{ mediaType: one.meta.mediaType, data: one.bytes }]
+                  : [],
+            )
+          : [];
+        messages.push({
+          role: "assistant",
+          content: m.text,
+          ...(images.length > 0 ? { images } : {}),
+        });
+      }
+    }
+    return { messages, taint: [...taint] };
+  }
+
+  async function renderModelUserTurn(
+    userId: UserId,
+    message: Message,
+    found: HoldContext,
+  ): Promise<RenderedUserTurn> {
+    if ((message.attachments?.length ?? 0) === 0)
+      return { content: message.text, images: [] };
+    const loaded = await loadAttachments(
+      attachments,
+      userId,
+      message.attachments,
+    );
+    // H-64/SEC-23: a file's words are untrusted text the user chose, so a credential in it
+    // is held and the rest scrubbed exactly as if they had typed it. This runs before the
+    // text is fenced, so neither an API request body nor a runtime input ever carries the
+    // value (OB-47 fix round).
+    for (const one of loaded) {
+      if (one.kind === "text" && one.text !== undefined)
+        one.text = held(one.text, found);
+    }
+    const section = attachmentSection(loaded, { full: true });
+    const images = loaded.flatMap((one) => {
+      if (one.kind !== "image" || !one.bytes) return [];
+      return [
+        {
+          mediaType: one.meta.mediaType,
+          bytes: one.bytes,
+          name: one.meta.name ?? "image",
+        },
+      ];
+    });
+    return {
+      content: [message.text, section].filter((s) => s !== "").join("\n\n"),
+      images,
+    };
+  }
+
+  return { loadHistory, renderModelUserTurn };
+}
+
+/**
+ * H-44/OB-47: keeps at most `max` images in one request, dropping the oldest messages'
+ * images first. The message that starts this run is the newest, so it is always kept.
+ */
+export function trimImages(messages: LlmMessage[], max: number): void {
+  let kept = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || (m.role !== "user" && m.role !== "assistant") || !m.images)
+      continue;
+    if (kept >= max) {
+      messages[i] = { ...m, images: [] };
+      continue;
+    }
+    const room = Math.max(0, max - kept);
+    kept += Math.min(m.images.length, room);
+    if (m.images.length > room)
+      messages[i] = { ...m, images: m.images.slice(-room) };
+  }
+}

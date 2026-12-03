@@ -1,0 +1,840 @@
+/**
+ * SV-03: the Secret Vault section, rendered against the real client and the fake Hub. The
+ * section loads `vault.list` and the bots; add, show, edit, bulk actions and purge go over
+ * the wire. What is checked is what each click sends and what the user sees after — and,
+ * for a reveal, that the value is gone from the DOM once its 30 seconds are up and never
+ * appears in the store.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { HubClient } from "@bokybot/client";
+import { HubProvider } from "@bokybot/client/react";
+import { rtl, withDom } from "@bokybot/client/testing/rtl";
+import type { VaultItem, VaultValues } from "@bokybot/protocol";
+import { FakeHub, fixtures as f } from "@bokybot/protocol/testing";
+import type { AuthApi } from "../settings/auth-api.ts";
+import { VaultSection } from "./VaultPanel.tsx";
+import { VAULT_CARD_WARNING } from "./vault.ts";
+
+withDom();
+
+const NOW = f.vaultItem.createdAt + 60_000;
+const hubs: FakeHub[] = [];
+const clients: HubClient[] = [];
+
+afterEach(async () => {
+  await rtl.act(async () => rtl.cleanup());
+  await Promise.all(clients.splice(0).map((c) => c.close()));
+  await Promise.all(hubs.splice(0).map((h) => h.stop()));
+});
+
+async function until<T>(
+  check: () => T | undefined | null | false,
+  label: string,
+): Promise<T> {
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    const value = check();
+    if (value !== undefined && value !== null && value !== false) return value;
+    if (Date.now() > deadline)
+      throw new Error(`timed out waiting for ${label}`);
+    await rtl.act(() => new Promise((r) => setTimeout(r, 5)));
+  }
+}
+
+interface OpenOptions {
+  revealMs?: number;
+  vaultStepUp?: boolean;
+  items?: readonly VaultItem[];
+  /** Full entries, when two items of a type need distinct values (SV-03 fix). */
+  entries?: readonly { item: VaultItem; values: VaultValues }[];
+  /** The clock both the fake Hub and the panel read; a function lets a test advance it. */
+  now?: () => number;
+}
+
+async function open(options: OpenOptions = {}) {
+  const clock = options.now ?? (() => NOW);
+  const hub = await FakeHub.start({
+    now: clock,
+    ...(options.entries
+      ? { vaultItems: [...options.entries] }
+      : options.items
+        ? {
+            vaultItems: options.items.map((item) => ({
+              item,
+              values: valuesFor(item),
+            })),
+          }
+        : {
+            vaultItems: [
+              {
+                item: f.vaultItem,
+                values: {
+                  type: "login" as const,
+                  username: "sarel@example.com",
+                  password: "hunter2",
+                  totp: "JBSWY3DPEHPK3PXP",
+                },
+              },
+              {
+                item: f.vaultApiKey,
+                values: { type: "api_key" as const, key: "tvly-key" },
+              },
+              {
+                item: f.vaultCard,
+                values: {
+                  type: "card" as const,
+                  cardholderName: "Sarel Botha",
+                  number: "4242 4242 4242 4242",
+                  expMonth: "04",
+                  expYear: "2030",
+                  code: "123",
+                },
+              },
+              {
+                item: f.vaultPasskey,
+                values: {
+                  type: "passkey" as const,
+                  credentialId: "Y3JlZGVudGlhbA",
+                  keyValue: "MIIB-abc",
+                  rpId: "github.com",
+                  counter: 0,
+                  discoverable: true,
+                },
+              },
+            ],
+          }),
+  });
+  hubs.push(hub);
+  const client = new HubClient({
+    url: hub.clientUrl,
+    token: hub.clientToken,
+    cache: false,
+    requestTimeoutMs: 2000,
+  });
+  clients.push(client);
+  // Capture what each save actually sends (the fake Hub redacts values in `received`).
+  const updates: Parameters<HubClient["vaultUpdate"]>[0][] = [];
+  const update = client.vaultUpdate.bind(client);
+  client.vaultUpdate = async (input) => {
+    updates.push(structuredClone(input));
+    return update(input);
+  };
+  client.botList = async () => ({ bots: [f.boss] });
+  hub.vaultStepUp = options.vaultStepUp ?? false;
+  let reauths = 0;
+  const api = {
+    passkeysAvailable: false,
+    reauth: async () => {
+      reauths++;
+      hub.vaultStepUp = false;
+      return { ok: true };
+    },
+  } as unknown as AuthApi;
+  const view = rtl.render(
+    <HubProvider client={client} autoConnect={false}>
+      <VaultSection
+        client={client}
+        api={api}
+        now={clock}
+        revealMs={options.revealMs ?? 30}
+      />
+    </HubProvider>,
+  );
+  await client.connect();
+  const q = rtl.within(view.container);
+  await until(
+    () => q.queryByRole("region", { name: "Secret Vault" }),
+    "the vault section",
+  );
+  const act = (fn: () => void) => rtl.act(async () => fn());
+  const click = (name: string | RegExp) =>
+    act(() => rtl.fireEvent.click(q.getByRole("button", { name })));
+  const input = (label: string | RegExp, value: string) =>
+    act(() =>
+      rtl.fireEvent.input(q.getByLabelText(label), { target: { value } }),
+    );
+  const change = (label: string | RegExp, value: string) =>
+    act(() =>
+      rtl.fireEvent.change(q.getByLabelText(label), { target: { value } }),
+    );
+  const row = (name: string) => {
+    const li = [...view.container.querySelectorAll("li")].find((el) =>
+      el.textContent?.includes(name),
+    );
+    if (!li) throw new Error(`no row for ${name}`);
+    return rtl.within(li as HTMLElement);
+  };
+  const hasRow = (name: string) =>
+    [...view.container.querySelectorAll("li")].some((el) =>
+      el.textContent?.includes(name),
+    );
+  return {
+    hub,
+    client,
+    view,
+    q,
+    act,
+    click,
+    input,
+    change,
+    row,
+    hasRow,
+    updates,
+    reauths: () => reauths,
+  };
+}
+
+function valuesFor(item: VaultItem): VaultValues {
+  switch (item.type) {
+    case "api_key":
+      return { type: "api_key", key: "tvly-key" };
+    case "login":
+      return {
+        type: "login",
+        username: "sarel@example.com",
+        password: "hunter2",
+      };
+    case "card":
+      return {
+        type: "card",
+        number: "4242 4242 4242 4242",
+        expMonth: "04",
+        expYear: "2030",
+      };
+    case "sudo":
+      return { type: "sudo", password: "pc-sudo-pw" };
+    case "passkey":
+      return {
+        type: "passkey",
+        credentialId: "Y3JlZGVudGlhbA",
+        keyValue: "MIIB-abc",
+        rpId: "github.com",
+        counter: 0,
+        discoverable: true,
+      };
+  }
+}
+
+describe("SV-03: the Secret Vault list", () => {
+  test("each type has its row: service, sites, card digits, bots, expiry and the revoked badge", async () => {
+    const s = await open();
+    await until(() => s.hasRow("GitHub"), "the list");
+    expect(s.hasRow("Tavily")).toBe(true);
+    expect(s.view.container.textContent).toContain("facebook.com");
+    expect(s.view.container.textContent).toContain("Visa •••• 4242");
+    expect(s.view.container.textContent).toContain("expires in 8 min");
+    expect(s.view.container.textContent).toContain("Revoked");
+    expect(s.view.container.textContent).toContain("All bots");
+    expect(s.view.container.textContent).toContain("Boss");
+    // The value is masked in every row.
+    expect(s.view.container.textContent).toContain("••••••••");
+    expect(s.view.container.textContent).not.toContain("hunter2");
+  });
+
+  test("search matches a name, service or site, and never a value", async () => {
+    const s = await open();
+    await until(() => s.hasRow("GitHub"), "the list");
+    await s.input("Search vault", "tav");
+    expect(s.hasRow("Tavily")).toBe(true);
+    expect(s.hasRow("Facebook")).toBe(false);
+    await s.input("Search vault", "GitHub");
+    expect(s.hasRow("GitHub")).toBe(true);
+    expect(s.hasRow("Tavily")).toBe(false);
+    await s.input("Search vault", "hunter2");
+    expect(s.q.queryByText(/Nothing matches/)).toBeTruthy();
+  });
+
+  test("the type chips, the status filter and the bot filter narrow the list", async () => {
+    const s = await open();
+    await until(() => s.hasRow("GitHub"), "the list");
+    await s.click("Logins");
+    expect(s.hasRow("Tavily")).toBe(false);
+    expect(s.hasRow("Facebook")).toBe(true);
+    await s.click("All");
+    await s.change("Status", "revoked");
+    expect(s.hasRow("GitHub")).toBe(true);
+    expect(s.hasRow("Facebook")).toBe(false);
+    await s.change("Status", "expiring");
+    expect(s.hasRow("Travel card")).toBe(true);
+    expect(s.hasRow("GitHub")).toBe(false);
+    await s.change("Status", "all");
+    await s.change("Bot", f.boss.id);
+    expect(s.hasRow("Travel card")).toBe(true);
+    expect(s.hasRow("Tavily")).toBe(true);
+  });
+});
+
+describe("SV-03: showing and editing need a step-up", () => {
+  test("Show asks to confirm it's you, then reveals; the value leaves the DOM when the timer ends", async () => {
+    const s = await open({ vaultStepUp: true, revealMs: 40 });
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    const showButton = s.row("Facebook").getByRole("button", { name: "Show" });
+    await s.act(() => rtl.fireEvent.click(showButton));
+    await until(
+      () => s.q.queryByText(/Showing a value in your vault/),
+      "the step-up",
+    );
+    await s.input("Password", "pw");
+    await s.click("Confirm");
+    await until(
+      () => s.view.container.textContent?.includes("hunter2"),
+      "the revealed password",
+    );
+    expect(s.reauths()).toBe(1);
+    expect(s.view.container.textContent).toContain("sarel@example.com");
+    expect(s.view.container.textContent).toContain("valid for");
+    expect(JSON.stringify(s.client.store.getState())).not.toContain("hunter2");
+    await until(
+      () => !s.view.container.textContent?.includes("hunter2"),
+      "the value to hide",
+    );
+  });
+
+  test("Edit is prefilled from a reveal and saves through vaultUpdate", async () => {
+    const s = await open({ vaultStepUp: true });
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Facebook").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(
+      () => s.q.queryByText(/Editing a vault item/),
+      "the edit step-up",
+    );
+    // Both Show and Edit need step-up, with the edit's own reason.
+    await s.input("Password", "pw");
+    await s.click("Confirm");
+    await until(() => s.q.queryByText("Edit Facebook"), "the edit form");
+    expect((s.q.getByLabelText("Username") as HTMLInputElement).value).toBe(
+      "sarel@example.com",
+    );
+    await s.input("Name", "Facebook (personal)");
+    await s.click("Save changes");
+    await until(() => s.q.queryByText("Facebook (personal)"), "the edited row");
+    expect(s.hub.received.some((c) => c.method === "vault.update")).toBe(true);
+  });
+
+  test("a legacy item can't be edited, only deleted", async () => {
+    const legacy: VaultItem = {
+      ...f.vaultApiKey,
+      id: "vlt_00000000000000000000000009",
+      name: "Old saved key",
+      source: "legacy",
+    };
+    const s = await open({ items: [legacy] });
+    await until(() => s.q.queryByText("Old saved key"), "the legacy row");
+    const row = s.row("Old saved key");
+    expect(row.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(row.getByRole("button", { name: "Delete" })).toBeTruthy();
+  });
+
+  test("switching Edit from one item to another saves the second item's own values", async () => {
+    const a: VaultItem = {
+      ...f.vaultItem,
+      id: "vlt_0123456789abcdefghjkmnpqra",
+      name: "Account A",
+      sites: [{ host: "a.example.com", match: "domain" }],
+    };
+    const b: VaultItem = {
+      ...f.vaultItem,
+      id: "vlt_0123456789abcdefghjkmnpqrb",
+      name: "Account B",
+      sites: [{ host: "b.example.com", match: "domain" }],
+    };
+    const s = await open({
+      entries: [
+        {
+          item: a,
+          values: {
+            type: "login",
+            username: "a-user",
+            password: "a-secret",
+          },
+        },
+        {
+          item: b,
+          values: {
+            type: "login",
+            username: "b-user",
+            password: "b-secret",
+          },
+        },
+      ],
+    });
+    await until(() => s.hasRow("Account A"), "the list");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Account A").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Edit Account A"), "the first edit form");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Account B").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(
+      () => s.q.queryByText("Edit Account B"),
+      "the second edit form",
+    );
+    // The form is remounted for B, not still holding A's draft.
+    expect((s.q.getByLabelText("Username") as HTMLInputElement).value).toBe(
+      "b-user",
+    );
+    await s.click("Save changes");
+    await until(() => s.updates.length === 1, "the update");
+    expect(s.updates[0]?.id).toBe(b.id);
+    expect(s.updates[0]?.values).toMatchObject({
+      type: "login",
+      username: "b-user",
+      password: "b-secret",
+    });
+  });
+
+  test("renaming a login keeps each site's own match rule", async () => {
+    const item: VaultItem = {
+      ...f.vaultItem,
+      name: "Mixed login",
+      sites: [
+        { host: "a.example.com", match: "host" },
+        { host: "b.example.com", match: "domain" },
+      ],
+    };
+    const s = await open({ items: [item] });
+    await until(() => s.hasRow("Mixed login"), "the list");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Mixed login").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Edit Mixed login"), "the edit form");
+    // The per-site rules are shown, not collapsed into one picker.
+    expect(
+      (s.q.getByLabelText("Site 1 match") as HTMLSelectElement).value,
+    ).toBe("host");
+    expect(
+      (s.q.getByLabelText("Site 2 match") as HTMLSelectElement).value,
+    ).toBe("domain");
+    await s.input("Name", "Mixed login renamed");
+    await s.click("Save changes");
+    await until(() => s.updates.length === 1, "the update");
+    expect(s.updates[0]?.fields?.sites).toEqual([
+      { host: "a.example.com", match: "host" },
+      { host: "b.example.com", match: "domain" },
+    ]);
+  });
+
+  test("renaming a short-lived item leaves its precise expiry alone", async () => {
+    const s = await open();
+    await until(() => s.hasRow("Travel card"), "the list");
+    // The fixture expires in eight minutes; an unrelated edit must not stretch it to
+    // midnight or replace its precise `expiresAt`.
+    expect(s.view.container.textContent).toContain("expires in 8 min");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Travel card").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Edit Travel card"), "the edit form");
+    await s.input("Name", "Travel card renamed");
+    await s.click("Save changes");
+    await until(() => s.updates.length === 1, "the update");
+    expect(s.updates[0]?.fields?.name).toBe("Travel card renamed");
+    expect(s.updates[0]?.expiresIn).toBeUndefined();
+  });
+
+  test("Save after the step-up expires asks to confirm it's you, then retries once", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Facebook").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Edit Facebook"), "the edit form");
+    // The step-up that reveal needed has expired by the time Save runs.
+    s.hub.vaultStepUp = true;
+    await s.input("Name", "Facebook renamed");
+    await s.click("Save changes");
+    const dialog = await until(
+      () => s.q.queryByRole("dialog", { name: "Confirm it's you" }),
+      "the save step-up",
+    );
+    // The draft is preserved while the sign-in is asked for.
+    expect((s.q.getByLabelText("Name") as HTMLInputElement).value).toBe(
+      "Facebook renamed",
+    );
+    await s.act(() =>
+      rtl.fireEvent.input(rtl.within(dialog).getByLabelText("Password"), {
+        target: { value: "pw" },
+      }),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        rtl.within(dialog).getByRole("button", { name: "Confirm" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Facebook renamed"), "the saved row");
+    expect(s.reauths()).toBe(1);
+    // One refused call and its one retry, with the same draft.
+    expect(s.updates).toHaveLength(2);
+    expect(s.updates[1]?.fields?.name).toBe("Facebook renamed");
+  });
+
+  test("an expired TOTP code is hidden and offers a new one", async () => {
+    let clock = NOW;
+    const s = await open({ revealMs: 5_000, now: () => clock });
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Facebook").getByRole("button", { name: "Show" }),
+      ),
+    );
+    const code = await until(
+      () =>
+        [...s.view.container.querySelectorAll("dd")]
+          .map((el) => el.textContent)
+          .find((text) => /^\d{6}$/.test(text ?? "")),
+      "the TOTP code",
+    );
+    expect(s.q.queryByText("Copy code")).not.toBeNull();
+    // Cross the code's `validUntil`: the panel's own clock and tick see it expire.
+    clock = NOW + 60_000;
+    await until(
+      () => s.q.queryByText("Show again for a new code") !== null,
+      "the expired code",
+    );
+    expect(s.view.container.textContent).not.toContain(code);
+    expect(s.q.queryByText("Copy code")).toBeNull();
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.q.getByRole("button", { name: "Show again for a new code" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Copy code") !== null, "a new code");
+  });
+});
+
+describe("SV-03, SV-11: adding each type", () => {
+  test("an API key form asks for a name and a key only, and sends no service", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Add");
+    await s.click("API key");
+    // SV-11: nothing else is asked; the Hub works it out.
+    expect(s.q.queryByLabelText("Name")).toBeTruthy();
+    expect(s.q.queryByLabelText("Key")).toBeTruthy();
+    expect(s.q.queryByLabelText("Service")).toBeNull();
+    expect(s.q.queryByLabelText("Hosts")).toBeNull();
+    expect(s.q.queryByLabelText("Env name")).toBeNull();
+    expect(s.q.queryByLabelText("Use for")).toBeNull();
+    expect(s.q.queryByLabelText("Note")).toBeNull();
+
+    await s.input("Name", "My Tavily key");
+    await s.input("Key", "tvly-123");
+    await s.click("Add item");
+    await until(() => s.q.queryByText("My Tavily key"), "the new key");
+    const sent = s.hub.received.find((c) => c.method === "vault.add");
+    expect(sent?.params).toMatchObject({
+      fields: { name: "My Tavily key", bots: "all" },
+      values: "[redacted]",
+    });
+    const fields = (sent?.params as { fields?: Record<string, unknown> })
+      ?.fields;
+    expect(fields?.service).toBeUndefined();
+    expect(fields?.hosts).toBeUndefined();
+    expect(fields?.envName).toBeUndefined();
+    expect(fields?.useFor).toBeUndefined();
+    expect(JSON.stringify(s.hub.received)).not.toContain("tvly-123");
+    expect(JSON.stringify(s.client.store.getState())).not.toContain("tvly-123");
+  });
+
+  test("an API key's edit form asks for a name and a key only", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Tavily"), "the list");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Tavily").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Edit Tavily"), "the edit form");
+    expect(s.q.queryByLabelText("Service")).toBeNull();
+    expect(s.q.queryByLabelText("Hosts")).toBeNull();
+    expect(s.q.queryByLabelText("Env name")).toBeNull();
+    expect(s.q.queryByLabelText("Use for")).toBeNull();
+    expect(s.q.queryByLabelText("Note")).toBeNull();
+    expect((s.q.getByLabelText("Key") as HTMLInputElement).value).toBe(
+      "tvly-key",
+    );
+    await s.input("Name", "Tavily (personal)");
+    await s.click("Save changes");
+    await until(() => s.q.queryByText("Tavily (personal)"), "the renamed row");
+    const sent = s.updates.find((u) => u.fields?.name === "Tavily (personal)");
+    expect(sent?.fields).toMatchObject({
+      name: "Tavily (personal)",
+      bots: "all",
+    });
+    expect(sent?.fields?.service).toBeUndefined();
+    expect(sent?.fields?.envName).toBeUndefined();
+  });
+
+  test("a login form sends sites, user name and password", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Add");
+    await s.click("Login");
+    await s.input("Name", "Work account");
+    await s.input("Sites", "work.example.com");
+    await s.input("Username", "sarel");
+    await s.input("Password", "work-pass");
+    await s.click("Add item");
+    await until(() => s.q.queryByText("Work account"), "the new login");
+  });
+
+  test("a card shows its warning above the form and is added", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Add");
+    await s.click("Card");
+    expect(s.q.getByText(VAULT_CARD_WARNING)).toBeTruthy();
+    await s.input("Name", "Virtual card");
+    await s.input("Card number", "4000 0000 0000 0002");
+    await s.input("Expiry year", "2031");
+    await s.input("CVC", "999");
+    await s.click("Add item");
+    await until(() => s.q.queryByText("Virtual card"), "the new card");
+    expect(s.view.container.textContent).toContain("Visa •••• 0002");
+  });
+
+  test("a sudo password is added for one of the user's own devices, and its row names the device (SV-12)", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    // The store learns devices from the event stream, as the app does.
+    s.hub.emit({ type: "device.updated", data: { device: f.pc } });
+    s.hub.emit({
+      type: "device.updated",
+      data: { device: { ...f.vm, userId: f.member.id } },
+    });
+    await until(
+      () => s.client.store.getState().devices[f.pc.id],
+      "the device in the store",
+    );
+    await s.click("Add");
+    await s.click("Sudo password");
+    await s.input("Name", "PC sudo");
+    const select = s.q.getByLabelText("Device") as HTMLSelectElement;
+    const offered = [...select.options].map((o) => o.value);
+    // Only the user's own devices: a device someone else owns is not offered.
+    // The one own device is preselected.
+    expect(offered).toEqual([f.pc.id]);
+    await s.change("Device", f.pc.id);
+    await s.input(/^Sudo password$/, "pc-sudo-pw");
+    await s.click("Add item");
+    await until(() => s.q.queryByText("PC sudo"), "the new sudo item");
+    expect(s.view.container.textContent).toContain(`Sudo on ${f.pc.name}`);
+    expect(s.view.container.textContent).not.toContain("pc-sudo-pw");
+    const sent = s.hub.received.find((m) => m.method === "vault.add");
+    expect(sent?.params).toMatchObject({
+      type: "sudo",
+      fields: { name: "PC sudo", device: f.pc.id },
+    });
+  });
+
+  test("switching the add type clears the abandoned type's secret fields", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Add");
+    await s.click("API key");
+    await s.input("Key", "abandoned-key");
+    await s.click("Add");
+    await s.click("Login");
+    await s.click("Add");
+    await s.click("API key");
+    expect((s.q.getByLabelText("Key") as HTMLInputElement).value).toBe("");
+    expect(s.view.container.textContent).not.toContain("abandoned-key");
+  });
+
+  test("a passkey import adds each ECDSA credential from the file", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Add");
+    await s.click("Passkey");
+    const file = new File(
+      [
+        JSON.stringify({
+          items: [
+            {
+              name: "GitLab",
+              type: 1,
+              login: {
+                fido2Credentials: [
+                  {
+                    credentialId: "Y3JlZA",
+                    keyAlgorithm: "ECDSA",
+                    keyCurve: "P-256",
+                    keyValue: "MIIBabc",
+                    rpId: "gitlab.com",
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      ],
+      "bitwarden.json",
+      { type: "application/json" },
+    );
+    await s.act(() =>
+      rtl.fireEvent.change(s.q.getByLabelText("Bitwarden JSON export"), {
+        target: { files: [file] },
+      }),
+    );
+    await until(() => s.q.queryByText("GitLab"), "the imported passkey");
+    expect(s.view.container.textContent).toContain("Imported 1 passkey");
+  });
+});
+
+describe("SV-03: bulk actions, purge and the danger zone", () => {
+  test("a confirmation takes focus when it opens and Escape cancels it, deleting nothing (OB-77)", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("GitHub"), "the list");
+    await s.click("Select");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.q.getByRole("checkbox", { name: "Select all shown" }),
+      ),
+    );
+    await s.click("Delete selected");
+    const dialog = await until(
+      () => s.q.queryByRole("dialog", { name: "Delete items" }),
+      "the confirmation",
+    );
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await s.act(() =>
+      rtl.fireEvent.keyDown(document.activeElement ?? document.body, {
+        key: "Escape",
+      }),
+    );
+    expect(s.q.queryByRole("dialog", { name: "Delete items" })).toBeNull();
+    expect(s.view.container.textContent).toContain("GitHub");
+  });
+
+  test("select mode's Delete confirms once, names how many, and deletes", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("GitHub"), "the list");
+    await s.click("Select");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.q.getByRole("checkbox", { name: "Select all shown" }),
+      ),
+    );
+    await s.click("Delete selected");
+    const dialog = await until(
+      () => s.q.queryByRole("dialog", { name: "Delete items" }),
+      "the confirmation",
+    );
+    expect(dialog.textContent).toContain("4 items");
+    expect(dialog.textContent).toContain("Facebook");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        rtl.within(dialog).getByRole("button", { name: "Delete" }),
+      ),
+    );
+    await until(
+      () => !s.view.container.textContent?.includes("Facebook"),
+      "the deleted rows",
+    );
+    expect(s.client.store.getState().vaultItems).toEqual({});
+  });
+
+  test("Revoke confirms once and marks the selection revoked, and Restore brings it back", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Select");
+    await until(
+      () => s.q.queryByRole("checkbox", { name: "Select Facebook" }),
+      "select mode",
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.q.getByRole("checkbox", { name: "Select Facebook" }),
+      ),
+    );
+    await s.click("Revoke");
+    const dialog = await until(
+      () => s.q.queryByRole("dialog", { name: "Revoke items" }),
+      "the revoke confirmation",
+    );
+    expect(dialog.textContent).toContain("this item");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        rtl.within(dialog).getByRole("button", { name: "Revoke" }),
+      ),
+    );
+    await until(
+      () => s.row("Facebook").queryByText("Revoked") !== null,
+      "the revoked badge",
+    );
+    // A confirmed action leaves select mode; start it again for the restore.
+    await s.click("Select");
+    await until(
+      () => s.q.queryByRole("checkbox", { name: "Select Facebook" }),
+      "select mode again",
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.q.getByRole("checkbox", { name: "Select Facebook" }),
+      ),
+    );
+    await s.click("Restore");
+    await s.act(() =>
+      rtl.fireEvent.click(
+        rtl
+          .within(s.q.getByRole("dialog", { name: "Restore items" }))
+          .getByRole("button", { name: "Restore" }),
+      ),
+    );
+    await until(
+      () => s.row("Facebook").queryByText("Revoked") === null,
+      "the restored row",
+    );
+  });
+
+  test("Emergency Purge needs PURGE typed before its button enables", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+    await s.click("Emergency Purge…");
+    const dialog = await until(
+      () => s.q.queryByRole("dialog", { name: "Emergency Purge" }),
+      "the purge dialog",
+    );
+    expect(dialog.textContent).toContain(
+      "Brains' keys and sign-ins are not touched",
+    );
+    const button = rtl
+      .within(dialog)
+      .getByRole("button", { name: "Purge everything" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    await s.act(() =>
+      rtl.fireEvent.input(
+        rtl.within(dialog).getByLabelText("Type PURGE to confirm"),
+        { target: { value: "purge" } },
+      ),
+    );
+    expect(button.disabled).toBe(true);
+    await s.act(() =>
+      rtl.fireEvent.input(
+        rtl.within(dialog).getByLabelText("Type PURGE to confirm"),
+        { target: { value: "PURGE" } },
+      ),
+    );
+    expect(button.disabled).toBe(false);
+    await s.act(() => rtl.fireEvent.click(button));
+    await until(
+      () => s.view.container.textContent?.includes("Your vault is empty"),
+      "the purged vault",
+    );
+    expect(s.hub.received.some((c) => c.method === "vault.purge")).toBe(true);
+  });
+});

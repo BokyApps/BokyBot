@@ -1,0 +1,18 @@
+# gitleaks configuration for SEC-02 (see .github/workflows/security.yml).
+#
+# The default rules stay on (`useDefault`). The allowlist is by path only, and only for files
+# whose job is to hold fake credentials: unit tests, the shared security harness, and the
+# `testing` helpers that build fixtures. Those are the nine `generic-api-key` hits gitleaks
+# reports today (a nonce, a guessed token, and similar), none of which is a live secret.
+# Production code is never allowlisted, so a real key committed to `packages/*/src` still fails.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fixture credentials in tests and testing helpers"
+paths = [
+  '''\.test\.ts$''',
+  '''(^|/)testing\.ts$''',
+  '''(^|/)testing/''',
+  '''(^|/)tests/''',
+]

@@ -1,0 +1,36 @@
+[package]
+name = "bokybot-desktop"
+version = "0.0.0"
+description = "BokyBot desktop app (U-20): wraps the UI and bundles the node as a sidecar"
+edition = "2021"
+rust-version = "1.77"
+license = "AGPL-3.0-only"
+
+[lib]
+name = "bokybot_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# U-20 scope: wrap the UI (tauri core), sidecar the node, a tray, autostart and auto-update.
+# Tray needs the feature; the shell plugin is what runs the bundled node binary.
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-shell = "2"
+tauri-plugin-autostart = "2"
+# No `zip` feature (RUSTSEC-2026-0367/0368/0369: zip 4.x, fixed only in 9.x, which updater 2.x can't take).
+# It only unpacks the Tauri 1-style zipped/tar.gz bundles; `createUpdaterArtifacts: true` ships the
+# signed .exe/.msi/AppImage itself, so nothing here needs it. Don't switch to "v1Compatible".
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+# `kill`, Ctrl-C or a closed terminal end the app without `RunEvent::Exit`; catching them is
+# what stops the sidecar with it (lib.rs, `exit_on_signal`). Tauri already runs on tokio.
+tokio = { version = "1", features = ["signal"] }
+
+[features]
+# Used by `tauri build` to embed the sidecar only for release bundles.
+custom-protocol = ["tauri/custom-protocol"]

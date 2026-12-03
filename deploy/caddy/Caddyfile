@@ -1,0 +1,8 @@
+# D-10: Caddy in front of the Hub, with automatic HTTPS for your domain. BOKY_DOMAIN comes
+# from deploy/.env (install.sh writes it). The domain's DNS must point at this machine, and
+# ports 80 and 443 must reach it, for Caddy to get a certificate.
+{$BOKY_DOMAIN} {
+	# Browsers only ever come back over HTTPS (the Hub's cookies are Secure anyway).
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy hub:8080
+}

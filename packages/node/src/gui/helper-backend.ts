@@ -1,0 +1,522 @@
+/**
+ * The desktop side of the GUI helper (N-20, S-05): the part that actually touches the
+ * user's screen.
+ *
+ * S-05 decided on a signed Rust helper (`xcap` + `enigo`) that runs in the user's
+ * session; for the alpha this is a process in the same session that drives the desktop
+ * through the tools the desktop already has: `xdotool` for the pointer and the keyboard,
+ * ImageMagick's `import` for a capture and `wmctrl` for the window list, on X11. It
+ * answers the same contract the Rust helper will answer, so swapping it out changes
+ * nothing on the node's side (`spikes/S-05/FINDINGS.md`).
+ *
+ * Why the tools and not the OS APIs: the node must spawn nothing (N-20: no argv to
+ * inject) and the alpha ships no native binary. The helper is the half that is trusted
+ * with the session: it listens on a socket only the user's own uid may open, and the
+ * node only sends a call after a person approved it on the Hub.
+ *
+ * Wayland is not here: it has no X11 tools to drive, and the sanctioned path is the XDG
+ * desktop portals (`wayland-backend.ts`, RA-11). macOS and Windows answer `no_backend`
+ * for now: the node refuses a Windows pipe until its server SID can be checked (SEC-40).
+ */
+import type { GuiDisplay, GuiRequest, GuiWindow } from "./helper.ts";
+
+/** The refusals the node turns into a message (`helper.ts`'s `REFUSALS`). */
+export type BackendRefusal =
+  | "no_backend"
+  | "no_consent"
+  | "no_window_list"
+  | "display_not_found"
+  | "out_of_bounds"
+  | "unsupported";
+
+export class GuiBackendError extends Error {
+  constructor(
+    readonly code: BackendRefusal,
+    /** What went wrong, for the helper's own log. Never sent to the node. */
+    readonly detail: string,
+  ) {
+    super(code);
+    this.name = "GuiBackendError";
+  }
+}
+
+export type MouseRequest = Extract<GuiRequest, { op: "mouse" }>;
+export type KeyboardRequest = Extract<GuiRequest, { op: "keyboard" }>;
+
+export interface BackendScreenshot {
+  /** The PNG, already size-checked by the node. */
+  png: Uint8Array;
+  width: number;
+  height: number;
+  /** The display's id, as `gui_windows` named it. */
+  display?: string;
+}
+
+/** What the helper can do to the desktop. The server owns the protocol, not the desktop. */
+export interface GuiBackend {
+  screenshot(display?: string): Promise<BackendScreenshot>;
+  mouse(request: MouseRequest): Promise<{ x: number; y: number }>;
+  keyboard(request: KeyboardRequest): Promise<void>;
+  windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }>;
+}
+
+export interface CommandResult {
+  code: number;
+  stdout: Uint8Array;
+  stderr: string;
+}
+
+/** How a command is run. Injected so a test never depends on the machine's tools. */
+export type RunCommand = (
+  cmd: readonly string[],
+  options?: { env?: Record<string, string>; stdin?: string },
+) => Promise<CommandResult>;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/** A command's output as text. `Uint8Array.toString` would not decode it. */
+function text(bytes: Uint8Array): string {
+  return decoder.decode(bytes);
+}
+
+/** Runs a command with Bun, without a shell: no argv is ever re-parsed by one. */
+export const bunRunner: RunCommand = async (cmd, options) => {
+  const proc = Bun.spawn({
+    cmd: [...cmd],
+    stdin:
+      options?.stdin === undefined ? "ignore" : encoder.encode(options.stdin),
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, ...(options?.env ?? {}) },
+  });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).arrayBuffer(),
+    new Response(proc.stderr).text(),
+  ]);
+  const code = await proc.exited;
+  return { code, stdout: new Uint8Array(stdout), stderr };
+};
+
+/** True when the command isn't installed, so a missing tool is a refusal, not a crash. */
+function isMissing(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+export interface X11BackendOptions {
+  /** The X display, e.g. ":0". Default: `$DISPLAY`. */
+  display?: string | undefined;
+  /** How a command is run. Default: {@link bunRunner}. */
+  run?: RunCommand;
+  /** Where a child's environment comes from. Default: `process.env`. */
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * The X11 backend. The desktop's own tools do the work; this class only builds the
+ * commands and reads their answers.
+ */
+export class X11Backend implements GuiBackend {
+  private readonly run: RunCommand;
+  private readonly display: string | undefined;
+  private readonly env: Record<string, string | undefined>;
+
+  constructor(options: X11BackendOptions = {}) {
+    this.run = options.run ?? bunRunner;
+    this.display =
+      options.display ?? (options.env ?? process.env).DISPLAY ?? undefined;
+    this.env = options.env ?? process.env;
+  }
+
+  /**
+   * The display's id, as `gui_windows` names it: the X display with everything that is
+   * not a letter or a digit turned into a dash, so it is a safe token (`:0` becomes
+   * `x11-0`, `:0.1` becomes `x11-0-1`).
+   */
+  get displayId(): string {
+    const name = (this.display ?? "")
+      .replace(/[^A-Za-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    return `x11-${name}`;
+  }
+
+  async screenshot(display?: string): Promise<BackendScreenshot> {
+    if (display !== undefined && display !== this.displayId) {
+      // The helper drives the one display it was started on; anything else is a
+      // different session, which this helper has no business reaching.
+      throw new GuiBackendError("display_not_found", display);
+    }
+    const png = await this.capture();
+    const size = pngSize(png);
+    if (size === null) {
+      throw new GuiBackendError("unsupported", "the capture is not a PNG");
+    }
+    return {
+      png,
+      width: size.width,
+      height: size.height,
+      display: this.displayId,
+    };
+  }
+
+  /**
+   * A capture of the whole screen. ImageMagick 6 has `import`, ImageMagick 7 has
+   * `magick import`; both write the PNG to stdout, so nothing touches the disk.
+   */
+  private async capture(): Promise<Uint8Array> {
+    const candidates: readonly (readonly string[])[] = [
+      ["import", "-window", "root", "-silent", "png:-"],
+      ["magick", "import", "-window", "root", "-silent", "png:-"],
+    ];
+    let last: GuiBackendError | undefined;
+    for (const cmd of candidates) {
+      try {
+        const result = await this.exec(cmd);
+        if (result.code !== 0 || result.stdout.byteLength === 0) {
+          last = new GuiBackendError(
+            "no_consent",
+            result.stderr.trim().slice(0, 200),
+          );
+          continue;
+        }
+        return result.stdout;
+      } catch (e) {
+        if (e instanceof GuiBackendError && e.code === "no_backend") {
+          last = e;
+          continue;
+        }
+        throw e;
+      }
+    }
+    throw last ?? new GuiBackendError("no_backend", "no capture tool");
+  }
+
+  async mouse(request: MouseRequest): Promise<{ x: number; y: number }> {
+    const button = BUTTONS[request.button];
+    // The node's schema requires a position for these actions; a helper that is asked
+    // anyway acts at the top left rather than at nothing.
+    const x = request.x ?? 0;
+    const y = request.y ?? 0;
+    switch (request.action) {
+      case "move": {
+        await this.movePointer(x, y);
+        break;
+      }
+      case "click":
+      case "double_click":
+      case "right_click": {
+        const which = request.action === "right_click" ? 3 : button;
+        const repeat = request.action === "double_click" ? 2 : 1;
+        await this.movePointer(x, y);
+        await this.exec([
+          "xdotool",
+          "click",
+          "--repeat",
+          String(repeat),
+          "--delay",
+          "120",
+          String(which),
+        ]);
+        break;
+      }
+      case "drag": {
+        await this.movePointer(x, y);
+        await this.exec(["xdotool", "mousedown", String(button)]);
+        await this.dragTo(
+          x,
+          y,
+          request.toX ?? x,
+          request.toY ?? y,
+          request.durationMs,
+        );
+        await this.exec(["xdotool", "mouseup", String(button)]);
+        break;
+      }
+      case "scroll": {
+        const vertical = request.dy ?? 0;
+        const horizontal = request.dx ?? 0;
+        if (vertical === 0 && horizontal === 0) {
+          throw new GuiBackendError("unsupported", "no scroll amount");
+        }
+        if (vertical !== 0) {
+          // 4 is up, 5 is down: a positive dy scrolls down, the way a wheel does.
+          await this.scroll(vertical, vertical > 0 ? 5 : 4);
+        }
+        if (horizontal !== 0) {
+          await this.scroll(horizontal, horizontal > 0 ? 7 : 6);
+        }
+        break;
+      }
+    }
+    return this.pointer();
+  }
+
+  /**
+   * Moves the pointer to a place, unless it is already there: `mousemove --sync` waits
+   * for the pointer to arrive, and it never arrives when there is nothing to move.
+   */
+  private async movePointer(x: number, y: number): Promise<void> {
+    const at = await this.pointer();
+    if (at.x === x && at.y === y) return;
+    await this.exec(["xdotool", "mousemove", "--sync", String(x), String(y)]);
+  }
+
+  /**
+   * A drag in steps, so it takes the time it was asked for and travels the line it was
+   * asked to travel.
+   */
+  private async dragTo(
+    fromX: number,
+    fromY: number,
+    toX: number | undefined,
+    toY: number | undefined,
+    durationMs: number | undefined,
+  ): Promise<void> {
+    const steps = Math.min(20, Math.max(1, Math.round((durationMs ?? 0) / 50)));
+    let at = { x: fromX, y: fromY };
+    for (let step = 1; step <= steps; step++) {
+      const x = Math.round(fromX + ((toX ?? fromX) - fromX) * (step / steps));
+      const y = Math.round(fromY + ((toY ?? fromY) - fromY) * (step / steps));
+      if (x !== at.x || y !== at.y) {
+        await this.exec([
+          "xdotool",
+          "mousemove",
+          "--sync",
+          String(x),
+          String(y),
+        ]);
+        at = { x, y };
+      }
+      if (durationMs !== undefined && durationMs > 0) {
+        await Bun.sleep(durationMs / steps);
+      }
+    }
+  }
+
+  /** A scroll in notches: the tool counts pixels, a wheel click is one notch. */
+  private async scroll(pixels: number, button: number): Promise<void> {
+    const notches = Math.min(
+      20,
+      Math.max(1, Math.round(Math.abs(pixels) / 100)),
+    );
+    await this.exec([
+      "xdotool",
+      "click",
+      "--repeat",
+      String(notches),
+      "--delay",
+      "60",
+      String(button),
+    ]);
+  }
+
+  /** Where the pointer is now, so the node can report it. */
+  private async pointer(): Promise<{ x: number; y: number }> {
+    const result = await this.exec(["xdotool", "getmouselocation", "--shell"]);
+    const x = /^X=(\d+)$/m.exec(text(result.stdout))?.[1];
+    const y = /^Y=(\d+)$/m.exec(text(result.stdout))?.[1];
+    return { x: Number(x ?? 0), y: Number(y ?? 0) };
+  }
+
+  async keyboard(request: KeyboardRequest): Promise<void> {
+    switch (request.action) {
+      case "type": {
+        // The text goes in on stdin, never in argv: it is the model's own words and
+        // may be a password.
+        await this.exec(
+          [
+            "xdotool",
+            "type",
+            "--clearmodifiers",
+            "--delay",
+            "12",
+            "--file",
+            "-",
+          ],
+          { stdin: request.text ?? "" },
+        );
+        break;
+      }
+      case "press": {
+        await this.exec(["xdotool", "key", request.key ?? ""]);
+        break;
+      }
+      case "hotkey": {
+        await this.exec(["xdotool", "key", (request.keys ?? []).join("+")]);
+        break;
+      }
+    }
+  }
+
+  async windows(): Promise<{ displays: GuiDisplay[]; windows: GuiWindow[] }> {
+    const geometry = await this.exec(["xdotool", "getdisplaygeometry"]);
+    const [width = 0, height = 0] = text(geometry.stdout)
+      .trim()
+      .split(/\s+/)
+      .map((n) => Number(n) || 0);
+    const displays: GuiDisplay[] = [
+      {
+        id: this.displayId,
+        name: `X11 ${this.display ?? ""}`.slice(0, 200),
+        width,
+        height,
+        primary: true,
+      },
+    ];
+    const listing = await this.windowList();
+    const focused = await this.activeWindow();
+    const windows: GuiWindow[] = [];
+    for (const line of text(listing.stdout).split("\n")) {
+      const window = parseWindow(line, focused);
+      if (window !== null) windows.push(window);
+    }
+    return { displays, windows };
+  }
+
+  /**
+   * The window list. A desktop that will not list its windows (no window manager) cannot
+   * be guarded: the deny-list reads this list, so the helper refuses rather than act on
+   * a screen whose windows it cannot see.
+   */
+  private async windowList(): Promise<CommandResult> {
+    try {
+      return await this.exec(["wmctrl", "-lxG"]);
+    } catch (e) {
+      if (e instanceof GuiBackendError && e.code === "no_consent") {
+        throw new GuiBackendError("unsupported", "no window list");
+      }
+      throw e;
+    }
+  }
+
+  /** The window that has the focus, as the desktop's own answer. */
+  private async activeWindow(): Promise<string | undefined> {
+    try {
+      const result = await this.exec(["xprop", "-root", "_NET_ACTIVE_WINDOW"]);
+      // `xprop` writes the property on stdout; a build that warns puts it on stderr.
+      const answer = `${text(result.stdout)}${result.stderr}`;
+      return /window id # (0x[0-9a-fA-F]+)/.exec(answer)?.[1]?.toLowerCase();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Runs a command, turning "not installed" into a refusal the node can report. */
+  private async exec(
+    cmd: readonly string[],
+    options?: { env?: Record<string, string>; stdin?: string },
+  ): Promise<CommandResult> {
+    let result: CommandResult;
+    try {
+      result = await this.run(cmd, {
+        env: {
+          ...(this.display ? { DISPLAY: this.display } : {}),
+          ...(options?.env ?? {}),
+        },
+        ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
+      });
+    } catch (e) {
+      if (isMissing(e)) {
+        throw new GuiBackendError("no_backend", cmd[0] ?? "command");
+      }
+      throw e;
+    }
+    if (result.code !== 0 && result.stdout.byteLength === 0) {
+      throw new GuiBackendError(
+        "no_consent",
+        result.stderr.trim().slice(0, 200) || cmd[0] || "command",
+      );
+    }
+    return result;
+  }
+}
+
+/** X11's pointer buttons: left, middle, right. */
+const BUTTONS: Record<string, number> = { left: 1, middle: 2, right: 3 };
+
+/**
+ * One line of `wmctrl -lxG`: the window id, the desktop it is on, the geometry (x, y,
+ * width, height), the WM_CLASS, the host and the title (the rest of the line). A line
+ * that doesn't parse is skipped: the window list is a listing, and a window the helper
+ * can't read is one the deny-list can't see, so the node treats an unreadable window as
+ * absent rather than as safe.
+ */
+export function parseWindow(
+  line: string,
+  focused: string | undefined,
+): GuiWindow | null {
+  const fields = line.trim().split(/\s+/);
+  // Eight columns are the window itself: the title may be empty, and an empty title is
+  // still a window the deny-list has to see.
+  if (fields.length < 8) return null;
+  const [id, , x, y, width, height, app] = fields;
+  if (id === undefined || app === undefined) return null;
+  const title = fields.slice(8).join(" ");
+  const box = clipBox(Number(x), Number(y), Number(width), Number(height));
+  // A box with no on-screen area cannot be hit or seen; a line without one is as
+  // unreadable as a line with too few columns.
+  if (box === null) return null;
+  return {
+    id,
+    // The class is "instance.class"; the class is the app's own name.
+    app: app.split(".").pop() ?? app,
+    title: title.slice(0, 400),
+    x: box.x,
+    y: box.y,
+    width: box.width,
+    height: box.height,
+    ...(focused !== undefined && sameWindow(id, focused)
+      ? { focused: true }
+      : {}),
+  };
+}
+
+/**
+ * The on-screen part of one window box, or `null` when none is left. The origin moves to
+ * 0 but the far edge stays put: clamping x alone would turn an 800 px window at x = -400
+ * (which really spans [-400, 400)) into [0, 800) and let it cover a protected window at
+ * x = 600. The helper wire has no negative coordinates, so the off-screen part is cut.
+ */
+function clipBox(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): { x: number; y: number; width: number; height: number } | null {
+  if (![x, y, width, height].every(Number.isFinite)) {
+    // Unreadable geometry: keep the window as a zero-area box, so a protected app still
+    // makes the screenshot guard refuse, but no point can land in it.
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+  const left = Math.max(0, x);
+  const top = Math.max(0, y);
+  const clippedWidth = x + width - left;
+  const clippedHeight = y + height - top;
+  if (clippedWidth <= 0 || clippedHeight <= 0) return null;
+  return { x: left, y: top, width: clippedWidth, height: clippedHeight };
+}
+
+/** Two ids of the same window, however each of them wrote the number. */
+function sameWindow(a: string, b: string): boolean {
+  const left = Number.parseInt(a.replace(/^0x/i, ""), 16);
+  const right = Number.parseInt(b.replace(/^0x/i, ""), 16);
+  return Number.isFinite(left) && left === right;
+}
+
+/**
+ * A PNG's own width and height, from its header. The helper doesn't need an image
+ * library to know how big the picture is.
+ */
+export function pngSize(
+  png: Uint8Array,
+): { width: number; height: number } | null {
+  if (png.byteLength < 24) return null;
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  if (view.getUint32(0) !== 0x89504e47) return null;
+  return { width: view.getUint32(16), height: view.getUint32(20) };
+}

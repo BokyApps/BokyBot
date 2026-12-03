@@ -1,0 +1,355 @@
+import { z } from "zod";
+import { Timestamp } from "./common.ts";
+import { BotId, ConnectorId, EmailAddressId } from "./ids.ts";
+import { SecretHost } from "./secret-primitives.ts";
+import { ToolName } from "./tools.ts";
+
+/*
+ * Connectors (CN-04a, docs/design/connectors.md §2): one tile per service, connected by
+ * the owner from Settings, whose secrets live in the Secret Vault and never cross the wire
+ * again.
+ *
+ * The catalogue is data: a Hub build can add a provider preset without a protocol change,
+ * so the tile's name, blurb and per-provider help all arrive in `connector.list` rather
+ * than being compiled into the UI. A connected connector's view carries the account it was
+ * connected as and where it goes, never the app password or a calendar feed's secret URL.
+ */
+
+export const ConnectorKind = z.enum(["email", "calendar"]);
+export type ConnectorKind = z.infer<typeof ConnectorKind>;
+
+/**
+ * Help for one mailbox provider: where to make an app password, and what to say when the
+ * provider can't be used this way yet (`unavailable`). `domains` are lower-case and are
+ * matched against the address's domain exactly.
+ */
+export const ConnectorProviderView = z.object({
+  id: z.string().regex(/^[a-z0-9-]{1,32}$/),
+  name: z.string().min(1).max(64),
+  domains: z.array(z.string().min(1).max(255)).min(0).max(64),
+  /** Plain words, shown under the form's password field. */
+  help: z.string().min(1).max(400).optional(),
+  helpUrl: z.string().max(2048).optional(),
+  /** Present when this provider needs a different sign-in; connecting is refused. */
+  unavailable: z.string().min(1).max(400).optional(),
+});
+export type ConnectorProviderView = z.infer<typeof ConnectorProviderView>;
+
+/** One tile in Settings → Connectors. */
+export const ConnectorCatalogueEntry = z.object({
+  kind: ConnectorKind,
+  name: z.string().min(1).max(64),
+  /** One emoji, so the grid reads without an icon font. */
+  icon: z.string().min(1).max(16),
+  /** One line on what it gives the user's bots. */
+  blurb: z.string().min(1).max(300),
+  /** Where this kind of secret is found, for the whole tile. */
+  help: z.string().min(1).max(600).optional(),
+  helpUrl: z.string().max(2048).optional(),
+  /** Mailbox providers with their own app-password page. */
+  providers: z.array(ConnectorProviderView).max(64).optional(),
+});
+export type ConnectorCatalogueEntry = z.infer<typeof ConnectorCatalogueEntry>;
+
+/** A connection as the list shows it. Never a secret value. */
+export const ConnectorView = z.object({
+  id: ConnectorId,
+  kind: ConnectorKind,
+  /** The mailbox address, or a calendar feed's host. */
+  account: z.string().min(1).max(320),
+  /** A person-facing name ("Gmail", "Family calendar"). */
+  label: z.string().min(1).max(128),
+  status: z.enum(["connected", "error"]),
+  /**
+   * Where it goes, for the tile's second line: `imap.gmail.com · smtp.gmail.com` or a
+   * feed's host. A calendar feed's path is its secret, so only the host is shown.
+   */
+  detail: z.string().min(1).max(300).optional(),
+  /** Why the last test failed, in plain words; never a secret. */
+  lastError: z.string().min(1).max(300).optional(),
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+  lastUsedAt: Timestamp.optional(),
+});
+export type ConnectorView = z.infer<typeof ConnectorView>;
+
+/**
+ * Mail server settings the person typed under "Advanced", used only when the Hub could not
+ * infer them. Ports decide the transport: IMAP 993 is implicit TLS, SMTP 465 implicit TLS
+ * and 587 STARTTLS; anything else is refused, so a plaintext server can't be configured.
+ */
+export const EmailServerSettings = z.object({
+  imapHost: SecretHost,
+  imapPort: z.number().int().min(1).max(65_535),
+  smtpHost: SecretHost,
+  smtpPort: z.number().int().min(1).max(65_535),
+});
+export type EmailServerSettings = z.infer<typeof EmailServerSettings>;
+
+/**
+ * What `connector.connect` takes. Email asks for the two things a person knows; its server
+ * settings are inferred (presets, Mozilla's ISPDB, then the MX record). Calendar takes the
+ * calendar's secret iCal address, which becomes a vault item.
+ */
+export const ConnectorConnectParams = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("email"),
+    /** Taken trimmed; the password never is, since one may end in a space. */
+    email: z.string().trim().min(3).max(320),
+    appPassword: z.string().min(1).max(4096),
+    advanced: EmailServerSettings.optional(),
+  }),
+  z.object({
+    kind: z.literal("calendar"),
+    /** `https://` or `webcal://`; the Hub normalizes `webcal://` to `https://`. */
+    url: z.string().trim().min(1).max(2048),
+    name: z.string().trim().min(1).max(128).optional(),
+  }),
+]);
+export type ConnectorConnectParams = z.infer<typeof ConnectorConnectParams>;
+
+/*
+ * CN-09: Composio, the optional "lots of apps" connector. It is not one of the
+ * `connector.*` kinds: Composio holds its own session, many linked apps and per-app tool
+ * lists, so its own small set of methods and views keeps the one-mailbox/one-feed shape of
+ * the phase-1 connectors intact.
+ */
+
+/** A Composio toolkit (one third-party app, e.g. Gmail) from their catalogue search. */
+export const ComposioToolkitView = z.object({
+  slug: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+  name: z.string().min(1).max(120),
+  description: z.string().max(300).optional(),
+});
+export type ComposioToolkitView = z.infer<typeof ComposioToolkitView>;
+
+/** One tool of a linked toolkit, as the Connectors screen lists it. */
+export const ComposioToolView = z.object({
+  slug: z.string().regex(/^[A-Z0-9_]{1,120}$/),
+  name: z.string().min(1).max(160),
+  description: z.string().max(300).optional(),
+  /** BokyBot's classification: `write` asks, `read` does not. Never Composio's. */
+  risk: z.enum(["read", "write"]),
+});
+export type ComposioToolView = z.infer<typeof ComposioToolView>;
+
+/** One app linked through the user's Composio account. */
+export const ComposioLinkView = z.object({
+  toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+  name: z.string().min(1).max(120),
+  status: z.enum(["pending", "connected", "error"]),
+  /** Present once Composio has an active connected account for this toolkit. */
+  connectedAt: Timestamp.optional(),
+  /** Why the last check failed, in plain words; never a secret. */
+  lastError: z.string().min(1).max(300).optional(),
+  /** The tools this app offers, common ones first, at most 40. */
+  tools: z.array(ComposioToolView).max(40).optional(),
+});
+export type ComposioLinkView = z.infer<typeof ComposioLinkView>;
+
+/**
+ * The Composio tile's state. `connected` means a verified API key is saved; `links` names
+ * only apps this user linked. No value, session id or connected-account id crosses the wire.
+ */
+export const ComposioStatusView = z.object({
+  connected: z.boolean(),
+  status: z.enum(["connected", "error"]).optional(),
+  lastError: z.string().min(1).max(300).optional(),
+  links: z.array(ComposioLinkView).max(100),
+  updatedAt: Timestamp.optional(),
+});
+export type ComposioStatusView = z.infer<typeof ComposioStatusView>;
+
+/** What `composio.link` returns: the Composio-hosted sign-in to open in a new tab. */
+export const ComposioLinkResult = z.object({
+  /** `https:` only, on a Composio host (the Hub refuses anything else). */
+  url: z.string().max(2048),
+  link: ComposioLinkView,
+});
+export type ComposioLinkResult = z.infer<typeof ComposioLinkResult>;
+
+/*
+ * CN-01a: remote MCP servers the owner added themselves, by address (the Hub's MCP client
+ * over Streamable HTTP). BokyDo is the first catalogue entry; "Add an MCP server by
+ * address" is the generic one. A token, when the server wants one, is a vault API key
+ * bound to exactly that server's host, never a view field.
+ *
+ * Every tool is `write` unless the catalogue entry for that server lists it as a read
+ * (CN-03's BokyDo) or the owner marks it read; the server's own annotations can only make
+ * a tool stricter (Sol's review of #487). A shared bot never gets a write, and gets a read
+ * only after the owner ticks it.
+ */
+
+/** One tool of a connected remote server, as the Connectors screen lists it. */
+export const McpConnectorToolView = z.object({
+  /** BokyBot's name: `mcp_<connector>_<tool>`. */
+  name: ToolName,
+  /** The server's own title, cleaned and clipped; untrusted text, shown as text. */
+  title: z.string().min(1).max(160),
+  /** BokyBot's classification: `write` asks, `read` does not. Never the server's. */
+  risk: z.enum(["read", "write"]),
+  /**
+   * The server itself says this tool changes things (`readOnlyHint: false` or
+   * `destructiveHint: true`), so it always asks and can't be marked read (CN-01a).
+   */
+  locked: z.boolean().optional(),
+});
+export type McpConnectorToolView = z.infer<typeof McpConnectorToolView>;
+
+/** One connected remote MCP server. Never its token. */
+export const McpConnectorView = z.object({
+  id: ConnectorId,
+  /** The catalogue entry it came from, or `custom` for "Add an MCP server by address". */
+  catalogueId: z.enum(["bokydo", "custom"]),
+  /** A person-facing name: "BokyDo", or the server's host. */
+  name: z.string().min(1).max(120),
+  /** The endpoint the Hub calls, `https:` only, without a user, query or fragment. */
+  address: z.string().min(1).max(2048),
+  toolCount: z.number().int().min(0).max(128),
+  /**
+   * CN-01b: `needs_sign_in` means the OAuth sign-in ended (the refresh token expired or was
+   * revoked), so the tile shows "Sign in again" and nothing is called until it is done.
+   */
+  status: z.enum(["connected", "error", "needs_sign_in"]),
+  /** Why the last refresh failed, in plain words; never a token. */
+  lastError: z.string().min(1).max(300).optional(),
+  /** The tools a bot may be offered, at most 128. */
+  tools: z.array(McpConnectorToolView).max(128).optional(),
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+  lastUsedAt: Timestamp.optional(),
+});
+export type McpConnectorView = z.infer<typeof McpConnectorView>;
+
+/** One tile under "MCP servers": BokyDo, and the generic add-by-address form. */
+export const McpCatalogueEntry = z.object({
+  id: z.enum(["bokydo", "custom"]),
+  name: z.string().min(1).max(64),
+  /** One emoji, so the grid reads without an icon font. */
+  icon: z.string().min(1).max(16),
+  /** One line on what it gives the user's bots. */
+  blurb: z.string().min(1).max(300),
+  /** What the address field asks for, in a person's words. */
+  addressLabel: z.string().min(1).max(80),
+  addressHint: z.string().max(300).optional(),
+  tokenLabel: z.string().min(1).max(80),
+  /** Where the token is made; one line, plain words. */
+  tokenHint: z.string().max(600).optional(),
+  tokenRequired: z.boolean(),
+  /**
+   * CN-01b: the tile offers "Sign in" (the MCP authorization flow) as its primary action,
+   * with "Use a personal access token instead" as the small print. A server without this
+   * flag is still asked for its metadata when it answers 401 (the generic tile), so a
+   * server that supports sign-in works without a catalogue change.
+   */
+  signIn: z.boolean().optional(),
+  /**
+   * CN-01b: a client id registered once for this server, for a server whose authorization
+   * server has no dynamic registration (RFC 7591). A public client: not a secret.
+   */
+  clientId: z.string().min(1).max(256).optional(),
+});
+export type McpCatalogueEntry = z.infer<typeof McpCatalogueEntry>;
+
+/**
+ * What `mcp.add` takes. The address is the one a person knows ("https://todo.example.com");
+ * the Hub works out the MCP endpoint (`/mcp` when there is no path). A token is optional
+ * for a server that needs none. `clientId` (CN-01b) is only a fallback for a server whose
+ * authorization server can't register BokyBot; normally the field is absent.
+ */
+export const McpConnectorAddParams = z.object({
+  catalogue: z.enum(["bokydo", "custom"]),
+  address: z.string().trim().min(1).max(2048),
+  token: z.string().min(1).max(4096).optional(),
+  clientId: z.string().trim().min(1).max(256).optional(),
+});
+export type McpConnectorAddParams = z.infer<typeof McpConnectorAddParams>;
+
+/**
+ * CN-01b: start signing in to a remote MCP server. Either a new server (`catalogue` and
+ * `address`, exactly as the tile asked) or a saved one (`id`, from its "Sign in again"
+ * button). `clientId` is the same fallback as above: only a server without dynamic
+ * registration needs one, and a catalogue entry may name it instead.
+ */
+export const McpSignInParams = z.object({
+  id: ConnectorId.optional(),
+  catalogue: z.enum(["bokydo", "custom"]).optional(),
+  address: z.string().trim().min(1).max(2048).optional(),
+  clientId: z.string().trim().min(1).max(256).optional(),
+});
+export type McpSignInParams = z.infer<typeof McpSignInParams>;
+
+/**
+ * CN-01b: the authorization URL to open in a new tab. It carries the client id, state and
+ * PKCE challenge; no token. `https:` only, and the Hub refuses anything else.
+ */
+export const McpSignInResult = z.object({
+  authorizeUrl: z.string().min(1).max(4096),
+});
+export type McpSignInResult = z.infer<typeof McpSignInResult>;
+
+/*
+ * BE-01/BE-02: bot email through AgentMail. One key per user (in the Secret Vault, bound to
+ * AgentMail's two hosts), one inbox per bot the owner gives an address, and the owner's own
+ * addresses, which are the only senders whose mail counts as an instruction. No view, result
+ * or event carries the key or the AgentMail inbox id.
+ */
+
+/** One bot's address, as Bot settings → Email shows it. */
+export const BotEmailView = z.object({
+  botId: BotId,
+  /** The full address, e.g. `boss@agentmail.to`. */
+  address: z.string().min(3).max(320),
+  status: z.enum(["connected", "error"]),
+  /** Why the last check failed, in plain words; never the key. */
+  lastError: z.string().min(1).max(300).optional(),
+  /** The last mail the Hub saw for this inbox, for the topic's "waiting" line. */
+  lastSeenAt: Timestamp.optional(),
+  /**
+   * BE-05: the inbox was made elsewhere (AgentMail's console) and only attached here, so
+   * removing it here never deletes it at AgentMail.
+   */
+  attached: z.boolean().optional(),
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+});
+export type BotEmailView = z.infer<typeof BotEmailView>;
+
+/** One of the owner's own addresses: only a verified one may instruct a bot by mail. */
+export const OwnerEmailAddressView = z.object({
+  id: EmailAddressId,
+  address: z.string().min(3).max(320),
+  verified: z.boolean(),
+  createdAt: Timestamp,
+  verifiedAt: Timestamp.optional(),
+});
+export type OwnerEmailAddressView = z.infer<typeof OwnerEmailAddressView>;
+
+/**
+ * BE-05: what the saved key can reach at AgentMail. An organization key reaches every
+ * inbox in the account; a pod key only its pod's inboxes; an inbox key only its one inbox,
+ * whose address is shown so Bot → Email can offer it for the bot. No AgentMail id is in
+ * this view.
+ */
+export const AgentMailKeyScopeView = z.object({
+  type: z.enum(["organization", "pod", "inbox"]),
+  /** For an inbox key: the address it belongs to. */
+  address: z.string().min(3).max(320).optional(),
+});
+export type AgentMailKeyScopeView = z.infer<typeof AgentMailKeyScopeView>;
+
+/**
+ * The bot-email section's whole state. `connected` means a verified AgentMail key is
+ * saved; without one the section asks for a key, and `inboxes` is empty.
+ */
+export const AgentMailStatusView = z.object({
+  connected: z.boolean(),
+  status: z.enum(["connected", "error"]).optional(),
+  lastError: z.string().min(1).max(300).optional(),
+  /** BE-05: the reach of the saved key, absent when none is saved. */
+  keyScope: AgentMailKeyScopeView.optional(),
+  inboxes: z.array(BotEmailView).max(100),
+  addresses: z.array(OwnerEmailAddressView).max(50),
+  updatedAt: Timestamp.optional(),
+});
+export type AgentMailStatusView = z.infer<typeof AgentMailStatusView>;

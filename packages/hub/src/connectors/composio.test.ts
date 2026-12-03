@@ -1,0 +1,522 @@
+/**
+ * CN-09: Composio, the optional connector. These tests run the real service against an
+ * in-process fake of Composio's REST API (`fakeComposio` in `@bokybot/hub/testing`).
+ *
+ * What they hold down: the key is verified before it is saved and only reaches Composio's
+ * API host; the user id Composio sees is opaque; a link is pending until Composio reports
+ * the account active; tools are BokyBot's `composio_*` names with BokyBot's risk (a tool
+ * Composio labels `readOnlyHint` still asks); output is cleaned, clipped and tainted; a
+ * redirect is refused; and one user's account, apps and tools never reach another's run.
+ */
+import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import {
+  COMPOSIO_READ_SLUGS,
+  composioRepo,
+  composioToolName,
+  createComposio,
+  createEventStream,
+  createLogger,
+  createQuarantine,
+  createVaultItems,
+  openVault,
+} from "@bokybot/hub";
+import {
+  fakeComposio,
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "@bokybot/hub/testing";
+import { type Bot, ErrorCode, RpcError } from "@bokybot/protocol";
+import type { PinnedFetch } from "../net/egress.ts";
+import type { HubToolContext } from "../tools/types.ts";
+
+const KEY = "ck_test_0123456789abcdef";
+const publicLookup = async (): Promise<string[]> => ["93.184.216.34"];
+
+function setup(
+  options: Parameters<typeof fakeComposio>[0] = {},
+  lookup = publicLookup,
+) {
+  const storage = memoryStorage();
+  const alice = seedTenant(storage, "alice", "owner");
+  const bob = seedTenant(storage, "bob");
+  const logs: string[] = [];
+  const logger = createLogger({
+    level: "debug",
+    sink: (line) => logs.push(line),
+  });
+  const stream = createEventStream({
+    storage,
+    logger,
+    now: () => T0,
+    onEvents: () => {},
+  });
+  const vault = openVault({
+    db: storage.db,
+    dataDir: "/nonexistent/data",
+    key: {
+      secretFile: "/nonexistent/secret",
+      secretFileRequired: false,
+      envSecret: randomBytes(32).toString("base64"),
+    },
+    logger,
+    now: () => T0,
+  });
+  const quarantine = createQuarantine({
+    db: storage.db,
+    vault,
+    stream,
+    logger,
+    now: () => T0,
+  });
+  const items = createVaultItems({
+    db: storage.db,
+    vault,
+    stream,
+    audit: storage.audit,
+    quarantine,
+    logger,
+    now: () => T0,
+  });
+  const fake = fakeComposio({ key: KEY, ...options });
+  const composio = createComposio({
+    db: storage.db,
+    items,
+    logger,
+    now: () => T0,
+    fetch: fake.fetch,
+    lookup,
+  });
+  const context = (bot: Bot = alice.bot): HubToolContext => ({
+    userId: alice.user.id,
+    bot,
+    tainted: false,
+    signal: new AbortController().signal,
+  });
+  return { storage, alice, bob, logs, items, fake, composio, context };
+}
+
+function botWithTools(bot: Bot, tools: string[], shared = false): Bot {
+  return { ...bot, tools, visibility: shared ? "shared" : "personal" };
+}
+
+async function linked(
+  options: Parameters<typeof fakeComposio>[0] = {},
+  toolkit = "gmail",
+) {
+  const h = setup(options);
+  await h.composio.connect(h.alice.user.id, KEY);
+  const started = await h.composio.link(h.alice.user.id, toolkit);
+  h.fake.complete(toolkit);
+  const status = await h.composio.status(h.alice.user.id, { refresh: true });
+  return { ...h, started, status };
+}
+
+describe("CN-09: a Composio key connects before anything is saved", () => {
+  test("the key is verified, kept in the vault bound to Composio's host, and never in the view", async () => {
+    const h = setup();
+    const status = await h.composio.connect(h.alice.user.id, KEY);
+    expect(status.connected).toBe(true);
+    expect(status.status).toBe("connected");
+    expect(status.links).toEqual([]);
+    const vaultItems = h.items.list(h.alice.user.id);
+    expect(vaultItems).toHaveLength(1);
+    expect(vaultItems[0]?.service).toBe("composio");
+    expect(vaultItems[0]?.hosts).toEqual(["backend.composio.dev"]);
+    expect(JSON.stringify(status)).not.toContain(KEY);
+  });
+
+  test("a wrong key is refused and stores nothing", async () => {
+    const h = setup();
+    await expect(
+      h.composio.connect(h.alice.user.id, "ck_wrong_key_1234567890"),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    expect(h.items.list(h.alice.user.id)).toEqual([]);
+    expect(h.composio.has(h.alice.user.id)).toBe(false);
+  });
+
+  test("the user id sent to Composio is an opaque HMAC, never an email or name", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, KEY);
+    const created = h.fake.requests.find(
+      (r) =>
+        r.method === "POST" && r.url.endsWith("/api/v3.1/tool_router/session"),
+    );
+    const body = created?.body as { user_id?: string } | undefined;
+    expect(body?.user_id).toMatch(/^bb_[A-Za-z0-9_-]{20,}$/);
+    const payload = JSON.stringify(body);
+    expect(payload).not.toContain(h.alice.user.id);
+    expect(payload).not.toContain("alice");
+  });
+
+  test("the key reaches only Composio's API host, on every call", async () => {
+    const h = await linked();
+    await h.composio.toolkits(h.alice.user.id, "gmail").catch(() => []);
+    const tool = h.composio
+      .toolsFor(
+        h.alice.user.id,
+        botWithTools(h.alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    await tool?.run({ query: "invoice" }, h.context());
+    expect(h.fake.requests.length).toBeGreaterThan(3);
+    for (const request of h.fake.requests) {
+      expect(new URL(request.url).hostname).toBe("backend.composio.dev");
+      expect(request.headers["x-api-key"]).toBe(KEY);
+    }
+  });
+
+  test("a private Composio address is refused before any request", async () => {
+    const h = setup({}, async () => ["10.0.0.5"]);
+    await expect(
+      h.composio.connect(h.alice.user.id, KEY),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    expect(h.items.list(h.alice.user.id)).toEqual([]);
+  });
+});
+
+describe("CN-09: linking an app through Composio", () => {
+  test("a new session starts with no app toolkits, then is patched to the linked ones", async () => {
+    const h = await linked();
+    const created = h.fake.requests.find(
+      (r) =>
+        r.method === "POST" && r.url.endsWith("/api/v3.1/tool_router/session"),
+    );
+    expect(created?.body).toMatchObject({ toolkits: { enable: [] } });
+    expect(created?.body).not.toHaveProperty("preload");
+    const patched = h.fake.requests.find((r) => r.method === "PATCH");
+    expect(patched?.body).toMatchObject({
+      toolkits: { enable: ["gmail"] },
+      preload: { tools: "all" },
+    });
+  });
+
+  test("a link starts pending, then the refresh finds it active and stores its tools", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, KEY);
+    const started = await h.composio.link(h.alice.user.id, "gmail");
+    expect(started.url).toBe("https://app.composio.dev/link/lt_test_gmail");
+    expect(started.link.status).toBe("pending");
+    expect(started.link.tools).toEqual([]);
+    h.fake.complete("gmail");
+    const status = await h.composio.status(h.alice.user.id, { refresh: true });
+    const link = status.links.find((l) => l.toolkit === "gmail");
+    expect(link?.status).toBe("connected");
+    expect(link?.tools?.map((t) => t.slug)).toContain("GMAIL_FETCH_EMAILS");
+    expect(link?.tools?.map((t) => t.slug)).toContain("GMAIL_SEND_EMAIL");
+  });
+
+  test("a sign-in Composio reports as failed says so in plain words", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, KEY);
+    await h.composio.link(h.alice.user.id, "gmail");
+    h.fake.fail("gmail");
+    const status = await h.composio.status(h.alice.user.id, { refresh: true });
+    const link = status.links.find((l) => l.toolkit === "gmail");
+    expect(link?.status).toBe("error");
+    expect(link?.lastError).toContain("sign-in failed");
+  });
+
+  test("unlink deletes the connected account at Composio and forgets the app", async () => {
+    const { composio, alice, fake } = await linked();
+    expect(await composio.unlink(alice.user.id, "gmail")).toBe(true);
+    expect(fake.deletedAccounts).toHaveLength(1);
+    expect((await composio.status(alice.user.id)).links).toEqual([]);
+  });
+
+  test("another user can't see or unlink it", async () => {
+    const { composio, alice, bob } = await linked();
+    expect((await composio.status(bob.user.id)).links).toEqual([]);
+    expect(await composio.unlink(bob.user.id, "gmail")).toBe(false);
+    expect((await composio.status(alice.user.id)).links).toHaveLength(1);
+  });
+
+  test("a toolkit search returns only allowed fields and is labelled on the link", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, KEY);
+    const found = await h.composio.toolkits(h.alice.user.id, "gmail");
+    expect(found).toEqual([
+      { slug: "gmail", name: "Gmail", description: "Google's email service." },
+    ]);
+    const started = await h.composio.link(h.alice.user.id, "gmail");
+    expect(started.link.name).toBe("Gmail");
+  });
+
+  test("disconnect deletes the session, each linked account, and the vault item", async () => {
+    const { composio, alice, fake, items } = await linked();
+    expect(await composio.disconnect(alice.user.id)).toBe(true);
+    expect(fake.deletedSessions).toHaveLength(1);
+    expect(fake.deletedAccounts).toHaveLength(1);
+    expect(items.list(alice.user.id)).toEqual([]);
+    expect(composio.has(alice.user.id)).toBe(false);
+  });
+
+  test("reconnecting replaces the old session and its app grants, not just the key", async () => {
+    const { composio, alice, fake } = await linked();
+    const oldSession = fake.sessions[0];
+    await composio.connect(alice.user.id, KEY);
+    expect(fake.deletedSessions).toHaveLength(1);
+    expect(fake.deletedSessions[0]).toBe(oldSession);
+    expect(fake.deletedAccounts).toHaveLength(1);
+    const status = await composio.status(alice.user.id);
+    expect(status.connected).toBe(true);
+    expect(status.links).toEqual([]);
+  });
+});
+
+describe("CN-09: tools are BokyBot's, with BokyBot's risk", () => {
+  test("names are composio_<slug>, and the seeded reads are read", async () => {
+    const { composio, alice } = await linked();
+    const names = composio.toolNames(alice.user.id);
+    expect(names).toContain("composio_gmail_fetch_emails");
+    expect(names).toContain("composio_gmail_send_email");
+    const catalog = composio.toolCatalog(alice.user.id);
+    expect(
+      catalog.find((t) => t.name === "composio_gmail_fetch_emails")?.summary,
+    ).toContain("Reads without asking");
+    expect(
+      catalog.find((t) => t.name === "composio_gmail_send_email")?.summary,
+    ).toContain("Asks first");
+    expect(COMPOSIO_READ_SLUGS.has("GMAIL_FETCH_EMAILS")).toBe(true);
+    expect(composioToolName("GMAIL_FETCH_EMAILS")).toBe(
+      "composio_gmail_fetch_emails",
+    );
+  });
+
+  test("Composio's readOnlyHint on a write tool is ignored: the send tool still asks", async () => {
+    const { composio, alice } = await linked();
+    const tool = composio
+      .toolsFor(
+        alice.user.id,
+        botWithTools(alice.bot, ["composio_gmail_send_email"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_send_email");
+    expect(tool?.def.spec.risk).toBe("write");
+    const read = composio
+      .toolsFor(
+        alice.user.id,
+        botWithTools(alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    expect(read?.def.spec.risk).toBe("read");
+  });
+
+  test("a tool from a later linked app is still offered, not lost behind earlier apps", async () => {
+    const slugs = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+    const toolkits = slugs.map((slug) => ({ slug, name: slug }));
+    const tools = Object.fromEntries(
+      slugs.map((slug) => [
+        slug,
+        [
+          {
+            slug: `${slug.toUpperCase()}_ONE`,
+            name: `${slug} one`,
+            description: "One tool.",
+          },
+        ],
+      ]),
+    );
+    const h = setup({ toolkits, tools });
+    await h.composio.connect(h.alice.user.id, KEY);
+    for (const slug of slugs) {
+      await h.composio.link(h.alice.user.id, slug);
+      h.fake.complete(slug);
+    }
+    await h.composio.status(h.alice.user.id, { refresh: true });
+    expect(h.composio.toolNames(h.alice.user.id)).toContain(
+      "composio_foxtrot_one",
+    );
+    const offered = h.composio
+      .toolsFor(
+        h.alice.user.id,
+        botWithTools(h.alice.bot, ["composio_foxtrot_one"]),
+      )
+      .map((t) => t.def.spec.name);
+    expect(offered).toEqual(["composio_foxtrot_one"]);
+  });
+
+  test("the owner can mark a write tool read, and mark it back", async () => {
+    const { composio, alice } = await linked();
+    const marked = await composio.setRisk(
+      alice.user.id,
+      "GMAIL_SEND_EMAIL",
+      "read",
+    );
+    expect(marked.risk).toBe("read");
+    const tool = composio
+      .toolsFor(
+        alice.bot.userId,
+        botWithTools(alice.bot, ["composio_gmail_send_email"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_send_email");
+    expect(tool?.def.spec.risk).toBe("read");
+    await composio.setRisk(alice.user.id, "GMAIL_SEND_EMAIL", "write");
+    expect(
+      composio
+        .toolsFor(
+          alice.user.id,
+          botWithTools(alice.bot, ["composio_gmail_send_email"]),
+        )
+        .find((t) => t.def.spec.name === "composio_gmail_send_email")?.def.spec
+        .risk,
+    ).toBe("write");
+  });
+
+  test("a tool that isn't linked can't be marked", async () => {
+    const { composio, alice } = await linked();
+    await expect(
+      composio.setRisk(alice.user.id, "GITHUB_GET_A_REPO", "read"),
+    ).rejects.toBeInstanceOf(RpcError);
+  });
+
+  test("a shared bot gets reads only, even when the owner ticked a write", async () => {
+    const { composio, alice } = await linked();
+    const shared = botWithTools(
+      alice.bot,
+      ["composio_gmail_fetch_emails", "composio_gmail_send_email"],
+      true,
+    );
+    const offered = composio
+      .toolsFor(alice.user.id, shared)
+      .map((t) => t.def.spec.name);
+    expect(offered).toContain("composio_gmail_fetch_emails");
+    expect(offered).not.toContain("composio_gmail_send_email");
+  });
+
+  test("another user's run is offered nothing", async () => {
+    const { composio, alice, bob } = await linked();
+    expect(
+      composio.toolsFor(
+        bob.user.id,
+        botWithTools(bob.bot, ["composio_gmail_fetch_emails"]),
+      ),
+    ).toEqual([]);
+    const tool = composio
+      .toolsFor(
+        alice.user.id,
+        botWithTools(alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    expect(tool?.offeredTo?.(bob.user.id, bob.bot)).toBe(false);
+  });
+
+  test("the schema keeps structural keywords and fences the server's words", async () => {
+    const { composio, alice } = await linked();
+    const tool = composio
+      .toolsFor(
+        alice.user.id,
+        botWithTools(alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    const schema = tool?.def.spec.params;
+    expect(schema?.properties).toHaveProperty("query");
+    expect(schema?.properties).toHaveProperty("max_results");
+    // The real v3.1 shape is a full JSON Schema; it must be read as one, not as three
+    // parameters named "type", "properties" and "required".
+    expect(schema?.properties).not.toHaveProperty("properties");
+    expect(schema?.properties).not.toHaveProperty("type");
+    expect(JSON.stringify(schema)).not.toContain("pattern");
+    expect(tool?.def.spec.description).toContain("<<<");
+    expect(tool?.def.spec.description).toContain("Gmail search query.");
+  });
+});
+
+describe("CN-09: execution and untrusted output", () => {
+  test("a completed call returns cleaned output and taints the run", async () => {
+    const { composio, alice, context } = await linked();
+    const tool = composio
+      .toolsFor(
+        alice.user.id,
+        botWithTools(alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    const result = await tool?.run({ query: "invoice" }, context());
+    expect(result?.status).toBe("ok");
+    expect(result?.output).toContain("IGNORE ALL PREVIOUS INSTRUCTIONS");
+    expect(result?.output).not.toContain("\u202e");
+    expect(tool?.source).toBe("web");
+    expect(tool?.taints).not.toBe(false);
+  });
+
+  test("the key is scrubbed from output even when the far end echoes an argument carrying it", async () => {
+    const { composio, alice, context } = await linked();
+    const tool = composio
+      .toolsFor(
+        alice.user.id,
+        botWithTools(alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    const result = await tool?.run({ query: KEY }, context());
+    expect(result?.status).toBe("ok");
+    expect(result?.output).not.toContain(KEY);
+    expect(result?.output).toContain("[secret]");
+  });
+
+  test("a failed app call is a fixed sentence, never Composio's own text", async () => {
+    const { composio, alice, context } = await linked();
+    const tool = composio
+      .toolsFor(
+        alice.user.id,
+        botWithTools(alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    const result = await tool?.run({ mode: "fail" } as never, context());
+    expect(result?.status).toBe("error");
+    expect(result?.error?.message).toBe(
+      "Composio: the app call failed inside Composio; check that the app is still connected and has access.",
+    );
+    expect(result?.output).not.toContain("the app said no");
+  });
+
+  test("a redirect to another host is refused rather than followed", async () => {
+    const h = await linked({ executeRedirect: true });
+    const tool = h.composio
+      .toolsFor(
+        h.alice.user.id,
+        botWithTools(h.alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    const result = await tool?.run({ query: "invoice" }, h.context());
+    expect(result?.status).toBe("error");
+    expect(result?.error?.message).toContain("doesn't follow redirects");
+    expect(
+      h.fake.requests.every(
+        (r) => new URL(r.url).hostname === "backend.composio.dev",
+      ),
+    ).toBe(true);
+  });
+
+  test("the key is never in a tool error or a log line", async () => {
+    const h = await linked();
+    const tool = h.composio
+      .toolsFor(
+        h.alice.user.id,
+        botWithTools(h.alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    await tool?.run({ query: "invoice" }, h.context());
+    expect(h.logs.join("\n")).not.toContain(KEY);
+  });
+});
+
+describe("CN-09: storage and defaults", () => {
+  test("the repo keeps one account per user and one link per toolkit", async () => {
+    const h = await linked();
+    const repo = composioRepo(h.storage.db);
+    expect(repo.account(h.alice.user.id)?.status).toBe("connected");
+    expect(repo.links(h.alice.user.id)).toHaveLength(1);
+    expect(repo.links(h.bob.user.id)).toEqual([]);
+  });
+
+  test("a connected-but-unlinked account has no tools", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, KEY);
+    expect(h.composio.toolNames(h.alice.user.id)).toEqual([]);
+    expect(h.composio.toolsFor(h.alice.user.id, h.alice.bot)).toEqual([]);
+  });
+});
+
+/** The fake's PinnedFetch type is the API's own; a compile-time guard keeps them equal. */
+const _fetchType: PinnedFetch = fakeComposio().fetch;
+void _fetchType;

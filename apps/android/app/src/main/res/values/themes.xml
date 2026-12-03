@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AA-01: Material 3, DayNight. Edge-to-edge is set in code; the bars stay transparent
+         and the status bar's icon colour follows the theme (values-night overrides it). -->
+    <style name="Theme.BokyBot" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">?attr/colorSurface</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="Theme.BokyBot.Callback" parent="Theme.BokyBot">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+
+    <!-- AA-06: the share target has no screen of its own; only its Hub picker, progress
+         dialog and toasts show, over the app that shared. -->
+    <style name="Theme.BokyBot.Share" parent="Theme.BokyBot">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+
+    <!-- AA-09: the widget's chat overlay. A floating translucent window over the home
+         screen (never the WebView), dimmed behind, with the keyboard resizing the card so
+         the composer stays visible. -->
+    <style name="Theme.BokyBot.WidgetChat" parent="Theme.BokyBot">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">true</item>
+    </style>
+</resources>

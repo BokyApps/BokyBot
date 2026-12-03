@@ -1,0 +1,527 @@
+/**
+ * DF-59 (`docs/design/brains.md`, "Settings > Brains"): one page instead of Providers and
+ * Runtimes. OB-79 turns it into Sarel's reference (2026-11-14): one left-aligned column of
+ * logo cards, ordered like with like, each expanding to every action. There are no runtime
+ * group headers any more: the harnesses come first in a fixed order, then the API brains,
+ * each group by name. OB-89: there is no Hub default brain to put first.
+ *
+ * Harness accounts keep DF-50/DF-58's flows (`HarnessBrains`) and API brains keep U-32's
+ * (`ApiBrains`), so every action is moved, not copied. Nothing here picks or signs in a brain
+ * by itself: every account and key comes from an owner click.
+ */
+import type { HubClient } from "@bokybot/client";
+import {
+  type BotBrain,
+  capabilitySelectionSource,
+  type HarnessId,
+  type HarnessView,
+  type ManagedRuntimeId,
+  type ModelPresetView,
+  type ProviderView,
+} from "@bokybot/protocol";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { Reauth } from "../settings/AccountPanel";
+import type { AuthApi } from "../settings/auth-api";
+import { ApiBrainAdd, ApiBrainCard } from "./ApiBrains";
+import {
+  type BrainClient,
+  type BrainSettings,
+  cardState,
+  HARNESS_NAMES,
+  SCAN_FAILED,
+} from "./BrainCards";
+import { apiModelOf } from "./BrainPicker";
+import { BrainCard, BrainChip } from "./brain-card.tsx";
+import { BrainLogo, harnessMark } from "./brain-logos.tsx";
+import {
+  accountsOf,
+  HarnessBrainCard,
+  useHarnessBrains,
+} from "./HarnessBrains";
+import { useProviderRead } from "./useProviderRead";
+
+const button =
+  "min-h-11 rounded-card border border-border px-3 py-2 text-sm disabled:opacity-60";
+
+/** OB-79: the harness order Sarel's reference shows, then the API brains. */
+const HARNESS_ORDER: readonly ManagedRuntimeId[] = [
+  "claude-code",
+  "codex",
+  "grok",
+  "antigravity",
+  "opencode",
+  "commandcode",
+];
+const API_GROUP = HARNESS_ORDER.length;
+
+type Use = { providerId: string; model: string; name: string };
+
+type BrainPage = {
+  settings: BrainSettings;
+  providers: readonly ProviderView[];
+  extraModels: Record<string, string[]>;
+  uses: Use[];
+  presetRefs: Record<string, { providerId: string; model: string }>;
+};
+
+/** One card in the ordered list. */
+export type Entry = {
+  key: string;
+  group: number;
+  name: string;
+  node: ReactNode;
+};
+
+/** The name a sort uses: lower-cased so no locale decides the order. */
+const sortName = (name: string) => name.toLowerCase();
+
+/**
+ * OB-79: the harnesses like with like, then the API brains.
+ * A plain code-unit compare keeps the order the same on every machine.
+ */
+export function orderBrains(entries: Entry[]): Entry[] {
+  return [...entries].sort(
+    (a, b) =>
+      a.group - b.group ||
+      (sortName(a.name) < sortName(b.name)
+        ? -1
+        : sortName(a.name) > sortName(b.name)
+          ? 1
+          : 0) ||
+      (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  );
+}
+
+export function BrainsPanel({
+  client,
+  api,
+  totp,
+  initialSettings,
+  initialHarnesses,
+  initialProviders,
+  initialExpanded,
+  initialApprovalBrain = null,
+}: {
+  client: HubClient;
+  api: AuthApi;
+  totp: boolean;
+  /**
+   * OB-76/OB-79: seeded reads for the visual proof. A static render runs no effects, so the
+   * page a screenshot shows has to be handed its state (as `ProvidersPanel` and
+   * `LongTermMemory` are).
+   */
+  initialSettings?: BrainSettings;
+  initialHarnesses?: HarnessView[];
+  initialProviders?: readonly ProviderView[];
+  /** OB-79: the card a proof opens, by `brainId` (`harness:<runtime>:<account>`, `api:<id>`). */
+  initialExpanded?: string;
+  initialApprovalBrain?: BotBrain | null;
+}) {
+  const [data, setData] = useState<BrainPage | undefined>(
+    initialSettings
+      ? {
+          settings: { approval: initialApprovalBrain, ...initialSettings },
+          providers: initialProviders ?? [],
+          extraModels: {},
+          uses: [],
+          presetRefs: {},
+        }
+      : undefined,
+  );
+  const load = useCallback(async (): Promise<BrainPage> => {
+    const [bots, approval, runtimes, presets, providers, caps] =
+      await Promise.all([
+        client.botList(),
+        client.request("brain.approval.get", {}),
+        client.request("runtime.list", {}),
+        client.request("modelPreset.list", {}),
+        client.providerList(),
+        client.capabilityList(),
+      ]);
+    const modelPresets = presets.modelPresets;
+    const approvalModel = apiModelOf(approval.brain);
+    const uses: Use[] = [];
+    if (approvalModel) uses.push({ ...approvalModel, name: "Approval brain" });
+    for (const [slot, value] of Object.entries(caps.selections ?? {})) {
+      if (!value) continue;
+      const source = capabilitySelectionSource(value);
+      if (source?.kind === "provider")
+        uses.push({
+          providerId: source.providerId,
+          model: value.model,
+          name: slot,
+        });
+    }
+    for (const preset of modelPresets)
+      uses.push({
+        providerId: preset.providerId,
+        model: preset.model,
+        name: preset.name,
+      });
+    const extraModels: Record<string, string[]> = {};
+    for (const offer of caps.offers ?? []) {
+      const source =
+        offer.source ??
+        (offer.providerId
+          ? { kind: "provider" as const, providerId: offer.providerId }
+          : undefined);
+      if (source?.kind !== "provider") continue;
+      extraModels[source.providerId] = [
+        ...new Set([
+          ...(extraModels[source.providerId] ?? []),
+          ...offer.models,
+        ]),
+      ];
+    }
+    return {
+      settings: {
+        bots: bots.bots,
+        approval: approval.brain,
+        runtimes: runtimes.runtimes,
+        // A preset bot thinks with the preset's provider, so it counts there.
+        presets: Object.fromEntries(
+          modelPresets.map((p: ModelPresetView) => [p.id, p.providerId]),
+        ),
+      },
+      providers: providers.providers,
+      extraModels,
+      uses,
+      presetRefs: Object.fromEntries(
+        modelPresets.map((p: ModelPresetView) => [
+          p.id,
+          { providerId: p.providerId, model: p.model },
+        ]),
+      ),
+    };
+  }, [client]);
+  const accept = useCallback((value: BrainPage) => setData(value), []);
+  const { failed, retry } = useProviderRead(client, load, accept);
+  useEffect(() => {
+    if (window.location.hash === "#settings/brains")
+      document.getElementById("brains")?.scrollIntoView({ block: "start" });
+  }, []);
+  // DF-57/DF-56: a provider or usage change anywhere re-reads this page.
+  const announce = () =>
+    window.dispatchEvent(new window.Event("provider-models-changed"));
+  const brains = useHarnessBrains({
+    client: client as BrainClient,
+    settings: data?.settings,
+    onChange: announce,
+    initialHarnesses,
+  });
+  const [adding, setAdding] = useState(false);
+  const [apiAdd, setApiAdd] = useState(false);
+  const [account, setAccount] = useState<{ runtimeId: ManagedRuntimeId }>();
+  const [notice, setNotice] = useState<string>();
+  // Only an explicit Add click starts login. Reconnects never repeat a mutation.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each request object represents one owner click
+  useEffect(() => {
+    if (account) brains.startAccount(account.runtimeId, "", true);
+  }, [account]);
+  const added = (provider: ProviderView) => {
+    setApiAdd(false);
+    setNotice(`${provider.name} is added.`);
+    // Best effort: a key that cannot list models now is tested again by its card.
+    void client.providerTest(provider.id).then(
+      () => announce(),
+      () => announce(),
+    );
+  };
+  // One Approval brain per Hub: a card that sets or clears it moves every card's badge at once,
+  // before the re-read its `onChange` starts settles.
+  const setApproval = (approval: BotBrain | null) =>
+    setData((prev) =>
+      prev ? { ...prev, settings: { ...prev.settings, approval } } : prev,
+    );
+  const entries: Entry[] = [];
+  if (data) {
+    const { settings } = data;
+    if (!brains.hidden) {
+      HARNESS_ORDER.forEach((id, group) => {
+        const harness = brains.harnesses?.find((h) => h.id === id);
+        if (harness?.adapter !== "ready") return;
+        const state = cardState(harness);
+        for (const account of accountsOf(harness, state)) {
+          entries.push({
+            key: `harness:${id}:${account.id}`,
+            group,
+            name: account.label,
+            node: (
+              <HarnessBrainCard
+                key={`harness:${id}:${account.id}`}
+                brains={brains}
+                runtimeId={id}
+                harness={harness}
+                account={account}
+                defaultOpen={
+                  brains.signIn?.id === id &&
+                  (brains.signIn.accountId ?? "default") === account.id
+                    ? true
+                    : initialExpanded === `harness:${id}:${account.id}`
+                }
+                onApproval={setApproval}
+              />
+            ),
+          });
+        }
+      });
+    }
+    for (const provider of data.providers) {
+      entries.push({
+        key: `api:${provider.id}`,
+        group: API_GROUP,
+        name: provider.name,
+        node: (
+          <ApiBrainCard
+            key={`api:${provider.id}`}
+            client={client}
+            api={api}
+            totp={totp}
+            owner={true}
+            provider={provider}
+            brains={settings}
+            extraModels={data.extraModels[provider.id] ?? []}
+            uses={data.uses}
+            presetRefs={data.presetRefs}
+            usageReady={true}
+            defaultOpen={initialExpanded === `api:${provider.id}`}
+            onChanged={announce}
+            onApproval={setApproval}
+          />
+        ),
+      });
+    }
+    // OB-88: a removed Approval brain stays configured so judging fails closed to a person;
+    // surface it here as unavailable until the owner picks another brain or clears it.
+    const approval = settings.approval;
+    const missingApproval =
+      approval?.kind === "api"
+        ? !data.providers.some((p) => p.id === approval.providerId)
+        : approval?.kind === "harness" &&
+            brains.harnesses !== undefined &&
+            !brains.hidden
+          ? (approval.accountId ?? "default") === "pool"
+            ? !brains.harnesses
+                .find((h) => h.id === approval.runtimeId)
+                ?.accounts?.some((a) => a.pooled === true)
+            : !entries.some(
+                (e) =>
+                  e.key ===
+                  `harness:${approval.runtimeId}:${approval.accountId ?? "default"}`,
+              )
+          : false;
+    if (approval && missingApproval) {
+      const harnessName =
+        approval.kind === "harness"
+          ? (HARNESS_NAMES[approval.runtimeId as HarnessId] ??
+            approval.runtimeId)
+          : undefined;
+      const title =
+        approval.kind === "api"
+          ? "Removed API brain"
+          : `${harnessName} – ${(approval.accountId ?? "default") === "pool" ? "Pool" : "removed account"}`;
+      const mark =
+        approval.kind === "harness"
+          ? harnessMark(approval.runtimeId as HarnessId)
+          : { name: "API" };
+      entries.push({
+        key: "approval:unavailable",
+        group: -1,
+        name: title,
+        node: (
+          <BrainCard
+            key="approval:unavailable"
+            id="brain-approval-unavailable"
+            logo={<BrainLogo mark={mark} />}
+            title={title}
+            defaultOpen={true}
+            accent={true}
+            chips={
+              <>
+                <BrainChip tone="approval">Approvals</BrainChip>
+                <BrainChip tone="alert">Unavailable</BrainChip>
+              </>
+            }
+          >
+            <div className="flex min-w-0 flex-col gap-2 text-sm">
+              <p className="text-danger">
+                This Approval brain is unavailable. Every call that needs
+                judging will ask a person until you pick another brain or clear
+                it.
+              </p>
+              {approval.kind === "api" && approval.model ? (
+                <p className="text-xs text-muted">
+                  Approvals model: {approval.model}.
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className={button}
+                  disabled={brains.busy}
+                  onClick={() =>
+                    void brains.call(
+                      async () => {
+                        const r = await client.request("brain.approval.set", {
+                          brain: null,
+                        });
+                        setApproval(r.brain);
+                      },
+                      () => "Couldn't clear the Approval brain.",
+                    )
+                  }
+                >
+                  Clear approval brain
+                </button>
+              </div>
+            </div>
+          </BrainCard>
+        ),
+      });
+    }
+  }
+  const ordered = orderBrains(entries);
+
+  return (
+    <section
+      id="brains"
+      aria-label="Brains"
+      className="flex min-w-0 flex-col gap-3"
+    >
+      <h2 className="text-lg font-semibold">Brains</h2>
+      <p className="text-sm text-muted">
+        Connect what your bots think with. Each bot picks its own brain in its
+        settings.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          className={button}
+          onClick={() => setAdding(!adding)}
+          aria-expanded={adding}
+        >
+          Add a brain
+        </button>
+        <button
+          type="button"
+          className={button}
+          disabled={brains.busy || !!brains.pending}
+          onClick={brains.checkUpdates}
+        >
+          Check for updates
+        </button>
+      </div>
+      {adding ? (
+        <fieldset
+          aria-label="Add a brain"
+          className="flex max-w-[45rem] flex-wrap gap-2 rounded-card border border-border p-3"
+        >
+          {data?.settings.runtimes
+            // OB-99: one Antigravity account per Hub, so there is never "another".
+            .filter((r) => r.status !== "missing" && r.id !== "antigravity")
+            .map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                className={button}
+                onClick={() => {
+                  setAccount({ runtimeId: r.id });
+                  setAdding(false);
+                }}
+              >
+                Another {HARNESS_NAMES[r.id]} account
+              </button>
+            ))}
+          <button
+            type="button"
+            className={button}
+            onClick={() => {
+              setApiAdd(true);
+              setAdding(false);
+            }}
+          >
+            API key
+          </button>
+          <p className="w-full text-sm text-muted">
+            You sign in with the harness's own login. Nothing is selected
+            automatically.
+          </p>
+        </fieldset>
+      ) : null}
+      {apiAdd ? (
+        <div className="max-w-[45rem]">
+          <ApiBrainAdd
+            client={client}
+            api={api}
+            totp={totp}
+            owner={true}
+            onAdded={added}
+            onCancel={() => setApiAdd(false)}
+          />
+        </div>
+      ) : null}
+      {failed ? (
+        <div role="alert">
+          Couldn't read brains and bot usage.{" "}
+          <button type="button" className={button} onClick={retry}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+      {brains.recovery.failed ? (
+        <div role="alert">
+          {SCAN_FAILED}{" "}
+          <button
+            type="button"
+            className={button}
+            onClick={brains.recovery.retry}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+      {!data ? (
+        <p role="status">Reading brains…</p>
+      ) : (
+        <>
+          {brains.harnesses === undefined && !brains.recovery.failed ? (
+            <p role="status">Checking harnesses…</p>
+          ) : null}
+          {ordered.length === 0 &&
+          brains.harnesses !== undefined &&
+          data.providers.length === 0 ? (
+            <p className="text-sm text-muted">No brains yet. Add one above.</p>
+          ) : null}
+          <ul
+            aria-label="Brains"
+            className="flex w-full max-w-[45rem] min-w-0 flex-col gap-3"
+          >
+            {ordered.map((entry) => entry.node)}
+          </ul>
+        </>
+      )}
+      {notice ? (
+        <p role="status" className="text-sm">
+          {notice}
+        </p>
+      ) : null}
+      {brains.message ? (
+        <p role="alert" className="text-sm text-danger">
+          {brains.message}
+        </p>
+      ) : null}
+      {brains.pending ? (
+        <Reauth
+          api={api}
+          totp={totp}
+          reason="Connecting a brain needs a recent sign-in."
+          onDone={async (ok) => {
+            const retry = brains.pending;
+            brains.setPending(undefined);
+            if (ok) await retry?.();
+          }}
+        />
+      ) : null}
+    </section>
+  );
+}

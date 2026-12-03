@@ -1,0 +1,459 @@
+/** DF-57: `brain.list`, OB-88's `brain.approval.*` and `bot.update`'s `brain`, against fake harnesses. */
+import { expect, test } from "bun:test";
+import {
+  type BotBrain,
+  type BrainView,
+  ClientToHub,
+  ErrorCode,
+  type HarnessView,
+  type ProviderId,
+  type RpcError,
+  type UserId,
+} from "@bokybot/protocol";
+import { botManager } from "../bots/manage.ts";
+import type { ClientConnection } from "../connection.ts";
+import { silentLogger } from "../log.ts";
+import { memoryStorage, seedTenant } from "../storage/testing.ts";
+import { createEventStream } from "../stream/index.ts";
+import { brainHandler } from "./brains.ts";
+
+const ready = (
+  id: HarnessView["id"],
+  over: Partial<HarnessView> = {},
+): HarnessView => ({
+  id,
+  found: "managed",
+  version: "2.1.299",
+  tooOld: false,
+  signIn: "signed-in",
+  adapter: "ready",
+  ...over,
+});
+
+function setup(harnesses: HarnessView[] = []) {
+  const storage = memoryStorage();
+  const owner = seedTenant(storage, "owner", "owner");
+  const member = seedTenant(storage, "member", "member");
+  // The seeded provider is tested: it lists its models, all enabled.
+  const provider = storage.providers.update(owner.user.id, owner.provider.id, {
+    models: ["deepseek-chat", "deepseek-reasoner"],
+    modelFilter: { mode: "all_except", ids: [] },
+  });
+  if (!provider) throw new Error("no provider");
+  let modelReads = 0;
+  const scan = { harnesses };
+  const stream = createEventStream({ storage, logger: silentLogger });
+  const handler = brainHandler({
+    storage,
+    scan: async () => scan.harnesses,
+    adapter: (id) => ({
+      models: async () => {
+        modelReads++;
+        return id === "codex"
+          ? [{ id: "gpt-5.5", reasoning: ["low", "medium", "high"] }]
+          : [
+              { id: "opus", label: "Opus", reasoning: ["low", "high"] },
+              // Out of a child process: a model id outside the caps is dropped.
+              { id: "x".repeat(300), reasoning: [] },
+            ];
+      },
+    }),
+    apiBrains: async (): Promise<BrainView[]> => [
+      {
+        id: `api:${provider.id}`,
+        ref: { kind: "api", providerId: provider.id },
+        label: provider.name,
+        ready: true,
+        models: [{ id: "deepseek-chat", reasoning: [] }],
+      },
+    ],
+  });
+  const steppedUp: UserId[] = [];
+  const bots = botManager({
+    storage,
+    stream,
+    isOwner: (u) => u === owner.user.id,
+    toolNames: () => new Set(),
+    skillNames: () => new Set(),
+    stepUp: (conn) => {
+      steppedUp.push(conn.identity.userId);
+    },
+  });
+  const conn = (userId: UserId) =>
+    ({ identity: { role: "client", userId } }) as unknown as ClientConnection;
+  type Methods = typeof ClientToHub;
+  const call = async <M extends keyof Methods>(
+    method: M,
+    params: unknown,
+    userId: UserId = owner.user.id,
+  ) => {
+    const methods = {
+      ...handler.client?.methods,
+      ...bots.client?.methods,
+    } as Record<string, unknown>;
+    const fn = methods[method] as
+      | ((c: ClientConnection, p: unknown) => unknown)
+      | undefined;
+    if (!fn) throw new Error(`no ${method}`);
+    return ClientToHub[method].result.parse(
+      await fn(conn(userId), ClientToHub[method].params.parse(params)),
+    ) as ReturnType<Methods[M]["result"]["parse"]>;
+  };
+  const failure = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (e) {
+      return e as RpcError;
+    }
+    throw new Error("expected a failure");
+  };
+  return {
+    storage,
+    owner,
+    member,
+    provider,
+    scan,
+    call,
+    failure,
+    steppedUp,
+    modelReads: () => modelReads,
+  };
+}
+
+test("brain.list lists each ready harness with its own models and levels, a harness that isn't ready with why, then each API provider, and no Hub default (OB-89)", async () => {
+  const h = setup([
+    ready("claude-code", { account: "me@example.com" }),
+    ready("codex", { signIn: "signed-out" }),
+    ready("opencode", { adapter: "coming-soon" }),
+  ]);
+  const r = await h.call("brain.list", {});
+  expect(r.brains.map((b) => [b.id, b.ready, b.reason])).toEqual([
+    ["harness:claude-code:default", true, undefined],
+    ["harness:codex:default", false, "Not signed in"],
+    [`api:${h.provider.id}`, true, undefined],
+  ]);
+  expect(r.brains[0]).toMatchObject({
+    label: "Claude Code",
+    account: "me@example.com",
+    ref: { kind: "harness", runtimeId: "claude-code", accountId: "default" },
+    models: [{ id: "opus", label: "Opus", reasoning: ["low", "high"] }],
+  });
+  // A brain that can't be picked has nothing to pick from, and isn't asked for its list.
+  expect(r.brains[1]?.models).toEqual([]);
+  expect(r).not.toHaveProperty("default");
+  // The harness's list is cached: a second read doesn't start the CLI again.
+  await h.call("brain.list", {});
+  expect(h.modelReads()).toBe(1);
+});
+
+test("only the owner reads the brains, and the Hub default's methods are gone (OB-89)", async () => {
+  const h = setup([ready("claude-code")]);
+  const e = await h.failure(() => h.call("brain.list", {}, h.member.user.id));
+  expect(e.code).toBe(ErrorCode.Forbidden);
+  for (const method of ["brain.default.get", "brain.default.set"]) {
+    expect(Object.keys(ClientToHub)).not.toContain(method);
+    await expect(h.call(method as never, {})).rejects.toThrow(`no ${method}`);
+  }
+});
+
+test("bot.update's brain sets a harness (turning it on after a step-up), an API model with effort, or none of its own, and replaces the bot's own model", async () => {
+  const h = setup([ready("claude-code")]);
+  const botId = h.owner.bot.id;
+  const update = (brain: unknown) =>
+    h.call("bot.update", { botId, brain }).then((r) => r.bot);
+
+  const claude = await update({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+    model: "opus",
+    reasoning: "high",
+  });
+  expect(claude.brain).toEqual({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+    model: "opus",
+    reasoning: "high",
+  });
+  expect(claude.model).toBeUndefined();
+  expect(h.storage.runtimeSettings.enabled("claude-code")).toBe(true);
+  expect(h.steppedUp).toEqual([h.owner.user.id]);
+  // Already on: no second step-up.
+  await update({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+  });
+  expect(h.steppedUp).toHaveLength(1);
+
+  const api = await update({
+    kind: "api",
+    providerId: h.provider.id,
+    model: "deepseek-reasoner",
+    reasoning: "medium",
+  });
+  expect(api.model).toEqual({
+    providerId: h.provider.id,
+    model: "deepseek-reasoner",
+  });
+  expect(api.reasoningEffort).toBe("medium");
+  expect(api.brain).toEqual({
+    kind: "api",
+    providerId: h.provider.id,
+    model: "deepseek-reasoner",
+    reasoning: "medium",
+  });
+
+  // DF-60: a DF-32 `runtime` brain must name its account; then it is stored as that
+  // harness brain. Without one it is refused and the bot keeps its brain.
+  await expect(
+    update({ kind: "runtime", runtimeId: "claude-code" }),
+  ).rejects.toThrow("accountId: a runtime brain names its harness account");
+  expect(h.storage.bots.get(h.owner.user.id, botId)?.brain?.kind).toBe("api");
+  const legacy = await update({
+    kind: "runtime",
+    runtimeId: "claude-code",
+    accountId: "default",
+  });
+  expect(legacy.brain).toEqual({
+    kind: "harness",
+    runtimeId: "claude-code",
+    accountId: "default",
+  });
+
+  // OB-89: null leaves the bot nothing of its own; it borrows nothing at run time.
+  const none = await update(null);
+  expect(none.brain).toEqual({ kind: "api" });
+  expect(none.model).toBeUndefined();
+  expect(none.reasoningEffort).toBeUndefined();
+});
+
+test("bot.update refuses a brain the Hub doesn't have, a model the provider doesn't list, or someone else's provider, and changes nothing", async () => {
+  const h = setup([ready("claude-code")]);
+  const botId = h.owner.bot.id;
+  const before = h.storage.bots.get(h.owner.user.id, botId);
+  const refused = async (brain: unknown) =>
+    (await h.failure(() => h.call("bot.update", { botId, brain }))).code;
+  expect(
+    await refused({
+      kind: "harness",
+      runtimeId: "acp:x",
+      accountId: "default",
+    }),
+  ).toBe(ErrorCode.InvalidParams);
+  expect(
+    await refused({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "work",
+    }),
+  ).toBe(ErrorCode.InvalidParams);
+  expect(await refused({ kind: "api", providerId: h.provider.id })).toBe(
+    ErrorCode.InvalidParams,
+  );
+  expect(
+    await refused({ kind: "api", providerId: h.provider.id, model: "gone" }),
+  ).toBe(ErrorCode.InvalidParams);
+  expect(
+    await refused({
+      kind: "api",
+      providerId: h.member.provider.id as ProviderId,
+      model: "m1",
+    }),
+  ).toBe(ErrorCode.NotFound);
+  expect(h.storage.bots.get(h.owner.user.id, botId)).toEqual(before);
+  expect(h.storage.runtimeSettings.enabled("claude-code")).toBe(false);
+});
+
+test("a harness that can't list its models is not asked again on every read", async () => {
+  const storage = memoryStorage();
+  const owner = seedTenant(storage, "owner", "owner");
+  let reads = 0;
+  let at = 0;
+  const handler = brainHandler({
+    storage,
+    scan: async () => [ready("claude-code")],
+    adapter: () => ({
+      models: async () => {
+        reads++;
+        throw new Error("the CLI failed");
+      },
+    }),
+    apiBrains: async () => [],
+    now: () => at,
+  });
+  const list = handler.client?.methods?.["brain.list"] as (
+    c: ClientConnection,
+    p: object,
+  ) => Promise<{ brains: BrainView[] }>;
+  const conn = {
+    identity: { role: "client", userId: owner.user.id },
+  } as unknown as ClientConnection;
+  expect((await list(conn, {})).brains[0]?.models).toEqual([]);
+  await list(conn, {});
+  expect(reads).toBe(1);
+  at += 61_000;
+  await list(conn, {});
+  expect(reads).toBe(2);
+});
+
+test("OB-58: every ready account's model list is fetched at once, not one after another", async () => {
+  const storage = memoryStorage();
+  const owner = seedTenant(storage, "owner", "owner");
+  const called: string[] = [];
+  let release = () => {};
+  const bothCalled = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const handler = brainHandler({
+    storage,
+    scan: async () => [ready("claude-code"), ready("codex")],
+    adapter: (id) => ({
+      models: async () => {
+        called.push(id);
+        // The first lookup waits for the second: a serial loop never gets there.
+        if (called.length === 2) release();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            bothCalled,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("the second list was never asked for")),
+                1000,
+              );
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        return [{ id: `${id}-model`, reasoning: [] }];
+      },
+    }),
+    apiBrains: async () => [],
+  });
+  const list = handler.client?.methods?.["brain.list"] as (
+    c: ClientConnection,
+    p: object,
+  ) => Promise<{ brains: BrainView[] }>;
+  const conn = {
+    identity: { role: "client", userId: owner.user.id },
+  } as unknown as ClientConnection;
+  const r = await list(conn, {});
+  expect(called).toEqual(["claude-code", "codex"]);
+  expect(r.brains.map((b) => b.models[0]?.id)).toEqual([
+    "claude-code-model",
+    "codex-model",
+  ]);
+});
+
+test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Brain with owner-only and fail-closed validation", async () => {
+  const h = setup([
+    ready("claude-code"),
+    ready("codex"),
+    ready("grok"),
+    ready("opencode"),
+    ready("commandcode"),
+  ]);
+
+  // Starts as null (Automatic).
+  expect(await h.call("brain.approval.get", {})).toEqual({ brain: null });
+
+  // Non-owners cannot read or write the Approval Brain.
+  for (const [method, params] of [
+    ["brain.approval.get", {}],
+    ["brain.approval.set", { brain: null }],
+  ] as const) {
+    const e = await h.failure(() => h.call(method, params, h.member.user.id));
+    expect(e.code).toBe(ErrorCode.Forbidden);
+  }
+
+  // Setting a ready Codex harness enables it and audits `brain.approval`.
+  const codex: BotBrain = {
+    kind: "harness",
+    runtimeId: "codex",
+    accountId: "default",
+    model: "gpt-5.5",
+    reasoning: "medium",
+  };
+  expect(await h.call("brain.approval.set", { brain: codex })).toEqual({
+    brain: codex,
+  });
+  expect(h.storage.runtimeSettings.enabled("codex")).toBe(true);
+  expect(await h.call("brain.approval.get", {})).toEqual({ brain: codex });
+  expect(
+    h.storage.audit.list(h.owner.user.id, { kind: "brain.approval" }),
+  ).toHaveLength(1);
+
+  // Setting a tested API model with reasoning works and replaces the harness.
+  const api: BotBrain = {
+    kind: "api",
+    providerId: h.provider.id,
+    model: "deepseek-reasoner",
+    reasoning: "high",
+  };
+  expect(await h.call("brain.approval.set", { brain: api })).toEqual({
+    brain: api,
+  });
+  expect(await h.call("brain.approval.get", {})).toEqual({ brain: api });
+
+  // Unsupported harnesses (Grok, OpenCode, Command Code) are refused fail-closed.
+  const refused = async (brain: unknown) =>
+    (await h.failure(() => h.call("brain.approval.set", { brain }))).code;
+  for (const runtimeId of ["grok", "opencode", "commandcode"]) {
+    expect(
+      await refused({ kind: "harness", runtimeId, accountId: "default" }),
+    ).toBe(ErrorCode.InvalidParams);
+  }
+
+  // Unready harness, unknown model, foreign provider, and disabled model are refused.
+  h.scan.harnesses = [ready("claude-code", { signIn: "signed-out" })];
+  expect(
+    await refused({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+    }),
+  ).toBe(ErrorCode.Conflict);
+  expect(
+    await refused({ kind: "api", providerId: h.provider.id, model: "nope" }),
+  ).toBe(ErrorCode.InvalidParams);
+  expect(
+    await refused({
+      kind: "api",
+      providerId: h.member.provider.id,
+      model: "m1",
+    }),
+  ).toBe(ErrorCode.NotFound);
+  h.storage.providers.update(h.owner.user.id, h.provider.id, {
+    modelFilter: { mode: "all_except", ids: ["deepseek-chat"] },
+  });
+  expect(
+    await refused({
+      kind: "api",
+      providerId: h.provider.id,
+      model: "deepseek-chat",
+    }),
+  ).toBe(ErrorCode.InvalidParams);
+  // Refused changes leave the existing Approval Brain untouched.
+  expect((await h.call("brain.approval.get", {})).brain).toEqual(api);
+
+  // Resetting to null restores Automatic.
+  expect(await h.call("brain.approval.set", { brain: null })).toEqual({
+    brain: null,
+  });
+  expect((await h.call("brain.approval.get", {})).brain).toBeNull();
+});
+
+test("OB-88: deleting the selected API Approval Brain provider keeps the stale selection", async () => {
+  const h = setup();
+  const chosen = {
+    kind: "api" as const,
+    providerId: h.provider.id,
+    model: "deepseek-chat",
+  };
+  await h.call("brain.approval.set", { brain: chosen });
+  h.storage.providers.delete(h.owner.user.id, h.provider.id);
+  expect((await h.call("brain.approval.get", {})).brain).toEqual(chosen);
+});

@@ -1,0 +1,115 @@
+---
+title: "Settings"
+summary: "The Settings sections, the overlay they open in, and where each control lives"
+updated: "2026-11-23"
+sources: []
+---
+# Settings
+
+The gear at the end of the bots sidebar opens Settings as a large overlay over whatever you
+were doing: the bot list and chats stay behind a dimmed backdrop, and your chat is still
+there when you close it. Close Settings with the × in its top-right corner, with Escape, or
+by clicking outside it; the back button does the same, and walks between top-level screens
+without leaving BokyBot. On a phone Settings fills the screen. The sections run down the side
+(across the top on a phone). The open section is in the address (`#settings/brains`), so a
+refresh or a shared link lands there. Some sections are the Hub owner's only.
+
+## Bots
+
+One card per bot: avatar, name, brain, security and device access. Tap the card to open its
+config, collapsed into sections:
+
+- **Instructions and Personality** — what the bot is for, and its voice and tone.
+- **Brain** — brain, model, reasoning and backup brain.
+- **Security** — sandbox mode (Sandboxed, Folders, Full access), tool safety (Cautious, Auto,
+  Yolo), device access, and sharing (including a shared bot's memory). Vault access is shown
+  as **coming soon**; it is not configurable yet.
+- **Tools and Skills** — what the bot may use.
+- **Avatar**.
+
+**New bot** is on the left. Boss, the primary bot, cannot be deleted; deleting another bot
+deletes every chat with it too, for you and every member it is shared with, and asks first.
+The Hub owner manages the bots; a member sees the ones shared with them.
+
+## Brains
+
+Owner only. Add a brain (a harness sign-in or an API key), see its accounts and status, choose
+the Approval brain, test or enable a provider, and manage capabilities. Each brain is one
+card in a single column — its logo, its name and a row of labels (subscription or API, Ready
+or its problem, Approvals when used for approvals, bots using it) — and tapping the card opens its actions (Rename,
+Use for approvals on supported signed-in harnesses, the harness's Enabled/Disabled toggle, Update when one is available,
+Sign in or Sign out, Remove; API brains also have Edit and Test). Harnesses are listed like
+with like and the API brains last; a card holds its version and install source as one muted
+line. Credentials never come back out of the vault. See [[bokybot-bots-and-brains]],
+[[bokybot-capabilities]] and [[bokybot-subscriptions-and-usage]].
+
+## Connectors
+
+Your own email account (an address and an app password) and a read-only calendar feed (its
+secret iCal address). BokyBot works out the mail servers itself, keeps both in the Secret
+Vault, and lets you turn each on for a bot in that bot's Tools. A shared bot never uses your
+accounts. An optional **Lots of apps (via Composio)** tile adds a thousand apps at once
+through a third party that holds their sign-ins; everything it does asks first unless you
+mark a tool as a read. See [[bokybot-connectors]].
+
+## Memory
+
+The knowledge wiki, and long-term memory. "What bots know about you and your systems now
+lives in the Wiki" with an **Open the wiki** button that goes to the Wiki tab (the book
+button beside Routines and the gear); the old `USER.md` and `MEMORY.md` editors are gone.
+Long-term memory sits below the pointer, stored in **Mnemosyne** by default. It has search,
+a bot filter and date groups (Today, Yesterday, This week, This month, Older), 50 entries at
+a time with **Load more**; click a row to see its source, date and importance and to edit or
+forget it. See [[bokybot-memory-and-wiki]].
+
+## Devices
+
+The devices that have joined this Hub, their online state, the install panel with this Hub's
+commands and downloads, the "pair a device" login form and each device's settings: name,
+approval mode, per-risk policy, bot access and revoke. The owner also manages folder roots
+here. See [[bokybot-devices-and-remote-agent]].
+
+## Registry
+
+Skills and plugins your bots can install from the signed index.
+
+## Secret Vault
+
+API keys, website logins with MFA, passkeys and payment cards your bots can use without seeing
+them: search and filter, add, show or edit after confirming it's you, revoke or delete several
+at once, and Emergency Purge. Secrets a run found ("Found in chats") are here too. It replaced
+the old Safety section. See [[bokybot-vault]].
+
+## You & people
+
+Your profile, theme, account and this browser's notifications. The owner also sees the people
+who use this Hub and can invite them. Signing out (here or everywhere) takes effect the
+moment you click it: the app closes its connection and goes straight back to the sign-in
+page, and the browser reloads, so nothing from the signed-in session is left on screen.
+
+## Advanced
+
+Owner only. Feature switches, skills a bot has drafted (approve, review or reject), and
+Project Mode's controls.
+
+## Settings from chat
+
+On the Hub owner's account, Boss, the primary bot, can create and change your bots and change
+the rest of these settings on your behalf: ask, for example, "make me a bot for the server" or
+"remove OpenCode as a usable brain". A change that narrows something follows your approval
+mode; one that widens power or touches a protected setting shows you an approval card, and
+Allow may ask you to confirm it's you. A bot that is not the primary says so and sends you to
+the primary bot for settings requests. Members do not manage bots; they see
+the ones shared with them.
+
+What never happens through chat: secrets and keys, sign-ins, device pairing, passkeys and the
+audit log. Those stay in the screens and in your own hands. A change that widens a bot's or a
+device's power asks you first.
+
+## Related
+
+- [[bokybot-boss]]
+- [[bokybot-bots-and-brains]]
+- [[bokybot-connectors]]
+- [[bokybot-devices-and-remote-agent]]
+- [[bokybot-memory-and-wiki]]

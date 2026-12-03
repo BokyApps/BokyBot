@@ -1,0 +1,27 @@
+{
+  "name": "@bokybot/node",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": {
+    "@bokybot/protocol": "workspace:*",
+    "@xterm/headless": "^6.0.0",
+    "playwright": "^1.64.0",
+    "tldts": "^7.5.1",
+    "zod": "^4.6.6"
+  },
+  "bin": {
+    "bokybot-node": "src/cli.ts",
+    "bokybot-gui-helper": "src/gui/helper-cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./cli": "./src/cli.ts",
+    "./folders": "./src/files/folders.ts",
+    "./tools": "./src/tool-defs.ts",
+    "./redact": "./src/redact.ts"
+  }
+}

@@ -1,0 +1,25 @@
+name: Mobile
+on:
+  pull_request:
+    paths:
+      - apps/mobile/**
+      - packages/client/**
+      - packages/protocol/**
+      - bun.lock
+      - .github/workflows/mobile.yml
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      # The Android runner image supplies JDK 21 and the SDK. Both FOSS assemble tasks
+      # depend on guardFoss, which scans the resolved transitive dependency graph.
+      - run: sdkmanager "platforms;android-36" "build-tools;35.0.0"
+      - run: JAVA_HOME="$JAVA_HOME_21_X64" bun run --cwd apps/mobile android:check

@@ -1,0 +1,4 @@
+# ZAP baseline rule overrides for the nightly scan (SEC-12). Tab-separated: rule id, action, why.
+# Every IGNORE here was reviewed; anything not listed stays a WARN and files an issue.
+10049	IGNORE	Non-Storable Content: caching advice, not a vulnerability (the UI is small and served locally).
+10109	IGNORE	Modern Web Application: informational, says the UI is a single-page app.

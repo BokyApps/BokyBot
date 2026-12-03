@@ -1,0 +1,961 @@
+import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import {
+  type ClientConnection,
+  createEventStream,
+  createLogger,
+  createQuarantine,
+  createVaultItems,
+  openVault,
+  USER_SECRET_KIND,
+} from "@bokybot/hub";
+import { memoryStorage, seedTenant, T0 } from "@bokybot/hub/testing";
+import {
+  type BotId,
+  ErrorCode,
+  type Event,
+  RpcError,
+  type UserId,
+  type UserSecret,
+  type VaultItem,
+} from "@bokybot/protocol";
+import { secretsRepo } from "../secrets/repo.ts";
+
+/**
+ * SV-02's Hub side: the `vault.*` methods, the expiry sweep, the derived metadata and the
+ * `vault_list` tool. The clock is injected everywhere, so "a minute later" is a variable,
+ * never a sleep.
+ */
+function setup() {
+  const storage = memoryStorage();
+  const alice = seedTenant(storage, "alice", "owner");
+  const bob = seedTenant(storage, "bob");
+  let clock = T0;
+  const now = () => clock;
+  const advance = (ms: number) => {
+    clock += ms;
+  };
+  const events: Event[] = [];
+  /** Silent output, but it still registers secrets: `scrubKnown` is how a test sees one. */
+  const logger = createLogger({ level: "silent" });
+  const stream = createEventStream({
+    storage,
+    logger,
+    now,
+    onEvents: (_userId, batch) => events.push(...batch),
+  });
+  const vault = openVault({
+    db: storage.db,
+    dataDir: "/nonexistent/data",
+    key: {
+      secretFile: "/nonexistent/secret",
+      secretFileRequired: false,
+      envSecret: randomBytes(32).toString("base64"),
+    },
+    logger,
+    now,
+  });
+  const quarantine = createQuarantine({
+    db: storage.db,
+    vault,
+    stream,
+    logger,
+    now,
+  });
+  const items = createVaultItems({
+    db: storage.db,
+    vault,
+    stream,
+    audit: storage.audit,
+    quarantine,
+    logger,
+    now,
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: test-only dispatch across method types
+  type Dispatch = (conn: ClientConnection, params: unknown) => any;
+  const methods = (items.handler.client.methods ?? {}) as Record<
+    string,
+    Dispatch
+  >;
+  const call = (userId: UserId, method: string, params: unknown) =>
+    (methods[method] as Dispatch)(
+      { identity: { userId } } as unknown as ClientConnection,
+      params,
+    );
+  const secrets = secretsRepo(storage.db);
+
+  const add = (userId: UserId, params: Record<string, unknown>) =>
+    call(userId, "vault.add", {
+      fields: { name: "Item", bots: "all" },
+      ...params,
+    }).item;
+
+  const list = (userId: UserId) =>
+    call(userId, "vault.list", {}).items as VaultItem[];
+
+  const runTool = (
+    userId: UserId,
+    botId: BotId,
+    args: unknown,
+    botOwner: UserId = userId,
+  ) =>
+    items.tool.run(args as Record<string, unknown>, {
+      userId,
+      bot: { id: botId, userId: botOwner } as never,
+      tainted: false,
+      signal: new AbortController().signal,
+    });
+
+  /** An H-61 secret, as `secret.submit` stores one. */
+  const legacy = (
+    userId: UserId,
+    label: string,
+    use: UserSecret["use"],
+    botId: BotId,
+    value: string,
+  ) => {
+    const ref = vault.put(userId, USER_SECRET_KIND, value);
+    secrets.addSecret(userId, {
+      handle: ref,
+      label,
+      use,
+      botId,
+      createdAt: now(),
+    });
+    return ref;
+  };
+
+  return {
+    storage,
+    db: storage.db,
+    alice,
+    bob,
+    vault,
+    quarantine,
+    items,
+    call,
+    add,
+    list,
+    runTool,
+    legacy,
+    secrets,
+    events,
+    logger,
+    now,
+    advance,
+  };
+}
+
+function rpc(fn: () => unknown): RpcError {
+  try {
+    fn();
+  } catch (e) {
+    if (e instanceof RpcError) return e;
+    throw e;
+  }
+  throw new Error("expected an RpcError");
+}
+
+const API_KEY = {
+  type: "api_key",
+  fields: { name: "Tavily", service: "tavily", bots: "all" },
+  values: { type: "api_key", key: "tvly-sv02-0123456789abcdef" },
+};
+
+describe("vault.add", () => {
+  test("an api key takes its hosts and env name from the service and keeps the key sealed", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    expect(item.type).toBe("api_key");
+    expect(item.hosts).toEqual(["api.tavily.com"]);
+    expect(item.envName).toBe("TAVILY_API_KEY");
+    expect(item.source).toBe("settings");
+    expect(item.status).toBe("active");
+    expect(JSON.stringify(item)).not.toContain(API_KEY.values.key);
+    expect(h.vault.has(h.alice.user.id, item.id)).toBe(true);
+    const last = h.events[h.events.length - 1];
+    expect(last?.type).toBe("vault.changed");
+    const changed = (last?.data ?? {}) as { item?: { id?: string } };
+    expect(changed.item?.id).toBe(item.id);
+  });
+
+  test("a name and a key are enough: the key's prefix names the service (SV-11)", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "Web search key", bots: "all" },
+      values: { type: "api_key", key: "tvly-sv11-0123456789abcdef" },
+    });
+    expect(item.service).toBe("tavily");
+    expect(item.hosts).toEqual(["api.tavily.com"]);
+    expect(item.envName).toBe("TAVILY_API_KEY");
+    // A recognised service turns on the powers it can for this key.
+    expect(item.useFor).toEqual(["web_search"]);
+  });
+
+  test("a name keyword names the service when the key says nothing (SV-11)", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "My NanoGPT key", bots: "all" },
+      values: { type: "api_key", key: "nano-0123456789abcdef" },
+    });
+    expect(item.service).toBe("nanogpt");
+    expect(item.hosts).toEqual(["nano-gpt.com"]);
+    expect(item.envName).toBe("NANOGPT_API_KEY");
+  });
+
+  test("an unknown key is stored with no hosts, and its env name is derived", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "My new key", bots: "all" },
+      values: { type: "api_key", key: "abc-0123456789abcdef" },
+    });
+    expect(item.service).toBe("custom");
+    expect(item.hosts).toBeUndefined();
+    expect(item.envName).toBe("MY_NEW_KEY");
+  });
+
+  test("two derived env names stay unique by taking _2", () => {
+    const h = setup();
+    const add = (name: string, key: string) =>
+      h.add(h.alice.user.id, {
+        type: "api_key",
+        fields: { name, bots: "all" },
+        values: { type: "api_key", key },
+      });
+    expect(add("My new key", "abc-0123456789abcdef").envName).toBe(
+      "MY_NEW_KEY",
+    );
+    expect(add("My new key", "def-0123456789abcdef").envName).toBe(
+      "MY_NEW_2_KEY",
+    );
+  });
+
+  test("a custom key keeps the host and env name the user gave", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: {
+        name: "Other",
+        service: "custom",
+        hosts: ["api.example.com"],
+        envName: "EXAMPLE_API_KEY",
+        bots: "all",
+      },
+      values: { type: "api_key", key: "custom-key-0123456789" },
+    });
+    expect(item.hosts).toEqual(["api.example.com"]);
+    expect(item.envName).toBe("EXAMPLE_API_KEY");
+    expect(item.service).toBe("custom");
+  });
+
+  test("values of another type are InvalidParams naming values.type", () => {
+    const h = setup();
+    const e = rpc(() =>
+      h.add(h.alice.user.id, {
+        ...API_KEY,
+        values: { type: "login", username: "alice" },
+      }),
+    );
+    expect(e.code).toBe(ErrorCode.InvalidParams);
+    expect(e.message).toContain("values.type");
+  });
+
+  test("a login records which values it holds and needs at least one site", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "login",
+      fields: {
+        name: "Bank",
+        sites: [{ host: "bank.example", match: "domain" }],
+        bots: "all",
+      },
+      values: {
+        type: "login",
+        username: "alice",
+        password: "correct horse battery staple",
+        totp: "JBSWY3DPEHPK3PXP",
+      },
+    });
+    expect(item.hasUsername).toBe(true);
+    expect(item.hasPassword).toBe(true);
+    expect(item.hasTotp).toBe(true);
+    expect(item.hasNote).toBe(false);
+    expect(item.sites).toEqual([{ host: "bank.example", match: "domain" }]);
+
+    const missing = rpc(() =>
+      h.add(h.alice.user.id, {
+        type: "login",
+        fields: { name: "Bank", bots: "all" },
+        values: { type: "login", password: "x" },
+      }),
+    );
+    expect(missing.code).toBe(ErrorCode.InvalidParams);
+    expect(missing.message).toContain("fields.sites");
+  });
+
+  test("a passkey's site is its rpId, and the rpId is shown as metadata", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "passkey",
+      fields: { name: "GitHub", bots: "all" },
+      values: {
+        type: "passkey",
+        credentialId: "credential-id",
+        keyValue: "private-key-pkcs8",
+        rpId: "github.com",
+        counter: 0,
+        discoverable: true,
+      },
+    });
+    expect(item.rpId).toBe("github.com");
+    expect(item.sites).toEqual([{ host: "github.com", match: "host" }]);
+    expect(item.hasPassword).toBe(false);
+  });
+
+  test("a card keeps digits only and derives its brand and last four", () => {
+    const h = setup();
+    const card = (number: string, name: string) =>
+      h.add(h.alice.user.id, {
+        type: "card",
+        fields: { name, bots: "all" },
+        values: {
+          type: "card",
+          number,
+          expMonth: "11",
+          expYear: "2030",
+          cardholderName: "A Person",
+        },
+      });
+    const visa = card("4111 1111 1111 1111", "Visa");
+    expect(visa.brand).toBe("visa");
+    expect(visa.last4).toBe("1111");
+    expect(card("5555-5555-5555-4444", "MC").brand).toBe("mastercard");
+    expect(card("2221 0000 0000 0009", "MC 2").brand).toBe("mastercard");
+    expect(card("2720 0000 0000 0000", "MC 3").brand).toBe("mastercard");
+    expect(card("2220 0000 0000 0000", "not MC").brand).toBe("card");
+    expect(card("3782 822463 10005", "Amex").brand).toBe("amex");
+    expect(card("378282246310005", "Amex").last4).toBe("0005");
+    expect(card("6011 1111 1111 1117", "Discover").brand).toBe("discover");
+    expect(card("6500 0000 0000 0000", "Discover 2").brand).toBe("discover");
+    expect(card("9999 9999 9999 9999", "Other").brand).toBe("card");
+
+    const revealed = h.call(h.alice.user.id, "vault.reveal", {
+      id: card("4111 1111 1111 1111", "Visa again").id,
+    }).values;
+    expect(revealed.number).toBe("4111111111111111");
+  });
+
+  test("every value field worth scrubbing is registered for redaction when stored", () => {
+    const h = setup();
+    const password = "correct-horse-battery-staple";
+    const seed = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    h.add(h.alice.user.id, {
+      type: "login",
+      fields: {
+        name: "Bank",
+        sites: [{ host: "bank.example", match: "domain" }],
+        bots: "all",
+      },
+      values: { type: "login", username: "alice", password, totp: seed },
+    });
+    h.add(h.alice.user.id, API_KEY);
+    // Seconds later an error, a trace step or the chat says the same text: SEC-23's
+    // registration is what turns it into `[redacted]` (the blob is JSON, so the vault
+    // registers each field, not the whole `{...}` string).
+    expect(h.logger.scrubKnown(password)).toBe("[redacted]");
+    expect(h.logger.scrubKnown(seed)).toBe("[redacted]");
+    expect(h.logger.scrubKnown(API_KEY.values.key)).not.toBe(
+      API_KEY.values.key,
+    );
+  });
+
+  test("expiresIn is turned into expiresAt with the Hub's own clock", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, { ...API_KEY, expiresIn: 600 });
+    expect(item.expiresAt).toBe(T0 + 600_000);
+  });
+});
+
+describe("vault.list", () => {
+  test("is newest first and excludes an expired item at once", () => {
+    const h = setup();
+    const first = h.add(h.alice.user.id, API_KEY);
+    h.advance(1000);
+    const second = h.add(h.alice.user.id, {
+      ...API_KEY,
+      fields: { ...API_KEY.fields, name: "Second" },
+    });
+    h.advance(1000);
+    const expiring = h.add(h.alice.user.id, {
+      ...API_KEY,
+      expiresIn: 60,
+      fields: { ...API_KEY.fields, name: "Short lived" },
+    });
+    expect(h.list(h.alice.user.id).map((i) => i.id)).toEqual([
+      expiring.id,
+      second.id,
+      first.id,
+    ]);
+    h.advance(60_000);
+    expect(h.list(h.alice.user.id).map((i) => i.id)).toEqual([
+      second.id,
+      first.id,
+    ]);
+    expect(
+      rpc(() => h.call(h.alice.user.id, "vault.reveal", { id: expiring.id }))
+        .code,
+    ).toBe(ErrorCode.NotFound);
+  });
+
+  test("lists the H-61 secrets as legacy api keys, with the hosts their use is bound to", () => {
+    const h = setup();
+    const http = h.legacy(
+      h.alice.user.id,
+      "Bank key",
+      { kind: "http", host: "bank.example" },
+      h.alice.bot.id,
+      "legacy-http-secret-0123456789",
+    );
+    const provider = h.legacy(
+      h.alice.user.id,
+      "OpenRouter",
+      { kind: "provider", preset: "openrouter" },
+      h.alice.bot.id,
+      "legacy-provider-secret-0123456789",
+    );
+    const file = h.legacy(
+      h.alice.user.id,
+      "Server password",
+      { kind: "file", deviceId: h.alice.device.id, path: "/srv/secret" },
+      h.alice.bot.id,
+      "legacy-file-secret-0123456789",
+    );
+    const listed = h.list(h.alice.user.id);
+    expect(listed.map((i) => i.source)).toEqual(["legacy", "legacy", "legacy"]);
+    const byId = new Map(listed.map((i) => [i.id, i]));
+    expect(byId.get(http)).toMatchObject({
+      type: "api_key",
+      name: "Bank key",
+      hosts: ["bank.example"],
+      bots: [h.alice.bot.id],
+    });
+    expect(byId.get(provider)).toMatchObject({
+      name: "OpenRouter",
+      hosts: ["openrouter.ai"],
+    });
+    expect(byId.get(file)).toMatchObject({ name: "Server password" });
+    expect(byId.get(file)?.hosts).toBeUndefined();
+    expect(JSON.stringify(listed)).not.toContain("legacy-http-secret");
+  });
+});
+
+describe("vault.update", () => {
+  test("merges fields, replaces the values under the same handle, and clears an expiry", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, { ...API_KEY, expiresIn: 600 });
+    const key = "tvly-replacement-0123456789";
+    h.advance(1000);
+    const updated = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { name: "Renamed" },
+      values: { type: "api_key", key },
+      expiresIn: null,
+    }).item;
+    expect(updated.id).toBe(item.id);
+    expect(updated.name).toBe("Renamed");
+    expect(updated.expiresAt).toBeUndefined();
+    expect(updated.updatedAt).toBeGreaterThan(item.updatedAt);
+    const revealed = h.call(h.alice.user.id, "vault.reveal", {
+      id: item.id,
+    }).values;
+    expect(revealed.key).toBe(key);
+    expect(h.vault.has(h.alice.user.id, item.id)).toBe(true);
+  });
+
+  test("a new card number moves the brand and last four with it", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "card",
+      fields: { name: "Card", bots: "all" },
+      values: {
+        type: "card",
+        number: "4111111111111111",
+        expMonth: "1",
+        expYear: "30",
+      },
+    });
+    const updated = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      values: {
+        type: "card",
+        number: "5555 5555 5555 4444",
+        expMonth: "2",
+        expYear: "31",
+      },
+    }).item;
+    expect(updated.brand).toBe("mastercard");
+    expect(updated.last4).toBe("4444");
+  });
+
+  test("values of another type are refused and the old ones stay", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    const e = rpc(() =>
+      h.call(h.alice.user.id, "vault.update", {
+        id: item.id,
+        values: { type: "login", password: "x" },
+      }),
+    );
+    expect(e.code).toBe(ErrorCode.InvalidParams);
+    expect(e.message).toContain("values.type");
+    expect(
+      h.call(h.alice.user.id, "vault.reveal", { id: item.id }).values.key,
+    ).toBe(API_KEY.values.key);
+  });
+
+  test("a field-only update keeps who may use the item, and an explicit all or list replaces it", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      ...API_KEY,
+      fields: { ...API_KEY.fields, bots: [h.alice.bot.id] },
+    });
+    const updated = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { name: "Renamed" },
+    }).item;
+    expect(updated.name).toBe("Renamed");
+    // An absent `bots` leaves it alone: a rename must not widen a narrowed item.
+    expect(updated.bots).toEqual([h.alice.bot.id]);
+    // An explicit "all" widens it again.
+    const widened = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { bots: "all" },
+    }).item;
+    expect(widened.bots).toBe("all");
+    // An explicit list narrows an item that every bot could use.
+    const all = h.add(h.alice.user.id, API_KEY);
+    const narrowed = h.call(h.alice.user.id, "vault.update", {
+      id: all.id,
+      fields: { bots: [h.alice.bot.id] },
+    }).item;
+    expect(narrowed.bots).toEqual([h.alice.bot.id]);
+  });
+
+  test("an API key's edit keeps the note the simplified form never shows (SV-11 review)", () => {
+    const h = setup();
+    const note = "Team key, renew in May";
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "Web search", bots: "all" },
+      values: { type: "api_key", key: "tvly-sv11-original-0123456789", note },
+    });
+    expect(item.hasNote).toBe(true);
+    // A host a person approved later is part of the item, not of the catalogue.
+    h.items.bindHost(h.alice.user.id, item.id, "api.extra.example", h.now());
+
+    const renamed = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      // Exactly what packages/ui/src/vault.ts sends for an edited API key: name, bots,
+      // `{type, key}` and no note. The Hub keeps the sealed note it already holds.
+      fields: { name: "Web search key", bots: "all" },
+      values: { type: "api_key", key: "tvly-sv11-original-0123456789" },
+    }).item;
+    expect(renamed.name).toBe("Web search key");
+    expect(renamed.service).toBe("tavily");
+    expect(renamed.hosts).toEqual(["api.tavily.com", "api.extra.example"]);
+    expect(renamed.envName).toBe("TAVILY_API_KEY");
+    expect(renamed.hasNote).toBe(true);
+    expect(
+      h.call(h.alice.user.id, "vault.reveal", { id: item.id }).values.note,
+    ).toBe(note);
+  });
+
+  test("a rotation of the same provider's key keeps the hosts a person approved (SV-11 review)", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "Search", bots: "all" },
+      values: { type: "api_key", key: "tvly-sv11-old-0123456789" },
+    });
+    h.items.bindHost(h.alice.user.id, item.id, "api.extra.example", h.now());
+    const rotated = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { name: "Search", bots: "all" },
+      values: { type: "api_key", key: "tvly-sv11-new-0123456789" },
+    }).item;
+    expect(rotated.service).toBe("tavily");
+    expect(rotated.hosts).toEqual(["api.tavily.com", "api.extra.example"]);
+    expect(rotated.envName).toBe("TAVILY_API_KEY");
+  });
+
+  test("a different provider's key takes its own service and hosts (SV-11 review)", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "Search", bots: "all" },
+      values: { type: "api_key", key: "tvly-sv11-0123456789" },
+    });
+    const updated = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      // The simplified edit: a new name, a new key, and nothing else.
+      fields: { name: "My Anthropic key", bots: "all" },
+      values: { type: "api_key", key: "sk-ant-sv11-0123456789" },
+    }).item;
+    expect(updated.service).toBe("anthropic");
+    expect(updated.hosts).toEqual(["api.anthropic.com"]);
+    expect(updated.envName).toBe("ANTHROPIC_API_KEY");
+    // Tavily's web-search power does not follow a key it never described.
+    expect(updated.useFor ?? []).not.toContain("web_search");
+  });
+
+  test("a new unknown key drops the hosts approved for the old one (SV-11 review)", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "api_key",
+      fields: { name: "Private key", bots: "all" },
+      values: { type: "api_key", key: "alpha-sv11-0123456789" },
+    });
+    expect(item.hosts).toBeUndefined();
+    h.items.bindHost(h.alice.user.id, item.id, "api.old.example", h.now());
+    const updated = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: { name: "Private key", bots: "all" },
+      values: { type: "api_key", key: "beta-sv11-0123456789" },
+    }).item;
+    expect(updated.service).toBe("custom");
+    expect(updated.hosts).toBeUndefined();
+    expect(updated.envName).toBe("PRIVATE_KEY");
+  });
+
+  test("an explicit field from an API caller still wins over re-detection", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    const updated = h.call(h.alice.user.id, "vault.update", {
+      id: item.id,
+      fields: {
+        name: "My Anthropic key",
+        bots: "all",
+        hosts: ["api.proxy.example"],
+        envName: "MY_ANTHROPIC_KEY",
+      },
+      values: { type: "api_key", key: "sk-ant-sv11-0123456789" },
+    }).item;
+    expect(updated.service).toBe("anthropic");
+    expect(updated.hosts).toEqual(["api.proxy.example"]);
+    expect(updated.envName).toBe("MY_ANTHROPIC_KEY");
+  });
+
+  test("an unknown id and another user's are the same NotFound", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    const theirs = rpc(() =>
+      h.call(h.bob.user.id, "vault.update", { id: item.id }),
+    );
+    const unknown = rpc(() =>
+      h.call(h.bob.user.id, "vault.update", {
+        id: "vlt_00000000000000000000000000",
+      }),
+    );
+    expect(theirs.code).toBe(ErrorCode.NotFound);
+    expect({ code: theirs.code, message: theirs.message }).toEqual({
+      code: unknown.code,
+      message: unknown.message,
+    });
+  });
+
+  test("a legacy secret's binding can't change, but it can still be deleted", () => {
+    const h = setup();
+    const handle = h.legacy(
+      h.alice.user.id,
+      "Legacy",
+      { kind: "http", host: "bank.example" },
+      h.alice.bot.id,
+      "legacy-secret-0123456789",
+    );
+    const e = rpc(() =>
+      h.call(h.alice.user.id, "vault.update", {
+        id: handle,
+        fields: { name: "Renamed" },
+      }),
+    );
+    expect(e.code).toBe(ErrorCode.Conflict);
+    expect(
+      h.call(h.alice.user.id, "vault.delete", { ids: [handle] }).deleted,
+    ).toBe(1);
+    expect(h.list(h.alice.user.id)).toEqual([]);
+  });
+});
+
+describe("vault.reveal", () => {
+  test("a login with a TOTP seed also returns the code that works now", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "login",
+      fields: {
+        name: "Bank",
+        sites: [{ host: "bank.example", match: "domain" }],
+        bots: "all",
+      },
+      values: {
+        type: "login",
+        username: "alice",
+        totp: "JBSWY3DPEHPK3PXP",
+      },
+    });
+    const revealed = h.call(h.alice.user.id, "vault.reveal", { id: item.id });
+    expect(revealed.totp).toEqual({
+      code: revealed.totp.code,
+      period: 30,
+      validUntil: T0 + 30_000,
+    });
+    expect(revealed.totp.code).toMatch(/^[0-9]{6}$/);
+  });
+
+  test("an unparseable TOTP seed reveals the login without a code", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, {
+      type: "login",
+      fields: {
+        name: "Bank",
+        sites: [{ host: "bank.example", match: "domain" }],
+        bots: "all",
+      },
+      values: { type: "login", password: "pw", totp: "not-a-seed!" },
+    });
+    const revealed = h.call(h.alice.user.id, "vault.reveal", { id: item.id });
+    expect(revealed.values.password).toBe("pw");
+    expect(revealed.totp).toBeUndefined();
+  });
+
+  test("is audited with the handle and the name, never a value", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    h.call(h.alice.user.id, "vault.reveal", { id: item.id });
+    const rows = h.storage.audit.list(h.alice.user.id);
+    const revealed = rows.find((r) => r.kind === "vault.revealed");
+    expect(revealed?.detail).toEqual({ handle: item.id, name: "Tavily" });
+    expect(JSON.stringify(rows)).not.toContain(API_KEY.values.key);
+  });
+});
+
+describe("vault.delete and vault.revoke", () => {
+  test("delete removes the row and its vault entry and announces the ids", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    expect(h.call(h.alice.user.id, "vault.delete", { ids: [item.id] })).toEqual(
+      { deleted: 1 },
+    );
+    expect(h.list(h.alice.user.id)).toEqual([]);
+    expect(h.vault.has(h.alice.user.id, item.id)).toBe(false);
+    expect(h.events.at(-1)).toMatchObject({
+      type: "vault.removed",
+      data: { ids: [item.id] },
+    });
+  });
+
+  test("another user's ids are skipped, not counted and not deleted", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    expect(h.call(h.bob.user.id, "vault.delete", { ids: [item.id] })).toEqual({
+      deleted: 0,
+    });
+    expect(
+      h.call(h.bob.user.id, "vault.revoke", {
+        ids: [item.id],
+        revoked: true,
+      }),
+    ).toEqual({ changed: 0 });
+    expect(h.list(h.alice.user.id)[0]?.status).toBe("active");
+  });
+
+  test("revoke keeps the item, changes its status and restores it", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    expect(
+      h.call(h.alice.user.id, "vault.revoke", {
+        ids: [item.id],
+        revoked: true,
+      }),
+    ).toEqual({ changed: 1 });
+    expect(h.list(h.alice.user.id)[0]).toMatchObject({
+      id: item.id,
+      status: "revoked",
+    });
+    // Restoring needs no extra state; the same call flips it back.
+    expect(
+      h.call(h.alice.user.id, "vault.revoke", {
+        ids: [item.id],
+        revoked: false,
+      }),
+    ).toEqual({ changed: 1 });
+    expect(h.list(h.alice.user.id)[0]?.status).toBe("active");
+  });
+});
+
+describe("the expiry sweep", () => {
+  test("deletes an expired item, its vault entry, and announces it once", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, { ...API_KEY, expiresIn: 60 });
+    h.advance(60_000);
+    expect(h.list(h.alice.user.id)).toEqual([]);
+    const removedBefore = h.events.filter(
+      (e) => e.type === "vault.removed",
+    ).length;
+    expect(h.items.sweep()).toBe(1);
+    expect(h.vault.has(h.alice.user.id, item.id)).toBe(false);
+    expect(h.events.filter((e) => e.type === "vault.removed").length).toBe(
+      removedBefore + 1,
+    );
+    expect(h.events.at(-1)).toMatchObject({
+      type: "vault.removed",
+      data: { ids: [item.id] },
+    });
+    expect(h.items.sweep()).toBe(0);
+  });
+});
+
+describe("vault.purge", () => {
+  test("removes the caller's items, legacy secrets and held quarantines, and nobody else's", () => {
+    const h = setup();
+    const item = h.add(h.alice.user.id, API_KEY);
+    const handle = h.legacy(
+      h.alice.user.id,
+      "Legacy",
+      { kind: "http", host: "bank.example" },
+      h.alice.bot.id,
+      "purge-legacy-secret-0123456789",
+    );
+    h.quarantine.hold("found sk-0123456789abcdef0123456789abcdef in a page", {
+      ownerId: h.alice.user.id,
+      botId: h.alice.bot.id,
+      source: { kind: "tool", tool: "web_fetch" },
+    });
+    const bobItem = h.add(h.bob.user.id, API_KEY);
+    const bobHandle = h.legacy(
+      h.bob.user.id,
+      "Bob's",
+      { kind: "http", host: "bank.example" },
+      h.bob.bot.id,
+      "bob-legacy-secret-0123456789",
+    );
+
+    expect(
+      h.call(h.alice.user.id, "vault.purge", { confirm: "PURGE" }),
+    ).toEqual({ deleted: 3 });
+    expect(h.list(h.alice.user.id)).toEqual([]);
+    expect(h.vault.has(h.alice.user.id, item.id)).toBe(false);
+    expect(h.vault.has(h.alice.user.id, handle)).toBe(false);
+    expect(
+      h.db
+        .query(
+          "SELECT COUNT(*) AS n FROM secret_quarantines WHERE user_id = ? AND status = 'pending'",
+        )
+        .get(h.alice.user.id),
+    ).toEqual({ n: 0 });
+    // Bob is untouched.
+    expect(
+      h
+        .list(h.bob.user.id)
+        .map((i) => i.id)
+        .sort(),
+    ).toEqual([bobItem.id, bobHandle].sort());
+    expect(h.vault.has(h.bob.user.id, bobItem.id)).toBe(true);
+  });
+});
+
+describe("vault_list", () => {
+  test("shows a bot the active items it may use, with no value", async () => {
+    const h = setup();
+    const all = h.add(h.alice.user.id, API_KEY);
+    const onlyOther = h.add(h.alice.user.id, {
+      ...API_KEY,
+      fields: {
+        ...API_KEY.fields,
+        name: "Coder's key",
+        bots: ["bot_00000000000000000000000000"],
+      },
+    });
+    const result = await h.runTool(h.alice.user.id, h.alice.bot.id, {});
+    expect(result.status).toBe("ok");
+    expect(result.output).toContain(all.id);
+    expect(result.output).not.toContain(onlyOther.id);
+    expect(result.output).not.toContain(API_KEY.values.key);
+    expect(JSON.parse(result.output)).toEqual([
+      expect.objectContaining({
+        id: all.id,
+        type: "api_key",
+        name: "Tavily",
+        service: "tavily",
+        hosts: ["api.tavily.com"],
+        envName: "TAVILY_API_KEY",
+      }),
+    ]);
+  });
+
+  test("a revoked or expired item is not offered to a bot", async () => {
+    const h = setup();
+    const revoked = h.add(h.alice.user.id, API_KEY);
+    const expiring = h.add(h.alice.user.id, {
+      ...API_KEY,
+      fields: { ...API_KEY.fields, name: "Short" },
+      expiresIn: 60,
+    });
+    h.call(h.alice.user.id, "vault.revoke", {
+      ids: [revoked.id],
+      revoked: true,
+    });
+    h.advance(60_000);
+    const result = await h.runTool(h.alice.user.id, h.alice.bot.id, {});
+    expect(result.output).not.toContain(revoked.id);
+    expect(result.output).not.toContain(expiring.id);
+  });
+
+  test("filters by type and by a substring of the name, service or site hosts", async () => {
+    const h = setup();
+    h.add(h.alice.user.id, API_KEY);
+    const login = h.add(h.alice.user.id, {
+      type: "login",
+      fields: {
+        name: "My bank",
+        sites: [{ host: "bank.example", match: "domain" }],
+        bots: "all",
+      },
+      values: { type: "login", username: "alice", password: "pw" },
+    });
+    const logins = await h.runTool(h.alice.user.id, h.alice.bot.id, {
+      type: "login",
+    });
+    expect(JSON.parse(logins.output).map((i: { id: string }) => i.id)).toEqual([
+      login.id,
+    ]);
+    const site = await h.runTool(h.alice.user.id, h.alice.bot.id, {
+      query: "bank.example",
+    });
+    expect(JSON.parse(site.output).map((i: { id: string }) => i.id)).toEqual([
+      login.id,
+    ]);
+    const service = await h.runTool(h.alice.user.id, h.alice.bot.id, {
+      query: "tavily",
+    });
+    expect(JSON.parse(service.output)).toHaveLength(1);
+  });
+
+  test("another user's bot sees nothing of theirs", async () => {
+    const h = setup();
+    h.add(h.alice.user.id, API_KEY);
+    const result = await h.runTool(h.bob.user.id, h.alice.bot.id, {});
+    expect(result.status).toBe("ok");
+    expect(result.output).not.toContain("Tavily");
+  });
+
+  test("an unknown argument is an error, not a widened list", async () => {
+    const h = setup();
+    const result = await h.runTool(h.alice.user.id, h.alice.bot.id, {
+      userId: h.bob.user.id,
+    });
+    expect(result.status).toBe("error");
+  });
+});

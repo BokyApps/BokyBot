@@ -1,0 +1,16 @@
+# osv-scanner reads this file for apps/desktop/src-tauri/Cargo.lock only (it sits beside that lockfile).
+# Each entry is an accepted residual recorded in docs/security/decisions.md (2026-10-20, U-20): no
+# compatible fixed version exists inside Tauri 2, and the affected code is not reachable here. Every
+# ignore expires so the finding comes back for review; drop the entry once Tauri moves off gtk-rs 0.18.
+# Never add a zip, Critical or High advisory here: those must be fixed (U-20 drops the updater's zip
+# feature for that reason).
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0429"
+ignoreUntil = 2027-04-20
+reason = "glib 0.18.5 VariantStrIter unsoundness (alias GHSA-wrw7-89jp-8q8g). Fixed only in glib 0.20, which no Tauri 2 release accepts (gtk3-rs stops at 0.18). Nothing in this tree calls Variant::array_iter_str / VariantStrIter. See docs/security/decisions.md, 2026-10-20 U-20 row."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0370"
+ignoreUntil = 2027-04-20
+reason = "proc-macro-error 1.0.4 is unmaintained (informational, no vulnerability). Build-time proc-macro under glib-macros 0.18, pinned by Tauri 2's Linux webview; no runtime code. See docs/security/decisions.md, 2026-10-20 U-20 row."

@@ -1,0 +1,1019 @@
+/**
+ * The open conversation (U-03, U-14, OB-61): the header with its brain popout and "…"
+ * menu, the transcript with its cards, and the composer, extracted from `ChatView.tsx`
+ * (RF-16). It takes its data and send function as props, exactly as `ChatView` did.
+ *
+ * Titles and message text are untrusted (INV-21): rendered as text or through the
+ * markdown subset, never as HTML.
+ */
+import type { ScreenSessionGrant } from "@bokybot/client";
+import type {
+  Approval,
+  ApprovalScope,
+  Attachment,
+  Bot,
+  BotBrain,
+  BrowserHelp,
+  Conversation,
+  DesktopHelp,
+  Device,
+  DeviceId,
+  Message,
+  Run,
+  SecretQuarantine,
+  SecretRequest,
+  SecretUse,
+  TraceStep,
+} from "@bokybot/protocol";
+import {
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  hasAndroidFeature,
+  useAndroidBridge,
+} from "../android/android-bridge.ts";
+import { BotAvatar } from "../bots/BotAvatar.tsx";
+import { ExpirySelect } from "../bots/BotChats.tsx";
+import type { State } from "../bots/pixel-avatar.ts";
+import { BrainPicker, brainOfBot, sameBrain } from "../brains/BrainPicker";
+import type { ProjectOfferView } from "../projects/StartProjectCard.tsx";
+import { isPending } from "../quarantine/quarantine.ts";
+import { useNav } from "../shell/nav-history.ts";
+import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
+import { attachmentUrl } from "./AttachmentList.tsx";
+import { brainLabel } from "./brain-label.ts";
+import type { ChatVoice } from "./ChatVoice.tsx";
+import { Composer } from "./Composer.tsx";
+import type { Upload } from "./ComposerAttachments.tsx";
+import { ContextDivider } from "./ContextDivider.tsx";
+import { FlowCards } from "./FlowCards.tsx";
+import {
+  brainSummary,
+  HeaderButton,
+  MenuItem,
+  RestartNote,
+  RunErrorRow,
+} from "./header-parts.tsx";
+import { useHistoryLightbox } from "./history-lightbox.ts";
+import { ImageLightbox } from "./ImageLightbox.tsx";
+import { MessageRow } from "./MessageRow.tsx";
+import { visibleMessages } from "./messages.ts";
+import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
+import { TracePanel, type TraceView } from "./TracePanel.tsx";
+import { DEFAULT_TOPIC_DAYS, topicExpiryDays, topicTitle } from "./topics.ts";
+import type { ChatViewProps, ComposerSeed } from "./types.ts";
+
+export function ConversationPane({
+  voice,
+  selected,
+  starting,
+  headerBot,
+  messages,
+  onBack,
+  onSend,
+  upload,
+  initialComposer,
+  activeRun,
+  failedRuns,
+  lastRun,
+  approvals,
+  onApproval,
+  busyApprovalId,
+  approvalError,
+  browserHelps,
+  onTakeOver,
+  busyBrowserHelpId,
+  browserHelpError,
+  desktopHelps,
+  onDesktopOpen,
+  onDesktopDone,
+  openedDesktopHelpId,
+  busyDesktopHelpId,
+  desktopHelpError,
+  screenSessions,
+  onEndScreenSession,
+  busyScreenSessionKey,
+  screenSessionError,
+  secretRequests,
+  onSecretSubmit,
+  onSecretCancel,
+  busySecretId,
+  secretError,
+  quarantines,
+  onQuarantineKeep,
+  onQuarantineDiscard,
+  busyQuarantineId,
+  quarantineError,
+  projectOffers,
+  onStartProject,
+  onCancelProject,
+  busyProjectOfferId,
+  projectOfferError,
+  onOpenProject,
+  projectDevices,
+  onPickProjectDevice,
+  devices,
+  stepsByRun,
+  trace,
+  onOpenTrace,
+  onStopRun,
+  stoppingRunId,
+  stopError,
+  onOpenSettings,
+  bots,
+  doneAnimationRunId,
+  onDoneAnimationComplete,
+  live,
+  userAvatar,
+  now,
+  onTyping,
+  providers,
+  onNewTopic,
+  onOpenChats,
+  initialMoreOpen,
+  onUpdateTopic,
+  onDeleteTopic,
+  onRestart,
+  share,
+  onShareApplied,
+  onChangeBrain,
+  brainClient,
+  me,
+  xPosts,
+}: {
+  providers: ChatViewProps["providers"];
+  /** OB-61: opens the "New topical chat" form for the bot in view. */
+  onNewTopic: (() => void) | undefined;
+  /** OB-61: opens the chats drawer from the phone header. */
+  onOpenChats: (() => void) | undefined;
+  /** OB-70: opens the header's "…" menu on the first paint (the visual proof). */
+  initialMoreOpen: boolean | undefined;
+  onUpdateTopic: ChatViewProps["onUpdateTopic"];
+  onDeleteTopic: ChatViewProps["onDeleteTopic"];
+  onRestart: ChatViewProps["onRestart"];
+  share: ChatViewProps["share"];
+  onShareApplied: ChatViewProps["onShareApplied"];
+  onChangeBrain: ChatViewProps["onChangeBrain"];
+  brainClient: ChatViewProps["brainClient"];
+  me: ChatViewProps["me"];
+  xPosts: ChatViewProps["xPosts"];
+  voice: ChatVoice | undefined;
+  selected: Conversation | undefined;
+  starting: Bot | undefined;
+  /**
+   * The active bot, named in the header when there is neither a conversation nor a new
+   * chat. Undefined when `activeBotId` matches no listed bot: then there is no header.
+   */
+  headerBot: Bot | undefined;
+  messages: readonly Message[];
+  onBack: () => void;
+  onSend: ChatViewProps["onSend"];
+  upload: Upload | undefined;
+  initialComposer: ComposerSeed | undefined;
+  activeRun: Run | undefined;
+  failedRuns: readonly Run[];
+  lastRun: Run | undefined;
+  approvals: readonly Approval[];
+  /** RD-06: the decision union includes `self_entry` (a payment card's third choice). */
+  onApproval:
+    | ((
+        approval: Approval,
+        decision: "approve" | "deny" | "self_entry",
+        scope: ApprovalScope,
+      ) => Promise<void>)
+    | undefined;
+  busyApprovalId: Approval["id"] | undefined;
+  approvalError: { id: Approval["id"]; message: string } | undefined;
+  browserHelps: readonly BrowserHelp[];
+  onTakeOver: ((help: BrowserHelp) => void) | undefined;
+  busyBrowserHelpId: BrowserHelp["id"] | undefined;
+  browserHelpError: { id: BrowserHelp["id"]; message: string } | undefined;
+  desktopHelps: readonly DesktopHelp[];
+  onDesktopOpen: ((help: DesktopHelp) => void) | undefined;
+  onDesktopDone: ((help: DesktopHelp) => void) | undefined;
+  openedDesktopHelpId: DesktopHelp["id"] | undefined;
+  busyDesktopHelpId: DesktopHelp["id"] | undefined;
+  desktopHelpError: { id: DesktopHelp["id"]; message: string } | undefined;
+  screenSessions: readonly ScreenSessionGrant[];
+  onEndScreenSession:
+    | ((session: ScreenSessionGrant) => Promise<void>)
+    | undefined;
+  busyScreenSessionKey: string | undefined;
+  screenSessionError: { key: string; message: string } | undefined;
+  secretRequests: readonly SecretRequest[];
+  onSecretSubmit:
+    | ((request: SecretRequest, answer: SecretAnswer) => Promise<void>)
+    | undefined;
+  onSecretCancel: ((request: SecretRequest) => Promise<void>) | undefined;
+  busySecretId: SecretRequest["id"] | undefined;
+  secretError: { id: SecretRequest["id"]; message: string } | undefined;
+  quarantines: readonly SecretQuarantine[];
+  onQuarantineKeep:
+    | ((
+        quarantine: SecretQuarantine,
+        label: string,
+        use: SecretUse,
+      ) => Promise<void>)
+    | undefined;
+  onQuarantineDiscard:
+    | ((quarantine: SecretQuarantine) => Promise<void>)
+    | undefined;
+  busyQuarantineId: string | undefined;
+  quarantineError: { id: string; message: string } | undefined;
+  projectOffers: readonly ProjectOfferView[];
+  onStartProject: ((offer: ProjectOfferView) => Promise<void>) | undefined;
+  onCancelProject: ((offer: ProjectOfferView) => Promise<void>) | undefined;
+  busyProjectOfferId: string | undefined;
+  projectOfferError: { id: string; message: string } | undefined;
+  projectDevices: readonly Device[] | undefined;
+  onPickProjectDevice:
+    | ((offer: ProjectOfferView, deviceId: DeviceId | undefined) => void)
+    | undefined;
+  onOpenProject: ((projectId: string) => void) | undefined;
+  devices: readonly Device[];
+  stepsByRun: Readonly<Record<string, readonly TraceStep[]>>;
+  trace: TraceView | undefined;
+  onOpenTrace: ((runId: string | undefined) => void) | undefined;
+  onStopRun: ((runId: string) => void) | undefined;
+  stoppingRunId: string | undefined;
+  stopError: string | undefined;
+  onOpenSettings: (() => void) | undefined;
+  bots: readonly Bot[];
+  doneAnimationRunId: string | undefined;
+  onDoneAnimationComplete: ((runId: string) => void) | undefined;
+  /** The open conversation's avatar state: on the thought bubble, or the latest reply. */
+  live: State;
+  userAvatar: string | undefined;
+  /** The clock the held-secret card reads (U-34). */
+  now: number;
+  onTyping: (typing: boolean) => void;
+}) {
+  // OB-81: the header menu and an image both open as history entries, so Back closes them
+  // before it leaves the chat. Undefined outside the app (a bare `ChatView` in a test).
+  const nav = useNav();
+  const shown = visibleMessages(messages);
+  // OB-95: a resolved sudo card goes once the user writes again.
+  const lastUserMessageAt = messages.findLast(
+    (m) => m.role === "user",
+  )?.createdAt;
+  const flowSecretRequests = secretRequests.filter(
+    (r) => !sudoCardCleared(r, lastUserMessageAt),
+  );
+  // OB-62: a divider at the end of the transcript is not the bot's latest reply.
+  const lastReply = shown.findLastIndex((m) => m.role === "assistant");
+  const scroller = useRef<HTMLDivElement>(null);
+  const bubble = isBubbleRun(activeRun);
+  // F1: a failed run sits under the message that started it; one whose message isn't
+  // shown (a routine's, or one not synced yet) goes after the last message instead.
+  const shownIds = new Set(shown.map((m) => m.id));
+  const failuresAt = (messageId: string | undefined) =>
+    failedRuns
+      .filter((r) =>
+        messageId === undefined
+          ? !r.triggerMessageId || !shownIds.has(r.triggerMessageId)
+          : r.triggerMessageId === messageId,
+      )
+      .map((r) => <RunErrorRow key={`error:${r.id}`} run={r} />);
+  // U-12: whose face a reply carries. The conversation names its bot; a new chat has it
+  // outright. A bot this session never listed (`bot.list` failed) gives no face at all.
+  const bot = selected ? bots.find((b) => b.id === selected.botId) : starting;
+  // AA-02: the Android shell's widget pin. A browser has no bridge, so no button.
+  const android = useAndroidBridge();
+  const widget = hasAndroidFeature(android, "widget");
+  const [widgetNote, setWidgetNote] = useState<string>();
+  const pinWidget = async (botId: Bot["id"]) => {
+    if (!android) return;
+    setWidgetNote(undefined);
+    const ok = await android.bridge.widgetPin(botId);
+    if (ok !== true)
+      setWidgetNote(
+        "Your launcher doesn't support adding widgets from apps — add the BokyBot widget from the home screen instead",
+      );
+  };
+  // OB-50: the header's Brain button. Only the caller's own bot is theirs to change: a bot
+  // shared with them belongs to its owner, and both a client and a save handler are needed.
+  const editableBot =
+    bot && me !== undefined && bot.userId === me ? bot : undefined;
+  const canChangeBrain =
+    editableBot !== undefined &&
+    onChangeBrain !== undefined &&
+    brainClient !== undefined;
+  const [brainOpen, setBrainOpen] = useState(false);
+  const [brainDraft, setBrainDraft] = useState<BotBrain | null>(null);
+  // OB-50: the value the popout opened with, so Save on an untouched draft writes nothing.
+  // A named-model bot has no inline model and reads as no brain here, as in Edit
+  // bot; sending that would clear its preset (`bot.update` replaces model and preset).
+  const [brainInitial, setBrainInitial] = useState<BotBrain | null>(null);
+  const [brainSave, setBrainSave] = useState<"idle" | "busy" | "failed">(
+    "idle",
+  );
+  const brainRef = useRef<HTMLDivElement>(null);
+  // OB-50: Esc or a click outside closes the popout, as a small window should.
+  useEffect(() => {
+    if (!brainOpen) return;
+    const onPointer = (event: MouseEvent) => {
+      if (brainRef.current?.contains(event.target as Node)) return;
+      setBrainOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setBrainOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [brainOpen]);
+  const openBrain = () => {
+    if (!editableBot) return;
+    const initial = brainOfBot(editableBot);
+    setBrainInitial(initial);
+    setBrainDraft(initial);
+    setBrainSave("idle");
+    setBrainOpen(true);
+  };
+  const saveBrain = async () => {
+    if (!editableBot || !onChangeBrain) return;
+    // An untouched draft is no change: closing without a call keeps a named model (a
+    // preset bot reads as no brain here and a `brain: null` would clear the preset).
+    if (sameBrain(brainDraft, brainInitial)) {
+      setBrainOpen(false);
+      return;
+    }
+    setBrainSave("busy");
+    try {
+      await onChangeBrain(editableBot.id, brainDraft);
+      setBrainOpen(false);
+      setBrainSave("idle");
+    } catch {
+      // The plain message, never the Hub's text.
+      setBrainSave("failed");
+    }
+  };
+  // OB-32: what the last restart did, said under the header until the pane changes.
+  const [restart, setRestart] = useState<
+    | { state: "confirm" | "busy" | "failed" | "fresh" }
+    | { state: "done"; stopped: number }
+    | undefined
+  >(undefined);
+  const running = isBubbleRun(activeRun);
+  // OB-61: a topical chat's title and expiry are editable from its header too.
+  const [topicEdit, setTopicEdit] = useState(false);
+  const [topicTitleDraft, setTopicTitleDraft] = useState("");
+  const [topicDaysDraft, setTopicDaysDraft] = useState<number | null>(
+    DEFAULT_TOPIC_DAYS,
+  );
+  const [topicBusy, setTopicBusy] = useState(false);
+  const [topicError, setTopicError] = useState(false);
+  const openTopicEdit = () => {
+    if (!selected) return;
+    setTopicTitleDraft(topicTitle(selected));
+    setTopicDaysDraft(topicExpiryDays(selected));
+    setTopicError(false);
+    setTopicEdit(true);
+  };
+  const saveTopic = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!selected || !onUpdateTopic || topicBusy) return;
+    setTopicBusy(true);
+    setTopicError(false);
+    try {
+      const trimmed = topicTitleDraft.trim();
+      await onUpdateTopic(selected.id, {
+        ...(trimmed === "" ? {} : { title: trimmed }),
+        expiryDays: topicDaysDraft,
+      });
+      setTopicEdit(false);
+    } catch {
+      setTopicError(true);
+    } finally {
+      setTopicBusy(false);
+    }
+  };
+  // A main chat's title is its bot's name and it never expires, so no editor shows.
+  const canEditTopic =
+    selected !== undefined &&
+    (selected.kind ?? "topic") === "topic" &&
+    onUpdateTopic !== undefined;
+  // OB-66: the same rule for deleting — a main chat is never deleted, only a topic or group.
+  const canDeleteTopic =
+    selected !== undefined &&
+    (selected.kind ?? "topic") === "topic" &&
+    onDeleteTopic !== undefined;
+  const [topicDeleting, setTopicDeleting] = useState(false);
+  const [topicDeleteError, setTopicDeleteError] = useState(false);
+  // OB-70: Edit topic and Delete chat live in a "…" menu, so a topical chat's header keeps
+  // room for the brain line. A menu is a small window: Esc closes it, a click outside
+  // closes it, and the trigger says it opens one. OB-81: it is a history entry too, so Back
+  // closes the menu rather than leaving the chat.
+  const [menuOpen, setMenuOpen] = useState(initialMoreOpen ?? false);
+  const moreOpen = nav ? nav.state.overlay === "more" : menuOpen;
+  const navRef = useRef(nav);
+  navRef.current = nav;
+  const closeMore = useCallback(() => {
+    const controller = navRef.current;
+    if (controller) controller.closeOverlay();
+    else setMenuOpen(false);
+  }, []);
+  const openMore = () => {
+    if (nav) nav.push({ overlay: "more" });
+    else setMenuOpen(true);
+  };
+  const moreRef = useRef<HTMLDivElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const moreMenu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    moreMenu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const onPointer = (event: MouseEvent) => {
+      if (moreRef.current?.contains(event.target as Node)) return;
+      closeMore();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      closeMore();
+      moreButton.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [closeMore, moreOpen]);
+  /** Arrow keys move between the menu's items, wrapping like a menu should. */
+  const menuKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const items = [
+      ...(moreMenu.current?.querySelectorAll<HTMLElement>(
+        '[role="menuitem"]',
+      ) ?? []),
+    ];
+    if (items.length === 0) return;
+    event.preventDefault();
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next =
+      event.key === "ArrowDown"
+        ? (at + 1) % items.length
+        : (at - 1 + items.length) % items.length;
+    items[next]?.focus();
+  };
+  const deleteTopic = async () => {
+    if (!selected || !onDeleteTopic || topicDeleting) return;
+    if (!window.confirm("Delete this chat? This can't be undone.")) return;
+    setTopicDeleting(true);
+    setTopicDeleteError(false);
+    try {
+      await onDeleteTopic(selected.id);
+    } catch {
+      setTopicDeleteError(true);
+    } finally {
+      setTopicDeleting(false);
+    }
+  };
+  // OB-48/OB-81: a sent message's image, opened full size. The composer keeps its own
+  // lightbox for files that are still a draft. Opening one is a history entry, so Back
+  // closes the image before it leaves the chat.
+  // Sol's review of #499: the entry names the image, so Forward reopens it.
+  const {
+    shown: lightbox,
+    open: openLightbox,
+    close: closeLightbox,
+  } = useHistoryLightbox("message");
+  // OB-80 needs a stable opener for its cards.
+  const showAttachment = useCallback(
+    (attachment: Attachment) =>
+      openLightbox(attachment.id, {
+        src: attachmentUrl(attachment.id),
+        name:
+          attachment.name ??
+          (attachment.mediaType.startsWith("image/") ? "Image" : "Attachment"),
+      }),
+    [openLightbox],
+  );
+  // OB-80: a stable embeds object, so a card does not refetch on every chat re-render while
+  // a run streams.
+  const xPostEmbeds = useMemo(
+    () =>
+      xPosts === undefined
+        ? undefined
+        : { ...xPosts, onOpenImage: showAttachment },
+    [xPosts, showAttachment],
+  );
+  const restartNow = async () => {
+    if (!selected || !onRestart) return;
+    setRestart({ state: "busy" });
+    try {
+      const r = await onRestart(selected.id);
+      setRestart({ state: "done", stopped: r.stopped });
+    } catch {
+      setRestart({ state: "failed" });
+    }
+  };
+  // A running turn would be lost, so that one restart asks first.
+  const askRestart = () => {
+    if (running) setRestart({ state: "confirm" });
+    else void restartNow();
+  };
+  // OB-32: `/new` and `/restart` in the box act here; they are never sent to the bot, even
+  // where they have nothing to do (a new chat has no session to restart yet) (Sol, #426).
+  const send = async (
+    text: string,
+    attachmentIds?: readonly Attachment["id"][],
+    clientMessageId?: string,
+  ) => {
+    const command = text.trim().toLowerCase();
+    if (command === "/new") {
+      // OB-61: a one-off chat is a topic now, so `/new` opens its form (title and expiry).
+      if (onNewTopic && bot) onNewTopic();
+      return;
+    }
+    if (command === "/restart") {
+      if (selected && onRestart) askRestart();
+      else setRestart({ state: "fresh" });
+      return;
+    }
+    await onSend(text, attachmentIds, clientMessageId);
+  };
+  // BUG-02: a missing model is said up front rather than after a send that fails the run.
+  // DF-57: a bot on a harness brain has something to think with. OB-89: one with no brain of
+  // its own has nothing, whatever other bots use; there is no Hub default to borrow.
+  const missingModel =
+    bot !== undefined &&
+    bot.model === undefined &&
+    bot.modelPresetId === undefined &&
+    (bot.brain === undefined || bot.brain.kind === "api");
+  const headerFor = bot ?? headerBot;
+  const modelMeta =
+    brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
+  // A card that just started waiting is the thing the user must see (U-14).
+  const asking =
+    approvals.filter((a) => a.status === "pending").length +
+    secretRequests.filter((r) => r.status === "pending").length +
+    // U-34 review #2: an expired hold is not an open ask any more, even before the Hub
+    // sends its resolve event.
+    quarantines.filter((q) => isPending(q, now)).length +
+    projectOffers.filter((o) => o.status === "pending").length;
+
+  // Start at the newest message, and follow new ones when the count grows or the bubble appears.
+  const counted = useRef(0);
+  useEffect(() => {
+    if (shown.length === counted.current && !bubble && asking === 0) return;
+    counted.current = shown.length;
+    const el = scroller.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [shown.length, bubble, asking]);
+
+  return (
+    <>
+      {selected || starting || headerBot ? (
+        <header className="flex items-center gap-2 border-b border-border bg-surface px-3 py-2">
+          {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
+              own "All bots" button goes back to the bot list; two "Chats" buttons crowded
+              the bot name and the brain line. Without a drawer (a bare ChatView), keep the
+              old back button so a phone still has a way out. */}
+          {onOpenChats ? (
+            <button
+              type="button"
+              onClick={onOpenChats}
+              aria-label="Chats"
+              title="This bot's main chat and topical chats"
+              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+            >
+              Chats
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to conversations"
+              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+            >
+              ← Chats
+            </button>
+          )}
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-base font-semibold" dir="auto">
+              {/* OB-57: who you are talking to; the conversation's title is in the list. */}
+              {headerFor?.name ??
+                (selected
+                  ? selected.title || "Untitled conversation"
+                  : (starting ?? headerBot)?.name)}
+            </h1>
+            {/* OB-57: the visible line is the bot; a screen reader still hears which chat. */}
+            <p data-testid="chat-conversation" className="sr-only">
+              {selected
+                ? selected.title || "Untitled conversation"
+                : "New chat"}
+            </p>
+            {modelMeta !== "" ? (
+              <p
+                data-testid="chat-model-meta"
+                // OB-70: one Chats button and a menu leave room for the whole brain line,
+                // including on a phone and in a topical chat's five-button header.
+                className="line-clamp-2 break-words text-xs text-muted"
+              >
+                {modelMeta}
+              </p>
+            ) : null}
+          </div>
+          {headerFor && (widget || bot) ? (
+            <div className="flex shrink-0 gap-1">
+              {bot && onNewTopic ? (
+                <HeaderButton
+                  label="New topical chat"
+                  title={`Start a one-off chat with ${bot.name}`}
+                  onClick={onNewTopic}
+                  icon={<path d="M8 3v10M3 8h10" />}
+                />
+              ) : null}
+              {selected && bot && onRestart ? (
+                <HeaderButton
+                  label="Restart"
+                  title={`Restart ${bot.name}: it picks up its current tools and skills on your next message`}
+                  disabled={restart?.state === "busy"}
+                  onClick={askRestart}
+                  icon={
+                    <>
+                      <path d="M13 8a5 5 0 1 1-1.5-3.5" />
+                      <path d="M12 2v3h-3" />
+                    </>
+                  }
+                />
+              ) : null}
+              {widget && headerFor ? (
+                <HeaderButton
+                  label="Add to home screen"
+                  title={`Pin ${headerFor.name} to your home screen`}
+                  onClick={() => void pinWidget(headerFor.id)}
+                  icon={
+                    <>
+                      <path d="M2.5 7.5 8 2.5l5.5 5v6h-11z" />
+                      <path d="M6 13.5V9.5h4v4" />
+                    </>
+                  }
+                />
+              ) : null}
+              {selected && bot && canChangeBrain ? (
+                <div ref={brainRef} className="relative">
+                  <HeaderButton
+                    label="Brain"
+                    title={`Change ${bot.name}'s brain — now ${brainSummary(bot)}`}
+                    onClick={openBrain}
+                    icon={
+                      <>
+                        <path d="M5 3.5a2.5 2.5 0 0 0-2.5 2.5v1A2.5 2.5 0 0 0 5 9.5" />
+                        <path d="M11 3.5A2.5 2.5 0 0 1 13.5 6v1A2.5 2.5 0 0 1 11 9.5" />
+                        <path d="M5 9.5v3a2.5 2.5 0 0 0 2.5 2.5H11V13H7.5" />
+                        <path d="M8 9.5V13" />
+                      </>
+                    }
+                  />
+                  {brainOpen && brainClient ? (
+                    <div
+                      role="dialog"
+                      aria-label={`Change ${bot.name}'s brain`}
+                      className="absolute right-0 top-full z-20 mt-1 flex w-[min(22rem,calc(100vw-1.5rem))] flex-col gap-3 rounded-card border border-border bg-surface p-3 shadow-lg"
+                    >
+                      <BrainPicker
+                        client={brainClient}
+                        value={brainDraft}
+                        onChange={setBrainDraft}
+                        explicitReasoning
+                      />
+                      {brainSave === "failed" ? (
+                        <p role="alert" className="text-sm text-danger">
+                          Couldn't change the brain. Try again.
+                        </p>
+                      ) : null}
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setBrainOpen(false)}
+                          className="min-h-11 rounded-card border border-border px-3 text-sm"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={brainSave === "busy"}
+                          onClick={() => void saveBrain()}
+                          className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-60"
+                        >
+                          {brainSave === "busy" ? "Saving…" : "Save"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {selected && (canEditTopic || canDeleteTopic) ? (
+                <div ref={moreRef} className="relative">
+                  <HeaderButton
+                    label="More"
+                    title="More actions for this chat"
+                    onClick={() => (moreOpen ? closeMore() : openMore())}
+                    expanded={moreOpen}
+                    hasPopup
+                    buttonRef={moreButton}
+                    icon={
+                      <>
+                        <circle cx="3" cy="8" r="1.1" fill="currentColor" />
+                        <circle cx="8" cy="8" r="1.1" fill="currentColor" />
+                        <circle cx="13" cy="8" r="1.1" fill="currentColor" />
+                      </>
+                    }
+                  />
+                  {moreOpen ? (
+                    <div
+                      ref={moreMenu}
+                      role="menu"
+                      aria-label="More actions"
+                      onKeyDown={menuKeys}
+                      className="absolute right-0 top-full z-20 mt-1 flex w-48 flex-col gap-0.5 rounded-card border border-border bg-surface p-1 shadow-lg"
+                    >
+                      {canEditTopic ? (
+                        <MenuItem
+                          onClick={() => {
+                            closeMore();
+                            openTopicEdit();
+                          }}
+                          icon={<path d="M10.5 2.5l3 3-8 8H2.5v-3z" />}
+                        >
+                          Edit topic
+                        </MenuItem>
+                      ) : null}
+                      {canDeleteTopic ? (
+                        <MenuItem
+                          danger
+                          disabled={topicDeleting}
+                          onClick={() => {
+                            closeMore();
+                            void deleteTopic();
+                          }}
+                          icon={
+                            <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 8.5h6.6l.7-8.5" />
+                          }
+                        >
+                          Delete chat
+                        </MenuItem>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </header>
+      ) : null}
+      {/* OB-61: the open topic's title and expiry, edited where the chat is. */}
+      {selected && topicEdit ? (
+        <form
+          aria-label={`Edit ${topicTitle(selected)}`}
+          onSubmit={saveTopic}
+          className="flex flex-col gap-2 border-b border-border bg-surface p-3"
+        >
+          <label className="flex flex-col gap-1 text-xs text-muted">
+            Title
+            <input
+              value={topicTitleDraft}
+              maxLength={200}
+              onChange={(e) => setTopicTitleDraft(e.target.value)}
+              className="min-h-11 rounded-card border border-border bg-bg px-2 text-sm text-fg"
+            />
+          </label>
+          <ExpirySelect value={topicDaysDraft} onChange={setTopicDaysDraft} />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setTopicEdit(false)}
+              className="min-h-11 rounded-card px-3 text-sm text-muted hover:bg-surface-2"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={topicBusy}
+              className="min-h-11 rounded-card bg-accent px-3 text-sm text-accent-fg disabled:opacity-50"
+            >
+              {topicBusy ? "Saving…" : "Save"}
+            </button>
+          </div>
+          {topicError ? (
+            <p role="alert" className="text-xs text-danger">
+              Couldn't save the chat. Try again.
+            </p>
+          ) : null}
+        </form>
+      ) : null}
+      {topicDeleteError ? (
+        <p
+          role="alert"
+          className="border-b border-border px-3 py-2 text-sm text-danger"
+        >
+          Couldn't delete the chat. Try again.
+        </p>
+      ) : null}
+      {widgetNote ? (
+        <p
+          role="status"
+          className="border-b border-border bg-surface-2 px-3 py-2 text-sm"
+        >
+          {widgetNote}
+        </p>
+      ) : null}
+      {restart && bot ? (
+        <RestartNote
+          state={restart}
+          botName={bot.name}
+          onConfirm={() => void restartNow()}
+          onDismiss={() => setRestart(undefined)}
+        />
+      ) : null}
+
+      {(starting ?? headerBot)?.visibility === "shared" ? (
+        <p className="border-b border-border px-4 py-2 text-xs text-muted">
+          This bot uses its owner's provider and model; the owner pays. Your
+          conversation is separate.
+          {(starting ?? headerBot)?.ownerReadSince !== undefined
+            ? " The owner can read new messages in chats started since reading was enabled."
+            : " Members' chats are private in the app."}
+          {(starting ?? headerBot)?.sharedMemory
+            ? " This bot shares memory between everyone using it."
+            : " Your memory stays private."}
+        </p>
+      ) : null}
+      <div ref={scroller} className="flex-1 overflow-y-auto p-4">
+        {!selected && starting ? (
+          <p className="text-muted wrap-anywhere" dir="auto">
+            No messages with {starting.name} yet. Send one below to start.
+          </p>
+        ) : !selected ? (
+          <p className="m-auto max-w-sm text-center text-muted">
+            Choose a conversation to read it.
+          </p>
+        ) : shown.length === 0 &&
+          !bubble &&
+          asking === 0 &&
+          failedRuns.length === 0 ? (
+          <p className="text-muted">No messages yet. Send one below.</p>
+        ) : (
+          <ul aria-label="Messages" className="flex flex-col gap-3">
+            {shown.map((message, i) => {
+              if (message.boundary)
+                return (
+                  <ContextDivider
+                    key={message.id}
+                    boundary={message.boundary}
+                    at={message.createdAt}
+                  />
+                );
+              return [
+                <MessageRow
+                  key={message.id}
+                  message={message}
+                  last={i === lastReply && !bubble}
+                  live={live}
+                  bot={bot}
+                  userAvatar={userAvatar}
+                  devices={devices}
+                  stepsByRun={stepsByRun}
+                  voiceTts={voice?.tts === true}
+                  xPosts={xPostEmbeds}
+                  doneAnimationRunId={doneAnimationRunId}
+                  onDone={onDoneAnimationComplete}
+                  onOpenTrace={onOpenTrace}
+                  showAttachment={showAttachment}
+                />,
+                ...failuresAt(message.id),
+              ];
+            })}
+            {failuresAt(undefined)}
+            {bubble && activeRun ? (
+              // U-12: the bot is at work, so its avatar is in the run's state.
+              <li className="flex items-center gap-2">
+                {bot ? (
+                  <BotAvatar
+                    avatar={bot.avatar}
+                    state={live}
+                    {...(doneAnimationRunId
+                      ? {
+                          doneRunId: doneAnimationRunId,
+                          onDone: onDoneAnimationComplete,
+                        }
+                      : {})}
+                  />
+                ) : null}
+                <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
+              </li>
+            ) : null}
+            {/* The cards that ask in the flow (U-14, RD-01, RA-25, U-33, U-34, U-36),
+                oldest first, after the messages and the thought bubble. */}
+            <FlowCards
+              approvals={approvals}
+              onApproval={onApproval}
+              busyApprovalId={busyApprovalId}
+              approvalError={approvalError}
+              devices={devices}
+              browserHelps={browserHelps}
+              onTakeOver={onTakeOver}
+              busyBrowserHelpId={busyBrowserHelpId}
+              browserHelpError={browserHelpError}
+              desktopHelps={desktopHelps}
+              onDesktopOpen={onDesktopOpen}
+              onDesktopDone={onDesktopDone}
+              openedDesktopHelpId={openedDesktopHelpId}
+              busyDesktopHelpId={busyDesktopHelpId}
+              desktopHelpError={desktopHelpError}
+              bots={bots}
+              now={now}
+              screenSessions={screenSessions}
+              onEndScreenSession={onEndScreenSession}
+              busyScreenSessionKey={busyScreenSessionKey}
+              screenSessionError={screenSessionError}
+              secretRequests={flowSecretRequests}
+              onSecretSubmit={onSecretSubmit}
+              onSecretCancel={onSecretCancel}
+              busySecretId={busySecretId}
+              secretError={secretError}
+              quarantines={quarantines}
+              onQuarantineKeep={onQuarantineKeep}
+              onQuarantineDiscard={onQuarantineDiscard}
+              busyQuarantineId={busyQuarantineId}
+              quarantineError={quarantineError}
+              projectOffers={projectOffers}
+              onStartProject={onStartProject}
+              onCancelProject={onCancelProject}
+              busyProjectOfferId={busyProjectOfferId}
+              projectOfferError={projectOfferError}
+              onOpenProject={onOpenProject}
+              projectDevices={projectDevices}
+              onPickProjectDevice={onPickProjectDevice}
+            />
+          </ul>
+        )}
+      </div>
+
+      {missingModel ? (
+        // BUG-02: hide the composer so a send can't vanish into a failed run, and say
+        // what to do about it. The Hub refuses the run anyway; this is the visible half.
+        <p
+          role="status"
+          className="border-t border-border bg-surface px-3 py-3 text-sm text-muted"
+        >
+          This bot has no model yet.{" "}
+          {onOpenSettings ? (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="min-h-11 text-accent underline"
+            >
+              Pick one in Settings
+            </button>
+          ) : (
+            "Pick one in Settings."
+          )}
+        </p>
+      ) : (
+        <Composer
+          voice={voice}
+          enabled={selected !== undefined || starting !== undefined}
+          onSend={send}
+          upload={upload}
+          initial={initialComposer}
+          devices={devices}
+          onTyping={onTyping}
+          share={share}
+          onShareApplied={onShareApplied}
+          steering={running}
+          steerTo={bot?.name}
+        />
+      )}
+      {trace && onOpenTrace ? (
+        <TracePanel
+          trace={trace}
+          devices={devices}
+          approvals={approvals.filter((a) => a.runId === trace.runId)}
+          onClose={() => onOpenTrace(undefined)}
+          onStop={onStopRun}
+          stopping={stoppingRunId === trace.runId}
+          stopError={stopError}
+        />
+      ) : null}
+      {lightbox ? (
+        <ImageLightbox
+          src={lightbox.src}
+          name={lightbox.name}
+          onClose={closeLightbox}
+        />
+      ) : null}
+    </>
+  );
+}

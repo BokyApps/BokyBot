@@ -1,0 +1,467 @@
+/**
+ * The chat view (U-03), extracted from `ChatView.tsx` (RF-16): the two desktop columns —
+ * the bot list beside the open conversation. `src/ChatView.tsx` is the thin shell that
+ * re-exports this and the helpers the tests and `App.tsx` import.
+ */
+
+import type { Bot, Conversation } from "@bokybot/protocol";
+import { useEffect, useId, useState } from "react";
+import { BotChats, BotChatsRail } from "../bots/BotChats.tsx";
+import {
+  BOTS_WIDTH_KEY,
+  ColumnResizeHandle,
+  type ColumnSize,
+  columnStyle,
+  useColumnWidth,
+  useIsDesktop,
+} from "../shared/ResizableColumn.tsx";
+import { useNav } from "../shell/nav-history.ts";
+import { avatarState } from "./activity.ts";
+import { BotList } from "./BotList.tsx";
+import { ConversationPane } from "./ConversationPane.tsx";
+import type { ChatViewProps } from "./types.ts";
+
+/** OB-71: the two desktop columns' widths. `min` is the rail's threshold and `rail` its width. */
+export const BOTS_COLUMN: ColumnSize = {
+  default: 320,
+  min: 200,
+  max: 360,
+  rail: 64,
+  step: 20,
+};
+export function ChatView({
+  providers,
+  onCreateTopic,
+  onUpdateTopic,
+  onDeleteTopic,
+  onRestart,
+  onChangeBrain,
+  brainClient,
+  me,
+  voice,
+  conversations,
+  selected,
+  messages,
+  onSelect,
+  onSend,
+  upload,
+  initialComposer,
+  initialChatsOpen,
+  initialTopicForm,
+  initialMoreOpen,
+  initialBotsWidth,
+  onReorderBots,
+  reorderHoldMs,
+  xPosts,
+  note,
+  activeRun,
+  failedRuns = [],
+  lastRun,
+  approvals = [],
+  onApproval,
+  busyApprovalId,
+  approvalError,
+  browserHelps = [],
+  onTakeOver,
+  busyBrowserHelpId,
+  browserHelpError,
+  desktopHelps = [],
+  onDesktopOpen,
+  onDesktopDone,
+  openedDesktopHelpId,
+  busyDesktopHelpId,
+  desktopHelpError,
+  screenSessions = [],
+  onEndScreenSession,
+  busyScreenSessionKey,
+  screenSessionError,
+  secretRequests = [],
+  onSecretSubmit,
+  onSecretCancel,
+  busySecretId,
+  secretError,
+  quarantines = [],
+  onQuarantineKeep,
+  onQuarantineDiscard,
+  busyQuarantineId,
+  quarantineError,
+  projectOffers = [],
+  onStartProject,
+  onCancelProject,
+  busyProjectOfferId,
+  projectOfferError,
+  onOpenProject,
+  projectDevices = [],
+  onPickProjectDevice,
+  devices = [],
+  stepsByRun = {},
+  trace,
+  onOpenTrace,
+  onStopRun,
+  stoppingRunId,
+  stopError,
+  onOpenSettings,
+  bots = [],
+  activeBotId,
+  onSelectBot,
+  starting,
+  activity = {},
+  doneAnimationRunId,
+  onDoneAnimationComplete,
+  unread = {},
+  clock,
+  userAvatar,
+  pane,
+  onClosePane,
+  share,
+  onShareApplied,
+  barFooter,
+}: ChatViewProps) {
+  // Read once per render, so a parent that doesn't re-render can't freeze the card's expiry.
+  const now = clock?.() ?? Date.now();
+  // OB-67: the header names the provider a brain runs on. A static render passes the list
+  // (effects never run there); otherwise one `provider.list` read fills it in, once for the
+  // whole chat screen rather than on every conversation switch.
+  const [sourceProviders, setSourceProviders] = useState(providers);
+  useEffect(() => {
+    setSourceProviders(providers);
+    // A static render, or a small test client: no provider list is needed for the line to
+    // show its model, so a missing reader is not an error.
+    const read = brainClient?.providerList;
+    if (providers !== undefined || typeof read !== "function") return;
+    let alive = true;
+    void read
+      .call(brainClient)
+      .then((r) => {
+        if (alive) setSourceProviders(r.providers);
+      })
+      .catch(() => {
+        // The brain line keeps its model; no source is better than a wrong one.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [brainClient, providers]);
+  // A new chat with a bot is as open as a conversation: on mobile the pane replaces the
+  // list, or switching to a bot with no history would drop the user back on the list.
+  const draft = selected ? undefined : starting;
+  const open =
+    pane !== undefined || selected !== undefined || draft !== undefined;
+  // Typing to a bot is what "listening" means (U-12), so the composer reports it.
+  const [typing, setTyping] = useState(false);
+  // OB-71: both desktop columns remember their width per browser. The chats column's rail
+  // is its collapsed state, so OB-61's toggle and the drag handle agree by construction.
+  const botsColumn = useColumnWidth(BOTS_WIDTH_KEY, BOTS_COLUMN, {
+    initialWidth: initialBotsWidth,
+  });
+  // Sol's review of #484: the bot rail is a desktop width; a phone always gets the full list.
+  const desktop = useIsDesktop();
+  const botsRail = desktop && botsColumn.rail;
+  // OB-71: the column's id lets its separator name what it resizes (`aria-controls`).
+  const botsBarId = useId();
+  // OB-86: on a phone the header's Chats button shows the bot list over the chat, with the
+  // open bot's chats under its row. OB-81: opening it pushes a history entry, so Back
+  // closes it before it leaves the chat.
+  const nav = useNav();
+  const [drawerOpen, setDrawerOpen] = useState(initialChatsOpen ?? false);
+  const chatsOpen = nav ? nav.state.overlay === "chats" : drawerOpen;
+  const openChats = () => {
+    if (nav) nav.push({ overlay: "chats" });
+    else setDrawerOpen(true);
+  };
+  const closeChats = () => {
+    if (nav) nav.closeOverlay();
+    else setDrawerOpen(false);
+  };
+  // A chat pick closes the drawer; through the nav it replaces the drawer's entry, so Back
+  // lands on the list and does not reopen the drawer.
+  const settleDrawer = () => {
+    if (!nav) setDrawerOpen(false);
+  };
+  const [creating, setCreating] = useState(initialTopicForm ?? false);
+  const chatBot = bots?.find((b) => b.id === activeBotId);
+  const botChats = chatBot
+    ? conversations.filter((c) => c.botId === chatBot.id)
+    : [];
+  const mainChat = botChats.find(
+    (c) => c.kind === "main" && c.archivedAt === undefined,
+  );
+  const mainSelected =
+    (selected === undefined && starting !== undefined) ||
+    (mainChat !== undefined && selected?.id === mainChat.id);
+  const topics = botChats
+    .filter((c) => c.kind !== "main" && c.archivedAt === undefined)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  // Keyed on the bot, not the conversation: a bot with no history has no conversation id,
+  // so keying on the id would light every history-less row up while composing a new chat.
+  const stateOf = (
+    botId: Bot["id"] | undefined,
+    id: Conversation["id"] | undefined,
+  ) =>
+    avatarState(
+      id === undefined ? undefined : activity[id],
+      typing && botId !== undefined && botId === activeBotId,
+    );
+  return (
+    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+      {/* On mobile the list is its own screen; on md+ it is a fixed side column. OB-44: it is
+          the app's only sidebar. The list scrolls inside it; the footer under the list stays
+          put. OB-71: its right edge is a drag handle; narrow enough and it is the avatar rail. */}
+      <aside
+        id={botsBarId}
+        style={columnStyle(botsColumn.width)}
+        className={`${open && !chatsOpen ? "hidden" : "flex"} relative min-h-0 flex-1 flex-col md:flex md:w-[var(--col-w)] md:flex-none md:border-r md:border-border md:bg-surface`}
+      >
+        <ColumnResizeHandle
+          label="Resize the bot list"
+          size={BOTS_COLUMN}
+          width={botsColumn.width}
+          controls={botsBarId}
+          onResize={botsColumn.setWidth}
+          onReset={botsColumn.reset}
+        />
+        {chatsOpen && open ? (
+          // OB-86: the phone's Chats screen is this list with the open bot's chats under
+          // it; the way back to the chat it came from.
+          <div className="flex shrink-0 items-center border-b border-border px-2 py-1 md:hidden">
+            <button
+              type="button"
+              aria-label="Back to chat"
+              onClick={() => {
+                setCreating(false);
+                closeChats();
+              }}
+              className="min-h-11 rounded-card px-2 text-sm text-accent"
+            >
+              ‹ Back to chat
+            </button>
+          </div>
+        ) : null}
+        {share !== undefined && !open ? (
+          // AA-02: nothing is applied until a chat is picked; the banner says why.
+          <p
+            role="status"
+            className="shrink-0 border-b border-border bg-surface-2 px-4 py-2 text-sm"
+          >
+            Pick a chat to share into
+          </p>
+        ) : null}
+        {note ? (
+          <p
+            className="shrink-0 border-b border-border px-4 py-2 text-sm text-muted"
+            role="status"
+          >
+            {note}
+          </p>
+        ) : null}
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {/* DF-20: one list for one data set, a row per bot. OB-66: no "Archived bots"
+              group — a deleted bot's chats are deleted with it. */}
+          <BotList
+            bots={bots}
+            conversations={conversations}
+            selectedId={selected?.id}
+            activeBotId={activeBotId}
+            onSelectBot={(id) => {
+              // OB-86: on the phone's Chats screen, the open bot's own row is its main
+              // chat; when that is already open, the row just goes back to it.
+              if (chatsOpen && id === activeBotId && mainSelected) {
+                closeChats();
+                return;
+              }
+              settleDrawer();
+              if (onSelectBot) onSelectBot(id);
+              else {
+                const newest = conversations.find((c) => c.botId === id);
+                if (newest) onSelect(newest.id);
+              }
+            }}
+            activity={activity}
+            doneAnimationRunId={doneAnimationRunId}
+            onDoneAnimationComplete={onDoneAnimationComplete}
+            unread={unread}
+            stateOf={stateOf}
+            rail={botsRail}
+            onExpand={botsColumn.reset}
+            onReorder={onReorderBots}
+            holdMs={reorderHoldMs}
+            mainSelected={mainSelected}
+            chats={
+              chatBot && (onCreateTopic || onUpdateTopic) ? (
+                botsRail ? (
+                  <BotChatsRail
+                    bot={chatBot}
+                    topics={topics}
+                    selectedId={selected?.id}
+                    onSelect={onSelect}
+                    onNewTopic={
+                      onCreateTopic
+                        ? () => {
+                            botsColumn.reset();
+                            setCreating(true);
+                          }
+                        : undefined
+                    }
+                    now={now}
+                  />
+                ) : (
+                  <BotChats
+                    bot={chatBot}
+                    topics={topics}
+                    selectedId={selected?.id}
+                    onSelect={(id) => {
+                      settleDrawer();
+                      onSelect(id);
+                    }}
+                    onCreate={async (input) => {
+                      if (!onCreateTopic) return;
+                      await onCreateTopic(chatBot.id, input);
+                      settleDrawer();
+                    }}
+                    onUpdate={async (id, input) => {
+                      if (!onUpdateTopic) return;
+                      await onUpdateTopic(id, input);
+                    }}
+                    {...(onDeleteTopic ? { onDelete: onDeleteTopic } : {})}
+                    creating={creating}
+                    onCreatingChange={setCreating}
+                    now={now}
+                  />
+                )
+              ) : undefined
+            }
+          />
+          {conversations.length === 0 ? (
+            <p className="px-4 py-6 text-sm text-muted">
+              No conversations yet. Chats you start appear here.
+            </p>
+          ) : null}
+        </div>
+        {barFooter ? (
+          <div
+            className={`shrink-0 border-t border-border ${
+              botsRail ? "p-1" : "p-2"
+            }`}
+          >
+            {barFooter(botsRail)}
+          </div>
+        ) : null}
+      </aside>
+
+      <section
+        className={`${open && !chatsOpen ? "flex" : "hidden"} min-h-0 min-w-0 flex-1 flex-col md:flex`}
+      >
+        {pane !== undefined ? (
+          <>
+            {onClosePane ? (
+              // A phone shows the list or the pane, never both: this is the way back, and it
+              // also clears the open chat, as tapping Chats in the old bar did.
+              <div className="flex shrink-0 items-center border-b border-border bg-surface px-2 py-1 md:hidden">
+                <button
+                  type="button"
+                  onClick={onClosePane}
+                  aria-label="Back to chats"
+                  className="min-h-11 rounded-card px-2 text-sm text-accent"
+                >
+                  ‹ Chats
+                </button>
+              </div>
+            ) : null}
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">{pane}</div>
+          </>
+        ) : (
+          <ConversationPane
+            voice={voice}
+            key={selected?.id ?? (draft ? `new:${draft.id}` : "none")}
+            selected={selected}
+            starting={draft}
+            headerBot={bots?.find((b) => b.id === activeBotId)}
+            messages={messages}
+            onBack={() => onSelect(undefined)}
+            onSend={onSend}
+            upload={upload}
+            initialComposer={initialComposer}
+            activeRun={activeRun}
+            failedRuns={failedRuns}
+            lastRun={lastRun}
+            approvals={approvals}
+            onApproval={onApproval}
+            busyApprovalId={busyApprovalId}
+            approvalError={approvalError}
+            browserHelps={browserHelps}
+            onTakeOver={onTakeOver}
+            busyBrowserHelpId={busyBrowserHelpId}
+            browserHelpError={browserHelpError}
+            desktopHelps={desktopHelps}
+            onDesktopOpen={onDesktopOpen}
+            onDesktopDone={onDesktopDone}
+            openedDesktopHelpId={openedDesktopHelpId}
+            busyDesktopHelpId={busyDesktopHelpId}
+            desktopHelpError={desktopHelpError}
+            screenSessions={screenSessions}
+            onEndScreenSession={onEndScreenSession}
+            busyScreenSessionKey={busyScreenSessionKey}
+            screenSessionError={screenSessionError}
+            secretRequests={secretRequests}
+            onSecretSubmit={onSecretSubmit}
+            onSecretCancel={onSecretCancel}
+            busySecretId={busySecretId}
+            secretError={secretError}
+            quarantines={quarantines}
+            onQuarantineKeep={onQuarantineKeep}
+            onQuarantineDiscard={onQuarantineDiscard}
+            busyQuarantineId={busyQuarantineId}
+            quarantineError={quarantineError}
+            projectOffers={projectOffers}
+            onStartProject={onStartProject}
+            onCancelProject={onCancelProject}
+            busyProjectOfferId={busyProjectOfferId}
+            projectOfferError={projectOfferError}
+            onOpenProject={onOpenProject}
+            projectDevices={projectDevices}
+            onPickProjectDevice={onPickProjectDevice}
+            devices={devices}
+            stepsByRun={stepsByRun}
+            trace={trace}
+            onOpenTrace={onOpenTrace}
+            onStopRun={onStopRun}
+            stoppingRunId={stoppingRunId}
+            stopError={stopError}
+            onOpenSettings={onOpenSettings}
+            bots={bots}
+            doneAnimationRunId={doneAnimationRunId}
+            onDoneAnimationComplete={onDoneAnimationComplete}
+            live={stateOf(activeBotId, selected?.id)}
+            userAvatar={userAvatar}
+            now={now}
+            onTyping={setTyping}
+            providers={sourceProviders}
+            onNewTopic={
+              onCreateTopic
+                ? () => {
+                    // OB-86: the form opens under the bot's row: on a phone that is the
+                    // Chats screen; on a desktop the list is already there, widened from
+                    // its rail if it was one.
+                    if (!desktop) openChats();
+                    else if (botsRail) botsColumn.reset();
+                    setCreating(true);
+                  }
+                : undefined
+            }
+            onOpenChats={chatBot ? openChats : undefined}
+            initialMoreOpen={initialMoreOpen}
+            onUpdateTopic={onUpdateTopic}
+            onDeleteTopic={onDeleteTopic}
+            onRestart={onRestart}
+            share={share}
+            onShareApplied={onShareApplied}
+            onChangeBrain={onChangeBrain}
+            brainClient={brainClient}
+            me={me}
+            xPosts={xPosts}
+          />
+        )}
+      </section>
+    </div>
+  );
+}

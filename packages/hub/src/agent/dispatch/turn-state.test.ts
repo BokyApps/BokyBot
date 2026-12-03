@@ -1,0 +1,139 @@
+import { describe, expect, test } from "bun:test";
+import type { TrustSource } from "@bokybot/protocol";
+import { type TurnProvenance, TurnState } from "./turn-state.ts";
+
+const PROVENANCE: TurnProvenance = {
+  trigger: "user",
+  unattended: false,
+  emailRun: false,
+  fromRoutine: false,
+  delegated: false,
+  fromHandoff: false,
+  cardRun: false,
+};
+
+function fresh(init: Partial<ConstructorParameters<typeof TurnState>[0]> = {}) {
+  const written: TrustSource[][] = [];
+  const state = new TurnState({
+    provenance: PROVENANCE,
+    onTaint: (sources) => written.push([...sources]),
+    ...init,
+  });
+  return { state, written };
+}
+
+describe("TurnState taint (INV-10, OB-68)", () => {
+  test("taint is sticky: a copy of the sources can't change it, and nothing on the object clears it", () => {
+    const { state } = fresh();
+    state.markTainted(["web"]);
+    const copy = state.taintSources;
+    copy.length = 0;
+    copy.push("file");
+    expect(state.taintSources).toEqual(["web"]);
+    expect(state.tainted).toBe(true);
+    // No method takes a source away: the only writers add.
+    const writers = Object.getOwnPropertyNames(TurnState.prototype).filter(
+      (name) => /taint/i.test(name),
+    );
+    expect(writers.sort()).toEqual([
+      "markOutsideTaint",
+      "markTainted",
+      "outsideTaint",
+      "taintSources",
+      "tainted",
+    ]);
+  });
+
+  test("each new source is written once, with every source so far; a repeat or an empty mark writes nothing", () => {
+    const { state, written } = fresh();
+    expect(state.markTainted([])).toBe(false);
+    expect(state.markTainted(["web"])).toBe(true);
+    expect(state.markTainted(["web"])).toBe(false);
+    expect(state.markTainted(["web", "shell"])).toBe(true);
+    expect(written).toEqual([["web"], ["web", "shell"]]);
+  });
+
+  test("a config-only read taints without marking outside; the first other mark is outside, for good", () => {
+    const { state } = fresh();
+    state.markTainted(["user"], { fromConfig: true });
+    expect(state.tainted).toBe(true);
+    expect(state.outsideTaint).toBe(false);
+    // A repeat of a known source from outside still counts as outside.
+    state.markTainted(["user"]);
+    expect(state.outsideTaint).toBe(true);
+    state.markTainted(["skill"], { fromConfig: true });
+    expect(state.outsideTaint).toBe(true);
+  });
+
+  test("an empty mark is not outside taint", () => {
+    const { state } = fresh();
+    state.markTainted([]);
+    expect(state.outsideTaint).toBe(false);
+    expect(state.tainted).toBe(false);
+  });
+
+  test("taint carried in from the run record counts as outside, since its origin is unknown (fail closed)", () => {
+    const { state, written } = fresh({ taintSources: ["model"] });
+    expect(state.tainted).toBe(true);
+    expect(state.outsideTaint).toBe(true);
+    expect(written).toEqual([]);
+  });
+
+  test("markOutsideTaint sticks without adding a source", () => {
+    const { state } = fresh();
+    state.markOutsideTaint();
+    expect(state.outsideTaint).toBe(true);
+    expect(state.tainted).toBe(false);
+  });
+});
+
+describe("TurnState counters and provenance", () => {
+  test("step indexes are one sequence for the run, and turns count on from a resumed card run's", () => {
+    const { state } = fresh({ turnsUsed: 3 });
+    expect([state.nextStepIndex(), state.nextStepIndex()]).toEqual([0, 1]);
+    expect(state.turnsUsed).toBe(3);
+    expect(state.countTurn()).toBe(4);
+    expect(state.turnsUsed).toBe(4);
+  });
+
+  test("the run's one handoff can be claimed once only", () => {
+    const { state } = fresh();
+    expect(state.handoffStarted).toBe(false);
+    expect(state.startHandoff()).toBe(true);
+    expect(state.startHandoff()).toBe(false);
+    expect(state.handoffStarted).toBe(true);
+  });
+
+  test("subagents count up for the run; running delegations go back down but never below zero", () => {
+    const { state } = fresh();
+    state.startSubagent();
+    state.beginDelegation();
+    state.beginDelegation();
+    state.endDelegation();
+    expect(state.subagentsStarted).toBe(1);
+    expect(state.delegating).toBe(1);
+    state.endDelegation();
+    state.endDelegation();
+    expect(state.delegating).toBe(0);
+  });
+
+  test("decisions are tallied, and the tally handed out is a copy", () => {
+    const { state } = fresh();
+    state.recordDecision("denied");
+    state.recordDecision("grant_allowed");
+    state.recordDecision("denied");
+    const tally = state.decisions as Record<string, number>;
+    tally.denied = 0;
+    expect(state.decisions).toMatchObject({ denied: 2, grant_allowed: 1 });
+  });
+
+  test("provenance is fixed at the start: neither the caller's object nor the state's own can change it", () => {
+    const provenance = { ...PROVENANCE };
+    const { state } = fresh({ provenance });
+    provenance.unattended = true;
+    expect(state.provenance.unattended).toBe(false);
+    expect(() => {
+      (state.provenance as { unattended: boolean }).unattended = true;
+    }).toThrow();
+  });
+});

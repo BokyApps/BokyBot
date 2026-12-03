@@ -1,0 +1,29 @@
+# Advisories the local gate's osv-scanner step accepts, each with a reason and an expiry.
+# Every entry has a matching row in docs/security/decisions.md. When `ignoreUntil` passes,
+# the gate fails again by itself.
+
+# glob 13.0.6 and minimatch 10.2.6 reach the lockfile only through @capacitor/cli
+# (-> rimraf 6 -> glob 13 -> minimatch 10), a dev dependency of the frozen apps/mobile client
+# (RF-06). Nothing shipped (the Hub image, the node binary, the UI bundle) contains them, and
+# the fixed versions are major bumps rimraf 6 doesn't accept. apps/mobile retires with AA-08
+# (target 2026-12-06), which removes them.
+[[IgnoredVulns]]
+id = "GHSA-3g3m-2fjr-6pw4"
+ignoreUntil = 2026-12-13T00:00:00Z
+reason = "glob 13 only via @capacitor/cli in the frozen apps/mobile dev tooling; not shipped; goes with AA-08"
+
+[[IgnoredVulns]]
+id = "GHSA-g3hv-75wg-m249"
+ignoreUntil = 2026-12-13T00:00:00Z
+reason = "minimatch 10 only via @capacitor/cli in the frozen apps/mobile dev tooling; not shipped; goes with AA-08"
+
+# D-31 (2026-12-03): two newer advisories on the same two packages, reached the same way.
+[[IgnoredVulns]]
+id = "GHSA-qxr8-q827-836c"
+ignoreUntil = 2026-12-13T00:00:00Z
+reason = "glob 13 only via @capacitor/cli in the frozen apps/mobile dev tooling; not shipped; goes with AA-08"
+
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+ignoreUntil = 2026-12-13T00:00:00Z
+reason = "minimatch 10 only via @capacitor/cli in the frozen apps/mobile dev tooling; not shipped; goes with AA-08"

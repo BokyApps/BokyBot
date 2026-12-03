@@ -1,0 +1,25 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "NanoGPT transcription",
+  "service": "nanogpt",
+  "slot": "stt",
+  "hosts": ["nano-gpt.com"],
+  "auth": { "kind": "bearer" },
+  "models": {
+    "default": "Whisper-Large-V3",
+    "static": ["Whisper-Large-V3", "gpt-4o-mini-transcribe"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/audio/transcriptions",
+    "encoding": "multipart",
+    "body": {
+      "model": "{{model}}",
+      "file": "{{audio}}"
+    }
+  },
+  "response": {
+    "text": "$.text",
+    "error": "$.error.message"
+  }
+}

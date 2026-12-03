@@ -1,0 +1,102 @@
+/*
+ * @bokybot/client: the Hub client SDK shared by the web, desktop and mobile apps.
+ *
+ *   import { HubClient } from "@bokybot/client";
+ *   import { HubProvider, useMessages } from "@bokybot/client/react";
+ *
+ * This entry has no React in it. Everything it returns from the Hub is untrusted text.
+ */
+export { needsUserConfirmation } from "./approval-confirm.ts";
+export {
+  attachmentPath,
+  attachmentUrl,
+  UploadError,
+  type UploadFileOptions,
+  uploadFile,
+} from "./attachments.ts";
+export type { HubCache, IdbCacheOptions } from "./cache.ts";
+export {
+  CACHE_SCHEMA_VERSION,
+  createIdbCache,
+  noopCache,
+  parseSnapshot,
+} from "./cache.ts";
+export type {
+  ChatSendInput,
+  ChatSendResult,
+  ConnectionError,
+  ConnectionInfo,
+  ConnectionState,
+  HubClientOptions,
+  ReconnectOptions,
+} from "./client.ts";
+export { backoffDelay, HubClient, newClientMessageId } from "./client.ts";
+export {
+  DesktopOpenError,
+  type OpenDesktopOptions,
+  openDesktop,
+} from "./desktop.ts";
+export type { ClientErrorKind } from "./errors.ts";
+export {
+  ClientError,
+  ErrorCode,
+  HubUrlError,
+  isTransient,
+  RpcError,
+} from "./errors.ts";
+export type { HubKeyCheck, HubKeyStore } from "./hub-key.ts";
+export {
+  checkHubKey,
+  defaultHubKeyStore,
+  HUB_KEY_PINNING_ENFORCED,
+  hubKeyStoreKey,
+} from "./hub-key.ts";
+export type {
+  ConversationMessages,
+  HubState,
+  HubStore,
+  PersistedSnapshot,
+  ProjectUpdateEntry,
+  ScreenSessionGrant,
+} from "./store.ts";
+export {
+  applyEvents,
+  createStore,
+  fromSnapshot,
+  initialState,
+  MAX_TOMBSTONES,
+  NO_BROWSER_HELPS,
+  reduce,
+  selectActiveRun,
+  selectConversation,
+  selectConversationApprovals,
+  selectConversationBrowserHelps,
+  selectConversationProjectProposals,
+  selectConversationQuarantines,
+  selectConversationScreenSessions,
+  selectConversationSecretRequests,
+  selectConversations,
+  selectDesktop,
+  selectDevice,
+  selectDevices,
+  selectMessages,
+  selectPendingApprovals,
+  selectProject,
+  selectProjectCards,
+  selectProjectNotes,
+  selectProjects,
+  selectProjectUpdates,
+  selectQuarantines,
+  selectRun,
+  selectRunApprovals,
+  selectTrace,
+  selectVaultItems,
+  selectWaitingApprovals,
+  selectWaitingBrowserHelps,
+  selectWaitingDesktopHelpIds,
+  selectWaitingDesktopHelps,
+  toSnapshot,
+} from "./store.ts";
+export { hubKey, isLoopbackHost, normalizeHubUrl } from "./url.ts";
+
+export const name = "@bokybot/client";

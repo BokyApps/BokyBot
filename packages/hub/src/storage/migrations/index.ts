@@ -1,0 +1,54 @@
+/**
+ * The Hub's ordered migration registry (RF-13).
+ *
+ * Where a migration lives:
+ *  - `legacy-v0-v99.ts` is **frozen**: migrations v1..v99, byte-for-byte as they shipped.
+ *    Never edit it. Every live Hub pins each migration's SQL checksum in
+ *    `schema_migrations` and refuses to start on a mismatch, so an edit breaks every
+ *    deployed database; `migrate.test.ts` pins a digest over the list to catch drift.
+ *  - From v100 on, every migration MUST live in its own file in this directory, named
+ *    `vNNN_<name>.ts` (version zero-padded to three digits, e.g. `v100_widgets.ts`),
+ *    exporting its single `Migration`, and be registered in `V100_PLUS_MIGRATIONS`
+ *    below, in order. `migrate.test.ts` checks the directory against the registry on
+ *    every run, so a missing file, a stray one, or a badly named one fails the build
+ *    rather than a Hub start.
+ *
+ * The runner's rules are unchanged: numbers are 1..N with no gaps, each migration runs in
+ * its own transaction, and a shipped migration is never edited — the next one fixes
+ * forward. See `legacy-v0-v99.ts`'s header and `migrate.ts` for the rest.
+ */
+
+import type { Migration } from "./legacy-v0-v99.ts";
+import { LEGACY_MIGRATIONS } from "./legacy-v0-v99.ts";
+import { v100HubConfigSettings } from "./v100_hub_config_settings.ts";
+import { v101ApprovalBrain } from "./v101_approval_brain.ts";
+import { v102DropDefaultBrain } from "./v102_drop_default_brain.ts";
+import { v103SecretDelivery } from "./v103_secret_delivery.ts";
+import { v104DropModelTrust } from "./v104_drop_model_trust.ts";
+import { v105WikiDeleteTool } from "./v105_wiki_delete_tool.ts";
+import { v106RuntimeAntigravity } from "./v106_runtime_antigravity.ts";
+import { v107VaultSudo } from "./v107_vault_sudo.ts";
+
+export type { Migration };
+export { LEGACY_MIGRATIONS };
+
+/**
+ * Migrations v100 and later, one per file (`vNNN_<name>.ts`), in order. To add one:
+ * create its file in this directory, then list it here.
+ */
+export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
+  v100HubConfigSettings,
+  v101ApprovalBrain,
+  v102DropDefaultBrain,
+  v103SecretDelivery,
+  v104DropModelTrust,
+  v105WikiDeleteTool,
+  v106RuntimeAntigravity,
+  v107VaultSudo,
+];
+
+/** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */
+export const MIGRATIONS: readonly Migration[] = [
+  ...LEGACY_MIGRATIONS,
+  ...V100_PLUS_MIGRATIONS,
+];

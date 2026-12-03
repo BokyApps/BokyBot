@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["bun"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "paths": {
+      // N-10 spike: satisfies `bun build --compile` for playwright-core's lazy
+      // BiDi requires (never executed by CDP flows). See packages/node/stubs.
+      "chromium-bidi/*": ["./packages/node/stubs/chromium-bidi/*"]
+    }
+  },
+  "include": ["packages", "apps", "tests", "scripts"],
+  "exclude": ["**/node_modules", "**/dist", "**/.proof"]
+}

@@ -1,0 +1,52 @@
+/**
+ * The chat view's public surface, re-exported from `chat/` (RF-16, RF-18).
+ *
+ * The implementation was decomposed into `packages/ui/src/chat/`: the pure helpers
+ * (`messages.ts`, `composer-helpers.ts`, `mentions.ts`, `activity.ts`, `brain-label.ts`),
+ * the columns (`BotList.tsx`, `ConversationPane.tsx` and its rows and cards), the
+ * `Composer`, and the view itself (`chat/ChatView.tsx`). It began life as the root
+ * `ChatView.tsx` shim; RF-18 moved it here as `chat/index.ts`, so it remains the single
+ * import path for `App.tsx`, the visual proof and the tests.
+ */
+
+export type { Activity } from "./activity.ts";
+export {
+  avatarState,
+  failedSinceSuccess,
+  previewText,
+  runErrorHint,
+  touchedDeviceIds,
+} from "./activity.ts";
+export type {
+  BrainLabelLookup,
+  BrainSourceProvider,
+} from "./brain-label.ts";
+export { brainLabel, providerSource } from "./brain-label.ts";
+export { BOTS_COLUMN, ChatView } from "./ChatView.tsx";
+export { ContextDivider } from "./ContextDivider.tsx";
+export type { KeyVerdict } from "./composer-helpers.ts";
+export {
+  composerHeight,
+  composerSubmit,
+  draftAfterSend,
+  keyVerdict,
+  textToSend,
+} from "./composer-helpers.ts";
+export {
+  completeMention,
+  findMentions,
+  mentionCandidates,
+  mentionQuery,
+  mentionSlug,
+  normalizeMention,
+} from "./mentions.ts";
+export {
+  isBoundaryMessage,
+  isVisibleMessage,
+  visibleMessages,
+} from "./messages.ts";
+export type {
+  ChatViewProps,
+  ComposerSeed,
+  ComposerSeedFile,
+} from "./types.ts";

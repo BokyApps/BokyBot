@@ -1,0 +1,121 @@
+# syntax=docker/dockerfile:1
+#
+# The Hub, as a container (D-02). This is the primary install (PLAN.md §4): the operator runs
+# `docker compose up` from `deploy/`, not this file directly.
+#
+# Two stages. The build stage needs the whole workspace, because the UI is a Vite build; the
+# runtime stage gets one bundled JavaScript file and the built UI, and nothing else — no
+# `node_modules`, no sources, no dev dependencies, and no install step. (`bun` itself is still
+# there — it is the runtime — so it can also act as a package manager if someone execs into the
+# container. Nothing at run time uses it that way.)
+#
+# The base is pinned to a version rather than a digest on purpose: a digest pins one platform's
+# manifest, and this image is built for more than one architecture. D-12 pins and signs release
+# images; until then, a version tag is the honest floor.
+
+FROM oven/bun:1.4.2-alpine AS build
+WORKDIR /app
+
+# Manifests first, so `bun install` is the slow layer that only changes with the lockfile.
+# Every workspace manifest is needed: the lockfile resolves the whole workspace at once. `apps`
+# is copied whole because the root `workspaces` glob includes it — today it holds only
+# placeholders, and the moment U-20/U-21 add a manifest the install would fail without it.
+COPY package.json bun.lock tsconfig.json ./
+COPY packages/protocol/package.json packages/protocol/
+COPY packages/client/package.json packages/client/
+COPY packages/hub/package.json packages/hub/
+COPY packages/node/package.json packages/node/
+COPY packages/ui/package.json packages/ui/
+COPY apps ./apps
+RUN bun install --frozen-lockfile
+
+COPY packages ./packages
+# The Hub and its runtime MCP child (DF-34), plus the UI served from BOKY_UI_DIR.
+RUN bun run --filter @bokybot/ui build \
+ && bun build packages/hub/src/main.ts --target=bun --outfile=/app/hub.js \
+ && bun build packages/hub/src/runtimes/boky-mcp.ts --target=bun --outfile=/app/boky-mcp.js \
+ && bun build packages/hub/src/runtimes/commandcode-hook.ts --target=bun --outfile=/app/commandcode-hook.js
+
+# The node, for the Hub to hand to devices (D-11: `curl <hub>/install/node.sh | sh` on Linux
+# and `irm <hub>/install/node.ps1 | iex` on Windows). Built on
+# the Debian image, not Alpine: on a musl host Bun compiles for musl, and the laptops and
+# Steam Decks it's for use glibc. x64 "baseline" also runs on CPUs without AVX2; arm64 covers
+# ARM boards. Cross-compiling fetches Bun's runtime per target, so this step needs the network.
+FROM oven/bun:1.4.2-debian AS nodes
+WORKDIR /app
+COPY --from=build /app /app
+# Playwright stays out (it can't run from inside a single file); the browser tool loads it
+# from the device when it's installed there. The grep worker goes in as a second entrypoint,
+# with `--root` at its folder so the binary can find it (S-03 FINDINGS, "The compile
+# command"); the probe in packages/node/src/files then fails the build if a compiled
+# `files_grep` can't load its worker.
+RUN bun build --compile --root packages/node/src/files --outfile=/tmp/grep-probe \
+      packages/node/src/files/grep-probe.ts packages/node/src/files/grep-worker.ts \
+ && /tmp/grep-probe && rm /tmp/grep-probe \
+ && for t in x64-baseline:x64 arm64:arm64; do \
+      bun build --compile --target="bun-linux-${t%%:*}" --external playwright \
+        --external playwright-core --root packages/node/src/files \
+        --outfile="/app/node/bokybot-node-linux-${t##*:}" \
+        packages/node/src/cli.ts packages/node/src/files/grep-worker.ts || exit 1; \
+    done \
+ && bun build --compile --target=bun-windows-x64 --external playwright \
+      --external playwright-core --root packages/node/src/files \
+      --outfile=/app/node/bokybot-node-windows-x64.exe \
+      packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
+
+FROM oven/bun:1.4.2-alpine AS runtime
+WORKDIR /app
+
+# The Hub keeps its own secure defaults: it binds loopback unless it is *told* how it is
+# exposed, and `BOKY_TLS_TERMINATED_UPSTREAM` is that acknowledgement (see config.ts). A
+# deployment sets both, deliberately. Nothing here does, so this image on its own is reachable
+# only from inside its own container until someone says otherwise.
+ENV BOKY_UI_DIR=/app/ui \
+    BOKY_NODE_DIR=/app/node \
+    BOKY_DATA_DIR=/data \
+    BOKY_PORT=8080
+
+COPY --from=build /app/hub.js /app/hub.js
+COPY --from=build /app/boky-mcp.js /app/boky-mcp.js
+# OB-29: Command Code's approval hook; without it every tool would run unasked (Sol, #408).
+COPY --from=build /app/commandcode-hook.js /app/commandcode-hook.js
+COPY --from=build /app/packages/ui/dist /app/ui
+COPY --from=nodes /app/node /app/node
+# The starter skills the Hub seeds into /data/skills on first start (K-02, I-01). In the
+# bundle, `BUNDLED_DIR` (`import.meta.dir/../../skills`) resolves from /app to /skills.
+COPY --from=build /app/packages/hub/skills /skills
+# The signed registry index the Hub verifies at startup (H-52). `BUNDLED_REGISTRY_FILE`
+# (`import.meta.dir/../../registry`) resolves from /app to /registry the same way.
+COPY --from=build /app/packages/hub/registry /registry
+# OB-51: the read-only BokyBot wiki pages. In the bundle, `PLATFORM_DIR`
+# (`new URL("./platform/", import.meta.url)`) resolves from /app/hub.js to /app/platform.
+COPY --from=build /app/packages/hub/src/memory/wiki/platform /app/platform
+
+# The base image already has an unprivileged `bun` user (uid 1000). Give it the data directory
+# here, in the image, so a fresh named volume inherits that ownership instead of root's.
+#
+# `apk upgrade` first: the base tag is fixed, but Alpine ships security fixes for its packages
+# (OpenSSL above all) between bun releases, and the nightly Trivy scan (SEC-12) fails on any
+# High finding that already has a fix. Upgrading in place picks those up on every build.
+#
+# `bubblewrap` and `socat`: the Claude Code runtime (DF-35) starts its sandbox with
+# `failIfUnavailable`, and on Linux that sandbox needs both, so without them it never answers.
+RUN apk upgrade --no-cache \
+ && apk add --no-cache nodejs npm bubblewrap socat \
+ && mkdir -p /data && chown bun:bun /data
+USER bun
+
+# Everything the Hub owns lives here: the database now, the event log and vault later (H-02,
+# H-03, H-15). It is the one thing worth backing up.
+VOLUME ["/data"]
+EXPOSE 8080
+
+# `bun -e` rather than curl: the image has no HTTP client, and this needs none.
+#
+# This is not liveness only. Nothing writes `/data` at boot — the storage layer is wired in
+# later (H-03, H-15) — so an unwritable data directory would otherwise look healthy until the
+# first write, which is exactly the silent failure a bind mount produces. Check it here.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["bun", "-e", "const fs = await import('node:fs'); try { fs.accessSync(process.env.BOKY_DATA_DIR ?? '/data', fs.constants.W_OK); } catch { throw new Error('the data directory is not writable'); } const r = await fetch(`http://127.0.0.1:${process.env.BOKY_PORT ?? 8080}/healthz`); process.exit(r.ok ? 0 : 1);"]
+
+ENTRYPOINT ["bun", "run", "/app/hub.js"]

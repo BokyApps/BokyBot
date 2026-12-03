@@ -1,0 +1,13 @@
+#cloud-config
+# I-02: the cloud-init for the scripted fresh-VM run. Launch it with `run.sh` beside this file,
+# not by hand. This only prepares the VM. It needs no mount and installs nothing:
+# `multipass launch` attaches `--mount` mounts only after cloud-init finishes, so a runcmd that
+# waited on one would hold cloud-init until `launch` timed out (review-160-s4c, finding 3).
+# `run.sh` then transfers the source and runs install.sh with `multipass exec`. The image must
+# be Debian/Ubuntu (install.sh is Linux-only; see deploy/README.md).
+users:
+  - default
+package_update: true
+packages:
+  # install.sh fetches Docker with curl.
+  - curl

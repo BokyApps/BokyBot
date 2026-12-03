@@ -1,0 +1,166 @@
+/**
+ * RA-15: Settings > Devices > "Add a device". The Hub already serves its own node installer
+ * (D-11, `packages/hub/src/install/routes.ts`); this puts the two one-liners and the plain
+ * downloads where people look for them, with this Hub's address filled in.
+ *
+ * The address is the one this page was opened at: that is the address the user knows reaches
+ * the Hub. The scripts themselves carry the Hub's configured https origin (INV-18), so a
+ * command copied here never points a device at plain http off loopback; we still say so when
+ * this page is open over plain LAN http, since the script download itself would be in the clear.
+ *
+ * Nothing here is secret: the installer and binaries give access to nothing until the device
+ * is approved in a signed-in browser (H-12), which is why the commands carry no token.
+ */
+import { useId, useState } from "react";
+import { useFeature } from "../shared/features.tsx";
+
+const secondary =
+  "min-h-11 shrink-0 rounded-card border border-border px-3 py-2 text-sm text-fg disabled:opacity-60";
+
+/** The builds the Hub serves under `/install/`, by the fixed names `routes.ts` allows. */
+export const NODE_DOWNLOADS: readonly { file: string; label: string }[] = [
+  { file: "bokybot-node-linux-x64", label: "Linux (x64)" },
+  { file: "bokybot-node-linux-arm64", label: "Linux (ARM64)" },
+  { file: "bokybot-node-windows-x64.exe", label: "Windows (x64)" },
+];
+
+const LOOPBACK = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
+
+/** INV-18 as the browser sees it: https, or plain http on this machine only. */
+export function originIsSafe(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return (
+      url.protocol === "https:" ||
+      (url.protocol === "http:" && LOOPBACK.test(url.hostname))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function installCommands(origin: string) {
+  return {
+    linux: `curl -fsSL ${origin}/install/node.sh | sh`,
+    windows: `irm ${origin}/install/node.ps1 | iex`,
+    linuxManual: `chmod +x ./bokybot-node-linux-x64 && ./bokybot-node-linux-x64 login --hub ${origin}`,
+    windowsManual: `.\\bokybot-node-windows-x64.exe login --hub ${origin}`,
+  };
+}
+
+function Command({
+  label,
+  command,
+  copy,
+}: {
+  label: string;
+  command: string;
+  copy: (text: string) => Promise<void>;
+}) {
+  const [copied, setCopied] = useState(false);
+  // Several Copy buttons share a name; each is described by the command it copies.
+  const id = useId();
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span id={`${id}-label`} className="text-sm font-medium">
+        {label}
+      </span>
+      <div className="flex min-w-0 items-start gap-2">
+        <code
+          id={`${id}-command`}
+          className="min-w-0 flex-1 break-all rounded-card bg-surface-2 px-2 py-2 font-mono text-xs"
+        >
+          {command}
+        </code>
+        <button
+          type="button"
+          className={secondary}
+          aria-describedby={`${id}-label ${id}-command`}
+          onClick={() => {
+            copy(command).then(
+              () => setCopied(true),
+              () => setCopied(false),
+            );
+          }}
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function InstallNodePanel({
+  origin = globalThis.location?.origin ?? "",
+  copy = async (text) => {
+    await navigator.clipboard.writeText(text);
+  },
+}: {
+  /** Injectable for tests; the page's own address otherwise. */
+  origin?: string;
+  copy?: (text: string) => Promise<void>;
+}) {
+  const devicesOn = useFeature("devices");
+  if (!origin) return null;
+  const c = installCommands(origin);
+  return (
+    <section aria-label="Add a device" className="flex min-w-0 flex-col gap-3">
+      <h2 className="text-lg font-semibold">Add a device</h2>
+      <p className="text-sm text-muted">
+        Run one line on the device, as yourself (no root or administrator
+        needed). It downloads the node from this Hub, checks it, and prints a
+        link: open it in a browser, sign in, and tap “Add this device”. It then
+        keeps running, and starts again when you sign in.
+      </p>
+      {devicesOn ? null : (
+        <p role="status" className="text-sm">
+          Devices are turned off for now, so this Hub won't hand out the
+          installer. Turn Devices on under Advanced → Features first.
+        </p>
+      )}
+      {originIsSafe(origin) ? null : (
+        <p role="status" className="text-sm">
+          This page is open over plain http, so these downloads would be too.
+          Open the Hub at its https address to copy commands for other devices.
+        </p>
+      )}
+      <Command label="Linux (terminal)" command={c.linux} copy={copy} />
+      <Command label="Windows (PowerShell)" command={c.windows} copy={copy} />
+      {/* RA-18: open, so the plain downloads are seen without hunting for them. */}
+      <details open className="min-w-0 text-sm">
+        <summary className="min-h-11 cursor-pointer py-2 font-medium">
+          Download it yourself
+        </summary>
+        <div className="flex min-w-0 flex-col gap-3">
+          <ul aria-label="Node downloads" className="flex flex-col gap-1">
+            {NODE_DOWNLOADS.map((d) => (
+              <li key={d.file} className="flex flex-wrap gap-x-3">
+                <a
+                  href={`${origin}/install/${d.file}`}
+                  download
+                  className="underline"
+                >
+                  {d.label}
+                </a>
+                <a
+                  href={`${origin}/install/${d.file}.sha256`}
+                  className="text-muted underline"
+                >
+                  SHA-256
+                </a>
+              </li>
+            ))}
+          </ul>
+          <p className="text-muted">
+            Then join this Hub from the folder you saved it in (on ARM64, use
+            that file's name). Run it again without <code>login</code> to start
+            it; unlike the one-liners, a manual download doesn't start by itself
+            when you sign in.
+          </p>
+          <Command label="Linux" command={c.linuxManual} copy={copy} />
+          <Command label="Windows" command={c.windowsManual} copy={copy} />
+        </div>
+      </details>
+    </section>
+  );
+}

@@ -1,0 +1,71 @@
+# F-Droid build recipe (D-13) for the `foss` flavour of the BokyBot Android
+# client (U-21). F-Droid reads this file from the `fdroiddata` repository; this
+# copy is the reviewed source of truth and `scripts/fdroid-release.ts --check`
+# holds it and the fastlane metadata to the same constraints.
+#
+# Draft status: `commit` and the `allowedapksigningkeys` fingerprint are
+# `TBD_D12_*` placeholders owed by D-12 (release pipeline and release-key
+# custody, threat-model gap G6). A token that starts with `TBD_` is accepted by
+# the check as a warning, not an error, so the draft can land; both must be gone
+# before the fdroiddata merge request. The `binaries` URL is concrete but points
+# at the v0.1.0 release D-12 has not cut yet, so D-12 must confirm it too. See
+# D-13 in TASKS.md.
+
+Categories:
+  - Internet
+  - Security
+License: AGPL-3.0-only
+AuthorName: Sarel Myburgh
+SourceCode: https://github.com/BokyApps/BokyBot
+IssueTracker: https://github.com/BokyApps/BokyBot/issues
+Changelog: https://github.com/BokyApps/BokyBot/releases
+
+AutoName: BokyBot
+
+RepoType: git
+Repo: https://github.com/BokyApps/BokyBot.git
+
+Builds:
+  - versionName: 0.1.0
+    versionCode: 1
+    commit: TBD_D12_RELEASE_TAG
+    subdir: apps/mobile/android
+    sudo:
+      - apt-get update
+      - apt-get install -y --no-install-recommends nodejs npm
+    # Capacitor compiles the shared web bundle into the APK, so the web build
+    # and `cap sync` run before Gradle. The `foss` flavour leaves out the
+    # proprietary push distributor (S-04 §5), which is what keeps the APK
+    # free of proprietary libraries.
+    # Owed by D-12: the F-Droid buildserver may not ship Bun. The `sudo`
+    # packages above install Node/npm (for `cap sync`), not Bun, so D-12 must
+    # either pin Bun in this recipe or ship the prebuilt web bundle as an
+    # approved source (S-04 §5).
+    # The prebuild starts in `subdir` (apps/mobile/android), so three levels up
+    # is the repository root where bun.lock lives. `../..` lands in apps/.
+    prebuild:
+      - cd ../../..
+      - bun install --frozen-lockfile
+      - bun run --filter @bokybot/mobile build
+      - cd apps/mobile
+      - npx cap sync android
+    gradle:
+      - foss
+    gradleprops:
+      - android.useAndroidX=true
+      - org.gradle.parallel=false
+      - org.gradle.caching=false
+    output: app/build/outputs/apk/foss/release/app-foss-release-unsigned.apk
+    # Reproducible-build comparison (T9.09). F-Droid builds from source, compares
+    # the result byte for byte with our developer-signed APK, and — only if the
+    # key below matches the APK's — ships our signature. The key pin stops a
+    # swapped release binary from being accepted.
+    binaries:
+      - https://github.com/BokyApps/BokyBot/releases/download/v0.1.0/bokybot-0.1.0-foss.apk
+    allowedapksigningkeys:
+      - TBD_D12_SIGNING_KEY_SHA256
+
+AutoUpdateMode: None
+UpdateCheckMode: Tags
+CurrentVersion: 0.1.0
+CurrentVersionCode: 1

@@ -1,0 +1,1051 @@
+/**
+ * DF-50: Connect a brain (`docs/design/connect-a-brain.md`). One card per DF-47 harness, each
+ * in exactly one state with at most one button: Install/Update (DF-33), Sign in (DF-48's
+ * relayed login), Use for my bots (OB-89: the brain setup gives the starter bots; there is no
+ * Hub default), or Sign out for an account the Hub refuses. Shown in setup step 2.
+ *
+ * OB-79 moved Settings > Brains' per-account cards out (`HarnessBrains.tsx`), so this file is
+ * the onboarding shape only: a taller card with every state spelled out. `HARNESS_NAMES` and
+ * the scan helpers stay here because the chat, the brain picker and Settings all use them.
+ *
+ * Everything shown comes from the Hub as text: paths, versions, account emails, the sign-in
+ * link (https only, through `httpsLink`) and the device code.
+ */
+import type { HubClient } from "@bokybot/client";
+import {
+  type Bot,
+  type BotBrain,
+  type BotId,
+  ErrorCode,
+  type HarnessBrain,
+  type HarnessId,
+  HarnessId as HarnessIds,
+  type HarnessView,
+  type ManagedRuntimeId,
+  type RuntimeAccountView,
+  type RuntimeLogin,
+  type RuntimeView,
+} from "@bokybot/protocol";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { httpsLink } from "../onboarding/onboarding";
+import { Reauth } from "../settings/AccountPanel";
+import type { AuthApi } from "../settings/auth-api";
+import type { PresetProviders } from "./BrainUsage";
+import type { ProviderConnection } from "./useProviderRead";
+
+export type BrainClient = Pick<HubClient, "request" | "store"> &
+  ProviderConnection;
+export type BrainSettings = {
+  bots: readonly Bot[];
+  runtimes: RuntimeView[];
+  presets: PresetProviders;
+  /**
+   * The one brain that judges actions in Smart mode (`brain.approval.get`); null is Automatic.
+   * Optional so callers that never show approvals (onboarding, proofs) need not read it.
+   */
+  approval?: BotBrain | null;
+};
+
+/** The harnesses the Hub accepts as the Approval brain (`brain.approval.set` refuses the rest). */
+export const APPROVAL_RUNTIMES: ReadonlySet<string> = new Set([
+  "claude-code",
+  "codex",
+]);
+
+export const HARNESS_NAMES: Record<HarnessId, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  grok: "Grok",
+  antigravity: "Antigravity",
+  opencode: "OpenCode",
+  gemini: "Gemini CLI",
+  pi: "Pi",
+  commandcode: "Command Code",
+};
+
+/**
+ * OB-67: the subscription a harness runs on, for the chat header's source label. Only the
+ * harnesses whose sign-in is one named subscription are here: OpenCode and Command Code can
+ * sit on a subscription or an API key, and the client cannot tell which, so they claim
+ * neither (Sarel 2026-11-13: "if using a sub, list the sub. If straight API, then the
+ * provider.").
+ */
+export const HARNESS_SUBSCRIPTIONS: Partial<Record<HarnessId, string>> = {
+  "claude-code": "Claude sub",
+  codex: "ChatGPT sub",
+  grok: "SuperGrok sub",
+  antigravity: "Antigravity sub",
+};
+
+export type CardState =
+  | "checking"
+  | "unknown"
+  | "install"
+  | "update"
+  | "signIn"
+  | "ready"
+  | "refused"
+  | "comingSoon"
+  | "unsupported";
+
+/** The one state a card is in. A parked adapter wins: nothing can be done with it yet. */
+export function cardState(h: HarnessView | undefined): CardState {
+  if (!h) return "checking";
+  if (h.adapter === "coming-soon") return "comingSoon";
+  if (h.adapter === "unsupported") return "unsupported";
+  if (h.found === "none") return "install";
+  if (h.tooOld) return "update";
+  if (h.signIn === "refused") return "refused";
+  if (h.signIn === "signed-in") return "ready";
+  return "signIn";
+}
+
+/** DF-54: what an install is doing, shown from the click on. */
+export const INSTALL_PROGRESS: Record<
+  NonNullable<RuntimeView["progress"]>,
+  string
+> = {
+  waiting: "Waiting…",
+  downloading: "Downloading…",
+  installing: "Installing…",
+  verifying: "Verifying…",
+};
+
+/** DF-54: why `runtime.install` itself was refused; the install's own reasons come from the Hub. */
+export function installRefused(name: string, code: number | undefined) {
+  if (code === ErrorCode.Conflict)
+    return `${name} is already being installed. Wait for it to finish.`;
+  if (code === ErrorCode.Forbidden)
+    return `Only the Hub's owner can install ${name}.`;
+  return `Couldn't start installing ${name}. Check your connection and try again.`;
+}
+
+/**
+ * DF-55: how long the cards wait for `runtime.scan` before they say it failed, whatever the
+ * client's own request timeout is. The Hub's `--version` checks time out after 5 s each.
+ */
+export const SCAN_TIMEOUT_MS = 20_000;
+export const SCAN_FAILED = "Couldn't check for brains on this Hub.";
+
+/** Only managed harness ids can be installed or signed in; the rest are only reported. */
+const managed = (id: HarnessId): id is ManagedRuntimeId =>
+  id === "claude-code" ||
+  id === "codex" ||
+  id === "grok" ||
+  id === "antigravity" ||
+  id === "opencode" ||
+  id === "commandcode";
+/**
+ * OB-11: Grok is found on the machine and updates itself; the Hub installs only these
+ * (OB-99: agy from Google's manifest, SHA-512-checked, its own auto-update off).
+ */
+const installable = (id: HarnessId) =>
+  id === "claude-code" || id === "codex" || id === "antigravity";
+
+const button =
+  "min-h-11 rounded-card border border-border px-3 py-2 text-sm disabled:opacity-60";
+const ENDED = new Set<RuntimeLogin["state"]>([
+  "signed-in",
+  "refused",
+  "failed",
+  "cancelled",
+  "timed-out",
+]);
+
+export function BrainCards({
+  client,
+  api,
+  totp,
+  chosen,
+  onChoose,
+  rescan,
+}: {
+  client: BrainClient;
+  api: AuthApi;
+  totp: boolean;
+  /** OB-89: the brain setup picked for the starter bots, if it is one of these harnesses. */
+  chosen?: BotBrain | undefined;
+  /** OB-89: "Use for my bots". Only setup's own choice: nothing is saved on the Hub. */
+  onChoose?: (brain: HarnessBrain) => void;
+  /** DF-54: bumped when setup finished an install, so the cards re-scan. */
+  rescan?: number;
+}) {
+  const [harnesses, setHarnesses] = useState<HarnessView[]>();
+  const chosenRuntime =
+    chosen?.kind === "harness" ? chosen.runtimeId : undefined;
+  const chosenAccount =
+    chosen?.kind === "harness" ? chosen.accountId : undefined;
+  const choose = (runtimeId: ManagedRuntimeId, accountId: string) =>
+    onChoose?.({ kind: "harness", runtimeId, accountId });
+  const [hidden, setHidden] = useState(false);
+  // DF-55: the last scan failed or ran out of time, so no card may stay "Checking…".
+  const [scanFailed, setScanFailed] = useState(false);
+  // Only the latest scan may answer: one that timed out or was re-tried is dropped.
+  const scanSeq = useRef(0);
+  const scanTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string>();
+  const [installing, setInstalling] = useState<ManagedRuntimeId>();
+  // Polled only once the Hub has the install: before that, `runtime.list` shows none.
+  const [following, setFollowing] = useState(false);
+  const [progress, setProgress] = useState<RuntimeView["progress"]>();
+  // The store's login before the click: an older one (a reload, another tab) is not this one.
+  const [signIn, setSignIn] = useState<{
+    id: ManagedRuntimeId;
+    accountId?: string;
+    since: RuntimeLogin | undefined;
+  }>();
+  const [code, setCode] = useState("");
+  const [pending, setPending] = useState<() => Promise<void>>();
+  const getLogins = () => client.store.getState().runtimeLogins;
+  const logins = useSyncExternalStore(
+    client.store.subscribe,
+    getLogins,
+    getLogins,
+  );
+  const loginKey = (id: string, accountId = "default") =>
+    accountId === "default" ? id : `${id}:${accountId}`;
+  const latest = signIn
+    ? logins[loginKey(signIn.id, signIn.accountId)]
+    : undefined;
+  const login: RuntimeLogin | undefined = signIn
+    ? latest && latest !== signIn.since
+      ? latest
+      : { runtimeId: signIn.id, state: "starting" }
+    : undefined;
+
+  /**
+   * Runs one Hub call; a stale session asks to re-confirm, then retries it. A `failed`
+   * function words every refusal itself; otherwise a Forbidden means a non-owner and hides
+   * the cards.
+   */
+  const call = async (
+    fn: () => Promise<void>,
+    failed: string | ((code: number | undefined) => string),
+  ) => {
+    setBusy(true);
+    setMessage(undefined);
+    try {
+      await fn();
+    } catch (error) {
+      const rpc = (error as { code?: number } | null)?.code;
+      if (rpc === ErrorCode.ReauthRequired)
+        setPending(() => () => call(fn, failed));
+      else if (typeof failed === "function") setMessage(failed(rpc));
+      // Harness cards are the owner's: anyone else sees none (DF-50).
+      else if (rpc === ErrorCode.Forbidden) setHidden(true);
+      else setMessage(failed);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const refresh = async () => {
+    const r = await client.request("runtime.scan", {});
+    setHarnesses(r.harnesses);
+  };
+  /**
+   * DF-55: the scan only reads, so it never waits on the "Confirm it's you" prompt: any
+   * failure, a refused step-up included, or no answer within `SCAN_TIMEOUT_MS`, ends the
+   * checking state and offers Check again. Forbidden still means a non-owner (DF-50).
+   */
+  const scan = async () => {
+    const seq = ++scanSeq.current;
+    setBusy(true);
+    setMessage(undefined);
+    setScanFailed(false);
+    clearTimeout(scanTimer.current);
+    try {
+      const r = await Promise.race([
+        client.request("runtime.scan", {}),
+        new Promise<never>((_, reject) => {
+          scanTimer.current = setTimeout(
+            () => reject(new Error("scan timed out")),
+            SCAN_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      if (seq !== scanSeq.current) return;
+      setHarnesses(r.harnesses);
+    } catch (error) {
+      if (seq !== scanSeq.current) return;
+      if ((error as { code?: number } | null)?.code === ErrorCode.Forbidden)
+        setHidden(true);
+      else {
+        setScanFailed(true);
+        setMessage(SCAN_FAILED);
+      }
+    } finally {
+      if (seq === scanSeq.current) {
+        clearTimeout(scanTimer.current);
+        setBusy(false);
+      }
+    }
+  };
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scan once per client, on page open
+  useEffect(() => {
+    void scan();
+    // A closed page drops the scan's answer and its time bound.
+    return () => {
+      scanSeq.current++;
+      clearTimeout(scanTimer.current);
+    };
+  }, [client]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new `rescan` re-scans
+  useEffect(() => {
+    // Keeps any message: the reason an install failed outlives the re-scan (DF-54).
+    if (rescan) void refresh().catch(() => {});
+  }, [rescan]);
+
+  const startAccount = (
+    id: ManagedRuntimeId,
+    accountId: string,
+    add: boolean,
+  ) =>
+    void call(async () => {
+      if (add) {
+        const r = await client.request("runtime.account.add", {
+          runtimeId: id,
+        });
+        setSignIn({ id, accountId: r.accountId, since: undefined });
+      } else {
+        setSignIn({ id, accountId, since: logins[loginKey(id, accountId)] });
+        try {
+          await client.request("runtime.login.start", {
+            runtimeId: id,
+            accountId,
+          });
+        } catch (e) {
+          setSignIn(undefined);
+          throw e;
+        }
+      }
+      await refresh();
+    }, "Couldn't start account sign-in.");
+  const install = (id: ManagedRuntimeId) =>
+    void call(
+      async () => {
+        setInstalling(id);
+        setProgress("waiting");
+        try {
+          await client.request("runtime.install", { runtimeId: id });
+        } catch (e) {
+          setInstalling(undefined);
+          setProgress(undefined);
+          throw e;
+        }
+        setFollowing(true);
+      },
+      (code) => installRefused(HARNESS_NAMES[id], code),
+    );
+
+  // DF-33: an install reports progress through `runtime.list`; re-scan once it settles.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: follows one install at a time
+  useEffect(() => {
+    if (!installing || !following) return;
+    let active = true;
+    const timer = setInterval(() => {
+      void client.request("runtime.list", {}).then(
+        (r) => {
+          if (!active) return;
+          const row = r.runtimes.find((x) => x.id === installing);
+          if (row?.progress) {
+            setProgress(row.progress);
+            return;
+          }
+          setInstalling(undefined);
+          setFollowing(false);
+          setProgress(undefined);
+          const error = row?.error;
+          if (!error) {
+            void scan();
+            return;
+          }
+          // DF-54: `scan` clears the message first, so the reason went with it. Re-scan
+          // without it, then show the reason, which stays until the next action.
+          void refresh()
+            .catch(() => {})
+            .finally(() => setMessage(error));
+        },
+        () => {
+          if (active) setMessage("Couldn't follow the installation.");
+        },
+      );
+    }, 1000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [client, installing, following]);
+
+  // DF-48: the CLI exited, so the Hub has re-scanned; this page does too.
+  const ended = login && ENDED.has(login.state) ? login.state : undefined;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per finished sign-in
+  useEffect(() => {
+    if (!ended) return;
+    setSignIn(undefined);
+    setCode("");
+    // After the scan starts: it clears the last message first.
+    void scan();
+    if (ended === "failed" || ended === "timed-out")
+      setMessage("Sign-in didn't finish. Try again.");
+    // The Hub already signed a refused account out again (DF-48), so the card can't say it.
+    if (ended === "refused")
+      setMessage("That account can't be used here. Sign in with another one.");
+  }, [ended]);
+
+  if (hidden) return null;
+  return (
+    <div className="flex min-w-0 flex-col gap-3">
+      <ul aria-label="Brains" className="flex min-w-0 flex-col gap-3">
+        {HarnessIds.options.map((id) => {
+          const h = harnesses?.find((x) => x.id === id);
+          const state: CardState = harnesses
+            ? cardState(h)
+            : scanFailed
+              ? "unknown"
+              : "checking";
+          // A harness the Hub didn't report has no card once the scan is in.
+          if (harnesses && !h) return null;
+          const name = HARNESS_NAMES[id];
+          const heading = `brain-${id}`;
+          return (
+            <li
+              key={id}
+              aria-labelledby={heading}
+              className="min-w-0 rounded-card border border-border p-3 text-sm"
+            >
+              <h3 id={heading} className="font-semibold">
+                {name}
+              </h3>
+              {h && h.found !== "none" ? (
+                <p className="text-muted">
+                  {h.found === "managed"
+                    ? "Installed by BokyBot"
+                    : "On this machine"}
+                  {h.version ? ` · ${h.version}` : ""}
+                </p>
+              ) : null}
+              <p className="mt-1">
+                <StateText state={state} harness={h} />
+              </p>
+              {!h?.accounts &&
+              id === chosenRuntime &&
+              chosenAccount === "default" &&
+              state === "ready" ? (
+                <p className="mt-1 font-medium">✓ Your bots' brain</p>
+              ) : null}
+              {(state === "install" || state === "update") &&
+              installable(id) ? (
+                installing === id ? (
+                  <p role="status" aria-live="polite" className="mt-2">
+                    {INSTALL_PROGRESS[progress ?? "waiting"]}
+                  </p>
+                ) : (
+                  <button
+                    type="button"
+                    className={`${button} mt-2`}
+                    aria-describedby={heading}
+                    disabled={busy || !!installing || !!pending}
+                    onClick={() => install(id)}
+                  >
+                    {state === "install" ? "Install" : "Update"}
+                  </button>
+                )
+              ) : null}
+              {!h?.accounts && state === "signIn" && managed(id) ? (
+                signIn?.id === id && login ? (
+                  <SignInPanel
+                    name={name}
+                    login={login}
+                    code={code}
+                    busy={busy}
+                    onCode={setCode}
+                    onSubmit={() =>
+                      void call(async () => {
+                        await client.request("runtime.login.submit", {
+                          runtimeId: id,
+                          code: code.trim(),
+                        });
+                        setCode("");
+                      }, "Couldn't send the code. Try again.")
+                    }
+                    onCancel={() =>
+                      void call(async () => {
+                        await client.request("runtime.login.cancel", {
+                          runtimeId: id,
+                        });
+                        setSignIn(undefined);
+                      }, "Couldn't cancel the sign-in.")
+                    }
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className={`${button} mt-2`}
+                    aria-describedby={heading}
+                    disabled={busy || !!signIn || !!pending}
+                    onClick={() => {
+                      const since = logins[id];
+                      void call(async () => {
+                        setSignIn({ id, since });
+                        try {
+                          await client.request("runtime.login.start", {
+                            runtimeId: id,
+                          });
+                        } catch (e) {
+                          setSignIn(undefined);
+                          throw e;
+                        }
+                      }, `Couldn't start signing in to ${name}.`);
+                    }}
+                  >
+                    Sign in
+                  </button>
+                )
+              ) : null}
+              {!h?.accounts &&
+              onChoose &&
+              state === "ready" &&
+              managed(id) &&
+              !(id === chosenRuntime && chosenAccount === "default") ? (
+                <button
+                  type="button"
+                  className={`${button} mt-2`}
+                  aria-describedby={heading}
+                  disabled={busy || !!pending}
+                  // The harness's first account; the Hub checks it again when the bots are made.
+                  onClick={() => choose(id, "default")}
+                >
+                  Use for my bots
+                </button>
+              ) : null}
+              {!h?.accounts && state === "refused" && managed(id) ? (
+                <button
+                  type="button"
+                  className={`${button} mt-2`}
+                  aria-describedby={heading}
+                  disabled={busy || !!pending}
+                  onClick={() =>
+                    void call(async () => {
+                      await client.request("runtime.login.signOut", {
+                        runtimeId: id,
+                      });
+                      await refresh();
+                    }, `Couldn't sign ${name} out.`)
+                  }
+                >
+                  Sign out
+                </button>
+              ) : null}
+              {h?.accounts && managed(id) && h.found !== "none" && !h.tooOld ? (
+                <AccountRows
+                  client={client}
+                  runtimeId={id}
+                  accounts={h.accounts}
+                  selected={id === chosenRuntime ? chosenAccount : undefined}
+                  {...(onChoose
+                    ? { choose: (accountId: string) => choose(id, accountId) }
+                    : {})}
+                  busy={busy || !!pending}
+                  signingIn={!!signIn}
+                  login={signIn?.id === id ? login : undefined}
+                  loginAccount={
+                    signIn?.id === id
+                      ? (signIn.accountId ?? "default")
+                      : undefined
+                  }
+                  code={code}
+                  onCode={setCode}
+                  call={call}
+                  refresh={refresh}
+                  start={(accountId, add) => startAccount(id, accountId, add)}
+                  end={() => setSignIn(undefined)}
+                />
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      {message ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="text-sm text-danger">
+            {message}
+          </p>
+          {scanFailed ? (
+            <button
+              type="button"
+              className={button}
+              disabled={busy}
+              onClick={() => void scan()}
+            >
+              Check again
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {pending ? (
+        <Reauth
+          api={api}
+          totp={totp}
+          reason="Connecting a brain needs a recent sign-in."
+          onDone={async (ok) => {
+            const retry = pending;
+            setPending(undefined);
+            if (ok) await retry();
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function StateText({
+  state,
+  harness,
+}: {
+  state: CardState;
+  harness: HarnessView | undefined;
+}) {
+  switch (state) {
+    case "checking":
+      return "Checking…";
+    case "unknown":
+      return "Couldn't check";
+    case "install":
+      return "Not installed";
+    case "update":
+      return `Version ${harness?.version ?? "unknown"} is too old`;
+    case "signIn":
+      return "Installed, not signed in";
+    case "ready":
+      return harness?.mode === "api-key"
+        ? "Ready · API key"
+        : `Ready · Subscription${harness?.account ? ` (${harness.account})` : ""}`;
+    case "refused":
+      return `This account can't be used here${harness?.account ? ` (${harness.account})` : ""}`;
+    case "comingSoon":
+      return "Coming soon";
+    case "unsupported":
+      return "Not supported yet";
+  }
+}
+
+/** DF-48's relayed login: the CLI's own link, its device code, and a box for the pasted code. */
+export function SignInPanel({
+  name,
+  login,
+  code,
+  busy,
+  onCode,
+  onSubmit,
+  onCancel,
+}: {
+  name: string;
+  login: RuntimeLogin;
+  code: string;
+  busy: boolean;
+  onCode: (code: string) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const link = login.url ? httpsLink(login.url) : undefined;
+  return (
+    <div className="mt-2 flex min-w-0 flex-col gap-2">
+      {!link && !login.deviceCode ? (
+        <p role="status">Starting {name} sign-in…</p>
+      ) : null}
+      {link ? (
+        <a
+          href={link}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="break-all text-accent underline"
+        >
+          Open the {name} sign-in page
+        </a>
+      ) : null}
+      {login.deviceCode ? (
+        <p>
+          Enter this code on that page:{" "}
+          <code className="font-mono font-semibold">{login.deviceCode}</code>
+        </p>
+      ) : null}
+      {login.paste ? (
+        <form
+          className="flex flex-wrap items-end gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (code.trim()) onSubmit();
+          }}
+        >
+          <label className="flex min-w-0 flex-1 flex-col gap-1">
+            Paste the code the page shows
+            <input
+              className="min-h-11 rounded-card border border-border bg-bg px-3 py-2 text-sm"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={1024}
+              value={code}
+              disabled={busy}
+              onChange={(e) => onCode(e.currentTarget.value)}
+            />
+          </label>
+          <button
+            type="submit"
+            className={button}
+            disabled={busy || !code.trim()}
+          >
+            Submit code
+          </button>
+        </form>
+      ) : null}
+      <button
+        type="button"
+        className={`${button} self-start`}
+        disabled={busy}
+        onClick={onCancel}
+      >
+        Cancel sign-in
+      </button>
+    </div>
+  );
+}
+
+/** DF-58: minimal controls in the existing onboarding cards (OB-79 keeps this taller shape). */
+function AccountRows({
+  client,
+  runtimeId,
+  accounts,
+  selected,
+  busy,
+  signingIn,
+  login,
+  loginAccount,
+  code,
+  onCode,
+  call,
+  refresh,
+  start,
+  end,
+  harness,
+  choose,
+}: {
+  client: BrainClient;
+  runtimeId: ManagedRuntimeId;
+  accounts: RuntimeAccountView[];
+  selected: string | undefined;
+  busy: boolean;
+  signingIn: boolean;
+  login: RuntimeLogin | undefined;
+  loginAccount: string | undefined;
+  code: string;
+  onCode(code: string): void;
+  call(fn: () => Promise<void>, failed: string): Promise<void>;
+  refresh(): Promise<void>;
+  start(accountId: string, add: boolean): void;
+  end(): void;
+  harness?: HarnessView;
+  /** OB-89: setup's "Use for my bots" for one account; absent, no such button. */
+  choose?: (accountId: string) => void;
+}) {
+  const canLogin = !harness || (harness.found !== "none" && !harness.tooOld);
+  // A harness with no account rows yet shows one stand-in row: nothing to rename on the Hub.
+  const stored = !harness || !!harness.accounts;
+  const name = HARNESS_NAMES[runtimeId];
+
+  return (
+    <div className="mt-3 flex min-w-0 flex-col gap-2">
+      <ul
+        aria-label={`${name} accounts`}
+        className="flex min-w-0 flex-col gap-2"
+      >
+        {accounts.map((a) => (
+          <li
+            key={a.id}
+            className="min-w-0 rounded-card border border-border p-2"
+          >
+            <p className="break-words font-medium">{a.label}</p>
+            {a.email && a.email !== a.label ? (
+              <p className="break-words text-muted">{a.email}</p>
+            ) : null}
+            <p>
+              {harness?.found === "none"
+                ? "Not installed"
+                : harness?.tooOld
+                  ? "Error · Version too old; update the harness"
+                  : a.refused
+                    ? "Refused · This account can't be used here"
+                    : a.ready
+                      ? "Ready"
+                      : a.signIn === "signed-out"
+                        ? "Signed out"
+                        : `Error · ${a.reason ?? "Could not check sign-in"}`}
+            </p>
+            {selected === a.id && a.ready ? <p>✓ Your bots' brain</p> : null}
+            <AccountActions
+              client={client}
+              runtimeId={runtimeId}
+              account={a}
+              selected={selected}
+              busy={busy}
+              signingIn={signingIn}
+              login={loginAccount === a.id ? login : undefined}
+              code={code}
+              onCode={onCode}
+              call={call}
+              refresh={refresh}
+              start={start}
+              end={end}
+              canLogin={canLogin}
+              stored={stored}
+              {...(choose ? { choose } : {})}
+            />
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        className={`${button} self-start`}
+        disabled={busy || signingIn || accounts.length >= 5}
+        onClick={() => start("", true)}
+      >
+        Add account
+      </button>
+    </div>
+  );
+}
+
+/**
+ * DF-58's per-account controls. OB-76: they live in the account's expanded panel, but are the
+ * same requests as before. The rename, sign-in and removal states are the account's own, so a
+ * re-read that keeps the row's key never loses the one the owner is using.
+ */
+function AccountActions({
+  client,
+  runtimeId,
+  account: a,
+  selected,
+  busy,
+  signingIn,
+  login,
+  code,
+  onCode,
+  call,
+  refresh,
+  start,
+  end,
+  canLogin,
+  stored,
+  choose,
+}: {
+  client: BrainClient;
+  runtimeId: ManagedRuntimeId;
+  account: RuntimeAccountView;
+  selected: string | undefined;
+  busy: boolean;
+  signingIn: boolean;
+  login: RuntimeLogin | undefined;
+  code: string;
+  onCode(code: string): void;
+  call(fn: () => Promise<void>, failed: string): Promise<void>;
+  refresh(): Promise<void>;
+  start(accountId: string, add: boolean): void;
+  end(): void;
+  canLogin: boolean;
+  stored: boolean;
+  choose?: ((accountId: string) => void) | undefined;
+}) {
+  const [renaming, setRenaming] = useState(false);
+  const [label, setLabel] = useState(a.label);
+  const [removal, setRemoval] = useState<{
+    bots: { id: BotId; name: string }[];
+  }>();
+  const cls = button;
+  const action = (fn: () => Promise<unknown>, message: string) =>
+    void call(async () => {
+      await fn();
+      await refresh();
+    }, message);
+  return (
+    <>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {choose && a.ready && !a.refused && canLogin && selected !== a.id ? (
+          <button
+            type="button"
+            className={cls}
+            disabled={busy}
+            onClick={() => choose(a.id)}
+          >
+            Use for my bots
+          </button>
+        ) : null}
+        {canLogin && !a.ready && !a.refused && login === undefined ? (
+          <button
+            type="button"
+            className={cls}
+            disabled={busy || signingIn}
+            onClick={() => start(a.id, false)}
+          >
+            Sign in
+          </button>
+        ) : null}
+        {a.signIn === "signed-in" || a.refused ? (
+          <button
+            type="button"
+            className={cls}
+            disabled={busy || signingIn}
+            onClick={() =>
+              action(
+                () =>
+                  client.request("runtime.login.signOut", {
+                    runtimeId,
+                    accountId: a.id,
+                  }),
+                "Couldn't sign the account out.",
+              )
+            }
+          >
+            Sign out
+          </button>
+        ) : null}
+        {stored ? (
+          <button
+            type="button"
+            className={cls}
+            disabled={busy}
+            onClick={() => {
+              setLabel(a.label);
+              setRenaming(true);
+            }}
+          >
+            Rename
+          </button>
+        ) : null}
+        {a.id !== "default" ? (
+          <button
+            type="button"
+            className={cls}
+            disabled={busy || signingIn}
+            onClick={() =>
+              void call(async () => {
+                const r = await client.request("runtime.account.remove", {
+                  runtimeId,
+                  accountId: a.id,
+                });
+                setRemoval({ bots: r.bots });
+              }, "Couldn't preview account removal.")
+            }
+          >
+            Remove
+          </button>
+        ) : null}
+      </div>
+      {renaming ? (
+        <form
+          className="mt-2 flex flex-wrap gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            action(async () => {
+              await client.request("runtime.account.rename", {
+                runtimeId,
+                accountId: a.id,
+                label,
+              });
+              setRenaming(false);
+            }, "Couldn't rename the account.");
+          }}
+        >
+          <label>
+            Account label
+            <input
+              className="min-h-11 w-full rounded-card border border-border bg-bg px-3"
+              value={label}
+              maxLength={128}
+              onChange={(e) => setLabel(e.currentTarget.value)}
+            />
+          </label>
+          <button type="submit" className={cls} disabled={busy}>
+            Save label
+          </button>
+          <button
+            type="button"
+            className={cls}
+            onClick={() => setRenaming(false)}
+          >
+            Cancel rename
+          </button>
+        </form>
+      ) : null}
+      {login ? (
+        <SignInPanel
+          name={HARNESS_NAMES[runtimeId]}
+          login={login}
+          code={code}
+          busy={busy}
+          onCode={onCode}
+          onSubmit={() =>
+            void call(async () => {
+              await client.request("runtime.login.submit", {
+                runtimeId,
+                accountId: a.id,
+                code: code.trim(),
+              });
+              onCode("");
+            }, "Couldn't send the code.")
+          }
+          onCancel={() =>
+            void call(async () => {
+              await client.request("runtime.login.cancel", {
+                runtimeId,
+                accountId: a.id,
+              });
+              end();
+            }, "Couldn't cancel sign-in.")
+          }
+        />
+      ) : null}
+      {removal ? (
+        <div role="dialog" aria-label="Remove account" className="mt-2">
+          <p>
+            Remove {a.label}? These bots will move to {HARNESS_NAMES[runtimeId]}
+            's first account, or need a new brain if it can't be used:
+          </p>
+          {removal.bots.length ? (
+            <ul>
+              {removal.bots.map((b) => (
+                <li key={b.id}>{b.name}</li>
+              ))}
+            </ul>
+          ) : (
+            <p>No bots use this account.</p>
+          )}
+          <button
+            type="button"
+            className={cls}
+            disabled={busy}
+            onClick={() =>
+              action(async () => {
+                await client.request("runtime.account.remove", {
+                  runtimeId,
+                  accountId: a.id,
+                  confirm: true,
+                });
+                setRemoval(undefined);
+              }, "Couldn't remove the account. Preview it again and retry.")
+            }
+          >
+            Confirm removal
+          </button>
+          <button
+            type="button"
+            className={cls}
+            onClick={() => setRemoval(undefined)}
+          >
+            Keep account
+          </button>
+        </div>
+      ) : null}
+    </>
+  );
+}

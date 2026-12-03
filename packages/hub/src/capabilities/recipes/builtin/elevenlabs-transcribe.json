@@ -1,0 +1,25 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "ElevenLabs transcription",
+  "service": "elevenlabs",
+  "slot": "stt",
+  "hosts": ["api.elevenlabs.io"],
+  "auth": { "kind": "header", "name": "xi-api-key" },
+  "models": {
+    "default": "scribe_v3",
+    "static": ["scribe_v3", "scribe_v2"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/speech-to-text",
+    "encoding": "multipart",
+    "body": {
+      "model_id": "{{model}}",
+      "file": "{{audio}}"
+    }
+  },
+  "response": {
+    "text": "$.text",
+    "error": "$.detail.message"
+  }
+}

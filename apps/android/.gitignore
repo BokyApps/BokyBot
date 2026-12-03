@@ -1,0 +1,10 @@
+# AA-01: Gradle and local machine configuration, never committed.
+.gradle/
+build/
+local.properties
+.kotlin/
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/

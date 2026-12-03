@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "bokydo",
+      "name": "BokyDo",
+      "icon": "✅",
+      "blurb": "Your BokyDo tasks: ask what's due, add, update and complete them, and read your habits.",
+      "addressLabel": "BokyDo address",
+      "addressHint": "https://todo.example.com",
+      "tokenLabel": "Personal access token",
+      "tokenHint": "BokyDo → Settings → API & MCP → Personal access tokens → Create token (you can limit it to some projects).",
+      "tokenRequired": true,
+      "signIn": true,
+      "reads": [
+        "search_tasks",
+        "run_filter",
+        "get_task",
+        "list_projects",
+        "list_filters",
+        "get_report",
+        "list_habits",
+        "get_habit"
+      ]
+    },
+    {
+      "id": "custom",
+      "name": "Add an MCP server by address",
+      "icon": "🔌",
+      "blurb": "Connect any MCP server that speaks Streamable HTTP. Its tools appear in each bot's Tools list, off until you tick them.",
+      "addressLabel": "Server address",
+      "addressHint": "https://mcp.example.com",
+      "tokenLabel": "Token (optional)",
+      "tokenHint": "Only if the server asks for one. The Hub adds /mcp when the address has no path.",
+      "tokenRequired": false,
+      "signIn": true,
+      "reads": []
+    }
+  ]
+}

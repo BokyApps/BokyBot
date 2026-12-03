@@ -1,0 +1,71 @@
+# F-Droid release check (D-13).
+#
+# F-Droid ships an app only after rebuilding it from source and comparing the
+# result with the developer-signed APK, so the metadata tree, the fdroiddata
+# recipe and its signing-key pin are what the project actually trusts
+# (threat T9.09, "mobile build tampering"). This job holds them to their
+# constraints on every change.
+#
+# One job, one step that always runs and one that is owed:
+#   check — `scripts/fdroid-release.ts --check` validates the fastlane metadata,
+#           the `foss` recipe and the reproducibility properties, and refuses a
+#           doctored input;
+#   build — rebuilds the `foss` APK twice and byte-compares, via
+#           deploy/fdroid/build-reproducible.sh. U-21 has not landed, so until it
+#           does this step is a notice, not a build (D-13 in TASKS.md lists
+#           what's owed).
+#
+# Pins and `permissions` follow the SEC-02 convention (actions by commit SHA
+# with the release in a trailing comment; read-only).
+name: F-Droid
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/fdroid.yml
+      - apps/mobile/fastlane/**
+      - deploy/fdroid/**
+      - scripts/fdroid-release.ts
+  pull_request:
+    paths:
+      - .github/workflows/fdroid.yml
+      - apps/mobile/fastlane/**
+      - deploy/fdroid/**
+      - scripts/fdroid-release.ts
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fdroid-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: 1.4.2
+
+jobs:
+  release-inputs:
+    name: F-Droid release inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Metadata, recipe and reproducibility check
+        run: bun run scripts/fdroid-release.ts --check
+      - name: Warm Android dependencies for the offline rebuilds
+        run: |
+          bun run --cwd apps/mobile sync:android
+          cd apps/mobile/android
+          ./gradlew --no-daemon assembleFossRelease
+      - name: Reproducible foss APK (owed until U-21 lands)
+        run: |
+          if [ ! -d apps/mobile/android ]; then
+            echo "::notice title=F-Droid build owed::U-21 has not landed, so the Android app cannot be built; see D-13 in TASKS.md."
+            exit 0
+          fi
+          ./deploy/fdroid/build-reproducible.sh

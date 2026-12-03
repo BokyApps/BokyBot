@@ -1,0 +1,197 @@
+import type { HubClient } from "@bokybot/client";
+import type { ReactNode } from "react";
+import { SubscriptionUsagePanel } from "../brains/SubscriptionUsage.tsx";
+import type { Tab } from "./tabs";
+
+/**
+ * OB-71: the bar's foot hears whether the bar is its icon rail, so its buttons stack and
+ * the one word ("Settings") goes; the usage monitor needs the room its popout button takes.
+ */
+export function BarFooter({
+  client,
+  isOwner,
+  rail,
+  activeTab,
+  routinesOn,
+  projectsOn,
+  onOpenWiki,
+  onOpenRoutines,
+  onOpenProjects,
+  onOpenSettings,
+}: {
+  client: HubClient;
+  isOwner: boolean;
+  rail: boolean;
+  /** OB-44: the screen the bar is beside (Settings, Routines, Projects, Wiki, Chats). */
+  activeTab: Tab;
+  /** DF-65: only a switched-on area keeps its button. */
+  routinesOn: boolean;
+  projectsOn: boolean;
+  /** OB-55: the wiki, which every signed-in person has. */
+  onOpenWiki: () => void;
+  onOpenRoutines: () => void;
+  onOpenProjects: () => void;
+  onOpenSettings: () => void;
+}) {
+  return (
+    <div
+      className={
+        rail ? "flex flex-col items-center gap-2" : "flex flex-col gap-2"
+      }
+    >
+      {/* OB-28/OB-U5, moved to the bar's foot (OB-44): the owner's usage; the bars pop out. */}
+      {isOwner && !rail ? <SubscriptionUsagePanel client={client} /> : null}
+      <div
+        className={
+          rail ? "flex flex-col items-center gap-1" : "flex items-center gap-1"
+        }
+      >
+        <BarButton
+          label="Wiki"
+          active={activeTab === "wiki"}
+          onClick={onOpenWiki}
+          icon={<WikiIcon />}
+        />
+        {routinesOn ? (
+          <BarButton
+            label="Routines"
+            active={activeTab === "routines"}
+            onClick={onOpenRoutines}
+            icon={<RoutinesIcon />}
+          />
+        ) : null}
+        {projectsOn && isOwner ? (
+          <BarButton
+            label="Projects"
+            active={activeTab === "projects"}
+            onClick={onOpenProjects}
+            icon={<ProjectsIcon />}
+          />
+        ) : null}
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          aria-label="Settings"
+          title="Settings"
+          aria-current={activeTab === "settings" ? "page" : undefined}
+          className={`flex min-h-11 items-center gap-2 rounded-card px-2 text-sm ${
+            activeTab === "settings"
+              ? "bg-surface-2 text-accent"
+              : "text-muted hover:bg-surface-2"
+          }`}
+        >
+          <GearIcon />
+          {rail ? null : "Settings"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * OB-44: a small icon button beside the gear in the bot bar, for an area that keeps a screen
+ * of its own (Routines, Projects) now that the Primary nav is gone.
+ */
+function BarButton({
+  label,
+  active,
+  onClick,
+  icon,
+}: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+  icon: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+      aria-current={active ? "page" : undefined}
+      className={`flex min-h-11 items-center rounded-card px-2 text-sm ${
+        active ? "bg-surface-2 text-accent" : "text-muted hover:bg-surface-2"
+      }`}
+    >
+      {icon}
+    </button>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
+/** OB-55: an open book, for the vault of pages. */
+function WikiIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M12 6.5C10.5 5 8.5 4.5 4 4.5v13c4.5 0 6.5.5 8 2 1.5-1.5 3.5-2 8-2v-13c-4.5 0-6.5.5-8 2z" />
+      <path d="M12 6.5v13" />
+    </svg>
+  );
+}
+
+function RoutinesIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  );
+}
+
+function ProjectsIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M12 3 3 8l9 5 9-5-9-5z" />
+      <path d="m3 13 9 5 9-5" />
+    </svg>
+  );
+}

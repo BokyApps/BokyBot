@@ -1,0 +1,20 @@
+BokyBot is the Android client for your own self-hosted AI assistant.
+
+You run the Hub on a machine you control. This app is the client: it talks to
+that Hub, so your conversations, your bots and your devices stay on hardware
+you own. There is no BokyBot server in the middle and no account to create with
+us.
+
+What you can do from the phone:
+
+- Chat with your bots and follow a run as it works, step by step.
+- Review and approve an action a bot wants to take on one of your devices.
+- Get a push when a run finishes or needs your answer.
+- Share text or a link from another app straight into a chat.
+- Sign in with a passkey, not a password.
+
+This is the FOSS build. It uses UnifiedPush for notifications and ships no
+Google or proprietary libraries.
+
+BokyBot is free software under the AGPL-3.0-or-later licence. The Hub and the
+node agent are open source too, and self-hosting is the whole point.

@@ -1,0 +1,123 @@
+# Security baseline (SEC-02): the checks every PR, and every push to main, has to pass before it lands.
+#
+# Five jobs:
+#   gitleaks      — secret scanning over the full history with the gitleaks CLI. GitHub's own secret scanning
+#                   may not be enabled, so this job is what catches a committed key.
+#   dependencies  — the lockfile is frozen, then `bun audit` and osv-scanner read bun.lock for known advisories.
+#                   `bun audit --audit-level=high` exits 1 on any High or Critical advisory. osv-scanner exits
+#                   non-zero on any advisory at all, which is stricter than the High/Critical bar and is kept
+#                   that way until a severity filter is written (see the step).
+#   semgrep       — Semgrep in its official image, with the TypeScript and JavaScript registry packs and the
+#                   repository's own .semgrep.yml. `--error --severity ERROR` makes an ERROR-level hit fail the job.
+#   codeql        — CodeQL's JavaScript and TypeScript analysis. It uploads results to the code-scanning tab,
+#                   which a private repository without Advanced Security does not have, so the job is skipped
+#                   while the repository is private and runs by itself once it is public (SECURITY.md). Making
+#                   a failing CodeQL result block a merge is a repository ruleset setting, not a workflow step.
+#
+# renovate.json keeps the action pins below, and bun.lock, current. It waits three days after a release before
+# proposing an update, so a version pulled within hours of publication does not reach this file.
+#
+# Actions are pinned by commit SHA, with the release in a trailing comment, for the same reason ci.yml gives
+# (SEC-02). Downloaded tools are pinned by version and checked against a sha256 written in this file, so a
+# swapped release asset fails the job rather than running. `permissions` is read-only, except for the one job
+# that must upload SARIF.
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same ref makes the previous run pointless.
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The Bun the Hub image and ci.yml use, so the audit reads the same toolchain CI does.
+  BUN_VERSION: 1.4.2
+
+jobs:
+  gitleaks:
+    name: Secret scanning (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Full history, not the default depth-1 clone: a secret committed and then deleted is still a leak.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      # gitleaks v8.30.1, linux x64. The sha256 below is the one in the release's checksums file.
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      # .gitleaks.toml keeps the default rules and allowlists fake credentials by path (tests and testing helpers).
+      - name: Scan the full history
+        run: $RUNNER_TEMP/gitleaks detect --source . --config .gitleaks.toml --log-opts=--all --redact --no-banner
+
+  dependencies:
+    name: Dependency advisories (bun audit, osv-scanner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      # Lockfile enforcement: this fails if bun.lock would have to change to satisfy package.json.
+      - run: bun install --frozen-lockfile
+      # `bun audit` is Bun's own advisory database; text mode is used because its exit code is 1 on a finding
+      # at or above the level (the --json form exits 0 regardless, so do not switch to it).
+      - name: bun audit (High and Critical)
+        run: bun audit --audit-level=high
+      # osv-scanner v2.6.0, linux amd64. Its sha256 is the one in the release's osv-scanner_SHA256SUMS file.
+      # It reads bun.lock directly (the bun extractor is what found 197 packages in a local run).
+      - name: Install osv-scanner (pinned, checksum-verified)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/osv-scanner" https://github.com/google/osv-scanner/releases/download/v2.6.0/osv-scanner_linux_amd64
+          echo "ca69b3d3cd08f889a49dc0a383122f71cc528b83803671df5fd874d97485b108  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+      - name: osv-scanner (bun.lock)
+        run: $RUNNER_TEMP/osv-scanner scan source -L bun.lock
+
+  semgrep:
+    name: Static analysis (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # Semgrep 1.180.0, pinned by the image's registry digest (read with `docker buildx imagetools inspect`).
+      # The registry packs are fetched at run time; the local rules are .semgrep.yml.
+      - name: Scan TypeScript and JavaScript
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
+            semgrep/semgrep@sha256:529ee8a277ec8adc5b534d7c74eea0a47e9de21d62852b6ba7ac6ba9566845c3 \
+            semgrep scan --metrics=off --disable-version-check \
+              --config .semgrep.yml --config p/typescript --config p/javascript \
+              --error --severity ERROR
+
+  codeql:
+    name: Static analysis (CodeQL, public repositories only)
+    # Runs only once the repository is public: a private repository without Advanced Security cannot store
+    # code-scanning results, so the upload would fail. See the header comment.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # github/codeql-action v4.38.2. Init and analyze are the same release, so they share one SHA (the peeled
+      # commit of the annotated tag).
+      - uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+          build-mode: none
+      - uses: github/codeql-action/analyze@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2

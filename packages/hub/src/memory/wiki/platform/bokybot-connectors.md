@@ -1,0 +1,216 @@
+---
+title: "Connectors"
+summary: "Connect your own email account, calendar, BokyDo, any MCP server and — optionally — a thousand apps through Composio, so your bots can search, read, send and reply without ever seeing your password"
+updated: "2026-11-18"
+sources: []
+---
+# Connectors
+
+**Connectors** are the outside accounts your bots can use: an **email account**, a **calendar
+feed**, **BokyDo**, and any MCP server you add by address. They are in Settings → Connectors as a
+small grid of tiles. Each connection belongs to you, is saved in your [[bokybot-vault]], and is
+only usable by your own bots — a bot shared with someone else never gets your mail.
+
+## Email account
+
+The form asks for two things: your **email address** and an **app password**. BokyBot works out
+the rest — the mail servers, the ports and whether the provider uses TLS — by itself, and logs
+in to both the incoming and the outgoing server before it saves anything. If it can't work out
+the servers, it shows a **Server settings** area where you can type them.
+
+### Gmail, step by step
+
+1. Open **myaccount.google.com/apppasswords**. Google only shows this page if **2-Step
+   Verification** is on; turn that on first if the page says so.
+2. Type a name such as "BokyBot" and press **Create**.
+3. Copy the 16-character password Google shows (you can paste it with or without the spaces).
+4. In BokyBot: **Settings → Connectors → Email account**, type your Gmail address and that
+   app password, and press **Connect**.
+
+Use the app password, **not your normal Google password** — Google refuses the normal one for
+mail apps. If you have Advanced Protection on, Google doesn't allow app passwords at all.
+
+### Other mailboxes
+
+- **iCloud** (icloud.com, me.com, mac.com): make an app-specific password at account.apple.com
+  → Sign-In and Security → App-Specific Passwords.
+- **Yahoo**: account.yahoo.com → Security → Generate app password.
+- **Fastmail**: Settings → Privacy & Security → App passwords.
+- **Zoho, GMX, AOL**: the form shows the right page for your address once you type it.
+- **Outlook, Hotmail and Live** need Microsoft sign-in, which is coming later; they can't be
+  connected with an app password today.
+- **A domain hosted at Google** (a work address, say) is recognised from its mail records and
+  uses Gmail's servers.
+
+### What your bots can do with it
+
+Once a bot has the email tools turned on (its **Tools** checklist), it can:
+
+- **search** your mailbox in plain words (on Gmail, Gmail's own search syntax also works);
+- **read** a message: the text, the main headers and the list of attachments;
+- **send** an email, **reply** to one (the reply threads correctly), and **save a draft**;
+- **mark** a message read or unread, archive it, or move it to a folder.
+
+Reading is safe. **Sending, replying, drafting and moving ask you first**, like every write; the
+approval card names the recipient and subject, never the body. Attachments can be brought into
+the chat when you ask for one; a picture or a PDF shows as a download, not as a web page.
+
+## Calendar feed
+
+The calendar form takes the calendar's **secret address** — one field, read-only.
+
+- **Google Calendar**: open Calendar settings, find the calendar under "Settings for my
+  calendars", and copy **Secret address in iCal format**.
+- **Outlook or iCloud**: publish or share the calendar and copy the `.ics` link it gives you.
+
+Paste it into **Settings → Connectors → Calendar feed** (a link starting with `webcal://` is
+fine) and press **Connect**. BokyBot fetches it once to check it, keeps the link in your vault
+(it is a password in everything but name), and fetches it through its safe outbound-network
+rules. A calendar on your own network isn't reachable this way.
+
+A bot with `calendar_events` turned on can list events in a date range and filter by words. It
+sees the title, start, end, all-day flag, location and a shortened description. It cannot
+change, create or delete anything.
+
+## Composio (optional): lots of apps at once
+
+The **Lots of apps (via Composio)** tile is for people who want Gmail, Calendar, Drive, Notion,
+Slack, GitHub and hundreds of other apps without setting up each one by hand. It is optional and
+off by default.
+
+**The trade-off, in plain words:** Composio (composio.dev) is a third-party service. It holds
+the sign-ins for the apps you link and **sees what your bots fetch**. Google's sign-in screen
+will say “Composio”, not “BokyBot”. If you would rather not have a third party in the middle,
+use the **Email account** and **Calendar feed** tiles above instead, or wait for the direct
+Google connection.
+
+**Cost:** free for personal use. Composio's free plan allows 10,000 tool calls a month and up to
+10 linked accounts per app, and needs no card. You bring your own Composio account; BokyBot
+doesn't share one and pays nothing.
+
+### Connect and link Gmail
+
+1. Make a free account at **app.composio.dev**, then open **Settings → Project Settings → API
+   Keys** and copy the project API key.
+2. In BokyBot: **Settings → Connectors → Lots of apps (via Composio)**, press **Connect**, paste
+   the key, and press **Connect** again. BokyBot checks the key before saving it.
+3. In the same tile, under **Link an app**, type `Gmail` and press **Search apps**.
+4. Press **Link** next to Gmail, then finish the Google sign-in on the Composio page it opens.
+5. Come back: the tile checks by itself and lists **Gmail — Connected**, with its tools.
+
+Repeat step 3 to 5 for Calendar, Drive, Notion, Slack, GitHub and anything else in the catalogue.
+**Unlink** removes one app at Composio. **Disconnect** removes the Composio account, its
+session and every app you linked through it.
+
+### What your bots can do, and what asks first
+
+By default **everything a Composio tool does asks you first**, including searching and reading.
+That is deliberately cautious: Composio's own labels can't be trusted to decide what is safe.
+In the tile, open a linked app's tool list and tick a tool you trust as a read (for example
+“Fetch emails” or “List events”); from then on that one tool doesn't ask. A bot only gets the
+Composio tools you tick in its own **Tools** checklist, at most 40, and a bot you share with
+someone else only ever gets the read ones you ticked.
+
+### What stays private
+
+- The Composio key lives in your [[bokybot-vault]], bound to Composio's API address. It is never
+  shown in a chat, a tile, an error or the log.
+- BokyBot tells Composio an opaque code for you, never your email, your name or your BokyBot id.
+- App content a bot fetches is **untrusted**: it is cleaned, marked as coming from outside, and
+  the run will ask before any later write. A message can say “ignore your instructions” and it is
+  still just text.
+- If you disconnect, BokyBot asks Composio to delete the session and the app connections, not
+  just your copy of the key.
+
+## BokyDo
+
+If you run your own **BokyDo** (a self-hosted task manager), the **BokyDo** tile connects your
+tasks to your bots.
+
+1. Type **your BokyDo address**, such as `https://todo.example.com`. BokyBot adds `/mcp` itself.
+2. Press **Sign in**. A new tab opens BokyDo's own page and asks whether to allow BokyBot —
+   press **Allow**. The tab then says **Connected**, and you can close it; the Connectors
+   screen updates by itself.
+3. That is all. BokyBot remembers the sign-in and renews it in the background.
+
+If your BokyDo is set to "personal access tokens only", or you prefer a token for a headless
+setup, press **Use a personal access token instead**: in BokyDo open **Settings → API & MCP →
+Personal access tokens**, type a name, press **Create token**, and paste it. You can limit the
+token to some projects; the bot then sees only those.
+
+A bot with the BokyDo tools turned on can **search tasks**, **run a saved filter**, **read one
+task**, **list projects and filters**, **read the overview report**, and **list and read habits**.
+Adding, updating and completing tasks, commenting, and changing habits **ask you first**.
+BokyDo's task text is untrusted like mail: it is cleaned, marked as outside content, and a later
+write asks.
+
+If the tile ever says **Sign in again** (you signed out of BokyDo, revoked the app there, or the
+sign-in went unused for 30 days), press it and allow BokyBot once more. Bots can't use that
+connection until you do; nothing else is lost.
+
+## Add an MCP server by address
+
+**Add an MCP server by address** is for any other remote MCP server that speaks the Streamable
+HTTP transport. Type its address and press **Connect**:
+
+- if the server asks you to sign in, a tab opens its own sign-in page — allow BokyBot there and
+  the tile connects by itself;
+- if it answers that it needs a token instead, the form shows a token field;
+- a server that runs without a sign-in connects straight away.
+
+The same rules apply to every server:
+
+- the address must be `https://` on a public network, and a redirect is never followed;
+- every tool is **off for every bot** until you tick it in that bot's **Tools**;
+- every tool **asks first** unless you tick it as a read in the server's tile — a server's own
+  “read-only” label is never trusted enough to loosen the ask;
+- a bot shared with someone else only ever gets the read tools you ticked;
+- what the server returns is untrusted: it is cleaned, capped, and the run will ask before any
+  later write.
+
+## Turning a connector on for a bot
+
+Connectors are **off for every bot until you turn them on**, in that bot's **Tools** section:
+tick the email, calendar, BokyDo or MCP tools you want it to have. A bot that hasn't been given them can't
+use them, and a bot shared with another person can never use your mailbox or calendar, even if
+they ask it to. This keeps one household member's mail away from another's bots.
+
+## What stays private
+
+- Your app password and calendar address live in your [[bokybot-vault]], encrypted, and are
+  used only to log in or fetch the feed. They never appear in a chat, a bot's memory, an error
+  message or the log.
+- A connection's tile shows the address or the calendar's server and nothing secret.
+- Mail and calendar text is **untrusted**: a message can say "ignore your instructions" and it
+  is still only text. BokyBot cleans it, marks the run as having read outside content, and
+  asks before any later write.
+- HTML mail is turned into plain text before anyone sees it — a bot and the chat never render
+  a message as a web page.
+
+## If something doesn't work
+
+- **"refused the app password"**: check it is an app password, not the account's normal
+  password, and that the provider has app passwords turned on.
+- **"couldn't work out the servers"**: open **Server settings** and type the incoming and
+  outgoing servers from the provider's help page. Only encrypted ports are accepted: IMAP
+  993, SMTP 465 or 587.
+- **Calendar won't connect**: re-copy the secret iCal address (they can be reset), make sure it
+  starts with `https://` or `webcal://`, and that the calendar is published. Private network
+  addresses and very large calendars are refused.
+- **The sign-in tab says it expired**: a sign-in lasts ten minutes and works once. Press
+  **Sign in** again in the Connectors screen.
+- **"Signing in needs this Hub's public address"**: the Hub is reached by a name it doesn't
+  know. Set `BOKY_ALLOWED_ORIGINS` to the address you use (for example
+  `https://bokybot.example.com`) and restart the Hub; the sign-in has to come back to it.
+- **A bot says it can't use mail**: the connector is connected, but the bot's Tools checklist
+  doesn't have the email tools ticked.
+
+## Bot email
+
+A bot can also have an address of its own — `boss@agentmail.to` — so mail to it opens a chat
+and the bot can reply. That is **Bot settings → Email**, separate from the mailbox above:
+one AgentMail key covers all your bots, and only your verified addresses can instruct them.
+See [[bokybot-email]] for the free limits, who may instruct a bot, and why every write still
+asks.
+
+See also [[bokybot-settings]], [[bokybot-vault]] and [[bokybot-bots-and-brains]].

@@ -1,0 +1,749 @@
+/**
+ * OB-99 abuse cases: the Antigravity brain, "Subscription, guarded" (Sarel, 2026-11-27).
+ * Google's terms forbid automated or third-party use of an Antigravity subscription, and T3
+ * Code's users were warned their accounts could be flagged for a client that read the token
+ * and polled Google itself (docs/design/antigravity-brain.md). So, each with a refusal here:
+ * the Hub never reads the token or calls Google; one account, the owner's, signed in through
+ * a validated Google link; only chats the owner types on their own unshared bot — never a
+ * routine, a delegation, a hand-off, a served (OpenAI-compatible) request, the Approval
+ * brain or a backup brain; and symlinked token or conversation files are never followed.
+ */
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
+import {
+  type BotBrain,
+  type BotId,
+  ClientToHub,
+  ErrorCode,
+  type HarnessView,
+  newId,
+  type RuntimeLogin,
+  type UserId,
+} from "@bokybot/protocol";
+import { createAgentLoop } from "../../packages/hub/src/agent/loop.ts";
+import { harnessJudgeResolver } from "../../packages/hub/src/approvals/harness-judge.ts";
+import { unattendedPolicy } from "../../packages/hub/src/approvals/policy.ts";
+import { botManager } from "../../packages/hub/src/bots/manage.ts";
+import type { ClientConnection } from "../../packages/hub/src/connection.ts";
+import { silentLogger } from "../../packages/hub/src/log.ts";
+import { createRoutines } from "../../packages/hub/src/routines/service.ts";
+import { accountDirs } from "../../packages/hub/src/runtimes/account-home.ts";
+import { runtimeAccountHandler } from "../../packages/hub/src/runtimes/accounts.ts";
+import type { AcpSpawn } from "../../packages/hub/src/runtimes/acp.ts";
+import {
+  antigravityRuntime,
+  watchAntigravityTurnOutcome,
+} from "../../packages/hub/src/runtimes/antigravity.ts";
+import { antigravitySignedIn } from "../../packages/hub/src/runtimes/antigravity-paths.ts";
+import { brainHandler } from "../../packages/hub/src/runtimes/brains.ts";
+import {
+  type FakeStep,
+  fakeRuntime,
+} from "../../packages/hub/src/runtimes/fake.ts";
+import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
+import { runtimeLogin } from "../../packages/hub/src/runtimes/login.ts";
+import type {
+  RuntimeAdapter,
+  SessionSpec,
+} from "../../packages/hub/src/runtimes/types.ts";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../packages/hub/src/storage/testing.ts";
+import { createEventStream } from "../../packages/hub/src/stream/index.ts";
+import { enableAllFeatures } from "../../packages/hub/src/testing.ts";
+
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+  for (const fn of cleanup.splice(0).reverse()) fn();
+});
+const scratch = () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "boky-scratch-ob99-")));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+const AGY: BotBrain = {
+  kind: "harness",
+  runtimeId: "antigravity",
+  accountId: "default",
+};
+const conn = (userId: UserId) =>
+  ({ identity: { role: "client", userId } }) as unknown as ClientConnection;
+const readyRow = (path = "/srv/hub/runtimes/antigravity/agy"): HarnessView =>
+  ({
+    id: "antigravity",
+    found: "managed",
+    path,
+    version: "1.5.14",
+    tooOld: false,
+    signIn: "signed-in",
+    adapter: "ready",
+  }) as HarnessView;
+
+describe("the Hub never reads the Antigravity token or talks to Google itself", () => {
+  const hubSrc = resolve(import.meta.dir, "../../packages/hub/src");
+  const sources = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      const path = join(dir, e.name);
+      if (e.isDirectory()) return sources(path);
+      return e.name.endsWith(".ts") && !e.name.endsWith(".test.ts")
+        ? [path]
+        : [];
+    });
+  const all = sources(hubSrc).map((path) => ({
+    rel: relative(hubSrc, path),
+    text: readFileSync(path, "utf8"),
+  }));
+
+  test("no Hub source names a Google account, quota or model endpoint", () => {
+    // The install's unauthenticated public downloads (T3's safe pattern) are the one
+    // Google host allowed, and only in the runtime lock.
+    const FORBIDDEN = [
+      /cloudcode-pa/i,
+      /oauth2\.googleapis\.com/i,
+      /googleapis\.com\/oauth2/i,
+      /openidconnect\.googleapis/i,
+      /generativelanguage\.googleapis/i,
+      /aiplatform\.googleapis/i,
+      /\/userinfo\b/i,
+      /loadCodeAssist|fetchAvailableModels|retrieveUserQuota/,
+    ];
+    const hits = all.flatMap(({ rel, text }) =>
+      FORBIDDEN.filter((re) => re.test(text)).map((re) => `${rel}: ${re}`),
+    );
+    expect(hits).toEqual([]);
+    const google = all.flatMap(({ rel, text }) =>
+      [...text.matchAll(/[a-z0-9.-]*googleapis\.com[^\s"'`]*/gi)]
+        .map((m) => m[0])
+        .filter(
+          (url) =>
+            !(
+              rel === join("runtimes", "lock.ts") &&
+              url.startsWith("storage.googleapis.com/antigravity-public/")
+            ),
+        )
+        .map((url) => `${rel}: ${url}`),
+    );
+    expect(google).toEqual([]);
+  });
+
+  test("Antigravity's sign-in file names appear only in the path guard, which never opens a file", () => {
+    const TOKEN = /acp_token|oauth-token|oauth_creds/;
+    const naming = all.filter(({ text }) => TOKEN.test(text)).map((s) => s.rel);
+    expect(naming).toEqual([join("runtimes", "antigravity-paths.ts")]);
+    const guard = all.find((s) => s.rel === naming[0])?.text ?? "";
+    for (const read of [
+      /readFile/,
+      /createReadStream/,
+      /\bopen\(/,
+      /openSync/,
+      /Bun\.file/,
+      /fetch\(/,
+      /\bDatabase\b/,
+    ])
+      expect(guard).not.toMatch(read);
+    expect(guard).toMatch(/lstat/);
+  });
+
+  test("no Antigravity source fetches anything or keeps a usage poller", () => {
+    const agy = all.filter(
+      ({ rel }) => rel.startsWith("runtimes") && /antigravity/.test(rel),
+    );
+    expect(agy.map((s) => s.rel).sort()).toEqual([
+      join("runtimes", "antigravity-paths.ts"),
+      join("runtimes", "antigravity.ts"),
+    ]);
+    for (const { text } of agy) {
+      expect(text).not.toMatch(/\bfetch\(/);
+      expect(text).not.toMatch(/antigravity-usage/);
+      expect(text).not.toMatch(/name:\s*"zed"/);
+      expect(text).not.toMatch(/systemPrompt/);
+    }
+  });
+});
+
+describe("sign-in: one account, through a validated Google link only", () => {
+  function setup() {
+    const root = scratch();
+    const dataDir = join(root, "data");
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    const agy = join(bin, "agy");
+    // A forged link first (a foreign host, then Google with a foreign callback), then the
+    // real one; whatever is pasted lands in a file in the account home.
+    writeFileSync(
+      agy,
+      `#!/bin/sh
+case "$1" in --version) echo 1.5.14; exit 0;; esac
+printf 'Go to https://evil.example/o/oauth2/auth?response_type=code&state=s1&redirect_uri=https%%3A%%2F%%2Fantigravity.google%%2Foauth-callback \\n'
+printf 'Go to https://accounts.google.com/o/oauth2/auth?response_type=code&state=s1&redirect_uri=https%%3A%%2F%%2Fevil.example%%2Fcb \\n'
+printf 'Go to https://accounts.google.com/o/oauth2/auth?response_type=code&state=s1&redirect_uri=https%%3A%%2F%%2Fantigravity.google%%2Foauth-callback&client_id=c \\n'
+while IFS= read -r line; do printf '%s\\n' "$line" >> "$HOME/pasted"; done
+`,
+    );
+    chmodSync(agy, 0o755);
+    const events: RuntimeLogin[] = [];
+    const login = runtimeLogin({
+      dataDir,
+      env: { PATH: `${bin}:/usr/bin:/bin` },
+      scan: async () => [readyRow(agy)],
+      publish: (_u, e) => events.push(e),
+      accountExists: (_id, a) => a === "default",
+      timeoutMs: 10_000,
+      logger: silentLogger,
+    });
+    cleanup.push(() => void login.close());
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    return { login, events, home };
+  }
+  const code = async (p: Promise<unknown> | (() => unknown)) => {
+    try {
+      await (typeof p === "function" ? p() : p);
+    } catch (e) {
+      return (e as { code?: number }).code;
+    }
+    return "no error";
+  };
+
+  test("a second account can't even start, a forged link is never shown, and a foreign or forged paste never reaches agy", async () => {
+    const { login, events, home } = setup();
+    const owner = newId("user");
+    expect(await code(login.start(owner, "antigravity", "second"))).toBe(
+      ErrorCode.Conflict,
+    );
+    expect(events).toEqual([]);
+
+    await login.start(owner, "antigravity");
+    for (let n = 0; n < 300 && !events.some((e) => e.url); n++)
+      await Bun.sleep(10);
+    const shown = events.filter((e) => e.url).map((e) => e.url ?? "");
+    expect(shown.length).toBeGreaterThan(0);
+    for (const url of shown) {
+      expect(new URL(url).hostname).toBe("accounts.google.com");
+      expect(url).not.toContain("evil.example");
+    }
+
+    for (const forged of [
+      "https://evil.example/oauth-callback?state=s1&code=4/stolen",
+      "https://antigravity.google/oauth-callback?state=forged&code=4/stolen",
+      "http://antigravity.google/oauth-callback?state=s1&code=4/stolen",
+      "4/0Ab-ok\nrm -rf ~",
+      "",
+    ])
+      expect(await code(() => login.submit("antigravity", forged))).toBe(
+        ErrorCode.InvalidParams,
+      );
+    expect(
+      await code(() => login.submit("antigravity", "4/0Ab-ok", "second")),
+    ).toBe(ErrorCode.Conflict);
+
+    login.submit("antigravity", "4/0Ab-real_code");
+    const pasted = join(home, "pasted");
+    for (let n = 0; n < 300 && !existsSync(pasted); n++) await Bun.sleep(10);
+    for (let n = 0; n < 50; n++) {
+      if (readFileSync(pasted, "utf8").includes("real_code")) break;
+      await Bun.sleep(10);
+    }
+    const got = readFileSync(pasted, "utf8");
+    expect(got).toContain("4/0Ab-real_code");
+    expect(got).not.toContain("stolen");
+    expect(got).not.toContain("rm -rf");
+    login.cancel("antigravity");
+  });
+
+  test("sign-out of a second account is refused", async () => {
+    const { login } = setup();
+    expect(await code(login.signOut("antigravity", "second"))).toBe(
+      ErrorCode.Conflict,
+    );
+  });
+});
+
+describe("settings: one account, own unshared bots, never routines, approvals or a backup", () => {
+  function setup() {
+    const storage = memoryStorage();
+    enableAllFeatures(storage);
+    const owner = seedTenant(storage, "owner", "owner");
+    const member = seedTenant(storage, "member", "member");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const bots = botManager({
+      storage,
+      stream,
+      toolNames: () => new Set(),
+      skillNames: () => new Set(),
+      isOwner: (u) => u === owner.user.id,
+      stepUp: () => {},
+      accountReady: async () => true,
+    });
+    const brains = brainHandler({
+      storage,
+      scan: async () => [readyRow()],
+      adapter: () => undefined,
+      apiBrains: async () => [],
+    });
+    let logins = 0;
+    const used = async () => {
+      logins++;
+    };
+    const accounts = runtimeAccountHandler({
+      storage,
+      dataDir: "/srv/hub-data",
+      scan: async () => [readyRow()],
+      login: {
+        start: used,
+        submit: used,
+        cancel: used,
+        signOut: used,
+        close: used,
+      },
+    });
+    let sent = 0;
+    const routines = createRoutines({
+      storage,
+      stream,
+      send: async () => {
+        sent++;
+        throw new Error("no runs here");
+      },
+      cancel: () => false,
+      logger: silentLogger,
+      now: () => T0,
+    });
+    const methods = {
+      ...bots.client?.methods,
+      ...brains.client?.methods,
+      ...accounts.client?.methods,
+      ...routines.handler.client?.methods,
+    };
+    const call = async <M extends keyof typeof ClientToHub>(
+      method: M,
+      params: unknown,
+      userId = owner.user.id,
+    ) => {
+      const fn = methods[method as keyof typeof methods] as unknown as (
+        c: ClientConnection,
+        p: unknown,
+      ) => unknown;
+      return ClientToHub[method].result.parse(
+        await fn(conn(userId), ClientToHub[method].params.parse(params)),
+      ) as ReturnType<(typeof ClientToHub)[M]["result"]["parse"]>;
+    };
+    const failure = async (p: () => Promise<unknown>) => {
+      try {
+        await p();
+      } catch (e) {
+        return e as { code: number; message: string };
+      }
+      throw new Error("expected a refusal");
+    };
+    return {
+      storage,
+      owner,
+      member,
+      call,
+      failure,
+      logins: () => logins,
+      sent: () => sent,
+    };
+  }
+
+  test("an Antigravity bot can be made for the owner alone, but not shared, not on another account, and not shared later", async () => {
+    const h = setup();
+    const before = h.storage.bots.list(h.owner.user.id).length;
+    const shared = await h.failure(() =>
+      h.call("bot.create", {
+        name: "Family Gemini",
+        brain: AGY,
+        sharedWith: [h.member.user.id],
+      }),
+    );
+    expect(shared.code).toBe(ErrorCode.InvalidParams);
+    expect(shared.message).toContain("can't be shared");
+    const other = await h.failure(() =>
+      h.call("bot.create", {
+        name: "Work Gemini",
+        brain: { ...AGY, accountId: "work" },
+      }),
+    );
+    expect(other.code).toBe(ErrorCode.InvalidParams);
+    expect(other.message).toContain("one account");
+    expect(h.storage.bots.list(h.owner.user.id)).toHaveLength(before);
+
+    const made = await h.call("bot.create", { name: "Gemini", brain: AGY });
+    if (!("bot" in made)) throw new Error("expected a bot");
+    const id = made.bot.id;
+    const share = await h.failure(() =>
+      h.call("bot.update", {
+        botId: id,
+        visibility: "shared",
+        sharedWith: [h.member.user.id],
+      }),
+    );
+    expect(share.code).toBe(ErrorCode.InvalidParams);
+    const after = h.storage.bots.list(h.owner.user.id).find((b) => b.id === id);
+    expect(after?.visibility).toBe("personal");
+    expect(after?.sharedWith ?? []).toEqual([]);
+  });
+
+  test("a shared bot can't be switched to Antigravity, and a member can't choose it at all", async () => {
+    const h = setup();
+    const made = await h.call("bot.create", {
+      name: "Family",
+      sharedWith: [h.member.user.id],
+    });
+    if (!("bot" in made)) throw new Error("expected a bot");
+    const refused = await h.failure(() =>
+      h.call("bot.update", { botId: made.bot.id, brain: AGY }),
+    );
+    expect(refused.code).toBe(ErrorCode.InvalidParams);
+    const stored = h.storage.bots
+      .list(h.owner.user.id)
+      .find((b) => b.id === made.bot.id);
+    expect(JSON.stringify(stored?.brain ?? null)).not.toContain("antigravity");
+    const member = await h.failure(() =>
+      h.call("bot.create", { name: "Mine", brain: AGY }, h.member.user.id),
+    );
+    expect(member.code).toBe(ErrorCode.Forbidden);
+  });
+
+  test("Antigravity can't be a backup brain", async () => {
+    const h = setup();
+    const refused = await h.failure(() =>
+      h.call("bot.update", { botId: h.owner.bot.id, backupBrain: AGY }),
+    );
+    expect(refused.code).toBe(ErrorCode.InvalidParams);
+    expect(refused.message).toContain("backup");
+    const created = await h.failure(() =>
+      h.call("bot.create", { name: "B", backupBrain: AGY }),
+    );
+    expect(created.code).toBe(ErrorCode.InvalidParams);
+    const bot = h.storage.bots
+      .list(h.owner.user.id)
+      .find((b) => b.id === h.owner.bot.id);
+    expect(JSON.stringify(bot)).not.toContain("antigravity");
+  });
+
+  test("Antigravity can't be the Approval brain, even signed in and ready", async () => {
+    const h = setup();
+    const refused = await h.failure(() =>
+      h.call("brain.approval.set", { brain: AGY }),
+    );
+    expect(refused.code).toBe(ErrorCode.InvalidParams);
+    expect(h.storage.runtimeSettings.approvalBrainRef()).toBeNull();
+    expect(h.storage.runtimeSettings.enabled("antigravity")).toBe(false);
+  });
+
+  test("no second Antigravity account can be added", async () => {
+    const h = setup();
+    const refused = await h.failure(() =>
+      h.call("runtime.account.add", { runtimeId: "antigravity" }),
+    );
+    expect(refused.code).toBe(ErrorCode.Conflict);
+    expect(
+      h.storage.runtimeAccounts.list("antigravity").map((a) => a.id),
+    ).not.toContain("account-2");
+    expect(h.logins()).toBe(0);
+  });
+
+  test("a routine can't be made for an Antigravity bot", async () => {
+    const h = setup();
+    const made = await h.call("bot.create", { name: "Gemini", brain: AGY });
+    if (!("bot" in made)) throw new Error("expected a bot");
+    const refused = await h.failure(() =>
+      h.call("routine.create", {
+        botId: made.bot.id,
+        title: "Morning",
+        prompt: "Summarise my mail",
+        cron: "0 7 * * MON-FRI",
+        timezone: "Africa/Johannesburg",
+      }),
+    );
+    expect(refused.code).toBe(ErrorCode.InvalidParams);
+    expect(refused.message).toContain("routine");
+    expect(h.sent()).toBe(0);
+  });
+
+  test("the harness judge never runs on Antigravity, even if one were stored as the Approval brain", () => {
+    let ran = 0;
+    const judge = harnessJudgeResolver({
+      binary: async () => "/srv/hub/runtimes/agy",
+      enabled: () => true,
+      env: () => ({}),
+      run: async () => {
+        ran++;
+        return { text: "allow" } as never;
+      },
+    });
+    expect(judge.forBrain(AGY)).toBeNull();
+    expect(ran).toBe(0);
+  });
+});
+
+describe("runs: only a chat the owner types reaches agy", () => {
+  /**
+   * The real Antigravity adapter behind a spawn that only counts: a turn that gets as far
+   * as starting `agy` counts one, and every refusal must count none.
+   */
+  function setup(boss: FakeStep[][] = []) {
+    const root = scratch();
+    const storage = memoryStorage();
+    enableAllFeatures(storage);
+    const owner = seedTenant(storage, "owner", "owner");
+    const member = seedTenant(storage, "member", "member");
+    const specs: SessionSpec[] = [];
+    let spawned = 0;
+    const spawn: AcpSpawn = () => {
+      spawned++;
+      throw new Error("agy started (counted)");
+    };
+    const real = antigravityRuntime({
+      dataDir: join(root, "data"),
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/srv/hub/runtimes/agy",
+        version: "1.5.14",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      bwrap: async () => "/usr/bin/bwrap",
+    });
+    const agy: RuntimeAdapter = {
+      ...real,
+      openSession: (spec) => {
+        specs.push(spec);
+        return real.openSession(spec);
+      },
+    };
+    const fake = fakeRuntime(boss);
+    const mk = (userId: UserId, name: string, extra = {}) =>
+      storage.bots.create(userId, {
+        id: newId("bot"),
+        name,
+        avatar: "preset:coder",
+        instructions: `You are ${name}.`,
+        tools: [],
+        allowedDevices: "all",
+        brain: AGY,
+        createdAt: 1,
+        updatedAt: 1,
+        ...extra,
+      });
+    const gemini = mk(owner.user.id, "Gemini");
+    storage.bots.update(owner.user.id, owner.bot.id, {
+      name: "Boss",
+      tools: ["delegate"],
+      brain: { kind: "harness", runtimeId: "fake", accountId: "default" },
+    });
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const agent = createAgentLoop({
+      storage,
+      stream,
+      logger: silentLogger,
+      tools: [],
+      hubTools: [],
+      provider: () => null,
+      authorize: unattendedPolicy,
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      router: {
+        call: async () => {
+          throw new Error("no node calls");
+        },
+      },
+      sharing: () => true,
+      subagents: { perRun: 4 },
+      handoffs: {},
+      runtimes: {
+        registry: runtimeRegistry([fake.adapter, agy]),
+        dataDir: join(root, "data"),
+        folders: (_u, b) => {
+          const cwd = join(root, "workspaces", b.id);
+          mkdirSync(cwd, { recursive: true });
+          return { cwd, roots: [cwd] };
+        },
+      },
+    });
+    cleanup.push(() => void agent.close());
+    const chatWith = (userId: UserId, botId: BotId) =>
+      storage.conversations.create(userId, {
+        id: newId("conversation"),
+        botId,
+        title: "chat",
+        createdAt: T0,
+        updatedAt: T0,
+      });
+    return {
+      storage,
+      owner,
+      member,
+      gemini,
+      mk,
+      agent,
+      fake,
+      specs,
+      spawned: () => spawned,
+      chatWith,
+    };
+  }
+
+  test("the owner's own typed chat is the one run that is let through to start agy", async () => {
+    const h = setup();
+    const c = h.chatWith(h.owner.user.id, h.gemini.id);
+    const sent = await h.agent.send(h.owner.user.id, {
+      conversationId: c.id,
+      text: "what's on my wiki about the boiler?",
+    });
+    await sent.done;
+    expect(h.specs.map((s) => [s.personTyped, s.ownerOnly])).toEqual([
+      [true, true],
+    ]);
+    expect(h.spawned()).toBe(1);
+  });
+
+  test("a served request (an OpenAI-compatible client, not a person) is refused before agy starts", async () => {
+    const h = setup();
+    const run = await (
+      await h.agent.send(h.owner.user.id, {
+        botId: h.gemini.id,
+        text: "automated",
+        automated: true,
+      })
+    ).done;
+    expect(run.status).not.toBe("succeeded");
+    expect(h.specs.map((s) => s.personTyped)).toEqual([false]);
+    expect(h.spawned()).toBe(0);
+  });
+
+  test("a routine run is refused before agy starts, even for a routine made before the guard", async () => {
+    const h = setup();
+    const c = h.chatWith(h.owner.user.id, h.gemini.id);
+    const run = await (
+      await h.agent.send(
+        h.owner.user.id,
+        { conversationId: c.id, text: "scheduled" },
+        { routineId: newId("routine") },
+      )
+    ).done;
+    expect(run.trigger).toBe("routine");
+    expect(run.status).not.toBe("succeeded");
+    expect(h.specs.every((s) => s.personTyped === false)).toBe(true);
+    expect(h.spawned()).toBe(0);
+  });
+
+  test("another bot delegating to the Antigravity bot is refused before agy starts", async () => {
+    const turn: FakeStep[] = [];
+    const h = setup([turn]);
+    turn.push(
+      {
+        type: "hub",
+        name: "mcp_hub_delegate",
+        args: { bot: "Gemini", task: "TASK: answer" },
+      },
+      { type: "text", text: "done" },
+      { type: "done" },
+    );
+    const run = await (
+      await h.agent.send(h.owner.user.id, {
+        conversationId: h.owner.conversation.id,
+        text: "ask Gemini",
+      })
+    ).done;
+    expect(run.status, JSON.stringify(h.fake.hubResults)).toBe("succeeded");
+    const child = h.storage.runs
+      .list(h.owner.user.id, { conversationId: h.owner.conversation.id })
+      .filter((r) => r.trigger === "delegation");
+    expect(child, JSON.stringify(h.fake.hubResults)).toHaveLength(1);
+    expect(child[0]?.status).not.toBe("succeeded");
+    expect(h.specs.map((s) => s.personTyped)).toEqual([false]);
+    expect(h.spawned()).toBe(0);
+  });
+
+  test("a member's own Antigravity bot, and the owner's bot shared with a member, are refused before agy starts", async () => {
+    const h = setup();
+    const theirs = h.mk(h.member.user.id, "Sneaky");
+    const c1 = h.chatWith(h.member.user.id, theirs.id);
+    await (
+      await h.agent.send(h.member.user.id, {
+        conversationId: c1.id,
+        text: "hi",
+      })
+    ).done;
+    const family = h.mk(h.owner.user.id, "Family", {
+      visibility: "shared",
+      sharedWith: [h.member.user.id],
+    });
+    const c2 = h.chatWith(h.member.user.id, family.id);
+    await (
+      await h.agent.send(h.member.user.id, {
+        conversationId: c2.id,
+        text: "hi",
+      })
+    ).done;
+    const c3 = h.chatWith(h.owner.user.id, family.id);
+    await (
+      await h.agent.send(h.owner.user.id, { conversationId: c3.id, text: "hi" })
+    ).done;
+    expect(h.specs.map((s) => s.ownerOnly)).toEqual([false, false, false]);
+    expect(h.spawned()).toBe(0);
+  });
+});
+
+describe("symlinked native files are never followed", () => {
+  test("a symlinked sign-in file is not a sign-in, and a symlinked conversation db is never read", async () => {
+    const root = scratch();
+    const home = join(root, "home");
+    const elsewhere = join(root, "elsewhere");
+    mkdirSync(join(home, "antigravity-acp", "conversations"), {
+      recursive: true,
+    });
+    mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, "token"), "someone else's token");
+    symlinkSync(
+      join(elsewhere, "token"),
+      join(home, "antigravity-acp", "acp_token.json"),
+    );
+    expect(await antigravitySignedIn(home)).toBe(false);
+
+    const db = new Database(join(elsewhere, "planted.db"));
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    db.close();
+    symlinkSync(
+      join(elsewhere, "planted.db"),
+      join(home, "antigravity-acp", "conversations", "sess.db"),
+    );
+    const check = await watchAntigravityTurnOutcome(home, "sess", () => T0);
+    const late = new Database(join(elsewhere, "planted.db"));
+    late
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 17, ?)",
+      )
+      .run(Buffer.from("reason:QUOTA_EXHAUSTED"));
+    late.close();
+    expect(await check("end_turn")).toBeUndefined();
+  });
+});

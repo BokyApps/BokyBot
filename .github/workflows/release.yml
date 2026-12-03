@@ -1,0 +1,187 @@
+# Release pipeline (D-12): a versioned Hub image, the node binary for five targets,
+# checksums and a signature.
+#
+# Trigger: pushing a `v*` tag (re-run the workflow run to retry one). A release is:
+#
+#   * the multi-arch Hub image (linux/amd64 + linux/arm64) pushed to GHCR, tagged with the
+#     version, the bare version and `<major>.<minor>`;
+#   * `bokybot-node` for bun-linux-x64, bun-linux-arm64, bun-windows-x64, bun-windows-arm64
+#     and bun-darwin-arm64, gzipped (S-03 measured ~85-93 MB uncompressed, so shipping them
+#     raw is wasteful);
+#   * `bokybot-<version>.tar.gz`, a `git archive` of the tagged commit: what the one-line
+#     Hub installer (`deploy/get.sh`, D-10b, also attached) unpacks and runs
+#     `deploy/install.sh` from;
+#   * `SHA256SUMS` and `RELEASE-MANIFEST.json`, published as a **draft** GitHub release.
+#
+# No job here signs. The maintainer holds the release key offline and signs the draft's
+# manifest on their own machine (`scripts/release.ts sign`), then uploads `SIGNED-RELEASE.json`
+# and publishes the release (scripts/release.ts; G6 decided 2026-10-20). So no secret, environment
+# or third-party step in this workflow can ever reach the key (T9.03), and a release that was
+# never signed stays a draft that no device is pointed at.
+#
+# Actions are pinned by commit SHA (SEC-02); the image push and the release are plain
+# `docker buildx` and `gh` calls, so no unpinned action ever touches the key.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: 1.4.2
+
+jobs:
+  image:
+    name: Build and push the Hub image to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ref: ${{ steps.build.outputs.ref }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No job pushes with git, so the token never needs to stay on disk.
+          persist-credentials: false
+      # The image's RUN steps execute per platform; the runner is amd64, so arm64 needs QEMU.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push for linux/amd64 and linux/arm64
+        id: build
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          root="${GITHUB_REPOSITORY,,}"     # GHCR requires lowercase
+          image="ghcr.io/$root"
+          plain="${VERSION#v}"
+          tags=(--tag "$image:$VERSION" --tag "$image:$plain")
+          # Only a final release moves the `<major>.<minor>` tag; a pre-release must not.
+          if [[ "$plain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tags+=(--tag "$image:${plain%.*}")
+          fi
+          docker buildx create --name bokybot --driver docker-container --use
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file deploy/Dockerfile \
+            "${tags[@]}" \
+            --push .
+          # `.Manifest` is buildx's "manifest or manifest list" and `.Manifest.Digest` is its
+          # own digest, so this is the top-level digest for a multi-arch push
+          # (util/imagetools/printers.go). The `json` function is load-bearing: on several
+          # buildx versions a non-`json` template is ignored and the whole manifest list
+          # renders as multi-line text instead of the digest (docker/buildx#1175, fixed in
+          # v0.33.0 by docker/buildx#3721).
+          # `json` forces real template evaluation on every version; it returns a quoted
+          # string, so the quotes are stripped. Fail closed if it ever stops rendering a
+          # digest: a wrong `--image` would otherwise be signed into the manifest as valid.
+          digest="$(docker buildx imagetools inspect "$image:$VERSION" --format '{{json .Manifest.Digest}}')"
+          digest="${digest//\"/}"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "release: imagetools did not return a manifest digest" >&2
+            exit 1
+          fi
+          echo "ref=$image:$VERSION" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  node:
+    name: Build the node for ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - bun-linux-x64
+          - bun-linux-arm64
+          - bun-windows-x64
+          - bun-windows-arm64
+          - bun-darwin-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No job pushes with git, so the token never needs to stay on disk.
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      # The root flag is load-bearing (S-03, oven-sh/bun#29124): a compiled node that cannot
+      # load its grep worker answers every search with `grep_unavailable`.
+      - name: Compile the node
+        run: |
+          set -euo pipefail
+          out="dist/${{ matrix.target }}"
+          mkdir -p "$out"
+          bun build --compile --root packages/node/src/files \
+            --target=${{ matrix.target }} --outfile="$out/bokybot-node" \
+            packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
+          # Bun appends .exe to a Windows target on its own.
+          file="$out/bokybot-node"
+          [ -f "$file" ] || file="$out/bokybot-node.exe"
+          test -s "$file" || { echo "no binary was produced for ${{ matrix.target }}"; exit 1; }
+          # One file per target, or the manifest refuses the build as ambiguous.
+          gzip -9 -c "$file" > "$out/bokybot-node-${{ matrix.target }}.gz"
+          rm "$file"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-${{ matrix.target }}
+          path: dist
+          retention-days: 7
+
+  release:
+    name: Publish the unsigned draft release
+    needs: [image, node]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No job pushes with git, so the token never needs to stay on disk.
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      # `scripts/release.ts` imports `@bokybot/protocol`; no dependency's install script runs.
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: node-*
+          merge-multiple: true
+          path: dist
+      - name: Build the release manifest
+        env:
+          VERSION: ${{ github.ref_name }}
+          IMAGE_REF: ${{ needs.image.outputs.ref }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # The one-liner (D-10b) installs the version it pins: it must be this tag's.
+          grep -Fqx "VERSION=\"$VERSION\"" deploy/get.sh ||
+            { echo "release: set VERSION=\"$VERSION\" in deploy/get.sh before tagging" >&2; exit 1; }
+          git archive --format=tar.gz -o "dist/bokybot-${VERSION}.tar.gz" HEAD
+          bun scripts/release.ts manifest --version "$VERSION" --dist dist \
+            --image "${IMAGE_REF}@${IMAGE_DIGEST}" \
+            --installer "dist/bokybot-${VERSION}.tar.gz"
+      # A draft: unlisted, and its `latest` link doesn't move. It's published only after the
+      # owner signs it locally (scripts/release.ts).
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$VERSION" --draft --title "$VERSION" --generate-notes \
+            dist/*/*.gz "dist/bokybot-${VERSION}.tar.gz" dist/SHA256SUMS \
+            dist/RELEASE-MANIFEST.json deploy/get.sh

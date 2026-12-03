@@ -1,0 +1,900 @@
+import { afterEach, expect, test } from "bun:test";
+import { rtl, withDom } from "@bokybot/client/testing/rtl";
+import {
+  type ComposioStatusView,
+  type ComposioToolkitView,
+  type ConnectorCatalogueEntry,
+  type ConnectorConnectParams,
+  type ConnectorId,
+  type ConnectorView,
+  ErrorCode,
+  type McpCatalogueEntry,
+  type McpConnectorView,
+  RpcError,
+} from "@bokybot/protocol";
+import { ConnectorsSection } from "./ConnectorsPanel.tsx";
+
+withDom();
+afterEach(async () => {
+  await rtl.act(async () => rtl.cleanup());
+});
+
+const CATALOGUE: ConnectorCatalogueEntry[] = [
+  {
+    kind: "email",
+    name: "Email account",
+    icon: "✉️",
+    blurb: "Search, read and send mail.",
+    providers: [
+      {
+        id: "gmail",
+        name: "Gmail",
+        domains: ["gmail.com"],
+        help: "Make an app password at myaccount.google.com/apppasswords (needs 2-Step Verification).",
+        helpUrl: "https://myaccount.google.com/apppasswords",
+      },
+      {
+        id: "outlook",
+        name: "Outlook",
+        domains: ["outlook.com"],
+        unavailable: "Outlook needs Microsoft sign-in, coming later.",
+      },
+    ],
+  },
+  {
+    kind: "calendar",
+    name: "Calendar feed",
+    icon: "📅",
+    blurb: "Read-only events from a secret iCal link.",
+    help: "Google: Calendar settings → “Secret address in iCal format”.",
+  },
+];
+
+const CONNECTED: ConnectorView = {
+  id: "con_0123456789abcdefghjkmnpqrs" as ConnectorId,
+  kind: "email",
+  account: "alex@gmail.com",
+  label: "Gmail",
+  status: "connected",
+  detail: "imap.gmail.com · smtp.gmail.com",
+  createdAt: 1_791_000_000_000,
+  updatedAt: 1_791_000_000_000,
+};
+
+function client(
+  overrides: {
+    connect?: (
+      input: ConnectorConnectParams,
+    ) => Promise<{ connector: ConnectorView }>;
+    disconnect?: () => Promise<{ removed: boolean }>;
+    list?: () => Promise<{
+      connectors: ConnectorView[];
+      catalogue: ConnectorCatalogueEntry[];
+    }>;
+  } = {},
+) {
+  return {
+    connectorList:
+      overrides.list ??
+      (async () => ({ connectors: [], catalogue: CATALOGUE })),
+    connectorConnect:
+      overrides.connect ?? (async () => ({ connector: CONNECTED })),
+    connectorDisconnect:
+      overrides.disconnect ?? (async () => ({ removed: true })),
+    connectorTest: async () => ({ connector: CONNECTED }),
+    // CN-09: old tests don't exercise Composio; the tile stays on its reading line, and
+    // the Composio tests pass `initialComposio` instead.
+    composioStatus: () => new Promise<never>(() => {}),
+    composioConnect: async () => ({
+      status: { connected: true, links: [] },
+    }),
+    composioDisconnect: async () => ({ removed: true }),
+    composioToolkits: async () => ({ toolkits: [] }),
+    composioLink: async () => ({
+      url: "https://app.composio.dev/link/lt_test",
+      link: { toolkit: "gmail", name: "Gmail", status: "pending" as const },
+    }),
+    composioUnlink: async () => ({ removed: true }),
+    composioRisk: async () => ({
+      tool: {
+        slug: "GMAIL_FETCH_EMAILS",
+        name: "Fetch emails",
+        risk: "read" as const,
+      },
+    }),
+    // CN-01a: these tests exercise the phase-1 and Composio tiles; the MCP section stays on
+    // its reading line unless a test passes `initialMcp`.
+    mcpServerList: () => new Promise<never>(() => {}),
+    mcpServerAdd: () => new Promise<never>(() => {}),
+    mcpServerSignIn: () => new Promise<never>(() => {}),
+    mcpServerRefresh: () => new Promise<never>(() => {}),
+    mcpServerRemove: () => new Promise<never>(() => {}),
+    mcpServerRisk: () => new Promise<never>(() => {}),
+  };
+}
+
+test("CN-04a: Settings → Connectors is a tile per catalogue entry, with the calendar's help one click away", () => {
+  const q = rtl.render(
+    <ConnectorsSection
+      client={client()}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+    />,
+  );
+  const html = q.container.innerHTML;
+  expect(html).toContain("Email account");
+  expect(html).toContain("Calendar feed");
+  expect(html).toContain("Search, read and send mail.");
+  expect(html).toContain("How connectors work (Wiki)");
+});
+
+test("CN-04a: a hostile catalogue can't make a javascript: help link", () => {
+  const hostile: ConnectorCatalogueEntry[] = [
+    {
+      ...(CATALOGUE[0] as ConnectorCatalogueEntry),
+      providers: [
+        {
+          id: "gmail",
+          name: "Gmail",
+          domains: ["gmail.com"],
+          help: "Make an app password.",
+          helpUrl: "javascript:alert(1)",
+        },
+      ],
+    },
+  ];
+  const q = rtl.render(
+    <ConnectorsSection
+      client={client()}
+      initial={{ connectors: [], catalogue: hostile }}
+      initialForm="email"
+      initialEmail="alex@gmail.com"
+    />,
+  );
+  expect(q.container.innerHTML).not.toContain("javascript:");
+});
+
+test("CN-04a: typing a Gmail address shows where to make an app password, and connecting sends only the address and the password", async () => {
+  let sent: ConnectorConnectParams | undefined;
+  const c = client({
+    connect: async (input) => {
+      sent = input;
+      return { connector: CONNECTED };
+    },
+  });
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+    />,
+  );
+  const emailTile = q.getByRole("article", { name: "Email account" });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(emailTile).getByRole("button", { name: "Connect" }),
+    );
+  });
+  const address = rtl.within(emailTile).getByLabelText("Email address");
+  const password = rtl.within(emailTile).getByLabelText("App password");
+  await rtl.act(async () => {
+    rtl.fireEvent.change(address, { target: { value: "alex@gmail.com" } });
+    rtl.fireEvent.change(password, {
+      target: { value: "abcd efgh ijkl mnop" },
+    });
+  });
+  expect(emailTile.textContent).toContain("Make an app password");
+  expect(emailTile.textContent).toContain("myaccount.google.com/apppasswords");
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(emailTile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(sent).toBeDefined();
+  });
+  expect(sent).toEqual({
+    kind: "email",
+    email: "alex@gmail.com",
+    appPassword: "abcd efgh ijkl mnop",
+  });
+  expect(emailTile.textContent).toContain("alex@gmail.com");
+  expect(emailTile.textContent).toContain("Disconnect");
+});
+
+test("CN-04a: an Outlook address says Microsoft sign-in is needed and never asks for a password that can't work", async () => {
+  const q = rtl.render(
+    <ConnectorsSection
+      client={client()}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+    />,
+  );
+  const tile = q.getByRole("article", { name: "Email account" });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Connect" }),
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Email address"), {
+      target: { value: "alex@outlook.com" },
+    });
+  });
+  expect(tile.textContent).toContain("Outlook needs Microsoft sign-in");
+  expect(
+    (
+      rtl
+        .within(tile)
+        .getByRole("button", { name: "Connect" }) as HTMLButtonElement
+    ).disabled,
+  ).toBe(true);
+});
+
+test("CN-04a: an inference failure opens the server settings disclosure, with the Hub's plain-words reason", async () => {
+  const c = client({
+    connect: async () => {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "The Hub couldn't work out this mailbox's servers. Open “Server settings” and type them.",
+        { needsAdvanced: true },
+      );
+    },
+  });
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+    />,
+  );
+  const tile = q.getByRole("article", { name: "Email account" });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Connect" }),
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Email address"), {
+      target: { value: "sarel@small.example" },
+    });
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("App password"), {
+      target: { value: "abcd efgh ijkl mnop" },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("couldn't work out");
+  });
+  expect(tile.textContent).toContain("IMAP server");
+  expect(tile.textContent).toContain("SMTP server");
+});
+
+test("CN-04a: a connected tile shows the account, and Disconnect asks once before removing it", async () => {
+  let disconnected = false;
+  const c = client({
+    list: async () => ({ connectors: [CONNECTED], catalogue: CATALOGUE }),
+    disconnect: async () => {
+      disconnected = true;
+      return { removed: true };
+    },
+  });
+  const q = rtl.render(<ConnectorsSection client={c} />);
+  const tile = await q.findByRole("article", { name: "Email account" });
+  expect(tile.textContent).toContain("alex@gmail.com");
+  expect(tile.textContent).toContain("imap.gmail.com");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Disconnect" }),
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Yes, disconnect" }),
+    );
+  });
+  await rtl.waitFor(() => {
+    expect(disconnected).toBe(true);
+  });
+  expect(tile.textContent).toContain("Connect");
+  expect(tile.textContent).not.toContain("alex@gmail.com");
+});
+
+// ── CN-09: the optional Composio tile ────────────────────────────────────────────────
+
+const COMPOSIO_OFF: ComposioStatusView = { connected: false, links: [] };
+const COMPOSIO_ON: ComposioStatusView = {
+  connected: true,
+  status: "connected",
+  links: [
+    {
+      toolkit: "gmail",
+      name: "Gmail",
+      status: "connected",
+      connectedAt: 1_791_000_000_000,
+      tools: [
+        {
+          slug: "GMAIL_FETCH_EMAILS",
+          name: "Fetch emails",
+          risk: "read",
+        },
+        {
+          slug: "GMAIL_SEND_EMAIL",
+          name: "Send email",
+          risk: "write",
+        },
+      ],
+    },
+  ],
+};
+const GMAIL_TOOLKIT: ComposioToolkitView = {
+  slug: "gmail",
+  name: "Gmail",
+  description: "Google's email service.",
+};
+
+test("CN-09: the Composio tile says Optional and explains the third-party trade-off before Connect", () => {
+  const q = rtl.render(
+    <ConnectorsSection
+      client={client()}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={COMPOSIO_OFF}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  expect(tile.textContent).toContain("Optional");
+  expect(tile.textContent).toContain("Composio, a third-party service");
+  expect(tile.textContent).toContain("sees what your bots fetch");
+  expect(tile.textContent).toContain("10,000 tool calls a month");
+  expect(
+    rtl.within(tile).getByRole("button", { name: "Connect" }),
+  ).toBeTruthy();
+});
+
+test("CN-09: connecting sends the key once and shows the connected state", async () => {
+  let sent: string | undefined;
+  const c = {
+    ...client(),
+    composioConnect: async (input: { apiKey: string }) => {
+      sent = input.apiKey;
+      return {
+        status: { connected: true, status: "connected" as const, links: [] },
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={COMPOSIO_OFF}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Connect" }),
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Composio API key"), {
+      target: { value: "ck_test_0123456789abcdef" },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("Connected to Composio");
+  });
+  expect(sent).toBe("ck_test_0123456789abcdef");
+});
+
+test("CN-09: searching Composio and pressing Link opens a Composio sign-in in a new tab", async () => {
+  let searched: string | undefined;
+  let linked: string | undefined;
+  const c = {
+    ...client(),
+    composioToolkits: async (query: string) => {
+      searched = query;
+      return { toolkits: [GMAIL_TOOLKIT] };
+    },
+    composioLink: async (toolkit: string) => {
+      linked = toolkit;
+      return {
+        url: "https://app.composio.dev/link/lt_test",
+        link: {
+          toolkit: "gmail",
+          name: "Gmail",
+          status: "pending" as const,
+        },
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={{ ...COMPOSIO_ON, links: [] }}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Link an app"), {
+      target: { value: "gmail" },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("Google's email service.");
+  });
+  expect(searched).toBe("gmail");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(rtl.within(tile).getByRole("button", { name: "Link" }));
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("Open the Composio sign-in");
+  });
+  expect(linked).toBe("gmail");
+  const anchor = rtl.within(tile).getByRole("link", {
+    name: "Open the Composio sign-in",
+  });
+  expect(anchor.getAttribute("href")).toBe(
+    "https://app.composio.dev/link/lt_test",
+  );
+  expect(anchor.getAttribute("target")).toBe("_blank");
+});
+
+test("CN-09: a linked app is listed with Unlink, and unlink asks once", async () => {
+  let unlinked: string | undefined;
+  const c = {
+    ...client(),
+    composioUnlink: async (toolkit: string) => {
+      unlinked = toolkit;
+      return { removed: true };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={COMPOSIO_ON}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  expect(tile.textContent).toContain("Gmail");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Unlink" }),
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Yes, unlink" }),
+    );
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("No apps linked yet");
+  });
+  expect(unlinked).toBe("gmail");
+});
+
+test("CN-09: the owner can mark one tool read, and the tile says so", async () => {
+  let asked: { tool: string; risk: string } | undefined;
+  const c = {
+    ...client(),
+    composioRisk: async (input: { tool: string; risk: string }) => {
+      asked = input;
+      return {
+        tool: { slug: input.tool, name: "Send email", risk: "read" as const },
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={COMPOSIO_ON}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  const boxes = rtl.within(tile).getAllByRole("checkbox");
+  expect(boxes).toHaveLength(2);
+  await rtl.act(async () => {
+    rtl.fireEvent.click(boxes[1] as HTMLElement);
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("you marked it read");
+  });
+  expect(asked).toEqual({ tool: "GMAIL_SEND_EMAIL", risk: "read" });
+});
+
+const MCP_CATALOGUE: McpCatalogueEntry[] = [
+  {
+    id: "bokydo",
+    name: "BokyDo",
+    icon: "✅",
+    blurb: "Your BokyDo tasks from chat.",
+    addressLabel: "BokyDo address",
+    addressHint: "https://todo.example.com",
+    tokenLabel: "Personal access token",
+    tokenHint: "BokyDo → Settings → API & MCP → Create token.",
+    tokenRequired: true,
+    signIn: true,
+  },
+  {
+    id: "custom",
+    name: "Add an MCP server by address",
+    icon: "🔌",
+    blurb: "Connect any MCP server that speaks Streamable HTTP.",
+    addressLabel: "Server address",
+    addressHint: "https://mcp.example.com",
+    tokenLabel: "Token (optional)",
+    tokenRequired: false,
+    signIn: true,
+  },
+];
+
+const BOKYDO_SERVER: McpConnectorView = {
+  id: "con_0123456789abcdefghjkmnpqrv" as ConnectorId,
+  catalogueId: "bokydo",
+  name: "BokyDo",
+  address: "https://todo.example.com/mcp",
+  toolCount: 2,
+  status: "connected",
+  tools: [
+    { name: "mcp_bokydo_search_tasks", title: "Search tasks", risk: "read" },
+    { name: "mcp_bokydo_add_task", title: "Add a task", risk: "write" },
+  ],
+  createdAt: 1_791_000_000_000,
+  updatedAt: 1_791_000_000_000,
+};
+
+test("CN-03: a connected BokyDo tile shows its address and tool count, and a write can be marked read", async () => {
+  let changed: { id: string; tool: string; risk: string } | undefined;
+  const c = {
+    ...client(),
+    mcpServerRisk: async (input: {
+      id: ConnectorId;
+      tool: string;
+      risk: "read" | "write";
+    }) => {
+      changed = input;
+      return {
+        tool: {
+          name: "mcp_bokydo_add_task",
+          title: "Add a task",
+          risk: "read" as const,
+        },
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialMcp={{ catalogue: MCP_CATALOGUE, servers: [BOKYDO_SERVER] }}
+    />,
+  );
+  const tile = q.getByRole("article", { name: "BokyDo" });
+  expect(tile.textContent).toContain("https://todo.example.com/mcp");
+  expect(tile.textContent).toContain("2 tools");
+  expect(tile.textContent).toContain("Refresh tools");
+  expect(tile.textContent).toContain("Disconnect");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByText("What each of the 2 tools may do"),
+    );
+  });
+  const boxes = tile.querySelectorAll("input[type=checkbox]");
+  expect(boxes).toHaveLength(2);
+  await rtl.act(async () => {
+    rtl.fireEvent.click(boxes[1] as HTMLInputElement);
+  });
+  await rtl.waitFor(() => {
+    expect(changed).toEqual({
+      id: BOKYDO_SERVER.id,
+      tool: "mcp_bokydo_add_task",
+      risk: "read",
+    });
+  });
+});
+
+test("CN-01a: Add an MCP server by address sends only what was typed", async () => {
+  let added: { catalogue: string; address: string; token?: string } | undefined;
+  const c = {
+    ...client(),
+    mcpServerAdd: async (input: {
+      catalogue: "bokydo" | "custom";
+      address: string;
+      token?: string;
+    }) => {
+      added = input;
+      return {
+        server: {
+          ...BOKYDO_SERVER,
+          catalogueId: "custom" as const,
+          name: "mcp.example.com",
+          address: "https://mcp.example.com/mcp",
+        },
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialMcp={{ catalogue: MCP_CATALOGUE, servers: [] }}
+      initialMcpForm="custom"
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Add an MCP server by address",
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Server address"), {
+      target: { value: "https://mcp.example.com" },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(added).toEqual({
+      catalogue: "custom",
+      address: "https://mcp.example.com",
+    });
+  });
+});
+
+/** happy-dom's `window.open` is a no-op; this records the URL the tile opened. */
+function captureOpened(): { opened: string[]; restore: () => void } {
+  const opened: string[] = [];
+  const original = window.open;
+  window.open = ((url?: string | URL) => {
+    if (url !== undefined) opened.push(String(url));
+    return null;
+  }) as typeof window.open;
+  return { opened, restore: () => (window.open = original) };
+}
+
+test("CN-01b: BokyDo asks for its address and Sign in, then opens the consent page", async () => {
+  let asked: { catalogue?: string; address?: string; id?: string } | undefined;
+  const c = {
+    ...client(),
+    mcpServerSignIn: async (input: {
+      catalogue?: "bokydo" | "custom";
+      address?: string;
+      id?: ConnectorId;
+    }) => {
+      asked = input;
+      return {
+        authorizeUrl:
+          "https://todo.example.com/oauth/authorize?client_id=bkdc_x&state=y",
+      };
+    },
+  };
+  const capture = captureOpened();
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{ catalogue: MCP_CATALOGUE, servers: [] }}
+        initialMcpForm="bokydo"
+      />,
+    );
+    const tile = q.getByRole("article", { name: "BokyDo" });
+    // The token is not in the way: the form asks for the address only.
+    expect(tile.querySelector("input[type=password]")).toBeNull();
+    expect(tile.textContent).toContain("Use a personal access token instead");
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("BokyDo address"), {
+        target: { value: "https://todo.example.com" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(asked).toEqual({
+        catalogue: "bokydo",
+        address: "https://todo.example.com",
+      });
+    });
+    expect(capture.opened).toEqual([
+      "https://todo.example.com/oauth/authorize?client_id=bkdc_x&state=y",
+    ]);
+  } finally {
+    capture.restore();
+  }
+});
+
+test("CN-01b: the token path is one small link away, and sends only the token", async () => {
+  let added: { catalogue: string; address: string; token?: string } | undefined;
+  const c = {
+    ...client(),
+    mcpServerAdd: async (input: {
+      catalogue: "bokydo" | "custom";
+      address: string;
+      token?: string;
+    }) => {
+      added = input;
+      return { server: BOKYDO_SERVER };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialMcp={{ catalogue: MCP_CATALOGUE, servers: [] }}
+      initialMcpForm="bokydo"
+    />,
+  );
+  const tile = q.getByRole("article", { name: "BokyDo" });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByText("Use a personal access token instead"),
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("BokyDo address"), {
+      target: { value: "https://todo.example.com" },
+    });
+    rtl.fireEvent.change(
+      rtl.within(tile).getByLabelText("Personal access token"),
+      {
+        target: { value: "bkd_pat_headless" },
+      },
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(added).toEqual({
+      catalogue: "bokydo",
+      address: "https://todo.example.com",
+      token: "bkd_pat_headless",
+    });
+  });
+});
+
+test("CN-01b: the generic tile starts a sign-in when the server asks for one", async () => {
+  const capture = captureOpened();
+  let added: unknown;
+  const c = {
+    ...client(),
+    mcpServerAdd: async (input: unknown) => {
+      added = input;
+      return {
+        authorizeUrl:
+          "https://mcp.example.com/oauth/authorize?client_id=bkdc_y&state=z",
+      };
+    },
+  };
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{ catalogue: MCP_CATALOGUE, servers: [] }}
+        initialMcpForm="custom"
+      />,
+    );
+    const tile = q.getByRole("article", {
+      name: "Add an MCP server by address",
+    });
+    expect(tile.querySelector("input[type=password]")).toBeNull();
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("Server address"), {
+        target: { value: "https://mcp.example.com" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(added).toEqual({
+        catalogue: "custom",
+        address: "https://mcp.example.com",
+      });
+    });
+    expect(capture.opened).toEqual([
+      "https://mcp.example.com/oauth/authorize?client_id=bkdc_y&state=z",
+    ]);
+  } finally {
+    capture.restore();
+  }
+});
+
+test("CN-01b: a server that wants a token says so and shows the field", async () => {
+  const c = {
+    ...client(),
+    mcpServerAdd: async () => {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "That server doesn't offer a sign-in. Use a personal access token instead.",
+        { needsToken: true },
+      );
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialMcp={{ catalogue: MCP_CATALOGUE, servers: [] }}
+      initialMcpForm="custom"
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Add an MCP server by address",
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Server address"), {
+      target: { value: "https://mcp.example.com" },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("Use a personal access token instead");
+    expect(tile.querySelector("input[type=password]")).not.toBeNull();
+  });
+});
+
+test("CN-01b: a server whose sign-in ended offers Sign in again", async () => {
+  let asked: { id?: ConnectorId } | undefined;
+  const c = {
+    ...client(),
+    mcpServerSignIn: async (input: { id?: ConnectorId }) => {
+      asked = input;
+      return {
+        authorizeUrl: "https://todo.example.com/oauth/authorize?client_id=c",
+      };
+    },
+  };
+  const capture = captureOpened();
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: MCP_CATALOGUE,
+          servers: [
+            {
+              ...BOKYDO_SERVER,
+              status: "needs_sign_in",
+              toolCount: 0,
+              tools: [],
+              lastError: "Sign in again to reconnect.",
+            },
+          ],
+        }}
+      />,
+    );
+    const tile = q.getByRole("article", { name: "BokyDo" });
+    expect(tile.textContent).toContain("Signed out of");
+    expect(tile.textContent).toContain("Sign in again");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "Sign in again" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(asked).toEqual({ id: BOKYDO_SERVER.id });
+    });
+    expect(capture.opened).toHaveLength(1);
+  } finally {
+    capture.restore();
+  }
+});

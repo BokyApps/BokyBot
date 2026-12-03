@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Least privilege (SEC-30, threat-model T3.06). Only the local setup page gets IPC, and only `set_hub`; the Hub's page is remote content, which no capability here names, so it gets none — a script on it can't move the app to another Hub or reach the shell, filesystem, process, updater or sidecar. Rust owns the sidecar and the updater, and pushes the node's login output into the Hub page only on the configured Hub's origin. `local: true` (the Tauri 2 default) is set explicitly: a capability covers local content unless a `remote` entry names a URL, so the remote Hub page is outside it.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-set-hub"]
+}

@@ -1,0 +1,2511 @@
+/*
+ * HubClient (U-02): the typed WebSocket client for the Hub's `/ws/client` endpoint.
+ *
+ * Lifecycle (docs/protocol.md): open the socket, `client.hello`, `client.auth` with the
+ * token, `client.subscribe` with the last applied `seq`; then events flow into the store.
+ * A dropped connection is retried with exponential backoff and jitter and resumes from the
+ * last *applied* `seq`. `CursorExpired` resets the local state and starts again from 0. A
+ * definitive auth failure stops everything (`auth_failed`).
+ *
+ * Trust: everything the Hub sends is untrusted input. Every inbound frame goes through the
+ * protocol codec (`decodeFrame`, then `parseInbound` / `parseResult`) before it can touch
+ * state, and this file uses nothing but the codec and method tables from
+ * `@bokybot/protocol`. Message text, tool output, device names and error messages are
+ * data for the UI to render as text; this client never evaluates or renders any of it.
+ *
+ * The token is supplied by the caller (a string, or a function called on every connect so
+ * a rotated session token is picked up). It lives in a private field, goes out only in
+ * `client.auth`, is never stored in the cache and is scrubbed from error text.
+ *
+ * Runs in browsers and in any runtime with a standard `WebSocket` (and, optionally,
+ * `indexedDB`): no Bun or Node APIs.
+ */
+import type {
+  ApprovalMode,
+  BotId,
+  BrowserHelp,
+  BrowserHelpId,
+  ConnectorId,
+  ConversationId,
+  DesktopBoxId,
+  DesktopHelpId,
+  DeviceId,
+  EmailAddressId,
+  Event,
+  MemoryWriteId,
+  ModelRef,
+  ParamsIn,
+  ProviderId,
+  QuarantineId,
+  RecipeId,
+  RequestMethods,
+  ResultOf,
+  RoutineId,
+  RunId,
+  SecretHandle,
+  SecretRequestId,
+  SecretSourceId,
+  SkillProposalId,
+  TakeoverEndReason,
+  TakeoverFrame,
+  TakeoverInput,
+  TakeoverViewport,
+  User,
+} from "@bokybot/protocol";
+import {
+  CLIENT_FEATURE_SECRET_SUDO,
+  CLIENT_FEATURE_SECRET_TERMINAL,
+  ClientToHub,
+  decodeFrame,
+  ErrorCode,
+  encodeError,
+  encodeRequest,
+  encodeResult,
+  HubToClient,
+  LIMITS,
+  PROTOCOL_VERSION,
+  parseInbound,
+  parseResult,
+  RpcError,
+} from "@bokybot/protocol";
+import { createIdbCache, type HubCache, noopCache } from "./cache.ts";
+import { ClientError, isTransient } from "./errors.ts";
+import {
+  checkHubKey,
+  defaultHubKeyStore,
+  HUB_KEY_PINNING_ENFORCED,
+  type HubKeyCheck,
+  type HubKeyStore,
+  hubKeyStoreKey,
+  isPinnedFingerprint,
+} from "./hub-key.ts";
+import { createStore, type HubStore, toSnapshot } from "./store.ts";
+import { normalizeHubUrl } from "./url.ts";
+
+// ── Public types ────────────────────────────────────────────────────────────────
+
+export type ConnectionState =
+  /** The first attempt: opening the socket and saying hello. */
+  | "connecting"
+  /** The socket is up and the token is being checked. */
+  | "authenticating"
+  /** Subscribed; applying the replay up to the Hub's head. */
+  | "syncing"
+  /** Caught up: live events are flowing. */
+  | "live"
+  /** Down, waiting to retry (or a retry is in progress). */
+  | "reconnecting"
+  /** Closed by `close()`, or stopped for good (see `error`: an unsupported protocol version). */
+  | "closed"
+  /** The Hub refused the token. The client stops retrying. */
+  | "auth_failed";
+
+export interface ConnectionError {
+  /** An `ErrorCode` for errors the Hub answered, else a `ClientErrorKind`. */
+  readonly code: number | string;
+  /** Scrubbed of the token and cut to 200 chars. The Hub's wording: untrusted. */
+  readonly message: string;
+}
+
+/** An immutable snapshot of the connection. A new object on every change. */
+export interface ConnectionInfo {
+  readonly state: ConnectionState;
+  /** How many reconnects in a row have been scheduled without a stable connection between. */
+  readonly attempt: number;
+  /** When the next attempt starts (epoch ms), while waiting to reconnect. */
+  readonly retryAt: number | undefined;
+  /** The last problem. Cleared once the client is `live` again. */
+  readonly error: ConnectionError | undefined;
+  /** Who this client is authenticated as (kept while reconnecting). */
+  readonly user: User | undefined;
+  /** The Hub's head `seq` at the last subscribe. */
+  readonly headSeq: number | undefined;
+  /**
+   * Set when the Hub named a key other than the one this client pinned (SEC-30, INV-18).
+   * The client stopped and sent no credential; the app shows the warning and asks the user
+   * whether this is still their Hub.
+   */
+  readonly hubKeyMismatch:
+    | { pinned: string; offered: string | undefined }
+    | undefined;
+}
+
+export interface ReconnectOptions {
+  /** First delay. Default 500 ms. */
+  initialDelayMs: number;
+  /** Delay cap. Default 30 s. */
+  maxDelayMs: number;
+  /** Growth per consecutive failure. Default 2. */
+  factor: number;
+  /** 0 to 1: how much of each delay is randomized away (0.5: between half and all). Default 0.5. */
+  jitter: number;
+  /** A connection that stayed authenticated this long resets the backoff. Default 5 s. */
+  stableAfterMs: number;
+}
+
+export interface HubClientOptions {
+  /**
+   * The Hub's client endpoint: `wss://hub.example.com/ws/client`. A URL without a path
+   * gets `/ws/client`. Plain `ws://` is refused unless the host is localhost. No credentials
+   * or token in the URL.
+   */
+  url: string;
+  /**
+   * The session token. Supply a function to hand over a fresh one on every (re)connect.
+   * It is sent in `client.auth` only: never logged, never cached.
+   */
+  token?: string | (() => string | Promise<string>);
+  /**
+   * Sign in with the browser's session cookie (H-10) instead of a token: the WebSocket
+   * upgrade carries the `HttpOnly` cookie, so this page never holds the credential. Use it
+   * on a page served by the Hub itself, after signing in over `/api/auth/*`.
+   */
+  session?: boolean;
+  /**
+   * A session token the app holds itself (U-21): the mobile app keeps it in the platform's
+   * secure store and sends it as `client.auth { method: "session", token }`, the way the
+   * protocol allows for a client without cookies. Supply a function to hand over a fresh one
+   * on every (re)connect. Give either this or `token`, not both.
+   */
+  sessionToken?: string | (() => string | Promise<string>);
+  /** Sent in `client.hello`. */
+  clientInfo?: { name: string; version: string };
+  /**
+   * Where to cache state. Default: IndexedDB, if the environment has it. `false` keeps
+   * everything in memory only.
+   */
+  cache?: HubCache | false;
+  /** An IndexedDB factory for the default cache (tests use fake-indexeddb). */
+  indexedDB?: IDBFactory;
+  /** Creates the socket. Default `new WebSocket(url)`. */
+  webSocket?: (url: string) => WebSocket;
+  /** How long a request waits for its response (and for a connection). Default 15 s. */
+  requestTimeoutMs?: number;
+  reconnect?: Partial<ReconnectOptions>;
+  /**
+   * The Hub says how often to ping (`heartbeatMs` in `client.hello`); it is clamped to
+   * this range so a hostile value can't make us spin or never notice a dead link.
+   * Default 1 s to 2 min.
+   */
+  heartbeat?: { minMs?: number; maxMs?: number };
+  /** How many times `chatSend` tries (the same `clientMessageId` each time). Default 3. */
+  sendAttempts?: number;
+  /** How long writes to the cache are batched. Default 250 ms. */
+  persistDelayMs?: number;
+  /** Wipe the local cache and state when the Hub refuses the token (T3.11). Default true. */
+  clearCacheOnAuthFailure?: boolean;
+  /**
+   * Where the pinned Hub key lives (SEC-30, INV-18). Default: web storage, if the
+   * environment has it. `false` turns the pin off, and a store that fails stops the
+   * client: the app asked for the pin, so it is told when it cannot be kept.
+   */
+  hubKeyStore?: HubKeyStore | false;
+  /**
+   * Whether a Hub whose key changed is refused (SEC-30). Default
+   * `HUB_KEY_PINNING_ENFORCED`, off while we test (DF-52): a changed key is re-pinned.
+   */
+  hubKeyPinningEnforced?: boolean;
+  /** For tests: the source of jitter. Default `Math.random`. */
+  random?: () => number;
+  /** Called with errors worth surfacing (a failed attempt, a protocol violation). Never gets the token. */
+  onError?: (error: unknown) => void;
+}
+
+export type ChatSendInput = Omit<
+  ParamsIn<typeof ClientToHub, "chat.send">,
+  "clientMessageId"
+> & {
+  /** Reuse an id to retry a failed send without posting twice. Default: a fresh one. */
+  clientMessageId?: string;
+};
+
+export type ChatSendResult = ResultOf<typeof ClientToHub, "chat.send"> & {
+  /** The idempotency key that was used. */
+  clientMessageId: string;
+};
+
+// ── Helpers ─────────────────────────────────────────────────────────────────────
+
+const DEFAULT_RECONNECT: ReconnectOptions = {
+  initialDelayMs: 500,
+  maxDelayMs: 30_000,
+  factor: 2,
+  jitter: 0.5,
+  stableAfterMs: 5000,
+};
+
+/** After this many invalid frames in one connection, the connection is dropped. */
+const MAX_INVALID_FRAMES = 5;
+/** Events are applied in batches; a batch is flushed at this size even before the timer. */
+const MAX_BATCH = 512;
+
+const ID_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/** A fresh idempotency key for `chat.send` (matches the protocol's `ClientMessageId`). */
+export function newClientMessageId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  let id = "c_";
+  for (const b of bytes) id += ID_ALPHABET[b & 63];
+  return id;
+}
+
+/**
+ * The delay before reconnect number `attempt` (0-based): exponential, capped, with jitter.
+ * With the default jitter of 0.5 it is between half the cap and all of it.
+ */
+export function backoffDelay(
+  attempt: number,
+  options: ReconnectOptions = DEFAULT_RECONNECT,
+  random: () => number = Math.random,
+): number {
+  const cap = Math.min(
+    options.maxDelayMs,
+    options.initialDelayMs * options.factor ** attempt,
+  );
+  return Math.max(0, Math.round(cap * (1 - options.jitter * random())));
+}
+
+interface Deferred {
+  promise: Promise<void>;
+  resolve(): void;
+  reject(e: unknown): void;
+}
+
+function deferred(): Deferred {
+  let resolve!: () => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  // The caller may never look at it (a fire-and-forget connect()): that must not become an
+  // unhandled rejection. Anyone who does await it still gets the rejection.
+  promise.catch(() => {});
+  return { promise, resolve, reject };
+}
+
+type ClientMethod = RequestMethods<typeof ClientToHub>;
+
+const HANDSHAKE: ReadonlySet<string> = new Set([
+  "client.hello",
+  "client.auth",
+  "client.subscribe",
+]);
+
+/** The state a handshake error leaves the client in for good, or undefined if it is retryable. */
+function fatalState(e: unknown): "closed" | "auth_failed" | undefined {
+  if (!(e instanceof RpcError)) return undefined;
+  if (e.code === ErrorCode.Unauthenticated || e.code === ErrorCode.Forbidden) {
+    return "auth_failed";
+  }
+  if (e.code === ErrorCode.UnsupportedVersion) return "closed";
+  return undefined;
+}
+
+interface Pending {
+  method: ClientMethod;
+  timer: ReturnType<typeof setTimeout>;
+  resolve(result: unknown): void;
+  reject(error: Error): void;
+}
+
+// ── One socket ──────────────────────────────────────────────────────────────────
+
+interface SessionHandlers {
+  /** Removes the token from text and data the Hub sent back (a Hub may echo it). */
+  scrub(message: string, data: unknown): { message: string; data: unknown };
+  onEvent(event: Event): void;
+  /** RD-01: one live-view frame, only to the connection that opened the session. */
+  onTakeoverFrame(frame: TakeoverFrame): void;
+  /** RD-01: the session this connection watched ended (or another viewer took it). */
+  onTakeoverEnded(ended: {
+    helpId: BrowserHelpId;
+    reason: TakeoverEndReason;
+  }): void;
+  onClose(): void;
+  onViolation(): void;
+}
+
+/**
+ * One WebSocket connection: frame decoding, the request/response map with timeouts, and the
+ * heartbeat. It knows nothing about state or the cache.
+ */
+class Session {
+  readonly ws: WebSocket;
+  readonly pending = new Map<number, Pending>();
+  authed = false;
+  subscribed = false;
+  headSeq = 0;
+  authedAt = 0;
+  lastSentAt = Date.now();
+  /**
+   * Set synchronously when the Hub answers a handshake request with an error that retrying
+   * can't fix, so the owner sees it even if the socket's `close` is delivered before the
+   * rejected request is handled.
+   */
+  fatalError: RpcError | undefined;
+
+  readonly #handlers: SessionHandlers;
+  #closed = false;
+  #nextId = 1;
+  #invalid = 0;
+  #heartbeat: ReturnType<typeof setInterval> | undefined;
+  #pingOutstanding = false;
+
+  constructor(ws: WebSocket, handlers: SessionHandlers) {
+    this.ws = ws;
+    this.#handlers = handlers;
+    ws.addEventListener("message", (e) => this.#onMessage(e.data));
+    ws.addEventListener("close", () =>
+      this.#finish(new ClientError("disconnected", "the connection closed")),
+    );
+    // Browsers report a failure as `error` and then `close`: nothing to do at `error`.
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  /** Resolves when the socket is open. */
+  opened(timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (this.ws.readyState === 1) return resolve();
+      const finish = (err?: ClientError) => {
+        clearTimeout(timer);
+        this.ws.removeEventListener("open", onOpen);
+        this.ws.removeEventListener("close", onFail);
+        this.ws.removeEventListener("error", onFail);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onOpen = () => finish();
+      const onFail = () =>
+        finish(new ClientError("disconnected", "could not connect"));
+      const timer = setTimeout(
+        () => finish(new ClientError("timeout", "connecting timed out")),
+        timeoutMs,
+      );
+      this.ws.addEventListener("open", onOpen);
+      this.ws.addEventListener("close", onFail);
+      this.ws.addEventListener("error", onFail);
+    });
+  }
+
+  /** Sends a request and resolves with its validated result. */
+  request<M extends ClientMethod>(
+    method: M,
+    params: ParamsIn<typeof ClientToHub, M>,
+    timeoutMs: number,
+  ): Promise<ResultOf<typeof ClientToHub, M>> {
+    if (this.#closed) {
+      return Promise.reject(
+        new ClientError("disconnected", "the connection is closed"),
+      );
+    }
+    const id = this.#nextId++;
+    let wire: string;
+    try {
+      wire = encodeRequest(ClientToHub, method, id, params);
+    } catch {
+      // The codec validates what we send. Say what failed, never the values.
+      return Promise.reject(
+        new ClientError("invalid", `invalid ${method} request`),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new ClientError("timeout", `${method} timed out`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        method,
+        timer,
+        resolve: (r) => resolve(r as ResultOf<typeof ClientToHub, M>),
+        reject,
+      });
+      try {
+        this.#send(wire);
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new ClientError("disconnected", "the connection is closed"));
+      }
+    });
+  }
+
+  /**
+   * Pings when we've sent nothing for `intervalMs`, and drops the connection if a ping gets
+   * no answer: that is how a half-open connection is noticed.
+   */
+  startHeartbeat(intervalMs: number, pingTimeoutMs: number): void {
+    this.#heartbeat = setInterval(
+      () => {
+        if (this.#closed || this.#pingOutstanding) return;
+        if (Date.now() - this.lastSentAt < intervalMs) return;
+        this.#pingOutstanding = true;
+        this.request("ping", { t: Date.now() }, pingTimeoutMs).then(
+          () => {
+            this.#pingOutstanding = false;
+          },
+          (e) => {
+            this.#pingOutstanding = false;
+            if (e instanceof ClientError && e.kind === "timeout") {
+              this.terminate(
+                new ClientError("disconnected", "heartbeat timed out"),
+                4000,
+                "heartbeat timeout",
+              );
+            }
+          },
+        );
+      },
+      Math.max(1, Math.floor(intervalMs / 2)),
+    );
+  }
+
+  /** Closes the socket and rejects everything in flight with `reason`. Idempotent. */
+  terminate(reason: ClientError, code = 1000, text = ""): void {
+    try {
+      this.ws.close(code, text);
+    } catch {
+      // A code the runtime refuses, or already closed.
+      try {
+        this.ws.close();
+      } catch {
+        // gone
+      }
+    }
+    this.#finish(reason);
+  }
+
+  #send(text: string): void {
+    this.lastSentAt = Date.now();
+    this.ws.send(text);
+  }
+
+  #finish(reason: ClientError): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    clearInterval(this.#heartbeat);
+    const pending = [...this.pending.values()];
+    this.pending.clear();
+    for (const p of pending) {
+      clearTimeout(p.timer);
+      p.reject(reason);
+    }
+    this.#handlers.onClose();
+  }
+
+  #strike(): void {
+    if (++this.#invalid < MAX_INVALID_FRAMES) return;
+    this.#handlers.onViolation();
+    this.terminate(
+      new ClientError("disconnected", "too many invalid frames"),
+      4008,
+      "too many invalid frames",
+    );
+  }
+
+  #take(id: unknown): Pending | undefined {
+    if (typeof id !== "number") return undefined;
+    const p = this.pending.get(id);
+    if (!p) return undefined; // late, duplicate or unsolicited: ignore
+    this.pending.delete(id);
+    clearTimeout(p.timer);
+    return p;
+  }
+
+  #onMessage(data: unknown): void {
+    if (this.#closed) return;
+    // The protocol is text frames only.
+    if (typeof data !== "string") {
+      this.#strike();
+      return;
+    }
+    const frame = decodeFrame(
+      data,
+      this.authed ? LIMITS.frameBytes : LIMITS.preAuthFrameBytes,
+    );
+    switch (frame.kind) {
+      case "invalid":
+        this.#strike();
+        return;
+      case "result": {
+        const p = this.#take(frame.id);
+        if (!p) return;
+        const r = parseResult(ClientToHub, p.method, frame.result);
+        if (r.ok) p.resolve(r.result);
+        else p.reject(r.error);
+        return;
+      }
+      case "error": {
+        const p = this.#take(frame.id);
+        if (!p) return;
+        const { message, data } = this.#handlers.scrub(
+          frame.error.message,
+          frame.error.data,
+        );
+        const error = new RpcError(frame.error.code, message, data);
+        if (HANDSHAKE.has(p.method) && fatalState(error)) {
+          this.fatalError ??= error;
+        }
+        p.reject(error);
+        return;
+      }
+      default: {
+        const parsed = parseInbound(HubToClient, frame);
+        if (!parsed.ok) {
+          // Never reply to a notification.
+          if (frame.kind === "request") {
+            try {
+              this.#send(encodeError(parsed.id, parsed.error));
+            } catch {
+              // closing
+            }
+          }
+          this.#strike();
+          return;
+        }
+        const msg = parsed.msg;
+        if (msg.method === "event") {
+          // Events only make sense after authentication.
+          if (!this.authed) {
+            this.#strike();
+            return;
+          }
+          this.#handlers.onEvent(msg.params);
+          return;
+        }
+        // RD-01: the live view's frames and its end, only to the connection that asked for
+        // them. They are ephemeral: nothing is stored or replayed. Only after auth.
+        if (!this.authed) {
+          this.#strike();
+          return;
+        }
+        if (msg.kind !== "request" && msg.method === "takeover.frame") {
+          this.#handlers.onTakeoverFrame(msg.params);
+          return;
+        }
+        if (msg.kind !== "request" && msg.method === "takeover.ended") {
+          this.#handlers.onTakeoverEnded(msg.params);
+          return;
+        }
+        // The Hub's heartbeat: answer it.
+        try {
+          this.#send(
+            encodeResult(HubToClient, "ping", msg.id, {
+              t: msg.params.t ?? Date.now(),
+            }),
+          );
+        } catch {
+          // closing
+        }
+      }
+    }
+  }
+}
+
+// ── The client ──────────────────────────────────────────────────────────────────
+
+interface ResolvedOptions {
+  clientInfo: { name: string; version: string };
+  requestTimeoutMs: number;
+  reconnect: ReconnectOptions;
+  minHeartbeatMs: number;
+  maxHeartbeatMs: number;
+  sendAttempts: number;
+  persistDelayMs: number;
+  clearCacheOnAuthFailure: boolean;
+  hubKeyStore: HubKeyStore | undefined;
+  hubKeyPinningEnforced: boolean;
+  random: () => number;
+  makeSocket: (url: string) => WebSocket;
+  onError: ((error: unknown) => void) | undefined;
+}
+
+interface Waiter {
+  resolve(s: Session): void;
+  reject(e: Error): void;
+}
+
+export class HubClient {
+  /** The local state. Subscribe to it, or use the React hooks. */
+  readonly store: HubStore;
+  /** The normalized Hub URL. */
+  readonly url: string;
+
+  readonly #getToken: (() => string | Promise<string>) | undefined;
+  /** The session token an app holds itself (U-21), read fresh on every (re)connect. */
+  readonly #getSessionToken: (() => string | Promise<string>) | undefined;
+  /** The last token handed out, kept only to scrub it from error text. */
+  #lastToken = "";
+  readonly #cache: HubCache;
+  readonly #o: ResolvedOptions;
+
+  #conn: ConnectionInfo = {
+    state: "closed",
+    attempt: 0,
+    retryAt: undefined,
+    error: undefined,
+    user: undefined,
+    headSeq: undefined,
+    hubKeyMismatch: undefined,
+  };
+  readonly #connListeners = new Set<() => void>();
+
+  #session: Session | undefined;
+  /** Bumped whenever the current run of connection attempts is superseded or stopped. */
+  #gen = 0;
+  #wantOpen = false;
+  #firstAttempt = true;
+  #attempt = 0;
+  #retryTimer: ReturnType<typeof setTimeout> | undefined;
+  #ready: Deferred | undefined;
+  readonly #waiters = new Set<Waiter>();
+  readonly #sends = new Map<string, Promise<ChatSendResult>>();
+  /** RD-01: listeners for the live view's frames and its end (one overlay at a time). */
+  readonly #takeoverFrames = new Set<(frame: TakeoverFrame) => void>();
+  readonly #takeoverEnds = new Set<
+    (ended: { helpId: BrowserHelpId; reason: TakeoverEndReason }) => void
+  >();
+
+  #queue: Event[] = [];
+  #flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+  #hydration: Promise<void> | undefined;
+  /** Whose state the store holds (its cache record's owner). */
+  #scopeUser: string | undefined;
+  /** The state last handed to the cache, to skip writes of an unchanged state. */
+  #persisted: unknown;
+  #persistTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Cache operations run one at a time, in order. */
+  #chain: Promise<void> = Promise.resolve();
+  #envBound = false;
+
+  constructor(options: HubClientOptions) {
+    this.url = normalizeHubUrl(options.url);
+    const token = options.token;
+    const sessionToken = options.sessionToken;
+    if (options.session === true && token !== undefined) {
+      throw new TypeError("give either a token or session: true, not both");
+    }
+    if (options.session === true && sessionToken !== undefined) {
+      throw new TypeError(
+        "give either a session token or session: true, not both",
+      );
+    }
+    if (token !== undefined && sessionToken !== undefined) {
+      throw new TypeError("give either a token or a session token, not both");
+    }
+    if (
+      options.session !== true &&
+      token === undefined &&
+      sessionToken === undefined
+    ) {
+      throw new TypeError("a token is required unless session: true");
+    }
+    this.#getToken =
+      token === undefined
+        ? undefined
+        : typeof token === "function"
+          ? token
+          : () => token;
+    this.#getSessionToken =
+      sessionToken === undefined
+        ? undefined
+        : typeof sessionToken === "function"
+          ? sessionToken
+          : () => sessionToken;
+    const reconnect = { ...DEFAULT_RECONNECT, ...options.reconnect };
+    this.#o = {
+      clientInfo: options.clientInfo ?? {
+        name: "bokybot-client",
+        version: "0.0.0",
+      },
+      requestTimeoutMs: options.requestTimeoutMs ?? 15_000,
+      reconnect,
+      minHeartbeatMs: options.heartbeat?.minMs ?? 1000,
+      maxHeartbeatMs: options.heartbeat?.maxMs ?? 120_000,
+      sendAttempts: Math.max(1, options.sendAttempts ?? 3),
+      persistDelayMs: options.persistDelayMs ?? 250,
+      clearCacheOnAuthFailure: options.clearCacheOnAuthFailure ?? true,
+      hubKeyStore:
+        options.hubKeyStore === false
+          ? undefined
+          : (options.hubKeyStore ?? defaultHubKeyStore()),
+      hubKeyPinningEnforced:
+        options.hubKeyPinningEnforced ?? HUB_KEY_PINNING_ENFORCED,
+      random: options.random ?? Math.random,
+      makeSocket:
+        options.webSocket ??
+        ((url) => {
+          if (typeof WebSocket === "undefined") {
+            throw new ClientError("closed", "no WebSocket in this environment");
+          }
+          return new WebSocket(url);
+        }),
+      onError: options.onError,
+    };
+    this.#cache =
+      options.cache === false
+        ? noopCache
+        : (options.cache ??
+          createIdbCache({
+            hubUrl: this.url,
+            ...(options.indexedDB ? { indexedDB: options.indexedDB } : {}),
+          }));
+    this.store = createStore();
+  }
+
+  // ── Connection state ──────────────────────────────────────────────────────────
+
+  get connection(): ConnectionInfo {
+    return this.#conn;
+  }
+
+  get state(): ConnectionState {
+    return this.#conn.state;
+  }
+
+  /** Who this client is authenticated as, once it has been. */
+  get user(): User | undefined {
+    return this.#conn.user;
+  }
+
+  /** Subscribes to connection changes (`useSyncExternalStore`-ready: stable and bound). */
+  readonly subscribeConnection = (listener: () => void): (() => void) => {
+    this.#connListeners.add(listener);
+    return () => {
+      this.#connListeners.delete(listener);
+    };
+  };
+
+  readonly #eventListeners = new Set<(event: Event) => void>();
+
+  /**
+   * OB-78d: every event the Hub sends after this call, in order, whether or not the store
+   * keeps a slice for it (`recipe.changed` is one such event: the screen re-reads its
+   * list). Replayed events are not included; read those from the store or the method.
+   */
+  readonly subscribeEvents = (
+    listener: (event: Event) => void,
+  ): (() => void) => {
+    this.#eventListeners.add(listener);
+    return () => {
+      this.#eventListeners.delete(listener);
+    };
+  };
+
+  #set(patch: Partial<ConnectionInfo>): void {
+    const next = { ...this.#conn, ...patch };
+    const changed = (Object.keys(next) as (keyof ConnectionInfo)[]).some(
+      (k) => next[k] !== this.#conn[k],
+    );
+    if (!changed) return;
+    this.#conn = next;
+    for (const listener of [...this.#connListeners]) listener();
+  }
+
+  // ── Starting and stopping ─────────────────────────────────────────────────────
+
+  /**
+   * Loads the cached state, if any, so the UI can paint before the first connection.
+   * `connect()` does this too. Never rejects.
+   */
+  hydrate(): Promise<void> {
+    this.#hydration ??= this.#loadCache();
+    return this.#hydration;
+  }
+
+  /**
+   * Starts connecting (after loading the cache) and keeps the connection up, retrying on
+   * failure. Resolves once the client is authenticated and subscribed. Rejects on a
+   * definitive failure (`auth_failed`, an unsupported protocol version) or if `close()` is
+   * called first. A transient failure is not an error: it is retried. Safe to call twice.
+   */
+  connect(): Promise<void> {
+    if (this.#wantOpen && this.#ready) return this.#ready.promise;
+    this.#wantOpen = true;
+    this.#ready = deferred();
+    this.#attempt = 0;
+    this.#firstAttempt = true;
+    this.#set({
+      state: "connecting",
+      attempt: 0,
+      retryAt: undefined,
+      error: undefined,
+    });
+    this.#bindEnvironment();
+    const gen = ++this.#gen;
+    void this.hydrate().then(() => this.#openSocket(gen));
+    return this.#ready.promise;
+  }
+
+  /**
+   * Closes the connection and stops reconnecting. Pending requests are rejected, the
+   * cache is written, and the local state is kept (`connect()` resumes from it).
+   */
+  async close(): Promise<void> {
+    this.#stop();
+    if (this.#conn.state !== "auth_failed") {
+      this.#set({ state: "closed", attempt: 0, retryAt: undefined });
+    }
+    this.#ready?.reject(new ClientError("closed", "the client was closed"));
+    await this.#persistNow();
+  }
+
+  /**
+   * Closes, and forgets everything stored locally for this Hub (the cache for every user,
+   * and the in-memory state). Call it on logout.
+   */
+  async logout(): Promise<void> {
+    await this.close();
+    await this.#wipeLocal();
+    this.#set({ user: undefined, headSeq: undefined, error: undefined });
+  }
+
+  /** Skips the backoff wait and tries to reconnect now (a "retry" button, coming back online). */
+  reconnectNow(): void {
+    if (!this.#wantOpen || this.#retryTimer === undefined) return;
+    clearTimeout(this.#retryTimer);
+    this.#retryTimer = undefined;
+    this.#openSocket(this.#gen);
+  }
+
+  /**
+   * Forgets the pinned Hub key, so the next connection pins the key the Hub names now.
+   *
+   * The way out when the Hub's key really did change (a restored vault, a reinstalled
+   * Hub): the user says this is still their Hub, the app calls this, and then reconnects
+   * (`connect()`). It is never called on the app's own — the user has to be asked first.
+   *
+   * It fails when the pin is still there afterwards: a store that quietly drops the
+   * removal would leave the app refusing the same Hub again, with no explanation. The
+   * mismatch stays, so the warning stays on the screen (SEC-30).
+   *
+   * "Still there" means "still a pin": a value that is not a fingerprint was never one
+   * (`checkHubKey` discards it), so it must not be able to hold the app on this screen.
+   */
+  async resetHubKeyPin(): Promise<void> {
+    const store = this.#o.hubKeyStore;
+    if (!store) return;
+    const key = hubKeyStoreKey(this.url);
+    await store.remove(key);
+    if (isPinnedFingerprint(await store.get(key))) {
+      throw new ClientError(
+        "hub_key_unavailable",
+        "the pinned Hub key could not be forgotten",
+      );
+    }
+    this.#set({ hubKeyMismatch: undefined });
+  }
+
+  /** Stops the run of attempts and drops the socket. */
+  #stop(): void {
+    this.#wantOpen = false;
+    this.#gen++;
+    clearTimeout(this.#retryTimer);
+    this.#retryTimer = undefined;
+    this.#unbindEnvironment();
+    const s = this.#session;
+    this.#session = undefined;
+    this.#flush();
+    s?.terminate(new ClientError("closed", "the client was closed"));
+    this.#failWaiters(new ClientError("closed", "the client was closed"));
+  }
+
+  /** A failure that retrying cannot fix. */
+  #fatal(
+    state: "closed" | "auth_failed",
+    error: ConnectionError,
+    e: unknown,
+  ): void {
+    this.#stop();
+    this.#set({
+      state,
+      error,
+      attempt: 0,
+      retryAt: undefined,
+      ...(state === "auth_failed" ? { user: undefined } : {}),
+    });
+    this.#ready?.reject(e);
+    this.#o.onError?.(e);
+    if (state === "auth_failed" && this.#o.clearCacheOnAuthFailure) {
+      void this.#wipeLocal();
+    }
+  }
+
+  // ── Requests ──────────────────────────────────────────────────────────────────
+
+  /**
+   * Sends a chat message. The send carries an idempotency key (`clientMessageId`, made for
+   * you unless you pass one), and the same key is reused if the connection drops or times
+   * out before the answer arrives, so a retry after a reconnect never posts twice. To retry
+   * a failed send yourself, pass the same `clientMessageId` again.
+   */
+  chatSend(input: ChatSendInput): Promise<ChatSendResult> {
+    const clientMessageId = input.clientMessageId ?? newClientMessageId();
+    const inFlight = this.#sends.get(clientMessageId);
+    if (inFlight) return inFlight;
+    const params = { ...input, clientMessageId };
+    const run = async (): Promise<ChatSendResult> => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const result = await this.#request("chat.send", params);
+          return { ...result, clientMessageId };
+        } catch (e) {
+          if (attempt >= this.#o.sendAttempts || !isTransient(e)) throw e;
+        }
+      }
+    };
+    const promise = run().finally(() => this.#sends.delete(clientMessageId));
+    this.#sends.set(clientMessageId, promise);
+    return promise;
+  }
+
+  /** Cancels a run. `cancelled` is false if it had already finished. */
+  runCancel(runId: RunId): Promise<ResultOf<typeof ClientToHub, "run.cancel">> {
+    return this.#request("run.cancel", { runId });
+  }
+
+  /**
+   * OB-32: restarts a conversation's bots: stops its running turn and drops their runtime
+   * sessions, so the next message starts fresh. The messages stay.
+   */
+  conversationRestart(
+    conversationId: ConversationId,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.restart">> {
+    return this.#request("conversation.restart", { conversationId });
+  }
+
+  /**
+   * OB-61: starts a topical (one-off) chat with a bot. Its title and expiry are the user's;
+   * an absent expiry is a week. The Hub refuses a bot the caller can't see (NotFound).
+   */
+  conversationCreateTopic(
+    input: ParamsIn<typeof ClientToHub, "conversation.createTopic">,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.createTopic">> {
+    return this.#request("conversation.createTopic", input);
+  }
+
+  /**
+   * OB-61: renames a topical chat or changes when it expires (`null` never). A main chat's
+   * title is its bot's name and it never expires, so the Hub refuses the change.
+   */
+  conversationUpdate(
+    input: ParamsIn<typeof ClientToHub, "conversation.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.update">> {
+    return this.#request("conversation.update", input);
+  }
+
+  /**
+   * OB-66: deletes a topical or group chat outright: its messages, runs, traces, sessions
+   * and uploads go too, and its audit rows stay. A main chat is refused, and so is a card
+   * run's conversation.
+   */
+  conversationDelete(
+    conversationId: ConversationId,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.delete">> {
+    return this.#request("conversation.delete", { conversationId });
+  }
+
+  /**
+   * Answers an approval. Echo the approval's `argsHash`: the Hub only applies the decision
+   * to the exact arguments the user was shown.
+   */
+  approvalRespond(
+    input: ParamsIn<typeof ClientToHub, "approval.respond">,
+  ): Promise<ResultOf<typeof ClientToHub, "approval.respond">> {
+    return this.#request("approval.respond", input);
+  }
+
+  /**
+   * RA-25: ends the caller's own screen-control grants on a device, or only the one for a
+   * conversation. Returns how many ended; another user's grants are never touched.
+   */
+  screenSessionEnd(
+    input: ParamsIn<typeof ClientToHub, "approvals.screenSessionEnd">,
+  ): Promise<ResultOf<typeof ClientToHub, "approvals.screenSessionEnd">> {
+    return this.#request("approvals.screenSessionEnd", input);
+  }
+
+  /**
+   * RD-01: opens the live view of a page whose bot asked for help. The Hub starts the
+   * node's screencast and streams frames on this connection; subscribe first with
+   * {@link onTakeoverFrame}, or a frame may arrive before anyone listens. Owner only.
+   */
+  takeoverStart(input: {
+    helpId: BrowserHelpId;
+    viewport: TakeoverViewport;
+  }): Promise<{ help: BrowserHelp }> {
+    return this.#request("takeover.start", input);
+  }
+
+  /** RD-01: one pointer, wheel, key or text event for the page the person is driving. */
+  takeoverInput(input: {
+    helpId: BrowserHelpId;
+    event: TakeoverInput;
+  }): Promise<{ ok: true }> {
+    return this.#request("takeover.input", input);
+  }
+
+  /** RD-01: closes the live view. Frames stop; the bot stays paused for another viewer. */
+  takeoverLeave(helpId: BrowserHelpId): Promise<{ ok: true }> {
+    return this.#request("takeover.leave", { helpId });
+  }
+
+  /**
+   * RD-01: hands the page back (`done`) or says the person could not help (`cancel`). The
+   * run resumes with the page as its tool's result, never with anything typed.
+   */
+  takeoverFinish(
+    helpId: BrowserHelpId,
+    outcome: "done" | "cancel",
+  ): Promise<{ ok: true }> {
+    return this.#request("takeover.finish", { helpId, outcome });
+  }
+
+  /**
+   * RD-05: the person is done with the desktop (`done`) or could not finish (`cancel`).
+   * The run resumes with the tool's fixed sentence, never with anything they did in the
+   * box. Only the hand-off's own user may answer it.
+   */
+  desktopHelpFinish(
+    helpId: DesktopHelpId,
+    outcome: "done" | "cancel",
+  ): Promise<{ ok: true }> {
+    return this.#request("desktophelp.finish", { helpId, outcome });
+  }
+
+  /**
+   * RD-01: one live-view frame for the help this client is watching. Returns the
+   * unsubscribe; frames never arrive unless this connection called `takeoverStart`.
+   */
+  onTakeoverFrame(listener: (frame: TakeoverFrame) => void): () => void {
+    this.#takeoverFrames.add(listener);
+    return () => this.#takeoverFrames.delete(listener);
+  }
+
+  /** RD-01: the watched session ended (Done, Cancel, expiry, the run, or a new viewer). */
+  onTakeoverEnded(
+    listener: (ended: {
+      helpId: BrowserHelpId;
+      reason: TakeoverEndReason;
+    }) => void,
+  ): () => void {
+    this.#takeoverEnds.add(listener);
+    return () => this.#takeoverEnds.delete(listener);
+  }
+
+  /**
+   * Answers a secret request with the value (P-08). The only call that carries it; keep
+   * nothing of it once this resolves.
+   */
+  secretSubmit(
+    input: ParamsIn<typeof ClientToHub, "secret.submit">,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.submit">> {
+    return this.#request("secret.submit", input);
+  }
+
+  /** Declines a secret request (P-08). */
+  secretCancel(
+    requestId: SecretRequestId,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.cancel">> {
+    return this.#request("secret.cancel", { requestId });
+  }
+
+  /**
+   * Keeps a held secret as one of the caller's (P-09): under `label`, bound to `use`, the
+   * one place it may go. Needs a recent sign-in (`ReauthRequired` otherwise).
+   */
+  secretKeep(
+    input: ParamsIn<typeof ClientToHub, "secret.keep">,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.keep">> {
+    return this.#request("secret.keep", input);
+  }
+
+  /** Deletes a held secret now (P-09); the placeholder stays. */
+  secretDiscard(
+    quarantineId: QuarantineId,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.discard">> {
+    return this.#request("secret.discard", { quarantineId });
+  }
+
+  /** The places a secret was found, newest first (H-66): reading there asks again. */
+  secretSources(): Promise<ResultOf<typeof ClientToHub, "secret.sources">> {
+    return this.#request("secret.sources", {});
+  }
+
+  /** Allows a recorded place again (H-66). Keeping or discarding the value doesn't. */
+  secretForgetSource(
+    sourceId: SecretSourceId,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.forgetSource">> {
+    return this.#request("secret.forgetSource", { sourceId });
+  }
+
+  // CN-04a: Settings → Connectors. A connector's view never carries its password or a
+  // calendar feed's secret address; connecting is the only call that sends one.
+
+  /** The caller's connectors and the catalogue the Settings tiles are built from. */
+  connectorList(): Promise<ResultOf<typeof ClientToHub, "connector.list">> {
+    return this.#request("connector.list", {});
+  }
+
+  /** Connects a mailbox or calendar feed; the password or feed URL goes straight to the vault. */
+  connectorConnect(
+    input: ParamsIn<typeof ClientToHub, "connector.connect">,
+  ): Promise<ResultOf<typeof ClientToHub, "connector.connect">> {
+    return this.#request("connector.connect", input);
+  }
+
+  /** Forgets one of the caller's connectors and deletes its vault item. */
+  connectorDisconnect(
+    id: ConnectorId,
+  ): Promise<ResultOf<typeof ClientToHub, "connector.disconnect">> {
+    return this.#request("connector.disconnect", { id });
+  }
+
+  /** Re-checks a saved connector and returns its updated status. */
+  connectorTest(
+    id: ConnectorId,
+  ): Promise<ResultOf<typeof ClientToHub, "connector.test">> {
+    return this.#request("connector.test", { id });
+  }
+
+  // CN-09: Composio, the optional "lots of apps" connector. Its status never carries the
+  // key; connecting is the only call that sends one.
+
+  /** The caller's Composio account and linked apps. `refresh` asks Composio first. */
+  composioStatus(
+    refresh = false,
+  ): Promise<ResultOf<typeof ClientToHub, "composio.status">> {
+    return this.#request("composio.status", { refresh });
+  }
+
+  /** Verifies and saves a Composio API key in the vault. */
+  composioConnect(
+    input: ParamsIn<typeof ClientToHub, "composio.connect">,
+  ): Promise<ResultOf<typeof ClientToHub, "composio.connect">> {
+    return this.#request("composio.connect", input);
+  }
+
+  /** Forgets the Composio account, its session and its linked apps. */
+  composioDisconnect(): Promise<
+    ResultOf<typeof ClientToHub, "composio.disconnect">
+  > {
+    return this.#request("composio.disconnect", {});
+  }
+
+  /** Searches Composio's toolkit catalogue for the Link an app box. */
+  composioToolkits(
+    query: string,
+  ): Promise<ResultOf<typeof ClientToHub, "composio.toolkits">> {
+    return this.#request("composio.toolkits", { query });
+  }
+
+  /** Starts a hosted Composio sign-in for one app; `url` opens in a new tab. */
+  composioLink(
+    toolkit: string,
+  ): Promise<ResultOf<typeof ClientToHub, "composio.link">> {
+    return this.#request("composio.link", { toolkit });
+  }
+
+  /** Removes one linked app at Composio. */
+  composioUnlink(
+    toolkit: string,
+  ): Promise<ResultOf<typeof ClientToHub, "composio.unlink">> {
+    return this.#request("composio.unlink", { toolkit });
+  }
+
+  /** The owner's read/write classification of one linked tool. */
+  composioRisk(
+    input: ParamsIn<typeof ClientToHub, "composio.risk">,
+  ): Promise<ResultOf<typeof ClientToHub, "composio.risk">> {
+    return this.#request("composio.risk", input);
+  }
+
+  // CN-01a: remote MCP servers added by address (BokyDo and the generic tile). A view
+  // never carries a token; adding is the only call that sends one.
+
+  /** The caller's remote MCP servers and the catalogue the tiles are built from. */
+  mcpServerList(): Promise<ResultOf<typeof ClientToHub, "mcpServer.list">> {
+    return this.#request("mcpServer.list", {});
+  }
+
+  /** Adds a server after its initialize and tools/list both succeed. */
+  mcpServerAdd(
+    input: ParamsIn<typeof ClientToHub, "mcpServer.add">,
+  ): Promise<ResultOf<typeof ClientToHub, "mcpServer.add">> {
+    return this.#request("mcpServer.add", input);
+  }
+
+  /**
+   * CN-01b: starts the normal MCP sign-in and answers the URL to open in a new tab. The
+   * server is saved only when the browser comes back to the Hub's `/oauth/callback`.
+   */
+  mcpServerSignIn(
+    input: ParamsIn<typeof ClientToHub, "mcpServer.signIn">,
+  ): Promise<ResultOf<typeof ClientToHub, "mcpServer.signIn">> {
+    return this.#request("mcpServer.signIn", input);
+  }
+
+  /** Checks a saved server again and updates its tool set. */
+  mcpServerRefresh(
+    id: ConnectorId,
+  ): Promise<ResultOf<typeof ClientToHub, "mcpServer.refresh">> {
+    return this.#request("mcpServer.refresh", { id });
+  }
+
+  /** Forgets a remote server and deletes its vault token. */
+  mcpServerRemove(
+    id: ConnectorId,
+  ): Promise<ResultOf<typeof ClientToHub, "mcpServer.remove">> {
+    return this.#request("mcpServer.remove", { id });
+  }
+
+  /** The owner's read/write classification of one remote tool. */
+  mcpServerRisk(
+    input: ParamsIn<typeof ClientToHub, "mcpServer.risk">,
+  ): Promise<ResultOf<typeof ClientToHub, "mcpServer.risk">> {
+    return this.#request("mcpServer.risk", input);
+  }
+
+  // BE-01/BE-02: bot email through AgentMail. A status never carries the key; connecting
+  // is the only call that sends one, and it goes straight into the vault.
+
+  /** Whether AgentMail is connected, the caller's bot addresses and their own addresses. */
+  agentMailStatus(): Promise<ResultOf<typeof ClientToHub, "agentmail.status">> {
+    return this.#request("agentmail.status", {});
+  }
+
+  /** Verifies and saves an AgentMail key in the vault. */
+  agentMailConnect(
+    input: ParamsIn<typeof ClientToHub, "agentmail.connect">,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.connect">> {
+    return this.#request("agentmail.connect", input);
+  }
+
+  /** Forgets the AgentMail key and this Hub's inbox rows. */
+  agentMailDisconnect(): Promise<
+    ResultOf<typeof ClientToHub, "agentmail.disconnect">
+  > {
+    return this.#request("agentmail.disconnect", {});
+  }
+
+  /** Creates a bot's AgentMail inbox; `name` is the address's name part. */
+  agentMailInboxCreate(
+    input: ParamsIn<typeof ClientToHub, "agentmail.inbox.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.inbox.create">> {
+    return this.#request("agentmail.inbox.create", input);
+  }
+
+  /** Deletes a bot's inbox at AgentMail. */
+  agentMailInboxRemove(
+    botId: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.inbox.remove">> {
+    return this.#request("agentmail.inbox.remove", { botId });
+  }
+
+  /** One bot's email address, or null. */
+  agentMailInboxGet(
+    botId: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.inbox.get">> {
+    return this.#request("agentmail.inbox.get", { botId });
+  }
+
+  /**
+   * BE-05: uses an inbox that already exists at AgentMail for this bot. An
+   * inbox-scoped key's own inbox is used when `address` is absent.
+   */
+  agentMailInboxAttach(
+    input: ParamsIn<typeof ClientToHub, "agentmail.inbox.attach">,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.inbox.attach">> {
+    return this.#request("agentmail.inbox.attach", input);
+  }
+
+  /** BE-05: the addresses AgentMail already has that no bot here uses. */
+  agentMailInboxAvailable(): Promise<
+    ResultOf<typeof ClientToHub, "agentmail.inbox.available">
+  > {
+    return this.#request("agentmail.inbox.available", {});
+  }
+
+  /** Adds one of the owner's own addresses and mails it a 6-digit code. */
+  agentMailAddressAdd(
+    input: ParamsIn<typeof ClientToHub, "agentmail.address.add">,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.address.add">> {
+    return this.#request("agentmail.address.add", input);
+  }
+
+  /** Verifies a pending owner address with its code. */
+  agentMailAddressVerify(
+    id: EmailAddressId,
+    code: string,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.address.verify">> {
+    return this.#request("agentmail.address.verify", { id, code });
+  }
+
+  /** Forgets one of the owner's addresses. */
+  agentMailAddressRemove(
+    id: EmailAddressId,
+  ): Promise<ResultOf<typeof ClientToHub, "agentmail.address.remove">> {
+    return this.#request("agentmail.address.remove", { id });
+  }
+
+  /**
+   * OB-80: one X post as a chat card, or `unavailable` when X has nothing for it. The Hub
+   * fetches the post and stores its images; the browser never contacts X.
+   */
+  embedXPost(
+    url: string,
+  ): Promise<ResultOf<typeof ClientToHub, "embed.xPost">> {
+    return this.#request("embed.xPost", { url });
+  }
+
+  // The Secret Vault (SV-02's methods). Only `vaultReveal` returns a value, and only to
+  // this caller: the store keeps the metadata and never these values.
+
+  /**
+   * SV-03: the caller's vault items, newest first. The list lands in the store, so
+   * `vault.changed`/`vault.removed` keep it current from then on.
+   */
+  async vaultList(): Promise<ResultOf<typeof ClientToHub, "vault.list">> {
+    const result = await this.#request("vault.list", {});
+    this.store.setVaultItems(result.items);
+    return result;
+  }
+
+  /** Adds an item (SV-02). The values go to the Hub and are never stored here. */
+  vaultAdd(
+    input: ParamsIn<typeof ClientToHub, "vault.add">,
+  ): Promise<ResultOf<typeof ClientToHub, "vault.add">> {
+    return this.#request("vault.add", input);
+  }
+
+  /** Changes an item; needs a recent sign-in (`ReauthRequired` otherwise). */
+  vaultUpdate(
+    input: ParamsIn<typeof ClientToHub, "vault.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "vault.update">> {
+    return this.#request("vault.update", input);
+  }
+
+  /**
+   * An item's values, for its owner, after step-up (`ReauthRequired` otherwise). The one
+   * vault result that carries values: return them to the caller and keep none of them.
+   */
+  vaultReveal(
+    id: SecretHandle,
+  ): Promise<ResultOf<typeof ClientToHub, "vault.reveal">> {
+    return this.#request("vault.reveal", { id });
+  }
+
+  /** Deletes items now (SV-02). No step-up: the UI confirms first. */
+  vaultDelete(
+    ids: readonly SecretHandle[],
+  ): Promise<ResultOf<typeof ClientToHub, "vault.delete">> {
+    return this.#request("vault.delete", { ids: [...ids] });
+  }
+
+  /** Revokes or restores items (SV-02). No step-up: the UI confirms first. */
+  vaultRevoke(
+    ids: readonly SecretHandle[],
+    revoked: boolean,
+  ): Promise<ResultOf<typeof ClientToHub, "vault.revoke">> {
+    return this.#request("vault.revoke", { ids: [...ids], revoked });
+  }
+
+  /** Emergency Purge (SV-02): every item, secret and held secret, after typing PURGE. */
+  vaultPurge(
+    confirm: "PURGE",
+  ): Promise<ResultOf<typeof ClientToHub, "vault.purge">> {
+    return this.#request("vault.purge", { confirm });
+  }
+
+  // Project Mode's controls (P-11, U-41). The owner's alone; the Hub refuses anyone else.
+
+  /**
+   * Starts a project from the Start project card (H-68/U-36): the goal the bot understood,
+   * and the device its sandbox runs on when the owner picked one. The only call that
+   * spends anything (P-11).
+   */
+  projectCreate(
+    input: ParamsIn<typeof ClientToHub, "project.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.create">> {
+    return this.#request("project.create", input);
+  }
+
+  /** Lets the plan's cards run (H-74). Conflict unless it is `awaiting_approval`. */
+  projectApprovePlan(
+    input: ParamsIn<typeof ClientToHub, "project.approvePlan">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.approvePlan">> {
+    return this.#request("project.approvePlan", input);
+  }
+
+  projectPause(
+    input: ParamsIn<typeof ClientToHub, "project.pause">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.pause">> {
+    return this.#request("project.pause", input);
+  }
+
+  projectResume(
+    input: ParamsIn<typeof ClientToHub, "project.resume">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.resume">> {
+    return this.#request("project.resume", input);
+  }
+
+  /** Cancels every run in the project at once (H-76). */
+  projectStop(
+    input: ParamsIn<typeof ClientToHub, "project.stop">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.stop">> {
+    return this.#request("project.stop", input);
+  }
+
+  /** Writes a git bundle of `main` and answers its path in the project's folder (H-72). */
+  projectExport(
+    input: ParamsIn<typeof ClientToHub, "project.export">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.export">> {
+    return this.#request("project.export", input);
+  }
+
+  projectAddCard(
+    input: ParamsIn<typeof ClientToHub, "project.addCard">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.addCard">> {
+    return this.#request("project.addCard", input);
+  }
+
+  /** Replaces the limits; leaving out `tokenCap` removes the cap. */
+  projectSetLimits(
+    input: ParamsIn<typeof ClientToHub, "project.setLimits">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.setLimits">> {
+    return this.#request("project.setLimits", input);
+  }
+
+  cardSetTier(
+    input: ParamsIn<typeof ClientToHub, "card.setTier">,
+  ): Promise<ResultOf<typeof ClientToHub, "card.setTier">> {
+    return this.#request("card.setTier", input);
+  }
+
+  /** A short, non-secret decision: a key goes through `secretSubmit`, a call through `approvalRespond`. */
+  cardAnswer(
+    input: ParamsIn<typeof ClientToHub, "card.answer">,
+  ): Promise<ResultOf<typeof ClientToHub, "card.answer">> {
+    return this.#request("card.answer", input);
+  }
+
+  /** A device asking to join (H-12): its name and key fingerprint, never its check code. */
+  deviceLookup(
+    userCode: string,
+  ): Promise<ResultOf<typeof ClientToHub, "device.lookup">> {
+    return this.#request("device.lookup", { userCode });
+  }
+
+  /**
+   * Adds a joining device to this account. `checkCode` is what the device itself shows,
+   * typed in by the user. Needs a recent sign-in (`ReauthRequired` otherwise).
+   */
+  deviceApprove(
+    input: ParamsIn<typeof ClientToHub, "device.approve">,
+  ): Promise<ResultOf<typeof ClientToHub, "device.approve">> {
+    return this.#request("device.approve", input);
+  }
+
+  deviceDeny(
+    userCode: string,
+  ): Promise<ResultOf<typeof ClientToHub, "device.deny">> {
+    return this.#request("device.deny", { userCode });
+  }
+
+  /** Revokes one of this user's devices: its key stops working at once. Needs step-up. */
+  deviceRevoke(
+    deviceId: DeviceId,
+  ): Promise<ResultOf<typeof ClientToHub, "device.revoke">> {
+    return this.#request("device.revoke", { deviceId });
+  }
+
+  /**
+   * Sets how calls on one of this user's devices are decided (H-13): a mode preset, or a
+   * policy risk by risk. Needs a recent sign-in (`ReauthRequired` otherwise).
+   */
+  deviceSetPolicy(
+    input: ParamsIn<typeof ClientToHub, "device.setPolicy">,
+  ): Promise<ResultOf<typeof ClientToHub, "device.setPolicy">> {
+    return this.#request("device.setPolicy", input);
+  }
+
+  /**
+   * Shares one of this user's devices with another user of this Hub, or stops sharing it
+   * (H-13). Needs a recent sign-in (`ReauthRequired` otherwise).
+   */
+  deviceShare(
+    input: ParamsIn<typeof ClientToHub, "device.share">,
+  ): Promise<ResultOf<typeof ClientToHub, "device.share">> {
+    return this.#request("device.share", input);
+  }
+
+  /** Saves the signed-in user's avatar and refreshes the current connection view. */
+  async setAvatar(
+    avatar: string,
+  ): Promise<ResultOf<typeof ClientToHub, "user.setAvatar">> {
+    const result = await this.#request("user.setAvatar", { avatar });
+    if (this.user?.id === result.user.id) this.#set({ user: result.user });
+    return result;
+  }
+
+  /**
+   * The caller's approval mode (H-13): applied to every device they own, then each can be set
+   * on its own. Needs a recent sign-in (`ReauthRequired` otherwise).
+   */
+  setApprovalMode(
+    mode: ApprovalMode,
+  ): Promise<ResultOf<typeof ClientToHub, "user.setApprovalMode">> {
+    return this.#request("user.setApprovalMode", { mode });
+  }
+
+  /**
+   * Ends every LLM proxy token one of this user's devices issued (H-18), without unpairing
+   * it. Needs a recent sign-in (`ReauthRequired` otherwise).
+   */
+  deviceRevokeProxyTokens(
+    deviceId: DeviceId,
+  ): Promise<ResultOf<typeof ClientToHub, "device.revokeProxyTokens">> {
+    return this.#request("device.revokeProxyTokens", { deviceId });
+  }
+
+  /**
+   * RD-02: one of this user's own devices' desktop side: whether its node found podman or
+   * Docker, and its boxes. The list is also kept live by `desktop.updated` events.
+   */
+  desktopList(
+    deviceId: DeviceId,
+  ): Promise<ResultOf<typeof ClientToHub, "desktop.list">> {
+    return this.#request("desktop.list", { deviceId });
+  }
+
+  /** RD-02: starts a desktop box on one of the caller's devices (a 3.75 GB pull first time). */
+  desktopStart(
+    deviceId: DeviceId,
+  ): Promise<ResultOf<typeof ClientToHub, "desktop.start">> {
+    return this.#request("desktop.start", { deviceId });
+  }
+
+  /** RD-02: stops a box; its named volume (and anything logged in) stays. */
+  desktopStop(
+    deviceId: DeviceId,
+    boxId: DesktopBoxId,
+  ): Promise<ResultOf<typeof ClientToHub, "desktop.stop">> {
+    return this.#request("desktop.stop", { deviceId, boxId });
+  }
+
+  /** RD-02: removes a box and its volume. The caller has already confirmed. */
+  desktopDelete(
+    deviceId: DeviceId,
+    boxId: DesktopBoxId,
+  ): Promise<ResultOf<typeof ClientToHub, "desktop.delete">> {
+    return this.#request("desktop.delete", { deviceId, boxId, confirm: true });
+  }
+
+  /** What the Hub knows about one of this user's own devices (M-03). */
+  deviceFacts(
+    deviceId: DeviceId,
+  ): Promise<ResultOf<typeof ClientToHub, "device.facts">> {
+    return this.#request("device.facts", { deviceId });
+  }
+
+  /** Adds a learned fact to one of this user's own devices, e.g. "repos live in D:\\Code". */
+  addDeviceFact(
+    deviceId: DeviceId,
+    text: string,
+  ): Promise<ResultOf<typeof ClientToHub, "device.addFact">> {
+    return this.#request("device.addFact", { deviceId, text });
+  }
+
+  /** Removes a learned fact by its key. Reported facts can't be removed. */
+  removeDeviceFact(
+    deviceId: DeviceId,
+    key: string,
+  ): Promise<ResultOf<typeof ClientToHub, "device.removeFact">> {
+    return this.#request("device.removeFact", { deviceId, key });
+  }
+
+  /** The caller's profile memory: USER.md, and one MEMORY.md per visible bot (U-13). */
+  memoryList(): Promise<ResultOf<typeof ClientToHub, "memory.list">> {
+    return this.#request("memory.list", {});
+  }
+
+  /**
+   * Replaces USER.md or one bot's MEMORY.md with `content`, one note per line (U-13). The
+   * Hub cleans the lines and refuses a document over its cap.
+   */
+  memorySet(
+    params: ParamsIn<typeof ClientToHub, "memory.set">,
+  ): Promise<ResultOf<typeof ClientToHub, "memory.set">> {
+    return this.#request("memory.set", params);
+  }
+
+  /** Memory writes waiting for this user's decision (SEC-25), oldest first. */
+  memoryPending(): Promise<ResultOf<typeof ClientToHub, "memory.pending">> {
+    return this.#request("memory.pending", {});
+  }
+
+  /**
+   * Saves a pending memory write. `Conflict` when a replace or remove targets a note that
+   * changed since it was staged.
+   */
+  approveMemoryWrite(
+    id: MemoryWriteId,
+  ): Promise<ResultOf<typeof ClientToHub, "memory.approve">> {
+    return this.#request("memory.approve", { id });
+  }
+
+  /** Drops a pending memory write. */
+  rejectMemoryWrite(
+    id: MemoryWriteId,
+  ): Promise<ResultOf<typeof ClientToHub, "memory.reject">> {
+    return this.#request("memory.reject", { id });
+  }
+
+  /** The registry entries the signed index offers, with their installed state (H-52). */
+  registryList(): Promise<ResultOf<typeof ClientToHub, "registry.list">> {
+    return this.#request("registry.list", {});
+  }
+
+  /**
+   * Installs a registry entry by name. Owner only, needs a recent sign-in
+   * (`ReauthRequired` otherwise). Bundled entries are already on disk; git entries are
+   * cloned, checked against the index pin, and locked like any other install (H-52).
+   */
+  registryInstall(
+    name: string,
+  ): Promise<ResultOf<typeof ClientToHub, "registry.install">> {
+    return this.#request("registry.install", { name });
+  }
+
+  capabilityList(): Promise<ResultOf<typeof ClientToHub, "capability.list">> {
+    return this.#request("capability.list", {});
+  }
+  capabilitySet(
+    params: ParamsIn<typeof ClientToHub, "capability.set">,
+  ): Promise<ResultOf<typeof ClientToHub, "capability.set">> {
+    return this.#request("capability.set", params);
+  }
+  capabilityTest(
+    params: ParamsIn<typeof ClientToHub, "capability.test">,
+  ): Promise<ResultOf<typeof ClientToHub, "capability.test">> {
+    return this.#request("capability.test", params);
+  }
+
+  /** OB-78d: the recipes Boss built for the owner, newest first. Owner only. */
+  recipeList(): Promise<ResultOf<typeof ClientToHub, "recipe.list">> {
+    return this.#request("recipe.list", {});
+  }
+  /** OB-78d: one recipe's view plus its published and draft documents. */
+  recipeGet(id: RecipeId): Promise<ResultOf<typeof ClientToHub, "recipe.get">> {
+    return this.#request("recipe.get", { id });
+  }
+  /** OB-78d: removes one of the owner's recipes and its version history. */
+  recipeDelete(
+    id: RecipeId,
+  ): Promise<ResultOf<typeof ClientToHub, "recipe.delete">> {
+    return this.#request("recipe.delete", { id });
+  }
+  /** OB-78d: publishes a draft an unattended run staged for the owner's review. */
+  recipeApprove(
+    id: RecipeId,
+  ): Promise<ResultOf<typeof ClientToHub, "recipe.approve">> {
+    return this.#request("recipe.approve", { id });
+  }
+
+  /** D-09: the Hub effort default, inherited by bots without an override. */
+  reasoningDefaultGet(): Promise<
+    ResultOf<typeof ClientToHub, "reasoning.default.get">
+  > {
+    return this.#request("reasoning.default.get", {});
+  }
+
+  reasoningDefaultSet(
+    effort: ParamsIn<typeof ClientToHub, "reasoning.default.set">["effort"],
+  ): Promise<ResultOf<typeof ClientToHub, "reasoning.default.set">> {
+    return this.#request("reasoning.default.set", { effort });
+  }
+
+  /** The providers the caller may use: their own, then shared ones (H-16). */
+  providerList(): Promise<ResultOf<typeof ClientToHub, "provider.list">> {
+    return this.#request("provider.list", {});
+  }
+
+  /**
+   * Adds a provider (H-16). `apiKey` travels once, in this call: the Hub stores it and never
+   * returns it, so the caller should drop its own copy as soon as this settles (U-10).
+   */
+  providerAdd(
+    input: ParamsIn<typeof ClientToHub, "provider.add">,
+  ): Promise<ResultOf<typeof ClientToHub, "provider.add">> {
+    return this.#request("provider.add", input);
+  }
+
+  /**
+   * Changes a provider. Owner only. `apiKey` replaces the stored key, and anything omitted
+   * stays as it is. Providers cannot be shared (D-06).
+   */
+  providerUpdate(
+    params: ParamsIn<typeof ClientToHub, "provider.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "provider.update">> {
+    return this.#request("provider.update", params);
+  }
+
+  /** Removes a provider, and its key from the vault. Owner only; needs step-up. */
+  providerRemove(
+    providerId: ProviderId,
+  ): Promise<ResultOf<typeof ClientToHub, "provider.remove">> {
+    return this.#request("provider.remove", { providerId });
+  }
+
+  /** Lists a provider's models, which proves the key. `chatModel` also sends one message. */
+  providerTest(
+    providerId: ProviderId,
+    chatModel?: string,
+  ): Promise<ResultOf<typeof ClientToHub, "provider.test">> {
+    return this.#request("provider.test", {
+      providerId,
+      ...(chatModel === undefined ? {} : { chatModel }),
+    });
+  }
+
+  /** The subscriptions this Hub offers for sign-in, and whether each is available (H-17). */
+  providerSubscriptions(): Promise<
+    ResultOf<typeof ClientToHub, "provider.subscriptions">
+  > {
+    return this.#request("provider.subscriptions", {});
+  }
+
+  /** Starts a subscription sign-in: show its `userCode`, then poll `providerSignInPoll` (H-17). */
+  providerSignIn(
+    input: ParamsIn<typeof ClientToHub, "provider.signIn">,
+  ): Promise<ResultOf<typeof ClientToHub, "provider.signIn">> {
+    return this.#request("provider.signIn", input);
+  }
+
+  providerSignInPoll(
+    input: ParamsIn<typeof ClientToHub, "provider.signInPoll">,
+  ): Promise<ResultOf<typeof ClientToHub, "provider.signInPoll">> {
+    return this.#request("provider.signInPoll", input);
+  }
+
+  /** The bots the caller can chat with (H-20): their own first, then shared ones. */
+  botList(): Promise<ResultOf<typeof ClientToHub, "bot.list">> {
+    return this.#request("bot.list", {});
+  }
+
+  /** OB-86: saves the caller's own bot-list order; any signed-in user. */
+  botReorder(
+    botIds: readonly BotId[],
+  ): Promise<ResultOf<typeof ClientToHub, "bot.reorder">> {
+    return this.#request("bot.reorder", { botIds: [...botIds] });
+  }
+
+  /** A new bot. Hub owner only (H-20): a member's call fails `Forbidden`. */
+  botCreate(
+    params: ParamsIn<typeof ClientToHub, "bot.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "bot.create">> {
+    return this.#request("bot.create", params);
+  }
+
+  botStartersCreate(
+    params: ParamsIn<typeof ClientToHub, "bot.starters.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "bot.starters.create">> {
+    return this.#request("bot.starters.create", params);
+  }
+
+  /** Changes one of the caller's own bots; anything omitted stays. Hub owner only. */
+  botUpdate(
+    params: ParamsIn<typeof ClientToHub, "bot.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "bot.update">> {
+    return this.#request("bot.update", params);
+  }
+
+  /**
+   * Removes one of the caller's own bots and archives every conversation with it, members'
+   * included. Hub owner only; no recent sign-in is asked for (no `bot.*` method is in the
+   * Hub's `STEP_UP_METHODS`).
+   */
+  botDelete(botId: BotId): Promise<ResultOf<typeof ClientToHub, "bot.delete">> {
+    return this.#request("bot.delete", { botId });
+  }
+
+  /** Picks the model one of the caller's bots runs on. Bot owner only. */
+  botSetModel(
+    botId: BotId,
+    model: ModelRef,
+  ): Promise<ResultOf<typeof ClientToHub, "bot.setModel">> {
+    return this.#request("bot.setModel", { botId, model });
+  }
+
+  /** The caller's routines (H-30), soonest next run first, paused ones last. */
+  routineList(): Promise<ResultOf<typeof ClientToHub, "routine.list">> {
+    return this.#request("routine.list", {});
+  }
+
+  /**
+   * One routine's history: its latest runs, newest first (U-22). `NotFound` for
+   * someone else's routine, so a caller must not fall back to a local list of runs.
+   */
+  routineRuns(
+    routineId: RoutineId,
+  ): Promise<ResultOf<typeof ClientToHub, "routine.runs">> {
+    return this.#request("routine.runs", { routineId });
+  }
+
+  /** Edits, pauses (`enabled: false`) or resumes one of the caller's routines. */
+  routineUpdate(
+    params: ParamsIn<typeof ClientToHub, "routine.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "routine.update">> {
+    return this.#request("routine.update", params);
+  }
+
+  /**
+   * Overrides one project's dev team (P-12, U-42's `ProjectTeamPanel`); the owner's own team
+   * and every other project keep theirs. Checked like `devTeamSet`.
+   */
+  projectSetTeam(
+    params: ParamsIn<typeof ClientToHub, "project.setTeam">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.setTeam">> {
+    return this.#request("project.setTeam", params);
+  }
+
+  /** H-90: the owner's incident lessons, newest first; `projectId` narrows the list. */
+  lessonList(
+    params: ParamsIn<typeof ClientToHub, "lesson.list"> = {},
+  ): Promise<ResultOf<typeof ClientToHub, "lesson.list">> {
+    return this.#request("lesson.list", params);
+  }
+
+  /** H-90: records an incident lesson; it may be open without a guard. */
+  lessonAdd(
+    params: ParamsIn<typeof ClientToHub, "lesson.add">,
+  ): Promise<ResultOf<typeof ClientToHub, "lesson.add">> {
+    return this.#request("lesson.add", params);
+  }
+
+  /** H-90: closes a lesson; the Hub refuses one with no linked rule or card. */
+  lessonClose(
+    params: ParamsIn<typeof ClientToHub, "lesson.close">,
+  ): Promise<ResultOf<typeof ClientToHub, "lesson.close">> {
+    return this.#request("lesson.close", params);
+  }
+
+  /**
+   * H-85: the Hub's liveness and the downtime gap before this boot. U-43's status strip
+   * shows the gap; a failed call leaves the strip without a downtime line rather than a
+   * guess.
+   */
+  hubStatus(): Promise<ResultOf<typeof ClientToHub, "hub.status">> {
+    return this.#request("hub.status", {});
+  }
+
+  /** The owner's Project Mode dev team (P-11, H-69), `null` until one is saved. */
+  devTeamGet(): Promise<ResultOf<typeof ClientToHub, "devTeam.get">> {
+    return this.#request("devTeam.get", {});
+  }
+
+  /**
+   * Saves the owner's Project Mode dev team (P-11, H-69): every model must be one the owner
+   * can use, and the worker tiers must use at least two distinct models.
+   */
+  devTeamSet(
+    params: ParamsIn<typeof ClientToHub, "devTeam.set">,
+  ): Promise<ResultOf<typeof ClientToHub, "devTeam.set">> {
+    return this.#request("devTeam.set", params);
+  }
+
+  ping(): Promise<ResultOf<typeof ClientToHub, "ping">> {
+    return this.#request("ping", { t: Date.now() });
+  }
+
+  /**
+   * The Hub's VAPID public key (H-31): the `applicationServerKey` a browser or a UnifiedPush
+   * distributor subscribes with.
+   */
+  pushConfig(): Promise<ResultOf<typeof ClientToHub, "push.config">> {
+    return this.#request("push.config", {});
+  }
+
+  /**
+   * Registers this browser or app for wake-ups (H-31). Content-free by default;
+   * `content: "preview"` asks for the bot's name and a cleaned preview (AA-03). The
+   * endpoint and its keys are bound to the signed-in user and session, so a revoked
+   * session stops being woken.
+   */
+  pushSubscribe(
+    params: ParamsIn<typeof ClientToHub, "push.subscribe">,
+  ): Promise<ResultOf<typeof ClientToHub, "push.subscribe">> {
+    return this.#request("push.subscribe", params);
+  }
+
+  /** Stops waking one endpoint (H-31). `removed` is false if this caller had none. */
+  pushUnsubscribe(
+    endpoint: string,
+  ): Promise<ResultOf<typeof ClientToHub, "push.unsubscribe">> {
+    return this.#request("push.unsubscribe", { endpoint });
+  }
+
+  /** The caller's skill proposals waiting for a decision (H-42), newest first. */
+  skillProposals(): Promise<ResultOf<typeof ClientToHub, "skill.proposals">> {
+    return this.#request("skill.proposals", {});
+  }
+
+  /**
+   * Installs a proposal (H-42): a new skill, or a refinement of a learned one. `hash` must be
+   * the proposal's, so what was reviewed is exactly what lands. Owner only; needs step-up.
+   */
+  skillApproveProposal(
+    proposalId: SkillProposalId,
+    hash: string,
+  ): Promise<ResultOf<typeof ClientToHub, "skill.approveProposal">> {
+    return this.#request("skill.approveProposal", { proposalId, hash });
+  }
+
+  /** Drops a skill proposal (H-42). */
+  skillRejectProposal(
+    proposalId: SkillProposalId,
+  ): Promise<ResultOf<typeof ClientToHub, "skill.rejectProposal">> {
+    return this.#request("skill.rejectProposal", { proposalId });
+  }
+
+  /**
+   * The skills this Hub has installed, as the curator sees them (K-03): every skill's name,
+   * with its use and whether it is disabled. Hub owner only. The bots screen offers it to
+   * enable a skill on a bot (U-31); the names are the ones `bot.update` accepts.
+   */
+  skillCuratorStatus(): Promise<
+    ResultOf<typeof ClientToHub, "skill.curatorStatus">
+  > {
+    return this.#request("skill.curatorStatus", {});
+  }
+
+  /**
+   * Calls any client method the Hub offers, with the protocol's own types. The named
+   * methods above are the ones the web UI uses; this one is for a client that needs a
+   * method the SDK does not wrap yet (U-21's push registration: `push.config`,
+   * `push.subscribe`).
+   */
+  request<M extends ClientMethod>(
+    method: M,
+    params: ParamsIn<typeof ClientToHub, M>,
+  ): Promise<ResultOf<typeof ClientToHub, M>> {
+    return this.#request(method, params);
+  }
+
+  /** Waits for an authenticated connection, then sends. */
+  async #request<M extends ClientMethod>(
+    method: M,
+    params: ParamsIn<typeof ClientToHub, M>,
+  ): Promise<ResultOf<typeof ClientToHub, M>> {
+    const timeoutMs = this.#o.requestTimeoutMs;
+    const session = await this.#authedSession(timeoutMs);
+    return session.request(method, params, timeoutMs);
+  }
+
+  #authedSession(timeoutMs: number): Promise<Session> {
+    const s = this.#session;
+    if (s?.authed && !s.closed) return Promise.resolve(s);
+    if (!this.#wantOpen) {
+      return Promise.reject(
+        new ClientError(
+          "closed",
+          "the client is not connected: call connect()",
+        ),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        resolve: (session) => {
+          clearTimeout(timer);
+          resolve(session);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      };
+      const timer = setTimeout(() => {
+        this.#waiters.delete(waiter);
+        reject(new ClientError("timeout", "not connected in time"));
+      }, timeoutMs);
+      this.#waiters.add(waiter);
+    });
+  }
+
+  #releaseWaiters(s: Session): void {
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const w of waiters) w.resolve(s);
+  }
+
+  #failWaiters(e: Error): void {
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const w of waiters) w.reject(e);
+  }
+
+  // ── Connecting ────────────────────────────────────────────────────────────────
+
+  #openSocket(gen: number): void {
+    if (gen !== this.#gen || !this.#wantOpen) return;
+    this.#set({
+      state: this.#firstAttempt ? "connecting" : "reconnecting",
+      retryAt: undefined,
+    });
+    this.#firstAttempt = false;
+    let ws: WebSocket;
+    try {
+      ws = this.#o.makeSocket(this.url);
+    } catch (e) {
+      this.#fatal("closed", this.#describe(e), e);
+      return;
+    }
+    const session: Session = new Session(ws, {
+      scrub: (message, data) => this.#scrub(message, data),
+      onEvent: (event) => this.#onEvent(session, event),
+      // RD-01: live-view frames go straight to the overlay, never into the store or cache.
+      onTakeoverFrame: (frame) => {
+        for (const listener of this.#takeoverFrames) listener(frame);
+      },
+      onTakeoverEnded: (ended) => {
+        for (const listener of this.#takeoverEnds) listener(ended);
+      },
+      onClose: () => this.#onSessionClosed(session),
+      onViolation: () =>
+        this.#o.onError?.(
+          new ClientError("disconnected", "protocol violation"),
+        ),
+    });
+    this.#session = session;
+    this.#handshake(gen, session).catch((e) =>
+      this.#failAttempt(gen, session, e),
+    );
+  }
+
+  async #handshake(gen: number, s: Session): Promise<void> {
+    const timeout = this.#o.requestTimeoutMs;
+    const current = () => gen === this.#gen && this.#session === s && !s.closed;
+
+    await s.opened(timeout);
+    if (!current()) return;
+
+    const hello = await s.request(
+      "client.hello",
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        client: this.#o.clientInfo,
+        // OB-92: this client shows a terminal password card (`SecretUse` `terminal`).
+        features: [CLIENT_FEATURE_SECRET_TERMINAL, CLIENT_FEATURE_SECRET_SUDO],
+      },
+      timeout,
+    );
+    if (!current()) return;
+    if (hello.protocolVersion !== PROTOCOL_VERSION) {
+      throw new RpcError(
+        ErrorCode.UnsupportedVersion,
+        "the Hub speaks a different protocol version",
+      );
+    }
+    const heartbeatMs = Math.min(
+      this.#o.maxHeartbeatMs,
+      Math.max(this.#o.minHeartbeatMs, hello.heartbeatMs),
+    );
+
+    // INV-18: the app pins the Hub's key and refuses a Hub that names another one. The
+    // session token goes out right after this, so the check has to come first.
+    await this.#checkHubKey(hello.hubKeyId);
+
+    this.#set({ state: "authenticating" });
+    const params =
+      this.#getToken !== undefined
+        ? ({ method: "token", token: await this.#readToken() } as const)
+        : this.#getSessionToken !== undefined
+          ? ({
+              method: "session",
+              token: await this.#readSessionToken(),
+            } as const)
+          : ({ method: "session" } as const);
+    if (!current()) return;
+    const auth = await s.request("client.auth", params, timeout).catch((e) => {
+      // A token the schema won't even encode (empty, too long) is a bad token.
+      if (e instanceof ClientError && e.kind === "invalid") {
+        throw new RpcError(ErrorCode.Unauthenticated, "the token is not valid");
+      }
+      throw e;
+    });
+    if (!current()) return;
+    s.authed = true;
+    s.authedAt = Date.now();
+    s.startHeartbeat(heartbeatMs, Math.min(timeout, heartbeatMs));
+
+    await this.#bindUser(auth.user.id);
+    if (!current()) return;
+    this.#set({ state: "syncing", user: auth.user });
+    this.#releaseWaiters(s);
+
+    const headSeq = await this.#subscribe(s, timeout);
+    if (!current()) return;
+    s.subscribed = true;
+    s.headSeq = headSeq;
+    this.#set({ headSeq });
+    this.#ready?.resolve();
+    this.#flush();
+    this.#checkLive();
+  }
+
+  /**
+   * Compares the key the Hub named with the pinned one (SEC-30, INV-18).
+   *
+   * A Hub that names another key is refused before the credential is sent, and the client
+   * stops: this is not the Hub the app knows, and the token must not go there. A pin that
+   * cannot be read is refused the same way: a Hub that cannot be vouched for gets nothing.
+   */
+  async #checkHubKey(offered: string | undefined): Promise<void> {
+    const store = this.#o.hubKeyStore;
+    if (!store) return;
+    let check: HubKeyCheck;
+    try {
+      check = await checkHubKey(
+        store,
+        this.url,
+        offered,
+        this.#o.hubKeyPinningEnforced,
+      );
+    } catch (e) {
+      // The app gave this store, so it wants the pin enforced. It could not be: stop
+      // rather than hand the credential to a Hub we cannot vouch for.
+      this.#o.onError?.(e);
+      throw new ClientError(
+        "hub_key_unavailable",
+        "the pinned Hub key could not be checked",
+      );
+    }
+    if (check.kind === "changed") {
+      this.#set({
+        hubKeyMismatch: { pinned: check.pinned, offered: check.offered },
+      });
+      throw new ClientError(
+        "hub_key_changed",
+        "the Hub's key is not the one this client pinned",
+      );
+    }
+    this.#set({ hubKeyMismatch: undefined });
+  }
+
+  /** Subscribes from the last applied `seq`. On `CursorExpired`: reset everything and start from 0. */
+  async #subscribe(s: Session, timeout: number): Promise<number> {
+    let cursor = this.store.getState().lastSeq;
+    for (;;) {
+      try {
+        const r = await s.request("client.subscribe", { cursor }, timeout);
+        return r.headSeq;
+      } catch (e) {
+        // From 0 there is nothing left to reset: don't loop.
+        if (
+          e instanceof RpcError &&
+          e.code === ErrorCode.CursorExpired &&
+          cursor > 0
+        ) {
+          await this.#resetLocal();
+          cursor = 0;
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+
+  async #readToken(): Promise<string> {
+    let token: unknown;
+    try {
+      token = await this.#getToken?.();
+    } catch {
+      token = undefined;
+    }
+    if (typeof token !== "string" || token.length === 0) {
+      // No credential to offer: nothing to retry.
+      throw new RpcError(ErrorCode.Unauthenticated, "no token available");
+    }
+    this.#lastToken = token;
+    return token;
+  }
+
+  /** The session token an app holds (U-21). Same rules as a token: never empty. */
+  async #readSessionToken(): Promise<string> {
+    let token: unknown;
+    try {
+      token = await this.#getSessionToken?.();
+    } catch {
+      token = undefined;
+    }
+    if (typeof token !== "string" || token.length === 0) {
+      throw new RpcError(ErrorCode.Unauthenticated, "no session available");
+    }
+    this.#lastToken = token;
+    return token;
+  }
+
+  #failAttempt(gen: number, s: Session, e: unknown): void {
+    if (gen !== this.#gen) {
+      s.terminate(new ClientError("closed", "superseded"));
+      return;
+    }
+    const error = this.#describe(e);
+    const fatal = fatalState(e);
+    if (fatal) {
+      this.#fatal(fatal, error, e);
+    } else if (
+      e instanceof ClientError &&
+      (e.kind === "hub_key_changed" || e.kind === "hub_key_unavailable")
+    ) {
+      // The Hub is not the one this app pinned, or the pin could not be checked (INV-18).
+      // Retrying would offer the credential again, so the client stops for good.
+      this.#fatal("closed", error, e);
+    } else if (e instanceof ClientError && e.kind === "closed") {
+      // `close()` got there first.
+    } else {
+      this.#set({ error });
+      this.#o.onError?.(e);
+      // Closing the socket schedules the retry.
+      s.terminate(
+        new ClientError("disconnected", "handshake failed"),
+        4000,
+        "retry",
+      );
+    }
+  }
+
+  #onSessionClosed(s: Session): void {
+    if (s !== this.#session) return;
+    const fatal = s.fatalError && fatalState(s.fatalError);
+    if (s.fatalError && fatal) {
+      this.#fatal(fatal, this.#describe(s.fatalError), s.fatalError);
+      return;
+    }
+    this.#session = undefined;
+    this.#flush();
+    void this.#persistNow();
+    if (!this.#wantOpen) return;
+    const stable =
+      s.authedAt > 0 &&
+      Date.now() - s.authedAt >= this.#o.reconnect.stableAfterMs;
+    if (stable) this.#attempt = 0;
+    this.#scheduleReconnect();
+  }
+
+  #scheduleReconnect(): void {
+    const gen = this.#gen;
+    const delay = backoffDelay(
+      this.#attempt,
+      this.#o.reconnect,
+      this.#o.random,
+    );
+    this.#attempt++;
+    this.#set({
+      state: "reconnecting",
+      attempt: this.#attempt,
+      retryAt: Date.now() + delay,
+    });
+    this.#retryTimer = setTimeout(() => {
+      this.#retryTimer = undefined;
+      this.#openSocket(gen);
+    }, delay);
+  }
+
+  /** Text and data from the Hub, without the token in case it echoed it back. */
+  #scrub(message: string, data: unknown): { message: string; data: unknown } {
+    const token = this.#lastToken;
+    if (!token) return { message, data };
+    let clean = data;
+    try {
+      if (data !== undefined && JSON.stringify(data).includes(token)) {
+        clean = undefined;
+      }
+    } catch {
+      clean = undefined;
+    }
+    return { message: message.replaceAll(token, "[redacted]"), data: clean };
+  }
+
+  /** What to show about an error: scrubbed of the token and cut short. */
+  #describe(e: unknown): ConnectionError {
+    const code =
+      e instanceof RpcError
+        ? e.code
+        : e instanceof ClientError
+          ? e.kind
+          : "error";
+    const text = e instanceof Error ? e.message : String(e);
+    return {
+      code,
+      message: this.#scrub(text, undefined).message.slice(0, 200),
+    };
+  }
+
+  // ── Events ────────────────────────────────────────────────────────────────────
+
+  #onEvent(s: Session, event: Event): void {
+    if (s !== this.#session) return;
+    this.#queue.push(event);
+    if (this.#queue.length >= MAX_BATCH) this.#flush();
+    else this.#flushTimer ??= setTimeout(() => this.#flush(), 0);
+  }
+
+  /** Applies the queued events as one batch (one store notification, one copy per slice). */
+  #flush(): void {
+    clearTimeout(this.#flushTimer);
+    this.#flushTimer = undefined;
+    if (this.#queue.length === 0) return;
+    const batch = this.#queue;
+    this.#queue = [];
+    this.store.applyEvents(batch);
+    for (const event of batch) {
+      for (const listener of [...this.#eventListeners]) {
+        try {
+          listener(event);
+        } catch {
+          // A screen's listener must never break the feed the rest of the app reads.
+        }
+      }
+    }
+    this.#persistSoon();
+    this.#checkLive();
+  }
+
+  /** Caught up once the head seq the Hub reported at subscribe has been applied. */
+  #checkLive(): void {
+    const s = this.#session;
+    if (!s?.subscribed || this.#conn.state !== "syncing") return;
+    if (this.store.getState().lastSeq >= s.headSeq) {
+      this.#set({ state: "live", error: undefined, attempt: 0 });
+    }
+  }
+
+  // ── Local state and the cache ─────────────────────────────────────────────────
+
+  async #loadCache(): Promise<void> {
+    try {
+      const user = await this.#cache.lastUser();
+      if (!user) return;
+      const snapshot = await this.#cache.load(user);
+      // Never overwrite state that is already there.
+      if (this.store.getState().lastSeq > 0) return;
+      this.#scopeUser = user;
+      if (snapshot) {
+        this.store.hydrate(snapshot);
+        this.#persisted = this.store.getState();
+      }
+    } catch {
+      // A cache problem must not stop the client.
+    }
+  }
+
+  /** The authenticated user decides whose cache this is. Another user starts from theirs. */
+  async #bindUser(userId: string): Promise<void> {
+    if (this.#scopeUser === userId) return;
+    this.#queue = [];
+    this.store.reset();
+    this.#scopeUser = userId;
+    this.#persisted = undefined;
+    const snapshot = await this.#cache.load(userId);
+    if (snapshot && this.#scopeUser === userId) {
+      this.store.hydrate(snapshot);
+      this.#persisted = this.store.getState();
+    }
+    // Writes the "last user of this Hub" pointer even before the first event.
+    this.#persistSoon();
+  }
+
+  #persistSoon(): void {
+    if (this.#persistTimer !== undefined || !this.#scopeUser) return;
+    this.#persistTimer = setTimeout(() => {
+      this.#persistTimer = undefined;
+      void this.#persistNow();
+    }, this.#o.persistDelayMs);
+  }
+
+  /** Writes the current state to the cache if it changed. Resolves when the cache is idle. */
+  #persistNow(): Promise<void> {
+    clearTimeout(this.#persistTimer);
+    this.#persistTimer = undefined;
+    const user = this.#scopeUser;
+    const state = this.store.getState();
+    if (user && this.#cache.available && state !== this.#persisted) {
+      this.#persisted = state;
+      const snapshot = toSnapshot(state);
+      this.#chain = this.#chain.then(async () => {
+        // The user may have logged out or changed since this was queued.
+        if (this.#scopeUser !== user) return;
+        const saved = await this.#cache.save(user, snapshot);
+        if (!saved && this.#persisted === state) this.#persisted = undefined;
+      });
+    }
+    return this.#chain;
+  }
+
+  /** CursorExpired: the local copy can't be resumed. Forget it and start again. */
+  async #resetLocal(): Promise<void> {
+    this.#queue = [];
+    clearTimeout(this.#flushTimer);
+    this.#flushTimer = undefined;
+    this.store.reset();
+    this.#persisted = undefined;
+    const user = this.#scopeUser;
+    if (user) this.#chain = this.#chain.then(() => this.#cache.clear(user));
+    await this.#chain;
+    // Whatever arrives next is the new history: keep the cache in step with it.
+    this.#persistSoon();
+  }
+
+  /** Logout and revoked sessions: the cache (all users of this Hub) and the state. */
+  async #wipeLocal(): Promise<void> {
+    this.#queue = [];
+    clearTimeout(this.#flushTimer);
+    this.#flushTimer = undefined;
+    clearTimeout(this.#persistTimer);
+    this.#persistTimer = undefined;
+    this.store.reset();
+    this.#scopeUser = undefined;
+    this.#persisted = undefined;
+    this.#chain = this.#chain.then(() => this.#cache.clearHub());
+    await this.#chain;
+  }
+
+  // ── Browser niceties (all optional) ───────────────────────────────────────────
+
+  readonly #onOnline = (): void => this.reconnectNow();
+  readonly #onHide = (): void => {
+    void this.#persistNow();
+  };
+  readonly #onVisibility = (): void => {
+    if (globalThis.document?.visibilityState === "hidden") this.#onHide();
+  };
+
+  #bindEnvironment(): void {
+    if (this.#envBound || typeof globalThis.addEventListener !== "function")
+      return;
+    this.#envBound = true;
+    globalThis.addEventListener("online", this.#onOnline);
+    globalThis.addEventListener("pagehide", this.#onHide);
+    globalThis.document?.addEventListener?.(
+      "visibilitychange",
+      this.#onVisibility,
+    );
+  }
+
+  #unbindEnvironment(): void {
+    if (!this.#envBound) return;
+    this.#envBound = false;
+    globalThis.removeEventListener("online", this.#onOnline);
+    globalThis.removeEventListener("pagehide", this.#onHide);
+    globalThis.document?.removeEventListener?.(
+      "visibilitychange",
+      this.#onVisibility,
+    );
+  }
+}

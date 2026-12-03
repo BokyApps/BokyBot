@@ -1,0 +1,140 @@
+{
+  "anthropic": {
+    "models": {
+      "claude-fable-5-1": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-fable-5": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-mythos-5-1": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-opus-5-5": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "medium"
+        }
+      },
+      "claude-opus-5": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-sonnet-5-5": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-sonnet-5": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-haiku-5-5": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "medium"
+        }
+      },
+      "claude-opus-4-8": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-opus-4-7": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        }
+      },
+      "claude-opus-4-6": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "max"],
+          "default": "high"
+        }
+      },
+      "claude-sonnet-4-6": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "max"],
+          "default": "high"
+        }
+      },
+      "claude-opus-4-5": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high"],
+          "default": "high"
+        }
+      }
+    }
+  },
+  "openai": {
+    "models": {
+      "gpt-5": {
+        "reasoning_options": {
+          "efforts": ["minimal", "low", "medium", "high"],
+          "default": "medium"
+        }
+      },
+      "gpt-5.1": {
+        "reasoning_options": {
+          "efforts": ["none", "low", "medium", "high"],
+          "default": "none"
+        }
+      },
+      "gpt-6-luna": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "medium"
+        }
+      },
+      "gpt-6-sol": {
+        "reasoning_options": {
+          "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+          "default": "medium"
+        }
+      },
+      "gpt-5.6": {
+        "reasoning_options": {
+          "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+          "default": "medium"
+        }
+      },
+      "gpt-6-astra": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "medium"
+        }
+      },
+      "gpt-6.1-sol": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default": "medium"
+        }
+      }
+    }
+  },
+  "xai": {
+    "models": {
+      "grok-4.7": {
+        "reasoning_options": {
+          "efforts": ["low", "medium", "high", "xhigh"],
+          "default": "high"
+        }
+      }
+    }
+  }
+}

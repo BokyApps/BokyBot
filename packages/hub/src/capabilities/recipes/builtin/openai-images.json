@@ -1,0 +1,28 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "OpenAI images",
+  "service": "openai",
+  "slot": "image",
+  "hosts": ["api.openai.com"],
+  "auth": { "kind": "bearer" },
+  "models": {
+    "default": "gpt-image-1.5",
+    "static": ["gpt-image-1.5", "gpt-image-1"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/images/generations",
+    "encoding": "json",
+    "body": {
+      "model": "{{model}}",
+      "prompt": "{{prompt}}",
+      "n": 1,
+      "size": "{{size|1024x1024}}"
+    }
+  },
+  "response": {
+    "image_base64": "$.data[0].b64_json",
+    "error": "$.error.message"
+  },
+  "test": { "prompt": "A red apple on a white table" }
+}

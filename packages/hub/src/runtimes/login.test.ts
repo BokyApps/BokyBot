@@ -1,0 +1,470 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ErrorCode,
+  type HarnessView,
+  RpcError,
+  type RuntimeLogin,
+  type UserId,
+} from "@bokybot/protocol";
+import { createLogger } from "../log.ts";
+import { codexHome } from "./codex.ts";
+import { type RuntimeLoginOptions, runtimeLogin } from "./login.ts";
+import { harnessScanner } from "./scan.ts";
+
+const OWNER = "user_owner" as UserId;
+const URL = "https://claude.ai/oauth/authorize?code=true&state=xyz";
+const CODE = "pasted-code-1234#state";
+const LEAK = "sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const fn of cleanup.splice(0).reverse()) await fn();
+});
+
+/**
+ * A fake `claude` on a temp PATH, POSIX sh builtins only. `login` prints what the real CLI
+ * prints around its link (with terminal escapes, a stray credential and an off-host link),
+ * then waits for the pasted code; the sign-in it records is what `auth status` reports.
+ */
+const CLAUDE = `#!/bin/sh
+state="$CLAUDE_CONFIG_DIR/state"
+case "$1 $2" in
+"--version ") echo "2.1.300 (Claude Code)";;
+"auth status") if [ -f "$state" ]; then read -r s < "$state"; echo "$s"; else echo '{"loggedIn":false}'; fi;;
+"auth logout") echo '{"loggedIn":false}' > "$state"; echo "logged out $LOGOUT_MARK";;
+"auth login")
+  [ "$3" = "--claudeai" ] || exit 2
+  echo $$ > "$CLAUDE_CONFIG_DIR/pid"
+  printf '\\033[1mOpening browser to sign in\\342\\200\\246\\033[0m\\r\\n'
+  printf 'Help: https://evil.example/phish \\r\\n'
+  printf "Browser didn't open? Use the url below to sign in:\\r\\n\\r\\n${URL}\\r\\n\\r\\n"
+  printf 'debug token ${LEAK}\\r\\n'
+  printf 'Paste code here if prompted > '
+  [ -n "$HANG" ] && while :; do read -r _ || exit 1; done
+  read -r code
+  if [ "$code" = "${CODE}" ]; then
+    echo "{\\"loggedIn\\":true,\\"email\\":\\"$ACCOUNT\\"}" > "$state"
+    echo "Login successful."
+    exit 0
+  fi
+  echo "Invalid code"; exit 1;;
+esac
+`;
+
+/** A fake `codex` whose device-code login prints a link and a one-time code, then waits. */
+const CODEX = `#!/bin/sh
+case "$1 $2" in
+"--version ") echo "codex-cli 0.164.0";;
+"login --device-auth")
+  printf 'Follow these steps to sign in with ChatGPT using device code authorization:\\r\\n'
+  printf '1. Open this link in your browser and sign in to your account\\r\\n   https://auth.openai.com/codex/device\\r\\n'
+  printf '2. Enter this one-time code \\033[90m(expires in 15 minutes)\\033[0m\\r\\n   \\033[94mABCD-12345\\033[0m\\r\\n'
+  read -r _ ; exit 0;;
+esac
+`;
+
+/** OB-11: a fake `grok` whose device-code login prints what Grok CLI 1.0.70 prints. */
+const GROK = `#!/bin/sh
+case "$1 $2" in
+"--version ") echo "grok 1.0.70 (f50904eaee6c) [stable]";;
+"login --device-auth")
+  printf 'To sign in, open this URL in your browser:\\r\\n  https://accounts.x.ai/oauth2/device?user_code=BF9Z-CAS6\\r\\n'
+  printf '  (Could not open browser automatically \\342\\200\\224 open the URL above manually.)\\r\\n'
+  printf 'Confirm this code in your browser:\\r\\n  BF9Z-CAS6\\r\\n'
+  printf "Only continue with a code you requested. Don't share it with anyone.\\r\\nWaiting for authorization...\\r\\n"
+  read -r _ ; exit 0;;
+esac
+`;
+
+async function setup(overrides: Partial<RuntimeLoginOptions> = {}) {
+  const root = await mkdtemp(join(tmpdir(), "df48-"));
+  cleanup.push(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  for (const [name, body] of [
+    ["claude", CLAUDE],
+    ["codex", CODEX],
+    ["grok", GROK],
+  ] as const) {
+    await writeFile(join(bin, name), body);
+    await chmod(join(bin, name), 0o755);
+  }
+  const lines: string[] = [];
+  const logger = createLogger({ level: "debug", sink: (l) => lines.push(l) });
+  const events: RuntimeLogin[] = [];
+  const hubEnv = {
+    PATH: bin,
+    HOME: join(root, "home"),
+    BOKY_TOKEN: "hub-secret",
+  };
+  const scanner = harnessScanner({
+    dataDir: join(root, "data"),
+    env: hubEnv,
+    managed: async () => null,
+    claudeAuth: () => ({ mode: "subscription" }),
+    denyAccounts: ["work@corp.example"],
+    systemDirs: [],
+    timeoutMs: 2000,
+  });
+  const login = runtimeLogin({
+    dataDir: join(root, "data"),
+    env: hubEnv,
+    scan: scanner.scan,
+    invalidate: scanner.invalidate,
+    publish: (userId, view) => {
+      expect(userId).toBe(OWNER);
+      events.push(view);
+    },
+    logger,
+    ...overrides,
+  });
+  cleanup.push(() => login.close());
+  const until = async (state: RuntimeLogin["state"] | "url" | "code") => {
+    for (let i = 0; i < 400; i++) {
+      const last = events.at(-1);
+      if (
+        last?.state === state ||
+        (state === "url" && last?.url && last.paste) ||
+        (state === "code" && last?.deviceCode)
+      )
+        return last;
+      await Bun.sleep(10);
+    }
+    throw new Error(`no ${state} event: ${JSON.stringify(events)}`);
+  };
+  return { root, bin, login, events, lines, until, scan: scanner.scan };
+}
+
+/** The fake reads its knobs from a file beside it: the child env only carries the allow-list. */
+async function knobs(bin: string, vars: Record<string, string>) {
+  const path = join(bin, "claude");
+  const body = Object.entries(vars)
+    .map(([k, v]) => `${k}='${v}'`)
+    .join("\n");
+  const script = await readFile(path, "utf8");
+  await writeFile(path, script.replace("#!/bin/sh\n", `#!/bin/sh\n${body}\n`));
+}
+
+/** The fake login's process is gone (not merely silent) within a second. */
+async function killed(root: string) {
+  const pid = Number(
+    await readFile(
+      join(root, "data", "runtimes", "claude-code", "home", "pid"),
+      "utf8",
+    ),
+  );
+  for (let i = 0; i < 100; i++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await Bun.sleep(10);
+  }
+  return false;
+}
+
+const claudeRow = async (scan: () => Promise<HarnessView[]>) =>
+  (await scan()).find((h) => h.id === "claude-code");
+
+test("the Claude Code login relays only the sign-in URL and the paste prompt; the pasted code signs in and the re-scan reports the account", async () => {
+  const { bin, login, events, until, lines, scan } = await setup();
+  await knobs(bin, { ACCOUNT: "owner@example.com" });
+  await login.start(OWNER, "claude-code");
+  const waiting = await until("url");
+  expect(waiting).toEqual({
+    runtimeId: "claude-code",
+    state: "waiting",
+    url: URL,
+    paste: true,
+  });
+  login.submit("claude-code", CODE);
+  expect(await until("signed-in")).toEqual({
+    runtimeId: "claude-code",
+    state: "signed-in",
+    account: "owner@example.com",
+  });
+  expect(events[0]).toEqual({ runtimeId: "claude-code", state: "starting" });
+  // Nothing but the relayed fields ever reached the browser.
+  const sent = JSON.stringify(events);
+  for (const absent of [LEAK, "evil.example", CODE, "Opening", "Login"])
+    expect(sent).not.toContain(absent);
+  // DF-58: arbitrary CLI output can hold credentials, so only the outcome is logged.
+  const log = lines.join("\n");
+  expect(log).toContain("runtime login ended");
+  expect(log).not.toContain("Login successful.");
+  expect(log).not.toContain("evil.example");
+  expect(log).not.toContain(LEAK);
+  expect(log).not.toContain(CODE);
+  expect(await claudeRow(scan)).toMatchObject({
+    signIn: "signed-in",
+    account: "owner@example.com",
+  });
+});
+
+test("the login runs under the Hub's own CLAUDE_CONFIG_DIR with the child-env allow-list, never the Hub's secrets", async () => {
+  const { root, bin, login, until } = await setup();
+  const script = await readFile(join(bin, "claude"), "utf8");
+  await writeFile(
+    join(bin, "claude"),
+    script.replace(
+      '"auth login")',
+      `"auth login")\n  export -p > "${root}/login-env"`,
+    ),
+  );
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  const env = await readFile(join(root, "login-env"), "utf8");
+  expect(env).toContain(
+    `CLAUDE_CONFIG_DIR='${join(root, "data", "runtimes", "claude-code", "home")}'`,
+  );
+  expect(env).not.toContain("hub-secret");
+  expect(env).not.toContain(join(root, "home"));
+  login.cancel("claude-code");
+});
+
+test("a wrong pasted code fails the login and nothing is signed in", async () => {
+  const { bin, login, until, scan } = await setup();
+  await knobs(bin, { ACCOUNT: "owner@example.com" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  login.submit("claude-code", "wrong-code-0000");
+  expect(await until("failed")).toEqual({
+    runtimeId: "claude-code",
+    state: "failed",
+  });
+  expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-out" });
+});
+
+test("an account on the acct2 deny list is signed out again and reported refused", async () => {
+  const { root, bin, login, until, scan } = await setup();
+  await knobs(bin, { ACCOUNT: "Work@corp.example" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  login.submit("claude-code", CODE);
+  expect(await until("refused")).toEqual({
+    runtimeId: "claude-code",
+    state: "refused",
+    account: "Work@corp.example",
+  });
+  // `auth logout` ran: the Hub's config dir no longer holds the refused account.
+  expect(
+    await readFile(
+      join(root, "data", "runtimes", "claude-code", "home", "state"),
+      "utf8",
+    ),
+  ).toContain('"loggedIn":false');
+  expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-out" });
+});
+
+test("a login nobody finishes is killed at the timeout and reported timed-out", async () => {
+  const { root, bin, login, until } = await setup({ timeoutMs: 300 });
+  await knobs(bin, { HANG: "1" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  expect(await until("timed-out")).toEqual({
+    runtimeId: "claude-code",
+    state: "timed-out",
+  });
+  expect(await killed(root)).toBe(true);
+  // The slot is free again, and the killed child can't be written to.
+  expect(() => login.submit("claude-code", CODE)).toThrow(RpcError);
+  await login.start(OWNER, "claude-code");
+  login.cancel("claude-code");
+});
+
+test("cancel kills the recorded child, frees the slot, and a second start while one runs is refused", async () => {
+  const { root, bin, login, events, until } = await setup();
+  await knobs(bin, { HANG: "1" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  try {
+    await login.start(OWNER, "claude-code");
+    throw new Error("must refuse");
+  } catch (e) {
+    expect((e as RpcError).code).toBe(ErrorCode.Conflict);
+  }
+  login.cancel("claude-code");
+  expect(events.at(-1)).toEqual({
+    runtimeId: "claude-code",
+    state: "cancelled",
+  });
+  expect(await killed(root)).toBe(true);
+  // Killed, not left running: no later event, and nothing to submit to.
+  expect(events.at(-1)?.state).toBe("cancelled");
+  expect(() => login.submit("claude-code", CODE)).toThrow(RpcError);
+});
+
+test("a flow configured as parked is refused before anything is spawned", async () => {
+  const { login, events } = await setup({ parked: ["codex"] });
+  try {
+    await login.start(OWNER, "codex");
+    throw new Error("must refuse");
+  } catch (e) {
+    expect((e as RpcError).code).toBe(ErrorCode.Conflict);
+  }
+  expect(events).toEqual([]);
+});
+
+test("Codex's sign-in is open since DF-36 and runs in the Hub's own CODEX_HOME, with no OpenAI key or Hub secret", async () => {
+  const { root, bin, login, until } = await setup();
+  await writeFile(
+    join(bin, "codex"),
+    CODEX.replace(
+      '"login --device-auth")',
+      `"login --device-auth")
+  echo "$CODEX_HOME|$HOME|\${OPENAI_API_KEY:-none}|\${BOKY_TOKEN:-none}" > "$CODEX_HOME/seen"`,
+    ),
+  );
+  await login.start(OWNER, "codex");
+  await until("code");
+  const home = codexHome(join(root, "data"));
+  expect((await readFile(join(home, "seen"), "utf8")).trim()).toBe(
+    `${home}|${home}|none|none`,
+  );
+  login.cancel("codex");
+});
+
+test("only the code after Codex's one-time-code line is relayed, never another code-like word it prints", async () => {
+  const { bin, login, until } = await setup();
+  await writeFile(
+    join(bin, "codex"),
+    CODEX.replace(
+      "printf 'Follow these steps",
+      "printf 'Build RELEASE-2026X ready\\r\\n'\n  printf 'Follow these steps",
+    ),
+  );
+  await login.start(OWNER, "codex");
+  expect((await until("code"))?.deviceCode).toBe("ABCD-12345");
+  login.cancel("codex");
+});
+
+test("a Codex sign-in nobody finishes is killed at the timeout and reported timed-out", async () => {
+  const { login, until } = await setup({ timeoutMs: 300 });
+  await login.start(OWNER, "codex");
+  expect(await until("timed-out")).toEqual({
+    runtimeId: "codex",
+    state: "timed-out",
+  });
+});
+
+test("the device-code flow relays the link and the one-time code, with nothing to paste", async () => {
+  const { login, until } = await setup();
+  await login.start(OWNER, "codex");
+  expect(await until("code")).toEqual({
+    runtimeId: "codex",
+    state: "waiting",
+    url: "https://auth.openai.com/codex/device",
+    deviceCode: "ABCD-12345",
+  });
+  login.cancel("codex");
+});
+
+test("OB-11: Grok's device-code sign-in relays its x.ai link and the code it asks to confirm", async () => {
+  const { login, until } = await setup();
+  await login.start(OWNER, "grok");
+  expect(await until("code")).toEqual({
+    runtimeId: "grok",
+    state: "waiting",
+    url: "https://accounts.x.ai/oauth2/device?user_code=BF9Z-CAS6",
+    deviceCode: "BF9Z-CAS6",
+  });
+  login.cancel("grok");
+});
+
+test("OB-12: OpenCode has no sign-in to start (its free models need no account), and nothing is spawned", async () => {
+  const { login, events } = await setup();
+  try {
+    await login.start(OWNER, "opencode");
+    throw new Error("must refuse");
+  } catch (e) {
+    expect((e as RpcError).code).toBe(ErrorCode.Conflict);
+  }
+  expect(events).toEqual([]);
+});
+
+test("a CLI that is not installed is refused before anything is spawned", async () => {
+  const { bin, login, events } = await setup();
+  await rm(join(bin, "claude"));
+  try {
+    await login.start(OWNER, "claude-code");
+    throw new Error("must refuse");
+  } catch (e) {
+    expect((e as RpcError).code).toBe(ErrorCode.Conflict);
+  }
+  expect(events).toEqual([]);
+});
+
+test("DF-50: Sign out runs the CLI's own sign-out under the Hub's config dir, and is refused while a sign-in runs or with no CLI", async () => {
+  const { root, bin, login, until, scan } = await setup();
+  // Signed in to a deny-listed account outside the guided sign-in.
+  const home = join(root, "data", "runtimes", "claude-code", "home");
+  await mkdir(home, { recursive: true });
+  await writeFile(
+    join(home, "state"),
+    '{"loggedIn":true,"email":"work@corp.example"}',
+  );
+  expect(await claudeRow(scan)).toMatchObject({ signIn: "refused" });
+  await login.signOut("claude-code");
+  expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-out" });
+
+  await knobs(bin, { HANG: "1" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  await expect(login.signOut("claude-code")).rejects.toMatchObject({
+    code: ErrorCode.Conflict,
+  });
+  login.cancel("claude-code");
+  await rm(join(bin, "claude"));
+  await expect(login.signOut("claude-code")).rejects.toMatchObject({
+    code: ErrorCode.Conflict,
+  });
+});
+
+test("OB-26: Sign out takes the account out of the pool first, so a pooled login stops serving whatever the CLI says (Sol, #406)", async () => {
+  const unpooled: string[] = [];
+  const { login } = await setup({
+    onSignedOut: async (id, accountId) => {
+      unpooled.push(`${id}:${accountId}`);
+    },
+  });
+  await login.signOut("claude-code");
+  expect(unpooled).toEqual(["claude-code:default"]);
+});
+
+test("OB-58: a finished sign-in drops the cached scan, so the picker's next read sees it", async () => {
+  const { bin, login, until, scan } = await setup();
+  await knobs(bin, { ACCOUNT: "owner@example.com" });
+  // The picker's first read caches "signed out".
+  expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-out" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  login.submit("claude-code", CODE);
+  await until("signed-in");
+  expect(await claudeRow(scan)).toMatchObject({
+    signIn: "signed-in",
+    account: "owner@example.com",
+  });
+});
+
+test("OB-58: a sign-out drops the cached scan too", async () => {
+  const { bin, login, until, scan } = await setup();
+  await knobs(bin, { ACCOUNT: "owner@example.com" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  login.submit("claude-code", CODE);
+  await until("signed-in");
+  expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-in" });
+  await login.signOut("claude-code");
+  expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-out" });
+});

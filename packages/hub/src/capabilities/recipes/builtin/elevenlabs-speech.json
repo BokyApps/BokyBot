@@ -1,0 +1,25 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "ElevenLabs speech",
+  "service": "elevenlabs",
+  "slot": "tts",
+  "hosts": ["api.elevenlabs.io"],
+  "auth": { "kind": "header", "name": "xi-api-key" },
+  "models": {
+    "default": "eleven_multilingual_v2",
+    "static": ["eleven_multilingual_v2", "eleven_flash_v2_5"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/text-to-speech/{{voice|JBFqnCBsd6RMkjVDRZzb}}",
+    "encoding": "json",
+    "body": {
+      "text": "{{text}}",
+      "model_id": "{{model}}"
+    }
+  },
+  "response": {
+    "audio_binary": true,
+    "error": "$.detail.message"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "Groq speech",
+  "service": "groq",
+  "slot": "tts",
+  "hosts": ["api.groq.com"],
+  "auth": { "kind": "bearer" },
+  "models": {
+    "default": "playai-tts",
+    "static": ["playai-tts", "playai-tts-arabic"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/openai/v1/audio/speech",
+    "encoding": "json",
+    "body": {
+      "model": "{{model}}",
+      "input": "{{text}}",
+      "voice": "{{voice|Fritz-PlayAI}}",
+      "response_format": "wav"
+    }
+  },
+  "response": {
+    "audio_binary": true,
+    "error": "$.error.message"
+  }
+}

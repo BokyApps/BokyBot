@@ -1,0 +1,288 @@
+/**
+ * The devices view (U-05): which machines this Hub can reach, whether they are online, what
+ * they run and when they were last heard from.
+ *
+ * Presentational on purpose — it takes the devices as a prop, so it renders and tests without a
+ * Hub, and the container that reads the client SDK stays in `App.tsx`.
+ *
+ * Device names, OS strings and hostnames are untrusted text from a node (source `node_info`).
+ * React escapes text children, which is what keeps a hostile device name from executing
+ * (INV-21): keep these as children or attributes, never `dangerouslySetInnerHTML`.
+ */
+import type { ConnectionState } from "@bokybot/client";
+import type { Device, Platform } from "@bokybot/protocol";
+import type { ReactNode } from "react";
+
+/** The trace panel's chips (PLAN.md §3): 🖥 PC · ☁ VM · 📱 Phone. */
+const KIND_ICON: Record<Device["kind"], string> = {
+  desktop: "🖥",
+  server: "☁",
+  mobile: "📱",
+};
+
+/** The chip's meaning, for the readers who get no glyph. */
+const KIND_LABEL: Record<Device["kind"], string> = {
+  desktop: "Desktop",
+  server: "Server",
+  mobile: "Mobile",
+};
+
+const OS_NAME: Record<Platform, string> = {
+  linux: "Linux",
+  darwin: "macOS",
+  windows: "Windows",
+  android: "Android",
+  // iOS is client-only (PLAN.md §8): it never runs a node, but the schema allows the value.
+  ios: "iOS",
+};
+
+export const CONNECTION_NOTE: Record<ConnectionState, string | undefined> = {
+  connecting: "Connecting to the Hub…",
+  authenticating: "Signing in…",
+  syncing: "Catching up on missed events…",
+  live: undefined,
+  reconnecting: "Lost the Hub — reconnecting…",
+  closed: "Disconnected from the Hub.",
+  auth_failed: "The Hub refused this token.",
+};
+
+const MINUTE = 60;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/**
+ * The exact time as ISO 8601, or undefined when `Date` cannot represent it.
+ *
+ * `Timestamp` is only `int().nonnegative()` — it has no upper bound — so a Hub can send a
+ * timestamp of 9e15 that validates against the schema and still makes `toISOString()` throw
+ * `RangeError`. Rendering must not die on validated data, so every use goes through here.
+ */
+export function isoOrUndefined(at: number | undefined): string | undefined {
+  if (at === undefined) return undefined;
+  const date = new Date(at);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+/**
+ * "Last seen" as prose. Locale-independent on purpose: a fixed ISO date for anything older
+ * than a week, so the output is the same in every CI environment. A timestamp in the future
+ * (clock skew between Hub and browser) reads as "just now" rather than a negative age. A
+ * timestamp no `Date` can hold reads as "a while ago" rather than throwing.
+ */
+export function formatLastSeen(
+  lastSeenAt: number | undefined,
+  now: number,
+): string {
+  if (lastSeenAt === undefined) return "never seen";
+  const iso = isoOrUndefined(lastSeenAt);
+  // No `Date` can hold it, so it is not a real time: say something instead of inventing an age.
+  if (iso === undefined) return "a while ago";
+  const seconds = Math.max(0, Math.round((now - lastSeenAt) / 1000));
+  if (seconds < 45) return "just now";
+  // Compare the rounded unit, not the raw seconds: 3 599 s is "1 hour ago", not "60 minutes ago".
+  const minutes = Math.round(seconds / MINUTE);
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.round(seconds / HOUR);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  const days = Math.round(seconds / DAY);
+  if (days < 7) return `${days} day${days === 1 ? "" : "s"} ago`;
+  return `on ${iso.slice(0, 10)}`;
+}
+
+/** "macOS 14.5" from what the node reported, or undefined for a device with no report yet. */
+export function describeOs(device: Device): string | undefined {
+  const info = device.info;
+  if (!info) return undefined;
+  const name = OS_NAME[info.os];
+  return info.osVersion ? `${name} ${info.osVersion}` : name;
+}
+
+export interface DevicesViewProps {
+  devices: readonly Device[];
+  /** The client's connection state, when there is a client. Shown whenever it isn't `live`. */
+  connectionState?: ConnectionState;
+  /** The clock behind "last seen". Defaults to now; tests pass a fixed value. */
+  now?: number;
+  /** Revoke a device (H-12). Without it no button is shown. */
+  onRevoke?: (device: Device) => void;
+  /**
+   * Opens a device's settings (U-13). Without it no button is shown, so a view that doesn't
+   * manage devices stays a plain list.
+   */
+  onManage?: (device: Device, opener: HTMLElement) => void;
+  /**
+   * DF-18: the open settings for a row, rendered inside that row under its buttons. Returns
+   * nothing for every other row.
+   */
+  editorFor?: (device: Device) => ReactNode;
+  /**
+   * Which rows the caller may manage. Default: all of them. A device shared with the signed-in
+   * user is its owner's to set (H-13), so the caller returns false for those.
+   */
+  canManage?: (device: Device) => boolean;
+  /** How to add one: the command to run on it. */
+  addHint?: string;
+}
+
+export function DevicesView({
+  devices,
+  connectionState,
+  now,
+  onRevoke,
+  onManage,
+  canManage,
+  addHint,
+  editorFor,
+}: DevicesViewProps) {
+  const clock = now ?? Date.now();
+  const mayManage = canManage ?? (() => true);
+  const online = devices.filter((device) => device.status === "online").length;
+  const note = connectionState ? CONNECTION_NOTE[connectionState] : undefined;
+  // Statuses are what the Hub last sent. Without a live connection they may be out of date, so
+  // rows must not present an online device as online now (the banner says why).
+  const stale = connectionState !== undefined && connectionState !== "live";
+
+  return (
+    <div className="flex flex-col gap-4">
+      <header className="flex items-baseline justify-between gap-3">
+        <h1 className="text-xl font-semibold">Devices</h1>
+        {devices.length > 0 ? (
+          <p className="text-sm text-muted">
+            {online} of {devices.length}{" "}
+            {stale ? "last known online" : "online"}
+          </p>
+        ) : null}
+      </header>
+
+      {note ? (
+        <p
+          className="rounded-card border border-border bg-surface-2 px-3 py-2 text-sm text-muted"
+          role="status"
+        >
+          {note}
+        </p>
+      ) : null}
+
+      {addHint ? (
+        <p className="text-sm text-muted">
+          To add a device, run <code className="break-all">{addHint}</code> on
+          it and follow what it says.
+        </p>
+      ) : null}
+
+      {devices.length === 0 ? (
+        <p className="text-muted">
+          No devices yet. A device appears here after it joins the Hub.
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {devices.map((device) => {
+            const lastSeen = isoOrUndefined(device.lastSeenAt);
+            const isOnline = device.status === "online";
+            // The last-seen line: a live online device is "Online now"; a stale online one has
+            // only a last-seen time, and one with no time must not borrow "never seen".
+            let seen: string;
+            if (isOnline && !stale) seen = "Online now";
+            else if (isOnline && device.lastSeenAt === undefined)
+              seen = "time unknown";
+            else seen = formatLastSeen(device.lastSeenAt, clock);
+            const showSettings = onManage !== undefined && mayManage(device);
+            return (
+              <li
+                key={device.id}
+                className="rounded-card border border-border bg-surface p-3"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span role="img" aria-label={KIND_LABEL[device.kind]}>
+                      {KIND_ICON[device.kind]}
+                    </span>
+                    <div className="min-w-0">
+                      {/* `dir="auto"` keeps a name that mixes scripts from reordering the row. */}
+                      <span
+                        className="block truncate font-medium [unicode-bidi:isolate]"
+                        dir="auto"
+                      >
+                        {device.name}
+                      </span>
+                      <span className="block text-xs text-muted">
+                        {KIND_LABEL[device.kind]}
+                      </span>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-card px-2 py-0.5 text-xs ${
+                      isOnline && !stale
+                        ? "bg-surface-2 text-ok"
+                        : "bg-surface-2 text-muted"
+                    }`}
+                  >
+                    {!isOnline
+                      ? "Offline"
+                      : stale
+                        ? "Last known: Online"
+                        : "Online"}
+                  </span>
+                </div>
+
+                <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
+                  <dt className="text-muted">System</dt>
+                  <dd className="truncate">{describeOs(device) ?? "—"}</dd>
+
+                  <dt className="text-muted">Last seen</dt>
+                  <dd>
+                    {/* `<time>` so the exact value exists for a screen reader and a machine,
+                        not only in a tooltip that a touch screen never shows. */}
+                    <time dateTime={lastSeen} title={lastSeen}>
+                      {seen}
+                    </time>
+                  </dd>
+
+                  {device.info ? (
+                    <>
+                      <dt className="text-muted">Shells</dt>
+                      <dd className="truncate">
+                        {device.info.shells.length > 0
+                          ? device.info.shells.join(", ")
+                          : "—"}
+                      </dd>
+                    </>
+                  ) : null}
+                </dl>
+                {device.revokedAt !== undefined ? (
+                  <p className="mt-2 text-xs text-muted">
+                    Revoked: it can't connect any more.
+                  </p>
+                ) : // The row's actions, and only when there is one to show: a wrapper with
+                // nothing in it leaves a gap under the row that looks like a missing button.
+                showSettings || onRevoke ? (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {showSettings ? (
+                      <button
+                        type="button"
+                        className="min-h-11 rounded-card border border-border px-3 py-1 text-sm"
+                        onClick={(e) => onManage?.(device, e.currentTarget)}
+                      >
+                        Settings
+                      </button>
+                    ) : null}
+                    {onRevoke ? (
+                      <button
+                        type="button"
+                        className="min-h-11 rounded-card border border-border px-3 py-1 text-sm text-danger"
+                        onClick={() => onRevoke(device)}
+                      >
+                        Revoke
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+                {editorFor?.(device)}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}

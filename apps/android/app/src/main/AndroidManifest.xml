@@ -1,0 +1,226 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- AA-04: the notification permission and the UnifiedPush registration; the WebView's
+         voice input needs the microphone. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- AA-01: on API 26–28 a download into the public Downloads directory needs the
+         legacy write permission; API 29+ uses MediaStore and needs none. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <application
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.BokyBot"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".HubListActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- AA-06b: the static share target. Sharesheet matches the app by these
+                 shortcut-declared MIME types; without the meta-data many launchers
+                 (Android 10–16, Pixel and One UI) rank a share target poorly or leave it
+                 off the shortlist entirely. -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+
+        <!-- singleTop plus the callback activity's CLEAR_TOP|SINGLE_TOP flag: the sign-in
+             callback lands in the instance that started it, with its WebView and state. -->
+        <activity
+            android:name=".HubActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- The browser's way back from the passkey page. No UI: it forwards the callback
+             to the HubActivity that started the sign-in and finishes. -->
+        <activity
+            android:name=".AuthCallbackActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.BokyBot.Callback">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="auth"
+                    android:scheme="bokybot" />
+            </intent-filter>
+        </activity>
+
+        <!-- AA-06: the share target. Exported because every sender is another app; it reads
+             only content:// URIs from other providers (see SharePolicy), never file:// or one
+             of this app's own providers. It has no screen of its own.
+             A label and icon of its own, because the Sharesheet shows the target's, not the
+             app's, and a filter mixing text/* with */* was not matched reliably on every
+             launcher (Pixel, Samsung One UI): one MIME type per filter, each with its own
+             CATEGORY_DEFAULT, is what resolver matching ranks consistently. -->
+        <activity
+            android:name=".ShareActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.BokyBot.Share">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- AA-04: UnifiedPush's service. The connector binds it with this intent filter and
+             forwards endpoints, messages and unregistrations; it must not be exported. -->
+        <service
+            android:name=".push.BokyPushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- AA-01: the download notification's ACTION_VIEW needs a content URI, also for a
+             file in the app's own Downloads directory; the paths are limited to that. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.downloads"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- AA-05: the favourite-bot widget. Exported because the launcher and the system's
+             widget service are the senders; the provider only reacts to those broadcasts and
+             draws from this app's own cache. -->
+        <receiver
+            android:name=".widget.FavouriteBotWidget"
+            android:exported="true"
+            android:label="@string/widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/favourite_bot_widget_info" />
+        </receiver>
+
+        <!-- AA-05: the success callback of requestPinAppWidget. Explicit only: the pin intent
+             is the app's one FLAG_MUTABLE PendingIntent, so the system can add the new
+             widget's id, and it must not be reachable by any other app. -->
+        <receiver
+            android:name=".widget.WidgetPinReceiver"
+            android:exported="false" />
+
+        <!-- AA-09: the chat panel's Refresh button. Explicit-only and not exported (review
+             round 1): the provider itself is exported for the launcher, and handling the
+             refresh there let any app queue authenticated fetches through repeated
+             broadcasts. Only this app's own widget PendingIntent can reach this receiver. -->
+        <receiver
+            android:name=".widget.WidgetRefreshReceiver"
+            android:exported="false" />
+
+        <!-- AA-05: the widget's configure activity. Exported only for APPWIDGET_CONFIGURE,
+             and it refuses any widget id that is not one of this app's widgets. -->
+        <activity
+            android:name=".widget.WidgetConfigActivity"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <!-- AA-09: the widget's chat overlay. A home-screen RemoteViews layout cannot host
+             an editable EditText, so the composer is this floating activity: it opens over
+             the home screen, never loading the WebView. Not exported: only this app's
+             widgets start it, and it keeps no state worth returning to. -->
+        <activity
+            android:name=".widget.WidgetChatActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.BokyBot.WidgetChat"
+            android:windowSoftInputMode="adjustResize|stateVisible" />
+    </application>
+
+</manifest>

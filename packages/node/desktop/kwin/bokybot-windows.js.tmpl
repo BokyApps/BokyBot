@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// BokyBot — Copyright (c) 2026 Sarel Myburgh
+//
+// The KWin half of the Wayland window list (RA-11b): a KWin script that reads the
+// compositor's own window list and reports it once to the node's helper over D-Bus.
+//
+// The node renders this template with `renderKwinScript` (`src/gui/kwin-script.ts`),
+// which replaces the service name and the report token with JSON string literals, so
+// nothing here is ever spliced in as code. Run by KWin, it answers with
+// `{ "windows": [...], "displays": [...] }`, windows bottom-first by stacking order
+// (`stack` numbered 0..n-1); the node reverses that into its topmost-first list.
+
+var SERVICE = __BOKY_SERVICE__;
+var TOKEN = __BOKY_TOKEN__;
+var OBJECT_PATH = "/rocks/myburgh/BokyBot/WindowSink";
+var INTERFACE = "rocks.myburgh.BokyBot.WindowSink";
+
+var MAX_TITLE = 400;
+var MAX_APP = 200;
+var MAX_ID = 64;
+// The most windows one report may carry. More is an overflow report, never a cut list:
+// the window left out may be the password manager the deny-list has to see.
+var MAX_WINDOWS = 200;
+var MAX_DISPLAYS = 16;
+var MAX_GEOMETRY = 100000;
+
+// The value as a finite number, or null when it is missing or not one.
+function finite(value) {
+  var number = Number(value);
+  return isFinite(number) ? number : null;
+}
+
+// A coordinate inside the range the node's parser accepts.
+function clamp(number) {
+  if (number > MAX_GEOMETRY) return MAX_GEOMETRY;
+  if (number < -MAX_GEOMETRY) return -MAX_GEOMETRY;
+  return number;
+}
+
+// A whole number in the range the node accepts; anything else is the fallback.
+function integer(value, fallback) {
+  var number = finite(value);
+  if (number === null || Math.floor(number) !== number) return fallback;
+  return clamp(number);
+}
+
+// One box as whole pixels, its edges moved outward: left = floor(x), right =
+// ceil(x + width). Plasma 6's frameGeometry is a QRectF, so a fractional size must never
+// round to zero: a zero-sized window is one the guard can't hit, and a protected app
+// would slip through. A missing or non-finite value is null, and the whole report is
+// refused rather than guessed at. Returns null (no box) on anything unreadable.
+function rectangle(raw) {
+  var x = finite(raw.x);
+  var y = finite(raw.y);
+  var width = finite(raw.width);
+  var height = finite(raw.height);
+  if (x === null || y === null || width === null || height === null)
+    return null;
+  var right = finite(x + width);
+  var bottom = finite(y + height);
+  if (right === null || bottom === null) return null;
+  var left = clamp(Math.floor(x));
+  var top = clamp(Math.floor(y));
+  return {
+    x: left,
+    y: top,
+    width: clamp(Math.ceil(right)) - left,
+    height: clamp(Math.ceil(bottom)) - top,
+  };
+}
+
+function text(value, max) {
+  return typeof value === "string" ? value.slice(0, max) : "";
+}
+
+// The first of the app names that has something in it.
+function appName(window) {
+  var name = text(window.desktopFileName, MAX_APP);
+  if (name !== "") return name;
+  return text(window.resourceClass, MAX_APP);
+}
+
+// A window id the node's wire accepts. KWin's internal id is a UUID, and older
+// properties are not always a string, so it is cut to safe characters.
+function handle(value, fallback) {
+  var cleaned = String(value === undefined || value === null ? "" : value)
+    .replace(/[^A-Za-z0-9._:-]/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, MAX_ID);
+  return cleaned === "" ? fallback : cleaned;
+}
+
+// The index of the output in `workspace.screens`, so `monitor` means the same thing
+// here as it does on GNOME.
+function outputIndex(output, screens) {
+  if (!output) return 0;
+  for (var index = 0; index < screens.length; index++) {
+    if (screens[index] === output) return index;
+  }
+  for (var byName = 0; byName < screens.length; byName++) {
+    if (screens[byName].name === output.name) return byName;
+  }
+  return 0;
+}
+
+// Whether a point on the current screen could land in this window. A minimized or hidden
+// window is not there; neither is one on another virtual desktop or another activity.
+// A property KWin did not report is treated as "shown", so the window stays visible to the
+// guard and can only make a call refuse, never make a protected window disappear.
+function onCurrentDesktop(window) {
+  if (window.onAllDesktops === true) return true;
+  var desktops = window.desktops;
+  var current = workspace.currentDesktop;
+  if (!desktops || !current) return true;
+  for (var index = 0; index < desktops.length; index++) {
+    var desktop = desktops[index];
+    if (desktop === current) return true;
+    // KWin wraps its C++ objects for QJSEngine; the id survives a fresh wrapper.
+    if (
+      desktop &&
+      current &&
+      desktop.id !== undefined &&
+      desktop.id === current.id
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function shownNow(window) {
+  if (window.minimized === true || window.hidden === true) return false;
+  if (!onCurrentDesktop(window)) return false;
+  var activities = window.activities;
+  if (activities && activities.length > 0) {
+    var activity = workspace.currentActivity;
+    if (activity && activities.indexOf(activity) === -1) return false;
+  }
+  return true;
+}
+
+function describeWindow(window, monitor, stack) {
+  var frame = window.frameGeometry || {};
+  var box = rectangle(frame);
+  // The caller refuses the whole report: a window the source could not place is not
+  // dropped, because the one it drops may be the one the guard must protect.
+  if (box === null) return null;
+  return {
+    id: handle(window.internalId, "window-" + stack),
+    app: appName(window),
+    title: text(window.caption, MAX_TITLE),
+    pid: integer(window.pid, 0),
+    x: box.x,
+    y: box.y,
+    width: box.width,
+    height: box.height,
+    focused: window.active === true,
+    // "Not on screen right now": minimized, hidden, or on another desktop or activity.
+    minimized: !shownNow(window),
+    monitor: integer(monitor, 0),
+    stack: stack,
+  };
+}
+
+// Every window except the ones a click can't land in (the desktop, docks and panels,
+// menus, tooltips, notifications, OSDs, drag icons): a window the list can't see is one
+// the deny-list can't protect, so a type KWin adds later is listed, not dropped.
+function listable(window) {
+  return !(
+    window.desktopWindow === true ||
+    window.dock === true ||
+    window.menu === true ||
+    window.dropdownMenu === true ||
+    window.popupMenu === true ||
+    window.popupWindow === true ||
+    window.tooltip === true ||
+    window.notification === true ||
+    window.criticalNotification === true ||
+    window.onScreenDisplay === true ||
+    window.dndIcon === true ||
+    window.comboBox === true
+  );
+}
+
+// Every window a click can land in, bottom-first by stacking order. `null` means there
+// are more than one report may carry, and `false` means one could not be placed: the
+// caller turns either into a report the node refuses as a whole.
+function listWindows(screens) {
+  var all = workspace.windowList();
+  var kept = [];
+  for (var index = 0; index < all.length; index++) {
+    var window = all[index];
+    if (window && listable(window)) kept.push(window);
+  }
+  if (kept.length > MAX_WINDOWS) return null;
+  // 0 is the bottom of the stack; the node wants the topmost first, so this goes
+  // bottom-first and the node reverses it.
+  kept.sort(function (a, b) {
+    return integer(a.stackingOrder, 0) - integer(b.stackingOrder, 0);
+  });
+  var windows = [];
+  for (var at = 0; at < kept.length; at++) {
+    var described = describeWindow(
+      kept[at],
+      outputIndex(kept[at].output, screens),
+      at,
+    );
+    if (described === null) return false;
+    windows.push(described);
+  }
+  return windows;
+}
+
+function listDisplays(screens) {
+  var displays = [];
+  var anyPrimary = false;
+  for (var index = 0; index < screens.length; index++) {
+    if (displays.length >= MAX_DISPLAYS) break;
+    var screen = screens[index] || {};
+    var box = rectangle(screen.geometry || {}) || {
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+    };
+    // Plasma does not promise a primary flag on every version; when none says so, the
+    // first screen is the one the desktop starts on.
+    var primary = screen.isPrimary === true;
+    anyPrimary = anyPrimary || primary;
+    displays.push({
+      id: String(index),
+      name: text(screen.name, 200),
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      primary: primary,
+    });
+  }
+  if (!anyPrimary && displays.length > 0) displays[0].primary = true;
+  return displays;
+}
+
+function collect() {
+  var screens = workspace.screens || [];
+  var displays = listDisplays(screens);
+  var windows = listWindows(screens);
+  // All or nothing: the node refuses an overflow or invalid report instead of acting on
+  // a list that may be missing the password manager.
+  if (windows === null) return { overflow: true, windows: [], displays: displays };
+  if (windows === false) return { invalid: true, windows: [], displays: displays };
+  return { windows: windows, displays: displays };
+}
+
+var reported = false;
+
+// One report per load. KWin evaluates the script when `org.kde.kwin.Script.run` is called
+// and does not call `main` itself (KWin 5 did), so the call below is what reports; the
+// flag keeps a single Message if a version does both. The helper waits for it with a
+// timeout and unloads the script afterwards.
+function main() {
+  if (reported) return;
+  reported = true;
+  try {
+    callDBus(
+      SERVICE,
+      OBJECT_PATH,
+      INTERFACE,
+      "Report",
+      TOKEN,
+      JSON.stringify(collect()),
+    );
+  } catch (error) {
+    // Nothing to report, so the node refuses GUI calls with `no_window_list` rather
+    // than acting blind (RA-11). The token never reaches the log.
+    console.error("bokybot window list: " + error);
+  }
+}
+
+main();

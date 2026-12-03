@@ -1,0 +1,1117 @@
+import { describe, expect, test } from "bun:test";
+import type {
+  Approval,
+  Conversation,
+  Device,
+  Event,
+  Message,
+  Run,
+  SecretQuarantine,
+  SecretRequest,
+  TraceStep,
+} from "@bokybot/protocol";
+import { fixtures } from "@bokybot/protocol/testing";
+import {
+  applyEvents,
+  createStore,
+  fromSnapshot,
+  type HubState,
+  initialState,
+  MAX_RESOLVED_QUARANTINES,
+  MAX_TOMBSTONES,
+  reduce,
+  selectActiveRun,
+  selectConversationApprovals,
+  selectConversationProjectProposals,
+  selectConversationQuarantines,
+  selectConversationScreenSessions,
+  selectConversationSecretRequests,
+  selectConversations,
+  selectDevice,
+  selectDevices,
+  selectMessages,
+  selectPendingApprovals,
+  selectProject,
+  selectProjectCards,
+  selectProjectNotes,
+  selectProjects,
+  selectProjectUpdates,
+  selectQuarantines,
+  selectRun,
+  selectRunApprovals,
+  selectTrace,
+  selectWaitingApprovals,
+  toSnapshot,
+} from "./store.ts";
+
+const { ids } = fixtures;
+const T0 = 1_791_000_000_000;
+
+/** Builds an event without going through the schema, so a test can bend the rules. */
+function ev<E extends Event>(seq: number, e: Omit<E, "seq" | "ts">): Event {
+  return { seq, ts: T0 + seq, ...e } as Event;
+}
+const conversationCreated = (seq: number, conversation: Conversation) =>
+  ev(seq, { type: "conversation.created", data: { conversation } });
+const messageCreated = (seq: number, message: Message) =>
+  ev(seq, { type: "message.created", data: { message } });
+const messageUpdated = (seq: number, message: Message) =>
+  ev(seq, { type: "message.updated", data: { message } });
+const runStarted = (seq: number, run: Run) =>
+  ev(seq, { type: "run.started", data: { run } });
+const runFinished = (seq: number, run: Run) =>
+  ev(seq, { type: "run.finished", data: { run } });
+const traceStep = (seq: number, step: TraceStep) =>
+  ev(seq, { type: "trace.step", data: { step } });
+const approvalRequested = (seq: number, approval: Approval) =>
+  ev(seq, { type: "approval.requested", data: { approval } });
+const deviceUpdated = (seq: number, device: Device) =>
+  ev(seq, { type: "device.updated", data: { device } });
+
+const { conversation, userMessage, answer, run, traceSteps, approval } =
+  fixtures;
+const runningRun: Run = { ...run, status: "running" };
+delete (runningRun as { finishedAt?: number }).finishedAt;
+const streaming: Message = { ...answer, text: "Your VM", final: false };
+
+function apply(...events: Event[]): HubState {
+  return applyEvents(initialState, events);
+}
+
+describe("reducer: every event type", () => {
+  test("conversation.created and conversation.updated upsert by id", () => {
+    let s = apply(conversationCreated(1, conversation));
+    expect(s.conversations[conversation.id]).toEqual(conversation);
+    const renamed = { ...conversation, title: "Renamed", updatedAt: T0 + 99 };
+    s = reduce(
+      s,
+      ev(2, { type: "conversation.updated", data: { conversation: renamed } }),
+    );
+    expect(selectConversations(s)).toEqual([renamed]);
+    expect(s.lastSeq).toBe(2);
+  });
+
+  test("conversations are listed most recently updated first, archived ones hidden", () => {
+    const older = {
+      ...conversation,
+      id: "cnv_older0001" as Conversation["id"],
+      updatedAt: T0,
+    };
+    const archived = {
+      ...conversation,
+      id: "cnv_archive01" as Conversation["id"],
+      updatedAt: T0 + 5_000_000,
+      archivedAt: T0 + 6_000_000,
+    };
+    const s = apply(
+      conversationCreated(1, older),
+      conversationCreated(2, conversation),
+      conversationCreated(3, archived),
+    );
+    expect(selectConversations(s).map((c) => c.id)).toEqual([
+      conversation.id,
+      older.id,
+    ]);
+    expect(
+      selectConversations(s, { includeArchived: true }).map((c) => c.id),
+    ).toEqual([archived.id, conversation.id, older.id]);
+  });
+
+  test("message.created / message.updated: a streamed answer is hidden until final", () => {
+    let s = apply(messageCreated(1, userMessage), messageCreated(2, streaming));
+    // The final-only view has the user message, not the half-written answer.
+    expect(selectMessages(s, ids.conversation)).toEqual([userMessage]);
+    expect(selectMessages(s, ids.conversation, { streaming: true })).toEqual([
+      userMessage,
+      streaming,
+    ]);
+
+    const grown = { ...streaming, text: "Your VM home has" };
+    s = reduce(s, messageUpdated(3, grown));
+    expect(selectMessages(s, ids.conversation)).toEqual([userMessage]);
+    expect(selectMessages(s, ids.conversation, { streaming: true })[1]).toEqual(
+      grown,
+    );
+
+    s = reduce(s, messageUpdated(4, answer));
+    expect(selectMessages(s, ids.conversation)).toEqual([userMessage, answer]);
+    // Upserted, not duplicated.
+    expect(
+      selectMessages(s, ids.conversation, { streaming: true }),
+    ).toHaveLength(2);
+  });
+
+  test("OB-62: a context divider is kept with the messages and survives the snapshot reload", () => {
+    const divider: Message = {
+      id: "msg_restart01" as Message["id"],
+      userId: userMessage.userId,
+      conversationId: userMessage.conversationId,
+      role: "system",
+      text: "",
+      final: true,
+      boundary: { kind: "restart", label: "Boss restarted" },
+      createdAt: T0 + 15_000,
+    };
+    const s = apply(
+      messageCreated(1, userMessage),
+      messageCreated(2, divider),
+      messageCreated(3, answer),
+    );
+    expect(selectMessages(s, ids.conversation).map((m) => m.id)).toEqual([
+      userMessage.id,
+      divider.id,
+      answer.id,
+    ]);
+    // A reload rebuilds from the cache snapshot, not from the view's own memory.
+    const reloaded = fromSnapshot(structuredClone(toSnapshot(s)));
+    expect(selectMessages(reloaded, ids.conversation).map((m) => m.id)).toEqual(
+      [userMessage.id, divider.id, answer.id],
+    );
+    expect(
+      selectMessages(reloaded, ids.conversation).find(
+        (m) => m.id === divider.id,
+      )?.boundary,
+    ).toEqual({ kind: "restart", label: "Boss restarted" });
+  });
+
+  test("messages are ordered by createdAt, ties by arrival", () => {
+    const m = (n: number, createdAt: number): Message => ({
+      ...userMessage,
+      id: `msg_order${n}00` as Message["id"],
+      createdAt,
+    });
+    const s = apply(
+      messageCreated(1, m(3, T0 + 30)),
+      messageCreated(2, m(1, T0 + 10)),
+      messageCreated(3, m(2, T0 + 20)),
+      messageCreated(4, m(4, T0 + 20)),
+    );
+    expect(
+      selectMessages(s, ids.conversation).map((x) => x.id as string),
+    ).toEqual(["msg_order100", "msg_order200", "msg_order400", "msg_order300"]);
+  });
+
+  test("run.started / run.updated / run.finished track the active run", () => {
+    expect(selectActiveRun(apply(), ids.conversation)).toBeUndefined();
+    let s = apply(runStarted(1, runningRun));
+    expect(selectActiveRun(s, ids.conversation)).toEqual(runningRun);
+    const waiting: Run = { ...runningRun, status: "awaiting_approval" };
+    s = reduce(s, ev(2, { type: "run.updated", data: { run: waiting } }));
+    expect(selectActiveRun(s, ids.conversation)).toEqual(waiting);
+    expect(selectRun(s, ids.run)?.status).toBe("awaiting_approval");
+    s = reduce(s, runFinished(3, run));
+    expect(selectActiveRun(s, ids.conversation)).toBeUndefined();
+    expect(selectRun(s, ids.run)).toEqual(run);
+  });
+
+  test("the active run is the latest unfinished one", () => {
+    const second: Run = {
+      ...runningRun,
+      id: "run_second001" as Run["id"],
+      startedAt: T0 + 5,
+    };
+    const s = apply(runStarted(1, run), runStarted(2, second));
+    expect(selectActiveRun(s, ids.conversation)?.id).toBe(second.id);
+    expect(selectActiveRun(s, "cnv_other0001")).toBeUndefined();
+  });
+
+  test("trace.step upserts by step id and orders by index", () => {
+    const [reasoning, call, result] = traceSteps as [
+      TraceStep,
+      TraceStep,
+      TraceStep,
+    ];
+    let s = apply(
+      traceStep(1, result),
+      traceStep(2, reasoning),
+      traceStep(3, call),
+    );
+    expect(selectTrace(s, ids.run).map((x) => x.index)).toEqual([0, 1, 2]);
+
+    // A step is sent again when it ends: same id, now with endedAt.
+    const ended = { ...call, endedAt: T0 + 5 } as TraceStep;
+    s = reduce(s, traceStep(4, ended));
+    const trace = selectTrace(s, ids.run);
+    expect(trace).toHaveLength(3);
+    expect(trace[1]).toEqual(ended);
+  });
+
+  test("the trace is not part of the messages: only final answers are messages", () => {
+    const s = apply(
+      messageCreated(1, userMessage),
+      ...traceSteps.map((step, i) => traceStep(2 + i, step)),
+      messageCreated(10, answer),
+    );
+    expect(selectMessages(s, ids.conversation).map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(selectTrace(s, ids.run)).toHaveLength(traceSteps.length);
+  });
+
+  test("approval.requested / approval.resolved", () => {
+    let s = apply(approvalRequested(1, approval));
+    expect(selectPendingApprovals(s)).toEqual([approval]);
+    expect(selectRunApprovals(s, ids.run)).toEqual([approval]);
+    const resolved: Approval = {
+      ...approval,
+      status: "approved",
+      decidedBy: ids.owner,
+      decidedAt: T0,
+    };
+    s = reduce(
+      s,
+      ev(2, { type: "approval.resolved", data: { approval: resolved } }),
+    );
+    expect(selectPendingApprovals(s)).toEqual([]);
+    expect(selectRunApprovals(s, ids.run)).toEqual([resolved]);
+    expect(selectRunApprovals(s, "run_nothing001")).toEqual([]);
+  });
+
+  test("approvals are listed per conversation, decided ones included (U-14)", () => {
+    const elsewhere: Conversation = {
+      ...conversation,
+      id: "cnv_elsewhere1" as Conversation["id"],
+      title: "Elsewhere",
+    };
+    const theirs: Approval = {
+      ...approval,
+      id: "apr_elsewhere1" as Approval["id"],
+      conversationId: elsewhere.id,
+      runId: "run_elsewhere1" as Run["id"],
+    };
+    let s = apply(
+      conversationCreated(0, elsewhere),
+      approvalRequested(1, approval),
+    );
+    // Each conversation sees only its own approvals: the chat of one never shows
+    // another conversation's card.
+    expect(selectConversationApprovals(s, ids.conversation)).toEqual([
+      approval,
+    ]);
+    expect(selectConversationApprovals(s, elsewhere.id)).toEqual([]);
+    s = reduce(s, approvalRequested(2, theirs));
+    expect(selectConversationApprovals(s, elsewhere.id)).toEqual([theirs]);
+    expect(selectConversationApprovals(s, ids.conversation)).toEqual([
+      approval,
+    ]);
+
+    const resolved: Approval = {
+      ...approval,
+      status: "denied",
+      decidedBy: ids.owner,
+      decidedAt: T0 + 5,
+    };
+    s = reduce(
+      s,
+      ev(3, { type: "approval.resolved", data: { approval: resolved } }),
+    );
+    // A decided card stays in the conversation's list, so the chat can show its
+    // outcome instead of the ask vanishing without a trace.
+    expect(selectConversationApprovals(s, ids.conversation)).toEqual([
+      resolved,
+    ]);
+    // Stable between reads, and an unknown conversation shares the empty list.
+    expect(selectConversationApprovals(s, ids.conversation)).toBe(
+      selectConversationApprovals(s, ids.conversation),
+    );
+    expect(selectConversationApprovals(s, "cnv_nothing001")).toBe(
+      selectConversationApprovals(s, "cnv_nothing002"),
+    );
+  });
+
+  test("an approval in a conversation of somebody else's waits for its decider (U-14)", () => {
+    // OQ-01: a call on a device shared with the run's user is decided by the device's
+    // owner. The owner's chat never shows the sharee's conversation, so the card has no
+    // conversation to sit in — it waits for the owner, or it expires to deny.
+    const theirs: Approval = {
+      ...approval,
+      id: "apr_theirs0001" as Approval["id"],
+      userId: ids.member,
+      deciderId: ids.owner,
+      conversationId: "cnv_theirs0001" as Approval["conversationId"],
+      runId: "run_theirs0001" as Run["id"],
+    };
+    let s = apply(
+      conversationCreated(1, conversation),
+      approvalRequested(2, theirs),
+    );
+    expect(selectWaitingApprovals(s)).toEqual([theirs]);
+    // It is in no conversation of this user's, so no chat of theirs shows it.
+    expect(selectConversationApprovals(s, ids.conversation)).toEqual([]);
+    // A card of one's own conversation is not waiting: it sits in that chat.
+    const mine = apply(
+      conversationCreated(1, conversation),
+      approvalRequested(2, approval),
+    );
+    expect(selectWaitingApprovals(mine)).toEqual([]);
+    // A decided card is not waiting any more.
+    s = reduce(
+      s,
+      ev(3, {
+        type: "approval.resolved",
+        data: {
+          approval: { ...theirs, status: "approved", decidedBy: ids.owner },
+        },
+      }),
+    );
+    expect(selectWaitingApprovals(s)).toEqual([]);
+  });
+
+  test("device.updated and device.status: the list has online devices first", () => {
+    let s = apply(
+      deviceUpdated(1, fixtures.pc),
+      deviceUpdated(2, fixtures.vm),
+      deviceUpdated(3, fixtures.phone),
+    );
+    expect(selectDevices(s).map((d) => d.name)).toEqual([
+      "Sarel's PC",
+      "VM",
+      "Phone",
+    ]);
+
+    s = reduce(
+      s,
+      ev(4, {
+        type: "device.status",
+        data: { deviceId: ids.pc, status: "offline", lastSeenAt: T0 + 9 },
+      }),
+    );
+    expect(selectDevice(s, ids.pc)).toMatchObject({
+      status: "offline",
+      lastSeenAt: T0 + 9,
+    });
+    expect(selectDevices(s).map((d) => d.name)).toEqual([
+      "VM",
+      "Phone",
+      "Sarel's PC",
+    ]);
+
+    s = reduce(
+      s,
+      ev(5, {
+        type: "device.status",
+        data: { deviceId: ids.phone, status: "online" },
+      }),
+    );
+    // lastSeenAt is kept when the event doesn't carry one.
+    expect(selectDevice(s, ids.phone)).toMatchObject({ status: "online" });
+    expect(selectDevice(s, ids.vm)?.lastSeenAt).toBe(fixtures.vm.lastSeenAt);
+    expect(selectDevices(s)[0]?.status).toBe("online");
+  });
+
+  test("device.status for an unknown device changes nothing but lastSeq", () => {
+    const s = apply(
+      ev(1, {
+        type: "device.status",
+        data: { deviceId: ids.vm, status: "online" },
+      }),
+    );
+    expect(s.devices).toEqual({});
+    expect(s.lastSeq).toBe(1);
+    // ... and its device.updated, which is newer, is authoritative.
+    const later = reduce(
+      s,
+      deviceUpdated(2, { ...fixtures.vm, status: "offline" }),
+    );
+    expect(selectDevice(later, ids.vm)?.status).toBe("offline");
+  });
+
+  test("conversation.deleted removes the conversation and everything under it", () => {
+    const other: Conversation = {
+      ...conversation,
+      id: "cnv_keepme001" as Conversation["id"],
+    };
+    const keptMessage: Message = {
+      ...userMessage,
+      id: "msg_keepme001" as Message["id"],
+      conversationId: other.id,
+    };
+    const s0 = apply(
+      conversationCreated(1, conversation),
+      conversationCreated(2, other),
+      messageCreated(3, userMessage),
+      messageCreated(4, keptMessage),
+      runStarted(5, runningRun),
+      ...traceSteps.map((step, i) => traceStep(6 + i, step)),
+      approvalRequested(20, approval),
+    );
+    const s = reduce(
+      s0,
+      ev(21, {
+        type: "conversation.deleted",
+        data: { conversationId: ids.conversation },
+      }),
+    );
+    expect(Object.keys(s.conversations)).toEqual([other.id]);
+    expect(selectMessages(s, ids.conversation)).toEqual([]);
+    expect(selectMessages(s, other.id)).toEqual([keptMessage]);
+    expect(selectRun(s, ids.run)).toBeUndefined();
+    expect(selectTrace(s, ids.run)).toEqual([]);
+    expect(selectActiveRun(s, ids.conversation)).toBeUndefined();
+    expect(selectPendingApprovals(s)).toEqual([]);
+    expect(s.lastSeq).toBe(21);
+  });
+
+  test("a deleted conversation stays deleted: late events cannot resurrect it", () => {
+    const s = apply(
+      conversationCreated(1, conversation),
+      ev(2, {
+        type: "conversation.deleted",
+        data: { conversationId: ids.conversation },
+      }),
+      // A run that finishes after the delete, a late step and message, a stale update.
+      runFinished(3, run),
+      traceStep(4, traceSteps[0] as TraceStep),
+      messageUpdated(5, answer),
+      approvalRequested(6, approval),
+      ev(7, { type: "conversation.updated", data: { conversation } }),
+    );
+    expect(s.conversations).toEqual({});
+    expect(s.messages).toEqual({});
+    expect(s.runs).toEqual({});
+    expect(s.steps).toEqual({});
+    expect(s.approvals).toEqual({});
+    expect(s.lastSeq).toBe(7);
+  });
+
+  test("tombstones are bounded", () => {
+    const events: Event[] = [];
+    for (let i = 0; i < MAX_TOMBSTONES + 5; i++) {
+      events.push(
+        ev(i + 1, {
+          type: "conversation.deleted",
+          data: {
+            conversationId:
+              `cnv_t${String(i).padStart(7, "0")}` as Conversation["id"],
+          },
+        }),
+      );
+    }
+    const s = apply(...events);
+    const kept = Object.keys(s.deleted);
+    expect(kept).toHaveLength(MAX_TOMBSTONES);
+    expect(kept[0]).toBe("cnv_t0000005"); // the oldest ones went first
+  });
+});
+
+describe("RA-25 screen-control grants", () => {
+  test("a changed event adds a grant, and a null one removes it", () => {
+    const base = apply(conversationCreated(1, conversation));
+    const changed = reduce(
+      base,
+      ev(2, {
+        type: "screen_session.changed",
+        data: {
+          deviceId: ids.pc,
+          botId: ids.boss,
+          conversationId: ids.conversation,
+          expiresAt: T0 + 600_000,
+        },
+      }),
+    );
+    expect(selectConversationScreenSessions(changed, ids.conversation)).toEqual(
+      [
+        {
+          deviceId: ids.pc,
+          botId: ids.boss,
+          conversationId: ids.conversation,
+          expiresAt: T0 + 600_000,
+        },
+      ],
+    );
+    const ended = reduce(
+      changed,
+      ev(3, {
+        type: "screen_session.changed",
+        data: {
+          deviceId: ids.pc,
+          botId: ids.boss,
+          conversationId: ids.conversation,
+          expiresAt: null,
+        },
+      }),
+    );
+    expect(selectConversationScreenSessions(ended, ids.conversation)).toEqual(
+      [],
+    );
+  });
+
+  test("a grant for a deleted conversation is ignored, and grants are never cached", () => {
+    const deleted = apply(
+      conversationCreated(1, conversation),
+      ev(2, {
+        type: "conversation.deleted",
+        data: { conversationId: conversation.id },
+      }),
+      ev(3, {
+        type: "screen_session.changed",
+        data: {
+          deviceId: ids.pc,
+          botId: ids.boss,
+          conversationId: conversation.id,
+          expiresAt: T0 + 600_000,
+        },
+      }),
+    );
+    expect(selectConversationScreenSessions(deleted, conversation.id)).toEqual(
+      [],
+    );
+    expect(toSnapshot(deleted)).not.toHaveProperty("screenSessions");
+
+    // A grant that was live when its chat was deleted goes with it.
+    const live = apply(
+      conversationCreated(1, conversation),
+      ev(2, {
+        type: "screen_session.changed",
+        data: {
+          deviceId: ids.pc,
+          botId: ids.boss,
+          conversationId: conversation.id,
+          expiresAt: T0 + 600_000,
+        },
+      }),
+    );
+    expect(
+      selectConversationScreenSessions(live, conversation.id),
+    ).toHaveLength(1);
+    const gone = reduce(
+      live,
+      ev(3, {
+        type: "conversation.deleted",
+        data: { conversationId: conversation.id },
+      }),
+    );
+    expect(selectConversationScreenSessions(gone, conversation.id)).toEqual([]);
+  });
+});
+
+describe("reducer: seq rules", () => {
+  test("applying the same events twice is a no-op and returns the same state", () => {
+    const events = fixtures.events.slice(0, 17);
+    const once = apply(...events);
+    const twice = applyEvents(once, events);
+    expect(twice).toBe(once);
+    expect(reduce(once, events[3] as Event)).toBe(once);
+  });
+
+  test("an older or equal seq is skipped, even if its content differs", () => {
+    const s = apply(conversationCreated(5, conversation));
+    const stale = ev(5, {
+      type: "conversation.updated",
+      data: { conversation: { ...conversation, title: "stale" } },
+    });
+    const older = ev(3, {
+      type: "conversation.updated",
+      data: { conversation: { ...conversation, title: "older" } },
+    });
+    expect(reduce(s, stale)).toBe(s);
+    expect(reduce(s, older)).toBe(s);
+    expect(s.lastSeq).toBe(5);
+  });
+
+  test("out-of-order delivery: what arrives after a higher seq counts as already applied", () => {
+    const s = apply(messageCreated(10, userMessage), messageCreated(7, answer));
+    expect(s.lastSeq).toBe(10);
+    expect(selectMessages(s, ids.conversation)).toEqual([userMessage]);
+  });
+
+  test("seq may have gaps: lastSeq is the last applied, not the next expected", () => {
+    const s = apply(
+      conversationCreated(1, conversation),
+      messageCreated(40, userMessage),
+    );
+    expect(s.lastSeq).toBe(40);
+    expect(selectMessages(s, ids.conversation)).toEqual([userMessage]);
+  });
+
+  test("a batch with duplicates inside applies each event once", () => {
+    const e = messageCreated(1, userMessage);
+    const s = apply(e, e, e);
+    expect(selectMessages(s, ids.conversation)).toEqual([userMessage]);
+  });
+
+  test("a batch gives the same state as one event at a time", () => {
+    const events = fixtures.events.slice(0, 17);
+    const batch = apply(...events);
+    const oneByOne = events.reduce(reduce, initialState);
+    expect(batch).toEqual(oneByOne);
+    expect(batch.lastSeq).toBe(17);
+    // And a replay on top of a partial state converges to the same thing.
+    const resumed = applyEvents(apply(...events.slice(0, 8)), events);
+    expect(resumed).toEqual(batch);
+  });
+
+  test("the whole fixture stream ends with the conversation deleted", () => {
+    const s = apply(...fixtures.events);
+    // Two secret-entry events (P-08), two quarantine events (P-09), four Project Mode
+    // events (P-11), the janitor's disk alert (H-89), a sign-in step (DF-48), and Hub settings (DF-65) follow
+    // the delete. A hold isn't
+    // the conversation's (U-34), so the kept one stays for Settings; projects and cards
+    // aren't part of this store.
+    expect(s.lastSeq).toBe(fixtures.events.at(-1)?.seq ?? 0);
+    expect(Object.values(s.quarantines).map((q) => q.status)).toEqual(["kept"]);
+    expect(s.conversations).toEqual({});
+    expect(selectMessages(s, ids.conversation)).toEqual([]);
+    // device.status for the VM (seq 1) came before any device.updated: ignored.
+    expect(Object.keys(s.devices)).toEqual([ids.pc]);
+  });
+
+  test("DF-50: the owner's sign-in step is kept by runtime, the newest wins, and it is never cached", () => {
+    const s = apply(...fixtures.events);
+    expect(s.runtimeLogins["claude-code"]).toMatchObject({
+      state: "waiting",
+      paste: true,
+    });
+    const done = reduce(s, {
+      seq: s.lastSeq + 1,
+      ts: 1,
+      type: "runtime.login",
+      data: { login: { runtimeId: "claude-code", state: "signed-in" } },
+    });
+    expect(done.runtimeLogins["claude-code"]).toEqual({
+      runtimeId: "claude-code",
+      state: "signed-in",
+    });
+    expect(JSON.stringify(toSnapshot(done))).not.toContain("claude.ai");
+    expect(fromSnapshot(toSnapshot(done)).runtimeLogins).toEqual({});
+  });
+
+  test("OB-03: each bot.changed bumps botsVersion, so a bot list is read again, and it is never cached", () => {
+    const s = apply(...fixtures.events);
+    const before = s.botsVersion;
+    const after = reduce(s, {
+      seq: s.lastSeq + 1,
+      ts: 1,
+      type: "bot.changed",
+      data: { bot: fixtures.boss },
+    });
+    expect(after.botsVersion).toBe(before + 1);
+    // A replayed event (an old seq) changes nothing.
+    expect(
+      reduce(after, {
+        seq: after.lastSeq,
+        ts: 1,
+        type: "bot.changed",
+        data: { bot: fixtures.boss },
+      }).botsVersion,
+    ).toBe(before + 1);
+    expect(fromSnapshot(toSnapshot(after)).botsVersion).toBe(0);
+  });
+
+  test("OB-66: bot.deleted bumps botsVersion too, so an open switcher drops the bot", () => {
+    const s = apply(...fixtures.events);
+    const before = s.botsVersion;
+    const after = reduce(s, {
+      seq: s.lastSeq + 1,
+      ts: 1,
+      type: "bot.deleted",
+      data: { botId: fixtures.boss.id },
+    });
+    expect(after.botsVersion).toBe(before + 1);
+    // A replayed tombstone changes nothing.
+    expect(
+      reduce(after, {
+        seq: after.lastSeq,
+        ts: 1,
+        type: "bot.deleted",
+        data: { botId: fixtures.boss.id },
+      }).botsVersion,
+    ).toBe(before + 1);
+  });
+
+  test("the fixture run, before the delete", () => {
+    const s = apply(...fixtures.events.slice(0, 17));
+    expect(selectMessages(s, ids.conversation).map((m) => m.id)).toEqual([
+      ids.userMessage,
+      ids.answer,
+    ]);
+    expect(selectMessages(s, ids.conversation)[1]?.final).toBe(true);
+    expect(selectTrace(s, ids.run)).toHaveLength(traceSteps.length);
+    expect(selectActiveRun(s, ids.conversation)).toBeUndefined();
+    expect(selectRun(s, ids.run)?.status).toBe("succeeded");
+    expect(selectRunApprovals(s, ids.run)[0]?.status).toBe("approved");
+  });
+
+  test("the state is never mutated", () => {
+    const before = apply(...fixtures.events.slice(0, 6));
+    const copy = structuredClone(before);
+    applyEvents(before, fixtures.events);
+    expect(before).toEqual(copy);
+  });
+});
+
+describe("selectors and structural sharing", () => {
+  test("an event only changes the slices it touches", () => {
+    const s1 = apply(
+      conversationCreated(1, conversation),
+      deviceUpdated(2, fixtures.pc),
+    );
+    const s2 = reduce(s1, messageCreated(3, userMessage));
+    expect(s2).not.toBe(s1);
+    expect(s2.conversations).toBe(s1.conversations);
+    expect(s2.devices).toBe(s1.devices);
+    expect(selectConversations(s2)).toBe(selectConversations(s1));
+    expect(selectDevices(s2)).toBe(selectDevices(s1));
+    expect(selectMessages(s2, ids.conversation)).not.toBe(
+      selectMessages(s1, ids.conversation),
+    );
+  });
+
+  test("selections are stable between reads and empty ones are shared", () => {
+    const s = apply(messageCreated(1, userMessage));
+    expect(selectMessages(s, ids.conversation)).toBe(
+      selectMessages(s, ids.conversation),
+    );
+    expect(selectMessages(s, "cnv_nothing001")).toBe(
+      selectMessages(s, "cnv_nothing002"),
+    );
+    expect(selectTrace(s, "run_nothing001")).toBe(
+      selectTrace(s, "run_nothing002"),
+    );
+    expect(selectDevices(s)).toBe(selectDevices(s));
+  });
+
+  test("a streaming update keeps the final-only view's identity", () => {
+    const s1 = apply(
+      messageCreated(1, userMessage),
+      messageCreated(2, streaming),
+    );
+    const s2 = reduce(
+      s1,
+      messageUpdated(3, { ...streaming, text: "Your VM home" }),
+    );
+    expect(selectMessages(s2, ids.conversation)).toBe(
+      selectMessages(s1, ids.conversation),
+    );
+    expect(selectMessages(s2, ids.conversation, { streaming: true })).not.toBe(
+      selectMessages(s1, ids.conversation, { streaming: true }),
+    );
+  });
+
+  test("ids that collide with Object.prototype never resolve to inherited values", () => {
+    const s = apply(conversationCreated(1, conversation));
+    for (const key of [
+      "__proto__",
+      "constructor",
+      "toString",
+      "hasOwnProperty",
+    ]) {
+      expect(selectMessages(s, key)).toEqual([]);
+      expect(selectTrace(s, key)).toEqual([]);
+      expect(selectRun(s, key)).toBeUndefined();
+      expect(selectActiveRun(s, key)).toBeUndefined();
+      expect(selectDevice(s, key)).toBeUndefined();
+    }
+  });
+});
+
+describe("secret requests (U-33)", () => {
+  const { secretRequest } = fixtures;
+  const requested = (seq: number, request: SecretRequest) =>
+    ev(seq, { type: "secret.requested", data: { request } });
+  const resolved = (seq: number, request: SecretRequest) =>
+    ev(seq, { type: "secret.resolved", data: { request } });
+
+  test("a request is upserted by id and listed under its conversation", () => {
+    const later: SecretRequest = {
+      ...secretRequest,
+      id: "srq_secret0002" as SecretRequest["id"],
+      createdAt: secretRequest.createdAt + 1,
+    };
+    const s = apply(
+      conversationCreated(1, conversation),
+      requested(2, later),
+      requested(3, secretRequest),
+      resolved(4, { ...secretRequest, status: "submitted" }),
+    );
+    const list = selectConversationSecretRequests(s, ids.conversation);
+    expect(list.map((r) => [r.id, r.status])).toEqual([
+      [secretRequest.id, "submitted"],
+      [later.id, "pending"],
+    ]);
+    // Unchanged state, same array: safe as a useSyncExternalStore snapshot.
+    expect(selectConversationSecretRequests(s, ids.conversation)).toBe(list);
+    expect(selectConversationSecretRequests(s, "cnv_other0001")).toEqual([]);
+  });
+
+  test("a deleted conversation takes its requests with it, and a late one stays out", () => {
+    const s = apply(
+      conversationCreated(1, conversation),
+      requested(2, secretRequest),
+      ev(3, {
+        type: "conversation.deleted",
+        data: { conversationId: ids.conversation },
+      }),
+      resolved(4, { ...secretRequest, status: "expired" }),
+    );
+    expect(s.secretRequests).toEqual({});
+  });
+
+  test("requests survive a snapshot, so a pending card is still there after a reload", () => {
+    const s = apply(
+      conversationCreated(1, conversation),
+      requested(2, secretRequest),
+    );
+    expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
+  });
+});
+
+describe("held secrets (U-34)", () => {
+  const { quarantine } = fixtures;
+  const held = (seq: number, q: SecretQuarantine) =>
+    ev(seq, { type: "secret.quarantined", data: { quarantine: q } });
+  const resolved = (seq: number, q: SecretQuarantine) =>
+    ev(seq, { type: "secret.quarantineResolved", data: { quarantine: q } });
+  const run = (seq: number) =>
+    ev(seq, { type: "run.started", data: { run: fixtures.run } });
+  // A sweep found it: no run, so no conversation to show it in.
+  const { runId: _, ...swept } = {
+    ...quarantine,
+    id: "q_swept0001" as SecretQuarantine["id"],
+    createdAt: quarantine.createdAt + 1,
+  };
+
+  test("a hold joins its conversation through its run, and a resolve updates it in place", () => {
+    const s = apply(
+      conversationCreated(1, conversation),
+      run(2),
+      held(3, quarantine),
+      held(4, swept),
+      resolved(5, { ...quarantine, status: "kept", resolvedAt: 9 }),
+    );
+    const chat = selectConversationQuarantines(s, ids.conversation);
+    expect(chat.map((q) => [q.id, q.status])).toEqual([
+      [quarantine.id, "kept"],
+    ]);
+    // Settings lists every hold, the sweep's too, newest first.
+    expect(selectQuarantines(s).map((q) => q.id)).toEqual([
+      swept.id,
+      quarantine.id,
+    ]);
+    // Unchanged state, same arrays: safe as useSyncExternalStore snapshots.
+    expect(selectConversationQuarantines(s, ids.conversation)).toBe(chat);
+    expect(selectQuarantines(s)).toBe(selectQuarantines(s));
+    expect(selectConversationQuarantines(s, "cnv_other0001")).toEqual([]);
+  });
+
+  test("a hold from a run this store doesn't know shows in Settings only", () => {
+    // The device's owner is asked about another user's run on their device (P-09).
+    const s = apply(held(1, quarantine));
+    expect(selectConversationQuarantines(s, ids.conversation)).toEqual([]);
+    expect(selectQuarantines(s)).toEqual([quarantine]);
+  });
+
+  test("holds survive a snapshot, so a pending card is still there after a reload", () => {
+    const s = apply(conversationCreated(1, conversation), held(2, quarantine));
+    expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
+  });
+
+  test("resolved holds are bounded, and a fresh pending hold is not pruned (review #3)", () => {
+    const pending: SecretQuarantine = {
+      ...quarantine,
+      id: "q_pending001" as SecretQuarantine["id"],
+    };
+    const events: Event[] = [held(1, pending)];
+    for (let i = 0; i < MAX_RESOLVED_QUARANTINES + 5; i++) {
+      const q: SecretQuarantine = {
+        ...quarantine,
+        id: `q_done${String(i).padStart(7, "0")}` as SecretQuarantine["id"],
+        status: "discarded",
+        resolvedAt: quarantine.createdAt + i,
+      };
+      events.push(held(2 + i * 2, q), resolved(3 + i * 2, q));
+    }
+    const s = apply(...events);
+    const all = selectQuarantines(s);
+    expect(all.filter((q) => q.status === "pending")).toEqual([pending]);
+    expect(all.filter((q) => q.status !== "pending")).toHaveLength(
+      MAX_RESOLVED_QUARANTINES,
+    );
+    // The oldest resolves went first, the newest stayed.
+    const newest = `q_done${String(MAX_RESOLVED_QUARANTINES + 4).padStart(7, "0")}`;
+    expect(all.some((q) => q.id === "q_done0000000")).toBe(false);
+    expect(all.some((q) => q.id === newest)).toBe(true);
+  });
+
+  test("a pending hold the Hub never resolved is pruned once an event is past its expiry (review #5)", () => {
+    const stale: SecretQuarantine = {
+      ...quarantine,
+      id: "q_stale00001" as SecretQuarantine["id"],
+      expiresAt: T0 + 1_000,
+    };
+    const fresh: SecretQuarantine = {
+      ...quarantine,
+      id: "q_fresh00001" as SecretQuarantine["id"],
+      expiresAt: T0 + 10 * 60 * 60_000,
+    };
+    // At ts T0 + 2 the stale hold is not yet an hour past its expiry, so it stays.
+    expect(
+      selectQuarantines(apply(held(1, stale), held(2, fresh))),
+    ).toHaveLength(2);
+    // A later event (ts T0 + 5_000_000, ~1.4 h) puts `stale` past the grace: only it drops.
+    const s = apply(held(1, stale), held(2, fresh), run(5_000_000));
+    const ids = selectQuarantines(s).map((q) => q.id);
+    expect(ids).not.toContain(stale.id);
+    expect(ids).toContain(fresh.id);
+  });
+});
+
+describe("snapshots", () => {
+  test("a state survives toSnapshot / fromSnapshot", () => {
+    const s = apply(
+      ...fixtures.events.slice(0, 17),
+      ev(18, {
+        type: "conversation.deleted",
+        data: { conversationId: "cnv_gone00001" as Conversation["id"] },
+      }),
+    );
+    const restored = fromSnapshot(toSnapshot(s));
+    expect(restored).toEqual(s);
+    expect(restored.lastSeq).toBe(18);
+    // A snapshot is plain data: it survives structured cloning (what IndexedDB does).
+    expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
+  });
+
+  test("an empty snapshot is the empty state", () => {
+    expect(fromSnapshot(toSnapshot(initialState))).toEqual(initialState);
+  });
+
+  test("tombstones in a snapshot keep a deleted conversation deleted", () => {
+    const s = fromSnapshot({
+      ...toSnapshot(initialState),
+      lastSeq: 4,
+      deleted: [ids.conversation],
+    });
+    expect(
+      reduce(s, conversationCreated(5, conversation)).conversations,
+    ).toEqual({});
+  });
+});
+
+describe("Project Mode (P-11/U-39)", () => {
+  const { project, card, cardNote } = fixtures;
+
+  test("project.updated, card.updated and card.note upsert by id", () => {
+    const s = apply(
+      ev(1, { type: "project.updated", data: { project } }),
+      ev(2, { type: "card.updated", data: { card } }),
+      ev(3, { type: "card.note", data: { note: cardNote } }),
+    );
+    expect(selectProjects(s)).toEqual([project]);
+    expect(selectProject(s, project.id)).toEqual(project);
+    expect(selectProjectCards(s, project.id)).toEqual([card]);
+    expect(selectProjectNotes(s, project.id)).toEqual([cardNote]);
+  });
+
+  test("project.updated notes are kept newest first for the digest history (U-43)", () => {
+    const counts = {
+      blocked: 0,
+      ready: 1,
+      in_progress: 1,
+      for_review: 0,
+      complete: 2,
+    };
+    const note = (createdAt: number, text: string) => ({
+      kind: "digest" as const,
+      createdAt,
+      text,
+      counts,
+      moved: 1,
+      merged: 0,
+      waitingOnYou: 1,
+      limits: 0,
+      stuck: [],
+    });
+    const older = note(1_000, "Morning digest: one move.");
+    const newer = note(2_000, "Project update: two moves.");
+    const s = apply(
+      ev(1, { type: "project.updated", data: { project, note: older } }),
+      ev(2, { type: "project.updated", data: { project, note: newer } }),
+    );
+    expect(selectProjectUpdates(s, project.id).map((u) => u.text)).toEqual([
+      newer.text,
+      older.text,
+    ]);
+    expect(selectProjectUpdates(s, "prj_other0001")).toEqual([]);
+  });
+
+  test("a second card.updated for the same id moves the card, not duplicates it", () => {
+    const moved = { ...card, column: "complete" as const };
+    const s = apply(
+      ev(1, { type: "card.updated", data: { card } }),
+      ev(2, { type: "card.updated", data: { card: moved } }),
+    );
+    const cards = selectProjectCards(s, project.id);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.column).toBe("complete");
+  });
+
+  test("a card belongs to its project's board only, and survives a snapshot", () => {
+    const s = apply(
+      ev(1, { type: "card.updated", data: { card } }),
+      ev(2, { type: "project.updated", data: { project } }),
+    );
+    expect(selectProjectCards(s, "prj_other0001")).toEqual([]);
+    expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
+  });
+
+  test("project.proposed keeps the proposal for the chat's Start card (U-36)", () => {
+    const s = apply(
+      ev(1, {
+        type: "project.proposed",
+        data: { proposal: fixtures.proposal },
+      }),
+    );
+    expect(
+      selectConversationProjectProposals(s, fixtures.proposal.conversationId),
+    ).toEqual([fixtures.proposal]);
+    // Another conversation's chat never shows this offer.
+    expect(selectConversationProjectProposals(s, "cnv_other0001")).toEqual([]);
+    // A proposal is not a project: nothing exists until the owner taps Start.
+    expect(selectProjects(s)).toEqual([]);
+    // It survives a snapshot, so a reload keeps the card.
+    expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
+  });
+
+  test("an event for an unknown board is ignored, not invented", () => {
+    const s = apply(
+      ev(1, {
+        type: "project.proposed",
+        data: { proposal: fixtures.proposal },
+      }),
+    );
+    expect(selectProjects(s)).toEqual([]);
+    expect(s.lastSeq).toBe(1);
+  });
+});
+
+describe("createStore", () => {
+  test("notifies subscribers once per batch, and not at all for a no-op", () => {
+    const store = createStore();
+    let calls = 0;
+    const off = store.subscribe(() => calls++);
+    store.applyEvents(fixtures.events.slice(0, 5));
+    expect(calls).toBe(1);
+    store.applyEvents(fixtures.events.slice(0, 5));
+    expect(calls).toBe(1);
+    store.reset();
+    expect(calls).toBe(2);
+    expect(store.getState()).toBe(initialState);
+    off();
+    store.applyEvents(fixtures.events.slice(0, 5));
+    expect(calls).toBe(2);
+  });
+
+  test("hydrate replaces the state, and subscribe is bound for useSyncExternalStore", () => {
+    const source = createStore();
+    source.applyEvents(fixtures.events.slice(0, 10));
+    const store = createStore();
+    const { subscribe, getState } = store; // detached on purpose
+    let seen = 0;
+    subscribe(() => seen++);
+    store.hydrate(toSnapshot(source.getState()));
+    expect(seen).toBe(1);
+    expect(getState()).toEqual(source.getState());
+  });
+});

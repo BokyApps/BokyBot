@@ -1,0 +1,189 @@
+# BokyBot for Android
+
+The native Android app (AA-01): a Kotlin shell around the Hub's own page. It is **not** a
+second UI. Each Hub is a WebView on that Hub's origin, so chat, settings, bots, files and
+voice are the Hub's UI, with its session cookie and CSP. Everything native is plain Android
+(WebView, `androidx.webkit`, Custom Tabs, UnifiedPush); there is no Capacitor. The `foss`
+flavour uses no Google Play Services at all; `play` only adds the embedded FCM distributor as
+its default UnifiedPush distributor. This replaces the Capacitor client in `apps/mobile`,
+which AA-08 retires.
+
+## Build
+
+Requires JDK 17 and an Android SDK with platform 36. Put the SDK path in
+`apps/android/local.properties` (`sdk.dir=/home/you/Android/Sdk`, gitignored) or export
+`ANDROID_HOME`.
+
+```sh
+export JAVA_HOME=$HOME/.local/jdk-17
+export ANDROID_HOME=$HOME/Android/Sdk
+
+bun run --cwd apps/android check
+```
+
+That runs `assembleFossDebug assemblePlayDebug testFossDebugUnitTest guardFoss lintFossDebug`.
+The APKs land in:
+
+- `app/build/outputs/apk/foss/debug/app-foss-debug.apk`
+- `app/build/outputs/apk/play/debug/app-play-debug.apk`
+
+Both flavours build the same code except for push: `foss` is the F-Droid build and `guardFoss`
+resolves its full runtime classpath (transitive dependencies included) and fails the build
+when a Google or FCM artifact is in it. `play` adds the FOSS embedded FCM distributor; `foss`
+ships no distributor and needs ntfy (or another UnifiedPush distributor) installed.
+
+The JVM unit tests (`app/src/test/java/dev/bokybot/app/`) cover the logic that needs no
+Android: Hub address validation, the origin lock, the Hub-list storage format, the
+`BokyAndroid` bridge message parsing, the PKCE sign-in, the push payload and VAPID key
+validation, the notification text/ids and the last-five-lines store, AA-05's bot cache,
+widget targets, shortcut labels and deep-link fragments, and AA-06's share policy and
+staged-share expiry. There is no emulator on homelab (no KVM), so `assemble`, `lint` plus
+these tests are the gate; AA-07 is the device check.
+
+## Push notifications
+
+Each Hub is one UnifiedPush *instance*: the instance name is the Hub's id, so every Hub has
+its own endpoint, Web Push keys and subscription, and removing one Hub unregisters only it.
+
+- **play** embeds the FOSS FCM distributor, so push works with no separate app when Google
+  Play Services is installed; an external distributor the person chose as the system default
+  (ntfy, …) is used instead. Without Play Services the embedded one is not offered.
+- **foss** has no distributor of its own: ntfy (or another UnifiedPush distributor) must be
+  installed and picked. With none, `push.register` answers
+  `{"type":"push.error","reason":"no_distributor"}`.
+
+`push.register` first asks for the notification permission on API 33+ (a refusal answers
+`permission_denied`), then registers with the Hub's VAPID key from `push.config` and answers
+`{"type":"push.endpoint", endpoint, keys:{p256dh, auth}}`. The page sends that to the Hub's
+`push.subscribe` itself. The connector generates the device's key pair and decrypts the RFC
+8291 envelope, so the distributor and the push service see only ciphertext; the Hub's session
+is never involved.
+
+A preview shows the bot's name and the cleaned 160-character line as one `MessagingStyle`
+notification per conversation, on the *Messages* channel. An approval goes to the
+high-importance *Approvals* channel as "<bot> needs approval: …", a routine to *Routines*, and
+a bot's proactive note to *Messages*. A v0 wake-up, a payload this build cannot parse, or a
+Hub without AA-03's preview change shows the content-free "New activity in <Hub>" notice on
+*Activity*. Nothing is shown while that Hub's page is in the foreground — its socket already
+shows the reply. Tapping opens the conversation (or the Hub page); the last five lines per
+conversation are kept so appends read as a thread, and cleared when that conversation is
+opened from a notification. Removing a Hub unregisters its instance and cancels its
+notifications.
+
+**The Hub needs AA-03** (`push.subscribe { content: "preview" }` and the v1 payload) for a
+preview; until then every notification is the content-free notice.
+
+## Widget and shortcuts
+
+**The favourite-bot widget.** A widget shows one bot: its avatar, its name and its Hub. It
+resizes from one cell (the avatar alone) to a wide row, and a tap opens that bot's chat in
+the Hub that is already signed in.
+
+Add it one of two ways:
+
+- from the app: a bot's menu has **Add to home screen**, which asks the launcher's pin
+  dialog for that bot (the page's `widget.pin` bridge message, AA-02);
+- from the launcher's widget picker: **BokyBot → Favourite bot**. The configure activity
+  lists every bot the app has cached, grouped by Hub. If no Hub has loaded its bots yet it
+  says so and offers the Hub list; open the Hub once, then add the widget.
+
+A widget whose bot or Hub is gone — the Hub was removed, or its page stopped sending that
+bot — says "Bot not found — tap to choose" and opens the configure activity on a tap.
+
+**Launcher shortcuts.** Long-press the app icon for the four bots of the Hub you last had
+open, in the order its page sent them. Each one opens that bot's chat; removing the Hub
+removes its shortcuts.
+
+The bots are cached from the page's `bots` message: id, name ≤ 80 characters and an optional
+96 px PNG avatar (the PNG's own header must say ≤ 256 px a side, and the bytes are capped at
+48 KiB). They live in the app's private prefs and `filesDir/avatars/<hub>/<bot>.png`; the
+avatar is decoded with a bounded sample and drawn as a circle, so a widget never decodes a
+full-size image.
+
+## Sharing into the app
+
+BokyBot is a share target for text and files (`ACTION_SEND` and `ACTION_SEND_MULTIPLE`, any
+MIME type), so a link, a photo or a document goes to a Hub from the share sheet. With one Hub
+the app opens it straight away; with several, a dialog lists the Hub name and origin and a
+cancel drops the share. With no Hub it says "Add a Hub first, then share again" and opens the
+Hub list.
+
+The share is **staged, not sent**: the text goes into the chat composer and the files into
+the attachment tray, and the person still presses Send. The page says `share.ready` once it
+is signed in with the chat mounted (again after every page load), and the app then posts
+`{"type":"share", text?, files:[{name, mime, dataBase64}]}`; a page that reloads before the
+hand-off must say `share.ready` again.
+
+The caps: the first **10 files**, **20 MiB** each and **24 MiB** in total (the base64 message
+then stays under the bridge's 32 MiB); text is capped at 8000 characters and the subject is
+put before it as a title line. A file over a cap is skipped with "Skipped 2 files: too large"
+and a share over ten files with "Only the first 10 files were shared". A file is copied into
+`cacheDir/share/<random>/<n>` under a numeric name, with the display name and MIME type kept
+as labels only; the declared size is a hint and the caps are enforced again by counting bytes
+while copying. A progress dialog appears if the copy takes more than 300 ms.
+
+The staged share waits in an app-scoped holder, at most one per Hub. A newer share replaces
+the older one and deletes its files; removing the Hub drops its share; and a share no page
+takes within 10 minutes is deleted. The Hub is opened with a boolean extra only — the bytes
+never travel in an intent, which Binder caps at 1 MiB.
+
+## Security choices
+
+- **The WebView loads only its Hub's origin.** A same-origin link stays in the page, another
+  `http(s)` link opens in the system browser, `bokybot://auth` is handled internally, and
+  every other scheme (`intent:`, `javascript:`, `file:`, `content:`, `data:`) is refused. A
+  main-frame navigation to another origin is also stopped in `onPageStarted`, for redirects.
+- **The bridge is origin-scoped.** `BokyAndroid` is registered with the one Hub origin as
+  its allowlist, and the listener re-checks `sourceOrigin`, `isMainFrame`, the message size
+  and every field. A message from another frame is ignored; a malformed one gets no reply.
+- **Downloads only from the Hub.** A download URL must be the same origin, and its redirects are
+  followed by the app's own downloader rather than `DownloadManager`: each hop is resolved and checked
+  against the Hub's origin, and the session cookie is attached only after that check, so a redirect
+  cannot carry it to another site. The file name is stripped of separators and controls before it lands
+  in Downloads, the size is capped at 512 MiB, and progress and the finished file are shown on a
+  low-importance *Downloads* notification (API 33+ asks for notification permission on the first
+  download; the file is saved either way).
+- **The microphone is the Hub's, after the Android permission.** Only
+  `RESOURCE_AUDIO_CAPTURE`, only from the Hub's origin, and only when `RECORD_AUDIO` is
+  granted; every other WebView permission request is denied.
+- **No cleartext.** `usesCleartextTraffic="false"`; the debug source set adds a network
+  security config that permits cleartext for `localhost`, `127.0.0.1` and `10.0.2.2` only,
+  matching the three loopback names `HubUrl` accepts when `BuildConfig.DEBUG` is on.
+- **Backup off**, WebView debugging on only in debug builds, file and content access off,
+  mixed content never allowed, third-party cookies off, algorithmic darkening off (the UI
+  has its own theme).
+- **Passkey sign-in** opens `/app/login` in a Custom Tab (state + PKCE S256), takes the
+  `bokybot://auth?code=…&state=…` callback only when the state matches, exchanges the code
+  over HTTPS with no redirects, and writes `boky_session` into the WebView's cookie jar. The
+  code and the token are never logged or sent to the page.
+- **Push text is untrusted twice over.** The connector decrypts the RFC 8291 envelope, and the
+  app then checks the plaintext's size (2 KiB), JSON depth, version, ids and lengths, and
+  strips controls, `Cf`, bidi characters and variation-selector runs again. Anything that does
+  not validate is shown as the content-free notice, never as text from the payload. A
+  notification carries only the bot's name and a 160-character line; the Hub's session is not
+  involved.
+
+- **The widget's pin callback is the one mutable PendingIntent.** `requestPinAppWidget` needs
+  `FLAG_MUTABLE` so the system can add the new widget's id; it targets an explicit,
+  non-exported receiver of ours, so no other app can supply that id or receive the callback.
+  Every other PendingIntent in the app is `FLAG_IMMUTABLE`.
+- **Widget taps and shortcuts open a checked fragment.** Only `chats&bot=<id>` and
+  `chats&conversation=<id>` are accepted (the two forms the design defines), the ids must be
+  Hub-shaped, and the widget draws only bots from the Hub's own cache. The configure activity
+  accepts an incoming widget id only when it is one of this app's widgets.
+- **Bot avatars are validated twice.** The bridge checks the base64 PNG signature and the
+  48 KiB cap; the cache reads the PNG's IHDR and refuses an image whose header is over 256 px
+  a side, keeping the bot without an avatar. Files land under `filesDir/avatars` only, with
+  ids that are pattern-checked and asserted free of separators.
+- **A share is read only from another app's provider.** The share target opens no URI it was
+  handed blindly: the scheme must be `content` (so `file://` and every other scheme are
+  refused), the URI must name an authority, and that authority must not be one of this app's
+  own providers (the download FileProvider included), so a sender cannot make the app read
+  its private files. The display name never becomes a path — staged files are numbered — and
+  the MIME type is accepted only when it is one, lowercased and capped; anything else is
+  `application/octet-stream`. Nothing about a share (URI, name or bytes) is logged.
+
+## Not done yet
+
+- AA-02 is the UI side of the bridge, AA-07 the device check and a downloadable APK.
+- The Hub needs AA-03 for previews; without it, every push is content-free.
