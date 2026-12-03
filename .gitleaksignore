@@ -1,0 +1,3 @@
+# Findings gitleaks reports that are not secrets, one fingerprint each (commit:file:rule:line).
+# The plugin registry's pinned Ed25519 *public* key, which generic-api-key matches.
+44a59eff6c6022feecba622c83ef5a9e24eca10e:packages/hub/src/registry/index.ts:generic-api-key:40
