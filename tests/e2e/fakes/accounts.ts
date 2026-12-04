@@ -82,7 +82,12 @@ for await (const line of console) {
     request?: { subtype: string };
     id?: number;
     method?: string;
-    params?: { command?: string[]; cwd?: string };
+    params?: {
+      command?: string[];
+      cwd?: string;
+      approvalPolicy?: string;
+      approvalsReviewer?: string;
+    };
   };
   if (harness === "claude") {
     if (m.type === "control_request")
