@@ -2089,6 +2089,27 @@ const samples: Record<
         sha: "0123456789abcdef0123456789abcdef01234567",
       },
     },
+    "project.exportBoard": {
+      params: { projectId: f.ids.project },
+      result: {
+        export: {
+          kind: "board",
+          projectId: f.ids.project,
+          goal: f.project.goal,
+          exportedAt: f.project.updatedAt,
+          completedCount: 1,
+          totalCount: 1,
+          cards: [
+            {
+              id: f.card.id,
+              title: f.card.title,
+              column: f.card.column,
+              doneWhen: f.card.doneWhen,
+            },
+          ],
+        },
+      },
+    },
     "project.addCard": {
       params: {
         projectId: f.ids.project,
@@ -2119,6 +2140,18 @@ const samples: Record<
       params: { projectId: f.ids.project, team: f.devTeam },
       result: { project: f.project },
     },
+    "project.setBotTeam": {
+      params: {
+        projectId: f.ids.project,
+        botTeam: {
+          plannerBotId: f.ids.boss,
+          leadBotId: f.ids.boss,
+          workerBotIds: [f.ids.boss],
+          autoMatch: true,
+        },
+      },
+      result: { project: f.project },
+    },
     "project.setArtifactRoots": {
       params: {
         projectId: f.ids.project,
@@ -2136,9 +2169,60 @@ const samples: Record<
         },
       },
     },
+    "project.replan": {
+      params: {
+        projectId: f.ids.project,
+        instruction: "Add a documentation card",
+      },
+      result: { project: f.project },
+    },
+    "project.leadAct": {
+      params: {
+        projectId: f.ids.project,
+        instruction: "Assign idle cards to best suited bots",
+      },
+      result: { runId: f.ids.run },
+    },
+    "card.get": {
+      params: { cardId: f.ids.card2 },
+      result: { card: f.card },
+    },
+    "card.notes": {
+      params: { projectId: f.ids.project, cardId: f.ids.card2, limit: 20 },
+      result: { notes: [f.cardNote] },
+    },
     "card.setTier": {
       params: { cardId: f.ids.card2, tier: "high" },
       result: { card: { ...f.card, tier: "high" } },
+    },
+    "card.assignBot": {
+      params: {
+        cardId: f.ids.card2,
+        botId: f.ids.boss,
+        pin: true,
+        reason: "Best match for architecture",
+      },
+      result: { card: f.card },
+    },
+    "card.move": {
+      params: { cardId: f.ids.card2, column: "blocked" },
+      result: { card: f.card },
+    },
+    "card.accept": {
+      params: { cardId: f.ids.card2, notes: "Looks solid" },
+      result: { card: f.card },
+    },
+    "card.update": {
+      params: {
+        cardId: f.ids.card2,
+        title: "Updated title",
+        tags: ["ui"],
+      },
+      result: { card: f.card },
+    },
+    "card.delete": {
+      params: { cardId: f.ids.card2 },
+      result: { ok: true, projectId: f.ids.project, cardId: f.ids.card2 },
     },
     "card.answer": {
       params: { cardId: f.ids.card2, answer: "Use SQLite, not Postgres" },

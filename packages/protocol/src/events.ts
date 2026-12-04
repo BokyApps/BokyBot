@@ -15,7 +15,14 @@ import {
   TraceStep,
 } from "./domain.ts";
 import { HubSettings } from "./hub-settings.ts";
-import { BotId, ConversationId, DeviceId } from "./ids.ts";
+import {
+  BotId,
+  CardId,
+  ConversationId,
+  DeviceId,
+  ProjectId,
+  UserId,
+} from "./ids.ts";
 import {
   Card,
   CardNote,
@@ -191,6 +198,11 @@ export const ProjectUpdated = event(
  * ordinary run and trace events.
  */
 export const CardUpdated = event("card.updated", z.object({ card: Card }));
+/** A never-started card was removed from the board (or replaced during replan). */
+export const CardDeleted = event(
+  "card.deleted",
+  z.object({ projectId: ProjectId, cardId: CardId, userId: UserId }),
+);
 /** An orchestrator's or reviewer's note on a card, with its reason. */
 export const CardNoteEvent = event("card.note", z.object({ note: CardNote }));
 
@@ -286,6 +298,7 @@ export const Event = z.discriminatedUnion("type", [
   ProjectProposed,
   ProjectUpdated,
   CardUpdated,
+  CardDeleted,
   CardNoteEvent,
   JanitorAlertEvent,
   RuntimeLoginEvent,

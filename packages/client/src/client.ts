@@ -25,6 +25,7 @@ import type {
   BotId,
   BrowserHelp,
   BrowserHelpId,
+  Card,
   ConnectorId,
   ConversationId,
   DesktopBoxId,
@@ -1492,6 +1493,111 @@ export class HubClient {
     input: ParamsIn<typeof ClientToHub, "card.answer">,
   ): Promise<ResultOf<typeof ClientToHub, "card.answer">> {
     return this.#request("card.answer", input);
+  }
+
+  // Bot-collaborative Kanban (Bot Board mode): the owner's alone, like the rest of Project Mode.
+
+  /** Sets a project's Bot Team: Planning Bot, Project Lead Bot, Worker Bots, auto-match. */
+  projectSetBotTeam(
+    projectId: string,
+    botTeam: ParamsIn<typeof ClientToHub, "project.setBotTeam">["botTeam"],
+  ): Promise<ResultOf<typeof ClientToHub, "project.setBotTeam">> {
+    return this.#request("project.setBotTeam", { projectId, botTeam });
+  }
+
+  /** Runs the Planning Bot again: new or revised cards arrive held until the owner approves. */
+  projectReplan(
+    projectId: string,
+    instruction?: string,
+  ): Promise<ResultOf<typeof ClientToHub, "project.replan">> {
+    return this.#request(
+      "project.replan",
+      instruction === undefined ? { projectId } : { projectId, instruction },
+    );
+  }
+
+  /** One owner-initiated Project Lead Bot turn; its progress streams as run and trace events. */
+  projectLeadAct(
+    projectId: string,
+    instruction: string,
+  ): Promise<ResultOf<typeof ClientToHub, "project.leadAct">> {
+    return this.#request("project.leadAct", { projectId, instruction });
+  }
+
+  /** A Bot Board's deliverables as one structured export. */
+  projectExportBoard(
+    projectId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "project.exportBoard">> {
+    return this.#request("project.exportBoard", { projectId });
+  }
+
+  /** One card in full, with the `output` and `diff` that `project.get` leaves out. */
+  async cardGet(
+    cardId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "card.get">> {
+    const r = await this.#request("card.get", { cardId });
+    this.store.putCards([r.card]);
+    return r;
+  }
+
+  /** A project's (or one card's) persisted notes, newest first. */
+  async cardNotes(
+    params: ParamsIn<typeof ClientToHub, "card.notes">,
+  ): Promise<ResultOf<typeof ClientToHub, "card.notes">> {
+    const r = await this.#request("card.notes", params);
+    this.store.putCardNotes(r.notes);
+    return r;
+  }
+
+  /** Assigns or pins a Worker Bot; `botId: null` clears the pin and re-runs auto-matching. */
+  cardAssignBot(
+    params: ParamsIn<typeof ClientToHub, "card.assignBot">,
+  ): Promise<ResultOf<typeof ClientToHub, "card.assignBot">> {
+    return this.#putCard(this.#request("card.assignBot", params));
+  }
+
+  /** Parks (`blocked`) or unparks (`ready`) a card. Never skips work, review or merge. */
+  cardMove(
+    cardId: string,
+    column: "blocked" | "ready",
+  ): Promise<ResultOf<typeof ClientToHub, "card.move">> {
+    return this.#putCard(this.#request("card.move", { cardId, column }));
+  }
+
+  /** Accepts a `for_review` card's deliverable (board) or reviewed commit (git). */
+  cardAccept(
+    cardId: string,
+    notes?: string,
+  ): Promise<ResultOf<typeof ClientToHub, "card.accept">> {
+    return this.#putCard(
+      this.#request(
+        "card.accept",
+        notes === undefined ? { cardId } : { cardId, notes },
+      ),
+    );
+  }
+
+  /** Edits a card that has not started; the Hub checks the whole dependency graph. */
+  cardUpdate(
+    params: ParamsIn<typeof ClientToHub, "card.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "card.update">> {
+    return this.#putCard(this.#request("card.update", params));
+  }
+
+  /** Deletes a never-started card with no dependents; `card.deleted` drops it from stores. */
+  async cardDelete(
+    cardId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "card.delete">> {
+    const r = await this.#request("card.delete", { cardId });
+    this.store.removeCards([r.cardId]);
+    return r;
+  }
+
+  /** A mutation's answered card lands in the store before its `card.updated` event. */
+  async #putCard<R extends { card: Card }>(pending: Promise<R>): Promise<R> {
+    const r = await pending;
+    this.store.putCards([r.card]);
+    return r;
   }
 
   /** A device asking to join (H-12): its name and key fingerprint, never its check code. */

@@ -1,7 +1,7 @@
 ---
 title: "BokyBot FAQ"
 summary: "Short answers to the questions people and bots ask most"
-updated: "2026-11-13"
+updated: "2026-12-04"
 sources: []
 ---
 # BokyBot FAQ
@@ -114,9 +114,49 @@ SQLite database.
 
 ## What is Project Mode?
 
-The Hub owner's dev Kanban: a chat proposes a project, you approve the plan, and a team of
-models builds the cards while you watch. Members cannot start or steer projects in V1. It is
-separate from ordinary chat and its card runs stay inside a network-off project sandbox.
+The Hub owner's Kanban: a project's goal is planned into cards on a five-column board
+(Blocked, Ready, In Progress, For Review, Complete), you approve the plan, and the cards are
+worked while you watch. Start one from a chat's Start project card or with **+ New Project**
+on the Projects screen. Members cannot start or steer projects in V1. A project runs either on
+your **dev team of models** (tiers plus an orchestrator) or on a **team of your bots**.
+
+## What is a Bot Board?
+
+A project in Bot Board mode needs no workspace: no Docker, no git repo. Your bots plan the goal
+into cards and each card produces a written **deliverable** you can read, copy, accept and
+export (Markdown or JSON). A Git Workspace (the sandbox) or a Device Folder can also be worked
+by bots, for code.
+
+## How do bots work together on a project?
+
+- **Planning Bot** breaks the goal into cards: title, description, done-when line,
+  dependencies, specialty tags and a suggested bot. Re-plan adds or revises cards without
+  touching started work. Every planned card waits for your approval before it runs.
+- **Project Lead Bot** acts only when you ask it ("Ask Lead" on the board). It can read the
+  board, assign cards to bots, add or split cards (which wait for your approval) and ask you a
+  question. It never skips your approval or a review.
+- **Worker Bots** work the cards with their own API brain and persona. Leave the roster empty
+  to let every eligible bot take cards. A bot on a harness brain can't work cards yet.
+- **Subagents**: a worker may hand a sub-task to a helper (`subagent`, one level deep, inside
+  the card's limits). The board shows how many are working; the card detail lists them.
+- Work is reviewed by a bot on a **different model** than the one that did it. When there is
+  none, the card waits for you to accept it.
+
+## How does a card find the right bot?
+
+Each bot has owner-set **Description**, **Specialties** (tags like `research`, `writing`,
+`coding`, `testing`) and **Project role** (Worker, Lead, Planner, Reviewer) under Bots >
+the bot > Projects. The Hub first keeps only bots that can work the card right now, then scores
+them on specialty and tag overlap, fit, the planner's suggestion and earlier failures, with
+current load as the tie-break. You can always assign or pin a bot yourself from the card. Only
+you can change a bot's specialties and role; a bot can't rewrite them.
+
+## What can I do with a card?
+
+Open it to see the deliverable, the diff, the subagents and the planner, lead, reviewer and
+your own notes. Drag a card between Blocked and Ready (or use Park / Unpark) to hold it back
+or release it. Accept a For Review card, edit or delete a card that has never started, and
+assign or pin its bot.
 
 ## A bot cannot see my device. Why?
 

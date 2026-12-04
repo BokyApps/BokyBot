@@ -45,6 +45,7 @@ import type {
   RuntimeLogin,
   SecretQuarantine,
   SecretRequest,
+  ToolResultStatus,
   TraceStep,
   VaultItem,
 } from "@bokybot/protocol";
@@ -387,6 +388,9 @@ class Draft {
       case "card.note":
         this.putCardNote(e.data.note);
         break;
+      case "card.deleted":
+        this.removeCard(e.data.cardId);
+        break;
       case "hub.settings.changed":
         this.s.hubSettings = e.data.settings;
         break;
@@ -640,6 +644,20 @@ class Draft {
     this.changed = true;
     this.s.cards = this.#w(this.s.cards);
     (this.s.cards as Record<string, Card>)[c.id] = c;
+  }
+
+  /** A deleted card goes with its notes, so no ghost card or orphan note stays on the board. */
+  removeCard(cardId: string): void {
+    this.changed = true;
+    if (own(this.s.cards, cardId)) {
+      this.s.cards = this.#w(this.s.cards);
+      delete (this.s.cards as Record<string, Card>)[cardId];
+    }
+    for (const note of Object.values(this.s.cardNotes)) {
+      if (note.cardId !== cardId) continue;
+      this.s.cardNotes = this.#w(this.s.cardNotes);
+      delete (this.s.cardNotes as Record<string, CardNote>)[note.id];
+    }
   }
 
   putProjectUpdate(projectId: string, note: ProjectUpdateNote): void {
@@ -989,6 +1007,101 @@ export function selectProjectNotes(
   return notesByProject(state.cardNotes).get(projectId) ?? NO_CARD_NOTES;
 }
 
+const notesByCard = memoByRef((rec: HubState["cardNotes"]) => {
+  const byCard = new Map<string, CardNote[]>();
+  for (const n of Object.values(rec)) {
+    const list = byCard.get(n.cardId);
+    if (list) list.push(n);
+    else byCard.set(n.cardId, [n]);
+  }
+  for (const list of byCard.values()) {
+    list.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+  }
+  return byCard;
+});
+
+/** One card's notes (live `card.note` events and hydrated `card.notes` pages), oldest first. */
+export function selectCardNotes(
+  state: HubState,
+  cardId: string,
+): readonly CardNote[] {
+  return notesByCard(state.cardNotes).get(cardId) ?? NO_CARD_NOTES;
+}
+
+/** The trace tool a card run uses to hand a sub-task to a helper (depth 1). */
+export const SUBAGENT_TOOL = "subagent";
+
+/** One `subagent` call in a run's trace, paired with its result once it arrives. */
+export interface SubagentActivity {
+  readonly callId: string;
+  /** The `label` the run gave it, else undefined. Model text: render as text. */
+  readonly label: string | undefined;
+  /** The task it handed over. Model text: render as text. */
+  readonly task: string;
+  /** `running` until its result step arrives, then the result's status. */
+  readonly status: "running" | ToolResultStatus;
+  /** The result's output, when there is one. Untrusted text: render as text. */
+  readonly output: string | undefined;
+  readonly startedAt: number;
+  readonly endedAt: number | undefined;
+}
+
+export const NO_SUBAGENTS: readonly SubagentActivity[] = Object.freeze([]);
+
+function argText(
+  args: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const v = args[key];
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+const subagentsOf = memoByRef(
+  (steps: readonly TraceStep[]): readonly SubagentActivity[] => {
+    const results = new Map<string, TraceStep & { kind: "tool_result" }>();
+    for (const step of steps) {
+      if (step.kind === "tool_result") results.set(step.callId, step);
+    }
+    const out: SubagentActivity[] = [];
+    for (const step of steps) {
+      if (step.kind !== "tool_call" || step.tool !== SUBAGENT_TOOL) continue;
+      const result = results.get(step.callId);
+      out.push({
+        callId: step.callId,
+        label: argText(step.args, "label"),
+        task: argText(step.args, "task") ?? "",
+        status: result ? result.status : "running",
+        output: result?.output,
+        startedAt: step.startedAt,
+        endedAt: result?.endedAt ?? result?.startedAt,
+      });
+    }
+    return out.length === 0 ? NO_SUBAGENTS : out;
+  },
+);
+
+/**
+ * The subagents a card's run started, in call order, derived from its trace steps (no extra
+ * protocol event carries them). Empty when the card has no run or its trace isn't loaded.
+ */
+export function selectRunSubagents(
+  state: HubState,
+  runId: string | null | undefined,
+): readonly SubagentActivity[] {
+  if (!runId) return NO_SUBAGENTS;
+  const steps = own(state.steps, runId);
+  return steps ? subagentsOf(steps) : NO_SUBAGENTS;
+}
+
+/** How many of a run's subagents are still working. */
+export function countRunningSubagents(
+  subagents: readonly SubagentActivity[],
+): number {
+  let n = 0;
+  for (const s of subagents) if (s.status === "running") n++;
+  return n;
+}
+
 const approvalsOldestFirst = memoByRef((rec: HubState["approvals"]) =>
   Object.values(rec).sort(
     (a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1),
@@ -1330,6 +1443,18 @@ export interface HubStore {
    * values `vault.reveal` returns never reach the store.
    */
   setVaultItems(items: readonly VaultItem[]): void;
+  /**
+   * Puts cards as an RPC answered them (`card.get`'s full card, a mutation's result), so the
+   * board and detail show them before the matching `card.updated` event arrives.
+   */
+  putCards(cards: readonly Card[]): void;
+  /**
+   * Hydrates persisted notes from `card.notes`, deduplicated by note id (a live `card.note`
+   * event and a page can carry the same note). Selectors sort them by time.
+   */
+  putCardNotes(notes: readonly CardNote[]): void;
+  /** Drops cards (and their notes) `card.delete` answered for, as `card.deleted` would. */
+  removeCards(cardIds: readonly string[]): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
@@ -1358,6 +1483,31 @@ export function createStore(initial: HubState = initialState): HubStore {
       const vaultItems: Record<string, VaultItem> = {};
       for (const item of items) vaultItems[item.id] = item;
       set({ ...state, vaultItems });
+    },
+    putCards(cards) {
+      if (cards.length === 0) return;
+      const draft = new Draft(state);
+      for (const c of cards) {
+        // An answer older than the card the stream already brought never replaces it.
+        const prev = own(state.cards, c.id);
+        if (prev && prev.updatedAt > c.updatedAt) continue;
+        draft.putCard(c);
+      }
+      set(draft.finish(state));
+    },
+    putCardNotes(notes) {
+      const fresh = notes.filter((n) => own(state.cardNotes, n.id) !== n);
+      if (fresh.length === 0) return;
+      const draft = new Draft(state);
+      for (const n of fresh) draft.putCardNote(n);
+      set(draft.finish(state));
+    },
+    removeCards(cardIds) {
+      const gone = cardIds.filter((id) => own(state.cards, id) !== undefined);
+      if (gone.length === 0) return;
+      const draft = new Draft(state);
+      for (const id of gone) draft.removeCard(id);
+      set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
     reset: () => set(initialState),

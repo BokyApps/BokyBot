@@ -513,12 +513,23 @@ describe("Project Mode is client-role only (INV-03) and never a bot tool (INV-08
         "project.resume",
         "project.stop",
         "project.export",
+        "project.exportBoard",
         "project.addCard",
         "project.setLimits",
         "project.setUpdates",
         "project.setTeam",
+        "project.setBotTeam",
         "project.setArtifactRoots",
+        "project.replan",
+        "project.leadAct",
+        "card.get",
+        "card.notes",
         "card.setTier",
+        "card.assignBot",
+        "card.move",
+        "card.accept",
+        "card.update",
+        "card.delete",
         "card.answer",
         "devTeam.get",
         "devTeam.set",
@@ -683,4 +694,131 @@ test("quiet hours are optional, may cross midnight, and refuse an empty or malfo
   ]) {
     expect(parse(bad)).toBe(false);
   }
+});
+
+describe("Bot-Collaborative Kanban protocol shapes", () => {
+  test("board-mode Project parses without DevTeam and with ProjectBotTeam", () => {
+    const botA = newId("bot");
+    const botB = newId("bot");
+    const { team: _team, ...withoutTeam } = f.project;
+    const boardProject = {
+      ...withoutTeam,
+      workspace: { kind: "board" as const },
+      mode: "bots" as const,
+      botTeam: {
+        plannerBotId: botA,
+        leadBotId: botB,
+        workerBotIds: [botA, botB],
+      },
+    };
+    const parsed = Project.parse(boardProject);
+    expect(parsed.mode).toBe("bots");
+    expect(parsed.team).toBeUndefined();
+    expect(parsed.workspace.kind).toBe("board");
+    expect(parsed.botTeam?.workerBotIds).toEqual([botA, botB]);
+  });
+
+  test("Card supports bot assignments, parked flag, lean preview, full output, and board review", () => {
+    const botA = newId("bot");
+    const botB = newId("bot");
+    const digest = "a".repeat(64);
+    const fullCard = Card.parse({
+      ...f.card,
+      assigneeBotId: botA,
+      pinnedBotId: botA,
+      preferredBotId: botA,
+      authorBotId: botA,
+      reviewerBotId: botB,
+      parked: true,
+      outputPreview: "Short summary of deliverable",
+      output: "# Deliverable\n\nComplete markdown body.\n",
+      outputDigest: digest,
+      boardReview: {
+        digest,
+        doneWhen: "Meets doneWhen criteria",
+      },
+    });
+    expect(fullCard.parked).toBe(true);
+    expect(fullCard.outputDigest).toBe(digest);
+    expect(fullCard.boardReview?.digest).toBe(digest);
+
+    // Smuggled control chars in output (NUL / ESC / bidi) are rejected while newlines are allowed
+    expect(
+      Card.safeParse({
+        ...f.card,
+        output: "Line 1\nLine 2\twith tab",
+      }).success,
+    ).toBe(true);
+    expect(
+      Card.safeParse({
+        ...f.card,
+        output: "bad\u0000nul",
+      }).success,
+    ).toBe(false);
+    expect(
+      Card.safeParse({
+        ...f.card,
+        output: "bad\u202ebidi",
+      }).success,
+    ).toBe(false);
+  });
+
+  test("card.deleted event and new RPC schemas validate correctly", () => {
+    const ev = Event.parse({
+      seq: 2,
+      ts: f.project.createdAt,
+      type: "card.deleted",
+      data: {
+        projectId: f.project.id,
+        cardId: f.card.id,
+        userId: f.project.userId,
+      },
+    });
+    expect(ev.type).toBe("card.deleted");
+
+    // card.move only accepts blocked | ready
+    expect(
+      ClientToHub["card.move"].params.safeParse({
+        cardId: f.card.id,
+        column: "ready",
+      }).success,
+    ).toBe(true);
+    expect(
+      ClientToHub["card.move"].params.safeParse({
+        cardId: f.card.id,
+        column: "complete",
+      }).success,
+    ).toBe(false);
+
+    // card.accept accepts optional notes
+    expect(
+      ClientToHub["card.accept"].params.safeParse({
+        cardId: f.card.id,
+        notes: "Looks good",
+      }).success,
+    ).toBe(true);
+
+    // project.leadAct validates instruction & returns async runId
+    expect(
+      ClientToHub["project.leadAct"].params.safeParse({
+        projectId: f.project.id,
+        instruction: "Review blocked cards and assign owners",
+      }).success,
+    ).toBe(true);
+    expect(
+      ClientToHub["project.leadAct"].result.safeParse({
+        runId: newId("run"),
+      }).success,
+    ).toBe(true);
+
+    // CardNote allows planner and lead authors with optional botId
+    expect(
+      CardNote.parse({
+        ...f.cardNote,
+        author: "lead",
+        botId: newId("bot"),
+        text: "Assigned to researcher bot.",
+      }).author,
+    ).toBe("lead");
+  });
 });

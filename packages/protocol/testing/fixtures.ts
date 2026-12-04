@@ -16,6 +16,7 @@ import type {
   Device,
   DeviceId,
   DeviceInfo,
+  DevTeam,
   Event,
   HubSettings,
   McpConnectorView,
@@ -508,7 +509,7 @@ export const quarantine: SecretQuarantine = {
 const { finishedAt: _, ...runningRun } = run;
 
 /** Project Mode (P-11): two models across the worker tiers, a cheap orchestrator. */
-export const devTeam: Project["team"] = {
+export const devTeam: DevTeam = {
   tiers: {
     high: { providerId: ids.provider, model: "claude-opus" },
     medium: { providerId: ids.provider, model: "glm-5.3" },
@@ -891,5 +892,15 @@ export const events: Event[] = [
     ts: T0 + 107_000,
     type: "desktop.help",
     data: { help: desktopHelp },
+  },
+  {
+    seq: 40,
+    ts: T0 + 108_000,
+    type: "card.deleted",
+    data: {
+      projectId: ids.project,
+      cardId: ids.card2,
+      userId: ids.owner,
+    },
   },
 ];

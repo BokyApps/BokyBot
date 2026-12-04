@@ -176,7 +176,18 @@ export function sameModel(
 }
 
 /** What the project screen knows about one project. `goal` is model text: text, never markup. */
-export type ProjectTeam = Pick<Project, "id" | "goal" | "team">;
+/**
+ * A dev-team project's id, goal and team. `Project.team` is optional on the wire (a `"bots"`
+ * mode project has a Bot Team instead), so the team panel only takes a project that has one.
+ */
+export type ProjectTeam = Pick<Project, "id" | "goal"> & { team: DevTeam };
+
+/** Narrows a project to one with a `DevTeam` (absent on a `"bots"` mode Bot Board). */
+export function withDevTeam(project: Project): ProjectTeam | undefined {
+  return project.team === undefined
+    ? undefined
+    : { id: project.id, goal: project.goal, team: project.team };
+}
 
 /**
  * "OpenRouter · claude-opus": a model only means something on the provider it came from, so a

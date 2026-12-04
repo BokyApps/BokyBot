@@ -15,17 +15,61 @@
  * The diff is the contract's own field (P-11's `Card.diff`, H-72/H-75). The done-when
  * result is H-75's, which the contract does not carry yet: until it does it rides beside
  * `Card` here, and the board passes none.
+ *
+ * Bot-collaborative Kanban: given `actions`, opening the detail reads the full card
+ * (`card.get`: the `output` and `diff` the board leaves out) and its persisted notes
+ * (`card.notes`). It shows the deliverable (plain text, with a copy button and its digest and
+ * review state), the run's subagents (from its trace), the planner/lead/orchestrator/reviewer/
+ * owner notes, and the owner's controls: assign or pin a bot, park or unpark, accept a
+ * deliverable, edit and delete a never-started card. Each is offered only when the Hub would
+ * take it; the Hub decides for real.
  */
-import type { Card, Device, Run } from "@bokybot/protocol";
+import type { HubClient, SubagentActivity } from "@bokybot/client";
+import {
+  type Bot,
+  type BotId,
+  CARD_ANSWER_MAX,
+  CARD_TEXT_MAX,
+  type Card,
+  type CardNote,
+  CardTag,
+  type Device,
+  LIMITS,
+  type Run,
+} from "@bokybot/protocol";
 import type { ReactNode } from "react";
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   formatUsage,
   TraceStepList,
   type TraceView,
 } from "../chat/TracePanel.tsx";
 import { visible } from "../shared/text.ts";
-import { COLUMN_LABEL } from "./projects.ts";
+import {
+  botById,
+  canAccept,
+  canAssign,
+  canDelete,
+  canEdit,
+  canMove,
+  clip,
+  eligibleBots,
+  NOTE_AUTHOR_LABEL,
+  notesNewestFirst,
+} from "./bot-board.ts";
+import { COLUMN_LABEL, CONTROL_FAILED } from "./projects.ts";
+
+/** The calls the detail's owner controls make (the real `HubClient` in the app). */
+export type CardDetailActions = Pick<
+  HubClient,
+  | "cardGet"
+  | "cardNotes"
+  | "cardAssignBot"
+  | "cardMove"
+  | "cardAccept"
+  | "cardUpdate"
+  | "cardDelete"
+>;
 
 /** H-75's recorded result of the card's review against its done-when line. */
 export interface DoneWhenResult {
@@ -90,9 +134,29 @@ export interface CardDetailProps {
   trace?: TraceView | undefined;
   devices: readonly Device[];
   onClose: () => void;
+  /** The owner's bots, for names and the assign control. */
+  bots?: readonly Bot[] | undefined;
+  /** The project's cards, so Delete is refused for a card others depend on. */
+  cards?: readonly Card[] | undefined;
+  /** This card's notes from the store (live `card.note` events and hydrated pages). */
+  notes?: readonly CardNote[] | undefined;
+  /** This card's run's subagents, derived from its trace. */
+  subagents?: readonly SubagentActivity[] | undefined;
+  /** The owner's controls and hydration. Absent: a read-only detail. */
+  actions?: CardDetailActions | undefined;
 }
 
-export function CardDetail({ card, trace, devices, onClose }: CardDetailProps) {
+export function CardDetail({
+  card: given,
+  trace,
+  devices,
+  onClose,
+  bots = [],
+  cards = [],
+  notes = [],
+  subagents = [],
+  actions,
+}: CardDetailProps) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<Element | null>(null);
@@ -125,6 +189,42 @@ export function CardDetail({ card, trace, devices, onClose }: CardDetailProps) {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, []);
+
+  // `card.get`'s full card (with `output` and `diff`), kept while it is as new as the board's.
+  const [full, setFull] = useState<Card | undefined>(undefined);
+  const [fetchedNotes, setFetchedNotes] = useState<readonly CardNote[]>([]);
+  const actionsRef = useRef(actions);
+  useEffect(() => {
+    actionsRef.current = actions;
+  }, [actions]);
+  useEffect(() => {
+    const a = actionsRef.current;
+    if (!a) return;
+    void given.updatedAt;
+    let live = true;
+    a.cardGet(given.id).then(
+      (r) => {
+        if (live) setFull(r.card);
+      },
+      () => undefined,
+    );
+    a.cardNotes({ projectId: given.projectId, cardId: given.id }).then(
+      (r) => {
+        if (live) setFetchedNotes(r.notes);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [given.id, given.projectId, given.updatedAt]);
+  const card: CardDetailView =
+    full !== undefined &&
+    full.id === given.id &&
+    full.updatedAt >= given.updatedAt
+      ? { ...given, ...full }
+      : given;
+  const allNotes = mergeNotes(notes, fetchedNotes, card.id);
 
   const result = doneWhenResultText(card.doneWhenResult);
   const tokens = formatUsage(trace?.run);
@@ -165,6 +265,26 @@ export function CardDetail({ card, trace, devices, onClose }: CardDetailProps) {
 
         <div className="flex-1 overflow-y-auto p-4">
           <div className="flex flex-col gap-5">
+            <BotLine card={card} bots={bots} />
+
+            {actions ? (
+              <OwnerControls
+                card={card}
+                cards={cards}
+                bots={bots}
+                run={trace?.run}
+                actions={actions}
+                onDeleted={onClose}
+              />
+            ) : null}
+
+            {card.output !== undefined ||
+            (card.outputPreview !== undefined && card.outputPreview !== "") ? (
+              <Section title="Deliverable">
+                <DeliverableView card={card} />
+              </Section>
+            ) : null}
+
             <Section title="Done when">
               <p className="break-words text-sm text-fg" dir="auto">
                 {visible(card.doneWhen)}
@@ -210,6 +330,18 @@ export function CardDetail({ card, trace, devices, onClose }: CardDetailProps) {
                 </p>
               )}
             </Section>
+
+            {subagents.length > 0 ? (
+              <Section title="Subagents">
+                <SubagentList subagents={subagents} />
+              </Section>
+            ) : null}
+
+            {allNotes.length > 0 ? (
+              <Section title="Activity">
+                <NoteList notes={allNotes} bots={bots} />
+              </Section>
+            ) : null}
 
             <Section title="Run">
               {trace !== undefined ? (
@@ -287,5 +419,523 @@ function DiffView({ diff }: { diff: string }) {
         </span>
       ))}
     </pre>
+  );
+}
+
+// ── Bot-collaborative Kanban pieces ─────────────────────────────────────────────
+
+const ctrl =
+  "min-h-11 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
+const btn =
+  "min-h-11 rounded-card border border-border px-3 py-2 text-sm text-fg disabled:opacity-60";
+const btnPrimary =
+  "min-h-11 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-60";
+const btnDanger =
+  "min-h-11 rounded-card border border-border px-3 py-2 text-sm text-danger disabled:opacity-60";
+const pill = "rounded-card bg-surface-2 px-2 py-0.5 text-xs";
+
+/** One card's notes from the store and a fetched page, by id, newest first. */
+export function mergeNotes(
+  live: readonly CardNote[],
+  fetched: readonly CardNote[],
+  cardId: string,
+): CardNote[] {
+  const byId = new Map<string, CardNote>();
+  for (const n of [...fetched, ...live]) {
+    if (n.cardId === cardId) byId.set(n.id, n);
+  }
+  return notesNewestFirst([...byId.values()]);
+}
+
+/** Tags as typed ("research, writing"), kept only when each is a valid slug. */
+export function parseTags(text: string): string[] | undefined {
+  const tags = text
+    .split(",")
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t !== "");
+  if (tags.length > 16) return undefined;
+  for (const t of tags) if (!CardTag.safeParse(t).success) return undefined;
+  return [...new Set(tags)];
+}
+
+/** Who works the card, who pinned it, who suggested it and who reviews it. */
+function BotLine({ card, bots }: { card: Card; bots: readonly Bot[] }) {
+  const named = (id: BotId | undefined) =>
+    id === undefined ? undefined : (botById(bots, id)?.name ?? "A bot");
+  const rows: [string, string | undefined][] = [
+    ["Worker", named(card.assigneeBotId)],
+    ["Pinned", named(card.pinnedBotId)],
+    ["Suggested", named(card.preferredBotId)],
+    ["Author", named(card.authorBotId)],
+    ["Reviewer", named(card.reviewerBotId)],
+  ];
+  const shown = rows.filter((r): r is [string, string] => r[1] !== undefined);
+  return (
+    <div className="flex flex-wrap gap-2 text-xs">
+      {shown.length === 0 ? (
+        <span className={pill}>Unassigned</span>
+      ) : (
+        shown.map(([label, name]) => (
+          <span key={label} className={pill}>
+            {label}: {name}
+          </span>
+        ))
+      )}
+      {card.parked === true ? <span className={pill}>Parked</span> : null}
+      {card.held === true ? (
+        <span className={pill}>Waiting for plan approval</span>
+      ) : null}
+      {card.tags.map((tag) => (
+        <span key={tag} className="rounded-card border border-border px-1.5">
+          {tag}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** The deliverable as plain text, with its digest and review state and a copy button. */
+function DeliverableView({ card }: { card: Card }) {
+  const [copied, setCopied] = useState<string | undefined>(undefined);
+  const text = card.output ?? card.outputPreview ?? "";
+  const reviewed =
+    card.boardReview !== undefined &&
+    card.outputDigest !== undefined &&
+    card.boardReview.digest === card.outputDigest;
+  const staleReview = card.boardReview !== undefined && !reviewed;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        {card.outputDigest !== undefined ? (
+          <span className={pill} title={card.outputDigest}>
+            SHA-256 {card.outputDigest.slice(0, 12)}
+          </span>
+        ) : null}
+        {reviewed ? (
+          <span className={pill}>Reviewed: matches this deliverable</span>
+        ) : staleReview ? (
+          <span className={`${pill} text-danger`}>
+            Review was for an earlier deliverable
+          </span>
+        ) : (
+          <span className={pill}>Not reviewed yet</span>
+        )}
+        {card.output === undefined ? (
+          <span className={pill}>Preview only</span>
+        ) : null}
+        <button
+          type="button"
+          className="min-h-9 rounded-card border border-border px-2 text-xs"
+          onClick={() => {
+            navigator.clipboard.writeText(text).then(
+              () => setCopied("Copied."),
+              () => setCopied("Couldn't copy."),
+            );
+          }}
+        >
+          Copy
+        </button>
+        {copied ? <span className="text-muted">{copied}</span> : null}
+      </div>
+      <section aria-label="Deliverable">
+        <pre
+          className="max-h-96 max-w-full overflow-auto whitespace-pre-wrap break-words rounded-card bg-surface p-2 font-mono text-xs"
+          dir="auto"
+        >
+          {text.split("\n").map((line, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: lines have no identity beyond position
+            <span key={i} className="block">
+              {line === "" ? " " : visibleKeepingTabs(line)}
+            </span>
+          ))}
+        </pre>
+      </section>
+    </div>
+  );
+}
+
+const SUBAGENT_STATUS: Readonly<Record<SubagentActivity["status"], string>> = {
+  running: "working",
+  ok: "done",
+  error: "failed",
+  cancelled: "cancelled",
+  timeout: "timed out",
+  denied: "denied",
+};
+
+function SubagentList({
+  subagents,
+}: {
+  subagents: readonly SubagentActivity[];
+}) {
+  return (
+    <ul className="flex flex-col gap-2">
+      {subagents.map((s) => (
+        <li
+          key={s.callId}
+          className="flex min-w-0 flex-col gap-1 rounded-card border border-border p-2 text-sm"
+        >
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 wrap-anywhere font-medium" dir="auto">
+              {visible(clip(s.label ?? s.task, 120))}
+            </span>
+            <span className={pill}>{SUBAGENT_STATUS[s.status]}</span>
+          </span>
+          {s.label !== undefined && s.task !== "" ? (
+            <span
+              className="min-w-0 wrap-anywhere text-xs text-muted"
+              dir="auto"
+            >
+              {visible(clip(s.task, 240))}
+            </span>
+          ) : null}
+          {s.output !== undefined && s.output !== "" ? (
+            <span className="min-w-0 wrap-anywhere text-xs" dir="auto">
+              {visible(clip(s.output.replace(/\s+/g, " "), 240))}
+            </span>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function NoteList({
+  notes,
+  bots,
+}: {
+  notes: readonly CardNote[];
+  bots: readonly Bot[];
+}) {
+  return (
+    <ul className="flex flex-col gap-2">
+      {notes.map((note) => {
+        const bot =
+          note.botId !== undefined ? botById(bots, note.botId) : undefined;
+        return (
+          <li key={note.id} className="flex min-w-0 flex-col gap-0.5 text-sm">
+            <span className="flex flex-wrap items-center gap-2 text-xs text-muted">
+              <span className={pill}>{NOTE_AUTHOR_LABEL[note.author]}</span>
+              {note.botId !== undefined ? (
+                <span>{bot?.name ?? "A bot"}</span>
+              ) : null}
+              <time dateTime={new Date(note.createdAt).toISOString()}>
+                {new Date(note.createdAt).toLocaleString()}
+              </time>
+            </span>
+            <span className="min-w-0 wrap-anywhere" dir="auto">
+              {visible(note.text)}
+            </span>
+            {note.reason !== "" ? (
+              <span
+                className="min-w-0 wrap-anywhere text-xs text-muted"
+                dir="auto"
+              >
+                Because: {visible(note.reason)}
+              </span>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** The owner's controls, each offered only when the Hub would take it. */
+function OwnerControls({
+  card,
+  cards,
+  bots,
+  run,
+  actions,
+  onDeleted,
+}: {
+  card: Card;
+  cards: readonly Card[];
+  bots: readonly Bot[];
+  run: Run | undefined;
+  actions: CardDetailActions;
+  onDeleted: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
+  const [assignTo, setAssignTo] = useState<string>(card.pinnedBotId ?? "");
+  const [pin, setPin] = useState(true);
+  const [acceptNotes, setAcceptNotes] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [title, setTitle] = useState(card.title);
+  const [description, setDescription] = useState(card.description);
+  const [doneWhen, setDoneWhen] = useState(card.doneWhen);
+  const [tags, setTags] = useState(card.tags.join(", "));
+
+  const act = async (call: () => Promise<unknown>, after?: () => void) => {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await call();
+      after?.();
+    } catch {
+      setError(CONTROL_FAILED);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const assignable = canAssign(card, run);
+  const park = canMove(card, "blocked", run);
+  const unpark = canMove(card, "ready", run);
+  const accept = canAccept(card, run);
+  const editable = canEdit(card, run);
+  const deletable = canDelete(card, cards, run);
+  const workers = eligibleBots(bots);
+  const parsedTags = parseTags(tags);
+
+  if (!assignable && !park && !unpark && !accept && !editable && !deletable) {
+    return null;
+  }
+
+  const saveEdit = () => {
+    if (parsedTags === undefined) return;
+    const t = title.replace(/\s+/g, " ").trim();
+    const w = doneWhen.replace(/\s+/g, " ").trim();
+    const sameTags =
+      parsedTags.length === card.tags.length &&
+      parsedTags.every((x, i) => x === card.tags[i]);
+    void act(
+      () =>
+        actions.cardUpdate({
+          cardId: card.id,
+          ...(t !== card.title && t !== "" ? { title: t } : {}),
+          ...(description !== card.description ? { description } : {}),
+          ...(w !== card.doneWhen && w !== "" ? { doneWhen: w } : {}),
+          ...(sameTags ? {} : { tags: parsedTags }),
+        }),
+      () => setEditing(false),
+    );
+  };
+
+  return (
+    <Section title="Your controls">
+      <div className="flex flex-col gap-3 rounded-card border border-border bg-surface p-3">
+        {assignable ? (
+          <div className="flex flex-col gap-2">
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Worker Bot</span>
+              <select
+                className={ctrl}
+                value={assignTo}
+                disabled={busy}
+                onChange={(e) => setAssignTo(e.target.value)}
+              >
+                <option value="">Auto-match best bot</option>
+                {workers.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {assignTo !== "" ? (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={pin}
+                  disabled={busy}
+                  onChange={(e) => setPin(e.target.checked)}
+                />
+                Pin: keep this bot on the card
+              </label>
+            ) : null}
+            <button
+              type="button"
+              className={`${btn} self-start`}
+              disabled={busy}
+              onClick={() =>
+                void act(() =>
+                  actions.cardAssignBot(
+                    assignTo === ""
+                      ? { cardId: card.id, botId: null }
+                      : { cardId: card.id, botId: assignTo as BotId, pin },
+                  ),
+                )
+              }
+            >
+              {assignTo === "" ? "Auto-match" : "Assign"}
+            </button>
+          </div>
+        ) : null}
+
+        {park || unpark ? (
+          <button
+            type="button"
+            className={`${btn} self-start`}
+            disabled={busy}
+            onClick={() =>
+              void act(() =>
+                actions.cardMove(card.id, park ? "blocked" : "ready"),
+              )
+            }
+          >
+            {park ? "Park in Blocked" : "Unpark to Ready"}
+          </button>
+        ) : null}
+
+        {accept ? (
+          <div className="flex flex-col gap-2">
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Notes (optional)</span>
+              <input
+                className={ctrl}
+                value={acceptNotes}
+                maxLength={CARD_ANSWER_MAX}
+                disabled={busy}
+                onChange={(e) => setAcceptNotes(e.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className={`${btnPrimary} self-start`}
+              disabled={busy}
+              onClick={() => {
+                const n = acceptNotes.replace(/\s+/g, " ").trim();
+                void act(() =>
+                  actions.cardAccept(card.id, n === "" ? undefined : n),
+                );
+              }}
+            >
+              Accept deliverable
+            </button>
+          </div>
+        ) : null}
+
+        {editable && !editing ? (
+          <button
+            type="button"
+            className={`${btn} self-start`}
+            disabled={busy}
+            onClick={() => {
+              setTitle(card.title);
+              setDescription(card.description);
+              setDoneWhen(card.doneWhen);
+              setTags(card.tags.join(", "));
+              setEditing(true);
+            }}
+          >
+            Edit card
+          </button>
+        ) : null}
+        {editable && editing ? (
+          <form
+            className="flex flex-col gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveEdit();
+            }}
+          >
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Title</span>
+              <input
+                className={ctrl}
+                value={title}
+                maxLength={LIMITS.name}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Description</span>
+              <textarea
+                className={`${ctrl} min-h-20`}
+                value={description}
+                maxLength={CARD_TEXT_MAX}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Done when</span>
+              <input
+                className={ctrl}
+                value={doneWhen}
+                maxLength={CARD_TEXT_MAX}
+                onChange={(e) => setDoneWhen(e.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Tags (comma-separated)</span>
+              <input
+                className={ctrl}
+                value={tags}
+                onChange={(e) => setTags(e.target.value)}
+                aria-invalid={parsedTags === undefined}
+              />
+              {parsedTags === undefined ? (
+                <span className="text-xs text-danger">
+                  Tags are lowercase words or dashes, at most 16.
+                </span>
+              ) : null}
+            </label>
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                className={btnPrimary}
+                disabled={busy || parsedTags === undefined}
+              >
+                Save card
+              </button>
+              <button
+                type="button"
+                className={btn}
+                disabled={busy}
+                onClick={() => setEditing(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : null}
+
+        {deletable ? (
+          confirmDelete ? (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span>Delete this card for good?</span>
+              <button
+                type="button"
+                className={btnDanger}
+                disabled={busy}
+                onClick={() =>
+                  void act(() => actions.cardDelete(card.id), onDeleted)
+                }
+              >
+                Delete
+              </button>
+              <button
+                type="button"
+                className={btn}
+                disabled={busy}
+                onClick={() => setConfirmDelete(false)}
+              >
+                Keep it
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={`${btnDanger} self-start`}
+              disabled={busy}
+              onClick={() => setConfirmDelete(true)}
+            >
+              Delete card
+            </button>
+          )
+        ) : null}
+
+        {error ? (
+          <p role="alert" className="text-sm text-danger">
+            {error}
+          </p>
+        ) : null}
+      </div>
+    </Section>
   );
 }

@@ -1200,6 +1200,28 @@ const NO_TARGET: Record<string, string> = {
   "lesson.list": "owner only; swept in tests/security/projects.test (H-90)",
   "lesson.add": "owner only; swept in tests/security/projects.test (H-90)",
   "lesson.close": "owner only; swept in tests/security/projects.test (H-90)",
+  "project.exportBoard":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "project.setBotTeam":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "project.replan":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "project.leadAct":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.get":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.notes":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.assignBot":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.move":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.accept":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.update":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.delete":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
   // SV-02: the Secret Vault. Another user's handle is NotFound (reveal/update) or skipped
   // (delete/revoke), and absent from their list; reveal and update need a recent sign-in.
   // All of it is swept against the real service in tests/security/vault-items.test.

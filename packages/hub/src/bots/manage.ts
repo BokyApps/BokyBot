@@ -1220,6 +1220,9 @@ export function createBotManager(options: BotManagerOptions): {
                 ...(i === 0 ? { primary: true as const } : {}),
                 name: pick.preset.name,
                 avatar: pick.avatar,
+                description: pick.preset.description,
+                specialties: [...pick.preset.specialties],
+                projectRole: pick.preset.projectRole,
                 instructions: pick.preset.instructions,
                 ...("brain" in pick
                   ? { brain: pick.brain }
@@ -1295,6 +1298,13 @@ export function createBotManager(options: BotManagerOptions): {
               id: newId("bot") as BotId,
               name: p.name,
               avatar: p.avatar ?? "preset:default",
+              ...(p.description != null && p.description !== ""
+                ? { description: p.description }
+                : {}),
+              ...(p.specialties != null && p.specialties.length > 0
+                ? { specialties: [...new Set(p.specialties)] }
+                : {}),
+              ...(p.projectRole != null ? { projectRole: p.projectRole } : {}),
               instructions: p.instructions ?? "",
               ...(p.personality !== undefined
                 ? { personality: p.personality }

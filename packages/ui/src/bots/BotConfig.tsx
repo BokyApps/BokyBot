@@ -19,6 +19,7 @@ import type { HubClient } from "@bokybot/client";
 import {
   type Bot,
   type BotBrain,
+  type BotProjectRole,
   type BotSandbox,
   type CapabilitySelections,
   CONFINABLE_TOOLS,
@@ -57,6 +58,11 @@ import {
   wideningSandbox,
 } from "./BotAccess.tsx";
 import { BotAvatar } from "./BotAvatar.tsx";
+import {
+  BotProjectFields,
+  cleanDescription,
+  PROJECT_ROLE_LABEL,
+} from "./BotProjectFields.tsx";
 import { avatarParts, encode } from "./pixel-avatar.ts";
 
 const input =
@@ -73,6 +79,7 @@ const wraps = "min-w-0 wrap-anywhere";
 /** The sections, in the order the owner reads them. */
 export type BotSection =
   | "instructions"
+  | "projects"
   | "brain"
   | "email"
   | "security"
@@ -81,6 +88,7 @@ export type BotSection =
 
 const SECTIONS: readonly { id: BotSection; title: string }[] = [
   { id: "instructions", title: "Instructions and Personality" },
+  { id: "projects", title: "Projects: Description, Specialties and Role" },
   { id: "brain", title: "Brain" },
   { id: "email", title: "Email" },
   { id: "security", title: "Security" },
@@ -145,6 +153,12 @@ export interface BotPatch {
   instructions: string;
   /** OB-41: the bot's voice and tone; an empty string clears it. */
   personality: string;
+  /** Owner-managed one-line capability summary for project boards; "" clears it. */
+  description: string;
+  /** Owner-managed specialty slugs for card matching; [] clears them. */
+  specialties: string[];
+  /** Owner-managed default project role; "" is none. */
+  projectRole: BotProjectRole | "";
   /** The API model the brain runs, for the access question's wording (SB-08). */
   model?: ModelRef;
   /** DF-57: sent when chosen; a new bot always sends one (OB-89: no Hub default). */
@@ -244,6 +258,14 @@ export function BotConfig({
   const [instructions, setInstructions] = useState(bot?.instructions ?? "");
   // OB-41: the bot's voice and tone, saved with the rest of the form.
   const [personality, setPersonality] = useState(bot?.personality ?? "");
+  // Bot-collaborative Kanban: what the Planning Bot, Lead Bot and matcher read about this bot.
+  const [description, setDescription] = useState(bot?.description ?? "");
+  const [specialties, setSpecialties] = useState<string[]>(
+    () => bot?.specialties ?? [],
+  );
+  const [projectRole, setProjectRole] = useState<BotProjectRole | "">(
+    bot?.projectRole ?? "",
+  );
   // DF-57: the bot's brain, model and reasoning as one choice; null is none picked yet.
   const [brain, setBrainState] = useState<BotBrain | null>(() =>
     brainOfBot(bot),
@@ -350,6 +372,9 @@ export function BotConfig({
     ...(touched ? { avatar: `preset:${encode(parts)}` } : {}),
     instructions,
     personality,
+    description: cleanDescription(description),
+    specialties,
+    projectRole,
     ...(model ? { model } : {}),
     ...(!bot || brainTouched ? { brain } : {}),
     ...(backupTouched ? { backupBrain } : {}),
@@ -396,6 +421,13 @@ export function BotConfig({
           : text.length > 80
             ? `${text.slice(0, 80)}…`
             : text;
+      }
+      case "projects": {
+        const parts = [
+          projectRole === "" ? undefined : PROJECT_ROLE_LABEL[projectRole],
+          specialties.length > 0 ? specialties.join(", ") : undefined,
+        ].filter((p): p is string => p !== undefined);
+        return parts.length === 0 ? "No project hints yet." : parts.join(" · ");
       }
       case "brain":
         // OB-41: the failover choice reads beside the main one.
@@ -524,6 +556,17 @@ export function BotConfig({
                       />
                     </label>
                   </>
+                ) : null}
+                {id === "projects" ? (
+                  <BotProjectFields
+                    description={description}
+                    specialties={specialties}
+                    projectRole={projectRole}
+                    disabled={busy}
+                    onDescription={setDescription}
+                    onSpecialties={setSpecialties}
+                    onProjectRole={setProjectRole}
+                  />
                 ) : null}
                 {id === "brain" ? (
                   <>

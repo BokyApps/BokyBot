@@ -150,8 +150,10 @@ export function ProjectTeamPanel({
         projectId: project.id,
         team: next,
       });
-      setSaved(answered.team);
-      setDraft(teamSlots(answered.team));
+      // A Hub answer without a team (a Bot Board project) keeps what was sent.
+      const savedTeam = answered.team ?? next;
+      setSaved(savedTeam);
+      setDraft(teamSlots(savedTeam));
       editor.close();
       setMessage("Saved. This project's cards run on the models above.");
     } catch (e) {

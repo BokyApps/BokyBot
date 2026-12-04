@@ -624,6 +624,7 @@ export interface CardRunCheckpoint {
  * see the *dispatched* call.
  */
 export interface CardRunSpec {
+  allowSubagent?: boolean;
   /** Minted by the caller: the run's workspace folder is named after it (H-72). */
   runId: RunId;
   /** The card this run works: its calls and its approvals are bound to it (H-77). */

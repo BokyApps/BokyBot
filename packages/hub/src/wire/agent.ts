@@ -1,3 +1,4 @@
+import { createBoardRunners } from "../projects/board-runner.ts";
 /**
  * RF-12: the Hub's agent wiring, extracted verbatim from `assemble.ts`: routines (H-30),
  * Project Mode's board and its runners (H-60…H-89), the owner's settings tools (OB-52) and
@@ -13,6 +14,7 @@ import {
   ErrorCode,
   LIMITS,
   ManagedRuntimeId,
+  type ModelRef,
   RpcError,
   type RunId,
   type UserId,
@@ -202,6 +204,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
    * the project's one device, with one audit row (INV-20).
    */
   const workspaceExec = (project: ProjectRef): SandboxExec => {
+    if (project.kind === "board")
+      throw new Error("Board projects do not have a workspace");
     const options = {
       router: nodes.router,
       audit: storage.audit,
@@ -213,7 +217,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       : createRouterSandboxExec(options);
   };
   // H-60: Project Mode's board, the Hub owner's alone in V1 (Sarel 2026-10-13).
+  const modelLimits = new ModelLimits({ now });
+  const resolveOwnerBot = (bot: Bot) => providers.resolveModel(bot.userId, bot);
   const projects = createProjects({
+    modelLimits,
+    resolveOwnerBot,
+    leadLoop: () => agent,
     storage,
     stream,
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
@@ -578,7 +587,6 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   // moves a card (with H-76's scheduler, which starts the runs).
   // H-83: one limit tracker for the Hub, so a 429 in one project rests the model in every
   // project that shares it.
-  const modelLimits = new ModelLimits({ now });
 
   // H-88: one host-wide worker admission, shared by every project's scheduler.
   const admission = createWorkerAdmission({
@@ -592,6 +600,24 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     owner: BOOTSTRAP_USER_ID,
     admit: (active) => admission.admit(active),
     setup: (project) => {
+      const runModel = (runId: RunId) =>
+        storage.runs.get(project.userId, runId)?.model;
+      const resolveModel = (ref: ModelRef) =>
+        options.model ?? providers.resolveRef(project.userId, ref);
+      if (workspaceKind(project.workspace) === "board") {
+        if (project.mode !== "bots") return null;
+        return createBoardRunners(project, {
+          projects,
+          loop: agent,
+          bots: storage.bots,
+          tools: hubTools,
+          resolveOwnerBot,
+          resolveModel,
+          limits: modelLimits,
+          runModel,
+          now,
+        });
+      }
       // The project's workspace device (H-72). Without one its cards cannot run.
       const deviceId = project.workspace.deviceId;
       if (!deviceId) {
@@ -640,11 +666,20 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         projects,
         owner: BOOTSTRAP_USER_ID,
         ownerTeam: () => storage.devTeams.get(BOOTSTRAP_USER_ID),
-        resolveModel: (ref) =>
-          options.model ?? providers.resolveRef(BOOTSTRAP_USER_ID, ref),
+        resolveModel,
+        runModel,
+        resolveOwnerBot,
         loop: agent,
         exec,
         deviceId,
+        deviceReachable: () =>
+          nodes.registry
+            .list()
+            .some(
+              (node) =>
+                node.deviceId === deviceId &&
+                node.tools.has(kind === "device-folder" ? "shell" : "sandbox"),
+            ),
         bots: storage.bots,
         router: nodes.router,
         audit: storage.audit,

@@ -1,4 +1,20 @@
 export * from "./admission.ts";
+export {
+  boardHandoff,
+  boardTools,
+  createBoardRunners,
+  exportBoard,
+  HANDOFF_TOTAL_MAX,
+  projectReadCard,
+} from "./board-runner.ts";
+export {
+  type MatchOptions,
+  matchBot,
+  pickReviewerBot,
+  type ResolveBotModel,
+  type ResolveOwnerBot,
+  resolveApiBot,
+} from "./bot-matching.ts";
 export * from "./card-dispatch.ts";
 export * from "./card-run.ts";
 export * from "./card-runner.ts";
@@ -10,7 +26,10 @@ export {
   type DeviceFolderVerdict,
   resolveWorkspaceDevice,
   type WorkspaceDevice,
+  type WorkspaceKind,
+  workspaceKind,
 } from "./device-folder.ts";
+export { leadTools, startLeadAct } from "./lead.ts";
 export { PlannedCard } from "./planner.ts";
 export {
   createProjectProposals,

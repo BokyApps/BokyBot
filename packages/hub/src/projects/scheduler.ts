@@ -309,6 +309,12 @@ export class ProjectScheduler {
     this.#schedule();
   }
 
+  removeCard(id: string): void {
+    if (this.#running.has(id) || this.#starting.has(id))
+      throw new Error("Cannot remove a running card");
+    this.#cards.delete(id);
+  }
+
   /** A card changed column (H-60). Complete may close the project; Ready may start it. */
   setColumn(id: string, column: CardColumn): void {
     const card = this.#cards.get(id);

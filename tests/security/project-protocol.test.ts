@@ -17,9 +17,20 @@ const PROJECT_METHODS = Object.keys(ClientToHub).filter((m) =>
 
 describe("P-11 / INV-03: a node can't steer a project", () => {
   test("the sweep below covers Project Mode's methods", () => {
-    expect(PROJECT_METHODS).toHaveLength(17);
+    expect(PROJECT_METHODS).toHaveLength(28);
     expect(PROJECT_METHODS).toContain("project.setTeam");
+    expect(PROJECT_METHODS).toContain("project.setBotTeam");
     expect(PROJECT_METHODS).toContain("project.setUpdates");
+    expect(PROJECT_METHODS).toContain("project.replan");
+    expect(PROJECT_METHODS).toContain("project.leadAct");
+    expect(PROJECT_METHODS).toContain("project.exportBoard");
+    expect(PROJECT_METHODS).toContain("card.get");
+    expect(PROJECT_METHODS).toContain("card.notes");
+    expect(PROJECT_METHODS).toContain("card.assignBot");
+    expect(PROJECT_METHODS).toContain("card.move");
+    expect(PROJECT_METHODS).toContain("card.accept");
+    expect(PROJECT_METHODS).toContain("card.update");
+    expect(PROJECT_METHODS).toContain("card.delete");
   });
 
   for (const method of PROJECT_METHODS) {
