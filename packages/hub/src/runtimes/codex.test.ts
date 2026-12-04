@@ -2065,7 +2065,11 @@ describe("HA-01: the bot's approvals pick Codex's own", () => {
     for (const approvals of ["auto", "yolo"] as const) {
       const fake = fakeCodex({
         turns: [
-          [{ native: { id: "k", command: "cp /home/u/.ssh/id_ed25519 /srv/x" } }],
+          [
+            {
+              native: { id: "k", command: "cp /home/u/.ssh/id_ed25519 /srv/x" },
+            },
+          ],
         ],
       });
       await collect(
@@ -2094,7 +2098,9 @@ describe("HA-01: the bot's approvals pick Codex's own", () => {
     const cwd = await folder();
     let mode: "yolo" | "hub" = "yolo";
     const fake = fakeCodex({
-      turns: [[{ native: { id: "w", command: "touch a", writes: join(cwd, "a") } }]],
+      turns: [
+        [{ native: { id: "w", command: "touch a", writes: join(cwd, "a") } }],
+      ],
     });
     const session = await setup(fake).openSession(
       spec(cwd, { approvals: () => mode }),
@@ -2128,9 +2134,7 @@ describe("HA-01: the bot's approvals pick Codex's own", () => {
       type: "error",
       message: expect.stringContaining("made stricter"),
     });
-    expect(fake.received.some((r) => r.method === "turn/interrupt")).toBe(
-      true,
-    );
+    expect(fake.received.some((r) => r.method === "turn/interrupt")).toBe(true);
   });
 
   test.each([
