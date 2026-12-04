@@ -17,6 +17,12 @@ import type {
   Project,
   UserId,
 } from "@bokybot/protocol";
+import {
+  CARD_DIFF_MAX,
+  type Card,
+  type CardId,
+  type RunId,
+} from "@bokybot/protocol";
 import type {
   AgentLoop,
   Authorization,
@@ -27,6 +33,12 @@ import type { Logger } from "../log.ts";
 import type { ToolRouter } from "../nodes/router.ts";
 import type { AuditRepo } from "../storage/audit.ts";
 import type { BotsRepo } from "../storage/bots.ts";
+import type { HubTool } from "../tools/types.ts";
+import {
+  matchBot,
+  pickReviewerBot,
+  type ResolveOwnerBot,
+} from "./bot-matching.ts";
 import { createCardDispatch } from "./card-dispatch.ts";
 import type { CardRunRef } from "./card-run.ts";
 import { effectiveTeam, projectBot } from "./card-session.ts";
@@ -42,6 +54,10 @@ import {
 } from "./workspace.ts";
 
 export interface ProjectRunnersOptions {
+  tools?: readonly HubTool[];
+  resolveOwnerBot?: ResolveOwnerBot;
+  deviceReachable?: () => boolean;
+  runModel?: (runId: RunId) => ModelRef | undefined;
   /** The board (H-60). */
   projects: ProjectService;
   /** The Hub owner: the projects are theirs alone in V1. */
@@ -83,6 +99,7 @@ export function createProjectRunners(
   options: ProjectRunnersOptions,
 ): ProjectRunners | null {
   const { projects, logger } = options;
+  if (workspaceKind(project.workspace) === "board") return null;
   const userId = project.userId;
   const ref: ProjectRef = {
     id: project.id,
@@ -104,7 +121,20 @@ export function createProjectRunners(
     userId,
     options.now ? options.now() : Date.now(),
   );
+  const matchOptions = (card: Card) => ({
+    project: projects.repo.getProject(userId, project.id) ?? project,
+    card,
+    bots: options.bots.list(userId),
+    board: projects.repo.listCards(userId, project.id),
+    activeCards: new Set(
+      projects.repo.listCardRuns(userId, project.id).map((run) => run.cardId),
+    ),
+    resolve: options.resolveModel,
+    resolveOwnerBot: options.resolveOwnerBot,
+    ...(options.limits ? { limits: options.limits } : {}),
+  });
   const cards = createCardDispatch({
+    ...(project.mode === "bots" ? { matchOptions } : {}),
     project: ref,
     projects,
     ownerTeam: options.ownerTeam,
@@ -143,22 +173,35 @@ export function createProjectRunners(
 
   /** The team's worker tiers, as the reviewer picker wants them (H-75). */
   const workers = (
-    Object.entries(project.team.tiers) as [DevTier, ModelRef | undefined][]
+    Object.entries(project.team?.tiers ?? {}) as [
+      DevTier,
+      ModelRef | undefined,
+    ][]
   )
     .filter((entry): entry is [DevTier, ModelRef] => entry[1] !== undefined)
     .map(([tier, model]) => ({ tier, model: model.model }));
 
   /** H-75's review of a finished card, on the diff of its work. */
   const review: TickReviewer = async (card) => {
-    const choice = selectReviewer({
-      authorModel: card.assignee?.model ?? "",
-      tags: card.tags,
-      workers,
-    });
-    // No worker model other than the author's: the card needs its owner (H-77).
-    if (!choice.reviewer) return null;
-    const model = project.team.tiers[choice.reviewer.tier];
-    if (!model) return null;
+    const author =
+      (card.runId && options.runModel?.(card.runId)) ?? card.assignee;
+    const match =
+      project.mode === "bots" && author
+        ? pickReviewerBot(matchOptions(card), author)
+        : undefined;
+    if (match?.kind === "cooldown") return null;
+    const choice =
+      project.mode === "bots"
+        ? undefined
+        : selectReviewer({
+            authorModel: card.assignee?.model ?? "",
+            tags: card.tags,
+            workers,
+          });
+    const model =
+      match?.kind === "matched"
+        ? match.ref
+        : choice?.reviewer && project.team?.tiers[choice.reviewer.tier];
     const recordedSha = projects.repo.getMainSha(userId, project.id);
     if (!recordedSha) return null;
     const diff = await workspace.cardDiff({
@@ -166,9 +209,35 @@ export function createProjectRunners(
       cardId: card.id,
       recordedSha,
     });
-    if (!diff.ok || !diff.sha) return null;
+    if (!diff.ok || !diff.sha) {
+      if (!model && project.mode === "bots") {
+        projects.ownerReview(
+          card,
+          "No alternate reviewer is available, and the card diff could not be loaded.",
+        );
+      }
+      return null;
+    }
+    if (diff.output.length <= CARD_DIFF_MAX)
+      projects.repo.setDiff(userId, card.id, diff.output);
+    if (!model) {
+      if (project.mode === "bots") {
+        projects.repo.setReview(userId, card.id, {
+          sha: diff.sha,
+          ref: cardRef(card.id),
+        });
+        projects.ownerReview(
+          card,
+          match?.kind === "owner_review"
+            ? match.reason
+            : "Review and accept this commit yourself.",
+        );
+      }
+      return null;
+    }
     const reviewer = createReviewer({
-      provider: () => options.resolveModel(model),
+      provider: () =>
+        match?.kind === "matched" ? match.model : options.resolveModel(model),
     });
     const verdict = await reviewer.review({
       title: card.title,
@@ -178,6 +247,14 @@ export function createProjectRunners(
       reviewedSha: diff.sha,
       ref: cardRef(card.id),
     });
+    if (match?.kind === "matched")
+      projects.repo.setReviewerBot(userId, card.id, match.bot.id);
+    if (verdict.passed)
+      projects.repo.setReview(userId, card.id, {
+        sha: diff.sha,
+        ref: cardRef(card.id),
+        ...(verdict.doneWhenResult ? { doneWhen: verdict.doneWhenResult } : {}),
+      });
     return {
       passed: verdict.passed,
       reviewer: model,
@@ -205,11 +282,36 @@ export function createProjectRunners(
     return "merged";
   };
 
+  projects.registerGitAccept(
+    project.id,
+    async (card) =>
+      !!card.review && (await merge(card, card.review.sha)) === "merged",
+  );
   return {
     dispatch: cards.dispatch,
     resume: cards.resume,
     review,
     merge,
     ...(isRunnable ? { isRunnable } : {}),
+    ...(project.mode === "bots"
+      ? {
+          assignmentIssue: (card: Card) => {
+            const matched = matchBot(matchOptions(card));
+            return matched.kind === "unconfigured" ? matched.reason : undefined;
+          },
+          isRunnable: ({ id }: { id: string }) => {
+            const card = projects.repo.getCard(userId, id as CardId);
+            return (
+              !!card &&
+              options.deviceReachable?.() !== false &&
+              card.column === "ready" &&
+              !card.held &&
+              !card.parked &&
+              !card.needsYou &&
+              matchBot(matchOptions(card)).kind === "matched"
+            );
+          },
+        }
+      : {}),
   };
 }

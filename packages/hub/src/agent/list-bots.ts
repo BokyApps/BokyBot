@@ -34,6 +34,12 @@ export interface RosterEntry {
   name: string;
   /** `api`, or the harness runtime it thinks with (DF-57). */
   brain: string;
+  /** Owner-readable summary of what this bot is best suited for. */
+  description?: string;
+  /** Specialty tags used for Kanban task matching. */
+  specialties?: string[];
+  /** Default project role hint (`lead | planner | worker | reviewer`). */
+  projectRole?: string;
   /** The bot this run is. */
   you?: true;
   /** Another user's bot, shared with this one (D-06). */
@@ -64,6 +70,9 @@ export function botRoster(
       id: b.id,
       name: b.name,
       brain: o.brainOf(b),
+      ...(b.description ? { description: b.description } : {}),
+      ...(b.specialties?.length ? { specialties: b.specialties } : {}),
+      ...(b.projectRole ? { projectRole: b.projectRole } : {}),
       ...(b.id === o.self ? { you: true as const } : {}),
       ...(b.userId !== o.userId ? { shared: true as const } : {}),
       ...(devices.length > 0 ? { devices } : {}),

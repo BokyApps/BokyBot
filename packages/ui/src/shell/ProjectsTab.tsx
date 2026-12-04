@@ -1,4 +1,8 @@
-import { selectProjectUpdates } from "@bokybot/client";
+import {
+  selectCardNotes,
+  selectProjectUpdates,
+  selectRunSubagents,
+} from "@bokybot/client";
 import {
   useConnection,
   useDevices,
@@ -10,8 +14,8 @@ import {
   useRun,
   useTrace,
 } from "@bokybot/client/react";
-import type { DevTeam } from "@bokybot/protocol";
-import { useEffect, useState } from "react";
+import type { Bot, DevTeam } from "@bokybot/protocol";
+import { useCallback, useEffect, useState } from "react";
 import { LessonsPanel } from "../connectors/LessonsPanel.tsx";
 import { CardDetail } from "../projects/CardDetail.tsx";
 import { ProjectControls } from "../projects/ProjectControls.tsx";
@@ -57,6 +61,44 @@ export function ProjectsTab({
       live = false;
     };
   }, [client, owner]);
+  // Bot-collaborative Kanban: the owner's bots, for badges, the Bot Team and New Project.
+  // Read again whenever a bot changes (`bot.changed` bumps `botsVersion`).
+  const botsVersion = useHubSelector((s) => s.botsVersion);
+  const [bots, setBots] = useState<readonly Bot[]>([]);
+  useEffect(() => {
+    void botsVersion;
+    if (!owner || typeof client.botList !== "function") return;
+    let live = true;
+    client.botList().then(
+      (r) => {
+        if (live) setBots(r.bots);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, owner, botsVersion]);
+  // Runs and traces from the store, for live card and Lead activity on this screen.
+  const runs = useHubSelector((s) => s.runs);
+  const steps = useHubSelector((s) => s.steps);
+  const runOf = useCallback(
+    (runId: string) => (Object.hasOwn(runs, runId) ? runs[runId] : undefined),
+    [runs],
+  );
+  const traceOf = useCallback(
+    (runId: string) =>
+      Object.hasOwn(steps, runId) ? (steps[runId] ?? []) : [],
+    [steps],
+  );
+  // `steps` is read for its change only: each new trace is a reason to derive again.
+  const subagentsOf = useCallback(
+    (runId: string) => {
+      void steps;
+      return selectRunSubagents(client.store.getState(), runId);
+    },
+    [client, steps],
+  );
   const devices = useDevices();
   const deviceName = (deviceId: string) =>
     devices.find((d) => d.id === deviceId)?.name;
@@ -86,6 +128,12 @@ export function ProjectsTab({
   const openCard = cards.find((c) => c.id === openCardId);
   const cardRun = useRun(openCard?.runId);
   const cardSteps = useTrace(openCard?.runId);
+  const openCardNotes = useHubSelector((s) =>
+    openCardId ? selectCardNotes(s, openCardId) : undefined,
+  );
+  const openCardSubagents = useHubSelector((s) =>
+    selectRunSubagents(s, openCard?.runId),
+  );
   return (
     <>
       <ProjectsPanel
@@ -111,6 +159,16 @@ export function ProjectsTab({
         onSetTier={(cardId, tier) =>
           client.cardSetTier({ cardId, tier }).then(() => undefined)
         }
+        bots={bots}
+        devices={devices}
+        createClient={client}
+        botTeamClient={client}
+        onMoveCard={(cardId, column) =>
+          client.cardMove(cardId, column).then(() => undefined)
+        }
+        runOf={runOf}
+        traceOf={traceOf}
+        subagentsOf={subagentsOf}
         controls={
           selected ? (
             // Keyed by project, so a half-typed cap or answer never carries to another one.
@@ -136,6 +194,11 @@ export function ProjectsTab({
           }
           devices={devices}
           onClose={() => setOpenCardId(undefined)}
+          bots={bots}
+          cards={cards}
+          notes={openCardNotes}
+          subagents={openCardSubagents}
+          actions={client}
         />
       ) : null}
     </>

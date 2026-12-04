@@ -287,7 +287,10 @@ export function prepareRunTools(params: {
   // to it (decisions.md, 2026-10-13). OB-52: the Hub's settings tools are never in a
   // card's fixed set, and a spec that somehow named one still gets nothing.
   const enabled = card
-    ? cardEnabledTools(card.spec.tools)
+    ? [
+        ...cardEnabledTools(card.spec.tools),
+        ...(card.spec.allowSubagent ? [subagentDef().spec] : []),
+      ]
     : [
         ...new Set([
           ...bot.tools,

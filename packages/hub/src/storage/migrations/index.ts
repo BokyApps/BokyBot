@@ -28,6 +28,7 @@ import { v104DropModelTrust } from "./v104_drop_model_trust.ts";
 import { v105WikiDeleteTool } from "./v105_wiki_delete_tool.ts";
 import { v106RuntimeAntigravity } from "./v106_runtime_antigravity.ts";
 import { v107VaultSudo } from "./v107_vault_sudo.ts";
+import { v108BotKanbanProjects } from "./v108_bot_kanban_projects.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -45,6 +46,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v105WikiDeleteTool,
   v106RuntimeAntigravity,
   v107VaultSudo,
+  v108BotKanbanProjects,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

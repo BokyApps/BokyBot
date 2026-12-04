@@ -38,6 +38,8 @@ import type {
 import type { Logger } from "../log.ts";
 import type { ToolRouter } from "../nodes/router.ts";
 import type { AuditRepo } from "../storage/audit.ts";
+import { workerPersona } from "./board-runner.ts";
+import { type MatchOptions, matchBot, workerModel } from "./bot-matching.ts";
 import { failedOutcome } from "./card-outcome.ts";
 import type { CardRunRef } from "./card-run.ts";
 import {
@@ -54,11 +56,13 @@ import type { ProjectService } from "./service.ts";
 import type { ProjectRef } from "./workspace.ts";
 
 export interface CardDispatchOptions {
+  matchOptions?: (card: Card) => MatchOptions;
   /** The project, its owner (the run's user, INV-03) and its workspace device (H-72). */
   project: ProjectRef;
   projects: Pick<
     ProjectService,
     | "startCard"
+    | "claimBot"
     | "move"
     | "awaitApproval"
     | "needsYouTool"
@@ -235,6 +239,11 @@ export function createCardDispatch(options: CardDispatchOptions): CardDispatch {
         outcome.outcome?.kind === "failed"
           ? outcome.outcome.reason
           : "the run failed";
+      if (options.matchOptions) {
+        if (card.attempts >= 2)
+          projects.needsYouDecision(userId, card.id, reason);
+        return undefined;
+      }
       const step = projects.recordRunFailure(userId, card.id, reason);
       if (
         !mayRetry ||
@@ -303,6 +312,18 @@ export function createCardDispatch(options: CardDispatchOptions): CardDispatch {
       },
       projects.needsYouTool,
     );
+    const matchOptions = options.matchOptions?.(card);
+    const worker = matchOptions?.bots.find(
+      (bot) => bot.id === card.assigneeBotId,
+    );
+    const match =
+      worker &&
+      matchOptions &&
+      matchBot({
+        ...matchOptions,
+        bots: [worker],
+        card: { ...card, pinnedBotId: worker.id },
+      });
     const spec = {
       ...cardRunSpec({
         card,
@@ -338,6 +359,19 @@ export function createCardDispatch(options: CardDispatchOptions): CardDispatch {
         store.checkpointCardRun(userId, runId, state),
       ...(resume ? { resume } : {}),
     };
+    if (row.mode === "bots") {
+      spec.model =
+        match && match.kind === "matched"
+          ? workerModel(match, options.resolveModel, options.limits)
+          : null;
+      if (worker) spec.system += `\n${workerPersona(worker)}`;
+      Object.assign(spec, {
+        maxTurns: Math.max(
+          0,
+          row.limits.maxTurns - (store.getUsage(userId, row.id)?.turns ?? 0),
+        ),
+      });
+    }
     const handle = startCardRun({
       workspace: options.workspace,
       project,
@@ -395,6 +429,19 @@ export function createCardDispatch(options: CardDispatchOptions): CardDispatch {
     const card = store.getCard(userId, cardId);
     if (!card) throw new Error("card run: no such card");
     const runId = newId("run");
+    const candidates = options.matchOptions?.(card);
+    if (candidates) {
+      const match = matchBot(candidates);
+      if (match.kind !== "matched") throw new Error("No eligible bot worker");
+      const started = projects.claimBot(
+        card,
+        runId,
+        match.bot.id,
+        match.ref,
+        match.reason,
+      );
+      return chain(launch(started, runId), started, false);
+    }
     const started = projects.startCard(userId, cardId, runId, assignee(card));
     store.insertCardRun(userId, {
       runId,
@@ -429,7 +476,11 @@ export function createCardDispatch(options: CardDispatchOptions): CardDispatch {
       return [
         {
           cardId: card.id,
-          run: chain(launch(card, stored.runId, stored.checkpoint), card, true),
+          run: chain(
+            launch(card, stored.runId, stored.checkpoint),
+            card,
+            !options.matchOptions,
+          ),
         },
       ];
     });

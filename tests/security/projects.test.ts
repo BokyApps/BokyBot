@@ -103,6 +103,10 @@ const params = (projectId: string, cardId: string) => ({
   tags: [],
   answer: "yes",
   team: fixtures.devTeam,
+  botTeam: { workerBotIds: [newId("bot")] },
+  instruction: "replan the board",
+  botId: null,
+  column: "ready",
   roots: { worktrees: [], caches: [], builds: [] },
   // H-90: lesson.close needs lessonId; lesson.add needs the narrative fields.
   lessonId: newId("lesson"),

@@ -10,6 +10,7 @@ import {
 import { ModelRef } from "./domain.ts";
 import {
   ApprovalId,
+  BotId,
   CardId,
   CardNoteId,
   ConversationId,
@@ -26,7 +27,7 @@ import { TimeZone } from "./routines.ts";
 
 /*
  * Project Mode (P-11, PLAN.md §6). The chat bot proposes a project, the owner starts it,
- * a dev team of models plans it as cards on a board and works through them.
+ * a dev team of models or a team of bots plans it as cards on a board and works through them.
  *
  * Every method that steers a project is client-role only (INV-03) and none is a bot tool
  * (INV-08): a tool name is snake_case (`ToolName`), so `project.create` can't be one. In V1
@@ -47,6 +48,17 @@ export const CARD_TEXT_MAX = 4000;
  * A diff is source code, not prose, so it keeps its newlines, tabs and carriage returns.
  */
 export const CARD_DIFF_MAX = 16_000;
+/**
+ * Longest card deliverable output in board mode (or handoff summary): allows newlines and
+ * tabs like markdown prose, while refusing all other control, bidi and invisible characters.
+ */
+export const CARD_OUTPUT_MAX = 16_000;
+/** Short single-line output preview carried on `project.get` / `card.updated` to stay under frameBytes. */
+export const CARD_OUTPUT_PREVIEW_MAX = 280;
+/** Most bots explicitly listed on one project's bot team. */
+export const PROJECT_BOT_TEAM_MAX = 32;
+/** Most persisted notes returned in one `card.notes` page. */
+export const CARD_NOTES_PAGE_MAX = 50;
 /** Most cards one board holds: `project.get` returns the whole board. */
 export const PROJECT_CARDS_MAX = 200;
 /** Most dependencies one card names. */
@@ -55,6 +67,50 @@ export const CARD_DEPS_MAX = 32;
 export const CARD_ANSWER_MAX = 1000;
 /** Longest lesson field: enough for one incident, not a report (H-90). */
 export const LESSON_TEXT_MAX = 2000;
+
+/**
+ * Checks whether a multiline string contains disallowed control characters (anything C0/C1,
+ * DEL, U+2028/U+2029 except `\n` and `\t`).
+ */
+export function hasDisallowedMultilineControlChars(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x09 || c === 0x0a) continue;
+    if (c <= 0x1f || (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Multiline deliverable output from a worker bot: allows `\n` and `\t`, refuses every other
+ * control character and every bidi/invisible spoofing character (INV-15, INV-23).
+ */
+export const CardOutput = z
+  .string()
+  .max(CARD_OUTPUT_MAX)
+  .refine(
+    (s) => !hasDisallowedMultilineControlChars(s),
+    "output: no disallowed control characters",
+  )
+  .refine(noSpoofing, "output: no invisible or bidi characters");
+export type CardOutput = z.infer<typeof CardOutput>;
+
+export const ProjectMode = z.enum(["devteam", "bots"]);
+export type ProjectMode = z.infer<typeof ProjectMode>;
+
+/**
+ * Collaborative bot team on a project: a Lead Bot, a Planning Bot, and the Worker Bot roster.
+ * When `workerBotIds` is empty, the owner's eligible API-brain bots are considered.
+ */
+export const ProjectBotTeam = z.object({
+  leadBotId: BotId.optional(),
+  plannerBotId: BotId.optional(),
+  workerBotIds: z.array(BotId).max(PROJECT_BOT_TEAM_MAX).default([]),
+  autoMatch: z.boolean().default(true),
+});
+export type ProjectBotTeam = z.infer<typeof ProjectBotTeam>;
 
 export const ProjectGoal = modelTextLine(PROJECT_GOAL_MAX);
 
@@ -175,20 +231,20 @@ export const ArtifactRoots = z.object({
 });
 export type ArtifactRoots = z.infer<typeof ArtifactRoots>;
 
-/** Where the project's git workspace lives (H-72, H-73). */
+/** Where the project's workspace lives (H-72, H-73, or workspace-free Bot Board). */
 export const ProjectWorkspace = z.object({
   /**
    * The device the workspace lives on: the owner's own device whose *sandbox* runs it
    * (H-72), or — with `kind: "device-folder"` — the device that holds the folder (H-73).
-   * Absent: the Hub's own host.
+   * Absent: the Hub's own host (or no device for `kind: "board"`).
    */
   deviceId: DeviceId.optional(),
   /**
-   * Where the workspace lives: H-72's sandbox (the default) or H-73's plain folder on the
-   * device. A device folder follows that device's own policy (H-13), so a card run's
-   * write there asks the owner instead of running unasked.
+   * Where the workspace lives: H-72's sandbox (the default), H-73's plain folder on the
+   * device, or `board` (workspace-free collaborative Kanban producing structured card
+   * deliverables with no Docker or git repo required).
    */
-  kind: z.enum(["sandbox", "device-folder"]).optional(),
+  kind: z.enum(["sandbox", "device-folder", "board"]).optional(),
   /** H-89: the artifact roots the janitor cleans. Absent: the Hub's own defaults. */
   roots: ArtifactRoots.optional(),
 });
@@ -299,10 +355,17 @@ export const Project = z.object({
   goal: ProjectGoal,
   status: ProjectStatus,
   /**
-   * The team as it was when the project started; `devTeam.set` changes later ones, and
-   * `project.setTeam` overrides this one's (P-12).
+   * Execution mode: absent or `"devteam"` uses tier-based `DevTeam`; `"bots"` uses
+   * `botTeam` (Planning Bot, Project Lead Bot, and suitability-matched Worker Bots).
    */
-  team: DevTeam,
+  mode: ProjectMode.optional(),
+  /**
+   * The DevTeam when the project started; `devTeam.set` changes later ones, and
+   * `project.setTeam` overrides this one's (P-12). Optional for `"bots"` mode projects.
+   */
+  team: DevTeam.optional(),
+  /** Collaborative Bot Team configuration for `"bots"` mode projects. */
+  botTeam: ProjectBotTeam.optional(),
   limits: ProjectLimits,
   workspace: ProjectWorkspace,
   /**
@@ -409,6 +472,13 @@ export const CardReview = z.object({
 });
 export type CardReview = z.infer<typeof CardReview>;
 
+/** Board-mode review attestation bound to the exact SHA-256 digest of `Card.output`. */
+export const CardBoardReview = z.object({
+  digest: z.string().regex(/^[0-9a-f]{64}$/),
+  doneWhen: modelTextLine(CARD_TEXT_MAX).optional(),
+});
+export type CardBoardReview = z.infer<typeof CardBoardReview>;
+
 export const Card = CardFields.extend({
   id: CardId,
   projectId: ProjectId,
@@ -417,6 +487,18 @@ export const Card = CardFields.extend({
   column: CardColumn,
   /** The model working on it or reviewing it, if any. */
   assignee: ModelRef.optional(),
+  /** The Bot currently assigned to work on this card (Bot Kanban mode). */
+  assigneeBotId: BotId.optional(),
+  /** Owner-pinned bot preference (kept distinct from active assigneeBotId). */
+  pinnedBotId: BotId.optional(),
+  /** Planning Bot's recommended bot hint for this chunk. */
+  preferredBotId: BotId.optional(),
+  /** Immutable bot that produced the latest submitted work (for non-self-review & history). */
+  authorBotId: BotId.optional(),
+  /** Bot that reviewed or is reviewing this card. */
+  reviewerBotId: BotId.optional(),
+  /** Owner explicitly parked this card in Blocked; tick/freeDependents will not auto-ready it. */
+  parked: z.literal(true).optional(),
   /** The card's current or latest run; its trace streams as ordinary run events. */
   runId: RunId.optional(),
   attempts: z.number().int().nonnegative(),
@@ -424,6 +506,19 @@ export const Card = CardFields.extend({
   reviewNotes: modelText(CARD_TEXT_MAX).optional(),
   /** What the card's review was about, and what it found (H-75). */
   review: CardReview.optional(),
+  /** Board-mode review attestation bound to `outputDigest`. */
+  boardReview: CardBoardReview.optional(),
+  /** Short single-line deliverable preview carried on board summaries (`project.get`/`card.updated`). */
+  outputPreview: modelText(CARD_OUTPUT_PREVIEW_MAX).optional(),
+  /** Full deliverable text returned by `card.get` (omitted from `project.get` to stay under frameBytes). */
+  output: CardOutput.optional(),
+  /** SHA-256 hex digest of `output`, binding review & acceptance to the exact deliverable. */
+  outputDigest: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
+  /** Parent card id when this card was created by splitting a larger card. */
+  parentCardId: CardId.optional(),
   /**
    * The card's work as a unified diff, when the Hub has one (H-72/H-75). Untrusted text:
    * it is source code, so it keeps its newlines, tabs and carriage returns instead of the
@@ -444,13 +539,42 @@ export const Card = CardFields.extend({
 });
 export type Card = z.infer<typeof Card>;
 
-/** An orchestrator's, a reviewer's or the owner's decision on a card, with its reason (H-71, H-75). */
+/** Structured export of a workspace-free Bot Board project's deliverables. */
+export const ProjectBoardExport = z.object({
+  kind: z.literal("board"),
+  projectId: ProjectId,
+  goal: ProjectGoal,
+  exportedAt: Timestamp,
+  completedCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+  cards: z
+    .array(
+      z.object({
+        id: CardId,
+        title: modelTextLine(LIMITS.name),
+        column: CardColumn,
+        assigneeBotId: BotId.optional(),
+        doneWhen: modelTextLine(CARD_TEXT_MAX),
+        output: CardOutput.optional(),
+        outputDigest: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .optional(),
+      }),
+    )
+    .max(PROJECT_CARDS_MAX),
+});
+export type ProjectBoardExport = z.infer<typeof ProjectBoardExport>;
+
+/** An orchestrator's, planner's, lead's, reviewer's or owner's decision on a card, with its reason. */
 export const CardNote = z.object({
   id: CardNoteId,
   projectId: ProjectId,
   cardId: CardId,
   userId: UserId,
-  author: z.enum(["orchestrator", "reviewer", "owner"]),
+  author: z.enum(["orchestrator", "reviewer", "owner", "planner", "lead"]),
+  /** The bot that wrote it, when authored by a bot. */
+  botId: BotId.optional(),
   /** The model that wrote it: the owner's own answer has none (H-80). */
   model: ModelRef.optional(),
   /** Model text: render as text. */

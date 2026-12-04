@@ -90,6 +90,8 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
       return { owner: e.data.project.userId };
     case "card.updated":
       return { owner: e.data.card.userId };
+    case "card.deleted":
+      return { owner: e.data.userId };
     case "card.note":
       return { owner: e.data.note.userId };
     // OB-01: only ever sent to the bot's owner.

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { CARD_OUTPUT_MAX, CardOutput } from "@bokybot/protocol";
 /**
  * H-80: the worker outcome contract.
  *
@@ -121,4 +123,34 @@ export function outcomeSummary(outcome: CardOutcome): string {
     case "blocked":
       return "BLOCKED";
   }
+}
+
+export function boardOutputDigest(output: string): string {
+  return createHash("sha256").update(output).digest("hex");
+}
+
+export function parseBoardOutcome(finalText?: string) {
+  const lines = stripInvisible((finalText ?? "").replace(/\r\n/g, "\n"))
+    .trim()
+    .split("\n");
+  const marker = lines
+    .at(-1)
+    ?.trim()
+    .match(/^DONE:\s*(.*)$/);
+  if (marker) lines.pop();
+  const output = lines.join("\n").trim();
+  if (!output) return { kind: "zero-result" } as const;
+  if (
+    !marker ||
+    output.length > CARD_OUTPUT_MAX ||
+    !CardOutput.safeParse(output).success
+  )
+    return { kind: "malformed" } as const;
+  return {
+    kind: "done",
+    summary: cleanOutcomeText(marker[1] ?? "").slice(0, OUTCOME_TEXT_MAX),
+    output,
+    outputDigest: boardOutputDigest(output),
+    outputPreview: cleanOutcomeText(output).slice(0, 280),
+  } as const;
 }

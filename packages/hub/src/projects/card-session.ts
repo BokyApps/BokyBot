@@ -219,6 +219,7 @@ export function cardRunSpec(options: CardSessionOptions): CardRunSpec {
       })
     : null;
   return {
+    ...(project.mode === "bots" ? { allowSubagent: true } : {}),
     runId,
     cardId: card.id,
     bot,

@@ -69,9 +69,13 @@ import {
   AuditEntry,
   AuditText,
   Avatar,
+  BOT_DESCRIPTION_MAX,
+  BOT_SPECIALTIES_MAX,
   Bot,
   BotBrain,
+  BotProjectRole,
   BotSandbox,
+  BotSpecialtyTag,
   BrainAccountId,
   Conversation,
   Device,
@@ -169,16 +173,21 @@ import { DeviceCertificate, KeyCheckCode, UserCode } from "./pairing.ts";
 import {
   ArtifactRoots,
   CARD_ANSWER_MAX,
+  CARD_NOTES_PAGE_MAX,
   Card,
   CardFields,
+  CardNote,
   DevTeam,
   DevTier,
   LESSON_TEXT_MAX,
   Lesson,
   PROJECT_CARDS_MAX,
   Project,
+  ProjectBoardExport,
+  ProjectBotTeam,
   ProjectGoal,
   ProjectLimits,
+  ProjectMode,
   ProjectTeam,
   ProjectUpdateSettings,
   ProjectWorkspace,
@@ -1164,6 +1173,16 @@ export const BotFields = z.object({
    * uploads, and never a remote URL.
    */
   avatar: Avatar.optional(),
+  /** Owner-managed short summary of what this bot is best at (null clears on update). */
+  description: modelTextLine(BOT_DESCRIPTION_MAX).nullable().optional(),
+  /** Owner-managed specialty slugs for Kanban matching (null clears on update). */
+  specialties: z
+    .array(BotSpecialtyTag)
+    .max(BOT_SPECIALTIES_MAX)
+    .nullable()
+    .optional(),
+  /** Owner-managed project role hint (`lead | planner | worker | reviewer`, null clears). */
+  projectRole: BotProjectRole.nullable().optional(),
   instructions: z.string().max(LIMITS.instructions).optional(),
   /**
    * OB-41: the bot's voice and tone, appended after its instructions. It changes how the
@@ -3114,7 +3133,12 @@ export const ClientToHub = {
    * run on (H-72: the Hub's host without one, or a device that isn't the owner's own).
    */
   "project.create": request(
-    z.object({ goal: ProjectGoal, workspace: ProjectWorkspace.optional() }),
+    z.object({
+      goal: ProjectGoal,
+      workspace: ProjectWorkspace.optional(),
+      mode: ProjectMode.optional(),
+      botTeam: ProjectBotTeam.optional(),
+    }),
     z.object({ project: Project }),
   ),
   /** The owner's projects, newest first. */
@@ -3122,7 +3146,7 @@ export const ClientToHub = {
     z.object({}),
     z.object({ projects: z.array(Project).max(LIMITS.list) }),
   ),
-  /** One project and its board. NotFound for an unknown id. */
+  /** One project and its board (lean cards without full output/diff to stay under frameBytes). NotFound for an unknown id. */
   "project.get": request(
     z.object({ projectId: ProjectId }),
     z.object({
@@ -3133,7 +3157,7 @@ export const ClientToHub = {
   /**
    * The owner approves the plan (H-74): its cards leave the waiting state. Only this call
    * does it; nothing in a card, a README or a model's answer can. Conflict when the
-   * project isn't `awaiting_approval`.
+   * project isn't `awaiting_approval` (or has no held cards).
    */
   "project.approvePlan": request(
     z.object({ projectId: ProjectId }),
@@ -3174,6 +3198,11 @@ export const ClientToHub = {
         "path names the exported sha",
       ),
   ),
+  /** Exports accepted deliverables from a workspace-free Bot Board project (owner-only). */
+  "project.exportBoard": request(
+    z.object({ projectId: ProjectId }),
+    z.object({ export: ProjectBoardExport }),
+  ),
   /** The owner adds a card; deps must be cards of the same project (H-60 refuses a cycle). */
   "project.addCard": request(
     CardFields.extend({ projectId: ProjectId }),
@@ -3209,10 +3238,97 @@ export const ClientToHub = {
     z.object({ projectId: ProjectId, team: ProjectTeam }),
     z.object({ project: Project }),
   ),
+  /** Sets the collaborative Bot Team (Lead Bot, Planning Bot, Worker Bots) on one project. */
+  "project.setBotTeam": request(
+    z.object({ projectId: ProjectId, botTeam: ProjectBotTeam }),
+    z.object({ project: Project }),
+  ),
+  /** Runs the Planning Bot to stage additional/revised held cards without clobbering started work. */
+  "project.replan": request(
+    z.object({
+      projectId: ProjectId,
+      instruction: modelTextLine(CARD_ANSWER_MAX).optional(),
+    }),
+    z.object({ project: Project }),
+  ),
+  /**
+   * Owner-initiated Project Lead Bot turn: returns a `runId` immediately so the client
+   * streams progress over ordinary run/trace events without hitting the RPC timeout.
+   */
+  "project.leadAct": request(
+    z.object({
+      projectId: ProjectId,
+      instruction: modelTextLine(CARD_ANSWER_MAX),
+    }),
+    z.object({ runId: RunId }),
+  ),
+  /** Reads one card in full, including full `output` and `diff` omitted from `project.get`. */
+  "card.get": request(z.object({ cardId: CardId }), z.object({ card: Card })),
+  /** Paginated persisted card notes for a project (or one card), newest first. */
+  "card.notes": request(
+    z.object({
+      projectId: ProjectId,
+      cardId: CardId.optional(),
+      limit: z.number().int().min(1).max(CARD_NOTES_PAGE_MAX).optional(),
+    }),
+    z.object({ notes: z.array(CardNote).max(CARD_NOTES_PAGE_MAX) }),
+  ),
   /** The only way a card's tier moves other than H-71's escalation. */
   "card.setTier": request(
     z.object({ cardId: CardId, tier: DevTier }),
     z.object({ card: Card }),
+  ),
+  /**
+   * Assigns or pins a Worker Bot to a card (`botId: null` clears pin and re-runs auto-matching).
+   * Refused while the card has a live run or is complete.
+   */
+  "card.assignBot": request(
+    z.object({
+      cardId: CardId,
+      botId: BotId.nullable(),
+      pin: z.boolean().optional(),
+      reason: modelTextLine(CARD_ANSWER_MAX).optional(),
+    }),
+    z.object({ card: Card }),
+  ),
+  /**
+   * Owner park/unpark move (`blocked` <-> `ready`). Never skips execution, review or merge;
+   * sets/clears `parked` so tick/freeDependents respect an explicit owner hold.
+   */
+  "card.move": request(
+    z.object({
+      cardId: CardId,
+      column: z.enum(["blocked", "ready"]),
+    }),
+    z.object({ card: Card }),
+  ),
+  /**
+   * Explicit owner acceptance of a `for_review` card (board completion bound to `outputDigest`,
+   * or git merge of the reviewed commit). Refused if not `for_review` or a run is active.
+   */
+  "card.accept": request(
+    z.object({
+      cardId: CardId,
+      notes: modelTextLine(CARD_ANSWER_MAX).optional(),
+    }),
+    z.object({ card: Card }),
+  ),
+  /** Edits a `blocked`, `ready`, or `held` card (validates full prospective dependency graph). */
+  "card.update": request(
+    z.object({
+      cardId: CardId,
+      title: CardFields.shape.title.optional(),
+      description: CardFields.shape.description.optional(),
+      doneWhen: CardFields.shape.doneWhen.optional(),
+      tags: CardFields.shape.tags.optional(),
+      deps: CardFields.shape.deps.optional(),
+    }),
+    z.object({ card: Card }),
+  ),
+  /** Deletes a never-started card (`attempts === 0`, no active run, no inbound dependents). */
+  "card.delete": request(
+    z.object({ cardId: CardId }),
+    z.object({ ok: z.literal(true), projectId: ProjectId, cardId: CardId }),
   ),
   /**
    * Answers a "needs you" decision (H-77) with a short, non-secret text, which reaches the

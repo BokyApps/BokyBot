@@ -49,6 +49,7 @@ export const DEFAULT_TICK_INTERVAL_MS = 60_000;
 
 /** What the tick knows about one card. */
 export interface TickCard {
+  readonly parked?: boolean;
   readonly id: CardId;
   readonly column: CardColumn;
   readonly deps: readonly CardId[];
@@ -94,6 +95,7 @@ export type TickAction =
 export function planTick(facts: TickFacts): TickAction[] {
   const actions: TickAction[] = [];
   for (const card of facts.cards) {
+    if (card.parked) continue;
     switch (card.column) {
       case "blocked":
         // Waiting on the owner (H-77) or on a dependency: a defined next step, and the
@@ -126,6 +128,7 @@ export function planTick(facts: TickFacts): TickAction[] {
         });
         continue;
       case "for_review":
+        if (card.needsYou) continue;
         actions.push({ kind: "review", cardId: card.id });
         continue;
       case "complete":
@@ -155,6 +158,7 @@ export type MergeOutcome = "merged" | "bounced" | "main_changed";
 export interface ProjectRunners {
   /** H-76's dispatch: starts a Ready card's run (H-67). */
   readonly dispatch: Dispatch;
+  readonly assignmentIssue?: (card: Card) => string | undefined;
   /**
    * H-85: adopts the card runs a restart interrupted, from their stored checkpoints.
    * H-67's dispatch drops a run it cannot resume (and its card is left for the tick).
@@ -173,6 +177,7 @@ export interface ProjectRunners {
    * scheduler then leaves it Ready instead of dispatching a run that cannot run.
    */
   readonly isRunnable?: (card: {
+    readonly id: string;
     readonly tier: DevTier;
     readonly shield?: boolean;
   }) => boolean;
@@ -295,12 +300,13 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
         status: project.status,
         // H-84: a running project can hold a top-up's cards; only approval places them.
         cards: cards
-          .filter((card) => !card.held)
+          .filter((card) => !card.held && !card.parked)
           .map((card) => ({
             id: card.id,
             column: card.column,
             deps: card.deps,
             needsYou: card.needsYou !== undefined,
+            ...(card.parked ? { parked: true } : {}),
             tier: card.tier,
             attempts: card.attempts,
             reviewFailures: projects.repo.reviewFailures(userId, card.id),
@@ -350,10 +356,11 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
   const note = (
     card: Card,
     author: "orchestrator" | "reviewer",
-    model: ModelRef,
+    model: ModelRef | undefined,
     text: string,
     reason: string,
   ): void => {
+    if (!model) return;
     projects.note(card.userId, card.id, {
       projectId: card.projectId,
       author,
@@ -364,8 +371,8 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
   };
 
   /** The model a note is from: the card's own model, else the project's orchestrator. */
-  const modelOf = (card: Card, project: Project): ModelRef =>
-    card.assignee ?? project.team.orchestrator;
+  const modelOf = (card: Card, project: Project): ModelRef | undefined =>
+    card.assignee ?? project.team?.orchestrator;
 
   /** The runners for a project, built once. */
   const runnersFor = (project: Project): ProjectRunners | null => {
@@ -443,10 +450,18 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
     ) {
       return;
     }
+    const current = projects.repo.getCard(card.userId, card.id);
+    if (
+      current?.column !== "for_review" ||
+      current.needsYou ||
+      !projects.beginReview(card.id)
+    )
+      return;
     reviewing.add(card.id);
     try {
       const verdict = await built.review(card);
       if (!verdict) {
+        if (project.mode === "bots") return;
         note(
           card,
           "orchestrator",
@@ -509,6 +524,11 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
         projects.updates.merged(card.userId, project.id);
       }
       // The scheduler closes the project once its copy of every card is Complete (H-76).
+      if (project.mode === "bots") {
+        for (const staged of projects.repo.listCards(card.userId, project.id)) {
+          if (staged.held) sync(project.id, staged);
+        }
+      }
       sync(card.projectId, projects.move(card.userId, card.id, "complete"));
       note(
         card,
@@ -527,6 +547,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
       });
     } finally {
       reviewing.delete(card.id);
+      projects.endReview(card.id);
     }
   };
 
@@ -562,6 +583,9 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
     // The scheduler knows every card on the board, not only the ones it starts: it closes
     // the project once its cards are all Complete, so a card it never heard of would let
     // it close early (I-05). A held card (H-84) is not on the board yet.
+    if (found.mode === "bots") {
+      for (const card of cards) if (card.held) sync(projectId, card);
+    }
     for (const card of cards) if (!card.held) sync(projectId, card);
     const actions = planTick(facts);
     const applied: TickAction[] = [];
@@ -593,7 +617,12 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
           // The scheduler starts it, within its cap: the tick only tells it the card.
           const current = projects.repo.getCard(userId, action.cardId);
           if (!current) continue;
-          sync(projectId, current);
+          const issue =
+            current.column === "ready"
+              ? built.assignmentIssue?.(current)
+              : undefined;
+          if (issue) projects.blockUnconfigured(current, issue);
+          else sync(projectId, current);
           applied.push(action);
           continue;
         }
@@ -692,6 +721,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
             tier: card.tier,
             deps: card.deps,
             needsYou: card.needsYou !== undefined,
+            ...(card.parked ? { parked: true } : {}),
             running: run !== undefined,
             ...(run === undefined
               ? {}

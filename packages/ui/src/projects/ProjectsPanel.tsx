@@ -16,18 +16,38 @@
  * U-40 puts the card's own controls on the board card: it opens the card's detail, and its
  * tier is changed there, so the controls panel above does not repeat the board (U-41's
  * review).
+ *
+ * Bot-collaborative Kanban: a `+ New Project` button (also in the empty state) opens
+ * `CreateProjectDialog`, whose default is a workspace-free Bot Board. A `"bots"` mode project
+ * shows its Bot Team and Project Lead command bar (`ProjectBotTeamPanel`) instead of the dev
+ * team; `project.team` is optional on the wire, so the dev-team panel only shows when there is
+ * one. The board itself is `KanbanBoard`: bot badges, park/unpark by drag or button, tags,
+ * dependencies, live subagents and deliverable previews.
  */
+import type { SubagentActivity } from "@bokybot/client";
 import type {
+  Bot,
   Card,
   CardNote,
+  Device,
   DevTeam,
   DevTier,
   Project,
   ProjectUpdateNote,
+  Run,
+  TraceStep,
 } from "@bokybot/protocol";
-import { DevTier as DevTierSchema } from "@bokybot/protocol";
 import { type ReactNode, useRef, useState } from "react";
-import { visible } from "../shared/text.ts";
+import { isBotProject, type ParkColumn } from "./bot-board.ts";
+import {
+  type CreateProjectClient,
+  CreateProjectDialog,
+} from "./CreateProjectDialog.tsx";
+import { KanbanBoard } from "./KanbanBoard.tsx";
+import {
+  type ProjectBotTeamClient,
+  ProjectBotTeamPanel,
+} from "./ProjectBotTeamPanel.tsx";
 import {
   type HubStatusView,
   ProjectDigest,
@@ -41,7 +61,6 @@ import {
 import {
   barWidth,
   CARD_FOLDERS_UNTRUSTED,
-  COLUMN_LABEL,
   COLUMNS,
   CONTROL_FAILED,
   columnCounts,
@@ -49,21 +68,11 @@ import {
   overallProgress,
   projectFolder,
   STATUS_WORDS,
+  withDevTeam,
 } from "./projects.ts";
 
 /** Text that may be one long word wraps rather than widening the page (390 px). */
 const wraps = "min-w-0 wrap-anywhere";
-
-const cardStyle =
-  "rounded-card border border-border bg-surface p-3 flex flex-col gap-1 text-sm";
-
-/** The card's tier select: a control, so it keeps a touch target's height. */
-const tierSelect =
-  "min-h-11 rounded-card border border-border bg-bg px-2 py-1 text-xs text-fg";
-
-/** The five columns scroll sideways on a phone instead of squashing. */
-const board = "flex gap-3 overflow-x-auto pb-2";
-const column = "flex w-60 shrink-0 flex-col gap-2";
 
 export interface ProjectsPanelProps {
   /** V1: only the Hub owner sees a board (Sarel 2026-10-13). */
@@ -105,6 +114,24 @@ export interface ProjectsPanelProps {
   onSetTier?:
     | ((cardId: string, tier: DevTier) => void | Promise<void>)
     | undefined;
+  /** The owner's bots, for badges, the Bot Team and the New Project form. */
+  bots?: readonly Bot[] | undefined;
+  /** The owner's devices, for a git workspace on a device. */
+  devices?: readonly Device[] | undefined;
+  /** Starts a project from this screen (`project.create`). Absent: no New Project button. */
+  createClient?: CreateProjectClient | undefined;
+  /** The Bot Team and Project Lead calls for a `"bots"` mode project. */
+  botTeamClient?: ProjectBotTeamClient | undefined;
+  /** Parks or unparks a card (`card.move`). Absent: the board offers no move. */
+  onMoveCard?:
+    | ((cardId: string, column: ParkColumn) => void | Promise<void>)
+    | undefined;
+  /** A run from the store (card runs, the Lead's run). */
+  runOf?: ((runId: string) => Run | undefined) | undefined;
+  /** A run's trace from the store (the Lead's live steps). */
+  traceOf?: ((runId: string) => readonly TraceStep[]) | undefined;
+  /** A card run's subagents, derived from its trace. */
+  subagentsOf?: ((runId: string) => readonly SubagentActivity[]) | undefined;
 }
 
 export function ProjectsPanel({
@@ -124,7 +151,16 @@ export function ProjectsPanel({
   devTeam,
   onOpenCard,
   onSetTier,
+  bots,
+  devices,
+  createClient,
+  botTeamClient,
+  onMoveCard,
+  runOf,
+  traceOf,
+  subagentsOf,
 }: ProjectsPanelProps) {
+  const [creating, setCreating] = useState(false);
   // One tier change at a time (U-41): a second tap while the first is in flight would
   // send a second call the Hub would refuse. The guard is a ref, not the state: two
   // changes in one render would both read the old state.
@@ -161,16 +197,57 @@ export function ProjectsPanel({
 
   return (
     <section className="flex min-w-0 flex-col gap-4">
-      <div>
-        <h1 className="text-xl font-semibold">Projects</h1>
-        <p className="mt-1 text-sm text-muted">
-          Projects a dev team of models is building for you. Start one from a
-          chat.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold">Projects</h1>
+          <p className="mt-1 text-sm text-muted">
+            Projects your bots (or a dev team of models) are building for you.
+            Start one here or from a chat.
+          </p>
+        </div>
+        {createClient ? (
+          <button
+            type="button"
+            className="min-h-11 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg"
+            onClick={() => setCreating(true)}
+          >
+            + New Project
+          </button>
+        ) : null}
       </div>
 
+      {creating && createClient ? (
+        <CreateProjectDialog
+          client={createClient}
+          bots={bots ?? []}
+          devices={devices}
+          onClose={() => setCreating(false)}
+          onCreated={(id) => {
+            setCreating(false);
+            onSelect(id);
+          }}
+        />
+      ) : null}
+
       {projects.length === 0 ? (
-        <p className="text-sm text-muted">No projects yet.</p>
+        <div className="flex flex-col items-start gap-2 rounded-card border border-dashed border-border p-4 text-sm text-muted">
+          <p>No projects yet.</p>
+          {createClient ? (
+            <>
+              <p>
+                Start a Bot Board: your bots plan the goal into cards and work
+                them. No workspace needed.
+              </p>
+              <button
+                type="button"
+                className="min-h-11 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg"
+                onClick={() => setCreating(true)}
+              >
+                + New Project
+              </button>
+            </>
+          ) : null}
+        </div>
       ) : (
         <>
           <ProjectList
@@ -195,6 +272,13 @@ export function ProjectsPanel({
               onSetTier={onSetTier ? setTier : undefined}
               changing={changing}
               tierError={tierError}
+              bots={bots ?? []}
+              devices={devices ?? []}
+              botTeamClient={botTeamClient}
+              onMoveCard={onMoveCard}
+              runOf={runOf}
+              traceOf={traceOf}
+              subagentsOf={subagentsOf}
             />
           ) : null}
         </>
@@ -257,7 +341,23 @@ function ProjectBoard({
   onSetTier,
   changing,
   tierError,
+  bots,
+  devices,
+  botTeamClient,
+  onMoveCard,
+  runOf,
+  traceOf,
+  subagentsOf,
 }: {
+  bots: readonly Bot[];
+  devices: readonly Device[];
+  botTeamClient: ProjectBotTeamClient | undefined;
+  onMoveCard:
+    | ((cardId: string, column: ParkColumn) => void | Promise<void>)
+    | undefined;
+  runOf: ((runId: string) => Run | undefined) | undefined;
+  traceOf: ((runId: string) => readonly TraceStep[]) | undefined;
+  subagentsOf: ((runId: string) => readonly SubagentActivity[]) | undefined;
   project: Project;
   cards: readonly Card[];
   notes: readonly CardNote[];
@@ -281,6 +381,8 @@ function ProjectBoard({
   const where = device
     ? (deviceName?.(device) ?? "a device you picked")
     : "the Hub's own host";
+  const botsMode = isBotProject(project);
+  const devTeamProject = withDevTeam(project);
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -346,123 +448,46 @@ function ProjectBoard({
 
       <TierUsageBars cards={cards} turnsByTier={project.turnsByTier} />
 
+      {botsMode && botTeamClient ? (
+        <ProjectBotTeamPanel
+          key={`bots:${project.id}`}
+          client={botTeamClient}
+          project={project}
+          bots={bots}
+          devices={devices}
+          runOf={runOf}
+          traceOf={traceOf}
+        />
+      ) : null}
+
       {/* Keyed on the project: the panel's draft is initialized once from `project.team`, so
-          without a new key switching projects would show the last project's rows. */}
-      {teamClient ? (
+          without a new key switching projects would show the last project's rows. A Bot Board
+          has no dev team, so the panel only shows when the project carries one. */}
+      {teamClient && devTeamProject ? (
         <ProjectTeamPanel
           key={project.id}
           client={teamClient}
-          project={project}
+          project={devTeamProject}
           team={devTeam}
         />
       ) : null}
 
-      <div className="flex min-w-0 flex-col gap-2">
-        <h3 className="font-medium">Board</h3>
-        {tierError ? (
-          <p role="alert" className="text-sm text-danger">
-            {tierError}
-          </p>
-        ) : null}
-        <div className={board}>
-          {COLUMNS.map((c) => {
-            const inColumn = cards.filter((item) => item.column === c.id);
-            return (
-              <section
-                key={c.id}
-                aria-label={COLUMN_LABEL[c.id]}
-                className={column}
-              >
-                <h4 className="text-sm font-medium">
-                  {c.label}{" "}
-                  <span className="text-muted">({inColumn.length})</span>
-                </h4>
-                <ul className="flex flex-col gap-2">
-                  {inColumn.map((item) => (
-                    <CardRow
-                      key={item.id}
-                      card={item}
-                      onOpen={onOpenCard}
-                      onSetTier={onSetTier}
-                      changing={changing}
-                    />
-                  ))}
-                </ul>
-              </section>
-            );
-          })}
-        </div>
-      </div>
+      {tierError ? (
+        <p role="alert" className="text-sm text-danger">
+          {tierError}
+        </p>
+      ) : null}
+      <KanbanBoard
+        cards={cards}
+        bots={bots}
+        onOpenCard={onOpenCard}
+        onSetTier={onSetTier}
+        changing={changing}
+        onMove={onMoveCard}
+        runOf={runOf}
+        subagentsOf={subagentsOf}
+      />
     </div>
-  );
-}
-
-/**
- * One card on the board: its title, tier and whether it is waiting on the owner. The title is
- * the button that opens the detail, so the card keeps its list semantics.
- *
- * The tier is a select, not a label (U-40, from U-41's review): the card is where the plan
- * is, so changing its tier belongs here rather than in a second list of the same cards. A
- * Complete card's tier is frozen (H-71), so it keeps the plain label the Hub would refuse to
- * change.
- */
-function CardRow({
-  card,
-  onOpen,
-  onSetTier,
-  changing,
-}: {
-  card: Card;
-  onOpen: ((cardId: string) => void) | undefined;
-  onSetTier: ((cardId: string, tier: DevTier) => void) | undefined;
-  changing: boolean;
-}) {
-  return (
-    <li className={cardStyle}>
-      {onOpen ? (
-        <button
-          type="button"
-          onClick={() => onOpen(card.id)}
-          className={`text-left font-medium ${wraps}`}
-          dir="auto"
-        >
-          {visible(card.title)}
-        </button>
-      ) : (
-        <span className={`font-medium ${wraps}`} dir="auto">
-          {visible(card.title)}
-        </span>
-      )}
-      <span className="flex flex-wrap items-center gap-2 text-xs text-muted">
-        {onSetTier && card.column !== "complete" ? (
-          <select
-            aria-label={`Tier of ${card.title}`}
-            className={tierSelect}
-            value={card.tier}
-            disabled={changing}
-            onChange={(e) => {
-              const tier = DevTierSchema.parse(e.target.value);
-              void onSetTier(card.id, tier);
-            }}
-          >
-            {DevTierSchema.options.map((tier) => (
-              <option key={tier} value={tier}>
-                {tier}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <span className="rounded-card bg-surface-2 px-2 py-0.5">
-            {card.tier}
-          </span>
-        )}
-        {card.needsYou ? (
-          <span className="rounded-card bg-danger px-2 py-0.5 text-accent-fg">
-            Needs you
-          </span>
-        ) : null}
-      </span>
-    </li>
   );
 }
 
@@ -487,7 +512,13 @@ function ProjectNotes({
       </Note>
 
       {notes.length > 0 ? (
-        <Note title="Orchestrator's decisions">
+        <Note
+          title={
+            isBotProject(project)
+              ? "Planner, Lead and reviewer decisions"
+              : "Orchestrator's decisions"
+          }
+        >
           <ul className="flex flex-col gap-1">
             {notes.map((note) => (
               <li key={note.id} className="flex flex-col gap-0.5">
@@ -503,15 +534,24 @@ function ProjectNotes({
         </Note>
       ) : null}
 
-      <Note title="Where it runs">
-        <p className={wraps}>
-          The sandbox runs on {where}. The project's folder is{" "}
-          <code className="break-all">{projectFolder(project.id)}</code>.
-        </p>
-        <p className={`text-xs text-muted ${wraps}`}>
-          {CARD_FOLDERS_UNTRUSTED}
-        </p>
-      </Note>
+      {project.workspace.kind === "board" ? (
+        <Note title="Where it runs">
+          <p className={wraps}>
+            A Bot Board: no workspace. Each card's deliverable is written text
+            you can read, accept and export.
+          </p>
+        </Note>
+      ) : (
+        <Note title="Where it runs">
+          <p className={wraps}>
+            The sandbox runs on {where}. The project's folder is{" "}
+            <code className="break-all">{projectFolder(project.id)}</code>.
+          </p>
+          <p className={`text-xs text-muted ${wraps}`}>
+            {CARD_FOLDERS_UNTRUSTED}
+          </p>
+        </Note>
+      )}
     </div>
   );
 }

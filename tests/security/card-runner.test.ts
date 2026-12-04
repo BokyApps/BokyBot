@@ -318,7 +318,7 @@ describe("H-80: worker output is data with one closed outcome", () => {
         ...card,
         tier: "medium",
         tags: ["security"],
-        assignee: project.team.tiers.low,
+        assignee: fixtures.devTeam.tiers.low,
       },
       project,
       ownerTeam: null,
@@ -327,6 +327,6 @@ describe("H-80: worker output is data with one closed outcome", () => {
       runId: newId("run"),
       bot: specFor(newId("run")).bot,
     });
-    expect(spec.model?.model).toBe(project.team.tiers.medium.model);
+    expect(spec.model?.model).toBe(fixtures.devTeam.tiers.medium.model);
   });
 });

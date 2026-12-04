@@ -35,7 +35,7 @@ export type WorkspaceDevice =
  * Where a project's workspace lives (H-72, H-73): the sandbox, or a plain folder on one
  * of the owner's devices.
  */
-export type WorkspaceKind = "sandbox" | "device-folder";
+export type WorkspaceKind = "sandbox" | "device-folder" | "board";
 
 /**
  * The kind a project's workspace is (H-73). Absent means H-72's sandbox, so a project row
@@ -48,7 +48,11 @@ export type WorkspaceKind = "sandbox" | "device-folder";
 export function workspaceKind(
   workspace: { kind?: WorkspaceKind | undefined } | undefined,
 ): WorkspaceKind {
-  return workspace?.kind === "device-folder" ? "device-folder" : "sandbox";
+  const kind = workspace?.kind;
+  if (kind === undefined) return "sandbox";
+  if (kind === "sandbox" || kind === "device-folder" || kind === "board")
+    return kind;
+  throw new Error("project: unknown workspace kind");
 }
 
 /**

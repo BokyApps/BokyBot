@@ -37,6 +37,7 @@ import {
   type CardRunSpec,
   type CardRunStarted,
   type FinishRunFn,
+  type ResolvedModel,
   type RunLoopFn,
   UNFINISHED,
 } from "./types.ts";
@@ -49,7 +50,10 @@ export function cardEnabledTools(tools: readonly HubTool[]): ToolSpec[] {
   return tools
     .map((t) => t.def.spec)
     .filter(
-      (s) => !BOSS_CONFIG_TOOLS.has(s.name) && !BOSS_RECIPE_TOOLS.has(s.name),
+      (s) =>
+        !["subagent", "delegate", "handoff", "order"].includes(s.name) &&
+        !BOSS_CONFIG_TOOLS.has(s.name) &&
+        !BOSS_RECIPE_TOOLS.has(s.name),
     );
 }
 
@@ -287,11 +291,43 @@ export function startCardRun(
   let parked = false;
   // H-79: zero-result detection needs to know whether any call ever worked.
   let modelCalls = 0;
+  let sharedTurns = spec.resume?.turns ?? 0;
+  const budgetModel = (model: ResolvedModel): ResolvedModel => ({
+    ...model,
+    llm: {
+      async *stream(request) {
+        if (sharedTurns >= (spec.maxTurns ?? 16)) {
+          yield {
+            type: "error",
+            message: "The card used its model turn budget",
+          };
+          return;
+        }
+        sharedTurns += 1;
+        yield* model.llm.stream(request);
+      },
+    },
+    ...(model.fallbacks
+      ? { fallbacks: () => model.fallbacks?.().map(budgetModel) ?? [] }
+      : {}),
+  });
   let modelErrors = 0;
   // H-80: the run's final text, for the outcome contract.
   let answer: string | undefined;
   const card: CardContext = {
-    spec,
+    spec:
+      spec.allowSubagent && spec.model
+        ? {
+            ...spec,
+            model: budgetModel(spec.model),
+            ...(spec.checkpoint
+              ? {
+                  checkpoint: (state) =>
+                    spec.checkpoint?.({ ...state, turns: sharedTurns }),
+                }
+              : {}),
+          }
+        : spec,
     task,
     // A resumed run reports only the turns it takes now: the rest were counted before.
     onTurn: (n) => {
@@ -356,7 +392,9 @@ export function startCardRun(
     cancel: () => controller.abort(),
     done: ran.then((ended) => ({
       run: ended,
-      turns,
+      turns: spec.allowSubagent
+        ? sharedTurns - (spec.resume?.turns ?? 0)
+        : turns,
       ...(answer === undefined ? {} : { answer }),
       modelCalls,
       modelErrors,

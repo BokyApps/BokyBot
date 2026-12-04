@@ -300,6 +300,7 @@ export function createProjectUpdates(options: {
           (c) =>
             (c.column === "ready" || c.column === "blocked") &&
             !c.held &&
+            !c.parked &&
             c.needsYou === undefined,
         ).length;
       if (

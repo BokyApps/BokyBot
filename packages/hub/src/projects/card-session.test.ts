@@ -21,7 +21,7 @@ import {
 
 const card: Card = { ...fixtures.card, tags: ["api", "backend"] };
 
-const project: Project = { ...fixtures.project, team: fixtures.devTeam };
+const project = { ...fixtures.project, team: fixtures.devTeam };
 
 const provider = ProviderId.parse("prv_owner0001");
 
@@ -71,7 +71,7 @@ describe("H-67: a card run's model", () => {
   test("is the card's tier's model, and the project's own team wins over the owner's (P-12)", () => {
     // The card's tier, from the team's own tier list.
     expect(cardModelRef(project, ownerTeam, "medium")).toEqual(
-      project.team?.tiers.medium,
+      project.team.tiers.medium,
     );
     // A project with an override runs its card on the override's model...
     const override = {
@@ -185,7 +185,7 @@ describe("H-67: a card run's session", () => {
     expect(spec.cardId).toBe(card.id);
     expect(spec.runId).toBeTruthy();
     // The card's tier's model, from the project's own team.
-    expect(spec.model?.model).toBe(project.team?.tiers.medium.model);
+    expect(spec.model?.model).toBe(project.team.tiers.medium.model);
     expect(spec.system).toBe(CARD_RUN_SYSTEM);
     expect(spec.task).toBe(cardTask(card));
     expect(spec.title).toBe(card.title);

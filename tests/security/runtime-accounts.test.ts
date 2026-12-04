@@ -788,7 +788,7 @@ test("the versioned migration rekeys old sessions to default in a temp database 
   // OB-62: the same for a message's divider columns; OB-61 for a conversation's kind, and
   // OB-66 for its run record.
   db.exec(
-    "ALTER TABLE bots ADD COLUMN personality TEXT; ALTER TABLE bots ADD COLUMN backup_brain TEXT; ALTER TABLE messages ADD COLUMN boundary TEXT; ALTER TABLE messages ADD COLUMN boundary_kind TEXT; ALTER TABLE messages ADD COLUMN email TEXT; ALTER TABLE conversations ADD COLUMN kind TEXT; ALTER TABLE conversations ADD COLUMN expiry_days INTEGER; ALTER TABLE conversations ADD COLUMN run_record INTEGER;",
+    "ALTER TABLE bots ADD COLUMN personality TEXT; ALTER TABLE bots ADD COLUMN backup_brain TEXT; ALTER TABLE bots ADD COLUMN description TEXT; ALTER TABLE bots ADD COLUMN specialties_json TEXT; ALTER TABLE bots ADD COLUMN project_role TEXT; ALTER TABLE messages ADD COLUMN boundary TEXT; ALTER TABLE messages ADD COLUMN boundary_kind TEXT; ALTER TABLE messages ADD COLUMN email TEXT; ALTER TABLE conversations ADD COLUMN kind TEXT; ALTER TABLE conversations ADD COLUMN expiry_days INTEGER; ALTER TABLE conversations ADD COLUMN run_record INTEGER;",
   );
   const repos = createRepos(db, { now: () => T0 });
   const owner = seedTenant({ ...repos, db, close: () => {} }, "owner", "owner");

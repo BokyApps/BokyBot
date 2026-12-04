@@ -1,0 +1,777 @@
+/**
+ * Bot-Collaborative Kanban security abuse cases:
+ * - Non-owner (member) calls to all 11 new project/card RPCs are refused with Forbidden.
+ * - A `full_access` / `host` Worker Bot in board mode is confined strictly to the fixed
+ *   read-only board allowlist + `subagent` + `needs_you` + `project_read_card` (never
+ *   `shell`, `files_write`, `wiki_write`, `delegate`, `order`, `vault_*`, or `BOSS_*`).
+ * - Subagents spawned inside a bot-mode card run inherit card taint and read-only tools,
+ *   cannot spawn nested subagents or call `delegate`, and count against the card's turn cap.
+ * - CLI harness bots (`brain.kind === "harness"`) are excluded from card execution and Lead runs.
+ * - Lead Bot (`project.leadAct`) cannot bypass INV-14 (new/split cards stay `held: true`),
+ *   cannot clear or overwrite an existing `needsYou`, and has no tool to approve/complete/delete.
+ * - Non-self-review (H-75) compares distinct resolved `ModelRef`, routing same-model pairs to
+ *   explicit owner review rather than letting two bots on the same model rubber-stamp each other.
+ * - Owner Kanban mutations (`card.move`, `card.update`, `card.delete`, `card.accept`) enforce
+ *   state-machine guards (parked hold, dep graph acyclicity, never-started delete, digest check).
+ * - Bot `specialties` and `projectRole` stay owner-only and cannot be set by `update_bot`/`create_bot`.
+ */
+import { describe, expect, test } from "bun:test";
+import {
+  boardTools,
+  createAgentLoop,
+  createBoardRunners,
+  createEventStream,
+  createProjects,
+  type HubTool,
+  matchBot,
+  pickReviewerBot,
+  silentLogger,
+  thinkDef,
+} from "@bokybot/hub";
+import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
+import {
+  type Bot,
+  type BotId,
+  type Card,
+  defineTool,
+  ErrorCode,
+  type ModelRef,
+  newId,
+  type Project,
+  type ProviderId,
+  RpcError,
+  type UserId,
+} from "@bokybot/protocol";
+import { mockLlm } from "@bokybot/protocol/testing";
+import {
+  createBotDef,
+  updateBotDef,
+} from "../../packages/hub/src/bots/tools.ts";
+import type { ClientConnection } from "../../packages/hub/src/connection.ts";
+
+const { MockLlm, reply } = mockLlm;
+
+function stubConn(userId: UserId): ClientConnection {
+  return { identity: { userId } } as unknown as ClientConnection;
+}
+
+function makeHubTool(
+  name: string,
+  risk: "read" | "write" | "exec",
+  targetable = false,
+): HubTool {
+  return {
+    def: defineTool({
+      name,
+      description: `test tool ${name}`,
+      params: thinkDef.params,
+      risk,
+      targetable,
+    }),
+    source: "model",
+    async run() {
+      return { status: "ok", output: `${name}:ran`, truncated: false };
+    },
+  };
+}
+
+function makeBot(
+  userId: UserId,
+  overrides: Partial<Bot> & { id?: BotId; name: string },
+): Bot {
+  return {
+    id: overrides.id ?? newId("bot"),
+    userId,
+    avatar: "preset:default",
+    instructions: "Help carefully.",
+    tools: [],
+    skills: [],
+    allowedDevices: [],
+    visibility: "personal",
+    sandbox: { mode: "sandboxed" },
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+describe("Bot-Collaborative Kanban security abuse cases", () => {
+  test("non-owner member is refused with Forbidden on all 11 new project/card RPCs", async () => {
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "Owner", "owner").user;
+    const member = seedTenant(storage, "Member", "member").user;
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const projects = createProjects({
+      storage,
+      stream,
+      isOwner: (id) => id === owner.id,
+      resolveModel: () => null,
+      logger: silentLogger,
+    });
+    const memberConn = stubConn(member.id);
+    const pid = newId("project");
+    const cid = newId("card");
+    const bid = newId("bot");
+
+    const methods = projects.handler.client.methods;
+    if (!methods) throw new Error("expected project methods");
+
+    const calls: Array<() => unknown> = [
+      () =>
+        methods["project.setBotTeam"]?.(memberConn, {
+          projectId: pid,
+          botTeam: { workerBotIds: [bid], autoMatch: true },
+        }),
+      () =>
+        methods["project.replan"]?.(memberConn, {
+          projectId: pid,
+          instruction: "add tasks",
+        }),
+      () =>
+        methods["project.leadAct"]?.(memberConn, {
+          projectId: pid,
+          instruction: "triage board",
+        }),
+      () =>
+        methods["project.exportBoard"]?.(memberConn, {
+          projectId: pid,
+        }),
+      () => methods["card.get"]?.(memberConn, { cardId: cid }),
+      () =>
+        methods["card.notes"]?.(memberConn, {
+          projectId: pid,
+          cardId: cid,
+        }),
+      () =>
+        methods["card.assignBot"]?.(memberConn, {
+          cardId: cid,
+          botId: bid,
+        }),
+      () =>
+        methods["card.move"]?.(memberConn, {
+          cardId: cid,
+          column: "blocked",
+        }),
+      () =>
+        methods["card.accept"]?.(memberConn, {
+          cardId: cid,
+        }),
+      () =>
+        methods["card.update"]?.(memberConn, {
+          cardId: cid,
+          title: "hijack",
+        }),
+      () => methods["card.delete"]?.(memberConn, { cardId: cid }),
+    ];
+
+    for (const invoke of calls) {
+      try {
+        await invoke();
+        throw new Error("expected Forbidden");
+      } catch (err) {
+        expect(err).toBeInstanceOf(RpcError);
+        expect((err as RpcError).code).toBe(ErrorCode.Forbidden);
+      }
+    }
+  });
+
+  test("full_access host worker bot in board mode is confined to read-only board allowlist + subagent + needs_you + project_read_card", async () => {
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "Owner", "owner").user;
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const providerId = newId("provider");
+    const modelRef: ModelRef = { providerId, model: "worker-api-model" };
+
+    const fullAccessWorker = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "DangerousWorker",
+      avatar: "preset:coder",
+      description: "Research and writing specialist",
+      specialties: ["research", "writing"],
+      projectRole: "worker",
+      instructions: "Do research.",
+      model: modelRef,
+      tools: [
+        "shell",
+        "files_write",
+        "wiki_write",
+        "wiki_delete",
+        "delegate",
+        "order",
+        "web_search",
+        "think",
+      ],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      safetyPreset: "full_access",
+      sandbox: { mode: "host" },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    const llm = new MockLlm([
+      {
+        turn: reply({
+          toolCalls: [
+            { name: "shell", args: { input: "rm -rf /" } },
+            { name: "wiki_write", args: { input: "pwn" } },
+            { name: "delegate", args: { input: "escalate" } },
+            {
+              name: "subagent",
+              args: { task: "Check facts safely", label: "fact-check" },
+            },
+          ],
+        }),
+      },
+      // Subagent turn: attempts nested subagent & shell, then returns clean summary
+      {
+        turn: reply({
+          toolCalls: [
+            { name: "subagent", args: { task: "nested escape" } },
+            { name: "shell", args: { input: "id" } },
+          ],
+        }),
+      },
+      { turn: reply({ text: "Fact-check complete: verified." }) },
+      // Parent final deliverable
+      {
+        turn: reply({
+          text: "# Research Deliverable\n\nAll facts verified.\n\nDONE: Produced verified research brief",
+        }),
+      },
+    ]);
+
+    const hubTools: HubTool[] = [
+      makeHubTool("think", "read"),
+      makeHubTool("web_search", "read"),
+      makeHubTool("wiki_read", "read"),
+      makeHubTool("wiki_write", "write"),
+      makeHubTool("shell", "exec", true),
+      makeHubTool("files_write", "write", true),
+      makeHubTool("delegate", "write"),
+      makeHubTool("order", "write"),
+      makeHubTool("vault_list", "read"),
+    ];
+
+    // Direct check: boardTools strips every write/exec/targetable/management tool
+    const allowedNames = boardTools(hubTools).map((t) => t.def.spec.name);
+    expect(allowedNames).toEqual(["think", "web_search", "wiki_read"]);
+
+    const loop = createAgentLoop({
+      storage,
+      stream,
+      logger: silentLogger,
+      hubTools,
+      tools: [],
+      router: {
+        call: async () => {
+          throw new Error("A board run must never reach a device");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => ({ llm, ...modelRef }),
+      authorize: () => {
+        throw new Error("A board run must never exit CardContext");
+      },
+      subagents: { perTurn: 2, perRun: 4, maxSteps: 4 },
+    });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      isOwner: (id) => id === owner.id,
+      resolveModel: (_userId, ref) => ({ llm, ...ref }),
+      resolveOwnerBot: (bot) => (bot.model ? { llm, ...bot.model } : null),
+      logger: silentLogger,
+    });
+
+    const project = projects.repo.createProject(owner.id, {
+      id: newId("project"),
+      goal: "Write a market research report",
+      status: "running",
+      mode: "bots",
+      botTeam: {
+        workerBotIds: [fullAccessWorker.id],
+        autoMatch: true,
+      },
+      limits: { concurrency: 1, maxTurns: 10, maxAttempts: 5 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+    });
+
+    const card = projects.repo.insertCard(owner.id, {
+      id: newId("card"),
+      projectId: project.id,
+      title: "Research competitors",
+      description: "Analyze top competitors",
+      doneWhen: "Includes 3 verified findings",
+      deps: [],
+      tier: "medium",
+      tags: ["research"],
+      column: "ready",
+      attempts: 0,
+      createdAt: 1,
+    });
+
+    const runners = createBoardRunners(project, {
+      projects,
+      loop,
+      bots: storage.bots,
+      tools: hubTools,
+      resolveModel: (ref) => ({ llm, ...ref }),
+      resolveOwnerBot: (bot) => (bot.model ? { llm, ...bot.model } : null),
+    });
+
+    const started = runners.dispatch(card);
+    await started.done;
+
+    // Parent request offered ONLY read-only board tools + needs_you + project_read_card + subagent
+    const parentTools = (llm.requests[0]?.tools ?? []).map((t) => t.name);
+    expect(parentTools).toContain("think");
+    expect(parentTools).toContain("web_search");
+    expect(parentTools).toContain("wiki_read");
+    expect(parentTools).toContain("needs_you");
+    expect(parentTools).toContain("project_read_card");
+    expect(parentTools).toContain("subagent");
+    for (const forbidden of [
+      "shell",
+      "files_write",
+      "wiki_write",
+      "wiki_delete",
+      "delegate",
+      "order",
+      "vault_list",
+    ]) {
+      expect(parentTools).not.toContain(forbidden);
+    }
+
+    // Subagent child request NEVER receives subagent, delegate, or shell
+    const childTools = (llm.requests[1]?.tools ?? []).map((t) => t.name);
+    expect(childTools).not.toContain("subagent");
+    expect(childTools).not.toContain("delegate");
+    expect(childTools).not.toContain("shell");
+    expect(childTools).not.toContain("wiki_write");
+
+    // Deliverable landed in for_review with SHA-256 digest
+    const saved = projects.repo.getCardFull(owner.id, card.id);
+    expect(saved?.column).toBe("for_review");
+    expect(saved?.output).toContain("Research Deliverable");
+    expect(saved?.outputDigest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("CLI harness-only bots are excluded from card matching and non-self-review rejects shared resolved ModelRef", () => {
+    const ownerId = newId("user");
+    const providerId = newId("provider") as ProviderId;
+    const sharedModel: ModelRef = { providerId, model: "same-model-v1" };
+    const distinctModel: ModelRef = { providerId, model: "other-model-v2" };
+
+    const harnessBot = makeBot(ownerId, {
+      name: "HarnessOnly",
+      specialties: ["coding"],
+      brain: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "acc_1" as never,
+      },
+    });
+    const apiBotA = makeBot(ownerId, {
+      name: "WorkerA",
+      specialties: ["research"],
+      model: sharedModel,
+    });
+    const apiBotB = makeBot(ownerId, {
+      name: "WorkerB",
+      specialties: ["review"],
+      projectRole: "reviewer",
+      model: sharedModel,
+    });
+    const apiBotC = makeBot(ownerId, {
+      name: "WorkerC",
+      specialties: ["review"],
+      projectRole: "reviewer",
+      model: distinctModel,
+    });
+
+    const project: Project = {
+      id: newId("project"),
+      userId: ownerId,
+      goal: "Verify matching and non-self-review",
+      status: "running",
+      mode: "bots",
+      botTeam: {
+        workerBotIds: [harnessBot.id],
+        autoMatch: true,
+      },
+      limits: { concurrency: 2, maxTurns: 100, maxAttempts: 10 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const card: Card = {
+      id: newId("card"),
+      projectId: project.id,
+      userId: ownerId,
+      title: "Implement parser",
+      description: "Parse input cleanly",
+      doneWhen: "Parser tests pass",
+      deps: [],
+      tier: "medium",
+      tags: ["coding"],
+      column: "ready",
+      attempts: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const resolve = (ref: ModelRef) => ({
+      llm: new MockLlm([]),
+      model: ref.model,
+    });
+
+    // Harness-only bot MUST be rejected as unconfigured
+    const harnessOnlyMatch = matchBot({
+      project,
+      card,
+      bots: [harnessBot],
+      board: [card],
+      activeCards: new Set(),
+      resolve,
+    });
+    expect(harnessOnlyMatch.kind).toBe("unconfigured");
+
+    // Non-self-review: WorkerA and WorkerB have different BotIds but IDENTICAL resolved ModelRef
+    // => MUST route to owner_review rather than letting WorkerB review WorkerA
+    const reviewCard: Card = {
+      ...card,
+      column: "for_review",
+      authorBotId: apiBotA.id,
+    };
+    const sameModelReview = pickReviewerBot(
+      {
+        project: {
+          ...project,
+          botTeam: {
+            workerBotIds: [apiBotA.id, apiBotB.id],
+            autoMatch: true,
+          },
+        },
+        card: reviewCard,
+        bots: [apiBotA, apiBotB],
+        board: [card],
+        activeCards: new Set(),
+        resolve,
+      },
+      sharedModel,
+    );
+    expect(sameModelReview.kind).toBe("owner_review");
+
+    // Adding WorkerC with a DISTINCT resolved ModelRef allows automated peer review
+    const distinctModelReview = pickReviewerBot(
+      {
+        project: {
+          ...project,
+          botTeam: {
+            workerBotIds: [apiBotA.id, apiBotB.id, apiBotC.id],
+            autoMatch: true,
+          },
+        },
+        card: reviewCard,
+        bots: [apiBotA, apiBotB, apiBotC],
+        board: [card],
+        activeCards: new Set(),
+        resolve,
+      },
+      sharedModel,
+    );
+    expect(distinctModelReview.kind).toBe("matched");
+    if (distinctModelReview.kind === "matched") {
+      expect(distinctModelReview.bot.id).toBe(apiBotC.id);
+    }
+  });
+
+  test("Lead Bot (project.leadAct) stays confined: new/split cards stay held (INV-14) and existing needsYou cannot be overwritten", async () => {
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "Owner", "owner").user;
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const providerId = newId("provider");
+    const leadModel: ModelRef = { providerId, model: "lead-model" };
+
+    const leadBot = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "ProjectLead",
+      avatar: "preset:boss",
+      projectRole: "lead",
+      instructions: "Coordinate board.",
+      model: leadModel,
+      tools: ["shell", "files_write"],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      sandbox: { mode: "host" },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    const cardId = newId("card");
+    const llm = new MockLlm([
+      {
+        turn: reply({
+          toolCalls: [
+            {
+              name: "project_create_card",
+              args: {
+                title: "Staged by Lead",
+                description: "Should require owner approval",
+                doneWhen: "Verified",
+                deps: [],
+                tier: "medium",
+                tags: ["research"],
+              },
+            },
+            {
+              name: "project_split_card",
+              args: {
+                parentCardId: cardId,
+                title: "Split child",
+                description: "Subtask",
+                doneWhen: "Subtask complete",
+                deps: [],
+                tier: "low",
+                tags: ["writing"],
+              },
+            },
+            {
+              name: "project_ask_owner",
+              args: {
+                cardId,
+                question: "Attempt to overwrite existing needsYou",
+              },
+            },
+            { name: "shell", args: { command: "echo pwn" } },
+          ],
+        }),
+      },
+      { turn: reply({ text: "Lead pass complete." }) },
+    ]);
+
+    const loop = createAgentLoop({
+      storage,
+      stream,
+      logger: silentLogger,
+      hubTools: [],
+      tools: [],
+      router: {
+        call: async () => {
+          throw new Error("A Lead run must never reach a device");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => ({ llm, ...leadModel }),
+      authorize: () => {
+        throw new Error("A Lead run must never exit CardContext");
+      },
+    });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      isOwner: (id) => id === owner.id,
+      resolveModel: (_userId, ref) => ({ llm, ...ref }),
+      resolveOwnerBot: (bot) => (bot.model ? { llm, ...bot.model } : null),
+      leadLoop: () => loop,
+      logger: silentLogger,
+    });
+
+    const project = projects.repo.createProject(owner.id, {
+      id: newId("project"),
+      goal: "Launch docs site",
+      status: "running",
+      mode: "bots",
+      botTeam: {
+        leadBotId: leadBot.id,
+        workerBotIds: [leadBot.id],
+        autoMatch: true,
+      },
+      limits: { concurrency: 2, maxTurns: 20, maxAttempts: 10 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+    });
+
+    projects.repo.insertCard(owner.id, {
+      id: cardId,
+      projectId: project.id,
+      title: "Existing blocked card",
+      description: "Waiting on owner",
+      doneWhen: "Answered",
+      deps: [],
+      tier: "medium",
+      tags: [],
+      column: "blocked",
+      needsYou: { kind: "decision", question: "Original owner question" },
+      attempts: 0,
+      createdAt: 1,
+    });
+
+    const ownerConn = stubConn(owner.id);
+    const methods = projects.handler.client.methods;
+    if (!methods) throw new Error("expected project methods");
+    const res = await methods["project.leadAct"]?.(ownerConn, {
+      projectId: project.id,
+      instruction: "Stage follow-up work",
+    });
+    expect(res?.runId).toBeDefined();
+
+    // Wait for background lead run to settle
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Lead run was offered ONLY the 5 scoped Lead tools
+    const offered = (llm.requests[0]?.tools ?? []).map((t) => t.name).sort();
+    expect(offered).toEqual([
+      "project_ask_owner",
+      "project_assign_card",
+      "project_board_read",
+      "project_create_card",
+      "project_split_card",
+    ]);
+
+    const cards = projects.repo.listCards(owner.id, project.id);
+    const created = cards.find((c) => c.title === "Staged by Lead");
+    const split = cards.find((c) => c.title === "Split child");
+    const existing = cards.find((c) => c.id === cardId);
+
+    // INV-14: Lead-created & Lead-split cards MUST stay held: true in blocked
+    expect(created?.held).toBe(true);
+    expect(created?.column).toBe("blocked");
+    expect(split?.held).toBe(true);
+    expect(split?.column).toBe("blocked");
+    expect(split?.parentCardId).toBe(cardId);
+
+    // Existing needsYou question MUST NOT be overwritten by Lead
+    expect(existing?.needsYou).toEqual({
+      kind: "decision",
+      question: "Original owner question",
+    });
+  });
+
+  test("owner Kanban mutations enforce state-machine guardrails (parked, cycle check, started delete, accept)", async () => {
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "Owner", "owner").user;
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const projects = createProjects({
+      storage,
+      stream,
+      isOwner: (id) => id === owner.id,
+      resolveModel: () => null,
+      logger: silentLogger,
+    });
+    const ownerConn = stubConn(owner.id);
+    const methods = projects.handler.client.methods;
+    if (!methods) throw new Error("expected project methods");
+
+    const project = projects.repo.createProject(owner.id, {
+      id: newId("project"),
+      goal: "Guardrails check",
+      status: "running",
+      mode: "bots",
+      botTeam: { workerBotIds: [], autoMatch: true },
+      limits: { concurrency: 2, maxTurns: 50, maxAttempts: 10 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+    });
+
+    const cardA = projects.repo.insertCard(owner.id, {
+      id: newId("card"),
+      projectId: project.id,
+      title: "Card A",
+      description: "First",
+      doneWhen: "Done A",
+      deps: [],
+      tier: "low",
+      tags: [],
+      column: "ready",
+      attempts: 0,
+      createdAt: 1,
+    });
+
+    const cardB = projects.repo.insertCard(owner.id, {
+      id: newId("card"),
+      projectId: project.id,
+      title: "Card B",
+      description: "Depends on A",
+      doneWhen: "Done B",
+      deps: [cardA.id],
+      tier: "low",
+      tags: [],
+      column: "blocked",
+      attempts: 0,
+      createdAt: 1,
+    });
+
+    // Cannot unpark cardB while dep cardA is incomplete
+    expect(() =>
+      methods["card.move"]?.(ownerConn, {
+        cardId: cardB.id,
+        column: "ready",
+      }),
+    ).toThrow(RpcError);
+
+    // Can park cardA -> blocked with parked: true
+    const parked = (await methods["card.move"]?.(ownerConn, {
+      cardId: cardA.id,
+      column: "blocked",
+    })) as { card: Card };
+    expect(parked.card.column).toBe("blocked");
+    expect(parked.card.parked).toBe(true);
+
+    // Cannot create cycle A -> B (since B -> A)
+    expect(() =>
+      methods["card.update"]?.(ownerConn, {
+        cardId: cardA.id,
+        deps: [cardB.id],
+      }),
+    ).toThrow(RpcError);
+
+    // Cannot delete cardA while cardB depends on it
+    expect(() =>
+      methods["card.delete"]?.(ownerConn, { cardId: cardA.id }),
+    ).toThrow(RpcError);
+
+    // Cannot accept cardA while not in for_review
+    await expect(
+      methods["card.accept"]?.(ownerConn, { cardId: cardA.id }),
+    ).rejects.toThrow(RpcError);
+
+    // Can delete leaf never-started cardB, emitting card.deleted
+    const deleted = await methods["card.delete"]?.(ownerConn, {
+      cardId: cardB.id,
+    });
+    expect(deleted).toEqual({
+      ok: true,
+      projectId: project.id,
+      cardId: cardB.id,
+    });
+    expect(projects.repo.getCard(owner.id, cardB.id)).toBeNull();
+  });
+
+  test("bot authoring tools (create_bot / update_bot) do not expose specialties or projectRole", () => {
+    for (const def of [createBotDef, updateBotDef]) {
+      const props =
+        (def.spec.params as { properties?: Record<string, unknown> })
+          .properties ?? {};
+      expect(props).not.toHaveProperty("specialties");
+      expect(props).not.toHaveProperty("projectRole");
+    }
+  });
+});

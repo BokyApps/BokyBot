@@ -4,9 +4,11 @@
  */
 import type { Database } from "bun:sqlite";
 import {
+  type BotId,
   Card,
   type CardColumn,
   type CardId,
+  CardNote,
   type CardReview,
   type DevTeam,
   type DevTier,
@@ -16,6 +18,7 @@ import {
   type ModelRef,
   type NeedsYou,
   Project,
+  type ProjectBotTeam,
   type ProjectId,
   type ProjectLimits,
   type ProjectStatus,
@@ -40,6 +43,8 @@ import type { CardOutcome } from "./card-outcome.ts";
 import { type ProjectUsage, parseProjectUsage } from "./scheduler.ts";
 
 interface ProjectRow {
+  mode: string | null;
+  bot_team_json: string | null;
   id: string;
   user_id: string;
   goal: string;
@@ -54,6 +59,19 @@ interface ProjectRow {
 }
 
 interface CardRow {
+  assignee_bot_id: string | null;
+  pinned_bot_id: string | null;
+  preferred_bot_id: string | null;
+  author_bot_id: string | null;
+  reviewer_bot_id: string | null;
+  parked: number | null;
+  output_preview: string | null;
+  output: string | null;
+  output_digest: string | null;
+  board_review_json: string | null;
+  parent_card_id: string | null;
+  diff: string | null;
+
   id: string;
   project_id: string;
   user_id: string;
@@ -88,12 +106,6 @@ interface LessonRow {
   created_at: number;
   closed_at: number | null;
 }
-
-const PROJECT_COLUMNS =
-  "id, user_id, goal, status, team, limits, workspace, usage, update_settings, created_at, updated_at";
-const CARD_COLUMNS = `id, project_id, user_id, title, description, done_when, deps, tier, tags,
-  board_column, assignee, run_id, attempts, review_notes, review, needs_you, held,
-  created_at, updated_at`;
 
 /**
  * H-67: a card run's checkpoint as stored. A card run's messages carry no images, so text
@@ -166,7 +178,11 @@ export function projectsRepo(db: Database, now: () => number) {
       userId: r.user_id,
       goal: r.goal,
       status: r.status,
-      team: read(r.team, "team"),
+      ...(r.team === "null" ? {} : { team: read(r.team, "team") }),
+      ...(r.mode === null ? {} : { mode: r.mode }),
+      ...(r.bot_team_json === null
+        ? {}
+        : { botTeam: read(r.bot_team_json, "bot_team_json") }),
       limits: read(r.limits, "limits"),
       workspace: read(r.workspace, "workspace"),
       ...(usage
@@ -183,7 +199,7 @@ export function projectsRepo(db: Database, now: () => number) {
     });
   };
 
-  const cardFromRow = (r: CardRow): Card => {
+  const cardFromRow = (r: CardRow, full = false): Card => {
     const read = (text: string | null, column: string) =>
       readJson(text, "card", r.id, column);
     return parseStored(
@@ -207,6 +223,18 @@ export function projectsRepo(db: Database, now: () => number) {
         reviewNotes: r.review_notes,
         review: read(r.review, "review"),
         needsYou: read(r.needs_you, "needs_you"),
+        assigneeBotId: r.assignee_bot_id,
+        pinnedBotId: r.pinned_bot_id,
+        preferredBotId: r.preferred_bot_id,
+        authorBotId: r.author_bot_id,
+        reviewerBotId: r.reviewer_bot_id,
+        parked: r.parked === 1 ? true : null,
+        outputPreview: r.output_preview,
+        output: full ? r.output : null,
+        outputDigest: r.output_digest,
+        boardReview: read(r.board_review_json, "board_review_json"),
+        parentCardId: r.parent_card_id,
+        diff: full ? r.diff : null,
         held: r.held === 1 ? true : null,
         createdAt: r.created_at,
         updatedAt: r.updated_at,
@@ -217,19 +245,29 @@ export function projectsRepo(db: Database, now: () => number) {
   const getProject = (userId: UserId, id: ProjectId): Project | null => {
     const row = db
       .query<ProjectRow, [string, string]>(
-        `SELECT ${PROJECT_COLUMNS} FROM projects WHERE id = ? AND user_id = ?`,
+        `SELECT * FROM projects WHERE id = ? AND user_id = ?`,
       )
       .get(id, userId);
     return row ? projectFromRow(row) : null;
   };
 
-  const getCard = (userId: UserId, id: CardId): Card | null => {
+  const readCard = (userId: UserId, id: CardId, full: boolean): Card | null => {
+    if (full) {
+      const row = db
+        .query<CardRow, [string, string]>(
+          "SELECT * FROM cards WHERE id = ? AND user_id = ?",
+        )
+        .get(id, userId);
+      return row ? cardFromRow(row, true) : null;
+    }
     const row = db
       .query<CardRow, [string, string]>(
-        `SELECT ${CARD_COLUMNS} FROM cards WHERE id = ? AND user_id = ?`,
+        `SELECT id, project_id, user_id, title, description, done_when, deps, tier, tags,
+  board_column, assignee, run_id, attempts, review_notes, review, needs_you, held,
+  created_at, updated_at, assignee_bot_id, pinned_bot_id, preferred_bot_id, author_bot_id, reviewer_bot_id, parked, output_preview, output_digest, board_review_json, parent_card_id FROM cards WHERE id = ? AND user_id = ?`,
       )
       .get(id, userId);
-    return row ? cardFromRow(row) : null;
+    return row ? cardFromRow(row, full) : null;
   };
 
   /**
@@ -269,6 +307,8 @@ export function projectsRepo(db: Database, now: () => number) {
         createdAt: r.created_at,
       }));
 
+  const getCard = (userId: UserId, id: CardId) => readCard(userId, id, false);
+
   const lessonFromRow = (r: LessonRow): Lesson =>
     parseStored(Lesson, "lesson", r.id, {
       id: r.id,
@@ -292,13 +332,13 @@ export function projectsRepo(db: Database, now: () => number) {
         updatedAt: input.createdAt,
       });
       db.query(
-        `INSERT INTO projects (${PROJECT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO projects (id, user_id, goal, status, team, limits, workspace, usage, update_settings, created_at, updated_at, mode, bot_team_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         p.id,
         p.userId,
         p.goal,
         p.status,
-        json(p.team),
+        json(p.team ?? null),
         json(p.limits),
         json(p.workspace),
         p.turnsByTier || p.orchestratorTurns !== undefined
@@ -320,6 +360,8 @@ export function projectsRepo(db: Database, now: () => number) {
         p.updates ? json(p.updates) : null,
         p.createdAt,
         p.updatedAt,
+        p.mode ?? null,
+        jsonOrNull(p.botTeam),
       );
       return getProject(userId, p.id) as Project;
     },
@@ -439,7 +481,7 @@ export function projectsRepo(db: Database, now: () => number) {
     listProjects(userId: UserId): Project[] {
       return db
         .query<ProjectRow, [string, number]>(
-          `SELECT ${PROJECT_COLUMNS} FROM projects WHERE user_id = ?
+          `SELECT * FROM projects WHERE user_id = ?
            ORDER BY created_at DESC, rowid DESC LIMIT ?`,
         )
         .all(userId, LIMITS.list)
@@ -453,8 +495,10 @@ export function projectsRepo(db: Database, now: () => number) {
         updatedAt: input.createdAt,
       });
       db.query(
-        `INSERT INTO cards (${CARD_COLUMNS})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO cards (id, project_id, user_id, title, description, done_when, deps, tier, tags,
+  board_column, assignee, run_id, attempts, review_notes, review, needs_you, held,
+  created_at, updated_at, assignee_bot_id, pinned_bot_id, preferred_bot_id, author_bot_id, reviewer_bot_id, parked, output_preview, output, output_digest, board_review_json, parent_card_id, diff)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         c.id,
         c.projectId,
@@ -475,21 +519,193 @@ export function projectsRepo(db: Database, now: () => number) {
         c.held ? 1 : null,
         c.createdAt,
         c.updatedAt,
+        c.assigneeBotId ?? null,
+        c.pinnedBotId ?? null,
+        c.preferredBotId ?? null,
+        c.authorBotId ?? null,
+        c.reviewerBotId ?? null,
+        c.parked ? 1 : null,
+        c.outputPreview ?? null,
+        c.output ?? null,
+        c.outputDigest ?? null,
+        jsonOrNull(c.boardReview),
+        c.parentCardId ?? null,
+        c.diff ?? null,
       );
       return getCard(userId, c.id) as Card;
     },
 
     getCard,
+    getCardFull: (userId: UserId, id: CardId) => readCard(userId, id, true),
+
+    setBotTeam(userId: UserId, id: ProjectId, team: ProjectBotTeam) {
+      db.query(
+        "UPDATE projects SET bot_team_json = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(json(team), now(), id, userId);
+      return getProject(userId, id);
+    },
+
+    updateBotAssignment(
+      userId: UserId,
+      id: CardId,
+      botId: BotId | null,
+      pin: BotId | null,
+    ) {
+      db.query(
+        "UPDATE cards SET assignee_bot_id = ?, pinned_bot_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(botId, pin, now(), id, userId);
+      return getCard(userId, id);
+    },
+
+    recordBotAuthor(userId: UserId, id: CardId, botId: BotId) {
+      db.query(
+        "UPDATE cards SET author_bot_id = ?, reviewer_bot_id = NULL, review = NULL, diff = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(botId, now(), id, userId);
+    },
+
+    setParked(userId: UserId, id: CardId, parked: boolean) {
+      db.query(
+        "UPDATE cards SET parked = ?, board_column = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(parked ? 1 : null, parked ? "blocked" : "ready", now(), id, userId);
+      return getCard(userId, id);
+    },
+
+    recordBoardOutput(
+      userId: UserId,
+      id: CardId,
+      output: Pick<Card, "output" | "outputDigest" | "outputPreview">,
+    ) {
+      db.query(
+        "UPDATE cards SET output = ?, output_digest = ?, output_preview = ?, board_review_json = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(
+        output.output ?? null,
+        output.outputDigest ?? null,
+        output.outputPreview ?? null,
+        now(),
+        id,
+        userId,
+      );
+      return getCard(userId, id);
+    },
+
+    setReviewerBot(userId: UserId, id: CardId, botId: BotId) {
+      db.query(
+        "UPDATE cards SET reviewer_bot_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(botId, now(), id, userId);
+    },
+
+    recordBoardReview(
+      userId: UserId,
+      id: CardId,
+      review: NonNullable<Card["boardReview"]>,
+      reviewer?: BotId,
+    ) {
+      db.query(
+        "UPDATE cards SET board_review_json = ?, reviewer_bot_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(json(review), reviewer ?? null, now(), id, userId);
+      return getCard(userId, id);
+    },
+
+    setDiff(userId: UserId, id: CardId, diff: string) {
+      db.query(
+        "UPDATE cards SET diff = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(diff, now(), id, userId);
+    },
+
+    updateCard(userId: UserId, card: Card) {
+      db.query(
+        "UPDATE cards SET title = ?, description = ?, done_when = ?, tags = ?, deps = ?, board_column = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      ).run(
+        card.title,
+        card.description,
+        card.doneWhen,
+        json(card.tags),
+        json(card.deps),
+        card.column,
+        now(),
+        card.id,
+        userId,
+      );
+      return getCard(userId, card.id);
+    },
+
+    addNote(input: CardNote) {
+      const note = CardNote.parse(input);
+      db.query(`INSERT INTO card_notes (id, project_id, card_id, user_id, author, bot_id, model, text, reason, created_at)
+        SELECT ?, project_id, id, user_id, ?, ?, ?, ?, ?, ? FROM cards WHERE id = ? AND user_id = ? AND project_id = ?`).run(
+        note.id,
+        note.author,
+        note.botId ?? null,
+        jsonOrNull(note.model),
+        note.text,
+        note.reason,
+        note.createdAt,
+        note.cardId,
+        note.userId,
+        note.projectId,
+      );
+      return note;
+    },
+
+    listNotes(
+      userId: UserId,
+      projectId: ProjectId,
+      cardId?: CardId,
+      limit = 50,
+    ): CardNote[] {
+      return db
+        .query<
+          {
+            id: string;
+            card_id: string;
+            author: string;
+            bot_id: string | null;
+            model: string | null;
+            text: string;
+            reason: string;
+            created_at: number;
+          },
+          [string, string, string | null, string | null, number]
+        >(
+          `SELECT id, card_id, author, bot_id, model, text, reason, created_at FROM card_notes
+        WHERE user_id = ? AND project_id = ? AND (? IS NULL OR card_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        )
+        .all(
+          userId,
+          projectId,
+          cardId ?? null,
+          cardId ?? null,
+          Math.max(1, Math.min(50, limit)),
+        )
+        .map((row) =>
+          CardNote.parse(
+            compact({
+              id: row.id,
+              projectId,
+              cardId: row.card_id,
+              userId,
+              author: row.author,
+              botId: row.bot_id,
+              model: readJson(row.model, "card note", row.id, "model"),
+              text: row.text,
+              reason: row.reason,
+              createdAt: row.created_at,
+            }),
+          ),
+        );
+    },
 
     /** The project's whole board, oldest card first. */
     listCards(userId: UserId, projectId: ProjectId): Card[] {
       return db
         .query<CardRow, [string, string]>(
-          `SELECT ${CARD_COLUMNS} FROM cards WHERE user_id = ? AND project_id = ?
+          `SELECT id, project_id, user_id, title, description, done_when, deps, tier, tags,
+  board_column, assignee, run_id, attempts, review_notes, review, needs_you, held,
+  created_at, updated_at, assignee_bot_id, pinned_bot_id, preferred_bot_id, author_bot_id, reviewer_bot_id, parked, output_preview, output_digest, board_review_json, parent_card_id FROM cards WHERE user_id = ? AND project_id = ?
            ORDER BY created_at, rowid`,
         )
         .all(userId, projectId)
-        .map(cardFromRow);
+        .map((row) => cardFromRow(row));
     },
 
     /** Moves a card and sets or clears what it waits for from the owner (H-77). */
