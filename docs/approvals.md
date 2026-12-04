@@ -42,8 +42,16 @@ BokyBot's own approvals still apply when:
 - the run's user doesn't own the bot.
 
 A tool BokyBot itself provides to the harness (device tools on other machines, wiki, vault,
-bot settings) keeps BokyBot's own rules. Changing a bot's Tool safety mid-run tightens at once.
-The harness's native mode itself changes at the next session.
+bot settings) keeps BokyBot's own rules.
+
+Codex on *Full access* has no OS sandbox, and in its own Auto or Yolo it would ask nobody.
+There BokyBot keeps Codex asking it about every command and edit instead. BokyBot runs each
+one that passes the sandbox check without asking you. Codex runs its "known safe" read commands
+(`cat`, `ls`, …) without asking in every mode, as it always has.
+
+Changing a bot's Tool safety mid-run takes effect at once. Exception: a Codex session's own
+mode is fixed when the session starts, so a Codex turn made stricter mid-run stops and says so.
+Send the message again to carry on under the new setting.
 
 ## API brains
 

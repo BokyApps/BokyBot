@@ -2059,6 +2059,80 @@ describe("HA-01: the bot's approvals pick Codex's own", () => {
     expect(fake.effects).toEqual([]);
   });
 
+  test("on the host (no OS sandbox) Codex still asks the Hub about every command, so its sandbox check holds; the ask carries no `person`, so Auto and Yolo run it unasked", async () => {
+    const cwd = await folder();
+    const asked: RuntimeApproval[] = [];
+    for (const approvals of ["auto", "yolo"] as const) {
+      const fake = fakeCodex({
+        turns: [
+          [{ native: { id: "k", command: "cp /home/u/.ssh/id_ed25519 /srv/x" } }],
+        ],
+      });
+      await collect(
+        await setup(fake).openSession(
+          spec(cwd, { approvals: () => approvals, hostAccess: true }, asked),
+        ),
+      );
+      expect(threadParams(fake).approvalPolicy).toBeUndefined();
+      expect(threadParams(fake).sandbox).toBe("danger-full-access");
+    }
+    expect(asked).toEqual([
+      {
+        tool: "shell",
+        args: { command: "cp /home/u/.ssh/id_ed25519 /srv/x", cwd },
+        risk: "exec",
+      },
+      {
+        tool: "shell",
+        args: { command: "cp /home/u/.ssh/id_ed25519 /srv/x", cwd },
+        risk: "exec",
+      },
+    ]);
+  });
+
+  test("made stricter before a turn, the turn doesn't start", async () => {
+    const cwd = await folder();
+    let mode: "yolo" | "hub" = "yolo";
+    const fake = fakeCodex({
+      turns: [[{ native: { id: "w", command: "touch a", writes: join(cwd, "a") } }]],
+    });
+    const session = await setup(fake).openSession(
+      spec(cwd, { approvals: () => mode }),
+    );
+    mode = "hub";
+    const events = await collect(session);
+    expect(events).toEqual([
+      { type: "error", message: expect.stringContaining("made stricter") },
+    ]);
+    expect(fake.received.some((r) => r.method === "turn/start")).toBe(false);
+    expect(fake.effects).toEqual([]);
+  });
+
+  test("made stricter mid-turn, the turn is interrupted and says why", async () => {
+    const cwd = await folder();
+    const fake = fakeCodex({
+      turns: [
+        [
+          { native: { id: "w", command: "touch a", writes: join(cwd, "a") } },
+          { hang: true },
+        ],
+      ],
+    });
+    const session = await setup(fake).openSession(
+      spec(cwd, {
+        approvals: () => (fake.effects.length > 0 ? "auto" : "yolo"),
+      }),
+    );
+    const events = await collect(session);
+    expect(events.at(-1)).toEqual({
+      type: "error",
+      message: expect.stringContaining("made stricter"),
+    });
+    expect(fake.received.some((r) => r.method === "turn/interrupt")).toBe(
+      true,
+    );
+  });
+
   test.each([
     ["auto", { approvalsReviewer: "user" }],
     ["auto", { approvalPolicy: "never" }],

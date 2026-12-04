@@ -79,6 +79,11 @@ import {
   type TurnInput,
 } from "./types.ts";
 
+/** HA-01: how often a turn re-reads the bot's approvals, to stop when they get stricter. */
+export const TIGHTEN_CHECK_MS = 1000;
+const TIGHTENED =
+  "This bot's approvals were made stricter, so Codex stopped. Send the message again to carry on under the new setting.";
+
 /** The oldest app-server whose protocol and sandbox this adapter was checked against. */
 export const CODEX_MIN_VERSION = "0.163.0";
 const MAX_LINE = 8 * 1024 * 1024;
@@ -995,13 +1000,26 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     // projects below, where every command and edit asks the Hub. The sandbox profile is the
     // same in all three, and with `/` denied an escalation Codex's reviewer approves still
     // stays inside it.
-    const approvals = spec.approvals?.() ?? "hub";
+    //
+    // On the host (no OS sandbox) Codex keeps asking the Hub about every command and edit,
+    // whatever the bot's approvals: there the Hub's sandbox check (protected paths, edits
+    // outside the bot's folders) is the only one left, and in Auto or Yolo the Hub runs each
+    // call that passes it without asking anyone (Sol, HA-01 review).
+    const approvals = sandboxed ? (spec.approvals?.() ?? "hub") : "hub";
     const nativeApprovals =
       approvals === "auto"
         ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" }
         : approvals === "yolo"
           ? { approvalPolicy: "never" }
           : {};
+    /**
+     * HA-01 (Sol): the thread's approvals are fixed at start, and Codex runs a command it
+     * allows without asking the Hub. A bot made stricter mid-run (Yolo to Auto, either to
+     * Cautious) stops the turn instead; the next run opens under the new setting.
+     */
+    const STRICTER = { yolo: 0, auto: 1, hub: 2 } as const;
+    const tightened = () =>
+      STRICTER[spec.approvals?.() ?? "hub"] > STRICTER[approvals];
     if (!sandboxed)
       options.logger.warn(
         "the bot runs on the host, so its sandbox is off: codex runs with danger-full-access",
@@ -1289,6 +1307,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             // Hub MCP tools are traced by the Hub's own bridge, not twice here.
             if (item.type !== "commandExecution" && item.type !== "fileChange")
               return;
+            if (method === "item/started") stopIfTightened();
             if (item.changes) fileChanges.set(item.id, item.changes);
             call(item);
             if (method === "item/completed")
@@ -1368,6 +1387,18 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               .catch(() => {});
         };
         signal.addEventListener("abort", interrupt, { once: true });
+        let stopped = false;
+        const stopIfTightened = () => {
+          if (stopped || !tightened()) return;
+          stopped = true;
+          interrupt();
+          push({ type: "error", message: TIGHTENED });
+        };
+        if (tightened()) {
+          yield { type: "error", message: TIGHTENED };
+          return;
+        }
+        const watch = setInterval(stopIfTightened, TIGHTEN_CHECK_MS);
         // OB-47: Codex takes an image inline as a `data:` URL. Nothing is written to the
         // session's cwd (or anywhere else) for it to read.
         const prepared = codexTurnImages(input.images);
@@ -1404,6 +1435,9 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             return;
           }
           if (signal.aborted) interrupt();
+          // A stop before the turn had an id interrupted nothing: do it now.
+          if (stopped) interrupt();
+          else stopIfTightened();
           for (;;) {
             const event = queue.shift();
             if (event) {
@@ -1423,6 +1457,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             wake = undefined;
           }
         } finally {
+          clearInterval(watch);
           listener = undefined;
           signal.removeEventListener("abort", interrupt);
         }
