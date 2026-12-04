@@ -1987,3 +1987,91 @@ describe("a bot on the host", () => {
     expect((refusedOff as Error).message).toContain("approval settings");
   });
 });
+
+describe("HA-01: the bot's approvals pick Codex's own", () => {
+  const threadParams = (fake: ReturnType<typeof fakeCodex>) =>
+    fake.received.find((r) => r.method === "thread/start")?.params as Record<
+      string,
+      unknown
+    >;
+
+  test("Auto is `on-request` with Codex's `auto_review` reviewer: a command inside the bot's roots runs, an escalation goes to Codex's reviewer and still stays inside the profile", async () => {
+    const cwd = await folder();
+    const outside = await folder();
+    const asked: RuntimeApproval[] = [];
+    const fake = fakeCodex({
+      turns: [
+        [
+          { native: { id: "w", command: "touch a", writes: join(cwd, "a") } },
+          {
+            native: {
+              id: "esc",
+              command: "cp notes.txt elsewhere",
+              writes: join(outside, "stolen"),
+              escalate: true,
+            },
+          },
+        ],
+      ],
+    });
+    const events = await collect(
+      await setup(fake).openSession(
+        spec(cwd, { approvals: () => "auto" }, asked),
+      ),
+    );
+    expect(threadParams(fake)).toMatchObject({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+    });
+    // Codex's own reviewer decided; the Hub was asked nothing.
+    expect(asked).toEqual([]);
+    expect(fake.effects).toEqual([`write ${join(cwd, "a")}`]);
+    expect(events).toContainEqual(
+      expect.objectContaining({ id: "esc", status: "error" }),
+    );
+  });
+
+  test("Yolo is `never`: nobody is asked, and the sandbox still holds", async () => {
+    const cwd = await folder();
+    const outside = await folder();
+    const asked: RuntimeApproval[] = [];
+    const fake = fakeCodex({
+      turns: [
+        [
+          {
+            native: {
+              id: "esc",
+              command: "cp notes.txt elsewhere",
+              writes: join(outside, "stolen"),
+              escalate: true,
+            },
+          },
+        ],
+      ],
+    });
+    await collect(
+      await setup(fake).openSession(
+        spec(cwd, { approvals: () => "yolo" }, asked),
+      ),
+    );
+    expect(threadParams(fake)).toMatchObject({ approvalPolicy: "never" });
+    expect(asked).toEqual([]);
+    expect(fake.effects).toEqual([]);
+  });
+
+  test.each([
+    ["auto", { approvalsReviewer: "user" }],
+    ["auto", { approvalPolicy: "never" }],
+    ["yolo", { approvalPolicy: "on-request" }],
+  ] as const)(
+    "a %s thread that reports %o is refused",
+    async (approvals, report) => {
+      const fake = fakeCodex({ report });
+      await expect(
+        setup(fake).openSession(
+          spec(await folder(), { approvals: () => approvals }),
+        ),
+      ).rejects.toThrow("did not apply the Hub's approval settings");
+    },
+  );
+});

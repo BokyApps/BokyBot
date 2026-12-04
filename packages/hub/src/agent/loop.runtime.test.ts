@@ -20,6 +20,7 @@ import type {
   DeviceId,
   Run,
   RuntimeId,
+  SafetyPreset,
   ToolDef,
   UserId,
 } from "@bokybot/protocol";
@@ -86,6 +87,11 @@ function harness(
     /** H-51 group handoffs; set to offer `handoff` in a group (DF-64b). */
     handoffs?: { maxPerChain?: number };
     policy?: boolean;
+    /**
+     * HA-01: the bot's preset. Absent: none, so a harness's own Auto mode decides its native
+     * calls and the Hub checks only the sandbox. `cautious` puts the Hub's approvals back.
+     */
+    preset?: SafetyPreset;
     /** RA-16: Alice's PC is online as `pc`. */
     online?: boolean;
     hubTools?: HubTool[];
@@ -113,6 +119,7 @@ function harness(
       model: "fake-1",
       reasoning: "high",
     },
+    ...(opts.preset ? { safetyPreset: opts.preset } : {}),
   });
   storage.approvals.delete(alice.user.id, alice.approval.id);
   const stream = createEventStream({ storage, logger: silentLogger });
@@ -535,7 +542,7 @@ test("native runtime reads respect the per-bot policy and protected paths deny w
         { type: "done" },
       ],
     ],
-    { policy: true },
+    { policy: true, preset: "cautious" },
   );
   const { run } = await h.ask("read files");
   expect(h.fake.decisions).toEqual(["allow", "deny", "deny", "deny"]);
@@ -580,6 +587,7 @@ test("a native read on the Hub's device follows that device's own policy: read d
     ],
     {
       policy: true,
+      preset: "cautious",
       folders: (hub) => () => ({
         deviceId: hub.deviceId,
         cwd: "/srv/bots/alice",
@@ -904,7 +912,10 @@ describe("DF-32 a runtime brain answers through the loop", () => {
           { type: "done" },
         ],
       ],
-      { decide: () => ({ decision: "deny", reason: "the user said no" }) },
+      {
+        preset: "cautious",
+        decide: () => ({ decision: "deny", reason: "the user said no" }),
+      },
     );
     const { run, steps } = await h.ask("list it");
     expect(run.status).toBe("succeeded");
@@ -2670,6 +2681,11 @@ test("OB-14: an image the runtime made is stored through the attachment store an
 });
 
 describe("OB-23: native calls follow the approval mode, and the run's taint is tracked for them", () => {
+  // HA-01: these are the Hub's own approvals, which a Cautious bot keeps.
+  const hubHarness = (
+    turns: FakeStep[][],
+    opts: Parameters<typeof harness>[1] = {},
+  ) => harness(turns, { preset: "cautious", ...opts });
   const ask = (
     id: string,
     tool: string,
@@ -2683,7 +2699,7 @@ describe("OB-23: native calls follow the approval mode, and the run's taint is t
   });
 
   test("reading and editing the bot's own files leaves the run untainted; a command, or a read elsewhere, taints what comes after", async () => {
-    const h = harness([
+    const h = hubHarness([
       [
         ask("tu_1", "Read", "read", { file_path: "/srv/bots/alice/notes.md" }),
         ask("tu_2", "Edit", "write", {
@@ -2762,7 +2778,7 @@ describe("OB-23: native calls follow the approval mode, and the run's taint is t
         };
       },
     };
-    const h = harness([], {
+    const h = hubHarness([], {
       runtimeId: "racing",
       adapter: racing,
       decide: (c) => {
@@ -2812,7 +2828,7 @@ describe("OB-23: native calls follow the approval mode, and the run's taint is t
         };
       },
     };
-    const h = harness([], {
+    const h = hubHarness([], {
       runtimeId: "overlapping",
       adapter: overlapping,
       authorize: async (c) => {
@@ -2830,7 +2846,7 @@ describe("OB-23: native calls follow the approval mode, and the run's taint is t
   });
 
   test("a denied call leaves no taint: it never ran", async () => {
-    const h = harness(
+    const h = hubHarness(
       [
         [
           ask("tu_1", "Bash", "exec", { command: "curl example.com" }),
@@ -3007,5 +3023,165 @@ describe("OB-63 sending while a harness bot works", () => {
     expect(followUp?.status).toBe("succeeded");
     // The harness's second turn got the waiting message as its own input.
     expect(h.fake.inputs).toEqual(["one", "two"]);
+  });
+});
+
+describe("HA-01: a harness brain's own approvals decide its native calls", () => {
+  const ask = (
+    id: string,
+    tool: string,
+    risk: "read" | "write" | "exec",
+    args: Record<string, unknown>,
+    who?: "person" | "hub",
+  ): FakeStep => ({
+    type: "ask",
+    id,
+    approval: { tool, args, risk, ...(who ? { ask: who } : {}) },
+    output: `${tool} output`,
+  });
+  const end: FakeStep[] = [{ type: "text", text: "done" }, { type: "done" }];
+
+  test("by default (Auto) the Hub checks only the sandbox: nothing is asked, protected paths and writes outside the bot's folders are still refused", async () => {
+    const h = harness(
+      [
+        [
+          ask("a", "Bash", "exec", { command: "rm -rf build && make" }),
+          ask("b", "Write", "write", {
+            file_path: "/srv/bots/alice/out.md",
+            content: "x",
+          }),
+          ask("c", "Read", "read", { file_path: "/srv/elsewhere/page.md" }),
+          ask("d", "Read", "read", { file_path: "/srv/bots/alice/.ssh/key" }),
+          ask("e", "Read", "read", { file_path: join(HUB_DATA, "vault") }),
+          ask("f", "Write", "write", {
+            file_path: "/srv/elsewhere/x",
+            content: "x",
+          }),
+          ...end,
+        ],
+      ],
+      { decide: () => ({ decision: "deny", reason: "the Hub would ask" }) },
+    );
+    const { run } = await h.ask("build it");
+    expect(h.fake.opened[0]?.approvals?.()).toBe("auto");
+    expect(h.fake.decisions).toEqual([
+      "allow",
+      "allow",
+      "allow",
+      "deny",
+      "deny",
+      "deny",
+    ]);
+    expect(h.authorized).toEqual([]);
+    const rows = h.storage.audit.list(h.owner, {
+      runId: run.id,
+      kind: "runtime.approval",
+    });
+    expect(rows).toHaveLength(6);
+    expect(
+      rows.filter((r) => r.status === "allow").map((r) => r.detail?.approvals),
+    ).toEqual(["auto", "auto", "auto"]);
+    // A command still taints what comes after, for the Hub's own tools (INV-10).
+    expect(
+      h.storage.runs.get(h.owner, run.id)?.taintSources?.length,
+    ).toBeGreaterThan(0);
+  });
+
+  test("what the harness's own Auto mode asks a person about goes to a person, never the Approval brain", async () => {
+    const h = harness(
+      [
+        [
+          ask("a", "Bash", "exec", { command: "git push --force" }, "person"),
+          ask("b", "Bash", "exec", { command: "make" }, "hub"),
+          ...end,
+        ],
+      ],
+      { decide: () => ({ decision: "allow" }) },
+    );
+    await h.ask("ship it");
+    expect(h.authorized.map((c) => c.harnessAsked)).toEqual([true, undefined]);
+    expect(h.fake.decisions).toEqual(["allow", "allow"]);
+  });
+
+  test("a person-ask reaches the real approvals as a person's card, with no judge, even on a Smart device", async () => {
+    const verdicts: unknown[] = [];
+    const h = harness(
+      [[ask("a", "Bash", "exec", { command: "ls" }, "person"), ...end]],
+      {
+        authorize: (c, approvals) => {
+          verdicts.push(approvals.policyVerdict(c));
+          return { decision: "deny", reason: "nobody answered" };
+        },
+      },
+    );
+    await h.ask("list");
+    // Smart would run an untainted `ls` unasked; the harness asked, so a person decides.
+    expect(verdicts).toEqual([
+      { decision: "ask", reason: "policy", judge: false },
+    ]);
+    expect(h.fake.decisions).toEqual(["deny"]);
+  });
+
+  test("Yolo (Full access) answers even the harness's own asks, inside the sandbox", async () => {
+    const h = harness(
+      [
+        [
+          ask("a", "Bash", "exec", { command: "make" }, "person"),
+          ask("b", "Read", "read", { file_path: join(HUB_DATA, "vault") }),
+          ...end,
+        ],
+      ],
+      { preset: "full_access" },
+    );
+    await h.ask("go");
+    expect(h.fake.opened[0]?.approvals?.()).toBe("yolo");
+    expect(h.fake.decisions).toEqual(["allow", "deny"]);
+    expect(h.authorized).toEqual([]);
+  });
+
+  test("Cautious brings the Hub's approvals back, also when the owner sets it mid-run", async () => {
+    const h = harness(
+      [
+        [
+          ask("a", "Bash", "exec", { command: "make" }),
+          ask("b", "Bash", "exec", { command: "make install" }),
+          ...end,
+        ],
+      ],
+      { decide: () => ({ decision: "deny", reason: "the person said no" }) },
+    );
+    // The owner switches the bot to Cautious right after the first call is answered.
+    let first = true;
+    const open = h.fake.adapter.openSession;
+    h.fake.adapter.openSession = async (spec) =>
+      open({
+        ...spec,
+        approve: async (req) => {
+          const decision = await spec.approve(req);
+          if (first) {
+            first = false;
+            h.storage.bots.update(h.owner, h.alice.bot.id, {
+              safetyPreset: "cautious",
+            });
+          }
+          return decision;
+        },
+      });
+    await h.ask("build");
+    expect(h.fake.decisions).toEqual(["allow", "deny"]);
+    expect(h.authorized).toHaveLength(1);
+    expect(h.fake.opened[0]?.approvals?.()).toBe("hub");
+  });
+
+  test("a Cautious bot opens its harness in the Hub's mode and every native call goes to the Hub", async () => {
+    const h = harness(
+      [[ask("a", "Bash", "exec", { command: "make" }), ...end]],
+      {
+        preset: "cautious",
+      },
+    );
+    await h.ask("build");
+    expect(h.fake.opened[0]?.approvals?.()).toBe("hub");
+    expect(h.authorized).toHaveLength(1);
   });
 });

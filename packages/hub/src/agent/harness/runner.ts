@@ -34,7 +34,7 @@ import { runtimeHandoff } from "../../runtimes/history.ts";
 import type { RuntimeEvent } from "../../runtimes/index.ts";
 import { createHubMcp } from "../../runtimes/mcp.ts";
 import { rulesFolderPath, writeRulesFolder } from "../../runtimes/rules.ts";
-import { RuntimeRefused } from "../../runtimes/types.ts";
+import { type HarnessApprovals, RuntimeRefused } from "../../runtimes/types.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
@@ -412,6 +412,28 @@ export async function executeRuntime(
         .mode === "host";
     const stored = storage.bots.getVisible(userId, bot.id);
     const hostAccess = onHost(bot) && stored !== null && onHost(stored);
+    // HA-01 (Sarel 2026-12-04): a harness brain's own approvals decide its native calls,
+    // not another Hub layer on top. Only the Cautious preset (the bot's own or a delegating
+    // parent's ceiling) brings the Hub's approvals back, and so do a mail run (BE-01: mail
+    // is a stranger's text, and nobody watches the run) and a run whose user doesn't own
+    // the bot. Full access (Yolo) turns the harness's asks off too. Read per call from the
+    // run's snapshot and the bot as stored now, the stricter winning, so a change the owner
+    // makes mid-run tightens at once and a delegation's narrowing is never widened back.
+    const approvalsOf = (b: Bot | null): HarnessApprovals => {
+      if (!b || b.userId !== userId || state.provenance.emailRun) return "hub";
+      const ceiling = delegation?.ceiling;
+      if (b.safetyPreset === "cautious" || ceiling === "cautious") return "hub";
+      return b.safetyPreset === "full_access" &&
+        (ceiling === undefined || ceiling === "full_access")
+        ? "yolo"
+        : "auto";
+    };
+    const STRICTER = { yolo: 0, auto: 1, hub: 2 } as const;
+    const approvalsNow = (): HarnessApprovals => {
+      const a = approvalsOf(bot);
+      const b = approvalsOf(storage.bots.getVisible(userId, bot.id));
+      return STRICTER[a] >= STRICTER[b] ? a : b;
+    };
     session = await adapter.openSession({
       accountId: brain.accountId,
       botId: bot.id,
@@ -434,6 +456,7 @@ export async function executeRuntime(
       // OB-99: from the run's provenance, which only the loop sets (an Antigravity brain
       // refuses anything but a chat turn a person typed).
       personTyped: state.provenance.personTyped === true,
+      approvals: approvalsNow,
       ownerOnly:
         bot.userId === userId &&
         storage.users.get(userId)?.role === "owner" &&
@@ -447,6 +470,9 @@ export async function executeRuntime(
             typeof req.tool !== "string" ||
             req.tool.length > 128 ||
             !["read", "write", "exec", "destructive"].includes(req.risk) ||
+            (req.ask !== undefined &&
+              req.ask !== "person" &&
+              req.ask !== "hub") ||
             !req.args ||
             Array.isArray(req.args) ||
             typeof req.args !== "object"
@@ -475,6 +501,7 @@ export async function executeRuntime(
           });
           let outcome = "deny";
           let approvalId: ApprovalId | undefined;
+          let mode: HarnessApprovals = "hub";
           try {
             if (!argsHash) return "deny";
             const scope = await runtimeApprovalPolicy(req, {
@@ -484,6 +511,14 @@ export async function executeRuntime(
               dataDir: runtimeOptions.dataDir,
             });
             if (scope.denied) return "deny";
+            // HA-01: the sandbox check above is the Hub's whole say on a harness that runs
+            // its own approvals. What the harness itself asks a person about goes to one.
+            mode = approvalsNow();
+            if (mode === "yolo" || (mode === "auto" && req.ask === undefined)) {
+              outcome = "allow";
+              if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
+              return "allow";
+            }
             const verdict = await options.authorize({
               userId,
               bot,
@@ -505,6 +540,9 @@ export async function executeRuntime(
               unattended: ctx.unattended,
               callId,
               runtime: { readInsideRoots: scope.readInsideRoots },
+              ...(mode === "auto" && req.ask === "person"
+                ? { harnessAsked: true as const }
+                : {}),
               signal,
               ...(req.summary
                 ? { summary: clip(scrub(cleanUntrusted(req.summary)), 500) }
@@ -536,6 +574,7 @@ export async function executeRuntime(
               closedAt: now(),
               detail: {
                 decision: outcome,
+                approvals: mode,
                 ...(approvalId ? { approvalId, approverUserId: userId } : {}),
               },
             });

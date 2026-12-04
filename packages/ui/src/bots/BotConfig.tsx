@@ -104,29 +104,35 @@ const SECTIONS: readonly { id: BotSection; title: string }[] = [
 const DEVICE_TOOLS: ReadonlySet<string> = new Set(DEVICE_TOOL_NAMES);
 
 /**
- * DA-08's presets as the owner reads them in this screen. The Hub enforces the preset; the
- * description under the control is the same one the old select showed.
+ * DA-08's presets as the owner reads them in this screen. The Hub enforces the preset.
+ * HA-01: on a harness brain (Claude Code, Codex, …) the preset picks the harness's own
+ * approvals, and no preset is Auto; Device access below still holds in every one.
  */
-const TOOL_SAFETY: readonly [SafetyPreset, string, string][] = [
+const TOOL_SAFETY: readonly [SafetyPreset, string, string, string][] = [
   [
     "cautious",
     "Cautious",
     "asks before every write, command or destructive call",
+    "BokyBot asks you before every write, command or destructive call",
   ],
   [
     "balanced",
     "Auto",
     "asks for destructive calls and for writes and commands after untrusted content; untainted write and command calls are left to each device",
+    "the brain's own Auto mode decides, and asks you only when it can't",
   ],
   [
     "full_access",
     "Yolo",
     "never asks on your own devices: the bot acts as you",
+    "never asks: the bot acts as you, within its device access",
   ],
 ];
-const safetyDescription = (p: SafetyPreset | ""): string =>
-  TOOL_SAFETY.find(([name]) => name === p)?.[2] ??
-  "Each device's own approval settings decide until you pick one.";
+const safetyDescription = (p: SafetyPreset | "", harness: boolean): string =>
+  harness
+    ? (TOOL_SAFETY.find(([name]) => name === (p || "balanced"))?.[3] ?? "")
+    : (TOOL_SAFETY.find(([name]) => name === p)?.[2] ??
+      "Each device's own approval settings decide until you pick one.");
 const safetyLabel = (p: SafetyPreset): string =>
   TOOL_SAFETY.find(([name]) => name === p)?.[1] ?? p;
 
@@ -300,6 +306,10 @@ export function BotConfig({
   // per run and the stored list stays as it was.
   const [tools, setTools] = useState<string[]>(bot?.tools ?? []);
   const fullAccess = safety === "full_access";
+  // HA-01: a harness brain with no preset runs on its own Auto mode, so Auto reads as picked.
+  const harnessBrain = brain !== null && brain.kind !== "api";
+  const shownSafety: SafetyPreset | "" =
+    safety === "" && harnessBrain ? "balanced" : safety;
   // SB-08: what the bot may reach. Always sent, so a bot the migration moved into a
   // sandbox has its flag cleared the moment the owner saves a mode.
   const [sandbox, setSandbox] = useState<BotSandbox>(bot?.sandbox ?? SANDBOXED);
@@ -435,7 +445,7 @@ export function BotConfig({
       case "email":
         return bot ? "An email address of its own." : "Save the bot first.";
       case "security":
-        return `${ACCESS_LABEL[sandbox.mode]} · ${safety === "" ? "Tool safety set per device" : safetyLabel(safety)}`;
+        return `${ACCESS_LABEL[sandbox.mode]} · ${shownSafety === "" ? "Tool safety set per device" : safetyLabel(shownSafety)}`;
       case "tools": {
         const other = tools.filter((name) => !DEVICE_TOOLS.has(name)).length;
         const device = fullAccess
@@ -689,11 +699,11 @@ export function BotConfig({
                             key={value}
                             type="button"
                             role="radio"
-                            aria-checked={safety === value}
+                            aria-checked={shownSafety === value}
                             disabled={busy}
                             onClick={() => setSafety(value)}
                             className={`min-h-11 rounded-card border px-3 py-2 text-sm ${
-                              safety === value
+                              shownSafety === value
                                 ? "border-accent bg-accent text-accent-fg"
                                 : "border-border text-fg"
                             }`}
@@ -703,7 +713,7 @@ export function BotConfig({
                         ))}
                       </div>
                       <p className="text-xs text-muted">
-                        {safetyDescription(safety)}
+                        {safetyDescription(safety, harnessBrain)}
                       </p>
                     </fieldset>
                     <fieldset className="flex min-w-0 flex-col gap-2">

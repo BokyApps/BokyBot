@@ -101,6 +101,12 @@ export interface CallToAuthorize {
   dispatchedRisk?: Risk;
   /** DF-34: a native runtime call, with a Hub-validated read scope. */
   runtime?: { readInsideRoots: boolean };
+  /**
+   * HA-01: a harness in its own Auto mode asked for a person about this call. The Hub's
+   * policy, taint and Approval brain are not consulted: a person decides (an unattended run
+   * is refused, SEC-33).
+   */
+  harnessAsked?: true;
   /** True once the run has read untrusted content (INV-10, SEC-21). */
   tainted: boolean;
   /** Made by a subagent (H-40), not the run's own conversation. */

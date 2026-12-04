@@ -66,6 +66,7 @@ import {
 import type { PoolRoute } from "./cliproxy/pool.ts";
 import { HANDOFF_LEAD } from "./history.ts";
 import {
+  type HarnessApprovals,
   type RuntimeAdapter,
   type RuntimeApproval,
   type RuntimeEvent,
@@ -707,9 +708,18 @@ async function sessionConfig(
  * access passes only when the owner turned the sandbox off (DF-65); codex 0.163 reports it
  * with no active profile.
  */
-const applied = (result: z.infer<typeof ThreadResult>, sandboxed: boolean) =>
-  result.approvalPolicy === "untrusted" &&
-  result.approvalsReviewer === "user" &&
+const applied = (
+  result: z.infer<typeof ThreadResult>,
+  sandboxed: boolean,
+  approvals: HarnessApprovals,
+) =>
+  (approvals === "auto"
+    ? result.approvalPolicy === "on-request" &&
+      result.approvalsReviewer === "auto_review"
+    : approvals === "yolo"
+      ? result.approvalPolicy === "never"
+      : result.approvalPolicy === "untrusted" &&
+        result.approvalsReviewer === "user") &&
   (sandboxed
     ? (result.sandbox.type === "workspaceWrite" ||
         result.sandbox.type === "readOnly") &&
@@ -980,6 +990,18 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       throw new RuntimeRefused("API-key mode has no OpenAI key in the vault");
     const bin = await install();
     const sandboxed = spec.hostAccess !== true;
+    // HA-01: the bot's approvals pick Codex's own: Auto is `on-request` with Codex's
+    // `auto_review` reviewer, Yolo is `never`, and the Hub's (Cautious) is the untrusted
+    // projects below, where every command and edit asks the Hub. The sandbox profile is the
+    // same in all three, and with `/` denied an escalation Codex's reviewer approves still
+    // stays inside it.
+    const approvals = spec.approvals?.() ?? "hub";
+    const nativeApprovals =
+      approvals === "auto"
+        ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" }
+        : approvals === "yolo"
+          ? { approvalPolicy: "never" }
+          : {};
     if (!sandboxed)
       options.logger.warn(
         "the bot runs on the host, so its sandbox is off: codex runs with danger-full-access",
@@ -1005,8 +1027,11 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     /** Calls already asked about: a second ask is a retry with more authority. */
     const asked = new Set<string>();
     const roots = spec.sandbox.writableRoots;
+    // HA-01: in Auto, a request that still reaches the Hub is Codex asking for a person.
     const ask = async (req: RuntimeApproval) =>
-      (await spec.approve(req).catch(() => "deny" as const)) === "allow"
+      (await spec
+        .approve(approvals === "auto" ? { ...req, ask: "person" } : req)
+        .catch(() => "deny" as const)) === "allow"
         ? "accept"
         : "decline";
     const onRequest: Handler = async (method, params) => {
@@ -1122,6 +1147,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       model = await sessionModel(session.route, rpc, spec.model);
       const mcp = spec.mcp.stdio();
       const thread = {
+        ...nativeApprovals,
         ...(model ? { model } : {}),
         ...(sandboxed ? {} : { sandbox: "danger-full-access" }),
         // OB-98: the rules are the cwd's AGENTS.md, which Codex loads itself.
@@ -1151,7 +1177,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       // DF-39: a thread that could not be resumed starts over from the conversation so far.
       if (!result && spec.handoff) handoff = spec.handoff;
       result ??= ThreadResult.parse(await rpc.request("thread/start", thread));
-      if (!applied(result, sandboxed))
+      if (!applied(result, sandboxed, approvals))
         refuse(
           "Codex did not apply the Hub's approval settings, so it is refused",
         );

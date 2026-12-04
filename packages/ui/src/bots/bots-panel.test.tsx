@@ -500,6 +500,29 @@ describe("a bot's config (OB-40)", () => {
     ).toBe("true");
   });
 
+  test("HA-01: a harness brain with no preset reads as Auto, the brain's own approvals", async () => {
+    const b = bot({
+      brain: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+      },
+    });
+    const { q, click, pick } = panel({ bots: [b], editing: b.id });
+    await click("Security");
+    const auto = q.getByRole("radio", { name: "Auto" });
+    expect(auto.getAttribute("aria-checked")).toBe("true");
+    expect(
+      q.getByText(
+        "the brain's own Auto mode decides, and asks you only when it can't",
+      ),
+    ).toBeTruthy();
+    await pick("Yolo");
+    expect(
+      q.getByText("never asks: the bot acts as you, within its device access"),
+    ).toBeTruthy();
+  });
+
   test("the back button returns to the list", async () => {
     const { q, open, click } = panel({ bots: [bot()] });
     await open("Boss");
