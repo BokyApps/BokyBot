@@ -546,14 +546,13 @@ try {
       try {
         await client.connect();
         const { features } = await client.request("hub.settings.get", {});
-        for (const key of [
-          "sharing",
-          "routines",
-          "projects",
-          "devices",
-        ] as const)
-          if (features[key] !== false)
-            throw new Error(`${key} is enabled on a fresh Hub`);
+        if (features.sharing !== false)
+          throw new Error("sharing is enabled on a fresh Hub");
+        for (const key of ["routines", "projects", "devices"] as const)
+          if (features[key] !== true)
+            throw new Error(`${key} is disabled on a fresh Hub`);
+        for (const key of ["routines", "projects", "devices"] as const)
+          await client.request("hub.settings.set", { key, value: false });
         const { bots } = await client.request("bot.list", {});
         const boss = bots.find((b) => b.name === "Boss");
         if (!boss) throw new Error("the owner's Boss is missing");

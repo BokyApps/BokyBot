@@ -78,19 +78,36 @@ export function openAiCapabilityAdapters(options: {
     (p.auth === "api_key" || p.auth === "none");
   const modelList = (models: unknown): string[] =>
     CapabilityOffer.shape.models.parse(models);
+  const NANO_MODELS_TTL_MS = 5 * 60_000;
+  let nanoModelsCache: { at: number; models: string[] } | undefined;
+  let nanoModelsPending: Promise<string[]> | undefined;
   const models = async (p: Provider): Promise<string[]> => {
     if (!isNano(p)) return modelList(p.models);
-    const signal = AbortSignal.timeout(15_000);
-    const response = await publicGet(NANO_MODELS, signal);
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error("image model discovery failed");
-    }
-    const json: { data?: { id?: unknown }[] } = JSON.parse(
-      new TextDecoder().decode(await bytes(response, 2 * 1024 * 1024, signal)),
-    );
-    if (!Array.isArray(json.data)) throw new Error("invalid image model list");
-    return modelList(json.data.map((m) => m.id));
+    if (nanoModelsCache && Date.now() - nanoModelsCache.at < NANO_MODELS_TTL_MS)
+      return nanoModelsCache.models;
+    if (nanoModelsPending) return nanoModelsPending;
+    const task = (async () => {
+      const signal = AbortSignal.timeout(15_000);
+      const response = await publicGet(NANO_MODELS, signal);
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error("image model discovery failed");
+      }
+      const json: { data?: { id?: unknown }[] } = JSON.parse(
+        new TextDecoder().decode(
+          await bytes(response, 2 * 1024 * 1024, signal),
+        ),
+      );
+      if (!Array.isArray(json.data))
+        throw new Error("invalid image model list");
+      const parsed = modelList(json.data.map((m) => m.id));
+      nanoModelsCache = { at: Date.now(), models: parsed };
+      return parsed;
+    })().finally(() => {
+      if (nanoModelsPending === task) nanoModelsPending = undefined;
+    });
+    nanoModelsPending = task;
+    return task;
   };
   return (["image", "tts", "stt"] as const).map(
     (slot): CapabilityAdapter => ({

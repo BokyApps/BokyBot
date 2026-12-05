@@ -1003,11 +1003,75 @@ test("upstream metadata without a verifiable hash never becomes an update offer"
   expect((await h.manager.list()).map((r) => r.latest)).toEqual([
     "1.0.0",
     "1.0.0",
-    undefined,
-    undefined,
+    realLock.grok.version,
+    realLock.opencode.version,
     undefined,
     "1.5.0",
   ]);
+});
+
+test("Grok (.gz) and OpenCode (.tar.gz) install from hash-verified archives and reject corrupt payloads", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const h = await setup();
+  const grokPayload = gzipSync(Buffer.from(realLock.grok.version));
+  const opencodeArchive = await (
+    new Bun.Archive({
+      opencode: Buffer.from(realLock.opencode.version),
+    }).bytes as (format?: string) => Promise<Uint8Array<ArrayBuffer>>
+  )("tar.gz");
+  const customLock = structuredClone(realLock);
+  customLock.grok.assets["linux-x64"].sha256 = digest(grokPayload);
+  customLock.opencode.assets["linux-x64"].sha256 = digest(opencodeArchive);
+  const customFetch = (async (url: string | URL) => {
+    const s = String(url);
+    if (s.includes("grok-build-public-artifacts"))
+      return new Response(grokPayload);
+    if (s.includes("anomalyco/opencode")) return new Response(opencodeArchive);
+    return new Response("not found", { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const ok = createRuntimeManager({
+    ...h.options,
+    lock: customLock,
+    fetch: customFetch,
+    command: async (argv) => {
+      const p = argv[0] ?? "";
+      const v = await readFile(p, "utf8");
+      if (p.endsWith("opencode")) return `opencode v${v}`;
+      if (p.endsWith("grok")) return `grok ${v} (c886b8920efa)`;
+      return v;
+    },
+  });
+  cleanup.push(() => ok.close());
+
+  expect(await ok.install("grok")).toEqual({
+    ok: true,
+    version: realLock.grok.version,
+  });
+  expect(await ok.detect("grok")).toMatchObject({
+    status: "managed",
+    version: realLock.grok.version,
+  });
+  expect(await ok.install("opencode")).toEqual({
+    ok: true,
+    version: realLock.opencode.version,
+  });
+  expect(await ok.detect("opencode")).toMatchObject({
+    status: "managed",
+    version: realLock.opencode.version,
+  });
+
+  const badFetch = (async () =>
+    new Response("not valid archive")) as unknown as typeof fetch;
+  const bad = createRuntimeManager({
+    ...h.options,
+    dataDir: await mkdtemp(join(tmpdir(), "df33-bad-")),
+    lock: customLock,
+    fetch: badFetch,
+  });
+  cleanup.push(() => bad.close());
+  expect((await bad.install("grok")).ok).toBe(false);
+  expect((await bad.install("opencode")).ok).toBe(false);
 });
 
 test("Antigravity installs from its sha512-verified single-binary tarball and refuses corrupt hashes", async () => {
@@ -1140,4 +1204,100 @@ test("OB-65 every runtime's --version line parses, OpenCode 2.2's `opencode v2.2
   expect(parseRuntimeVersion("v2.2.7")).toBeNull();
   expect(parseRuntimeVersion("opencode v2.2.7 extra")).toBeNull();
   expect(parseRuntimeVersion("evil 1.2.3")).toBeNull();
+});
+
+describe("M5 verified runtime cache & tamper checks", () => {
+  test("warm verifiedCache skips command(--version) on repeat list/detect calls", async () => {
+    const h = await setup();
+    expect(await h.manager.install("codex")).toMatchObject({ ok: true });
+    // Advance past RACY_WINDOW_NS (25ms) so statTree stamps settle outside the coarse tick window.
+    await Bun.sleep(35);
+    const before = h.calls.length;
+    expect(await h.manager.detect("codex")).toMatchObject({
+      status: "managed",
+    });
+    expect(h.calls.length).toBe(before);
+    expect(await h.manager.list()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "codex", status: "managed" }),
+      ]),
+    );
+    expect(h.calls.length).toBe(before);
+  });
+
+  test("modified file fails verification immediately (<25ms) and after >35ms with same byte length", async () => {
+    // Immediate tamper right after install (<25ms window, same byte length).
+    const h1 = await setup();
+    expect(await h1.manager.install("codex")).toMatchObject({ ok: true });
+    const bin1 = join(
+      h1.options.dataDir,
+      "runtimes",
+      "codex",
+      "1.0.0",
+      "codex",
+    );
+    const orig1 = await readFile(bin1, "utf8");
+    const tamper1 = "x".repeat(orig1.length);
+    expect(tamper1).not.toBe(orig1);
+    await writeFile(bin1, tamper1);
+    await expect(h1.manager.detect("codex")).rejects.toThrow();
+
+    // Delayed tamper after cache settled (>35ms later, same byte length).
+    const h2 = await setup();
+    expect(await h2.manager.install("codex")).toMatchObject({ ok: true });
+    await Bun.sleep(35);
+    expect(await h2.manager.detect("codex")).toMatchObject({
+      status: "managed",
+    });
+    const bin2 = join(
+      h2.options.dataDir,
+      "runtimes",
+      "codex",
+      "1.0.0",
+      "codex",
+    );
+    const orig2 = await readFile(bin2, "utf8");
+    await writeFile(bin2, "y".repeat(orig2.length));
+    await expect(h2.manager.detect("codex")).rejects.toThrow();
+  });
+
+  test("injected file fails verification even after cache is warm", async () => {
+    const h = await setup();
+    expect(await h.manager.install("codex")).toMatchObject({ ok: true });
+    await Bun.sleep(35);
+    expect(await h.manager.detect("codex")).toMatchObject({
+      status: "managed",
+    });
+    await writeFile(
+      join(h.options.dataDir, "runtimes", "codex", "1.0.0", "extra.txt"),
+      "unexpected",
+    );
+    await expect(h.manager.detect("codex")).rejects.toThrow();
+  });
+
+  test("deleted file fails verification even after cache is warm", async () => {
+    const h = await setup();
+    expect(await h.manager.install("codex")).toMatchObject({ ok: true });
+    await Bun.sleep(35);
+    expect(await h.manager.detect("codex")).toMatchObject({
+      status: "managed",
+    });
+    await rm(join(h.options.dataDir, "runtimes", "codex", "1.0.0", "codex"));
+    await expect(h.manager.detect("codex")).rejects.toThrow();
+  });
+
+  test("regular file replaced with a symlink fails verification", async () => {
+    const h = await setup();
+    expect(await h.manager.install("codex")).toMatchObject({ ok: true });
+    await Bun.sleep(35);
+    expect(await h.manager.detect("codex")).toMatchObject({
+      status: "managed",
+    });
+    const bin = join(h.options.dataDir, "runtimes", "codex", "1.0.0", "codex");
+    const outside = join(h.options.dataDir, "outside-bin");
+    await writeFile(outside, "1.0.0");
+    await rm(bin);
+    await symlink(outside, bin);
+    await expect(h.manager.detect("codex")).rejects.toThrow();
+  });
 });

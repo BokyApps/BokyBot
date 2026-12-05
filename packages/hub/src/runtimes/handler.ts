@@ -51,10 +51,10 @@ export function runtimeHandler(
             })),
           };
         },
-        "runtime.scan": async (conn) => {
+        "runtime.scan": async (conn, params) => {
           owner(conn);
-          // OB-58: "Check again" and every explicit scan ask the CLIs, never the cache.
-          return { harnesses: await scan({ fresh: true }) };
+          // OB-58: "Check again" and default explicit scans ask the CLIs; passive mounts pass `fresh: false`.
+          return { harnesses: await scan({ fresh: params.fresh ?? true }) };
         },
         "runtime.check": async (conn) => {
           owner(conn);

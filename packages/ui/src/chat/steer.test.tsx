@@ -60,13 +60,13 @@ function screen(over: Partial<ChatViewProps> = {}) {
   return { view, q, sent, box, type, submit };
 }
 
-describe("OB-63 the composer steers while the bot works", () => {
-  test("it stays enabled, says Steer, and sends the message", async () => {
+describe("OB-63 the composer sends immediately while the bot works", () => {
+  test("it stays enabled, says Send now, and sends the message", async () => {
     const s = screen();
     expect(s.box().disabled).toBe(false);
     expect(
-      s.q.getByRole("button", { name: "Steer" }).getAttribute("title"),
-    ).toBe("Send to steer Boss");
+      s.q.getByRole("button", { name: "Send now" }).getAttribute("title"),
+    ).toBe("Send now to Boss");
     expect(s.box().getAttribute("placeholder")).toBe(
       "Add to what Boss is doing…",
     );
@@ -163,7 +163,7 @@ describe("OB-63 a waiting message says so", () => {
         await rtl.act(() => new Promise((r) => setTimeout(r, 5)));
       }
     };
-    await until(() => view.queryByRole("button", { name: "Steer" }));
+    await until(() => view.queryByRole("button", { name: "Send now" }));
     await rtl.act(async () => {
       hub.emit({ type: "message.created", data: { message: waiting } });
     });

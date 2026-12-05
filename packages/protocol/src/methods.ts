@@ -1362,7 +1362,7 @@ export const ClientToHub = {
     }),
   ),
   "runtime.scan": request(
-    z.object({}),
+    z.object({ fresh: z.boolean().optional() }),
     z.object({
       harnesses: z.array(HarnessView).max(8),
     }),

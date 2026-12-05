@@ -864,9 +864,9 @@ export class FakeHub {
       options.hubSettings ?? {
         features: {
           sharing: false,
-          routines: false,
-          projects: false,
-          devices: false,
+          routines: true,
+          projects: true,
+          devices: true,
         },
         runtimeSandbox: true,
       },

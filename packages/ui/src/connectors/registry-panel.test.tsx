@@ -6,7 +6,9 @@
  * index text must come out as text, never as markup.
  */
 import { describe, expect, test } from "bun:test";
-import type { RegistryEntryView } from "@bokybot/protocol";
+import { rtl, withDom } from "@bokybot/client/testing/rtl";
+import type { Bot, RegistryEntryView } from "@bokybot/protocol";
+import { fixtures as f } from "@bokybot/protocol/testing";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RegistryPanel } from "./RegistryPanel.tsx";
 
@@ -42,6 +44,8 @@ function panel(
     />,
   );
 }
+
+withDom();
 
 describe("RegistryPanel", () => {
   test("names the trust it asks for before listing anything", () => {
@@ -143,5 +147,41 @@ describe("RegistryPanel", () => {
     });
     expect(html).toContain("Installing…");
     expect(html).toContain("disabled");
+  });
+
+  test("renders 1-click inline per-bot toggles on installed skills and toggles state", () => {
+    const toggled: { botId: string; skill: string; enabled: boolean }[] = [];
+    const botA: Bot = {
+      ...f.boss,
+      id: "bot_a" as Bot["id"],
+      name: "Boss",
+      skills: ["team-skill"],
+    };
+    const botB: Bot = {
+      ...f.boss,
+      id: "bot_b" as Bot["id"],
+      name: "Coder",
+      skills: [],
+    };
+    const view = rtl.render(
+      <RegistryPanel
+        entries={[{ ...BUNDLED, installed: true }]}
+        loading={false}
+        bots={[botA, botB]}
+        onToggleBotSkill={(bot, skill, enabled) => {
+          toggled.push({ botId: bot.id, skill, enabled });
+        }}
+      />,
+    );
+    const q = rtl.within(view.container);
+    const bossBtn = q.getByRole("button", { name: "Boss" });
+    const coderBtn = q.getByRole("button", { name: "Coder" });
+    expect(bossBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(coderBtn.getAttribute("aria-pressed")).toBe("false");
+    rtl.fireEvent.click(coderBtn);
+    expect(toggled).toEqual([
+      { botId: "bot_b", skill: "team-skill", enabled: true },
+    ]);
+    rtl.cleanup();
   });
 });

@@ -359,6 +359,38 @@ describe("OB-50 a brain change hands the bot's sessions over", () => {
       ),
     ).toBe("sess-1");
   });
+
+  test("bot.update changing tools, instructions, personality, skills, sandbox, or safetyPreset drops the bot's runtime session", async () => {
+    const h = setup();
+    const key = `fake:default:${h.alice.bot.id}` as RuntimeId;
+    for (const patch of [
+      { instructions: "New instructions" },
+      { personality: "Concise" },
+      { tools: [] },
+      { skills: [] },
+      { allowedDevices: [] },
+      { safetyPreset: "balanced" as const },
+    ]) {
+      h.storage.runtimeSessions.put(
+        h.alice.user.id,
+        h.alice.conversation.id,
+        key,
+        "sess-stale",
+      );
+      const res = await h.a("bot.update", {
+        botId: h.alice.bot.id,
+        ...patch,
+      });
+      expect(res.bot.id).toBe(h.alice.bot.id);
+      expect(
+        h.storage.runtimeSessions.get(
+          h.alice.user.id,
+          h.alice.conversation.id,
+          key,
+        ),
+      ).toBeNull();
+    }
+  });
 });
 
 describe("SB-02 bot.update sandbox", () => {

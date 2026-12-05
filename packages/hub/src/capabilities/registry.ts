@@ -47,28 +47,30 @@ export function createCapabilityRegistry(
   return {
     match,
     async list(providers: readonly Provider[]): Promise<CapabilityOffer[]> {
-      const offers: CapabilityOffer[] = [];
+      const tasks: Promise<CapabilityOffer>[] = [];
       for (const provider of providers) {
         if (!provider.enabled) continue;
         for (const slot of CapabilitySlot.options) {
           const adapter = match(slot, provider);
           if (!adapter) continue;
           // One unavailable catalogue must not hide every other provider's slots.
-          const models = await Promise.resolve()
-            .then(() => adapter.models(provider))
-            .catch(() => []);
-          offers.push({
-            slot,
-            ...(provider.modelFilter
-              ? { modelFilter: provider.modelFilter }
-              : {}),
-            providerId: provider.id,
-            providerName: provider.name,
-            models: [...models].slice(0, 1024),
-          });
+          tasks.push(
+            Promise.resolve()
+              .then(() => adapter.models(provider))
+              .catch(() => [] as string[])
+              .then((models) => ({
+                slot,
+                ...(provider.modelFilter
+                  ? { modelFilter: provider.modelFilter }
+                  : {}),
+                providerId: provider.id,
+                providerName: provider.name,
+                models: [...models].slice(0, 1024),
+              })),
+          );
         }
       }
-      return offers;
+      return Promise.all(tasks);
     },
   };
 }

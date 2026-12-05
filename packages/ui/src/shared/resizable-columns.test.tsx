@@ -293,7 +293,7 @@ describe("OB-71 the bot column in the chat", () => {
     }
   });
 
-  test("OB-86: the rail keeps the open bot's chats as initials under its avatar, named, with + widening the list into the form", () => {
+  test("OB-86: the rail keeps the open bot's chats as initials under its avatar, named, with + starting a new chat in one click", async () => {
     const topic: Conversation = {
       ...f.conversation,
       id: "cnv_topic0001" as Conversation["id"],
@@ -301,9 +301,13 @@ describe("OB-71 the bot column in the chat", () => {
       title: "Build notes",
       expiryDays: 7,
     };
+    const created: unknown[] = [];
     const { q } = render({
       conversations: [main, topic],
       initialBotsWidth: BOTS_COLUMN.rail,
+      onCreateTopic: async (botId, input) => {
+        created.push({ botId, input });
+      },
     });
     const chats = q.getByRole("list", { name: "Chats with Boss" });
     const row = rtl.within(chats).getByRole("button", {
@@ -313,12 +317,11 @@ describe("OB-71 the bot column in the chat", () => {
     expect(row.getAttribute("title")).toBe("Build notes");
     // The rail's own +, beside the chats (the chat header has one too).
     const plus = chats.parentElement as HTMLElement;
-    rtl.fireEvent.click(
-      rtl.within(plus).getByRole("button", { name: "New topical chat" }),
-    );
-    expect(botsHandle(q).getAttribute("aria-valuenow")).toBe(
-      String(BOTS_COLUMN.default),
-    );
-    expect(q.getByRole("form", { name: "New topical chat" })).toBeTruthy();
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(plus).getByRole("button", { name: "New chat" }),
+      );
+    });
+    expect(created).toEqual([{ botId: f.boss.id, input: { expiryDays: 7 } }]);
   });
 });

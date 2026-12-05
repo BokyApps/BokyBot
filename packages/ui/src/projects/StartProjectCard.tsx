@@ -82,7 +82,7 @@ export function startProjectErrorText(error: unknown): string {
     // `project.create` refuses with InvalidParams when there is no dev team or no
     // sandbox yet (docs/protocol.md): retrying can't help, so say what to set up.
     case ErrorCode.InvalidParams:
-      return "Set up your dev team in Settings → Project Mode first.";
+      return "Set up your dev team in Settings → Advanced first.";
     case ErrorCode.Forbidden:
     case ErrorCode.Unauthenticated:
       return "You cannot start this project.";

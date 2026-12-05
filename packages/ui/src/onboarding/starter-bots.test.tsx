@@ -55,8 +55,8 @@ test("avatar edits stay with each starter, survive closing and deselecting, and 
   ).toBeTruthy();
   await click("Done with Boss's avatar");
 
-  const coder = q.getByRole("checkbox", { name: "Coder" });
-  await rtl.act(async () => rtl.fireEvent.click(coder));
+  const coder = q.getByRole("checkbox", { name: "Coder (recommended)" });
+  expect((coder as HTMLInputElement).checked).toBe(true);
   await click("Change avatar for Coder");
   expect(
     q
@@ -64,6 +64,7 @@ test("avatar edits stay with each starter, survive closing and deselecting, and 
       .getAttribute("aria-pressed"),
   ).toBe("true");
   await click("Load preset Researcher");
+  // Uncheck Coder (closes its avatar drawer), then re-check to confirm avatar state persists.
   await rtl.act(async () => rtl.fireEvent.click(coder));
   expect(q.queryByRole("button", { name: "Head type: Human" })).toBeNull();
   await rtl.act(async () => rtl.fireEvent.click(coder));
@@ -82,11 +83,11 @@ test("avatar edits stay with each starter, survive closing and deselecting, and 
   await click("Done with Boss's avatar");
 
   const researcher = q.getByRole("checkbox", {
-    name: "Researcher",
+    name: "Researcher (recommended)",
   });
-  await rtl.act(async () => rtl.fireEvent.click(researcher));
   await click("Change avatar for Researcher");
   await click("Load preset SysAdmin");
+  // Deselecting Researcher drops it from Finish; SysAdmin stays checked by default.
   await rtl.act(async () => rtl.fireEvent.click(researcher));
   expect(calls).toEqual([]);
   await click("Finish");
@@ -99,13 +100,14 @@ test("avatar edits stay with each starter, survive closing and deselecting, and 
           brain,
           avatar: `preset:${encode(avatarParts("preset:researcher"))}`,
         },
+        { preset: "sysadmin", brain },
         { preset: "assistant", brain },
       ],
     },
   ]);
 });
 
-test("Boss is required, the assistant is preselected, an unknown model is not warned about, and Finish sends only picked bots with their own brain or model in one call", async () => {
+test("Boss is required, the five starters are preselected, an unknown model is not warned about, and Finish sends only picked bots with their own brain or model in one call", async () => {
   const model: ModelRef = { providerId: f.provider.id, model: "first" };
   const brain: BotBrain = { kind: "api", ...model };
   const calls: unknown[] = [];
@@ -146,25 +148,24 @@ test("Boss is required, the assistant is preselected, an unknown model is not wa
   );
   const q = rtl.within(view.container);
   await rtl.waitFor(() =>
-    expect(q.getAllByRole("combobox", { name: "Model" })).toHaveLength(2),
+    expect(q.getAllByRole("combobox", { name: "Model" })).toHaveLength(5),
   );
   const checkbox = (name: RegExp) =>
     q.getByRole("checkbox", { name }) as HTMLInputElement;
   expect(checkbox(/Boss/).checked).toBe(true);
   expect(checkbox(/Boss/).disabled).toBe(true);
+  expect(checkbox(/Coder/).checked).toBe(true);
+  expect(checkbox(/Researcher/).checked).toBe(true);
+  expect(checkbox(/SysAdmin/).checked).toBe(true);
   expect(checkbox(/Personal assistant/).checked).toBe(true);
   expect(q.getAllByRole("checkbox")).toHaveLength(7);
   expect(q.getByText(/can't read your email/)).toBeTruthy();
   // D-02: "first" is a model the Hub doesn't know, and the step no longer warns about it.
   expect(view.container.textContent).not.toContain("Untrusted");
-  await rtl.act(async () =>
-    rtl.fireEvent.click(checkbox(/Personal assistant/)),
-  );
-  expect(q.getAllByRole("combobox", { name: "Model" })).toHaveLength(1);
-  await rtl.act(async () => rtl.fireEvent.click(checkbox(/^Coder$/)));
-  await rtl.waitFor(() =>
-    expect(q.getAllByRole("combobox", { name: "Model" })).toHaveLength(2),
-  );
+  for (const name of [/Personal assistant/, /Researcher/, /SysAdmin/]) {
+    await rtl.act(async () => rtl.fireEvent.click(checkbox(name)));
+  }
+  expect(q.getAllByRole("combobox", { name: "Model" })).toHaveLength(2);
   const coder = rtl.within(q.getByRole("group", { name: "Model for Coder" }));
   await rtl.act(async () =>
     rtl.fireEvent.change(coder.getByLabelText("Model"), {
@@ -352,5 +353,80 @@ test("OB-89: reloading with no Boss resumes on Connect a brain even with stale b
         .within(view.container)
         .getByRole("heading", { name: "Connect a brain" }),
     ).toBeTruthy(),
+  );
+});
+
+test("Antigravity starter selection displays the direct-chat-only limitation notice", () => {
+  const view = rtl.render(
+    <StarterBotsStep
+      client={{
+        providerList: async () => ({ providers: [] }),
+        providerTest: async () => ({ ok: true, models: [] }),
+        botList: async () => ({ bots: [] }),
+        botStartersCreate: async () => ({ bots: [], primaryBotId: f.boss.id }),
+      }}
+      brain={{
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+      }}
+      onNext={() => {}}
+    />,
+  );
+  expect(view.container.textContent).toContain("can't run background routines");
+});
+
+test("renders Back button when onBack is provided and per-bot BrainPicker when full client is given", async () => {
+  let backClicks = 0;
+  const view = rtl.render(
+    <StarterBotsStep
+      client={{
+        request: (async (method: string) => {
+          if (method === "brain.list") {
+            return {
+              brains: [
+                {
+                  id: `api:${f.provider.id}`,
+                  ref: { kind: "api", providerId: f.provider.id },
+                  label: f.provider.name,
+                  ready: true,
+                  models: [{ id: "first", reasoning: [] }],
+                },
+              ],
+            };
+          }
+          return {
+            providers: [
+              { ...f.provider, mine: true, hasKey: true, models: ["first"] },
+            ],
+          };
+        }) as never,
+        providerList: async () => ({
+          providers: [
+            { ...f.provider, mine: true, hasKey: true, models: ["first"] },
+          ],
+        }),
+        providerTest: async () => ({ ok: true, models: ["first"] }),
+        botList: async () => ({ bots: [] }),
+        botStartersCreate: async () => ({ bots: [], primaryBotId: f.boss.id }),
+      }}
+      brain={{
+        kind: "api",
+        providerId: f.provider.id,
+        model: "first",
+      }}
+      onBack={() => {
+        backClicks++;
+      }}
+      onNext={() => {}}
+    />,
+  );
+  const q = rtl.within(view.container);
+  rtl.fireEvent.click(q.getByRole("button", { name: "Back" }));
+  expect(backClicks).toBe(1);
+  await rtl.waitFor(() =>
+    expect(
+      q.getAllByRole("combobox", { name: "Brain" }).length,
+    ).toBeGreaterThan(0),
   );
 });

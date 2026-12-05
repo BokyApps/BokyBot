@@ -97,6 +97,8 @@ export interface HarnessScanOptions {
    * every harness CLI again; 30 s hides a change from anything but an explicit invalidate.
    */
   ttlMs?: number;
+  /** M5: stale-while-revalidate window after ttlMs (default 5 minutes, clamped to >= ttlMs). */
+  staleMs?: number;
   /** OB-58: the clock under the TTL, injectable so tests need no wall clock. */
   now?: () => number;
 }
@@ -497,6 +499,7 @@ export function harnessScanner(options: HarnessScanOptions) {
   }
 
   const ttlMs = options.ttlMs ?? 30_000;
+  const staleMs = Math.max(ttlMs, options.staleMs ?? 5 * 60_000);
   const now = options.now ?? Date.now;
   let cache: { at: number; rows: HarnessView[] } | undefined;
   let pending: Promise<HarnessView[]> | undefined;
@@ -509,49 +512,45 @@ export function harnessScanner(options: HarnessScanOptions) {
         const first = await one(h);
         if (!options.accounts || !MANAGED.has(h.id)) return first;
         const id = h.id as ManagedRuntimeId;
-        const accounts: RuntimeAccountView[] = [];
-        for (const a of options.accounts(id)) {
-          let status: HarnessView;
-          try {
-            status = a.id === "default" ? first : await one(h, a.id);
-          } catch {
-            const { account: _account, ...install } = first;
-            status = { ...install, signIn: "unknown" };
-          }
-          const reason =
-            status.found === "none"
-              ? "Not installed"
-              : status.tooOld
-                ? "Too old: update it in Settings"
-                : status.signIn === "refused"
-                  ? "This account can't be used here"
-                  : status.signIn !== "signed-in"
-                    ? "Not signed in"
-                    : undefined;
-          const email = status.account ?? null;
-          options.accountStatus?.(id, a.id, email);
-          accounts.push({
-            id: a.id,
-            label: a.label || email || a.id,
-            email,
-            createdAt: a.createdAt,
-            signIn: status.signIn,
-            refused: status.signIn === "refused",
-            ready: !reason,
-            ...(status.pooled ? { pooled: true } : {}),
-            ...(reason ? { reason } : {}),
-          });
-        }
+        const accounts: RuntimeAccountView[] = await Promise.all(
+          options.accounts(id).map(async (a) => {
+            let status: HarnessView;
+            try {
+              status = a.id === "default" ? first : await one(h, a.id);
+            } catch {
+              const { account: _account, ...install } = first;
+              status = { ...install, signIn: "unknown" };
+            }
+            const reason =
+              status.found === "none"
+                ? "Not installed"
+                : status.tooOld
+                  ? "Too old: update it in Settings"
+                  : status.signIn === "refused"
+                    ? "This account can't be used here"
+                    : status.signIn !== "signed-in"
+                      ? "Not signed in"
+                      : undefined;
+            const email = status.account ?? null;
+            options.accountStatus?.(id, a.id, email);
+            return {
+              id: a.id,
+              label: a.label || email || a.id,
+              email,
+              createdAt: a.createdAt,
+              signIn: status.signIn,
+              refused: status.signIn === "refused",
+              ready: !reason,
+              ...(status.pooled ? { pooled: true } : {}),
+              ...(reason ? { reason } : {}),
+            };
+          }),
+        );
         return { ...first, accounts };
       }),
     );
 
-  const scan = (async (scanOptions?: { fresh?: boolean }) => {
-    if (!scanOptions?.fresh) {
-      if (cache && now() - cache.at < ttlMs) return cache.rows;
-      // Single flight: two pickers opening at once share one scan, not two.
-      if (pending) return pending;
-    }
+  const startRefresh = () => {
     const mine = ++seq;
     const task = runAll().then(
       (rows) => {
@@ -568,6 +567,22 @@ export function harnessScanner(options: HarnessScanOptions) {
     );
     pending = task;
     return task;
+  };
+
+  const scan = (async (scanOptions?: { fresh?: boolean }) => {
+    if (!scanOptions?.fresh) {
+      if (cache) {
+        const age = now() - cache.at;
+        if (age < ttlMs) return cache.rows;
+        if (age < staleMs) {
+          if (!pending) void startRefresh().catch(() => {});
+          return cache.rows;
+        }
+      }
+      // Single flight: two pickers opening at once share one scan, not two.
+      if (pending) return pending;
+    }
+    return startRefresh();
   }) as HarnessScan;
 
   scan.invalidate = () => {

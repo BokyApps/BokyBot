@@ -197,6 +197,7 @@ export interface ComposioOptions {
   api?: ComposioApi;
   fetch?: PinnedFetch;
   lookup?: Lookup;
+  onChange?: () => void;
 }
 
 export interface Composio {
@@ -1415,23 +1416,31 @@ export function createComposio(options: ComposioOptions): Composio {
           ? await refresh(conn.identity.userId)
           : statusOf(conn.identity.userId),
     }),
-    "composio.connect": async (conn, p) => ({
-      status: await connect(conn.identity.userId, p.apiKey),
-    }),
-    "composio.disconnect": async (conn) => ({
-      removed: await disconnect(conn.identity.userId),
-    }),
+    "composio.connect": async (conn, p) => {
+      const status = await connect(conn.identity.userId, p.apiKey);
+      options.onChange?.();
+      return { status };
+    },
+    "composio.disconnect": async (conn) => {
+      const removed = await disconnect(conn.identity.userId);
+      if (removed) options.onChange?.();
+      return { removed };
+    },
     "composio.toolkits": async (conn, p) => ({
       toolkits: await toolkits(conn.identity.userId, p.query),
     }),
     "composio.link": async (conn, p) =>
       await link(conn.identity.userId, p.toolkit),
-    "composio.unlink": async (conn, p) => ({
-      removed: await unlink(conn.identity.userId, p.toolkit),
-    }),
-    "composio.risk": async (conn, p) => ({
-      tool: await setRisk(conn.identity.userId, p.tool, p.risk),
-    }),
+    "composio.unlink": async (conn, p) => {
+      const removed = await unlink(conn.identity.userId, p.toolkit);
+      if (removed) options.onChange?.();
+      return { removed };
+    },
+    "composio.risk": async (conn, p) => {
+      const tool = await setRisk(conn.identity.userId, p.tool, p.risk);
+      options.onChange?.();
+      return { tool };
+    },
   };
 
   return {

@@ -28,6 +28,7 @@ import {
   type BrainClient,
   type BrainSettings,
   type CardState,
+  CommandCodeInstallHint,
   HARNESS_NAMES,
   INSTALL_PROGRESS,
   installRefused,
@@ -55,11 +56,14 @@ const ENDED = new Set<RuntimeLogin["state"]>([
 ]);
 
 /**
- * OB-11: Grok, OpenCode and Command Code update themselves; the Hub installs only these
- * (OB-99: Antigravity's agy from Google's manifest, its own auto-update off).
+ * The runtimes the Hub installs, updates and repairs directly.
  */
 export const installable = (id: string) =>
-  id === "claude-code" || id === "codex" || id === "antigravity";
+  id === "claude-code" ||
+  id === "codex" ||
+  id === "antigravity" ||
+  id === "grok" ||
+  id === "opencode";
 
 /**
  * The accounts a harness shows. A single-account harness (Codex, say) may report no account
@@ -192,7 +196,7 @@ export function useHarnessBrains({
   const loadHarnesses = useCallback(
     () =>
       Promise.race([
-        client.request("runtime.scan", {}),
+        client.request("runtime.scan", { fresh: false }),
         new Promise<never>((_, reject) => {
           scanTimer.current = setTimeout(
             () => reject(new Error("scan timed out")),
@@ -207,7 +211,7 @@ export function useHarnessBrains({
   const recovery = useProviderRead(client, loadHarnesses, accept);
 
   const refresh = async () => {
-    const r = await client.request("runtime.scan", {});
+    const r = await client.request("runtime.scan", { fresh: true });
     accept(r);
   };
 
@@ -544,6 +548,9 @@ export function HarnessBrainCard({
             </button>
           </div>
         ) : null}
+        {runtimeId === "commandcode" && harness.found === "none" ? (
+          <CommandCodeInstallHint />
+        ) : null}
         <div className="flex flex-wrap items-center gap-2">
           {stored ? (
             <button
@@ -656,7 +663,8 @@ export function HarnessBrainCard({
               Sign in
             </button>
           ) : null}
-          {account.signIn === "signed-in" || account.refused ? (
+          {runtimeId !== "opencode" &&
+          (account.signIn === "signed-in" || account.refused) ? (
             <button
               type="button"
               className={button}

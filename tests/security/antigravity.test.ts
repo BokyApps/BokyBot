@@ -112,8 +112,8 @@ describe("the Hub never reads the Antigravity token or talks to Google itself", 
   }));
 
   test("no Hub source names a Google account, quota or model endpoint", () => {
-    // The install's unauthenticated public downloads (T3's safe pattern) are the one
-    // Google host allowed, and only in the runtime lock.
+    // Unauthenticated, hash-pinned public CLI archive downloads (antigravity-public/ and
+    // grok-build-public-artifacts/cli/) are the only GCS paths allowed, and only in lock.ts.
     const FORBIDDEN = [
       /cloudcode-pa/i,
       /oauth2\.googleapis\.com/i,
@@ -135,7 +135,10 @@ describe("the Hub never reads the Antigravity token or talks to Google itself", 
           (url) =>
             !(
               rel === join("runtimes", "lock.ts") &&
-              url.startsWith("storage.googleapis.com/antigravity-public/")
+              (url.startsWith("storage.googleapis.com/antigravity-public/") ||
+                url.startsWith(
+                  "storage.googleapis.com/grok-build-public-artifacts/cli/",
+                ))
             ),
         )
         .map((url) => `${rel}: ${url}`),

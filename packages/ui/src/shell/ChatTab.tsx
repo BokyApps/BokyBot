@@ -525,10 +525,15 @@ export function ChatTab({
   // OB-03: a bot Boss made or changed reaches the switcher at once.
   const botsVersion = useHubSelector((s) => s.botsVersion);
   const [seen, setSeen] = useState(0);
+  const lastSeenAt = useRef(0);
   useEffect(() => {
     if (typeof document === "undefined") return;
     const again = () => {
-      if (document.visibilityState !== "hidden") setSeen((n) => n + 1);
+      if (document.visibilityState === "hidden") return;
+      const nowMs = Date.now();
+      if (nowMs - lastSeenAt.current < 5_000) return;
+      lastSeenAt.current = nowMs;
+      setSeen((n) => n + 1);
     };
     document.addEventListener("visibilitychange", again);
     window.addEventListener("focus", again);
@@ -697,15 +702,21 @@ export function ChatTab({
   );
 
   // U-12: the avatars' states. Closed chats keep their done badge until opened (OB-U3).
-  const hub = useHubSelector((s) => s);
+  const allConversations = useHubSelector((s) => s.conversations);
+  const allRunIds = useHubSelector((s) => s.runIds);
+  const allMessages = useHubSelector((s) => s.messages);
+  const allSteps = useHubSelector((s) => s.steps);
+  const allSecretRequests = useHubSelector((s) => s.secretRequests);
   // DF-15: a reply another bot asked for shows an unread dot until its chat is opened.
   const seenRequested = useRef<Set<string> | null>(null);
   const [unread, setUnread] = useState<Readonly<Record<string, true>>>({});
   const selectedId = selected?.id;
   useEffect(() => {
     const current = new Map<string, string>();
-    for (const [conversationId, messages] of Object.entries(hub.messages)) {
-      const last = messages.all.findLast((m) => m.requestedBy !== undefined);
+    for (const [conversationId, convMessages] of Object.entries(allMessages)) {
+      const last = convMessages.all.findLast(
+        (m) => m.requestedBy !== undefined,
+      );
       if (last) current.set(conversationId, last.id);
     }
     const ids = [...current.values()];
@@ -722,7 +733,7 @@ export function ChatTab({
     if (Object.keys(fresh).length > 0) {
       setUnread((u) => ({ ...u, ...fresh }));
     }
-  }, [hub.messages, selectedId]);
+  }, [allMessages, selectedId]);
   useEffect(() => {
     if (!selectedId) return;
     setUnread((u) => {
@@ -750,8 +761,29 @@ export function ChatTab({
       setLeft((m) => ({ ...m, [was]: last }));
   }, [client, selected?.id]);
   const activity = useMemo(
-    () => conversationActivity(hub, since, left),
-    [hub, since, left],
+    () =>
+      conversationActivity(
+        {
+          conversations: allConversations,
+          runIds: allRunIds,
+          runs,
+          messages: allMessages,
+          steps: allSteps,
+          secretRequests: allSecretRequests,
+        },
+        since,
+        left,
+      ),
+    [
+      allConversations,
+      allRunIds,
+      runs,
+      allMessages,
+      allSteps,
+      allSecretRequests,
+      since,
+      left,
+    ],
   );
   const doneAnimationRunId = selected
     ? activity[selected.id]?.run?.status === "succeeded" &&

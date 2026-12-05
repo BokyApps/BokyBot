@@ -269,6 +269,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   // A function: the Hub's own device id exists only once its node has started.
   const hubFolderSource = () => ({
     deviceId: hubNode.deviceId(),
+    ownerId: BOOTSTRAP_USER_ID,
     getAccessible: (u: UserId, id: DeviceId) =>
       storage.devices.getAccessible(u, id),
     ceiling: (id: DeviceId) => nodes.registry.get(id)?.maxSandboxMode,

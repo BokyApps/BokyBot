@@ -865,3 +865,27 @@ test("OB-69d: a pooled Grok runtime is offered once, so the Account select is wh
   expect(grok.every((o) => o.label === "Grok · SuperGrok sub")).toBe(true);
   expect(grok.every((o) => o.available === true)).toBe(true);
 });
+
+test("autoWireForBrain fills unset slots for signed-in harnesses and never overwrites owner choices", async () => {
+  const h = await setup({ pooledBrains: true });
+  await h.capabilities.autoWireForBrain("claude-code", "default");
+  expect(h.capabilities.selections().web_search).toEqual({
+    source: { kind: "brain", brainId: "harness:claude-code:default" },
+    model: "default",
+  });
+  // Existing web_search must NOT be overwritten when Grok signs in afterwards;
+  // only the unset slots (x_search, image) are populated.
+  await h.capabilities.autoWireForBrain("grok", "default");
+  expect(h.capabilities.selections().web_search).toEqual({
+    source: { kind: "brain", brainId: "harness:claude-code:default" },
+    model: "default",
+  });
+  expect(h.capabilities.selections().x_search).toEqual({
+    source: { kind: "brain", brainId: "harness:grok:default" },
+    model: "default",
+  });
+  expect(h.capabilities.selections().image).toEqual({
+    source: { kind: "brain", brainId: "harness:grok:default" },
+    model: "default",
+  });
+});

@@ -415,52 +415,49 @@ export function ProvidersPanel({
             </button>
           </div>
 
-          <div className="flex flex-col gap-2">
-            <h4 className="text-sm font-semibold">Sign in</h4>
-            {offeredFailed ? (
-              <p className="text-sm text-muted">
-                The sign-in options couldn't be loaded. You can paste a key
-                below.
-              </p>
-            ) : offered === undefined ? (
-              <p className="text-sm text-muted">Loading sign-in options…</p>
-            ) : offered.length === 0 ? (
-              <p className="text-sm text-muted">
-                No subscription sign-in is set up on this Hub. Paste a key
-                below.
-              </p>
-            ) : (
-              <ul className="flex flex-col gap-3">
-                {offered.map((s) => {
-                  const note = PROVIDER_PRESETS.find(
-                    (p) => p.subscription === s.subscription,
-                  )?.note;
-                  if (s.availability !== "available") {
+          {offeredFailed || offered === undefined || offered.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              <h4 className="text-sm font-semibold">Sign in</h4>
+              {offeredFailed ? (
+                <p className="text-sm text-muted">
+                  The sign-in options couldn't be loaded. You can paste a key
+                  below.
+                </p>
+              ) : offered === undefined ? (
+                <p className="text-sm text-muted">Loading sign-in options…</p>
+              ) : (
+                <ul className="flex flex-col gap-3">
+                  {offered.map((s) => {
+                    const note = PROVIDER_PRESETS.find(
+                      (p) => p.subscription === s.subscription,
+                    )?.note;
+                    if (s.availability !== "available") {
+                      return (
+                        <li key={s.subscription} className="text-xs text-muted">
+                          {s.label} is {turnedOff(s.availability)} on this Hub.
+                        </li>
+                      );
+                    }
                     return (
-                      <li key={s.subscription} className="text-xs text-muted">
-                        {s.label} is {turnedOff(s.availability)} on this Hub.
+                      <li key={s.subscription} className="flex flex-col gap-1">
+                        <SignInOption
+                          client={client}
+                          api={api}
+                          totp={totp}
+                          label={s.label}
+                          subscription={s.subscription}
+                          onAdded={added}
+                        />
+                        {note ? (
+                          <p className="text-xs text-muted">{note}</p>
+                        ) : null}
                       </li>
                     );
-                  }
-                  return (
-                    <li key={s.subscription} className="flex flex-col gap-1">
-                      <SignInOption
-                        client={client}
-                        api={api}
-                        totp={totp}
-                        label={s.label}
-                        subscription={s.subscription}
-                        onAdded={added}
-                      />
-                      {note ? (
-                        <p className="text-xs text-muted">{note}</p>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
+                  })}
+                </ul>
+              )}
+            </div>
+          ) : null}
 
           <div className="flex flex-col">
             <h4 className="text-sm font-semibold">Paste a key</h4>

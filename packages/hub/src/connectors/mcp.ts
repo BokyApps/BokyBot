@@ -253,6 +253,7 @@ export interface RemoteMcpOptions {
   stream?: Pick<EventStream, "commit">;
   /** CN-01b: the authorization client; default one over the same fetch and lookup. */
   oauth?: McpAuthClient;
+  onChange?: () => void;
 }
 
 /** CN-01b: what `mcpServer.add` answers: a saved server, or the URL to sign in at. */
@@ -1895,17 +1896,27 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       servers: statusOf(conn.identity.userId),
       catalogue: [...MCP_CATALOGUE],
     }),
-    "mcpServer.add": async (conn, p) => addOrSignIn(conn.identity.userId, p),
+    "mcpServer.add": async (conn, p) => {
+      const result = await addOrSignIn(conn.identity.userId, p);
+      if ("server" in result) options.onChange?.();
+      return result;
+    },
     "mcpServer.signIn": async (conn, p) => startSignIn(conn.identity.userId, p),
-    "mcpServer.refresh": async (conn, p) => ({
-      server: await refresh(conn.identity.userId, p.id),
-    }),
-    "mcpServer.remove": (conn, p) => ({
-      removed: remove(conn.identity.userId, p.id),
-    }),
-    "mcpServer.risk": async (conn, p) => ({
-      tool: await setRisk(conn.identity.userId, p.id, p.tool, p.risk),
-    }),
+    "mcpServer.refresh": async (conn, p) => {
+      const server = await refresh(conn.identity.userId, p.id);
+      options.onChange?.();
+      return { server };
+    },
+    "mcpServer.remove": (conn, p) => {
+      const removed = remove(conn.identity.userId, p.id);
+      if (removed) options.onChange?.();
+      return { removed };
+    },
+    "mcpServer.risk": async (conn, p) => {
+      const tool = await setRisk(conn.identity.userId, p.id, p.tool, p.risk);
+      options.onChange?.();
+      return { tool };
+    },
   };
 
   return {

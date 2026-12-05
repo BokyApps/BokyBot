@@ -358,46 +358,50 @@ export function ProjectControls({
         </div>
       ) : null}
 
-      {/* Export is the only way the code leaves; the warning sits with the button (H-72). */}
-      <div className={box}>
-        <h3 className="font-medium">Export the code</h3>
-        <p className={`text-muted ${wraps}`}>{CARD_FOLDERS_UNTRUSTED}</p>
-        <div>
-          <button
-            type="button"
-            className={primary}
-            // Until the plan is written, main holds only H-72's empty first commit: nothing to
-            // export. It stays empty while the plan waits for approval, so disable it then too
-            // (U-41 review).
-            disabled={
-              busy || status === "planning" || status === "awaiting_approval"
-            }
-            onClick={() =>
-              run("export", async () => {
-                // Clear the previous notice first: a failed re-export must not leave the old
-                // path and SHA beside the failure alert (U-41 review).
-                setExported(undefined);
-                const result = await actions.projectExport({ projectId });
-                setExported(result);
-                return undefined;
-              })
-            }
-          >
-            Export code
-          </button>
+      {/* Export is the only way the code leaves; keep it under an Advanced disclosure for simplicity. */}
+      <details className={box}>
+        <summary className="cursor-pointer font-medium">
+          Advanced: Export the code
+        </summary>
+        <div className="mt-2 flex flex-col gap-2">
+          <p className={`text-muted ${wraps}`}>{CARD_FOLDERS_UNTRUSTED}</p>
+          <div>
+            <button
+              type="button"
+              className={primary}
+              // Until the plan is written, main holds only H-72's empty first commit: nothing to
+              // export. It stays empty while the plan waits for approval, so disable it then too
+              // (U-41 review).
+              disabled={
+                busy || status === "planning" || status === "awaiting_approval"
+              }
+              onClick={() =>
+                run("export", async () => {
+                  // Clear the previous notice first: a failed re-export must not leave the old
+                  // path and SHA beside the failure alert (U-41 review).
+                  setExported(undefined);
+                  const result = await actions.projectExport({ projectId });
+                  setExported(result);
+                  return undefined;
+                })
+              }
+            >
+              Export code
+            </button>
+          </div>
+          {exported ? (
+            <p role="status" className={wraps}>
+              Exported <code>main</code> at{" "}
+              <code>{exported.sha.slice(0, 12)}</code> to{" "}
+              <code className="break-all">
+                {projectFolder(projectId)}/{exported.path}
+              </code>
+              . Copy that file out and <code>git clone</code> it.
+            </p>
+          ) : null}
+          {alert("export")}
         </div>
-        {exported ? (
-          <p role="status" className={wraps}>
-            Exported <code>main</code> at{" "}
-            <code>{exported.sha.slice(0, 12)}</code> to{" "}
-            <code className="break-all">
-              {projectFolder(projectId)}/{exported.path}
-            </code>
-            . Copy that file out and <code>git clone</code> it.
-          </p>
-        ) : null}
-        {alert("export")}
-      </div>
+      </details>
 
       {live ? (
         <>

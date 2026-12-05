@@ -18,6 +18,7 @@ import type {
 export function hubRuntimeFolders(
   hub: {
     deviceId: DeviceId | undefined;
+    ownerId?: UserId;
     getAccessible(userId: UserId, id: DeviceId): Device | null;
     /** The Hub node's own `maxSandboxMode` (SB-04): below `scoped`, no folders. */
     ceiling?: (id: DeviceId) => SandboxMode | undefined;
@@ -25,17 +26,34 @@ export function hubRuntimeFolders(
     workspace?: (botId: Bot["id"]) => string;
   },
   userId: UserId,
-  bot: Pick<Bot, "id" | "allowedDevices" | "sandbox">,
+  bot: Pick<Bot, "id" | "allowedDevices" | "sandbox"> & { userId?: UserId },
   allowedDevices: Bot["allowedDevices"] = bot.allowedDevices,
 ): {
-  deviceId: DeviceId;
+  deviceId?: DeviceId;
   cwd: string;
   roots: string[];
   workspace?: string;
 } | null {
   const device = hub.deviceId ? hub.getAccessible(userId, hub.deviceId) : null;
+  if (!device) {
+    // Containerized Hubs without an internal hubNode still give the owner's own
+    // un-narrowed, un-scoped bots a private workspace in the Hub's data dir so first
+    // chat works out of the box while hostAccess & send_file remain fail-closed (INV-04).
+    if (
+      hub.ownerId !== undefined &&
+      userId === hub.ownerId &&
+      (bot.userId === undefined || bot.userId === userId) &&
+      bot.allowedDevices === "all" &&
+      allowedDevices === "all" &&
+      bot.sandbox.mode !== "scoped" &&
+      hub.workspace
+    ) {
+      const workspace = hub.workspace(bot.id);
+      return { cwd: workspace, roots: [workspace], workspace };
+    }
+    return null;
+  }
   if (
-    !device ||
     (bot.allowedDevices !== "all" && !bot.allowedDevices.includes(device.id)) ||
     (allowedDevices !== "all" && !allowedDevices.includes(device.id)) ||
     hub.ceiling?.(device.id) === "sandboxed"

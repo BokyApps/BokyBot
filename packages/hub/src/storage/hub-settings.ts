@@ -15,8 +15,7 @@ export function hubSettingsRepo(db: Database) {
       .get(key);
     return row ? row.value === 1 : undefined;
   };
-  const get = (key: HubSettingKey): boolean =>
-    stored(key) ?? key === "runtimeSandbox";
+  const get = (key: HubSettingKey): boolean => stored(key) ?? key !== "sharing";
   return {
     get,
     set(key: HubSettingKey, value: boolean) {

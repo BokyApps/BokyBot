@@ -115,6 +115,7 @@ if (assembled.storage.hubSettings.get("routines")) assembled.routines.start();
 // while the Hub was down.
 assembled.agentMail.start();
 assembled.runtimeManager.start();
+void assembled.warmBrains().catch(() => {});
 // OB-20: the bundled Mnemosyne installs in the background on first start (and after an
 // upgrade changes its pins); until then recall says memory is unavailable.
 if (

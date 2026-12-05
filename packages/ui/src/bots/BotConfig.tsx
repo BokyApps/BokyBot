@@ -49,7 +49,6 @@ import {
 import type { Member } from "../settings/auth-api";
 import { useFeature } from "../shared/features.tsx";
 import { AvatarBuilder } from "./AvatarBuilder.tsx";
-import { AvatarImagePicker } from "./AvatarImagePicker.tsx";
 import {
   ACCESS_LABEL,
   AccessConfirm,
@@ -118,12 +117,12 @@ const TOOL_SAFETY: readonly [SafetyPreset, string, string, string][] = [
   [
     "balanced",
     "Auto",
-    "asks for destructive calls and for writes and commands after untrusted content; untainted write and command calls are left to each device",
+    "asks for destructive calls and for writes and commands after reading external content; normal writes and commands follow each device's policy",
     "the brain's own Auto mode decides, and asks you only when it can't",
   ],
   [
     "full_access",
-    "Yolo",
+    "Full auto",
     "never asks on your own devices: the bot acts as you",
     "never asks: the bot acts as you, within its device access",
   ],
@@ -258,9 +257,6 @@ export function BotConfig({
   // draws as the plain head (a newer Hub's, an upload).
   const [parts, setParts] = useState(() => avatarParts(bot?.avatar));
   const [touched, setTouched] = useState(false);
-  // Keep the selection scoped to this bot form until the asset RPC exists. A ref holds
-  // it without re-rendering the whole form on every selection.
-  const selectedImage = useRef<File | undefined>(undefined);
   const [instructions, setInstructions] = useState(bot?.instructions ?? "");
   // OB-41: the bot's voice and tone, saved with the rest of the form.
   const [personality, setPersonality] = useState(bot?.personality ?? "");
@@ -1031,20 +1027,13 @@ export function BotConfig({
                   </>
                 ) : null}
                 {id === "avatar" ? (
-                  <>
-                    <AvatarBuilder
-                      parts={parts}
-                      onChange={(next) => {
-                        setParts(next);
-                        setTouched(true);
-                      }}
-                    />
-                    <AvatarImagePicker
-                      onChange={(file) => {
-                        selectedImage.current = file;
-                      }}
-                    />
-                  </>
+                  <AvatarBuilder
+                    parts={parts}
+                    onChange={(next) => {
+                      setParts(next);
+                      setTouched(true);
+                    }}
+                  />
                 ) : null}
               </fieldset>
             ) : null}

@@ -260,26 +260,12 @@ describe("avatar image selection", () => {
     );
   });
 
-  test("an invalid file in an existing bot's Avatar section shows its alert", async () => {
+  test("an existing bot's Avatar section omits the preview-only image upload", () => {
     const b = bot();
     const view = rtl.render(withList([b], { editing: b.id, open: ["avatar"] }));
     const q = rtl.within(view.container);
-    const picker = q.getByLabelText("Choose an image avatar");
     expect(q.getByRole("heading", { name: "Edit Boss" })).toBeTruthy();
-    expect(picker.closest("form")).toBeTruthy();
-
-    await rtl.act(async () => {
-      rtl.fireEvent.change(picker, {
-        target: {
-          files: [new File(["x"], "avatar.svg", { type: "image/svg+xml" })],
-        },
-      });
-    });
-
-    expect(q.getByRole("alert").textContent).toBe(
-      `Choose a nonempty PNG, JPEG, WebP or GIF no larger than ${avatarSizeLimit}.`,
-    );
-    expect((picker as HTMLInputElement).value).toBe("");
+    expect(q.queryByLabelText("Choose an image avatar")).toBeNull();
     expect(
       q.getByRole("button", { name: "Save" }).hasAttribute("disabled"),
     ).toBe(false);
@@ -517,7 +503,7 @@ describe("a bot's config (OB-40)", () => {
         "the brain's own Auto mode decides, and asks you only when it can't",
       ),
     ).toBeTruthy();
-    await pick("Yolo");
+    await pick("Full auto");
     expect(
       q.getByText("never asks: the bot acts as you, within its device access"),
     ).toBeTruthy();
@@ -729,8 +715,8 @@ describe("building an avatar", () => {
       expect(html).toMatch(new RegExp(`<summary[^>]*>${part}`));
     for (const p of PRESETS)
       expect(html).toContain(`aria-label="Load preset ${p.n}"`);
-    expect(html).toContain('type="file"');
-    expect(html).toContain("preview only");
+    expect(html).not.toContain('type="file"');
+    expect(html).not.toContain("preview only");
     // The builder's parts are buttons: the only radios in the config are the access modes
     // (SB-08); tool safety is a radiogroup of buttons.
     expect(html.match(/type="radio"/g)?.length ?? 0).toBe(3);
@@ -1158,14 +1144,14 @@ describe("OB-41b the tools catalogue", () => {
 });
 
 describe("DA-08 tool safety", () => {
-  test("the config offers Cautious, Auto and Yolo, with no preset selected on a bot without one", () => {
+  test("the config offers Cautious, Auto and Full auto, with no preset selected on a bot without one", () => {
     const b = bot();
     const html = renderToStaticMarkup(
       withList([b], { editing: b.id, open: ["security"] }),
     );
     expect(html).toContain('role="radiogroup"');
     expect(html).toContain('aria-label="Tool safety"');
-    for (const label of ["Cautious", "Auto", "Yolo"])
+    for (const label of ["Cautious", "Auto", "Full auto"])
       expect(html).toContain(label);
     expect(html).toContain(
       "Each device&#x27;s own approval settings decide until you pick one.",
@@ -1188,7 +1174,7 @@ describe("DA-08 tool safety", () => {
     expect(
       q.getByRole("radio", { name: "Cautious" }).getAttribute("aria-checked"),
     ).toBe("true");
-    await pick("Yolo");
+    await pick("Full auto");
     await save();
     expect(updated[0]?.safetyPreset).toBe("full_access");
   });

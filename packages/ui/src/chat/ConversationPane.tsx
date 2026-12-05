@@ -69,6 +69,12 @@ import { TracePanel, type TraceView } from "./TracePanel.tsx";
 import { DEFAULT_TOPIC_DAYS, topicExpiryDays, topicTitle } from "./topics.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
 
+const WELCOME_STARTERS = [
+  "What can you help me with?",
+  "Show me what tools and skills you have",
+  "Help me summarize or organize a task",
+] as const;
+
 export function ConversationPane({
   voice,
   selected,
@@ -271,15 +277,33 @@ export function ConversationPane({
   const bubble = isBubbleRun(activeRun);
   // F1: a failed run sits under the message that started it; one whose message isn't
   // shown (a routine's, or one not synced yet) goes after the last message instead.
-  const shownIds = new Set(shown.map((m) => m.id));
+  const shownById = new Map(shown.map((m) => [m.id, m]));
   const failuresAt = (messageId: string | undefined) =>
     failedRuns
       .filter((r) =>
         messageId === undefined
-          ? !r.triggerMessageId || !shownIds.has(r.triggerMessageId)
+          ? !r.triggerMessageId || !shownById.has(r.triggerMessageId)
           : r.triggerMessageId === messageId,
       )
-      .map((r) => <RunErrorRow key={`error:${r.id}`} run={r} />);
+      .map((r) => {
+        const trigger = r.triggerMessageId
+          ? shownById.get(r.triggerMessageId)
+          : undefined;
+        const canRetry =
+          !running &&
+          !missingModel &&
+          r.trigger === "user" &&
+          trigger?.role === "user" &&
+          trigger.text.trim().length > 0 &&
+          (!trigger.attachments || trigger.attachments.length === 0);
+        return (
+          <RunErrorRow
+            key={`error:${r.id}`}
+            run={r}
+            {...(canRetry ? { onRetry: () => void onSend(trigger.text) } : {})}
+          />
+        );
+      });
   // U-12: whose face a reply carries. The conversation names its bot; a new chat has it
   // outright. A bot this session never listed (`bot.list` failed) gives no face at all.
   const bot = selected ? bots.find((b) => b.id === selected.botId) : starting;
@@ -628,8 +652,8 @@ export function ConversationPane({
             <div className="flex shrink-0 gap-1">
               {bot && onNewTopic ? (
                 <HeaderButton
-                  label="New topical chat"
-                  title={`Start a one-off chat with ${bot.name}`}
+                  label="New chat"
+                  title={`Start a new chat with ${bot.name}`}
                   onClick={onNewTopic}
                   icon={<path d="M8 3v10M3 8h10" />}
                 />
@@ -637,7 +661,7 @@ export function ConversationPane({
               {selected && bot && onRestart ? (
                 <HeaderButton
                   label="Restart"
-                  title={`Restart ${bot.name}: it picks up its current tools and skills on your next message`}
+                  title="Start a fresh session — keeps chat history"
                   disabled={restart?.state === "busy"}
                   onClick={askRestart}
                   icon={
@@ -661,7 +685,7 @@ export function ConversationPane({
                   }
                 />
               ) : null}
-              {selected && bot && canChangeBrain ? (
+              {bot && canChangeBrain ? (
                 <div ref={brainRef} className="relative">
                   <HeaderButton
                     label="Brain"
@@ -686,6 +710,7 @@ export function ConversationPane({
                         client={brainClient}
                         value={brainDraft}
                         onChange={setBrainDraft}
+                        initialProviders={providers}
                         explicitReasoning
                       />
                       {brainSave === "failed" ? (
@@ -852,9 +877,25 @@ export function ConversationPane({
       ) : null}
       <div ref={scroller} className="flex-1 overflow-y-auto p-4">
         {!selected && starting ? (
-          <p className="text-muted wrap-anywhere" dir="auto">
-            No messages with {starting.name} yet. Send one below to start.
-          </p>
+          <div className="flex flex-col gap-3">
+            <p className="text-muted wrap-anywhere" dir="auto">
+              No messages with {starting.name} yet. Send one below to start.
+            </p>
+            {!missingModel ? (
+              <div className="flex flex-wrap gap-2">
+                {WELCOME_STARTERS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => void send(prompt)}
+                    className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         ) : !selected ? (
           <p className="m-auto max-w-sm text-center text-muted">
             Choose a conversation to read it.
@@ -863,7 +904,23 @@ export function ConversationPane({
           !bubble &&
           asking === 0 &&
           failedRuns.length === 0 ? (
-          <p className="text-muted">No messages yet. Send one below.</p>
+          <div className="flex flex-col gap-3">
+            <p className="text-muted">No messages yet. Send one below.</p>
+            {!missingModel ? (
+              <div className="flex flex-wrap gap-2">
+                {WELCOME_STARTERS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => void send(prompt)}
+                    className="rounded-card border border-border bg-surface-2 px-3 py-1.5 text-left text-xs text-fg hover:bg-surface"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         ) : (
           <ul aria-label="Messages" className="flex flex-col gap-3">
             {shown.map((message, i) => {

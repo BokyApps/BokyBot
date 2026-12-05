@@ -230,7 +230,13 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
 
   // 8. Managed runtimes: the manager, the subscription pool (OB-25/OB-26), the harness
   //    scanner (OB-58), the logins, the five adapters and the brains over them.
-  const rt = wireRuntimes({ ...ctx, boot, providers: prov.providers });
+  const rt = wireRuntimes({
+    ...ctx,
+    boot,
+    providers: prov.providers,
+    onSignedIn: (id, accountId) =>
+      caps.capabilities.autoWireForBrain(id, accountId),
+  });
   runtimes = rt;
   invalidateHarnesses = rt.harnesses.invalidate;
 
@@ -340,6 +346,14 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
      */
     reconcilePool: rt.reconcilePool,
     poolAccounts: rt.poolAccounts,
+    /** M5: warm runtime verification, harness scan, and brain model caches after startup without blocking boot. */
+    warmBrains: async () => {
+      await Promise.allSettled([
+        rt.runtimeManager.list(),
+        rt.harnesses.scan(),
+        rt.brains.list(BOOTSTRAP_USER_ID),
+      ]);
+    },
     handler: http.handler,
 
     authenticator,

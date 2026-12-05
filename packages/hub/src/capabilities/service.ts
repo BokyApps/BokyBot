@@ -54,10 +54,13 @@ import {
 import {
   brainOffers,
   type CapabilitySourceAdapter,
+  CLAUDE_DEFAULT_MODEL,
   type ClaudeRunInput,
+  CODEX_IMAGE_MODELS,
   capabilityHints,
   capabilityVaultKeys,
   codexImageAdapter,
+  GROK_DEFAULT_MODEL,
   type GrokMedia,
   type GrokMediaRunInput,
   type GrokRunInput,
@@ -1010,10 +1013,54 @@ export function createCapabilities(options: {
       }
     },
   };
+  async function autoWireForBrain(
+    runtimeId: string,
+    accountId = "default",
+  ): Promise<CapabilitySlot[]> {
+    const current = selections();
+    const brainId = `harness:${runtimeId}:${accountId}`;
+    const updates: Partial<Record<CapabilitySlot, CapabilitySelection>> = {};
+    if (runtimeId === "claude-code" && !current.web_search) {
+      updates.web_search = {
+        source: { kind: "brain", brainId },
+        model: CLAUDE_DEFAULT_MODEL,
+      };
+    } else if (runtimeId === "grok") {
+      for (const slot of ["x_search", "web_search", "image"] as const) {
+        if (!current[slot]) {
+          updates[slot] = {
+            source: { kind: "brain", brainId },
+            model: GROK_DEFAULT_MODEL,
+          };
+        }
+      }
+    } else if (
+      runtimeId === "codex" &&
+      !current.image &&
+      sources?.poolCodexReady &&
+      (await sources.poolCodexReady().catch(() => false))
+    ) {
+      updates.image = {
+        source: { kind: "brain", brainId },
+        model: CODEX_IMAGE_MODELS[0],
+      };
+    }
+    const slots = Object.keys(updates) as CapabilitySlot[];
+    if (slots.length === 0) return [];
+    const next = { ...current, ...updates };
+    storage.db
+      .query(
+        "INSERT INTO capability_settings (user_id, selections) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET selections = excluded.selections",
+      )
+      .run(ownerId, JSON.stringify(next));
+    return slots;
+  }
+
   return {
     handler: { client: { methods } } satisfies ConnectionHandler,
     registry,
     selections,
+    autoWireForBrain,
     resolve,
     tools,
     /** OB-69: one call through the resolved source (chat voice uses this too). */

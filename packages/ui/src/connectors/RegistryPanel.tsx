@@ -7,7 +7,7 @@
  * as text all the same (descriptions stay inert even if an index ever carries markup).
  */
 
-import type { RegistryEntryView } from "@bokybot/protocol";
+import type { Bot, RegistryEntryView } from "@bokybot/protocol";
 
 export interface RegistryPanelProps {
   entries: readonly RegistryEntryView[];
@@ -26,6 +26,14 @@ export interface RegistryPanelProps {
   onInstall?: ((entry: RegistryEntryView) => void) | undefined;
   /** Why there is no install button, when it is not the sign-in note. */
   note?: string | undefined;
+  /** Bots for 1-click inline per-bot skill toggles on installed skills. */
+  bots?: readonly Bot[] | undefined;
+  /** Pending bot+skill key currently saving. */
+  togglingBot?: string | undefined;
+  /** Toggle an installed skill on or off for a bot. */
+  onToggleBotSkill?:
+    | ((bot: Bot, skillName: string, enabled: boolean) => void)
+    | undefined;
 }
 
 const KIND_LABEL = { skill: "Skill", plugin: "Plugin" } as const;
@@ -47,6 +55,9 @@ export function RegistryPanel({
   error,
   onInstall,
   note,
+  bots,
+  togglingBot,
+  onToggleBotSkill,
 }: RegistryPanelProps) {
   return (
     <>
@@ -93,7 +104,35 @@ export function RegistryPanel({
                   Plugins install with a future update; this lists what is
                   coming.
                 </p>
-              ) : entry.installed ? null : onInstall ? (
+              ) : entry.installed ? (
+                bots && bots.length > 0 && onToggleBotSkill ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs text-muted">Enabled on bots:</span>
+                    {bots.map((bot) => {
+                      const enabled = bot.skills.includes(entry.name);
+                      const busy = togglingBot === `${bot.id}:${entry.name}`;
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          aria-pressed={enabled}
+                          disabled={togglingBot !== undefined}
+                          onClick={() =>
+                            onToggleBotSkill(bot, entry.name, !enabled)
+                          }
+                          className={`min-h-8 rounded-card border px-2.5 py-1 text-xs transition-colors disabled:opacity-60 ${
+                            enabled
+                              ? "border-accent bg-accent/15 text-fg font-medium"
+                              : "border-border bg-bg text-muted hover:text-fg"
+                          }`}
+                        >
+                          {busy ? `${bot.name}…` : bot.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null
+              ) : onInstall ? (
                 <button
                   type="button"
                   onClick={() => onInstall(entry)}

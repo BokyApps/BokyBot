@@ -817,9 +817,9 @@ export const events: Event[] = [
       settings: {
         features: {
           sharing: false,
-          routines: false,
-          projects: false,
-          devices: false,
+          routines: true,
+          projects: true,
+          devices: true,
         },
         runtimeSandbox: true,
       },

@@ -297,8 +297,7 @@ export function ChatView({
                     onNewTopic={
                       onCreateTopic
                         ? () => {
-                            botsColumn.reset();
-                            setCreating(true);
+                            void onCreateTopic(chatBot.id, { expiryDays: 7 });
                           }
                         : undefined
                     }
@@ -437,14 +436,9 @@ export function ChatView({
             onTyping={setTyping}
             providers={sourceProviders}
             onNewTopic={
-              onCreateTopic
+              onCreateTopic && chatBot
                 ? () => {
-                    // OB-86: the form opens under the bot's row: on a phone that is the
-                    // Chats screen; on a desktop the list is already there, widened from
-                    // its rail if it was one.
-                    if (!desktop) openChats();
-                    else if (botsRail) botsColumn.reset();
-                    setCreating(true);
+                    void onCreateTopic(chatBot.id, { expiryDays: 7 });
                   }
                 : undefined
             }

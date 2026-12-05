@@ -71,6 +71,15 @@ describe("Hub facts decide setup (W-05)", () => {
                 }),
               ).toBe(expected);
             }
+      expect(
+        firstStep({
+          passkeys: 0,
+          passkeySkipped: false,
+          passkeysAvailable: false,
+          bossHasModel: false,
+          bossOnRuntime: false,
+        }),
+      ).toBe("brain");
     } finally {
       g.localStorage = previous;
     }

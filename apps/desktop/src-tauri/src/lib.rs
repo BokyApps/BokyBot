@@ -155,6 +155,32 @@ fn set_hub(window: WebviewWindow, app: AppHandle, url: String) -> Result<(), Str
     Ok(())
 }
 
+/// Resets the configured Hub and node identity and returns the main window to the setup page.
+pub(crate) fn change_hub(app: &AppHandle) {
+    app.state::<Sidecar>().stop();
+    *app.state::<Hub>().0.lock().unwrap() = None;
+    app.state::<LoginOutput>().0.lock().unwrap().clear();
+
+    if let Ok(dir) = app.path().app_data_dir() {
+        for path in [dir.join(SETTINGS_FILE), dir.join("node").join(IDENTITY_FILE)] {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("bokybot: couldn't remove saved hub state: {error}");
+                }
+            }
+        }
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.navigate(sidecar::app_setup_url()) {
+            eprintln!("bokybot: couldn't open the setup page: {error}");
+        }
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 /// Hands the login output to the page — only when the page is the configured Hub's: the output
 /// carries the check code, and no other origin may see it (T1.03).
 fn deliver(window: &WebviewWindow) {

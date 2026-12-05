@@ -241,6 +241,7 @@ export async function wireStorage(deps: WireStorageDeps): Promise<WireStorage> {
   const skills = () => loaded.skills;
   const reloadSkills = async () => {
     loaded = await loadSkills(skillsDir);
+    storage.runtimeSessions.dropAll();
   };
 
   const stream = createEventStream({

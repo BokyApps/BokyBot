@@ -19,6 +19,11 @@ const clients: HubClient[] = [];
 
 afterEach(async () => {
   rtl.cleanup();
+  window.history.replaceState(
+    null,
+    "",
+    window.location.pathname + window.location.search,
+  );
   await Promise.all(clients.splice(0).map((c) => c.close()));
   await Promise.all(hubs.splice(0).map((h) => h.stop()));
 });
@@ -116,32 +121,30 @@ describe("OB-32 restarting a bot from the chat", () => {
     expect(hub.received.some((c) => c.method === "chat.send")).toBe(false);
   });
 
-  test("/new opens the New topical chat form, and nothing is sent", async () => {
+  test("/new creates a new chat directly, and nothing is sent as a message", async () => {
     const { hub, view } = await openChat();
     await type(view, "/new");
     await until(
-      () => view.queryByRole("form", { name: "New topical chat" }),
-      "the topical-chat form",
+      () => hub.received.find((c) => c.method === "conversation.createTopic"),
+      "the createTopic call",
     );
     expect(hub.received.some((c) => c.method === "chat.send")).toBe(false);
   });
 
-  test("the header's New topical chat button opens the same form", async () => {
-    const { view } = await openChat();
+  test("the header's New chat button creates a new chat directly", async () => {
+    const { hub, view } = await openChat();
     await rtl.act(async () => {
-      rtl.fireEvent.click(
-        view.getByRole("button", { name: "New topical chat" }),
-      );
+      rtl.fireEvent.click(view.getByRole("button", { name: "New chat" }));
     });
     await until(
-      () => view.queryByRole("form", { name: "New topical chat" }),
-      "the topical-chat form",
+      () => hub.received.find((c) => c.method === "conversation.createTopic"),
+      "the createTopic call",
     );
   });
 });
 
 describe("OB-32 the slash commands are commands, never messages", () => {
-  test("/restart restarts the open chat and /new opens the form: neither is sent (Sol, #426)", async () => {
+  test("/restart restarts the open chat and /new creates a new chat: neither is sent (Sol, #426)", async () => {
     const { hub, view } = await openChat();
     await type(view, "/restart");
     await until(
@@ -150,8 +153,8 @@ describe("OB-32 the slash commands are commands, never messages", () => {
     );
     await type(view, "/new");
     await until(
-      () => view.queryByRole("form", { name: "New topical chat" }),
-      "the topical-chat form",
+      () => hub.received.find((c) => c.method === "conversation.createTopic"),
+      "the createTopic call",
     );
     expect(hub.received.some((c) => c.method === "chat.send")).toBe(false);
   });

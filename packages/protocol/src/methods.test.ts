@@ -2246,9 +2246,9 @@ const samples: Record<
       result: {
         features: {
           sharing: false,
-          routines: false,
-          projects: false,
-          devices: false,
+          routines: true,
+          projects: true,
+          devices: true,
         },
         runtimeSandbox: true,
       },
@@ -2259,8 +2259,8 @@ const samples: Record<
         features: {
           sharing: false,
           routines: true,
-          projects: false,
-          devices: false,
+          projects: true,
+          devices: true,
         },
         runtimeSandbox: false,
       },

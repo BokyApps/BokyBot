@@ -164,34 +164,11 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     expect(picked).toEqual(["cnv_topic0002"]);
   });
 
-  test("New topical chat asks for a title and an expiry, then creates it", async () => {
+  test("+ New chat creates a topic in one click with a 7-day default expiry", async () => {
     const calls: { botId: string; input: unknown }[] = [];
     const { q } = renderChat({}, { created: calls });
-    rtl.fireEvent.click(q.getByRole("button", { name: "+ New topical chat" }));
-    const form = q.getByRole("form", { name: "New topical chat" });
-    const input = rtl.within(form).getByRole("textbox", {
-      name: "Title (optional)",
-    });
-    rtl.fireEvent.change(input, { target: { value: "  Trip plan  " } });
-    const select = rtl
-      .within(form)
-      .getByRole("combobox", { name: "Expires after no activity" });
-    rtl.fireEvent.change(select, { target: { value: "3" } });
     await rtl.act(async () => {
-      rtl.fireEvent.submit(form);
-    });
-    expect(calls).toEqual([
-      { botId: boss.id, input: { title: "Trip plan", expiryDays: 3 } },
-    ]);
-  });
-
-  test("an empty title is left to the Hub's New topic, and the default is one week", async () => {
-    const calls: { botId: string; input: unknown }[] = [];
-    const { q } = renderChat({}, { created: calls });
-    rtl.fireEvent.click(q.getByRole("button", { name: "+ New topical chat" }));
-    const form = q.getByRole("form", { name: "New topical chat" });
-    await rtl.act(async () => {
-      rtl.fireEvent.submit(form);
+      rtl.fireEvent.click(q.getByRole("button", { name: "+ New chat" }));
     });
     expect(calls).toEqual([{ botId: boss.id, input: { expiryDays: 7 } }]);
   });
@@ -472,16 +449,10 @@ describe("OB-61 in the app against the fake Hub", () => {
     ).toBe(true);
   });
 
-  test("New topical chat creates a real, titled topic and opens it", async () => {
+  test("New chat creates a topic in one click and opens it", async () => {
     const { q, hub } = await chatApp(events());
-    rtl.fireEvent.click(q.getByRole("button", { name: "New topical chat" }));
-    const form = q.getByRole("form", { name: "New topical chat" });
-    rtl.fireEvent.change(
-      rtl.within(form).getByRole("textbox", { name: "Title (optional)" }),
-      { target: { value: "Dinner ideas" } },
-    );
     await rtl.act(async () => {
-      rtl.fireEvent.submit(form);
+      rtl.fireEvent.click(q.getByRole("button", { name: "New chat" }));
     });
     const call = await until(
       () => hub.received.find((c) => c.method === "conversation.createTopic"),
@@ -489,10 +460,9 @@ describe("OB-61 in the app against the fake Hub", () => {
     );
     expect(call.params).toMatchObject({
       botId: boss.id,
-      title: "Dinner ideas",
       expiryDays: 7,
     });
-    await until(() => openChat(q) === "Dinner ideas", "the new topic to open");
+    await until(() => openChat(q) === "New topic", "the new topic to open");
   });
 
   test("a first message with no main chat makes one, named after the bot, and the next goes there", async () => {

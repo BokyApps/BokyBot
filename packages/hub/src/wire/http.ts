@@ -237,7 +237,10 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     }),
     // OB-64: the Wiki screen's waiting list and its approve/discard, scoped to the caller.
     capabilities.wikiStaging.handler,
-    mcpClientHandler(mcpPins, storage.devices, nodes.refreshMcp),
+    mcpClientHandler(mcpPins, storage.devices, (deviceId) => {
+      nodes.refreshMcp(deviceId);
+      storage.runtimeSessions.dropAll();
+    }),
     approvals.handler,
     agent.bots.handler,
     agent.proxy.handler,

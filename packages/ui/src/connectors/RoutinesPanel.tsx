@@ -13,6 +13,8 @@
  */
 import type { HubClient } from "@bokybot/client";
 import {
+  type Bot,
+  type BotId,
   CRON_MAX,
   ErrorCode,
   LIMITS,
@@ -20,7 +22,6 @@ import {
   type Routine,
   type RoutineId,
   type Run,
-  TIMEZONE_MAX,
 } from "@bokybot/protocol";
 import { useEffect, useState } from "react";
 import { useInlineEditor } from "../shared/inline-editor.ts";
@@ -120,7 +121,8 @@ function lastOutcome(routine: Routine): string {
 }
 
 export interface RoutinesPanelProps {
-  client: Pick<HubClient, "routineList" | "routineRuns" | "routineUpdate">;
+  client: Pick<HubClient, "routineList" | "routineRuns" | "routineUpdate"> &
+    Partial<Pick<HubClient, "routineCreate" | "routineDelete" | "botList">>;
   /** The list to start with, so a static render (a test, the proof) already has rows. */
   initialRoutines?: readonly Routine[] | undefined;
   /** A routine whose edit form starts open, like `initialRoutines`. */
@@ -141,6 +143,9 @@ export function RoutinesPanel({
   const [routines, setRoutines] = useState<readonly Routine[] | undefined>(
     initialRoutines,
   );
+  const [bots, setBots] = useState<readonly Bot[]>([]);
+  const [creating, setCreating] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<RoutineId>();
   const editor = useInlineEditor<RoutineId>(initialEditing);
   const editing = editor.editing;
   /**
@@ -168,6 +173,12 @@ export function RoutinesPanel({
       .catch(() => {
         if (live) setMessage("Your routines couldn't be read.");
       });
+    client.botList?.().then(
+      (r) => {
+        if (live) setBots(r.bots);
+      },
+      () => {},
+    );
     return () => {
       live = false;
     };
@@ -239,15 +250,92 @@ export function RoutinesPanel({
     }
   };
 
+  const create = async (change: RoutineEdit & { botId?: BotId }) => {
+    if (!client.routineCreate) return;
+    const title = change.title.trim();
+    const prompt = change.prompt.trim();
+    const cron = change.cron.trim();
+    const timezone = change.timezone.trim();
+    const botId = change.botId ?? bots[0]?.id;
+    if (!title || !prompt || !cron || !timezone || !botId) {
+      setMessage(BLANK);
+      return;
+    }
+    setBusy("create");
+    setMessage(undefined);
+    try {
+      const { routine: created } = await client.routineCreate({
+        botId,
+        title,
+        prompt,
+        cron,
+        timezone,
+        enabled: change.enabled,
+      });
+      setCreating(false);
+      setRoutines((current) => [created, ...(current ?? [])]);
+      setMessage("Routine created.");
+    } catch (e) {
+      setMessage(why(e));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const remove = async (routine: Routine) => {
+    if (!client.routineDelete) return;
+    setBusy(`delete:${routine.id}`);
+    setMessage(undefined);
+    try {
+      await client.routineDelete(routine.id);
+      setConfirmDelete(undefined);
+      if (editing === routine.id) editor.close();
+      if (history?.id === routine.id) setHistory(undefined);
+      setRoutines((current) =>
+        (current ?? []).filter((r) => r.id !== routine.id),
+      );
+      setMessage("Routine deleted.");
+    } catch (e) {
+      setMessage(why(e));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
   return (
     <section className="flex flex-col gap-3">
-      <div>
-        <h1 className="text-xl font-semibold">Routines</h1>
-        <p className="mt-1 text-sm text-muted">
-          Prompts a bot runs by itself on a schedule, posting each answer to its
-          own conversation. Ask a bot to schedule something and it appears here.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h1 className="text-xl font-semibold">Routines</h1>
+          <p className="mt-1 text-sm text-muted">
+            Prompts a bot runs by itself on a schedule, posting each answer to
+            its own conversation.
+          </p>
+        </div>
+        {client.routineCreate ? (
+          <button
+            type="button"
+            className={primary}
+            disabled={creating || editing !== undefined || busy !== undefined}
+            onClick={() => {
+              setMessage(undefined);
+              setCreating(true);
+            }}
+          >
+            + New routine
+          </button>
+        ) : null}
       </div>
+
+      {creating ? (
+        <RoutineForm
+          mode="create"
+          bots={bots}
+          busy={busy === "create"}
+          onSave={(change) => void create(change)}
+          onCancel={() => setCreating(false)}
+        />
+      ) : null}
 
       {routines === undefined ? (
         <p className="text-sm text-muted">Reading routines…</p>
@@ -308,6 +396,39 @@ export function RoutinesPanel({
                 >
                   Edit
                 </button>
+                {client.routineDelete ? (
+                  confirmDelete === routine.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="min-h-11 rounded-card bg-danger px-3 py-2 text-sm font-medium text-white disabled:opacity-60"
+                        disabled={busy !== undefined}
+                        onClick={() => void remove(routine)}
+                      >
+                        {busy === `delete:${routine.id}`
+                          ? "Deleting…"
+                          : "Confirm delete"}
+                      </button>
+                      <button
+                        type="button"
+                        className={secondary}
+                        disabled={busy !== undefined}
+                        onClick={() => setConfirmDelete(undefined)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className={secondary}
+                      disabled={busy !== undefined}
+                      onClick={() => setConfirmDelete(routine.id)}
+                    >
+                      Delete
+                    </button>
+                  )
+                ) : null}
               </div>
 
               {history?.id === routine.id ? (
@@ -318,6 +439,7 @@ export function RoutinesPanel({
               {editing === routine.id ? (
                 <div ref={editor.ref} tabIndex={-1}>
                   <RoutineForm
+                    mode="edit"
                     routine={routine}
                     busy={busy === `edit:${routine.id}`}
                     onSave={(change) => void save(routine, change)}
@@ -376,39 +498,230 @@ interface RoutineEdit {
   enabled: boolean;
 }
 
+type SchedulePreset =
+  | { kind: "hourly" }
+  | { kind: "daily"; time: string }
+  | { kind: "weekdays"; time: string }
+  | { kind: "weekly"; time: string; day: string }
+  | { kind: "custom" };
+
+const WEEKDAYS = [
+  { value: "MON", label: "Monday" },
+  { value: "TUE", label: "Tuesday" },
+  { value: "WED", label: "Wednesday" },
+  { value: "THU", label: "Thursday" },
+  { value: "FRI", label: "Friday" },
+  { value: "SAT", label: "Saturday" },
+  { value: "SUN", label: "Sunday" },
+] as const;
+
+const DOW_MAP: Record<string, string> = {
+  "0": "SUN",
+  "1": "MON",
+  "2": "TUE",
+  "3": "WED",
+  "4": "THU",
+  "5": "FRI",
+  "6": "SAT",
+  "7": "SUN",
+  MON: "MON",
+  TUE: "TUE",
+  WED: "WED",
+  THU: "THU",
+  FRI: "FRI",
+  SAT: "SAT",
+  SUN: "SUN",
+};
+
+const COMMON_TIMEZONES = [
+  "UTC",
+  "America/New_York",
+  "America/Chicago",
+  "America/Denver",
+  "America/Los_Angeles",
+  "Europe/London",
+  "Europe/Paris",
+  "Europe/Berlin",
+  "Africa/Johannesburg",
+  "Asia/Dubai",
+  "Asia/Kolkata",
+  "Asia/Singapore",
+  "Asia/Tokyo",
+  "Australia/Sydney",
+  "Pacific/Auckland",
+] as const;
+
+function localTimezone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof tz === "string" && tz.length > 0 ? tz : "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function parseSchedule(cron: string): SchedulePreset {
+  const parts = cron.trim().split(/\s+/);
+  if (parts.length !== 5) return { kind: "custom" };
+  const [minS, hourS, dom, mon, dowRaw] = parts;
+  if (!minS || !hourS || !dom || !mon || !dowRaw) return { kind: "custom" };
+  if (
+    minS === "0" &&
+    hourS === "*" &&
+    dom === "*" &&
+    mon === "*" &&
+    dowRaw === "*"
+  ) {
+    return { kind: "hourly" };
+  }
+  if (!/^\d{1,2}$/.test(minS) || !/^\d{1,2}$/.test(hourS)) {
+    return { kind: "custom" };
+  }
+  const min = Number(minS);
+  const hour = Number(hourS);
+  if (
+    min < 0 ||
+    min > 59 ||
+    hour < 0 ||
+    hour > 23 ||
+    dom !== "*" ||
+    mon !== "*"
+  ) {
+    return { kind: "custom" };
+  }
+  const time = `${pad2(hour)}:${pad2(min)}`;
+  const dow = dowRaw.toUpperCase();
+  if (dow === "*") return { kind: "daily", time };
+  if (dow === "MON-FRI" || dow === "1-5") return { kind: "weekdays", time };
+  const mapped = DOW_MAP[dow];
+  if (mapped) return { kind: "weekly", time, day: mapped };
+  return { kind: "custom" };
+}
+
+function buildSchedule(preset: SchedulePreset, currentCron: string): string {
+  if (preset.kind === "hourly") return "0 * * * *";
+  if (preset.kind === "custom") return currentCron;
+  const [hStr, mStr] = preset.time.split(":");
+  const hour = Number(hStr);
+  const min = Number(mStr);
+  const validTime =
+    Number.isInteger(hour) &&
+    Number.isInteger(min) &&
+    hour >= 0 &&
+    hour <= 23 &&
+    min >= 0 &&
+    min <= 59;
+  const h = validTime ? hour : 9;
+  const m = validTime ? min : 0;
+  if (preset.kind === "daily") return `${m} ${h} * * *`;
+  if (preset.kind === "weekdays") return `${m} ${h} * * MON-FRI`;
+  return `${m} ${h} * * ${preset.day}`;
+}
+
 /** A field left blank, said once: the Hub would read it as a bad schedule. */
 const BLANK =
   "Fill in the name, what it does at each run, the cron and the timezone first.";
 
-/** Edit: the prompt, the schedule and the pause. The Hub checks the cron and the timezone. */
+/** Create or edit a routine: plain schedule picker synced bidirectionally with cron. */
 function RoutineForm({
+  mode,
   routine,
+  bots,
   busy,
   onSave,
   onCancel,
 }: {
-  routine: Routine;
+  mode: "create" | "edit";
+  routine?: Routine;
+  bots?: readonly Bot[];
   busy: boolean;
-  onSave: (change: RoutineEdit) => void;
+  onSave: (change: RoutineEdit & { botId?: BotId }) => void;
   onCancel: () => void;
 }) {
-  const [title, setTitle] = useState(routine.title);
-  const [prompt, setPrompt] = useState(routine.prompt);
-  const [cron, setCron] = useState(routine.cron);
-  const [timezone, setTimezone] = useState(routine.timezone);
-  const [enabled, setEnabled] = useState(routine.enabled);
+  const initialCron = routine?.cron ?? "0 9 * * *";
+  const detectedTz = localTimezone();
+  const initialTz = routine?.timezone ?? detectedTz;
+  const [botId, setBotId] = useState<BotId | undefined>(
+    routine?.botId ?? bots?.[0]?.id,
+  );
+  const [title, setTitle] = useState(routine?.title ?? "");
+  const [prompt, setPrompt] = useState(routine?.prompt ?? "");
+  const [cron, setCron] = useState(initialCron);
+  const [preset, setPreset] = useState<SchedulePreset>(() =>
+    parseSchedule(initialCron),
+  );
+  const [timezone, setTimezone] = useState(initialTz);
+  const [enabled, setEnabled] = useState(routine?.enabled ?? true);
+
+  const timezones: string[] = [];
+  for (const tz of [detectedTz, initialTz, ...COMMON_TIMEZONES]) {
+    if (tz && !timezones.includes(tz)) timezones.push(tz);
+  }
+
+  const switchPresetKind = (kind: SchedulePreset["kind"]) => {
+    const time = "time" in preset ? preset.time : "09:00";
+    const day = "day" in preset ? preset.day : "MON";
+    const next: SchedulePreset =
+      kind === "hourly"
+        ? { kind: "hourly" }
+        : kind === "daily"
+          ? { kind: "daily", time }
+          : kind === "weekdays"
+            ? { kind: "weekdays", time }
+            : kind === "weekly"
+              ? { kind: "weekly", time, day }
+              : { kind: "custom" };
+    setPreset(next);
+    if (next.kind !== "custom") {
+      setCron(buildSchedule(next, cron));
+    }
+  };
+
+  const updatePreset = (next: SchedulePreset) => {
+    setPreset(next);
+    setCron(buildSchedule(next, cron));
+  };
 
   return (
     <form
       className="flex flex-col gap-3 rounded-card border border-border bg-surface-2 p-3"
       onSubmit={(e) => {
         e.preventDefault();
-        onSave({ title, prompt, cron, timezone, enabled });
+        onSave({
+          title,
+          prompt,
+          cron,
+          timezone,
+          enabled,
+          ...(botId ? { botId } : {}),
+        });
       }}
     >
       <h3 className={`font-medium ${wraps}`} dir="auto">
-        Edit "{routine.title}"
+        {mode === "create"
+          ? "New routine"
+          : `Edit "${routine?.title ?? "routine"}"`}
       </h3>
+      {mode === "create" && bots && bots.length > 0 ? (
+        <label className="flex flex-col gap-1 text-sm">
+          <span className="text-muted">Bot</span>
+          <select
+            className={input}
+            value={botId ?? bots[0]?.id ?? ""}
+            onChange={(e) => setBotId(e.target.value as BotId)}
+          >
+            {bots.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
       <label className="flex flex-col gap-1 text-sm">
         <span className="text-muted">Name</span>
         <input
@@ -431,11 +744,62 @@ function RoutineForm({
       </label>
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <label className="flex flex-col gap-1 text-sm">
+          <span className="text-muted">Schedule</span>
+          <select
+            className={input}
+            value={preset.kind}
+            onChange={(e) =>
+              switchPresetKind(e.target.value as SchedulePreset["kind"])
+            }
+          >
+            <option value="hourly">Every hour</option>
+            <option value="daily">Every day</option>
+            <option value="weekdays">Weekdays</option>
+            <option value="weekly">Every week</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        {preset.kind === "daily" ||
+        preset.kind === "weekdays" ||
+        preset.kind === "weekly" ? (
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="text-muted">Time</span>
+            <input
+              type="time"
+              className={input}
+              value={preset.time}
+              onChange={(e) =>
+                updatePreset({ ...preset, time: e.target.value || "09:00" })
+              }
+            />
+          </label>
+        ) : null}
+        {preset.kind === "weekly" ? (
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="text-muted">Day</span>
+            <select
+              className={input}
+              value={preset.day}
+              onChange={(e) => updatePreset({ ...preset, day: e.target.value })}
+            >
+              {WEEKDAYS.map((d) => (
+                <option key={d.value} value={d.value}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        <label className="flex flex-col gap-1 text-sm">
           <span className="text-muted">Schedule (cron)</span>
           <input
             className={input}
             value={cron}
-            onChange={(e) => setCron(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setCron(next);
+              setPreset(parseSchedule(next));
+            }}
             maxLength={CRON_MAX}
             placeholder="0 7 * * MON-FRI"
             required
@@ -443,14 +807,17 @@ function RoutineForm({
         </label>
         <label className="flex flex-col gap-1 text-sm">
           <span className="text-muted">Timezone</span>
-          <input
+          <select
             className={input}
             value={timezone}
             onChange={(e) => setTimezone(e.target.value)}
-            maxLength={TIMEZONE_MAX}
-            placeholder="Africa/Johannesburg"
-            required
-          />
+          >
+            {timezones.map((tz) => (
+              <option key={tz} value={tz}>
+                {tz}
+              </option>
+            ))}
+          </select>
         </label>
       </div>
       <label className="flex items-center gap-2 text-sm">
@@ -463,7 +830,7 @@ function RoutineForm({
       </label>
       <div className="flex flex-wrap gap-2">
         <button type="submit" className={primary} disabled={busy}>
-          {busy ? "Saving…" : "Save"}
+          {busy ? "Saving…" : mode === "create" ? "Create routine" : "Save"}
         </button>
         <button type="button" className={secondary} onClick={onCancel}>
           Cancel

@@ -179,7 +179,7 @@ export function ProjectTeamPanel({
       {team === undefined ? (
         <p className="text-xs text-muted">
           You have not set a dev team yet, so there is no team model to go back
-          to. Pick one in Settings → Project Mode.
+          to. Pick one in Settings → Advanced.
         </p>
       ) : null}
 

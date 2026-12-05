@@ -272,7 +272,7 @@ export async function wireCapabilities(
     // pool, the harness scan and the Grok adapter are declared further down.
     sources: {
       brains: async () =>
-        (await deps.runtimes().brains.list(BOOTSTRAP_USER_ID)).brains,
+        (await deps.runtimes().brains.summary(BOOTSTRAP_USER_ID)).brains,
       pool: () => deps.runtimes().cliProxy?.endpoint() ?? null,
       // OB-69d: the pooled account's model prefix, for a pinned source.
       pin: (runtimeId, accountId) =>

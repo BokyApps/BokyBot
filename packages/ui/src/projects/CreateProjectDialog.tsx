@@ -292,7 +292,7 @@ export function CreateProjectDialog({
                     checked={useDevTeam}
                     onChange={(e) => setUseDevTeam(e.target.checked)}
                   />
-                  Use my dev team of models instead of bots
+                  Use my dev team from Settings → Advanced instead of bots
                 </label>
               </>
             ) : null}

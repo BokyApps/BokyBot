@@ -49,6 +49,17 @@ const HubSettingsContext = createContext<HubSettingsValue>({
 export const DEFAULT_SETTINGS: HubSettings = {
   features: {
     sharing: false,
+    routines: true,
+    projects: true,
+    devices: true,
+  },
+  runtimeSandbox: true,
+};
+
+/** While `hub.settings.get` is still in flight, keep optional tabs hidden so gated screens don't flash or fire RPCs before the Hub confirms (DF-65). */
+const LOADING_SETTINGS: HubSettings = {
+  features: {
+    sharing: false,
     routines: false,
     projects: false,
     devices: false,
@@ -93,7 +104,7 @@ export function HubSettingsProvider({ children }: { children: ReactNode }) {
   );
   const value = useMemo(
     () => ({
-      settings: supported ? (settings ?? DEFAULT_SETTINGS) : undefined,
+      settings: supported ? (settings ?? LOADING_SETTINGS) : undefined,
       ready: !supported || settings !== undefined,
       set,
       owner,
@@ -124,7 +135,8 @@ export const FEATURE_LABELS: Record<HubFeature, string> = {
 };
 
 /** The note under a switched-off area: the same words wherever it is hidden. */
-export const SCOPE_CUT_NOTE = "turned off for now (scope cut 2026-10-30)";
+export const SCOPE_CUT_NOTE =
+  "turned off right now — turn it back on in Settings → Advanced";
 
 /** One owner switch, with the "Confirm it's you" step-up the Hub asks for. */
 function useSwitch(api: AuthApi | undefined) {

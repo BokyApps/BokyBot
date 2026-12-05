@@ -321,15 +321,20 @@ export function CardDetail({
               </Section>
             ) : null}
 
-            <Section title="Diff">
-              {card.diff !== undefined && card.diff !== "" ? (
-                <DiffView diff={card.diff} />
-              ) : (
-                <p className="text-sm text-muted">
-                  No diff recorded for this card yet.
-                </p>
-              )}
-            </Section>
+            <details className="rounded-card border border-border bg-surface p-2 text-sm">
+              <summary className="cursor-pointer font-medium">
+                Technical diff
+              </summary>
+              <div className="mt-2">
+                {card.diff !== undefined && card.diff !== "" ? (
+                  <DiffView diff={card.diff} />
+                ) : (
+                  <p className="text-sm text-muted">
+                    No diff recorded for this card yet.
+                  </p>
+                )}
+              </div>
+            </details>
 
             {subagents.length > 0 ? (
               <Section title="Subagents">
@@ -506,11 +511,6 @@ function DeliverableView({ card }: { card: Card }) {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        {card.outputDigest !== undefined ? (
-          <span className={pill} title={card.outputDigest}>
-            SHA-256 {card.outputDigest.slice(0, 12)}
-          </span>
-        ) : null}
         {reviewed ? (
           <span className={pill}>Reviewed: matches this deliverable</span>
         ) : staleReview ? (

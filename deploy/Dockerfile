@@ -102,6 +102,8 @@ COPY --from=build /app/packages/hub/src/memory/wiki/platform /app/platform
 # `failIfUnavailable`, and on Linux that sandbox needs both, so without them it never answers.
 RUN apk upgrade --no-cache \
  && apk add --no-cache nodejs npm bubblewrap socat \
+ && npm install -g --ignore-scripts command-code@1.95.0 \
+ && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data
 USER bun
 

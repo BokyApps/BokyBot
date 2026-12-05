@@ -179,9 +179,7 @@ describe("DeviceSettings", () => {
     expect(commands).toContain("Allow");
     expect(commands).toContain("Ask me");
     expect(commands).toContain("Never");
-    // YOLO is an acronym: a stylesheet's `capitalize` would spell it "Yolo", which reads as a
-    // different word and hides that this is the runaway mode.
-    expect(html).toContain("YOLO");
+    expect(html).toContain("Full auto");
     expect(html).not.toContain("Yolo");
   });
 

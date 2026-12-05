@@ -26,5 +26,17 @@ describe("what a conversation is doing (U-12, F1)", () => {
     expect(
       runErrorHint({ code: "provider_error", message: "the key was rejected" }),
     ).toBeUndefined();
+    expect(
+      runErrorHint({ code: "runtime_unavailable", message: "no folder" }),
+    ).toContain("Settings → Brains");
+    expect(
+      runErrorHint({ code: "device_offline", message: "offline" }),
+    ).toContain("Settings → Devices");
+    expect(runErrorHint({ code: "empty_answer", message: "blank" })).toContain(
+      "Retry",
+    );
+    expect(runErrorHint({ code: "timeout", message: "timed out" })).toContain(
+      "Retry",
+    );
   });
 });

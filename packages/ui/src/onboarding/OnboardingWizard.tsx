@@ -126,6 +126,39 @@ export interface OnboardingWizardProps {
   onFinish: (conversationId?: ConversationId, botId?: Bot["id"]) => void;
 }
 
+const ONBOARDING_BRAIN_KEY = "boky.onboarding.brain";
+
+function readSavedBrain(): BotBrain | undefined {
+  try {
+    if (typeof sessionStorage === "undefined") return undefined;
+    const raw = sessionStorage.getItem(ONBOARDING_BRAIN_KEY);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "kind" in parsed &&
+      (parsed.kind === "harness" || parsed.kind === "api")
+    ) {
+      return parsed as BotBrain;
+    }
+  } catch {
+    // Ignore storage errors or stale payloads.
+  }
+  return undefined;
+}
+
+function writeSavedBrain(brain: BotBrain | undefined) {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    if (brain)
+      sessionStorage.setItem(ONBOARDING_BRAIN_KEY, JSON.stringify(brain));
+    else sessionStorage.removeItem(ONBOARDING_BRAIN_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export function OnboardingWizard({
   client,
   api,
@@ -135,7 +168,9 @@ export function OnboardingWizard({
   onFinish,
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<Step>(start);
-  const [brain, setBrain] = useState<BotBrain>();
+  const [brain, setBrain] = useState<BotBrain | undefined>(() =>
+    readSavedBrain(),
+  );
   const advance = () => setStep(nextStep(step));
   return (
     <WizardPage step={step}>
@@ -148,7 +183,10 @@ export function OnboardingWizard({
           api={api}
           totp={totp}
           initialProviders={initialProviders}
+          initialBrain={brain}
+          onBack={api.passkeysAvailable ? () => setStep("passkey") : undefined}
           onNext={(chosen) => {
+            writeSavedBrain(chosen);
             setBrain(chosen);
             advance();
           }}
@@ -160,7 +198,11 @@ export function OnboardingWizard({
           api={api}
           totp={totp}
           {...(brain ? { brain } : {})}
-          onNext={(botId) => onFinish(undefined, botId)}
+          onBack={() => setStep("brain")}
+          onNext={(botId) => {
+            writeSavedBrain(undefined);
+            onFinish(undefined, botId);
+          }}
         />
       ) : null}
     </WizardPage>
@@ -250,6 +292,7 @@ export function FirstRun({
         const step = firstStep({
           passkeys: passkey.passkeys,
           passkeySkipped: passkey.skipped,
+          passkeysAvailable: api.passkeysAvailable,
           // A named model (a preset) is a brain too: Continue already counts it (OB-89).
           bossHasModel:
             primaryBot(bots)?.model !== undefined ||
@@ -486,40 +529,86 @@ function BrainStep({
   api,
   totp,
   initialProviders,
+  initialBrain,
   onNext,
+  onBack,
 }: {
   client: WizardClient;
   api: AuthApi;
   totp: boolean;
   initialProviders?: readonly ProviderView[] | undefined;
+  initialBrain?: BotBrain | undefined;
   /** OB-89: the brain the starter bots think with: a harness account or an API model. */
   onNext: (brain: BotBrain) => void;
+  onBack?: (() => void) | undefined;
 }) {
   // OB-89: the brain the owner picked on this page for the starter bots. It lives here
   // only: the Hub has no default to save it as, and checks it again when the bots are made.
   // The choice the owner made last wins, so a harness picked before the API path (or after
   // it) never leaves the starter bots on the other one.
-  const [chosen, setChosen] = useState<BotBrain>();
+  const [chosen, setChosen] = useState<BotBrain | undefined>(
+    initialBrain?.kind === "harness" ? initialBrain : undefined,
+  );
   // DF-50: the provider form is the advanced path; a Hub that already has providers opens it.
-  const [apiKey, setApiKey] = useState((initialProviders?.length ?? 0) > 0);
+  const [apiKey, setApiKey] = useState(
+    (initialProviders?.length ?? 0) > 0 || initialBrain?.kind === "api",
+  );
   const [subs, setSubs] = useState<Subscription[]>();
   const [subsFailed, setSubsFailed] = useState(false);
   const [providers, setProviders] = useState<readonly ProviderView[]>(
     initialProviders ?? [],
   );
   const [adding, setAdding] = useState(true);
-  const [model, setModel] = useState<ModelRef>();
+  const [model, setModel] = useState<ModelRef | undefined>(
+    initialBrain?.kind === "api" &&
+      initialBrain.providerId &&
+      initialBrain.model
+      ? { providerId: initialBrain.providerId, model: initialBrain.model }
+      : undefined,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [removeId, setRemoveId] = useState<string>();
   const [confirm, setConfirm] = useState<() => Promise<void>>();
-  const onAdded = useCallback((provider: ProviderView) => {
-    setProviders((prev) => [
-      ...prev.filter((p) => p.id !== provider.id),
-      provider,
-    ]);
-    setAdding(false);
-  }, []);
+  const onAdded = useCallback(
+    (provider: ProviderView) => {
+      setProviders((prev) => [
+        ...prev.filter((p) => p.id !== provider.id),
+        provider,
+      ]);
+      setAdding(false);
+      // Automatically test the newly added provider and pre-select its first enabled model
+      // so non-technical owners don't have to click "Test it" manually after saving a key.
+      void (async () => {
+        try {
+          const r = await client.providerTest(provider.id);
+          if (!r.ok) return;
+          const nextModels = r.models ?? [];
+          const nextFilter = r.modelFilter ?? provider.modelFilter;
+          setProviders((prev) =>
+            prev.map((q) =>
+              q.id === provider.id
+                ? {
+                    ...q,
+                    models: nextModels,
+                    ...(r.modelFilter ? { modelFilter: r.modelFilter } : {}),
+                    ...(r.reasoning ? { reasoning: r.reasoning } : {}),
+                  }
+                : q,
+            ),
+          );
+          const first = nextModels.find((m) => modelEnabled(m, nextFilter));
+          if (first) {
+            setModel({ providerId: provider.id, model: first });
+            setChosen(undefined);
+          }
+        } catch {
+          // Best-effort: if testing fails or needs reauth, the user can click Test manually.
+        }
+      })();
+    },
+    [client],
+  );
 
   // W-02: only an explicit successful test (or a model list already kept by the Hub)
   // makes a provider available as the default. The picker must not test others implicitly.
@@ -619,7 +708,9 @@ function BrainStep({
 
   useEffect(() => {
     let alive = true;
-    client.providerSubscriptions().then(
+    (
+      client.providerSubscriptions?.() ?? Promise.resolve({ subscriptions: [] })
+    ).then(
       (r) => {
         if (alive) setSubs(r.subscriptions);
       },
@@ -627,7 +718,7 @@ function BrainStep({
         if (alive) setSubsFailed(true);
       },
     );
-    client.providerList().then(
+    (client.providerList?.() ?? Promise.resolve({ providers: [] })).then(
       (r) => {
         if (!alive) return;
         setProviders(r.providers);
@@ -781,44 +872,42 @@ function BrainStep({
           ) : null}
           {adding ? (
             <div className="mt-4">
-              <h3 className="mt-5 text-sm font-semibold">Sign in</h3>
-              {subsFailed ? (
-                <p className="mt-2 text-sm text-muted">
-                  The sign-in options couldn't be loaded. You can paste a key
-                  below.
-                </p>
+              {subsFailed || subs === undefined || subs.length > 0 ? (
+                <>
+                  <h3 className="mt-5 text-sm font-semibold">Sign in</h3>
+                  {subsFailed ? (
+                    <p className="mt-2 text-sm text-muted">
+                      The sign-in options couldn&apos;t be loaded. You can paste
+                      a key below.
+                    </p>
+                  ) : null}
+                  {!subsFailed && subs === undefined ? (
+                    <p className="mt-2 text-sm text-muted">
+                      Loading sign-in options…
+                    </p>
+                  ) : null}
+                  <ul className="mt-3 flex flex-col gap-3">
+                    {subs?.map((s) =>
+                      s.availability === "available" ? (
+                        <li key={s.subscription}>
+                          <SignInOption
+                            client={client}
+                            api={api}
+                            totp={totp}
+                            label={s.label}
+                            subscription={s.subscription}
+                            onAdded={onAdded}
+                          />
+                        </li>
+                      ) : (
+                        <li key={s.subscription} className="text-xs text-muted">
+                          {s.label} is {turnedOff(s.availability)} on this Hub.
+                        </li>
+                      ),
+                    )}
+                  </ul>
+                </>
               ) : null}
-              {!subsFailed && subs === undefined ? (
-                <p className="mt-2 text-sm text-muted">
-                  Loading sign-in options…
-                </p>
-              ) : null}
-              {subs?.length === 0 ? (
-                <p className="mt-2 text-sm text-muted">
-                  No subscription sign-in is set up on this Hub. Paste a key
-                  below.
-                </p>
-              ) : null}
-              <ul className="mt-3 flex flex-col gap-3">
-                {subs?.map((s) =>
-                  s.availability === "available" ? (
-                    <li key={s.subscription}>
-                      <SignInOption
-                        client={client}
-                        api={api}
-                        totp={totp}
-                        label={s.label}
-                        subscription={s.subscription}
-                        onAdded={onAdded}
-                      />
-                    </li>
-                  ) : (
-                    <li key={s.subscription} className="text-xs text-muted">
-                      {s.label} is {turnedOff(s.availability)} on this Hub.
-                    </li>
-                  ),
-                )}
-              </ul>
 
               <h3 className="mt-6 text-sm font-semibold">Provider details</h3>
               <KeyForm
@@ -893,6 +982,16 @@ function BrainStep({
         />
       ) : null}
       <StepFooter>
+        {onBack ? (
+          <button
+            type="button"
+            className={secondary}
+            disabled={busy}
+            onClick={onBack}
+          >
+            Back
+          </button>
+        ) : null}
         <button
           type="button"
           className={primary}

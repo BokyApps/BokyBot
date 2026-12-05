@@ -219,4 +219,41 @@ describe("DF-32 runtime sessions", () => {
       ),
     ).toBe("carol's");
   });
+
+  test("dropAll clears all sessions and increments brainGeneration for every bot", () => {
+    const s = memoryStorage();
+    const alice = seedTenant(s, "alice", "owner");
+    const other = seedTenant(s, "carol", "owner");
+    const genA = s.runtimeSessions.brainGeneration(alice.bot.id);
+    const genB = s.runtimeSessions.brainGeneration(other.bot.id);
+    s.runtimeSessions.put(
+      alice.user.id,
+      alice.conversation.id,
+      `claude-code:default:${alice.bot.id}` as RuntimeId,
+      "s1",
+    );
+    s.runtimeSessions.put(
+      other.user.id,
+      other.conversation.id,
+      `codex:default:${other.bot.id}` as RuntimeId,
+      "s2",
+    );
+    expect(s.runtimeSessions.dropAll()).toBe(2);
+    expect(
+      s.runtimeSessions.get(
+        alice.user.id,
+        alice.conversation.id,
+        `claude-code:default:${alice.bot.id}` as RuntimeId,
+      ),
+    ).toBeNull();
+    expect(
+      s.runtimeSessions.get(
+        other.user.id,
+        other.conversation.id,
+        `codex:default:${other.bot.id}` as RuntimeId,
+      ),
+    ).toBeNull();
+    expect(s.runtimeSessions.brainGeneration(alice.bot.id)).toBe(genA + 1);
+    expect(s.runtimeSessions.brainGeneration(other.bot.id)).toBe(genB + 1);
+  });
 });

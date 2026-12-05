@@ -457,3 +457,39 @@ test("OB-88: deleting the selected API Approval Brain provider keeps the stale s
   h.storage.providers.delete(h.owner.user.id, h.provider.id);
   expect((await h.call("brain.approval.get", {})).brain).toEqual(chosen);
 });
+
+test("M5: concurrent brain.list calls coalesce adapter.models probes and brains.summary() skips them", async () => {
+  const storage = memoryStorage();
+  const owner = seedTenant(storage, "owner", "owner");
+  let modelCalls = 0;
+  let release!: () => void;
+  const barrier = new Promise<void>((r) => {
+    release = r;
+  });
+  const { createBrains } = await import("./brains.ts");
+  const brains = createBrains({
+    storage,
+    scan: async () => [ready("claude-code")],
+    adapter: () => ({
+      models: async () => {
+        modelCalls++;
+        await barrier;
+        return [{ id: "claude-opus-4-6", reasoning: ["high"] }];
+      },
+    }),
+    apiBrains: async () => [],
+  });
+
+  const pSummary = await brains.summary(owner.user.id);
+  expect(
+    pSummary.brains.find((b) => b.id === "harness:claude-code:default")?.models,
+  ).toEqual([]);
+  expect(modelCalls).toBe(0);
+
+  const first = brains.list(owner.user.id);
+  const second = brains.list(owner.user.id);
+  release();
+  const [r1, r2] = await Promise.all([first, second]);
+  expect(modelCalls).toBe(1);
+  expect(r1).toEqual(r2);
+});

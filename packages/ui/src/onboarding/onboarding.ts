@@ -49,6 +49,7 @@ export interface FlagStorage {
 export interface SetupFacts {
   passkeys: number;
   passkeySkipped: boolean;
+  passkeysAvailable?: boolean | undefined;
   bossHasModel: boolean;
   bossOnRuntime?: boolean;
 }
@@ -60,7 +61,12 @@ export interface SetupFacts {
  * starter-bot step, so the bots are never made without a brain picked for them.
  */
 export function firstStep(facts: SetupFacts): Step | undefined {
-  if (facts.passkeys === 0 && !facts.passkeySkipped) return "passkey";
+  if (
+    facts.passkeys === 0 &&
+    !facts.passkeySkipped &&
+    facts.passkeysAvailable !== false
+  )
+    return "passkey";
   // DF-50: a Boss on a runtime brain finished setup with no provider at all.
   if (facts.bossOnRuntime || facts.bossHasModel) return undefined;
   return "brain";

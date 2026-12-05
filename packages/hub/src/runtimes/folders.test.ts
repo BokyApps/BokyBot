@@ -66,9 +66,53 @@ describe("runtime folders on the Hub's own device (DF-35)", () => {
     ).not.toBeNull();
   });
 
-  test("before the Hub's device is registered there are no folders", () => {
+  test("before the Hub's device is registered, scoped bots still get no folders while owner's un-scoped starter bots get their workspace", () => {
+    const workspace = (id: string) => `/data/bots/${id}/workspace`;
+    const starter = (id: string, allowed: Bot["allowedDevices"] = "all") => ({
+      id: id as Bot["id"],
+      userId: OWNER,
+      allowedDevices: allowed,
+      sandbox: { mode: "sandboxed" } as Bot["sandbox"],
+    });
     expect(
-      hubRuntimeFolders({ ...hub(), deviceId: undefined }, OWNER, bot()),
+      hubRuntimeFolders(
+        { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
+        OWNER,
+        bot(),
+      ),
+    ).toBeNull();
+    expect(
+      hubRuntimeFolders(
+        { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
+        OWNER,
+        starter("bot_a"),
+      ),
+    ).toEqual({
+      cwd: "/data/bots/bot_a/workspace",
+      roots: ["/data/bots/bot_a/workspace"],
+      workspace: "/data/bots/bot_a/workspace",
+    });
+    expect(
+      hubRuntimeFolders(
+        { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
+        MEMBER,
+        starter("bot_a"),
+      ),
+    ).toBeNull();
+    expect(
+      hubRuntimeFolders(
+        { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
+        OWNER,
+        starter("bot_a", ["dev_laptop" as DeviceId]),
+      ),
+    ).toBeNull();
+    expect(
+      hubRuntimeFolders(
+        { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
+        OWNER,
+        starter("bot_a"),
+        ["dev_laptop" as DeviceId],
+      ),
     ).toBeNull();
   });
 
