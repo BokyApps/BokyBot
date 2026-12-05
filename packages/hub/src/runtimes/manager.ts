@@ -172,6 +172,7 @@ function abortable<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
  * because coarse filesystem timestamp ticks could otherwise mask a same-length overwrite.
  */
 const RACY_WINDOW_NS = 25_000_000n;
+const SYSTEM_VERSION_TTL_MS = 5 * 60_000;
 
 interface StatStamp {
   kind: "dir" | "file" | "symlink";
@@ -400,6 +401,10 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
   const active = new Map<ManagedRuntimeId, number>();
   const idle = new Map<ManagedRuntimeId, Set<() => void>>();
   const verifiedCache = new Map<ManagedRuntimeId, VerifiedCacheEntry>();
+  const systemCache = new Map<
+    ManagedRuntimeId,
+    { path: string; stamp: StatStamp; version: string; cachedAt: number }
+  >();
   const verifiedPending = new Map<
     string,
     Promise<{ status: "managed"; path: string; version: string }>
@@ -835,6 +840,25 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     await visit("");
     return { installJson, entries };
   }
+  async function statBinary(filePath: string): Promise<StatStamp | null> {
+    try {
+      const st = await lstat(filePath, { bigint: true });
+      if (st.isSymbolicLink()) {
+        const actual = await realpath(filePath);
+        const target = await lstat(actual, { bigint: true });
+        if (!target.isFile()) return null;
+        return toStamp(
+          "symlink",
+          st as never,
+          toStamp("file", target as never),
+        );
+      }
+      if (st.isFile()) return toStamp("file", st as never);
+      return null;
+    } catch {
+      return null;
+    }
+  }
   async function verified(
     id: ManagedRuntimeId,
     current: z.infer<typeof Pointer>,
@@ -914,12 +938,40 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     // OB-99 (Sol, #566): Antigravity runs only the Hub's own pinned, SHA-512-verified copy of
     // Google's binary; an `agy` on PATH can't be verified, so it is never offered.
     const path = id === "antigravity" ? null : which(BIN[id]);
-    if (path)
+    if (path) {
+      const stamp = await statBinary(path);
+      const cached = systemCache.get(id);
+      const nowMs = Date.now();
+      if (
+        stamp &&
+        cached &&
+        cached.path === path &&
+        nowMs - cached.cachedAt < SYSTEM_VERSION_TTL_MS &&
+        sameStamp(cached.stamp, stamp, BigInt(nowMs) * 1_000_000n)
+      ) {
+        return {
+          status: "system" as const,
+          path,
+          version: cached.version,
+        };
+      }
+      systemCache.delete(id);
+      const ver = await version(id, path, signal);
+      if (stamp) {
+        systemCache.set(id, {
+          path,
+          stamp,
+          version: ver,
+          cachedAt: Date.now(),
+        });
+      }
       return {
         status: "system" as const,
         path,
-        version: await version(id, path, signal),
+        version: ver,
       };
+    }
+    systemCache.delete(id);
     return { status: "missing" as const };
   }
   async function detect(id: ManagedRuntimeId, signal?: AbortSignal) {
@@ -1230,6 +1282,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
         signal.throwIfAborted();
         step = "activate";
         verifiedCache.delete(id);
+        systemCache.delete(id);
         const destination = join(dir(id), artifact.version);
         // A crash between this rename and the pointer swap leaves an orphan
         // version dir; it is never the active one (install only moves forward).
@@ -1391,6 +1444,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     async close() {
       closed = true;
       verifiedCache.clear();
+      systemCache.clear();
       clearInterval(timer);
       checks.abort();
       for (const id of IDS) cancel(id);

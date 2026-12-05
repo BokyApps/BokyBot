@@ -1300,4 +1300,50 @@ describe("M5 verified runtime cache & tamper checks", () => {
     await symlink(outside, bin);
     await expect(h.manager.detect("codex")).rejects.toThrow();
   });
+
+  test("system runtime binaries hit systemCache via symlink/target lstat and invalidate on target overwrite", async () => {
+    const h = await setup();
+    const sysDir = await mkdtemp(join(tmpdir(), "boky-sysbin-"));
+    const target = join(sysDir, "commandcode-entry.mjs");
+    const link = join(sysDir, "commandcode");
+    await writeFile(target, "1.95.0\n", { mode: 0o755 });
+    await symlink(target, link);
+    let versionCalls = 0;
+    const mgr = createRuntimeManager({
+      ...h.options,
+      which: (name: string) => (name === "commandcode" ? link : null),
+      command: async (argv) => {
+        versionCalls += 1;
+        return (await readFile(argv[0] ?? "", "utf8")).trim();
+      },
+    });
+    try {
+      await Bun.sleep(35);
+      expect(await mgr.detect("commandcode")).toEqual({
+        status: "system",
+        path: link,
+        version: "1.95.0",
+      });
+      expect(versionCalls).toBe(1);
+
+      expect(await mgr.detect("commandcode")).toEqual({
+        status: "system",
+        path: link,
+        version: "1.95.0",
+      });
+      expect(versionCalls).toBe(1);
+
+      await writeFile(target, "1.96.0\n", { mode: 0o755 });
+      await Bun.sleep(35);
+      expect(await mgr.detect("commandcode")).toEqual({
+        status: "system",
+        path: link,
+        version: "1.96.0",
+      });
+      expect(versionCalls).toBe(2);
+    } finally {
+      await mgr.close();
+      await rm(sysDir, { recursive: true, force: true });
+    }
+  });
 });
