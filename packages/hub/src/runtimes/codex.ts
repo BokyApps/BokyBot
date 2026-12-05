@@ -66,6 +66,7 @@ import {
 import type { PoolRoute } from "./cliproxy/pool.ts";
 import { HANDOFF_LEAD } from "./history.ts";
 import {
+  type HarnessApprovals,
   type RuntimeAdapter,
   type RuntimeApproval,
   type RuntimeEvent,
@@ -77,6 +78,11 @@ import {
   type SessionSpec,
   type TurnInput,
 } from "./types.ts";
+
+/** HA-01: how often a turn re-reads the bot's approvals, to stop when they get stricter. */
+export const TIGHTEN_CHECK_MS = 1000;
+const TIGHTENED =
+  "This bot's approvals were made stricter, so Codex stopped. Send the message again to carry on under the new setting.";
 
 /** The oldest app-server whose protocol and sandbox this adapter was checked against. */
 export const CODEX_MIN_VERSION = "0.163.0";
@@ -707,9 +713,18 @@ async function sessionConfig(
  * access passes only when the owner turned the sandbox off (DF-65); codex 0.163 reports it
  * with no active profile.
  */
-const applied = (result: z.infer<typeof ThreadResult>, sandboxed: boolean) =>
-  result.approvalPolicy === "untrusted" &&
-  result.approvalsReviewer === "user" &&
+const applied = (
+  result: z.infer<typeof ThreadResult>,
+  sandboxed: boolean,
+  approvals: HarnessApprovals,
+) =>
+  (approvals === "auto"
+    ? result.approvalPolicy === "on-request" &&
+      result.approvalsReviewer === "auto_review"
+    : approvals === "yolo"
+      ? result.approvalPolicy === "never"
+      : result.approvalPolicy === "untrusted" &&
+        result.approvalsReviewer === "user") &&
   (sandboxed
     ? (result.sandbox.type === "workspaceWrite" ||
         result.sandbox.type === "readOnly") &&
@@ -980,6 +995,31 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       throw new RuntimeRefused("API-key mode has no OpenAI key in the vault");
     const bin = await install();
     const sandboxed = spec.hostAccess !== true;
+    // HA-01: the bot's approvals pick Codex's own: Auto is `on-request` with Codex's
+    // `auto_review` reviewer, Yolo is `never`, and the Hub's (Cautious) is the untrusted
+    // projects below, where every command and edit asks the Hub. The sandbox profile is the
+    // same in all three, and with `/` denied an escalation Codex's reviewer approves still
+    // stays inside it.
+    //
+    // On the host (no OS sandbox) Codex keeps asking the Hub about every command and edit,
+    // whatever the bot's approvals: there the Hub's sandbox check (protected paths, edits
+    // outside the bot's folders) is the only one left, and in Auto or Yolo the Hub runs each
+    // call that passes it without asking anyone (Sol, HA-01 review).
+    const approvals = sandboxed ? (spec.approvals?.() ?? "hub") : "hub";
+    const nativeApprovals =
+      approvals === "auto"
+        ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" }
+        : approvals === "yolo"
+          ? { approvalPolicy: "never" }
+          : {};
+    /**
+     * HA-01 (Sol): the thread's approvals are fixed at start, and Codex runs a command it
+     * allows without asking the Hub. A bot made stricter mid-run (Yolo to Auto, either to
+     * Cautious) stops the turn instead; the next run opens under the new setting.
+     */
+    const STRICTER = { yolo: 0, auto: 1, hub: 2 } as const;
+    const tightened = () =>
+      STRICTER[spec.approvals?.() ?? "hub"] > STRICTER[approvals];
     if (!sandboxed)
       options.logger.warn(
         "the bot runs on the host, so its sandbox is off: codex runs with danger-full-access",
@@ -1005,8 +1045,11 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     /** Calls already asked about: a second ask is a retry with more authority. */
     const asked = new Set<string>();
     const roots = spec.sandbox.writableRoots;
+    // HA-01: in Auto, a request that still reaches the Hub is Codex asking for a person.
     const ask = async (req: RuntimeApproval) =>
-      (await spec.approve(req).catch(() => "deny" as const)) === "allow"
+      (await spec
+        .approve(approvals === "auto" ? { ...req, ask: "person" } : req)
+        .catch(() => "deny" as const)) === "allow"
         ? "accept"
         : "decline";
     const onRequest: Handler = async (method, params) => {
@@ -1122,6 +1165,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       model = await sessionModel(session.route, rpc, spec.model);
       const mcp = spec.mcp.stdio();
       const thread = {
+        ...nativeApprovals,
         ...(model ? { model } : {}),
         ...(sandboxed ? {} : { sandbox: "danger-full-access" }),
         // OB-98: the rules are the cwd's AGENTS.md, which Codex loads itself.
@@ -1151,7 +1195,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       // DF-39: a thread that could not be resumed starts over from the conversation so far.
       if (!result && spec.handoff) handoff = spec.handoff;
       result ??= ThreadResult.parse(await rpc.request("thread/start", thread));
-      if (!applied(result, sandboxed))
+      if (!applied(result, sandboxed, approvals))
         refuse(
           "Codex did not apply the Hub's approval settings, so it is refused",
         );
@@ -1263,6 +1307,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             // Hub MCP tools are traced by the Hub's own bridge, not twice here.
             if (item.type !== "commandExecution" && item.type !== "fileChange")
               return;
+            if (method === "item/started") stopIfTightened();
             if (item.changes) fileChanges.set(item.id, item.changes);
             call(item);
             if (method === "item/completed")
@@ -1342,6 +1387,18 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               .catch(() => {});
         };
         signal.addEventListener("abort", interrupt, { once: true });
+        let stopped = false;
+        const stopIfTightened = () => {
+          if (stopped || !tightened()) return;
+          stopped = true;
+          interrupt();
+          push({ type: "error", message: TIGHTENED });
+        };
+        if (tightened()) {
+          yield { type: "error", message: TIGHTENED };
+          return;
+        }
+        const watch = setInterval(stopIfTightened, TIGHTEN_CHECK_MS);
         // OB-47: Codex takes an image inline as a `data:` URL. Nothing is written to the
         // session's cwd (or anywhere else) for it to read.
         const prepared = codexTurnImages(input.images);
@@ -1378,6 +1435,9 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             return;
           }
           if (signal.aborted) interrupt();
+          // A stop before the turn had an id interrupted nothing: do it now.
+          if (stopped) interrupt();
+          else stopIfTightened();
           for (;;) {
             const event = queue.shift();
             if (event) {
@@ -1397,6 +1457,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             wake = undefined;
           }
         } finally {
+          clearInterval(watch);
           listener = undefined;
           signal.removeEventListener("abort", interrupt);
         }

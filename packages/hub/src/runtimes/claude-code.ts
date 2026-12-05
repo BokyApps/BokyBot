@@ -32,6 +32,7 @@ import {
   createSdkMcpServer,
   type EffortLevel,
   type Options,
+  type PermissionMode,
   type Query,
   type SDKMessage,
   type SDKUserMessage,
@@ -367,7 +368,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         verbatimPrompts: true,
         settingSources: [],
         strictMcpConfig: true,
-        permissionMode: "default",
+        permissionMode: "default" as PermissionMode,
         stderr: (text) =>
           options.logger.warn("claude code wrote to stderr", {
             text: text.slice(0, 2000),
@@ -491,9 +492,44 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       const refused = new Set<string>();
       /** The CLI said its sandbox can't start, and so stopped rather than run Bash bare. */
       let sandboxDown = false;
-      const gate = async (name: string, input: unknown, toolUseID: string) => {
+      // HA-01: the bot's approvals at open pick the CLI's own permission mode; the hook and
+      // `canUseTool` re-read them per call, so a stricter setting takes effect mid-session.
+      const approvals = spec.approvals?.() ?? "hub";
+      const permissionMode: PermissionMode =
+        approvals === "auto"
+          ? "auto"
+          : approvals === "yolo"
+            ? "bypassPermissions"
+            : "default";
+      /** The mode the CLI reports it started in (`auto` may be unavailable: then `default`). */
+      let nativeMode: string | undefined;
+      /** HA-01: in `hub` mode every call is the Hub's anyway, so the gate names no `ask`. */
+      const hubAsk = () =>
+        (spec.approvals?.() ?? "hub") === "hub" ? undefined : ("hub" as const);
+      /** The Hub's approvals decide this call, not the CLI's own (HA-01). */
+      const hubDecides = () => {
+        const now = spec.approvals?.() ?? "hub";
+        return (
+          now === "hub" ||
+          (now === "auto" && nativeMode !== "auto") ||
+          (now === "yolo" &&
+            nativeMode !== "bypassPermissions" &&
+            nativeMode !== "auto")
+        );
+      };
+      const gate = async (
+        name: string,
+        input: unknown,
+        toolUseID: string,
+        ask?: "person" | "hub",
+      ) => {
         const decision = await spec
-          .approve({ tool: name, args: record(input), risk: riskOf(name) })
+          .approve({
+            tool: name,
+            args: record(input),
+            risk: riskOf(name),
+            ...(ask ? { ask } : {}),
+          })
           .catch(() => "deny" as const);
         if (decision === "allow") return true;
         refused.add(toolUseID);
@@ -530,6 +566,10 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 shared.stderr?.(text);
               },
               cwd: spec.cwd,
+              permissionMode,
+              ...(permissionMode === "bypassPermissions"
+                ? { allowDangerouslySkipPermissions: true }
+                : {}),
               additionalDirectories: spec.sandbox.writableRoots,
               // OB-98: the rules come from the cwd's CLAUDE.md, loaded as project memory.
               systemPrompt: { type: "preset", preset: "claude_code" },
@@ -574,10 +614,30 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                         // The Hub tool path asks for its own approvals (DF-34).
                         if (event.tool_name.startsWith(`mcp__${HUB_SERVER}__`))
                           return {};
+                        // HA-01: in the CLI's own Auto (or Yolo) mode the Hub checks only
+                        // the sandbox here and leaves the rest to the CLI's permission mode.
+                        if (!hubDecides()) {
+                          const inSandbox = await gate(
+                            event.tool_name,
+                            event.tool_input,
+                            event.tool_use_id,
+                          );
+                          return inSandbox
+                            ? {}
+                            : {
+                                hookSpecificOutput: {
+                                  hookEventName: "PreToolUse",
+                                  permissionDecision: "deny",
+                                  permissionDecisionReason:
+                                    "outside the bot's sandbox",
+                                },
+                              };
+                        }
                         const ok = await gate(
                           event.tool_name,
                           event.tool_input,
                           event.tool_use_id,
+                          hubAsk(),
                         );
                         return {
                           hookSpecificOutput: {
@@ -593,8 +653,15 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                   },
                 ],
               },
+              // HA-01: the CLI asks here when its own Auto mode can't decide: a person
+              // answers. When the Hub decides (Cautious, or Auto unavailable), it does.
               canUseTool: async (name, input, { toolUseID }) =>
-                (await gate(name, input, toolUseID))
+                (await gate(
+                  name,
+                  input,
+                  toolUseID,
+                  hubDecides() ? hubAsk() : "person",
+                ))
                   ? { behavior: "allow", updatedInput: input }
                   : { behavior: "deny", message: "denied by the Hub" },
             },
@@ -677,6 +744,8 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               const m = next.value;
               if ("session_id" in m && typeof m.session_id === "string")
                 resumeId = m.session_id;
+              if (m.type === "system" && m.subtype === "init")
+                nativeMode = m.permissionMode;
               if (m.type === "stream_event") {
                 if (m.parent_tool_use_id !== null) continue;
                 const event = m.event;

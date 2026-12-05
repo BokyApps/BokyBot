@@ -73,7 +73,33 @@ export interface RuntimeApproval {
   risk: Risk;
   /** The runtime's own one-line description of the call, when it has one. */
   summary?: string;
+  /**
+   * HA-01: who the adapter wants to decide, in `auto`/`yolo` mode (in `hub` mode the Hub's
+   * approvals decide every call whatever this says).
+   * - absent: a check before the harness's own approvals; the Hub checks the sandbox only.
+   * - `person`: the harness's own Auto mode could not decide and asks for a person, who
+   *   decides (never the Approval brain).
+   * - `hub`: the harness's Auto mode is not running (unavailable for this model or login),
+   *   so the Hub's own approvals stand in for it.
+   */
+  ask?: "person" | "hub";
 }
+
+/**
+ * HA-01 (Sarel 2026-12-04: "Let a brain use (or set) the harness approval. Not another layer
+ * on top of that."): who approves a harness brain's own tool calls.
+ *
+ * - `auto`: the harness's own Auto mode (Claude Code's classifier, Codex's `auto_review`).
+ *   The Hub checks only the sandbox (protected paths, writes outside the bot's folders) and
+ *   sends what the harness itself asks about to a person. The default.
+ * - `yolo`: the harness never asks; the Hub still checks the sandbox.
+ * - `hub`: the Hub's own approvals decide every call (the Cautious preset, a mail run, a
+ *   run whose user doesn't own the bot).
+ *
+ * A harness without a native Auto mode (the ACP agents, Command Code, Antigravity) asks the
+ * Hub about every call; in `auto` and `yolo` the Hub allows each one its sandbox allows.
+ */
+export type HarnessApprovals = "auto" | "yolo" | "hub";
 
 export interface SessionSpec {
   accountId?: string;
@@ -127,7 +153,16 @@ export interface SessionSpec {
    * Set by the loop from the run's own provenance, never from the wire; absent means false.
    */
   personTyped?: boolean;
-  /** Goes through the Hub's approvals: never answered by the runtime itself. */
+  /**
+   * HA-01: who approves this session's native calls, re-read on every call (the owner may
+   * change the bot's approvals mid-run). An adapter sets its harness's native mode from the
+   * value at open. Absent means `hub`.
+   */
+  approvals?: () => HarnessApprovals;
+  /**
+   * Goes through the Hub. In `hub` mode the Hub's approvals decide; in `auto`/`yolo` the Hub
+   * checks the sandbox and allows, and a `harnessAsked` call goes to a person.
+   */
   approve(req: RuntimeApproval): Promise<"allow" | "deny">;
 }
 

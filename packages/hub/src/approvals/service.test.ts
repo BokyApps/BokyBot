@@ -105,6 +105,37 @@ test("native runtime approvals ask outside validated read roots even in YOLO, an
   h.storage.close();
 });
 
+test("HA-01: a harness's own Auto mode asking for a person reaches a person in YOLO, never the judge, and a routine's is refused", async () => {
+  let judged = 0;
+  const h = setup({
+    judge: async () => {
+      judged++;
+      return "allow";
+    },
+  });
+  h.storage.users.update(h.alice.user.id, { approvalMode: "yolo" });
+  h.setMode(h.alice.user.id, h.alice.device.id, "yolo");
+  const call: CallToAuthorize = {
+    ...h.privilegedCall(h.alice.user.id),
+    tool: { ...tools.shell.spec, name: "runtime_bash", targetable: false },
+    args: { command: "git push --force" },
+    tainted: true,
+    runtime: { readInsideRoots: false },
+    harnessAsked: true,
+  };
+  const waiting = h.approvals.authorize(call);
+  const card = await h.pending(h.alice.user.id);
+  expect(card).toMatchObject({ tool: "runtime_bash", reason: "tainted" });
+  await h.respond(h.alice.user.id, card, "approve");
+  expect(await waiting).toMatchObject({ decision: "allow", via: "approval" });
+  expect(judged).toBe(0);
+  expect(
+    await h.approvals.authorize({ ...call, unattended: true }),
+  ).toMatchObject({ decision: "deny" });
+  h.approvals.close();
+  h.storage.close();
+});
+
 describe("OB-23 a runtime's native write and exec follow the approval mode", () => {
   const nativeCall = (
     h: ReturnType<typeof setup>,

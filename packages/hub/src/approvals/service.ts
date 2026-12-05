@@ -771,6 +771,25 @@ export function createApprovals(options: ApprovalsOptions) {
         risk,
       };
     }
+    // HA-01: the harness's own Auto mode decided this call needs a person. Not another
+    // layer: no device policy, no taint rule and no Approval brain, only the person.
+    if (call.harnessAsked) {
+      return {
+        device,
+        verdict: {
+          decision: "ask" as const,
+          reason: call.tainted ? ("tainted" as const) : ("policy" as const),
+          judge: false,
+        },
+        granted: false,
+        dispatched: undefined,
+        sourceAt: undefined,
+        privileged,
+        terminalLine,
+        terminal,
+        risk,
+      };
+    }
     const ownPreset = current ? current.safetyPreset : call.bot.safetyPreset;
     const presets = [
       ...(ownPreset ? [ownPreset] : []),

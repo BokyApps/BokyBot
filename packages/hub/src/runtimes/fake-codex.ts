@@ -249,6 +249,11 @@ export function fakeCodex(
     alsoWritable?: string[];
     /** What `thread/start` reports, to model a Codex that ignored the Hub's settings. */
     report?: Record<string, unknown>;
+    /**
+     * HA-01: what Codex's own `auto_review` reviewer answers an escalation (default: it
+     * approves). With that reviewer the client is never asked.
+     */
+    autoReview?: boolean;
   } = {},
 ) {
   const turns = options.turns ?? [];
@@ -282,6 +287,7 @@ export function fakeCodex(
     const waiting = new Map<number, (reply: unknown) => void>();
     let interrupt: (() => void) | undefined;
     let approvalPolicy: unknown = "on-request";
+    let approvalsReviewer: unknown = "user";
     /** DF-65: the thread's `sandbox` param; `danger-full-access` runs commands bare. */
     let fullAccess = false;
     let threadCwd = cwd;
@@ -530,7 +536,14 @@ export function fakeCodex(
           : {}),
       };
       if (mustAsk) {
-        approved = await ask(request);
+        // HA-01: `never` asks nobody (the call just fails); `auto_review` asks Codex's own
+        // reviewer, never the client.
+        approved =
+          approvalPolicy === "never"
+            ? false
+            : approvalsReviewer === "auto_review"
+              ? (options.autoReview ?? true)
+              : await ask(request);
         if (!approved) return finish("declined", false);
       }
       let effective: Record<string, string> | "none" = fullAccess ? "none" : fs;
@@ -643,6 +656,7 @@ export function fakeCodex(
         const own = (p.config ?? {}) as Record<string, unknown>;
         hubServer = (own.mcp_servers as { hub?: typeof hubServer } | undefined)
           ?.hub;
+        approvalsReviewer = p.approvalsReviewer ?? "user";
         approvalPolicy =
           p.approvalPolicy ??
           config.approval_policy ??
@@ -660,7 +674,7 @@ export function fakeCodex(
           model: p.model ?? "gpt-6.1-sol",
           modelProvider: "openai",
           approvalPolicy,
-          approvalsReviewer: "user",
+          approvalsReviewer,
           // As codex 0.163 reports it (DF-65): full access, and no active profile.
           sandbox: fullAccess
             ? { type: "dangerFullAccess" }

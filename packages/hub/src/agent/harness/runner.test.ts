@@ -512,11 +512,15 @@ describe("harness/runner: executeRuntime", () => {
         return { decision: "allow" };
       },
     });
+    // HA-01: the Hub's own approvals (and their serialization) apply to a Cautious bot.
+    env.storage.bots.update(env.alice.user.id, env.bot.id, {
+      safetyPreset: "cautious",
+    });
 
     const ended = await executeRuntime(
       env.deps,
       env.alice.user.id,
-      env.bot,
+      { ...env.bot, safetyPreset: "cautious" },
       env.activeBrain,
       env.alice.run,
       new AbortController().signal,

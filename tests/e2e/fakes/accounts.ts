@@ -82,7 +82,12 @@ for await (const line of console) {
     request?: { subtype: string };
     id?: number;
     method?: string;
-    params?: { command?: string[]; cwd?: string };
+    params?: {
+      command?: string[];
+      cwd?: string;
+      approvalPolicy?: string;
+      approvalsReviewer?: string;
+    };
   };
   if (harness === "claude") {
     if (m.type === "control_request")
@@ -170,8 +175,9 @@ for await (const line of console) {
     if (m.method === "thread/start" || m.method === "thread/resume")
       result = {
         thread: { id: session },
-        approvalPolicy: "untrusted",
-        approvalsReviewer: "user",
+        // Echo the approvals the Hub asked for, as real Codex does (HA-01).
+        approvalPolicy: m.params?.approvalPolicy ?? "untrusted",
+        approvalsReviewer: m.params?.approvalsReviewer ?? "user",
         sandbox: { type: "workspaceWrite" },
         activePermissionProfile: { id: "boky" },
       };

@@ -590,6 +590,101 @@ describe("claude code runtime (DF-35)", () => {
       });
   });
 
+  test("HA-01: the bot's approvals pick the CLI's own permission mode", async () => {
+    const modes: [SessionSpec["approvals"], unknown, unknown][] = [
+      [undefined, "default", undefined],
+      [() => "hub", "default", undefined],
+      [() => "auto", "auto", undefined],
+      [() => "yolo", "bypassPermissions", true],
+    ];
+    for (const [approvals, mode, skip] of modes) {
+      const h = harness([]);
+      await h.adapter.openSession(h.spec(approvals ? { approvals } : {}));
+      const started = h.sdk.started.at(-1);
+      expect(started?.permissionMode).toBe(mode as Options["permissionMode"]);
+      expect(started?.allowDangerouslySkipPermissions).toBe(
+        skip as boolean | undefined,
+      );
+      // The sandbox and the hook stay in every mode.
+      expect(started?.hooks?.PreToolUse).toHaveLength(1);
+    }
+  });
+
+  test("HA-01: in the CLI's Auto mode the hook only checks the sandbox, the classifier decides, and what it can't decide asks a person", async () => {
+    const h = harness([
+      [
+        msg({ type: "system", subtype: "init", permissionMode: "auto" }),
+        // The classifier approves this one itself.
+        { ask: "Bash", id: "tu_1", input: { command: "make" }, auto: true },
+        // The classifier can't decide: the CLI asks through `canUseTool`.
+        { ask: "Bash", id: "tu_2", input: { command: "git push -f" } },
+        result(),
+      ],
+    ]);
+    const session = await h.adapter.openSession(
+      h.spec({ approvals: () => "auto" }),
+    );
+    const events = await collect(session.turn({ text: "go" }, run()));
+    expect(h.asked).toEqual([
+      { tool: "Bash", args: { command: "make" }, risk: "exec" },
+      { tool: "Bash", args: { command: "git push -f" }, risk: "exec" },
+      {
+        tool: "Bash",
+        args: { command: "git push -f" },
+        risk: "exec",
+        ask: "person",
+      },
+    ]);
+    expect(
+      events.filter((e) => e.type === "tool_result").map((e) => e.status),
+    ).toEqual(["ok", "ok"]);
+  });
+
+  test("HA-01: in Auto, a call outside the sandbox is denied by the hook before the classifier sees it", async () => {
+    const h = harness(
+      [
+        [
+          msg({ type: "system", subtype: "init", permissionMode: "auto" }),
+          {
+            ask: "Read",
+            id: "tu_r",
+            input: { file_path: "/srv/boky/vault.db" },
+            auto: true,
+          },
+          result(),
+        ],
+      ],
+      { decide: "deny" },
+    );
+    const session = await h.adapter.openSession(
+      h.spec({ approvals: () => "auto" }),
+    );
+    const events = await collect(session.turn({ text: "go" }, run()));
+    expect(events).toContainEqual({
+      type: "tool_result",
+      id: "tu_r",
+      status: "denied",
+      output: "outside the bot's sandbox",
+    });
+  });
+
+  test("HA-01: where the CLI's Auto mode is unavailable it starts in `default`, and the Hub's approvals stand in for it", async () => {
+    const h = harness([
+      [
+        msg({ type: "system", subtype: "init", permissionMode: "default" }),
+        { ask: "Bash", id: "tu_1", input: { command: "make" } },
+        result(),
+      ],
+    ]);
+    const session = await h.adapter.openSession(
+      h.spec({ approvals: () => "auto" }),
+    );
+    await collect(session.turn({ text: "go" }, run()));
+    expect(h.asked).toEqual([
+      { tool: "Bash", args: { command: "make" }, risk: "exec", ask: "hub" },
+    ]);
+  });
+
   test("API-key mode passes only the vault key, never a stray token, and refuses to start without one", async () => {
     const h = harness([], { auth: { mode: "api-key", apiKey: KEY } });
     await h.adapter.openSession(h.spec());
