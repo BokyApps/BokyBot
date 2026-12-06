@@ -34,6 +34,8 @@ const NAMES: Record<ManagedRuntimeId, string> = {
 };
 /** A harness's model list is asked for at most this often, and waited for this long. */
 const MODELS_TTL_MS = 5 * 60_000;
+/** M5: serve cached harness models stale-while-revalidate up to 30 minutes. */
+const MODELS_STALE_MS = 30 * 60_000;
 /** A harness that couldn't list them is asked again after this, not on every read. */
 const FAILED_TTL_MS = 60_000;
 const MODELS_TIMEOUT_MS = 15_000;
@@ -80,6 +82,7 @@ export interface BrainList {
 export function createBrains(options: BrainHandlerOptions): {
   handler: ConnectionHandler;
   list(userId: UserId): Promise<BrainList>;
+  summary(userId: UserId): Promise<BrainList>;
   /** OB-89: the check a brain picked for a bot passes (a starter's, an Approval brain). */
   valid(userId: UserId, sent: BotBrain): Promise<BotBrain>;
 } {
@@ -89,6 +92,7 @@ export function createBrains(options: BrainHandlerOptions): {
     string,
     { at: number; ttl: number; list: BrainModel[] }
   >();
+  const modelsPending = new Map<string, Promise<BrainModel[]>>();
 
   const owner = (conn: ClientConnection) => {
     const user = storage.users.get(conn.identity.userId);
@@ -102,46 +106,72 @@ export function createBrains(options: BrainHandlerOptions): {
     accountId = "default",
   ): Promise<BrainModel[]> => {
     const key = `${id}:${accountId}`;
-    const cached = models.get(key);
-    if (cached && now() - cached.at < cached.ttl) return cached.list;
-    const adapter = options.adapter(id, accountId);
-    if (!adapter) return [];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const listed = await Promise.race([
-        adapter.models(accountId),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("timed out")),
-            MODELS_TIMEOUT_MS,
+    const startFetch = (): Promise<BrainModel[]> => {
+      const existing = modelsPending.get(key);
+      if (existing) return existing;
+      const adapter = options.adapter(id, accountId);
+      if (!adapter) return Promise.resolve([]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let run: Promise<BrainModel[]> | undefined;
+      const clearPending = () => {
+        if (run !== undefined && modelsPending.get(key) === run) {
+          modelsPending.delete(key);
+        }
+      };
+      run = (async () => {
+        try {
+          const listed = await Promise.race([
+            adapter.models(accountId),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("timed out")),
+                MODELS_TIMEOUT_MS,
+              );
+            }),
+          ]);
+          // Out of a child process: untrusted text, kept inside the schema's caps.
+          const list = listed.slice(0, 1024).flatMap((m) =>
+            typeof m.id === "string" && m.id.length > 0 && m.id.length <= 200
+              ? [
+                  {
+                    id: m.id,
+                    ...(m.label && m.label.length <= 200
+                      ? { label: m.label }
+                      : {}),
+                    reasoning: m.reasoning
+                      .filter((r) => /^[a-z][a-z0-9_-]{0,31}$/.test(r))
+                      .slice(0, 16),
+                  },
+                ]
+              : [],
           );
-        }),
-      ]);
-      // Out of a child process: untrusted text, kept inside the schema's caps.
-      const list = listed.slice(0, 1024).flatMap((m) =>
-        typeof m.id === "string" && m.id.length > 0 && m.id.length <= 200
-          ? [
-              {
-                id: m.id,
-                ...(m.label && m.label.length <= 200 ? { label: m.label } : {}),
-                reasoning: m.reasoning
-                  .filter((r) => /^[a-z][a-z0-9_-]{0,31}$/.test(r))
-                  .slice(0, 16),
-              },
-            ]
-          : [],
-      );
-      models.set(key, { at: now(), ttl: MODELS_TTL_MS, list });
-      return list;
-    } catch {
-      models.set(key, { at: now(), ttl: FAILED_TTL_MS, list: [] });
-      return [];
-    } finally {
-      clearTimeout(timer);
+          models.set(key, { at: now(), ttl: MODELS_TTL_MS, list });
+          return list;
+        } catch {
+          models.set(key, { at: now(), ttl: FAILED_TTL_MS, list: [] });
+          return [];
+        } finally {
+          clearTimeout(timer);
+          clearPending();
+        }
+      })();
+      modelsPending.set(key, run);
+      return run;
+    };
+
+    const cached = models.get(key);
+    if (cached) {
+      const age = now() - cached.at;
+      if (age < cached.ttl) return cached.list;
+      if (cached.ttl === MODELS_TTL_MS && age < MODELS_STALE_MS) {
+        void startFetch().catch(() => {});
+        return cached.list;
+      }
     }
+    return startFetch();
   };
 
-  const harnessBrains = async (): Promise<BrainView[]> => {
+  const harnessBrains = async (includeModels = true): Promise<BrainView[]> => {
     // OB-58: read every account's model list at once, in the scan's own order. One slow
     // CLI (the first, uncached read of Codex's sign-in) must not hold up the next account.
     const pending: {
@@ -205,7 +235,8 @@ export function createBrains(options: BrainHandlerOptions): {
     return Promise.all(
       pending.map(async ({ brain, id, accountId, reason }) => ({
         ...brain,
-        models: reason ? [] : await harnessModels(id, accountId),
+        models:
+          !includeModels || reason ? [] : await harnessModels(id, accountId),
       })),
     );
   };
@@ -261,6 +292,14 @@ export function createBrains(options: BrainHandlerOptions): {
   const list = async (userId: UserId): Promise<BrainList> => {
     const [harnesses, apis] = await Promise.all([
       harnessBrains(),
+      options.apiBrains(userId),
+    ]);
+    return { brains: [...harnesses, ...apis].slice(0, 64) };
+  };
+
+  const summary = async (userId: UserId): Promise<BrainList> => {
+    const [harnesses, apis] = await Promise.all([
+      harnessBrains(false),
       options.apiBrains(userId),
     ]);
     return { brains: [...harnesses, ...apis].slice(0, 64) };
@@ -332,5 +371,5 @@ export function createBrains(options: BrainHandlerOptions): {
       },
     },
   };
-  return { handler, list, valid: validBrain };
+  return { handler, list, summary, valid: validBrain };
 }

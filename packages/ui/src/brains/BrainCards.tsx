@@ -140,7 +140,11 @@ const managed = (id: HarnessId): id is ManagedRuntimeId =>
  * (OB-99: agy from Google's manifest, SHA-512-checked, its own auto-update off).
  */
 const installable = (id: HarnessId) =>
-  id === "claude-code" || id === "codex" || id === "antigravity";
+  id === "claude-code" ||
+  id === "codex" ||
+  id === "antigravity" ||
+  id === "grok" ||
+  id === "opencode";
 
 const button =
   "min-h-11 rounded-card border border-border px-3 py-2 text-sm disabled:opacity-60";
@@ -240,7 +244,7 @@ export function BrainCards({
     }
   };
   const refresh = async () => {
-    const r = await client.request("runtime.scan", {});
+    const r = await client.request("runtime.scan", { fresh: true });
     setHarnesses(r.harnesses);
   };
   /**
@@ -248,7 +252,7 @@ export function BrainCards({
    * failure, a refused step-up included, or no answer within `SCAN_TIMEOUT_MS`, ends the
    * checking state and offers Check again. Forbidden still means a non-owner (DF-50).
    */
-  const scan = async () => {
+  const scan = async (fresh = false) => {
     const seq = ++scanSeq.current;
     setBusy(true);
     setMessage(undefined);
@@ -256,7 +260,7 @@ export function BrainCards({
     clearTimeout(scanTimer.current);
     try {
       const r = await Promise.race([
-        client.request("runtime.scan", {}),
+        client.request("runtime.scan", { fresh }),
         new Promise<never>((_, reject) => {
           scanTimer.current = setTimeout(
             () => reject(new Error("scan timed out")),
@@ -284,7 +288,7 @@ export function BrainCards({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: scan once per client, on page open
   useEffect(() => {
-    void scan();
+    void scan(false);
     // A closed page drops the scan's answer and its time bound.
     return () => {
       scanSeq.current++;
@@ -339,16 +343,21 @@ export function BrainCards({
       (code) => installRefused(HARNESS_NAMES[id], code),
     );
 
+  const autoPickRef = useRef<
+    { id: ManagedRuntimeId; accountId: string } | undefined
+  >(undefined);
+
   // DF-33: an install reports progress through `runtime.list`; re-scan once it settles.
   // biome-ignore lint/correctness/useExhaustiveDependencies: follows one install at a time
   useEffect(() => {
     if (!installing || !following) return;
     let active = true;
+    const finishedId = installing;
     const timer = setInterval(() => {
       void client.request("runtime.list", {}).then(
         (r) => {
           if (!active) return;
-          const row = r.runtimes.find((x) => x.id === installing);
+          const row = r.runtimes.find((x) => x.id === finishedId);
           if (row?.progress) {
             setProgress(row.progress);
             return;
@@ -358,7 +367,9 @@ export function BrainCards({
           setProgress(undefined);
           const error = row?.error;
           if (!error) {
-            void scan();
+            if (finishedId === "opencode")
+              autoPickRef.current = { id: "opencode", accountId: "default" };
+            void scan(true);
             return;
           }
           // DF-54: `scan` clears the message first, so the reason went with it. Re-scan
@@ -383,16 +394,36 @@ export function BrainCards({
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per finished sign-in
   useEffect(() => {
     if (!ended) return;
+    if (ended === "signed-in" && signIn) {
+      autoPickRef.current = {
+        id: signIn.id,
+        accountId: signIn.accountId ?? "default",
+      };
+    }
     setSignIn(undefined);
     setCode("");
     // After the scan starts: it clears the last message first.
-    void scan();
+    void scan(true);
     if (ended === "failed" || ended === "timed-out")
       setMessage("Sign-in didn't finish. Try again.");
     // The Hub already signed a refused account out again (DF-48), so the card can't say it.
     if (ended === "refused")
       setMessage("That account can't be used here. Sign in with another one.");
   }, [ended]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: auto-picks newly ready harness once scan updates
+  useEffect(() => {
+    const pendingPick = autoPickRef.current;
+    if (!pendingPick || !harnesses || !onChoose) return;
+    const h = harnesses.find((x) => x.id === pendingPick.id);
+    if (!h) return;
+    const acc = h.accounts?.find((a) => a.id === pendingPick.accountId);
+    const isReady = acc ? acc.ready && !acc.refused : cardState(h) === "ready";
+    if (isReady) {
+      autoPickRef.current = undefined;
+      choose(pendingPick.id, pendingPick.accountId);
+    }
+  }, [harnesses]);
 
   if (hidden) return null;
   return (
@@ -405,8 +436,8 @@ export function BrainCards({
             : scanFailed
               ? "unknown"
               : "checking";
-          // A harness the Hub didn't report has no card once the scan is in.
-          if (harnesses && !h) return null;
+          // Hide unavailable/parked harnesses (Gemini CLI, Pi, etc.) once the scan is in.
+          if (harnesses && h?.adapter !== "ready") return null;
           const name = HARNESS_NAMES[id];
           const heading = `brain-${id}`;
           return (
@@ -429,11 +460,22 @@ export function BrainCards({
               <p className="mt-1">
                 <StateText state={state} harness={h} />
               </p>
+              {id === "antigravity" ? (
+                <p className="mt-1 text-xs text-muted">
+                  Works for direct chat; doesn&apos;t support background
+                  routines or delegation to other bots yet.
+                </p>
+              ) : null}
               {!h?.accounts &&
               id === chosenRuntime &&
               chosenAccount === "default" &&
               state === "ready" ? (
                 <p className="mt-1 font-medium">✓ Your bots' brain</p>
+              ) : null}
+              {state === "install" &&
+              !installable(id) &&
+              id === "commandcode" ? (
+                <CommandCodeInstallHint />
               ) : null}
               {(state === "install" || state === "update") &&
               installable(id) ? (
@@ -520,7 +562,10 @@ export function BrainCards({
                   Use for my bots
                 </button>
               ) : null}
-              {!h?.accounts && state === "refused" && managed(id) ? (
+              {!h?.accounts &&
+              state === "refused" &&
+              managed(id) &&
+              id !== "opencode" ? (
                 <button
                   type="button"
                   className={`${button} mt-2`}
@@ -577,7 +622,7 @@ export function BrainCards({
               type="button"
               className={button}
               disabled={busy}
-              onClick={() => void scan()}
+              onClick={() => void scan(true)}
             >
               Check again
             </button>
@@ -629,6 +674,27 @@ function StateText({
     case "unsupported":
       return "Not supported yet";
   }
+}
+
+export function CommandCodeInstallHint() {
+  const [copied, setCopied] = useState(false);
+  const cmd = "npm install -g command-code";
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 rounded-card border border-border bg-bg p-2 text-xs">
+      <code className="break-all font-mono">{cmd}</code>
+      <button
+        type="button"
+        className="rounded-card border border-border px-2 py-1 text-xs"
+        onClick={() => {
+          void navigator.clipboard?.writeText(cmd);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1500);
+        }}
+      >
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </div>
+  );
 }
 
 /** DF-48's relayed login: the CLI's own link, its device code, and a box for the pasted code. */
@@ -804,14 +870,16 @@ function AccountRows({
           </li>
         ))}
       </ul>
-      <button
-        type="button"
-        className={`${button} self-start`}
-        disabled={busy || signingIn || accounts.length >= 5}
-        onClick={() => start("", true)}
-      >
-        Add account
-      </button>
+      {!["antigravity", "opencode"].includes(runtimeId) ? (
+        <button
+          type="button"
+          className={`${button} self-start`}
+          disabled={busy || signingIn || accounts.length >= 5}
+          onClick={() => start("", true)}
+        >
+          Add account
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -890,7 +958,7 @@ function AccountActions({
             Sign in
           </button>
         ) : null}
-        {a.signIn === "signed-in" || a.refused ? (
+        {runtimeId !== "opencode" && (a.signIn === "signed-in" || a.refused) ? (
           <button
             type="button"
             className={cls}

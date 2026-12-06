@@ -206,7 +206,8 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
       rmSync(dataDir, { recursive: true, force: true });
     });
 
-    // A fresh Hub has Devices off (DF-65).
+    // With Devices turned off, the phone app stays available while the node installer is refused.
+    assembled.storage.hubSettings.set("devices", false);
     expect((await fetch(`${server.url}/install/android/play.apk`)).status).toBe(
       200,
     );

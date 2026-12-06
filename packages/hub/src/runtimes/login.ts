@@ -65,6 +65,13 @@ const FLOWS: Partial<Record<ManagedRuntimeId, LoginFlow>> = {
     logout: [],
     hosts: ["accounts.google.com"],
   },
+  // Command Code CLI: `BROWSER=false commandcode login` prompts "Paste a valid API key below."
+  commandcode: {
+    args: ["login"],
+    logout: ["logout"],
+    hosts: ["commandcode.ai"],
+    paste: /paste.*api\s*key/i,
+  },
 };
 const OUTPUT_LIMIT = 64 * 1024;
 // Only a URL followed by whitespace is complete: a chunk may end in the middle of one.
@@ -340,9 +347,11 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       const code = flow.deviceCode?.exec(text)?.[1];
       if (!next.deviceCode && code) next.deviceCode = code;
       if (flow.paste?.test(text)) next.paste = true;
+      if (id === "commandcode" && next.paste && !next.url)
+        next.url = "https://commandcode.ai/studio";
       if (
         !r.done &&
-        (next.url || next.deviceCode) &&
+        (next.url || next.deviceCode || next.paste) &&
         JSON.stringify(next) !== JSON.stringify(r.view)
       )
         publish(r, next);
@@ -362,7 +371,10 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     const spawnEnv =
       id === "antigravity"
         ? antigravityEnv(dirs.home, options.env, { login: true })
-        : harnessEnv(options.dataDir, options.env, id, accountId);
+        : {
+            ...harnessEnv(options.dataDir, options.env, id, accountId),
+            ...(id === "commandcode" ? { BROWSER: "false" } : {}),
+          };
     try {
       r.child = Bun.spawn([path, ...spawnArgs], {
         env: spawnEnv,

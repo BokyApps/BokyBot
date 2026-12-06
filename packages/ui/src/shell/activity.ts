@@ -8,7 +8,15 @@ import type { Activity } from "../chat/index";
  * the conversation after it (`left`: the latest run id each one had when they left).
  */
 export function conversationActivity(
-  s: HubState,
+  s: Pick<
+    HubState,
+    | "conversations"
+    | "runIds"
+    | "runs"
+    | "messages"
+    | "steps"
+    | "secretRequests"
+  >,
   since: number,
   left: Readonly<Record<string, string>>,
 ): Record<string, Activity> {

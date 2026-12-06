@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { decodeFrame, ErrorCode, type Event } from "@bokybot/protocol";
+import {
+  ClientToHub,
+  decodeFrame,
+  ErrorCode,
+  type Event,
+  encodeResult,
+} from "@bokybot/protocol";
 import {
   FakeHub,
   type FakeHubOptions,
@@ -1255,5 +1261,169 @@ describe("the push calls the browser makes (H-31)", () => {
       ["push.subscribe", { endpoint, keys }],
       ["push.unsubscribe", { endpoint }],
     ]);
+  });
+});
+
+describe("M5 read cache and single-flight deduplication", () => {
+  function interceptedSocket(delayMs = 0) {
+    const sent: { method: string; params: unknown }[] = [];
+    let activeWs: WebSocket | undefined;
+    const factory = (url: string): WebSocket => {
+      const ws = new WebSocket(url);
+      activeWs = ws;
+      const send = ws.send.bind(ws);
+      const listeners = new Set<(e: MessageEvent) => void>();
+      const add = ws.addEventListener.bind(ws) as (
+        t: string,
+        l: unknown,
+        o?: unknown,
+      ) => void;
+      ws.addEventListener = ((
+        type: string,
+        listener: (e: MessageEvent) => void,
+        o?: unknown,
+      ) => {
+        if (type === "message") listeners.add(listener);
+        return add(type, listener, o);
+      }) as WebSocket["addEventListener"];
+
+      ws.send = (data: Parameters<WebSocket["send"]>[0]) => {
+        if (typeof data === "string") {
+          const frame = decodeFrame(data);
+          if (frame.kind === "request") {
+            const reply = (payload: unknown) => {
+              const encoded = encodeResult(
+                ClientToHub,
+                frame.method as never,
+                frame.id,
+                payload as never,
+              );
+              setTimeout(() => {
+                const ev = new MessageEvent("message", { data: encoded });
+                for (const fn of [...listeners]) fn(ev);
+              }, delayMs);
+            };
+            switch (frame.method) {
+              case "brain.list":
+                sent.push({ method: frame.method, params: frame.params });
+                reply({ brains: [] });
+                return;
+              case "provider.list":
+                sent.push({ method: frame.method, params: frame.params });
+                reply({ providers: [] });
+                return;
+              case "runtime.list":
+                sent.push({ method: frame.method, params: frame.params });
+                reply({ runtimes: [] });
+                return;
+              case "capability.list":
+                sent.push({ method: frame.method, params: frame.params });
+                reply({ selections: {}, offers: [] });
+                return;
+              case "runtime.scan":
+                sent.push({ method: frame.method, params: frame.params });
+                reply({ harnesses: [] });
+                return;
+              case "provider.test":
+                sent.push({ method: frame.method, params: frame.params });
+                reply({ ok: true, models: [] });
+                return;
+            }
+          }
+        }
+        send(data);
+      };
+      return ws;
+    };
+    return {
+      sent,
+      factory,
+      dropSocket: () => activeWs?.close(),
+    };
+  }
+
+  test("caches repeat read RPCs and single-flights concurrent identical calls", async () => {
+    const hub = await startHub();
+    const mock = interceptedSocket(15);
+    const client = makeClient(hub, { webSocket: mock.factory });
+    await client.connect();
+    await live(client);
+
+    // Concurrent calls share one wire RPC
+    const [b1, b2] = await Promise.all([
+      client.request("brain.list", {}),
+      client.request("brain.list", {}),
+    ]);
+    expect(b1).toEqual(b2);
+    expect(mock.sent.filter((s) => s.method === "brain.list")).toHaveLength(1);
+
+    // Warm repeat calls hit 15s cache
+    await client.providerList();
+    await client.providerList();
+    expect(mock.sent.filter((s) => s.method === "provider.list")).toHaveLength(
+      1,
+    );
+
+    await client.capabilityList();
+    await client.capabilityList();
+    expect(
+      mock.sent.filter((s) => s.method === "capability.list"),
+    ).toHaveLength(1);
+
+    // Passive scan caches; explicit/default scan bypasses read cache (OB-58)
+    await client.request("runtime.scan", { fresh: false });
+    await client.request("runtime.scan", { fresh: false });
+    expect(mock.sent.filter((s) => s.method === "runtime.scan")).toHaveLength(
+      1,
+    );
+    await client.request("runtime.scan", { fresh: true });
+    expect(mock.sent.filter((s) => s.method === "runtime.scan")).toHaveLength(
+      2,
+    );
+  });
+
+  test("provider.test invalidates cached provider.list, brain.list, and capability.list", async () => {
+    const hub = await startHub();
+    const mock = interceptedSocket(5);
+    const client = makeClient(hub, { webSocket: mock.factory });
+    await client.connect();
+    await live(client);
+
+    await client.providerList();
+    await client.request("brain.list", {});
+    await client.capabilityList();
+    expect(mock.sent).toHaveLength(3);
+
+    await client.providerTest(ids.provider);
+    await client.providerList();
+    await client.request("brain.list", {});
+    await client.capabilityList();
+    expect(mock.sent.filter((s) => s.method === "provider.list")).toHaveLength(
+      2,
+    );
+    expect(mock.sent.filter((s) => s.method === "brain.list")).toHaveLength(2);
+    expect(
+      mock.sent.filter((s) => s.method === "capability.list"),
+    ).toHaveLength(2);
+  });
+
+  test("disconnect clears read cache so post-reconnect reads ask the Hub again", async () => {
+    const hub = await startHub();
+    const mock = interceptedSocket(5);
+    const client = makeClient(hub, { webSocket: mock.factory });
+    await client.connect();
+    await live(client);
+
+    await client.request("brain.list", {});
+    expect(mock.sent.filter((s) => s.method === "brain.list")).toHaveLength(1);
+
+    const states = trackStates(client);
+    mock.dropSocket();
+    await waitFor(
+      () => states.includes("reconnecting") && client.state === "live",
+      { label: "reconnect" },
+    );
+    await client.request("brain.list", {});
+    expect(mock.sent.filter((s) => s.method === "brain.list")).toHaveLength(2);
   });
 });

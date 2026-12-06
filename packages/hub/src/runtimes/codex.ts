@@ -996,16 +996,11 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     const bin = await install();
     const sandboxed = spec.hostAccess !== true;
     // HA-01: the bot's approvals pick Codex's own: Auto is `on-request` with Codex's
-    // `auto_review` reviewer, Yolo is `never`, and the Hub's (Cautious) is the untrusted
-    // projects below, where every command and edit asks the Hub. The sandbox profile is the
-    // same in all three, and with `/` denied an escalation Codex's reviewer approves still
-    // stays inside it.
-    //
-    // On the host (no OS sandbox) Codex keeps asking the Hub about every command and edit,
-    // whatever the bot's approvals: there the Hub's sandbox check (protected paths, edits
-    // outside the bot's folders) is the only one left, and in Auto or Yolo the Hub runs each
-    // call that passes it without asking anyone (Sol, HA-01 review).
-    const approvals = sandboxed ? (spec.approvals?.() ?? "hub") : "hub";
+    // `auto_review` reviewer, Yolo is `never`, and Cautious (`hub`) is untrusted/user, where
+    // every command and edit asks the Hub. When sandboxed, the OS sandbox profile still holds;
+    // on hostAccess (`danger-full-access`), Codex still asks the Hub on escalations if needed,
+    // and only Hub `dataDir` stays protected without forcing a second approval layer.
+    const approvals = spec.approvals?.() ?? "hub";
     const nativeApprovals =
       approvals === "auto"
         ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" }
@@ -1083,21 +1078,23 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       if (method === "item/fileChange/requestApproval") {
         const p = FileApproval.safeParse(params);
         const changes = p.success ? fileChanges.get(p.data.itemId) : undefined;
-        // A wider root, or a write outside the bot's roots, is refused before anyone is asked.
+        // A wider root, or (when sandboxed) a write outside the bot's roots, is refused before anyone is asked.
         if (!p.success || p.data.threadId !== threadId || p.data.grantRoot)
           return { decision: "decline" };
         if (!changes?.length || asked.has(p.data.itemId))
           return { decision: "decline" };
         asked.add(p.data.itemId);
-        for (const c of changes)
-          for (const path of [c.path, c.kind.move_path])
-            if (path) {
-              const real = await canonical(resolve(spec.cwd, path)).catch(
-                () => null,
-              );
-              if (!real || !roots.some((r) => inside(real, r)))
-                return { decision: "decline" };
-            }
+        if (sandboxed) {
+          for (const c of changes)
+            for (const path of [c.path, c.kind.move_path])
+              if (path) {
+                const real = await canonical(resolve(spec.cwd, path)).catch(
+                  () => null,
+                );
+                if (!real || !roots.some((r) => inside(real, r)))
+                  return { decision: "decline" };
+              }
+        }
         return {
           decision: await ask({
             tool: "apply_patch",

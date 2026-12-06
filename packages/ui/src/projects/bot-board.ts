@@ -41,15 +41,90 @@ export function botById(
   return bots.find((b) => b.id === id);
 }
 
-/** A bot runs on an API brain: the only kind that can work a card (harness bots can't yet). */
+/** A bot runs on an API brain: the Hub's own loop over a provider, a model or a named preset. */
 export function hasApiBrain(bot: Bot): boolean {
   if (bot.brain !== undefined) return bot.brain.kind === "api";
-  return bot.model !== undefined;
+  return bot.model !== undefined || bot.modelPresetId !== undefined;
 }
 
-/** Bots the owner can put on a project: not archived, API brain. */
+/** A bot runs on a subscription harness (Claude Code, Codex, Antigravity…). */
+export function hasHarnessBrain(bot: Bot): boolean {
+  return bot.brain?.kind === "harness" || bot.brain?.kind === "runtime";
+}
+
+/** The managed harnesses by runtime id, as the owner knows them. */
+const RUNTIME_LABEL: Readonly<Record<string, string>> = {
+  antigravity: "Antigravity",
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  grok: "Grok",
+  opencode: "OpenCode",
+  commandcode: "Command Code",
+  "command-code": "Command Code",
+};
+
+/** The harness a runtime id names: `acp:opencode` and `opencode` are both OpenCode. */
+function runtimeName(runtimeId: string): string {
+  const [head, tail] = runtimeId.split(":");
+  return head === "acp" && tail !== undefined ? tail : (head ?? runtimeId);
+}
+
+/** A bot's brain in a word or two: "Claude Code", "Antigravity", "API"… Undefined: no brain. */
+export function botBrainLabel(bot: Bot): string | undefined {
+  const brain = bot.brain;
+  if (brain !== undefined && brain.kind !== "api") {
+    return RUNTIME_LABEL[runtimeName(brain.runtimeId)] ?? "Subscription";
+  }
+  if (brain !== undefined || hasApiBrain(bot)) return "API";
+  return undefined;
+}
+
+/** A bot shared with anyone else (H-20). */
+export function isSharedBot(bot: Bot): boolean {
+  return bot.visibility === "shared" || (bot.sharedWith?.length ?? 0) > 0;
+}
+
+/**
+ * Why a bot can't work on a project, in a few words, or undefined when it can. API and
+ * subscription (harness) brains both work cards; Antigravity is owner-only (OB-99), so a shared
+ * Antigravity bot has to be unshared first.
+ */
+export function botIneligibleReason(bot: Bot): string | undefined {
+  if (hasHarnessBrain(bot)) {
+    return botBrainLabel(bot) === "Antigravity" && isSharedBot(bot)
+      ? "unshare to use Antigravity"
+      : undefined;
+  }
+  if (hasApiBrain(bot)) return undefined;
+  return "needs a brain in Settings";
+}
+
+/** A bot the owner can put on a project: not archived, and a brain that can work cards. */
+export function isEligibleProjectBot(bot: Bot): boolean {
+  return bot.archivedAt === undefined && botIneligibleReason(bot) === undefined;
+}
+
+/** Bots the owner can put on a project: not archived, with an API or subscription brain. */
 export function eligibleBots(bots: readonly Bot[]): Bot[] {
-  return bots.filter((b) => b.archivedAt === undefined && hasApiBrain(b));
+  return bots.filter(isEligibleProjectBot);
+}
+
+/**
+ * New Project's preselected team, so typing a goal and tapping Start just works: the first
+ * eligible Planner (else Lead, else any eligible bot) plans, and the first eligible Lead leads.
+ */
+export function defaultBotTeam(bots: readonly Bot[]): {
+  plannerBotId: string;
+  leadBotId: string;
+} {
+  const eligible = eligibleBots(bots);
+  const byRole = (role: Bot["projectRole"]) =>
+    eligible.find((b) => b.projectRole === role);
+  const planner = byRole("planner") ?? byRole("lead") ?? eligible[0];
+  return {
+    plannerBotId: planner?.id ?? "",
+    leadBotId: byRole("lead")?.id ?? "",
+  };
 }
 
 /** True while the card's run is going (or the card sits in `in_progress` with no run read yet). */

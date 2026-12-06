@@ -40,6 +40,17 @@ const AntigravityAsset = z.object({ sha512: Sha512Hex });
 export const ANTIGRAVITY_MANIFEST_BASE =
   "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 
+export const GROK_ASSETS = {
+  "linux-x64": "x86_64",
+  "linux-arm64": "aarch64",
+} as const;
+export const OPENCODE_ASSETS: Record<ClaudeNative, string> = {
+  "linux-x64": "opencode-linux-x64",
+  "linux-arm64": "opencode-linux-arm64",
+  "linux-x64-musl": "opencode-linux-x64-musl",
+  "linux-arm64-musl": "opencode-linux-arm64-musl",
+};
+
 /** Maps BokyBot's Linux native target key to Google's manifest target and archive path. */
 export const ANTIGRAVITY_TARGETS: Record<
   ClaudeNative,
@@ -91,6 +102,19 @@ export const RuntimeLock = z.object({
       "linux-arm64": AntigravityAsset,
       "linux-x64-musl": AntigravityAsset,
       "linux-arm64-musl": AntigravityAsset,
+    }),
+  }),
+  grok: z.object({
+    version: RuntimeVersion,
+    assets: z.object({ "linux-x64": Asset, "linux-arm64": Asset }),
+  }),
+  opencode: z.object({
+    version: RuntimeVersion,
+    assets: z.object({
+      "linux-x64": Asset,
+      "linux-arm64": Asset,
+      "linux-x64-musl": Asset,
+      "linux-arm64-musl": Asset,
     }),
   }),
 });
@@ -185,6 +209,34 @@ export function antigravityArtifact(
     version: v,
     url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/${v}-${b}/${target.folder}/${target.archive}`,
     integrity: `sha512:${Sha512Hex.parse(sha512.toLowerCase())}`,
+  };
+}
+
+export function grokArtifact(
+  version: string,
+  platform: RuntimePlatform,
+  sha256: string,
+): RuntimeArtifact {
+  const v = RuntimeVersion.parse(version);
+  return {
+    name: "Grok",
+    version: v,
+    url: `https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-${v}-linux-${GROK_ASSETS[platform]}.gz`,
+    integrity: `sha256:${Digest.parse(sha256)}`,
+  };
+}
+
+export function opencodeArtifact(
+  version: string,
+  platform: ClaudeNative,
+  sha256: string,
+): RuntimeArtifact {
+  const v = RuntimeVersion.parse(version);
+  return {
+    name: "OpenCode",
+    version: v,
+    url: `https://github.com/anomalyco/opencode/releases/download/v${v}/${OPENCODE_ASSETS[platform]}.tar.gz`,
+    integrity: `sha256:${Digest.parse(sha256)}`,
   };
 }
 

@@ -98,6 +98,7 @@ export interface ConnectorsOptions {
   fetch?: PinnedFetch;
   mx?: MxResolver;
   ispdbBase?: string;
+  onChange?: () => void;
 }
 
 export interface Connectors {
@@ -653,12 +654,16 @@ export function createConnectors(options: ConnectorsOptions): Connectors {
       connectors: service.list(conn.identity.userId),
       catalogue: service.catalogue(),
     }),
-    "connector.connect": async (conn, p) => ({
-      connector: await service.connect(conn.identity.userId, p),
-    }),
-    "connector.disconnect": (conn, p) => ({
-      removed: service.disconnect(conn.identity.userId, p.id),
-    }),
+    "connector.connect": async (conn, p) => {
+      const connector = await service.connect(conn.identity.userId, p);
+      options.onChange?.();
+      return { connector };
+    },
+    "connector.disconnect": (conn, p) => {
+      const removed = service.disconnect(conn.identity.userId, p.id);
+      if (removed) options.onChange?.();
+      return { removed };
+    },
     "connector.test": async (conn, p) => ({
       connector: await service.test(conn.identity.userId, p.id),
     }),

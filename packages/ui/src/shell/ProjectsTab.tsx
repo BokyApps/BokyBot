@@ -180,6 +180,35 @@ export function ProjectsTab({
               secretRequests={secretRequests}
               actions={client}
               auth={auth}
+              section="bar"
+            />
+          ) : null
+        }
+        needsYou={
+          selected ? (
+            <ProjectControls
+              key={`${selected.id}:ny`}
+              project={selected}
+              cards={cards}
+              approvals={approvals}
+              secretRequests={secretRequests}
+              actions={client}
+              auth={auth}
+              section="needsYou"
+            />
+          ) : null
+        }
+        advancedControls={
+          selected ? (
+            <ProjectControls
+              key={`${selected.id}:adv`}
+              project={selected}
+              cards={cards}
+              approvals={approvals}
+              secretRequests={secretRequests}
+              actions={client}
+              auth={auth}
+              section="advanced"
             />
           ) : null
         }

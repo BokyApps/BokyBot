@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { BrowserHelp } from "./browser-help.ts";
-import { LIMITS, Timestamp } from "./common.ts";
+import { LIMITS, modelText, Timestamp } from "./common.ts";
 import { McpConnectorView } from "./connectors.ts";
 import { DesktopDeviceView } from "./desktop.ts";
 import { DesktopHelp } from "./desktop-help.ts";
@@ -266,6 +266,58 @@ export const McpServerChanged = event(
   z.object({ server: McpConnectorView }),
 );
 
+export const HubUpdateState = z.enum([
+  "idle",
+  "checking",
+  "available",
+  "applying",
+  "restarting",
+  "updated",
+  "failed",
+]);
+export type HubUpdateState = z.infer<typeof HubUpdateState>;
+
+export const HubUpdateMode = z.enum([
+  "docker-compose",
+  "podman-quadlet",
+  "checkout",
+  "unsupported",
+]);
+export type HubUpdateMode = z.infer<typeof HubUpdateMode>;
+
+export const HubUpdateChannel = z.enum(["release", "branch"]);
+export type HubUpdateChannel = z.infer<typeof HubUpdateChannel>;
+
+export const HubUpdateStatus = z.object({
+  state: HubUpdateState,
+  mode: HubUpdateMode,
+  channel: HubUpdateChannel,
+  canApply: z.boolean(),
+  currentVersion: modelText(128).nullable(),
+  currentCommit: modelText(64).nullable(),
+  latestVersion: modelText(128).nullable(),
+  latestCommit: modelText(64).nullable(),
+  releaseNotes: modelText(2000).nullable(),
+  releaseUrl: z
+    .string()
+    .url()
+    .max(512)
+    .refine((u) => u.startsWith("https://"), "must be https://")
+    .nullable(),
+  publishedAt: Timestamp.nullable(),
+  checkedAt: Timestamp.nullable(),
+  dismissedVersion: modelText(128).nullable(),
+  error: modelText(500).nullable(),
+  progressMessage: modelText(200).nullable(),
+  requestId: modelText(64).nullable(),
+});
+export type HubUpdateStatus = z.infer<typeof HubUpdateStatus>;
+
+export const HubUpdateChanged = event(
+  "hub.update.changed",
+  z.object({ status: HubUpdateStatus }),
+);
+
 export const HubSettingsChanged = event(
   "hub.settings.changed",
   z.object({ settings: HubSettings }),
@@ -305,6 +357,7 @@ export const Event = z.discriminatedUnion("type", [
   RecipeChanged,
   McpServerChanged,
   HubSettingsChanged,
+  HubUpdateChanged,
   BotChanged,
   BotDeleted,
 ]);

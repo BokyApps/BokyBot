@@ -89,7 +89,7 @@ export const STARTER_BOT_PRESETS = [
     ],
     projectRole: "worker",
     required: false,
-    recommended: false,
+    recommended: true,
     suggestedSkills: [],
     instructions: [
       "You are Coder, the user's programming assistant.",
@@ -116,7 +116,7 @@ export const STARTER_BOT_PRESETS = [
     specialties: ["research", "web", "analysis", "docs", "comparison"],
     projectRole: "worker",
     required: false,
-    recommended: false,
+    recommended: true,
     suggestedSkills: [],
     instructions: [
       "You are Researcher. Find out what the user asks about on the web.",
@@ -141,7 +141,9 @@ export const STARTER_BOT_PRESETS = [
     specialties: ["sysadmin", "devops", "infra", "security", "linux", "deploy"],
     projectRole: "worker",
     required: false,
-    recommended: false,
+    recommended: true,
+    sandbox: { mode: "host" },
+    safetyPreset: "full_access",
     suggestedSkills: [],
     instructions: [
       "You are SysAdmin, the user's system administrator for their computers, servers and the family's devices.",

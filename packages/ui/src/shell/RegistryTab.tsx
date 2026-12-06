@@ -1,5 +1,5 @@
 import { useConnection, useHubClient } from "@bokybot/client/react";
-import { ErrorCode, type RegistryEntryView } from "@bokybot/protocol";
+import { type Bot, ErrorCode, type RegistryEntryView } from "@bokybot/protocol";
 import { useEffect, useState } from "react";
 import { RegistryPanel } from "../connectors/RegistryPanel";
 import { Reauth } from "../settings/AccountPanel";
@@ -16,7 +16,9 @@ export function RegistryTab({ auth }: { auth: ShellAuth }) {
   const isOwner = connection.user?.role === "owner";
   const canInstall = auth !== undefined && isOwner;
   const [entries, setEntries] = useState<RegistryEntryView[]>();
+  const [bots, setBots] = useState<Bot[]>();
   const [installing, setInstalling] = useState<string>();
+  const [togglingBot, setTogglingBot] = useState<string>();
   const [confirming, setConfirming] = useState<RegistryEntryView>();
   const [message, setMessage] = useState<string>();
   const [error, setError] = useState<string>();
@@ -31,16 +33,45 @@ export function RegistryTab({ auth }: { auth: ShellAuth }) {
       .catch(() => {
         if (live) setError("Couldn't load the registry. Try again.");
       });
+    if (isOwner) {
+      client
+        .botList()
+        .then((r) => {
+          if (live) setBots(r.bots.filter((b) => b.archivedAt === undefined));
+        })
+        .catch(() => {});
+    }
     return () => {
       live = false;
     };
-  }, [client]);
+  }, [client, isOwner]);
 
   const refresh = async () => {
     try {
       setEntries((await client.registryList()).entries);
     } catch {
       setError("Couldn't load the registry. Try again.");
+    }
+  };
+
+  const toggleBotSkill = async (
+    bot: Bot,
+    skillName: string,
+    enabled: boolean,
+  ) => {
+    const key = `${bot.id}:${skillName}`;
+    setTogglingBot(key);
+    setError(undefined);
+    const nextSkills = enabled
+      ? [...new Set([...bot.skills, skillName])]
+      : bot.skills.filter((s) => s !== skillName);
+    try {
+      const r = await client.botUpdate({ botId: bot.id, skills: nextSkills });
+      setBots((prev) => prev?.map((b) => (b.id === r.bot.id ? r.bot : b)));
+    } catch {
+      setError(`Couldn't update ${bot.name}'s skills. Try again.`);
+    } finally {
+      setTogglingBot(undefined);
     }
   };
 
@@ -81,6 +112,11 @@ export function RegistryTab({ auth }: { auth: ShellAuth }) {
     <RegistryPanel
       entries={entries ?? []}
       loading={entries === undefined}
+      {...(bots !== undefined ? { bots } : {})}
+      {...(togglingBot !== undefined ? { togglingBot } : {})}
+      {...(isOwner
+        ? { onToggleBotSkill: (bot, s, en) => void toggleBotSkill(bot, s, en) }
+        : {})}
       {...(installing !== undefined ? { installing } : {})}
       {...(message !== undefined ? { message } : {})}
       {...(error !== undefined ? { error } : {})}

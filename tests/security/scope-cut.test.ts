@@ -132,14 +132,14 @@ const OFF = {
   devices: "Devices are turned off for now",
 } as const;
 
-test("a fresh Hub has every area off and the runtime sandbox on, and anyone signed in may read that", async () => {
+test("a fresh Hub has routines, projects and devices on, sharing off and runtime sandbox on, and anyone signed in may read that", async () => {
   const h = await hub();
   const expected = {
     features: {
       sharing: false,
-      routines: false,
-      projects: false,
-      devices: false,
+      routines: true,
+      projects: true,
+      devices: true,
     },
     runtimeSandbox: true,
   };
@@ -149,6 +149,8 @@ test("a fresh Hub has every area off and the runtime sandbox on, and anyone sign
 
 test("each area off refuses its methods with one 'turned off for now' error naming it; on, the same call works as before", async () => {
   const h = await hub();
+  for (const feature of ["routines", "projects", "devices"] as const)
+    await h.set(feature, false);
   const cases: [HubFeature, Method, () => unknown][] = [
     ["routines", "routine.list", () => ({})],
     ["projects", "project.list", () => ({})],
@@ -188,6 +190,7 @@ test("each area off refuses its methods with one 'turned off for now' error nami
 
 test("only the owner turns an area on, and only after a recent sign-in; a refused change changes nothing", async () => {
   const h = await hub();
+  h.assembled.storage.hubSettings.set("devices", false);
   const before = await h.call(h.owner, "hub.settings.get", {});
   expect(
     await h.refusal(
@@ -278,6 +281,8 @@ test("routines and projects off: the routines and project_propose tools are not 
     mockLlm.reply({ text: "one" }),
     mockLlm.reply({ text: "two" }),
   ]);
+  h.assembled.storage.hubSettings.set("routines", false);
+  h.assembled.storage.hubSettings.set("projects", false);
   const [bot] = h.assembled.storage.bots.list(h.owner);
   if (!bot) throw new Error("no bot");
   h.assembled.storage.bots.update(h.owner, bot.id, {
@@ -314,6 +319,7 @@ test("routines and projects off: the routines and project_propose tools are not 
 
 test("projects off: a project's rows stay, its methods are refused, and it is listed again once projects are on", async () => {
   const h = await hub();
+  h.assembled.storage.hubSettings.set("projects", false);
   const project = h.assembled.projects.create(h.owner, {
     goal: "A family calendar",
     team: fixtures.devTeam,
@@ -437,6 +443,7 @@ test("devices off: the Hub's own device still runs a chat's tool, another paired
       }),
     mockLlm.reply({ text: "You have groceries.md." }),
   ]);
+  h.assembled.storage.hubSettings.set("devices", false);
   const server = await startHub(h.config, {
     logger: createLogger({ level: "silent", sink: () => {} }),
     handler: h.assembled.handler,

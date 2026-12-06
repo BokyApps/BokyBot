@@ -625,6 +625,55 @@ interface ResolvedOptions {
   onError: ((error: unknown) => void) | undefined;
 }
 
+const READ_CACHE_TTL_MS = 15_000;
+const CACHED_READ_METHODS = new Set<string>([
+  "brain.list",
+  "provider.list",
+  "runtime.list",
+  "capability.list",
+]);
+
+function readCacheKey(method: string, params: unknown): string | null {
+  if (CACHED_READ_METHODS.has(method)) return method;
+  if (
+    method === "runtime.scan" &&
+    typeof params === "object" &&
+    params !== null &&
+    (params as { fresh?: unknown }).fresh === false
+  ) {
+    return "runtime.scan";
+  }
+  return null;
+}
+
+function invalidatesReadCache(method: string): boolean {
+  if (method === "provider.test") return true;
+  if (
+    method.startsWith("provider.") &&
+    method !== "provider.list" &&
+    method !== "provider.subscriptions"
+  )
+    return true;
+  if (
+    method.startsWith("runtime.") &&
+    method !== "runtime.list" &&
+    method !== "runtime.scan" &&
+    method !== "runtime.subscriptions"
+  )
+    return true;
+  if (
+    method.startsWith("brain.") &&
+    method !== "brain.list" &&
+    method !== "brain.approval.get" &&
+    method !== "brain.default.get"
+  )
+    return true;
+  if (method.startsWith("capability.") && method !== "capability.list")
+    return true;
+  if (method.startsWith("bot.") && method !== "bot.list") return true;
+  return false;
+}
+
 interface Waiter {
   resolve(s: Session): void;
   reject(e: Error): void;
@@ -665,6 +714,9 @@ export class HubClient {
   #ready: Deferred | undefined;
   readonly #waiters = new Set<Waiter>();
   readonly #sends = new Map<string, Promise<ChatSendResult>>();
+  readonly #readCache = new Map<string, { at: number; value: unknown }>();
+  readonly #readPending = new Map<string, Promise<unknown>>();
+  #cacheEpoch = 0;
   /** RD-01: listeners for the live view's frames and its end (one overlay at a time). */
   readonly #takeoverFrames = new Set<(frame: TakeoverFrame) => void>();
   readonly #takeoverEnds = new Set<
@@ -908,6 +960,8 @@ export class HubClient {
     this.#gen++;
     clearTimeout(this.#retryTimer);
     this.#retryTimer = undefined;
+    this.#invalidateReadCache();
+    this.#readPending.clear();
     this.#unbindEnvironment();
     const s = this.#session;
     this.#session = undefined;
@@ -1970,6 +2024,20 @@ export class HubClient {
     return this.#request("routine.update", params);
   }
 
+  /** Creates a scheduled routine on a bot the caller can use. */
+  routineCreate(
+    params: ParamsIn<typeof ClientToHub, "routine.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "routine.create">> {
+    return this.#request("routine.create", params);
+  }
+
+  /** Deletes one of the caller's routines (past runs stay). */
+  routineDelete(
+    routineId: RoutineId,
+  ): Promise<ResultOf<typeof ClientToHub, "routine.delete">> {
+    return this.#request("routine.delete", { routineId });
+  }
+
   /**
    * Overrides one project's dev team (P-12, U-42's `ProjectTeamPanel`); the owner's own team
    * and every other project keep theirs. Checked like `devTeamSet`.
@@ -2008,6 +2076,32 @@ export class HubClient {
    */
   hubStatus(): Promise<ResultOf<typeof ClientToHub, "hub.status">> {
     return this.#request("hub.status", {});
+  }
+
+  /** Current Hub software update state (owner only). */
+  hubUpdateStatus(): Promise<
+    ResultOf<typeof ClientToHub, "hub.update.status">
+  > {
+    return this.#request("hub.update.status", {});
+  }
+
+  /** Runs an immediate Hub software update scan (owner only). */
+  hubUpdateCheck(): Promise<ResultOf<typeof ClientToHub, "hub.update.check">> {
+    return this.#request("hub.update.check", {});
+  }
+
+  /** Requests the host updater to apply an available Hub update (owner only, step-up). */
+  hubUpdateApply(
+    params: ParamsIn<typeof ClientToHub, "hub.update.apply"> = {},
+  ): Promise<ResultOf<typeof ClientToHub, "hub.update.apply">> {
+    return this.#request("hub.update.apply", params);
+  }
+
+  /** Dismisses the prompt for the current available Hub update (owner only). */
+  hubUpdateDismiss(
+    params: ParamsIn<typeof ClientToHub, "hub.update.dismiss"> = {},
+  ): Promise<ResultOf<typeof ClientToHub, "hub.update.dismiss">> {
+    return this.#request("hub.update.dismiss", params);
   }
 
   /** The owner's Project Mode dev team (P-11, H-69), `null` until one is saved. */
@@ -2103,14 +2197,70 @@ export class HubClient {
     return this.#request(method, params);
   }
 
-  /** Waits for an authenticated connection, then sends. */
+  /** Clears the client read cache and invalidates in-flight read epoch. */
+  #invalidateReadCache(): void {
+    this.#cacheEpoch++;
+    this.#readCache.clear();
+  }
+
+  /** Waits for an authenticated connection, then sends (or serves cached/in-flight reads). */
   async #request<M extends ClientMethod>(
     method: M,
     params: ParamsIn<typeof ClientToHub, M>,
   ): Promise<ResultOf<typeof ClientToHub, M>> {
+    if (!this.#wantOpen) {
+      throw new ClientError(
+        "closed",
+        "the client is not connected: call connect()",
+      );
+    }
+    const key = readCacheKey(method, params);
+    if (key !== null) {
+      const cached = this.#readCache.get(key);
+      if (cached && Date.now() - cached.at < READ_CACHE_TTL_MS) {
+        return cached.value as ResultOf<typeof ClientToHub, M>;
+      }
+      const inFlight = this.#readPending.get(key);
+      if (inFlight) {
+        return inFlight as Promise<ResultOf<typeof ClientToHub, M>>;
+      }
+      const epoch = this.#cacheEpoch;
+      const timeoutMs = this.#o.requestTimeoutMs;
+      const run = (async () => {
+        const session = await this.#authedSession(timeoutMs);
+        const res = await session.request(method, params, timeoutMs);
+        const installing =
+          key === "runtime.list" &&
+          Array.isArray((res as { runtimes?: unknown }).runtimes) &&
+          (res as { runtimes: { progress?: unknown }[] }).runtimes.some(
+            (r) => r.progress !== undefined,
+          );
+        if (epoch === this.#cacheEpoch && !installing) {
+          this.#readCache.set(key, { at: Date.now(), value: res });
+        }
+        return res;
+      })().finally(() => {
+        if (this.#readPending.get(key) === run) this.#readPending.delete(key);
+      });
+      this.#readPending.set(key, run);
+      return run as Promise<ResultOf<typeof ClientToHub, M>>;
+    }
+
+    const epoch = this.#cacheEpoch;
+    const invalidates = invalidatesReadCache(method);
+    if (invalidates) this.#invalidateReadCache();
     const timeoutMs = this.#o.requestTimeoutMs;
-    const session = await this.#authedSession(timeoutMs);
-    return session.request(method, params, timeoutMs);
+    try {
+      const session = await this.#authedSession(timeoutMs);
+      const res = await session.request(method, params, timeoutMs);
+      if (method === "runtime.scan" && epoch === this.#cacheEpoch) {
+        this.#readCache.delete("brain.list");
+        this.#readCache.set("runtime.scan", { at: Date.now(), value: res });
+      }
+      return res;
+    } finally {
+      if (invalidates) this.#invalidateReadCache();
+    }
   }
 
   #authedSession(timeoutMs: number): Promise<Session> {
@@ -2394,6 +2544,8 @@ export class HubClient {
       return;
     }
     this.#session = undefined;
+    this.#invalidateReadCache();
+    this.#readPending.clear();
     this.#flush();
     void this.#persistNow();
     if (!this.#wantOpen) return;
@@ -2470,6 +2622,17 @@ export class HubClient {
     const batch = this.#queue;
     this.#queue = [];
     this.store.applyEvents(batch);
+    if (
+      batch.some(
+        (e) =>
+          e.type === "bot.changed" ||
+          e.type.startsWith("runtime.") ||
+          e.type.startsWith("provider.") ||
+          e.type.startsWith("capability."),
+      )
+    ) {
+      this.#invalidateReadCache();
+    }
     for (const event of batch) {
       for (const listener of [...this.#eventListeners]) {
         try {
@@ -2516,6 +2679,8 @@ export class HubClient {
     if (this.#scopeUser === userId) return;
     this.#queue = [];
     this.store.reset();
+    this.#invalidateReadCache();
+    this.#readPending.clear();
     this.#scopeUser = userId;
     this.#persisted = undefined;
     const snapshot = await this.#cache.load(userId);

@@ -67,6 +67,7 @@ import {
   createProjectProposals,
   createProjects,
   type ProjectService,
+  resolveHarnessProjectBot,
 } from "../projects/index.ts";
 import { createProjectRunners } from "../projects/runners.ts";
 import { createProjectTicks } from "../projects/tick.ts";
@@ -218,10 +219,31 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   };
   // H-60: Project Mode's board, the Hub owner's alone in V1 (Sarel 2026-10-13).
   const modelLimits = new ModelLimits({ now });
+  const runtimeRegistry = runtimeManager.registry([
+    deps.runtimes.claudeCode,
+    deps.runtimes.codex,
+    deps.runtimes.grok,
+    deps.runtimes.antigravity,
+    deps.runtimes.opencode,
+    deps.runtimes.commandcode,
+  ]);
   const resolveOwnerBot = (bot: Bot) => providers.resolveModel(bot.userId, bot);
+  const resolveHarnessBot = (bot: Bot) =>
+    resolveHarnessProjectBot(bot, {
+      dataDir: config.dataDir,
+      registry: runtimeRegistry,
+      isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
+      isEnabled: (id) => {
+        const parsed = ManagedRuntimeId.safeParse(id);
+        return parsed.success && storage.runtimeSettings.enabled(parsed.data);
+      },
+      logger,
+      now,
+    });
   const projects = createProjects({
     modelLimits,
     resolveOwnerBot,
+    resolveHarnessBot,
     leadLoop: () => agent,
     storage,
     stream,
@@ -269,6 +291,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   // A function: the Hub's own device id exists only once its node has started.
   const hubFolderSource = () => ({
     deviceId: hubNode.deviceId(),
+    ownerId: BOOTSTRAP_USER_ID,
     getAccessible: (u: UserId, id: DeviceId) =>
       storage.devices.getAccessible(u, id),
     ceiling: (id: DeviceId) => nodes.registry.get(id)?.maxSandboxMode,
@@ -548,14 +571,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       // OB-14: an image a runtime made (Codex's image generation) joins the answer.
       saveImage: (userId, callId, media) =>
         attachments.save(userId, callId, media),
-      registry: runtimeManager.registry([
-        deps.runtimes.claudeCode,
-        deps.runtimes.codex,
-        deps.runtimes.grok,
-        deps.runtimes.antigravity,
-        deps.runtimes.opencode,
-        deps.runtimes.commandcode,
-      ]),
+      registry: runtimeRegistry,
       dataDir: config.dataDir,
       folders: botFolders,
     },
@@ -612,6 +628,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
           bots: storage.bots,
           tools: hubTools,
           resolveOwnerBot,
+          resolveHarnessBot,
           resolveModel,
           limits: modelLimits,
           runModel,
@@ -669,6 +686,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         resolveModel,
         runModel,
         resolveOwnerBot,
+        resolveHarnessBot,
         loop: agent,
         exec,
         deviceId,

@@ -199,7 +199,7 @@ describe("U-36: the offer", () => {
       code: ErrorCode.InvalidParams,
       message: "no dev team",
     });
-    expect(text).toBe("Set up your dev team in Settings → Project Mode first.");
+    expect(text).toBe("Set up your dev team in Settings → Advanced first.");
     expect(text).not.toContain("no dev team");
   });
 

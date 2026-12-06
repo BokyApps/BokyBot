@@ -49,8 +49,9 @@ pub fn install(app: &App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let update = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
+    let change_hub = MenuItem::with_id(app, "change_hub", "Change Hub...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &autostart, &update, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &autostart, &update, &change_hub, &quit])?;
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().expect("window icon").clone())
@@ -68,6 +69,7 @@ pub fn install(app: &App) -> tauri::Result<()> {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move { check_for_updates(app).await });
             }
+            "change_hub" => crate::change_hub(app),
             "quit" => app.exit(0),
             _ => {}
         })

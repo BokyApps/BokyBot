@@ -366,6 +366,8 @@ export const Project = z.object({
   team: DevTeam.optional(),
   /** Collaborative Bot Team configuration for `"bots"` mode projects. */
   botTeam: ProjectBotTeam.optional(),
+  /** Active or most recent planning run, so Live Room streams the Planning Bot's live thoughts. */
+  planRunId: RunId.optional(),
   limits: ProjectLimits,
   workspace: ProjectWorkspace,
   /**

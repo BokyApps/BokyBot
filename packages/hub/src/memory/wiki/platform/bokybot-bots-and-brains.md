@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "What a bot is, what a brain is, and how to change either"
-updated: "2026-11-27"
+updated: "2026-12-05"
 sources: []
 ---
 # Bots and brains
@@ -64,17 +64,15 @@ sign in with your Google account, and paste the code Google shows you (or the wh
 lands on) back into the box. The Hub refuses a link that isn't Google's own Antigravity sign-in,
 and any pasted text that doesn't match it.
 
-Google's terms for personal plans don't allow wrapping `agy` in other apps or automating
-accounts, so the owner chose to use it only the way a person at a keyboard would. BokyBot keeps
-to that on its own:
+Under Google's Antigravity terms, BokyBot runs the unmodified official `agy` agent loop on the
+owner's single account and keeps it out of third-party proxy serving or account rotation:
 
 - **One Antigravity account per Hub**, the owner's. There is no "Another Antigravity account",
   and nothing rotates between accounts.
-- **Only chats you type.** An Antigravity bot answers what you type to it in a chat. It is not
-  used for routines, for another bot's delegations or hand-offs, for mail, for apps that use
-  the Hub's OpenAI-compatible address, as the **Approval brain** or as any bot's **backup
-  brain**. Settings won't offer those choices, and the Hub refuses such a run before `agy`
-  starts.
+- **No OpenAI-compatible proxy serving, Approval brain, or backup brain.** You can use
+  Antigravity on your own unshared bots for chats, routines, delegations/handoffs, and Project
+  Mode (running through official `agy`), while apps calling the Hub's OpenAI-compatible served
+  endpoint, the **Approval brain**, and **backup brains** refuse it before `agy` starts.
 - **Your own, unshared bots.** An Antigravity bot can't be shared, and family members' bots
   can't use it.
 - **No usage bars and no back-channel.** The Hub never reads Antigravity's sign-in token or asks
@@ -86,10 +84,10 @@ Every tool call `agy` wants to make is asked of BokyBot's approvals, once each, 
 the bot's sandbox.
 
 What a bot should say if asked: "Antigravity is Google's Gemini through your own Antigravity
-subscription. The Hub has one Antigravity account, yours, and uses it only for chats you type
-to your own bots — not routines, other bots, approvals or a backup — because Google's terms
-for personal plans don't allow automated or third-party use. It shows no usage bars, because
-the Hub never asks Google for them."
+subscription. The Hub has one Antigravity account, yours, and runs your own unshared bots
+through the official agy client for chats, routines, delegations, and Project Mode — never
+shared, never served as an OpenAI-compatible proxy, never in the account pool, and never as
+approvals or a backup. It shows no usage bars, because the Hub never asks Google for them."
 
 ### Grok in the account pool
 

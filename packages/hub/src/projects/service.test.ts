@@ -1284,3 +1284,232 @@ describe("persisted model turns (H-91)", () => {
     h.storage.close();
   });
 });
+
+describe("harness bots in project teams and Lead actions", () => {
+  let dir: string | undefined;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("project.setBotTeam rejects harness bots without resolveHarnessBot or when shared/disabled, and allows owner unshared harness Lead Bot confined to leadTools", async () => {
+    const { fakeRuntime } = await import("../runtimes/fake.ts");
+    const { runtimeRegistry } = await import("../runtimes/index.ts");
+    const { createAgentLoop } = await import("../agent/loop.ts");
+    const { resolveHarnessProjectBot } = await import("./harness-model.ts");
+
+    const dataDir = mkdtempSync(join(tmpdir(), "hub-project-harness-lead-"));
+    dir = dataDir;
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "lead-owner", "owner").user;
+    const member = seedTenant(storage, "lead-member", "member").user;
+    const stream = createEventStream({ storage, logger: captureLogs().logger });
+
+    const harnessLead = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "HarnessLead",
+      avatar: "preset:boss",
+      projectRole: "lead",
+      instructions: "Coordinate board.",
+      tools: ["shell", "files_write"],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      safetyPreset: "full_access",
+      sandbox: { mode: "host" },
+      brain: {
+        kind: "harness",
+        runtimeId: "codex",
+        accountId: "default",
+        model: "gpt-5",
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const sharedHarness = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "SharedHarness",
+      avatar: "preset:coder",
+      instructions: "Shared",
+      tools: [],
+      skills: [],
+      allowedDevices: [],
+      visibility: "shared",
+      sharedWith: [member.id],
+      brain: {
+        kind: "harness",
+        runtimeId: "codex",
+        accountId: "default",
+      },
+      createdAt: 2,
+      updatedAt: 2,
+    });
+
+    // Without resolveHarnessBot, project.setBotTeam refuses harness bots
+    const noHarnessProjects = createProjects({
+      storage,
+      stream,
+      isOwner: (u) => u === owner.id,
+      logger: captureLogs().logger,
+    });
+    const baseProj = noHarnessProjects.create(owner.id, {
+      goal: "Test",
+      mode: "bots",
+      limits: LIMITS,
+      workspace: { kind: "board" },
+    });
+    const noHarnessSetBotTeam = noHarnessProjects.handler.client.methods?.[
+      "project.setBotTeam"
+    ] as (c: ClientConnection, p: unknown) => unknown;
+    expect(() =>
+      noHarnessSetBotTeam(
+        { identity: { userId: owner.id } } as unknown as ClientConnection,
+        {
+          projectId: baseProj.id,
+          botTeam: {
+            leadBotId: harnessLead.id,
+            workerBotIds: [],
+            autoMatch: true,
+          },
+        },
+      ),
+    ).toThrow();
+
+    const codexFake = fakeRuntime(
+      [
+        [
+          {
+            type: "ask",
+            id: "native_shell",
+            approval: { tool: "Bash", args: { command: "id" }, risk: "exec" },
+            output: "forbidden",
+          },
+          {
+            type: "hub",
+            name: "mcp_hub_project_create_card",
+            args: {
+              title: "Harness Lead Card",
+              description: "Staged safely via MCP",
+              doneWhen: "Approved by owner",
+              deps: [],
+              tier: "medium",
+              tags: [],
+            },
+          },
+          { type: "text", text: "Staged one card for approval." },
+          { type: "done" },
+        ],
+      ],
+      "codex",
+    );
+    const registry = runtimeRegistry([codexFake.adapter]);
+    const agent = createAgentLoop({
+      storage,
+      stream,
+      logger: captureLogs().logger,
+      router: {
+        call: async () => {
+          throw new Error("Lead must never touch a device");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => null,
+      tools: [],
+      authorize: () => {
+        throw new Error("Lead harness must never hit loop authorize");
+      },
+      runtimes: {
+        registry,
+        dataDir: dir,
+        folders: () => {
+          throw new Error("Lead harness must not require folders()");
+        },
+      },
+    });
+    const resolveHarnessBot = (bot: typeof harnessLead) =>
+      resolveHarnessProjectBot(bot, {
+        dataDir,
+        registry,
+        isOwner: (id) => id === owner.id,
+        isEnabled: () => true,
+        logger: captureLogs().logger,
+      });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      isOwner: (u) => u === owner.id,
+      resolveHarnessBot,
+      leadLoop: () => agent,
+      logger: captureLogs().logger,
+    });
+
+    // Shared harness bot MUST still be rejected by project.setBotTeam
+    const sharedProj = projects.create(owner.id, {
+      goal: "Test shared",
+      mode: "bots",
+      limits: LIMITS,
+      workspace: { kind: "board" },
+    });
+    const setBotTeam = projects.handler.client.methods?.[
+      "project.setBotTeam"
+    ] as (c: ClientConnection, p: unknown) => unknown;
+    expect(() =>
+      setBotTeam(
+        { identity: { userId: owner.id } } as unknown as ClientConnection,
+        {
+          projectId: sharedProj.id,
+          botTeam: { workerBotIds: [sharedHarness.id], autoMatch: true },
+        },
+      ),
+    ).toThrow();
+
+    const project = projects.create(owner.id, {
+      goal: "Coordinate harness team",
+      mode: "bots",
+      botTeam: {
+        leadBotId: harnessLead.id,
+        workerBotIds: [harnessLead.id],
+        autoMatch: true,
+      },
+      limits: LIMITS,
+      workspace: { kind: "board" },
+    });
+    const method = projects.handler.client.methods?.["project.leadAct"] as (
+      c: ClientConnection,
+      p: unknown,
+    ) => unknown;
+    const res = (await method(
+      { identity: { userId: owner.id } } as unknown as ClientConnection,
+      { projectId: project.id, instruction: "Stage one follow-up card" },
+    )) as { runId: string };
+    expect(res.runId).toBeDefined();
+
+    for (let i = 0; i < 40 && codexFake.opened.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    for (
+      let i = 0;
+      i < 40 && projects.repo.listCards(owner.id, project.id).length === 0;
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    expect(codexFake.decisions).toEqual(["deny"]);
+    expect(codexFake.opened[0]?.roots).toEqual([]);
+    expect(codexFake.opened[0]?.sandbox.writableRoots).toEqual([]);
+    const cards = projects.repo.listCards(owner.id, project.id);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.title).toBe("Harness Lead Card");
+    expect(cards[0]?.held).toBe(true);
+    expect(cards[0]?.column).toBe("blocked");
+
+    await agent.close();
+    storage.close();
+  });
+});

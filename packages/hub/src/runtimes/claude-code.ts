@@ -503,20 +503,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
             : "default";
       /** The mode the CLI reports it started in (`auto` may be unavailable: then `default`). */
       let nativeMode: string | undefined;
-      /** HA-01: in `hub` mode every call is the Hub's anyway, so the gate names no `ask`. */
-      const hubAsk = () =>
-        (spec.approvals?.() ?? "hub") === "hub" ? undefined : ("hub" as const);
-      /** The Hub's approvals decide this call, not the CLI's own (HA-01). */
-      const hubDecides = () => {
-        const now = spec.approvals?.() ?? "hub";
-        return (
-          now === "hub" ||
-          (now === "auto" && nativeMode !== "auto") ||
-          (now === "yolo" &&
-            nativeMode !== "bypassPermissions" &&
-            nativeMode !== "auto")
-        );
-      };
+      const currentMode = () => spec.approvals?.() ?? "hub";
       const gate = async (
         name: string,
         input: unknown,
@@ -614,9 +601,13 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                         // The Hub tool path asks for its own approvals (DF-34).
                         if (event.tool_name.startsWith(`mcp__${HUB_SERVER}__`))
                           return {};
-                        // HA-01: in the CLI's own Auto (or Yolo) mode the Hub checks only
-                        // the sandbox here and leaves the rest to the CLI's permission mode.
-                        if (!hubDecides()) {
+                        const now = currentMode();
+                        // HA-01: in Claude's native Auto (or Yolo `bypassPermissions`), the
+                        // Hub checks only the sandbox here and leaves the rest to Claude.
+                        if (
+                          (now === "auto" && nativeMode === "auto") ||
+                          (now === "yolo" && nativeMode === "bypassPermissions")
+                        ) {
                           const inSandbox = await gate(
                             event.tool_name,
                             event.tool_input,
@@ -633,19 +624,25 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                                 },
                               };
                         }
+                        // In `hub` (Cautious), runner.ts enforces BokyBot approvals. In `auto`
+                        // without native Auto (or `yolo` fallback), `ask` is omitted so
+                        // runner.ts checks only the sandbox and approves without a second layer.
                         const ok = await gate(
                           event.tool_name,
                           event.tool_input,
                           event.tool_use_id,
-                          hubAsk(),
                         );
                         return {
                           hookSpecificOutput: {
                             hookEventName: "PreToolUse",
                             permissionDecision: ok ? "allow" : "deny",
                             permissionDecisionReason: ok
-                              ? "approved by the Hub"
-                              : "denied by the Hub",
+                              ? now === "hub"
+                                ? "approved by the Hub"
+                                : "approved within bot access"
+                              : now === "hub"
+                                ? "denied by the Hub"
+                                : "outside the bot's sandbox",
                           },
                         };
                       },
@@ -653,14 +650,16 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                   },
                 ],
               },
-              // HA-01: the CLI asks here when its own Auto mode can't decide: a person
-              // answers. When the Hub decides (Cautious, or Auto unavailable), it does.
+              // HA-01: when Claude's native Auto escalates via `canUseTool`, ask a person.
+              // Otherwise runner.ts applies Cautious (`hub`) or allows within sandbox (`auto`/`yolo`).
               canUseTool: async (name, input, { toolUseID }) =>
                 (await gate(
                   name,
                   input,
                   toolUseID,
-                  hubDecides() ? hubAsk() : "person",
+                  currentMode() === "auto" && nativeMode === "auto"
+                    ? "person"
+                    : undefined,
                 ))
                   ? { behavior: "allow", updatedInput: input }
                   : { behavior: "deny", message: "denied by the Hub" },

@@ -44,5 +44,33 @@
         "sha512": "f6e35fc3dab2cd49fd4296ddee0841b9cc4c7020b6c6aaea6452c5b3452b0ad8d66451c9098e418ad6b2f6eabcc81cdf13105ed043903248b11d6fb24ae709ab"
       }
     }
+  },
+  "grok": {
+    "version": "1.0.104",
+    "assets": {
+      "linux-x64": {
+        "sha256": "7941bdde40b943ef4a5fa0277e648dfc432a17c1102dccea5ad2f8cbe9291d3a"
+      },
+      "linux-arm64": {
+        "sha256": "e78ca4b66b20d0a0e973533c8f38d1d06fab2800d8e191c61eec9322487b2bb8"
+      }
+    }
+  },
+  "opencode": {
+    "version": "2.4.5",
+    "assets": {
+      "linux-x64": {
+        "sha256": "51a439e5522d4dd05c2ac8e97cf3cfddeffdc3d4116f644acb901741d940fdff"
+      },
+      "linux-arm64": {
+        "sha256": "d9728b00903624972871c9c19d5c66a1851f8499d532c93666acf5a465454a5e"
+      },
+      "linux-x64-musl": {
+        "sha256": "1e6462599dc1ba45bd94a5c8a30b7a58939a1296ef801512f962cdd1758ed546"
+      },
+      "linux-arm64-musl": {
+        "sha256": "77e69cecf73860933f9b6ef2f5950fb93c54a81ab8fa85908ca01f5167db9af5"
+      }
+    }
   }
 }

@@ -1779,15 +1779,17 @@ test("DF-65 adds the owner's switches as a new table, with every feature off and
   expect(hubSettingsRepo(db).all()).toEqual({
     features: {
       sharing: false,
-      routines: false,
-      projects: false,
-      devices: false,
+      routines: true,
+      projects: true,
+      devices: true,
     },
     runtimeSandbox: true,
   });
   hubSettingsRepo(db).set("runtimeSandbox", false);
-  hubSettingsRepo(db).set("routines", true);
+  hubSettingsRepo(db).set("routines", false);
   expect(hubSettingsRepo(db).get("runtimeSandbox")).toBe(false);
+  expect(hubSettingsRepo(db).get("routines")).toBe(false);
+  hubSettingsRepo(db).set("routines", true);
   expect(hubSettingsRepo(db).get("routines")).toBe(true);
   // Only the five known keys and 0/1 are stored.
   expect(() =>

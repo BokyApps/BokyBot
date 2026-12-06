@@ -194,9 +194,9 @@ function effectiveMainBrain(b: {
 }
 
 /**
- * OB-99: the owner chose "Subscription, guarded" for Antigravity (2026-11-27): it answers only
- * chats the owner types on their own unshared bot, through the Hub's one Antigravity account.
- * The run layer refuses everything else too (`antigravityRunRefusal`); this says so up front.
+ * OB-99: Antigravity runs only on the Hub owner's own unshared bots through the Hub's
+ * one Antigravity account. The run layer refuses everything else too
+ * (`antigravityRunRefusal`); this says so up front.
  */
 function antigravityBrainRefusal(
   main: BotBrain,
@@ -207,7 +207,7 @@ function antigravityBrainRefusal(
   if (n.accountId !== "default")
     return "brain: Antigravity has one account per Hub";
   if (sharedAfter)
-    return "brain: an Antigravity bot can't be shared; it answers only chats you type";
+    return "brain: an Antigravity bot can't be shared; it runs only for the Hub owner";
   return null;
 }
 
@@ -564,7 +564,7 @@ export function createBotManager(options: BotManagerOptions): {
     // OB-99: a backup runs when the main brain can't, unattended by definition.
     if (brain.kind === "harness" && brain.runtimeId === "antigravity")
       throw invalid(
-        "backupBrain: Antigravity can't be a backup brain; it answers only chats you type",
+        "backupBrain: Antigravity can't be a backup brain; it runs only as a primary brain for the Hub owner",
       );
     const choice = await brainChoice(brain);
     return {
@@ -1141,8 +1141,22 @@ export function createBotManager(options: BotManagerOptions): {
                     : brainChoice(pick.brain),
                 ),
               );
-          // Turning a harness on is `runtime.enable`'s step-up (DF-49), here too.
-          if (choices.some((c) => c?.enable)) stepUp(conn);
+          const hasReceipt = Boolean(receiptOf());
+          // Turning a harness on (`runtime.enable`, DF-49) or creating a preset with widened
+          // sandbox access (SB-02, e.g. SysAdmin full host access) requires a recent sign-in.
+          const widensPreset =
+            !hasReceipt &&
+            p.bots.some((pick) => {
+              const preset = STARTER_BOT_PRESETS.find(
+                (b) => b.id === pick.preset,
+              );
+              return (
+                preset !== undefined &&
+                "sandbox" in preset &&
+                widensSandbox(SANDBOXED, preset.sandbox)
+              );
+            });
+          if (choices.some((c) => c?.enable) || widensPreset) stepUp(conn);
           return stream.commit((emit) => {
             const receipt = receiptOf();
             if (receipt) {
@@ -1213,8 +1227,14 @@ export function createBotManager(options: BotManagerOptions): {
               if (c?.enable) storage.runtimeSettings.setEnabled(c.enable, true);
             const at = now();
             const tools = options.toolNames(userId);
-            const bots = selected.map((pick, i) =>
-              storage.bots.create(userId, {
+            const bots = selected.map((pick, i) => {
+              const sandbox: BotSandbox =
+                "sandbox" in pick.preset ? pick.preset.sandbox : SANDBOXED;
+              const safetyPreset =
+                "safetyPreset" in pick.preset
+                  ? pick.preset.safetyPreset
+                  : undefined;
+              const created = storage.bots.create(userId, {
                 id: newId("bot"),
                 // Boss sorts first: it is the required preset, and the primary bot (D-03).
                 ...(i === 0 ? { primary: true as const } : {}),
@@ -1235,11 +1255,23 @@ export function createBotManager(options: BotManagerOptions): {
                 tools: pick.preset.tools.filter((t) => tools.has(t)),
                 skills: [],
                 allowedDevices: "all",
-                sandbox: SANDBOXED,
+                sandbox,
+                ...(safetyPreset ? { safetyPreset } : {}),
                 createdAt: at + i,
                 updatedAt: at + i,
-              }),
-            );
+              });
+              // SB-07: a starter born with more than a sandbox records it in the audit log.
+              if (created.sandbox.mode !== "sandboxed") {
+                auditSandbox(
+                  userId,
+                  created.id,
+                  SANDBOXED,
+                  created.sandbox,
+                  at,
+                );
+              }
+              return created;
+            });
             const boss = bots[0];
             if (!boss) throw invalid("bots: Boss is required");
             const result = { bots, primaryBotId: boss.id };
@@ -1485,9 +1517,18 @@ export function createBotManager(options: BotManagerOptions): {
             userId,
             brainAfterUpdate(current, fields, choice),
           );
+          const sessionResetNeeded =
+            brainAfter !== brainBefore ||
+            patch.tools !== undefined ||
+            patch.skills !== undefined ||
+            patch.instructions !== undefined ||
+            patch.personality !== undefined ||
+            patch.allowedDevices !== undefined ||
+            patch.sandbox !== undefined ||
+            patch.safetyPreset !== undefined;
           // The widened bot and its cleared "always" approvals land together, or not at all.
           const bot = stream.commit((emit) => {
-            if (brainAfter !== brainBefore) {
+            if (sessionResetNeeded) {
               storage.runtimeSessions.dropForBot(botId as BotId);
             }
             const b = storage.bots.update(userId, botId as BotId, patch);

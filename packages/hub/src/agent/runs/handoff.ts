@@ -242,6 +242,7 @@ export function createHandoffCoordinator(
       // INV-16 and T4.09: the peer inherits these, never widens them.
       allowedDevices,
       unattended,
+      ...(state.provenance.servedProxy ? { servedProxy: true } : {}),
       remainingTurns: Math.max(0, stepBudget - state.turnsUsed),
     });
     note("info", `handing this conversation to ${clip(target.name, 80)}`);
@@ -304,6 +305,7 @@ export function createHandoffCoordinator(
         ...(ended.originDeviceId
           ? { originDeviceId: ended.originDeviceId }
           : {}),
+        ...(pending.servedProxy ? { automated: true as const } : {}),
       },
       { handoff },
     ).catch((e: unknown) => {

@@ -12,7 +12,7 @@ import { AvatarBuilder } from "../bots/AvatarBuilder.tsx";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { avatarParts, encode, type Parts } from "../bots/pixel-avatar.ts";
 import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
-import { apiModelOf } from "../brains/BrainPicker.tsx";
+import { apiModelOf, BrainPicker } from "../brains/BrainPicker.tsx";
 import { ModelPicker } from "../brains/ModelPicker.tsx";
 import { Reauth } from "../settings/AccountPanel.tsx";
 import type { AuthApi } from "../settings/auth-api.ts";
@@ -21,6 +21,7 @@ import { needsReauth, primaryBot } from "./onboarding.ts";
 export function StarterBotsStep({
   client,
   onNext,
+  onBack,
   initialEditing,
   brain,
   api,
@@ -29,8 +30,10 @@ export function StarterBotsStep({
   client: Pick<
     HubClient,
     "providerList" | "providerTest" | "botStartersCreate" | "botList"
-  >;
+  > &
+    Partial<Pick<HubClient, "request">>;
   onNext: (primaryBotId?: Bot["id"]) => void;
+  onBack?: (() => void) | undefined;
   /** The preset whose avatar builder starts open (the visual proof can't click). */
   initialEditing?: string;
   /**
@@ -57,36 +60,46 @@ export function StarterBotsStep({
   const [models, setModels] = useState<Record<string, ModelRef | undefined>>(
     {},
   );
+  const [botBrains, setBotBrains] = useState<
+    Record<string, BotBrain | undefined>
+  >({});
   // D-05: only a look the owner changed is sent; the rest keep their preset's avatar.
   const [avatars, setAvatars] = useState<Record<string, Parts | undefined>>({});
   const [editing, setEditing] = useState(initialEditing);
   const harness = brain?.kind === "harness" ? brain : undefined;
   const defaultModel = apiModelOf(brain) ?? undefined;
+  const hasBrainPicker = typeof client.request === "function";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   // The exact request the Hub asked to re-confirm, retried once the owner confirms.
   const [confirm, setConfirm] = useState<() => Promise<void>>();
-  const ready =
-    harness !== undefined ||
-    [...picked].every(
-      (id) => (id in models ? models[id] : defaultModel) !== undefined,
-    );
+  const ready = [...picked].every((id) => {
+    const override = botBrains[id];
+    if (override) {
+      return override.kind === "harness" || apiModelOf(override) !== null;
+    }
+    if (harness !== undefined) return true;
+    return (id in models ? models[id] : defaultModel) !== undefined;
+  });
   const finish = () => {
     if (!ready || busy) return;
     return send({
       bots: STARTER_BOT_PRESETS.filter((p) => picked.has(p.id)).map((p) => {
         const parts = avatars[p.id];
+        const customBrain = botBrains[p.id];
         const own = p.id in models ? models[p.id] : undefined;
         return {
           preset: p.id,
-          // A model changed here wins; otherwise the step-2 brain, with its effort.
-          ...(own
-            ? { model: own }
-            : harness
-              ? { brain: harness }
-              : brain
-                ? { brain }
-                : { model: defaultModel as ModelRef }),
+          // A per-bot brain/model changed here wins; otherwise the step-2 brain, with its effort.
+          ...(customBrain
+            ? { brain: customBrain }
+            : own
+              ? { model: own }
+              : harness
+                ? { brain: harness }
+                : brain
+                  ? { brain }
+                  : { model: defaultModel as ModelRef }),
           ...(parts ? { avatar: `preset:${encode(parts)}` } : {}),
         };
       }),
@@ -135,6 +148,13 @@ export function StarterBotsStep({
           They think with{" "}
           {HARNESS_NAMES[harness.runtimeId as HarnessId] ?? harness.runtimeId},
           the brain you picked.
+        </p>
+      ) : null}
+      {harness?.runtimeId === "antigravity" ? (
+        <p className="mt-2 rounded-card border border-border bg-surface-2 px-3 py-2 text-xs text-muted">
+          Note: Antigravity works great for direct chat, but can&apos;t run
+          background routines or delegate to other bots yet. Add Claude, Codex,
+          or an API key anytime to unlock those.
         </p>
       ) : null}
       {!brain ? (
@@ -219,7 +239,24 @@ export function StarterBotsStep({
                   />
                 </fieldset>
               ) : null}
-              {selected && defaultModel ? (
+              {selected && hasBrainPicker && brain ? (
+                <fieldset className="mt-3 min-w-0" disabled={busy}>
+                  <legend className="mb-2 text-xs text-muted">
+                    Brain for {preset.name}
+                  </legend>
+                  <BrainPicker
+                    client={client}
+                    value={botBrains[preset.id] ?? brain ?? null}
+                    disabled={busy}
+                    onChange={(next) =>
+                      setBotBrains((previous) => ({
+                        ...previous,
+                        [preset.id]: next ?? undefined,
+                      }))
+                    }
+                  />
+                </fieldset>
+              ) : selected && defaultModel ? (
                 <fieldset className="mt-3 min-w-0" disabled={busy}>
                   <legend className="mb-2 text-xs text-muted">
                     Model for {preset.name}
@@ -261,14 +298,26 @@ export function StarterBotsStep({
           }}
         />
       ) : null}
-      <button
-        type="button"
-        className="mt-6 min-h-11 w-full rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg disabled:opacity-60 sm:w-auto"
-        disabled={!ready || busy}
-        onClick={() => void finish()}
-      >
-        {busy ? "Creating bots…" : "Finish"}
-      </button>
+      <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
+        {onBack ? (
+          <button
+            type="button"
+            className="min-h-11 w-full rounded-card border border-border px-4 py-2 text-sm text-fg disabled:opacity-60 sm:w-auto"
+            disabled={busy}
+            onClick={onBack}
+          >
+            Back
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="min-h-11 w-full rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg disabled:opacity-60 sm:w-auto"
+          disabled={!ready || busy}
+          onClick={() => void finish()}
+        >
+          {busy ? "Creating bots…" : "Finish"}
+        </button>
+      </div>
     </section>
   );
 }

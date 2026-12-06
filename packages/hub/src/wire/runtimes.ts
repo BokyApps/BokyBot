@@ -66,6 +66,8 @@ export interface WireRuntimesDeps extends WireContext {
   boot: WireStorage;
   /** H-16: the API brains the harness accounts sit beside. */
   providers: ProviderService;
+  /** Called after a successful runtime sign-in (CLI or pool) so capabilities can auto-wire. */
+  onSignedIn?: (runtimeId: ManagedRuntimeId, accountId: string) => unknown;
 }
 
 export interface WireRuntimes {
@@ -120,7 +122,16 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     dataDir: config.dataDir,
     env: config.runtimeEnv ?? {},
     logger,
-    onChange: () => invalidate?.(),
+    onChange: (id, ok) => {
+      invalidate?.();
+      if (
+        ok &&
+        id === "opencode" &&
+        !storage.runtimeSettings.enabled("opencode")
+      ) {
+        storage.runtimeSettings.setEnabled("opencode", true);
+      }
+    },
   });
   // OB-25: the subscription pool. Built here, started by `main.ts` once its binary is
   // installed; OB-26 points the harness adapters at `cliProxy.endpoint()`.
@@ -506,11 +517,21 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     ...(config.runtimeDenyAccounts
       ? { denyAccounts: config.runtimeDenyAccounts }
       : {}),
+    onSignedIn: async (runtimeId, accountId) => {
+      if (!storage.runtimeSettings.enabled(runtimeId))
+        storage.runtimeSettings.setEnabled(runtimeId, true);
+      await deps.onSignedIn?.(runtimeId, accountId);
+    },
     invalidate: harnesses.invalidate,
     logger,
   });
   const cliLogin = runtimeLogin({
-    onSignedIn: poolOne,
+    onSignedIn: async (id, accountId, email) => {
+      await poolOne(id, accountId, email);
+      if (!storage.runtimeSettings.enabled(id))
+        storage.runtimeSettings.setEnabled(id, true);
+      await deps.onSignedIn?.(id, accountId);
+    },
     onSignedOut: unpoolOne,
     accountExists: (id, accountId) =>
       !!storage.runtimeAccounts.get(id, accountId),
@@ -631,8 +652,9 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     logger,
   });
 
-  // OB-99: agy over ACP. One account, the owner's own unshared bots, typed chats only; never
-  // pooled and no usage bars (no Hub code talks to Google with its token).
+  // OB-99: agy over ACP. One account, the owner's own unshared bots, never served as an
+  // OpenAI-compatible proxy; never pooled and no usage bars (no Hub code talks to Google
+  // with its token).
   const antigravity = antigravityRuntime({
     dataDir: config.dataDir,
     env: config.runtimeEnv ?? {},

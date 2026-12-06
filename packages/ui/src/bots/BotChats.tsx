@@ -139,6 +139,19 @@ export function BotChats({
     }
   };
 
+  const quickCreate = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await onCreate({ expiryDays: DEFAULT_TOPIC_DAYS });
+    } catch {
+      setError("Couldn't create the chat. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     // Indented under the bot's avatar, with a rule, so the list reads as the bot's own.
     <div
@@ -147,17 +160,15 @@ export function BotChats({
     >
       <button
         type="button"
-        onClick={() => {
-          setError(undefined);
-          onCreatingChange(!creating);
-        }}
-        className="flex h-11 w-full items-center rounded-card px-2 text-left text-sm text-accent hover:bg-surface-2 md:h-9"
+        disabled={busy}
+        onClick={() => void quickCreate()}
+        className="flex h-11 w-full items-center rounded-card px-2 text-left text-sm text-accent hover:bg-surface-2 disabled:opacity-50 md:h-9"
       >
-        + New topical chat
+        + New chat
       </button>
       {creating ? (
         <form
-          aria-label="New topical chat"
+          aria-label="New chat"
           onSubmit={create}
           className="flex flex-col gap-2 rounded-card border border-border bg-bg p-2"
         >
@@ -385,8 +396,8 @@ export function BotChatsRail({
       {onNewTopic ? (
         <button
           type="button"
-          aria-label="New topical chat"
-          title={`Start a one-off chat with ${bot.name}`}
+          aria-label="New chat"
+          title={`Start a new chat with ${bot.name}`}
           onClick={onNewTopic}
           className="grid size-9 place-items-center rounded-card text-accent hover:bg-surface-2"
         >

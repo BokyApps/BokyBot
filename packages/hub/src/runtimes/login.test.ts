@@ -393,6 +393,62 @@ test("OB-12: OpenCode has no sign-in to start (its free models need no account),
   expect(events).toEqual([]);
 });
 
+test("Command Code guided sign-in passes BROWSER=false, relays studio URL + paste prompt, and signs out cleanly", async () => {
+  const { root, bin, login, until, scan } = await setup();
+  await mkdir(join(root, "data/runtimes/commandcode/home/.commandcode"), {
+    recursive: true,
+  });
+  await writeFile(
+    join(bin, "commandcode"),
+    `#!/bin/sh
+state="$HOME/.commandcode/auth.json"
+case "$1" in
+--version) echo "1.95.0";;
+status)
+  if [ -s "$state" ]; then echo "✔ Authenticated as studio-user"; else echo "Not logged in"; exit 1; fi;;
+logout)
+  : > "$state"; echo "Logged out";;
+login)
+  [ "$BROWSER" = "false" ] || exit 2
+  printf 'Paste a valid API key below.\\r\\n> '
+  read -r key
+  if [ "$key" = "cc-secret-key-123" ]; then
+    echo '{"apiKey":"cc-secret-key-123"}' > "$state"
+    exit 0
+  fi
+  exit 1;;
+esac
+`,
+  );
+  await chmod(join(bin, "commandcode"), 0o755);
+  await login.start(OWNER, "commandcode");
+  const waiting = await until("waiting");
+  expect(waiting).toEqual({
+    runtimeId: "commandcode",
+    state: "waiting",
+    url: "https://commandcode.ai/studio",
+    paste: true,
+  });
+  login.submit("commandcode", "cc-secret-key-123");
+  expect(await until("signed-in")).toMatchObject({
+    runtimeId: "commandcode",
+    state: "signed-in",
+  });
+  expect((await scan()).find((h) => h.id === "commandcode")).toMatchObject({
+    signIn: "signed-in",
+  });
+  expect(
+    await readFile(
+      join(root, "data/runtimes/commandcode/home/.commandcode/auth.json"),
+      "utf8",
+    ),
+  ).toContain("cc-secret-key-123");
+  await login.signOut("commandcode");
+  expect((await scan()).find((h) => h.id === "commandcode")).toMatchObject({
+    signIn: "signed-out",
+  });
+});
+
 test("a CLI that is not installed is refused before anything is spawned", async () => {
   const { bin, login, events } = await setup();
   await rm(join(bin, "claude"));

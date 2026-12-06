@@ -21,6 +21,8 @@ import {
   watchAntigravityTurnOutcome,
 } from "./antigravity.ts";
 import {
+  type HarnessApprovals,
+  type RuntimeApproval,
   type RuntimeEvent,
   type RuntimeInstall,
   RuntimeRefused,
@@ -63,24 +65,29 @@ describe("Antigravity version, env, and login helpers", () => {
     expect(Object.isFrozen(ANTIGRAVITY_CLIENT_INFO)).toBe(true);
   });
 
-  test("refuses any run that is not an owner-typed chat on the one account", () => {
-    const typed = { ownerOnly: true, personTyped: true } as const;
-    expect(antigravityRunRefusal(typed)).toBeNull();
+  test("allows owner chats/routines/projects on the one account and refuses servedProxy, non-owner, and extra accounts", () => {
+    const owned = {
+      ownerOnly: true,
+      personTyped: true,
+      servedProxy: false,
+    } as const;
+    expect(antigravityRunRefusal(owned)).toBeNull();
     expect(
-      antigravityRunRefusal({ ...typed, accountId: "default" }),
+      antigravityRunRefusal({ ...owned, accountId: "default" }),
     ).toBeNull();
-    expect(antigravityRunRefusal({ ...typed, accountId: "work" })).toContain(
-      "one Antigravity account",
-    );
-    expect(antigravityRunRefusal({ ...typed, ownerOnly: false })).toContain(
-      "owner",
-    );
-    expect(antigravityRunRefusal({ ownerOnly: true })).toContain(
-      "chats the owner types",
-    );
     expect(
       antigravityRunRefusal({ ownerOnly: true, personTyped: false }),
-    ).toContain("chats the owner types");
+    ).toBeNull();
+    expect(antigravityRunRefusal({ ownerOnly: true })).toBeNull();
+    expect(antigravityRunRefusal({ ...owned, accountId: "work" })).toContain(
+      "one Antigravity account",
+    );
+    expect(antigravityRunRefusal({ ...owned, ownerOnly: false })).toContain(
+      "owner",
+    );
+    expect(
+      antigravityRunRefusal({ ownerOnly: true, servedProxy: true }),
+    ).toContain("OpenAI-compatible model proxy");
   });
 
   test("fences an earlier-conversation hand-off as data, so it can't close its own fence", () => {
@@ -346,7 +353,7 @@ function makeSpec(
 }
 
 describe("antigravityRuntime ACP lifecycle", () => {
-  test("refuses disabled, non-owner, not-typed, other-account and too-old sessions before spawning agy", async () => {
+  test("refuses disabled, non-owner, servedProxy, other-account and too-old sessions before spawning agy", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
     const { spawn, spawned } = makeFakeSpawn({ onFrame: () => {} });
@@ -382,15 +389,11 @@ describe("antigravityRuntime ACP lifecycle", () => {
       ),
     ).rejects.toThrow(RuntimeRefused);
 
-    for (const personTyped of [false, undefined]) {
-      const spec = makeSpec(cwd);
-      if (personTyped === undefined)
-        delete (spec as { personTyped?: boolean }).personTyped;
-      else Object.assign(spec, { personTyped });
-      await expect(antigravityRuntime(base).openSession(spec)).rejects.toThrow(
-        "chats the owner types",
-      );
-    }
+    await expect(
+      antigravityRuntime(base).openSession(
+        makeSpec(cwd, { servedProxy: true }),
+      ),
+    ).rejects.toThrow("OpenAI-compatible model proxy");
 
     await expect(
       antigravityRuntime(base).openSession(
@@ -420,6 +423,19 @@ describe("antigravityRuntime ACP lifecycle", () => {
       }).openSession(makeSpec(cwd)),
     ).rejects.toThrow(RuntimeRefused);
     expect(spawned).toHaveLength(0);
+
+    // Owner non-typed run (e.g. routine / Project Mode) passes refusal guard and reaches spawn.
+    let reachedSpawn = false;
+    await expect(
+      antigravityRuntime({
+        ...base,
+        spawn: () => {
+          reachedSpawn = true;
+          throw new Error("reached spawn");
+        },
+      }).openSession(makeSpec(cwd, { personTyped: false })),
+    ).rejects.toThrow("reached spawn");
+    expect(reachedSpawn).toBe(true);
   });
 
   test("runs only the verified managed copy: a system agy printing the pinned version, or a copy whose version can't be read, never starts (Sol, #566)", async () => {
@@ -774,5 +790,344 @@ describe("antigravityRuntime ACP lifecycle", () => {
     // Closing session cleans up per-session disk temp dir
     await session.close();
     expect(existsSync(diskTmp)).toBe(false);
+  });
+
+  test("HA-01: Auto keeps ACP default mode (avoids sbox), passes additionalDirectories, skips spec.approve on boky MCP calls, omits ask=person, and hostAccess skips bwrap", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const workspace = await tempDir();
+    const setConfigs: Record<string, unknown>[] = [];
+    const asked: RuntimeApproval[] = [];
+    let newParams: Record<string, unknown> | undefined;
+    let bwrapLookedUp = false;
+
+    const { spawn, spawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: {
+                sessionCapabilities: { additionalDirectories: {} },
+              },
+            },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          newParams = frame.params as Record<string, unknown>;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              sessionId: "sess-auto-1",
+              configOptions: [
+                {
+                  id: "mode",
+                  category: "mode",
+                  currentValue: "default",
+                  options: [
+                    { value: "default", name: "Default" },
+                    { value: "auto", name: "Auto" },
+                  ],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/set_config_option") {
+          const p = frame.params as Record<string, unknown>;
+          setConfigs.push(p);
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "mode",
+                  category: "mode",
+                  currentValue: p.value,
+                  options: [
+                    { value: "default", name: "Default" },
+                    { value: "auto", name: "Auto" },
+                  ],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/prompt") {
+          const promptId = frame.id;
+          // 1. Hub MCP search & call (must NOT hit spec.approve!)
+          send({
+            jsonrpc: "2.0",
+            id: "perm-mcp-1",
+            method: "session/request_permission",
+            params: {
+              sessionId: "sess-auto-1",
+              toolCall: {
+                toolCallId: "mcp-1",
+                rawInput: { query: "", toolSummary: "List tools" },
+              },
+              options: [
+                { optionId: "once", kind: "allow_once" },
+                { optionId: "deny", kind: "reject_once" },
+              ],
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: "perm-mcp-2",
+            method: "session/request_permission",
+            params: {
+              sessionId: "sess-auto-1",
+              toolCall: {
+                toolCallId: "mcp-2",
+                rawInput: {
+                  name: "mcp_hub_device_facts",
+                  args: {},
+                  toolSummary: "Device facts",
+                },
+              },
+              options: [
+                { optionId: "once", kind: "allow_once" },
+                { optionId: "deny", kind: "reject_once" },
+              ],
+            },
+          });
+          // 2. Native call in default ACP mode -> goes to spec.approve without ask="person"
+          //    (runner.ts checks only the bot's boundary in Auto and allows without prompts).
+          send({
+            jsonrpc: "2.0",
+            id: "perm-sh",
+            method: "session/request_permission",
+            params: {
+              sessionId: "sess-auto-1",
+              toolCall: {
+                toolCallId: "sh-1",
+                kind: "execute",
+                title: "uname -a",
+                rawInput: { command: "uname -a" },
+              },
+              options: [
+                { optionId: "once", kind: "allow_once" },
+                { optionId: "deny", kind: "reject_once" },
+              ],
+            },
+          });
+          (send as unknown as { promptId?: unknown }).promptId = promptId;
+        } else if (frame.id === "perm-sh") {
+          send({
+            jsonrpc: "2.0",
+            id: (send as unknown as { promptId?: unknown }).promptId,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.14",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      bwrap: async () => {
+        bwrapLookedUp = true;
+        return "/usr/bin/bwrap";
+      },
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, {
+        roots: [workspace],
+        hostAccess: true,
+        approvals: () => "auto",
+        approve: async (req) => {
+          asked.push(req);
+          return "allow";
+        },
+      }),
+    );
+
+    expect(bwrapLookedUp).toBe(false);
+    expect(spawned[0]?.path).toBe("/usr/bin/agy");
+    expect(spawned[0]?.args).not.toContain("--dangerously-skip-permissions");
+    expect(newParams?.additionalDirectories).toEqual([workspace]);
+    // Fresh session already starts in "default" -> never switched to "auto" (sbox)
+    expect(setConfigs).toEqual([]);
+
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "check server" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+    expect(events.at(-1)).toEqual({ type: "done" });
+    expect(asked).toEqual([
+      {
+        tool: "shell",
+        args: { command: "uname -a" },
+        risk: "exec",
+        summary: "uname -a",
+      },
+    ]);
+    await session.close();
+  });
+
+  test("HA-01: Resuming a session previously stuck in mode=auto resets it to default on open", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const setConfigs: Record<string, unknown>[] = [];
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/resume") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "mode",
+                  category: "mode",
+                  currentValue: "auto",
+                  options: [
+                    { value: "default", name: "Default" },
+                    { value: "auto", name: "Auto" },
+                  ],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/set_config_option") {
+          const p = frame.params as Record<string, unknown>;
+          setConfigs.push(p);
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "mode",
+                  category: "mode",
+                  currentValue: p.value,
+                  options: [
+                    { value: "default", name: "Default" },
+                    { value: "auto", name: "Auto" },
+                  ],
+                },
+              ],
+            },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.14",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      bwrap: async () => "/usr/bin/bwrap",
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, {
+        resumeId: "sess-old-auto",
+        hostAccess: true,
+        approvals: () => "auto",
+      }),
+    );
+
+    expect(setConfigs).toEqual([
+      { sessionId: "sess-old-auto", configId: "mode", value: "default" },
+    ]);
+    await session.close();
+  });
+
+  test("HA-01: Yolo passes --dangerously-skip-permissions and stops if approvals are made stricter before a turn", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let mode: HarnessApprovals = "yolo";
+    const { spawn, spawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-y" },
+          });
+        } else if (frame.method === "session/prompt") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.14",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      bwrap: async () => "/usr/bin/bwrap",
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, { hostAccess: true, approvals: () => mode }),
+    );
+    expect(spawned[0]?.args).toContain("--dangerously-skip-permissions");
+
+    mode = "hub";
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "go" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+    expect(events).toEqual([
+      { type: "error", message: expect.stringContaining("made stricter") },
+    ]);
+    await session.close();
   });
 });

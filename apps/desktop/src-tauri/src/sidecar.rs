@@ -66,6 +66,18 @@ pub fn is_app_page(url: &Url) -> bool {
     })
 }
 
+/// The URL of the bundled setup page, in the form this platform serves it.
+#[cfg(not(any(windows, target_os = "android")))]
+pub fn app_setup_url() -> Url {
+    Url::parse("tauri://localhost/index.html").expect("valid app setup URL")
+}
+
+/// The URL of the bundled setup page, in the form this platform serves it.
+#[cfg(any(windows, target_os = "android"))]
+pub fn app_setup_url() -> Url {
+    Url::parse("http://tauri.localhost/index.html").expect("valid app setup URL")
+}
+
 /// Appends a chunk of the node's login output, keeping only the last `MAX_OUTPUT_BYTES`.
 pub fn append_output(buffer: &mut String, chunk: &str) {
     buffer.push_str(chunk);
@@ -182,6 +194,11 @@ mod tests {
         } else {
             assert!(is_app_page(&Url::parse("tauri://localhost/index.html").unwrap()));
         }
+    }
+
+    #[test]
+    fn app_setup_url_is_the_apps_own_page() {
+        assert!(is_app_page(&app_setup_url()));
     }
 
     #[test]

@@ -61,6 +61,14 @@ export function runErrorHint(error: {
     return "Check the provider key in Settings > Brains.";
   if (status === "429" || error.code === "rate_limited")
     return "The model is rate limited, try again or pick another model.";
+  if (error.code === "runtime_unavailable")
+    return "Open Settings → Brains to check that this brain is installed, turned on, and signed in — or pick another brain above.";
+  if (error.code === "device_offline")
+    return "The device looks offline. Open BokyBot on that device or check Settings → Devices.";
+  if (error.code === "empty_answer")
+    return "The model sent back a blank response. Try Retry below, or switch brains in the top-right.";
+  if (error.code === "timeout" || error.code === "timed_out")
+    return "The request timed out. Try Retry below or switch brains in the top-right.";
   return undefined;
 }
 

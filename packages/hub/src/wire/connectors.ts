@@ -46,12 +46,16 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
   // calendar feed. The tools are Hub tools; a bot gets them from its Tools checklist, and
   // only the connecting user's own bots may use them (see `connectors/service.ts`).
   const calendarReader = createCalendarReader({ now });
+  const dropSessions = () => {
+    storage.runtimeSessions.dropAll();
+  };
   const connectors = createConnectors({
     db: storage.db,
     items: vaultItems,
     logger,
     now,
     calendar: calendarReader,
+    onChange: dropSessions,
   });
   const connectorHubTools = connectorTools({
     connectors,
@@ -68,6 +72,7 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     items: vaultItems,
     logger,
     now,
+    onChange: dropSessions,
   });
   // CN-01a/CN-01b: remote MCP servers the owner added by address (BokyDo first), by token
   // or by signing in. Tools are built per run like Composio's, so nothing reaches a model
@@ -83,6 +88,7 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     stream,
     publicOrigin: () => hubPublicOrigin(config),
     sessionUser: (token) => accounts.sessionUser(token),
+    onChange: dropSessions,
   });
   // BE-01/BE-02: bot email through AgentMail. The listener starts from `main.ts` once the
   // Hub is serving; `send_email` is a Hub tool an owner ticks for their own bot. `wake` is

@@ -467,3 +467,116 @@ describe("the history button", () => {
     expect(q.queryByText("Reading history…")).toBeNull();
   });
 });
+
+describe("schedule picker, timezone selector, create and delete", () => {
+  afterEach(() => rtl.cleanup());
+
+  test("schedule picker syncs bidirectionally with Schedule (cron) and Timezone renders as a select", async () => {
+    const { client, calls } = stub();
+    const view = rtl.render(
+      panel(client, { routines: [f.routine], editing: f.routine.id }),
+    );
+    const q = rtl.within(view.container);
+
+    const tz = q.getByLabelText("Timezone") as HTMLSelectElement;
+    expect(tz.tagName).toBe("SELECT");
+    expect(tz.value).toBe("Africa/Johannesburg");
+
+    const schedule = q.getByLabelText("Schedule") as HTMLSelectElement;
+    const cron = q.getByLabelText("Schedule (cron)") as HTMLInputElement;
+    expect(schedule.value).toBe("weekdays");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(schedule, { target: { value: "weekly" } });
+    });
+    expect(cron.value).toBe("0 7 * * MON");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(cron, { target: { value: "0 14 * * *" } });
+    });
+    expect(schedule.value).toBe("daily");
+    expect((q.getByLabelText("Time") as HTMLInputElement).value).toBe("14:00");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(tz, { target: { value: "UTC" } });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Save" }));
+    });
+    expect(calls.find((c) => c.method === "routine.update")?.params).toEqual({
+      routineId: f.routine.id,
+      cron: "0 14 * * *",
+      timezone: "UTC",
+    });
+  });
+
+  test("+ New routine creates a routine and Delete removes one after inline confirmation", async () => {
+    const base = stub({ list: [] });
+    const createdCalls: unknown[] = [];
+    const deletedIds: string[] = [];
+    const client = {
+      ...base.client,
+      botList: async () => ({ bots: [f.boss], primaryBotId: f.boss.id }),
+      routineCreate: async (params: {
+        botId: typeof f.boss.id;
+        title: string;
+        prompt: string;
+        cron: string;
+        timezone: string;
+        enabled?: boolean;
+      }) => {
+        createdCalls.push(params);
+        return {
+          routine: {
+            ...f.routine,
+            id: "rtn_created1" as RoutineId,
+            botId: params.botId,
+            title: params.title,
+            prompt: params.prompt,
+            cron: params.cron,
+            timezone: params.timezone,
+            enabled: params.enabled ?? true,
+          },
+        };
+      },
+      routineDelete: async (routineId: RoutineId) => {
+        deletedIds.push(routineId);
+        return { deleted: true };
+      },
+    };
+    const view = rtl.render(<RoutinesPanel client={client} />);
+    const q = rtl.within(view.container);
+    await rtl.waitFor(() => q.getByText("No routines yet."));
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "+ New routine" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Name"), {
+        target: { value: "Daily digest" },
+      });
+      rtl.fireEvent.change(q.getByLabelText("What it does at each run"), {
+        target: { value: "Summarize updates" },
+      });
+      rtl.fireEvent.click(q.getByRole("button", { name: "Create routine" }));
+    });
+
+    await rtl.waitFor(() => q.getByText("Daily digest"));
+    expect(createdCalls).toHaveLength(1);
+    expect(createdCalls[0]).toMatchObject({
+      botId: f.boss.id,
+      title: "Daily digest",
+      prompt: "Summarize updates",
+      cron: "0 9 * * *",
+    });
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Delete" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Confirm delete" }));
+    });
+    await rtl.waitFor(() => expect(q.queryByText("Daily digest")).toBeNull());
+    expect(deletedIds).toEqual(["rtn_created1"]);
+  });
+});

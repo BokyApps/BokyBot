@@ -44,3 +44,56 @@ test("the roster contains suitability hints and excludes private execution confi
   expect(roster).not.toContain(fixtures.boss.instructions);
   expect(roster).not.toContain("files_write");
 });
+
+test("planWithBots plans using a harness planner and matches cards onto harness workers", async () => {
+  const { newId } = await import("@bokybot/protocol");
+  const { mockLlm } = await import("@bokybot/protocol/testing");
+  const { planWithBots } = await import("./bot-planner.ts");
+  const plannerBot = {
+    ...fixtures.boss,
+    id: newId("bot"),
+    projectRole: "planner" as const,
+    brain: {
+      kind: "harness" as const,
+      runtimeId: "claude-code",
+      accountId: "default" as const,
+    },
+    model: undefined,
+  };
+  const workerBot = {
+    ...fixtures.boss,
+    id: newId("bot"),
+    projectRole: "worker" as const,
+    specialties: ["api"],
+    brain: {
+      kind: "harness" as const,
+      runtimeId: "codex",
+      accountId: "default" as const,
+    },
+    model: undefined,
+  };
+  const llm = new mockLlm.MockLlm([
+    mockLlm.reply({
+      text: "CARD\nTITLE: Build API\nDESC: Create endpoints\nWHEN: Tests pass\nTAGS: api\nEND",
+    }),
+  ]);
+  const planned = await planWithBots({
+    project: {
+      ...fixtures.project,
+      mode: "bots",
+      workspace: { kind: "board" },
+      botTeam: {
+        plannerBotId: plannerBot.id,
+        workerBotIds: [workerBot.id],
+        autoMatch: true,
+      },
+    },
+    board: [],
+    bots: [plannerBot, workerBot],
+    resolve: () => null,
+    resolveHarnessBot: (b) =>
+      b.brain?.kind === "harness" ? { llm, model: b.brain.runtimeId } : null,
+  });
+  expect(planned?.cards).toHaveLength(1);
+  expect(planned?.cards[0]?.assigneeBotId).toBe(workerBot.id);
+});

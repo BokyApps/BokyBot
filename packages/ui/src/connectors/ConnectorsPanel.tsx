@@ -14,6 +14,7 @@
  */
 import type { HubClient } from "@bokybot/client";
 import {
+  type Bot,
   type ComposioLinkView,
   type ComposioStatusView,
   type ComposioToolkitView,
@@ -24,6 +25,7 @@ import {
   type ConnectorView,
   type McpCatalogueEntry,
   type McpConnectorView,
+  mcpToolName,
   RpcError,
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useState } from "react";
@@ -49,13 +51,14 @@ export type ConnectorsPanelClient = Pick<
   | "mcpServerRefresh"
   | "mcpServerRemove"
   | "mcpServerRisk"
-> & {
-  /**
-   * CN-01b: a finished sign-in arrives as `mcpServer.changed`, so the open Settings tab
-   * updates without a reload. Optional, so a static render or a small test can omit it.
-   */
-  subscribeEvents?: HubClient["subscribeEvents"];
-};
+> &
+  Partial<Pick<HubClient, "botList" | "botUpdate">> & {
+    /**
+     * CN-01b: a finished sign-in arrives as `mcpServer.changed`, so the open Settings tab
+     * updates without a reload. Optional, so a static render or a small test can omit it.
+     */
+    subscribeEvents?: HubClient["subscribeEvents"];
+  };
 
 export interface ConnectorsData {
   connectors: readonly ConnectorView[];
@@ -82,6 +85,81 @@ const primaryClass =
   "min-h-11 rounded-card bg-accent px-4 text-sm font-semibold text-accent-fg disabled:opacity-50";
 const quietClass =
   "min-h-11 rounded-card border border-border px-4 text-sm text-fg disabled:opacity-50";
+
+const EMAIL_CONNECTOR_TOOLS = [
+  "email_search",
+  "email_read",
+  "email_send",
+  "email_reply",
+  "email_draft",
+  "email_mark",
+] as const;
+
+const CALENDAR_CONNECTOR_TOOLS = ["calendar_events"] as const;
+
+function mcpServerSlug(
+  catalogueId: "bokydo" | "custom",
+  address: string,
+): string {
+  if (catalogueId === "bokydo") return "bokydo";
+  let host: string;
+  try {
+    host = new URL(address).hostname;
+  } catch {
+    host = "server";
+  }
+  const cleaned = host.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const start = /^[a-z]/.test(cleaned) ? cleaned : `s${cleaned}`;
+  return start.slice(0, 12) || "srv";
+}
+
+function mcpToolsForServer(server: McpConnectorView): string[] {
+  const slug = mcpServerSlug(server.catalogueId, server.address);
+  return (server.tools ?? [])
+    .map((t) => mcpToolName(slug, t.name))
+    .filter((n): n is string => n !== null);
+}
+
+function BotToolsRow({
+  bots,
+  tools,
+  togglingKey,
+  busy,
+  onToggle,
+}: {
+  bots: readonly Bot[] | undefined;
+  tools: readonly string[];
+  togglingKey: string | undefined;
+  busy: boolean;
+  onToggle: (bot: Bot, tools: readonly string[], enable: boolean) => void;
+}) {
+  if (!bots || bots.length === 0 || tools.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <span className="text-xs text-muted">Enabled on bots:</span>
+      {bots.map((bot) => {
+        const enabled = tools.some((t) => bot.tools.includes(t));
+        const key = `${bot.id}:${tools[0] ?? ""}`;
+        return (
+          <button
+            key={bot.id}
+            type="button"
+            aria-pressed={enabled}
+            disabled={busy || togglingKey !== undefined}
+            onClick={() => onToggle(bot, tools, !enabled)}
+            className={`min-h-8 rounded-card border px-2.5 py-1 text-xs disabled:opacity-50 ${
+              enabled
+                ? "border-accent bg-accent/15 font-medium text-fg"
+                : "border-border bg-bg text-muted hover:text-fg"
+            }`}
+          >
+            {togglingKey === key ? `${bot.name}…` : bot.name}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 function ErrorLine({ text }: { text: string | undefined }) {
   return text !== undefined ? (
@@ -439,10 +517,20 @@ function ComposioTile({
   client,
   initial,
   initialToolkits,
+  bots,
+  togglingKey,
+  onToggleBotTools,
 }: {
   client: ConnectorsPanelClient;
   initial?: ComposioStatusView;
   initialToolkits?: readonly ComposioToolkitView[];
+  bots?: readonly Bot[] | undefined;
+  togglingKey?: string | undefined;
+  onToggleBotTools?: (
+    bot: Bot,
+    tools: readonly string[],
+    enable: boolean,
+  ) => void;
 }) {
   const [status, setStatus] = useState<ComposioStatusView | null>(
     initial ?? null,
@@ -1012,6 +1100,20 @@ function ComposioTile({
                   </div>
                 </details>
               ) : null}
+              {link.status === "connected" &&
+              onToggleBotTools &&
+              link.tools !== undefined &&
+              link.tools.length > 0 ? (
+                <BotToolsRow
+                  bots={bots}
+                  tools={link.tools.map(
+                    (t) => `composio_${t.slug.toLowerCase()}`,
+                  )}
+                  togglingKey={togglingKey}
+                  busy={busy}
+                  onToggle={onToggleBotTools}
+                />
+              ) : null}
             </div>
           ))}
         </div>
@@ -1065,11 +1167,21 @@ function McpServers({
   client,
   initial,
   initialForm,
+  bots,
+  togglingKey,
+  onToggleBotTools,
 }: {
   client: ConnectorsPanelClient;
   initial?: McpServersData;
   /** A static render (proof) opens this tile's form. */
   initialForm?: "bokydo" | "custom";
+  bots?: readonly Bot[] | undefined;
+  togglingKey?: string | undefined;
+  onToggleBotTools?: (
+    bot: Bot,
+    tools: readonly string[],
+    enable: boolean,
+  ) => void;
 }) {
   const [data, setData] = useState<McpServersData | null>(initial ?? null);
   const [loadError, setLoadError] = useState<string>();
@@ -1457,6 +1569,18 @@ function McpServers({
             </div>
           </details>
         ) : null}
+        {!signedOut &&
+        onToggleBotTools &&
+        server.tools !== undefined &&
+        server.tools.length > 0 ? (
+          <BotToolsRow
+            bots={bots}
+            tools={mcpToolsForServer(server)}
+            togglingKey={togglingKey}
+            busy={busy}
+            onToggle={onToggleBotTools}
+          />
+        ) : null}
       </article>
     );
   };
@@ -1701,6 +1825,8 @@ export function ConnectorsSection({
 }) {
   const [data, setData] = useState<ConnectorsData | null>(initial ?? null);
   const [loadError, setLoadError] = useState<string>();
+  const [bots, setBots] = useState<readonly Bot[]>();
+  const [togglingBot, setTogglingBot] = useState<string>();
   const [form, setForm] = useState<"email" | "calendar" | null>(
     initialForm ?? null,
   );
@@ -1712,29 +1838,61 @@ export function ConnectorsSection({
   const [testing, setTesting] = useState<ConnectorId | null>(null);
 
   useEffect(() => {
-    if (initial) return;
     let live = true;
-    client.connectorList().then(
-      (result) => {
-        if (!live) return;
-        setData({
-          connectors: result.connectors,
-          catalogue: result.catalogue,
-        });
-      },
-      (error: unknown) => {
-        if (!live) return;
-        setLoadError(
-          error instanceof Error
-            ? visible(error.message)
-            : "the connectors couldn't be read",
-        );
-      },
-    );
+    if (!initial) {
+      client.connectorList().then(
+        (result) => {
+          if (!live) return;
+          setData({
+            connectors: result.connectors,
+            catalogue: result.catalogue,
+          });
+        },
+        (error: unknown) => {
+          if (!live) return;
+          setLoadError(
+            error instanceof Error
+              ? visible(error.message)
+              : "the connectors couldn't be read",
+          );
+        },
+      );
+    }
+    if (client.botList && client.botUpdate) {
+      client.botList().then(
+        (r) => {
+          if (live) setBots(r.bots.filter((b) => b.archivedAt === undefined));
+        },
+        () => {},
+      );
+    }
     return () => {
       live = false;
     };
   }, [client, initial]);
+
+  const toggleBotTools = async (
+    bot: Bot,
+    tools: readonly string[],
+    enable: boolean,
+  ) => {
+    if (!client.botUpdate) return;
+    const key = `${bot.id}:${tools[0] ?? ""}`;
+    setTogglingBot(key);
+    setActionError(undefined);
+    const removeSet = new Set(tools);
+    const nextTools = enable
+      ? [...new Set([...bot.tools, ...tools])]
+      : bot.tools.filter((t) => !removeSet.has(t));
+    try {
+      const r = await client.botUpdate({ botId: bot.id, tools: nextTools });
+      setBots((prev) => prev?.map((b) => (b.id === r.bot.id ? r.bot : b)));
+    } catch {
+      setActionError(`Couldn't update ${bot.name}'s tools. Try again.`);
+    } finally {
+      setTogglingBot(undefined);
+    }
+  };
 
   const replace = (connector: ConnectorView) => {
     setData((current) => {
@@ -1946,6 +2104,19 @@ export function ConnectorsSection({
                       </button>
                     )}
                   </div>
+                  {client.botUpdate ? (
+                    <BotToolsRow
+                      bots={bots}
+                      tools={
+                        tile.kind === "email"
+                          ? EMAIL_CONNECTOR_TOOLS
+                          : CALENDAR_CONNECTOR_TOOLS
+                      }
+                      togglingKey={togglingBot}
+                      busy={busy}
+                      onToggle={(b, t, en) => void toggleBotTools(b, t, en)}
+                    />
+                  ) : null}
                 </div>
               ) : open ? (
                 tile.kind === "email" ? (
@@ -1997,6 +2168,14 @@ export function ConnectorsSection({
             ? { initial: initialComposio }
             : {})}
           {...(initialToolkits !== undefined ? { initialToolkits } : {})}
+          {...(bots !== undefined ? { bots } : {})}
+          {...(togglingBot !== undefined ? { togglingKey: togglingBot } : {})}
+          {...(client.botUpdate
+            ? {
+                onToggleBotTools: (b: Bot, t: readonly string[], en: boolean) =>
+                  void toggleBotTools(b, t, en),
+              }
+            : {})}
         />
       </div>
       <McpServers
@@ -2004,6 +2183,14 @@ export function ConnectorsSection({
         {...(initialMcp !== undefined ? { initial: initialMcp } : {})}
         {...(initialMcpForm !== undefined
           ? { initialForm: initialMcpForm }
+          : {})}
+        {...(bots !== undefined ? { bots } : {})}
+        {...(togglingBot !== undefined ? { togglingKey: togglingBot } : {})}
+        {...(client.botUpdate
+          ? {
+              onToggleBotTools: (b: Bot, t: readonly string[], en: boolean) =>
+                void toggleBotTools(b, t, en),
+            }
           : {})}
       />
       <button

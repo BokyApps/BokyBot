@@ -423,6 +423,7 @@ export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
   };
   const routeFor = async (accountId: string): Promise<PoolRoute> =>
     (await options.pool?.(accountId)) ?? null;
+  const adapters = new Map<string, RuntimeAdapter>();
   const forAccount = async (
     accountId: string,
     model: string | undefined,
@@ -439,26 +440,38 @@ export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
       (pinDefault && pin && accountId !== "pool"
         ? await defaultModel(accountId)
         : undefined);
-    return acpRuntime({
-      id: "grok",
-      args:
-        pin && chosen
-          ? ["agent", "-m", pinnedModel(pin, chosen), "stdio"]
-          : ["agent", "stdio"],
-      detect: options.detect,
-      env,
-      home,
-      gated: true,
-      // OB-98: Grok reads the rules folder's AGENTS.md once it is trusted (`prepare`).
-      loadsRulesFile: true,
-      // OB-73: an account out of credits says so, in one fixed sentence, not a generic
-      // failure and never the CLI's own text (which carries URLs and the plan's name).
-      errorText: (error) =>
-        grokOutOfCredits(error) ? GROK_NO_CREDITS : undefined,
-      // OB-69d: a later model change goes through the same pin, so it stays on the account.
-      ...(pin ? { modelFor: (m: string) => pinnedModel(pin, m) } : {}),
-      ...options.acp,
-    });
+    const key = [
+      accountId,
+      pin ?? "",
+      chosen ?? "",
+      env.XAI_API_KEY ?? "",
+      env.GROK_XAI_API_BASE_URL ?? "",
+    ].join("\0");
+    let adapter = adapters.get(key);
+    if (!adapter) {
+      adapter = acpRuntime({
+        id: "grok",
+        args:
+          pin && chosen
+            ? ["agent", "-m", pinnedModel(pin, chosen), "stdio"]
+            : ["agent", "stdio"],
+        detect: options.detect,
+        env,
+        home,
+        gated: true,
+        // OB-98: Grok reads the rules folder's AGENTS.md once it is trusted (`prepare`).
+        loadsRulesFile: true,
+        // OB-73: an account out of credits says so, in one fixed sentence, not a generic
+        // failure and never the CLI's own text (which carries URLs and the plan's name).
+        errorText: (error) =>
+          grokOutOfCredits(error) ? GROK_NO_CREDITS : undefined,
+        // OB-69d: a later model change goes through the same pin, so it stays on the account.
+        ...(pin ? { modelFor: (m: string) => pinnedModel(pin, m) } : {}),
+        ...options.acp,
+      });
+      adapters.set(key, adapter);
+    }
+    return adapter;
   };
   /** The model `grok models` marks as default, through this account's own route. */
   async function defaultModel(accountId: string): Promise<string | undefined> {

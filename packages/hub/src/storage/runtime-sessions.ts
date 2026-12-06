@@ -21,6 +21,7 @@ export function runtimeSessionsRepo(db: Database) {
    * on the old brain can't revive the one a change dropped.
    */
   const brainGenerations = new Map<BotId, number>();
+  let allGeneration = 0;
   return {
     get(
       userId: UserId,
@@ -149,9 +150,16 @@ export function runtimeSessionsRepo(db: Database) {
       return dropped;
     },
 
-    /** OB-50: see `dropForBot`; a turn compares this before it saves its session back. */
+    /** Drops every stored native session across all bots so new skills, connectors, or MCP tools load on next turn. */
+    dropAll(): number {
+      const dropped = db.query("DELETE FROM runtime_sessions").run().changes;
+      allGeneration += 1;
+      return dropped;
+    },
+
+    /** OB-50: see `dropForBot` / `dropAll`; a turn compares this before it saves its session back. */
     brainGeneration(botId: BotId): number {
-      return brainGenerations.get(botId) ?? 0;
+      return (brainGenerations.get(botId) ?? 0) + allGeneration;
     },
   };
 }

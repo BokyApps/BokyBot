@@ -81,9 +81,28 @@ function hub(
   return { client, store, calls, settings };
 }
 
+const ALL_OFF: HubSettings = {
+  features: {
+    sharing: false,
+    routines: false,
+    projects: false,
+    devices: false,
+  },
+  runtimeSandbox: true,
+};
+
+test("out-of-the-box defaults keep routines, projects and devices on and sharing off", () => {
+  expect(DEFAULT_SETTINGS.features).toEqual({
+    sharing: false,
+    routines: true,
+    projects: true,
+    devices: true,
+  });
+});
+
 test("an area that is off has no button in the bar, and its fragment falls back to Chats without calling it", async () => {
   for (const tab of ["routines", "projects"] as const) {
-    const h = hub();
+    const h = hub(structuredClone(ALL_OFF));
     const view = rtl.render(
       <App client={h.client} initialTab={tab} initialBots={[f.boss]} />,
     );
@@ -104,7 +123,7 @@ test("an area that is off has no button in the bar, and its fragment falls back 
 });
 
 test("Devices moved into Settings, so its old fragment opens Settings instead of a tab", async () => {
-  const h = hub();
+  const h = hub(structuredClone(ALL_OFF));
   const view = rtl.render(<App client={h.client} initialTab="devices" />);
   await rtl.act(async () => {});
   const q = rtl.within(view.container);
@@ -114,7 +133,7 @@ test("Devices moved into Settings, so its old fragment opens Settings instead of
 });
 
 test("the owner's feature toggles restore the bar icons and settings stream changes hide them in another connected client", async () => {
-  const h = hub();
+  const h = hub(structuredClone(ALL_OFF));
   const view = rtl.render(
     <App
       client={h.client}
@@ -141,7 +160,7 @@ test("the owner's feature toggles restore the bar icons and settings stream chan
         seq: 1,
         ts: 1,
         type: "hub.settings.changed",
-        data: { settings: structuredClone(DEFAULT_SETTINGS) },
+        data: { settings: structuredClone(ALL_OFF) },
       },
     ]),
   );

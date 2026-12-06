@@ -871,6 +871,7 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
     "vault.update": { kind: "strict" },
     "vault.reveal": { kind: "strict" },
     "hub.config.set": { kind: "strict" },
+    "hub.update.apply": { kind: "strict" },
 
     // 8 directional methods (widening strict, narrowing everyday, ambiguous {} fails closed).
     "device.setPolicy": {

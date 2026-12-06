@@ -64,6 +64,8 @@ export interface PoolLoginOptions {
   publish(userId: UserId, login: RuntimeLogin): void;
   /** A refused login's slot is deleted, exactly as DF-48's CLI relay removes it. */
   onRefused?(runtimeId: PoolableRuntime, accountId: string): Promise<void>;
+  /** Called once a pooled sign-in succeeds (not refused), before publishing signed-in. */
+  onSignedIn?(runtimeId: PoolableRuntime, accountId: string): Promise<void>;
   denyAccounts?: readonly string[];
   /** OB-58: the scan's cached rows are stale once a login lands. */
   invalidate?(): void;
@@ -170,6 +172,7 @@ export function poolLogin(options: PoolLoginOptions) {
       now,
     });
     options.invalidate?.();
+    await options.onSignedIn?.(r.runtimeId, r.accountId).catch(() => {});
     // Nothing about the token: the proxy holds it, this only names the account.
     publish(r, {
       state: "signed-in",

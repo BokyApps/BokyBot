@@ -115,6 +115,7 @@ if (assembled.storage.hubSettings.get("routines")) assembled.routines.start();
 // while the Hub was down.
 assembled.agentMail.start();
 assembled.runtimeManager.start();
+void assembled.warmBrains().catch(() => {});
 // OB-20: the bundled Mnemosyne installs in the background on first start (and after an
 // upgrade changes its pins); until then recall says memory is unavailable.
 if (
@@ -155,6 +156,8 @@ if (
 // H-89: the janitor's clock (a daily clean, an hourly disk check) runs only in a Hub
 // that is serving; tests drive `tick` themselves.
 assembled.janitor.start();
+// Hourly background software update check (prompt/apply handled out-of-band on host).
+assembled.hubUpdates.start();
 // W-01: no claim code. Say where to set the Hub up, and that whoever gets there first owns it.
 if (!assembled.accounts.claimed()) {
   const url = hubPageOrigin(config, Number(new URL(hub.url).port));

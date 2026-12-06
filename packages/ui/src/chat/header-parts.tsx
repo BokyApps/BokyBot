@@ -175,7 +175,13 @@ export function RestartNote({
  * A failed run's error (F1), in the flow under the message that started it. The message
  * is untrusted text from the Hub (INV-21), so it renders as plain text, not markdown.
  */
-export function RunErrorRow({ run }: { run: Run }) {
+export function RunErrorRow({
+  run,
+  onRetry,
+}: {
+  run: Run;
+  onRetry?: () => void;
+}) {
   const hint = run.error ? runErrorHint(run.error) : undefined;
   return (
     <li className="flex justify-start">
@@ -188,6 +194,15 @@ export function RunErrorRow({ run }: { run: Run }) {
           {run.error?.message ?? "No reason was given."}
         </p>
         {hint ? <p className="mt-1 text-muted">{hint}</p> : null}
+        {onRetry ? (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-2 min-h-11 rounded-card border border-border px-3 text-xs font-medium text-fg hover:bg-surface-2"
+          >
+            Retry
+          </button>
+        ) : null}
       </div>
     </li>
   );

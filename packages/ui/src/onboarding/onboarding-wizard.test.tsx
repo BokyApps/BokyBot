@@ -50,6 +50,7 @@ const api = {
       throw new Error("no hub while rendering");
     },
   }),
+  passkeysAvailable: true,
   passkeySetup: async () => ({ passkeys: 1, skipped: false }),
 };
 
@@ -143,7 +144,16 @@ describe("the steps", () => {
   });
 
   test("on a browser with no passkeys, the passkey step says so and offers only to skip", () => {
-    const html = wizard("passkey");
+    const html = renderToStaticMarkup(
+      <OnboardingWizard
+        client={client}
+        api={{ ...api, passkeysAvailable: false }}
+        totp={false}
+        origin={origin}
+        start="passkey"
+        onFinish={() => {}}
+      />,
+    );
     // Apostrophes come out escaped in markup, so match the words either side of them.
     expect(html).toContain("use passkeys here");
     // "Add a passkey" is the heading only: with no passkeys there is no button for it.
@@ -640,17 +650,18 @@ describe("a reload after skipping the passkey (BUG-04)", () => {
   let skipped = false;
   const resumeApi = {
     ...api,
+    passkeysAvailable: true,
     passkeySetup: async () => ({ passkeys: 0, skipped }),
     skipPasskey: async () => {
       skipped = true;
       return { ok: true as const };
     },
   };
-  const open = () =>
+  const open = (overrideApi = resumeApi) =>
     rtl.render(
       <FirstRun
         client={client}
-        api={resumeApi}
+        api={overrideApi}
         totp={false}
         origin={origin}
         live
@@ -690,6 +701,19 @@ describe("a reload after skipping the passkey (BUG-04)", () => {
     expect(q2.queryByText("Step 1 of 3")).toBeNull();
     // Let the brain step's own reads settle before teardown: a pending one would fire after
     // the test window is gone.
+    await rtl.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  });
+
+  test("skips the passkey step automatically when passkeys are unavailable", async () => {
+    skipped = false;
+    const view = open({ ...resumeApi, passkeysAvailable: false });
+    const q = rtl.within(view.container);
+    await rtl.waitFor(() =>
+      expect(q.getByRole("heading", { name: "Connect a brain" })).toBeTruthy(),
+    );
+    expect(q.queryByRole("heading", { name: "Add a passkey" })).toBeNull();
     await rtl.act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
@@ -885,11 +909,19 @@ describe("W-02 providers and the default model", () => {
         providers = [...providers, provider];
         return { provider };
       },
-      providerTest: async (id: string) => ({
-        ok: !failTest,
-        models: failTest ? [] : [`model-${id.slice(-1)}`],
-        error: { message: "secret-canary" },
-      }),
+      providerTest: async (id: string) => {
+        const models = failTest ? [] : [`model-${id.slice(-1)}`];
+        if (!failTest) {
+          providers = providers.map((p) =>
+            p.id === id ? { ...p, models } : p,
+          );
+        }
+        return {
+          ok: !failTest,
+          models,
+          error: { message: "secret-canary" },
+        };
+      },
       providerRemove: async (id: string) => {
         providers = providers.filter((p) => p.id !== id);
         return { removed: true };
@@ -932,23 +964,15 @@ describe("W-02 providers and the default model", () => {
     expect(continueDisabled()).toBe(true);
     await add();
     expect(q.getByText("Added: Provider 1")).toBeTruthy();
-    expect(q.queryByLabelText("Model")).toBeNull();
-    await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("button", { name: "Test it" }));
-    });
+    // Saving an API key automatically tests the provider and pre-selects its first enabled model.
     await rtl.waitFor(() => q.getByRole("option", { name: "model-1" }));
-    expect(continueDisabled()).toBe(true);
-    await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText("Model"), {
-        target: { value: "model-1" },
-      });
-    });
     expect(continueDisabled()).toBe(false);
     await rtl.act(async () => {
       rtl.fireEvent.click(
         q.getByRole("button", { name: "Add another provider" }),
       );
     });
+    failTest = true;
     await add();
     expect(
       q.getByRole("heading", { name: "Add a model provider" }),
@@ -957,7 +981,6 @@ describe("W-02 providers and the default model", () => {
     const second = rtl.within(
       q.getByText("Added: Provider 2").closest("li") as HTMLElement,
     );
-    failTest = true;
     await rtl.act(async () => {
       rtl.fireEvent.click(second.getByRole("button", { name: "Test it" }));
     });
@@ -982,6 +1005,16 @@ describe("W-02 providers and the default model", () => {
         target: { value: "model-2" },
       });
     });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Continue" }));
+    });
+    expect(
+      q.getByRole("heading", { name: "Pick your starter bots" }),
+    ).toBeTruthy();
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Back" }));
+    });
+    expect(q.getByRole("heading", { name: "Connect a brain" })).toBeTruthy();
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Continue" }));
     });

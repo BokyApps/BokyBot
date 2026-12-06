@@ -2149,15 +2149,16 @@ sessions of its existing bots are refused. Turned on, it still serves only the o
 bots. Same owner and recent sign-in rules as the other runtime methods.
 
 **Antigravity (OB-99, "Subscription, guarded").** `antigravity` is Google's Antigravity CLI
-(`agy` ≥ 1.5.12) over ACP, on the owner's own subscription. Google's terms bar automated
-and third-party use, so the Hub keeps it to what a person at a keyboard would do
-(`docs/design/antigravity-brain.md`): one account per Hub (`default`; `runtime.account.add`,
-and `runtime.login.start`/`signOut` for any other `accountId`, are `conflict`); its bots
-are the owner's own and unshared (`bot.create`/`bot.update` refuse a shared Antigravity
-bot or another account, `invalid_params`); it is never a `backupBrain`, the Approval brain
-or a routine's bot (`invalid_params`); and a session opens only for a chat turn the owner
-typed — a routine, a delegation or hand-off from another bot, an order, mail, a card run or
-a served (OpenAI-compatible) request is refused before `agy` starts. Its sign-in link must
+(`agy` ≥ 1.5.12) over ACP, on the owner's own subscription. Under Google's Dec 1, 2026
+Clause 6 Terms, the Hub keeps it on the Hub owner's own single `default` account and
+unmodified official `agy` loop (`docs/design/antigravity-brain.md`): one account per Hub
+(`default`; `runtime.account.add`, and `runtime.login.start`/`signOut` for any other
+`accountId`, are `conflict`); its bots are the owner's own and unshared (`bot.create`/
+`bot.update` refuse a shared Antigravity bot or another account, `invalid_params`); it is
+never a `backupBrain` or the Approval brain (`invalid_params`); and any request served over
+DA-05's OpenAI-compatible model proxy (`servedProxy`) is refused before `agy` starts.
+Owner chats, owner routines, owner delegations/handoffs, and owner Project Mode runs are
+allowed via unmodified `agy acp`. Its sign-in link must
 be a `https://accounts.google.com` OAuth URL whose `redirect_uri` is
 `https://antigravity.google/oauth-callback`; `runtime.login.submit` takes the bare code or
 that callback URL with the same `state`, and refuses anything else (`invalid_params`).

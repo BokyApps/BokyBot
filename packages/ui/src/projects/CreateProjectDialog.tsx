@@ -7,9 +7,11 @@
  * workspace (the sandbox, or a plain folder on a device) is still offered for code.
  *
  * The owner may pick a Planning Bot, a Project Lead Bot and the Worker Bots (none picked: every
- * eligible bot), and whether cards are auto-matched to the best-suited bot. Only API-brain bots
- * can work cards; the others are listed as not eligible. The plan still waits for the owner's
- * approval (`project.approvePlan`, INV-14): creating a project never runs a card by itself.
+ * eligible bot), and whether cards are auto-matched to the best-suited bot. API-brain and
+ * subscription (harness) bots can both work cards; a bot with no brain says why it can't. A
+ * sensible Planning Bot and Project Lead Bot are preselected, so a goal and Start is enough. The
+ * plan still waits for the owner's approval (`project.approvePlan`, INV-14): creating a project
+ * never runs a card by itself.
  *
  * Bot names and descriptions are owner text, but render as plain text all the same.
  */
@@ -25,7 +27,14 @@ import {
 } from "@bokybot/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { PROJECT_ROLE_LABEL } from "../bots/BotProjectFields.tsx";
-import { eligibleBots, hasApiBrain } from "./bot-board.ts";
+import { visible } from "../shared/text.ts";
+import {
+  botBrainLabel,
+  botIneligibleReason,
+  defaultBotTeam,
+  eligibleBots,
+  isEligibleProjectBot,
+} from "./bot-board.ts";
 import { CONTROL_FAILED } from "./projects.ts";
 
 const input =
@@ -99,14 +108,15 @@ export function botTeamOf(input: {
   };
 }
 
-/** "Writer · Worker · research, writing" — what the selector says about a bot. */
+/** "API · Worker · research, writing" — what the selector says about a bot. */
 export function botHint(bot: Bot): string {
   return [
-    hasApiBrain(bot) ? undefined : "not eligible: needs an API brain",
+    botBrainLabel(bot),
     bot.projectRole ? PROJECT_ROLE_LABEL[bot.projectRole] : undefined,
     bot.specialties && bot.specialties.length > 0
       ? bot.specialties.join(", ")
       : undefined,
+    isEligibleProjectBot(bot) ? undefined : botIneligibleReason(bot),
   ]
     .filter((p): p is string => p !== undefined)
     .join(" · ");
@@ -134,8 +144,19 @@ export function CreateProjectDialog({
   const [mode, setMode] = useState<CreateMode>("board");
   const [deviceId, setDeviceId] = useState<string>("");
   const [useDevTeam, setUseDevTeam] = useState(false);
-  const [plannerBotId, setPlanner] = useState("");
-  const [leadBotId, setLead] = useState("");
+  const defaults = defaultBotTeam(bots);
+  const [plannerBotId, setPlannerId] = useState(defaults.plannerBotId);
+  const [leadBotId, setLeadId] = useState(defaults.leadBotId);
+  // The owner's own pick (even "None") is never replaced by a default arriving later.
+  const picked = useRef({ planner: false, lead: false });
+  const setPlanner = (id: string) => {
+    picked.current.planner = true;
+    setPlannerId(id);
+  };
+  const setLead = (id: string) => {
+    picked.current.lead = true;
+    setLeadId(id);
+  };
   const [workerBotIds, setWorkers] = useState<string[]>([]);
   const [autoMatch, setAutoMatch] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -144,6 +165,16 @@ export function CreateProjectDialog({
   const live = bots.filter((b) => b.archivedAt === undefined);
   const eligible = eligibleBots(bots);
   const onlineDevices = devices.filter((d) => d.revokedAt === undefined);
+
+  // The roster may load after the dialog opened: fill in the defaults once it does.
+  useEffect(() => {
+    if (!picked.current.planner && defaults.plannerBotId !== "") {
+      setPlannerId((cur) => (cur === "" ? defaults.plannerBotId : cur));
+    }
+    if (!picked.current.lead && defaults.leadBotId !== "") {
+      setLeadId((cur) => (cur === "" ? defaults.leadBotId : cur));
+    }
+  }, [defaults.plannerBotId, defaults.leadBotId]);
 
   useEffect(() => {
     goalRef.current?.focus();
@@ -292,7 +323,7 @@ export function CreateProjectDialog({
                     checked={useDevTeam}
                     onChange={(e) => setUseDevTeam(e.target.checked)}
                   />
-                  Use my dev team of models instead of bots
+                  Use my dev team from Settings → Advanced instead of bots
                 </label>
               </>
             ) : null}
@@ -343,10 +374,10 @@ export function CreateProjectDialog({
                             onChange={() => toggleWorker(b.id)}
                           />
                           <span className="flex min-w-0 flex-col">
-                            <span className={wraps}>{b.name}</span>
+                            <span className={wraps}>{visible(b.name)}</span>
                             {botHint(b) !== "" ? (
                               <span className={`text-xs text-muted ${wraps}`}>
-                                {botHint(b)}
+                                {visible(botHint(b))}
                               </span>
                             ) : null}
                           </span>
@@ -420,8 +451,8 @@ export function BotSelect({
         {bots.map((b) => {
           const extra = botHint(b);
           return (
-            <option key={b.id} value={b.id} disabled={!hasApiBrain(b)}>
-              {extra === "" ? b.name : `${b.name} — ${extra}`}
+            <option key={b.id} value={b.id} disabled={!isEligibleProjectBot(b)}>
+              {visible(extra === "" ? b.name : `${b.name} — ${extra}`)}
             </option>
           );
         })}

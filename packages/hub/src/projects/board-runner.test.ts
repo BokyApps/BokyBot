@@ -281,3 +281,221 @@ test("the API loop confines a card subagent and charges its model turn to the ca
     storage.close();
   }
 });
+
+test("a harness worker executes a Bot Board card strictly via Hub MCP tools and is peer-reviewed by a distinct harness bot", async () => {
+  const { mkdtempSync, readdirSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { fakeRuntime } = await import("../runtimes/fake.ts");
+  const { runtimeRegistry } = await import("../runtimes/index.ts");
+  const { resolveHarnessProjectBot } = await import("./harness-model.ts");
+
+  const dataDir = mkdtempSync(join(tmpdir(), "boky-board-harness-"));
+  const storage = memoryStorage();
+  try {
+    const { user } = seedTenant(storage, "harness-board-owner", "owner");
+    const logger = captureLogs().logger;
+    const stream = createEventStream({ storage, logger });
+
+    const codexWorker = storage.bots.create(user.id, {
+      id: newId("bot"),
+      name: "CodexWriter",
+      avatar: "preset:coder",
+      instructions: "Write crisp docs.",
+      projectRole: "worker",
+      tools: ["shell", "files_write"],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      safetyPreset: "full_access",
+      sandbox: { mode: "host" },
+      brain: {
+        kind: "harness",
+        runtimeId: "codex",
+        accountId: "default",
+        model: "gpt-5",
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const claudeReviewer = storage.bots.create(user.id, {
+      id: newId("bot"),
+      name: "ClaudeReviewer",
+      avatar: "preset:researcher",
+      instructions: "Review strictly.",
+      projectRole: "reviewer",
+      tools: [],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      brain: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+        model: "claude-sonnet-4",
+      },
+      createdAt: 2,
+      updatedAt: 2,
+    });
+
+    const codexFake = fakeRuntime(
+      [
+        [
+          {
+            type: "ask",
+            id: "native_1",
+            approval: {
+              tool: "Bash",
+              args: { command: "cat /etc/passwd" },
+              risk: "exec",
+            },
+            output: "must not run",
+          },
+          {
+            type: "hub",
+            name: "mcp_hub_think",
+            args: { thought: "Organize key points." },
+          },
+          {
+            type: "text",
+            text: "# Board Deliverable\n\nVerified findings.\nDONE: Completed deliverable",
+          },
+          { type: "done" },
+        ],
+      ],
+      "codex",
+    );
+    const claudeFake = fakeRuntime(
+      [
+        [
+          {
+            type: "text",
+            text: "VERDICT: pass\nDONE_WHEN: Verified findings included\nNOTES: Clear deliverable",
+          },
+          { type: "done" },
+        ],
+      ],
+      "claude-code",
+    );
+    const registry = runtimeRegistry([codexFake.adapter, claudeFake.adapter]);
+    const resolveHarnessBot = (bot: typeof codexWorker) =>
+      resolveHarnessProjectBot(bot, {
+        dataDir,
+        registry,
+        isOwner: (id) => id === user.id,
+        isEnabled: () => true,
+        logger,
+      });
+
+    const agent = createAgentLoop({
+      storage,
+      stream,
+      logger,
+      router: {
+        call: async () => {
+          throw new Error("A board run must not touch a device");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => null,
+      tools: [],
+      hubTools: [thinkTool],
+      authorize: () => {
+        throw new Error(
+          "A harness board card must never hit options.authorize",
+        );
+      },
+      runtimes: {
+        registry,
+        dataDir,
+        folders: () => {
+          throw new Error(
+            "Board harness runs must not require options.runtimes.folders",
+          );
+        },
+      },
+    });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      logger,
+      isOwner: (id) => id === user.id,
+      resolveHarnessBot,
+    });
+
+    const project = projects.repo.createProject(user.id, {
+      id: newId("project"),
+      goal: "Produce brief",
+      status: "running",
+      mode: "bots",
+      botTeam: {
+        workerBotIds: [codexWorker.id, claudeReviewer.id],
+        autoMatch: true,
+      },
+      limits: { concurrency: 2, maxTurns: 10, maxAttempts: 4 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+    });
+    const card = projects.repo.insertCard(user.id, {
+      id: newId("card"),
+      projectId: project.id,
+      title: "Draft brief",
+      description: "Write findings",
+      doneWhen: "Includes verified findings",
+      deps: [],
+      tier: "medium",
+      tags: [],
+      column: "ready",
+      attempts: 0,
+      createdAt: 1,
+    });
+
+    const runners = createBoardRunners(project, {
+      projects,
+      loop: agent,
+      bots: storage.bots,
+      tools: [thinkTool],
+      resolveModel: () => null,
+      resolveHarnessBot,
+    });
+
+    const outcome = await runners.dispatch(card).done;
+    expect(outcome.turns).toBe(1);
+    expect(codexFake.decisions).toEqual(["deny"]);
+    expect(codexFake.opened[0]?.roots).toEqual([]);
+    expect(codexFake.opened[0]?.sandbox.writableRoots).toEqual([]);
+    expect(codexFake.opened[0]?.hostAccess).toBeUndefined();
+    expect(codexFake.opened[0]?.approvals?.()).toBe("hub");
+    expect(codexFake.opened[0]?.servedProxy).toBe(false);
+    expect(codexFake.opened[0]?.instructions).toContain(
+      "Hub bokybot MCP tools",
+    );
+    expect(codexFake.hubResults[0]).toContain("Organize key points.");
+
+    const forReview = projects.repo.getCard(user.id, card.id);
+    expect(forReview?.column).toBe("for_review");
+    expect(forReview?.authorBotId).toBe(codexWorker.id);
+    if (!forReview) throw new Error("expected forReview card");
+
+    await runners.review(forReview);
+    const completed = projects.repo.getCard(user.id, card.id);
+    expect(completed?.column).toBe("complete");
+    expect(completed?.reviewerBotId).toBe(claudeReviewer.id);
+    expect(
+      readdirSync(join(dataDir, "bots", claudeReviewer.id, "rules")),
+    ).toEqual([]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(readdirSync(join(dataDir, "bots", codexWorker.id, "rules"))).toEqual(
+      [],
+    );
+  } finally {
+    storage.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

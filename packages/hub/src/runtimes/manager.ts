@@ -14,6 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
 import {
   ManagedRuntimeId,
   RuntimeVersion,
@@ -35,7 +36,10 @@ import {
   CODEX_ASSETS,
   CODEX_CODE_MODE_HOST,
   codexArtifact,
+  grokArtifact,
   npmArtifact,
+  OPENCODE_ASSETS,
+  opencodeArtifact,
   parseAntigravityManifest,
   parseRuntimeLock,
   type RuntimeArtifact,
@@ -46,8 +50,14 @@ import { harnessWhich } from "./scan.ts";
 import type { RuntimeAdapter } from "./types.ts";
 
 const IDS = ManagedRuntimeId.options;
-/** OB-11: the runtimes the Hub installs, updates and repairs. Grok/OpenCode/Command Code it only finds. */
-const INSTALLABLE = ["claude-code", "codex", "antigravity"] as const;
+/** The runtimes the Hub installs, updates and repairs. */
+const INSTALLABLE = [
+  "claude-code",
+  "codex",
+  "antigravity",
+  "grok",
+  "opencode",
+] as const;
 const installable = (id: ManagedRuntimeId) =>
   (INSTALLABLE as readonly string[]).includes(id);
 /** The command each runtime is found by on the machine. */
@@ -157,6 +167,96 @@ function abortable<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
+/**
+ * M5: Re-stat caching cannot trust files whose mtime or ctime fell within 25 ms of lookup,
+ * because coarse filesystem timestamp ticks could otherwise mask a same-length overwrite.
+ */
+const RACY_WINDOW_NS = 25_000_000n;
+const SYSTEM_VERSION_TTL_MS = 5 * 60_000;
+
+interface StatStamp {
+  kind: "dir" | "file" | "symlink";
+  dev: bigint;
+  ino: bigint;
+  mode: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  target?: StatStamp;
+}
+
+interface VerifiedTree {
+  installJson: StatStamp;
+  entries: Map<string, StatStamp>;
+}
+
+interface VerifiedCacheEntry {
+  version: string;
+  recordHash: string;
+  tree: VerifiedTree;
+}
+
+function toStamp(
+  kind: StatStamp["kind"],
+  st: Awaited<ReturnType<typeof lstat>>,
+  target?: StatStamp,
+): StatStamp {
+  const b = st as unknown as {
+    dev: bigint | number;
+    ino: bigint | number;
+    mode: bigint | number;
+    size: bigint | number;
+    mtimeNs?: bigint;
+    ctimeNs?: bigint;
+    mtimeMs: number;
+    ctimeMs: number;
+  };
+  return {
+    kind,
+    dev: BigInt(b.dev),
+    ino: BigInt(b.ino),
+    mode: BigInt(b.mode),
+    size: BigInt(b.size),
+    mtimeNs: b.mtimeNs ?? BigInt(Math.trunc(b.mtimeMs * 1_000_000)),
+    ctimeNs: b.ctimeNs ?? BigInt(Math.trunc(b.ctimeMs * 1_000_000)),
+    ...(target ? { target } : {}),
+  };
+}
+
+function sameStamp(a: StatStamp, b: StatStamp, nowNs: bigint): boolean {
+  if (
+    a.kind !== b.kind ||
+    a.dev !== b.dev ||
+    a.ino !== b.ino ||
+    a.mode !== b.mode ||
+    a.size !== b.size ||
+    a.mtimeNs !== b.mtimeNs ||
+    a.ctimeNs !== b.ctimeNs
+  )
+    return false;
+  if (nowNs - b.mtimeNs < RACY_WINDOW_NS || nowNs - b.ctimeNs < RACY_WINDOW_NS)
+    return false;
+  if (a.target || b.target) {
+    if (!a.target || !b.target) return false;
+    return sameStamp(a.target, b.target, nowNs);
+  }
+  return true;
+}
+
+function sameTree(
+  cached: VerifiedTree,
+  nowTree: VerifiedTree,
+  nowNs: bigint,
+): boolean {
+  if (!sameStamp(cached.installJson, nowTree.installJson, nowNs)) return false;
+  if (cached.entries.size !== nowTree.entries.size) return false;
+  for (const [rel, stamp] of cached.entries) {
+    const current = nowTree.entries.get(rel);
+    if (!current || !sameStamp(stamp, current, nowNs)) return false;
+  }
+  return true;
+}
+
 /** DF-54: why an install failed, written for the owner: never a header, token or child output. */
 class InstallError extends Error {
   constructor(
@@ -233,7 +333,7 @@ export interface RuntimeManagerOptions {
   logger?: Pick<Logger, "warn">;
   installTimeoutMs?: number;
   /** OB-58: an install, repair or update changed what a harness scan would report. */
-  onChange?: () => void;
+  onChange?: (id?: ManagedRuntimeId, ok?: boolean) => void;
 }
 
 /** DF-33: artifacts are verified before executing them; pointer rename is the activation boundary. */
@@ -300,6 +400,23 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
   const offers = new Map<ManagedRuntimeId, RuntimeArtifact>();
   const active = new Map<ManagedRuntimeId, number>();
   const idle = new Map<ManagedRuntimeId, Set<() => void>>();
+  const verifiedCache = new Map<ManagedRuntimeId, VerifiedCacheEntry>();
+  const systemCache = new Map<
+    ManagedRuntimeId,
+    { path: string; stamp: StatStamp; version: string; cachedAt: number }
+  >();
+  const verifiedPending = new Map<
+    string,
+    Promise<{ status: "managed"; path: string; version: string }>
+  >();
+  const detectPending = new Map<
+    ManagedRuntimeId,
+    Promise<
+      | { status: "managed"; path: string; version: string }
+      | { status: "system"; path: string; version: string }
+      | { status: "missing"; path?: string; version?: string }
+    >
+  >();
   let timer: ReturnType<typeof setInterval> | undefined;
   let checking: Promise<void> | undefined;
   const checks = new AbortController();
@@ -310,19 +427,33 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
       ? "codex"
       : id === "antigravity"
         ? "antigravity"
-        : "node_modules/.bin/claude";
-  const childEnv = (id: ManagedRuntimeId) => ({
-    ...env,
-    HOME: join(dir(id), "home"),
-    ...(id === "codex"
-      ? { CODEX_HOME: join(dir(id), "home") }
-      : id === "antigravity"
-        ? {
-            GEMINI_HOME: join(dir(id), "home"),
-            AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-          }
-        : { CLAUDE_CONFIG_DIR: join(dir(id), "home") }),
-  });
+        : id === "grok"
+          ? "grok"
+          : id === "opencode"
+            ? "opencode"
+            : "node_modules/.bin/claude";
+  const childEnv = (id: ManagedRuntimeId) => {
+    const home = join(dir(id), "home");
+    return {
+      ...env,
+      HOME: home,
+      ...(id === "codex"
+        ? { CODEX_HOME: home }
+        : id === "antigravity"
+          ? {
+              GEMINI_HOME: home,
+              AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+            }
+          : id === "grok"
+            ? {}
+            : id === "opencode"
+              ? {
+                  XDG_CONFIG_HOME: join(home, ".config"),
+                  XDG_DATA_HOME: join(home, ".local", "share"),
+                }
+              : { CLAUDE_CONFIG_DIR: home }),
+    };
+  };
   const newer = (a: string, b: string) => {
     const left = a.split(".").map(Number);
     const right = b.split(".").map(Number);
@@ -351,14 +482,30 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
                 lock.antigravity.assets[native].sha512,
               )
             : undefined
-          : supported
-            ? codexArtifact(
-                lock.codex.version,
-                target,
-                lock.codex.assets[target].sha256,
-                lock.codex.assets[target].codeModeHost.sha256,
-              )
-            : undefined;
+          : id === "grok"
+            ? supported
+              ? grokArtifact(
+                  lock.grok.version,
+                  target,
+                  lock.grok.assets[target].sha256,
+                )
+              : undefined
+            : id === "opencode"
+              ? native
+                ? opencodeArtifact(
+                    lock.opencode.version,
+                    native,
+                    lock.opencode.assets[native].sha256,
+                  )
+                : undefined
+              : supported
+                ? codexArtifact(
+                    lock.codex.version,
+                    target,
+                    lock.codex.assets[target].sha256,
+                    lock.codex.assets[target].codeModeHost.sha256,
+                  )
+                : undefined;
 
   /** OB-B3: whether the verified artifact for this Codex version carries a code-mode host. */
   const shipsCodeModeHost = (version: string) =>
@@ -379,7 +526,10 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     let response = await request(url, signal, what);
     if (
       response.status === 302 &&
-      url.startsWith("https://github.com/openai/codex/releases/download/")
+      (url.startsWith("https://github.com/openai/codex/releases/download/") ||
+        url.startsWith(
+          "https://github.com/anomalyco/opencode/releases/download/",
+        ))
     ) {
       const location = response.headers.get("location");
       const refused = new InstallError(`Download redirect refused for ${what}`);
@@ -483,7 +633,39 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
               const artifact = parseAntigravityManifest(manifest, native);
               if (!artifact) throw new Error("Unexpected artifact manifest");
               offers.set(id, artifact);
-            } else if (supported) {
+            } else if (id === "opencode" && native) {
+              const data = z
+                .object({
+                  tag_name: z.string(),
+                  assets: z
+                    .array(
+                      z.object({
+                        name: z.string(),
+                        digest: z.string().nullable().optional(),
+                        browser_download_url: z.string(),
+                      }),
+                    )
+                    .max(256),
+                })
+                .parse(
+                  await metadata(
+                    "https://api.github.com/repos/anomalyco/opencode/releases/latest",
+                  ),
+                );
+              const asset = data.assets.find(
+                (a) => a.name === `${OPENCODE_ASSETS[native]}.tar.gz`,
+              );
+              if (!asset?.digest?.match(/^sha256:[a-f0-9]{64}$/))
+                throw new Error("Missing artifact hash");
+              const artifact = opencodeArtifact(
+                data.tag_name.replace(/^v/, ""),
+                native,
+                asset.digest.slice(7),
+              );
+              if (artifact.url !== asset.browser_download_url)
+                throw new Error("Unexpected artifact URL");
+              offers.set(id, artifact);
+            } else if (id === "codex" && supported) {
               const data = z
                 .object({
                   tag_name: z.string(),
@@ -611,12 +793,102 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
       throw new Error("Runtime install record failed verification");
     }
   }
+  async function statTree(base: string): Promise<VerifiedTree> {
+    const ij = await lstat(join(base, "install.json"), { bigint: true });
+    if (ij.isSymbolicLink() || !ij.isFile())
+      throw new Error("Runtime install record failed verification");
+    const installJson = toStamp("file", ij as never);
+    const entries = new Map<string, StatStamp>();
+    let count = 0;
+    let realBase: string | undefined;
+    const visit = async (sub: string) => {
+      for (const entry of await readdir(join(base, sub), {
+        withFileTypes: true,
+      })) {
+        const rel = sub ? `${sub}/${entry.name}` : entry.name;
+        if (!sub && entry.name === "install.json") continue;
+        safePath.parse(rel);
+        if (++count > 50000) throw new Error("Runtime file limit");
+        const full = join(base, rel);
+        const st = await lstat(full, { bigint: true });
+        if (st.isDirectory()) {
+          entries.set(rel, toStamp("dir", st as never));
+          await visit(rel);
+        } else if (st.isSymbolicLink()) {
+          realBase ??= await realpath(base);
+          const actual = await realpath(full);
+          const boundary = relative(realBase, actual);
+          if (
+            isAbsolute(boundary) ||
+            boundary === ".." ||
+            boundary.startsWith("../")
+          )
+            throw new Error("Runtime file escapes install");
+          const target = await lstat(actual, { bigint: true });
+          if (!target.isFile()) throw new Error("Runtime file escapes install");
+          entries.set(
+            rel,
+            toStamp("symlink", st as never, toStamp("file", target as never)),
+          );
+        } else if (st.isFile()) {
+          entries.set(rel, toStamp("file", st as never));
+        } else {
+          throw new Error("Runtime file escapes install");
+        }
+      }
+    };
+    await visit("");
+    return { installJson, entries };
+  }
+  async function statBinary(filePath: string): Promise<StatStamp | null> {
+    try {
+      const st = await lstat(filePath, { bigint: true });
+      if (st.isSymbolicLink()) {
+        const actual = await realpath(filePath);
+        const target = await lstat(actual, { bigint: true });
+        if (!target.isFile()) return null;
+        return toStamp(
+          "symlink",
+          st as never,
+          toStamp("file", target as never),
+        );
+      }
+      if (st.isFile()) return toStamp("file", st as never);
+      return null;
+    } catch {
+      return null;
+    }
+  }
   async function verified(
     id: ManagedRuntimeId,
     current: z.infer<typeof Pointer>,
     signal?: AbortSignal,
   ) {
     const base = join(dir(id), current.version);
+    const cached = verifiedCache.get(id);
+    if (
+      cached &&
+      cached.version === current.version &&
+      cached.recordHash === current.recordHash
+    ) {
+      try {
+        const nowNs = BigInt(Date.now()) * 1_000_000n;
+        const nowTree = await statTree(base);
+        if (sameTree(cached.tree, nowTree, nowNs)) {
+          return {
+            status: "managed" as const,
+            path: join(base, binary(id)),
+            version: current.version,
+          };
+        }
+      } catch {
+        // Fall through to full SHA-256 verification so tampering rejects cleanly.
+      }
+      verifiedCache.delete(id);
+    }
+    const ijStat = await lstat(join(base, "install.json"), { bigint: true });
+    if (ijStat.isSymbolicLink() || !ijStat.isFile())
+      throw new Error("Runtime install record failed verification");
     const raw = await readFile(join(base, "install.json"));
     if (raw.length > 8 * 1024 * 1024 || sha(raw) !== current.recordHash)
       throw new Error("Runtime install record failed verification");
@@ -635,27 +907,88 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     const path = join(base, binary(id));
     if ((await version(id, path, signal)) !== current.version)
       throw new Error("Runtime version check failed");
+    const tree = await statTree(base).catch(() => undefined);
+    if (tree) {
+      verifiedCache.set(id, {
+        version: current.version,
+        recordHash: current.recordHash,
+        tree,
+      });
+    }
     return { status: "managed" as const, path, version: current.version };
   }
-  async function detect(id: ManagedRuntimeId, signal?: AbortSignal) {
+  async function verifyManaged(
+    id: ManagedRuntimeId,
+    current: z.infer<typeof Pointer>,
+    signal?: AbortSignal,
+  ) {
+    const key = `${id}:${current.version}:${current.recordHash}`;
+    let task = verifiedPending.get(key);
+    if (!task) {
+      task = verified(id, current, signal).finally(() => {
+        if (verifiedPending.get(key) === task) verifiedPending.delete(key);
+      });
+      verifiedPending.set(key, task);
+    }
+    return signal ? abortable(task, signal) : task;
+  }
+  async function runDetect(id: ManagedRuntimeId, signal?: AbortSignal) {
     const current = await pointer(id);
-    if (current) return verified(id, current, signal);
+    if (current) return verifyManaged(id, current, signal);
     // OB-99 (Sol, #566): Antigravity runs only the Hub's own pinned, SHA-512-verified copy of
     // Google's binary; an `agy` on PATH can't be verified, so it is never offered.
     const path = id === "antigravity" ? null : which(BIN[id]);
-    if (path)
+    if (path) {
+      const stamp = await statBinary(path);
+      const cached = systemCache.get(id);
+      const nowMs = Date.now();
+      if (
+        stamp &&
+        cached &&
+        cached.path === path &&
+        nowMs - cached.cachedAt < SYSTEM_VERSION_TTL_MS &&
+        sameStamp(cached.stamp, stamp, BigInt(nowMs) * 1_000_000n)
+      ) {
+        return {
+          status: "system" as const,
+          path,
+          version: cached.version,
+        };
+      }
+      systemCache.delete(id);
+      const ver = await version(id, path, signal);
+      if (stamp) {
+        systemCache.set(id, {
+          path,
+          stamp,
+          version: ver,
+          cachedAt: Date.now(),
+        });
+      }
       return {
         status: "system" as const,
         path,
-        version: await version(id, path, signal),
+        version: ver,
       };
+    }
+    systemCache.delete(id);
     return { status: "missing" as const };
+  }
+  async function detect(id: ManagedRuntimeId, signal?: AbortSignal) {
+    let task = detectPending.get(id);
+    if (!task) {
+      task = runDetect(id, signal).finally(() => {
+        if (detectPending.get(id) === task) detectPending.delete(id);
+      });
+      detectPending.set(id, task);
+    }
+    return signal ? abortable(task, signal) : task;
   }
   /** DF-47: the verified DF-33 copy only; one that fails verification is not offered. */
   async function managed(id: ManagedRuntimeId, signal?: AbortSignal) {
     try {
       const current = await pointer(id);
-      return current ? await verified(id, current, signal) : null;
+      return current ? await verifyManaged(id, current, signal) : null;
     } catch {
       return null;
     }
@@ -762,7 +1095,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
       let unactivated: string | undefined;
       /** OB-B3: a repair's broken copy, moved aside until the new one is active. */
       let replaced: { aside: string; destination: string } | undefined;
-      let outcome: InstallOutcome;
+      let outcome: InstallOutcome = { ok: false, error: "Couldn't install" };
       try {
         if ((active.get(id) ?? 0) > 0)
           await new Promise<void>((resolve, reject) => {
@@ -858,6 +1191,44 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
             { mode: 0o700 },
           );
           await chmod(join(staging, "antigravity"), 0o700);
+        } else if (id === "grok") {
+          let decompressed: Buffer;
+          try {
+            decompressed = gunzipSync(bytes, { maxOutputLength: MAX_DOWNLOAD });
+          } catch {
+            throw new InstallError(
+              `The ${artifact.name} ${artifact.version} archive is invalid`,
+            );
+          }
+          if (decompressed.length === 0)
+            throw new InstallError(
+              `The ${artifact.name} ${artifact.version} archive is invalid`,
+            );
+          await writeFile(join(staging, "grok"), decompressed, { mode: 0o700 });
+          await chmod(join(staging, "grok"), 0o700);
+        } else if (id === "opencode") {
+          let files: Map<string, Blob>;
+          try {
+            files = await new Bun.Archive(bytes).files();
+          } catch {
+            throw new InstallError(
+              `The ${artifact.name} ${artifact.version} archive is invalid`,
+            );
+          }
+          const executable = files.get("opencode");
+          if (
+            files.size !== 1 ||
+            !executable ||
+            executable.size === 0 ||
+            executable.size > MAX_DOWNLOAD
+          )
+            throw new InstallError(
+              `The ${artifact.name} ${artifact.version} archive is invalid`,
+            );
+          await writeFile(join(staging, "opencode"), await executable.bytes(), {
+            mode: 0o700,
+          });
+          await chmod(join(staging, "opencode"), 0o700);
         } else {
           const files = await new Bun.Archive(bytes).files();
           const executable = files.get(CODEX_ASSETS[target]);
@@ -910,6 +1281,8 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
           );
         signal.throwIfAborted();
         step = "activate";
+        verifiedCache.delete(id);
+        systemCache.delete(id);
         const destination = join(dir(id), artifact.version);
         // A crash between this rename and the pointer swap leaves an orphan
         // version dir; it is never the active one (install only moves forward).
@@ -959,6 +1332,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
           reason: outcome.error,
         });
       } finally {
+        if (!outcome.ok) verifiedCache.delete(id);
         for (const temporary of [staging, unactivated])
           if (temporary)
             await rm(temporary, { recursive: true, force: true }).catch(() => {
@@ -980,7 +1354,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
         state.progress = undefined;
         state.task = undefined;
         // OB-58: whether it succeeded or failed, a scan taken during the install may be stale.
-        options.onChange?.();
+        options.onChange?.(id, outcome.ok);
       }
       return outcome;
     })();
@@ -1069,6 +1443,8 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     },
     async close() {
       closed = true;
+      verifiedCache.clear();
+      systemCache.clear();
       clearInterval(timer);
       checks.abort();
       for (const id of IDS) cancel(id);

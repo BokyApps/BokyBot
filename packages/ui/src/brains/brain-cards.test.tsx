@@ -207,22 +207,114 @@ describe("each card has exactly one state and at most one button", () => {
     }
   });
 
-  test("OpenCode and Gemini are Coming soon and Pi is Not supported yet, each without a button, and found ones say where", async () => {
+  test("parked harnesses (coming-soon and unsupported) are hidden once the scan arrives, and found ready ones say where", async () => {
     const h = hub();
     const q = cards(h.client as unknown as BrainClient);
     await settle();
-    for (const name of ["OpenCode", "Gemini CLI"]) {
-      expect(card(q, name).getByText("Coming soon")).toBeTruthy();
-      expect(card(q, name).queryByRole("button")).toBeNull();
+    for (const name of ["OpenCode", "Gemini CLI", "Pi"]) {
+      expect(q.queryByRole("listitem", { name })).toBeNull();
     }
-    expect(card(q, "Pi").getByText("Not supported yet")).toBeTruthy();
-    expect(card(q, "Pi").queryByRole("button")).toBeNull();
     expect(
       card(q, "Codex").getByText("On this machine · 0.164.0"),
     ).toBeTruthy();
     expect(
       card(q, "Claude Code").getByText("Installed by BokyBot · 2.1.300"),
     ).toBeTruthy();
+  });
+
+  test("Grok and OpenCode offer Install when missing, Command Code shows its install snippet, and Antigravity/OpenCode hide Add account or Sign out", async () => {
+    const rows: HarnessView[] = [
+      claude,
+      {
+        id: "grok",
+        found: "none",
+        tooOld: false,
+        signIn: "unknown",
+        adapter: "ready",
+      },
+      {
+        id: "opencode",
+        found: "none",
+        tooOld: false,
+        signIn: "unknown",
+        adapter: "ready",
+      },
+      {
+        id: "commandcode",
+        found: "none",
+        tooOld: false,
+        signIn: "unknown",
+        adapter: "ready",
+      },
+      {
+        id: "antigravity",
+        found: "managed",
+        path: "/data/runtimes/antigravity/1.5.14/antigravity",
+        version: "1.5.14",
+        tooOld: false,
+        signIn: "signed-in",
+        adapter: "ready",
+        accounts: [
+          {
+            id: "default",
+            label: "Default",
+            email: null,
+            createdAt: 1,
+            signIn: "signed-in",
+            ready: true,
+            refused: false,
+          },
+        ],
+      },
+    ];
+    const h = hub();
+    const customClient = {
+      store: h.client.store,
+      request: async (method: string, params: unknown) =>
+        method === "runtime.scan"
+          ? { harnesses: rows }
+          : h.client.request(method, params),
+    } as unknown as BrainClient;
+    const q = cards(customClient, { onChoose: () => {} });
+    await settle();
+    expect(
+      card(q, "Grok").getByRole("button", { name: "Install" }),
+    ).toBeTruthy();
+    expect(
+      card(q, "OpenCode").getByRole("button", { name: "Install" }),
+    ).toBeTruthy();
+    expect(
+      card(q, "Command Code").getByText("npm install -g command-code"),
+    ).toBeTruthy();
+    expect(
+      card(q, "Antigravity").queryByRole("button", { name: "Add account" }),
+    ).toBeNull();
+
+    rows[2] = {
+      id: "opencode",
+      found: "managed",
+      path: "/data/runtimes/opencode/2.4.5/opencode",
+      version: "2.4.5",
+      tooOld: false,
+      signIn: "signed-in",
+      adapter: "ready",
+      accounts: [
+        {
+          id: "default",
+          label: "OpenCode",
+          email: null,
+          createdAt: 1,
+          signIn: "signed-in",
+          ready: true,
+          refused: false,
+        },
+      ],
+    };
+    const q2 = cards(customClient, { onChoose: () => {} });
+    await settle();
+    const oc = card(q2, "OpenCode");
+    expect(oc.queryByRole("button", { name: "Add account" })).toBeNull();
+    expect(oc.queryByRole("button", { name: "Sign out" })).toBeNull();
   });
 
   test("Codex is a full card (DF-36): signed out it offers Sign in; signed in, Use for my bots chooses Codex (OB-89)", async () => {
@@ -533,6 +625,55 @@ describe("each card has exactly one state and at most one button", () => {
     expect(cChosen.queryByRole("button")).toBeNull();
   });
 
+  test("auto-picks a newly installed opencode runtime when no brain is chosen yet", async () => {
+    let ocRow: HarnessView = {
+      id: "opencode",
+      found: "none",
+      tooOld: false,
+      signIn: "unknown",
+      adapter: "ready",
+    };
+    const picked: HarnessBrain[] = [];
+    const customClient = {
+      store: createStore(),
+      request: async (method: string) => {
+        if (method === "runtime.scan") return { harnesses: [ocRow] };
+        if (method === "runtime.install") {
+          ocRow = {
+            id: "opencode",
+            found: "managed",
+            path: "/data/runtimes/opencode/2.4.5/opencode",
+            version: "2.4.5",
+            tooOld: false,
+            signIn: "signed-in",
+            adapter: "ready",
+          };
+          return { ok: true };
+        }
+        if (method === "runtime.list") {
+          return {
+            runtimes: [
+              { id: "opencode", status: "managed", version: "2.4.5", bots: [] },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+    } as unknown as BrainClient;
+    const q = cards(customClient, { onChoose: (b) => picked.push(b) });
+    await settle();
+    await click(card(q, "OpenCode").getByRole("button", { name: "Install" }));
+    await rtl.waitFor(
+      () =>
+        expect(picked).toContainEqual({
+          kind: "harness",
+          runtimeId: "opencode",
+          accountId: "default",
+        }),
+      { timeout: 2500 },
+    );
+  });
+
   test("a refused account says it can't be used, offers only Sign out, and is never marked chosen", async () => {
     const h = hub({ signIn: "refused", account: "work@corp.example" });
     const q = cards(h.client as unknown as BrainClient, {
@@ -724,9 +865,8 @@ describe("step 2: Connect a brain", () => {
     );
     await h.login({ state: "signed-in", account: "owner@example.com" });
     await settle();
-    expect(continueDisabled(q)).toBe(true);
-    await click(q.getByRole("button", { name: "Use for my bots" }));
     expect(continueDisabled(q)).toBe(false);
+    expect(card(q, "Claude Code").getByText("✓ Your bots' brain")).toBeTruthy();
     await click(q.getByRole("button", { name: "Continue" }));
 
     expect(

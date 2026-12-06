@@ -109,6 +109,7 @@ import type {
   Ed25519PublicKey,
   ErrorInfo,
   HubSettings,
+  HubUpdateStatus,
   Inbound,
   KeyFingerprint,
   Lesson,
@@ -319,6 +320,8 @@ export interface ScriptsConfig {
 export interface FakeHubOptions {
   /** DF-65: defaults match a fresh Hub; feature suites opt in explicitly. */
   hubSettings?: HubSettings;
+  /** Optional initial update status for Hub software update tests. */
+  hubUpdate?: HubUpdateStatus;
   /** 0 (the default) picks a random free port. Always binds 127.0.0.1. */
   port?: number;
   clientToken?: string;
@@ -789,6 +792,7 @@ export class FakeHub {
   private readonly server: Bun.Server<WsData>;
   private readonly bots: Bot[];
   private readonly hubSettings: HubSettings;
+  private hubUpdate: HubUpdateStatus;
   private readonly devices: Device[];
   private readonly registry: RegistryEntryView[];
   /** Mutable, so `routine.update` is visible to the next `routine.list`. */
@@ -864,11 +868,31 @@ export class FakeHub {
       options.hubSettings ?? {
         features: {
           sharing: false,
-          routines: false,
-          projects: false,
-          devices: false,
+          routines: true,
+          projects: true,
+          devices: true,
         },
         runtimeSandbox: true,
+      },
+    );
+    this.hubUpdate = structuredClone(
+      options.hubUpdate ?? {
+        state: "idle",
+        mode: "docker-compose",
+        channel: "release",
+        canApply: true,
+        currentVersion: "0.1.0",
+        currentCommit: "1ff44ce",
+        latestVersion: "0.1.0",
+        latestCommit: "1ff44ce",
+        releaseNotes: null,
+        releaseUrl: null,
+        publishedAt: null,
+        checkedAt: null,
+        dismissedVersion: null,
+        error: null,
+        progressMessage: null,
+        requestId: null,
       },
     );
     this.hubPrivateKey = hubKey.keys.privateKey;
@@ -2144,6 +2168,66 @@ export class FakeHub {
           intervalMs: 60_000,
           downtime: null,
         });
+        return;
+      }
+      case "hub.update.status": {
+        this.respond(
+          conn,
+          ClientToHub,
+          msg.method,
+          msg.id,
+          structuredClone(this.hubUpdate),
+        );
+        return;
+      }
+      case "hub.update.check": {
+        this.hubUpdate = {
+          ...this.hubUpdate,
+          checkedAt: this.now(),
+        };
+        const status = structuredClone(this.hubUpdate);
+        this.emit({ type: "hub.update.changed", data: { status } });
+        this.respond(conn, ClientToHub, msg.method, msg.id, status);
+        return;
+      }
+      case "hub.update.apply": {
+        if (this.vaultStepUp) {
+          this.refuse(conn, msg.id, reauthRequired());
+          return;
+        }
+        if (!this.hubUpdate.canApply) {
+          this.refuse(
+            conn,
+            msg.id,
+            new RpcError(ErrorCode.Conflict, "updates cannot be applied here"),
+          );
+          return;
+        }
+        this.hubUpdate = {
+          ...this.hubUpdate,
+          state: "applying",
+          error: null,
+          progressMessage: "Applying update...",
+          requestId: "fake-update-req",
+        };
+        const status = structuredClone(this.hubUpdate);
+        this.emit({ type: "hub.update.changed", data: { status } });
+        this.respond(conn, ClientToHub, msg.method, msg.id, status);
+        return;
+      }
+      case "hub.update.dismiss": {
+        const version =
+          msg.params.version ??
+          this.hubUpdate.latestVersion ??
+          this.hubUpdate.latestCommit ??
+          null;
+        this.hubUpdate = {
+          ...this.hubUpdate,
+          dismissedVersion: version,
+        };
+        const status = structuredClone(this.hubUpdate);
+        this.emit({ type: "hub.update.changed", data: { status } });
+        this.respond(conn, ClientToHub, msg.method, msg.id, status);
         return;
       }
       case "lesson.list": {

@@ -485,7 +485,7 @@ export function BrainsPanel({
       ) : (
         <>
           {brains.harnesses === undefined && !brains.recovery.failed ? (
-            <p role="status">Checking harnesses…</p>
+            <p role="status">Checking AI brains…</p>
           ) : null}
           {ordered.length === 0 &&
           brains.harnesses !== undefined &&

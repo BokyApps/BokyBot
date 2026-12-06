@@ -8,6 +8,7 @@
  * URL. Nothing from the key or the reply is logged; an error names the status only (§4).
  */
 import type { UsageWindow } from "@bokybot/protocol";
+import { bwrapProcArgs, bwrapProcMode } from "./acp.ts";
 
 export const OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 /** A key goes into a header: no spaces, no control characters, a sane length. */
@@ -56,7 +57,8 @@ export function goKeyReadArgs(bwrap: string, bun: string, home: string) {
     ...["--ro-bind-try", "/lib", "/lib"],
     ...["--ro-bind-try", "/lib64", "/lib64"],
     ...["--ro-bind", bun, bun],
-    ...["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"],
+    ...bwrapProcArgs(bwrapProcMode(bwrap)),
+    ...["--dev", "/dev", "--tmpfs", "/tmp"],
     // Writable, as for OpenCode itself: SQLite's reader may need the WAL index.
     ...["--bind", home, MOUNT],
     ...[

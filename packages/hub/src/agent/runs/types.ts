@@ -638,6 +638,12 @@ export interface CardRunSpec {
   /** The bot the run wears: the owner's Project Mode bot, archived and never listed. */
   bot: Bot;
   /**
+   * The actual worker or lead bot driving this card/lead run, when running in bot mode.
+   * When its brain is a managed harness (`harnessOf(workerBot)`), the loop executes the run
+   * through that runtime harness using strictly the Hub MCP tools in `tools`.
+   */
+  workerBot?: Bot;
+  /**
    * The card's tier's model, resolved for the owner (P-12). Null when the tier has no
    * model: the run fails with `no_model` rather than talking to the placeholder bot's.
    */
@@ -768,6 +774,8 @@ export interface Delegation {
   /** The parent's taint when it wrote the task (INV-10). */
   taint: readonly TrustSource[];
   unattended: boolean;
+  /** True when descended from a served proxy (automated) run. */
+  servedProxy?: boolean;
   /** Model turns all of the parent's helpers share (H-40 review M1). */
   turns: { used: number };
   /** The parent run's session spend and its children's, so all share one budget (H-41 review 1). */
@@ -783,6 +791,7 @@ export interface QueuedHandoff {
   depth: number;
   allowedDevices: Bot["allowedDevices"];
   unattended: boolean;
+  servedProxy?: boolean;
   remainingTurns: number;
 }
 

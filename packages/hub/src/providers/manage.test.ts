@@ -1719,7 +1719,12 @@ describe("DF-29 provider model filters", () => {
       const first = await h.call(h.alice.user.id, "provider.test", {
         providerId: provider.id,
       });
-      expect(first.modelFilter).toEqual({ mode: "only", ids: [] });
+      expect(first.modelFilter).toEqual({
+        mode: "only",
+        ids: Array.from({ length: 31 }, (_, i) => `m${i}`)
+          .sort()
+          .slice(0, 10),
+      });
       await h.call(h.alice.user.id, "provider.update", {
         providerId: provider.id,
         modelFilter: { mode: "only", ids: ["m3"] },
@@ -1767,7 +1772,23 @@ describe("DF-29 provider model filters", () => {
         provider.id,
         Array.from({ length: 31 }, (_, i) => `m${i}`),
       );
-      expect(new Set(filter.ids)).toEqual(new Set(["m1", "default", "image"]));
+      expect(new Set(filter.ids)).toEqual(
+        new Set([
+          "m1",
+          "default",
+          "image",
+          "m0",
+          "m2",
+          "m3",
+          "m4",
+          "m5",
+          "m6",
+          "m7",
+          "m8",
+          "m9",
+          "m10",
+        ]),
+      );
       await h.call(h.alice.user.id, "provider.test", {
         providerId: provider.id,
       });

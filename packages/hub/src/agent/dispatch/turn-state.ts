@@ -33,6 +33,11 @@ export interface TurnProvenance {
    * hand-off, order, mail, card or served run). Absent means false.
    */
   readonly personTyped?: boolean;
+  /**
+   * True strictly when the turn originated from DA-05's OpenAI-compatible served endpoint
+   * (`SendParams.automated`). Absent means false.
+   */
+  readonly servedProxy?: boolean;
 }
 
 /** How the policy (or a refusal before it) settled one call, for the run's tally. */

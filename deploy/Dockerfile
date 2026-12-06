@@ -70,10 +70,14 @@ WORKDIR /app
 # exposed, and `BOKY_TLS_TERMINATED_UPSTREAM` is that acknowledgement (see config.ts). A
 # deployment sets both, deliberately. Nothing here does, so this image on its own is reachable
 # only from inside its own container until someone says otherwise.
+ARG BOKY_VERSION=dev
+ARG BOKY_COMMIT=
 ENV BOKY_UI_DIR=/app/ui \
     BOKY_NODE_DIR=/app/node \
     BOKY_DATA_DIR=/data \
-    BOKY_PORT=8080
+    BOKY_PORT=8080 \
+    BOKY_VERSION=${BOKY_VERSION} \
+    BOKY_COMMIT=${BOKY_COMMIT}
 
 COPY --from=build /app/hub.js /app/hub.js
 COPY --from=build /app/boky-mcp.js /app/boky-mcp.js
@@ -100,8 +104,12 @@ COPY --from=build /app/packages/hub/src/memory/wiki/platform /app/platform
 #
 # `bubblewrap` and `socat`: the Claude Code runtime (DF-35) starts its sandbox with
 # `failIfUnavailable`, and on Linux that sandbox needs both, so without them it never answers.
+# `bash`, `git`, `curl`, `jq`: Antigravity (`run_command`), Claude Code (`Bash`), Codex, and
+# SysAdmin bots expect `bash` and standard CLI utilities in `$PATH`.
 RUN apk upgrade --no-cache \
- && apk add --no-cache nodejs npm bubblewrap socat \
+ && apk add --no-cache nodejs npm bubblewrap socat bash git curl jq \
+ && npm install -g --ignore-scripts command-code@1.95.0 \
+ && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data
 USER bun
 

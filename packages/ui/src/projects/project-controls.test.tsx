@@ -341,7 +341,7 @@ describe("export", () => {
     const { calls, q, press } = setup();
     const exportBox = q
       .getByRole("button", { name: "Export code" })
-      .closest("div.rounded-card") as HTMLElement;
+      .closest("details.rounded-card") as HTMLElement;
     expect(exportBox.textContent).toContain(
       "Card folders are untrusted — don't copy or open one.",
     );

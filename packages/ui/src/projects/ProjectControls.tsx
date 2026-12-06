@@ -85,6 +85,8 @@ export interface ProjectControlsProps {
    * cannot approve a destructive call.
    */
   auth?: { api: AuthApi; totp: boolean } | undefined;
+  /** Render the slim inline bar, only Needs you, only secondary settings, or everything (default). */
+  section?: "bar" | "needsYou" | "advanced" | "all" | undefined;
 }
 
 const STILL_SENDING = "Still sending the last control. Try again.";
@@ -99,6 +101,12 @@ const secondary =
   "min-h-11 rounded-card border border-border px-3 py-2 text-sm text-fg disabled:opacity-60";
 const danger =
   "min-h-11 rounded-card bg-danger px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-60";
+const barPrimary =
+  "min-h-8 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-60";
+const barSecondary =
+  "min-h-8 rounded-card border border-border px-2.5 py-1 text-xs text-fg disabled:opacity-60";
+const barDanger =
+  "min-h-8 rounded-card bg-danger px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-60";
 const box =
   "flex min-w-0 flex-col gap-3 rounded-card border border-border bg-surface p-3 text-sm";
 const select =
@@ -128,6 +136,7 @@ export function ProjectControls({
   secretRequests,
   actions,
   auth,
+  section = "all",
 }: ProjectControlsProps) {
   const inFlight = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -204,120 +213,171 @@ export function ProjectControls({
       ),
     );
 
+  const isBar = section === "bar";
+  const isNeedsYou = section === "needsYou";
+  const btnPrimary = isBar ? barPrimary : primary;
+  const btnSecondary = isBar ? barSecondary : secondary;
+  const btnDanger = isBar ? barDanger : danger;
+  const showBar = section === "all" || section === "bar";
+  const showNeedsYou = section === "all" || section === "needsYou";
+  const showAdvanced = section === "all" || section === "advanced";
+
+  const stopConfirm = stopping ? (
+    <div
+      role="alertdialog"
+      aria-label="Stop the project?"
+      className="flex flex-col gap-2 rounded-card border border-danger bg-bg p-3 text-sm"
+    >
+      <p>
+        Stop the project? Every run in it is cancelled and nothing starts after.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          className={danger}
+          disabled={busy}
+          onClick={() => {
+            if (inFlight.current) {
+              setError({ at: "run", message: STILL_SENDING });
+              return;
+            }
+            void run("run", () =>
+              done(actions.projectStop({ projectId })),
+            ).then((sent) => {
+              if (sent) setStopping(false);
+            });
+          }}
+        >
+          Yes, stop everything
+        </button>
+        <button
+          type="button"
+          className={secondary}
+          onClick={() => {
+            setStopping(false);
+            setError((e) => (e?.at === "run" ? undefined : e));
+          }}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  ) : null;
+
+  const lifecycleButtons =
+    live && status !== "planning" ? (
+      <div className="flex flex-wrap items-center gap-2">
+        {status === "awaiting_approval" ? (
+          <button
+            type="button"
+            className={btnPrimary}
+            disabled={busy}
+            onClick={() =>
+              run("run", () => done(actions.projectApprovePlan({ projectId })))
+            }
+          >
+            Approve plan
+          </button>
+        ) : null}
+        {status === "running" ? (
+          <button
+            type="button"
+            className={btnSecondary}
+            disabled={busy}
+            onClick={() =>
+              run("run", () => done(actions.projectPause({ projectId })))
+            }
+          >
+            Pause
+          </button>
+        ) : null}
+        {status === "paused" ? (
+          <button
+            type="button"
+            className={btnSecondary}
+            disabled={busy}
+            onClick={() =>
+              run("run", () => done(actions.projectResume({ projectId })))
+            }
+          >
+            Resume
+          </button>
+        ) : null}
+        {status === "running" || status === "paused" ? (
+          <button
+            type="button"
+            className={btnDanger}
+            disabled={busy || stopping}
+            onClick={() => setStopping(true)}
+          >
+            Stop
+          </button>
+        ) : null}
+      </div>
+    ) : null;
+
+  const needsYouSection =
+    live && waiting.length > 0 ? (
+      <div className={box}>
+        <h3 className="font-medium">Needs you</h3>
+        <ul className="flex flex-col gap-3">
+          {waiting.map((card) => (
+            <li key={card.id} className="flex min-w-0 flex-col gap-2">
+              <p className={`font-medium ${wraps}`} dir="auto">
+                {card.title}
+              </p>
+              <NeedsYouControl
+                card={card}
+                approval={
+                  card.needsYou.kind === "approval"
+                    ? approvals[card.needsYou.approvalId]
+                    : undefined
+                }
+                request={
+                  card.needsYou.kind === "secret"
+                    ? secretRequests[card.needsYou.requestId]
+                    : undefined
+                }
+                busy={busy}
+                error={error?.at === card.id ? error.message : undefined}
+                run={run}
+                actions={actions}
+                auth={auth}
+              />
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+
+  if (isBar) {
+    if (!lifecycleButtons && !stopConfirm && error?.at !== "run") return null;
+    return (
+      <div className="flex min-w-0 flex-col items-end gap-2">
+        {lifecycleButtons}
+        {stopConfirm}
+        {alert("run")}
+      </div>
+    );
+  }
+  if (isNeedsYou) return needsYouSection;
+
   return (
     <section
-      aria-label="Project controls"
+      aria-label={
+        section === "advanced"
+          ? "Project advanced controls"
+          : "Project controls"
+      }
       className="flex min-w-0 flex-col gap-3"
     >
       {/* No control matches `planning`, so the box would show only its heading; hide it until
           the plan is written and there is something to steer (U-41 review). */}
-      {live && status !== "planning" ? (
+      {showBar && lifecycleButtons ? (
         <div className={box}>
           <h3 className="font-medium">Controls</h3>
-          <div className="flex flex-wrap gap-2">
-            {/* Only this button approves the plan: nothing in a card, a README or a model's
-                answer can (H-74). */}
-            {status === "awaiting_approval" ? (
-              <button
-                type="button"
-                className={primary}
-                disabled={busy}
-                onClick={() =>
-                  run("run", () =>
-                    done(actions.projectApprovePlan({ projectId })),
-                  )
-                }
-              >
-                Approve plan
-              </button>
-            ) : null}
-            {status === "running" ? (
-              <button
-                type="button"
-                className={secondary}
-                disabled={busy}
-                onClick={() =>
-                  run("run", () => done(actions.projectPause({ projectId })))
-                }
-              >
-                Pause
-              </button>
-            ) : null}
-            {status === "paused" ? (
-              <button
-                type="button"
-                className={secondary}
-                disabled={busy}
-                onClick={() =>
-                  run("run", () => done(actions.projectResume({ projectId })))
-                }
-              >
-                Resume
-              </button>
-            ) : null}
-            {status === "running" || status === "paused" ? (
-              <button
-                type="button"
-                className={danger}
-                disabled={busy || stopping}
-                onClick={() => setStopping(true)}
-              >
-                Stop
-              </button>
-            ) : null}
-          </div>
-          {/* Stop is the one control that asks first: it cancels every run at once (H-76). */}
-          {stopping ? (
-            <div
-              role="alertdialog"
-              aria-label="Stop the project?"
-              className="flex flex-col gap-2 rounded-card border border-danger bg-bg p-3"
-            >
-              <p>
-                Stop the project? Every run in it is cancelled and nothing
-                starts after.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  className={danger}
-                  disabled={busy}
-                  onClick={() => {
-                    // Tell a busy slot apart from a failed stop: `run` returns false for
-                    // both, and a throw already set CONTROL_FAILED, so naming the busy case
-                    // here (before `run`) keeps a real failure's sentence (U-41 review).
-                    if (inFlight.current) {
-                      setError({ at: "run", message: STILL_SENDING });
-                      return;
-                    }
-                    // Close only when the stop actually went out; a failure keeps the
-                    // dialog open with its own message so the owner can retry.
-                    void run("run", () =>
-                      done(actions.projectStop({ projectId })),
-                    ).then((sent) => {
-                      if (sent) setStopping(false);
-                    });
-                  }}
-                >
-                  Yes, stop everything
-                </button>
-                <button
-                  type="button"
-                  className={secondary}
-                  onClick={() => {
-                    // Cancel closes the dialog; the failed or busy Stop's message under
-                    // Controls belongs to it, so clear it rather than leave it orphaned
-                    // (U-41 review). A different control's error is not this dialog's to
-                    // clear, so it stays.
-                    setStopping(false);
-                    setError((e) => (e?.at === "run" ? undefined : e));
-                  }}
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          ) : null}
+          {lifecycleButtons}
+          {stopConfirm}
           {alert("run")}
         </div>
       ) : null}
@@ -325,81 +385,59 @@ export function ProjectControls({
       {/* A stopped or complete project's left-over `needsYou` card is stale: the Hub refuses
           its answer with the generic failure, so hide it rather than offer a dead control
           (U-41 review). */}
-      {live && waiting.length > 0 ? (
-        <div className={box}>
-          <h3 className="font-medium">Needs you</h3>
-          <ul className="flex flex-col gap-3">
-            {waiting.map((card) => (
-              <li key={card.id} className="flex min-w-0 flex-col gap-2">
-                <p className={`font-medium ${wraps}`} dir="auto">
-                  {card.title}
-                </p>
-                <NeedsYouControl
-                  card={card}
-                  approval={
-                    card.needsYou.kind === "approval"
-                      ? approvals[card.needsYou.approvalId]
-                      : undefined
-                  }
-                  request={
-                    card.needsYou.kind === "secret"
-                      ? secretRequests[card.needsYou.requestId]
-                      : undefined
-                  }
-                  busy={busy}
-                  error={error?.at === card.id ? error.message : undefined}
-                  run={run}
-                  actions={actions}
-                  auth={auth}
-                />
-              </li>
-            ))}
-          </ul>
-        </div>
+      {showNeedsYou ? needsYouSection : null}
+
+      {/* Export is the only way the code leaves; keep it under an Advanced disclosure for simplicity. */}
+      {showAdvanced &&
+      (section === "all" || project.workspace.kind !== "board") ? (
+        <details className={box}>
+          <summary className="cursor-pointer font-medium">
+            Advanced: Export the code
+          </summary>
+          <div className="mt-2 flex flex-col gap-2">
+            <p className={`text-muted ${wraps}`}>{CARD_FOLDERS_UNTRUSTED}</p>
+            <div>
+              <button
+                type="button"
+                className={primary}
+                // Until the plan is written, main holds only H-72's empty first commit: nothing to
+                // export. It stays empty while the plan waits for approval, so disable it then too
+                // (U-41 review).
+                disabled={
+                  busy ||
+                  status === "planning" ||
+                  status === "awaiting_approval"
+                }
+                onClick={() =>
+                  run("export", async () => {
+                    // Clear the previous notice first: a failed re-export must not leave the old
+                    // path and SHA beside the failure alert (U-41 review).
+                    setExported(undefined);
+                    const result = await actions.projectExport({ projectId });
+                    setExported(result);
+                    return undefined;
+                  })
+                }
+              >
+                Export code
+              </button>
+            </div>
+            {exported ? (
+              <p role="status" className={wraps}>
+                Exported <code>main</code> at{" "}
+                <code>{exported.sha.slice(0, 12)}</code> to{" "}
+                <code className="break-all">
+                  {projectFolder(projectId)}/{exported.path}
+                </code>
+                . Copy that file out and <code>git clone</code> it.
+              </p>
+            ) : null}
+            {alert("export")}
+          </div>
+        </details>
       ) : null}
 
-      {/* Export is the only way the code leaves; the warning sits with the button (H-72). */}
-      <div className={box}>
-        <h3 className="font-medium">Export the code</h3>
-        <p className={`text-muted ${wraps}`}>{CARD_FOLDERS_UNTRUSTED}</p>
-        <div>
-          <button
-            type="button"
-            className={primary}
-            // Until the plan is written, main holds only H-72's empty first commit: nothing to
-            // export. It stays empty while the plan waits for approval, so disable it then too
-            // (U-41 review).
-            disabled={
-              busy || status === "planning" || status === "awaiting_approval"
-            }
-            onClick={() =>
-              run("export", async () => {
-                // Clear the previous notice first: a failed re-export must not leave the old
-                // path and SHA beside the failure alert (U-41 review).
-                setExported(undefined);
-                const result = await actions.projectExport({ projectId });
-                setExported(result);
-                return undefined;
-              })
-            }
-          >
-            Export code
-          </button>
-        </div>
-        {exported ? (
-          <p role="status" className={wraps}>
-            Exported <code>main</code> at{" "}
-            <code>{exported.sha.slice(0, 12)}</code> to{" "}
-            <code className="break-all">
-              {projectFolder(projectId)}/{exported.path}
-            </code>
-            . Copy that file out and <code>git clone</code> it.
-          </p>
-        ) : null}
-        {alert("export")}
-      </div>
-
-      {live ? (
+      {showAdvanced && live ? (
         <>
           {/* Off by default; reaching it pauses the project (H-76). Empty means no cap. */}
           <form

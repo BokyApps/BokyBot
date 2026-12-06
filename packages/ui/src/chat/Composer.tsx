@@ -624,7 +624,7 @@ export function Composer({
         <button
           type="submit"
           disabled={!canSend}
-          title={steering ? `Send to steer ${steerTo ?? "the bot"}` : undefined}
+          title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
           className="min-h-11 shrink-0 rounded-card bg-accent px-4 text-sm font-medium text-accent-fg disabled:opacity-40"
         >
           {sending
@@ -632,7 +632,7 @@ export function Composer({
               ? "Uploading…"
               : "Sending…"
             : steering
-              ? "Steer"
+              ? "Send now"
               : "Send"}
         </button>
       </div>

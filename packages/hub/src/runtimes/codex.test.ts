@@ -2059,15 +2059,23 @@ describe("HA-01: the bot's approvals pick Codex's own", () => {
     expect(fake.effects).toEqual([]);
   });
 
-  test("on the host (no OS sandbox) Codex still asks the Hub about every command, so its sandbox check holds; the ask carries no `person`, so Auto and Yolo run it unasked", async () => {
+  test("on the host (danger-full-access) Auto uses on-request+auto_review and Yolo uses never, while Cautious still uses Hub approvals", async () => {
     const cwd = await folder();
+    const outside = await folder();
     const asked: RuntimeApproval[] = [];
-    for (const approvals of ["auto", "yolo"] as const) {
+    for (const [approvals, expectedPolicy] of [
+      ["auto", "on-request"],
+      ["yolo", "never"],
+    ] as const) {
       const fake = fakeCodex({
         turns: [
           [
             {
-              native: { id: "k", command: "cp /home/u/.ssh/id_ed25519 /srv/x" },
+              native: {
+                id: "w",
+                command: "echo hi > out.txt",
+                writes: join(outside, "out.txt"),
+              },
             },
           ],
         ],
@@ -2077,20 +2085,22 @@ describe("HA-01: the bot's approvals pick Codex's own", () => {
           spec(cwd, { approvals: () => approvals, hostAccess: true }, asked),
         ),
       );
-      expect(threadParams(fake).approvalPolicy).toBeUndefined();
+      expect(threadParams(fake).approvalPolicy).toBe(expectedPolicy);
       expect(threadParams(fake).sandbox).toBe("danger-full-access");
     }
+    expect(asked).toEqual([]);
+
+    const cautiousFake = fakeCodex({
+      turns: [[{ native: { id: "k", command: "uname -a" } }]],
+    });
+    await collect(
+      await setup(cautiousFake).openSession(
+        spec(cwd, { approvals: () => "hub", hostAccess: true }, asked),
+      ),
+    );
+    expect(threadParams(cautiousFake).approvalPolicy).toBeUndefined();
     expect(asked).toEqual([
-      {
-        tool: "shell",
-        args: { command: "cp /home/u/.ssh/id_ed25519 /srv/x", cwd },
-        risk: "exec",
-      },
-      {
-        tool: "shell",
-        args: { command: "cp /home/u/.ssh/id_ed25519 /srv/x", cwd },
-        risk: "exec",
-      },
+      { tool: "shell", args: { command: "uname -a", cwd }, risk: "exec" },
     ]);
   });
 

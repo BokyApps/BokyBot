@@ -504,3 +504,27 @@ test("OB-89: a starter with no brain is refused and nothing is made; a harness t
   expect(saved.bots[0]?.brain).toEqual(harness);
   expect(h.storage.runtimeSettings.enabled("codex")).toBe(true);
 });
+
+test("SysAdmin starter preset gets host access and full_access safety preset with step-up and SB-07 audit", async () => {
+  const h = setup();
+  let steppedUp = 0;
+  const saved = ClientToHub["bot.starters.create"].result.parse(
+    await h.call([{ preset: "boss" }, { preset: "sysadmin" }], h.owner.id, {
+      stepUp: () => {
+        steppedUp++;
+      },
+    }),
+  );
+  expect(steppedUp).toBe(1);
+  const boss = saved.bots.find((b) => b.name === "Boss");
+  const sysadmin = saved.bots.find((b) => b.name === "SysAdmin");
+  expect(boss?.sandbox).toEqual({ mode: "sandboxed" });
+  expect(sysadmin?.sandbox).toEqual({ mode: "host" });
+  expect(sysadmin?.safetyPreset).toBe("full_access");
+  expect(sysadmin?.allowedDevices).toBe("all");
+  const audits = h.storage.audit.list(h.owner.id, {
+    kind: "bot.sandbox_changed",
+  });
+  expect(audits).toHaveLength(1);
+  expect(audits[0]?.botId).toBe(sysadmin?.id);
+});

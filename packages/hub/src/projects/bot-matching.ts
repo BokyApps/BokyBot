@@ -1,10 +1,15 @@
-import type { Bot, Card, ModelRef, Project } from "@bokybot/protocol";
+import type { Bot, Card, ModelRef, Project, RunId } from "@bokybot/protocol";
+import { harnessOf } from "../agent/harness/helpers.ts";
 import type { ResolvedModel } from "../agent/loop.ts";
 import type { ModelLimits } from "./fallback.ts";
 
 export type ResolveBotModel = (ref: ModelRef) => ResolvedModel | null;
 
 export type ResolveOwnerBot = (bot: Bot) => ResolvedModel | null;
+
+export type BotBrainIdentity =
+  | { kind: "api"; ref: ModelRef }
+  | { kind: "harness"; runtimeId: string; model: string };
 
 export function resolveApiBot(
   bot: Bot,
@@ -31,7 +36,92 @@ export function resolveApiBot(
   };
 }
 
-type Candidate = NonNullable<ReturnType<typeof resolveApiBot>>;
+export function resolveProjectBot(
+  bot: Bot,
+  resolve: ResolveBotModel,
+  resolveOwnerBot?: ResolveOwnerBot,
+  resolveHarnessBot?: ResolveOwnerBot,
+):
+  | {
+      brainKind: "api";
+      bot: Bot;
+      model: ResolvedModel;
+      ref: ModelRef;
+      identity: BotBrainIdentity;
+    }
+  | {
+      brainKind: "harness";
+      bot: Bot;
+      model: ResolvedModel;
+      ref: null;
+      identity: BotBrainIdentity;
+    }
+  | null {
+  if (bot.archivedAt !== undefined) return null;
+  const api = resolveApiBot(bot, resolve, resolveOwnerBot);
+  if (api) {
+    return {
+      brainKind: "api",
+      bot: api.bot,
+      model: api.model,
+      ref: api.ref,
+      identity: { kind: "api", ref: api.ref },
+    };
+  }
+  const harness = harnessOf(bot);
+  if (!harness || !resolveHarnessBot) return null;
+  const model = resolveHarnessBot(bot);
+  if (!model) return null;
+  return {
+    brainKind: "harness",
+    bot,
+    model,
+    ref: null,
+    identity: {
+      kind: "harness",
+      runtimeId: harness.runtimeId,
+      model: harness.model ?? "",
+    },
+  };
+}
+
+export function cardAuthorIdentity(input: {
+  card: Pick<Card, "runId" | "assignee" | "authorBotId">;
+  bots: readonly Bot[];
+  userId: Bot["userId"];
+  runModel?: ((runId: RunId) => ModelRef | undefined) | undefined;
+}): BotBrainIdentity | undefined {
+  const ref =
+    (input.card.runId && input.runModel?.(input.card.runId)) ??
+    input.card.assignee;
+  if (ref) return { kind: "api", ref };
+  if (input.card.authorBotId) {
+    const authorBot = input.bots.find(
+      (b) => b.id === input.card.authorBotId && b.userId === input.userId,
+    );
+    const harness = authorBot && harnessOf(authorBot);
+    if (harness) {
+      return {
+        kind: "harness",
+        runtimeId: harness.runtimeId,
+        model: harness.model ?? "",
+      };
+    }
+    const apiRef =
+      authorBot?.brain?.kind === "api" &&
+      authorBot.brain.providerId &&
+      authorBot.brain.model
+        ? {
+            providerId: authorBot.brain.providerId,
+            model: authorBot.brain.model,
+          }
+        : authorBot?.model;
+    if (apiRef) return { kind: "api", ref: apiRef };
+  }
+  return undefined;
+}
+
+type Candidate = NonNullable<ReturnType<typeof resolveProjectBot>>;
 type MatchCard = Pick<
   Card,
   | "id"
@@ -52,6 +142,7 @@ export interface MatchOptions {
   activeCards?: ReadonlySet<Card["id"]>;
   resolve: ResolveBotModel;
   resolveOwnerBot?: ResolveOwnerBot | undefined;
+  resolveHarnessBot?: ResolveOwnerBot | undefined;
   limits?: ModelLimits;
 }
 
@@ -59,11 +150,23 @@ const words = (value: string) =>
   new Set(value.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
 const sameModel = (a: ModelRef, b: ModelRef) =>
   a.providerId === b.providerId && a.model === b.model;
+const sameIdentity = (a: BotBrainIdentity, b: BotBrainIdentity): boolean => {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "api" && b.kind === "api") return sameModel(a.ref, b.ref);
+  if (a.kind === "harness" && b.kind === "harness")
+    return a.runtimeId === b.runtimeId && a.model === b.model;
+  return false;
+};
 
-function rank(options: MatchOptions, author?: ModelRef) {
+function rank(options: MatchOptions, author?: ModelRef | BotBrainIdentity) {
   const { project, card, board, bots, resolve, limits } = options;
   const roster = project.botTeam?.workerBotIds ?? [];
   const pin = author ? undefined : card.pinnedBotId;
+  const authorIdentity: BotBrainIdentity | undefined = author
+    ? "kind" in author
+      ? author
+      : { kind: "api", ref: author }
+    : undefined;
   const candidates = bots.flatMap((bot) => {
     if (
       bot.userId !== project.userId ||
@@ -73,20 +176,29 @@ function rank(options: MatchOptions, author?: ModelRef) {
         !bot.allowedDevices.includes(project.workspace.deviceId)) ||
       (roster.length && !roster.includes(bot.id)) ||
       (pin && pin !== bot.id) ||
-      (!author &&
+      (!authorIdentity &&
         project.botTeam?.autoMatch === false &&
         !pin &&
         card.assigneeBotId !== bot.id)
     )
       return [];
-    const candidate = resolveApiBot(bot, resolve, options.resolveOwnerBot);
-    if (!candidate || (author && sameModel(author, candidate.ref))) return [];
+    const candidate = resolveProjectBot(
+      bot,
+      resolve,
+      options.resolveOwnerBot,
+      options.resolveHarnessBot,
+    );
+    if (
+      !candidate ||
+      (authorIdentity && sameIdentity(authorIdentity, candidate.identity))
+    )
+      return [];
     return [candidate];
   });
   const task = words(`${card.title} ${card.description}`);
   const eligible = candidates.filter(
     ({ bot, ref }) =>
-      !limits?.isLimited(ref) &&
+      (!ref || !limits?.isLimited(ref)) &&
       !board.some(
         (other) =>
           other.id !== card.id &&
@@ -105,7 +217,7 @@ function rank(options: MatchOptions, author?: ModelRef) {
           bot.specialties?.includes(tag),
         ).length;
         const role =
-          bot.projectRole === (author ? "reviewer" : "worker") ? 8 : 0;
+          bot.projectRole === (authorIdentity ? "reviewer" : "worker") ? 8 : 0;
         const preferred =
           card.preferredBotId === bot.id || card.assigneeBotId === bot.id
             ? 6
@@ -148,11 +260,14 @@ export function matchBot(options: MatchOptions) {
       } as const)
     : ({
         kind: "unconfigured",
-        reason: "No eligible API bot is configured for this card",
+        reason: "No eligible bot is configured for this card",
       } as const);
 }
 
-export function pickReviewerBot(options: MatchOptions, author: ModelRef) {
+export function pickReviewerBot(
+  options: MatchOptions,
+  author: ModelRef | BotBrainIdentity,
+) {
   const { configured, eligible } = rank(options, author);
   const best: (Candidate & { reason: string }) | undefined = eligible[0];
   if (best) return { kind: "matched", ...best } as const;
@@ -167,10 +282,12 @@ export function pickReviewerBot(options: MatchOptions, author: ModelRef) {
 
 /** Workers may fail over only to their configured API backup. Reviewers use one model. */
 export function workerModel(
-  candidate: Candidate,
+  candidate: Candidate | NonNullable<ReturnType<typeof resolveApiBot>>,
   resolve: ResolveBotModel,
   limits?: ModelLimits,
 ): ResolvedModel {
+  if (!candidate.ref) return candidate.model;
+  const candidateRef = candidate.ref;
   const track = (model: ResolvedModel, ref: ModelRef): ResolvedModel => {
     const { fallbacks: _fallbacks, ...base } = model;
     return {
@@ -187,7 +304,7 @@ export function workerModel(
       },
     };
   };
-  const primary = track(candidate.model, candidate.ref);
+  const primary = track(candidate.model, candidateRef);
   const backup = candidate.bot.backupBrain;
   if (backup?.kind !== "api" || !backup.providerId || !backup.model)
     return primary;

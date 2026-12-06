@@ -36,6 +36,7 @@
 #                        plain re-run updates from releases too
 #   --from-checkout      build from this checkout once more, even though releases are installed
 #   --auto-update on|off check for a newer signed release once a day (a systemd timer)
+#   --ui-updates on|off  enable 1-click updates from the BokyBot web UI (no Docker socket)
 # A release is verified against the key pinned in deploy/release-key.pub before anything from
 # it runs, and refused if it is older than the installed one. With no key pinned, it refuses.
 set -eu
@@ -51,10 +52,11 @@ UPDATE=""
 RELEASE_URL=""
 FROM_CHECKOUT=""
 AUTO=""
+UI_UPDATES=""
 UNATTENDED=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --network | --domain | --hostname | --release-url | --auto-update)
+    --network | --domain | --hostname | --release-url | --auto-update | --ui-updates)
       [ $# -ge 2 ] || { echo "bokybot: $1 needs a value" >&2; exit 2; }
       case "$1" in
         --network) NETWORK="$2" ;;
@@ -62,6 +64,7 @@ while [ $# -gt 0 ]; do
         --hostname) TS_NAME="$2" ;;
         --release-url) RELEASE_URL="$2" ;;
         --auto-update) AUTO="$2" ;;
+        --ui-updates) UI_UPDATES="$2" ;;
       esac
       shift 2 ;;
     --yes) YES=1; shift ;;
@@ -76,6 +79,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$AUTO" in "" | on | off) : ;; *) echo "bokybot: --auto-update is on or off" >&2; exit 2 ;; esac
+case "$UI_UPDATES" in "" | on | off) : ;; *) echo "bokybot: --ui-updates is on or off" >&2; exit 2 ;; esac
 # BOKY_UPDATE_URL (the SEC-26 draft's name) still means "update from here".
 [ -z "${BOKY_UPDATE_URL:-}" ] || { RELEASE_URL="${RELEASE_URL:-$BOKY_UPDATE_URL}"; UPDATE=1; }
 [ -z "$UPDATE" ] || [ -z "$FROM_CHECKOUT" ] || { echo "bokybot: choose --update or --from-checkout" >&2; exit 2; }
@@ -207,6 +211,66 @@ release_url() {
   printf '%s' "${_u%/}"
 }
 
+# Helper: locate the Hub container's persistent `/data` mountpoint on host without mounting docker.sock.
+resolve_hub_data_dir() {
+  if [ -n "${BOKY_DATA_VOLUME_DIR:-}" ] && [ -d "${BOKY_DATA_VOLUME_DIR}" ]; then
+    printf '%s' "${BOKY_DATA_VOLUME_DIR%/}"
+    return 0
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    _cid=$(docker compose -f "$HERE/docker-compose.yml" ps -q hub 2>/dev/null || true)
+    if [ -n "$_cid" ]; then
+      _src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$_cid" 2>/dev/null || true)
+      if [ -n "$_src" ] && [ -d "$_src" ]; then
+        printf '%s' "${_src%/}"
+        return 0
+      fi
+    fi
+    _vol=$(docker volume ls --format '{{.Name}}' 2>/dev/null | grep -E '(^|_)hub[-_]?data$' | head -n 1 || true)
+    if [ -n "$_vol" ]; then
+      _mp=$(docker volume inspect "$_vol" --format '{{.Mountpoint}}' 2>/dev/null || true)
+      if [ -n "$_mp" ] && [ -d "$_mp" ]; then
+        printf '%s' "${_mp%/}"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+install_ui_updater_units() {
+  _vol="$1"
+  umask 022
+  cat >"$SYSTEMD_DIR/bokybot-apply-update.service" <<EOF
+# Written by $HERE/install.sh --ui-updates on.
+[Unit]
+Description=BokyBot Hub: apply verified in-app update request
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $HERE/update-agent.sh --mode docker-compose --deploy-dir $HERE --data-dir $_vol --once
+EOF
+  cat >"$SYSTEMD_DIR/bokybot-apply-update.path" <<EOF
+# Written by $HERE/install.sh --ui-updates on.
+[Unit]
+Description=BokyBot Hub: watch for in-app update requests
+
+[Path]
+PathExists=$_vol/updates/request.json
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload && systemctl enable --now bokybot-apply-update.path ||
+    die "could not start the UI update watcher; see 'systemctl status bokybot-apply-update.path'"
+  if [ -x "$HERE/update-agent.sh" ] || [ -f "$HERE/update-agent.sh" ]; then
+    /bin/bash "$HERE/update-agent.sh" --mode docker-compose --deploy-dir "$HERE" --data-dir "$_vol" --init ||
+      die "failed to initialize UI updater metadata in $_vol/updates/host.json"
+  fi
+}
+
 # ── Automatic updates (SEC-26) ──────────────────────────────────────────────────
 # A daily systemd timer that runs the same verified path as `--update`: nothing about a timed
 # update is trusted more than a manual one. Writes two unit files and exits.
@@ -253,8 +317,31 @@ WantedBy=timers.target
 EOF
   systemctl daemon-reload && systemctl enable --now bokybot-update.timer ||
     die "could not start the update timer; see 'systemctl status bokybot-update.timer'"
+  if [ -s "$HERE/update-agent.sh" ] && _ui_vol=$(resolve_hub_data_dir); then
+    install_ui_updater_units "$_ui_vol"
+  fi
   say "Automatic updates are on: once a day this Hub installs a newer signed release from $URL."
   say "See them with: systemctl list-timers bokybot-update.timer; journalctl -u bokybot-update"
+  exit 0
+fi
+
+# ── In-app UI updates (--ui-updates on|off) ────────────────────────────────────
+if [ -n "$UI_UPDATES" ]; then
+  if [ "$UI_UPDATES" = off ]; then
+    systemctl disable --now bokybot-apply-update.path >/dev/null 2>&1 || true
+    rm -f "$SYSTEMD_DIR/bokybot-apply-update.path" "$SYSTEMD_DIR/bokybot-apply-update.service"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    say "In-app UI updates are off."
+    exit 0
+  fi
+  [ -s "$HERE/update-agent.sh" ] || die "missing $HERE/update-agent.sh"
+  case "$HERE" in *[!A-Za-z0-9._/-]*) die "in-app updates need a checkout path of letters, digits and . _ / -" ;; esac
+  root_only_or_die "in-app updates run the host updater as root"
+  _ui_vol=$(resolve_hub_data_dir) ||
+    die "could not locate the Hub data volume yet; start the Hub once first or set BOKY_DATA_VOLUME_DIR"
+  case "$_ui_vol" in *[!A-Za-z0-9._/-]*) die "data volume path has unsupported characters" ;; esac
+  install_ui_updater_units "$_ui_vol"
+  say "In-app 1-click updates are enabled (watching $_ui_vol/updates/request.json without exposing Docker)."
   exit 0
 fi
 

@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import {
+  type Bot,
   type ComposioStatusView,
   type ComposioToolkitView,
   type ConnectorCatalogueEntry,
@@ -12,6 +13,7 @@ import {
   type McpConnectorView,
   RpcError,
 } from "@bokybot/protocol";
+import { fixtures as f } from "@bokybot/protocol/testing";
 import { ConnectorsSection } from "./ConnectorsPanel.tsx";
 
 withDom();
@@ -897,4 +899,69 @@ test("CN-01b: a server whose sign-in ended offers Sign in again", async () => {
   } finally {
     capture.restore();
   }
+});
+
+test("1-click inline per-bot toggles update bot tools on connected connectors", async () => {
+  const updated: unknown[] = [];
+  let currentBot: Bot = {
+    ...f.boss,
+    id: "bot_boss0001" as Bot["id"],
+    userId: "usr_owner001" as Bot["userId"],
+    name: "Boss",
+    tools: [],
+    skills: [],
+    visibility: "personal",
+  };
+  const c = {
+    ...client(),
+    botList: async () => ({ bots: [currentBot] }),
+    botUpdate: async (params: { botId: string; tools?: string[] }) => {
+      updated.push(params);
+      currentBot = { ...currentBot, tools: params.tools ?? [] };
+      return { bot: currentBot };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{
+        connectors: [
+          {
+            id: "cnn_mail0001" as ConnectorId,
+            kind: "email",
+            account: "me@example.com",
+            label: "IMAP/SMTP",
+            status: "connected",
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ],
+        catalogue: CATALOGUE,
+      }}
+      initialMcp={{ catalogue: MCP_CATALOGUE, servers: [] }}
+    />,
+  );
+  const btn = await q.findByRole("button", { name: "Boss" });
+  expect(btn.getAttribute("aria-pressed")).toBe("false");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(btn);
+  });
+  await rtl.waitFor(() =>
+    expect(
+      q.getByRole("button", { name: "Boss" }).getAttribute("aria-pressed"),
+    ).toBe("true"),
+  );
+  expect(updated).toEqual([
+    {
+      botId: "bot_boss0001",
+      tools: [
+        "email_search",
+        "email_read",
+        "email_send",
+        "email_reply",
+        "email_draft",
+        "email_mark",
+      ],
+    },
+  ]);
 });

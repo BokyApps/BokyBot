@@ -1,7 +1,9 @@
 import type { HubClient } from "@bokybot/client";
 import type { ReactNode } from "react";
 import { SubscriptionUsagePanel } from "../brains/SubscriptionUsage.tsx";
+import { HubUpdateButton } from "../updates/HubUpdateControl.tsx";
 import type { Tab } from "./tabs";
+import type { ShellAuth } from "./types.ts";
 
 /**
  * OB-71: the bar's foot hears whether the bar is its icon rail, so its buttons stack and
@@ -14,6 +16,7 @@ export function BarFooter({
   activeTab,
   routinesOn,
   projectsOn,
+  auth,
   onOpenWiki,
   onOpenRoutines,
   onOpenProjects,
@@ -27,6 +30,7 @@ export function BarFooter({
   /** DF-65: only a switched-on area keeps its button. */
   routinesOn: boolean;
   projectsOn: boolean;
+  auth?: ShellAuth | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
   onOpenRoutines: () => void;
@@ -41,13 +45,24 @@ export function BarFooter({
     >
       {/* OB-28/OB-U5, moved to the bar's foot (OB-44): the owner's usage; the bars pop out. */}
       {isOwner && !rail ? <SubscriptionUsagePanel client={client} /> : null}
+      {isOwner ? (
+        <HubUpdateButton
+          client={client}
+          isOwner={isOwner}
+          rail={rail}
+          auth={auth}
+        />
+      ) : null}
       <div
         className={
-          rail ? "flex flex-col items-center gap-1" : "flex items-center gap-1"
+          rail
+            ? "flex flex-col items-center gap-1"
+            : "flex flex-wrap items-center gap-1"
         }
       >
         <BarButton
           label="Wiki"
+          rail={rail}
           active={activeTab === "wiki"}
           onClick={onOpenWiki}
           icon={<WikiIcon />}
@@ -55,6 +70,7 @@ export function BarFooter({
         {routinesOn ? (
           <BarButton
             label="Routines"
+            rail={rail}
             active={activeTab === "routines"}
             onClick={onOpenRoutines}
             icon={<RoutinesIcon />}
@@ -63,6 +79,7 @@ export function BarFooter({
         {projectsOn && isOwner ? (
           <BarButton
             label="Projects"
+            rail={rail}
             active={activeTab === "projects"}
             onClick={onOpenProjects}
             icon={<ProjectsIcon />}
@@ -89,16 +106,18 @@ export function BarFooter({
 }
 
 /**
- * OB-44: a small icon button beside the gear in the bot bar, for an area that keeps a screen
- * of its own (Routines, Projects) now that the Primary nav is gone.
+ * OB-44: a nav button beside the gear in the bot bar, showing its label when expanded
+ * and compact icon-only when collapsed to the icon rail.
  */
 function BarButton({
   label,
+  rail,
   active,
   onClick,
   icon,
 }: {
   label: string;
+  rail: boolean;
   active: boolean;
   onClick: () => void;
   icon: ReactNode;
@@ -110,11 +129,12 @@ function BarButton({
       aria-label={label}
       title={label}
       aria-current={active ? "page" : undefined}
-      className={`flex min-h-11 items-center rounded-card px-2 text-sm ${
+      className={`flex min-h-11 items-center gap-1.5 rounded-card px-2 text-sm ${
         active ? "bg-surface-2 text-accent" : "text-muted hover:bg-surface-2"
       }`}
     >
       {icon}
+      {rail ? null : <span>{label}</span>}
     </button>
   );
 }

@@ -141,8 +141,8 @@ export function planTick(facts: TickFacts): TickAction[] {
 /** H-75's verdict, as the tick reads it: a parsed shape, never prose. */
 export interface TickVerdict {
   readonly passed: boolean;
-  /** The model that reviewed it. */
-  readonly reviewer: ModelRef;
+  /** The model that reviewed it (absent for harness-brain reviewers). */
+  readonly reviewer?: ModelRef;
   /** The reviewer's notes (H-75). */
   readonly notes: string;
   /** The commit the reviewer saw: only this one merges (H-72, H-75). */
@@ -359,12 +359,13 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
     model: ModelRef | undefined,
     text: string,
     reason: string,
+    botMode = false,
   ): void => {
-    if (!model) return;
+    if (!model && !botMode) return;
     projects.note(card.userId, card.id, {
       projectId: card.projectId,
       author,
-      model,
+      ...(model ? { model } : {}),
       text,
       reason,
     });
@@ -476,7 +477,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
         // next tick sends it around again.
         projects.recordReview(card.userId, card.id, {
           passed: false,
-          reviewer: verdict.reviewer,
+          ...(verdict.reviewer ? { reviewer: verdict.reviewer } : {}),
           notes: verdict.notes,
         });
         note(
@@ -485,6 +486,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
           verdict.reviewer,
           "the review rejected the card",
           verdict.notes || "the reviewer rejected the card",
+          project.mode === "bots",
         );
         return;
       }
@@ -492,7 +494,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
       // card Complete.
       projects.recordReview(card.userId, card.id, {
         passed: true,
-        reviewer: verdict.reviewer,
+        ...(verdict.reviewer ? { reviewer: verdict.reviewer } : {}),
         notes: verdict.notes,
       });
       if (verdict.reviewedSha && built.merge) {
@@ -506,6 +508,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
             modelOf(card, project),
             "nothing more merges",
             "main is not the commit the Hub merged, so the project is paused",
+            project.mode === "bots",
           );
           return;
         }
@@ -518,6 +521,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
             verdict.reviewer,
             "the reviewed commit did not merge",
             "the merge conflicted, so the card goes back for another attempt",
+            project.mode === "bots",
           );
           return;
         }
@@ -538,6 +542,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
           ? `reviewed ${verdict.reviewedSha}`
           : "the review passed",
         verdict.notes || "the reviewer passed the card",
+        project.mode === "bots",
       );
     } catch (error) {
       logger?.warn("project: a card's review failed", {
@@ -639,6 +644,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
             modelOf(card, found),
             "the card has no next step",
             action.reason,
+            found.mode === "bots",
           );
           logger?.warn("project: a card has no next step", {
             projectId,
@@ -663,6 +669,7 @@ export function createProjectTicks(options: ProjectTickOptions): ProjectTicks {
         modelOf(card, found),
         `watchdog: ${event.condition}`,
         event.reason,
+        found.mode === "bots",
       );
       logger?.warn("project: the watchdog fired", {
         projectId,

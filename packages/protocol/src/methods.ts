@@ -115,7 +115,7 @@ import {
   WikiSlug,
 } from "./domain.ts";
 import { SealedCredentials, X25519PublicKey } from "./enroll-seal.ts";
-import { Event } from "./events.ts";
+import { Event, HubUpdateStatus } from "./events.ts";
 import {
   FolderProof,
   FolderRoots,
@@ -1362,7 +1362,7 @@ export const ClientToHub = {
     }),
   ),
   "runtime.scan": request(
-    z.object({}),
+    z.object({ fresh: z.boolean().optional() }),
     z.object({
       harnesses: z.array(HarnessView).max(8),
     }),
@@ -3385,6 +3385,20 @@ export const ClientToHub = {
   "hub.config.set": request(
     z.object({ key: RuntimeConfigKey, value: ConfigSettingValue }),
     HubConfigDiagnostics,
+  ),
+  /** Current Hub software update state (owner only). */
+  "hub.update.status": request(z.object({}), HubUpdateStatus),
+  /** Starts an immediate Hub software update scan (owner only). */
+  "hub.update.check": request(z.object({}), HubUpdateStatus),
+  /** Requests the host updater to apply the available Hub update (owner only, step-up). */
+  "hub.update.apply": request(
+    z.object({ version: modelTextLine(128).optional() }),
+    HubUpdateStatus,
+  ),
+  /** Dismisses the prompt for the currently available Hub update (owner only). */
+  "hub.update.dismiss": request(
+    z.object({ version: modelTextLine(128).optional() }),
+    HubUpdateStatus,
   ),
   /** The owner's dev team (H-69), null until one is saved. */
   "devTeam.get": request(z.object({}), z.object({ team: DevTeam.nullable() })),

@@ -236,6 +236,10 @@ function boardSummary(board: readonly Card[]): string {
     .slice(0, BOARD_SUMMARY_MAX);
 }
 
+export type PlannerStreamEvent =
+  | { type: "reasoning"; text: string }
+  | { type: "text"; text: string };
+
 /**
  * Asks `model` for a plan of `goal`, with the current board as context for a re-plan. A caller's
  * abort propagates as itself; the Hub's own deadline is a timeout; any other stream failure is
@@ -250,9 +254,13 @@ export async function runPlanner(
     roster?: string;
     instruction?: string;
   },
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    onEvent?: (event: PlannerStreamEvent) => void;
+  } = {},
 ): Promise<PlannerAnswer> {
-  const { signal } = options;
+  const { signal, onEvent } = options;
   const timeout = AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS);
   // Aborted once the answer passes its cap, so the model isn't paid for the rest.
   const capped = new AbortController();
@@ -290,7 +298,10 @@ export async function runPlanner(
         capped.signal,
       ]),
     })) {
-      if (event.type === "text") {
+      if (event.type === "reasoning") {
+        onEvent?.({ type: "reasoning", text: event.text });
+      } else if (event.type === "text") {
+        onEvent?.({ type: "text", text: event.text });
         text += event.text;
         if (text.length > MAX_ANSWER) {
           // Only the allowance parses: a card whose END lands past the cap is cut off.

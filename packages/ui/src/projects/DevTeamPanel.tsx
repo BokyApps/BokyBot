@@ -102,7 +102,7 @@ export function teamProblem(
     if (ref) distinct.add(ref.model);
   }
   if (distinct.size < 2)
-    return "Pick at least two different models: review needs a different one (H-69).";
+    return "Pick at least two different models: review needs a different one.";
   return undefined;
 }
 
@@ -285,8 +285,8 @@ export function DevTeamPanel({
         <p className="text-sm text-muted">Reading your providers…</p>
       ) : !anyOffered ? (
         <p className="text-sm text-muted">
-          No provider is ready to run a project. Add one above and press Test to
-          load its models.
+          No provider is ready to run a project. Add one in Settings → Brains
+          and test it to load its models.
         </p>
       ) : (
         <ul className="flex flex-col gap-3">

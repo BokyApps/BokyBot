@@ -8,12 +8,14 @@ export {
   projectReadCard,
 } from "./board-runner.ts";
 export {
+  type BotBrainIdentity,
   type MatchOptions,
   matchBot,
   pickReviewerBot,
   type ResolveBotModel,
   type ResolveOwnerBot,
   resolveApiBot,
+  resolveProjectBot,
 } from "./bot-matching.ts";
 export * from "./card-dispatch.ts";
 export * from "./card-run.ts";
@@ -29,6 +31,10 @@ export {
   type WorkspaceKind,
   workspaceKind,
 } from "./device-folder.ts";
+export {
+  type HarnessProjectModelDeps,
+  resolveHarnessProjectBot,
+} from "./harness-model.ts";
 export { leadTools, startLeadAct } from "./lead.ts";
 export { PlannedCard } from "./planner.ts";
 export {

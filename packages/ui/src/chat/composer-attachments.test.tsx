@@ -484,11 +484,14 @@ describe("OB-48 uploads and Send", () => {
   test("Enter sends as before, and /new and /restart are still commands, not messages", async () => {
     const sent: Sent[] = [];
     let restarts = 0;
+    let created = 0;
     const s = screen({
       bots: [f.boss],
       activeBotId: f.boss.id,
-      // OB-61: `/new` opens the topical-chat form; it creates nothing by itself.
-      onCreateTopic: async () => {},
+      // `/new` creates a new chat directly without sending a message.
+      onCreateTopic: async () => {
+        created++;
+      },
       onRestart: async () => {
         restarts++;
         return { stopped: 0, cleared: 0 };
@@ -499,11 +502,7 @@ describe("OB-48 uploads and Send", () => {
     });
     rtl.fireEvent.change(s.box(), { target: { value: "/new" } });
     rtl.fireEvent.keyDown(s.box(), { key: "Enter" });
-    await rtl.waitFor(() =>
-      expect(
-        s.q.queryByRole("form", { name: "New topical chat" }),
-      ).not.toBeNull(),
-    );
+    await rtl.waitFor(() => expect(created).toBe(1));
     expect(sent).toHaveLength(0);
     rtl.fireEvent.change(s.box(), { target: { value: "/restart" } });
     rtl.fireEvent.keyDown(s.box(), { key: "Enter" });

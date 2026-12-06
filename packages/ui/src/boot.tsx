@@ -57,6 +57,7 @@ import {
   tabUrl,
 } from "./shell/tabs";
 import { applyStoredTheme } from "./theme.ts";
+import { HubUpdatesPanel } from "./updates/HubUpdateControl.tsx";
 import { VaultSection } from "./vault/VaultPanel";
 import "./styles.css";
 
@@ -486,6 +487,13 @@ function Root() {
                     <>
                       {/* DF-65: the scope cut's switches, the owner's alone. */}
                       <FeaturesPanel api={api} totp={phase.totp} />
+                      {phase.client ? (
+                        <HubUpdatesPanel
+                          client={phase.client}
+                          api={api}
+                          totp={phase.totp}
+                        />
+                      ) : null}
                       {/* U-31: only the owner's runs draft skills, and only they install
                           into the Hub-wide directory (H-42). */}
                       {phase.client ? (

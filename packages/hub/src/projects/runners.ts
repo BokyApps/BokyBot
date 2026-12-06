@@ -35,6 +35,7 @@ import type { AuditRepo } from "../storage/audit.ts";
 import type { BotsRepo } from "../storage/bots.ts";
 import type { HubTool } from "../tools/types.ts";
 import {
+  cardAuthorIdentity,
   matchBot,
   pickReviewerBot,
   type ResolveOwnerBot,
@@ -56,6 +57,7 @@ import {
 export interface ProjectRunnersOptions {
   tools?: readonly HubTool[];
   resolveOwnerBot?: ResolveOwnerBot;
+  resolveHarnessBot?: ResolveOwnerBot;
   deviceReachable?: () => boolean;
   runModel?: (runId: RunId) => ModelRef | undefined;
   /** The board (H-60). */
@@ -131,6 +133,9 @@ export function createProjectRunners(
     ),
     resolve: options.resolveModel,
     resolveOwnerBot: options.resolveOwnerBot,
+    ...(options.resolveHarnessBot
+      ? { resolveHarnessBot: options.resolveHarnessBot }
+      : {}),
     ...(options.limits ? { limits: options.limits } : {}),
   });
   const cards = createCardDispatch({
@@ -184,7 +189,14 @@ export function createProjectRunners(
   /** H-75's review of a finished card, on the diff of its work. */
   const review: TickReviewer = async (card) => {
     const author =
-      (card.runId && options.runModel?.(card.runId)) ?? card.assignee;
+      project.mode === "bots"
+        ? cardAuthorIdentity({
+            card,
+            bots: options.bots.list(userId),
+            userId,
+            runModel: options.runModel,
+          })
+        : undefined;
     const match =
       project.mode === "bots" && author
         ? pickReviewerBot(matchOptions(card), author)
@@ -198,10 +210,12 @@ export function createProjectRunners(
             tags: card.tags,
             workers,
           });
-    const model =
-      match?.kind === "matched"
-        ? match.ref
-        : choice?.reviewer && project.team?.tiers[choice.reviewer.tier];
+    const matchedReviewer = match?.kind === "matched" ? match : undefined;
+    const teamReviewerRef =
+      !matchedReviewer && choice?.reviewer
+        ? project.team?.tiers[choice.reviewer.tier]
+        : undefined;
+    const hasReviewer = !!matchedReviewer || !!teamReviewerRef;
     const recordedSha = projects.repo.getMainSha(userId, project.id);
     if (!recordedSha) return null;
     const diff = await workspace.cardDiff({
@@ -210,7 +224,7 @@ export function createProjectRunners(
       recordedSha,
     });
     if (!diff.ok || !diff.sha) {
-      if (!model && project.mode === "bots") {
+      if (!hasReviewer && project.mode === "bots") {
         projects.ownerReview(
           card,
           "No alternate reviewer is available, and the card diff could not be loaded.",
@@ -220,7 +234,7 @@ export function createProjectRunners(
     }
     if (diff.output.length <= CARD_DIFF_MAX)
       projects.repo.setDiff(userId, card.id, diff.output);
-    if (!model) {
+    if (!hasReviewer) {
       if (project.mode === "bots") {
         projects.repo.setReview(userId, card.id, {
           sha: diff.sha,
@@ -237,7 +251,9 @@ export function createProjectRunners(
     }
     const reviewer = createReviewer({
       provider: () =>
-        match?.kind === "matched" ? match.model : options.resolveModel(model),
+        matchedReviewer
+          ? matchedReviewer.model
+          : options.resolveModel(teamReviewerRef as ModelRef),
     });
     const verdict = await reviewer.review({
       title: card.title,
@@ -247,17 +263,18 @@ export function createProjectRunners(
       reviewedSha: diff.sha,
       ref: cardRef(card.id),
     });
-    if (match?.kind === "matched")
-      projects.repo.setReviewerBot(userId, card.id, match.bot.id);
+    if (matchedReviewer)
+      projects.repo.setReviewerBot(userId, card.id, matchedReviewer.bot.id);
     if (verdict.passed)
       projects.repo.setReview(userId, card.id, {
         sha: diff.sha,
         ref: cardRef(card.id),
         ...(verdict.doneWhenResult ? { doneWhen: verdict.doneWhenResult } : {}),
       });
+    const reviewerRef = matchedReviewer ? matchedReviewer.ref : teamReviewerRef;
     return {
       passed: verdict.passed,
-      reviewer: model,
+      ...(reviewerRef ? { reviewer: reviewerRef } : {}),
       notes: verdict.notes,
       reviewedSha: diff.sha,
     };

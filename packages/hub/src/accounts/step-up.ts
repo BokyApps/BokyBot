@@ -85,6 +85,8 @@ export const STEP_UP_METHODS = [
   "runtime.pool.move",
   // RF-14: mutating Layer 2 runtime configuration (reading diagnostics is owner-only).
   "hub.config.set",
+  // 1-click Hub update trigger: owner only + strict step-up.
+  "hub.update.apply",
 ] as const;
 
 /**
@@ -114,6 +116,7 @@ export const STRICT_STEP_UP: readonly string[] = [
   "vault.update",
   "vault.reveal",
   "hub.config.set",
+  "hub.update.apply",
 ];
 
 /**

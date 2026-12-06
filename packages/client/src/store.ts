@@ -37,6 +37,7 @@ import type {
   DeviceId,
   Event,
   HubSettings,
+  HubUpdateStatus,
   Message,
   Project,
   ProjectProposal,
@@ -82,6 +83,8 @@ export interface ConversationMessages {
 export interface HubState {
   /** DF-65: live settings; refreshed on connect, never cached. */
   readonly hubSettings?: HubSettings;
+  /** Live Hub software update state; refreshed on connect and via `hub.update.changed`, never cached. */
+  readonly hubUpdate?: HubUpdateStatus;
   /** The last `seq` applied. 0 means nothing yet. Resume with this. */
   readonly lastSeq: number;
   readonly conversations: Readonly<Record<string, Conversation>>;
@@ -393,6 +396,9 @@ class Draft {
         break;
       case "hub.settings.changed":
         this.s.hubSettings = e.data.settings;
+        break;
+      case "hub.update.changed":
+        this.s.hubUpdate = e.data.status;
         break;
       case "bot.changed":
         this.s.botsVersion += 1;

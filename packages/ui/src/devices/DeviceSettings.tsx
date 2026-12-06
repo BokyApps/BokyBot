@@ -71,12 +71,12 @@ const APPROVAL_MODES = ["manual", "smart", "yolo"] as const;
 export const MODE_LABEL: Record<ApprovalMode, string> = {
   manual: "Manual",
   smart: "Smart",
-  yolo: "YOLO",
+  yolo: "Full auto",
 };
 
-/** What choosing YOLO asks first (H-13): it is a loosening, not a preference. */
+/** What choosing Full auto asks first (H-13): it is a loosening, not a preference. */
 export const YOLO_CONFIRM =
-  "YOLO runs everything without asking, even destructive commands. Turn it on?";
+  "Full auto runs everything without asking, even destructive commands. Turn it on?";
 
 /** One line per mode, in plain English, with no jargon in it. */
 const MODE_EXPLANATION: Record<ApprovalMode, string> = {

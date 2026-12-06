@@ -345,4 +345,99 @@ test("OB-98: from the rules folder a bot may read its rules, but an edit there o
     "ls ../usr_2",
   ])
     expect((await ask("Bash", "exec", { command })).denied).toBe(true);
+  // /dev/null is allowed in sandboxed shell redirections too.
+  expect(
+    (await ask("Bash", "exec", { command: "cat /etc/os-release 2>/dev/null" }))
+      .denied,
+  ).toBe(true);
+  expect(
+    (await ask("Bash", "exec", { command: "uname -a 2>/dev/null" })).denied,
+  ).toBe(false);
+});
+
+test("hostAccess allows host system inspection, ~, $, .., and edits outside roots while keeping Hub dataDir and rules protected", async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "runtime-host-")));
+  dirs.push(base);
+  const dataDir = join(base, "hub-data");
+  const home = join(base, "home");
+  const rules = join(dataDir, "bots/bot_sys/rules/usr_owner");
+  const workspace = join(dataDir, "bots/bot_sys/workspace");
+  const outside = join(base, "etc-sim");
+  await mkdir(rules, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+  await mkdir(join(home, ".ssh"), { recursive: true });
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(dataDir, "vault"), "secret");
+  await writeFile(join(rules, "AGENTS.md"), "# rules");
+  await writeFile(join(outside, "os-release"), "Ubuntu");
+  await symlink(dataDir, join(workspace, "trap"));
+
+  const folders = {
+    cwd: rules,
+    roots: [workspace],
+    dataDir,
+    home,
+    workspace,
+    rules,
+    hostAccess: true,
+  };
+  const check = (
+    tool: string,
+    risk: "read" | "write" | "exec",
+    args: Record<string, unknown>,
+  ) => runtimeApprovalPolicy({ tool, risk, args }, folders);
+
+  for (const command of [
+    `uname -a; cat ${outside}/os-release /proc/cpuinfo 2>/dev/null; ls ~/.ssh /var/run/docker.sock ../../workspace`,
+    "cat $HOME/.bashrc",
+    `ls -la ${outside}/..`,
+  ]) {
+    expect([
+      command,
+      (await check("Bash", "exec", { command })).denied,
+    ]).toEqual([command, false]);
+  }
+  expect(
+    (
+      await check("Write", "write", {
+        file_path: join(outside, "custom.conf"),
+        content: "ok",
+      })
+    ).denied,
+  ).toBe(false);
+  expect(
+    (
+      await check("Edit", "write", {
+        file_path: "~/notes.md",
+        old_string: "a",
+        new_string: "b",
+      })
+    ).denied,
+  ).toBe(false);
+  expect(
+    (await check("Read", "read", { file_path: join(rules, "AGENTS.md") }))
+      .denied,
+  ).toBe(false);
+
+  // Hub dataDir (db/vault/other bots) and writes to rules folder stay refused even on hostAccess.
+  for (const [tool, risk, args] of [
+    ["Bash", "exec", { command: `cat ${join(dataDir, "vault")}` }],
+    ["Bash", "exec", { command: `cat ${join(workspace, "trap", "vault")}` }],
+    ["Bash", "exec", { command: "cat ../../../../vault" }],
+    ["Bash", "exec", { command: "ls -la ../.." }],
+    ["Bash", "exec", { command: "ls -la ../usr_2" }],
+    ["Read", "read", { file_path: join(dataDir, "vault") }],
+    ["Write", "write", { file_path: join(rules, "AGENTS.md"), content: "pwn" }],
+    [
+      "Edit",
+      "write",
+      { file_path: "AGENTS.md", old_string: "a", new_string: "b" },
+    ],
+  ] as const) {
+    expect([
+      tool,
+      args,
+      (await check(tool, risk, args as Record<string, unknown>)).denied,
+    ]).toEqual([tool, args, true]);
+  }
 });
