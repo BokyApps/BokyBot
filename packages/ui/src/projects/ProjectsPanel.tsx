@@ -46,7 +46,7 @@ import type {
 import { type ReactNode, useRef, useState } from "react";
 import { visible } from "../shared/text.ts";
 import { BotCallRoom } from "./BotCallRoom.tsx";
-import { isBotProject, type ParkColumn } from "./bot-board.ts";
+import { assigneeLabel, isBotProject, type ParkColumn } from "./bot-board.ts";
 import {
   type CreateProjectClient,
   CreateProjectDialog,
@@ -445,6 +445,11 @@ function ProjectBoard({
     : "the Hub's own host";
   const botsMode = isBotProject(project);
   const devTeamProject = withDevTeam(project);
+  const heldCards = cards.filter((c) => c.held === true);
+  const planCards = project.status === "awaiting_approval" ? cards : heldCards;
+  const showPlan =
+    (project.status === "awaiting_approval" || heldCards.length > 0) &&
+    planCards.length > 0;
   const [view, setView] = useState<WorkspaceView>("both");
   // The Lead's run, per project: a run asked on one project never lights another's room.
   const [leadRun, setLeadRun] = useState<
@@ -515,6 +520,14 @@ function ProjectBoard({
             />
           </div>
         </div>
+        {showPlan ? (
+          <PlanReview
+            cards={planCards}
+            bots={bots}
+            additions={project.status !== "awaiting_approval"}
+            onOpenCard={onOpenCard}
+          />
+        ) : null}
         {needsYou}
       </div>
 
@@ -630,6 +643,110 @@ function ProjectBoard({
         </div>
       </details>
     </div>
+  );
+}
+
+/** Compact pre-approval overview of the planned steps, assignments, and done-when criteria. */
+function PlanReview({
+  cards,
+  bots,
+  additions,
+  onOpenCard,
+}: {
+  cards: readonly Card[];
+  bots: readonly Bot[];
+  additions: boolean;
+  onOpenCard: ((cardId: string) => void) | undefined;
+}) {
+  const indexById = new Map(cards.map((c, i) => [c.id, i + 1]));
+  return (
+    <section
+      aria-label="Proposed plan"
+      className="flex min-w-0 flex-col gap-2 rounded-card border border-accent/40 bg-bg p-3 text-sm"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="flex items-baseline gap-2">
+          <h3 className="font-medium">
+            {additions ? "Proposed additions" : "Proposed plan"}
+          </h3>
+          <span className="text-xs tabular-nums text-muted">
+            {cards.length} {cards.length === 1 ? "step" : "steps"}
+          </span>
+        </div>
+        <p className="text-xs text-muted">
+          {onOpenCard
+            ? "Review the steps below, click any step to edit or reassign, then click Approve plan above."
+            : "Review the steps below, then click Approve plan above."}
+        </p>
+      </div>
+      <ol className="flex flex-col gap-2">
+        {cards.map((c, i) => {
+          const stepDeps = c.deps
+            .map((d) => indexById.get(d))
+            .filter((n): n is number => n !== undefined);
+          const depLabel =
+            c.deps.length > 0
+              ? stepDeps.length === c.deps.length
+                ? `after ${stepDeps.map((n) => `#${n}`).join(", ")}`
+                : `${c.deps.length} dep${c.deps.length === 1 ? "" : "s"}`
+              : undefined;
+          const title = visible(c.title);
+          return (
+            <li
+              key={c.id}
+              className="flex min-w-0 flex-col gap-1 rounded-card border border-border bg-surface px-2.5 py-2"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-semibold tabular-nums text-muted">
+                  {i + 1}.
+                </span>
+                {onOpenCard ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenCard(c.id)}
+                    className={`text-left font-medium hover:underline ${wraps}`}
+                    dir="auto"
+                  >
+                    {title}
+                  </button>
+                ) : (
+                  <span className={`font-medium ${wraps}`} dir="auto">
+                    {title}
+                  </span>
+                )}
+                <span className="rounded-full border border-border px-1.5 py-px text-[11px] text-muted">
+                  {visible(assigneeLabel(c, bots))}
+                </span>
+                <span className="rounded-card bg-surface-2 px-1.5 py-px text-[11px] text-muted">
+                  {c.tier}
+                </span>
+                {depLabel ? (
+                  <span className="rounded-card bg-surface-2 px-1.5 py-px text-[11px] text-muted">
+                    {depLabel}
+                  </span>
+                ) : null}
+                {c.needsYou?.kind === "question" ? (
+                  <span className="rounded-card bg-danger/15 px-1.5 py-px text-[11px] font-medium text-danger">
+                    Needs answer
+                  </span>
+                ) : null}
+              </div>
+              {c.description !== "" ? (
+                <p className={`text-xs text-fg/90 ${wraps}`} dir="auto">
+                  {visible(c.description)}
+                </p>
+              ) : null}
+              {c.doneWhen !== "" ? (
+                <p className={`text-xs text-muted ${wraps}`} dir="auto">
+                  <span className="font-medium text-fg/80">Done when:</span>{" "}
+                  {visible(c.doneWhen)}
+                </p>
+              ) : null}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
   );
 }
 

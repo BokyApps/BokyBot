@@ -818,4 +818,42 @@ describe("the needs-you queue (H-81): a pass's questions block only their cards"
       "failed",
     );
   });
+
+  test("plan emits and persists a Plan ready summary card.note with numbered steps", async () => {
+    const h = setup([
+      ROUTE("low"),
+      reply({
+        text: [
+          "CARD",
+          "TITLE: Build timer UI",
+          "TIER: low",
+          "WHEN: countdown runs cleanly",
+          "END",
+          "CARD",
+          "TITLE: Add unit tests",
+          "TIER: low",
+          "DEPS: 1",
+          "WHEN: node --test passes",
+          "END",
+        ].join("\n"),
+      }),
+    ]);
+    await h.projects.plan(h.owner, h.project.id);
+    const planNoteEvent = h.events.find(
+      (e) => e.type === "card.note" && e.data.note.reason === "Plan ready",
+    );
+    expect(planNoteEvent?.type).toBe("card.note");
+    if (planNoteEvent?.type === "card.note") {
+      expect(planNoteEvent.data.note.author).toBe("planner");
+      expect(planNoteEvent.data.note.cardId).toBeUndefined();
+      expect(planNoteEvent.data.note.text).toBe(
+        "Proposed plan (2 steps): 1. Build timer UI · 2. Add unit tests",
+      );
+    }
+    const stored = h.call(h.owner, "card.notes", {
+      projectId: h.project.id,
+      limit: 20,
+    }) as { notes: import("@bokybot/protocol").CardNote[] };
+    expect(stored.notes.some((n) => n.reason === "Plan ready")).toBe(true);
+  });
 });

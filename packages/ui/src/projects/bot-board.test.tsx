@@ -1918,4 +1918,26 @@ describe("the Live Room", () => {
       },
     ]);
   });
+
+  test("Live Room renders Plan ready planner note untruncated in Compact mode without Because clutter", () => {
+    const planNote: CardNote = {
+      id: "nte_plan0001" as CardNote["id"],
+      projectId: roomProject.id,
+      userId: f.cardNote.userId,
+      author: "planner",
+      botId: planner.id,
+      text: "Proposed plan (2 steps): 1. Build timer UI (Writer) · 2. Add tests (Writer)",
+      reason: "Plan ready",
+      createdAt: 4_500,
+    };
+    const view = rtl.render(room({ notes: [planNote] }));
+    const q = rtl.within(view.container);
+    const feed = q.getByRole("region", { name: "Room chatter" });
+    const items = [...feed.querySelectorAll("[data-chatter]")];
+    expect(items).toHaveLength(1);
+    expect(feed.textContent).toContain(planner.name);
+    expect(feed.textContent).toContain(planNote.text);
+    expect(feed.textContent).not.toContain("Because: Plan ready");
+    expect(items[0]?.innerHTML).not.toContain("truncate");
+  });
 });

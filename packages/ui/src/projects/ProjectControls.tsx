@@ -272,7 +272,8 @@ export function ProjectControls({
   const lifecycleButtons =
     live && status !== "planning" ? (
       <div className="flex flex-wrap items-center gap-2">
-        {status === "awaiting_approval" ? (
+        {status === "awaiting_approval" ||
+        cards.some((c) => c.held === true) ? (
           <button
             type="button"
             className={btnPrimary}
@@ -578,6 +579,7 @@ function NeedsYouControl({
         <DecisionControl
           card={card}
           question={ask.question}
+          recommended={ask.recommended}
           busy={busy}
           error={error}
           run={run}
@@ -685,6 +687,7 @@ function NeedsYouControl({
 function DecisionControl({
   card,
   question,
+  recommended,
   busy,
   error,
   run,
@@ -692,12 +695,14 @@ function DecisionControl({
 }: {
   card: Card;
   question: string;
+  recommended?: string | undefined;
   busy: boolean;
   error: string | undefined;
   run: Run;
   actions: ProjectActions;
 }) {
   const [answer, setAnswer] = useState("");
+  const rec = recommended ? flat(recommended).slice(0, CARD_ANSWER_MAX) : "";
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const text = flat(answer);
@@ -712,7 +717,7 @@ function DecisionControl({
     <form className="flex flex-col gap-2" onSubmit={submit}>
       <label className="flex flex-col gap-1">
         <span className={wraps} dir="auto">
-          {question}
+          {visible(question)}
         </span>
         <input
           type="text"
@@ -722,13 +727,37 @@ function DecisionControl({
           onChange={(e) => setAnswer(e.target.value)}
         />
       </label>
+      {rec !== "" ? (
+        <p
+          className={`rounded-card border border-border bg-bg px-2.5 py-1.5 text-xs text-muted ${wraps}`}
+          dir="auto"
+        >
+          <span className="font-medium text-fg">Recommended:</span>{" "}
+          {visible(recommended ?? "")}
+        </p>
+      ) : null}
       <p className="text-xs text-muted">
         A short answer only. A key or password is asked for on its own card.
       </p>
-      <div>
+      <div className="flex flex-wrap gap-2">
         <button type="submit" className={primary} disabled={busy}>
           Answer
         </button>
+        {rec !== "" ? (
+          <button
+            type="button"
+            className={secondary}
+            disabled={busy}
+            onClick={() =>
+              void run(card.id, async () => {
+                await actions.cardAnswer({ cardId: card.id, answer: rec });
+                return undefined;
+              })
+            }
+          >
+            Use recommended
+          </button>
+        ) : null}
       </div>
       {error ? (
         <p role="alert" className="text-sm text-danger">

@@ -320,6 +320,22 @@ function KanbanCard({
         ) : null}
       </span>
 
+      {!showOutput && card.description !== "" ? (
+        <p className={`line-clamp-2 text-xs text-muted ${wraps}`} dir="auto">
+          {visible(card.description)}
+        </p>
+      ) : null}
+
+      {card.held === true && card.doneWhen !== "" ? (
+        <p
+          className={`line-clamp-2 text-[11px] text-muted ${wraps}`}
+          dir="auto"
+        >
+          <span className="font-medium text-fg/80">Done when:</span>{" "}
+          {visible(card.doneWhen)}
+        </p>
+      ) : null}
+
       {showOutput ? (
         <p
           className={`line-clamp-3 rounded-card bg-bg p-1.5 text-xs text-fg ${wraps}`}

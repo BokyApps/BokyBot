@@ -505,6 +505,7 @@ export interface ChatterItem {
 export const CHATTER_MAX = 60;
 
 const ROOM_CHAT_REASONS = new Set([
+  "Plan ready",
   "Room message",
   "Lead reply",
   "Lead error",

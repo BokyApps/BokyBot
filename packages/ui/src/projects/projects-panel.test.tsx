@@ -364,3 +364,95 @@ describe("live events against the fake hub", () => {
     expect(ready.textContent).not.toContain(movedCard.title);
   });
 });
+
+describe("proposed plan review and card descriptions", () => {
+  test("shows Proposed plan with numbered steps, descriptions, Done when, deps, and hides it after approval", async () => {
+    const first: Card = {
+      ...(boardCards[0] as Card),
+      id: "crd_step1000" as Card["id"],
+      title: "Build Pomodoro timer UI",
+      description: "Implement timer.js and index.html.",
+      doneWhen: "25:00 countdown starts, pauses, and resets cleanly.",
+      held: true,
+      deps: [],
+      needsYou: {
+        kind: "question",
+        question: "Browser app or CLI?",
+        recommended: "Browser web app",
+        batchId: "nyb_1" as NonNullable<
+          Extract<Card["needsYou"], { kind: "question" }>["batchId"]
+        >,
+      },
+    };
+    const second: Card = {
+      ...(boardCards[1] as Card),
+      id: "crd_step2000" as Card["id"],
+      title: "Write timer unit tests <img src=x onerror=alert(1)>",
+      description: "Cover transitions and zero floor.",
+      doneWhen: "node --test passes cleanly.",
+      held: true,
+      deps: [first.id],
+    };
+    const opened: string[] = [];
+    const view = rtl.render(
+      <ProjectsPanel
+        owner
+        projects={[awaitingProject]}
+        selected={awaitingProject}
+        cards={[first, second]}
+        notes={[]}
+        onSelect={() => {}}
+        onOpenCard={(id) => opened.push(id)}
+      />,
+    );
+    const q = rtl.within(view.container);
+    const plan = q.getByRole("region", { name: "Proposed plan" });
+    expect(plan.textContent).toContain("Proposed plan");
+    expect(plan.textContent).toContain("2 steps");
+    expect(plan.textContent).toContain("1.");
+    expect(plan.textContent).toContain("Implement timer.js and index.html.");
+    expect(plan.textContent).toContain("Done when:");
+    expect(plan.textContent).toContain(
+      "25:00 countdown starts, pauses, and resets cleanly.",
+    );
+    expect(plan.textContent).toContain("Needs answer");
+    expect(plan.textContent).toContain("2.");
+    expect(plan.textContent).toContain("after #1");
+    expect(plan.textContent).toContain("Cover transitions and zero floor.");
+    expect(plan.querySelector("img")).toBeNull();
+    expect(plan.textContent).toContain("<img src=x onerror=alert(1)>");
+
+    // Clicking a step opens its card detail.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(plan).getByRole("button", {
+          name: "Build Pomodoro timer UI",
+        }),
+      );
+    });
+    expect(opened).toEqual([first.id]);
+
+    // Kanban cards in the board also surface descriptions and held Done when criteria.
+    const blocked = q.getByRole("region", { name: "Blocked" });
+    expect(blocked.textContent).toContain("Implement timer.js and index.html.");
+    expect(blocked.textContent).toContain(
+      "25:00 countdown starts, pauses, and resets cleanly.",
+    );
+
+    // Once approved (running project with no held cards), Proposed plan disappears.
+    view.rerender(
+      <ProjectsPanel
+        owner
+        projects={[project]}
+        selected={project}
+        cards={[
+          { ...first, held: undefined, column: "ready", needsYou: undefined },
+          { ...second, held: undefined },
+        ]}
+        notes={[]}
+        onSelect={() => {}}
+      />,
+    );
+    expect(q.queryByRole("region", { name: "Proposed plan" })).toBeNull();
+  });
+});

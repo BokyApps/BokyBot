@@ -1341,6 +1341,29 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
           if (!keep.has(card.id))
             schedulers.get(projectId)?.removeCard(card.id);
         }
+        const heading = topUp
+          ? `Proposed additions (${staged.length} ${staged.length === 1 ? "step" : "steps"}):`
+          : `Proposed plan (${staged.length} ${staged.length === 1 ? "step" : "steps"}):`;
+        const stepsText = staged
+          .map((card, i) => {
+            const botName = card.assigneeBotId
+              ? botsList.find((b) => b.id === card.assigneeBotId)?.name
+              : undefined;
+            return `${i + 1}. ${card.title}${botName ? ` (${botName})` : ""}`;
+          })
+          .join(" · ");
+        const summaryText = clip(
+          cleanUntrusted(`${heading} ${stepsText}`).replace(/\s+/g, " ").trim(),
+          CARD_TEXT_MAX,
+        );
+        if (summaryText !== "") {
+          publishProjectNote(emit, userId, projectId, {
+            author: "planner",
+            ...(pickedBot ? { botId: pickedBot.bot.id } : {}),
+            text: summaryText,
+            reason: "Plan ready",
+          });
+        }
         return staged;
       });
       if (planRun && runs) {

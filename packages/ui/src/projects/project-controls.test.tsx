@@ -976,3 +976,56 @@ test("the needs-you fixtures cover a decision, a secret and an approval", () => 
     "approval",
   ]);
 });
+
+describe("planner question recommendations and held additions", () => {
+  test("planner question displays recommended answer and submits it on Use recommended", async () => {
+    const qCard: Card = {
+      ...decisionCard,
+      held: true,
+      needsYou: {
+        kind: "question",
+        question: "Browser app or CLI tool?",
+        recommended:
+          "Build a zero-dependency browser\n  web app with index.html and timer.js.",
+        batchId: "nyb_rec1" as NonNullable<
+          Extract<Card["needsYou"], { kind: "question" }>["batchId"]
+        >,
+      },
+    };
+    const { q, calls, press } = setup(awaitingProject, [qCard]);
+    const controls = q.getByRole("region", { name: "Project controls" });
+    expect(controls.textContent).toContain("Recommended:");
+    expect(controls.textContent).toContain("zero-dependency browser");
+    await press("Use recommended");
+    expect(calls).toEqual([
+      {
+        method: "card.answer",
+        params: {
+          cardId: qCard.id,
+          answer:
+            "Build a zero-dependency browser web app with index.html and timer.js.",
+        },
+      },
+    ]);
+  });
+
+  test("hostile recommendation renders as text and running project with held card offers Approve plan", () => {
+    const qCard: Card = {
+      ...decisionCard,
+      held: true,
+      needsYou: {
+        kind: "question",
+        question: "Stack?",
+        recommended: '<img src=x onerror="alert(1)"> Plain HTML',
+        batchId: "nyb_rec2" as NonNullable<
+          Extract<Card["needsYou"], { kind: "question" }>["batchId"]
+        >,
+      },
+    };
+    const { q } = setup(project, [qCard]);
+    const controls = q.getByRole("region", { name: "Project controls" });
+    expect(controls.querySelector("img")).toBeNull();
+    expect(controls.textContent).toContain('<img src=x onerror="alert(1)">');
+    expect(q.getByRole("button", { name: "Approve plan" })).toBeDefined();
+  });
+});
