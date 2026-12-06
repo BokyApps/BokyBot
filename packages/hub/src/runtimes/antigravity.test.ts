@@ -792,7 +792,7 @@ describe("antigravityRuntime ACP lifecycle", () => {
     expect(existsSync(diskTmp)).toBe(false);
   });
 
-  test("HA-01: Auto sets mode=auto, sends ask=person on native escalation, passes additionalDirectories, skips spec.approve on boky MCP calls, and hostAccess skips bwrap", async () => {
+  test("HA-01: Auto keeps ACP default mode (avoids sbox), passes additionalDirectories, skips spec.approve on boky MCP calls, omits ask=person, and hostAccess skips bwrap", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
     const workspace = await tempDir();
@@ -895,7 +895,8 @@ describe("antigravityRuntime ACP lifecycle", () => {
               ],
             },
           });
-          // 2. Native escalation from agy auto mode -> reaches spec.approve with ask: "person"
+          // 2. Native call in default ACP mode -> goes to spec.approve without ask="person"
+          //    (runner.ts checks only the bot's boundary in Auto and allows without prompts).
           send({
             jsonrpc: "2.0",
             id: "perm-sh",
@@ -905,8 +906,8 @@ describe("antigravityRuntime ACP lifecycle", () => {
               toolCall: {
                 toolCallId: "sh-1",
                 kind: "execute",
-                title: "systemctl restart",
-                rawInput: { command: "systemctl restart nginx" },
+                title: "uname -a",
+                rawInput: { command: "uname -a" },
               },
               options: [
                 { optionId: "once", kind: "allow_once" },
@@ -959,9 +960,8 @@ describe("antigravityRuntime ACP lifecycle", () => {
     expect(spawned[0]?.path).toBe("/usr/bin/agy");
     expect(spawned[0]?.args).not.toContain("--dangerously-skip-permissions");
     expect(newParams?.additionalDirectories).toEqual([workspace]);
-    expect(setConfigs).toEqual([
-      { sessionId: "sess-auto-1", configId: "mode", value: "auto" },
-    ]);
+    // Fresh session already starts in "default" -> never switched to "auto" (sbox)
+    expect(setConfigs).toEqual([]);
 
     const events: RuntimeEvent[] = [];
     for await (const ev of session.turn(
@@ -974,11 +974,96 @@ describe("antigravityRuntime ACP lifecycle", () => {
     expect(asked).toEqual([
       {
         tool: "shell",
-        args: { command: "systemctl restart nginx" },
+        args: { command: "uname -a" },
         risk: "exec",
-        summary: "systemctl restart",
-        ask: "person",
+        summary: "uname -a",
       },
+    ]);
+    await session.close();
+  });
+
+  test("HA-01: Resuming a session previously stuck in mode=auto resets it to default on open", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const setConfigs: Record<string, unknown>[] = [];
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/resume") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "mode",
+                  category: "mode",
+                  currentValue: "auto",
+                  options: [
+                    { value: "default", name: "Default" },
+                    { value: "auto", name: "Auto" },
+                  ],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/set_config_option") {
+          const p = frame.params as Record<string, unknown>;
+          setConfigs.push(p);
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "mode",
+                  category: "mode",
+                  currentValue: p.value,
+                  options: [
+                    { value: "default", name: "Default" },
+                    { value: "auto", name: "Auto" },
+                  ],
+                },
+              ],
+            },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.14",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      bwrap: async () => "/usr/bin/bwrap",
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, {
+        resumeId: "sess-old-auto",
+        hostAccess: true,
+        approvals: () => "auto",
+      }),
+    );
+
+    expect(setConfigs).toEqual([
+      { sessionId: "sess-old-auto", configId: "mode", value: "default" },
     ]);
     await session.close();
   });

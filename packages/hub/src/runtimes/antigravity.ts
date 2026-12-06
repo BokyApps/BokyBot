@@ -1177,15 +1177,11 @@ export function antigravityRuntime(
             ? { outcome: { outcome: "selected", optionId: allowOnce } }
             : cancelled;
         }
-        const nowMode = spec.approvals?.() ?? "hub";
         const approval: RuntimeApproval = {
           tool,
           args: argsOf(call),
           risk,
           ...(call.title ? { summary: call.title } : {}),
-          ...(nowMode === "auto" && nativeMode === "auto"
-            ? { ask: "person" as const }
-            : {}),
         };
         const decision = Object.keys(approval.args).length
           ? await spec.approve(approval)
@@ -1381,18 +1377,21 @@ export function antigravityRuntime(
       if (reasoning) await setReasoning(reasoning);
     };
 
-    const syncMode = async (target: HarnessApprovals) => {
+    // Keep non-Yolo sessions on ACP `default` mode: Antigravity's native `auto` mode spawns its
+    // internal `sbox` userns sandbox (`sbox: mount proc: operation not permitted` inside Linux
+    // containers and nested `bwrap`, and would sandbox `hostAccess` bots). Under `default`,
+    // `runner.ts` enforces only the bot's boundary in Auto and honors Cautious if toggled live;
+    // any resumed session stuck on `"auto"` is reset here so it self-heals immediately.
+    const ensureDefaultMode = async () => {
       if (openedApprovals === "yolo") return;
       const mOpt = modeConfigOption(configOptions);
-      if (!mOpt) return;
-      const desired = target === "auto" ? "auto" : "default";
+      if (!mOpt || nativeMode === "default") return;
       const choices = flattenChoices(mOpt).map((c) => c.value);
-      if (choices.length && !choices.includes(desired)) return;
-      if (nativeMode === desired) return;
+      if (choices.length && !choices.includes("default")) return;
       const res = Configured.parse(
         await rpc.request(
           "session/set_config_option",
-          { sessionId, configId: mOpt.id, value: desired },
+          { sessionId, configId: mOpt.id, value: "default" },
           AbortSignal.timeout(setupMs),
         ),
       );
@@ -1400,7 +1399,7 @@ export function antigravityRuntime(
         configOptions = res.configOptions;
         refreshCatalog();
       }
-      if (!modeConfigOption(configOptions)) nativeMode = desired;
+      if (!modeConfigOption(configOptions)) nativeMode = "default";
     };
 
     try {
@@ -1411,9 +1410,7 @@ export function antigravityRuntime(
       throw new Error("Antigravity did not take the selected model");
     }
 
-    if (openedApprovals === "auto") {
-      await syncMode("auto").catch(() => {});
-    }
+    await ensureDefaultMode().catch(() => {});
 
     return {
       get resumeId() {
@@ -1433,9 +1430,7 @@ export function antigravityRuntime(
           };
           return;
         }
-        await syncMode(nowApprovals === "yolo" ? "auto" : nowApprovals).catch(
-          () => {},
-        );
+        await ensureDefaultMode().catch(() => {});
         const queue: RuntimeEvent[] = [];
         let wake: (() => void) | undefined;
         const push = (event: RuntimeEvent) => {

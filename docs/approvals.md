@@ -14,7 +14,7 @@ add a second approval layer on top of them.
 
 | Tool safety | What the harness does | What BokyBot adds |
 | --- | --- | --- |
-| **Auto** (the default, also when nothing is picked) | Its own Auto mode: Claude Code's `auto` permission mode (a classifier), Codex's `on-request` policy with its `auto_review` reviewer, Antigravity's `auto` mode | Only the sandbox check (or Hub `dataDir` check on Full access). When the harness itself can't decide and asks, you get a card. No device policy, no taint rule, no Approval brain. |
+| **Auto** (the default, also when nothing is picked) | Its own Auto mode: Claude Code's `auto` permission mode (a classifier), Codex's `on-request` policy with its `auto_review` reviewer; Antigravity stays on ACP `default` mode so it does not spawn its internal `sbox` sandbox (which fails `mount proc` inside containers and nested `bwrap`, and would sandbox *Full access* bots) | Only the sandbox check (or Hub `dataDir` check on Full access). When Claude Code or Codex asks a person, you get a card; Antigravity's calls within bot access are allowed without prompts or the Approval brain. |
 | **Yolo** | Never asks: Claude Code `bypassPermissions`, Codex `never`, Antigravity `--dangerously-skip-permissions` | Only the sandbox check (or Hub `dataDir` check on Full access) |
 | **Cautious** | Asks about every call | BokyBot's own approvals, as before: you're asked before every write, command or destructive call |
 
@@ -25,7 +25,7 @@ When **Device access** is *Sandboxed* or *Folders*, the sandbox check refuses:
 
 The harness's own OS sandbox (Claude Code's and Codex's, or bubblewrap for Antigravity, OpenCode, Grok and Command Code) also stays unless **Device access** is *Full access*. When it is *Full access* on your own unshared bot, the OS sandbox turns off across all harnesses, and BokyBot protects only its own Hub data folder (your vault, DB, and other bots' state) so system commands (`/etc`, `/proc`, `2>/dev/null`, etc.) work like your host account.
 
-Some harnesses have no native Auto classifier of their own (OpenCode, Grok, Command Code, generic ACP agents), or may run where Claude Code's Auto mode isn't available for the chosen model/login. Unless Tool safety is **Cautious**, BokyBot does not add its own approval layer on top: it allows calls within the bot's sandbox and device access instead of asking about every call.
+Some harnesses have no native Auto classifier of their own (OpenCode, Grok, Command Code, generic ACP agents), or may run where Claude Code's Auto mode isn't available for the chosen model/login, or where native sandboxed auto-execution fails inside containers/bubblewrap (Antigravity `mode=auto`). Unless Tool safety is **Cautious**, BokyBot does not add its own approval layer on top: it allows calls within the bot's sandbox and device access instead of asking about every call.
 
 BokyBot's own approvals apply only when:
 
