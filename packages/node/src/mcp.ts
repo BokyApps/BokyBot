@@ -226,6 +226,8 @@ export interface McpIsolationContext {
   home: string;
   /** The node's own config and state dirs: never mountable (INV-08, INV-24). */
   protectedPaths: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[] | undefined;
   /** The node's local ceiling on host reach (SB-04, OQ-09). */
   maxSandboxMode: SandboxCeiling;
   /** Which path rules apply. Default: this process's platform. */
@@ -289,6 +291,7 @@ export function mcpContainer(
     home: ctx.home,
     platform: ctx.platform ?? process.platform,
     protectedPaths: ctx.protectedPaths,
+    ...(ctx.allowedSubpaths ? { allowedSubpaths: ctx.allowedSubpaths } : {}),
   });
   if (!checked.ok) {
     // The sandbox words it for a tool's `mounts`; here the folder is the server's `cwd`.

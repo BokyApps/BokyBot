@@ -14,7 +14,11 @@ import { hubPageOrigin } from "../config.ts";
 import { createDesktopHelp } from "../desktop/help.ts";
 import { createDesktop, type DesktopService } from "../desktop/index.ts";
 import { assertFeature } from "../features.ts";
-import { createHubNode, HUB_NODE_HOME } from "../nodes/hub-device.ts";
+import {
+  createHubNode,
+  HUB_NODE_HOME,
+  hubNodeCommand,
+} from "../nodes/hub-device.ts";
 import { createNodeService, type NodeService } from "../nodes/index.ts";
 import {
   createTerminalSessions,
@@ -73,18 +77,7 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
     home: join(config.dataDir, HUB_NODE_HOME),
     dataDir: config.dataDir,
     bindHost: config.host,
-    command: () => {
-      try {
-        // Source installs only: the bundled image carries no node to run beside the Hub.
-        return [
-          process.execPath,
-          "run",
-          Bun.resolveSync("@bokybot/node/cli", import.meta.dir),
-        ];
-      } catch {
-        return null;
-      }
-    },
+    command: () => hubNodeCommand(import.meta.url),
     // The node knows no "silent": its quietest is "error".
     logLevel: config.logLevel === "silent" ? "error" : config.logLevel,
     newDevicePolicy: approvals.policyForNewDevice,

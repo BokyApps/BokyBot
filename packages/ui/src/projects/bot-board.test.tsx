@@ -1855,4 +1855,67 @@ describe("the Live Room", () => {
     });
     expect(sentTeam[0]).toMatchObject({ peerReview: true });
   });
+
+  test("CreateProjectDialog shows Hub (this server) in Device Folder mode, auto-selects sole online device, and submits it", async () => {
+    const sent: unknown[] = [];
+    const client = {
+      projectCreate: async (p: unknown) => {
+        sent.push(p);
+        return { project: botsProject };
+      },
+    } as unknown as Parameters<typeof CreateProjectDialog>[0]["client"];
+    const hubDevice = {
+      ...f.pc,
+      id: "dev_hubserver1" as typeof f.pc.id,
+      name: "Hub (this server)",
+      status: "online" as const,
+    };
+    const offlineLaptop = {
+      ...f.vm,
+      id: "dev_offlinelap1" as typeof f.vm.id,
+      name: "Laptop",
+      status: "offline" as const,
+    };
+    const view = rtl.render(
+      <CreateProjectDialog
+        client={client}
+        bots={[planner, writer]}
+        devices={[hubDevice, offlineLaptop]}
+        onCreated={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    const q = rtl.within(view.container);
+    const folderRadio = view.container.querySelector(
+      'input[value="device-folder"]',
+    ) as HTMLInputElement;
+    await rtl.act(async () => {
+      rtl.fireEvent.click(folderRadio);
+    });
+    const deviceSelect = q.getByLabelText(
+      "Device that holds the folder",
+    ) as HTMLSelectElement;
+    expect(deviceSelect.value).toBe(hubDevice.id);
+    expect(deviceSelect.textContent).toContain("Hub (this server)");
+    expect(deviceSelect.textContent).toContain("Laptop (offline)");
+    expect(view.container.textContent).not.toContain(
+      "No device is online right now.",
+    );
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Goal"), {
+        target: { value: "Minimalist todoist app" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Start project" }));
+    });
+    expect(sent).toMatchObject([
+      {
+        goal: "Minimalist todoist app",
+        workspace: { kind: "device-folder", deviceId: hubDevice.id },
+        mode: "bots",
+      },
+    ]);
+  });
 });

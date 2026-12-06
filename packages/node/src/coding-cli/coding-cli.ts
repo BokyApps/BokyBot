@@ -124,6 +124,8 @@ export interface CodingCliToolOptions {
   drainMs?: number;
   /** The node's own config and key files; a `cwd` may not touch them (INV-08). */
   protectedPaths?: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[];
   /**
    * Device policy (T4.13): the one place that may let a permissive flag through. It is *not*
    * a call param, so the model can never open the gate that is meant to stop it. Default false.
@@ -336,6 +338,7 @@ export function registerCodingCliTool(
     drainMs: options.drainMs ?? 250,
     allowUnsafe: options.allowUnsafe ?? false,
     protectedPaths: options.protectedPaths ?? [],
+    allowedSubpaths: options.allowedSubpaths ?? [],
     proxyAuth: options.proxyAuth,
     tmpDir: options.tmpDir ?? tmpdir(),
   };
@@ -410,6 +413,7 @@ async function runCodingCli(
     platform: deps.platform,
     pid: process.pid,
     protectedPaths: deps.protectedPaths,
+    allowedSubpaths: deps.allowedSubpaths,
   };
   const protectedReal = await realProtected(pathCtx);
   const where = await checkedPath(args.cwd, pathCtx, protectedReal);

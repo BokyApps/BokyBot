@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { IDENTITY_FILE, loadIdentity } from "@bokybot/node";
 import {
   type DeviceId,
@@ -19,8 +20,11 @@ import {
   createHubNode,
   ensureHubDevice,
   HUB_DEVICE_NAME,
+  HUB_WORKSPACE_HOME,
   hostRefusal,
+  hubNodeCommand,
   hubNodeUrl,
+  isContainerizedHub,
 } from "./hub-device.ts";
 
 const dirs: string[] = [];
@@ -265,5 +269,113 @@ test("DF-19: on a Tailscale bind the node is started against the node listener; 
   expect(await node.start(8080, 41234)).not.toBeNull();
   expect(spawned).toBe(1);
   expect((await loadIdentity(base.home))?.hub).toBe("http://127.0.0.1:41234");
+  node.stop();
+});
+
+test("hubNodeCommand resolves bundled boky-node.js when bundled and @bokybot/node/cli from source", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "df16-cmd-"));
+  dirs.push(dir);
+  const bundled = join(dir, "boky-node.js");
+  await Bun.write(bundled, "// bundled node\n");
+
+  expect(
+    hubNodeCommand(pathToFileURL(join(dir, "hub.js")).href, "/usr/bin/bun"),
+  ).toEqual(["/usr/bin/bun", "run", bundled]);
+
+  const missingDir = mkdtempSync(join(tmpdir(), "df16-missing-"));
+  dirs.push(missingDir);
+  expect(
+    hubNodeCommand(
+      pathToFileURL(join(missingDir, "hub.js")).href,
+      "/usr/bin/bun",
+    ),
+  ).toBeNull();
+
+  const fromSource = hubNodeCommand(import.meta.url, "/usr/bin/bun");
+  expect(fromSource).not.toBeNull();
+  expect(fromSource?.[0]).toBe("/usr/bin/bun");
+  expect(fromSource?.[1]).toBe("run");
+  expect(fromSource?.[2]).toContain("cli.ts");
+});
+
+test("isContainerizedHub detects container markers and tmpfs home mounts", () => {
+  expect(
+    isContainerizedHub({
+      exists: (p) => p === "/run/.containerenv",
+      readMounts: () => "",
+      home: "/home/bun",
+    }),
+  ).toBe(true);
+  expect(
+    isContainerizedHub({
+      exists: () => false,
+      readMounts: () => "tmpfs /home/bun tmpfs rw,nosuid 0 0\n",
+      home: "/home/bun",
+    }),
+  ).toBe(true);
+  expect(
+    isContainerizedHub({
+      exists: () => false,
+      readMounts: () => "/dev/vda1 / ext4 rw 0 0\n",
+      home: "/home/sarel",
+    }),
+  ).toBe(false);
+});
+
+test("containerized createHubNode provisions persistent hub-home/bokybot-projects and passes BOKY_HUB_WORKSPACE_HOME", async () => {
+  const { base } = await setup();
+  const dataDir = mkdtempSync(join(tmpdir(), "df16-container-data-"));
+  dirs.push(dataDir);
+  let env: Record<string, string> = {};
+  const node = createHubNode({
+    ...base,
+    dataDir,
+    bindHost: "0.0.0.0",
+    command: () => ["bun", "run", "/app/boky-node.js"],
+    host: () => ({ uid: 1000, groups: [1000], groupFile: "" }),
+    containerized: () => true,
+    spawn: (_c, e) => {
+      env = e;
+      return { exited: new Promise(() => {}), kill() {} };
+    },
+  });
+  expect(await node.start(8080)).not.toBeNull();
+  const expectedHome = join(dataDir, HUB_WORKSPACE_HOME);
+  expect(statSync(expectedHome).isDirectory()).toBe(true);
+  expect(statSync(join(expectedHome, "bokybot-projects")).isDirectory()).toBe(
+    true,
+  );
+  expect(statSync(expectedHome).mode & 0o777).toBe(0o700);
+  expect(env.HOME).toBe(expectedHome);
+  expect(env.BOKY_HUB_WORKSPACE_HOME).toBe(expectedHome);
+  expect(env.BOKY_NODE_HOME).toBe(base.home);
+  expect(env.BOKY_HUB_DATA_DIR).toBe(dataDir);
+  node.stop();
+});
+
+test("native createHubNode provisions ~/bokybot-projects without setting BOKY_HUB_WORKSPACE_HOME", async () => {
+  const { base } = await setup();
+  const nativeHome = mkdtempSync(join(tmpdir(), "df16-native-home-"));
+  dirs.push(nativeHome);
+  let env: Record<string, string> = {};
+  const node = createHubNode({
+    ...base,
+    dataDir: join(nativeHome, ".bokybot"),
+    bindHost: "127.0.0.1",
+    command: () => ["bun", "run", "cli.ts"],
+    host: () => ({ uid: 1000, groups: [1000], groupFile: "" }),
+    containerized: () => false,
+    userHome: () => nativeHome,
+    spawn: (_c, e) => {
+      env = e;
+      return { exited: new Promise(() => {}), kill() {} };
+    },
+  });
+  mkdirSync(join(nativeHome, ".bokybot"), { recursive: true });
+  expect(await node.start(8080)).not.toBeNull();
+  expect(statSync(join(nativeHome, "bokybot-projects")).isDirectory()).toBe(
+    true,
+  );
+  expect(env.BOKY_HUB_WORKSPACE_HOME).toBeUndefined();
   node.stop();
 });

@@ -31,10 +31,14 @@ RUN bun install --frozen-lockfile
 
 COPY packages ./packages
 # The Hub and its runtime MCP child (DF-34), plus the UI served from BOKY_UI_DIR.
+# Also bundle the Hub's own node (DF-16) and grep worker so the containerized Hub
+# registers "Hub (this server)" without needing workspace node_modules.
 RUN bun run --filter @bokybot/ui build \
  && bun build packages/hub/src/main.ts --target=bun --outfile=/app/hub.js \
  && bun build packages/hub/src/runtimes/boky-mcp.ts --target=bun --outfile=/app/boky-mcp.js \
- && bun build packages/hub/src/runtimes/commandcode-hook.ts --target=bun --outfile=/app/commandcode-hook.js
+ && bun build packages/hub/src/runtimes/commandcode-hook.ts --target=bun --outfile=/app/commandcode-hook.js \
+ && bun build packages/node/src/cli.ts --target=bun --external playwright --external playwright-core --outfile=/app/boky-node.js \
+ && bun build packages/node/src/files/grep-worker.ts --target=bun --outfile=/app/grep-worker.js
 
 # The node, for the Hub to hand to devices (D-11: `curl <hub>/install/node.sh | sh` on Linux
 # and `irm <hub>/install/node.ps1 | iex` on Windows). Built on
@@ -83,6 +87,8 @@ COPY --from=build /app/hub.js /app/hub.js
 COPY --from=build /app/boky-mcp.js /app/boky-mcp.js
 # OB-29: Command Code's approval hook; without it every tool would run unasked (Sol, #408).
 COPY --from=build /app/commandcode-hook.js /app/commandcode-hook.js
+COPY --from=build /app/boky-node.js /app/boky-node.js
+COPY --from=build /app/grep-worker.js /app/grep-worker.js
 COPY --from=build /app/packages/ui/dist /app/ui
 COPY --from=nodes /app/node /app/node
 # The starter skills the Hub seeds into /data/skills on first start (K-02, I-01). In the

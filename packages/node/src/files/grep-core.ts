@@ -29,6 +29,7 @@ export interface GrepJob {
   limit: number;
   ctx: PathContext;
   protectedReal: readonly string[];
+  allowedReal?: readonly string[] | undefined;
   /** A confined call's folders (SB-03): a file outside them is passed over. */
   confinement?: Confinement | undefined;
 }
@@ -85,7 +86,7 @@ export async function runGrep(
   let matches = 0;
 
   const check = (real: string): ErrorInfo | null =>
-    protectedError(real, job.ctx, job.protectedReal) ??
+    protectedError(real, job.ctx, job.protectedReal, job.allowedReal ?? []) ??
     (job.confinement
       ? confinedError(real, job.confinement, job.ctx, false)
       : null);

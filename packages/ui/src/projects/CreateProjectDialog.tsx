@@ -150,7 +150,7 @@ export function CreateProjectDialog({
   const [plannerBotId, setPlannerId] = useState(defaults.plannerBotId);
   const [leadBotId, setLeadId] = useState(defaults.leadBotId);
   // The owner's own pick (even "None") is never replaced by a default arriving later.
-  const picked = useRef({ planner: false, lead: false });
+  const picked = useRef({ planner: false, lead: false, device: false });
   const setPlanner = (id: string) => {
     picked.current.planner = true;
     setPlannerId(id);
@@ -167,7 +167,22 @@ export function CreateProjectDialog({
 
   const live = bots.filter((b) => b.archivedAt === undefined);
   const eligible = eligibleBots(bots);
-  const onlineDevices = devices.filter((d) => d.revokedAt === undefined);
+  const availableDevices = devices.filter((d) => d.revokedAt === undefined);
+  const onlineDevices = availableDevices.filter((d) => d.status === "online");
+
+  // Auto-select the sole online device (typically "Hub (this server)") for Device Folder
+  // mode so owners do not have to pick it manually unless they want another device.
+  useEffect(() => {
+    if (
+      mode === "device-folder" &&
+      !picked.current.device &&
+      deviceId === "" &&
+      onlineDevices.length === 1 &&
+      onlineDevices[0]
+    ) {
+      setDeviceId(onlineDevices[0].id);
+    }
+  }, [mode, deviceId, onlineDevices]);
 
   // The roster may load after the dialog opened: fill in the defaults once it does.
   useEffect(() => {
@@ -307,16 +322,20 @@ export function CreateProjectDialog({
                   <select
                     className={input}
                     value={deviceId}
-                    onChange={(e) => setDeviceId(e.target.value)}
+                    onChange={(e) => {
+                      picked.current.device = true;
+                      setDeviceId(e.target.value);
+                    }}
                   >
                     <option value="">
                       {mode === "device-folder"
                         ? "Pick a device"
                         : "The Hub's own host"}
                     </option>
-                    {onlineDevices.map((d) => (
+                    {availableDevices.map((d) => (
                       <option key={d.id} value={d.id}>
                         {d.name}
+                        {d.status === "online" ? "" : " (offline)"}
                       </option>
                     ))}
                   </select>

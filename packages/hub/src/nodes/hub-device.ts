@@ -18,8 +18,16 @@
  *   data dir to deny; nothing about its key is ever logged.
  */
 import { randomBytes } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { IDENTITY_FILE, loadIdentity, saveIdentity } from "@bokybot/node";
 import {
   type DeviceId,
@@ -39,6 +47,56 @@ import type { DeviceEventSink } from "./registry.ts";
 export const HUB_DEVICE_NAME = "Hub (this server)";
 /** Under the Hub's data dir, which the node's tools may not touch anyway. */
 export const HUB_NODE_HOME = "hub-node";
+/** Persistent workspace home for a containerized Hub's own node (e.g. `<dataDir>/hub-home`). */
+export const HUB_WORKSPACE_HOME = "hub-home";
+
+/**
+ * Resolves the command that runs `bokybot-node` beside the Hub: bundled containers ship
+ * sibling `boky-node.js`, while source checkouts resolve `@bokybot/node/cli`.
+ */
+export function hubNodeCommand(
+  metaUrl: string = import.meta.url,
+  execPath: string = process.execPath,
+): string[] | null {
+  const bundled = fileURLToPath(new URL("./boky-node.js", metaUrl));
+  if (!metaUrl.endsWith(".ts") && existsSync(bundled)) {
+    return [execPath, "run", bundled];
+  }
+  try {
+    return [
+      execPath,
+      "run",
+      Bun.resolveSync("@bokybot/node/cli", dirname(fileURLToPath(metaUrl))),
+    ];
+  } catch {
+    return existsSync(bundled) ? [execPath, "run", bundled] : null;
+  }
+}
+
+/**
+ * True when running inside a container where the image's home dir may be an ephemeral
+ * `tmpfs` wiped on restarts, so the Hub node stores Device Folder workspaces in `<dataDir>/hub-home`.
+ */
+export function isContainerizedHub(opts?: {
+  exists?: (p: string) => boolean;
+  readMounts?: () => string;
+  home?: string;
+}): boolean {
+  const exists = opts?.exists ?? existsSync;
+  if (exists("/.dockerenv") || exists("/run/.containerenv")) return true;
+  const home = opts?.home ?? homedir();
+  try {
+    const mounts = opts?.readMounts
+      ? opts.readMounts()
+      : readFileSync("/proc/mounts", "utf8");
+    return mounts.split("\n").some((line) => {
+      const fields = line.split(" ");
+      return fields[1] === home && fields[2] === "tmpfs";
+    });
+  } catch {
+    return false;
+  }
+}
 
 export interface HubDeviceOptions {
   devices: DevicesRepo;
@@ -186,6 +244,10 @@ export interface HubNodeOptions extends Omit<HubDeviceOptions, "hubUrl"> {
   ) => { exited: Promise<number>; kill(): void };
   /** Where the process stands (INV-25). Defaults to this process. */
   host?: () => Parameters<typeof hostRefusal>[0];
+  /** Override container detection (defaults to inspecting container markers & `/proc/mounts`). */
+  containerized?: () => boolean;
+  /** Override native OS home directory lookup for `~/bokybot-projects` provisioning. */
+  userHome?: () => string;
   /** Wait before restarting a node that crashed. Default 5 s. */
   restartMs?: number;
   /** The node's `BOKY_LOG_LEVEL`. Default: its own (info). */
@@ -265,8 +327,37 @@ export function createHubNode(options: HubNodeOptions) {
       }
       deviceId = id;
       stopped = false;
+      const inContainer = (options.containerized ?? isContainerizedHub)();
+      const extraEnv: Record<string, string> = {};
+      if (inContainer) {
+        const workspaceHome = join(options.dataDir, HUB_WORKSPACE_HOME);
+        try {
+          mkdirSync(workspaceHome, { recursive: true, mode: 0o700 });
+          mkdirSync(join(workspaceHome, "bokybot-projects"), {
+            recursive: true,
+            mode: 0o700,
+          });
+          extraEnv.HOME = workspaceHome;
+          extraEnv.BOKY_HUB_WORKSPACE_HOME = workspaceHome;
+        } catch {
+          // Best effort: continue even if workspace dir cannot be provisioned.
+        }
+      } else {
+        try {
+          const home = (options.userHome ?? homedir)();
+          if (home) {
+            mkdirSync(join(home, "bokybot-projects"), {
+              recursive: true,
+              mode: 0o700,
+            });
+          }
+        } catch {
+          // Best effort.
+        }
+      }
       run(cmd, {
         ...hubChildEnv(process.env),
+        ...extraEnv,
         // A rootless engine for the sandbox (D-14), found the way the docker CLI finds it.
         ...pick(process.env, ["XDG_RUNTIME_DIR", "DOCKER_HOST"]),
         BOKY_NODE_HOME: options.home,

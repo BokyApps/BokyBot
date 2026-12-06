@@ -361,3 +361,42 @@ test.skipIf(!POSIX)(
     });
   },
 );
+
+test.skipIf(!POSIX)(
+  "allowedSubpaths allows mounting hub-home/bokybot-projects/prj_1 while keeping dataDir, sibling attachments, and hub-node refused",
+  () => {
+    const dataDir = join(mkdtempSync(join(tmpdir(), "sb04-allow-")), "data");
+    dirs.push(join(dataDir, ".."));
+    const nodeHome = join(dataDir, "hub-node");
+    const attachments = join(dataDir, "attachments");
+    const hubHome = join(dataDir, "hub-home");
+    const prjDir = join(hubHome, "bokybot-projects", "prj_1");
+    mkdirSync(nodeHome, { recursive: true });
+    mkdirSync(attachments, { recursive: true });
+    mkdirSync(prjDir, { recursive: true });
+
+    const ctx: MountContext = {
+      home: hubHome,
+      platform: "linux",
+      protectedPaths: [nodeHome, dataDir],
+      allowedSubpaths: [hubHome],
+    };
+
+    expect(mountDenyReason(prjDir, ctx)).toBeNull();
+    expect(checkMounts([{ host: prjDir, ro: false }], ctx)).toMatchObject({
+      ok: true,
+    });
+    expect(checkMounts([{ host: dataDir, ro: false }], ctx)).toMatchObject({
+      ok: false,
+      error: { code: "path_protected" },
+    });
+    expect(checkMounts([{ host: attachments, ro: false }], ctx)).toMatchObject({
+      ok: false,
+      error: { code: "path_protected" },
+    });
+    expect(checkMounts([{ host: nodeHome, ro: false }], ctx)).toMatchObject({
+      ok: false,
+      error: { code: "path_protected" },
+    });
+  },
+);

@@ -38,6 +38,7 @@ import {
   confinementFor,
   type PathContext,
   protectedError,
+  realAllowed,
   realProtected,
   realTarget,
   resolveToolPath,
@@ -53,6 +54,8 @@ export interface FilesToolsOptions {
   pid?: number;
   /** The node's own config and key files; no file tool may touch them. */
   protectedPaths?: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[];
   /** Longest a `files_grep` may run before its worker is stopped. Default 30 s. */
   grepTimeoutMs?: number;
   /**
@@ -299,6 +302,9 @@ export function registerFilesTools(
     platform: options.platform ?? process.platform,
     pid: options.pid ?? process.pid,
     protectedPaths: options.protectedPaths ?? [],
+    ...(options.allowedSubpaths
+      ? { allowedSubpaths: options.allowedSubpaths }
+      : {}),
   };
   const grepTimeoutMs = options.grepTimeoutMs ?? DEFAULT_GREP_TIMEOUT_MS;
   const beforeOpen = options.beforeOpen ?? (() => {});
@@ -306,6 +312,11 @@ export function registerFilesTools(
   const prot = () => {
     protectedCache ??= realProtected(ctx);
     return protectedCache;
+  };
+  let allowedCache: Promise<string[]> | undefined;
+  const allow = () => {
+    allowedCache ??= realAllowed(ctx);
+    return allowedCache;
   };
   /**
    * Resolves the model's path for this call and judges its real path. A confined call
@@ -317,9 +328,10 @@ export function registerFilesTools(
     call: ToolContext,
     write = false,
   ): Promise<Checked & { confinement?: Confinement }> => {
-    const protectedReal = await prot();
+    const [protectedReal, allowedReal] = await Promise.all([prot(), allow()]);
     let here = ctx;
-    let check: PathCheck = (real) => protectedError(real, ctx, protectedReal);
+    let check: PathCheck = (real) =>
+      protectedError(real, ctx, protectedReal, allowedReal);
     let confinement: Confinement | undefined;
     if (call.sandbox) {
       const c = await confinementFor(call.sandbox, ctx, protectedReal);
@@ -328,7 +340,7 @@ export function registerFilesTools(
       here = scoped;
       confinement = c;
       check = (real, w = false) =>
-        protectedError(real, scoped, protectedReal) ??
+        protectedError(real, scoped, protectedReal, allowedReal) ??
         confinedError(real, c, scoped, w);
     }
     const resolved = resolveToolPath(input, here);
@@ -604,6 +616,7 @@ export function registerFilesTools(
       limit: args.limit ?? DEFAULT_GREP_LIMIT,
       ctx: r.ctx,
       protectedReal: await prot(),
+      allowedReal: await allow(),
       ...(r.confinement ? { confinement: r.confinement } : {}),
     };
     return grepInWorker(job, call, grepTimeoutMs);
@@ -661,7 +674,16 @@ function grepInWorker(
     let settled = false;
     let worker: Worker;
     try {
-      worker = new Worker(new URL("./grep-worker.ts", import.meta.url).href);
+      // Only a `.js` bundle (such as `/app/boky-node.js` in the container) loads sibling
+      // `./grep-worker.js`; source `.ts` and `bun build --compile` binaries load `./grep-worker.ts`.
+      worker = new Worker(
+        new URL(
+          import.meta.url.endsWith(".js")
+            ? "./grep-worker.js"
+            : "./grep-worker.ts",
+          import.meta.url,
+        ).href,
+      );
     } catch {
       resolve(
         fail({

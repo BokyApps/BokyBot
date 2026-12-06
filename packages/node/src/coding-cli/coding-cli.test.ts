@@ -840,4 +840,36 @@ describe.skipIf(!POSIX)("N-21 working directory", () => {
     });
     expect(run.out.error?.code).toBe("unsafe_flag");
   });
+
+  test("allowedSubpaths lets coding_cli run in hub-home/bokybot-projects while keeping dataDir and nodeHome refused", async () => {
+    const dataDir = join(home, "data");
+    const nodeHome = join(dataDir, "hub-node");
+    const hubHome = join(dataDir, "hub-home");
+    const projects = join(hubHome, "bokybot-projects");
+    mkdirSync(nodeHome, { recursive: true });
+    mkdirSync(projects, { recursive: true });
+
+    const run = codingCli({
+      which: () => argsCli(),
+      home: hubHome,
+      protectedPaths: [nodeHome, dataDir],
+      allowedSubpaths: [hubHome],
+    });
+
+    const allowed = await run({
+      cli: "codex",
+      cwd: projects,
+      prompt: "x",
+    });
+    expect(allowed.out.status).toBe("ok");
+
+    for (const blocked of [dataDir, nodeHome]) {
+      const denied = await run({
+        cli: "codex",
+        cwd: blocked,
+        prompt: "x",
+      });
+      expect(denied.out.error?.code).toBe("path_protected");
+    }
+  });
 });
