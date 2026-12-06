@@ -368,6 +368,7 @@ export function createBoardRunners(
       projects.note(userId, card.id, {
         projectId: project.id,
         author: "reviewer",
+        botId: match.bot.id,
         ...(match.ref ? { model: match.ref } : {}),
         text: verdict.passed
           ? "The reviewer accepted the deliverable"

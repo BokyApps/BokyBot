@@ -69,15 +69,24 @@ import {
 import {
   barWidth,
   CARD_FOLDERS_UNTRUSTED,
+  type COLUMN_LABEL,
   COLUMNS,
   CONTROL_FAILED,
   columnCounts,
-  columnProgress,
   overallProgress,
   projectFolder,
   STATUS_WORDS,
   withDevTeam,
 } from "./projects.ts";
+
+/** Column dot accents for the compact progress counter strip. */
+const COLUMN_DOT: Readonly<Record<keyof typeof COLUMN_LABEL, string>> = {
+  blocked: "bg-danger",
+  ready: "bg-muted",
+  in_progress: "bg-accent",
+  for_review: "bg-amber-500",
+  complete: "bg-ok",
+};
 
 /** Text that may be one long word wraps rather than widening the page (390 px). */
 const wraps = "min-w-0 wrap-anywhere";
@@ -104,8 +113,12 @@ export interface ProjectsPanelProps {
   onSelect: (projectId: string) => void;
   /** A picked device's display name, so "where it runs" can name it (H-72). */
   deviceName?: ((deviceId: string) => string | undefined) | undefined;
-  /** U-41's controls for the open project, shown under its status and progress. */
+  /** U-41's primary controls (Approve / Pause / Resume / Stop) for the top strip. */
   controls?: ReactNode;
+  /** H-81's Needs you approvals/secret requests rendered full-width under the progress bar. */
+  needsYou?: ReactNode;
+  /** Secondary controls (Token cap, Add card, Export code), tucked inside Settings & details. */
+  advancedControls?: ReactNode;
   /**
    * What the project's team is saved with (U-42): `App.tsx` passes the real `HubClient`, whose
    * `project.setTeam` (P-12) overlaps one project's team and leaves the owner's own alone.
@@ -155,6 +168,8 @@ export function ProjectsPanel({
   onSelect,
   deviceName,
   controls,
+  needsYou,
+  advancedControls,
   teamClient,
   devTeam,
   onOpenCard,
@@ -204,26 +219,7 @@ export function ProjectsPanel({
   }
 
   return (
-    <section className="flex min-w-0 flex-col gap-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h1 className="text-xl font-semibold">Projects</h1>
-          <p className="mt-1 text-sm text-muted">
-            Projects your bots (or a dev team of models) are building for you.
-            Start one here or from a chat.
-          </p>
-        </div>
-        {createClient ? (
-          <button
-            type="button"
-            className="min-h-11 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg"
-            onClick={() => setCreating(true)}
-          >
-            + New Project
-          </button>
-        ) : null}
-      </div>
-
+    <section className="flex min-w-0 flex-col gap-3">
       {creating && createClient ? (
         <CreateProjectDialog
           client={createClient}
@@ -238,14 +234,16 @@ export function ProjectsPanel({
       ) : null}
 
       {projects.length === 0 ? (
-        <div className="flex flex-col items-start gap-2 rounded-card border border-dashed border-border p-4 text-sm text-muted">
-          <p>No projects yet.</p>
-          {createClient ? (
-            <>
-              <p>
-                Start a Bot Board: your bots plan the goal into cards and work
-                them. No workspace needed.
+        <>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h1 className="text-xl font-semibold">Projects</h1>
+              <p className="mt-1 text-sm text-muted">
+                Projects your bots (or a dev team of models) are building for
+                you. Start one here or from a chat.
               </p>
+            </div>
+            {createClient ? (
               <button
                 type="button"
                 className="min-h-11 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg"
@@ -253,49 +251,80 @@ export function ProjectsPanel({
               >
                 + New Project
               </button>
-            </>
-          ) : null}
-        </div>
+            ) : null}
+          </div>
+          <div className="flex flex-col items-start gap-2 rounded-card border border-dashed border-border p-4 text-sm text-muted">
+            <p>No projects yet.</p>
+            {createClient ? (
+              <>
+                <p>
+                  Start a Bot Board: your bots plan the goal into cards and work
+                  them. No workspace needed.
+                </p>
+                <button
+                  type="button"
+                  className="min-h-11 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg"
+                  onClick={() => setCreating(true)}
+                >
+                  + New Project
+                </button>
+              </>
+            ) : null}
+          </div>
+        </>
+      ) : selected ? (
+        <ProjectBoard
+          projects={projects}
+          project={selected}
+          cards={cards}
+          notes={notes}
+          updates={updates}
+          hubStatus={hubStatus}
+          now={now}
+          lessons={lessons}
+          onSelect={onSelect}
+          onOpenCreate={createClient ? () => setCreating(true) : undefined}
+          deviceName={deviceName}
+          controls={controls}
+          needsYou={needsYou}
+          advancedControls={advancedControls}
+          teamClient={teamClient}
+          devTeam={devTeam}
+          onOpenCard={onOpenCard}
+          onSetTier={onSetTier ? setTier : undefined}
+          changing={changing}
+          tierError={tierError}
+          bots={bots ?? []}
+          devices={devices ?? []}
+          botTeamClient={botTeamClient}
+          onMoveCard={onMoveCard}
+          runOf={runOf}
+          traceOf={traceOf}
+          subagentsOf={subagentsOf}
+        />
       ) : (
-        <>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface px-3 py-2">
           <ProjectList
             projects={projects}
-            selectedId={selected?.id}
+            selectedId={undefined}
             onSelect={onSelect}
           />
-          {selected ? (
-            <ProjectBoard
-              project={selected}
-              cards={cards}
-              notes={notes}
-              updates={updates}
-              hubStatus={hubStatus}
-              now={now}
-              lessons={lessons}
-              deviceName={deviceName}
-              controls={controls}
-              teamClient={teamClient}
-              devTeam={devTeam}
-              onOpenCard={onOpenCard}
-              onSetTier={onSetTier ? setTier : undefined}
-              changing={changing}
-              tierError={tierError}
-              bots={bots ?? []}
-              devices={devices ?? []}
-              botTeamClient={botTeamClient}
-              onMoveCard={onMoveCard}
-              runOf={runOf}
-              traceOf={traceOf}
-              subagentsOf={subagentsOf}
-            />
+          {createClient ? (
+            <button
+              type="button"
+              className="min-h-8 shrink-0 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg"
+              onClick={() => setCreating(true)}
+            >
+              + New Project
+            </button>
           ) : null}
-        </>
+        </div>
       )}
     </section>
   );
 }
 
-/** The projects as a vertical list of tabs; the open one is marked for a screen reader. */
+/** Compact project selector pills; the open project is marked for screen readers. */
 function ProjectList({
   projects,
   selectedId,
@@ -306,34 +335,51 @@ function ProjectList({
   onSelect: (id: string) => void;
 }) {
   return (
-    <ul aria-label="Projects" className="flex flex-col gap-1">
-      {projects.map((project) => (
-        <li key={project.id} className="min-w-0">
-          <button
-            type="button"
-            onClick={() => onSelect(project.id)}
-            aria-current={project.id === selectedId ? "true" : undefined}
-            className={`flex w-full flex-col items-start gap-0.5 rounded-card border px-3 py-2 text-left text-sm ${
-              project.id === selectedId
-                ? "border-accent bg-surface-2 text-fg"
-                : "border-border text-muted"
-            }`}
-          >
-            <span className={`font-medium ${wraps}`} dir="auto">
-              {visible(project.goal)}
-            </span>
-            <span className="text-xs text-muted">
-              {STATUS_WORDS[project.status]}
-            </span>
-          </button>
-        </li>
-      ))}
+    <ul
+      aria-label="Projects"
+      className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+    >
+      {projects.map((project) => {
+        const current = project.id === selectedId;
+        const goal = visible(project.goal);
+        return (
+          <li key={project.id} className="min-w-0 max-w-full">
+            <button
+              type="button"
+              title={goal}
+              onClick={() => onSelect(project.id)}
+              aria-current={current ? "true" : undefined}
+              className={`inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-card border px-2.5 py-1 text-left text-xs transition-colors ${
+                current
+                  ? "border-accent bg-surface-2 font-medium text-fg"
+                  : "border-border text-muted hover:text-fg"
+              }`}
+            >
+              <span className={`max-w-56 truncate ${wraps}`} dir="auto">
+                {goal}
+              </span>
+              <span
+                className={`shrink-0 rounded-full border px-1.5 py-px text-[10px] leading-4 ${
+                  project.status === "running"
+                    ? "border-ok/40 bg-ok/10 text-ok"
+                    : project.status === "awaiting_approval"
+                      ? "border-accent/40 bg-accent/10 text-accent"
+                      : "border-border text-muted"
+                }`}
+              >
+                {STATUS_WORDS[project.status]}
+              </span>
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }
 
-/** One project: its status, where it runs, its progress and notes, then the live board. */
+/** Three focused sections: Progress Strip, Kanban Board, and Live Room. */
 function ProjectBoard({
+  projects,
   project,
   cards,
   notes,
@@ -341,8 +387,12 @@ function ProjectBoard({
   hubStatus,
   now,
   lessons,
+  onSelect,
+  onOpenCreate,
   deviceName,
   controls,
+  needsYou,
+  advancedControls,
   teamClient,
   devTeam,
   onOpenCard,
@@ -357,6 +407,7 @@ function ProjectBoard({
   traceOf,
   subagentsOf,
 }: {
+  projects: readonly Project[];
   bots: readonly Bot[];
   devices: readonly Device[];
   botTeamClient: ProjectBotTeamClient | undefined;
@@ -373,8 +424,12 @@ function ProjectBoard({
   hubStatus: HubStatusView | undefined;
   now: number;
   lessons: ReactNode;
+  onSelect: (id: string) => void;
+  onOpenCreate: (() => void) | undefined;
   deviceName: ((deviceId: string) => string | undefined) | undefined;
   controls: ReactNode;
+  needsYou: ReactNode;
+  advancedControls: ReactNode;
   teamClient: ProjectTeamClient | undefined;
   devTeam: DevTeam | undefined;
   onOpenCard: ((cardId: string) => void) | undefined;
@@ -384,7 +439,6 @@ function ProjectBoard({
 }) {
   const overall = overallProgress(cards);
   const counts = columnCounts(cards);
-  const total = cards.length;
   const device = project.workspace.deviceId;
   const where = device
     ? (deviceName?.(device) ?? "a device you picked")
@@ -402,62 +456,67 @@ function ProjectBoard({
     setLeadRun({ projectId: project.id, runId });
 
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className={`font-medium ${wraps}`} dir="auto">
-            {visible(project.goal)}
-          </h2>
-          <span className="text-xs text-muted">
-            {STATUS_WORDS[project.status]}
-          </span>
+    <div className="flex min-w-0 flex-col gap-3">
+      {/* Section 1: Compact Project Selector, Primary Controls & Progress Strip */}
+      <div className="flex flex-col gap-2 rounded-card border border-border bg-surface px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <ProjectList
+            projects={projects}
+            selectedId={project.id}
+            onSelect={onSelect}
+          />
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {controls}
+            {onOpenCreate ? (
+              <button
+                type="button"
+                className="min-h-8 rounded-card bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg"
+                onClick={onOpenCreate}
+              >
+                + New Project
+              </button>
+            ) : null}
+          </div>
         </div>
 
-        <ProjectStatusStrip
-          project={project}
-          cards={cards}
-          notes={notes}
-          hubStatus={hubStatus}
-          now={now}
-        />
-
-        <ProgressBar
-          label="Overall progress"
-          done={overall.done}
-          total={overall.total}
-          percent={overall.percent}
-        />
-
-        <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs text-muted sm:grid-cols-5">
-          {COLUMNS.map((c) => {
-            const p = columnProgress(counts[c.id], total);
-            return (
-              <div key={c.id} className="flex min-w-0 flex-col gap-1">
-                <dt className="truncate">{c.label}</dt>
-                <dd className="flex flex-col gap-1 text-fg">
-                  <span>
-                    {p.count} of {p.total}
+        <div className="flex flex-col gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+            <div className="flex items-baseline gap-2">
+              <span className="font-medium text-fg">Overall progress</span>
+              <span className="tabular-nums">
+                {overall.done} of {overall.total} ({overall.percent}%)
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {COLUMNS.map((c) => (
+                <span key={c.id} className="inline-flex items-center gap-1">
+                  <span
+                    aria-hidden="true"
+                    className={`size-1.5 rounded-full ${COLUMN_DOT[c.id]}`}
+                  />
+                  <span>{c.label}</span>
+                  <span className="font-medium tabular-nums text-fg">
+                    {counts[c.id]}
                   </span>
-                  <div
-                    role="progressbar"
-                    aria-label={`${c.label} progress`}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={p.percent}
-                    className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2"
-                  >
-                    <div
-                      className={`h-full rounded-full bg-accent ${barWidth(p.percent)}`}
-                    />
-                  </div>
-                </dd>
-              </div>
-            );
-          })}
-        </dl>
+                </span>
+              ))}
+            </div>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Overall progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={overall.percent}
+            className="h-2 w-full overflow-hidden rounded-full bg-surface-2"
+          >
+            <div
+              className={`h-full rounded-full bg-accent ${barWidth(overall.percent)}`}
+            />
+          </div>
+        </div>
+        {needsYou}
       </div>
-
-      {controls}
 
       <fieldset className="flex rounded-card border border-border p-0.5 text-xs lg:hidden">
         <legend className="sr-only">Workspace view</legend>
@@ -476,7 +535,8 @@ function ProjectBoard({
         ))}
       </fieldset>
 
-      <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(360px,1fr)] lg:items-start">
+      {/* Sections 2 & 3: Kanban Board (Left) + Live Zoom Bot Call Room (Right) */}
+      <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(350px,1fr)] lg:items-start">
         <div
           data-workspace-pane="board"
           className={`${view === "room" ? "hidden lg:flex" : "flex"} min-w-0 flex-col gap-2`}
@@ -520,37 +580,55 @@ function ProjectBoard({
         </div>
       </div>
 
-      <ProjectNotes project={project} notes={notes} where={where} />
+      {/* Secondary details, team configuration & logs tucked neatly behind one quiet toggle */}
+      <details className="min-w-0 rounded-card border border-border/60 bg-surface/50 px-3 py-1.5">
+        <summary className="cursor-pointer select-none text-xs text-muted hover:text-fg">
+          Project settings & details
+        </summary>
+        <div className="mt-3 flex flex-col gap-3">
+          {advancedControls}
 
-      <ProjectDigest updates={updates} notes={notes} lessons={lessons} />
+          {botsMode && botTeamClient ? (
+            <ProjectBotTeamPanel
+              key={`bots:${project.id}`}
+              client={botTeamClient}
+              project={project}
+              bots={bots}
+              devices={devices}
+              runOf={runOf}
+              traceOf={traceOf}
+              leadRunId={leadRunId}
+              onLeadRun={onLeadRun}
+            />
+          ) : null}
 
-      <TierUsageBars cards={cards} turnsByTier={project.turnsByTier} />
+          {/* Keyed on the project: the panel's draft is initialized once from `project.team`, so
+              without a new key switching projects would show the last project's rows. A Bot Board
+              has no dev team, so the panel only shows when the project carries one. */}
+          {teamClient && devTeamProject ? (
+            <ProjectTeamPanel
+              key={project.id}
+              client={teamClient}
+              project={devTeamProject}
+              team={devTeam}
+            />
+          ) : null}
 
-      {botsMode && botTeamClient ? (
-        <ProjectBotTeamPanel
-          key={`bots:${project.id}`}
-          client={botTeamClient}
-          project={project}
-          bots={bots}
-          devices={devices}
-          runOf={runOf}
-          traceOf={traceOf}
-          leadRunId={leadRunId}
-          onLeadRun={onLeadRun}
-        />
-      ) : null}
+          <ProjectStatusStrip
+            project={project}
+            cards={cards}
+            notes={notes}
+            hubStatus={hubStatus}
+            now={now}
+          />
 
-      {/* Keyed on the project: the panel's draft is initialized once from `project.team`, so
-          without a new key switching projects would show the last project's rows. A Bot Board
-          has no dev team, so the panel only shows when the project carries one. */}
-      {teamClient && devTeamProject ? (
-        <ProjectTeamPanel
-          key={project.id}
-          client={teamClient}
-          project={devTeamProject}
-          team={devTeam}
-        />
-      ) : null}
+          <ProjectNotes project={project} notes={notes} where={where} />
+
+          <ProjectDigest updates={updates} notes={notes} lessons={lessons} />
+
+          <TierUsageBars cards={cards} turnsByTier={project.turnsByTier} />
+        </div>
+      </details>
     </div>
   );
 }
@@ -634,40 +712,6 @@ function Note({ title, children }: { title: string; children: ReactNode }) {
     <div className="flex flex-col gap-1">
       <h4 className="text-xs font-medium text-muted">{title}</h4>
       {children}
-    </div>
-  );
-}
-
-/** One bar, with its count in text and the value on a `progressbar` for assistive tech. */
-function ProgressBar({
-  label,
-  done,
-  total,
-  percent,
-}: {
-  label: string;
-  done: number;
-  total: number;
-  percent: number;
-}) {
-  return (
-    <div className="flex flex-col gap-1">
-      <div className="flex items-baseline justify-between gap-2 text-xs text-muted">
-        <span>{label}</span>
-        <span>
-          {done} of {total} ({percent}%)
-        </span>
-      </div>
-      <div
-        role="progressbar"
-        aria-label={label}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-        className="h-2 w-full overflow-hidden rounded-full bg-surface-2"
-      >
-        <div className={`h-full rounded-full bg-accent ${barWidth(percent)}`} />
-      </div>
     </div>
   );
 }

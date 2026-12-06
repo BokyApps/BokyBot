@@ -45,9 +45,9 @@ const badge = "rounded-card bg-surface-2 px-2 py-0.5";
 const smallButton =
   "min-h-9 rounded-card border border-border px-2 text-xs text-fg disabled:opacity-60";
 /** The five columns scroll sideways on a phone instead of squashing. */
-const boardStyle = "flex gap-3 overflow-x-auto pb-2";
+const boardStyle = "flex gap-2 overflow-x-auto pb-2";
 const columnStyle =
-  "flex w-60 shrink-0 flex-col gap-2 rounded-card bg-surface-2/40 p-1.5";
+  "flex w-52 shrink-0 flex-col gap-1.5 rounded-card bg-surface-2/40 p-1.5";
 const chip =
   "rounded-full border border-border px-1.5 py-px text-[10px] leading-4 text-muted";
 
@@ -125,13 +125,12 @@ export function KanbanBoard({
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <h3 className="font-medium">Board</h3>
-      {onMove ? (
-        <p className="text-xs text-muted">
-          Drag a card between Blocked and Ready to park or unpark it. The bots
-          move cards through the other columns.
-        </p>
-      ) : null}
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">Board</h3>
+        <span className="text-xs tabular-nums text-muted">
+          {cards.length} {cards.length === 1 ? "card" : "cards"}
+        </span>
+      </div>
       {moveError ? (
         <p role="alert" className="text-sm text-danger">
           {moveError}

@@ -126,6 +126,7 @@ export function BotCallRoom({
   const chatter = roomChatter({
     notes,
     updates,
+    cards,
     bots,
     participants,
     activities,
@@ -417,7 +418,12 @@ function Spotlight({
   const results = new Map(
     steps.flatMap((s) => (s.kind === "tool_result" ? [[s.callId, s]] : [])),
   );
-  const items: { id: string; head: string; body: string }[] =
+  const items: {
+    id: string;
+    head: string;
+    body: string;
+    reasoning?: boolean;
+  }[] =
     tab === "thinking"
       ? steps
           .filter((s) => s.kind === "reasoning" || s.kind === "note")
@@ -425,6 +431,7 @@ function Spotlight({
             id: `step:${s.id}`,
             head: stepLine(s),
             body: s.kind === "reasoning" || s.kind === "note" ? s.text : "",
+            reasoning: s.kind === "reasoning",
           }))
       : tab === "tools"
         ? steps.flatMap((s) => {
@@ -451,6 +458,10 @@ function Spotlight({
               .filter((x) => x !== "")
               .join("\n\n"),
           }));
+  const latestThoughtId =
+    tab === "thinking"
+      ? [...items].reverse().find((item) => item.reasoning)?.id
+      : undefined;
   return (
     <section
       aria-label={`Spotlight: ${name}`}
@@ -508,13 +519,19 @@ function Spotlight({
       </div>
       {items.length === 0 ? (
         <p className="text-xs text-muted">
-          {a.runId === undefined
-            ? "Nothing live yet: this bot is standing by."
-            : tab === "swarm"
-              ? "No subagents in this run."
-              : tab === "tools"
-                ? "No tool calls in this run yet."
-                : "No thoughts or words in this run yet."}
+          {a.live
+            ? tab === "thinking"
+              ? "Starting up — waiting for first thoughts…"
+              : tab === "swarm"
+                ? "No subagents launched yet."
+                : "No tool calls yet."
+            : a.runId === undefined
+              ? "Nothing live yet: this bot is standing by."
+              : tab === "swarm"
+                ? "No subagents in this run."
+                : tab === "tools"
+                  ? "No tool calls in this run yet."
+                  : "No thoughts or words in this run yet."}
         </p>
       ) : (
         <ol
@@ -522,7 +539,10 @@ function Spotlight({
           className="flex max-h-80 flex-col gap-1 overflow-y-auto"
         >
           {items.map((item) => {
-            const expanded = open.includes(item.id);
+            const expanded =
+              item.id === latestThoughtId
+                ? !open.includes(item.id)
+                : open.includes(item.id);
             return (
               <li key={item.id}>
                 <button
@@ -592,7 +612,9 @@ function RoomChatter({
                       ? "bg-accent/10"
                       : item.kind === "swarm"
                         ? "bg-ok/10"
-                        : "bg-bg"
+                        : item.kind === "thought"
+                          ? "bg-surface-2/60 italic text-muted"
+                          : "bg-bg"
                   }`}
                 >
                   <span className="flex min-w-0 gap-1.5">

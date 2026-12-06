@@ -170,6 +170,13 @@ export function resolveHarnessProjectBot(
               yield { type: "text", text: event.text };
             } else if (event.type === "reasoning") {
               yield { type: "reasoning", text: event.text };
+            } else if (event.type === "narration") {
+              yield {
+                type: "reasoning",
+                text: event.text.endsWith("\n")
+                  ? event.text
+                  : `${event.text}\n`,
+              };
             } else if (event.type === "usage") {
               usage = {
                 inputTokens: (usage?.inputTokens ?? 0) + event.inputTokens,

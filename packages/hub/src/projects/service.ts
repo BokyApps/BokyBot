@@ -53,6 +53,7 @@ import {
   type CardId,
   type CardNote,
   type ClientToHub,
+  type ConversationId,
   type DeviceId,
   type DevTeam,
   defineTool,
@@ -71,17 +72,19 @@ import {
   type ProjectStatus,
   RpcError,
   type RunId,
+  type TraceStepId,
   type UserId,
 } from "@bokybot/protocol";
 import { z } from "zod";
+import { clip } from "../agent/dispatch/util.ts";
 import { harnessOf } from "../agent/harness/helpers.ts";
 import type { AgentLoop, ResolvedModel } from "../agent/loop.ts";
-import { fenceUntrusted } from "../agent/untrusted.ts";
+import { cleanUntrusted, fenceUntrusted } from "../agent/untrusted.ts";
 import type { ClientConnection } from "../connection.ts";
 import { checkTeam } from "../devteam/service.ts";
 import type { MethodHandlers, PeerHandler } from "../handler.ts";
 import { checkRoots } from "../janitor/roots.ts";
-import type { Logger } from "../log.ts";
+import { type Logger, scrubCredentials } from "../log.ts";
 import { isTimeZone } from "../routines/cron.ts";
 import type { Storage } from "../storage/index.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
@@ -92,7 +95,7 @@ import {
   type ResolveOwnerBot,
   resolveProjectBot,
 } from "./bot-matching.ts";
-import { botRoster, planWithBots } from "./bot-planner.ts";
+import { botRoster, planWithBots, selectPlannerBot } from "./bot-planner.ts";
 import {
   boardOutputDigest,
   type CardOutcome,
@@ -104,7 +107,7 @@ import { resolveWorkspaceDevice, workspaceKind } from "./device-folder.ts";
 import type { ModelLimits } from "./fallback.ts";
 import { leadTools, startLeadAct } from "./lead.ts";
 import { LESSON_SEED, lessonForIncident } from "./lessons.ts";
-import { PlannedCard, runPlanner } from "./planner.ts";
+import { PlannedCard, type PlannerStreamEvent, runPlanner } from "./planner.ts";
 import { type ProjectsRepo, projectsRepo } from "./repo.ts";
 import { cardRef, reviewCard as runReview, teamWorkers } from "./review.ts";
 import {
@@ -176,7 +179,12 @@ export interface ProjectServiceOptions {
    * the device is the owner's own and online.
    */
   storage: Pick<Storage, "db" | "providers" | "devTeams" | "devices"> &
-    Partial<Pick<Storage, "bots">>;
+    Partial<
+      Pick<
+        Storage,
+        "bots" | "conversations" | "messages" | "runs" | "traceSteps"
+      >
+    >;
   stream: Pick<EventStream, "commit">;
   /** The Hub owner: the only user Project Mode answers in V1. */
   isOwner: (userId: UserId) => boolean;
@@ -335,6 +343,7 @@ export interface ProjectService {
       projectId: ProjectId;
       author: "orchestrator" | "reviewer";
       model?: ModelRef | null;
+      botId?: BotId | null;
       text: string;
       reason: string;
     },
@@ -446,6 +455,48 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
   const repo = projectsRepo(storage.db, now);
   const updates = createProjectUpdates({ repo, stream, isOwner, now });
   const schedulers = new Map<ProjectId, ProjectScheduler>();
+  const planRunIds = new Map<ProjectId, RunId>();
+  const planConversationTitle = (projectId: ProjectId) => `Plan · ${projectId}`;
+  const planRunIdOf = (
+    userId: UserId,
+    projectId: ProjectId,
+  ): RunId | undefined => {
+    const cached = planRunIds.get(projectId);
+    if (cached) return cached;
+    if (!storage.runs || !storage.conversations) return undefined;
+    try {
+      const row = storage.db
+        .query<{ id: string }, [string, string]>(
+          `SELECT r.id
+           FROM runs r
+           JOIN conversations c
+             ON c.id = r.conversation_id AND c.user_id = r.user_id
+           WHERE r.user_id = ? AND c.title = ?
+           ORDER BY r.started_at DESC
+           LIMIT 1`,
+        )
+        .get(userId, planConversationTitle(projectId));
+      if (!row) return undefined;
+      const id = row.id as RunId;
+      planRunIds.set(projectId, id);
+      return id;
+    } catch {
+      return undefined;
+    }
+  };
+  const withPlanRun = (project: Project): Project => {
+    const planRunId = planRunIdOf(project.userId, project.id);
+    return planRunId ? { ...project, planRunId } : project;
+  };
+  const emitProject = (
+    emit: Emit,
+    userId: UserId,
+    project: Project,
+  ): Project => {
+    const out = withPlanRun(project);
+    emit(userId, { type: "project.updated", data: { project: out } });
+    return out;
+  };
   /** H-78: whoever wants to know about a board change (the tick). */
   let changed: (projectId: ProjectId) => void = () => {};
 
@@ -469,7 +520,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
     stream.commit((emit) => {
       const project = repo.setUsage(userId, projectId, usage);
       if (!project) throw notFound();
-      emit(userId, { type: "project.updated", data: { project } });
+      emitProject(emit, userId, project);
     });
   };
 
@@ -555,8 +606,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
   ): Project =>
     stream.commit((emit) => {
       const project = repo.setStatus(userId, projectId, status) as Project;
-      emit(userId, { type: "project.updated", data: { project } });
-      return project;
+      return emitProject(emit, userId, project);
     });
 
   /** H-76: the owner's limits, saved so a restart keeps the cap they set. */
@@ -567,8 +617,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
   ): Project =>
     stream.commit((emit) => {
       const project = repo.setLimits(userId, projectId, limits) as Project;
-      emit(userId, { type: "project.updated", data: { project } });
-      return project;
+      return emitProject(emit, userId, project);
     });
 
   const countOrchestratorTurn = (
@@ -641,8 +690,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
         createdAt: at,
       });
       const project = repo.setMainSha(userId, id, mainSha) as Project;
-      emit(userId, { type: "project.updated", data: { project } });
-      return project;
+      return emitProject(emit, userId, project);
     });
   }
 
@@ -850,7 +898,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
         projectId,
         "awaiting_approval",
       ) as Project;
-      emit(userId, { type: "project.updated", data: { project: waiting } });
+      emitProject(emit, userId, waiting);
     }
     return cards;
   }
@@ -899,149 +947,446 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
   ): Promise<Card[]> {
     ownerOnly(userId);
     const project = openProject(userId, projectId);
-    const written = await (async () => {
-      if (project.mode === "bots") {
-        const planned = await planWithBots({
-          project,
-          board: repo.listCards(userId, projectId),
-          bots: storage.bots?.list(userId) ?? [],
-          resolve: resolveFor(userId),
-          resolveOwnerBot: options.resolveOwnerBot,
-          resolveHarnessBot: options.resolveHarnessBot,
-          instruction,
-          signal,
-          timeoutMs: options.plannerTimeoutMs,
-        });
-        if (!planned) throw conflict("No eligible Planning Bot");
-        return planned;
-      }
-      const team = effectiveTeam(userId, project);
-      if (!team) {
-        throw new RpcError(
-          ErrorCode.Conflict,
-          "project: no dev team to plan with",
+    const botsList = storage.bots?.list(userId) ?? [];
+    const pickedBot =
+      project.mode === "bots"
+        ? selectPlannerBot({
+            project,
+            bots: botsList,
+            resolve: resolveFor(userId),
+            resolveOwnerBot: options.resolveOwnerBot,
+            resolveHarnessBot: options.resolveHarnessBot,
+          })
+        : null;
+    if (project.mode === "bots" && !pickedBot) {
+      throw conflict("No eligible Planning Bot");
+    }
+
+    const conversations = storage.conversations;
+    const messages = storage.messages;
+    const runs = storage.runs;
+    const traceSteps = storage.traceSteps;
+    const botsRepo = storage.bots;
+    let planRun: { runId: RunId; conversationId: ConversationId } | undefined;
+    let nextIndex = 0;
+
+    if (conversations && messages && runs && traceSteps && botsRepo) {
+      const startAt = now();
+      const runBotId = pickedBot
+        ? pickedBot.bot.id
+        : projectBot(botsRepo, userId, startAt).id;
+      planRun = stream.commit((emit) => {
+        const conversationId = newId("conversation");
+        const messageId = newId("message");
+        const runId = newId("run");
+        const conversation = conversations.create(
+          userId,
+          {
+            id: conversationId,
+            botId: runBotId,
+            title: planConversationTitle(projectId),
+            createdAt: startAt,
+            updatedAt: startAt,
+            archivedAt: startAt,
+          },
+          { runRecord: true },
         );
+        emit(userId, {
+          type: "conversation.created",
+          data: { conversation },
+        });
+        const message = messages.create(userId, {
+          id: messageId,
+          conversationId,
+          role: "user",
+          text: clip(project.goal, LIMITS.messageText),
+          final: true,
+          createdAt: startAt,
+        });
+        emit(userId, { type: "message.created", data: { message } });
+        const started = runs.create(userId, {
+          id: runId,
+          conversationId,
+          botId: runBotId,
+          triggerMessageId: messageId,
+          status: "running",
+          startedAt: startAt,
+          tainted: true,
+          taintSources: ["model"],
+        });
+        emit(userId, { type: "run.started", data: { run: started } });
+        planRunIds.set(projectId, runId);
+        emitProject(emit, userId, project);
+        const intro = traceSteps.put(userId, {
+          id: newId("traceStep"),
+          runId,
+          conversationId,
+          index: nextIndex++,
+          kind: "note",
+          level: "info",
+          text: instruction
+            ? `Re-planning: ${clip(scrubCredentials(cleanUntrusted(instruction)), 240)}`
+            : "Planning the board…",
+          startedAt: startAt,
+          endedAt: startAt,
+        });
+        emit(userId, { type: "trace.step", data: { step: intro } });
+        return { runId, conversationId };
+      });
+    }
+
+    const scrubText = (s: string) =>
+      logger ? logger.scrub(s) : scrubCredentials(s);
+    const putPlanStep = (
+      step:
+        | {
+            id: TraceStepId;
+            index: number;
+            kind: "reasoning";
+            text: string;
+            startedAt: number;
+            endedAt?: number;
+          }
+        | {
+            id: TraceStepId;
+            index: number;
+            kind: "note";
+            level: "info" | "warn" | "error";
+            text: string;
+            startedAt: number;
+            endedAt?: number;
+          },
+    ) => {
+      if (!planRun || !traceSteps) return;
+      const { runId, conversationId } = planRun;
+      const cleanStep = {
+        ...step,
+        runId,
+        conversationId,
+        text: clip(scrubText(step.text), LIMITS.traceText),
+      };
+      try {
+        stream.commit((emit) => {
+          const stored = traceSteps.put(userId, cleanStep);
+          emit(userId, { type: "trace.step", data: { step: stored } });
+        });
+      } catch {
+        /* Trace write failure must not abort project planning. */
       }
-      // H-71 picks the planner's tier like a card's. S-11's rubric reads planning as research
-      // (+1, low), and the orchestrator may move it one tier either way.
-      const pick = await createTierRouter({
-        provider: () => resolveModel?.(userId, team.orchestrator) ?? null,
-        ...(logger ? { logger } : {}),
-      }).pick(
-        {
-          title: "Plan the project",
-          description: project.goal,
-          tags: ["research"],
-        },
-        signal,
-      );
-      const ref = team.tiers[pick.tier] ?? team.tiers.low;
-      const model = resolveModel?.(userId, ref) ?? null;
-      if (!model) {
-        throw new RpcError(ErrorCode.Conflict, "project: no planner model");
-      }
-      return runPlanner(
-        model,
-        { goal: project.goal, board: repo.listCards(userId, projectId) },
-        {
-          ...(signal ? { signal } : {}),
-          ...(options.plannerTimeoutMs
-            ? { timeoutMs: options.plannerTimeoutMs }
-            : {}),
-        },
-      );
-    })();
-    const saved = stream.commit((emit) => {
-      // The call took time: read the project and its board again.
-      const current = openProject(userId, projectId);
-      const board = repo.listCards(userId, projectId);
-      // A re-plan keeps Complete and started cards, and doesn't plan their work again.
-      const key = (c: { title: string; doneWhen: string }) =>
-        `${c.title.toLowerCase()}\u001f${c.doneWhen.toLowerCase()}`;
-      // H-84: a top-up keeps every card, so only new work is added.
-      const keep = new Set(
-        board
-          .filter(
-            (c) =>
-              topUp ||
-              !unstarted(c) ||
-              (current.mode === "bots" && (c.attempts > 0 || hasRun(c))),
-          )
-          .map((c) => c.id),
-      );
-      for (let changed = true; changed; ) {
-        changed = false;
-        for (const card of board) {
-          if (!keep.has(card.id)) continue;
-          for (const dep of card.deps) {
-            if (keep.has(dep)) continue;
-            keep.add(dep);
-            changed = true;
+    };
+
+    const PLAN_FLUSH_MS = 400;
+    let reasoning:
+      | {
+          id: TraceStepId;
+          index: number;
+          text: string;
+          startedAt: number;
+          sent: number;
+        }
+      | undefined;
+    let draftNote:
+      | {
+          id: TraceStepId;
+          index: number;
+          startedAt: number;
+          count: number;
+        }
+      | undefined;
+    let textBuf = "";
+    const titles: string[] = [];
+
+    const flushReasoning = (end: boolean) => {
+      if (!reasoning) return;
+      if (!end && now() - reasoning.sent < PLAN_FLUSH_MS) return;
+      reasoning.sent = now();
+      putPlanStep({
+        id: reasoning.id,
+        index: reasoning.index,
+        kind: "reasoning",
+        text: reasoning.text,
+        startedAt: reasoning.startedAt,
+        ...(end ? { endedAt: now() } : {}),
+      });
+      if (end) reasoning = undefined;
+    };
+
+    const closeDraftNote = () => {
+      if (!draftNote) return;
+      putPlanStep({
+        id: draftNote.id,
+        index: draftNote.index,
+        kind: "note",
+        level: "info",
+        text: `Drafting cards (${titles.length}): ${titles.join(", ")}`,
+        startedAt: draftNote.startedAt,
+        endedAt: now(),
+      });
+      draftNote = undefined;
+    };
+
+    const onEvent = planRun
+      ? (event: PlannerStreamEvent) => {
+          if (event.type === "reasoning") {
+            if (!event.text) return;
+            reasoning ??= {
+              id: newId("traceStep"),
+              index: nextIndex++,
+              text: "",
+              startedAt: now(),
+              sent: 0,
+            };
+            reasoning.text += event.text;
+            flushReasoning(false);
+            return;
+          }
+          flushReasoning(true);
+          textBuf += event.text;
+          let nl = textBuf.indexOf("\n");
+          let added = false;
+          while (nl !== -1) {
+            const rawLine = textBuf.slice(0, nl);
+            textBuf = textBuf.slice(nl + 1);
+            const m = /^\s*TITLE:\s*(.+)$/i.exec(rawLine);
+            if (m?.[1]) {
+              const title = clip(
+                cleanUntrusted(m[1]).replace(/\s+/g, " ").trim(),
+                120,
+              );
+              if (title) {
+                titles.push(title);
+                added = true;
+              }
+            }
+            nl = textBuf.indexOf("\n");
+          }
+          if (added) {
+            draftNote ??= {
+              id: newId("traceStep"),
+              index: nextIndex++,
+              startedAt: now(),
+              count: 0,
+            };
+            if (titles.length !== draftNote.count) {
+              draftNote.count = titles.length;
+              putPlanStep({
+                id: draftNote.id,
+                index: draftNote.index,
+                kind: "note",
+                level: "info",
+                text: `Drafting cards (${titles.length}): ${titles.join(", ")}`,
+                startedAt: draftNote.startedAt,
+              });
+            }
           }
         }
+      : undefined;
+
+    try {
+      const written = await (async () => {
+        if (project.mode === "bots") {
+          const planned = await planWithBots({
+            project,
+            board: repo.listCards(userId, projectId),
+            bots: botsList,
+            resolve: resolveFor(userId),
+            resolveOwnerBot: options.resolveOwnerBot,
+            resolveHarnessBot: options.resolveHarnessBot,
+            instruction,
+            signal,
+            timeoutMs: options.plannerTimeoutMs,
+            ...(onEvent ? { onEvent } : {}),
+          });
+          if (!planned) throw conflict("No eligible Planning Bot");
+          return planned;
+        }
+        const team = effectiveTeam(userId, project);
+        if (!team) {
+          throw new RpcError(
+            ErrorCode.Conflict,
+            "project: no dev team to plan with",
+          );
+        }
+        // H-71 picks the planner's tier like a card's. S-11's rubric reads planning as research
+        // (+1, low), and the orchestrator may move it one tier either way.
+        const pick = await createTierRouter({
+          provider: () => resolveModel?.(userId, team.orchestrator) ?? null,
+          ...(logger ? { logger } : {}),
+        }).pick(
+          {
+            title: "Plan the project",
+            description: project.goal,
+            tags: ["research"],
+          },
+          signal,
+        );
+        const ref = team.tiers[pick.tier] ?? team.tiers.low;
+        const model = resolveModel?.(userId, ref) ?? null;
+        if (!model) {
+          throw new RpcError(ErrorCode.Conflict, "project: no planner model");
+        }
+        return runPlanner(
+          model,
+          { goal: project.goal, board: repo.listCards(userId, projectId) },
+          {
+            ...(signal ? { signal } : {}),
+            ...(options.plannerTimeoutMs
+              ? { timeoutMs: options.plannerTimeoutMs }
+              : {}),
+            ...(onEvent ? { onEvent } : {}),
+          },
+        );
+      })();
+      flushReasoning(true);
+      closeDraftNote();
+      const saved = stream.commit((emit) => {
+        // The call took time: read the project and its board again.
+        const current = openProject(userId, projectId);
+        const board = repo.listCards(userId, projectId);
+        // A re-plan keeps Complete and started cards, and doesn't plan their work again.
+        const key = (c: { title: string; doneWhen: string }) =>
+          `${c.title.toLowerCase()}\u001f${c.doneWhen.toLowerCase()}`;
+        // H-84: a top-up keeps every card, so only new work is added.
+        const keep = new Set(
+          board
+            .filter(
+              (c) =>
+                topUp ||
+                !unstarted(c) ||
+                (current.mode === "bots" && (c.attempts > 0 || hasRun(c))),
+            )
+            .map((c) => c.id),
+        );
+        for (let changed = true; changed; ) {
+          changed = false;
+          for (const card of board) {
+            if (!keep.has(card.id)) continue;
+            for (const dep of card.deps) {
+              if (keep.has(dep)) continue;
+              keep.add(dep);
+              changed = true;
+            }
+          }
+        }
+        const kept = new Map(
+          board.filter((c) => keep.has(c.id)).map((c) => [key(c), c.id]),
+        );
+        // A card the plan wrote again is the kept one: its dependents name that instead.
+        const same = new Map(
+          written.cards.flatMap((c) => {
+            const id = kept.get(key(c));
+            return id ? [[c.id, id] as const] : [];
+          }),
+        );
+        const fresh = written.cards
+          .filter((c) => !same.has(c.id))
+          .map((c) => ({ ...c, deps: c.deps.map((d) => same.get(d) ?? d) }));
+        if (written.cards.length === 0) {
+          throw new RpcError(ErrorCode.Internal, "planner: no cards written");
+        }
+        if (fresh.length === 0) {
+          // The plan only repeats cards the board already has: the owner's re-plan asked for
+          // nothing new, which is a conflict with the board, not a fault of the Hub.
+          throw new RpcError(
+            ErrorCode.Conflict,
+            "planner: no new cards to add",
+          );
+        }
+        for (const c of board) {
+          if (!keep.has(c.id)) {
+            repo.deleteCard(userId, c.id);
+            emit(userId, {
+              type: "card.deleted",
+              data: { userId, projectId, cardId: c.id },
+            });
+          }
+        }
+        // A kept card can't depend on a dropped one: an unstarted card's dependents are unstarted.
+        // H-81: the pass's questions arrive as one batch, each on its own fresh card, which
+        // they block (with its dependents) until answered. A question about a kept card is
+        // dropped: that card's work is started or done.
+        const batchId = newId("needsYouBatch");
+        const questions = new Map(written.questions.map((q) => [q.cardId, q]));
+        const staged = insertPlan(
+          emit,
+          userId,
+          current,
+          fresh,
+          true,
+          !topUp && (current.mode !== "bots" || current.status === "planning"),
+        ).map((card) => {
+          const q = questions.get(card.id);
+          if (!q) return card;
+          const asked = repo.setNeedsYou(userId, card.id, "blocked", {
+            kind: "question",
+            question: q.question,
+            ...(q.recommended ? { recommended: q.recommended } : {}),
+            batchId,
+          }) as Card;
+          emit(userId, { type: "card.updated", data: { card: asked } });
+          return asked;
+        });
+        for (const card of board) {
+          if (!keep.has(card.id))
+            schedulers.get(projectId)?.removeCard(card.id);
+        }
+        return staged;
+      });
+      if (planRun && runs) {
+        const doneAt = now();
+        putPlanStep({
+          id: newId("traceStep"),
+          index: nextIndex++,
+          kind: "note",
+          level: "info",
+          text: `Planned ${saved.length} ${saved.length === 1 ? "card" : "cards"} — waiting for your approval.`,
+          startedAt: doneAt,
+          endedAt: doneAt,
+        });
+        stream.commit((emit) => {
+          const finished = runs.update(userId, planRun.runId, {
+            status: "succeeded",
+            finishedAt: doneAt,
+          });
+          if (finished) {
+            emit(userId, { type: "run.finished", data: { run: finished } });
+          }
+        });
       }
-      const kept = new Map(
-        board.filter((c) => keep.has(c.id)).map((c) => [key(c), c.id]),
-      );
-      // A card the plan wrote again is the kept one: its dependents name that instead.
-      const same = new Map(
-        written.cards.flatMap((c) => {
-          const id = kept.get(key(c));
-          return id ? [[c.id, id] as const] : [];
-        }),
-      );
-      const fresh = written.cards
-        .filter((c) => !same.has(c.id))
-        .map((c) => ({ ...c, deps: c.deps.map((d) => same.get(d) ?? d) }));
-      if (written.cards.length === 0) {
-        throw new RpcError(ErrorCode.Internal, "planner: no cards written");
-      }
-      if (fresh.length === 0) {
-        // The plan only repeats cards the board already has: the owner's re-plan asked for
-        // nothing new, which is a conflict with the board, not a fault of the Hub.
-        throw new RpcError(ErrorCode.Conflict, "planner: no new cards to add");
-      }
-      for (const c of board) {
-        if (!keep.has(c.id)) {
-          repo.deleteCard(userId, c.id);
-          emit(userId, {
-            type: "card.deleted",
-            data: { userId, projectId, cardId: c.id },
+      notify(projectId);
+      return saved;
+    } catch (err) {
+      flushReasoning(true);
+      closeDraftNote();
+      if (planRun && runs) {
+        const endAt = now();
+        if (!signal?.aborted) {
+          putPlanStep({
+            id: newId("traceStep"),
+            index: nextIndex++,
+            kind: "note",
+            level: "error",
+            text: "Planning failed.",
+            startedAt: endAt,
+            endedAt: endAt,
           });
         }
+        try {
+          stream.commit((emit) => {
+            const finished = runs.update(userId, planRun.runId, {
+              status: signal?.aborted ? "cancelled" : "failed",
+              finishedAt: endAt,
+            });
+            if (finished) {
+              emit(userId, { type: "run.finished", data: { run: finished } });
+            }
+          });
+        } catch {
+          /* Ignore cleanup stream failure on planner error path. */
+        }
       }
-      // A kept card can't depend on a dropped one: an unstarted card's dependents are unstarted.
-      // H-81: the pass's questions arrive as one batch, each on its own fresh card, which
-      // they block (with its dependents) until answered. A question about a kept card is
-      // dropped: that card's work is started or done.
-      const batchId = newId("needsYouBatch");
-      const questions = new Map(written.questions.map((q) => [q.cardId, q]));
-      const staged = insertPlan(
-        emit,
-        userId,
-        current,
-        fresh,
-        true,
-        !topUp && (current.mode !== "bots" || current.status === "planning"),
-      ).map((card) => {
-        const q = questions.get(card.id);
-        if (!q) return card;
-        const asked = repo.setNeedsYou(userId, card.id, "blocked", {
-          kind: "question",
-          question: q.question,
-          ...(q.recommended ? { recommended: q.recommended } : {}),
-          batchId,
-        }) as Card;
-        emit(userId, { type: "card.updated", data: { card: asked } });
-        return asked;
-      });
-      for (const card of board) {
-        if (!keep.has(card.id)) schedulers.get(projectId)?.removeCard(card.id);
-      }
-      return staged;
-    });
-    notify(projectId);
-    return saved;
+      throw err;
+    }
   }
 
   function move(userId: UserId, cardId: CardId, to: CardColumn): Card {
@@ -1446,6 +1791,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       projectId: ProjectId;
       author: "orchestrator" | "reviewer";
       model?: ModelRef | null;
+      botId?: BotId | null;
       text: string;
       reason: string;
     },
@@ -1456,6 +1802,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
         publishNote(emit, card, {
           author: input.author,
           ...(input.model ? { model: input.model } : {}),
+          ...(input.botId ? { botId: input.botId } : {}),
           text: cleanOutcomeText(input.text).slice(0, CARD_TEXT_MAX),
           reason: cleanOutcomeText(input.reason).slice(0, CARD_TEXT_MAX),
         });
@@ -1655,7 +2002,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       }
       if (project.status === "running") {
         const paused = repo.setStatus(userId, project.id, "paused") as Project;
-        emit(userId, { type: "project.updated", data: { project: paused } });
+        emitProject(emit, userId, paused);
       }
       return asked;
     });
@@ -2075,7 +2422,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
           card.projectId,
           "complete",
         ) as Project;
-        emit(card.userId, { type: "project.updated", data: { project } });
+        emitProject(emit, card.userId, project);
       }
       return completed;
     });
@@ -2158,8 +2505,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
           throw conflict("Project does not use a bot team");
         checkBotTeam(userId, botTeam);
         const saved = repo.setBotTeam(userId, projectId, botTeam) as Project;
-        emit(userId, { type: "project.updated", data: { project: saved } });
-        return saved;
+        return emitProject(emit, userId, saved);
       });
       notify(projectId);
       return { project };
@@ -2169,7 +2515,9 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       if (openProject(userId, projectId).mode !== "bots")
         throw conflict("Project does not use a Planning Bot");
       await plan(userId, projectId, undefined, false, instruction);
-      return { project: repo.getProject(userId, projectId) as Project };
+      return {
+        project: withPlanRun(repo.getProject(userId, projectId) as Project),
+      };
     },
     "project.leadAct": (conn, { projectId, instruction }) => {
       const userId = conn.identity.userId;
@@ -2425,13 +2773,16 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       }
     },
     "project.list": (conn) => ({
-      projects: repo.listProjects(conn.identity.userId),
+      projects: repo.listProjects(conn.identity.userId).map(withPlanRun),
     }),
     "project.get": (conn, params) => {
       const userId = conn.identity.userId;
       const project = repo.getProject(userId, params.projectId);
       if (!project) throw notFound();
-      return { project, cards: repo.listCards(userId, project.id) };
+      return {
+        project: withPlanRun(project),
+        cards: repo.listCards(userId, project.id),
+      };
     },
     "project.addCard": (conn, { projectId, ...fields }) => {
       const [card] = savePlan(conn.identity.userId, projectId, [
@@ -2456,8 +2807,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
         }
         const valid = checkTeam(storage, userId, team);
         const saved = repo.setTeam(userId, projectId, valid) as Project;
-        emit(userId, { type: "project.updated", data: { project: saved } });
-        return { project: saved };
+        return { project: emitProject(emit, userId, saved) };
       });
     },
     /**
@@ -2479,7 +2829,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
           ...project.workspace,
           roots: checked.roots,
         }) as Project;
-        emit(userId, { type: "project.updated", data: { project: saved } });
+        emitProject(emit, userId, saved);
         return { roots: checked.roots };
       });
     },
@@ -2536,8 +2886,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
           projectId,
           project.status === "paused" ? "paused" : "running",
         ) as Project;
-        emit(userId, { type: "project.updated", data: { project: running } });
-        return { project: running };
+        return { project: emitProject(emit, userId, running) };
       });
       // The board moved Ready, and no run starts until the tick sees it (H-78).
       notify(projectId);
@@ -2623,8 +2972,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       return stream.commit((emit) => {
         const updated = repo.setUpdates(userId, projectId, settings) as Project;
         updates.reschedule(updated);
-        emit(userId, { type: "project.updated", data: { project: updated } });
-        return { project: updated };
+        return { project: emitProject(emit, userId, updated) };
       });
     },
     "project.setLimits": (conn, { projectId, limits }) => {

@@ -6,7 +6,7 @@ import {
   type ResolveOwnerBot,
   resolveProjectBot,
 } from "./bot-matching.ts";
-import { runPlanner } from "./planner.ts";
+import { type PlannerStreamEvent, runPlanner } from "./planner.ts";
 
 export function botRoster(bots: readonly Bot[]): string {
   return cleanUntrusted(
@@ -22,6 +22,38 @@ export function botRoster(bots: readonly Bot[]): string {
   ).slice(0, 24_000);
 }
 
+export function selectPlannerBot(input: {
+  project: Project;
+  bots: readonly Bot[];
+  resolve: ResolveBotModel;
+  resolveOwnerBot?: ResolveOwnerBot | undefined;
+  resolveHarnessBot?: ResolveOwnerBot | undefined;
+}) {
+  const bots = input.bots.filter(
+    (bot) =>
+      bot.userId === input.project.userId &&
+      resolveProjectBot(
+        bot,
+        input.resolve,
+        input.resolveOwnerBot,
+        input.resolveHarnessBot,
+      ),
+  );
+  const plannerId = input.project.botTeam?.plannerBotId;
+  const planner = plannerId
+    ? bots.find((bot) => bot.id === plannerId)
+    : (bots.find((bot) => bot.projectRole === "planner") ?? bots[0]);
+  const resolved =
+    planner &&
+    resolveProjectBot(
+      planner,
+      input.resolve,
+      input.resolveOwnerBot,
+      input.resolveHarnessBot,
+    );
+  return resolved ? { bot: resolved.bot, resolved, eligible: bots } : null;
+}
+
 export async function planWithBots(input: {
   project: Project;
   board: readonly Card[];
@@ -32,44 +64,32 @@ export async function planWithBots(input: {
   instruction?: string | undefined;
   signal?: AbortSignal | undefined;
   timeoutMs?: number | undefined;
+  onEvent?: ((event: PlannerStreamEvent) => void) | undefined;
 }) {
   const { project, board, resolve } = input;
-  const bots = input.bots.filter(
-    (bot) =>
-      bot.userId === project.userId &&
-      resolveProjectBot(
-        bot,
-        resolve,
-        input.resolveOwnerBot,
-        input.resolveHarnessBot,
-      ),
-  );
-  const plannerId = project.botTeam?.plannerBotId;
-  const planner = plannerId
-    ? bots.find((bot) => bot.id === plannerId)
-    : (bots.find((bot) => bot.projectRole === "planner") ?? bots[0]);
-  const resolved =
-    planner &&
-    resolveProjectBot(
-      planner,
-      resolve,
-      input.resolveOwnerBot,
-      input.resolveHarnessBot,
-    );
-  if (!resolved) return null;
+  const picked = selectPlannerBot({
+    project,
+    bots: input.bots,
+    resolve,
+    resolveOwnerBot: input.resolveOwnerBot,
+    resolveHarnessBot: input.resolveHarnessBot,
+  });
+  if (!picked) return null;
   const answer = await runPlanner(
-    resolved.model,
+    picked.resolved.model,
     {
       goal: project.goal,
       board,
-      roster: botRoster(bots),
+      roster: botRoster(picked.eligible),
       ...(input.instruction ? { instruction: input.instruction } : {}),
     },
     {
       ...(input.signal ? { signal: input.signal } : {}),
       ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input.onEvent ? { onEvent: input.onEvent } : {}),
     },
   );
+  const bots = picked.eligible;
   return {
     ...answer,
     cards: answer.cards.map((card) => {

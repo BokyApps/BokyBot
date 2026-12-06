@@ -1153,14 +1153,16 @@ describe("the Live Room", () => {
     ]);
     expect(lines.map((l) => l[0])).toEqual([
       "note",
+      "thought",
       "say",
       "swarm",
       "milestone",
     ]);
     expect(lines[0]?.[1]).toContain("LedaGave research to Writer");
-    expect(lines[1]?.[1]).toContain("WriterHanding the summary to review");
-    expect(lines[2]?.[1]).toContain("Writer⚡ launched fact-check");
-    expect(lines[3]?.[1]).toContain("2 of 5 cards done");
+    expect(lines[1]?.[1]).toContain("WriterCompare the three sources first");
+    expect(lines[2]?.[1]).toContain("WriterHanding the summary to review");
+    expect(lines[3]?.[1]).toContain("Writer⚡ launched fact-check");
+    expect(lines[4]?.[1]).toContain("2 of 5 cards done");
     // Compact: one line each, the why only on a tap.
     expect(feed.textContent).not.toContain("Because: research specialty");
     const first = feed.querySelector("[data-chatter] button") as HTMLElement;
@@ -1385,5 +1387,114 @@ describe("the Live Room", () => {
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).toContain("\\u{202e}");
     expect(html).not.toContain("‮");
+  });
+
+  test("Planning Bot streams live thinking via planRunId, auto-expands Spotlight, and keeps history after planning", async () => {
+    const planRunId = "run_plan00001" as Project["planRunId"];
+    const planningProject = {
+      ...roomProject,
+      status: "planning" as const,
+      planRunId,
+    };
+    const planSteps = [
+      step(planRunId as string, 0, {
+        kind: "note",
+        level: "info",
+        text: "Planning the board…",
+      }),
+      step(planRunId as string, 1, {
+        kind: "reasoning",
+        text: "Step 1: Have every bot sound off clearly.\nStep 2: Keep cards independent.",
+      }),
+    ];
+
+    // Before the first reasoning step arrives, a live planning tile says starting up, never standing by.
+    const bootingView = rtl.render(
+      room({
+        project: planningProject,
+        runOf: runOfStatus({ [planRunId as string]: "running" }),
+        traceOf: () => [],
+      }),
+    );
+    const qb = rtl.within(bootingView.container);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(qb.getByRole("button", { name: "Spotlight Plato" }));
+    });
+    expect(bootingView.container.textContent).toContain(
+      "Starting up — waiting for first thoughts…",
+    );
+    expect(bootingView.container.textContent).not.toContain(
+      "Nothing live yet: this bot is standing by.",
+    );
+
+    // Once reasoning arrives, Spotlight opens with the latest thought already expanded.
+    rtl.cleanup();
+    const view = rtl.render(
+      room({
+        project: planningProject,
+        runOf: runOfStatus({ [planRunId as string]: "running" }),
+        traceOf: (id) => (id === planRunId ? planSteps : []),
+      }),
+    );
+    const q = rtl.within(view.container);
+    const pTile = tile(view.container, planner.id);
+    expect(pTile.getAttribute("data-state")).toBe("thinking");
+    expect(pTile.className).toContain("bot-tile-live");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Spotlight Plato" }));
+    });
+    const spot = rtl.within(
+      q.getByRole("region", { name: "Spotlight: Plato" }),
+    );
+    const expandedThought = spot
+      .getByText(/Thought: Step 1: Have every bot sound off clearly/)
+      .closest("button") as HTMLButtonElement;
+    expect(expandedThought.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      spot.getByText(/Step 2: Keep cards independent\./, { selector: "pre" }),
+    ).toBeTruthy();
+
+    // Tapping the expanded thought collapses it cleanly.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(expandedThought);
+    });
+    expect(expandedThought.getAttribute("aria-expanded")).toBe("false");
+
+    // Live thought also appears in Room chatter.
+    const feed = q.getByRole("region", { name: "Room chatter" });
+    expect(
+      feed.querySelector('[data-chatter="thought"]')?.textContent,
+    ).toContain("Step 1: Have every bot sound off clearly");
+
+    // After planning finishes (awaiting_approval), Plato still holds its planning trace in Spotlight.
+    view.rerender(
+      room({
+        project: { ...planningProject, status: "awaiting_approval" },
+        runOf: runOfStatus({ [planRunId as string]: "succeeded" }),
+        traceOf: (id) => (id === planRunId ? planSteps : []),
+      }),
+    );
+    expect(
+      rtl
+        .within(q.getByRole("region", { name: "Spotlight: Plato" }))
+        .getByText(/Thought: Step 1: Have every bot sound off clearly/),
+    ).toBeTruthy();
+  });
+
+  test("Room chatter surfaces finished card deliverables attributed to the worker bot", () => {
+    const done = card({
+      id: "crd_done000001" as CardId,
+      title: "Boss sound off",
+      column: "complete",
+      assigneeBotId: writer.id,
+      outputPreview: "Hi! Writer reporting in cleanly.",
+      updatedAt: 5000,
+    });
+    const view = rtl.render(room({ cards: [done] }));
+    const feed = rtl.within(view.container).getByRole("region", {
+      name: "Room chatter",
+    });
+    expect(feed.textContent).toContain("Writer");
+    expect(feed.textContent).toContain("Hi! Writer reporting in cleanly.");
   });
 });

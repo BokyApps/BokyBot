@@ -711,11 +711,13 @@ describe("Bot-Collaborative Kanban protocol shapes", () => {
         workerBotIds: [botA, botB],
       },
     };
-    const parsed = Project.parse(boardProject);
+    const parsed = Project.parse({ ...boardProject, planRunId: newId("run") });
     expect(parsed.mode).toBe("bots");
     expect(parsed.team).toBeUndefined();
     expect(parsed.workspace.kind).toBe("board");
     expect(parsed.botTeam?.workerBotIds).toEqual([botA, botB]);
+    expect(parsed.planRunId).toBeDefined();
+    expect(Project.parse(boardProject).planRunId).toBeUndefined();
   });
 
   test("Card supports bot assignments, parked flag, lean preview, full output, and board review", () => {

@@ -76,20 +76,25 @@ describe("the board", () => {
     expect(html).toContain("Add a task");
   });
 
-  test("shows overall and per-column progress", () => {
+  test("shows overall progress bar and compact inline per-column counts", () => {
     const html = panel();
     // The overall bar is Complete out of all cards: 2 of 6, 33%.
     expect(html).toContain("Overall progress");
     expect(html).toContain("2 of 6 (33%)");
     expect(html).toContain('role="progressbar"');
     expect(html).toContain('aria-valuenow="33"');
-    // Per-column counts and bars, so the five read against the same whole.
-    expect(html).toContain("1 of 6");
-    // Overall plus one bar per column: six in all, each labelled with its column.
-    expect(html.match(/role="progressbar"/g)).toHaveLength(1 + 5);
-    for (const label of ["Blocked", "Ready", "Complete"]) {
-      expect(html).toContain(`aria-label="${label} progress"`);
+    expect(html.match(/role="progressbar"/g)).toHaveLength(1);
+    for (const label of [
+      "Blocked",
+      "Ready",
+      "In Progress",
+      "For Review",
+      "Complete",
+    ]) {
+      expect(html).toContain(label);
     }
+    expect(html).toContain("Project settings &amp; details");
+    expect(html).not.toContain("<details open");
   });
 
   test("lists the projects and shows the open one's status", () => {

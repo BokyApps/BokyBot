@@ -738,4 +738,84 @@ describe("the needs-you queue (H-81): a pass's questions block only their cards"
     expect(h.board()).toHaveLength(5);
     expect(h.board().filter((c) => c.needsYou)).toHaveLength(3);
   });
+
+  test("plan creates a planning Run, attaches planRunId, and streams live reasoning and drafted card notes", async () => {
+    const h = setup([
+      ROUTE("low"),
+      [
+        { type: "reasoning", text: "First break the project into schema " },
+        { type: "reasoning", text: "and API tasks." },
+        {
+          type: "text",
+          text: "CARD\nTITLE: Schema setup\nTIER: low\nTAGS: lane-h\nWHEN: db works\nEND\n",
+        },
+        { type: "done", reason: "stop" },
+      ],
+    ]);
+    await h.projects.plan(h.owner, h.project.id);
+
+    const listed = h.call(h.owner, "project.list", {}) as {
+      projects: { id: string; planRunId?: string }[];
+    };
+    const fetched = h.call(h.owner, "project.get", {
+      projectId: h.project.id,
+    }) as { project: { planRunId?: import("@bokybot/protocol").RunId } };
+    const planRunId = fetched.project.planRunId;
+    expect(planRunId).toBeDefined();
+    expect(listed.projects[0]?.planRunId).toBe(planRunId);
+
+    const runStarted = h.events.find((e) => e.type === "run.started");
+    const runFinished = h.events.find((e) => e.type === "run.finished");
+    expect(runStarted?.type === "run.started" && runStarted.data.run.id).toBe(
+      planRunId as import("@bokybot/protocol").RunId,
+    );
+    expect(
+      runFinished?.type === "run.finished" && runFinished.data.run.status,
+    ).toBe("succeeded");
+
+    const steps = h.storage.traceSteps.listForRun(
+      h.owner,
+      planRunId as import("@bokybot/protocol").RunId,
+    );
+    expect(
+      steps.some(
+        (s) =>
+          s.kind === "reasoning" &&
+          s.text.includes("First break the project into schema and API tasks."),
+      ),
+    ).toBe(true);
+    expect(
+      steps.some(
+        (s) =>
+          s.kind === "note" &&
+          s.text.includes("Drafting cards (1): Schema setup"),
+      ),
+    ).toBe(true);
+    expect(
+      steps.some(
+        (s) =>
+          s.kind === "note" &&
+          s.text.includes("Planned 1 card — waiting for your approval."),
+      ),
+    ).toBe(true);
+  });
+
+  test("a failing planning Run emits run.finished with failed status", async () => {
+    const h = setup([
+      ROUTE("low"),
+      [{ type: "error", code: "provider_error", message: "boom" }],
+    ]);
+    await expect(h.projects.plan(h.owner, h.project.id)).rejects.toThrow();
+    const fetched = h.call(h.owner, "project.get", {
+      projectId: h.project.id,
+    }) as { project: { planRunId?: string } };
+    const planRunId = fetched.project.planRunId;
+    expect(planRunId).toBeDefined();
+    const finished = h.events.find(
+      (e) => e.type === "run.finished" && e.data.run.id === planRunId,
+    );
+    expect(finished?.type === "run.finished" && finished.data.run.status).toBe(
+      "failed",
+    );
+  });
 });

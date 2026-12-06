@@ -253,6 +253,8 @@ export function participantActivity(
   const mine = participantCards(p, input.cards);
   const isLead = p.roles.includes("Lead");
   const isPlanner = p.roles.includes("Planner");
+  const planRunId = isPlanner ? project.planRunId : undefined;
+  const planRun = planRunId ? runOf?.(planRunId) : undefined;
   const idle = (
     state: State,
     summary: string,
@@ -348,9 +350,28 @@ export function participantActivity(
     );
   }
 
-  // 4. The Planner is breaking the goal into cards.
-  if (isPlanner && project.status === "planning") {
-    return idle("thinking", "Thinking… planning the board");
+  // 4. The Planner is breaking the goal into cards (initial plan or live re-plan).
+  if (
+    isPlanner &&
+    (project.status === "planning" ||
+      (planRunId !== undefined && planRun !== undefined && running(planRun)))
+  ) {
+    const steps = planRunId ? (traceOf?.(planRunId) ?? []) : [];
+    const subagents = planRunId ? (subagentsOf?.(planRunId) ?? []) : [];
+    const t =
+      steps.length > 0
+        ? traceState(steps)
+        : { state: "thinking" as State, tool: undefined, detail: undefined };
+    return {
+      state: t.state,
+      summary: "Planning the board",
+      detail: t.detail,
+      card: undefined,
+      runId: planRunId,
+      steps,
+      subagents,
+      live: true,
+    };
   }
 
   // 5. The owner is typing to the Lead.
@@ -402,7 +423,37 @@ export function participantActivity(
       );
     }
   }
-  return idle("idle", "Standing by", recent, undefined, recent?.runId);
+  if (isPlanner && planRunId && planRun) {
+    if (planRun.status === "failed") {
+      return idle(
+        "error",
+        "Planning failed",
+        undefined,
+        planRun.error?.message,
+        planRunId,
+      );
+    }
+    if (
+      planRun.status === "succeeded" &&
+      (planRun.finishedAt ?? 0) >= now - RECENT_MS
+    ) {
+      const planSteps = traceOf?.(planRunId) ?? [];
+      return idle(
+        "done",
+        "Done: planned the board",
+        undefined,
+        traceState(planSteps).detail,
+        planRunId,
+      );
+    }
+  }
+  return idle(
+    "idle",
+    "Standing by",
+    recent,
+    undefined,
+    recent?.runId ?? planRunId,
+  );
 }
 
 /** The header's call status. */
@@ -423,7 +474,7 @@ export function callStatus(activities: readonly RoomActivity[]): {
 export interface ChatterItem {
   id: string;
   at: number;
-  kind: "note" | "say" | "swarm" | "milestone";
+  kind: "note" | "say" | "thought" | "swarm" | "milestone";
   speaker: string;
   text: string;
   because?: string | undefined;
@@ -436,12 +487,13 @@ export interface ChatterItem {
 export const CHATTER_MAX = 60;
 
 /**
- * Notes (Lead assignments, orchestrator matches, reviewer verdicts), what live bots say (their
- * `note` trace steps), subagent launches and the Hub's milestones, oldest first.
+ * Notes (Lead assignments, orchestrator matches, reviewer verdicts), live bot thoughts and
+ * speech, card deliverables, subagent launches and milestones, oldest first.
  */
 export function roomChatter(input: {
   notes: readonly CardNote[];
   updates?: readonly ProjectUpdateNote[] | undefined;
+  cards?: readonly Card[] | undefined;
   bots: readonly Bot[];
   participants: readonly RoomParticipant[];
   activities: ReadonlyMap<string, RoomActivity>;
@@ -465,6 +517,20 @@ export function roomChatter(input: {
     const a = input.activities.get(p.key);
     if (!a) continue;
     for (const step of a.steps) {
+      if (step.kind === "reasoning") {
+        const clean = step.text.replace(/\s+/g, " ").trim();
+        if (clean === "") continue;
+        items.set(`thought:${step.id}`, {
+          id: `thought:${step.id}`,
+          at: step.startedAt,
+          kind: "thought",
+          speaker: p.name,
+          text: clean,
+          tag: "thinking",
+          cardId: a.card?.id,
+        });
+        continue;
+      }
       if (step.kind !== "note") continue;
       items.set(`say:${step.id}`, {
         id: `say:${step.id}`,
@@ -489,6 +555,25 @@ export function roomChatter(input: {
         cardId: a.card?.id,
       });
     }
+  }
+  for (const card of input.cards ?? []) {
+    if (card.column !== "for_review" && card.column !== "complete") continue;
+    const preview = card.outputPreview?.trim();
+    if (!preview) continue;
+    const botName =
+      (card.assigneeBotId
+        ? botById(input.bots, card.assigneeBotId)?.name
+        : undefined) ?? "Worker";
+    items.set(`deliverable:${card.id}`, {
+      id: `deliverable:${card.id}`,
+      at: card.updatedAt,
+      kind: "say",
+      speaker: botName,
+      text: preview,
+      because: card.title,
+      tag: card.column === "complete" ? "completed" : "for review",
+      cardId: card.id,
+    });
   }
   (input.updates ?? []).forEach((u, i) => {
     const id = `update:${u.createdAt}:${i}`;
