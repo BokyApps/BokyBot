@@ -70,10 +70,14 @@ WORKDIR /app
 # exposed, and `BOKY_TLS_TERMINATED_UPSTREAM` is that acknowledgement (see config.ts). A
 # deployment sets both, deliberately. Nothing here does, so this image on its own is reachable
 # only from inside its own container until someone says otherwise.
+ARG BOKY_VERSION=dev
+ARG BOKY_COMMIT=
 ENV BOKY_UI_DIR=/app/ui \
     BOKY_NODE_DIR=/app/node \
     BOKY_DATA_DIR=/data \
-    BOKY_PORT=8080
+    BOKY_PORT=8080 \
+    BOKY_VERSION=${BOKY_VERSION} \
+    BOKY_COMMIT=${BOKY_COMMIT}
 
 COPY --from=build /app/hub.js /app/hub.js
 COPY --from=build /app/boky-mcp.js /app/boky-mcp.js

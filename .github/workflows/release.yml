@@ -73,6 +73,8 @@ jobs:
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
             --file deploy/Dockerfile \
+            --build-arg "BOKY_VERSION=${VERSION}" \
+            --build-arg "BOKY_COMMIT=${GITHUB_SHA}" \
             "${tags[@]}" \
             --push .
           # `.Manifest` is buildx's "manifest or manifest list" and `.Manifest.Digest` is its

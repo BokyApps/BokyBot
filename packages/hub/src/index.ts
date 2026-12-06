@@ -87,6 +87,7 @@ export * from "./skills/index.ts";
 export type { DevicesRepo, NewEvent } from "./storage/index.ts";
 export * from "./stream/index.ts";
 export * from "./tools/index.ts";
+export * from "./updates/index.ts";
 export * from "./vault/index.ts";
 export * from "./vault-items/index.ts";
 export * from "./voice/index.ts";

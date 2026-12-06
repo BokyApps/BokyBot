@@ -111,6 +111,7 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
     // The janitor's disk alert (H-89): the Hub's own news for its owner, and no entity
     // of anybody else's, so there is no owner to check.
     case "hub.settings.changed":
+    case "hub.update.changed":
     case "janitor.alert":
     // DF-48: the owner's own sign-in progress, sent only to the caller who started it.
     case "runtime.login":

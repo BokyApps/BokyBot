@@ -45,6 +45,7 @@ import { runtimeAccountHandler } from "../runtimes/accounts.ts";
 import { usageHandler } from "../runtimes/cliproxy/usage.ts";
 import { runtimeHandler } from "../runtimes/handler.ts";
 import { runtimePoolHandler } from "../runtimes/pool-handler.ts";
+import type { HubUpdatesService } from "../updates/index.ts";
 import { voiceRoutes } from "../voice/routes.ts";
 import type { WireAgent } from "./agent.ts";
 import type { WireCapabilities, WireProviders } from "./capabilities.ts";
@@ -123,6 +124,7 @@ export interface WireHandlerDeps extends WireContext {
   connectors: WireConnectors;
   sweeps: WireSweeps;
   hubStatus: ReturnType<typeof createHubStatus>;
+  hubUpdates: HubUpdatesService;
 }
 
 export interface WireHandler {
@@ -162,6 +164,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     connectors,
     sweeps,
     hubStatus,
+    hubUpdates,
   } = deps;
   const clientHandler = composeHandlers(
     sessions.handler,
@@ -259,6 +262,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     sweeps.storedSweep.handler,
     devTeams.handler,
     hubStatus.handler,
+    hubUpdates.handler,
     hubSettingsHandler({
       storage,
       stepUp: (conn, strict = true) =>

@@ -28,6 +28,7 @@ import type { HostSample } from "./projects/admission.ts";
 import type { ProjectService } from "./projects/index.ts";
 import type { ProviderService } from "./providers/index.ts";
 import type { PushSender } from "./push/index.ts";
+import { createHubUpdates } from "./updates/index.ts";
 import { type WireAgent, wireAgent } from "./wire/agent.ts";
 import { wireCapabilities, wireProviders } from "./wire/capabilities.ts";
 import { type ConfigStepUpCall, type ModelFor, wired } from "./wire/common.ts";
@@ -283,6 +284,13 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     now,
   });
   hubStatus.start();
+  const hubUpdates = createHubUpdates({
+    dataDir: boot.config.dataDir,
+    storage: boot.storage,
+    stream: boot.stream,
+    logger,
+    now,
+  });
   if (boot.feature("projects")) void agentW.projectTicks.recover();
 
   // 11. The composed client handler, the DF-65 feature wrapper and the T1.02 recent-auth
@@ -305,6 +313,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     capabilities: caps,
     devTeams: prov.devTeams,
     hubStatus,
+    hubUpdates,
     approvals: sec.approvals,
     quarantine: sec.quarantine,
     secrets: secretsW,
@@ -384,6 +393,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     projects: agentW.projects,
     push: boot.push,
     janitor: agentW.janitor,
+    hubUpdates,
     hubNode: nodeW.hubNode,
     // BE-01: the mail listener; `main.ts` starts it once the Hub is serving.
     agentMail: connW.agentMail,
@@ -401,6 +411,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       if (prov.refreshTimer) clearInterval(prov.refreshTimer);
       // H-78/H-85: the tick and the heartbeat stop before the database closes.
       agentW.projectTicks.close();
+      hubUpdates.close();
       hubStatus.close();
       const routinesClosed = agentW.routines.close();
       await agentW.janitor.close();

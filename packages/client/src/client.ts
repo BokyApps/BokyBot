@@ -2078,6 +2078,32 @@ export class HubClient {
     return this.#request("hub.status", {});
   }
 
+  /** Current Hub software update state (owner only). */
+  hubUpdateStatus(): Promise<
+    ResultOf<typeof ClientToHub, "hub.update.status">
+  > {
+    return this.#request("hub.update.status", {});
+  }
+
+  /** Runs an immediate Hub software update scan (owner only). */
+  hubUpdateCheck(): Promise<ResultOf<typeof ClientToHub, "hub.update.check">> {
+    return this.#request("hub.update.check", {});
+  }
+
+  /** Requests the host updater to apply an available Hub update (owner only, step-up). */
+  hubUpdateApply(
+    params: ParamsIn<typeof ClientToHub, "hub.update.apply"> = {},
+  ): Promise<ResultOf<typeof ClientToHub, "hub.update.apply">> {
+    return this.#request("hub.update.apply", params);
+  }
+
+  /** Dismisses the prompt for the current available Hub update (owner only). */
+  hubUpdateDismiss(
+    params: ParamsIn<typeof ClientToHub, "hub.update.dismiss"> = {},
+  ): Promise<ResultOf<typeof ClientToHub, "hub.update.dismiss">> {
+    return this.#request("hub.update.dismiss", params);
+  }
+
   /** The owner's Project Mode dev team (P-11, H-69), `null` until one is saved. */
   devTeamGet(): Promise<ResultOf<typeof ClientToHub, "devTeam.get">> {
     return this.#request("devTeam.get", {});

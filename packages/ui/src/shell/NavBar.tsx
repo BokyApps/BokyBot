@@ -1,7 +1,9 @@
 import type { HubClient } from "@bokybot/client";
 import type { ReactNode } from "react";
 import { SubscriptionUsagePanel } from "../brains/SubscriptionUsage.tsx";
+import { HubUpdateButton } from "../updates/HubUpdateControl.tsx";
 import type { Tab } from "./tabs";
+import type { ShellAuth } from "./types.ts";
 
 /**
  * OB-71: the bar's foot hears whether the bar is its icon rail, so its buttons stack and
@@ -14,6 +16,7 @@ export function BarFooter({
   activeTab,
   routinesOn,
   projectsOn,
+  auth,
   onOpenWiki,
   onOpenRoutines,
   onOpenProjects,
@@ -27,6 +30,7 @@ export function BarFooter({
   /** DF-65: only a switched-on area keeps its button. */
   routinesOn: boolean;
   projectsOn: boolean;
+  auth?: ShellAuth | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
   onOpenRoutines: () => void;
@@ -41,6 +45,14 @@ export function BarFooter({
     >
       {/* OB-28/OB-U5, moved to the bar's foot (OB-44): the owner's usage; the bars pop out. */}
       {isOwner && !rail ? <SubscriptionUsagePanel client={client} /> : null}
+      {isOwner ? (
+        <HubUpdateButton
+          client={client}
+          isOwner={isOwner}
+          rail={rail}
+          auth={auth}
+        />
+      ) : null}
       <div
         className={
           rail

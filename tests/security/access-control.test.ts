@@ -1189,6 +1189,14 @@ const NO_TARGET: Record<string, string> = {
     "owner only, secret-redacted provenance, no target; swept in tests/security/config-settings.test (RF-14)",
   "hub.config.set":
     "owner only + step-up auth, runtime keys only, no target; swept in tests/security/config-settings.test (RF-14)",
+  "hub.update.status":
+    "owner only, no user target; swept in tests/security/hub-updates.test",
+  "hub.update.check":
+    "owner only, no user target; swept in tests/security/hub-updates.test",
+  "hub.update.apply":
+    "owner only + strict step-up auth, no user target; swept in tests/security/hub-updates.test",
+  "hub.update.dismiss":
+    "owner only, no user target; swept in tests/security/hub-updates.test",
   "push.subscribe":
     "registers the caller's own endpoint, scoped to the connection's user and session",
   "push.unsubscribe":

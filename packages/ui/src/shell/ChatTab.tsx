@@ -911,6 +911,7 @@ export function ChatTab({
             activeTab={activeTab}
             routinesOn={routinesOn}
             projectsOn={projectsOn}
+            auth={auth}
             onOpenWiki={onOpenWiki}
             onOpenRoutines={onOpenRoutines}
             onOpenProjects={onOpenProjects}
