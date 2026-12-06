@@ -63,24 +63,29 @@ describe("Antigravity version, env, and login helpers", () => {
     expect(Object.isFrozen(ANTIGRAVITY_CLIENT_INFO)).toBe(true);
   });
 
-  test("refuses any run that is not an owner-typed chat on the one account", () => {
-    const typed = { ownerOnly: true, personTyped: true } as const;
-    expect(antigravityRunRefusal(typed)).toBeNull();
+  test("allows owner chats/routines/projects on the one account and refuses servedProxy, non-owner, and extra accounts", () => {
+    const owned = {
+      ownerOnly: true,
+      personTyped: true,
+      servedProxy: false,
+    } as const;
+    expect(antigravityRunRefusal(owned)).toBeNull();
     expect(
-      antigravityRunRefusal({ ...typed, accountId: "default" }),
+      antigravityRunRefusal({ ...owned, accountId: "default" }),
     ).toBeNull();
-    expect(antigravityRunRefusal({ ...typed, accountId: "work" })).toContain(
-      "one Antigravity account",
-    );
-    expect(antigravityRunRefusal({ ...typed, ownerOnly: false })).toContain(
-      "owner",
-    );
-    expect(antigravityRunRefusal({ ownerOnly: true })).toContain(
-      "chats the owner types",
-    );
     expect(
       antigravityRunRefusal({ ownerOnly: true, personTyped: false }),
-    ).toContain("chats the owner types");
+    ).toBeNull();
+    expect(antigravityRunRefusal({ ownerOnly: true })).toBeNull();
+    expect(antigravityRunRefusal({ ...owned, accountId: "work" })).toContain(
+      "one Antigravity account",
+    );
+    expect(antigravityRunRefusal({ ...owned, ownerOnly: false })).toContain(
+      "owner",
+    );
+    expect(
+      antigravityRunRefusal({ ownerOnly: true, servedProxy: true }),
+    ).toContain("OpenAI-compatible model proxy");
   });
 
   test("fences an earlier-conversation hand-off as data, so it can't close its own fence", () => {
@@ -346,7 +351,7 @@ function makeSpec(
 }
 
 describe("antigravityRuntime ACP lifecycle", () => {
-  test("refuses disabled, non-owner, not-typed, other-account and too-old sessions before spawning agy", async () => {
+  test("refuses disabled, non-owner, servedProxy, other-account and too-old sessions before spawning agy", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
     const { spawn, spawned } = makeFakeSpawn({ onFrame: () => {} });
@@ -382,15 +387,11 @@ describe("antigravityRuntime ACP lifecycle", () => {
       ),
     ).rejects.toThrow(RuntimeRefused);
 
-    for (const personTyped of [false, undefined]) {
-      const spec = makeSpec(cwd);
-      if (personTyped === undefined)
-        delete (spec as { personTyped?: boolean }).personTyped;
-      else Object.assign(spec, { personTyped });
-      await expect(antigravityRuntime(base).openSession(spec)).rejects.toThrow(
-        "chats the owner types",
-      );
-    }
+    await expect(
+      antigravityRuntime(base).openSession(
+        makeSpec(cwd, { servedProxy: true }),
+      ),
+    ).rejects.toThrow("OpenAI-compatible model proxy");
 
     await expect(
       antigravityRuntime(base).openSession(
@@ -420,6 +421,19 @@ describe("antigravityRuntime ACP lifecycle", () => {
       }).openSession(makeSpec(cwd)),
     ).rejects.toThrow(RuntimeRefused);
     expect(spawned).toHaveLength(0);
+
+    // Owner non-typed run (e.g. routine / Project Mode) passes refusal guard and reaches spawn.
+    let reachedSpawn = false;
+    await expect(
+      antigravityRuntime({
+        ...base,
+        spawn: () => {
+          reachedSpawn = true;
+          throw new Error("reached spawn");
+        },
+      }).openSession(makeSpec(cwd, { personTyped: false })),
+    ).rejects.toThrow("reached spawn");
+    expect(reachedSpawn).toBe(true);
   });
 
   test("runs only the verified managed copy: a system agy printing the pinned version, or a copy whose version can't be read, never starts (Sol, #566)", async () => {

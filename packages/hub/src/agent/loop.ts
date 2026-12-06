@@ -46,7 +46,11 @@ import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
 import { routineDescended } from "./provenance.ts";
-import { cardInitialMessages, startCardRun } from "./runs/card.ts";
+import {
+  cardInitialMessages,
+  cardRemainingTurns,
+  startCardRun,
+} from "./runs/card.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
 import {
@@ -326,6 +330,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         fromHandoff: fromHandoff !== undefined,
         cardRun: card !== undefined,
         personTyped,
+        servedProxy:
+          automatedRuns.has(runId) || delegation?.servedProxy === true,
       },
       onTaint: (sources) => {
         stream.commit((emit) => {
@@ -356,7 +362,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       conversationId,
       delegation?.spend,
     );
-    const runtimeBrain = card ? undefined : harnessOf(bot);
+    const effectiveBot = card?.spec.workerBot ?? bot;
+    const runtimeBrain = harnessOf(effectiveBot);
 
     const prepared = prepareRunTools({
       options,
@@ -578,9 +585,16 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         : undefined;
     try {
       if (runtimeBrain) {
-        const bots = prepared.enabled.some((s) => s.name === LIST_BOTS_TOOL)
-          ? toolCatalogue.roster(userId, bot)
-          : [];
+        if (card && cardRemainingTurns(card, state, limits.maxSteps) <= 0) {
+          return finish(userId, runId, "failed", {
+            code: "max_steps",
+            message: "no answer after 0 steps",
+          });
+        }
+        const bots =
+          !card && prepared.enabled.some((s) => s.name === LIST_BOTS_TOOL)
+            ? toolCatalogue.roster(userId, effectiveBot)
+            : [];
         // DF-64 review: a shared bot's name, written by another user, reaches the harness in
         // its instructions before any call, so the run is tainted from the start (INV-10).
         if (bots.some((b) => b.shared)) state.markTainted(["other_user"]);
@@ -593,6 +607,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           state.markTainted(["other_user"]);
         // T4.09: one harness turn is one Hub turn of the handoff chain's budget.
         state.countTurn();
+        card?.onTurn(state.turnsUsed);
         return await executeRuntime(
           {
             options,
@@ -601,11 +616,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             restarts,
             hasQueuedHandoff: handoffs.hasQueued,
             maxRunMs: limits.maxRunMs,
+            flushMs: limits.flushMs,
             now,
             finish,
           },
           userId,
-          bot,
+          effectiveBot,
           runtimeBrain,
           run,
           signal,
@@ -614,6 +630,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             unattended,
             state,
             ...(delegation ? { delegation } : {}),
+            ...(card ? { card } : {}),
             specs: prepared.enabled,
             devices: prepared.handles,
             allowedDevices,
@@ -624,7 +641,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             },
             call: buildHarnessCallBridge({
               userId,
-              bot,
+              bot: effectiveBot,
               runId,
               enabled: prepared.enabled,
               state,

@@ -194,9 +194,9 @@ function effectiveMainBrain(b: {
 }
 
 /**
- * OB-99: the owner chose "Subscription, guarded" for Antigravity (2026-11-27): it answers only
- * chats the owner types on their own unshared bot, through the Hub's one Antigravity account.
- * The run layer refuses everything else too (`antigravityRunRefusal`); this says so up front.
+ * OB-99: Antigravity runs only on the Hub owner's own unshared bots through the Hub's
+ * one Antigravity account. The run layer refuses everything else too
+ * (`antigravityRunRefusal`); this says so up front.
  */
 function antigravityBrainRefusal(
   main: BotBrain,
@@ -207,7 +207,7 @@ function antigravityBrainRefusal(
   if (n.accountId !== "default")
     return "brain: Antigravity has one account per Hub";
   if (sharedAfter)
-    return "brain: an Antigravity bot can't be shared; it answers only chats you type";
+    return "brain: an Antigravity bot can't be shared; it runs only for the Hub owner";
   return null;
 }
 
@@ -564,7 +564,7 @@ export function createBotManager(options: BotManagerOptions): {
     // OB-99: a backup runs when the main brain can't, unattended by definition.
     if (brain.kind === "harness" && brain.runtimeId === "antigravity")
       throw invalid(
-        "backupBrain: Antigravity can't be a backup brain; it answers only chats you type",
+        "backupBrain: Antigravity can't be a backup brain; it runs only as a primary brain for the Hub owner",
       );
     const choice = await brainChoice(brain);
     return {

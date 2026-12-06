@@ -2,9 +2,10 @@ import { type Bot, newId, type RunId } from "@bokybot/protocol";
 import { costOf } from "../agent/cost.ts";
 import type { CardRunCheckpoint, ResolvedModel } from "../agent/loop.ts";
 import {
+  cardAuthorIdentity,
   matchBot,
   pickReviewerBot,
-  resolveApiBot,
+  resolveProjectBot,
   workerModel,
 } from "./bot-matching.ts";
 import { parseBoardOutcome, parseCardOutcome } from "./card-outcome.ts";
@@ -20,6 +21,7 @@ type BoardRunnerOptions = Pick<
   | "bots"
   | "resolveModel"
   | "resolveOwnerBot"
+  | "resolveHarnessBot"
   | "limits"
   | "tools"
   | "now"
@@ -172,6 +174,9 @@ export function createBoardRunners(
     ),
     resolve: resolveModel,
     resolveOwnerBot: options.resolveOwnerBot,
+    ...(options.resolveHarnessBot
+      ? { resolveHarnessBot: options.resolveHarnessBot }
+      : {}),
     ...(limits ? { limits } : {}),
   });
   const pick = (card: Card) => matchBot(matchOptions(card));
@@ -182,6 +187,7 @@ export function createBoardRunners(
     model: ResolvedModel | null,
     persona: string,
     resume?: CardRunCheckpoint,
+    workerBot?: Bot,
   ) {
     const dependencies = card.deps.flatMap(
       (id) => repo.getCardFull(userId, id) ?? [],
@@ -190,6 +196,7 @@ export function createBoardRunners(
       runId,
       cardId: card.id,
       bot: carrier,
+      ...(workerBot ? { workerBot } : {}),
       model,
       tools,
       allowSubagent: true,
@@ -282,6 +289,8 @@ export function createBoardRunners(
         runId,
         workerModel(match, resolveModel, limits),
         workerPersona(match.bot),
+        undefined,
+        match.bot,
       );
     },
     resume: () =>
@@ -299,20 +308,31 @@ export function createBoardRunners(
           }
           const bot = bots
             .list(userId)
-            .find((bot) => bot.id === card.assigneeBotId);
+            .find((b) => b.id === card.assigneeBotId);
+          const resolved = bot
+            ? resolveProjectBot(
+                bot,
+                resolveModel,
+                options.resolveOwnerBot,
+                options.resolveHarnessBot,
+              )
+            : null;
+          const model =
+            resolved?.brainKind === "api" && card.assignee
+              ? resolveModel(card.assignee)
+              : resolved?.brainKind === "harness"
+                ? resolved.model
+                : null;
           return [
             {
               cardId,
               run: launch(
                 card,
                 runId,
-                bot &&
-                  resolveApiBot(bot, resolveModel, options.resolveOwnerBot) &&
-                  card.assignee
-                  ? resolveModel(card.assignee)
-                  : null,
+                model,
                 bot ? workerPersona(bot) : "",
                 checkpoint,
+                resolved ? resolved.bot : undefined,
               ),
             },
           ];
@@ -320,8 +340,12 @@ export function createBoardRunners(
     review: async (card) => {
       const full = repo.getCardFull(userId, card.id);
       if (!full?.output || !full.outputDigest) return null;
-      const author =
-        (card.runId && options.runModel?.(card.runId)) ?? card.assignee;
+      const author = cardAuthorIdentity({
+        card,
+        bots: bots.list(userId),
+        userId,
+        runModel: options.runModel,
+      });
       if (!author) {
         projects.ownerReview(
           card,
@@ -344,7 +368,7 @@ export function createBoardRunners(
       projects.note(userId, card.id, {
         projectId: project.id,
         author: "reviewer",
-        model: match.ref,
+        ...(match.ref ? { model: match.ref } : {}),
         text: verdict.passed
           ? "The reviewer accepted the deliverable"
           : "The reviewer did not accept the deliverable",

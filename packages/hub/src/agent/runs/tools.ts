@@ -289,7 +289,9 @@ export function prepareRunTools(params: {
   const enabled = card
     ? [
         ...cardEnabledTools(card.spec.tools),
-        ...(card.spec.allowSubagent ? [subagentDef().spec] : []),
+        ...(card.spec.allowSubagent && !runtimeBrain
+          ? [subagentDef().spec]
+          : []),
       ]
     : [
         ...new Set([
@@ -506,7 +508,7 @@ export function prepareRunTools(params: {
     : new Map(runHubTools);
 
   // A delegated run shares its parent's conversation id but sees only its task (H-41).
-  if (runtimeBrain && !delegation) {
+  if (runtimeBrain && !delegation && !card) {
     for (const tool of runtimeHistoryTools(storage)) {
       runTools.set(tool.def.spec.name, tool);
       enabled.push(tool.def.spec);

@@ -57,6 +57,7 @@ import {
   NOTE_AUTHOR_LABEL,
   notesNewestFirst,
 } from "./bot-board.ts";
+import { botHint } from "./CreateProjectDialog.tsx";
 import { COLUMN_LABEL, CONTROL_FAILED } from "./projects.ts";
 
 /** The calls the detail's owner controls make (the real `HubClient` in the app). */
@@ -730,11 +731,14 @@ function OwnerControls({
                 onChange={(e) => setAssignTo(e.target.value)}
               >
                 <option value="">Auto-match best bot</option>
-                {workers.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
+                {workers.map((b) => {
+                  const hint = botHint(b);
+                  return (
+                    <option key={b.id} value={b.id}>
+                      {visible(hint === "" ? b.name : `${b.name} — ${hint}`)}
+                    </option>
+                  );
+                })}
               </select>
             </label>
             {assignTo !== "" ? (

@@ -1,7 +1,7 @@
 ---
 title: "Subscriptions and usage"
 summary: "Which sign-ins exist, how the account pool works, and what the usage bars show"
-updated: "2026-11-27"
+updated: "2026-12-05"
 sources: []
 ---
 # Subscriptions and usage
@@ -22,11 +22,11 @@ sources: []
 Owner-only: a subscription brain serves only the owner's own, unshared bots. Family members'
 bots do not use your subscriptions.
 
-**Antigravity** (Google Gemini on your personal Antigravity subscription) is guarded more
-tightly, because Google's terms for personal plans don't allow wrapping `agy` in other apps or
-automating account rotation: one account per Hub, used only for chats you type to your own
-unshared bots — never routines, other bots' delegations, the Approval brain or a backup brain
-— and it never joins the account pool. See [[bokybot-bots-and-brains]].
+**Antigravity** (Google Gemini on your personal Antigravity subscription) is restricted to
+the owner's single account and unshared bots running through the unmodified official `agy`
+client (chats, routines, delegations, and Project Mode) — never served over the
+OpenAI-compatible model proxy, never as the Approval brain or a backup brain, and it never
+joins the account pool. See [[bokybot-bots-and-brains]].
 
 ## The account pool
 

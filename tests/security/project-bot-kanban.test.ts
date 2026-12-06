@@ -6,11 +6,15 @@
  *   `shell`, `files_write`, `wiki_write`, `delegate`, `order`, `vault_*`, or `BOSS_*`).
  * - Subagents spawned inside a bot-mode card run inherit card taint and read-only tools,
  *   cannot spawn nested subagents or call `delegate`, and count against the card's turn cap.
- * - CLI harness bots (`brain.kind === "harness"`) are excluded from card execution and Lead runs.
+ * - CLI harness bots (`brain.kind === "harness"`) require an explicit owner-scoped runtime
+ *   resolver (`resolveHarnessBot`) and are excluded without one or when shared/non-owner/disabled;
+ *   when enabled, even `full_access`/`host` harness workers & Leads run inside a read-only
+ *   temp rules dir (`roots: []`, `writableRoots: []`, `approve: () => "deny"`) with strictly
+ *   the card/Lead Hub MCP tools.
  * - Lead Bot (`project.leadAct`) cannot bypass INV-14 (new/split cards stay `held: true`),
  *   cannot clear or overwrite an existing `needsYou`, and has no tool to approve/complete/delete.
- * - Non-self-review (H-75) compares distinct resolved `ModelRef`, routing same-model pairs to
- *   explicit owner review rather than letting two bots on the same model rubber-stamp each other.
+ * - Non-self-review (H-75) compares distinct resolved `ModelRef` or `(runtimeId, model)`, routing
+ *   same-model/same-runtime pairs to explicit owner review rather than rubber-stamping.
  * - Owner Kanban mutations (`card.move`, `card.update`, `card.delete`, `card.accept`) enforce
  *   state-machine guards (parked hold, dep graph acyclicity, never-started delete, digest check).
  * - Bot `specialties` and `projectRole` stay owner-only and cannot be set by `update_bot`/`create_bot`.
@@ -634,7 +638,16 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
     expect(res?.runId).toBeDefined();
 
     // Wait for background lead run to settle
-    await new Promise((r) => setTimeout(r, 80));
+    for (
+      let i = 0;
+      i < 50 &&
+      !projects.repo
+        .listCards(owner.id, project.id)
+        .some((c) => c.title === "Split child");
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
 
     // Lead run was offered ONLY the 5 scoped Lead tools
     const offered = (llm.requests[0]?.tools ?? []).map((t) => t.name).sort();
@@ -772,6 +785,268 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
           .properties ?? {};
       expect(props).not.toHaveProperty("specialties");
       expect(props).not.toHaveProperty("projectRole");
+    }
+  });
+
+  test("full_access/host harness worker & Lead bots stay confined to temp read-only rules dir + Hub MCP tools, and reject shared/non-owner/disabled/same-runtime self-review", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { resolveHarnessProjectBot } = await import("@bokybot/hub");
+    const { fakeRuntime } = await import(
+      "../../packages/hub/src/runtimes/fake.ts"
+    );
+    const { runtimeRegistry } = await import(
+      "../../packages/hub/src/runtimes/index.ts"
+    );
+
+    const dataDir = mkdtempSync(join(tmpdir(), "boky-sec-harness-kanban-"));
+    const storage = memoryStorage();
+    try {
+      const owner = seedTenant(storage, "Owner", "owner").user;
+      const member = seedTenant(storage, "Member", "member").user;
+      const stream = createEventStream({ storage, logger: silentLogger });
+
+      const codexWorker = storage.bots.create(owner.id, {
+        id: newId("bot"),
+        name: "FullAccessCodex",
+        avatar: "preset:coder",
+        instructions: "Work cards.",
+        projectRole: "worker",
+        tools: ["shell", "files_write", "wiki_write"],
+        skills: [],
+        allowedDevices: [],
+        visibility: "personal",
+        safetyPreset: "full_access",
+        sandbox: { mode: "host" },
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "default",
+          model: "gpt-5",
+        },
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const sameRuntimeReviewer = makeBot(owner.id, {
+        name: "SameRuntimeCodex",
+        projectRole: "reviewer",
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "second",
+          model: "gpt-5",
+        },
+      });
+      const sharedHarness = makeBot(owner.id, {
+        name: "SharedCodex",
+        visibility: "shared",
+        sharedWith: [member.id],
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "default",
+          model: "gpt-5",
+        },
+      });
+      const memberHarness = makeBot(member.id, {
+        name: "MemberCodex",
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "default",
+          model: "gpt-5",
+        },
+      });
+
+      const fake = fakeRuntime(
+        [
+          [
+            {
+              type: "ask",
+              id: "native_1",
+              approval: {
+                tool: "Bash",
+                args: { command: "cat /etc/shadow" },
+                risk: "exec",
+              },
+              output: "must never run",
+            },
+            {
+              type: "hub",
+              name: "mcp_hub_history_search",
+              args: { query: "secrets" },
+            },
+            {
+              type: "hub",
+              name: "mcp_hub_shell",
+              args: { command: "id" },
+            },
+            {
+              type: "hub",
+              name: "mcp_hub_subagent",
+              args: { task: "bypass" },
+            },
+            {
+              type: "hub",
+              name: "mcp_hub_project_create_card",
+              args: {
+                title: "Lead Staged Card",
+                description: "Must be held",
+                doneWhen: "Approved",
+                deps: [],
+                tier: "low",
+                tags: [],
+              },
+            },
+            { type: "text", text: "Completed via Lead MCP only." },
+            { type: "done" },
+          ],
+        ],
+        "codex",
+      );
+      const registry = runtimeRegistry([fake.adapter]);
+      const resolveHarnessBot = (bot: Bot) =>
+        resolveHarnessProjectBot(bot, {
+          dataDir,
+          registry,
+          isOwner: (id) => id === owner.id,
+          isEnabled: () => true,
+          logger: silentLogger,
+        });
+
+      // Security gate: shared, member, or disabled harness bots NEVER resolve
+      expect(resolveHarnessBot(sharedHarness)).toBeNull();
+      expect(resolveHarnessBot(memberHarness)).toBeNull();
+      expect(
+        resolveHarnessProjectBot(codexWorker, {
+          dataDir,
+          registry,
+          isOwner: (id) => id === owner.id,
+          isEnabled: () => false,
+          logger: silentLogger,
+        }),
+      ).toBeNull();
+
+      // Non-self-review: same runtimeId + model across accounts routes to owner_review
+      const sameReview = pickReviewerBot(
+        {
+          project: {
+            id: newId("project"),
+            userId: owner.id,
+            goal: "Non-self-review",
+            status: "running",
+            mode: "bots",
+            botTeam: {
+              workerBotIds: [codexWorker.id, sameRuntimeReviewer.id],
+              autoMatch: true,
+            },
+            limits: { concurrency: 1, maxTurns: 10, maxAttempts: 4 },
+            workspace: { kind: "board" },
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          card: {
+            id: newId("card"),
+            title: "Task",
+            description: "Task",
+            tags: [],
+            attempts: 0,
+            authorBotId: codexWorker.id,
+          },
+          bots: [codexWorker, sameRuntimeReviewer],
+          board: [],
+          resolve: () => null,
+          resolveHarnessBot,
+        },
+        { kind: "harness", runtimeId: "codex", model: "gpt-5" },
+      );
+      expect(sameReview.kind).toBe("owner_review");
+
+      // Lead execution on a full_access + host harness bot stays strictly confined
+      const loop = createAgentLoop({
+        storage,
+        stream,
+        logger: silentLogger,
+        router: {
+          call: async () => {
+            throw new Error("Harness Lead must never reach a device");
+          },
+        },
+        devices: () => ({
+          handles: [],
+          online: [],
+          prompt: () => "",
+          resolve: () => null,
+        }),
+        provider: () => null,
+        tools: [],
+        hubTools: [makeHubTool("shell", "exec", true)],
+        authorize: () => {
+          throw new Error("Harness Lead must never exit CardContext");
+        },
+        runtimes: {
+          registry,
+          dataDir,
+          folders: () => {
+            throw new Error("Harness Lead must not require folders()");
+          },
+        },
+      });
+      const projects = createProjects({
+        storage,
+        stream,
+        isOwner: (id) => id === owner.id,
+        resolveHarnessBot,
+        leadLoop: () => loop,
+        logger: silentLogger,
+      });
+      const project = projects.create(owner.id, {
+        goal: "Confine harness Lead",
+        mode: "bots",
+        botTeam: {
+          leadBotId: codexWorker.id,
+          workerBotIds: [codexWorker.id],
+          autoMatch: true,
+        },
+        limits: { concurrency: 1, maxTurns: 10, maxAttempts: 5 },
+        workspace: { kind: "board" },
+      });
+
+      const leadAct = projects.handler.client.methods?.["project.leadAct"] as (
+        c: ClientConnection,
+        p: unknown,
+      ) => Promise<{ runId: string }>;
+      await leadAct(stubConn(owner.id), {
+        projectId: project.id,
+        instruction: "Triage",
+      });
+      for (
+        let i = 0;
+        i < 50 && projects.repo.listCards(owner.id, project.id).length === 0;
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // Native Bash denied; history_search, shell, and subagent refused as unknown_tool; only leadTools allowed
+      expect(fake.decisions).toEqual(["deny"]);
+      expect(fake.opened[0]?.roots).toEqual([]);
+      expect(fake.opened[0]?.sandbox.writableRoots).toEqual([]);
+      expect(fake.opened[0]?.hostAccess).toBeUndefined();
+      expect(fake.opened[0]?.approvals?.()).toBe("hub");
+      expect(fake.hubResults[0]).toBe("unknown_tool");
+      expect(fake.hubResults[1]).toBe("unknown_tool");
+      expect(fake.hubResults[2]).toBe("unknown_tool");
+      const cards = projects.repo.listCards(owner.id, project.id);
+      expect(cards[0]?.title).toBe("Lead Staged Card");
+      expect(cards[0]?.held).toBe(true);
+      expect(cards[0]?.column).toBe("blocked");
+
+      await loop.close();
+    } finally {
+      storage.close();
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

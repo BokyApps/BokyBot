@@ -412,3 +412,99 @@ body {
   color: var(--text-muted);
   text-decoration-style: dashed;
 }
+
+/* Live Room (`BotCallRoom.tsx`) and the live Kanban card: a soft glow on a tile whose bot is
+   working, thinking or talking, a pulsing live dot, and tiny speaking bars. Theme tokens only,
+   and all of it holds still under reduced motion. */
+.live-dot {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background: var(--ok);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent);
+  animation: live-dot-pulse 1.6s ease-out infinite;
+}
+@keyframes live-dot-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent);
+  }
+  70%,
+  100% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--ok) 0%, transparent);
+  }
+}
+.bot-tile-live {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 45%, transparent);
+  animation: bot-tile-glow 2.4s ease-in-out infinite;
+}
+@keyframes bot-tile-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 45%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--ok) 70%, transparent),
+      0 0 14px 2px color-mix(in srgb, var(--ok) 25%, transparent);
+  }
+}
+.kanban-card-live {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+  animation: kanban-card-ring 2.4s ease-in-out infinite;
+}
+@keyframes kanban-card-ring {
+  0%,
+  100% {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+}
+.bot-speaking-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+}
+.bot-speaking-bars > span {
+  display: block;
+  width: 3px;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--ok);
+  transform-origin: bottom;
+  transform: scaleY(0.35);
+  animation: speaking-bar 0.9s ease-in-out infinite;
+}
+.bot-speaking-bars > span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.bot-speaking-bars > span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.bot-speaking-bars > span:nth-child(4) {
+  animation-delay: 0.45s;
+}
+@keyframes speaking-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-dot,
+  .bot-tile-live,
+  .kanban-card-live,
+  .bot-speaking-bars > span {
+    animation: none;
+  }
+  .bot-speaking-bars > span {
+    transform: scaleY(0.6);
+  }
+}

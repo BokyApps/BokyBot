@@ -104,3 +104,125 @@ test("harness brains, out-of-roster bots and git workers without device access a
   ).toBe("unconfigured");
   expect(matchBot({ ...base, project }).kind).toBe("matched");
 });
+
+test("harness bots match when resolveHarnessBot allows them, and non-self-review compares runtime+model", () => {
+  const codexDefault: Bot = {
+    ...specialist,
+    id: newId("bot"),
+    allowedDevices: [],
+    brain: { kind: "harness", runtimeId: "codex", accountId: "default" },
+  };
+  const codexSame: Bot = {
+    ...specialist,
+    id: newId("bot"),
+    projectRole: "reviewer",
+    allowedDevices: [],
+    brain: { kind: "harness", runtimeId: "codex", accountId: "second" },
+  };
+  const codexMini: Bot = {
+    ...specialist,
+    id: newId("bot"),
+    projectRole: "reviewer",
+    allowedDevices: [],
+    brain: {
+      kind: "harness",
+      runtimeId: "codex",
+      accountId: "default",
+      model: "gpt-5-mini",
+    },
+  };
+  const claudeBot: Bot = {
+    ...specialist,
+    id: newId("bot"),
+    projectRole: "reviewer",
+    allowedDevices: [],
+    brain: { kind: "harness", runtimeId: "claude-code", accountId: "default" },
+  };
+  const resolveHarnessBot = (bot: Bot) =>
+    bot.brain?.kind === "harness"
+      ? {
+          llm: new mockLlm.MockLlm([]),
+          model: bot.brain.model ?? bot.brain.runtimeId,
+        }
+      : null;
+
+  // Bot Board allows allowedDevices: [] harness workers when resolveHarnessBot is provided
+  const matched = matchBot({
+    ...base,
+    project: {
+      ...base.project,
+      workspace: { kind: "board" },
+      botTeam: { workerBotIds: [codexDefault.id], autoMatch: true },
+    },
+    bots: [codexDefault],
+    resolveHarnessBot,
+  });
+  expect(matched.kind).toBe("matched");
+  if (matched.kind === "matched") {
+    expect(matched.bot.id).toBe(codexDefault.id);
+    expect(matched.ref).toBeNull();
+  }
+
+  const authorIdentity = {
+    kind: "harness" as const,
+    runtimeId: "codex",
+    model: "",
+  };
+  // Same runtimeId + same (default) model across accounts cannot review each other
+  expect(
+    pickReviewerBot(
+      {
+        ...base,
+        project: { ...base.project, workspace: { kind: "board" } },
+        bots: [codexDefault, codexSame],
+        resolveHarnessBot,
+      },
+      authorIdentity,
+    ).kind,
+  ).toBe("owner_review");
+
+  // Same runtimeId with a different model CAN review
+  const diffModel = pickReviewerBot(
+    {
+      ...base,
+      project: { ...base.project, workspace: { kind: "board" } },
+      bots: [codexDefault, codexMini],
+      resolveHarnessBot,
+    },
+    authorIdentity,
+  );
+  expect(diffModel).toMatchObject({
+    kind: "matched",
+    bot: { id: codexMini.id },
+  });
+
+  // Different runtimeId CAN review
+  const diffRuntime = pickReviewerBot(
+    {
+      ...base,
+      project: { ...base.project, workspace: { kind: "board" } },
+      bots: [codexDefault, claudeBot],
+      resolveHarnessBot,
+    },
+    authorIdentity,
+  );
+  expect(diffRuntime).toMatchObject({
+    kind: "matched",
+    bot: { id: claudeBot.id },
+  });
+
+  // Harness author + API reviewer CAN review each other
+  const apiReviewer = pickReviewerBot(
+    {
+      ...base,
+      project: { ...base.project, workspace: { kind: "board" } },
+      bots: [codexDefault, specialist],
+      resolveHarnessBot,
+    },
+    authorIdentity,
+  );
+  expect(apiReviewer).toMatchObject({
+    kind: "matched",
+    bot: { id: specialist.id },
+  });
+});

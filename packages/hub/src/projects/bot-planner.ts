@@ -4,7 +4,7 @@ import {
   matchBot,
   type ResolveBotModel,
   type ResolveOwnerBot,
-  resolveApiBot,
+  resolveProjectBot,
 } from "./bot-matching.ts";
 import { runPlanner } from "./planner.ts";
 
@@ -28,6 +28,7 @@ export async function planWithBots(input: {
   bots: readonly Bot[];
   resolve: ResolveBotModel;
   resolveOwnerBot?: ResolveOwnerBot | undefined;
+  resolveHarnessBot?: ResolveOwnerBot | undefined;
   instruction?: string | undefined;
   signal?: AbortSignal | undefined;
   timeoutMs?: number | undefined;
@@ -36,14 +37,25 @@ export async function planWithBots(input: {
   const bots = input.bots.filter(
     (bot) =>
       bot.userId === project.userId &&
-      resolveApiBot(bot, resolve, input.resolveOwnerBot),
+      resolveProjectBot(
+        bot,
+        resolve,
+        input.resolveOwnerBot,
+        input.resolveHarnessBot,
+      ),
   );
   const plannerId = project.botTeam?.plannerBotId;
   const planner = plannerId
     ? bots.find((bot) => bot.id === plannerId)
     : (bots.find((bot) => bot.projectRole === "planner") ?? bots[0]);
   const resolved =
-    planner && resolveApiBot(planner, resolve, input.resolveOwnerBot);
+    planner &&
+    resolveProjectBot(
+      planner,
+      resolve,
+      input.resolveOwnerBot,
+      input.resolveHarnessBot,
+    );
   if (!resolved) return null;
   const answer = await runPlanner(
     resolved.model,
@@ -68,6 +80,7 @@ export async function planWithBots(input: {
         board,
         resolve,
         resolveOwnerBot: input.resolveOwnerBot,
+        resolveHarnessBot: input.resolveHarnessBot,
       });
       return found.kind === "matched"
         ? { ...card, assigneeBotId: found.bot.id }

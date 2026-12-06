@@ -154,6 +154,11 @@ export interface SessionSpec {
    */
   personTyped?: boolean;
   /**
+   * Set strictly by Hub provenance when a turn originated via DA-05's OpenAI-compatible
+   * served endpoint (`SendParams.automated`), never from the wire. Absent means false.
+   */
+  servedProxy?: boolean;
+  /**
    * HA-01: who approves this session's native calls, re-read on every call (the owner may
    * change the bot's approvals mid-run). An adapter sets its harness's native mode from the
    * value at open. Absent means `hub`.

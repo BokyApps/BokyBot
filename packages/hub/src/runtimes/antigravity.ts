@@ -11,9 +11,11 @@
  * - **Never touches Google itself**: no Hub code reads the sign-in token, refreshes it or
  *   calls a Google endpoint (`antigravity-paths.ts` only checks the file exists and deletes
  *   it). No usage bars: quota is learned only from agy's own conversation log.
- * - **Guarded** (owner's decision, 2026-11-27): one account per Hub (`default`), only the
- *   owner's own unshared bots, only a chat turn the owner typed (`SessionSpec.personTyped`):
- *   never a routine, delegation, handoff, order, mail, served or Approval-brain run.
+ * - **Guarded** (Google Dec 1, 2026 Clause 6 Terms): one account per Hub (`default`),
+ *   only the owner's own unshared bots (`ownerOnly`), never served over the
+ *   OpenAI-compatible model proxy (`servedProxy`) and never used as an Approval brain.
+ *   Owner chats, owner routines, owner delegations/handoffs, and owner Project Mode runs
+ *   run via unmodified `agy acp`.
  * - **Accounts**: `SSH_CONNECTION` is always set so agy writes its OAuth token to
  *   `<home>/antigravity-acp/` instead of the OS keyring; ambient Google/Gemini keys and
  *   project vars are scrubbed; auto-update is off.
@@ -144,17 +146,21 @@ export function antigravitySupported(
 /**
  * OB-99: the refusal for a run Antigravity may not serve, or null when it may. The run's own
  * provenance decides (never a parameter, INV-03): the Hub owner's own unshared bot
- * (`ownerOnly`) answering a chat turn the owner typed (`personTyped`).
+ * (`ownerOnly`), on the single `default` account, never served over the OpenAI-compatible
+ * model proxy (`servedProxy`).
  */
 export function antigravityRunRefusal(
-  spec: Pick<SessionSpec, "ownerOnly" | "personTyped" | "accountId">,
+  spec: Pick<
+    SessionSpec,
+    "ownerOnly" | "personTyped" | "servedProxy" | "accountId"
+  >,
 ): string | null {
   if ((spec.accountId ?? ANTIGRAVITY_ACCOUNT) !== ANTIGRAVITY_ACCOUNT)
     return "Antigravity uses the Hub's one Antigravity account only";
   if (spec.ownerOnly !== true)
     return "Antigravity serves only the Hub owner's own bots, not one owned by or shared with another user";
-  if (spec.personTyped !== true)
-    return "Antigravity answers only chats the owner types: not routines, other bots' delegations or hand-offs, mail, or other automated runs";
+  if (spec.servedProxy === true)
+    return "Antigravity cannot be served as an OpenAI-compatible model proxy; it must run its own official agent loop";
   return null;
 }
 

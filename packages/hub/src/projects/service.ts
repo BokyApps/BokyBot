@@ -74,6 +74,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { z } from "zod";
+import { harnessOf } from "../agent/harness/helpers.ts";
 import type { AgentLoop, ResolvedModel } from "../agent/loop.ts";
 import { fenceUntrusted } from "../agent/untrusted.ts";
 import type { ClientConnection } from "../connection.ts";
@@ -89,7 +90,7 @@ import { exportBoard } from "./board-runner.ts";
 import {
   matchBot,
   type ResolveOwnerBot,
-  resolveApiBot,
+  resolveProjectBot,
 } from "./bot-matching.ts";
 import { botRoster, planWithBots } from "./bot-planner.ts";
 import {
@@ -165,6 +166,7 @@ export type NewProjectInput = Pick<
 
 export interface ProjectServiceOptions {
   resolveOwnerBot?: ResolveOwnerBot;
+  resolveHarnessBot?: ResolveOwnerBot;
   modelLimits?: ModelLimits;
   leadLoop?: () => Pick<AgentLoop, "runCard">;
   /**
@@ -212,7 +214,7 @@ export interface ProjectService {
     card: Card,
     runId: RunId,
     botId: BotId,
-    model: ModelRef,
+    model: ModelRef | null,
     reason: string,
   ): Card;
   registerGitAccept(
@@ -320,7 +322,7 @@ export interface ProjectService {
   recordReview(
     userId: UserId,
     cardId: CardId,
-    review: { passed: boolean; reviewer: ModelRef; notes?: string },
+    review: { passed: boolean; reviewer?: ModelRef; notes?: string },
   ): Card;
   /**
    * A note on a card: the reviewer's verdict (H-75), the orchestrator's routing reason
@@ -332,7 +334,7 @@ export interface ProjectService {
     note: {
       projectId: ProjectId;
       author: "orchestrator" | "reviewer";
-      model: ModelRef;
+      model?: ModelRef | null;
       text: string;
       reason: string;
     },
@@ -905,6 +907,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
           bots: storage.bots?.list(userId) ?? [],
           resolve: resolveFor(userId),
           resolveOwnerBot: options.resolveOwnerBot,
+          resolveHarnessBot: options.resolveHarnessBot,
           instruction,
           signal,
           timeoutMs: options.plannerTimeoutMs,
@@ -1343,7 +1346,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
   function recordReview(
     userId: UserId,
     cardId: CardId,
-    review: { passed: boolean; reviewer: ModelRef; notes?: string },
+    review: { passed: boolean; reviewer?: ModelRef; notes?: string },
   ): Card {
     ownerOnly(userId);
     const updated = stream.commit((emit) => {
@@ -1392,7 +1395,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       if (note)
         publishNote(emit, changedCard, {
           author: "reviewer",
-          model: review.reviewer,
+          ...(review.reviewer ? { model: review.reviewer } : {}),
           text: note.text,
           reason: note.reason,
         });
@@ -1442,7 +1445,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
     input: {
       projectId: ProjectId;
       author: "orchestrator" | "reviewer";
-      model: ModelRef;
+      model?: ModelRef | null;
       text: string;
       reason: string;
     },
@@ -1452,7 +1455,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       if (card?.projectId === input.projectId)
         publishNote(emit, card, {
           author: input.author,
-          model: input.model,
+          ...(input.model ? { model: input.model } : {}),
           text: cleanOutcomeText(input.text).slice(0, CARD_TEXT_MAX),
           reason: cleanOutcomeText(input.reason).slice(0, CARD_TEXT_MAX),
         });
@@ -1891,17 +1894,17 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       team.leadBotId,
       team.plannerBotId,
     ]) {
+      if (!id) continue;
+      const bot = bots.find(
+        (b) => b.id === id && b.userId === userId && b.archivedAt === undefined,
+      );
       if (
-        id &&
-        !bots.some(
-          (bot) =>
-            bot.id === id &&
-            bot.userId === userId &&
-            bot.archivedAt === undefined &&
-            (!bot.brain || bot.brain.kind === "api"),
-        )
+        !bot ||
+        (bot.brain?.kind !== undefined &&
+          bot.brain.kind !== "api" &&
+          !(harnessOf(bot) && options.resolveHarnessBot?.(bot)))
       ) {
-        throw invalid("Bot team contains an unavailable API bot");
+        throw invalid("Bot team contains an unavailable bot");
       }
     }
   };
@@ -1946,7 +1949,12 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
             (bot) =>
               bot.id === botId &&
               bot.userId === userId &&
-              resolveApiBot(bot, resolveFor(userId), options.resolveOwnerBot),
+              resolveProjectBot(
+                bot,
+                resolveFor(userId),
+                options.resolveOwnerBot,
+                options.resolveHarnessBot,
+              ),
           ))
       ) {
         throw invalid("Bot is unavailable for this project");
@@ -1962,6 +1970,9 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
           ),
           resolve: resolveFor(userId),
           resolveOwnerBot: options.resolveOwnerBot,
+          ...(options.resolveHarnessBot
+            ? { resolveHarnessBot: options.resolveHarnessBot }
+            : {}),
           ...(options.modelLimits ? { limits: options.modelLimits } : {}),
         });
         if (candidate.kind !== "matched") throw conflict(candidate.reason);
@@ -2096,7 +2107,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
     card: Card,
     runId: RunId,
     botId: BotId,
-    model: ModelRef,
+    model: ModelRef | null,
     reason: string,
   ) {
     return stream.commit((emit) => {
@@ -2127,7 +2138,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       publishNote(emit, saved, {
         author: "orchestrator",
         botId,
-        model,
+        ...(model ? { model } : {}),
         text: "Worker matched",
         reason,
       });
@@ -2169,7 +2180,12 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       const lead = roster.find((bot) => bot.id === project.botTeam?.leadBotId);
       const candidate =
         lead &&
-        resolveApiBot(lead, resolveFor(userId), options.resolveOwnerBot);
+        resolveProjectBot(
+          lead,
+          resolveFor(userId),
+          options.resolveOwnerBot,
+          options.resolveHarnessBot,
+        );
       if (
         project.mode !== "bots" ||
         !candidate ||
@@ -2184,6 +2200,7 @@ export function createProjects(options: ProjectServiceOptions): ProjectService {
       };
       return startLeadAct(options.leadLoop(), userId, {
         bot: projectBot(storage.bots, userId, now()),
+        workerBot: candidate.bot,
         model: candidate.model,
         title: "Project Lead",
         task: instruction,

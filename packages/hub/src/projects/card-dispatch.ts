@@ -360,10 +360,11 @@ export function createCardDispatch(options: CardDispatchOptions): CardDispatch {
       ...(resume ? { resume } : {}),
     };
     if (row.mode === "bots") {
-      spec.model =
-        match && match.kind === "matched"
-          ? workerModel(match, options.resolveModel, options.limits)
-          : null;
+      const matched = match && match.kind === "matched" ? match : null;
+      spec.model = matched
+        ? workerModel(matched, options.resolveModel, options.limits)
+        : null;
+      if (matched) spec.workerBot = matched.bot;
       if (worker) spec.system += `\n${workerPersona(worker)}`;
       Object.assign(spec, {
         maxTurns: Math.max(

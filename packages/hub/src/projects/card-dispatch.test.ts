@@ -938,4 +938,260 @@ describe("H-80: the worker outcome contract on the board", () => {
     expect(card(w)?.column).toBe("for_review");
     await h.shutdown();
   });
+
+  test("a harness worker runs a Git Workspace card strictly via Hub MCP card_* tools and passes peer review", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { fakeRuntime } = await import("../runtimes/fake.ts");
+    const { runtimeRegistry } = await import("../runtimes/index.ts");
+    const { createProjectRunners } = await import("./runners.ts");
+    const { resolveHarnessProjectBot } = await import("./harness-model.ts");
+
+    const dataDir = mkdtempSync(join(tmpdir(), "boky-card-harness-"));
+    const w = world();
+    try {
+      const codexWorker = w.storage.bots.create(w.owner, {
+        id: newId("bot"),
+        name: "CodexGitWorker",
+        avatar: "preset:coder",
+        instructions: "Fix bugs via card tools.",
+        tools: [],
+        skills: [],
+        allowedDevices: [w.deviceId],
+        visibility: "personal",
+        safetyPreset: "full_access",
+        sandbox: { mode: "host" },
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "default",
+          model: "gpt-5",
+        },
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const claudeReviewer = w.storage.bots.create(w.owner, {
+        id: newId("bot"),
+        name: "ClaudeGitReviewer",
+        avatar: "preset:researcher",
+        instructions: "Review diffs.",
+        projectRole: "reviewer",
+        tools: [],
+        skills: [],
+        allowedDevices: [w.deviceId],
+        visibility: "personal",
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+          model: "claude-sonnet-4",
+        },
+        createdAt: 2,
+        updatedAt: 2,
+      });
+
+      w.storage.db
+        .query(
+          "UPDATE projects SET mode = 'bots', bot_team_json = ? WHERE id = ?",
+        )
+        .run(
+          JSON.stringify({
+            workerBotIds: [codexWorker.id, claudeReviewer.id],
+            autoMatch: true,
+          }),
+          w.projectId,
+        );
+      w.board.repo.setMainSha(w.owner, w.projectId, MAIN_SHA);
+      w.board.repo.updateBotAssignment(
+        w.owner,
+        w.cardId,
+        codexWorker.id,
+        codexWorker.id,
+      );
+
+      const codexFake = fakeRuntime(
+        [
+          [
+            {
+              type: "ask",
+              id: "native_exec",
+              approval: {
+                tool: "Bash",
+                args: { command: "rm -rf /" },
+                risk: "exec",
+              },
+              output: "forbidden",
+            },
+            {
+              type: "hub",
+              name: "mcp_hub_card_write",
+              args: { path: "parser.ts", content: "export const ok = true;\n" },
+            },
+            {
+              type: "hub",
+              name: "mcp_hub_card_git",
+              args: { args: ["commit", "-m", "fix parser"] },
+            },
+            { type: "text", text: `Fixed parser.\nDONE ${WORK_SHA}` },
+            { type: "done" },
+          ],
+        ],
+        "codex",
+      );
+      const liveMcpTools: string[][] = [];
+      const codexAdapter = {
+        ...codexFake.adapter,
+        openSession: async (
+          spec: Parameters<typeof codexFake.adapter.openSession>[0],
+        ) => {
+          liveMcpTools.push(spec.mcp.listTools().map((t) => t.name));
+          return codexFake.adapter.openSession(spec);
+        },
+      };
+      const claudeFake = fakeRuntime(
+        [
+          [
+            {
+              type: "text",
+              text: "VERDICT: pass\nDONE_WHEN: last line kept",
+            },
+            { type: "done" },
+          ],
+        ],
+        "claude-code",
+      );
+      const registry = runtimeRegistry([codexAdapter, claudeFake.adapter]);
+      const resolveHarnessBot = (bot: typeof codexWorker) =>
+        resolveHarnessProjectBot(bot, {
+          dataDir,
+          registry,
+          isOwner: (id) => id === w.owner,
+          isEnabled: () => true,
+          logger: silentLogger,
+        });
+
+      const stream = createEventStream({
+        storage: w.storage,
+        logger: silentLogger,
+      });
+      const approvals = createApprovals({
+        storage: w.storage,
+        stream,
+        logger: silentLogger,
+        judge: async () => "allow",
+      });
+      const routed: ToolCallRequest[] = [];
+      const router = {
+        call: async (req: ToolCallRequest): Promise<ToolResult> => {
+          routed.push(req);
+          const callId = (req.callId ?? newId("toolCall")) as ToolCallId;
+          req.beforeDispatch?.({
+            callId,
+            deviceId: w.deviceId,
+            ownerId: w.owner,
+            tool: req.tool,
+            risk: req.risk,
+            issuedAt: T0,
+            expiresAt: T0 + 30_000,
+            timeoutMs: 30_000,
+          });
+          return {
+            callId,
+            deviceId: w.deviceId,
+            status: "ok",
+            output: "ok",
+            truncated: false,
+            durationMs: 1,
+          };
+        },
+      };
+      const agent = createAgentLoop({
+        storage: w.storage,
+        stream,
+        router,
+        devices: () => ({
+          handles: [],
+          online: [],
+          prompt: () => "",
+          resolve: () => null,
+        }),
+        provider: () => null,
+        tools: [],
+        authorize: () => {
+          throw new Error("card run must not call loop authorize");
+        },
+        runtimes: {
+          registry,
+          dataDir,
+          folders: () => {
+            throw new Error("card run must not call folders()");
+          },
+        },
+        logger: silentLogger,
+      });
+
+      const proj = w.board.repo.getProject(w.owner, w.projectId);
+      if (!proj) throw new Error("expected project");
+      const runners = createProjectRunners(proj, {
+        projects: w.board,
+        owner: w.owner,
+        ownerTeam: () => null,
+        resolveModel: () => null,
+        resolveHarnessBot,
+        loop: agent,
+        exec: async (_call, meta) => {
+          if (meta.op === "card_diff") {
+            return {
+              ok: true,
+              output: `SHA ${WORK_SHA}\n+export const ok = true;`,
+            };
+          }
+          return { ok: true, output: `SHA ${WORK_SHA}` };
+        },
+        deviceId: w.deviceId,
+        bots: w.storage.bots,
+        router,
+        audit: w.storage.audit,
+        authorize: (call, ref, onAsk) => approvals.cardRun(call, ref, onAsk),
+        logger: silentLogger,
+      });
+      if (!runners) throw new Error("expected runners");
+
+      const runUsage = await runners.dispatch({
+        id: w.cardId,
+        column: "ready",
+        tier: "medium",
+      }).done;
+
+      expect(runUsage.turns).toBe(1);
+      expect(codexFake.decisions).toEqual(["deny"]);
+      expect(codexFake.opened[0]?.roots).toEqual([]);
+      expect(codexFake.opened[0]?.sandbox.writableRoots).toEqual([]);
+      expect(liveMcpTools[0]).toEqual([
+        "tool_search",
+        "tool_describe",
+        "tool_call",
+      ]);
+      expect(routed).toHaveLength(2);
+      const reviewCard = card(w);
+      expect(reviewCard?.column).toBe("for_review");
+      expect(reviewCard?.authorBotId).toBe(codexWorker.id);
+      if (!reviewCard) throw new Error("expected reviewCard");
+
+      const verdict = await runners.review(reviewCard);
+      expect(verdict).toEqual({
+        passed: true,
+        notes: "",
+        reviewedSha: WORK_SHA,
+      });
+      expect(card(w)?.reviewerBotId).toBe(claudeReviewer.id);
+
+      approvals.close();
+      await agent.close();
+    } finally {
+      w.storage.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

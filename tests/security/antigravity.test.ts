@@ -1,12 +1,14 @@
 /**
- * OB-99 abuse cases: the Antigravity brain, "Subscription, guarded" (Sarel, 2026-11-27).
- * Google's terms forbid automated or third-party use of an Antigravity subscription, and T3
- * Code's users were warned their accounts could be flagged for a client that read the token
- * and polled Google itself (docs/design/antigravity-brain.md). So, each with a refusal here:
- * the Hub never reads the token or calls Google; one account, the owner's, signed in through
- * a validated Google link; only chats the owner types on their own unshared bot — never a
- * routine, a delegation, a hand-off, a served (OpenAI-compatible) request, the Approval
- * brain or a backup brain; and symlinked token or conversation files are never followed.
+ * OB-99 abuse cases: the Antigravity brain, "Subscription, guarded" (updated for Google's
+ * Dec 1, 2026 Clause 6 Terms).
+ * Google's terms restrict third-party/proxy serving and account rotation, and T3 Code's
+ * users were warned their accounts could be flagged for a client that read the token and
+ * polled Google itself (docs/design/antigravity-brain.md). So, each enforced here:
+ * the Hub never reads the token or calls Google; one account, the owner's (`default`),
+ * signed in through a validated Google link; only the Hub owner's own unshared bots
+ * running the official `agy` loop (chats, routines, delegations, Project Mode) — never a
+ * served (OpenAI-compatible) proxy request, a member or shared bot, the Approval brain, or
+ * a backup brain; and symlinked token or conversation files are never followed.
  */
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -464,21 +466,32 @@ describe("settings: one account, own unshared bots, never routines, approvals or
     expect(h.logins()).toBe(0);
   });
 
-  test("a routine can't be made for an Antigravity bot", async () => {
+  test("an owner can make a routine for their own Antigravity bot, while a member cannot", async () => {
     const h = setup();
     const made = await h.call("bot.create", { name: "Gemini", brain: AGY });
     if (!("bot" in made)) throw new Error("expected a bot");
-    const refused = await h.failure(() =>
-      h.call("routine.create", {
-        botId: made.bot.id,
-        title: "Morning",
-        prompt: "Summarise my mail",
-        cron: "0 7 * * MON-FRI",
-        timezone: "Africa/Johannesburg",
-      }),
+    const created = await h.call("routine.create", {
+      botId: made.bot.id,
+      title: "Morning",
+      prompt: "Summarise my mail",
+      cron: "0 7 * * MON-FRI",
+      timezone: "Africa/Johannesburg",
+    });
+    expect("routine" in created && created.routine.botId).toBe(made.bot.id);
+    const memberRefused = await h.failure(() =>
+      h.call(
+        "routine.create",
+        {
+          botId: made.bot.id,
+          title: "Member Routine",
+          prompt: "Hi",
+          cron: "0 7 * * MON-FRI",
+          timezone: "Africa/Johannesburg",
+        },
+        h.member.user.id,
+      ),
     );
-    expect(refused.code).toBe(ErrorCode.InvalidParams);
-    expect(refused.message).toContain("routine");
+    expect(memberRefused.code).toBe(ErrorCode.NotFound);
     expect(h.sent()).toBe(0);
   });
 
@@ -498,7 +511,7 @@ describe("settings: one account, own unshared bots, never routines, approvals or
   });
 });
 
-describe("runs: only a chat the owner types reaches agy", () => {
+describe("runs: owner chats, routines, and delegations reach agy; served proxy, shared, and member bots are refused", () => {
   /**
    * The real Antigravity adapter behind a spawn that only counts: a turn that gets as far
    * as starting `agy` counts one, and every refusal must count none.
@@ -612,7 +625,7 @@ describe("runs: only a chat the owner types reaches agy", () => {
     };
   }
 
-  test("the owner's own typed chat is the one run that is let through to start agy", async () => {
+  test("the owner's own typed chat is let through to start agy", async () => {
     const h = setup();
     const c = h.chatWith(h.owner.user.id, h.gemini.id);
     const sent = await h.agent.send(h.owner.user.id, {
@@ -620,13 +633,13 @@ describe("runs: only a chat the owner types reaches agy", () => {
       text: "what's on my wiki about the boiler?",
     });
     await sent.done;
-    expect(h.specs.map((s) => [s.personTyped, s.ownerOnly])).toEqual([
-      [true, true],
-    ]);
+    expect(
+      h.specs.map((s) => [s.personTyped, s.ownerOnly, s.servedProxy]),
+    ).toEqual([[true, true, false]]);
     expect(h.spawned()).toBe(1);
   });
 
-  test("a served request (an OpenAI-compatible client, not a person) is refused before agy starts", async () => {
+  test("a served request (an OpenAI-compatible client, not official agy chat/task) is refused before agy starts", async () => {
     const h = setup();
     const run = await (
       await h.agent.send(h.owner.user.id, {
@@ -636,11 +649,11 @@ describe("runs: only a chat the owner types reaches agy", () => {
       })
     ).done;
     expect(run.status).not.toBe("succeeded");
-    expect(h.specs.map((s) => s.personTyped)).toEqual([false]);
+    expect(h.specs.map((s) => s.servedProxy)).toEqual([true]);
     expect(h.spawned()).toBe(0);
   });
 
-  test("a routine run is refused before agy starts, even for a routine made before the guard", async () => {
+  test("an owner's routine run reaches agy via the official client", async () => {
     const h = setup();
     const c = h.chatWith(h.owner.user.id, h.gemini.id);
     const run = await (
@@ -651,15 +664,14 @@ describe("runs: only a chat the owner types reaches agy", () => {
       )
     ).done;
     expect(run.trigger).toBe("routine");
-    expect(run.status).not.toBe("succeeded");
-    expect(h.specs.every((s) => s.personTyped === false)).toBe(true);
-    expect(h.spawned()).toBe(0);
+    expect(h.specs.map((s) => [s.ownerOnly, s.servedProxy])).toEqual([
+      [true, false],
+    ]);
+    expect(h.spawned()).toBe(1);
   });
 
-  test("another bot delegating to the Antigravity bot is refused before agy starts", async () => {
-    const turn: FakeStep[] = [];
-    const h = setup([turn]);
-    turn.push(
+  test("an owner's delegation to the Antigravity bot reaches agy, while a served-proxy delegation is refused before agy starts", async () => {
+    const turn1: FakeStep[] = [
       {
         type: "hub",
         name: "mcp_hub_delegate",
@@ -667,21 +679,115 @@ describe("runs: only a chat the owner types reaches agy", () => {
       },
       { type: "text", text: "done" },
       { type: "done" },
-    );
-    const run = await (
+    ];
+    const turn2: FakeStep[] = [
+      {
+        type: "hub",
+        name: "mcp_hub_delegate",
+        args: { bot: "Gemini", task: "TASK: proxied" },
+      },
+      { type: "text", text: "done" },
+      { type: "done" },
+    ];
+    const h = setup([turn1, turn2]);
+    const ownerRun = await (
       await h.agent.send(h.owner.user.id, {
         conversationId: h.owner.conversation.id,
         text: "ask Gemini",
       })
     ).done;
-    expect(run.status, JSON.stringify(h.fake.hubResults)).toBe("succeeded");
-    const child = h.storage.runs
-      .list(h.owner.user.id, { conversationId: h.owner.conversation.id })
-      .filter((r) => r.trigger === "delegation");
-    expect(child, JSON.stringify(h.fake.hubResults)).toHaveLength(1);
-    expect(child[0]?.status).not.toBe("succeeded");
-    expect(h.specs.map((s) => s.personTyped)).toEqual([false]);
-    expect(h.spawned()).toBe(0);
+    expect(ownerRun.status, JSON.stringify(h.fake.hubResults)).toBe(
+      "succeeded",
+    );
+    expect(h.specs).toHaveLength(1);
+    expect(h.specs[0]?.ownerOnly).toBe(true);
+    expect(h.specs[0]?.servedProxy).toBe(false);
+    expect(h.spawned()).toBe(1);
+
+    const proxiedRun = await (
+      await h.agent.send(h.owner.user.id, {
+        conversationId: h.owner.conversation.id,
+        text: "proxied ask",
+        automated: true,
+      })
+    ).done;
+    expect(proxiedRun.status).toBe("succeeded");
+    expect(h.specs).toHaveLength(2);
+    expect(h.specs[1]?.servedProxy).toBe(true);
+    expect(h.spawned()).toBe(1);
+  });
+
+  test("an owner's handoff to Antigravity reaches agy, while a served-proxy handoff is refused before agy starts", async () => {
+    const turn1: FakeStep[] = [
+      {
+        type: "hub",
+        name: "mcp_hub_handoff",
+        args: { bot: "Gemini", task: "Continue owner request" },
+      },
+      { type: "done" },
+    ];
+    const turn2: FakeStep[] = [
+      {
+        type: "hub",
+        name: "mcp_hub_handoff",
+        args: { bot: "Gemini", task: "Continue proxied request" },
+      },
+      { type: "done" },
+    ];
+    const h = setup([turn1, turn2]);
+    h.storage.bots.update(h.owner.user.id, h.owner.bot.id, {
+      tools: ["delegate", "handoff"],
+    });
+    h.storage.conversations.setParticipants(
+      h.owner.user.id,
+      h.owner.conversation.id,
+      [h.owner.bot.id, h.gemini.id],
+    );
+
+    const ownerRun = await (
+      await h.agent.send(h.owner.user.id, {
+        conversationId: h.owner.conversation.id,
+        text: "hand off to Gemini",
+      })
+    ).done;
+    expect(ownerRun.status).toBe("succeeded");
+    for (
+      let i = 0;
+      i < 80 &&
+      !h.storage.runs
+        .list(h.owner.user.id, { conversationId: h.owner.conversation.id })
+        .some((r) => r.trigger === "delegation" && r.finishedAt !== undefined);
+      i++
+    ) {
+      await Bun.sleep(10);
+    }
+    expect(h.specs).toHaveLength(1);
+    expect(h.specs[0]?.ownerOnly).toBe(true);
+    expect(h.specs[0]?.servedProxy).toBe(false);
+    expect(h.spawned()).toBe(1);
+
+    const proxiedRun = await (
+      await h.agent.send(h.owner.user.id, {
+        conversationId: h.owner.conversation.id,
+        text: "proxied handoff",
+        automated: true,
+      })
+    ).done;
+    expect(proxiedRun.status).toBe("succeeded");
+    for (
+      let i = 0;
+      i < 80 &&
+      h.storage.runs
+        .list(h.owner.user.id, { conversationId: h.owner.conversation.id })
+        .filter((r) => r.trigger === "delegation" && r.finishedAt !== undefined)
+        .length < 2;
+      i++
+    ) {
+      await Bun.sleep(10);
+    }
+    expect(h.specs).toHaveLength(2);
+    expect(h.specs[1]?.servedProxy).toBe(true);
+    expect(h.spawned()).toBe(1);
   });
 
   test("a member's own Antigravity bot, and the owner's bot shared with a member, are refused before agy starts", async () => {
@@ -711,6 +817,33 @@ describe("runs: only a chat the owner types reaches agy", () => {
     ).done;
     expect(h.specs.map((s) => s.ownerOnly)).toEqual([false, false, false]);
     expect(h.spawned()).toBe(0);
+  });
+
+  test("an owner's unshared Antigravity bot can run a Project Mode card via agy with servedProxy false", async () => {
+    const h = setup();
+    const { projectBot } = await import(
+      "../../packages/hub/src/projects/card-session.ts"
+    );
+    const { thinkTool } = await import("../../packages/hub/src/tools/index.ts");
+    const carrier = projectBot(h.storage.bots, h.owner.user.id, T0);
+    const started = h.agent.runCard(h.owner.user.id, {
+      runId: newId("run"),
+      cardId: newId("card"),
+      bot: carrier,
+      workerBot: h.gemini,
+      model: null,
+      tools: [thinkTool],
+      title: "Project card on Antigravity",
+      system: "Complete the task.",
+      task: "Draft project outline.",
+    });
+    await started.done;
+    expect(h.specs).toHaveLength(1);
+    expect(h.specs[0]?.ownerOnly).toBe(true);
+    expect(h.specs[0]?.servedProxy).toBe(false);
+    expect(h.specs[0]?.roots).toEqual([]);
+    expect(h.specs[0]?.sandbox.writableRoots).toEqual([]);
+    expect(h.spawned()).toBe(1);
   });
 });
 

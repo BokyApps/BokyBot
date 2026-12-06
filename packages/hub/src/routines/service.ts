@@ -22,7 +22,6 @@ import {
   ErrorCode,
   LIMITS,
   newId,
-  normalizeBrain,
   ROUTINE_MAX_PER_USER,
   type Routine,
   RoutineFields,
@@ -158,13 +157,6 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     }
     const bot = storage.bots.getVisible(userId, fields.botId);
     if (!bot) throw notFound();
-    // OB-99: Antigravity answers only chats the owner types; the run would refuse anyway.
-    const brain = bot.brain ? normalizeBrain(bot.brain) : null;
-    if (brain?.kind === "harness" && brain.runtimeId === "antigravity") {
-      throw invalid(
-        "botId: this bot thinks with Antigravity, which answers only chats you type, so a routine can't run it",
-      );
-    }
     let conversationId: ConversationId | undefined;
     if (fields.conversationId !== undefined) {
       const conversation = storage.conversations.get(

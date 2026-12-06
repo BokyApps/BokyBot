@@ -1,7 +1,7 @@
 ---
 title: "BokyBot FAQ"
 summary: "Short answers to the questions people and bots ask most"
-updated: "2026-12-04"
+updated: "2026-12-05"
 sources: []
 ---
 # BokyBot FAQ
@@ -135,8 +135,9 @@ by bots, for code.
 - **Project Lead Bot** acts only when you ask it ("Ask Lead" on the board). It can read the
   board, assign cards to bots, add or split cards (which wait for your approval) and ask you a
   question. It never skips your approval or a review.
-- **Worker Bots** work the cards with their own API brain and persona. Leave the roster empty
-  to let every eligible bot take cards. A bot on a harness brain can't work cards yet.
+- **Worker Bots** work the cards with their own brain (API or harness) and persona. Leave the
+  roster empty to let every eligible bot take cards. Harness-brain bots run inside an
+  isolated read-only rules directory using only the project's scoped Hub tools.
 - **Subagents**: a worker may hand a sub-task to a helper (`subagent`, one level deep, inside
   the card's limits). The board shows how many are working; the card detail lists them.
 - Work is reviewed by a bot on a **different model** than the one that did it. When there is

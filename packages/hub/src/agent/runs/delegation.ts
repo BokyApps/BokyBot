@@ -462,6 +462,7 @@ export function createDelegationHandlers(
       ...(parentPreset ? { ceiling: parentPreset } : {}),
       taint: state.taintSources,
       unattended,
+      ...(state.provenance.servedProxy ? { servedProxy: true } : {}),
       turns: helperTurns,
       spend: costTracker.spend,
     };

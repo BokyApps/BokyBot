@@ -11,6 +11,10 @@
  * badge, its specialty tags, how many cards it waits on, live subagents from its run's trace,
  * and a deliverable preview once it reaches For Review or Complete.
  *
+ * Each column header carries a colour-coded status dot and a counter; a card whose run is live
+ * gets a soft pulse ring (still under reduced motion), its bot's avatar with brain and role
+ * chips, and a `⚡` swarm badge while subagents work.
+ *
  * Every string on a card is model output and is rendered as text children (INV-21).
  */
 import type { SubagentActivity } from "@bokybot/client";
@@ -18,11 +22,14 @@ import type { Bot, Card, CardColumn, DevTier, Run } from "@bokybot/protocol";
 import { DevTier as DevTierSchema } from "@bokybot/protocol";
 import { type DragEvent, useRef, useState } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
+import { PROJECT_ROLE_LABEL } from "../bots/BotProjectFields.tsx";
 import { visible } from "../shared/text.ts";
 import {
   assigneeLabel,
+  botBrainLabel,
   botById,
   canMove,
+  cardActive,
   clip,
   isParkColumn,
   type ParkColumn,
@@ -39,7 +46,19 @@ const smallButton =
   "min-h-9 rounded-card border border-border px-2 text-xs text-fg disabled:opacity-60";
 /** The five columns scroll sideways on a phone instead of squashing. */
 const boardStyle = "flex gap-3 overflow-x-auto pb-2";
-const columnStyle = "flex w-60 shrink-0 flex-col gap-2 rounded-card p-1";
+const columnStyle =
+  "flex w-60 shrink-0 flex-col gap-2 rounded-card bg-surface-2/40 p-1.5";
+const chip =
+  "rounded-full border border-border px-1.5 py-px text-[10px] leading-4 text-muted";
+
+/** Each column's status colour: a dot on its header and a stripe on its cards. */
+const COLUMN_DOT: Readonly<Record<CardColumn, string>> = {
+  blocked: "bg-danger",
+  ready: "bg-muted",
+  in_progress: "bg-accent",
+  for_review: "bg-amber-500",
+  complete: "bg-ok",
+};
 
 /** The drag payload's type: a card id, and nothing a drop from outside the page can fake. */
 const DRAG_TYPE = "application/x-bokybot-card";
@@ -156,9 +175,19 @@ export function KanbanBoard({
                 if (card && isParkColumn(c.id)) void move(card, c.id);
               }}
             >
-              <h4 className="text-sm font-medium">
-                {c.label}{" "}
-                <span className="text-muted">({inColumn.length})</span>
+              <h4 className="flex items-center gap-2 px-1 text-sm font-medium">
+                <span
+                  aria-hidden="true"
+                  className={`size-2 shrink-0 rounded-full ${COLUMN_DOT[c.id]}`}
+                />
+                <span className="min-w-0 flex-1 truncate">{c.label}</span>
+                <span className="sr-only">({inColumn.length})</span>
+                <span
+                  aria-hidden="true"
+                  className="rounded-full bg-surface px-2 text-xs tabular-nums text-muted"
+                >
+                  {inColumn.length}
+                </span>
               </h4>
               <ul className="flex flex-col gap-2">
                 {inColumn.map((item) => {
@@ -179,6 +208,7 @@ export function KanbanBoard({
                       key={item.id}
                       card={item}
                       bots={bots}
+                      run={run}
                       subagents={subagents}
                       onOpen={onOpenCard}
                       onSetTier={onSetTier}
@@ -212,6 +242,7 @@ export function KanbanBoard({
 function KanbanCard({
   card,
   bots,
+  run,
   subagents,
   onOpen,
   onSetTier,
@@ -224,6 +255,7 @@ function KanbanCard({
 }: {
   card: Card;
   bots: readonly Bot[];
+  run: Run | undefined;
   subagents: readonly SubagentActivity[];
   onOpen: ((cardId: string) => void) | undefined;
   onSetTier: ((cardId: string, tier: DevTier) => void) | undefined;
@@ -237,13 +269,18 @@ function KanbanCard({
 }) {
   const bot = botById(bots, card.assigneeBotId ?? card.pinnedBotId);
   const running = subagents.filter((s) => s.status === "running").length;
+  const live = card.column === "in_progress" && cardActive(card, run);
+  const brain = bot ? botBrainLabel(bot) : undefined;
   const showOutput =
     (card.column === "for_review" || card.column === "complete") &&
     card.outputPreview !== undefined &&
     card.outputPreview !== "";
   return (
     <li
-      className={`${cardStyle} ${parkTo ? "cursor-grab" : ""}`}
+      className={`${cardStyle} ${parkTo ? "cursor-grab" : ""} ${
+        live ? "kanban-card-live" : ""
+      }`}
+      data-live={live ? "true" : undefined}
       draggable={parkTo !== undefined}
       onDragStart={parkTo ? onDragStart : undefined}
       onDragEnd={parkTo ? onDragEnd : undefined}
@@ -264,9 +301,19 @@ function KanbanCard({
         </span>
       )}
 
-      <span className="flex min-w-0 items-center gap-2 text-xs text-muted">
-        {bot ? <BotAvatar avatar={bot.avatar} className="size-5" /> : null}
-        <span className={wraps}>{assigneeLabel(card, bots)}</span>
+      <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted">
+        {bot ? (
+          <BotAvatar
+            avatar={bot.avatar}
+            state={live ? "working" : "idle"}
+            className="size-6"
+          />
+        ) : null}
+        <span className={wraps}>{visible(assigneeLabel(card, bots))}</span>
+        {brain ? <span className={chip}>{brain}</span> : null}
+        {bot?.projectRole ? (
+          <span className={chip}>{PROJECT_ROLE_LABEL[bot.projectRole]}</span>
+        ) : null}
         {card.pinnedBotId !== undefined ? (
           <span role="img" aria-label="Pinned by you" title="Pinned by you">
             📌
@@ -315,7 +362,15 @@ function KanbanCard({
           >{`${card.deps.length} dep${card.deps.length === 1 ? "" : "s"}`}</span>
         ) : null}
         {subagents.length > 0 ? (
-          <span className={badge}>
+          <span
+            className={`${badge} inline-flex items-center gap-1 ${
+              running > 0 ? "text-ok" : ""
+            }`}
+          >
+            {running > 0 ? (
+              <span aria-hidden="true" className="live-dot" />
+            ) : null}
+            ⚡{" "}
             {running > 0
               ? `${running} subagent${running === 1 ? "" : "s"} working`
               : `${subagents.length} subagent${subagents.length === 1 ? "" : "s"}`}

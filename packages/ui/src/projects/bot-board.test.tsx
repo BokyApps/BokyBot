@@ -15,25 +15,35 @@ import type {
   CardNote,
   Project,
   ProjectBoardExport,
+  ProjectUpdateNote,
+  Run,
+  TraceStep,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { renderToStaticMarkup } from "react-dom/server";
+import { BotCallRoom } from "./BotCallRoom.tsx";
 import {
   boardExportMarkdown,
+  botBrainLabel,
+  botIneligibleReason,
   canAccept,
   canDelete,
   canEdit,
   canMove,
+  defaultBotTeam,
   eligibleBots,
+  isEligibleProjectBot,
 } from "./bot-board.ts";
+import { participantActivity, roomParticipants } from "./bot-room.ts";
 import {
   CardDetail,
   type CardDetailActions,
   parseTags,
 } from "./CardDetail.tsx";
 import {
+  botHint,
   botTeamOf,
-  type CreateProjectDialog,
+  CreateProjectDialog,
   createParams,
 } from "./CreateProjectDialog.tsx";
 import { KanbanBoard } from "./KanbanBoard.tsx";
@@ -126,8 +136,88 @@ describe("the owner's rules", () => {
     expect(canAccept(card())).toBe(false);
   });
 
-  test("only API-brain, unarchived bots can work cards", () => {
-    expect(eligibleBots(bots).map((b) => b.name)).toEqual(["Writer"]);
+  test("API and subscription (harness) bots both work cards; archived ones don't", () => {
+    expect(eligibleBots(bots).map((b) => b.name)).toEqual(["Writer", "Coder"]);
+    expect(
+      eligibleBots([...bots, { ...writer, archivedAt: 1 } as Bot]),
+    ).toHaveLength(2);
+    expect(isEligibleProjectBot(harness)).toBe(true);
+    expect(botIneligibleReason(harness)).toBeUndefined();
+  });
+
+  test("brain labels, and why a bot can't join a project", () => {
+    const withBrain = (brain: unknown, over: Partial<Bot> = {}) =>
+      ({ ...writer, ...over, brain }) as unknown as Bot;
+    const brainless = {
+      ...writer,
+      brain: undefined,
+      model: undefined,
+      modelPresetId: undefined,
+    } as unknown as Bot;
+    expect(botBrainLabel(writer)).toBe("API");
+    expect(botBrainLabel(harness)).toBe("Claude Code");
+    expect(
+      botBrainLabel(withBrain({ kind: "runtime", runtimeId: "codex" })),
+    ).toBe("Codex");
+    expect(
+      botBrainLabel(withBrain({ kind: "harness", runtimeId: "acp:opencode" })),
+    ).toBe("OpenCode");
+    expect(
+      botBrainLabel(withBrain({ kind: "harness", runtimeId: "commandcode" })),
+    ).toBe("Command Code");
+    expect(
+      botBrainLabel(withBrain({ kind: "harness", runtimeId: "grok" })),
+    ).toBe("Grok");
+    expect(
+      botBrainLabel({
+        ...brainless,
+        modelPresetId: f.ids.modelPreset,
+      } as unknown as Bot),
+    ).toBe("API");
+    expect(botBrainLabel(brainless)).toBeUndefined();
+    expect(botIneligibleReason(brainless)).toBe("needs a brain in Settings");
+    expect(isEligibleProjectBot(brainless)).toBe(false);
+
+    const agy = withBrain({ kind: "harness", runtimeId: "antigravity" });
+    expect(botBrainLabel(agy)).toBe("Antigravity");
+    expect(botIneligibleReason(agy)).toBeUndefined();
+    for (const shared of [
+      { visibility: "shared" as const },
+      { sharedWith: [f.ids.member] },
+    ]) {
+      const s = withBrain(
+        { kind: "harness", runtimeId: "antigravity" },
+        shared as Partial<Bot>,
+      );
+      expect(botIneligibleReason(s)).toBe("unshare to use Antigravity");
+      expect(isEligibleProjectBot(s)).toBe(false);
+    }
+    // A shared Claude Code bot is fine: only Antigravity is owner-only.
+    expect(
+      botIneligibleReason(
+        withBrain(
+          { kind: "harness", runtimeId: "claude-code" },
+          { visibility: "shared" },
+        ),
+      ),
+    ).toBeUndefined();
+  });
+
+  test("the hint names the brain, role and specialties, and a reason only when ineligible", () => {
+    expect(botHint(writer)).toBe("API · Worker · writing, research");
+    expect(botHint(harness)).toBe("Claude Code");
+    const brainless = {
+      ...writer,
+      brain: undefined,
+      model: undefined,
+    } as unknown as Bot;
+    expect(botHint(brainless)).toBe(
+      "Worker · writing, research · needs a brain in Settings",
+    );
+    for (const b of [writer, harness, brainless]) {
+      expect(botHint(b)).not.toContain("not eligible");
+      expect(botHint(b)).not.toContain("needs an API brain");
+    }
   });
 
   test("tags parse as slugs, and anything else is refused", () => {
@@ -313,7 +403,8 @@ describe("New Project", () => {
         goal: "Plan a launch",
         workspace: { kind: "board" },
         mode: "bots",
-        botTeam: { workerBotIds: [], autoMatch: true },
+        // Smart default: no bot is a Planner or Lead, so the first eligible bot plans.
+        botTeam: { plannerBotId: writer.id, workerBotIds: [], autoMatch: true },
       },
     ]);
     expect(created).toBe(botsProject.id);
@@ -554,5 +645,745 @@ describe("the Bot Team panel", () => {
       ],
     });
     expect(md).toContain("````text\na ``` b\n````");
+  });
+});
+
+describe("New Project's smart defaults", () => {
+  const planner = {
+    ...writer,
+    id: "bot_planner001" as BotId,
+    name: "Plato",
+    projectRole: "planner",
+  } as Bot;
+  const lead = {
+    ...harness,
+    id: "bot_lead000001" as BotId,
+    name: "Leda",
+    projectRole: "lead",
+  } as Bot;
+
+  test("picks the first Planner (else Lead, else any eligible bot) and the first Lead", () => {
+    expect(defaultBotTeam([writer, planner, lead])).toEqual({
+      plannerBotId: planner.id,
+      leadBotId: lead.id,
+    });
+    expect(defaultBotTeam([writer, lead])).toEqual({
+      plannerBotId: lead.id,
+      leadBotId: lead.id,
+    });
+    expect(defaultBotTeam([harness])).toEqual({
+      plannerBotId: harness.id,
+      leadBotId: "",
+    });
+    expect(defaultBotTeam([])).toEqual({ plannerBotId: "", leadBotId: "" });
+  });
+
+  test("the dialog opens preselected (harness Lead enabled), so a goal and Start just works", async () => {
+    const sent: unknown[] = [];
+    const client = {
+      projectCreate: async (p: unknown) => {
+        sent.push(p);
+        return { project: botsProject };
+      },
+    } as unknown as Parameters<typeof CreateProjectDialog>[0]["client"];
+    const view = rtl.render(
+      <CreateProjectDialog
+        client={client}
+        bots={[writer, planner, lead]}
+        onCreated={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    const q = rtl.within(view.container);
+    const plannerSelect = q.getByLabelText(
+      /^Planning Bot/,
+    ) as HTMLSelectElement;
+    const leadSelect = q.getByLabelText(
+      /^Project Lead Bot/,
+    ) as HTMLSelectElement;
+    expect(plannerSelect.value).toBe(planner.id);
+    expect(leadSelect.value).toBe(lead.id);
+    const leadOption = leadSelect.querySelector(
+      `option[value="${lead.id}"]`,
+    ) as HTMLOptionElement;
+    expect(leadOption.disabled).toBe(false);
+    expect(leadOption.textContent).toBe("Leda — Claude Code · Lead");
+    expect(view.container.textContent).not.toContain("not eligible");
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Goal"), {
+        target: { value: "Ship it" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Start project" }));
+    });
+    expect(sent).toEqual([
+      {
+        goal: "Ship it",
+        workspace: { kind: "board" },
+        mode: "bots",
+        botTeam: {
+          plannerBotId: planner.id,
+          leadBotId: lead.id,
+          workerBotIds: [],
+          autoMatch: true,
+        },
+      },
+    ]);
+  });
+
+  test("a roster that loads late fills the defaults, but never overrides the owner's pick", async () => {
+    const client = {
+      projectCreate: async () => ({ project: botsProject }),
+    } as unknown as Parameters<typeof CreateProjectDialog>[0]["client"];
+    const props = {
+      client,
+      onCreated: () => undefined,
+      onClose: () => undefined,
+    };
+    const view = rtl.render(<CreateProjectDialog {...props} bots={[]} />);
+    const q = rtl.within(view.container);
+    const leadSelect = () =>
+      q.getByLabelText(/^Project Lead Bot/) as HTMLSelectElement;
+    const plannerSelect = () =>
+      q.getByLabelText(/^Planning Bot/) as HTMLSelectElement;
+    expect(plannerSelect().value).toBe("");
+    await rtl.act(async () => {
+      view.rerender(
+        <CreateProjectDialog {...props} bots={[writer, planner, lead]} />,
+      );
+    });
+    expect(plannerSelect().value).toBe(planner.id);
+    expect(leadSelect().value).toBe(lead.id);
+    await rtl.act(async () => {
+      rtl.fireEvent.change(leadSelect(), { target: { value: "" } });
+    });
+    await rtl.act(async () => {
+      view.rerender(
+        <CreateProjectDialog {...props} bots={[writer, planner, lead]} />,
+      );
+    });
+    expect(leadSelect().value).toBe("");
+  });
+});
+
+describe("the Live Room", () => {
+  const lead = {
+    ...harness,
+    id: "bot_lead000001" as BotId,
+    name: "Leda",
+    projectRole: "lead",
+  } as Bot;
+  const planner = {
+    ...writer,
+    id: "bot_planner001" as BotId,
+    name: "Plato",
+    projectRole: "planner",
+  } as Bot;
+  const roomBots = [lead, planner, writer];
+  const roomProject: Project = {
+    ...project,
+    status: "running",
+    botTeam: {
+      leadBotId: lead.id,
+      plannerBotId: planner.id,
+      workerBotIds: [writer.id],
+      autoMatch: true,
+    },
+  } as Project;
+  const leadRunId = "run_leadrun001";
+  const cardRunId = "run_cardrun001";
+  const runOfStatus =
+    (statuses: Record<string, Run["status"]>) => (id: string) =>
+      Object.hasOwn(statuses, id)
+        ? ({ ...f.run, id, status: statuses[id] } as Run)
+        : undefined;
+  const step = (
+    runId: string,
+    index: number,
+    over: Record<string, unknown>,
+  ): TraceStep =>
+    ({
+      id: `stp_${runId}_${index}`,
+      userId: f.ids.owner,
+      runId,
+      conversationId: f.ids.conversation,
+      index,
+      startedAt: 1000 + index,
+      ...over,
+    }) as unknown as TraceStep;
+  const thought = step(cardRunId, 0, {
+    kind: "reasoning",
+    text: "Compare the three sources first",
+  });
+  const call = step(cardRunId, 1, {
+    kind: "tool_call",
+    callId: "call_web00001",
+    tool: "web_search",
+    args: { query: "launch checklist" },
+    risk: "low",
+  });
+  const result = step(cardRunId, 2, {
+    kind: "tool_result",
+    callId: "call_web00001",
+    status: "ok",
+    output: "Found 3 sources",
+    truncated: false,
+    trust: "untrusted",
+  });
+  const said = step(cardRunId, 3, {
+    kind: "note",
+    level: "info",
+    text: "Handing the summary to review",
+  });
+  const swarm: SubagentActivity[] = [
+    {
+      callId: "call_sub00001",
+      label: "fact-check",
+      task: "Verify every quoted figure",
+      status: "running",
+      output: undefined,
+      startedAt: 1500,
+      endedAt: undefined,
+    },
+  ];
+  const working = card({
+    id: "crd_room000001" as CardId,
+    title: "Research sources",
+    column: "in_progress",
+    assigneeBotId: writer.id,
+    runId: cardRunId as Card["runId"],
+    attempts: 1,
+  });
+
+  type RoomProps = Parameters<typeof BotCallRoom>[0];
+  const room = (over: Partial<RoomProps> = {}) => (
+    <BotCallRoom
+      project={roomProject}
+      cards={[]}
+      notes={[]}
+      bots={roomBots}
+      now={10_000}
+      {...over}
+    />
+  );
+  const tile = (container: HTMLElement, id: string) => {
+    const el = container.querySelector(`[data-participant="${id}"]`);
+    if (!el) throw new Error(`no tile for ${id}`);
+    return el as HTMLElement;
+  };
+  const avatarState = (el: HTMLElement) =>
+    el.querySelector("[data-avatar]")?.getAttribute("data-state");
+
+  test("participants: Lead, Planner and the Worker roster; all eligible bots when none picked", () => {
+    expect(
+      roomParticipants(roomProject, [], roomBots).map((p) => [
+        p.name,
+        p.roles,
+        p.brain,
+      ]),
+    ).toEqual([
+      ["Leda", ["Lead"], "Claude Code"],
+      ["Plato", ["Planner"], "API"],
+      ["Writer", ["Worker"], "API"],
+    ]);
+    const open = {
+      ...roomProject,
+      botTeam: { leadBotId: lead.id, workerBotIds: [], autoMatch: true },
+    } as Project;
+    expect(
+      roomParticipants(open, [], [...roomBots, harness]).map((p) => p.name),
+    ).toEqual(["Leda", "Plato", "Writer", "Coder"]);
+    // A dev-team project with no bots: the Hub's tiers stand in.
+    const devTeam = { ...f.project, mode: undefined } as unknown as Project;
+    const tiers = roomParticipants(
+      devTeam,
+      [card({ tier: "high" }), card({ id: "crd_x2" as CardId, tier: "low" })],
+      [],
+    );
+    expect(tiers.map((p) => p.name)).toEqual(["High tier", "Low tier"]);
+  });
+
+  test("a tile's state follows the work: idle, thinking, working, talking, review, done, error", () => {
+    const p = roomParticipants(roomProject, [working], roomBots);
+    const writerP = p.find((x) => x.key === writer.id);
+    const plannerP = p.find((x) => x.key === planner.id);
+    const leadP = p.find((x) => x.key === lead.id);
+    if (!writerP || !plannerP || !leadP) throw new Error("missing");
+    const base = {
+      project: roomProject,
+      cards: [working],
+      runOf: runOfStatus({ [cardRunId]: "running" }),
+      now: 10_000,
+    };
+    const at = (steps: TraceStep[]) =>
+      participantActivity(writerP, { ...base, traceOf: () => steps });
+    expect(at([]).state).toBe("working");
+    expect(at([thought]).state).toBe("thinking");
+    expect(at([thought, call])).toMatchObject({
+      state: "working",
+      summary: "Working: Research sources · web_search",
+      live: true,
+    });
+    expect(at([thought, call, result]).state).toBe("thinking");
+    expect(at([thought, call, result, said]).state).toBe("talking");
+
+    const asked = card({
+      ...working,
+      column: "for_review",
+      needsYou: { kind: "decision", question: "Which?" },
+    });
+    expect(
+      participantActivity(writerP, {
+        ...base,
+        cards: [asked],
+        runOf: undefined,
+      }),
+    ).toMatchObject({ state: "review", summary: "Waiting on you" });
+    const done = card({ ...working, column: "complete", updatedAt: 9_000 });
+    expect(
+      participantActivity(writerP, {
+        ...base,
+        cards: [done],
+        runOf: runOfStatus({ [cardRunId]: "succeeded" }),
+      }),
+    ).toMatchObject({ state: "done", summary: "Done: Research sources" });
+    const failed = card({ ...working, column: "ready" });
+    expect(
+      participantActivity(writerP, {
+        ...base,
+        cards: [failed],
+        runOf: runOfStatus({ [cardRunId]: "failed" }),
+      }).state,
+    ).toBe("error");
+    expect(
+      participantActivity(plannerP, {
+        ...base,
+        project: { ...roomProject, status: "planning" } as Project,
+      }),
+    ).toMatchObject({ state: "thinking", live: true });
+    expect(participantActivity(leadP, { ...base, typing: true }).state).toBe(
+      "listening",
+    );
+    expect(participantActivity(leadP, base)).toMatchObject({
+      state: "idle",
+      summary: "Standing by",
+    });
+  });
+
+  test("Zoom tiles with Compact by default; Detailed adds the latest thought", async () => {
+    const view = rtl.render(
+      room({
+        cards: [working],
+        runOf: runOfStatus({ [cardRunId]: "running" }),
+        traceOf: (id) => (id === cardRunId ? [thought, call] : []),
+        subagentsOf: (id) => (id === cardRunId ? swarm : []),
+      }),
+    );
+    const q = rtl.within(view.container);
+    expect(q.getByRole("region", { name: "Live room" })).toBeTruthy();
+    expect(
+      q.getByRole("button", { name: "Compact" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      q.getByRole("button", { name: "Detailed" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(
+      view.container.querySelector("[data-call-status]")?.textContent,
+    ).toContain("Live · 1 active");
+    expect(
+      view.container.querySelector("[data-call-status]")?.textContent,
+    ).toContain("⚡ 1 swarm");
+
+    const w = tile(view.container, writer.id);
+    expect(w.getAttribute("data-state")).toBe("working");
+    expect(avatarState(w)).toBe("working");
+    expect(w.className).toContain("bot-tile-live");
+    expect(w.querySelector(".bot-speaking-bars")).not.toBeNull();
+    expect(w.textContent).toContain("Working: Research sources · web_search");
+    expect(w.textContent).toContain("Worker");
+    expect(w.textContent).toContain("⚡ fact-check");
+    expect(w.textContent).not.toContain(
+      "Thought: Compare the three sources first",
+    );
+
+    const l = tile(view.container, lead.id);
+    expect(l.getAttribute("data-state")).toBe("idle");
+    expect(l.textContent).toContain("Leda");
+    expect(l.textContent).toContain("Lead");
+    expect(l.textContent).toContain("Claude Code");
+    expect(l.textContent).toContain("Standing by");
+    expect(l.querySelector(".bot-speaking-bars")).toBeNull();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Detailed" }));
+    });
+    expect(tile(view.container, writer.id).textContent).toContain(
+      "Thought: Compare the three sources first",
+    );
+  });
+
+  test("an idle room says Standing by", () => {
+    const view = rtl.render(room());
+    expect(
+      view.container.querySelector("[data-call-status]")?.textContent,
+    ).toBe("Standing by");
+  });
+
+  test("tapping a tile opens the Spotlight: thinking, tools and swarm, each step expandable", async () => {
+    const opened: string[] = [];
+    const view = rtl.render(
+      room({
+        cards: [working],
+        runOf: runOfStatus({ [cardRunId]: "running" }),
+        traceOf: (id) =>
+          id === cardRunId ? [thought, call, result, said] : [],
+        subagentsOf: (id) => (id === cardRunId ? swarm : []),
+        onOpenCard: (id) => opened.push(id),
+      }),
+    );
+    const q = rtl.within(view.container);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Spotlight Writer" }));
+    });
+    const spot = rtl.within(
+      q.getByRole("region", { name: "Spotlight: Writer" }),
+    );
+    expect(
+      spot
+        .getByRole("tab", { name: "Thinking & Speech" })
+        .getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(
+      spot.getByText("Thought: Compare the three sources first"),
+    ).toBeTruthy();
+    expect(spot.getByText("Said: Handing the summary to review")).toBeTruthy();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(spot.getByRole("tab", { name: "Tools" }));
+    });
+    const toolItem = spot.getByRole("button", { name: /web_search · ok/ });
+    expect(toolItem.getAttribute("aria-expanded")).toBe("false");
+    expect(toolItem.textContent).not.toContain("launch checklist");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(toolItem);
+    });
+    expect(toolItem.getAttribute("aria-expanded")).toBe("true");
+    expect(toolItem.textContent).toContain('"query": "launch checklist"');
+    expect(toolItem.textContent).toContain("Found 3 sources");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(spot.getByRole("tab", { name: "Swarm" }));
+    });
+    expect(spot.getByText("⚡ fact-check · running")).toBeTruthy();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(spot.getByRole("button", { name: "Open card" }));
+    });
+    expect(opened).toEqual([working.id]);
+
+    // Tapping the same tile again collapses the Spotlight.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Spotlight Writer" }));
+    });
+    expect(q.queryByRole("region", { name: "Spotlight: Writer" })).toBeNull();
+
+    // A subagent pill opens the swarm view with that subagent expanded.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: /⚡ fact-check/ }));
+    });
+    const again = rtl.within(
+      q.getByRole("region", { name: "Spotlight: Writer" }),
+    );
+    expect(
+      again.getByRole("tab", { name: "Swarm" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(again.getByText(/Task: Verify every quoted figure/)).toBeTruthy();
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        again.getByRole("button", { name: "Close spotlight" }),
+      );
+    });
+    expect(q.queryByRole("region", { name: "Spotlight: Writer" })).toBeNull();
+  });
+
+  test("room chatter merges notes, what bots say, swarm launches and milestones", async () => {
+    const note: CardNote = {
+      ...f.cardNote,
+      id: "cnt_room000001" as CardNote["id"],
+      cardId: working.id,
+      author: "lead",
+      botId: lead.id,
+      text: "Gave research to Writer",
+      reason: "research specialty",
+      createdAt: 900,
+    };
+    const update = {
+      kind: "progress",
+      createdAt: 2000,
+      text: "2 of 5 cards done",
+      counts: {
+        blocked: 0,
+        ready: 1,
+        in_progress: 1,
+        for_review: 1,
+        complete: 2,
+      },
+      moved: 1,
+      merged: 0,
+      waitingOnYou: 0,
+      limits: 0,
+      stuck: [],
+    } as unknown as ProjectUpdateNote;
+    const view = rtl.render(
+      room({
+        cards: [working],
+        notes: [note],
+        updates: [update],
+        runOf: runOfStatus({ [cardRunId]: "running" }),
+        traceOf: (id) => (id === cardRunId ? [thought, said] : []),
+        subagentsOf: (id) => (id === cardRunId ? swarm : []),
+      }),
+    );
+    const q = rtl.within(view.container);
+    const feed = q.getByRole("region", { name: "Room chatter" });
+    const lines = [...feed.querySelectorAll("[data-chatter]")].map((li) => [
+      li.getAttribute("data-chatter"),
+      li.textContent,
+    ]);
+    expect(lines.map((l) => l[0])).toEqual([
+      "note",
+      "say",
+      "swarm",
+      "milestone",
+    ]);
+    expect(lines[0]?.[1]).toContain("LedaGave research to Writer");
+    expect(lines[1]?.[1]).toContain("WriterHanding the summary to review");
+    expect(lines[2]?.[1]).toContain("Writer⚡ launched fact-check");
+    expect(lines[3]?.[1]).toContain("2 of 5 cards done");
+    // Compact: one line each, the why only on a tap.
+    expect(feed.textContent).not.toContain("Because: research specialty");
+    const first = feed.querySelector("[data-chatter] button") as HTMLElement;
+    await rtl.act(async () => {
+      rtl.fireEvent.click(first);
+    });
+    expect(feed.textContent).toContain("Because: research specialty");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(first);
+    });
+    expect(feed.textContent).not.toContain("Because: research specialty");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Detailed" }));
+    });
+    expect(feed.textContent).toContain("Because: research specialty");
+    expect(feed.textContent).toContain("Because: Verify every quoted figure");
+  });
+
+  test("the composer: typing makes the Lead listen; Ask starts its run and lights its tile live", async () => {
+    const calls: [string, unknown][] = [];
+    const client = {
+      projectSetBotTeam: async () => ({ project: roomProject }),
+      projectReplan: async (id: string, instruction?: string) => {
+        calls.push(["replan", { id, instruction }]);
+        return { project: roomProject };
+      },
+      projectLeadAct: async (id: string, instruction: string) => {
+        calls.push(["leadAct", { id, instruction }]);
+        return { runId: leadRunId };
+      },
+      projectExportBoard: async (id: string) => {
+        calls.push(["exportBoard", id]);
+        return {
+          export: {
+            kind: "board",
+            projectId: id,
+            goal: "G",
+            exportedAt: 0,
+            completedCount: 1,
+            totalCount: 3,
+            cards: [],
+          },
+        };
+      },
+    } as unknown as Parameters<typeof BotCallRoom>[0]["client"];
+    const lifted: string[] = [];
+    const leadTrace = [
+      step(leadRunId, 0, {
+        kind: "tool_call",
+        callId: "call_lead0001",
+        tool: "card_assign",
+        args: {},
+        risk: "low",
+      }),
+    ];
+    const view = rtl.render(
+      room({
+        client,
+        onLeadRun: (id) => lifted.push(id),
+        runOf: runOfStatus({ [leadRunId]: "running" }),
+        traceOf: (id) => (id === leadRunId ? leadTrace : []),
+      }),
+    );
+    const q = rtl.within(view.container);
+    const input = q.getByLabelText("Talk to the room") as HTMLInputElement;
+    expect(input.placeholder).toBe("Ask Leda to steer the board…");
+    expect(tile(view.container, lead.id).getAttribute("data-state")).toBe(
+      "idle",
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.change(input, {
+        target: { value: "Give writing to Writer" },
+      });
+    });
+    expect(tile(view.container, lead.id).getAttribute("data-state")).toBe(
+      "listening",
+    );
+    expect(avatarState(tile(view.container, lead.id))).toBe("listening");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Ask" }));
+    });
+    expect(calls[0]).toEqual([
+      "leadAct",
+      { id: roomProject.id, instruction: "Give writing to Writer" },
+    ]);
+    expect(lifted).toEqual([leadRunId]);
+    const l = tile(view.container, lead.id);
+    expect(l.getAttribute("data-state")).toBe("working");
+    expect(l.className).toContain("bot-tile-live");
+    expect(l.textContent).toContain("Working · card_assign");
+    // The Lead is busy: Ask waits for its turn to end.
+    expect(
+      (q.getByRole("button", { name: "Ask" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Re-plan" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Export" }));
+    });
+    expect(calls.slice(1)).toEqual([
+      ["replan", { id: roomProject.id, instruction: undefined }],
+      ["exportBoard", roomProject.id],
+    ]);
+    expect(view.container.textContent).toContain("1 of 3 cards complete");
+  });
+
+  test("the split workspace: board left, Live Room right, and a Lead ask from the Bot Team lights the room", async () => {
+    const client = {
+      projectSetBotTeam: async () => ({ project: roomProject }),
+      projectReplan: async () => ({ project: roomProject }),
+      projectLeadAct: async () => ({ runId: leadRunId }),
+      projectExportBoard: async () => ({ export: {} }),
+    } as unknown as Parameters<typeof ProjectsPanel>[0]["botTeamClient"];
+    const view = rtl.render(
+      <ProjectsPanel
+        owner
+        projects={[roomProject]}
+        selected={roomProject}
+        cards={[working]}
+        notes={[]}
+        bots={roomBots}
+        onSelect={() => undefined}
+        botTeamClient={client}
+        runOf={runOfStatus({ [leadRunId]: "running", [cardRunId]: "running" })}
+        traceOf={() => []}
+        controls={<p>Approve plan</p>}
+      />,
+    );
+    const q = rtl.within(view.container);
+    for (const label of [
+      "Blocked",
+      "Ready",
+      "In Progress",
+      "For Review",
+      "Complete",
+    ]) {
+      expect(q.getByRole("region", { name: label })).toBeTruthy();
+    }
+    expect(q.getByRole("region", { name: "Live room" })).toBeTruthy();
+    expect(q.getByRole("region", { name: "Bot team" })).toBeTruthy();
+    // Controls sit above the split, so plan approval is the first thing under the status.
+    const controls = q.getByText("Approve plan");
+    const board = view.container.querySelector('[data-workspace-pane="board"]');
+    expect(
+      controls.compareDocumentPosition(board as Node) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // The live card pulses on the board.
+    expect(
+      view.container.querySelector(`[data-card-id="${working.id}"]`)?.className,
+    ).toContain("kanban-card-live");
+
+    // A narrow screen picks a view; Both is the default.
+    expect(
+      q.getByRole("button", { name: "Both" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Board" }));
+    });
+    const roomPane = view.container.querySelector(
+      '[data-workspace-pane="room"]',
+    );
+    expect(roomPane?.className).toContain("hidden lg:flex");
+
+    expect(tile(view.container, lead.id).getAttribute("data-state")).toBe(
+      "idle",
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Ask the Project Lead"), {
+        target: { value: "split the card" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Ask Lead" }));
+    });
+    expect(tile(view.container, lead.id).getAttribute("data-state")).toBe(
+      "thinking",
+    );
+  });
+
+  test("hostile names, titles, thoughts and notes render as plain text, never markup (INV-21)", () => {
+    const evil = "<img src=x onerror=alert(1)>";
+    const spoofBot = {
+      ...writer,
+      name: `Writer${evil}‮`,
+    } as Bot;
+    const hostileCard = card({
+      ...working,
+      title: `<script>alert(1)</script>`,
+    });
+    const html = renderToStaticMarkup(
+      room({
+        bots: [lead, planner, spoofBot],
+        cards: [hostileCard],
+        notes: [
+          {
+            ...f.cardNote,
+            id: "cnt_room000002" as CardNote["id"],
+            cardId: working.id,
+            author: "reviewer",
+            text: `<svg onload=alert(1)>`,
+            reason: evil,
+          },
+        ],
+        runOf: runOfStatus({ [cardRunId]: "running" }),
+        traceOf: (id) =>
+          id === cardRunId
+            ? [
+                step(cardRunId, 0, { kind: "reasoning", text: evil }),
+                step(cardRunId, 1, { kind: "note", level: "info", text: evil }),
+              ]
+            : [],
+        subagentsOf: () => [{ ...swarm[0], label: evil } as SubagentActivity],
+      }),
+    );
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<svg");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("\\u{202e}");
+    expect(html).not.toContain("‮");
   });
 });

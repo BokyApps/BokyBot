@@ -23,6 +23,12 @@
  * team; `project.team` is optional on the wire, so the dev-team panel only shows when there is
  * one. The board itself is `KanbanBoard`: bot badges, park/unpark by drag or button, tags,
  * dependencies, live subagents and deliverable previews.
+ *
+ * The open project is a split workspace: its status and controls (plan approval, pause, needs
+ * you) stay on top, then the Kanban board on the left and the Live Room (`BotCallRoom`, a
+ * "Zoom call" with the project's bots) on the right. A narrow screen picks Both, Board or Live
+ * Room; a wide one always shows the two side by side. The Project Lead's run is kept here so
+ * asking from either the room or the Bot Team panel lights up the Lead's tile.
  */
 import type { SubagentActivity } from "@bokybot/client";
 import type {
@@ -38,6 +44,8 @@ import type {
   TraceStep,
 } from "@bokybot/protocol";
 import { type ReactNode, useRef, useState } from "react";
+import { visible } from "../shared/text.ts";
+import { BotCallRoom } from "./BotCallRoom.tsx";
 import { isBotProject, type ParkColumn } from "./bot-board.ts";
 import {
   type CreateProjectClient,
@@ -312,7 +320,7 @@ function ProjectList({
             }`}
           >
             <span className={`font-medium ${wraps}`} dir="auto">
-              {project.goal}
+              {visible(project.goal)}
             </span>
             <span className="text-xs text-muted">
               {STATUS_WORDS[project.status]}
@@ -383,13 +391,22 @@ function ProjectBoard({
     : "the Hub's own host";
   const botsMode = isBotProject(project);
   const devTeamProject = withDevTeam(project);
+  const [view, setView] = useState<WorkspaceView>("both");
+  // The Lead's run, per project: a run asked on one project never lights another's room.
+  const [leadRun, setLeadRun] = useState<
+    { projectId: string; runId: string } | undefined
+  >(undefined);
+  const leadRunId =
+    leadRun?.projectId === project.id ? leadRun.runId : undefined;
+  const onLeadRun = (runId: string) =>
+    setLeadRun({ projectId: project.id, runId });
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className={`font-medium ${wraps}`} dir="auto">
-            {project.goal}
+            {visible(project.goal)}
           </h2>
           <span className="text-xs text-muted">
             {STATUS_WORDS[project.status]}
@@ -442,6 +459,67 @@ function ProjectBoard({
 
       {controls}
 
+      <fieldset className="flex rounded-card border border-border p-0.5 text-xs lg:hidden">
+        <legend className="sr-only">Workspace view</legend>
+        {WORKSPACE_VIEWS.map((v) => (
+          <button
+            key={v.id}
+            type="button"
+            aria-pressed={view === v.id}
+            onClick={() => setView(v.id)}
+            className={`min-h-9 flex-1 rounded-[10px] px-2 ${
+              view === v.id ? "bg-surface-2 font-medium text-fg" : "text-muted"
+            }`}
+          >
+            {v.label}
+          </button>
+        ))}
+      </fieldset>
+
+      <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(360px,1fr)] lg:items-start">
+        <div
+          data-workspace-pane="board"
+          className={`${view === "room" ? "hidden lg:flex" : "flex"} min-w-0 flex-col gap-2`}
+        >
+          {tierError ? (
+            <p role="alert" className="text-sm text-danger">
+              {tierError}
+            </p>
+          ) : null}
+          <KanbanBoard
+            cards={cards}
+            bots={bots}
+            onOpenCard={onOpenCard}
+            onSetTier={onSetTier}
+            changing={changing}
+            onMove={onMoveCard}
+            runOf={runOf}
+            subagentsOf={subagentsOf}
+          />
+        </div>
+        <div
+          data-workspace-pane="room"
+          className={`${view === "board" ? "hidden lg:flex" : "flex"} min-w-0 flex-col gap-4 lg:sticky lg:top-0`}
+        >
+          <BotCallRoom
+            key={`room:${project.id}`}
+            project={project}
+            cards={cards}
+            notes={notes}
+            updates={updates}
+            bots={bots}
+            runOf={runOf}
+            traceOf={traceOf}
+            subagentsOf={subagentsOf}
+            leadRunId={leadRunId}
+            onLeadRun={onLeadRun}
+            client={botsMode ? botTeamClient : undefined}
+            onOpenCard={onOpenCard}
+            now={now}
+          />
+        </div>
+      </div>
+
       <ProjectNotes project={project} notes={notes} where={where} />
 
       <ProjectDigest updates={updates} notes={notes} lessons={lessons} />
@@ -457,6 +535,8 @@ function ProjectBoard({
           devices={devices}
           runOf={runOf}
           traceOf={traceOf}
+          leadRunId={leadRunId}
+          onLeadRun={onLeadRun}
         />
       ) : null}
 
@@ -471,25 +551,18 @@ function ProjectBoard({
           team={devTeam}
         />
       ) : null}
-
-      {tierError ? (
-        <p role="alert" className="text-sm text-danger">
-          {tierError}
-        </p>
-      ) : null}
-      <KanbanBoard
-        cards={cards}
-        bots={bots}
-        onOpenCard={onOpenCard}
-        onSetTier={onSetTier}
-        changing={changing}
-        onMove={onMoveCard}
-        runOf={runOf}
-        subagentsOf={subagentsOf}
-      />
     </div>
   );
 }
+
+type WorkspaceView = "both" | "board" | "room";
+
+/** A narrow screen's choice; a wide one always shows both side by side. */
+const WORKSPACE_VIEWS: readonly { id: WorkspaceView; label: string }[] = [
+  { id: "both", label: "Both" },
+  { id: "board", label: "Board" },
+  { id: "room", label: "Live Room" },
+];
 
 /** The goal, the orchestrator's decisions (with why) and where the sandbox runs. */
 function ProjectNotes({
@@ -507,7 +580,7 @@ function ProjectNotes({
 
       <Note title="Goal">
         <p className={wraps} dir="auto">
-          {project.goal}
+          {visible(project.goal)}
         </p>
       </Note>
 
@@ -523,10 +596,10 @@ function ProjectNotes({
             {notes.map((note) => (
               <li key={note.id} className="flex flex-col gap-0.5">
                 <span className={wraps} dir="auto">
-                  {note.text}
+                  {visible(note.text)}
                 </span>
                 <span className={`text-xs text-muted ${wraps}`} dir="auto">
-                  Because: {note.reason}
+                  Because: {visible(note.reason)}
                 </span>
               </li>
             ))}

@@ -29,6 +29,7 @@ import type { ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, hubAuthored } from "../dispatch/tainted.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
+import { harnessOf } from "../harness/helpers.ts";
 import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
 import { MESSAGE_TEXT, titleFrom } from "./shared.ts";
 import {
@@ -314,9 +315,13 @@ export function startCardRun(
   let modelErrors = 0;
   // H-80: the run's final text, for the outcome contract.
   let answer: string | undefined;
+  const usesApiBudget =
+    spec.allowSubagent === true &&
+    spec.model !== null &&
+    !(spec.workerBot && harnessOf(spec.workerBot));
   const card: CardContext = {
     spec:
-      spec.allowSubagent && spec.model
+      usesApiBudget && spec.model
         ? {
             ...spec,
             model: budgetModel(spec.model),
@@ -392,9 +397,7 @@ export function startCardRun(
     cancel: () => controller.abort(),
     done: ran.then((ended) => ({
       run: ended,
-      turns: spec.allowSubagent
-        ? sharedTurns - (spec.resume?.turns ?? 0)
-        : turns,
+      turns: usesApiBudget ? sharedTurns - (spec.resume?.turns ?? 0) : turns,
       ...(answer === undefined ? {} : { answer }),
       modelCalls,
       modelErrors,

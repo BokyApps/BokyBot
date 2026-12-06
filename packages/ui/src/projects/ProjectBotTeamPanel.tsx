@@ -66,6 +66,13 @@ export interface ProjectBotTeamPanelProps {
   runOf?: ((runId: string) => Run | undefined) | undefined;
   /** A run's trace from the store, for the Lead's live steps. */
   traceOf?: ((runId: string) => readonly TraceStep[]) | undefined;
+  /**
+   * The Lead's current run, when the host keeps it (so the Live Room's Lead tile lights up
+   * whichever composer asked). Absent: the panel keeps its own.
+   */
+  leadRunId?: string | undefined;
+  /** Told of every Lead run this panel starts. */
+  onLeadRun?: ((runId: string) => void) | undefined;
 }
 
 export function ProjectBotTeamPanel({
@@ -75,6 +82,8 @@ export function ProjectBotTeamPanel({
   devices = [],
   runOf,
   traceOf,
+  leadRunId,
+  onLeadRun,
 }: ProjectBotTeamPanelProps) {
   const team = project.botTeam;
   const [editing, setEditing] = useState(false);
@@ -120,7 +129,7 @@ export function ProjectBotTeamPanel({
   };
 
   const name = (id: BotId | undefined) =>
-    id === undefined ? "None" : (botById(bots, id)?.name ?? "A bot");
+    id === undefined ? "None" : visible(botById(bots, id)?.name ?? "A bot");
 
   return (
     <section aria-label="Bot team" className="flex min-w-0 flex-col gap-3">
@@ -194,10 +203,10 @@ export function ProjectBotTeamPanel({
                           }
                         />
                         <span className="flex min-w-0 flex-col">
-                          <span className={wraps}>{b.name}</span>
+                          <span className={wraps}>{visible(b.name)}</span>
                           {botHint(b) !== "" ? (
                             <span className={`text-xs text-muted ${wraps}`}>
-                              {botHint(b)}
+                              {visible(botHint(b))}
                             </span>
                           ) : null}
                         </span>
@@ -240,7 +249,7 @@ export function ProjectBotTeamPanel({
             <dt className="text-muted">Project Lead Bot</dt>
             <dd className={wraps}>{name(team?.leadBotId)}</dd>
             <dt className="text-muted">Worker Bots</dt>
-            <dd className={wraps}>{workerRosterLabel(team, bots)}</dd>
+            <dd className={wraps}>{visible(workerRosterLabel(team, bots))}</dd>
             <dt className="text-muted">Auto-match</dt>
             <dd>{(team?.autoMatch ?? true) ? "On" : "Off"}</dd>
           </dl>
@@ -259,6 +268,8 @@ export function ProjectBotTeamPanel({
         devices={devices}
         runOf={runOf}
         traceOf={traceOf}
+        leadRunId={leadRunId}
+        onLeadRun={onLeadRun}
       />
     </section>
   );
@@ -272,6 +283,8 @@ function LeadCommandBar({
   devices,
   runOf,
   traceOf,
+  leadRunId,
+  onLeadRun,
 }: {
   client: ProjectBotTeamClient;
   project: Project;
@@ -279,9 +292,12 @@ function LeadCommandBar({
   devices: readonly Device[];
   runOf: ((runId: string) => Run | undefined) | undefined;
   traceOf: ((runId: string) => readonly TraceStep[]) | undefined;
+  leadRunId: string | undefined;
+  onLeadRun: ((runId: string) => void) | undefined;
 }) {
   const [instruction, setInstruction] = useState("");
-  const [runId, setRunId] = useState<string | undefined>(undefined);
+  const [ownRunId, setRunId] = useState<string | undefined>(undefined);
+  const runId = leadRunId ?? ownRunId;
   const [busy, setBusy] = useState<"lead" | "replan" | "export" | undefined>(
     undefined,
   );
@@ -307,6 +323,7 @@ function LeadCommandBar({
     try {
       const r = await client.projectLeadAct(project.id, text);
       setRunId(r.runId);
+      onLeadRun?.(r.runId);
       setInstruction("");
     } catch {
       setMessage(CONTROL_FAILED);

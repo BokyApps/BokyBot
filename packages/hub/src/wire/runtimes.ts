@@ -652,8 +652,9 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     logger,
   });
 
-  // OB-99: agy over ACP. One account, the owner's own unshared bots, typed chats only; never
-  // pooled and no usage bars (no Hub code talks to Google with its token).
+  // OB-99: agy over ACP. One account, the owner's own unshared bots, never served as an
+  // OpenAI-compatible proxy; never pooled and no usage bars (no Hub code talks to Google
+  // with its token).
   const antigravity = antigravityRuntime({
     dataDir: config.dataDir,
     env: config.runtimeEnv ?? {},
