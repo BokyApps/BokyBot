@@ -3,13 +3,14 @@ import {
   type Card,
   CardFields,
   CardId,
+  type ConversationId,
   defineTool,
   modelTextLine,
   newId,
   type UserId,
 } from "@bokybot/protocol";
 import { z } from "zod";
-import type { AgentLoop, CardRunSpec } from "../agent/loop.ts";
+import type { AgentLoop, CardRunSpec, CardRunStarted } from "../agent/loop.ts";
 import { type HubTool, toolError } from "../tools/types.ts";
 
 export function leadTools(scope: {
@@ -18,6 +19,16 @@ export function leadTools(scope: {
   assign(cardId: CardId, botId: BotId): Card;
   stage(fields: z.infer<typeof CardFields>, parent?: CardId): Card;
   ask(cardId: CardId, question: string): Card;
+  comment(cardId: CardId, comment: string): unknown;
+  update(
+    cardId: CardId,
+    fields: {
+      title?: string | undefined;
+      description?: string | undefined;
+      doneWhen?: string | undefined;
+    },
+  ): Card;
+  park(cardId: CardId, column: "blocked" | "ready"): Card;
 }): HubTool[] {
   function tool<S extends z.ZodObject>(
     name: string,
@@ -66,6 +77,30 @@ export function leadTools(scope: {
       ({ cardId, botId }) => scope.assign(cardId, botId),
     ),
     tool(
+      "project_comment_card",
+      "Add a steering comment or redirect note on a card for the next worker run",
+      z.object({ cardId: CardId, comment: modelTextLine(1000) }),
+      ({ cardId, comment }) => scope.comment(cardId, comment),
+    ),
+    tool(
+      "project_update_card",
+      "Update title, description, or doneWhen on an unstarted idle card (preserves held state)",
+      z.object({
+        cardId: CardId,
+        title: CardFields.shape.title.optional(),
+        description: CardFields.shape.description.optional(),
+        doneWhen: CardFields.shape.doneWhen.optional(),
+      }),
+      ({ cardId, title, description, doneWhen }) =>
+        scope.update(cardId, { title, description, doneWhen }),
+    ),
+    tool(
+      "project_park_card",
+      "Park a card in blocked or unpark a parked card back to ready",
+      z.object({ cardId: CardId, column: z.enum(["blocked", "ready"]) }),
+      ({ cardId, column }) => scope.park(cardId, column),
+    ),
+    tool(
       "project_create_card",
       "Stage a card for owner approval",
       CardFields,
@@ -86,12 +121,31 @@ export function leadTools(scope: {
   ];
 }
 
+export type LeadRunResult = Awaited<CardRunStarted["done"]>;
+
 export function startLeadAct(
   loop: Pick<AgentLoop, "runCard">,
   userId: UserId,
   spec: Omit<CardRunSpec, "runId" | "cardId">,
+  onDone?: (ended: LeadRunResult, conversationId: ConversationId) => void,
 ) {
   const runId = newId("run");
-  loop.runCard(userId, { ...spec, runId, cardId: newId("card") });
+  const started = loop.runCard(userId, {
+    ...spec,
+    runId,
+    cardId: newId("card"),
+  });
+  if (onDone) {
+    void started.done.then(
+      (ended) => {
+        try {
+          onDone(ended, started.conversationId);
+        } catch {
+          /* Completion hooks must not surface as unhandled rejections. */
+        }
+      },
+      () => {},
+    );
+  }
   return { runId };
 }

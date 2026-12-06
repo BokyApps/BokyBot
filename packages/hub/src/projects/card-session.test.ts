@@ -204,4 +204,57 @@ describe("H-67: a card run's session", () => {
     });
     expect(spec.model).toBeNull();
   });
+
+  test("cardTask includes owner and lead notes/room directives and ignores orchestrator/reviewer notes", () => {
+    const base = cardTask(card, [
+      {
+        id: newId("cardNote"),
+        projectId: card.projectId,
+        cardId: card.id,
+        userId: fixtures.ids.owner,
+        author: "orchestrator",
+        text: "Routed automatically",
+        reason: "skill match",
+        createdAt: T0,
+      },
+      {
+        id: newId("cardNote"),
+        projectId: card.projectId,
+        cardId: card.id,
+        userId: fixtures.ids.owner,
+        author: "reviewer",
+        text: "Check edge cases",
+        reason: "review",
+        createdAt: T0 + 1,
+      },
+    ]);
+    expect(base).toBe(cardTask(card));
+
+    const guided = cardTask(card, [
+      {
+        id: newId("cardNote"),
+        projectId: card.projectId,
+        userId: fixtures.ids.owner,
+        author: "owner",
+        text: "Use localStorage only, no backend",
+        reason: "Room message",
+        createdAt: T0 + 2,
+      },
+      {
+        id: newId("cardNote"),
+        projectId: card.projectId,
+        cardId: card.id,
+        userId: fixtures.ids.owner,
+        author: "lead",
+        text: "Focus on add/toggle/delete",
+        reason: "Lead comment",
+        createdAt: T0 + 3,
+      },
+    ]);
+    expect(guided).toContain("Owner & Lead guidance:");
+    expect(guided).toContain(
+      "- [Owner (room directive)] Use localStorage only, no backend",
+    );
+    expect(guided).toContain("- [Lead] Focus on add/toggle/delete");
+  });
 });

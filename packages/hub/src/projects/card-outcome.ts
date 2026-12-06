@@ -129,14 +129,29 @@ export function boardOutputDigest(output: string): string {
   return createHash("sha256").update(output).digest("hex");
 }
 
+function unwrapBoardMarker(rawLine: string): RegExpMatchArray | null {
+  const unwrapped = rawLine
+    .trim()
+    .replace(/^[`*_]+|[`*_]+$/g, "")
+    .trim()
+    .replace(/^(DONE)[`*_]*:\s*[`*_]*/i, "$1: ")
+    .trim();
+  return unwrapped.match(/^DONE:\s*(.*)$/i);
+}
+
 export function parseBoardOutcome(finalText?: string) {
   const lines = stripInvisible((finalText ?? "").replace(/\r\n/g, "\n"))
     .trim()
     .split("\n");
-  const marker = lines
-    .at(-1)
-    ?.trim()
-    .match(/^DONE:\s*(.*)$/);
+  while (
+    lines.length > 0 &&
+    (lines.at(-1)?.trim() === "" ||
+      /^(?:-{3,}|\*{3,}|_{3,})$/.test(lines.at(-1)?.trim() ?? ""))
+  ) {
+    lines.pop();
+  }
+  const marker =
+    lines.length > 0 ? unwrapBoardMarker(lines.at(-1) ?? "") : null;
   if (marker) lines.pop();
   const output = lines.join("\n").trim();
   if (!output) return { kind: "zero-result" } as const;

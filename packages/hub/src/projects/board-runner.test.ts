@@ -7,6 +7,7 @@ import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import { captureLogs } from "../testing.ts";
 import { thinkTool } from "../tools/index.ts";
+import { WorkerAdmission } from "./admission.ts";
 import {
   boardHandoff,
   boardTools,
@@ -17,8 +18,9 @@ import {
 import { boardOutputDigest, parseBoardOutcome } from "./card-outcome.ts";
 import { projectBot } from "./card-session.ts";
 import { createProjects } from "./service.ts";
+import { createProjectTicks } from "./tick.ts";
 
-test("board outcomes preserve markdown, bind the body to a digest and reject empty work", () => {
+test("board outcomes preserve markdown, unwrap bold/code DONE lines and reject empty work", () => {
   const output = "# Findings\n\n- A result\n- Another result";
   expect(parseBoardOutcome(`${output}\nDONE: Research finished`)).toEqual({
     kind: "done",
@@ -26,6 +28,34 @@ test("board outcomes preserve markdown, bind the body to a digest and reject emp
     summary: "Research finished",
     outputDigest: boardOutputDigest(output),
     outputPreview: "# Findings - A result - Another result",
+  });
+  expect(
+    parseBoardOutcome(`${output}\n**DONE: Research finished**\n\n---\n`),
+  ).toMatchObject({
+    kind: "done",
+    output,
+    summary: "Research finished",
+  });
+  expect(
+    parseBoardOutcome(`${output}\n\`DONE: Research finished\``),
+  ).toMatchObject({
+    kind: "done",
+    output,
+    summary: "Research finished",
+  });
+  expect(
+    parseBoardOutcome(`${output}\n**DONE:** Research finished`),
+  ).toMatchObject({
+    kind: "done",
+    output,
+    summary: "Research finished",
+  });
+  expect(
+    parseBoardOutcome(`${output}\n**DONE**: Research finished`),
+  ).toMatchObject({
+    kind: "done",
+    output,
+    summary: "Research finished",
   });
   expect(parseBoardOutcome("DONE: Nothing")).toEqual({ kind: "zero-result" });
   expect(parseBoardOutcome("Just prose")).toEqual({ kind: "malformed" });
@@ -497,5 +527,289 @@ test("a harness worker executes a Bot Board card strictly via Hub MCP tools and 
   } finally {
     storage.close();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("end-to-end Bot Board project: create todo app, admit under cold swap, steer via Lead chat, request changes, accept, and export", async () => {
+  const storage = memoryStorage();
+  const logger = captureLogs().logger;
+  const stream = createEventStream({ storage, logger });
+  const providerId = newId("provider");
+  const plannerModel: ModelRef = { providerId, model: "planner-model" };
+  const workerModel: ModelRef = { providerId, model: "worker-model" };
+
+  let currentPlannerLlm = new mockLlm.MockLlm([
+    mockLlm.reply({
+      text: "CARD\nTITLE: Build todo list app\nDESC: Create a clean HTML and JavaScript todo list widget\nWHEN: Complete working todo HTML snippet included\nEND",
+    }),
+  ]);
+  const workerLlm = new mockLlm.MockLlm([
+    mockLlm.reply({
+      text: "# Todo App v1\n\n```html\n<ul id='todos'></ul>\n```\n**DONE: Built initial todo app**",
+    }),
+    mockLlm.reply({
+      text: "# Todo App v2\n\n```html\n<input id='todo-in' onkeydown='if(event.key===\"Enter\")add()' /><ul id='todos'></ul>\n```\n**DONE:** Added Enter key support",
+    }),
+  ]);
+
+  const seenWorkerTasks: string[] = [];
+  const capturedWorkerLlm = {
+    stream: (req: Parameters<typeof workerLlm.stream>[0]) => {
+      const text = req.messages
+        .map((m) => (typeof m.content === "string" ? m.content : ""))
+        .join("\n");
+      seenWorkerTasks.push(text);
+      return workerLlm.stream(req);
+    },
+  } as unknown as typeof workerLlm;
+  const agent = createAgentLoop({
+    storage,
+    stream,
+    logger,
+    hubTools: [],
+    tools: [],
+    router: {
+      call: async () => {
+        throw new Error("Board run reached a device");
+      },
+    },
+    devices: () => ({
+      handles: [],
+      online: [],
+      prompt: () => "",
+      resolve: () => null,
+    }),
+    provider: () => ({ ...workerModel, llm: capturedWorkerLlm }),
+    authorize: () => {
+      throw new Error("Board run exited CardContext");
+    },
+  });
+
+  const { user } = seedTenant(storage, "todo-owner", "owner");
+  const plannerBot = storage.bots.create(user.id, {
+    id: newId("bot"),
+    name: "PlannerLead",
+    avatar: "preset:boss",
+    instructions: "Plan and coordinate.",
+    model: plannerModel,
+    tools: [],
+    skills: [],
+    allowedDevices: "all",
+    visibility: "personal",
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const workerBot = storage.bots.create(user.id, {
+    id: newId("bot"),
+    name: "FrontendCoder",
+    avatar: "preset:coder",
+    instructions: "Build concise HTML/JS deliverables.",
+    model: workerModel,
+    tools: [],
+    skills: [],
+    allowedDevices: "all",
+    visibility: "personal",
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  const admission = new WorkerAdmission({
+    probe: () => ({
+      memAvailableMb: 12_400,
+      swapUsedMb: 3_715,
+      load: 0.4,
+      cores: 4,
+      oom: false,
+    }),
+  });
+  expect(admission.admit(0)).toBe(true);
+
+  const resolveModel = (ref: ModelRef) =>
+    ref.model === plannerModel.model
+      ? { ...ref, llm: currentPlannerLlm }
+      : { ...ref, llm: capturedWorkerLlm };
+
+  const projects = createProjects({
+    storage,
+    stream,
+    logger,
+    isOwner: (id) => id === user.id,
+    resolveModel: (_uid, ref) => resolveModel(ref),
+    resolveOwnerBot: (bot) => (bot.model ? resolveModel(bot.model) : null),
+    leadLoop: () => agent,
+  });
+
+  const ticks = createProjectTicks({
+    projects,
+    owner: user.id,
+    logger,
+    admit: (active) => admission.admit(active),
+    setup: (project) =>
+      createBoardRunners(project, {
+        projects,
+        loop: agent,
+        bots: storage.bots,
+        tools: [],
+        resolveModel,
+        resolveOwnerBot: (bot) => (bot.model ? resolveModel(bot.model) : null),
+      }),
+  });
+  projects.onChange((projectId) => ticks.notify(projectId));
+
+  try {
+    const conn = { identity: { userId: user.id } } as ClientConnection;
+    const methods = projects.handler.client.methods;
+    if (!methods) throw new Error("Missing methods");
+
+    const planChanged = Promise.withResolvers<void>();
+    projects.onChange(() => planChanged.resolve());
+    const created = (await methods["project.create"]?.(conn, {
+      mode: "bots",
+      goal: "Create a simple todo list app",
+      workspace: { kind: "board" },
+      botTeam: {
+        plannerBotId: plannerBot.id,
+        workerBotIds: [workerBot.id],
+        autoMatch: true,
+      },
+    })) as { project: { id: string } };
+    const project = Project.parse(created.project);
+    await planChanged.promise;
+
+    const planned = projects.repo.listCards(user.id, project.id);
+    expect(planned).toHaveLength(1);
+    const todoCard = planned[0];
+    if (!todoCard) throw new Error("expected todo card");
+
+    // Steer via Live Room chat before approving plan (exercises planner-as-Lead fallback since leadBotId was omitted)
+    currentPlannerLlm = new mockLlm.MockLlm([
+      mockLlm.reply({
+        toolCalls: [
+          {
+            name: "project_comment_card",
+            args: {
+              cardId: todoCard.id,
+              comment: "Keep it single-file HTML using localStorage",
+            },
+          },
+        ],
+      }),
+      mockLlm.reply({
+        text: "Added your localStorage steering note to the card.",
+      }),
+    ]);
+
+    await methods["project.leadAct"]?.(conn, {
+      projectId: project.id,
+      instruction: "Use localStorage only, no backend",
+    });
+    for (
+      let i = 0;
+      i < 60 &&
+      !projects.repo
+        .listNotes(user.id, project.id)
+        .some((n) => n.author === "lead" && n.cardId === undefined);
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    await methods["project.approvePlan"]?.(conn, { projectId: project.id });
+
+    // Dispatch worker run #1 via tick under cold swap admission
+    await ticks.tick(project.id);
+    for (
+      let i = 0;
+      i < 60 &&
+      projects.repo.getCard(user.id, todoCard.id)?.column !== "for_review";
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await ticks.tick(project.id);
+    for (
+      let i = 0;
+      i < 60 &&
+      projects.repo.getCard(user.id, todoCard.id)?.needsYou?.kind !==
+        "decision";
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(seenWorkerTasks[0]).toContain("Use localStorage only, no backend");
+    expect(seenWorkerTasks[0]).toContain(
+      "Keep it single-file HTML using localStorage",
+    );
+    expect(projects.repo.getCardFull(user.id, todoCard.id)).toMatchObject({
+      column: "for_review",
+      output: "# Todo App v1\n\n```html\n<ul id='todos'></ul>\n```",
+      needsYou: { kind: "decision" },
+    });
+
+    // Owner requests changes directly on the for_review board card
+    await methods["card.answer"]?.(conn, {
+      cardId: todoCard.id,
+      answer: "Support Enter key to add todos",
+    });
+    expect(
+      projects.repo
+        .listNotes(user.id, project.id, todoCard.id)
+        .some(
+          (n) =>
+            n.reason === "Requested changes on deliverable" &&
+            n.text === "Support Enter key to add todos",
+        ),
+    ).toBe(true);
+
+    // Notify automatically triggers worker run #2 (or tick advances it)
+    await ticks.tick(project.id);
+    for (
+      let i = 0;
+      i < 60 &&
+      !(
+        projects.repo.getCard(user.id, todoCard.id)?.column === "for_review" &&
+        (projects.repo.getCard(user.id, todoCard.id)?.attempts ?? 0) >= 2
+      );
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await ticks.tick(project.id);
+    for (
+      let i = 0;
+      i < 60 &&
+      projects.repo.getCard(user.id, todoCard.id)?.needsYou?.kind !==
+        "decision";
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(seenWorkerTasks[1]).toContain("Support Enter key to add todos");
+
+    // Accept final deliverable & export board
+    await methods["card.accept"]?.(conn, { cardId: todoCard.id });
+    expect(projects.repo.getCard(user.id, todoCard.id)?.column).toBe(
+      "complete",
+    );
+    expect(projects.repo.getProject(user.id, project.id)?.status).toBe(
+      "complete",
+    );
+    const exported = (await methods["project.exportBoard"]?.(conn, {
+      projectId: project.id,
+    })) as {
+      export: {
+        completedCount: number;
+        totalCount: number;
+        cards: Array<{ output?: string }>;
+      };
+    };
+    expect(exported.export.completedCount).toBe(1);
+    expect(exported.export.totalCount).toBe(1);
+    expect(exported.export.cards[0]?.output).toContain("Todo App v2");
+  } finally {
+    ticks.close();
+    await agent.close();
+    storage.close();
   }
 });

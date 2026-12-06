@@ -1016,6 +1016,7 @@ export function selectProjectNotes(
 const notesByCard = memoByRef((rec: HubState["cardNotes"]) => {
   const byCard = new Map<string, CardNote[]>();
   for (const n of Object.values(rec)) {
+    if (!n.cardId) continue;
     const list = byCard.get(n.cardId);
     if (list) list.push(n);
     else byCard.set(n.cardId, [n]);

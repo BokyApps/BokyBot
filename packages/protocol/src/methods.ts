@@ -3273,6 +3273,14 @@ export const ClientToHub = {
     }),
     z.object({ notes: z.array(CardNote).max(CARD_NOTES_PAGE_MAX) }),
   ),
+  /** Records an owner comment or redirect note on a card so subsequent runs see it. */
+  "card.comment": request(
+    z.object({
+      cardId: CardId,
+      text: modelTextLine(CARD_ANSWER_MAX),
+    }),
+    z.object({ note: CardNote }),
+  ),
   /** The only way a card's tier moves other than H-71's escalation. */
   "card.setTier": request(
     z.object({ cardId: CardId, tier: DevTier }),

@@ -369,4 +369,65 @@ describe("tapping a card on the board, against the fake hub", () => {
       expect(q.queryByRole("dialog")).toBeNull();
     }
   });
+
+  test("CardDetail allows direct card comments and requesting changes beside Accept deliverable", async () => {
+    const c = card({
+      column: "for_review",
+      outputPreview: "# Todo App",
+      needsYou: { kind: "decision", question: "Review deliverable" },
+    });
+    const commented: Array<{ cardId: string; text: string }> = [];
+    const answered: Array<{ cardId: string; answer: string }> = [];
+    const actions = {
+      cardGet: async () => ({ card: c }),
+      cardNotes: async () => ({ notes: [] }),
+      cardAssignBot: async () => ({ card: c }),
+      cardMove: async () => ({ card: c }),
+      cardAccept: async () => ({ card: { ...c, column: "complete" as const } }),
+      cardUpdate: async () => ({ card: c }),
+      cardDelete: async () => ({
+        ok: true,
+        projectId: c.projectId,
+        cardId: c.id,
+      }),
+      cardComment: async (cardId: string, text: string) => {
+        commented.push({ cardId, text });
+        return { note: f.cardNote };
+      },
+      cardAnswer: async (p: { cardId: string; answer: string }) => {
+        answered.push(p);
+        return { card: { ...c, column: "ready" as const } };
+      },
+    };
+    const view = rtl.render(
+      <CardDetail
+        card={c}
+        devices={[]}
+        bots={[f.boss]}
+        actions={
+          actions as unknown as Parameters<typeof CardDetail>[0]["actions"]
+        }
+        onClose={() => undefined}
+      />,
+    );
+    await rtl.act(() => new Promise((r) => setTimeout(r, 0)));
+    const q = rtl.within(view.container.ownerDocument.body);
+    rtl.fireEvent.change(q.getByLabelText("Comment / redirect"), {
+      target: { value: "Use localStorage only" },
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Comment" }));
+    });
+    expect(commented).toEqual([
+      { cardId: c.id, text: "Use localStorage only" },
+    ]);
+
+    rtl.fireEvent.change(q.getByLabelText("Request changes"), {
+      target: { value: "Support Enter key" },
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Request changes" }));
+    });
+    expect(answered).toEqual([{ cardId: c.id, answer: "Support Enter key" }]);
+  });
 });

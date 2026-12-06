@@ -42,6 +42,7 @@ import {
 } from "../chat/approval-confirm.ts";
 import { Reauth } from "../settings/AccountPanel.tsx";
 import type { AuthApi } from "../settings/auth-api.ts";
+import { visible } from "../shared/text.ts";
 import {
   SecretCard,
   secretAnswerText,
@@ -69,7 +70,8 @@ export type ProjectActions = Pick<
   | "approvalRespond"
   | "secretSubmit"
   | "secretCancel"
->;
+> &
+  Partial<Pick<HubClient, "cardAccept">>;
 
 export interface ProjectControlsProps {
   project: Project;
@@ -87,6 +89,8 @@ export interface ProjectControlsProps {
   auth?: { api: AuthApi; totp: boolean } | undefined;
   /** Render the slim inline bar, only Needs you, only secondary settings, or everything (default). */
   section?: "bar" | "needsYou" | "advanced" | "all" | undefined;
+  /** Opens a card's detail drawer (for inspecting a deliverable awaiting owner sign-off). */
+  onOpenCard?: ((cardId: string) => void) | undefined;
 }
 
 const STILL_SENDING = "Still sending the last control. Try again.";
@@ -137,6 +141,7 @@ export function ProjectControls({
   actions,
   auth,
   section = "all",
+  onOpenCard,
 }: ProjectControlsProps) {
   const inFlight = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -343,6 +348,7 @@ export function ProjectControls({
                 run={run}
                 actions={actions}
                 auth={auth}
+                onOpenCard={onOpenCard}
               />
             </li>
           ))}
@@ -525,6 +531,7 @@ function NeedsYouControl({
   run,
   actions,
   auth,
+  onOpenCard,
 }: {
   card: Card & { needsYou: NonNullable<Card["needsYou"]> };
   approval: Approval | undefined;
@@ -534,6 +541,7 @@ function NeedsYouControl({
   run: Run;
   actions: ProjectActions;
   auth?: { api: AuthApi; totp: boolean } | undefined;
+  onOpenCard?: ((cardId: string) => void) | undefined;
 }): ReactNode {
   const ask = card.needsYou;
   // SEC-30 (T3.09): a destructive approval asks the person to confirm it's them before it
@@ -545,6 +553,26 @@ function NeedsYouControl({
   switch (ask.kind) {
     // H-81: a planning pass's clarifying question is answered the same way.
     case "decision":
+      return card.column === "for_review" ? (
+        <OwnerReviewControl
+          card={card}
+          question={ask.question}
+          busy={busy}
+          error={error}
+          run={run}
+          actions={actions}
+          onOpenCard={onOpenCard}
+        />
+      ) : (
+        <DecisionControl
+          card={card}
+          question={ask.question}
+          busy={busy}
+          error={error}
+          run={run}
+          actions={actions}
+        />
+      );
     case "question":
       return (
         <DecisionControl
@@ -708,6 +736,94 @@ function DecisionControl({
         </p>
       ) : null}
     </form>
+  );
+}
+
+/** Board deliverable awaiting owner sign-off (Accept, Inspect, or Request changes). */
+function OwnerReviewControl({
+  card,
+  question,
+  busy,
+  error,
+  run,
+  actions,
+  onOpenCard,
+}: {
+  card: Card;
+  question: string;
+  busy: boolean;
+  error: string | undefined;
+  run: Run;
+  actions: ProjectActions;
+  onOpenCard?: ((cardId: string) => void) | undefined;
+}) {
+  const [feedback, setFeedback] = useState("");
+  const submitChanges = async (e: FormEvent) => {
+    e.preventDefault();
+    const text = flat(feedback);
+    const sent = await run(card.id, async () => {
+      if (text === "") return "Describe what to change first.";
+      await actions.cardAnswer({ cardId: card.id, answer: text });
+      return undefined;
+    });
+    if (sent) setFeedback("");
+  };
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      <p className={wraps} dir="auto">
+        {visible(question)}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {actions.cardAccept ? (
+          <button
+            type="button"
+            className={primary}
+            disabled={busy}
+            onClick={() =>
+              void run(card.id, async () => {
+                await actions.cardAccept?.(card.id);
+                return undefined;
+              })
+            }
+          >
+            Accept deliverable
+          </button>
+        ) : null}
+        {onOpenCard ? (
+          <button
+            type="button"
+            className={secondary}
+            onClick={() => onOpenCard(card.id)}
+          >
+            Inspect deliverable
+          </button>
+        ) : null}
+      </div>
+      <form className="flex flex-col gap-2" onSubmit={submitChanges}>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted">Request changes</span>
+          <input
+            type="text"
+            aria-label="Request changes"
+            placeholder="Describe what to revise…"
+            className={input}
+            value={feedback}
+            maxLength={CARD_ANSWER_MAX}
+            onChange={(e) => setFeedback(e.target.value)}
+          />
+        </label>
+        <div>
+          <button type="submit" className={secondary} disabled={busy}>
+            Request changes
+          </button>
+        </div>
+      </form>
+      {error ? (
+        <p role="alert" className="text-sm text-danger">
+          {error}
+        </p>
+      ) : null}
+    </div>
   );
 }
 

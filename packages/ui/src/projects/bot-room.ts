@@ -251,8 +251,10 @@ export function participantActivity(
 ): RoomActivity {
   const { project, runOf, traceOf, subagentsOf, leadRunId, now } = input;
   const mine = participantCards(p, input.cards);
-  const isLead = p.roles.includes("Lead");
   const isPlanner = p.roles.includes("Planner");
+  const isLead =
+    p.roles.includes("Lead") ||
+    (isPlanner && project.botTeam?.leadBotId === undefined);
   const planRunId = isPlanner ? project.planRunId : undefined;
   const planRun = planRunId ? runOf?.(planRunId) : undefined;
   const idle = (
@@ -478,6 +480,8 @@ export interface ChatterItem {
   speaker: string;
   text: string;
   because?: string | undefined;
+  /** True for conversational owner/Lead chat messages rendered untruncated in Compact mode. */
+  chat?: true | undefined;
   /** The model or status behind it, for Detailed mode. */
   tag?: string | undefined;
   cardId?: string | undefined;
@@ -485,6 +489,17 @@ export interface ChatterItem {
 
 /** The newest this many lines are kept. */
 export const CHATTER_MAX = 60;
+
+const ROOM_CHAT_REASONS = new Set([
+  "Room message",
+  "Lead reply",
+  "Lead error",
+  "Owner comment",
+  "Lead comment",
+]);
+
+const chatterKey = (speaker: string, text: string) =>
+  `${speaker}\0${text.replace(/\s+/g, " ").trim()}`;
 
 /**
  * Notes (Lead assignments, orchestrator matches, reviewer verdicts), live bot thoughts and
@@ -499,16 +514,21 @@ export function roomChatter(input: {
   activities: ReadonlyMap<string, RoomActivity>;
 }): ChatterItem[] {
   const items = new Map<string, ChatterItem>();
+  const seenNoteSignatures = new Set<string>();
   for (const note of input.notes) {
+    const speaker =
+      (note.botId ? botById(input.bots, note.botId)?.name : undefined) ??
+      NOTE_AUTHOR_LABEL[note.author];
+    const isChat = ROOM_CHAT_REASONS.has(note.reason);
+    seenNoteSignatures.add(chatterKey(speaker, note.text));
     items.set(`note:${note.id}`, {
       id: `note:${note.id}`,
       at: note.createdAt,
       kind: "note",
-      speaker:
-        (note.botId ? botById(input.bots, note.botId)?.name : undefined) ??
-        NOTE_AUTHOR_LABEL[note.author],
+      speaker,
       text: note.text,
-      because: note.reason,
+      because: isChat ? undefined : note.reason,
+      ...(isChat ? { chat: true as const } : {}),
       tag: note.model?.model,
       cardId: note.cardId,
     });
@@ -532,6 +552,7 @@ export function roomChatter(input: {
         continue;
       }
       if (step.kind !== "note") continue;
+      if (seenNoteSignatures.has(chatterKey(p.name, step.text))) continue;
       items.set(`say:${step.id}`, {
         id: `say:${step.id}`,
         at: step.startedAt,

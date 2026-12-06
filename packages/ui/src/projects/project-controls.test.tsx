@@ -537,6 +537,78 @@ describe('a "needs you" card (H-77)', () => {
     expect(q.getByRole("alert").textContent).toContain("short answer");
   });
 
+  test("a for_review decision renders Accept deliverable, Inspect deliverable, and Request changes", async () => {
+    const { calls, actions } = recorder();
+    const opened: string[] = [];
+    const acceptCalls: string[] = [];
+    const reviewCard: Card = {
+      ...decisionCard,
+      column: "for_review",
+      needsYou: {
+        kind: "decision",
+        question: "No distinct reviewer is available. Inspect and accept?",
+      },
+    };
+    const withAccept: ProjectActions = {
+      ...actions,
+      cardAccept: async (cardId: string) => {
+        acceptCalls.push(cardId);
+        return { card: { ...reviewCard, column: "complete" } };
+      },
+    };
+    const view = rtl.render(
+      <ProjectControls
+        project={project}
+        cards={[reviewCard]}
+        approvals={{}}
+        secretRequests={{}}
+        actions={withAccept}
+        onOpenCard={(id) => opened.push(id)}
+      />,
+    );
+    const q = rtl.within(view.container);
+    expect(q.queryByRole("button", { name: "Answer" })).toBeNull();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        q.getByRole("button", { name: "Inspect deliverable" }),
+      );
+    });
+    expect(opened).toEqual([reviewCard.id]);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        q.getByRole("button", { name: "Accept deliverable" }),
+      );
+    });
+    expect(acceptCalls).toEqual([reviewCard.id]);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Request changes" }));
+    });
+    expect(q.getByRole("alert").textContent).toContain(
+      "Describe what to change",
+    );
+
+    const feedback = q.getByLabelText("Request changes") as HTMLInputElement;
+    rtl.fireEvent.change(feedback, {
+      target: { value: "Add   Enter key support   and clear button" },
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Request changes" }));
+    });
+    expect(calls).toEqual([
+      {
+        method: "card.answer",
+        params: {
+          cardId: reviewCard.id,
+          answer: "Add Enter key support and clear button",
+        },
+      },
+    ]);
+    expect(feedback.value).toBe("");
+  });
+
   test("a secret ask opens U-33's masked card and never renders a plain text input", () => {
     const { q } = setup(project, [secretCard]);
     const card = q.getByRole("region", { name: "Secret requested" });

@@ -102,6 +102,7 @@ const params = (projectId: string, cardId: string) => ({
   tier: "high",
   tags: [],
   answer: "yes",
+  text: "member comment",
   team: fixtures.devTeam,
   botTeam: { workerBotIds: [newId("bot")] },
   instruction: "replan the board",

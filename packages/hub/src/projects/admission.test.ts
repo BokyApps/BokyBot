@@ -143,4 +143,22 @@ describe("H-88: host-capacity admission for card workers", () => {
       reason: "memory",
     });
   });
+
+  test("static cold swap admits workers when memory is available, while active swap growth backs off and recovers", () => {
+    const { admission, setSample, events } = host();
+    setSample(sample({ swapUsedMb: 3715, memAvailableMb: 12_400 }));
+    expect(admission.admit(0)).toBe(true);
+    expect(admission.admit(0)).toBe(true);
+    expect(admission.workers).toBe(2);
+
+    // Sudden paging growth backs off and denies once.
+    setSample(sample({ swapUsedMb: 3850, memAvailableMb: 12_400 }));
+    expect(admission.admit(0)).toBe(false);
+    expect(admission.workers).toBe(1);
+    expect(events.at(-1)?.reason).toBe("swap");
+
+    // Once swap stabilizes again, workers can be admitted.
+    expect(admission.admit(0)).toBe(true);
+    expect(events.at(-1)?.allowed).toBe(true);
+  });
 });

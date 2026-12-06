@@ -568,11 +568,11 @@ export const ProjectBoardExport = z.object({
 });
 export type ProjectBoardExport = z.infer<typeof ProjectBoardExport>;
 
-/** An orchestrator's, planner's, lead's, reviewer's or owner's decision on a card, with its reason. */
+/** An orchestrator's, planner's, lead's, reviewer's or owner's decision or room note, with its reason. */
 export const CardNote = z.object({
   id: CardNoteId,
   projectId: ProjectId,
-  cardId: CardId,
+  cardId: CardId.optional(),
   userId: UserId,
   author: z.enum(["orchestrator", "reviewer", "owner", "planner", "lead"]),
   /** The bot that wrote it, when authored by a bot. */

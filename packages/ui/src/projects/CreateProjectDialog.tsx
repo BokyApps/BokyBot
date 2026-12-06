@@ -317,6 +317,16 @@ export function CreateProjectDialog({
                     ))}
                   </select>
                 </label>
+                {onlineDevices.length === 0 ? (
+                  <p className="rounded-card border border-border bg-surface px-3 py-2 text-xs text-muted">
+                    No device is online right now. Connect a device to run in a{" "}
+                    {mode === "device-folder"
+                      ? "local folder"
+                      : "device sandbox"}
+                    , or choose <strong className="text-fg">Bot Board</strong>{" "}
+                    to run directly on the Hub.
+                  </p>
+                ) : null}
                 <label className="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"

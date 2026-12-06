@@ -524,6 +524,7 @@ describe("Project Mode is client-role only (INV-03) and never a bot tool (INV-08
         "project.leadAct",
         "card.get",
         "card.notes",
+        "card.comment",
         "card.setTier",
         "card.assignBot",
         "card.move",

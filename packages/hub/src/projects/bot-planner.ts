@@ -81,6 +81,9 @@ export async function planWithBots(input: {
       goal: project.goal,
       board,
       roster: botRoster(picked.eligible),
+      ...(project.workspace.kind
+        ? { workspaceKind: project.workspace.kind }
+        : {}),
       ...(input.instruction ? { instruction: input.instruction } : {}),
     },
     {

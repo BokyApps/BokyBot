@@ -324,10 +324,31 @@ export function createCardDispatch(options: CardDispatchOptions): CardDispatch {
         bots: [worker],
         card: { ...card, pinnedBotId: worker.id },
       });
+    const noteReader = (
+      store as {
+        listNotes?: (
+          u: typeof userId,
+          p: ProjectId,
+          c?: CardId,
+          limit?: number,
+        ) => readonly import("@bokybot/protocol").CardNote[];
+      }
+    ).listNotes;
+    const notes = noteReader
+      ? noteReader(userId, row.id, undefined, 50)
+          .filter(
+            (n) =>
+              (n.cardId === card.id &&
+                (n.author === "owner" || n.author === "lead")) ||
+              (n.cardId === undefined && n.author === "owner"),
+          )
+          .reverse()
+      : undefined;
     const spec = {
       ...cardRunSpec({
         card,
         project: row,
+        ...(notes && notes.length > 0 ? { notes } : {}),
         ownerTeam: options.ownerTeam(),
         resolveModel: options.resolveModel,
         tools,

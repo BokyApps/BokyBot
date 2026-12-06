@@ -1220,6 +1220,8 @@ const NO_TARGET: Record<string, string> = {
     "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
   "card.notes":
     "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
+  "card.comment":
+    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
   "card.assignBot":
     "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
   "card.move":

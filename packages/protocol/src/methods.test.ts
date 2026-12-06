@@ -2191,6 +2191,10 @@ const samples: Record<
       params: { projectId: f.ids.project, cardId: f.ids.card2, limit: 20 },
       result: { notes: [f.cardNote] },
     },
+    "card.comment": {
+      params: { cardId: f.ids.card2, text: "Keep this concise" },
+      result: { note: f.cardNote },
+    },
     "card.setTier": {
       params: { cardId: f.ids.card2, tier: "high" },
       result: { card: { ...f.card, tier: "high" } },

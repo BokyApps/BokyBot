@@ -128,6 +128,29 @@ describe("card.get and card.notes hydration", () => {
     expect(store.getState().cards).toEqual({});
     expect(store.getState().cardNotes).toEqual({});
   });
+
+  test("project-level room notes appear in selectProjectNotes without polluting selectCardNotes", () => {
+    const store = createStore();
+    const roomNote: CardNote = {
+      id: "cnt_room0001" as CardNote["id"],
+      projectId: ids.project,
+      userId: ids.owner,
+      author: "owner",
+      text: "Focus on dark mode first",
+      reason: "Room message",
+      createdAt: T0 + 90_000,
+    };
+    store.applyEvents([
+      ev(1, { type: "card.note", data: { note: cardNote } }),
+      ev(2, { type: "card.note", data: { note: roomNote } }),
+    ]);
+    expect(
+      selectProjectNotes(store.getState(), ids.project).map((n) => n.id),
+    ).toEqual([cardNote.id, roomNote.id]);
+    expect(selectCardNotes(store.getState(), card.id).map((n) => n.id)).toEqual(
+      [cardNote.id],
+    );
+  });
 });
 
 describe("a card run's subagents, from its trace", () => {

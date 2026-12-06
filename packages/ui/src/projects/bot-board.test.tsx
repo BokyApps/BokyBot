@@ -5,7 +5,7 @@
  * checked to render as text, never markup (INV-21).
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import type { SubagentActivity } from "@bokybot/client";
+import { ErrorCode, RpcError, type SubagentActivity } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import type {
   Bot,
@@ -1496,5 +1496,161 @@ describe("the Live Room", () => {
     });
     expect(feed.textContent).toContain("Writer");
     expect(feed.textContent).toContain("Hi! Writer reporting in cleanly.");
+  });
+
+  test("Room chatter renders owner/Lead chat untruncated without Because clutter and deduplicates matching trace notes", async () => {
+    const ownerChat: CardNote = {
+      id: "nte_owner00001" as CardNote["id"],
+      projectId: roomProject.id,
+      userId: f.cardNote.userId,
+      author: "owner",
+      text: "Please keep the todo list app self-contained with localStorage",
+      reason: "Room message",
+      createdAt: 4000,
+    };
+    const leadChat: CardNote = {
+      id: "nte_lead000001" as CardNote["id"],
+      projectId: roomProject.id,
+      userId: f.cardNote.userId,
+      author: "lead",
+      botId: lead.id,
+      text: "Updated the build card with localStorage guidance.",
+      reason: "Lead reply",
+      createdAt: 4100,
+    };
+    const assignNote: CardNote = {
+      id: "nte_assign0001" as CardNote["id"],
+      projectId: roomProject.id,
+      cardId: "crd_room000001" as CardId,
+      userId: f.cardNote.userId,
+      author: "orchestrator",
+      botId: lead.id,
+      text: "Routed to Writer",
+      reason: "research specialty",
+      createdAt: 4200,
+    };
+    const dupStep = step(leadRunId as string, 0, {
+      kind: "note",
+      level: "info",
+      text: "Updated the build card with localStorage guidance.",
+    });
+    const view = rtl.render(
+      room({
+        leadRunId,
+        runOf: runOfStatus({ [leadRunId as string]: "succeeded" }),
+        traceOf: (id) => (id === leadRunId ? [dupStep] : []),
+        notes: [ownerChat, leadChat, assignNote],
+      }),
+    );
+    const q = rtl.within(view.container);
+    const feed = q.getByRole("region", { name: "Room chatter" });
+    const items = [...feed.querySelectorAll("[data-chatter]")];
+    // Duplicate trace `note` matching Lead reply is dropped; 3 distinct note rows remain.
+    expect(items).toHaveLength(3);
+    expect(feed.textContent).toContain("You");
+    expect(feed.textContent).toContain(ownerChat.text);
+    expect(feed.textContent).toContain(leadChat.text);
+    // Untruncated chat lines stay wrapped (not `truncate`) even in Compact mode.
+    expect(items[0]?.innerHTML).not.toContain("truncate");
+    expect(items[1]?.innerHTML).not.toContain("truncate");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Detailed" }));
+    });
+    expect(feed.textContent).not.toContain("Because: Room message");
+    expect(feed.textContent).not.toContain("Because: Lead reply");
+    expect(feed.textContent).toContain("Because: research specialty");
+  });
+
+  test("Planner-as-Lead fallback enables Talk to the room when leadBotId is unset and surfaces mapped errors", async () => {
+    const noLeadProject: Project = {
+      ...roomProject,
+      botTeam: {
+        plannerBotId: planner.id,
+        workerBotIds: [writer.id],
+        autoMatch: true,
+      },
+    };
+    let mode: "invalid" | "conflict" | "ok" = "invalid";
+    const client = {
+      projectSetBotTeam: async () => ({ project: noLeadProject }),
+      projectReplan: async () => ({ project: noLeadProject }),
+      projectLeadAct: async () => {
+        if (mode === "invalid") {
+          throw new RpcError(ErrorCode.InvalidParams, "bad input");
+        }
+        if (mode === "conflict") {
+          throw new RpcError(ErrorCode.Conflict, "no lead");
+        }
+        return { runId: leadRunId };
+      },
+      projectExportBoard: async () => ({ export: {} }),
+    } as unknown as Parameters<typeof BotCallRoom>[0]["client"];
+
+    // Even when a previous leadRunId is passed with no run record in store, the room stays interactive.
+    const view = rtl.render(
+      room({
+        project: noLeadProject,
+        client,
+        leadRunId,
+        runOf: () => undefined,
+      }),
+    );
+    const q = rtl.within(view.container);
+    const input = q.getByLabelText("Talk to the room") as HTMLInputElement;
+    expect(input.disabled).toBe(false);
+    expect(input.placeholder).toBe(`Ask ${planner.name} to steer the board…`);
+
+    rtl.fireEvent.change(input, { target: { value: "Keep it tiny" } });
+    const ask = q.getByRole("button", { name: "Ask" }) as HTMLButtonElement;
+    expect(ask.disabled).toBe(false);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(ask);
+    });
+    expect(view.container.textContent).toContain(
+      "Keep your message plain text and under 1,000 characters.",
+    );
+
+    mode = "conflict";
+    await rtl.act(async () => {
+      rtl.fireEvent.click(ask);
+    });
+    expect(view.container.textContent).toContain(
+      "No eligible Project Lead Bot is available for this project.",
+    );
+
+    mode = "ok";
+    await rtl.act(async () => {
+      rtl.fireEvent.click(ask);
+    });
+    expect(view.container.textContent).toContain(
+      `${planner.name} is replying…`,
+    );
+  });
+
+  test("CreateProjectDialog warns when no device is online in sandbox mode", async () => {
+    const client = {
+      projectCreate: async () => ({ project: roomProject }),
+    } as unknown as Parameters<typeof CreateProjectDialog>[0]["client"];
+    const view = rtl.render(
+      <CreateProjectDialog
+        client={client}
+        bots={[planner, writer]}
+        devices={[]}
+        onCreated={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    const sandboxRadio = view.container.querySelector(
+      'input[value="sandbox"]',
+    ) as HTMLInputElement;
+    await rtl.act(async () => {
+      rtl.fireEvent.click(sandboxRadio);
+    });
+    expect(view.container.textContent).toContain(
+      "No device is online right now.",
+    );
+    expect(view.container.textContent).toContain("Bot Board");
   });
 });

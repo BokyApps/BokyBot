@@ -70,7 +70,8 @@ export type CardDetailActions = Pick<
   | "cardAccept"
   | "cardUpdate"
   | "cardDelete"
->;
+> &
+  Partial<Pick<HubClient, "cardComment" | "cardAnswer">>;
 
 /** H-75's recorded result of the card's review against its done-when line. */
 export interface DoneWhenResult {
@@ -663,6 +664,8 @@ function OwnerControls({
   const [assignTo, setAssignTo] = useState<string>(card.pinnedBotId ?? "");
   const [pin, setPin] = useState(true);
   const [acceptNotes, setAcceptNotes] = useState("");
+  const [revisionText, setRevisionText] = useState("");
+  const [commentText, setCommentText] = useState("");
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [title, setTitle] = useState(card.title);
@@ -690,10 +693,20 @@ function OwnerControls({
   const accept = canAccept(card, run);
   const editable = canEdit(card, run);
   const deletable = canDelete(card, cards, run);
+  const commentable =
+    actions.cardComment !== undefined && card.column !== "complete";
   const workers = eligibleBots(bots);
   const parsedTags = parseTags(tags);
 
-  if (!assignable && !park && !unpark && !accept && !editable && !deletable) {
+  if (
+    !assignable &&
+    !park &&
+    !unpark &&
+    !accept &&
+    !editable &&
+    !deletable &&
+    !commentable
+  ) {
     return null;
   }
 
@@ -798,19 +811,59 @@ function OwnerControls({
                 onChange={(e) => setAcceptNotes(e.target.value)}
               />
             </label>
-            <button
-              type="button"
-              className={`${btnPrimary} self-start`}
-              disabled={busy}
-              onClick={() => {
-                const n = acceptNotes.replace(/\s+/g, " ").trim();
-                void act(() =>
-                  actions.cardAccept(card.id, n === "" ? undefined : n),
-                );
-              }}
-            >
-              Accept deliverable
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className={`${btnPrimary} self-start`}
+                disabled={busy}
+                onClick={() => {
+                  const n = acceptNotes.replace(/\s+/g, " ").trim();
+                  void act(() =>
+                    actions.cardAccept(card.id, n === "" ? undefined : n),
+                  );
+                }}
+              >
+                Accept deliverable
+              </button>
+            </div>
+            {card.needsYou?.kind === "decision" && actions.cardAnswer ? (
+              <form
+                className="flex flex-wrap items-center gap-2 border-t border-border pt-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const next = revisionText.replace(/\s+/g, " ").trim();
+                  if (next === "") {
+                    setError("Describe what to change first.");
+                    return;
+                  }
+                  const answer = actions.cardAnswer;
+                  if (!answer) return;
+                  void act(
+                    () => answer({ cardId: card.id, answer: next }),
+                    () => setRevisionText(""),
+                  );
+                }}
+              >
+                <input
+                  aria-label="Request changes"
+                  placeholder="Or tell the worker what to revise…"
+                  className={`${ctrl} min-w-0 flex-1`}
+                  value={revisionText}
+                  maxLength={CARD_ANSWER_MAX}
+                  disabled={busy}
+                  onChange={(e) => setRevisionText(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className={btn}
+                  disabled={
+                    busy || revisionText.replace(/\s+/g, " ").trim() === ""
+                  }
+                >
+                  Request changes
+                </button>
+              </form>
+            ) : null}
           </div>
         ) : null}
 
@@ -932,6 +985,48 @@ function OwnerControls({
               Delete card
             </button>
           )
+        ) : null}
+
+        {commentable ? (
+          <form
+            className="flex flex-col gap-2 border-t border-border pt-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const next = commentText.replace(/\s+/g, " ").trim();
+              if (next === "") {
+                setError("Type a comment first.");
+                return;
+              }
+              const send = actions.cardComment;
+              if (!send) return;
+              void act(
+                () => send(card.id, next),
+                () => setCommentText(""),
+              );
+            }}
+          >
+            <span className="text-sm text-muted">Comment / redirect</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                aria-label="Comment / redirect"
+                placeholder="Leave steering feedback for the next worker run…"
+                className={`${ctrl} min-w-0 flex-1`}
+                value={commentText}
+                maxLength={CARD_ANSWER_MAX}
+                disabled={busy}
+                onChange={(e) => setCommentText(e.target.value)}
+              />
+              <button
+                type="submit"
+                className={btn}
+                disabled={
+                  busy || commentText.replace(/\s+/g, " ").trim() === ""
+                }
+              >
+                Comment
+              </button>
+            </div>
+          </form>
         ) : null}
 
         {error ? (

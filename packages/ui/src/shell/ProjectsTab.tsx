@@ -41,6 +41,13 @@ export function ProjectsTab({
     projects.find((p) => p.id === selectedId) ?? projects[0] ?? undefined;
   const cards = useProjectCards(selected?.id);
   const notes = useProjectNotes(selected?.id);
+  useEffect(() => {
+    if (!owner || !selected?.id || typeof client.cardNotes !== "function")
+      return;
+    void client
+      .cardNotes({ projectId: selected.id, limit: 50 })
+      .catch(() => undefined);
+  }, [client, owner, selected?.id]);
   // U-43: H-82's update notes (kept by the store) and H-85's liveness.
   const updates = useHubSelector((s) => selectProjectUpdates(s, selected?.id));
   const [hubStatus, setHubStatus] = useState<HubStatusView | undefined>(
@@ -195,6 +202,7 @@ export function ProjectsTab({
               actions={client}
               auth={auth}
               section="needsYou"
+              onOpenCard={setOpenCardId}
             />
           ) : null
         }

@@ -631,19 +631,34 @@ export function projectsRepo(db: Database, now: () => number) {
 
     addNote(input: CardNote) {
       const note = CardNote.parse(input);
-      db.query(`INSERT INTO card_notes (id, project_id, card_id, user_id, author, bot_id, model, text, reason, created_at)
-        SELECT ?, project_id, id, user_id, ?, ?, ?, ?, ?, ? FROM cards WHERE id = ? AND user_id = ? AND project_id = ?`).run(
-        note.id,
-        note.author,
-        note.botId ?? null,
-        jsonOrNull(note.model),
-        note.text,
-        note.reason,
-        note.createdAt,
-        note.cardId,
-        note.userId,
-        note.projectId,
-      );
+      if (note.cardId !== undefined) {
+        db.query(`INSERT INTO card_notes (id, project_id, card_id, user_id, author, bot_id, model, text, reason, created_at)
+          SELECT ?, project_id, id, user_id, ?, ?, ?, ?, ?, ? FROM cards WHERE id = ? AND user_id = ? AND project_id = ?`).run(
+          note.id,
+          note.author,
+          note.botId ?? null,
+          jsonOrNull(note.model),
+          note.text,
+          note.reason,
+          note.createdAt,
+          note.cardId,
+          note.userId,
+          note.projectId,
+        );
+      } else {
+        db.query(`INSERT INTO card_notes (id, project_id, card_id, user_id, author, bot_id, model, text, reason, created_at)
+          SELECT ?, id, NULL, user_id, ?, ?, ?, ?, ?, ? FROM projects WHERE id = ? AND user_id = ?`).run(
+          note.id,
+          note.author,
+          note.botId ?? null,
+          jsonOrNull(note.model),
+          note.text,
+          note.reason,
+          note.createdAt,
+          note.projectId,
+          note.userId,
+        );
+      }
       return note;
     },
 
@@ -657,7 +672,7 @@ export function projectsRepo(db: Database, now: () => number) {
         .query<
           {
             id: string;
-            card_id: string;
+            card_id: string | null;
             author: string;
             bot_id: string | null;
             model: string | null;
@@ -682,7 +697,7 @@ export function projectsRepo(db: Database, now: () => number) {
             compact({
               id: row.id,
               projectId,
-              cardId: row.card_id,
+              cardId: row.card_id ?? undefined,
               userId,
               author: row.author,
               botId: row.bot_id,

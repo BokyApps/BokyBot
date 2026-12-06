@@ -147,6 +147,7 @@ export function createProjectUpdates(options: {
           note.text.replace(/^watchdog: /, ""),
         );
         if (
+          note.cardId &&
           note.author === "orchestrator" &&
           note.text.startsWith("watchdog: ") &&
           condition.success

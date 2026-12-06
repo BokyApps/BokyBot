@@ -147,6 +147,11 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
           cardId: cid,
         }),
       () =>
+        methods["card.comment"]?.(memberConn, {
+          cardId: cid,
+          text: "hi",
+        }),
+      () =>
         methods["card.assignBot"]?.(memberConn, {
           cardId: cid,
           botId: bid,
@@ -649,14 +654,17 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
       await new Promise((r) => setTimeout(r, 10));
     }
 
-    // Lead run was offered ONLY the 5 scoped Lead tools
+    // Lead run was offered ONLY the 8 scoped Lead tools
     const offered = (llm.requests[0]?.tools ?? []).map((t) => t.name).sort();
     expect(offered).toEqual([
       "project_ask_owner",
       "project_assign_card",
       "project_board_read",
+      "project_comment_card",
       "project_create_card",
+      "project_park_card",
       "project_split_card",
+      "project_update_card",
     ]);
 
     const cards = projects.repo.listCards(owner.id, project.id);
@@ -676,6 +684,271 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
       kind: "decision",
       question: "Original owner question",
     });
+
+    await loop.close();
+  });
+
+  test("project.leadAct persists owner/Lead room notes (normalizing multi-line replies) and enforces update/park guardrails", async () => {
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "Owner", "owner").user;
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const providerId = newId("provider");
+    const leadModel: ModelRef = { providerId, model: "lead-model" };
+
+    const leadBot = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "RoomLead",
+      avatar: "preset:boss",
+      instructions: "Steer board.",
+      model: leadModel,
+      tools: [],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      sandbox: { mode: "sandboxed" },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    const projectId = newId("project");
+    const heldCardId = newId("card");
+    const startedCardId = newId("card");
+    const readyCardId = newId("card");
+    const unmetDepCardId = newId("card");
+
+    const llm = new MockLlm([
+      {
+        turn: reply({
+          toolCalls: [
+            {
+              name: "project_comment_card",
+              args: {
+                cardId: readyCardId,
+                comment: "Prioritize keyboard accessibility",
+              },
+            },
+            {
+              name: "project_update_card",
+              args: {
+                cardId: heldCardId,
+                title: "Held card refined",
+              },
+            },
+            {
+              name: "project_update_card",
+              args: {
+                cardId: startedCardId,
+                title: "Should fail because attempts > 0",
+              },
+            },
+            {
+              name: "project_park_card",
+              args: {
+                cardId: heldCardId,
+                column: "ready",
+              },
+            },
+            {
+              name: "project_park_card",
+              args: {
+                cardId: unmetDepCardId,
+                column: "ready",
+              },
+            },
+            {
+              name: "project_park_card",
+              args: {
+                cardId: readyCardId,
+                column: "blocked",
+              },
+            },
+          ],
+        }),
+      },
+      { turn: reply({ text: "Line one\n\nLine two" }) },
+    ]);
+
+    const loop = createAgentLoop({
+      storage,
+      stream,
+      logger: silentLogger,
+      hubTools: [],
+      tools: [],
+      router: {
+        call: async () => {
+          throw new Error("A Lead run must never reach a device");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => ({ llm, ...leadModel }),
+      authorize: () => {
+        throw new Error("A Lead run must never exit CardContext");
+      },
+    });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      isOwner: (id) => id === owner.id,
+      resolveModel: (_userId, ref) => ({ llm, ...ref }),
+      resolveOwnerBot: (bot) => (bot.model ? { llm, ...bot.model } : null),
+      leadLoop: () => loop,
+      logger: silentLogger,
+    });
+
+    projects.repo.createProject(owner.id, {
+      id: projectId,
+      goal: "Build todo app",
+      status: "running",
+      mode: "bots",
+      botTeam: {
+        leadBotId: leadBot.id,
+        workerBotIds: [leadBot.id],
+        autoMatch: true,
+      },
+      limits: { concurrency: 2, maxTurns: 20, maxAttempts: 10 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+    });
+
+    projects.repo.insertCard(owner.id, {
+      id: readyCardId,
+      projectId,
+      title: "Ready card",
+      description: "Implement list",
+      doneWhen: "Works",
+      deps: [],
+      tier: "low",
+      tags: [],
+      column: "ready",
+      attempts: 0,
+      createdAt: 1,
+    });
+    projects.repo.insertCard(owner.id, {
+      id: heldCardId,
+      projectId,
+      title: "Held card",
+      description: "Awaiting owner approval",
+      doneWhen: "Approved",
+      deps: [],
+      tier: "low",
+      tags: [],
+      column: "blocked",
+      held: true,
+      attempts: 0,
+      createdAt: 2,
+    });
+    projects.repo.insertCard(owner.id, {
+      id: startedCardId,
+      projectId,
+      title: "Started card",
+      description: "Already attempted",
+      doneWhen: "Done",
+      deps: [],
+      tier: "low",
+      tags: [],
+      column: "ready",
+      attempts: 1,
+      createdAt: 3,
+    });
+    projects.repo.insertCard(owner.id, {
+      id: unmetDepCardId,
+      projectId,
+      title: "Blocked by dep",
+      description: "Depends on readyCard",
+      doneWhen: "Done",
+      deps: [readyCardId],
+      tier: "low",
+      tags: [],
+      column: "blocked",
+      attempts: 0,
+      createdAt: 4,
+    });
+
+    const ownerConn = stubConn(owner.id);
+    const methods = projects.handler.client.methods;
+    if (!methods) throw new Error("expected project methods");
+
+    const commentRes = (await methods["card.comment"]?.(ownerConn, {
+      cardId: readyCardId,
+      text: "Owner direct comment",
+    })) as { note: { cardId?: string; author: string; text: string } };
+    expect(commentRes.note).toMatchObject({
+      cardId: readyCardId,
+      author: "owner",
+      text: "Owner direct comment",
+    });
+
+    const leadRes = (await methods["project.leadAct"]?.(ownerConn, {
+      projectId,
+      instruction: "Add accessibility focus and pause Ready card",
+    })) as { runId: string };
+
+    for (
+      let i = 0;
+      i < 60 &&
+      !projects.repo
+        .listNotes(owner.id, projectId)
+        .some((n) => n.author === "lead" && n.cardId === undefined);
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const notes = projects.repo.listNotes(owner.id, projectId);
+    expect(
+      notes.find((n) => n.author === "owner" && n.cardId === undefined),
+    ).toMatchObject({
+      text: "Add accessibility focus and pause Ready card",
+      reason: "Room message",
+    });
+    expect(
+      notes.find((n) => n.author === "lead" && n.cardId === undefined),
+    ).toMatchObject({
+      text: "Line one Line two",
+      reason: "Lead reply",
+      botId: leadBot.id,
+    });
+    expect(
+      notes.find((n) => n.author === "lead" && n.cardId === readyCardId),
+    ).toMatchObject({
+      text: "Prioritize keyboard accessibility",
+      reason: "Lead comment",
+    });
+
+    const steps = storage.traceSteps.listForRun(
+      owner.id,
+      leadRes.runId as never,
+    );
+    expect(
+      steps.find((s) => s.kind === "note" && s.text === "Line one Line two"),
+    ).toBeDefined();
+
+    // INV-14: Held card keeps held=true and column=blocked after update; park refused on held card
+    expect(projects.repo.getCard(owner.id, heldCardId)).toMatchObject({
+      title: "Held card refined",
+      held: true,
+      column: "blocked",
+    });
+    // Started card refused update
+    expect(projects.repo.getCard(owner.id, startedCardId)?.title).toBe(
+      "Started card",
+    );
+    // Unmet-dep card stayed blocked; Ready card parked cleanly
+    expect(projects.repo.getCard(owner.id, unmetDepCardId)?.column).toBe(
+      "blocked",
+    );
+    expect(projects.repo.getCard(owner.id, readyCardId)).toMatchObject({
+      column: "blocked",
+      parked: true,
+    });
+
+    await loop.close();
   });
 
   test("owner Kanban mutations enforce state-machine guardrails (parked, cycle check, started delete, accept)", async () => {

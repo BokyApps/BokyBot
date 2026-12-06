@@ -40,6 +40,8 @@ export interface WorkerAdmissionOptions {
   readonly maxWorkers?: number;
   /** Memory one worker needs. Default {@link DEFAULT_PER_WORKER_MEM_MB}. */
   readonly perWorkerMemMb?: number;
+  /** Minimum swap increase (MiB) between samples treated as active paging. Default 64. */
+  readonly swapGrowthMb?: number;
   /** Workers at boot. Default 2, capped at `maxWorkers`. */
   readonly initialWorkers?: number;
   /** A healthy host adds one worker per this interval. Default one hour. */
@@ -50,6 +52,7 @@ export interface WorkerAdmissionOptions {
 
 export const DEFAULT_MAX_WORKERS = 4;
 export const DEFAULT_PER_WORKER_MEM_MB = 1024;
+export const DEFAULT_SWAP_GROWTH_MB = 64;
 export const DEFAULT_INITIAL_WORKERS = 2;
 export const DEFAULT_STABLE_GROW_MS = 60 * 60 * 1000;
 
@@ -88,8 +91,7 @@ export function createHostProbe(): () => HostSample {
       memAvailableMb: mem.available ?? os.freemem() / MiB,
       load,
       cores,
-      swapUsedMb:
-        mem.swapUsed ?? Math.max(0, os.totalmem() - os.freemem()) / MiB,
+      swapUsedMb: mem.swapUsed ?? 0,
       oom,
     };
   };
@@ -142,11 +144,13 @@ export class WorkerAdmission {
   readonly #probe: () => HostSample;
   readonly #maxWorkers: number;
   readonly #perWorkerMemMb: number;
+  readonly #swapGrowthMb: number;
   readonly #stableGrowMs: number;
   readonly #now: () => number;
   readonly #onEvent: (event: AdmissionEvent) => void;
   #workers: number;
   #lastGrowAt: number;
+  #lastSwapUsedMb: number | undefined;
 
   constructor(options: WorkerAdmissionOptions) {
     this.#probe = options.probe;
@@ -168,6 +172,11 @@ export class WorkerAdmission {
       Number.isFinite(perWorker) && perWorker > 0
         ? perWorker
         : DEFAULT_PER_WORKER_MEM_MB;
+    const swapGrowth = options.swapGrowthMb ?? DEFAULT_SWAP_GROWTH_MB;
+    this.#swapGrowthMb =
+      Number.isFinite(swapGrowth) && swapGrowth > 0
+        ? swapGrowth
+        : DEFAULT_SWAP_GROWTH_MB;
     const grow = options.stableGrowMs ?? DEFAULT_STABLE_GROW_MS;
     this.#stableGrowMs =
       Number.isFinite(grow) && grow > 0 ? grow : DEFAULT_STABLE_GROW_MS;
@@ -194,8 +203,13 @@ export class WorkerAdmission {
     if (!validSample(sample) || !Number.isSafeInteger(active) || active < 0) {
       return this.#deny(sample, active, "invalid host sample");
     }
-    // Swap or a recent OOM is the host telling us to back off (H-88).
-    if (sample.oom || sample.swapUsedMb > 0) {
+    // Active swap growth or a recent OOM is the host telling us to back off (H-88).
+    // Static historical swap pages with healthy available RAM must not starve workers.
+    const swapGrowing =
+      this.#lastSwapUsedMb !== undefined &&
+      sample.swapUsedMb - this.#lastSwapUsedMb >= this.#swapGrowthMb;
+    this.#lastSwapUsedMb = sample.swapUsedMb;
+    if (sample.oom || swapGrowing) {
       this.#shrink();
       return this.#deny(sample, active, sample.oom ? "oom" : "swap");
     }

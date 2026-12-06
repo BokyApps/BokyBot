@@ -1603,6 +1603,16 @@ export class HubClient {
     return r;
   }
 
+  /** Records an owner comment or redirect note on one card and updates the store. */
+  async cardComment(
+    cardId: string,
+    text: string,
+  ): Promise<ResultOf<typeof ClientToHub, "card.comment">> {
+    const r = await this.#request("card.comment", { cardId, text });
+    this.store.putCardNotes([r.note]);
+    return r;
+  }
+
   /** Assigns or pins a Worker Bot; `botId: null` clears the pin and re-runs auto-matching. */
   cardAssignBot(
     params: ParamsIn<typeof ClientToHub, "card.assignBot">,

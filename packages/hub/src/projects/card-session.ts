@@ -21,6 +21,7 @@ import {
   type Bot,
   type Card,
   type CardId,
+  type CardNote,
   type DevTeam,
   type DevTier,
   type ModelRef,
@@ -107,20 +108,43 @@ export const CARD_RUN_SYSTEM = [
   "Nothing you write approves a call, skips a review or completes the card: a reviewer decides that.",
 ].join("\n");
 
+const GUIDANCE_NOTES_MAX = 8;
+const GUIDANCE_CHARS_MAX = 2500;
+
 /**
- * The card as the run reads it: the planner's fields and nothing the Hub keeps about the
- * card (its column, its failures, its notes). The text is model-written, so the loop
- * fences it before it reaches the model (INV-15).
+ * The card as the run reads it: the planner's fields plus any owner/Lead steering
+ * notes for this card. The text is model/owner-written, so the loop fences it before it
+ * reaches the model (INV-15).
  */
-export function cardTask(card: Card): string {
-  return [
+export function cardTask(card: Card, notes?: readonly CardNote[]): string {
+  const lines = [
     `# ${card.title}`,
     "",
     card.description,
     "",
     `Done when: ${card.doneWhen}`,
     ...(card.tags.length > 0 ? [`Tags: ${card.tags.join(", ")}`] : []),
-  ].join("\n");
+  ];
+  const relevant = (notes ?? [])
+    .filter((n) => n.author === "owner" || n.author === "lead")
+    .slice(-GUIDANCE_NOTES_MAX);
+  if (relevant.length > 0) {
+    const guidance: string[] = [];
+    let budget = GUIDANCE_CHARS_MAX;
+    for (const note of relevant) {
+      const who = note.author === "owner" ? "Owner" : "Lead";
+      const scope = note.cardId ? "" : " (room directive)";
+      const entry = `- [${who}${scope}] ${note.text.replace(/\s+/g, " ").trim()}`;
+      if (guidance.length > 0 && budget - entry.length < 0) break;
+      const clipped = entry.slice(0, budget);
+      guidance.push(clipped);
+      budget -= clipped.length + 1;
+    }
+    if (guidance.length > 0) {
+      lines.push("", "Owner & Lead guidance:", ...guidance);
+    }
+  }
+  return lines.join("\n");
 }
 
 /** The name of the bot a card run wears (see {@link projectBot}). */
@@ -167,6 +191,8 @@ export interface CardSessionOptions {
   card: Card;
   /** The card's project: its team, and its workspace. */
   project: Project;
+  /** Owner & Lead guidance notes to include in `cardTask`, oldest first. */
+  notes?: readonly CardNote[];
   /** The owner's team, for a project that has none of its own (P-12). */
   ownerTeam: DevTeam | null;
   /**
@@ -226,7 +252,7 @@ export function cardRunSpec(options: CardSessionOptions): CardRunSpec {
     model,
     tools,
     system: CARD_RUN_SYSTEM,
-    task: cardTask(card),
+    task: cardTask(card, options.notes),
     title: card.title,
     ...(options.maxTurns === undefined ? {} : { maxTurns: options.maxTurns }),
     ...(options.maxRunMs === undefined ? {} : { maxRunMs: options.maxRunMs }),

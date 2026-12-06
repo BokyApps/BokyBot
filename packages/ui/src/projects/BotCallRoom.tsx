@@ -15,7 +15,12 @@
  * Every model-written or bot-owned string is rendered as text children through `visible`,
  * never as HTML, and nothing untrusted becomes an `<img>` or `<svg>` (INV-21).
  */
-import type { SubagentActivity } from "@bokybot/client";
+import {
+  ClientError,
+  ErrorCode,
+  RpcError,
+  type SubagentActivity,
+} from "@bokybot/client";
 import {
   type Bot,
   CARD_ANSWER_MAX,
@@ -28,7 +33,7 @@ import {
   TERMINAL_RUN_STATUSES,
   type TraceStep,
 } from "@bokybot/protocol";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { visible } from "../shared/text.ts";
 import { boardExportMarkdown, botById, clip } from "./bot-board.ts";
@@ -102,8 +107,11 @@ export function BotCallRoom({
     { key: string; tab: SpotTab; open: readonly string[] } | undefined
   >(undefined);
   const [typing, setTyping] = useState(false);
-  const [ownLeadRun, setOwnLeadRun] = useState<string | undefined>(undefined);
-  const leadRun = leadRunId ?? ownLeadRun;
+  const [ownLeadRun, setOwnLeadRun] = useState<
+    { runId: string; startedAt: number } | undefined
+  >(undefined);
+  const [staleLeadRun, setStaleLeadRun] = useState(false);
+  const leadRun = leadRunId ?? ownLeadRun?.runId;
   const detailed = verbosity === "detailed";
 
   const participants = roomParticipants(project, cards, bots);
@@ -135,12 +143,30 @@ export function BotCallRoom({
     ? participants.find((p) => p.key === spot.key)
     : undefined;
   const spottedActivity = spotted ? activities.get(spotted.key) : undefined;
-  const leadId = project.botTeam?.leadBotId;
+  const leadId = project.botTeam?.leadBotId ?? project.botTeam?.plannerBotId;
   const leadRunState = leadRun !== undefined ? runOf?.(leadRun) : undefined;
+  useEffect(() => {
+    if (!ownLeadRun || leadRunState !== undefined) {
+      setStaleLeadRun(false);
+      return;
+    }
+    const elapsed = Math.max(0, Date.now() - ownLeadRun.startedAt);
+    const remaining = Math.max(0, 5_000 - elapsed);
+    if (remaining === 0) {
+      setStaleLeadRun(true);
+      return;
+    }
+    setStaleLeadRun(false);
+    const timer = setTimeout(() => setStaleLeadRun(true), remaining);
+    return () => clearTimeout(timer);
+  }, [ownLeadRun, leadRunState]);
   const leadRunning =
     leadRun !== undefined &&
-    (leadRunState === undefined ||
-      !TERMINAL_RUN_STATUSES.includes(leadRunState.status));
+    (leadRunState !== undefined
+      ? !TERMINAL_RUN_STATUSES.includes(leadRunState.status)
+      : ownLeadRun?.runId === leadRun &&
+        !staleLeadRun &&
+        now - ownLeadRun.startedAt < 5_000);
   const lead = botById(bots, leadId);
 
   const toggleSpot = (key: string) =>
@@ -264,7 +290,7 @@ export function BotCallRoom({
           leadBusy={leadRunning}
           onTyping={setTyping}
           onLeadRun={(runId) => {
-            setOwnLeadRun(runId);
+            setOwnLeadRun({ runId, startedAt: Date.now() });
             onLeadRun?.(runId);
           }}
         />
@@ -574,7 +600,7 @@ function Spotlight({
   );
 }
 
-/** The feed: one line per item in Compact mode; tap (or Detailed) for the context. */
+/** The feed: one line per item in Compact mode; owner/Lead chat stays untruncated. */
 function RoomChatter({
   items,
   detailed,
@@ -583,6 +609,12 @@ function RoomChatter({
   detailed: boolean;
 }) {
   const [open, setOpen] = useState<readonly string[]>([]);
+  const listRef = useRef<HTMLOListElement | null>(null);
+  useEffect(() => {
+    if (items.length === 0) return;
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [items.length]);
   return (
     <section aria-label="Room chatter" className="flex min-w-0 flex-col gap-1">
       <h4 className="text-xs font-medium text-muted">Room chatter</h4>
@@ -592,9 +624,13 @@ function RoomChatter({
           here.
         </p>
       ) : (
-        <ol className="flex max-h-72 flex-col gap-1 overflow-y-auto">
+        <ol
+          ref={listRef}
+          className="flex max-h-72 flex-col gap-1 overflow-y-auto"
+        >
           {items.map((item) => {
             const expanded = detailed || open.includes(item.id);
+            const ownerChat = item.chat && item.speaker === "You";
             return (
               <li key={item.id} data-chatter={item.kind}>
                 <button
@@ -608,13 +644,17 @@ function RoomChatter({
                     )
                   }
                   className={`flex w-full min-w-0 flex-col rounded-[10px] px-2 py-1 text-left text-xs ${
-                    item.kind === "milestone"
-                      ? "bg-accent/10"
-                      : item.kind === "swarm"
-                        ? "bg-ok/10"
-                        : item.kind === "thought"
-                          ? "bg-surface-2/60 italic text-muted"
-                          : "bg-bg"
+                    ownerChat
+                      ? "border border-accent/20 bg-accent/10"
+                      : item.chat
+                        ? "border border-border bg-surface-2/80"
+                        : item.kind === "milestone"
+                          ? "bg-accent/10"
+                          : item.kind === "swarm"
+                            ? "bg-ok/10"
+                            : item.kind === "thought"
+                              ? "bg-surface-2/60 italic text-muted"
+                              : "bg-bg"
                   }`}
                 >
                   <span className="flex min-w-0 gap-1.5">
@@ -622,7 +662,9 @@ function RoomChatter({
                       {visible(item.speaker)}
                     </span>
                     <span
-                      className={expanded ? wraps : "min-w-0 truncate"}
+                      className={
+                        expanded || item.chat ? wraps : "min-w-0 truncate"
+                      }
                       dir="auto"
                     >
                       {visible(item.text)}
@@ -689,8 +731,19 @@ function RoomComposer({
     setMessage(undefined);
     try {
       await call();
-    } catch {
-      setMessage(CONTROL_FAILED);
+    } catch (err) {
+      if (
+        (err instanceof ClientError && err.kind === "invalid") ||
+        (err instanceof RpcError && err.code === ErrorCode.InvalidParams)
+      ) {
+        setMessage("Keep your message plain text and under 1,000 characters.");
+      } else if (err instanceof RpcError && err.code === ErrorCode.Conflict) {
+        setMessage(
+          "No eligible Project Lead Bot is available for this project.",
+        );
+      } else {
+        setMessage(CONTROL_FAILED);
+      }
     } finally {
       setBusy(undefined);
     }
@@ -798,6 +851,11 @@ function RoomComposer({
           </>
         ) : null}
       </div>
+      {leadBusy ? (
+        <p aria-live="polite" className="text-xs text-muted">
+          {`${visible(leadName ?? "Lead")} is replying…`}
+        </p>
+      ) : null}
       {message ? (
         <p aria-live="polite" className="text-xs text-muted">
           {message}
