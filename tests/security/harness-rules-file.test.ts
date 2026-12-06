@@ -29,7 +29,11 @@ import {
 import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
 import { type DeviceId, newId, type UserId } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
-import { bwrapArgs, findBwrap } from "../../packages/hub/src/runtimes/acp.ts";
+import {
+  bwrapArgs,
+  bwrapProcMode,
+  findBwrap,
+} from "../../packages/hub/src/runtimes/acp.ts";
 import { runtimeSandbox } from "../../packages/hub/src/runtimes/approval.ts";
 import {
   type FakeStep,
@@ -227,7 +231,11 @@ test.skipIf(!bwrap)(
     await writeFile(join(dataDir, "vault"), "SECRET");
     const rules = await writeRulesFolder(dataDir, "bot_1", "usr_1", "RULES");
     const sandbox = await runtimeSandbox({ roots: [], dataDir, rules });
-    const argv = await bwrapArgs(sandbox, { install: "/bin/sh", cwd: rules });
+    const argv = await bwrapArgs(sandbox, {
+      install: "/bin/sh",
+      cwd: rules,
+      proc: bwrapProcMode(bwrap),
+    });
     const sh = async (script: string) => {
       const child = Bun.spawn(
         [bwrap as string, ...argv, "--", "/bin/sh", "-c", script],

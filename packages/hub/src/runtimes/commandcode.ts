@@ -32,7 +32,7 @@ import type { BotId, Risk } from "@bokybot/protocol";
 import { z } from "zod";
 import type { Logger } from "../log.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
-import { bwrapArgs, findBwrap } from "./acp.ts";
+import { bwrapArgs, bwrapProcMode, findBwrap } from "./acp.ts";
 import { HANDOFF_LEAD } from "./history.ts";
 import { harnessEnv, run } from "./scan.ts";
 import {
@@ -652,6 +652,7 @@ export function commandcodeRuntime(
           socket: mcp.env.BOKY_MCP_SOCKET,
           sockets: [socket],
           masks,
+          proc: bwrapProcMode(bwrap),
         })),
         "--",
         install.path as string,

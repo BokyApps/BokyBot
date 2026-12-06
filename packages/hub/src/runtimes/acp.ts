@@ -422,23 +422,38 @@ export async function* acpFrames(
   }
 }
 
-/** DF-39: bubblewrap, when it can build a sandbox on this host (user namespaces may be off). */
+const bwrapModes = new Map<string, "proc" | "tmpfs">();
+
+/** How bubblewrap mounts /proc for this binary (`proc` normally, `tmpfs` inside hardened containers). */
+export function bwrapProcMode(path?: string): "proc" | "tmpfs" {
+  return (path ? bwrapModes.get(path) : undefined) ?? "proc";
+}
+
+/** DF-39: bubblewrap, when it can build a sandbox on this host (user namespaces or proc mounts may be restricted). */
 export async function findBwrap(PATH?: string): Promise<string | undefined> {
   const path = Bun.which("bwrap", PATH ? { PATH } : undefined);
   if (!path) return undefined;
-  try {
-    const probe = Bun.spawn(
-      [
-        path,
-        ...["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"],
-        ...["--unshare-pid", "--", "true"],
-      ],
-      { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-    );
-    return (await probe.exited) === 0 ? path : undefined;
-  } catch {
-    return undefined;
+  for (const mode of ["proc", "tmpfs"] as const) {
+    try {
+      const probe = Bun.spawn(
+        [
+          path,
+          ...["--ro-bind", "/", "/", "--dev", "/dev"],
+          ...(mode === "proc" ? ["--proc", "/proc"] : ["--tmpfs", "/proc"]),
+          ...["--unshare-pid", "--", "true"],
+        ],
+        { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+      );
+      if ((await probe.exited) === 0) {
+        bwrapModes.set(path, mode);
+        return path;
+      }
+    } catch {
+      // Fall through to try next /proc mount mode.
+    }
   }
+  bwrapModes.delete(path);
+  return undefined;
 }
 
 /** Kept readable (DNS, TLS, users) or replaced by the sandbox's own, never hidden. */
@@ -471,6 +486,8 @@ export async function bwrapArgs(
      * could start programs): a folder becomes an empty tmpfs, a file reads as empty.
      */
     masks?: readonly { path: string; dir: boolean }[];
+    /** How bubblewrap mounts /proc (`proc` by default, `tmpfs` inside hardened containers). */
+    proc?: "proc" | "tmpfs" | undefined;
   },
 ): Promise<string[]> {
   const hidden: { path: string; dir: boolean }[] = [];
@@ -502,7 +519,7 @@ export async function bwrapArgs(
     "/",
     "--dev",
     "/dev",
-    "--proc",
+    agent.proc === "tmpfs" ? "--tmpfs" : "--proc",
     "/proc",
     "--unshare-pid",
     "--die-with-parent",
@@ -626,7 +643,7 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
       options.bwrap ?? (() => findBwrap(options.env.PATH))
     )();
     if (!bwrap)
-      throw new Error(
+      throw new RuntimeRefused(
         "the agent can't be sandboxed on this Hub: install bubblewrap (bwrap) with user namespaces enabled",
       );
     return spawn({
@@ -638,6 +655,7 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
           home: options.home,
           tmp: options.env.TMPDIR,
           socket: confine.socket,
+          proc: bwrapProcMode(bwrap),
         })),
         "--",
         install.path,

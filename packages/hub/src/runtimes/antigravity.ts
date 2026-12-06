@@ -43,6 +43,7 @@ import {
   type AcpTransport,
   acpSpawn,
   bwrapArgs,
+  bwrapProcMode,
   findBwrap,
 } from "./acp.ts";
 import {
@@ -923,8 +924,8 @@ export function antigravityRuntime(
     }
     const bwrap = await (options.bwrap ?? (() => findBwrap(env.PATH)))();
     if (!bwrap) {
-      throw new Error(
-        "the agent can't be sandboxed on this Hub: install bubblewrap (bwrap) with user namespaces enabled",
+      throw new RuntimeRefused(
+        "Antigravity can't be sandboxed on this Hub: install bubblewrap (bwrap) with user namespaces enabled",
       );
     }
     return spawn({
@@ -936,6 +937,7 @@ export function antigravityRuntime(
           home,
           diskTmp: tempDir,
           socket: confine.socket,
+          proc: bwrapProcMode(bwrap),
         })),
         "--",
         install.path,

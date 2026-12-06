@@ -1008,3 +1008,45 @@ describe("acpFrames: the agent's stdout, bounded in bytes (OB-10)", () => {
     expect(await all(stream(bytes(`${frame}\n`)), 100)).toEqual([frame]);
   });
 });
+
+describe("container bwrap --tmpfs /proc fallback", () => {
+  test("bwrapArgs defaults to --proc /proc and supports proc: tmpfs", async () => {
+    const { bwrapArgs } = await import("./acp.ts");
+    const base = { writableRoots: ["/srv/bots/alice"], deny: [] };
+    const defaultArgs = await bwrapArgs(base, {
+      install: "/opt/agent",
+      cwd: "/srv/bots/alice",
+    });
+    const defaultProcIdx = defaultArgs.indexOf("/proc");
+    expect(defaultProcIdx).toBeGreaterThan(0);
+    expect(defaultArgs[defaultProcIdx - 1]).toBe("--proc");
+
+    const tmpfsArgs = await bwrapArgs(base, {
+      install: "/opt/agent",
+      cwd: "/srv/bots/alice",
+      proc: "tmpfs",
+    });
+    const procIdx = tmpfsArgs.indexOf("/proc");
+    expect(procIdx).toBeGreaterThan(0);
+    expect(tmpfsArgs[procIdx - 1]).toBe("--tmpfs");
+    expect(tmpfsArgs).toContain("--unshare-pid");
+  });
+
+  test("findBwrap falls back to --tmpfs /proc when --proc /proc fails inside a container", async () => {
+    const { bwrapProcMode } = await import("./acp.ts");
+    const binDir = await mkdtemp(join(tmpdir(), "boky-bwrap-probe-"));
+    cleanup.push(() => rm(binDir, { recursive: true, force: true }));
+    const fakeBwrap = join(binDir, "bwrap");
+    await writeFile(
+      fakeBwrap,
+      '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "--proc" ]; then exit 1; fi\ndone\nexit 0\n',
+    );
+    await chmod(fakeBwrap, 0o755);
+
+    expect(await findBwrap(binDir)).toBe(fakeBwrap);
+    expect(bwrapProcMode(fakeBwrap)).toBe("tmpfs");
+
+    await writeFile(fakeBwrap, "#!/bin/sh\nexit 1\n");
+    expect(await findBwrap(binDir)).toBeUndefined();
+  });
+});
