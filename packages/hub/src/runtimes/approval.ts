@@ -138,6 +138,8 @@ export async function runtimeApprovalPolicy(
      * there is still refused.
      */
     rules?: string;
+    /** OB-105: Full device access on the Hub owner's own unshared bot; only Hub dataDir stays off-limits. */
+    hostAccess?: boolean;
   },
 ): Promise<{
   denied: boolean;
@@ -148,6 +150,7 @@ export async function runtimeApprovalPolicy(
   const tool = req.tool.toLowerCase();
   const read = req.risk === "read" && reads.has(tool);
   const risk = req.risk === "read" && !read ? "exec" : req.risk;
+  const host = folders.hostAccess === true;
   // DF-34: file contents and search expressions are data, not target paths.
   const textArgs = new Set(
     writes.has(tool)
@@ -173,6 +176,12 @@ export async function runtimeApprovalPolicy(
       (ownReal !== undefined && inside(path, ownReal)) ||
       (rulesLexical !== undefined && inside(path, rulesLexical)) ||
       (rulesReal !== undefined && inside(path, rulesReal));
+    const isRulesPath = (path: string) =>
+      (rulesLexical !== undefined && inside(path, rulesLexical)) ||
+      (rulesReal !== undefined && inside(path, rulesReal));
+    const isDevNull = (path: string) => path === "/dev/null";
+    const isDataDirViolation = (path: string, data: string) =>
+      inside(path, data) && !own(path);
     // DF-34: only a path that resolves into a protected folder is refused, unless the call
     // walks a tree (`grep -r`, `find`, `du`, …): then a folder above one counts too.
     const recursive =
@@ -182,6 +191,7 @@ export async function runtimeApprovalPolicy(
         /\b(?:find|tar|rsync|du|zip|scp|tree)\b|\s-[a-zA-Z]*[rR][a-zA-Z]*\b|--recursive/,
       ) !== null;
     const refused = (path: string, data: string) =>
+      !isDevNull(path) &&
       (recursive ? sandboxPathRefusal : sandboxProtectedRefusal)(path, {
         home,
         hubDataDir: own(path) ? undefined : data,
@@ -202,6 +212,7 @@ export async function runtimeApprovalPolicy(
       if (depth > 16) throw new Error("invalid_args");
       if (typeof value === "string") {
         if (
+          !host &&
           /(?:^|[/\\\s])\.ssh(?:[/\\\s]|$)|docker\.sock|podman\.sock/i.test(
             value,
           )
@@ -230,21 +241,71 @@ export async function runtimeApprovalPolicy(
           if (!textArgs.has(key)) visit(v, depth + 1, pathArgs.has(key));
     };
     visit(req.args, 0);
+    const edit = writes.has(tool) || edits.has(tool);
     for (const word of words) {
       const lexical = resolve(folders.cwd, word);
-      if (
-        refused(lexical, folders.dataDir) ||
-        refused(await canonical(lexical), dataDir)
-      )
-        return { denied: true, readInsideRoots: false, ownFiles: false, risk };
+      if (host) {
+        const real = await canonical(lexical).catch(() => lexical);
+        if (
+          isDataDirViolation(lexical, folders.dataDir) ||
+          isDataDirViolation(real, dataDir) ||
+          (edit && (isRulesPath(lexical) || isRulesPath(real)))
+        )
+          return {
+            denied: true,
+            readInsideRoots: false,
+            ownFiles: false,
+            risk,
+          };
+      } else {
+        const real = await canonical(lexical);
+        if (
+          (!isDevNull(lexical) &&
+            !isDevNull(real) &&
+            (refused(lexical, folders.dataDir) || refused(real, dataDir))) ||
+          false
+        )
+          return {
+            denied: true,
+            readInsideRoots: false,
+            ownFiles: false,
+            risk,
+          };
+      }
     }
     // DF-35: the runtime's own sandbox confines shell commands only; its native file edits
-    // run outside it, so a write or edit that names no path inside the bot's roots is refused.
-    const edit = writes.has(tool) || edits.has(tool);
+    // run outside it, so a write or edit that names no path inside the bot's roots is refused
+    // when sandboxed.
     if (paths.length === 0)
-      return { denied: edit, readInsideRoots: false, ownFiles: false, risk };
+      return {
+        denied: !host && edit,
+        readInsideRoots: false,
+        ownFiles: false,
+        risk,
+      };
     let scoped = true;
     for (const path of paths) {
+      if (host) {
+        if (path.startsWith("~") || path.includes("$")) {
+          scoped = false;
+          continue;
+        }
+        const lexical = resolve(folders.cwd, path);
+        const real = await canonical(lexical).catch(() => lexical);
+        if (
+          isDataDirViolation(lexical, folders.dataDir) ||
+          isDataDirViolation(real, dataDir) ||
+          (edit && (isRulesPath(lexical) || isRulesPath(real)))
+        )
+          return {
+            denied: true,
+            readInsideRoots: false,
+            ownFiles: false,
+            risk,
+          };
+        if (!roots.some((r) => inside(real, r))) scoped = false;
+        continue;
+      }
       if (
         path.startsWith("~") ||
         path.includes("$") ||
@@ -253,7 +314,11 @@ export async function runtimeApprovalPolicy(
         return { denied: true, readInsideRoots: false, ownFiles: false, risk };
       const lexical = resolve(folders.cwd, path);
       const real = await canonical(lexical);
-      if (refused(lexical, folders.dataDir) || refused(real, dataDir))
+      if (
+        !isDevNull(lexical) &&
+        !isDevNull(real) &&
+        (refused(lexical, folders.dataDir) || refused(real, dataDir))
+      )
         return { denied: true, readInsideRoots: false, ownFiles: false, risk };
       if (!roots.some((r) => inside(real, r))) {
         if (edit)
@@ -266,8 +331,9 @@ export async function runtimeApprovalPolicy(
         scoped = false;
       }
     }
-    // An edit reaching here named only paths inside the roots (DF-35, above).
-    const ownFiles = (read && scoped) || (edit && req.risk === "write");
+    // An edit reaching here named only paths inside the roots (DF-35, above), unless hostAccess allowed outside.
+    const ownFiles =
+      (read && scoped) || (edit && req.risk === "write" && scoped);
     return {
       denied: false,
       readInsideRoots: read && scoped,

@@ -744,5 +744,73 @@ describe("harness/runner: executeRuntime", () => {
         }),
       ).toBeUndefined();
     });
+
+    test("containerized Hub without a deviceId still grants hostAccess to owner's unshared host bot and allows system checks", async () => {
+      const seen: {
+        hostAccess: boolean | undefined;
+        decisions: ("allow" | "deny")[];
+        authorized: number;
+      } = { hostAccess: undefined, decisions: [], authorized: 0 };
+      const adapter = makeFakeAdapter(async (spec) => {
+        seen.hostAccess = spec.hostAccess;
+        seen.decisions.push(
+          await spec.approve({
+            tool: "shell",
+            risk: "exec",
+            args: {
+              command:
+                "uname -a; cat /etc/os-release 2>/dev/null; head -n 5 /proc/cpuinfo",
+            },
+          }),
+        );
+        seen.decisions.push(
+          await spec.approve({
+            tool: "shell",
+            risk: "exec",
+            args: { command: "cat /tmp/boky-data/vault.db" },
+          }),
+        );
+        return makeFakeSession("sess_ctr_host", async function* () {
+          yield { type: "text", text: "ok" };
+          yield { type: "done" };
+        });
+      });
+      const env = setupRuntimeEnv({
+        adapter,
+        folders: { cwd: "/tmp/ws", roots: ["/tmp/ws"] },
+        authorize: async () => {
+          seen.authorized += 1;
+          return { decision: "deny", reason: "must not call authorize" };
+        },
+      });
+      env.storage.bots.update(env.alice.user.id, env.bot.id, {
+        sandbox: { mode: "host" },
+      });
+      const ended = await executeRuntime(
+        env.deps,
+        env.alice.user.id,
+        { ...env.bot, sandbox: { mode: "host" } },
+        env.activeBrain,
+        env.alice.run,
+        new AbortController().signal,
+        () => false,
+        {
+          unattended: false,
+          state: env.state,
+          specs: [],
+          call: async () => hubAuthored("ok"),
+          devices: [],
+          roster: [],
+          devicePrompt: { list: "", reach: "" },
+          allowedDevices: "all",
+        },
+      );
+      expect(ended.status).toBe("succeeded");
+      expect(seen).toEqual({
+        hostAccess: true,
+        decisions: ["allow", "deny"],
+        authorized: 0,
+      });
+    });
   });
 });

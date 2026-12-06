@@ -1009,8 +1009,8 @@ describe("acpFrames: the agent's stdout, bounded in bytes (OB-10)", () => {
   });
 });
 
-describe("container bwrap --tmpfs /proc fallback", () => {
-  test("bwrapArgs defaults to --proc /proc and supports proc: tmpfs", async () => {
+describe("container bwrap /proc fallback, hostAccess, and Hub MCP", () => {
+  test("bwrapArgs defaults to --proc /proc and supports ro-proc and tmpfs", async () => {
     const { bwrapArgs } = await import("./acp.ts");
     const base = { writableRoots: ["/srv/bots/alice"], deny: [] };
     const defaultArgs = await bwrapArgs(base, {
@@ -1020,6 +1020,19 @@ describe("container bwrap --tmpfs /proc fallback", () => {
     const defaultProcIdx = defaultArgs.indexOf("/proc");
     expect(defaultProcIdx).toBeGreaterThan(0);
     expect(defaultArgs[defaultProcIdx - 1]).toBe("--proc");
+
+    const roProcArgs = await bwrapArgs(base, {
+      install: "/opt/agent",
+      cwd: "/srv/bots/alice",
+      proc: "ro-proc",
+    });
+    const roIdx = roProcArgs.indexOf("/proc");
+    expect(roIdx).toBeGreaterThan(0);
+    expect(roProcArgs.slice(roIdx - 1, roIdx + 2)).toEqual([
+      "--ro-bind",
+      "/proc",
+      "/proc",
+    ]);
 
     const tmpfsArgs = await bwrapArgs(base, {
       install: "/opt/agent",
@@ -1032,11 +1045,12 @@ describe("container bwrap --tmpfs /proc fallback", () => {
     expect(tmpfsArgs).toContain("--unshare-pid");
   });
 
-  test("findBwrap falls back to --tmpfs /proc when --proc /proc fails inside a container", async () => {
+  test("findBwrap falls back to --ro-bind /proc /proc before --tmpfs /proc inside containers", async () => {
     const { bwrapProcMode } = await import("./acp.ts");
     const binDir = await mkdtemp(join(tmpdir(), "boky-bwrap-probe-"));
     cleanup.push(() => rm(binDir, { recursive: true, force: true }));
     const fakeBwrap = join(binDir, "bwrap");
+    // When --proc fails, --ro-bind /proc /proc wins first.
     await writeFile(
       fakeBwrap,
       '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "--proc" ]; then exit 1; fi\ndone\nexit 0\n',
@@ -1044,9 +1058,78 @@ describe("container bwrap --tmpfs /proc fallback", () => {
     await chmod(fakeBwrap, 0o755);
 
     expect(await findBwrap(binDir)).toBe(fakeBwrap);
+    expect(bwrapProcMode(fakeBwrap)).toBe("ro-proc");
+
+    // When both --proc and --ro-bind /proc fail, falls back to --tmpfs /proc.
+    await writeFile(
+      fakeBwrap,
+      '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "--proc" ] || [ "$a" = "--ro-bind" ] && [ "$*" != *"--ro-bind / /"* ]; then :; fi\ndone\ncase "$*" in\n  *"--proc "*|*"--ro-bind /proc /proc"*) exit 1 ;;\nesac\nexit 0\n',
+    );
+    expect(await findBwrap(binDir)).toBe(fakeBwrap);
     expect(bwrapProcMode(fakeBwrap)).toBe("tmpfs");
 
     await writeFile(fakeBwrap, "#!/bin/sh\nexit 1\n");
     expect(await findBwrap(binDir)).toBeUndefined();
+  });
+
+  test("acpRuntime skips bubblewrap on hostAccess and skips spec.approve on boky Hub MCP calls", async () => {
+    const agent = fakeAcpAgent({
+      turns: [
+        [
+          {
+            ask: {
+              toolCallId: "mcp-1",
+              rawInput: {
+                name: "mcp_hub_device_facts",
+                args: {},
+                toolSummary: "List devices",
+              },
+            },
+          },
+          {
+            ask: {
+              toolCallId: "mcp-2",
+              rawInput: {
+                query: "system",
+                toolSummary: "Search Hub tools",
+              },
+            },
+          },
+          {
+            ask: {
+              toolCallId: "sh-1",
+              kind: "execute",
+              rawInput: { command: "uname -a" },
+            },
+          },
+        ],
+      ],
+    });
+    const s = spec();
+    let bwrapLookedUp = false;
+    const rt = acpRuntime({
+      id: "acp:test",
+      args: ["acp"],
+      detect: async () => ({ status: "managed", path: "/opt/acp" }),
+      env: { HOME: "/home/u" },
+      gated: true,
+      spawn: agent.spawn,
+      bwrap: async () => {
+        bwrapLookedUp = true;
+        return "/usr/bin/bwrap";
+      },
+    });
+    const session = await rt.openSession({ ...s.spec, hostAccess: true });
+    expect(bwrapLookedUp).toBe(false);
+    expect(agent.spawned[0]?.path).toBe("/opt/acp");
+    await collect(session.turn({ text: "hi" }, run()));
+    expect(s.asked).toEqual([
+      {
+        tool: "shell",
+        args: { command: "uname -a" },
+        risk: "exec",
+      },
+    ]);
+    await session.close();
   });
 });

@@ -668,7 +668,7 @@ describe("claude code runtime (DF-35)", () => {
     });
   });
 
-  test("HA-01: where the CLI's Auto mode is unavailable it starts in `default`, and the Hub's approvals stand in for it", async () => {
+  test("HA-01: where the CLI's Auto mode is unavailable it starts in `default` and allows within sandbox without adding Hub approvals", async () => {
     const h = harness([
       [
         msg({ type: "system", subtype: "init", permissionMode: "default" }),
@@ -679,10 +679,33 @@ describe("claude code runtime (DF-35)", () => {
     const session = await h.adapter.openSession(
       h.spec({ approvals: () => "auto" }),
     );
-    await collect(session.turn({ text: "go" }, run()));
+    const events = await collect(session.turn({ text: "go" }, run()));
     expect(h.asked).toEqual([
-      { tool: "Bash", args: { command: "make" }, risk: "exec", ask: "hub" },
+      { tool: "Bash", args: { command: "make" }, risk: "exec" },
     ]);
+    expect(
+      events.filter((e) => e.type === "tool_result").map((e) => e.status),
+    ).toEqual(["ok"]);
+  });
+
+  test("HA-01: in Yolo, even if CLI reports non-bypass mode, PreToolUse allows within sandbox without falling back to Hub approvals", async () => {
+    const h = harness([
+      [
+        msg({ type: "system", subtype: "init", permissionMode: "default" }),
+        { ask: "Bash", id: "tu_1", input: { command: "rm -rf dist" } },
+        result(),
+      ],
+    ]);
+    const session = await h.adapter.openSession(
+      h.spec({ approvals: () => "yolo" }),
+    );
+    const events = await collect(session.turn({ text: "go" }, run()));
+    expect(h.asked).toEqual([
+      { tool: "Bash", args: { command: "rm -rf dist" }, risk: "exec" },
+    ]);
+    expect(
+      events.filter((e) => e.type === "tool_result").map((e) => e.status),
+    ).toEqual(["ok"]);
   });
 
   test("API-key mode passes only the vault key, never a stray token, and refuses to start without one", async () => {

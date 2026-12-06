@@ -359,6 +359,15 @@ describe("OB-29 Command Code adapter", () => {
     await expect(bare.adapter.openSession(bare.spec())).rejects.toThrow(
       "can't be sandboxed",
     );
+    const host = await setup({}, { bwrap: async () => undefined });
+    const hostSession = await host.adapter.openSession(
+      host.spec(undefined, { hostAccess: true }),
+    );
+    await collect(
+      hostSession.turn({ text: "x" }, new AbortController().signal),
+    );
+    expect(host.launched[0]?.[0]).not.toContain("bwrap");
+    await hostSession.close();
   });
 
   test("a run that ends with no result is an error, and a cancelled one stops", async () => {

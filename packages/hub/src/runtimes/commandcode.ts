@@ -483,13 +483,19 @@ export function commandcodeRuntime(
     const install = await options.detect();
     if (!install.path)
       throw new RuntimeRefused("Command Code is not installed on this Hub");
-    const bwrap = await (
-      options.bwrap ?? (() => findBwrap(options.env.PATH))
-    )();
-    // DF-34: a session never runs unconfined; without bubblewrap it does not run at all.
-    if (!bwrap)
+    const sandboxed = spec.hostAccess !== true;
+    const bwrap = sandboxed
+      ? await (options.bwrap ?? (() => findBwrap(options.env.PATH)))()
+      : undefined;
+    // DF-34: a sandboxed session never runs unconfined; without bubblewrap it does not run at all.
+    if (sandboxed && !bwrap)
       throw new RuntimeRefused(
         "Command Code can't be sandboxed on this Hub: install bubblewrap (bwrap) with user namespaces enabled",
+      );
+    if (!sandboxed)
+      options.logger.warn(
+        "the bot runs on the host, so its sandbox is off: commandcode runs unsandboxed",
+        { runtimeId: "commandcode", botId: spec.botId },
       );
     const accountHome = home(accountId);
     await mkdir(accountHome, { recursive: true, mode: 0o700 });
@@ -643,18 +649,22 @@ export function commandcodeRuntime(
       ].join("\n\n");
       handedOff = true;
       const argv = [
-        bwrap as string,
-        ...(await bwrapArgs(spec.sandbox, {
-          install: install.path as string,
-          cwd: spec.cwd,
-          home: accountHome,
-          tmp: options.env.TMPDIR,
-          socket: mcp.env.BOKY_MCP_SOCKET,
-          sockets: [socket],
-          masks,
-          proc: bwrapProcMode(bwrap),
-        })),
-        "--",
+        ...(sandboxed && bwrap
+          ? [
+              bwrap,
+              ...(await bwrapArgs(spec.sandbox, {
+                install: install.path as string,
+                cwd: spec.cwd,
+                home: accountHome,
+                tmp: options.env.TMPDIR,
+                socket: mcp.env.BOKY_MCP_SOCKET,
+                sockets: [socket],
+                masks,
+                proc: bwrapProcMode(bwrap),
+              })),
+              "--",
+            ]
+          : []),
         install.path as string,
         "-p",
         "--output-format",

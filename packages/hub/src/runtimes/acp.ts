@@ -207,6 +207,39 @@ const KINDS: Record<string, { tool: string; risk: Risk }> = {
 };
 const kind = (call: ToolCall) =>
   KINDS[call.kind ?? ""] ?? { tool: "other", risk: "exec" as const };
+
+const HUB_MCP_TITLE =
+  /^(?:mcp__boky__|mcp_boky_|boky[:/])(?:tool_search|tool_describe|tool_call)\b|^(?:tool_search|tool_describe|tool_call)$/i;
+const HUB_MCP_KEYS = new Set([
+  "name",
+  "args",
+  "query",
+  "toolSummary",
+  "toolAction",
+]);
+
+/**
+ * True only for calls routed to BokyBot's own `boky` Hub MCP server (`tool_search`,
+ * `tool_describe`, `tool_call`). Those execute inside the Hub's own tool pipeline (with its
+ * own policy, audit, and approval cards), so asking `spec.approve` beforehand is a double
+ * approval layer (HA-01).
+ */
+export function isHubMcpToolCall(
+  call: Pick<ToolCall, "title" | "rawInput">,
+  tool: string,
+): boolean {
+  if (tool !== "other") return false;
+  if (HUB_MCP_TITLE.test(call.title?.trim() ?? "")) return true;
+  const raw = call.rawInput;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const rec = raw as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  if (keys.length === 0 || !keys.every((k) => HUB_MCP_KEYS.has(k)))
+    return false;
+  if (typeof rec.name === "string" && rec.name.startsWith("mcp_hub_"))
+    return true;
+  return typeof rec.query === "string";
+}
 const argsOf = (call: ToolCall): Record<string, unknown> => {
   const paths = (call.locations ?? []).map((l) => l.path);
   const where = paths.length ? { locations: paths } : {};
@@ -422,24 +455,33 @@ export async function* acpFrames(
   }
 }
 
-const bwrapModes = new Map<string, "proc" | "tmpfs">();
+export type BwrapProcMode = "proc" | "ro-proc" | "tmpfs";
 
-/** How bubblewrap mounts /proc for this binary (`proc` normally, `tmpfs` inside hardened containers). */
-export function bwrapProcMode(path?: string): "proc" | "tmpfs" {
+const bwrapModes = new Map<string, BwrapProcMode>();
+
+/** How bubblewrap mounts /proc for this binary (`proc` normally, `ro-proc` or `tmpfs` inside hardened containers). */
+export function bwrapProcMode(path?: string): BwrapProcMode {
   return (path ? bwrapModes.get(path) : undefined) ?? "proc";
+}
+
+/** Bubblewrap arguments that mount `/proc` for the resolved mode. */
+export function bwrapProcArgs(mode: BwrapProcMode): readonly string[] {
+  if (mode === "ro-proc") return ["--ro-bind", "/proc", "/proc"];
+  if (mode === "tmpfs") return ["--tmpfs", "/proc"];
+  return ["--proc", "/proc"];
 }
 
 /** DF-39: bubblewrap, when it can build a sandbox on this host (user namespaces or proc mounts may be restricted). */
 export async function findBwrap(PATH?: string): Promise<string | undefined> {
   const path = Bun.which("bwrap", PATH ? { PATH } : undefined);
   if (!path) return undefined;
-  for (const mode of ["proc", "tmpfs"] as const) {
+  for (const mode of ["proc", "ro-proc", "tmpfs"] as const) {
     try {
       const probe = Bun.spawn(
         [
           path,
           ...["--ro-bind", "/", "/", "--dev", "/dev"],
-          ...(mode === "proc" ? ["--proc", "/proc"] : ["--tmpfs", "/proc"]),
+          ...bwrapProcArgs(mode),
           ...["--unshare-pid", "--", "true"],
         ],
         { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
@@ -486,8 +528,8 @@ export async function bwrapArgs(
      * could start programs): a folder becomes an empty tmpfs, a file reads as empty.
      */
     masks?: readonly { path: string; dir: boolean }[];
-    /** How bubblewrap mounts /proc (`proc` by default, `tmpfs` inside hardened containers). */
-    proc?: "proc" | "tmpfs" | undefined;
+    /** How bubblewrap mounts /proc (`proc` by default, `ro-proc` or `tmpfs` inside hardened containers). */
+    proc?: BwrapProcMode | undefined;
   },
 ): Promise<string[]> {
   const hidden: { path: string; dir: boolean }[] = [];
@@ -519,8 +561,7 @@ export async function bwrapArgs(
     "/",
     "--dev",
     "/dev",
-    agent.proc === "tmpfs" ? "--tmpfs" : "--proc",
-    "/proc",
+    ...bwrapProcArgs(agent.proc ?? "proc"),
     "--unshare-pid",
     "--die-with-parent",
     "--tmpfs",
@@ -740,12 +781,15 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
           `${options.id} is disabled: its tool calls can't all be checked by the Hub. An admin can enable it only with the unsafe opt-in`,
         );
       const mcp = spec.mcp.stdio();
+      const sandboxed = spec.hostAccess !== true;
       const transport = await start(
         spec.cwd,
-        {
-          sandbox: spec.sandbox,
-          socket: mcp.env.BOKY_MCP_SOCKET,
-        },
+        sandboxed
+          ? {
+              sandbox: spec.sandbox,
+              socket: mcp.env.BOKY_MCP_SOCKET,
+            }
+          : undefined,
         { ...options.env, ...(options.sessionEnv?.(spec) ?? {}) },
       );
       let sessionId = "";
@@ -807,6 +851,17 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
             current.calls.get(ask.data.toolCall.toolCallId) ??
             ask.data.toolCall;
           const { tool, risk } = kind(call);
+          const pick = (k: string) =>
+            ask.data.options.find((o) => o.kind === k)?.optionId;
+          // Hub MCP calls (`tool_search`, `tool_describe`, `tool_call`) run through the Hub's own
+          // policy & approval cards; approving the native wrapper here adds a double layer.
+          if (isHubMcpToolCall(call, tool)) {
+            const allowOnce = pick("allow_once");
+            if (!allowOnce) current.denied.add(call.toolCallId);
+            return allowOnce
+              ? { outcome: { outcome: "selected", optionId: allowOnce } }
+              : cancelled;
+          }
           const approval: RuntimeApproval = {
             tool,
             args: argsOf(call),
@@ -819,8 +874,6 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
             : "deny";
           if (current.signal.aborted) return cancelled;
           // Never `allow_always`: the Hub decides every call, not the agent's memory of one.
-          const pick = (k: string) =>
-            ask.data.options.find((o) => o.kind === k)?.optionId;
           const allow = decision === "allow" ? pick("allow_once") : undefined;
           if (!allow) current.denied.add(call.toolCallId);
           const optionId = allow ?? pick("reject_once");

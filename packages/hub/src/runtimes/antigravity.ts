@@ -47,6 +47,7 @@ import {
   bwrapArgs,
   bwrapProcMode,
   findBwrap,
+  isHubMcpToolCall,
 } from "./acp.ts";
 import {
   antigravityManagedPath,
@@ -54,6 +55,7 @@ import {
   antigravitySignedIn,
 } from "./antigravity-paths.ts";
 import {
+  type HarnessApprovals,
   type RuntimeAdapter,
   type RuntimeApproval,
   type RuntimeEvent,
@@ -539,6 +541,9 @@ const Init = z.object({
       promptCapabilities: z
         .object({ image: z.boolean().optional() })
         .optional(),
+      sessionCapabilities: z
+        .object({ additionalDirectories: z.unknown().optional() })
+        .optional(),
     })
     .optional(),
 });
@@ -816,6 +821,9 @@ const modelConfigOption = (config: ConfigOptions) =>
 const thoughtConfigOption = (config: ConfigOptions) =>
   config?.find((o) => o.category === "thought_level");
 
+const modeConfigOption = (config: ConfigOptions) =>
+  config?.find((o) => o.id === "mode" || o.category === "mode");
+
 function extractModels(
   config: ConfigOptions,
   offered: z.infer<typeof Models>,
@@ -914,6 +922,7 @@ export function antigravityRuntime(
     cwd: string,
     tempDir: string,
     confine?: { sandbox: RuntimeSandbox; socket?: string | undefined },
+    extraArgs: readonly string[] = [],
   ): Promise<AcpTransport> {
     if (!install.path)
       throw new RuntimeRefused("Antigravity is not installed on this Hub");
@@ -924,6 +933,7 @@ export function antigravityRuntime(
       home,
       "--app-data-dir",
       "antigravity-acp",
+      ...extraArgs,
     ];
     if (!confine) {
       return spawn({ path: install.path, args: acpArgs, env, cwd });
@@ -1045,14 +1055,29 @@ export function antigravityRuntime(
     }
 
     await prepareAntigravityProfile(dirs.home);
+    const sandboxed = spec.hostAccess !== true;
+    const openedApprovals: HarnessApprovals = spec.approvals?.() ?? "hub";
+    const STRICTER = { yolo: 0, auto: 1, hub: 2 } as const;
+    if (!sandboxed) {
+      options.logger.warn(
+        "the bot runs on the host, so its sandbox is off: antigravity runs unsandboxed",
+        { runtimeId: "antigravity", botId: spec.botId },
+      );
+    }
     const tempDir = await makeSessionTemp(dirs.home);
     const mcp = spec.mcp.stdio();
     let transport: AcpTransport;
     try {
-      transport = await spawnAcp(install, dirs.home, spec.cwd, tempDir, {
-        sandbox: spec.sandbox,
-        socket: mcp.env.BOKY_MCP_SOCKET,
-      });
+      transport = await spawnAcp(
+        install,
+        dirs.home,
+        spec.cwd,
+        tempDir,
+        sandboxed
+          ? { sandbox: spec.sandbox, socket: mcp.env.BOKY_MCP_SOCKET }
+          : undefined,
+        openedApprovals === "yolo" ? ["--dangerously-skip-permissions"] : [],
+      );
     } catch (err) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
       throw err;
@@ -1067,6 +1092,7 @@ export function antigravityRuntime(
     let currentResumeId: string | undefined;
     let configOptions: ConfigOptions;
     let offeredModels: z.infer<typeof Models>;
+    let nativeMode: string | undefined;
     let turn:
       | {
           push(event: RuntimeEvent): void;
@@ -1078,6 +1104,10 @@ export function antigravityRuntime(
       | undefined;
 
     const refreshCatalog = () => {
+      const modeOpt = modeConfigOption(configOptions);
+      if (typeof modeOpt?.currentValue === "string") {
+        nativeMode = modeOpt.currentValue;
+      }
       const list = extractModels(
         configOptions,
         offeredModels,
@@ -1135,19 +1165,32 @@ export function antigravityRuntime(
         const call =
           current.calls.get(ask.data.toolCall.toolCallId) ?? ask.data.toolCall;
         const { tool, risk } = kindOf(call);
+        // Never pick `allow_always`: every tool call is decided by the Hub.
+        const pick = (k: string) =>
+          ask.data.options.find((o) => o.kind === k)?.optionId;
+        // Hub MCP calls (`tool_search`, `tool_describe`, `tool_call`) run through the Hub's own
+        // policy & approval cards; asking `spec.approve` beforehand adds a double approval layer.
+        if (isHubMcpToolCall(call, tool)) {
+          const allowOnce = pick("allow_once");
+          if (!allowOnce) current.denied.add(call.toolCallId);
+          return allowOnce
+            ? { outcome: { outcome: "selected", optionId: allowOnce } }
+            : cancelled;
+        }
+        const nowMode = spec.approvals?.() ?? "hub";
         const approval: RuntimeApproval = {
           tool,
           args: argsOf(call),
           risk,
           ...(call.title ? { summary: call.title } : {}),
+          ...(nowMode === "auto" && nativeMode === "auto"
+            ? { ask: "person" as const }
+            : {}),
         };
         const decision = Object.keys(approval.args).length
           ? await spec.approve(approval)
           : "deny";
         if (current.signal.aborted) return cancelled;
-        // Never pick `allow_always`: every tool call is decided by the Hub.
-        const pick = (k: string) =>
-          ask.data.options.find((o) => o.kind === k)?.optionId;
         const allow = decision === "allow" ? pick("allow_once") : undefined;
         if (!allow) current.denied.add(call.toolCallId);
         const optionId = allow ?? pick("reject_once");
@@ -1225,6 +1268,10 @@ export function antigravityRuntime(
       // OB-99: no `_meta` system prompt, ever: `spec.instructions` is not sent at all.
       const where = {
         cwd: spec.cwd,
+        ...(init.agentCapabilities?.sessionCapabilities
+          ?.additionalDirectories !== undefined && spec.roots.length > 0
+          ? { additionalDirectories: spec.roots }
+          : {}),
         mcpServers: [
           {
             name: "boky",
@@ -1334,6 +1381,28 @@ export function antigravityRuntime(
       if (reasoning) await setReasoning(reasoning);
     };
 
+    const syncMode = async (target: HarnessApprovals) => {
+      if (openedApprovals === "yolo") return;
+      const mOpt = modeConfigOption(configOptions);
+      if (!mOpt) return;
+      const desired = target === "auto" ? "auto" : "default";
+      const choices = flattenChoices(mOpt).map((c) => c.value);
+      if (choices.length && !choices.includes(desired)) return;
+      if (nativeMode === desired) return;
+      const res = Configured.parse(
+        await rpc.request(
+          "session/set_config_option",
+          { sessionId, configId: mOpt.id, value: desired },
+          AbortSignal.timeout(setupMs),
+        ),
+      );
+      if (res?.configOptions) {
+        configOptions = res.configOptions;
+        refreshCatalog();
+      }
+      if (!modeConfigOption(configOptions)) nativeMode = desired;
+    };
+
     try {
       if (spec.model) await setModel(spec.model, spec.reasoning);
       else if (spec.reasoning) await setReasoning(spec.reasoning);
@@ -1342,12 +1411,31 @@ export function antigravityRuntime(
       throw new Error("Antigravity did not take the selected model");
     }
 
+    if (openedApprovals === "auto") {
+      await syncMode("auto").catch(() => {});
+    }
+
     return {
       get resumeId() {
         return currentResumeId;
       },
       async *turn(input, signal) {
         if (turn) throw new Error("a turn is already running");
+        const nowApprovals = spec.approvals?.() ?? "hub";
+        if (
+          openedApprovals === "yolo" &&
+          STRICTER[nowApprovals] > STRICTER.yolo
+        ) {
+          yield {
+            type: "error",
+            message:
+              "This bot's approvals were made stricter, so Antigravity stopped. Send the message again to carry on under the new setting.",
+          };
+          return;
+        }
+        await syncMode(nowApprovals === "yolo" ? "auto" : nowApprovals).catch(
+          () => {},
+        );
         const queue: RuntimeEvent[] = [];
         let wake: (() => void) | undefined;
         const push = (event: RuntimeEvent) => {

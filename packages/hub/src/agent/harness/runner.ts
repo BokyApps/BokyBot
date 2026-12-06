@@ -403,6 +403,7 @@ export async function executeRuntime(
   // the bot's owner, so a shared bot's rules for one user never open in another's session.
   // Card runs get an isolated per-run folder (`card-<runId>`) that is removed on exit.
   let rulesDir = "";
+  let hostAccess = false;
   const rulesScope = card ? `card-${runId}`.slice(0, 64) : userId;
   try {
     rulesDir = rulesFolderPath(runtimeOptions.dataDir, bot.id, rulesScope);
@@ -446,7 +447,7 @@ export async function executeRuntime(
       : null;
     const hubOwner =
       storage.users.get(userId)?.role === "owner" &&
-      hubDevice?.userId === userId
+      (hubDeviceId ? hubDevice?.userId === userId : folders !== null)
         ? userId
         : null;
     const ceiling = hubDeviceId
@@ -456,8 +457,7 @@ export async function executeRuntime(
       resolveSandboxMode({ bot: b, userId, deviceOwnerId: hubOwner, ceiling })
         .mode === "host";
     const stored = storage.bots.getVisible(userId, bot.id);
-    const hostAccess =
-      !card && onHost(bot) && stored !== null && onHost(stored);
+    hostAccess = !card && onHost(bot) && stored !== null && onHost(stored);
     // HA-01 (Sarel 2026-12-04): a harness brain's own approvals decide its native calls,
     // not another Hub layer on top. Only the Cautious preset (the bot's own or a delegating
     // parent's ceiling) brings the Hub's approvals back, and so do a mail run (BE-01: mail
@@ -552,16 +552,17 @@ export async function executeRuntime(
           let mode: HarnessApprovals = "hub";
           try {
             if (!argsHash || card || !folders) return "deny";
+            mode = approvalsNow();
             const scope = await runtimeApprovalPolicy(req, {
               ...folders,
               cwd: rulesDir,
               rules: rulesDir,
               dataDir: runtimeOptions.dataDir,
+              ...(hostAccess ? { hostAccess: true } : {}),
             });
             if (scope.denied) return "deny";
             // HA-01: the sandbox check above is the Hub's whole say on a harness that runs
             // its own approvals. What the harness itself asks a person about goes to one.
-            mode = approvalsNow();
             if (mode === "yolo" || (mode === "auto" && req.ask === undefined)) {
               outcome = "allow";
               if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
@@ -751,6 +752,7 @@ export async function executeRuntime(
             cwd: rulesDir,
             rules: rulesDir,
             dataDir: runtimeOptions.dataDir,
+            ...(hostAccess ? { hostAccess: true } : {}),
           },
         );
         calls.set(event.id, {
