@@ -55,7 +55,7 @@ export const CREATE_MODES: readonly {
   {
     value: "board",
     label: "Bot Board (no workspace required)",
-    hint: "Your bots plan the goal into cards and write each deliverable. No Docker or git repo needed.",
+    hint: "Your bots plan the goal into cards, share a project folder with native tools, and return deliverables directly.",
   },
   {
     value: "sandbox",
@@ -97,6 +97,7 @@ export function botTeamOf(input: {
   leadBotId: string;
   workerBotIds: readonly string[];
   autoMatch: boolean;
+  peerReview?: boolean;
 }): ProjectBotTeam {
   return {
     ...(input.plannerBotId !== ""
@@ -105,6 +106,7 @@ export function botTeamOf(input: {
     ...(input.leadBotId !== "" ? { leadBotId: input.leadBotId as BotId } : {}),
     workerBotIds: input.workerBotIds.slice(0, PROJECT_BOT_TEAM_MAX) as BotId[],
     autoMatch: input.autoMatch,
+    ...(input.peerReview ? { peerReview: true } : {}),
   };
 }
 
@@ -159,6 +161,7 @@ export function CreateProjectDialog({
   };
   const [workerBotIds, setWorkers] = useState<string[]>([]);
   const [autoMatch, setAutoMatch] = useState(true);
+  const [peerReview, setPeerReview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
 
@@ -208,6 +211,7 @@ export function CreateProjectDialog({
             leadBotId,
             workerBotIds,
             autoMatch,
+            peerReview,
           }),
         }),
       );
@@ -404,6 +408,14 @@ export function CreateProjectDialog({
                   onChange={(e) => setAutoMatch(e.target.checked)}
                 />
                 Auto-match bots to cards
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={peerReview}
+                  onChange={(e) => setPeerReview(e.target.checked)}
+                />
+                Require peer review before cards complete
               </label>
             </fieldset>
           ) : null}

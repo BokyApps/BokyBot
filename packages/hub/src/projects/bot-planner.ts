@@ -75,12 +75,19 @@ export async function planWithBots(input: {
     resolveHarnessBot: input.resolveHarnessBot,
   });
   if (!picked) return null;
+  const workerIds = project.botTeam?.workerBotIds ?? [];
+  const filteredWorkers =
+    workerIds.length > 0
+      ? picked.eligible.filter((bot) => workerIds.includes(bot.id))
+      : picked.eligible;
+  const rosterBots =
+    filteredWorkers.length > 0 ? filteredWorkers : picked.eligible;
   const answer = await runPlanner(
     picked.resolved.model,
     {
       goal: project.goal,
       board,
-      roster: botRoster(picked.eligible),
+      roster: botRoster(rosterBots),
       ...(project.workspace.kind
         ? { workspaceKind: project.workspace.kind }
         : {}),

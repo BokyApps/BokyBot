@@ -109,6 +109,7 @@ export const ProjectBotTeam = z.object({
   plannerBotId: BotId.optional(),
   workerBotIds: z.array(BotId).max(PROJECT_BOT_TEAM_MAX).default([]),
   autoMatch: z.boolean().default(true),
+  peerReview: z.boolean().optional(),
 });
 export type ProjectBotTeam = z.infer<typeof ProjectBotTeam>;
 

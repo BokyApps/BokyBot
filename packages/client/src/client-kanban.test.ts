@@ -61,6 +61,7 @@ describe("Bot Kanban calls (project.* and card.*)", () => {
       () => client.projectReplan(projectId),
       () => client.projectReplan(projectId, "add a testing card"),
       () => client.projectLeadAct(projectId, "split the research card"),
+      () => client.projectLeadAct(projectId, "check the css", ids.boss),
       () => client.projectExportBoard(projectId),
       () => client.cardGet(cardId),
       () => client.cardNotes({ projectId, cardId, limit: 20 }),
@@ -96,6 +97,10 @@ describe("Bot Kanban calls (project.* and card.*)", () => {
       [
         "project.leadAct",
         { projectId, instruction: "split the research card" },
+      ],
+      [
+        "project.leadAct",
+        { projectId, instruction: "check the css", botId: ids.boss },
       ],
       ["project.exportBoard", { projectId }],
       ["card.get", { cardId }],

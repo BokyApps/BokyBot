@@ -93,6 +93,7 @@ export function ProjectBotTeamPanel({
     ...(team?.workerBotIds ?? []),
   ]);
   const [autoMatch, setAutoMatch] = useState(team?.autoMatch ?? true);
+  const [peerReview, setPeerReview] = useState(team?.peerReview === true);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | undefined>(undefined);
 
@@ -104,6 +105,7 @@ export function ProjectBotTeamPanel({
     setLead(team?.leadBotId ?? "");
     setWorkers([...(team?.workerBotIds ?? [])]);
     setAutoMatch(team?.autoMatch ?? true);
+    setPeerReview(team?.peerReview === true);
   };
 
   const save = async () => {
@@ -117,6 +119,7 @@ export function ProjectBotTeamPanel({
           leadBotId: lead,
           workerBotIds: workers,
           autoMatch,
+          peerReview,
         }),
       );
       setEditing(false);
@@ -225,6 +228,15 @@ export function ProjectBotTeamPanel({
               />
               Auto-match bots to cards
             </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={peerReview}
+                disabled={busy}
+                onChange={(e) => setPeerReview(e.target.checked)}
+              />
+              Require peer review before cards complete
+            </label>
             <div className="flex gap-2">
               <button type="submit" className={primary} disabled={busy}>
                 {busy ? "Saving…" : "Save team"}
@@ -252,6 +264,8 @@ export function ProjectBotTeamPanel({
             <dd className={wraps}>{visible(workerRosterLabel(team, bots))}</dd>
             <dt className="text-muted">Auto-match</dt>
             <dd>{(team?.autoMatch ?? true) ? "On" : "Off"}</dd>
+            <dt className="text-muted">Peer review</dt>
+            <dd>{team?.peerReview === true ? "On" : "Off"}</dd>
           </dl>
         )}
         {message ? (

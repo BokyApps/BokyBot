@@ -2180,6 +2180,7 @@ const samples: Record<
       params: {
         projectId: f.ids.project,
         instruction: "Assign idle cards to best suited bots",
+        botId: f.ids.boss,
       },
       result: { runId: f.ids.run },
     },

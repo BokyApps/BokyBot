@@ -16,6 +16,7 @@ import {
   needsYouQueue,
   newId,
   Project,
+  ProjectBotTeam,
   ProjectLimits,
   ProjectProposal,
   ProjectTurnsByTier,
@@ -801,12 +802,19 @@ describe("Bot-Collaborative Kanban protocol shapes", () => {
       }).success,
     ).toBe(true);
 
-    // project.leadAct validates instruction & returns async runId
+    // project.leadAct validates instruction (and optional botId) & returns async runId
     expect(
       ClientToHub["project.leadAct"].params.safeParse({
         projectId: f.project.id,
         instruction: "Review blocked cards and assign owners",
+        botId: f.cardNote.botId ?? newId("bot"),
       }).success,
+    ).toBe(true);
+    expect(
+      ProjectBotTeam.parse({
+        workerBotIds: [],
+        peerReview: true,
+      }).peerReview,
     ).toBe(true);
     expect(
       ClientToHub["project.leadAct"].result.safeParse({

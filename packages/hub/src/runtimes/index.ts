@@ -1,3 +1,4 @@
+export { projectWorkspace } from "./folders.ts";
 export type * from "./types.ts";
 
 import type { RuntimeId } from "@bokybot/protocol";

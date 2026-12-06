@@ -122,3 +122,16 @@ export function botWorkspace(dataDir: string, botId: string): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
+
+/**
+ * Shared project workspace directory (`<dataDir>/projects/<projectId>/workspace`), created
+ * 0700 on first use so project harness workers and the Lead can collaborate natively with
+ * real files while keeping Hub internals (`dataDir`, vault, DB, other bots) protected.
+ */
+export function projectWorkspace(dataDir: string, projectId: string): string {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(projectId))
+    throw new Error("invalid project id");
+  const dir = join(dataDir, "projects", projectId, "workspace");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}

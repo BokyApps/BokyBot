@@ -83,6 +83,7 @@ import {
   botWorkspace,
   hubRuntimeFolders,
   hubSendFolders,
+  projectWorkspace,
 } from "../runtimes/folders.ts";
 import { skillReadTool } from "../skills/index.ts";
 import { thinkTool, todoTool, webFetchTool } from "../tools/index.ts";
@@ -244,6 +245,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     modelLimits,
     resolveOwnerBot,
     resolveHarnessBot,
+    projectWorkspaceDir: (projectId) =>
+      projectWorkspace(config.dataDir, projectId),
     leadLoop: () => agent,
     storage,
     stream,
@@ -632,6 +635,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
           resolveModel,
           limits: modelLimits,
           runModel,
+          projectWorkspaceDir: (projectId) =>
+            projectWorkspace(config.dataDir, projectId),
+          messagePeerBot: projects.messagePeerBot,
           now,
         });
       }

@@ -23,6 +23,7 @@ import {
 } from "@bokybot/client";
 import {
   type Bot,
+  type BotId,
   CARD_ANSWER_MAX,
   type Card,
   type CardNote,
@@ -33,10 +34,15 @@ import {
   TERMINAL_RUN_STATUSES,
   type TraceStep,
 } from "@bokybot/protocol";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { visible } from "../shared/text.ts";
-import { boardExportMarkdown, botById, clip } from "./bot-board.ts";
+import {
+  boardExportMarkdown,
+  botById,
+  clip,
+  isEligibleProjectBot,
+} from "./bot-board.ts";
 import {
   type ChatterItem,
   callStatus,
@@ -107,43 +113,31 @@ export function BotCallRoom({
     { key: string; tab: SpotTab; open: readonly string[] } | undefined
   >(undefined);
   const [typing, setTyping] = useState(false);
+  const [replyTargetId, setReplyTargetId] = useState<BotId | undefined>(
+    undefined,
+  );
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
   const [ownLeadRun, setOwnLeadRun] = useState<
-    { runId: string; startedAt: number } | undefined
+    { runId: string; startedAt: number; botId?: BotId | undefined } | undefined
   >(undefined);
   const [staleLeadRun, setStaleLeadRun] = useState(false);
   const leadRun = leadRunId ?? ownLeadRun?.runId;
   const detailed = verbosity === "detailed";
 
   const participants = roomParticipants(project, cards, bots);
-  const activities = new Map<string, RoomActivity>(
-    participants.map((p) => [
-      p.key,
-      participantActivity(p, {
-        project,
-        cards,
-        runOf,
-        traceOf,
-        subagentsOf,
-        leadRunId: leadRun,
-        typing,
-        now,
-      }),
-    ]),
+  const targets = participants.flatMap((p) =>
+    p.bot && isEligibleProjectBot(p.bot)
+      ? [{ id: p.bot.id, name: p.name, role: p.roles[0] }]
+      : [],
   );
-  const status = callStatus([...activities.values()]);
-  const chatter = roomChatter({
-    notes,
-    updates,
-    cards,
-    bots,
-    participants,
-    activities,
-  });
-  const spotted = spot
-    ? participants.find((p) => p.key === spot.key)
-    : undefined;
-  const spottedActivity = spotted ? activities.get(spotted.key) : undefined;
-  const leadId = project.botTeam?.leadBotId ?? project.botTeam?.plannerBotId;
+  const leadId =
+    project.botTeam?.leadBotId ??
+    project.botTeam?.plannerBotId ??
+    targets[0]?.id;
+  const targetId =
+    replyTargetId && targets.some((t) => t.id === replyTargetId)
+      ? replyTargetId
+      : leadId;
   const leadRunState = leadRun !== undefined ? runOf?.(leadRun) : undefined;
   useEffect(() => {
     if (!ownLeadRun || leadRunState !== undefined) {
@@ -167,6 +161,43 @@ export function BotCallRoom({
       : ownLeadRun?.runId === leadRun &&
         !staleLeadRun &&
         now - ownLeadRun.startedAt < 5_000);
+  const ownLeadBotId =
+    ownLeadRun && ownLeadRun.runId === leadRun ? ownLeadRun.botId : undefined;
+  const leadTargetBotId = leadRunning
+    ? ownLeadBotId
+    : typing
+      ? targetId
+      : ownLeadBotId;
+
+  const activities = new Map<string, RoomActivity>(
+    participants.map((p) => [
+      p.key,
+      participantActivity(p, {
+        project,
+        cards,
+        runOf,
+        traceOf,
+        subagentsOf,
+        leadRunId: leadRun,
+        leadTargetBotId,
+        typing,
+        now,
+      }),
+    ]),
+  );
+  const status = callStatus([...activities.values()]);
+  const chatter = roomChatter({
+    notes,
+    updates,
+    cards,
+    bots,
+    participants,
+    activities,
+  });
+  const spotted = spot
+    ? participants.find((p) => p.key === spot.key)
+    : undefined;
+  const spottedActivity = spotted ? activities.get(spotted.key) : undefined;
   const lead = botById(bots, leadId);
 
   const toggleSpot = (key: string) =>
@@ -275,6 +306,16 @@ export function BotCallRoom({
           }
           onClose={() => setSpot(undefined)}
           onOpenCard={onOpenCard}
+          onMessage={
+            client && spotted.bot && isEligibleProjectBot(spotted.bot)
+              ? () => {
+                  const id = spotted.bot?.id;
+                  if (!id) return;
+                  setReplyTargetId(id);
+                  composerInputRef.current?.focus();
+                }
+              : undefined
+          }
         />
       ) : null}
 
@@ -285,12 +326,17 @@ export function BotCallRoom({
           client={client}
           project={project}
           bots={bots}
+          targets={targets}
+          defaultTargetId={leadId}
+          targetId={targetId}
+          onTargetChange={setReplyTargetId}
+          inputRef={composerInputRef}
           leadName={lead?.name}
           hasLead={leadId !== undefined}
           leadBusy={leadRunning}
           onTyping={setTyping}
-          onLeadRun={(runId) => {
-            setOwnLeadRun({ runId, startedAt: Date.now() });
+          onLeadRun={(runId, sentBotId) => {
+            setOwnLeadRun({ runId, startedAt: Date.now(), botId: sentBotId });
             onLeadRun?.(runId);
           }}
         />
@@ -353,10 +399,10 @@ function ParticipantTile({
             </span>
           ) : null}
         </span>
-        <span className="flex min-w-0 items-center gap-1">
-          <span className="min-w-0 truncate text-xs font-medium" dir="auto">
-            {name}
-          </span>
+        <span className="truncate text-xs font-medium text-fg" dir="auto">
+          {name}
+        </span>
+        <span className="flex min-w-0 flex-wrap items-center gap-1">
           <span className={chip}>{p.roles[0]}</span>
           {p.brain ? (
             <span className={`${chip} hidden sm:inline`}>
@@ -429,6 +475,7 @@ function Spotlight({
   onToggle,
   onClose,
   onOpenCard,
+  onMessage,
 }: {
   participant: RoomParticipant;
   activity: RoomActivity;
@@ -438,6 +485,7 @@ function Spotlight({
   onToggle: (id: string) => void;
   onClose: () => void;
   onOpenCard: ((cardId: string) => void) | undefined;
+  onMessage: (() => void) | undefined;
 }) {
   const name = visible(p.name);
   const steps = orderedSteps(a.steps);
@@ -507,6 +555,11 @@ function Spotlight({
             {visible(a.summary)}
           </span>
         </div>
+        {onMessage ? (
+          <button type="button" className={smallButton} onClick={onMessage}>
+            Message
+          </button>
+        ) : null}
         {a.card && onOpenCard ? (
           <button
             type="button"
@@ -610,15 +663,18 @@ function RoomChatter({
 }) {
   const [open, setOpen] = useState<readonly string[]>([]);
   const listRef = useRef<HTMLOListElement | null>(null);
+  const visibleItems = detailed
+    ? items
+    : items.filter((item) => !item.internal);
   useEffect(() => {
-    if (items.length === 0) return;
+    if (visibleItems.length === 0) return;
     const el = listRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [items.length]);
+  }, [visibleItems.length]);
   return (
     <section aria-label="Room chatter" className="flex min-w-0 flex-col gap-1">
       <h4 className="text-xs font-medium text-muted">Room chatter</h4>
-      {items.length === 0 ? (
+      {visibleItems.length === 0 ? (
         <p className="text-xs text-muted">
           Quiet so far. Assignments, what the bots say and milestones show up
           here.
@@ -628,7 +684,7 @@ function RoomChatter({
           ref={listRef}
           className="flex max-h-72 flex-col gap-1 overflow-y-auto"
         >
-          {items.map((item) => {
+          {visibleItems.map((item) => {
             const expanded = detailed || open.includes(item.id);
             const ownerChat = item.chat && item.speaker === "You";
             return (
@@ -692,11 +748,16 @@ function RoomChatter({
   );
 }
 
-/** Talk to the room: the Project Lead hears it; Re-plan and Export sit beside it. */
+/** Talk to the room: the Lead or any chosen participant hears it; Re-plan and Export sit beside it. */
 function RoomComposer({
   client,
   project,
   bots,
+  targets,
+  defaultTargetId,
+  targetId,
+  onTargetChange,
+  inputRef,
   leadName,
   hasLead,
   leadBusy,
@@ -706,11 +767,16 @@ function RoomComposer({
   client: ProjectBotTeamClient;
   project: Project;
   bots: readonly Bot[];
+  targets: readonly { id: BotId; name: string; role: string | undefined }[];
+  defaultTargetId: BotId | undefined;
+  targetId: BotId | undefined;
+  onTargetChange: (botId: BotId | undefined) => void;
+  inputRef: RefObject<HTMLInputElement | null>;
   leadName: string | undefined;
   hasLead: boolean;
   leadBusy: boolean;
   onTyping: (typing: boolean) => void;
-  onLeadRun: (runId: string) => void;
+  onLeadRun: (runId: string, botId?: BotId) => void;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState<"lead" | "replan" | "export" | undefined>(
@@ -721,6 +787,9 @@ function RoomComposer({
     undefined,
   );
   const clean = text.replace(/\s+/g, " ").trim();
+  const selectedTarget = targets.find((t) => t.id === targetId);
+  const isDefaultTarget =
+    targetId === undefined || targetId === defaultTargetId;
 
   const run = async (
     kind: "lead" | "replan" | "export",
@@ -752,24 +821,48 @@ function RoomComposer({
   const ask = () =>
     run("lead", async () => {
       if (clean === "" || !hasLead || leadBusy) return;
-      const r = await client.projectLeadAct(project.id, clean);
+      const r =
+        targetId && !isDefaultTarget
+          ? await client.projectLeadAct(project.id, clean, targetId)
+          : await client.projectLeadAct(project.id, clean);
       setText("");
       onTyping(false);
-      onLeadRun(r.runId);
+      onLeadRun(r.runId, targetId);
     });
 
   const markdown = exported ? boardExportMarkdown(exported, bots) : "";
+  const activeSpeakerName = isDefaultTarget
+    ? leadName
+    : (selectedTarget?.name ?? leadName);
 
   return (
     <div className="flex min-w-0 flex-col gap-2 border-t border-border pt-3">
       <form
-        className="flex min-w-0 gap-2"
+        className="flex min-w-0 flex-wrap gap-2"
         onSubmit={(e) => {
           e.preventDefault();
           void ask();
         }}
       >
+        {targets.length > 1 ? (
+          <select
+            aria-label="Message target"
+            className="min-h-9 max-w-40 rounded-card border border-border bg-bg px-2 text-xs text-fg"
+            value={targetId ?? ""}
+            disabled={!hasLead || leadBusy}
+            onChange={(e) =>
+              onTargetChange((e.target.value || undefined) as BotId | undefined)
+            }
+          >
+            {targets.map((t) => (
+              <option key={t.id} value={t.id}>
+                {visible(t.name)}
+              </option>
+            ))}
+          </select>
+        ) : null}
         <input
+          ref={inputRef}
           aria-label="Talk to the room"
           className="min-h-9 min-w-0 flex-1 rounded-card border border-border bg-bg px-3 text-sm text-fg placeholder:text-muted"
           value={text}
@@ -777,7 +870,9 @@ function RoomComposer({
           disabled={!hasLead}
           placeholder={
             hasLead
-              ? `Ask ${visible(leadName ?? "the Lead")} to steer the board…`
+              ? isDefaultTarget
+                ? `Ask ${visible(leadName ?? "the Lead")} to steer the board…`
+                : `Message ${visible(selectedTarget?.name ?? leadName ?? "the bot")}…`
               : "Pick a Project Lead Bot to talk to the room"
           }
           onChange={(e) => {
@@ -853,7 +948,7 @@ function RoomComposer({
       </div>
       {leadBusy ? (
         <p aria-live="polite" className="text-xs text-muted">
-          {`${visible(leadName ?? "Lead")} is replying…`}
+          {`${visible(activeSpeakerName ?? "Lead")} is replying…`}
         </p>
       ) : null}
       {message ? (

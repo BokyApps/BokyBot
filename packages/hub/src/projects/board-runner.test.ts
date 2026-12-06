@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { type ModelRef, newId, Project } from "@bokybot/protocol";
+import {
+  CARD_OUTPUT_MAX,
+  type ModelRef,
+  newId,
+  Project,
+} from "@bokybot/protocol";
 import { fixtures, mockLlm } from "@bokybot/protocol/testing";
 import { createAgentLoop } from "../agent/loop.ts";
 import type { ClientConnection } from "../connection.ts";
@@ -20,7 +25,7 @@ import { projectBot } from "./card-session.ts";
 import { createProjects } from "./service.ts";
 import { createProjectTicks } from "./tick.ts";
 
-test("board outcomes preserve markdown, unwrap bold/code DONE lines and reject empty work", () => {
+test("board outcomes preserve markdown, accept natural prose, unwrap bold/code DONE lines and reject empty or malformed work", () => {
   const output = "# Findings\n\n- A result\n- Another result";
   expect(parseBoardOutcome(`${output}\nDONE: Research finished`)).toEqual({
     kind: "done",
@@ -58,7 +63,22 @@ test("board outcomes preserve markdown, unwrap bold/code DONE lines and reject e
     summary: "Research finished",
   });
   expect(parseBoardOutcome("DONE: Nothing")).toEqual({ kind: "zero-result" });
-  expect(parseBoardOutcome("Just prose")).toEqual({ kind: "malformed" });
+  expect(parseBoardOutcome("Just prose")).toEqual({
+    kind: "done",
+    output: "Just prose",
+    summary: "Just prose",
+    outputDigest: boardOutputDigest("Just prose"),
+    outputPreview: "Just prose",
+  });
+  expect(parseBoardOutcome("")).toEqual({ kind: "zero-result" });
+  expect(parseBoardOutcome("   \n  ")).toEqual({ kind: "zero-result" });
+  expect(parseBoardOutcome("x".repeat(CARD_OUTPUT_MAX + 1))).toEqual({
+    kind: "malformed",
+  });
+  expect(parseBoardOutcome("bad\x00output")).toMatchObject({
+    kind: "done",
+    output: "badoutput",
+  });
   expect(parseBoardOutcome(`${"a".repeat(900)}\nDONE: Done`)).toMatchObject({
     outputPreview: "a".repeat(280),
   });
@@ -150,6 +170,7 @@ test("owner approves a held board plan, then accepts a worker deliverable when o
         plannerBotId: worker.id,
         workerBotIds: [worker.id],
         autoMatch: true,
+        peerReview: true,
       },
     });
     if (!created) throw new Error("Missing project");
@@ -467,6 +488,7 @@ test("a harness worker executes a Bot Board card strictly via Hub MCP tools and 
       botTeam: {
         workerBotIds: [codexWorker.id, claudeReviewer.id],
         autoMatch: true,
+        peerReview: true,
       },
       limits: { concurrency: 2, maxTurns: 10, maxAttempts: 4 },
       workspace: { kind: "board" },
@@ -671,6 +693,7 @@ test("end-to-end Bot Board project: create todo app, admit under cold swap, stee
         plannerBotId: plannerBot.id,
         workerBotIds: [workerBot.id],
         autoMatch: true,
+        peerReview: true,
       },
     })) as { project: { id: string } };
     const project = Project.parse(created.project);
@@ -811,5 +834,366 @@ test("end-to-end Bot Board project: create todo app, admit under cold swap, stee
     ticks.close();
     await agent.close();
     storage.close();
+  }
+});
+
+test("default Bot Board workflow completes plain-prose deliverables immediately without invoking a peer reviewer", async () => {
+  const storage = memoryStorage();
+  try {
+    const { user } = seedTenant(storage, "no-review-owner", "owner");
+    const logger = captureLogs().logger;
+    const stream = createEventStream({ storage, logger });
+    const providerId = newId("provider");
+    const workerModel: ModelRef = { providerId, model: "worker-model" };
+    const reviewerModel: ModelRef = { providerId, model: "reviewer-model" };
+
+    const worker = storage.bots.create(user.id, {
+      id: newId("bot"),
+      name: "Coder",
+      avatar: "preset:coder",
+      instructions: "Say hi briefly.",
+      projectRole: "worker",
+      model: workerModel,
+      tools: [],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const reviewer = storage.bots.create(user.id, {
+      id: newId("bot"),
+      name: "Reviewer",
+      avatar: "preset:researcher",
+      instructions: "Review.",
+      projectRole: "reviewer",
+      model: reviewerModel,
+      tools: [],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      createdAt: 2,
+      updatedAt: 2,
+    });
+
+    const workerLlm = new mockLlm.MockLlm([
+      mockLlm.reply({ text: "Hi from Coder!" }),
+    ]);
+    let reviewerCalled = 0;
+    const reviewerLlm = {
+      stream: () => {
+        reviewerCalled += 1;
+        throw new Error("Reviewer must not be called when peerReview is off");
+      },
+    } as unknown as InstanceType<typeof mockLlm.MockLlm>;
+
+    const resolveModel = (ref: ModelRef) =>
+      ref.model === reviewerModel.model
+        ? { ...ref, llm: reviewerLlm }
+        : { ...ref, llm: workerLlm };
+
+    const agent = createAgentLoop({
+      storage,
+      stream,
+      logger,
+      hubTools: [],
+      tools: [],
+      router: {
+        call: async () => {
+          throw new Error("Board run reached a device");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: (bot) => (bot.model ? resolveModel(bot.model) : null),
+      authorize: () => {
+        throw new Error("Board run exited CardContext");
+      },
+    });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      logger,
+      isOwner: (id) => id === user.id,
+      resolveModel: (_uid, ref) => resolveModel(ref),
+    });
+
+    const project = projects.repo.createProject(user.id, {
+      id: newId("project"),
+      goal: "Say hi",
+      status: "running",
+      mode: "bots",
+      botTeam: {
+        workerBotIds: [worker.id, reviewer.id],
+        autoMatch: true,
+      },
+      limits: { concurrency: 1, maxTurns: 10, maxAttempts: 4 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+    });
+    const card = projects.repo.insertCard(user.id, {
+      id: newId("card"),
+      projectId: project.id,
+      title: "Coder sound off",
+      description: "Say hi",
+      doneWhen: "Coder greeted",
+      deps: [],
+      tier: "low",
+      tags: [],
+      column: "ready",
+      preferredBotId: worker.id,
+      attempts: 0,
+      createdAt: 1,
+    });
+
+    const runners = createBoardRunners(project, {
+      projects,
+      loop: agent,
+      bots: storage.bots,
+      tools: [],
+      resolveModel,
+    });
+
+    await runners.dispatch(card).done;
+    const submitted = projects.repo.getCard(user.id, card.id);
+    if (!submitted) throw new Error("Missing submitted card");
+    await runners.review(submitted);
+
+    const finished = projects.repo.getCard(user.id, card.id);
+    expect(finished).toMatchObject({
+      column: "complete",
+      authorBotId: worker.id,
+      outputPreview: "Hi from Coder!",
+      boardReview: { doneWhen: "Completed" },
+    });
+    expect(finished?.needsYou).toBeUndefined();
+    expect(reviewerCalled).toBe(0);
+    expect(projects.repo.getProject(user.id, project.id)?.status).toBe(
+      "complete",
+    );
+    await agent.close();
+  } finally {
+    storage.close();
+  }
+});
+
+test("harness board workers with projectWorkspaceDir receive nativeWorkspace and project_message_bot peer interop", async () => {
+  const { mkdtempSync, realpathSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { fakeRuntime } = await import("../runtimes/fake.ts");
+  const { projectWorkspace } = await import("../runtimes/folders.ts");
+  const { runtimeRegistry } = await import("../runtimes/index.ts");
+  const { resolveHarnessProjectBot } = await import("./harness-model.ts");
+
+  const dataDir = mkdtempSync(join(tmpdir(), "boky-board-native-interop-"));
+  const storage = memoryStorage();
+  try {
+    const { user } = seedTenant(storage, "native-interop-owner", "owner");
+    const logger = captureLogs().logger;
+    const stream = createEventStream({ storage, logger });
+
+    const codexWorker = storage.bots.create(user.id, {
+      id: newId("bot"),
+      name: "Coder",
+      avatar: "preset:coder",
+      instructions: "Work naturally.",
+      projectRole: "worker",
+      tools: [],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      safetyPreset: "full_access",
+      sandbox: { mode: "host" },
+      brain: {
+        kind: "harness",
+        runtimeId: "codex",
+        accountId: "default",
+        model: "gpt-5",
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const claudePeer = storage.bots.create(user.id, {
+      id: newId("bot"),
+      name: "SysAdmin",
+      avatar: "preset:default",
+      instructions: "Respond crisply.",
+      projectRole: "worker",
+      tools: [],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      safetyPreset: "balanced",
+      sandbox: { mode: "sandboxed" },
+      brain: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+        model: "claude-sonnet-4",
+      },
+      createdAt: 2,
+      updatedAt: 2,
+    });
+
+    const projectId = newId("project");
+    const wsDir = projectWorkspace(dataDir, projectId);
+    const wsReal = realpathSync(wsDir);
+
+    const codexFake = fakeRuntime(
+      [
+        [
+          {
+            type: "ask",
+            id: "native_write",
+            approval: {
+              tool: "write",
+              args: { file_path: join(wsDir, "notes.txt"), content: "hi" },
+              risk: "write",
+            },
+            output: "wrote notes.txt",
+          },
+          {
+            type: "hub",
+            name: "mcp_hub_project_message_bot",
+            args: {
+              botId: claudePeer.id,
+              message: "Quick sanity check: say hi back?",
+            },
+          },
+          {
+            type: "text",
+            text: "Coder finished and checked in with SysAdmin.",
+          },
+          { type: "done" },
+        ],
+      ],
+      "codex",
+    );
+    const claudeFake = fakeRuntime(
+      [[{ type: "text", text: "Hi from SysAdmin!" }, { type: "done" }]],
+      "claude-code",
+    );
+    const registry = runtimeRegistry([codexFake.adapter, claudeFake.adapter]);
+    const resolveHarnessBot = (bot: typeof codexWorker) =>
+      resolveHarnessProjectBot(bot, {
+        dataDir,
+        registry,
+        isOwner: (id) => id === user.id,
+        isEnabled: () => true,
+        logger,
+      });
+
+    const agent = createAgentLoop({
+      storage,
+      stream,
+      logger,
+      router: {
+        call: async () => {
+          throw new Error("Never touch device");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => null,
+      tools: [],
+      hubTools: [thinkTool],
+      authorize: () => {
+        throw new Error(
+          "Auto/yolo native workspace write must not hit authorize",
+        );
+      },
+      runtimes: {
+        registry,
+        dataDir,
+        folders: () => null,
+      },
+    });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      logger,
+      isOwner: (id) => id === user.id,
+      resolveHarnessBot,
+      leadLoop: () => agent,
+      projectWorkspaceDir: (id) => projectWorkspace(dataDir, id),
+    });
+
+    const project = projects.repo.createProject(user.id, {
+      id: projectId,
+      goal: "Say hi together",
+      status: "running",
+      mode: "bots",
+      botTeam: {
+        workerBotIds: [codexWorker.id, claudePeer.id],
+        autoMatch: true,
+      },
+      limits: { concurrency: 2, maxTurns: 10, maxAttempts: 4 },
+      workspace: { kind: "board" },
+      createdAt: 1,
+    });
+    const card = projects.repo.insertCard(user.id, {
+      id: newId("card"),
+      projectId: project.id,
+      title: "Coder sound off",
+      description: "Check workspace and coordinate with SysAdmin",
+      doneWhen: "Done",
+      deps: [],
+      tier: "low",
+      tags: [],
+      column: "ready",
+      preferredBotId: codexWorker.id,
+      attempts: 0,
+      createdAt: 1,
+    });
+
+    const runners = createBoardRunners(project, {
+      projects,
+      loop: agent,
+      bots: storage.bots,
+      tools: [thinkTool],
+      resolveModel: () => null,
+      resolveHarnessBot,
+      projectWorkspaceDir: (id) => projectWorkspace(dataDir, id),
+      messagePeerBot: projects.messagePeerBot,
+    });
+
+    await runners.dispatch(card).done;
+    const submitted = projects.repo.getCard(user.id, card.id);
+    if (!submitted) throw new Error("Missing submitted card");
+    await runners.review(submitted);
+
+    expect(codexFake.opened[0]?.roots).toEqual([wsDir]);
+    expect(codexFake.opened[0]?.sandbox.writableRoots).toContain(wsReal);
+    expect(codexFake.opened[0]?.approvals?.()).toBe("yolo");
+    expect(codexFake.decisions).toEqual(["allow"]);
+    expect(codexFake.hubResults[0]).toContain("Hi from SysAdmin!");
+
+    const notes = projects.repo.listNotes(user.id, project.id);
+    expect(
+      notes.find(
+        (n) => n.reason === "Bot message" && n.botId === codexWorker.id,
+      )?.text,
+    ).toBe("@SysAdmin: Quick sanity check: say hi back?");
+    expect(
+      notes.find((n) => n.reason === "Bot reply" && n.botId === claudePeer.id)
+        ?.text,
+    ).toBe("Hi from SysAdmin!");
+    expect(projects.repo.getCard(user.id, card.id)?.column).toBe("complete");
+
+    await agent.close();
+  } finally {
+    storage.close();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

@@ -3252,13 +3252,14 @@ export const ClientToHub = {
     z.object({ project: Project }),
   ),
   /**
-   * Owner-initiated Project Lead Bot turn: returns a `runId` immediately so the client
-   * streams progress over ordinary run/trace events without hitting the RPC timeout.
+   * Owner-initiated Project Room turn targeting the Lead (or a specific botId / @mention):
+   * returns a `runId` immediately so the client streams progress over run/trace events.
    */
   "project.leadAct": request(
     z.object({
       projectId: ProjectId,
       instruction: modelTextLine(CARD_ANSWER_MAX),
+      botId: BotId.optional(),
     }),
     z.object({ runId: RunId }),
   ),

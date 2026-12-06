@@ -308,6 +308,7 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
       botTeam: {
         workerBotIds: [fullAccessWorker.id],
         autoMatch: true,
+        peerReview: true,
       },
       limits: { concurrency: 1, maxTurns: 10, maxAttempts: 5 },
       workspace: { kind: "board" },
@@ -654,7 +655,7 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
       await new Promise((r) => setTimeout(r, 10));
     }
 
-    // Lead run was offered ONLY the 8 scoped Lead tools
+    // Lead run was offered ONLY the 9 scoped Lead tools
     const offered = (llm.requests[0]?.tools ?? []).map((t) => t.name).sort();
     expect(offered).toEqual([
       "project_ask_owner",
@@ -662,6 +663,7 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
       "project_board_read",
       "project_comment_card",
       "project_create_card",
+      "project_message_bot",
       "project_park_card",
       "project_split_card",
       "project_update_card",
@@ -1315,6 +1317,295 @@ describe("Bot-Collaborative Kanban security abuse cases", () => {
       expect(cards[0]?.title).toBe("Lead Staged Card");
       expect(cards[0]?.held).toBe(true);
       expect(cards[0]?.column).toBe("blocked");
+
+      await loop.close();
+    } finally {
+      storage.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("HA-01 nativeWorkspace grants project workspace access to owner unshared auto bots, blocks vault/db/rules/.ssh, gates cautious bots, and excludes shared bots", async () => {
+    const { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } =
+      await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { fakeRuntime } = await import(
+      "../../packages/hub/src/runtimes/fake.ts"
+    );
+    const { projectWorkspace } = await import(
+      "../../packages/hub/src/runtimes/folders.ts"
+    );
+    const { runtimeRegistry } = await import(
+      "../../packages/hub/src/runtimes/index.ts"
+    );
+
+    const dataDir = mkdtempSync(join(tmpdir(), "boky-sec-native-ws-"));
+    const storage = memoryStorage();
+    try {
+      const owner = seedTenant(storage, "Owner", "owner").user;
+      const member = seedTenant(storage, "Member", "member").user;
+      const stream = createEventStream({ storage, logger: silentLogger });
+      const projectId = newId("project");
+      const projDir = projectWorkspace(dataDir, projectId);
+      const projReal = realpathSync(projDir);
+      writeFileSync(join(dataDir, "vault.key"), "secret-vault-key");
+      writeFileSync(join(dataDir, "bokybot.db"), "sqlite-db");
+      mkdirSync(join(projDir, "sub"), { recursive: true });
+
+      const autoHarness = storage.bots.create(owner.id, {
+        id: newId("bot"),
+        name: "AutoHarness",
+        avatar: "preset:coder",
+        instructions: "Work inside project workspace.",
+        tools: [],
+        skills: [],
+        allowedDevices: [],
+        visibility: "personal",
+        safetyPreset: "balanced",
+        sandbox: { mode: "sandboxed" },
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "default",
+          model: "gpt-5",
+        },
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const cautiousHarness = storage.bots.create(owner.id, {
+        id: newId("bot"),
+        name: "CautiousHarness",
+        avatar: "preset:coder",
+        instructions: "Ask before editing.",
+        tools: [],
+        skills: [],
+        allowedDevices: [],
+        visibility: "personal",
+        safetyPreset: "cautious",
+        sandbox: { mode: "sandboxed" },
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "default",
+          model: "gpt-5",
+        },
+        createdAt: 2,
+        updatedAt: 2,
+      });
+      const sharedHarness = storage.bots.create(owner.id, {
+        id: newId("bot"),
+        name: "SharedHarness",
+        avatar: "preset:coder",
+        instructions: "Shared bot.",
+        tools: [],
+        skills: [],
+        allowedDevices: [],
+        visibility: "shared",
+        sharedWith: [member.id],
+        safetyPreset: "balanced",
+        sandbox: { mode: "sandboxed" },
+        brain: {
+          kind: "harness",
+          runtimeId: "codex",
+          accountId: "default",
+          model: "gpt-5",
+        },
+        createdAt: 3,
+        updatedAt: 3,
+      });
+
+      const fake = fakeRuntime(
+        [
+          // Turn 1: Auto owner unshared bot
+          [
+            {
+              type: "ask",
+              id: "ok_write",
+              approval: {
+                tool: "write",
+                args: {
+                  file_path: join(projDir, "hello.txt"),
+                  content: "hi",
+                },
+                risk: "write",
+              },
+              output: "wrote",
+            },
+            {
+              type: "ask",
+              id: "deny_vault",
+              approval: {
+                tool: "read",
+                args: { file_path: join(dataDir, "vault.key") },
+                risk: "read",
+              },
+              output: "leaked",
+            },
+            {
+              type: "ask",
+              id: "deny_db",
+              approval: {
+                tool: "write",
+                args: {
+                  file_path: join(dataDir, "bokybot.db"),
+                  content: "corrupt",
+                },
+                risk: "write",
+              },
+              output: "corrupted",
+            },
+            {
+              type: "ask",
+              id: "deny_rules",
+              approval: {
+                tool: "edit",
+                args: {
+                  file_path: "AGENTS.md",
+                  old_string: "a",
+                  new_string: "b",
+                },
+                risk: "write",
+              },
+              output: "rules edited",
+            },
+            {
+              type: "ask",
+              id: "deny_ssh",
+              approval: {
+                tool: "read",
+                args: { file_path: "~/.ssh/id_ed25519" },
+                risk: "read",
+              },
+              output: "ssh key",
+            },
+            { type: "text", text: "Auto finished cleanly." },
+            { type: "done" },
+          ],
+          // Turn 2: Cautious owner unshared bot
+          [
+            {
+              type: "ask",
+              id: "cautious_write",
+              approval: {
+                tool: "write",
+                args: {
+                  file_path: join(projDir, "cautious.txt"),
+                  content: "need permission",
+                },
+                risk: "write",
+              },
+              output: "wrote cautious",
+            },
+            { type: "text", text: "Cautious done." },
+            { type: "done" },
+          ],
+          // Turn 3: Shared bot must NOT receive nativeWorkspace privileges
+          [
+            {
+              type: "ask",
+              id: "shared_write",
+              approval: {
+                tool: "write",
+                args: {
+                  file_path: join(projDir, "shared.txt"),
+                  content: "forbidden",
+                },
+                risk: "write",
+              },
+              output: "forbidden",
+            },
+            { type: "text", text: "Shared done." },
+            { type: "done" },
+          ],
+        ],
+        "codex",
+      );
+
+      let authorizeCalls = 0;
+      const registry = runtimeRegistry([fake.adapter]);
+      const loop = createAgentLoop({
+        storage,
+        stream,
+        logger: silentLogger,
+        router: {
+          call: async () => {
+            throw new Error("Never touch device");
+          },
+        },
+        devices: () => ({
+          handles: [],
+          online: [],
+          prompt: () => "",
+          resolve: () => null,
+        }),
+        provider: () => null,
+        tools: [],
+        authorize: () => {
+          authorizeCalls += 1;
+          return { decision: "deny", reason: "Denied by test" };
+        },
+        runtimes: {
+          registry,
+          dataDir,
+          folders: () => null,
+        },
+      });
+
+      const workspaceSpec = {
+        cwd: projDir,
+        roots: [projDir],
+        workspace: projDir,
+      };
+      const baseRunSpec = {
+        cardId: newId("card"),
+        model: { llm: new MockLlm([]), model: "gpt-5" },
+        tools: [],
+        maxTurns: 4,
+        system: "Work card.",
+        task: "Do task.",
+        title: "Security check",
+        nativeWorkspace: workspaceSpec,
+      };
+
+      // 1. Auto unshared owner bot
+      await loop.runCard(owner.id, {
+        ...baseRunSpec,
+        runId: newId("run"),
+        bot: autoHarness,
+      }).done;
+      expect(fake.decisions).toEqual(["allow", "deny", "deny", "deny", "deny"]);
+      expect(authorizeCalls).toBe(0);
+      expect(fake.opened[0]?.approvals?.()).toBe("auto");
+      expect(fake.opened[0]?.ownerOnly).toBe(true);
+      expect(fake.opened[0]?.roots).toEqual([projDir]);
+      expect(fake.opened[0]?.sandbox.writableRoots).toContain(projReal);
+
+      // 2. Cautious owner bot STILL routes through Hub authorize
+      fake.decisions.length = 0;
+      await loop.runCard(owner.id, {
+        ...baseRunSpec,
+        runId: newId("run"),
+        bot: cautiousHarness,
+      }).done;
+      expect(fake.opened[1]?.approvals?.()).toBe("hub");
+      expect(authorizeCalls).toBe(1);
+      expect(fake.decisions).toEqual(["deny"]);
+
+      // 3. Shared bot loses nativeCardWorkspace -> confined to hub/deny/empty roots
+      fake.decisions.length = 0;
+      authorizeCalls = 0;
+      await loop.runCard(owner.id, {
+        ...baseRunSpec,
+        runId: newId("run"),
+        bot: sharedHarness,
+      }).done;
+      expect(fake.opened[2]?.ownerOnly).toBe(false);
+      expect(fake.opened[2]?.approvals?.()).toBe("hub");
+      expect(fake.opened[2]?.roots).toEqual([]);
+      expect(fake.opened[2]?.sandbox.writableRoots).toEqual([]);
+      expect(fake.decisions).toEqual(["deny"]);
+      expect(authorizeCalls).toBe(0);
 
       await loop.close();
     } finally {

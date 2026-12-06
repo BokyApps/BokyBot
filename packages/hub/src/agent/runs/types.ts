@@ -644,6 +644,15 @@ export interface CardRunSpec {
    */
   workerBot?: Bot;
   /**
+   * Optional workspace directory for native harness execution (HA-01 extended to Project Mode):
+   * grants harness read/write access inside this project workspace while protecting Hub internals.
+   */
+  nativeWorkspace?: {
+    cwd: string;
+    roots: string[];
+    workspace?: string;
+  };
+  /**
    * The card's tier's model, resolved for the owner (P-12). Null when the tier has no
    * model: the run fails with `no_model` rather than talking to the placeholder bot's.
    */

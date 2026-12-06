@@ -1570,12 +1570,17 @@ export class HubClient {
     );
   }
 
-  /** One owner-initiated Project Lead Bot turn; its progress streams as run and trace events. */
+  /** One owner-initiated Project Room turn; streams progress as run and trace events. */
   projectLeadAct(
     projectId: string,
     instruction: string,
+    botId?: string,
   ): Promise<ResultOf<typeof ClientToHub, "project.leadAct">> {
-    return this.#request("project.leadAct", { projectId, instruction });
+    return this.#request("project.leadAct", {
+      projectId,
+      instruction,
+      ...(botId !== undefined ? { botId } : {}),
+    });
   }
 
   /** A Bot Board's deliverables as one structured export. */

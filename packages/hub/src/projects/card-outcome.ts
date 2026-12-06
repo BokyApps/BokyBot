@@ -155,17 +155,16 @@ export function parseBoardOutcome(finalText?: string) {
   if (marker) lines.pop();
   const output = lines.join("\n").trim();
   if (!output) return { kind: "zero-result" } as const;
-  if (
-    !marker ||
-    output.length > CARD_OUTPUT_MAX ||
-    !CardOutput.safeParse(output).success
-  )
+  if (output.length > CARD_OUTPUT_MAX || !CardOutput.safeParse(output).success)
     return { kind: "malformed" } as const;
+  const cleaned = cleanOutcomeText(output);
   return {
     kind: "done",
-    summary: cleanOutcomeText(marker[1] ?? "").slice(0, OUTCOME_TEXT_MAX),
+    summary: marker
+      ? cleanOutcomeText(marker[1] ?? "").slice(0, OUTCOME_TEXT_MAX)
+      : cleaned.slice(0, 200),
     output,
     outputDigest: boardOutputDigest(output),
-    outputPreview: cleanOutcomeText(output).slice(0, 280),
+    outputPreview: cleaned.slice(0, 280),
   } as const;
 }

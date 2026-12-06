@@ -196,20 +196,32 @@ function rank(options: MatchOptions, author?: ModelRef | BotBrainIdentity) {
     return [candidate];
   });
   const task = words(`${card.title} ${card.description}`);
+  const isBusy = (bot: Bot) =>
+    board.some(
+      (other) =>
+        other.id !== card.id &&
+        (options.activeCards?.has(other.id) ??
+          other.column === "in_progress") &&
+        other.assigneeBotId === bot.id &&
+        other.runId,
+    );
   const eligible = candidates.filter(
-    ({ bot, ref }) =>
-      (!ref || !limits?.isLimited(ref)) &&
-      !board.some(
-        (other) =>
-          other.id !== card.id &&
-          (options.activeCards?.has(other.id) ??
-            other.column === "in_progress") &&
-          other.assigneeBotId === bot.id &&
-          other.runId,
-      ),
+    ({ bot, ref }) => (!ref || !limits?.isLimited(ref)) && !isBusy(bot),
   );
+  const preferredBusy =
+    !authorIdentity &&
+    !pin &&
+    card.attempts === 0 &&
+    card.preferredBotId !== undefined &&
+    candidates.some(
+      ({ bot, ref }) =>
+        bot.id === card.preferredBotId &&
+        (!ref || !limits?.isLimited(ref)) &&
+        isBusy(bot),
+    );
   return {
     configured: candidates.length > 0,
+    preferredBusy,
     eligible: eligible
       .map((candidate) => {
         const { bot } = candidate;
@@ -220,7 +232,7 @@ function rank(options: MatchOptions, author?: ModelRef | BotBrainIdentity) {
           bot.projectRole === (authorIdentity ? "reviewer" : "worker") ? 8 : 0;
         const preferred =
           card.preferredBotId === bot.id || card.assigneeBotId === bot.id
-            ? 6
+            ? 24
             : 0;
         const keywords = [...words(bot.description ?? "")].filter((word) =>
           task.has(word),
@@ -250,7 +262,13 @@ function rank(options: MatchOptions, author?: ModelRef | BotBrainIdentity) {
 }
 
 export function matchBot(options: MatchOptions) {
-  const { configured, eligible } = rank(options);
+  const { configured, preferredBusy, eligible } = rank(options);
+  if (preferredBusy) {
+    return {
+      kind: "cooldown",
+      reason: "Preferred worker bot is busy on another card",
+    } as const;
+  }
   const best = eligible[0];
   if (best) return { kind: "matched", ...best } as const;
   return configured

@@ -1653,4 +1653,206 @@ describe("the Live Room", () => {
     );
     expect(view.container.textContent).toContain("Bot Board");
   });
+
+  test("Compact Room chatter hides watchdog and Worker matched noise until Detailed is toggled", async () => {
+    const watchdogNote: CardNote = {
+      id: "nte_watch00001" as CardNote["id"],
+      projectId: roomProject.id,
+      userId: f.cardNote.userId,
+      author: "orchestrator",
+      text: "watchdog: idle",
+      reason: "scheduler tick",
+      createdAt: 4100,
+    };
+    const matchedNote: CardNote = {
+      id: "nte_match00001" as CardNote["id"],
+      projectId: roomProject.id,
+      userId: f.cardNote.userId,
+      author: "orchestrator",
+      botId: writer.id,
+      text: "Worker matched",
+      reason: "research specialty",
+      createdAt: 4200,
+    };
+    const botReplyNote: CardNote = {
+      id: "nte_reply00001" as CardNote["id"],
+      projectId: roomProject.id,
+      userId: f.cardNote.userId,
+      author: "lead",
+      botId: lead.id,
+      text: "Hello from Leda!",
+      reason: "Bot reply",
+      createdAt: 4300,
+    };
+    const view = rtl.render(
+      room({ notes: [watchdogNote, matchedNote, botReplyNote] }),
+    );
+    const q = rtl.within(view.container);
+    const feed = q.getByRole("region", { name: "Room chatter" });
+    expect(feed.textContent).toContain("Hello from Leda!");
+    expect(feed.textContent).not.toContain("watchdog: idle");
+    expect(feed.textContent).not.toContain("Worker matched");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Detailed" }));
+    });
+    expect(feed.textContent).toContain("watchdog: idle");
+    expect(feed.textContent).toContain("Worker matched");
+  });
+
+  test("ParticipantTile renders the bot name on its own element separate from the role/brain row", () => {
+    const view = rtl.render(room());
+    const l = tile(view.container, lead.id);
+    const nameEl = rtl.within(l).getByText("Leda");
+    expect(nameEl.textContent).toBe("Leda");
+    expect(nameEl.nextElementSibling?.textContent).toContain("Lead");
+    expect(nameEl.nextElementSibling?.textContent).toContain("Claude Code");
+  });
+
+  test("RoomComposer target selector and Spotlight Message button route directly to a chosen bot and light its tile", async () => {
+    const calls: unknown[] = [];
+    const targetedRunId = "run_writer_direct";
+    const client = {
+      projectSetBotTeam: async () => ({ project: roomProject }),
+      projectReplan: async () => ({ project: roomProject }),
+      projectLeadAct: async (
+        id: string,
+        instruction: string,
+        botId?: string,
+      ) => {
+        calls.push({ id, instruction, botId });
+        return { runId: targetedRunId };
+      },
+      projectExportBoard: async () => ({ export: {} }),
+    } as unknown as Parameters<typeof BotCallRoom>[0]["client"];
+
+    const view = rtl.render(
+      room({
+        client,
+        runOf: runOfStatus({ [targetedRunId]: "running" }),
+        traceOf: () => [],
+      }),
+    );
+    const q = rtl.within(view.container);
+
+    // Open Spotlight on Writer and click Message -> targets Writer cleanly
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Spotlight Writer" }));
+    });
+    const spot = rtl.within(
+      q.getByRole("region", { name: "Spotlight: Writer" }),
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(spot.getByRole("button", { name: "Message" }));
+    });
+    const select = q.getByLabelText("Message target") as HTMLSelectElement;
+    expect(select.value).toBe(writer.id);
+    const input = q.getByLabelText("Talk to the room") as HTMLInputElement;
+    expect(input.placeholder).toBe(`Message ${writer.name}…`);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(input, { target: { value: "Sound off please" } });
+    });
+    expect(tile(view.container, writer.id).getAttribute("data-state")).toBe(
+      "listening",
+    );
+    expect(tile(view.container, lead.id).getAttribute("data-state")).toBe(
+      "idle",
+    );
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Ask" }));
+    });
+    expect(calls).toEqual([
+      {
+        id: roomProject.id,
+        instruction: "Sound off please",
+        botId: writer.id,
+      },
+    ]);
+    expect(tile(view.container, writer.id).getAttribute("data-state")).toBe(
+      "thinking",
+    );
+    expect(tile(view.container, writer.id).className).toContain(
+      "bot-tile-live",
+    );
+    expect(tile(view.container, lead.id).getAttribute("data-state")).toBe(
+      "idle",
+    );
+    expect(view.container.textContent).toContain(`${writer.name} is replying…`);
+  });
+
+  test("CreateProjectDialog and ProjectBotTeamPanel toggle peerReview opt-in", async () => {
+    const sentCreate: unknown[] = [];
+    const createClient = {
+      projectCreate: async (p: unknown) => {
+        sentCreate.push(p);
+        return { project: roomProject };
+      },
+    } as unknown as Parameters<typeof CreateProjectDialog>[0]["client"];
+
+    const dialog = rtl.render(
+      <CreateProjectDialog
+        client={createClient}
+        bots={[planner, writer]}
+        onCreated={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    const dq = rtl.within(dialog.container);
+    const peerToggle = dq.getByLabelText(
+      "Require peer review before cards complete",
+    ) as HTMLInputElement;
+    expect(peerToggle.checked).toBe(false);
+    await rtl.act(async () => {
+      rtl.fireEvent.change(dq.getByLabelText("Goal"), {
+        target: { value: "Say hi" },
+      });
+      rtl.fireEvent.click(peerToggle);
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(dq.getByRole("button", { name: "Start project" }));
+    });
+    expect(sentCreate).toMatchObject([
+      {
+        botTeam: { peerReview: true },
+      },
+    ]);
+
+    rtl.cleanup();
+    const sentTeam: unknown[] = [];
+    const panelClient = {
+      projectSetBotTeam: async (_id: string, team: unknown) => {
+        sentTeam.push(team);
+        return { project: roomProject };
+      },
+      projectReplan: async () => ({ project: roomProject }),
+      projectLeadAct: async () => ({ runId: leadRunId }),
+      projectExportBoard: async () => ({ export: {} }),
+    } as unknown as Parameters<typeof ProjectBotTeamPanel>[0]["client"];
+    const panel = rtl.render(
+      <ProjectBotTeamPanel
+        client={panelClient}
+        project={roomProject}
+        bots={roomBots}
+      />,
+    );
+    const pq = rtl.within(panel.container);
+    expect(panel.container.textContent).toContain("Peer review");
+    expect(panel.container.textContent).toContain("Off");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(pq.getByRole("button", { name: "Edit team" }));
+    });
+    const panelToggle = pq.getByLabelText(
+      "Require peer review before cards complete",
+    ) as HTMLInputElement;
+    expect(panelToggle.checked).toBe(false);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(panelToggle);
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(pq.getByRole("button", { name: "Save team" }));
+    });
+    expect(sentTeam[0]).toMatchObject({ peerReview: true });
+  });
 });

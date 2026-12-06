@@ -84,6 +84,26 @@ function cardRuntimeInstructions(
   return lines.join("\n");
 }
 
+function nativeCardRuntimeInstructions(
+  system: string,
+  workspaceDir: string,
+  rulesDir: string,
+  tools: readonly HubToolEntry[],
+): string {
+  const lines = [
+    system.trim(),
+    "",
+    `Project workspace folder: ${JSON.stringify(workspaceDir)}`,
+    `You start in ${JSON.stringify(rulesDir)} (read-only instructions). When a task calls for code, files, or shell commands, work inside ${JSON.stringify(workspaceDir)} with your native tools; otherwise answer directly.`,
+  ];
+  if (tools.length > 0) {
+    lines.push(
+      `Project coordination tools via Hub MCP (\`tool_call\` / \`tool_describe\`): ${tools.map((t) => `${t.name} (${cleanUntrusted(t.summary)})`).join("; ")}.`,
+    );
+  }
+  return lines.filter(Boolean).join("\n");
+}
+
 export interface HarnessBridgeParams {
   userId: UserId;
   bot: Bot;
@@ -404,6 +424,21 @@ export async function executeRuntime(
   // Card runs get an isolated per-run folder (`card-<runId>`) that is removed on exit.
   let rulesDir = "";
   let hostAccess = false;
+  const ownerUnshared =
+    bot.userId === userId &&
+    storage.users.get(userId)?.role === "owner" &&
+    (options.sharing?.() === false ||
+      (bot.visibility !== "shared" && !bot.sharedWith?.length));
+  const nativeCardWorkspace =
+    card?.spec.nativeWorkspace && ownerUnshared
+      ? card.spec.nativeWorkspace
+      : null;
+  const effectiveFolders: typeof folders = nativeCardWorkspace
+    ? {
+        ...nativeCardWorkspace,
+        workspace: nativeCardWorkspace.workspace ?? nativeCardWorkspace.cwd,
+      }
+    : folders;
   const rulesScope = card ? `card-${runId}`.slice(0, 64) : userId;
   try {
     rulesDir = rulesFolderPath(runtimeOptions.dataDir, bot.id, rulesScope);
@@ -411,7 +446,14 @@ export async function executeRuntime(
     signal.throwIfAborted();
     const instructions = scrub(
       card
-        ? cardRuntimeInstructions(card.spec.system, mcp.catalog())
+        ? nativeCardWorkspace
+          ? nativeCardRuntimeInstructions(
+              card.spec.system,
+              nativeCardWorkspace.cwd,
+              rulesDir,
+              mcp.catalog(),
+            )
+          : cardRuntimeInstructions(card.spec.system, mcp.catalog())
         : buildRuntimeInstructions({
             bot,
             runtime: runtimeId,
@@ -440,14 +482,14 @@ export async function executeRuntime(
     // and the Hub node's own `maxSandboxMode` allows `host` (SB-04; Sol, #571). Both the
     // run's snapshot and the bot as stored now must say so, so a delegation's narrowing or
     // the owner's change mid-conversation is never widened back.
-    // No Hub device named: no host access (fail closed). Card runs are always sandboxed.
+    // Confined card runs without `nativeWorkspace` stay strictly sandboxed.
     const hubDeviceId = card ? undefined : folders?.deviceId;
     const hubDevice = hubDeviceId
       ? storage.devices.getAccessible(userId, hubDeviceId)
       : null;
     const hubOwner =
       storage.users.get(userId)?.role === "owner" &&
-      (hubDeviceId ? hubDevice?.userId === userId : folders !== null)
+      (hubDeviceId ? hubDevice?.userId === userId : effectiveFolders !== null)
         ? userId
         : null;
     const ceiling = hubDeviceId
@@ -457,7 +499,11 @@ export async function executeRuntime(
       resolveSandboxMode({ bot: b, userId, deviceOwnerId: hubOwner, ceiling })
         .mode === "host";
     const stored = storage.bots.getVisible(userId, bot.id);
-    hostAccess = !card && onHost(bot) && stored !== null && onHost(stored);
+    hostAccess =
+      (!card || nativeCardWorkspace !== null) &&
+      onHost(bot) &&
+      stored !== null &&
+      onHost(stored);
     // HA-01 (Sarel 2026-12-04): a harness brain's own approvals decide its native calls,
     // not another Hub layer on top. Only the Cautious preset (the bot's own or a delegating
     // parent's ceiling) brings the Hub's approvals back, and so do a mail run (BE-01: mail
@@ -486,12 +532,12 @@ export async function executeRuntime(
       conversationId,
       ...(resumeId ? { resumeId } : {}),
       cwd: rulesDir,
-      roots: card ? [] : (folders?.roots ?? []),
+      roots: effectiveFolders ? effectiveFolders.roots : [],
       sandbox: await runtimeSandbox({
-        roots: card ? [] : (folders?.roots ?? []),
+        roots: effectiveFolders ? effectiveFolders.roots : [],
         dataDir: runtimeOptions.dataDir,
-        ...(!card && folders?.workspace
-          ? { workspace: folders.workspace }
+        ...(effectiveFolders?.workspace
+          ? { workspace: effectiveFolders.workspace }
           : {}),
         rules: rulesDir,
       }),
@@ -504,12 +550,8 @@ export async function executeRuntime(
       // OB-99: from the run's provenance, which only the loop sets.
       personTyped: state.provenance.personTyped === true,
       servedProxy: state.provenance.servedProxy === true,
-      approvals: card ? () => "hub" : approvalsNow,
-      ownerOnly:
-        bot.userId === userId &&
-        storage.users.get(userId)?.role === "owner" &&
-        (options.sharing?.() === false ||
-          (bot.visibility !== "shared" && !bot.sharedWith?.length)),
+      approvals: card && !nativeCardWorkspace ? () => "hub" : approvalsNow,
+      ownerOnly: ownerUnshared,
       approve: (req) =>
         oneAtATime(async () => {
           if (signal.aborted || sessionEnded) return "deny";
@@ -551,10 +593,15 @@ export async function executeRuntime(
           let approvalId: ApprovalId | undefined;
           let mode: HarnessApprovals = "hub";
           try {
-            if (!argsHash || card || !folders) return "deny";
+            if (
+              !argsHash ||
+              !effectiveFolders ||
+              (card && !nativeCardWorkspace)
+            )
+              return "deny";
             mode = approvalsNow();
             const scope = await runtimeApprovalPolicy(req, {
-              ...folders,
+              ...effectiveFolders,
               cwd: rulesDir,
               rules: rulesDir,
               dataDir: runtimeOptions.dataDir,
@@ -583,7 +630,7 @@ export async function executeRuntime(
               },
               args: req.args,
               // DF-35: the folders' device, so its own policy decides native calls (INV-12).
-              deviceId: folders.deviceId,
+              deviceId: nativeCardWorkspace ? undefined : folders?.deviceId,
               risk: scope.risk,
               tainted: state.tainted,
               unattended: ctx.unattended,
@@ -745,9 +792,9 @@ export async function executeRuntime(
         const { ownFiles } = await runtimeApprovalPolicy(
           { tool: event.tool, risk: event.risk, args: event.args },
           {
-            roots: card ? [] : (folders?.roots ?? []),
-            ...(!card && folders?.workspace
-              ? { workspace: folders.workspace }
+            roots: effectiveFolders ? effectiveFolders.roots : [],
+            ...(effectiveFolders?.workspace
+              ? { workspace: effectiveFolders.workspace }
               : {}),
             cwd: rulesDir,
             rules: rulesDir,

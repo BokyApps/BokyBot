@@ -1512,4 +1512,248 @@ describe("harness bots in project teams and Lead actions", () => {
     await agent.close();
     storage.close();
   });
+
+  test("project.leadAct routes by explicit botId or @BotName mention and supports depth-1 project_message_bot interop", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "hub-project-room-interop-"));
+    dir = dataDir;
+    const { createAgentLoop } = await import("../agent/loop.ts");
+    const storage = memoryStorage();
+    const owner = seedTenant(storage, "interop-owner", "owner").user;
+    const otherUser = seedTenant(storage, "interop-other", "owner").user;
+    const stream = createEventStream({ storage, logger: captureLogs().logger });
+
+    const providerId = newId("provider");
+    const leadRef: import("@bokybot/protocol").ModelRef = {
+      providerId,
+      model: "lead-model",
+    };
+    const workerRef: import("@bokybot/protocol").ModelRef = {
+      providerId,
+      model: "worker-model",
+    };
+    const peerRef: import("@bokybot/protocol").ModelRef = {
+      providerId,
+      model: "peer-model",
+    };
+
+    const leadBot = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "Boss",
+      avatar: "preset:boss",
+      projectRole: "lead",
+      instructions: "Coordinate cleanly.",
+      model: leadRef,
+      tools: [],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const sysAdminBot = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "SysAdmin",
+      avatar: "preset:default",
+      projectRole: "worker",
+      instructions: "Handle ops directly.",
+      model: workerRef,
+      tools: [],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const coderBot = storage.bots.create(owner.id, {
+      id: newId("bot"),
+      name: "Coder",
+      avatar: "preset:coder",
+      projectRole: "worker",
+      instructions: "Write clean TypeScript.",
+      model: peerRef,
+      tools: [],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      createdAt: 3,
+      updatedAt: 3,
+    });
+    const foreignBot = storage.bots.create(otherUser.id, {
+      id: newId("bot"),
+      name: "Foreign",
+      avatar: "preset:default",
+      instructions: "Foreign bot.",
+      model: peerRef,
+      tools: [],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      createdAt: 4,
+      updatedAt: 4,
+    });
+
+    const leadLlm = new mockLlm.MockLlm([
+      mockLlm.reply({ text: "Boss here." }),
+    ]);
+    const sysAdminLlm = new mockLlm.MockLlm([
+      mockLlm.reply({
+        toolCalls: [
+          {
+            name: "project_message_bot",
+            args: { botId: sysAdminBot.id, message: "talk to self" },
+          },
+          {
+            name: "project_message_bot",
+            args: { botId: foreignBot.id, message: "cross tenant" },
+          },
+          {
+            name: "project_message_bot",
+            args: { botId: coderBot.id, message: "Can you say hi too?" },
+          },
+        ],
+      }),
+      mockLlm.reply({ text: "SysAdmin here — checked in with Coder!" }),
+      mockLlm.reply({ text: "SysAdmin via @mention reporting in." }),
+    ]);
+    const seenCoderTools: string[][] = [];
+    const coderLlm = {
+      stream: (req: Parameters<typeof leadLlm.stream>[0]) => {
+        seenCoderTools.push((req.tools ?? []).map((t) => t.name));
+        return new mockLlm.MockLlm([
+          mockLlm.reply({ text: "Coder says hi!" }),
+        ]).stream(req);
+      },
+    } as unknown as typeof leadLlm;
+
+    const resolveModel = (ref: import("@bokybot/protocol").ModelRef) => {
+      if (ref.model === "lead-model") return { ...ref, llm: leadLlm };
+      if (ref.model === "worker-model") return { ...ref, llm: sysAdminLlm };
+      return { ...ref, llm: coderLlm };
+    };
+
+    const agent = createAgentLoop({
+      storage,
+      stream,
+      logger: captureLogs().logger,
+      router: {
+        call: async () => {
+          throw new Error("No device calls");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: (bot) => (bot.model ? resolveModel(bot.model) : null),
+      tools: [],
+      authorize: () => {
+        throw new Error("No loop authorize calls");
+      },
+    });
+
+    const projects = createProjects({
+      storage,
+      stream,
+      isOwner: (u) => u === owner.id,
+      resolveModel: (_u, ref) => resolveModel(ref),
+      resolveOwnerBot: (bot) => (bot.model ? resolveModel(bot.model) : null),
+      leadLoop: () => agent,
+      logger: captureLogs().logger,
+    });
+
+    const project = projects.create(owner.id, {
+      goal: "Sound off",
+      mode: "bots",
+      botTeam: {
+        leadBotId: leadBot.id,
+        workerBotIds: [sysAdminBot.id, coderBot.id],
+        autoMatch: true,
+      },
+      limits: LIMITS,
+      workspace: { kind: "board" },
+    });
+
+    const method = projects.handler.client.methods?.["project.leadAct"] as (
+      c: ClientConnection,
+      p: unknown,
+    ) => Promise<{ runId: string }>;
+    const ownerConn = {
+      identity: { userId: owner.id },
+    } as unknown as ClientConnection;
+
+    // 1. Explicit botId routes to SysAdmin and allows depth-1 project_message_bot to Coder
+    await method(ownerConn, {
+      projectId: project.id,
+      botId: sysAdminBot.id,
+      instruction: "Please check in",
+    });
+
+    for (
+      let i = 0;
+      i < 80 &&
+      !projects.repo
+        .listNotes(owner.id, project.id)
+        .some(
+          (n) =>
+            n.botId === sysAdminBot.id &&
+            n.text.includes("checked in with Coder"),
+        );
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const notes = projects.repo.listNotes(owner.id, project.id);
+    expect(
+      notes.find(
+        (n) => n.reason === "Bot message" && n.botId === sysAdminBot.id,
+      )?.text,
+    ).toBe("@Coder: Can you say hi too?");
+    expect(
+      notes.find((n) => n.reason === "Bot reply" && n.botId === coderBot.id)
+        ?.text,
+    ).toBe("Coder says hi!");
+    expect(
+      notes.find((n) => n.reason === "Bot reply" && n.botId === sysAdminBot.id)
+        ?.text,
+    ).toBe("SysAdmin here — checked in with Coder!");
+
+    // Self-message and cross-user target tool calls must fail cleanly without hitting other user's bot
+    const toolMsgs = sysAdminLlm.requests[1]?.messages
+      .filter((m) => m.role === "tool")
+      .map((m) => m.content);
+    expect(toolMsgs?.[0]).toContain("Choose another bot");
+    expect(toolMsgs?.[1]).toContain("Target bot is unavailable");
+    expect(toolMsgs?.[2]).toContain("Coder says hi!");
+
+    // Depth-1 cap: Coder's peer run must NOT receive project_message_bot
+    expect(seenCoderTools[0]).not.toContain("project_message_bot");
+    expect(seenCoderTools[0]).toContain("project_board_read");
+
+    // 2. @BotName mention prefix routes to SysAdmin even without explicit botId
+    await method(ownerConn, {
+      projectId: project.id,
+      instruction: "@SysAdmin sound off again",
+    });
+    for (
+      let i = 0;
+      i < 80 &&
+      !projects.repo
+        .listNotes(owner.id, project.id)
+        .some((n) => n.text === "SysAdmin via @mention reporting in.");
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(
+      projects.repo
+        .listNotes(owner.id, project.id)
+        .find((n) => n.text === "SysAdmin via @mention reporting in."),
+    ).toMatchObject({ botId: sysAdminBot.id, reason: "Bot reply" });
+
+    await agent.close();
+    storage.close();
+  });
 });

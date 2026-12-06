@@ -13,6 +13,43 @@ import { z } from "zod";
 import type { AgentLoop, CardRunSpec, CardRunStarted } from "../agent/loop.ts";
 import { type HubTool, toolError } from "../tools/types.ts";
 
+export function projectMessageBotTool(scope: {
+  userId: UserId;
+  messageBot: (botId: BotId, message: string) => Promise<string>;
+}): HubTool {
+  const params = z.object({
+    botId: BotId,
+    message: modelTextLine(2000),
+  });
+  return {
+    def: defineTool({
+      name: "project_message_bot",
+      description:
+        "Send a direct question or handoff message to another bot in this project room and wait for its reply",
+      params,
+      targetable: false,
+      risk: "write",
+    }),
+    source: "model",
+    async run(args, ctx) {
+      if (ctx.userId !== scope.userId || ctx.signal.aborted)
+        return toolError("forbidden", "Bot messaging is outside project scope");
+      try {
+        const parsed = params.parse(args);
+        const output = await scope.messageBot(parsed.botId, parsed.message);
+        return { status: "ok", output, truncated: false };
+      } catch (err) {
+        return toolError(
+          "conflict",
+          err instanceof Error && err.message.startsWith("bot_msg:")
+            ? err.message.slice("bot_msg:".length)
+            : "The requested bot message could not be delivered",
+        );
+      }
+    },
+  };
+}
+
 export function leadTools(scope: {
   userId: UserId;
   read(): Card[];
@@ -29,6 +66,7 @@ export function leadTools(scope: {
     },
   ): Card;
   park(cardId: CardId, column: "blocked" | "ready"): Card;
+  messageBot?: (botId: BotId, message: string) => Promise<string>;
 }): HubTool[] {
   function tool<S extends z.ZodObject>(
     name: string,
@@ -118,6 +156,14 @@ export function leadTools(scope: {
       z.object({ cardId: CardId, question: modelTextLine(1000) }),
       ({ cardId, question }) => scope.ask(cardId, question),
     ),
+    ...(scope.messageBot
+      ? [
+          projectMessageBotTool({
+            userId: scope.userId,
+            messageBot: scope.messageBot,
+          }),
+        ]
+      : []),
   ];
 }
 

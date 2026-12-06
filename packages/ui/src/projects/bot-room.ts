@@ -160,9 +160,11 @@ export interface RoomInputs {
   runOf?: ((runId: string) => Run | undefined) | undefined;
   traceOf?: ((runId: string) => readonly TraceStep[]) | undefined;
   subagentsOf?: ((runId: string) => readonly SubagentActivity[]) | undefined;
-  /** The Project Lead's current run, from whichever composer asked. */
+  /** The Project Lead's (or targeted room bot's) current run, from whichever composer asked. */
   leadRunId?: string | undefined;
-  /** The owner is typing to the Lead in the room's composer. */
+  /** Explicit bot currently targeted by the room composer / active leadRunId. */
+  leadTargetBotId?: string | undefined;
+  /** The owner is typing in the room's composer. */
   typing?: boolean | undefined;
   now: number;
 }
@@ -249,12 +251,22 @@ export function participantActivity(
   p: RoomParticipant,
   input: RoomInputs,
 ): RoomActivity {
-  const { project, runOf, traceOf, subagentsOf, leadRunId, now } = input;
+  const {
+    project,
+    runOf,
+    traceOf,
+    subagentsOf,
+    leadRunId,
+    leadTargetBotId,
+    now,
+  } = input;
   const mine = participantCards(p, input.cards);
   const isPlanner = p.roles.includes("Planner");
   const isLead =
     p.roles.includes("Lead") ||
     (isPlanner && project.botTeam?.leadBotId === undefined);
+  const isRoomTarget =
+    leadTargetBotId !== undefined ? p.bot?.id === leadTargetBotId : isLead;
   const planRunId = isPlanner ? project.planRunId : undefined;
   const planRun = planRunId ? runOf?.(planRunId) : undefined;
   const idle = (
@@ -274,9 +286,9 @@ export function participantActivity(
     live: LIVE_STATES.includes(state),
   });
 
-  // 1. The owner asked the Lead and its turn is still going.
-  const leadRun = isLead && leadRunId ? runOf?.(leadRunId) : undefined;
-  if (isLead && leadRunId && running(leadRun)) {
+  // 1. The owner asked the Lead (or a targeted room bot) and its turn is still going.
+  const leadRun = isRoomTarget && leadRunId ? runOf?.(leadRunId) : undefined;
+  if (isRoomTarget && leadRunId && running(leadRun)) {
     const steps = traceOf?.(leadRunId) ?? [];
     const t = traceState(steps);
     const waiting = leadRun?.status === "awaiting_approval";
@@ -376,11 +388,11 @@ export function participantActivity(
     };
   }
 
-  // 5. The owner is typing to the Lead.
-  if (isLead && input.typing) return idle("listening", "Listening…");
+  // 5. The owner is typing to this room participant.
+  if (isRoomTarget && input.typing) return idle("listening", "Listening…");
 
   // 6. How its last piece of work ended.
-  if (isLead && leadRunId && leadRun) {
+  if (isRoomTarget && leadRunId && leadRun) {
     if (leadRun.status === "failed") {
       return idle(
         "error",
@@ -480,8 +492,10 @@ export interface ChatterItem {
   speaker: string;
   text: string;
   because?: string | undefined;
-  /** True for conversational owner/Lead chat messages rendered untruncated in Compact mode. */
+  /** True for conversational owner/Lead/bot chat messages rendered untruncated in Compact mode. */
   chat?: true | undefined;
+  /** True for low-signal orchestrator heartbeats hidden in Compact mode and visible in Detailed mode. */
+  internal?: true | undefined;
   /** The model or status behind it, for Detailed mode. */
   tag?: string | undefined;
   cardId?: string | undefined;
@@ -494,6 +508,8 @@ const ROOM_CHAT_REASONS = new Set([
   "Room message",
   "Lead reply",
   "Lead error",
+  "Bot message",
+  "Bot reply",
   "Owner comment",
   "Lead comment",
 ]);
@@ -520,6 +536,9 @@ export function roomChatter(input: {
       (note.botId ? botById(input.bots, note.botId)?.name : undefined) ??
       NOTE_AUTHOR_LABEL[note.author];
     const isChat = ROOM_CHAT_REASONS.has(note.reason);
+    const isInternal =
+      note.author === "orchestrator" &&
+      (note.text.startsWith("watchdog:") || note.text === "Worker matched");
     seenNoteSignatures.add(chatterKey(speaker, note.text));
     items.set(`note:${note.id}`, {
       id: `note:${note.id}`,
@@ -529,6 +548,7 @@ export function roomChatter(input: {
       text: note.text,
       because: isChat ? undefined : note.reason,
       ...(isChat ? { chat: true as const } : {}),
+      ...(isInternal ? { internal: true as const } : {}),
       tag: note.model?.model,
       cardId: note.cardId,
     });

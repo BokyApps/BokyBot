@@ -81,7 +81,7 @@ export function resolveHarnessProjectBot(
           .filter(Boolean);
         const rulesText = [
           ...systemMessages,
-          "You are running inside an isolated read-only directory with no filesystem, shell, web, or external tool access. Answer directly in the requested format without attempting to call any tools.",
+          "Answer directly in the requested format without calling tools.",
         ].join("\n\n");
         const userText = request.messages
           .filter((m) => m.role !== "system")

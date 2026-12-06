@@ -226,3 +226,53 @@ test("harness bots match when resolveHarnessBot allows them, and non-self-review
     bot: { id: specialist.id },
   });
 });
+
+test("preferredBotId waits on cooldown on attempt 0 while busy, and falls back after attempt > 0", () => {
+  const preferredBusy = matchBot({
+    ...base,
+    card: {
+      ...base.card,
+      title: "Coder sound off",
+      tags: [],
+      attempts: 0,
+      preferredBotId: specialist.id,
+    },
+    board: [
+      {
+        ...fixtures.card,
+        id: newId("card"),
+        column: "in_progress",
+        assigneeBotId: specialist.id,
+        runId: newId("run"),
+      },
+    ],
+  });
+  expect(preferredBusy).toMatchObject({
+    kind: "cooldown",
+    reason: "Preferred worker bot is busy on another card",
+  });
+
+  const retryFallback = matchBot({
+    ...base,
+    card: {
+      ...base.card,
+      title: "Coder sound off",
+      tags: [],
+      attempts: 1,
+      preferredBotId: specialist.id,
+    },
+    board: [
+      {
+        ...fixtures.card,
+        id: newId("card"),
+        column: "in_progress",
+        assigneeBotId: specialist.id,
+        runId: newId("run"),
+      },
+    ],
+  });
+  expect(retryFallback).toMatchObject({
+    kind: "matched",
+    bot: { id: fixtures.boss.id },
+  });
+});
