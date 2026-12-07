@@ -447,11 +447,14 @@ export function commandcodeRuntime(
     if (!install.path) return null;
     await mkdir(home(accountId), { recursive: true, mode: 0o700 });
     const out = await runCli([install.path, "status"], env(accountId), 20_000);
-    const name =
-      out?.code === 0
-        ? /Authenticated as ([A-Za-z0-9_.@-]{1,64})/.exec(out.stdout)?.[1]
-        : undefined;
-    return { name };
+    const signedIn =
+      out?.code === 0 &&
+      !/Not authenticated|not logged in/i.test(out.stdout) &&
+      /\bAuthenticated\b/.test(out.stdout);
+    const name = signedIn
+      ? /Authenticated as ([A-Za-z0-9_.@-]{1,64})/.exec(out.stdout)?.[1]
+      : undefined;
+    return { signedIn, name };
   }
 
   async function openSession(spec: SessionSpec): Promise<RuntimeSession> {
@@ -819,8 +822,11 @@ export function commandcodeRuntime(
     async authStatus() {
       const found = await account().catch(() => null);
       if (!found) return { status: "unknown" };
-      return found.name
-        ? { status: "signed-in", account: found.name }
+      return found.signedIn
+        ? {
+            status: "signed-in",
+            ...(found.name ? { account: found.name } : {}),
+          }
         : { status: "signed-out" };
     },
     async *signIn() {

@@ -449,6 +449,124 @@ esac
   });
 });
 
+test("Command Code suppresses 127.0.0.1 callback URLs, surfaces invalid-key errors without raw CLI output, clears input on retry, and rejects blank/control keys", async () => {
+  const { root, bin, login, events, until, scan } = await setup();
+  await mkdir(join(root, "data/runtimes/commandcode/home/.commandcode"), {
+    recursive: true,
+  });
+  await writeFile(
+    join(bin, "commandcode"),
+    `#!${process.execPath}
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const home = process.env.HOME;
+const dir = join(home, ".commandcode");
+const state = join(dir, "auth.json");
+const cmd = process.argv[2];
+
+if (cmd === "--version") {
+  console.log("1.95.0");
+  process.exit(0);
+}
+if (cmd === "status") {
+  if (existsSync(state) && readFileSync(state, "utf8").trim()) {
+    console.log("✔ Authenticated\\n  Provider: Command Code");
+    process.exit(0);
+  }
+  console.error("✖ Not authenticated");
+  console.log("\\nRun cmd login to authenticate.\\n");
+  process.exit(1);
+}
+if (cmd === "logout") {
+  rmSync(state, { force: true });
+  process.exit(0);
+}
+if (cmd === "login") {
+  if (process.env.BROWSER !== "false") process.exit(2);
+  process.stdout.write(
+    "Authorize in browser, or paste API key here\\n" +
+      "If your browser doesn't open, go to this link:\\n" +
+      "https://commandcode.ai/studio/auth/cli?callback=http%3A%2F%2F127.0.0.1%3A36355%2Fcallback&state=xyz&mode=redirect\\n",
+  );
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  const chunks = [];
+  let buf = "";
+  process.stdin.on("data", (d) => {
+    const s = d.toString("utf8");
+    chunks.push(s);
+    for (const ch of s) {
+      if (ch === "\\x15") {
+        buf = "";
+        continue;
+      }
+      if (ch === "\\r" || ch === "\\n") {
+        const key = buf;
+        buf = "";
+        if (key === "bad_key_raw_token") {
+          process.stdout.write("That key was invalid. Try again. Invalid raw_secret_marker\\n");
+        } else if (key === "user_good_key_456") {
+          // Verify separated submit + Ctrl+U retry clearing chunks
+          const hasCtrlU = chunks.some((c) => c === "\\x15");
+          const hadMergedSubmit = chunks.some(
+            (c) => c.includes("user_good_key_456") && c.includes("\\r"),
+          );
+          if (!hasCtrlU || hadMergedSubmit) process.exit(3);
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(state, JSON.stringify({ apiKey: key, userName: "API Key" }));
+          process.exit(0);
+        }
+      } else {
+        buf += ch;
+      }
+    }
+  });
+}
+`,
+  );
+  await chmod(join(bin, "commandcode"), 0o755);
+
+  await login.start(OWNER, "commandcode");
+  const waiting = await until("waiting");
+  expect(waiting).toEqual({
+    runtimeId: "commandcode",
+    state: "waiting",
+    url: "https://commandcode.ai/studio",
+    paste: true,
+  });
+
+  // Invalid keys with whitespace-only or control chars are rejected upfront.
+  expect(() => login.submit("commandcode", "   ")).toThrow(RpcError);
+  expect(() => login.submit("commandcode", "bad\nkey")).toThrow(RpcError);
+
+  // Submitting an invalid key surfaces a fixed Hub-authored error (no raw CLI text).
+  const beforeSubmit = events.length;
+  login.submit("commandcode", "bad_key_raw_token");
+  const withErr = await (async () => {
+    for (let i = 0; i < 400; i++) {
+      const hit = events.slice(beforeSubmit).find((e) => e.error);
+      if (hit) return hit;
+      await Bun.sleep(10);
+    }
+    throw new Error(`no error event: ${JSON.stringify(events)}`);
+  })();
+  expect(withErr.error).toBe(
+    "That API key was invalid. Copy a valid key from Command Code Studio and try again.",
+  );
+  expect(withErr.error).not.toContain("raw_secret_marker");
+
+  // Retry clears stale error immediately, clears Ink input via Ctrl+U, and completes sign-in.
+  login.submit("commandcode", "  user_good_key_456 ");
+  expect(events.at(-1)?.error).toBeUndefined();
+  expect(await until("signed-in")).toEqual({
+    runtimeId: "commandcode",
+    state: "signed-in",
+  });
+  expect((await scan()).find((h) => h.id === "commandcode")).toMatchObject({
+    signIn: "signed-in",
+  });
+});
+
 test("a CLI that is not installed is refused before anything is spawned", async () => {
   const { bin, login, events } = await setup();
   await rm(join(bin, "claude"));

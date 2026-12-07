@@ -438,7 +438,7 @@ export function harnessScanner(options: HarnessScanOptions) {
           : "signed-out",
       };
     }
-    // OB-29: `commandcode status` names the account, not an email.
+    // OB-29: `commandcode status` prints `✔ Authenticated as <name>`, or `✔ Authenticated` without a username for API keys.
     if (id === "commandcode") {
       await mkdir(dirs.home, { recursive: true, mode: 0o700 });
       const out = await run(
@@ -449,9 +449,14 @@ export function harnessScanner(options: HarnessScanOptions) {
       return {
         ...view,
         signIn:
-          out?.code === 0 && /Authenticated as /.test(out.stdout)
+          out?.code === 0 &&
+          !/Not authenticated|not logged in/i.test(out.stdout) &&
+          /\bAuthenticated\b/.test(out.stdout)
             ? "signed-in"
-            : out && /Not authenticated|not logged in/i.test(out.stdout)
+            : out &&
+                /Not authenticated|not logged in|Run .*login to authenticate/i.test(
+                  out.stdout,
+                )
               ? "signed-out"
               : "unknown",
       };

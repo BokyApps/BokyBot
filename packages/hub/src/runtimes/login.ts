@@ -65,7 +65,10 @@ const FLOWS: Partial<Record<ManagedRuntimeId, LoginFlow>> = {
     logout: [],
     hosts: ["accounts.google.com"],
   },
-  // Command Code CLI: `BROWSER=false commandcode login` prompts "Paste a valid API key below."
+  // Command Code CLI: `BROWSER=false commandcode login` prints a loopback OAuth link plus
+  // "Authorize in browser, or paste API key here" / "Paste a valid API key below."
+  // Because loopback 127.0.0.1 is unreachable from a remote browser, the Hub relays Studio's
+  // key page (`COMMANDCODE_STUDIO_URL`) and submits pasted keys in separate PTY chunks.
   commandcode: {
     args: ["login"],
     logout: ["logout"],
@@ -73,9 +76,23 @@ const FLOWS: Partial<Record<ManagedRuntimeId, LoginFlow>> = {
     paste: /paste.*api\s*key/i,
   },
 };
+const COMMANDCODE_STUDIO_URL = "https://commandcode.ai/studio";
 const OUTPUT_LIMIT = 64 * 1024;
 // Only a URL followed by whitespace is complete: a chunk may end in the middle of one.
 const URL_PATTERN = /https:\/\/[^\s"'<>]+(?=\s)/g;
+
+/** Fixed Hub-authored errors for rejected Command Code keys (never raw CLI output, INV-07). */
+function commandcodeError(text: string): string | undefined {
+  if (/invalid api key|that key was invalid/i.test(text))
+    return "That API key was invalid. Copy a valid key from Command Code Studio and try again.";
+  if (/could not reach server/i.test(text))
+    return "Command Code could not reach its server. Try again shortly.";
+  if (/server error\. please try again/i.test(text))
+    return "Command Code reported a server error. Try again shortly.";
+  if (/failed to save api key/i.test(text))
+    return "Command Code could not save the API key. Try again.";
+  return undefined;
+}
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the point
 const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -130,6 +147,9 @@ interface Running {
   antigravityAuth?: AntigravityAuthorizationUrl;
   child?: Bun.Subprocess;
   done?: boolean;
+  submitted?: boolean;
+  timers: Set<ReturnType<typeof setTimeout>>;
+  preparePostSubmit?: (listen: boolean) => void;
   release?: () => void;
 }
 
@@ -184,10 +204,16 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     return false;
   };
 
+  const clearTimers = (r: Running) => {
+    for (const t of r.timers) clearTimeout(t);
+    r.timers.clear();
+  };
+
   /** Ends a login the Hub stopped: no re-scan, the CLI never finished. */
   const stop = (r: Running, state: "cancelled" | "timed-out" | "failed") => {
     if (r.done) return;
     r.done = true;
+    clearTimers(r);
     kill(r.child);
     r.release?.();
     publish(r, {
@@ -203,6 +229,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
   const exited = async (r: Running, path: string, code: number) => {
     if (r.done) return;
     r.done = true;
+    clearTimers(r);
     r.release?.();
     let view: RuntimeLogin = { runtimeId: r.id, state: "failed" };
     try {
@@ -278,6 +305,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       userId,
       id,
       accountId,
+      timers: new Set(),
       view: {
         runtimeId: id,
         ...(accountId !== "default" ? { accountId } : {}),
@@ -304,6 +332,11 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
           recursive: true,
           mode: 0o700,
         });
+      if (path && id === "commandcode")
+        await mkdir(accountDirs(options.dataDir, id, accountId).home, {
+          recursive: true,
+          mode: 0o700,
+        });
       if (path && id === "antigravity")
         await prepareAntigravityProfile(
           accountDirs(options.dataDir, id, accountId).home,
@@ -316,13 +349,23 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     publish(r, r.view);
 
     let raw = "";
+    let postSubmitRaw = "";
+    let listeningPostSubmit = false;
+    r.preparePostSubmit = (listen: boolean) => {
+      postSubmitRaw = "";
+      listeningPostSubmit = listen;
+    };
     const decoder = new TextDecoder();
     const data = (_t: Bun.Terminal, bytes: Uint8Array) => {
       const chunk = decoder.decode(bytes, { stream: true });
       raw = (raw + chunk).slice(-OUTPUT_LIMIT);
+      if (listeningPostSubmit)
+        postSubmitRaw = (postSubmitRaw + chunk).slice(-OUTPUT_LIMIT);
       const text = plain(raw);
       const next: RuntimeLogin = { ...r.view, state: "waiting" };
-      if (!next.url)
+      // Skip URL scraping for Command Code: it always prints a loopback 127.0.0.1
+      // callback link that is unreachable from remote browsers.
+      if (!next.url && id !== "commandcode")
         for (const [match] of text.matchAll(URL_PATTERN)) {
           if (id === "antigravity") {
             const parsed = parseAntigravityAuthorizationUrl(match);
@@ -347,11 +390,14 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       const code = flow.deviceCode?.exec(text)?.[1];
       if (!next.deviceCode && code) next.deviceCode = code;
       if (flow.paste?.test(text)) next.paste = true;
-      if (id === "commandcode" && next.paste && !next.url)
-        next.url = "https://commandcode.ai/studio";
+      if (id === "commandcode" && next.paste) next.url = COMMANDCODE_STUDIO_URL;
+      if (id === "commandcode" && listeningPostSubmit) {
+        const err = commandcodeError(plain(postSubmitRaw));
+        if (err) next.error = err;
+      }
       if (
         !r.done &&
-        (next.url || next.deviceCode || next.paste) &&
+        (next.url || next.deviceCode || next.paste || next.error) &&
         JSON.stringify(next) !== JSON.stringify(r.view)
       )
         publish(r, next);
@@ -407,6 +453,47 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       r.done
     )
       throw new RpcError(ErrorCode.Conflict, "no sign-in is running");
+    if (r.id === "commandcode") {
+      const trimmed = code.trim();
+      if (!/^[\x21-\x7e]{1,1024}$/.test(trimmed))
+        throw new RpcError(
+          ErrorCode.InvalidParams,
+          "paste a valid Command Code API key",
+        );
+      clearTimers(r);
+      r.preparePostSubmit?.(false);
+      if (r.view.error !== undefined) {
+        const { error: _ignored, ...rest } = r.view;
+        publish(r, rest);
+      }
+      // The terminal echoes it back: keep it out of the log.
+      r.release?.();
+      r.release = options.logger.addSecret(trimmed);
+      const retry = r.submitted === true;
+      r.submitted = true;
+      const schedule = (ms: number, fn: () => void) => {
+        const timer = setTimeout(() => {
+          r.timers.delete(timer);
+          if (!r.done && r.child?.terminal) fn();
+        }, ms);
+        r.timers.add(timer);
+      };
+      const sendEnter = () => {
+        r.preparePostSubmit?.(true);
+        r.child?.terminal?.write("\r");
+      };
+      if (retry) {
+        // Ink's TextInput keeps prior text after an invalid key; Ctrl+U clears it first,
+        // and sending key then CR in separate chunks stops Ink from dropping Enter.
+        r.child.terminal.write("\x15");
+        schedule(60, () => r.child?.terminal?.write(trimmed));
+        schedule(180, sendEnter);
+      } else {
+        r.child.terminal.write(trimmed);
+        schedule(120, sendEnter);
+      }
+      return;
+    }
     let toWrite = code;
     if (r.id === "antigravity") {
       if (!r.antigravityAuth)

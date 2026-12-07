@@ -646,4 +646,33 @@ describe("OB-29 Command Code parsing", () => {
     ).toBe("deny");
     expect(hookPolicy("shell_command", { command: "ls" })).toBe("ask");
   });
+
+  test("authStatus handles named user, generic API key user, and signed-out output", async () => {
+    let reply: { code: number; stdout: string } | null = {
+      code: 0,
+      stdout: "✔ Authenticated as sarel\n  Provider: Command Code\n",
+    };
+    const { adapter } = await setup(
+      {},
+      {
+        run: async () => reply,
+      },
+    );
+    expect(await adapter.authStatus()).toEqual({
+      status: "signed-in",
+      account: "sarel",
+    });
+
+    reply = {
+      code: 0,
+      stdout: "✔ Authenticated\n  Provider: Command Code\n",
+    };
+    expect(await adapter.authStatus()).toEqual({ status: "signed-in" });
+
+    reply = {
+      code: 1,
+      stdout: "\nRun cmd login to authenticate.\n\n",
+    };
+    expect(await adapter.authStatus()).toEqual({ status: "signed-out" });
+  });
 });

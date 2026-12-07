@@ -140,7 +140,11 @@ function hub(start: Partial<HarnessView> = {}) {
     },
   };
   /** A `runtime.login` event from the Hub, as the client applies it. */
-  const login = (l: Omit<RuntimeLogin, "runtimeId">) =>
+  const login = (
+    l: Omit<RuntimeLogin, "runtimeId"> & {
+      runtimeId?: RuntimeLogin["runtimeId"];
+    },
+  ) =>
     rtl.act(async () =>
       store.applyEvents([
         {
@@ -551,6 +555,70 @@ describe("each card has exactly one state and at most one button", () => {
     ).toBeTruthy();
     expect(c.queryByRole("link")).toBeNull();
     expect(c.getByRole("button", { name: "Use for my bots" })).toBeTruthy();
+  });
+
+  test("Command Code sign-in directs to Studio API Keys, masks the key input, and displays Hub-authored errors", async () => {
+    const h = hub({
+      id: "commandcode",
+      found: "system",
+      path: "/usr/local/bin/commandcode",
+      version: "1.95.0",
+      signIn: "signed-out",
+      account: undefined,
+      mode: undefined,
+    });
+    const q = cards(h.client as unknown as BrainClient, { onChoose: () => {} });
+    await settle();
+    const c = card(q, "Command Code");
+    await click(c.getByRole("button", { name: "Sign in" }));
+
+    await h.login({
+      runtimeId: "commandcode",
+      state: "waiting",
+      url: "https://commandcode.ai/studio",
+      paste: true,
+    });
+    const link = c.getByRole("link", { name: "Open Command Code Studio" });
+    expect(link.getAttribute("href")).toBe("https://commandcode.ai/studio");
+    expect(
+      c.getByText(
+        "Sign in to Studio, open API Keys in the sidebar, click Generate API key, and paste it below.",
+      ),
+    ).toBeTruthy();
+
+    const input = c.getByLabelText(
+      "Paste your Command Code API key",
+    ) as HTMLInputElement;
+    expect(input.type).toBe("password");
+    expect(input.placeholder).toBe("user_...");
+
+    const submit = c.getByRole("button", {
+      name: "Submit API key",
+    }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+
+    await h.login({
+      runtimeId: "commandcode",
+      state: "waiting",
+      url: "https://commandcode.ai/studio",
+      paste: true,
+      error:
+        "That API key was invalid. Copy a valid key from Command Code Studio and try again.",
+    });
+    expect(c.getByRole("alert").textContent).toBe(
+      "That API key was invalid. Copy a valid key from Command Code Studio and try again.",
+    );
+
+    await rtl.act(async () =>
+      rtl.fireEvent.change(input, { target: { value: "  user_abc123  " } }),
+    );
+    await click(submit);
+    expect(h.called("runtime.login.submit")).toEqual([
+      [
+        "runtime.login.submit",
+        { runtimeId: "commandcode", code: "user_abc123" },
+      ],
+    ]);
   });
 
   test("a device-code sign-in shows the code; a timed-out one says so and offers Sign in again; Cancel stops it", async () => {

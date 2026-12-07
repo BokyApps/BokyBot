@@ -504,13 +504,18 @@ export function BrainCards({
                     busy={busy}
                     onCode={setCode}
                     onSubmit={() =>
-                      void call(async () => {
-                        await client.request("runtime.login.submit", {
-                          runtimeId: id,
-                          code: code.trim(),
-                        });
-                        setCode("");
-                      }, "Couldn't send the code. Try again.")
+                      void call(
+                        async () => {
+                          await client.request("runtime.login.submit", {
+                            runtimeId: id,
+                            code: code.trim(),
+                          });
+                          setCode("");
+                        },
+                        id === "commandcode"
+                          ? "Couldn't send the API key. Try again."
+                          : "Couldn't send the code. Try again.",
+                      )
                     }
                     onCancel={() =>
                       void call(async () => {
@@ -716,6 +721,7 @@ export function SignInPanel({
   onCancel: () => void;
 }) {
   const link = login.url ? httpsLink(login.url) : undefined;
+  const isCommandCode = login.runtimeId === "commandcode";
   return (
     <div className="mt-2 flex min-w-0 flex-col gap-2">
       {!link && !login.deviceCode ? (
@@ -728,13 +734,26 @@ export function SignInPanel({
           rel="noreferrer noopener"
           className="break-all text-accent underline"
         >
-          Open the {name} sign-in page
+          {isCommandCode
+            ? "Open Command Code Studio"
+            : `Open the ${name} sign-in page`}
         </a>
+      ) : null}
+      {isCommandCode && link ? (
+        <p className="text-xs text-muted">
+          Sign in to Studio, open API Keys in the sidebar, click Generate API
+          key, and paste it below.
+        </p>
       ) : null}
       {login.deviceCode ? (
         <p>
           Enter this code on that page:{" "}
           <code className="font-mono font-semibold">{login.deviceCode}</code>
+        </p>
+      ) : null}
+      {login.error ? (
+        <p role="alert" className="text-sm text-danger">
+          {login.error}
         </p>
       ) : null}
       {login.paste ? (
@@ -746,12 +765,16 @@ export function SignInPanel({
           }}
         >
           <label className="flex min-w-0 flex-1 flex-col gap-1">
-            Paste the code the page shows
+            {isCommandCode
+              ? "Paste your Command Code API key"
+              : "Paste the code the page shows"}
             <input
+              type={isCommandCode ? "password" : "text"}
               className="min-h-11 rounded-card border border-border bg-bg px-3 py-2 text-sm"
               autoComplete="off"
               spellCheck={false}
               maxLength={1024}
+              {...(isCommandCode ? { placeholder: "user_..." } : {})}
               value={code}
               disabled={busy}
               onChange={(e) => onCode(e.currentTarget.value)}
@@ -762,7 +785,7 @@ export function SignInPanel({
             className={button}
             disabled={busy || !code.trim()}
           >
-            Submit code
+            {isCommandCode ? "Submit API key" : "Submit code"}
           </button>
         </form>
       ) : null}
@@ -1053,14 +1076,19 @@ function AccountActions({
           busy={busy}
           onCode={onCode}
           onSubmit={() =>
-            void call(async () => {
-              await client.request("runtime.login.submit", {
-                runtimeId,
-                accountId: a.id,
-                code: code.trim(),
-              });
-              onCode("");
-            }, "Couldn't send the code.")
+            void call(
+              async () => {
+                await client.request("runtime.login.submit", {
+                  runtimeId,
+                  accountId: a.id,
+                  code: code.trim(),
+                });
+                onCode("");
+              },
+              runtimeId === "commandcode"
+                ? "Couldn't send the API key."
+                : "Couldn't send the code.",
+            )
           }
           onCancel={() =>
             void call(async () => {

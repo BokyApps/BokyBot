@@ -751,14 +751,19 @@ export function HarnessBrainCard({
             busy={busy}
             onCode={brains.setCode}
             onSubmit={() =>
-              void call(async () => {
-                await client.request("runtime.login.submit", {
-                  runtimeId,
-                  accountId: account.id,
-                  code: brains.code.trim(),
-                });
-                brains.setCode("");
-              }, "Couldn't send the code.")
+              void call(
+                async () => {
+                  await client.request("runtime.login.submit", {
+                    runtimeId,
+                    accountId: account.id,
+                    code: brains.code.trim(),
+                  });
+                  brains.setCode("");
+                },
+                runtimeId === "commandcode"
+                  ? "Couldn't send the API key."
+                  : "Couldn't send the code.",
+              )
             }
             onCancel={() =>
               void call(async () => {
