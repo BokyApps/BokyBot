@@ -558,7 +558,7 @@ try {
         if (!boss) throw new Error("the owner's Boss is missing");
         const refused = [
           ["Routines", () => client.request("routine.list", {})],
-          ["Projects", () => client.request("project.list", {})],
+          ["Tasks", () => client.request("task.list", {})],
           [
             "Devices",
             () =>
@@ -595,7 +595,7 @@ try {
       }
     },
   );
-  for (const feature of ["Routines", "Projects", "Devices"]) {
+  for (const feature of ["Routines", "Tasks", "Devices"]) {
     await step(
       `scope cut: ${feature} tab is absent and its bookmark opens Chats`,
       async () => {
@@ -606,7 +606,7 @@ try {
           .locator('button[aria-current="page"]', { hasText: "Chats" })
           .waitFor({ timeout: 5000 });
         await page.waitForURL(`${base}/#chats`, { timeout: 5000 });
-        for (const hidden of ["Routines", "Projects", "Devices"])
+        for (const hidden of ["Routines", "Tasks", "Devices"])
           if (
             await primary
               .getByRole("button", { name: new RegExp(hidden) })
@@ -678,12 +678,7 @@ try {
         name: "Features",
         exact: true,
       });
-      for (const feature of [
-        "Bot sharing",
-        "Routines",
-        "Projects",
-        "Devices",
-      ]) {
+      for (const feature of ["Bot sharing", "Routines", "Tasks", "Devices"]) {
         const toggle = features.getByRole("switch", {
           name: new RegExp(`^${feature}`),
         });
@@ -709,7 +704,7 @@ try {
         );
       }
       const primary = page.getByRole("navigation", { name: "Primary" });
-      for (const feature of ["Routines", "Projects", "Devices"])
+      for (const feature of ["Routines", "Tasks", "Devices"])
         await primary
           .getByRole("button", { name: new RegExp(feature) })
           .waitFor({ timeout: 5000 });
@@ -789,7 +784,7 @@ try {
     page
       .getByRole("navigation", { name: "Primary" })
       .getByRole("button", { name: new RegExp(label) });
-  for (const t of ["Routines", "Projects", "Devices", "Registry", "Settings"]) {
+  for (const t of ["Routines", "Tasks", "Devices", "Registry", "Settings"]) {
     await step(`tab ${t} loads (no placeholder, no crash)`, async () => {
       await nav(t).click();
       await Bun.sleep(1500);

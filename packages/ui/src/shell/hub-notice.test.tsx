@@ -13,7 +13,7 @@ describe("screenTab (OB-44)", () => {
       "chats",
       "wiki",
       "routines",
-      "projects",
+      "tasks",
       "settings",
     ] as const)
       expect(screenTab(tab)).toBe(tab);
@@ -27,6 +27,9 @@ describe("hubNoticeFor", () => {
     expect(html).toContain("Wiki");
     expect(html).toContain("No Hub token for this tab yet");
     expect(html).toContain("#token=");
+    expect(renderToStaticMarkup(hubNoticeFor("no-token", "tasks"))).toContain(
+      "Tasks",
+    );
   });
 
   test("the leaked-token notice warns about the query string, never shows a token", () => {

@@ -41,6 +41,7 @@ import {
   BrainCard,
   BrainChip,
   botCount,
+  SwarmToggle,
 } from "./brain-card.tsx";
 import { BrainLogo, harnessMark } from "./brain-logos.tsx";
 import { useProviderRead } from "./useProviderRead";
@@ -486,6 +487,9 @@ export function HarnessBrainCard({
           ) : null}
           <BrainChip tone={state.tone}>{state.label}</BrainChip>
           {isApproval ? <BrainChip tone="approval">Approvals</BrainChip> : null}
+          {account.allowSwarm === true ? (
+            <BrainChip tone="swarm">Swarm</BrainChip>
+          ) : null}
           {approvalUnavailable ? (
             <BrainChip tone="alert">Unavailable</BrainChip>
           ) : null}
@@ -589,6 +593,25 @@ export function HarnessBrainCard({
               }
             />
           ) : null}
+          <SwarmToggle
+            active={account.allowSwarm === true}
+            className={button}
+            disabled={busy}
+            onToggle={() =>
+              action(
+                () =>
+                  client.request("brain.swarm.set", {
+                    brain: {
+                      kind: "harness",
+                      runtimeId,
+                      accountId: account.id,
+                    },
+                    allowSwarm: account.allowSwarm !== true,
+                  }),
+                "Couldn't change the swarm setting.",
+              )
+            }
+          />
           {/* OB-69d: a direct Grok login is moved only when its owner clicks. */}
           {runtimeId === "grok" &&
           account.signIn === "signed-in" &&

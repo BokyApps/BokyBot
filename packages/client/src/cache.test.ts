@@ -216,13 +216,16 @@ describe("IndexedDB cache", () => {
         quarantines: [{ ...fixtures.quarantine, placeholder: "sk-live-x" }],
       }),
     ).toBeUndefined();
-    expect(parseSnapshot({ ...snapshot, projects: undefined })).toBeUndefined();
     expect(parseSnapshot({ ...snapshot, tasks: undefined })).toBeUndefined();
     expect(
-      parseSnapshot({ ...snapshot, taskComments: undefined }),
-    ).toBeUndefined();
+      parseSnapshot({ ...snapshot, tasks: [fixtures.taskWorking] })?.tasks,
+    ).toEqual([fixtures.taskWorking]);
     expect(parseSnapshot({ ...snapshot, lastSeq: 1.5 })).toBeUndefined();
     expect(parseSnapshot({ ...snapshot, deleted: [3] })).toBeUndefined();
+  });
+
+  test("schema version is 4", () => {
+    expect(CACHE_SCHEMA_VERSION).toBe(4);
   });
 
   test("a database from a newer build is deleted and recreated", async () => {

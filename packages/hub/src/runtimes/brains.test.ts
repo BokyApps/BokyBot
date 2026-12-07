@@ -67,7 +67,11 @@ function setup(harnesses: HarnessView[] = []) {
         models: [{ id: "deepseek-chat", reasoning: [] }],
       },
     ],
+    onChange: () => {
+      onChangeCalls++;
+    },
   });
+  let onChangeCalls = 0;
   const steppedUp: UserId[] = [];
   const bots = botManager({
     storage,
@@ -117,6 +121,9 @@ function setup(harnesses: HarnessView[] = []) {
     failure,
     steppedUp,
     modelReads: () => modelReads,
+    onChangeCalls: () => onChangeCalls,
+    handler,
+    conn,
   };
 }
 
@@ -492,4 +499,219 @@ test("M5: concurrent brain.list calls coalesce adapter.models probes and brains.
   const [r1, r2] = await Promise.all([first, second]);
   expect(modelCalls).toBe(1);
   expect(r1).toEqual(r2);
+});
+
+test("brain.swarm.set toggles per-brain allowSwarm with owner-only validation, audit, onChange, and BrainView projection", async () => {
+  const h = setup([
+    ready("claude-code", {
+      accounts: [
+        {
+          id: "default",
+          label: "Personal",
+          email: "me@example.com",
+          createdAt: 1,
+          signIn: "signed-in",
+          refused: false,
+          ready: true,
+          pooled: true,
+        },
+      ],
+    }),
+  ]);
+  h.storage.runtimeAccounts.add("claude-code", "a-work", 10);
+  const untested = h.storage.providers.create(h.owner.user.id, {
+    id: "prv_untested01" as ProviderId,
+    scope: "user",
+    kind: "openai-compatible",
+    name: "Paused untested",
+    baseUrl: "https://example.invalid/v1",
+    auth: "none",
+    models: [],
+    enabled: false,
+    createdAt: 20,
+  });
+
+  // Member is refused before reading anything.
+  const memberErr = await h.failure(() =>
+    h.call(
+      "brain.swarm.set",
+      {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+        },
+        allowSwarm: true,
+      },
+      h.member.user.id,
+    ),
+  );
+  expect(memberErr.code).toBe(ErrorCode.Forbidden);
+
+  // Unknown runtime / unknown account / foreign or missing API provider are refused.
+  expect(
+    (
+      await h.failure(() =>
+        h.call("brain.swarm.set", {
+          brain: {
+            kind: "harness",
+            runtimeId: "acp:other",
+            accountId: "default",
+          },
+          allowSwarm: true,
+        }),
+      )
+    ).code,
+  ).toBe(ErrorCode.InvalidParams);
+  expect(
+    (
+      await h.failure(() =>
+        h.call("brain.swarm.set", {
+          brain: {
+            kind: "harness",
+            runtimeId: "claude-code",
+            accountId: "a-missing",
+          },
+          allowSwarm: true,
+        }),
+      )
+    ).code,
+  ).toBe(ErrorCode.NotFound);
+  expect(
+    (
+      await h.failure(() =>
+        h.call("brain.swarm.set", {
+          brain: {
+            kind: "api",
+            providerId: h.member.provider.id as ProviderId,
+          },
+          allowSwarm: true,
+        }),
+      )
+    ).code,
+  ).toBe(ErrorCode.NotFound);
+
+  // Setting on default, added account, pool, and disabled/untested owner API provider succeeds.
+  const defaultRef = {
+    kind: "harness" as const,
+    runtimeId: "claude-code" as const,
+    accountId: "default",
+  };
+  const poolRef = {
+    kind: "harness" as const,
+    runtimeId: "claude-code" as const,
+    accountId: "pool",
+  };
+  const workRef = {
+    kind: "harness" as const,
+    runtimeId: "claude-code" as const,
+    accountId: "a-work",
+  };
+  const apiRef = { kind: "api" as const, providerId: untested.id };
+
+  expect(
+    await h.call("brain.swarm.set", { brain: defaultRef, allowSwarm: true }),
+  ).toEqual({ brain: defaultRef, allowSwarm: true });
+  expect(
+    await h.call("brain.swarm.set", { brain: poolRef, allowSwarm: true }),
+  ).toEqual({ brain: poolRef, allowSwarm: true });
+  expect(
+    await h.call("brain.swarm.set", { brain: workRef, allowSwarm: true }),
+  ).toEqual({ brain: workRef, allowSwarm: true });
+  expect(
+    await h.call("brain.swarm.set", { brain: apiRef, allowSwarm: true }),
+  ).toEqual({ brain: apiRef, allowSwarm: true });
+  expect(h.onChangeCalls()).toBe(4);
+  expect(
+    h.storage.runtimeSettings.allowSwarm("harness:claude-code:default"),
+  ).toBe(true);
+  expect(h.storage.runtimeSettings.allowSwarm("harness:claude-code:pool")).toBe(
+    true,
+  );
+  expect(
+    h.storage.runtimeSettings.allowSwarm("harness:claude-code:a-work"),
+  ).toBe(true);
+  expect(h.storage.runtimeSettings.allowSwarm(`api:${untested.id}`)).toBe(true);
+
+  const listed = await h.call("brain.list", {});
+  const defaultBrain = listed.brains.find(
+    (b) => b.id === "harness:claude-code:default",
+  );
+  const poolBrain = listed.brains.find(
+    (b) => b.id === "harness:claude-code:pool",
+  );
+  const apiBrain = listed.brains.find((b) => b.id === `api:${h.provider.id}`);
+  expect(defaultBrain?.allowSwarm).toBe(true);
+  expect(poolBrain?.allowSwarm).toBe(true);
+  expect(apiBrain).not.toHaveProperty("allowSwarm");
+
+  // Turning off removes allowSwarm from BrainView and writes an audit row.
+  expect(
+    await h.call("brain.swarm.set", { brain: defaultRef, allowSwarm: false }),
+  ).toEqual({ brain: defaultRef, allowSwarm: false });
+  expect(h.onChangeCalls()).toBe(5);
+  const after = await h.call("brain.list", {});
+  expect(
+    after.brains.find((b) => b.id === "harness:claude-code:default"),
+  ).not.toHaveProperty("allowSwarm");
+  const audits = h.storage.audit.list(h.owner.user.id, { kind: "brain.swarm" });
+  expect(audits).toHaveLength(5);
+  expect(audits[0]?.detail).toEqual({
+    brain: "harness:claude-code:default",
+    allowSwarm: false,
+  });
+});
+
+test("brain.swarm.set step-up is directional: widening requires 10-min reauth, narrowing accepts a trusted session, ambiguous fails closed", async () => {
+  const {
+    DIRECTIONAL_STEP_UP,
+    requireRecentAuth,
+    STEP_UP_METHODS,
+    widensBrainSwarm,
+  } = await import("../accounts/step-up.ts");
+  expect(STEP_UP_METHODS as readonly string[]).toContain("brain.swarm.set");
+  expect(DIRECTIONAL_STEP_UP["brain.swarm.set"]).toBeDefined();
+
+  expect(widensBrainSwarm({ allowSwarm: true })).toBe(true);
+  expect(widensBrainSwarm({ allowSwarm: false })).toBe(false);
+  expect(widensBrainSwarm({})).toBe(true);
+  expect(widensBrainSwarm(null)).toBe(true);
+  expect(widensBrainSwarm({ allowSwarm: "false" })).toBe(true);
+
+  const h = setup();
+  const recentState = { recent: false, trusted: true };
+  const gated = requireRecentAuth(h.handler, {
+    recent: () => recentState.recent,
+    trusted: () => recentState.trusted,
+    claimed: () => true,
+  });
+  const setSwarm = gated.client?.methods?.["brain.swarm.set"] as (
+    c: ClientConnection,
+    p: unknown,
+  ) => unknown;
+  const conn = {
+    identity: { role: "client", userId: h.owner.user.id, session: "digest" },
+  } as unknown as ClientConnection;
+  const brain = { kind: "api", providerId: h.provider.id };
+
+  // Trusted-only session cannot widen (`allowSwarm: true`).
+  expect(() => setSwarm(conn, { brain, allowSwarm: true })).toThrow(
+    "confirm it's you",
+  );
+  // Trusted-only session CAN narrow (`allowSwarm: false`).
+  expect(setSwarm(conn, { brain, allowSwarm: false })).toEqual({
+    brain,
+    allowSwarm: false,
+  });
+  // Dead/untrusted session cannot narrow either.
+  recentState.trusted = false;
+  expect(() => setSwarm(conn, { brain, allowSwarm: false })).toThrow(
+    "confirm it's you",
+  );
+  // Fresh recent auth can widen.
+  recentState.recent = true;
+  expect(setSwarm(conn, { brain, allowSwarm: true })).toEqual({
+    brain,
+    allowSwarm: true,
+  });
 });

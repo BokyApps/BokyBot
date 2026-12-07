@@ -150,6 +150,8 @@ describe("what a fragment names (OB-81)", () => {
       state({ screen: "wiki", page: "cars/notes" }),
     );
     expect(navFromHash("#routines")).toEqual(state({ screen: "routines" }));
+    expect(navFromHash("#tasks")).toEqual(state({ screen: "tasks" }));
+    expect(navFromHash("#projects")).toEqual(state({ screen: "tasks" }));
     // The old Brains routes are Settings, not a screen of their own.
     expect(navFromHash("#runtimes")).toEqual(
       state({ overlay: "settings", section: "brains" }),
@@ -170,7 +172,7 @@ describe("what a fragment names (OB-81)", () => {
       state({ screen: "wiki" }),
       state({ screen: "wiki", page: "notes/car" }),
       state({ screen: "routines" }),
-      state({ screen: "projects" }),
+      state({ screen: "tasks" }),
       state({ overlay: "settings" }),
       state({ overlay: "settings", section: "devices" }),
     ]) {

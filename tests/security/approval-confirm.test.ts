@@ -113,15 +113,15 @@ describe("every way the app answers an approval", () => {
     return found;
   }
 
-  test("there is exactly one: the chat", () => {
+  test("there is exactly one: chat/approval-confirm.ts", () => {
     // A second way to answer an approval would be a second way around the confirmation
-    // prompt. Legacy ProjectControls.tsx was removed when Project Mode was scrapped, so
-    // only shell/ChatTab.tsx sends approval decisions.
+    // prompt. Both shell/ChatTab.tsx and shell/TasksTab.tsx share `useApprovalResponder`
+    // in chat/approval-confirm.ts, so only that one helper calls `approvalRespond`.
     expect(
       senders()
         .map((s) => s.file)
         .sort(),
-    ).toEqual(["shell/ChatTab.tsx"]);
+    ).toEqual(["chat/approval-confirm.ts"]);
   });
 
   test("each of them asks the question", () => {

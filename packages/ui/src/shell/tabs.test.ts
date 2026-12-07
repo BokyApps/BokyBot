@@ -14,6 +14,9 @@ describe("fragmentTab", () => {
     expect(fragmentTab("#tab=settings")).toBe("settings");
     expect(fragmentTab("#tab=chats&token=abc123")).toBe("chats");
     expect(fragmentTab("#routines")).toBe("routines");
+    expect(fragmentTab("#tasks")).toBe("tasks");
+    expect(fragmentTab("#projects")).toBe("tasks");
+    expect(fragmentTab("#tab=projects&token=abc123")).toBe("tasks");
     expect(fragmentTab("#wiki")).toBe("wiki");
   });
 
@@ -94,7 +97,9 @@ describe("fragmentDeepLink (AA-02)", () => {
 describe("tabUrl and the brain routes", () => {
   test("a screen's fragment is written the way the app reads it", () => {
     expect(tabUrl("settings")).toBe("#settings");
+    expect(tabUrl("tasks")).toBe("#tasks");
     expect(fragmentTab(tabUrl("wiki"))).toBe("wiki");
+    expect(fragmentTab(tabUrl("tasks"))).toBe("tasks");
   });
 
   test("an old Brains fragment is still recognised as one", () => {

@@ -22,16 +22,18 @@ import { createChatCoordinator } from "./chat.ts";
 import { createHandoffCoordinator } from "./handoff.ts";
 import { createHistoryLoader } from "./history.ts";
 import { createRunFinisher, createTextSanitizers } from "./shared.ts";
-import type { ActiveRun, AgentLoopOptions } from "./types.ts";
+import type { ActiveRun, AgentLoopOptions, TaskRunContext } from "./types.ts";
 
 describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
   function setup(opts?: {
     maxActivePerUser?: number;
+    maxActiveTasksPerUser?: number;
     executeChatRun?: (
       userId: UserId,
       bot: Bot,
       run: Run,
       controller: AbortController,
+      fromTask?: TaskRunContext,
     ) => Promise<Run>;
   }) {
     const storage = memoryStorage();
@@ -105,12 +107,24 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       orderedBy,
       isClosing: () => false,
       maxActivePerUser: opts?.maxActivePerUser ?? 2,
+      ...(opts?.maxActiveTasksPerUser !== undefined
+        ? { maxActiveTasksPerUser: opts.maxActiveTasksPerUser }
+        : {}),
       now: () => T0 + 1_000,
       finish,
-      executeChatRun: async (userId, bot, run, controller) => {
+      executeChatRun: async (
+        userId,
+        bot,
+        run,
+        controller,
+        _handoffDepth,
+        _fromHandoff,
+        _automated,
+        fromTask,
+      ) => {
         runStarts++;
         if (opts?.executeChatRun) {
-          return opts.executeChatRun(userId, bot, run, controller);
+          return opts.executeChatRun(userId, bot, run, controller, fromTask);
         }
         return finish(userId, run.id, "succeeded");
       },
@@ -323,5 +337,133 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     }
     expect(deleteErr).toBeInstanceOf(RpcError);
     expect((deleteErr as RpcError).code).toBe(ErrorCode.InvalidParams);
+  });
+
+  test("origin.task sets trigger/parentRunId/fromTask and uses separate maxActiveTasksPerUser pool", async () => {
+    const activeResolvers = new Map<RunId, () => void>();
+    const seenTasks: Array<{
+      run: Run;
+      fromTask?: TaskRunContext | undefined;
+    }> = [];
+
+    const s = setup({
+      maxActivePerUser: 1,
+      maxActiveTasksPerUser: 1,
+      executeChatRun: async (userId, _bot, run, _controller, fromTask) => {
+        seenTasks.push({ run, fromTask });
+        await new Promise<void>((resolve) => {
+          activeResolvers.set(run.id, resolve);
+        });
+        return s.finish(userId, run.id, "succeeded");
+      },
+    });
+
+    const userConv = s.storage.conversations.create(s.alice.user.id, {
+      id: newId("conversation"),
+      botId: s.alice.bot.id,
+      kind: "topic",
+      title: "Interactive chat",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const taskConv1 = s.storage.conversations.create(s.alice.user.id, {
+      id: newId("conversation"),
+      botId: s.alice.bot.id,
+      kind: "topic",
+      expiryDays: null,
+      title: "Task 1",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const taskConv2 = s.storage.conversations.create(s.alice.user.id, {
+      id: newId("conversation"),
+      botId: s.alice.bot.id,
+      kind: "topic",
+      expiryDays: null,
+      title: "Task 2",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+
+    // Saturate the interactive chat pool (maxActivePerUser = 1).
+    const chatSent = await s.coordinator.send(s.alice.user.id, {
+      conversationId: userConv.id,
+      text: "Hello chat",
+    });
+
+    // A background task run still starts immediately in its own pool.
+    const taskOrigin: TaskRunContext = {
+      taskId: newId("task"),
+      sourceRunId: s.alice.run.id,
+      tainted: true,
+      taintSources: ["web"],
+      originDeviceId: s.alice.device.id,
+    };
+    const task1Sent = await s.coordinator.send(
+      s.alice.user.id,
+      {
+        conversationId: taskConv1.id,
+        text: "Run task 1",
+        originDeviceId: s.alice.device.id,
+      },
+      { task: taskOrigin },
+    );
+
+    // A second background task rejects with RateLimited because maxActiveTasksPerUser = 1.
+    let taskLimitErr: unknown;
+    try {
+      await s.coordinator.send(
+        s.alice.user.id,
+        { conversationId: taskConv2.id, text: "Run task 2" },
+        { task: { taskId: newId("task") } },
+      );
+    } catch (e) {
+      taskLimitErr = e;
+    }
+    expect(taskLimitErr).toBeInstanceOf(RpcError);
+    expect((taskLimitErr as RpcError).code).toBe(ErrorCode.RateLimited);
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seenTasks.map((x) => x.run.id)).toEqual([
+      chatSent.runId,
+      task1Sent.runId,
+    ]);
+    expect(seenTasks[1]?.run.trigger).toBe("task");
+    expect(seenTasks[1]?.run.parentRunId).toBe(s.alice.run.id);
+    expect(seenTasks[1]?.run.originDeviceId).toBe(s.alice.device.id);
+    expect(seenTasks[1]?.fromTask).toEqual(taskOrigin);
+
+    // An internal task origin onto an already-active conversation refuses with Conflict.
+    let sameConvConflict: unknown;
+    try {
+      await s.coordinator.send(
+        s.alice.user.id,
+        { conversationId: taskConv1.id, text: "Internal double send" },
+        { task: { taskId: taskOrigin.taskId } },
+      );
+    } catch (e) {
+      sameConvConflict = e;
+    }
+    expect(sameConvConflict).toBeInstanceOf(RpcError);
+
+    // Finish task 1; starting task 2 succeeds even while the interactive chat run is still active.
+    activeResolvers.get(task1Sent.runId)?.();
+    await task1Sent.done;
+    await new Promise((r) => setTimeout(r, 15));
+
+    const task2Sent = await s.coordinator.send(
+      s.alice.user.id,
+      { conversationId: taskConv2.id, text: "Run task 2" },
+      { task: { taskId: newId("task") } },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seenTasks.map((x) => x.run.id)).toContain(task2Sent.runId);
+    expect(
+      seenTasks.find((x) => x.run.id === task2Sent.runId)?.run.trigger,
+    ).toBe("task");
+
+    activeResolvers.get(task2Sent.runId)?.();
+    activeResolvers.get(chatSent.runId)?.();
+    await Promise.all([task2Sent.done, chatSent.done]);
   });
 });

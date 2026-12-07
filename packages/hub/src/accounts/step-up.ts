@@ -73,6 +73,7 @@ export const STEP_UP_METHODS = [
   "runtime.enable",
   // Dedicated Hub-wide Approval Brain for Smart mode; `brain.approval.get` only reads.
   "brain.approval.set",
+  "brain.swarm.set",
   "runtime.account.add",
   "runtime.account.rename",
   "runtime.account.remove",
@@ -302,6 +303,11 @@ export function widensHubSetting(key: unknown, value: unknown): boolean {
   return true;
 }
 
+/** Turning swarm spawning on for a brain widens its authority = strict; turning it off = everyday. */
+export function widensBrainSwarm(params: unknown): boolean {
+  return (params as { allowSwarm?: unknown } | null)?.allowSwarm !== false;
+}
+
 /**
  * OB-94: for non-`once`, non-`deny` `approval.respond` calls (`STEP_UP_WHEN`), only a
  * bounded `screen_session` grant is everyday; `always_device` (and any unknown scope) widens
@@ -335,6 +341,7 @@ export const DIRECTIONAL_STEP_UP: Readonly<
   "skill.setSkillPinned": (_conn, params) => widensSkillPin(params),
   "skill.setCuratorConfig": (_conn, params, state) =>
     widensCuratorConfig(params, state),
+  "brain.swarm.set": (_conn, params) => widensBrainSwarm(params),
 };
 
 /**

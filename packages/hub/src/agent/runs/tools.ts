@@ -41,7 +41,12 @@ import { autoDeviceTools } from "../safety.ts";
 import { HANDOFF_TOOL, handoffDef, type Specialist } from "../specialists.ts";
 import { SUBAGENT_TOOL, subagentDef } from "../subagent.ts";
 import { ALWAYS_OFFERED_TOOLS } from "./shared.ts";
-import type { AgentLoopOptions, Delegation, HandoffContext } from "./types.ts";
+import type {
+  AgentLoopOptions,
+  Delegation,
+  HandoffContext,
+  TaskExecutionContext,
+} from "./types.ts";
 
 export interface ToolCatalogue {
   hubTools: ReadonlyMap<string, HubTool>;
@@ -194,6 +199,7 @@ export function prepareRunTools(params: {
   handoffDepth: number;
   maxHandoffs: number;
   runtimeBrain: HarnessBrain | undefined;
+  taskContext?: TaskExecutionContext | undefined;
 }): PreparedRunTools {
   const {
     options,
@@ -209,6 +215,7 @@ export function prepareRunTools(params: {
     handoffDepth,
     maxHandoffs,
     runtimeBrain,
+    taskContext,
   } = params;
   const { storage } = options;
   const { hubTools, catalogue, presetTools, actsOn } = tools;
@@ -379,6 +386,17 @@ export function prepareRunTools(params: {
     !enabled.some((s) => s.name === LIST_BOTS_TOOL)
   ) {
     enabled.push(listBotsDef.spec);
+  }
+
+  // Background tasks always equip API-brain bots with `subagent` (subject to Swarm/Single limits).
+  if (
+    taskContext !== undefined &&
+    !runtimeBrain &&
+    permitted(SUBAGENT_TOOL) &&
+    !enabled.some((s) => s.name === SUBAGENT_TOOL)
+  ) {
+    const spec = catalogue.get(SUBAGENT_TOOL);
+    if (spec) enabled.push(spec);
   }
 
   let mcpOffered = false;

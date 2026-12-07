@@ -130,7 +130,7 @@ export function useFeature(feature: HubFeature): boolean {
 export const FEATURE_LABELS: Record<HubFeature, string> = {
   sharing: "Bot sharing",
   routines: "Routines",
-  projects: "Projects",
+  projects: "Tasks",
   devices: "Devices",
 };
 
@@ -238,7 +238,7 @@ export function FeaturesPanel({
   );
 }
 
-/** Its children only while an area is on (Projects or Routines navigation, say). */
+/** Its children only while an area is on (Tasks or Routines navigation, say). */
 export function WhenFeature({
   feature,
   children,

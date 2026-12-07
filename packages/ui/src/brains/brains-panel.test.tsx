@@ -224,6 +224,7 @@ function hub() {
     presets: [] as ModelPresetView[],
     approval: null as BotBrain | null,
     reauthApprovalOnce: false,
+    reauthSwarmOnce: false,
     approvalFail: undefined as RpcError | undefined,
     fail: new Set<string>(),
     testOK: true,
@@ -251,6 +252,25 @@ function hub() {
         if (state.approvalFail) throw state.approvalFail;
         state.approval = (params.brain ?? null) as BotBrain | null;
         return { brain: state.approval };
+      case "brain.swarm.set": {
+        if (state.reauthSwarmOnce) {
+          state.reauthSwarmOnce = false;
+          throw new RpcError(ErrorCode.ReauthRequired, "Re-auth required");
+        }
+        const brain = params.brain as
+          | { kind: "harness"; runtimeId: string; accountId: string }
+          | { kind: "api"; providerId: string };
+        const allowSwarm = params.allowSwarm === true;
+        if (brain.kind === "harness") {
+          const harness = state.harnesses.find((x) => x.id === brain.runtimeId);
+          const a = harness?.accounts?.find((x) => x.id === brain.accountId);
+          if (a) a.allowSwarm = allowSwarm;
+        } else {
+          const p = state.providers.find((x) => x.id === brain.providerId);
+          if (p) p.allowSwarm = allowSwarm;
+        }
+        return { brain, allowSwarm };
+      }
       case "brain.list": {
         const brains: BrainView[] = [
           {
@@ -1443,4 +1463,74 @@ test("OB-88: an unready harness Approval brain shows as unavailable on its card"
       "This Approval brain is unavailable. Every call that needs judging will ask a person until it is ready or you pick another brain.",
     ),
   ).toBeTruthy();
+});
+
+test("Allow swarm toggles per-brain swarm permission on harness and API cards, badges headers, and retries after reauth", async () => {
+  const h = hub();
+  const q = await h.open();
+
+  const work = await open(row(q, "Claude Code – Work"));
+  const harnessToggle = work.getByRole("button", { name: "Allow swarm" });
+  expect(harnessToggle.getAttribute("aria-pressed")).toBe("false");
+  expect(work.queryByText("Swarm", { exact: true })).toBeNull();
+
+  await click(work, "Allow swarm");
+  expect(h.state.calls).toContainEqual([
+    "brain.swarm.set",
+    {
+      brain: { kind: "harness", runtimeId: "claude-code", accountId: "a-work" },
+      allowSwarm: true,
+    },
+  ]);
+  const workAfter = row(q, "Claude Code – Work");
+  expect(workAfter.getByText("Swarm", { exact: true })).toBeTruthy();
+  expect(
+    workAfter
+      .getByRole("button", { name: "Allow swarm" })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
+  expect(row(q, "Claude Code – Personal").queryByText("Swarm")).toBeNull();
+
+  await click(workAfter, "Allow swarm");
+  expect(h.state.calls).toContainEqual([
+    "brain.swarm.set",
+    {
+      brain: { kind: "harness", runtimeId: "claude-code", accountId: "a-work" },
+      allowSwarm: false,
+    },
+  ]);
+  expect(row(q, "Claude Code – Work").queryByText("Swarm")).toBeNull();
+
+  await rtl.act(async () => rtl.cleanup());
+  h.state.reauthSwarmOnce = true;
+  const q2 = await h.open(passingApi);
+  const deepseek = await open(row(q2, "DeepSeek"));
+  expect(
+    deepseek
+      .getByRole("button", { name: "Allow swarm" })
+      .getAttribute("aria-pressed"),
+  ).toBe("false");
+  await click(deepseek, "Allow swarm");
+  const dialog = rtl.within(q2.getByRole("dialog"));
+  await rtl.act(async () => {
+    rtl.fireEvent.change(dialog.getByLabelText("Password"), {
+      target: { value: "pw" },
+    });
+  });
+  await click(dialog, "Confirm");
+  await rtl.act(async () => {});
+  expect(h.state.calls).toContainEqual([
+    "brain.swarm.set",
+    {
+      brain: { kind: "api", providerId: provider.id },
+      allowSwarm: true,
+    },
+  ]);
+  const deepseekAfter = row(q2, "DeepSeek");
+  expect(deepseekAfter.getByText("Swarm", { exact: true })).toBeTruthy();
+  expect(
+    deepseekAfter
+      .getByRole("button", { name: "Allow swarm" })
+      .getAttribute("aria-pressed"),
+  ).toBe("true");
 });

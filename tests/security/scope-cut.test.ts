@@ -41,12 +41,10 @@ import { fixtures, mockLlm } from "@bokybot/protocol/testing";
 import { RawPeer } from "./harness/index.ts";
 
 const PROJECT_TOOL_NAMES = [
-  "project_list",
-  "project_manage",
+  "task_spawn",
   "task_list",
-  "task_get",
-  "task_manage",
-  "task_comment",
+  "task_handoff",
+  "task_settle",
 ] as const;
 
 // The Hub's own node is a real process.
@@ -137,7 +135,7 @@ async function hub(script: mockLlm.Script = []) {
 const OFF = {
   sharing: "Bot sharing is turned off for now",
   routines: "Routines are turned off for now",
-  projects: "Projects are turned off for now",
+  projects: "Tasks are turned off for now",
   devices: "Devices are turned off for now",
 } as const;
 
@@ -160,11 +158,11 @@ test("each area off refuses its methods with one 'turned off for now' error nami
   const h = await hub();
   for (const feature of ["routines", "projects", "devices"] as const)
     await h.set(feature, false);
-  const sampleProjectId = newId("project");
+  const sampleTaskId = newId("task");
   const cases: [HubFeature, Method, () => unknown][] = [
     ["routines", "routine.list", () => ({})],
-    ["projects", "project.list", () => ({})],
-    ["projects", "task.list", () => ({ projectId: sampleProjectId })],
+    ["projects", "task.list", () => ({})],
+    ["projects", "task.get", () => ({ taskId: sampleTaskId })],
     ["devices", "device.revoke", () => ({ deviceId: newId("device") })],
     [
       "sharing",
@@ -181,13 +179,11 @@ test("each area off refuses its methods with one 'turned off for now' error nami
   for (const feature of ["routines", "projects", "devices", "sharing"] as const)
     await h.set(feature, true);
   expect(await h.call(h.owner, "routine.list", {})).toEqual({ routines: [] });
-  expect(await h.call(h.owner, "project.list", {})).toMatchObject({
-    projects: [],
+  expect(await h.call(h.owner, "task.list", {})).toMatchObject({
+    tasks: [],
   });
   expect(
-    await h.refusal(
-      h.call(h.owner, "task.list", { projectId: sampleProjectId }),
-    ),
+    await h.refusal(h.call(h.owner, "task.get", { taskId: sampleTaskId })),
   ).toMatchObject({ code: ErrorCode.NotFound });
   expect(
     await h.call(h.owner, "device.revoke", { deviceId: newId("device") }),
@@ -321,35 +317,41 @@ test("routines and projects off: the routines and project tools are not offered;
   }
 });
 
-test("projects off: a project's rows stay, its methods are refused, and it is listed again once projects are on", async () => {
+test("tasks off: a task's rows stay, its methods are refused, and it is listed again once tasks are on", async () => {
   const h = await hub();
   h.assembled.storage.hubSettings.set("projects", true);
-  const project = h.assembled.projects.createProject(
+  const [bot] = h.assembled.storage.bots.list(h.owner);
+  if (!bot) throw new Error("no bot");
+  const created = await h.assembled.projects.createTask(
     h.owner,
     { kind: "user" },
-    { name: "A family calendar" },
+    {
+      title: "Check backups",
+      prompt: "Verify last backup",
+      botId: bot.id,
+      scheduledAt: h.clock.t + 60_000,
+    },
   );
   h.assembled.storage.hubSettings.set("projects", false);
-  const rows = () =>
-    h.assembled.storage.db.query("SELECT * FROM projects").all();
+  const rows = () => h.assembled.storage.db.query("SELECT * FROM tasks").all();
   const before = rows();
   expect(
-    await h.refusal(h.call(h.owner, "project.get", { projectId: project.id })),
+    await h.refusal(h.call(h.owner, "task.get", { taskId: created.id })),
   ).toMatchObject({ code: ErrorCode.Forbidden, message: OFF.projects });
   expect(
     await h.refusal(
-      h.call(h.owner, "project.update", {
-        projectId: project.id,
-        status: "archived",
+      h.call(h.owner, "task.update", {
+        taskId: created.id,
+        state: "settled",
       }),
     ),
   ).toMatchObject({ message: OFF.projects });
   expect(rows()).toEqual(before);
   await h.set("projects", true);
-  const listed = (await h.call(h.owner, "project.list", {})) as {
-    projects: { id: string }[];
+  const listed = (await h.call(h.owner, "task.list", {})) as {
+    tasks: { id: string }[];
   };
-  expect(listed.projects.map((p) => p.id)).toEqual([project.id]);
+  expect(listed.tasks.map((t) => t.id)).toEqual([created.id]);
 });
 
 test("sharing off: a bot shared with a member is its owner's alone, stored as it was; on again, the member has it back", async () => {

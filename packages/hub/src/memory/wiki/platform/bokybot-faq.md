@@ -112,26 +112,30 @@ Back up the Hub's data directory (the `hub-data` volume in the Docker install) a
 what the bots know about you and your systems lives now. Long-term memory lives in the Hub's
 SQLite database.
 
-## What are Projects?
+## What are Tasks?
 
-The Hub owner's agent-friendly project todo list: a project holds tasks that bots can create,
-assign to each other, break into subtasks, link with prerequisites (blockers), and discuss
-with comments while tracking long-running or complex work. Bots use the Hub tools
-(`project_list`, `project_manage`, `task_list`, `task_get`, `task_manage`, `task_comment`),
-and the owner can view and adjust projects, tasks, assignees, blockers, subtasks, and comments on
-the **Projects** screen. Projects are owner-only: shared bots and member accounts cannot read
-or modify them.
+**Tasks** is a focused background execution view ("mini T3 Code") where the Hub owner can watch
+long-running or scheduled bot work happen asynchronously in dedicated threads without tying up the
+main chat:
 
-## How do bots coordinate on project tasks?
+- When a task might take more than ~10 seconds (like configuring a server or auditing a codebase), a
+  bot can quietly call `task_spawn` to start a background task in its own thread so you can keep
+  chatting uninterrupted on the main thread.
+- Tasks are organized into **Working** and **Settled** lists, alongside due/recurring **Routines**
+  and one-off **Scheduled** tasks.
+- Bots use the Hub tools (`task_spawn`, `task_list`, `task_handoff`, `task_settle`), and Tasks are
+  owner-only: shared bots and member accounts cannot read or modify them.
 
-- Any of the owner's active bots can create projects and tasks, update status (`todo`,
-  `in_progress`, `blocked`, `done`) or priority (`low`, `medium`, `high`, `urgent`), assign or
-  reassign tasks to another active bot by ID or name, nest subtasks, add prerequisite blockers
-  between tasks in the same project, and post progress comments.
-- Tasks with unfinished blockers stay flagged so bots and the owner can see what must finish
-  first; cycles and deep nesting beyond three subtask levels are rejected by the Hub.
-- You can step in at any time from the **Projects** tab to create, edit, archive, reprioritize,
-  reassign, comment on, or delete projects and tasks.
+## How do I steer, hand off, or control background swarms?
+
+- Open any task in the **Tasks** tab to watch live trace steps and tool calls, approve or answer
+  secret prompts, steer the run mid-flight with a follow-up message, or mark a task **Settled** once
+  finished.
+- You (or a bot via `task_handoff`) can hand off a task thread to another active bot at any time —
+  the receiving bot inherits the full conversation history cleanly under a context divider.
+- Each brain in **Settings → Brains** also has an **Allow swarm** toggle. When enabled, background
+  tasks running on that brain can spawn multiple parallel workers; when disabled, background tasks
+  spawn at most one focused subagent.
 
 ## A bot cannot see my device. Why?
 

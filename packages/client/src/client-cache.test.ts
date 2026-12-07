@@ -12,6 +12,7 @@ import {
   selectConversations,
   selectDevices,
   selectMessages,
+  selectTasks,
   selectTrace,
 } from "./store.ts";
 
@@ -383,6 +384,31 @@ describe("the cache and the client together", () => {
     expect(sent.runId).toMatch(/^run_/);
     await client.close(); // flushing to broken storage must not throw
     expect(client.state).toBe("closed");
+  });
+
+  test("tasks survive close and hydrate before connecting", async () => {
+    const factory = new IDBFactory();
+    const hub = await startHub();
+    const first = makeClient(hub, factory);
+    await first.connect();
+    await live(first);
+    hub.emit({ type: "task.updated", data: { task: fixtures.taskWorking } });
+    await waitFor(() => selectTasks(first.store.getState()).length === 1);
+    const url = hub.clientUrl;
+    await first.close();
+    await hub.stop();
+
+    const second = new HubClient({
+      url,
+      token: TOKEN,
+      indexedDB: factory,
+      ...FAST,
+    });
+    clients.push(second);
+    await second.hydrate();
+    expect(selectTasks(second.store.getState())).toEqual([
+      fixtures.taskWorking,
+    ]);
   });
 
   test("cache: false keeps everything in memory", async () => {

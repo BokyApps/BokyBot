@@ -798,3 +798,37 @@ describe("OB-99: Antigravity CLI scan support", () => {
     });
   });
 });
+
+test("allowSwarm option emits allowSwarm: true on RuntimeAccountView only when enabled", async () => {
+  const { dirs, fake, claude, scan } = await setup();
+  await fake(dirs.bin, "claude", claude("2.1.300", SIGNED_IN));
+  const rows = await scan({
+    accounts: (id) =>
+      id === "claude-code"
+        ? [
+            {
+              id: "default",
+              runtimeId: id,
+              label: "Personal",
+              email: null,
+              createdAt: 1,
+            },
+            {
+              id: "a-work",
+              runtimeId: id,
+              label: "Work",
+              email: null,
+              createdAt: 2,
+            },
+          ]
+        : [],
+    allowSwarm: (id, accountId) =>
+      id === "claude-code" && accountId === "a-work",
+  });
+  const claudeAccounts = byId(rows, "claude-code").accounts ?? [];
+  const personal = claudeAccounts.find((a) => a.id === "default");
+  const work = claudeAccounts.find((a) => a.id === "a-work");
+  expect(personal).toBeDefined();
+  expect(personal).not.toHaveProperty("allowSwarm");
+  expect(work?.allowSwarm).toBe(true);
+});

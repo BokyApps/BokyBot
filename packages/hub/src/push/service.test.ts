@@ -986,17 +986,23 @@ describe("the event-stream hook (H-31 wiring)", () => {
   });
 });
 
-test("project and task upserts stay quiet without triggering push notifications", async () => {
+test("task upserts stay quiet without triggering push notifications", async () => {
   const { call, owner, push, sends } = setup();
   call(owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });
-  const project = { ...fixtures.project, userId: owner.user.id };
-  const event: Event = {
+  const task = { ...fixtures.task, userId: owner.user.id };
+  const updatedEvent: Event = {
     seq: 1,
     ts: T0,
-    type: "project.updated",
-    data: { project },
+    type: "task.updated",
+    data: { task },
   };
-  push.notify(owner.user.id, [event]);
+  const deletedEvent: Event = {
+    seq: 2,
+    ts: T0 + 1,
+    type: "task.deleted",
+    data: { taskId: task.id, userId: owner.user.id },
+  };
+  push.notify(owner.user.id, [updatedEvent, deletedEvent]);
   await push.close();
   expect(sends).toHaveLength(0);
 });

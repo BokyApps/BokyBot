@@ -43,9 +43,9 @@ import {
   type NavScreen,
   useNavHistory,
 } from "./shell/nav-history.ts";
-import { ProjectsTab } from "./shell/ProjectsTab.tsx";
 import { ShellFrame } from "./shell/ShellFrame.tsx";
 import { NO_TABS, ShellOwner } from "./shell/ShellOwner.tsx";
+import { TasksTab } from "./shell/TasksTab.tsx";
 import type { FragmentDeepLink, Tab } from "./shell/tabs";
 import type { OpenRequest } from "./shell/types.ts";
 import { WikiScreen, type WikiSeed } from "./wiki/WikiScreen.tsx";
@@ -238,9 +238,8 @@ export function App({
 
   // W-05: every owner session checks Hub facts, including after claim and sign-in.
   const [wizard, setWizard] = useState(firstRun === true && auth !== undefined);
-  // The project the Projects screen shows. It lives here, so a project opened from the
-  // Start project card (U-36) is the one that stays open when the screen is left.
-  const [openProjectId, setOpenProjectId] = useState<string>();
+  // The task the Tasks screen shows, so switching away and back preserves selection.
+  const [openTaskId, setOpenTaskId] = useState<string>();
   const notNeeded = useCallback(() => setWizard(false), []);
 
   // OB-44/OB-81: the app's moves over the one address bar (RF-17: `shell/moves.ts`).
@@ -261,7 +260,7 @@ export function App({
   );
 
   const reason = hubReason ?? "no-token";
-  // OB-44: Routines, Projects and Wiki share the pane beside the one bot bar, so the bar
+  // OB-44: Routines, Tasks and Wiki share the pane beside the one bot bar, so the bar
   // never disappears and there is always a way back. OB-77: Settings is an overlay now, so
   // the chat stays in the pane and is dimmed behind it instead of being replaced. OB-81: the
   // screen behind the overlay is still the one `nav.state.screen` names, so the pane stays
@@ -272,9 +271,14 @@ export function App({
       // for them — so the screen asks when it is opened, and each change is answered with
       // the routine the Hub saved.
       <RoutinesPanel client={client} initialRoutines={initialRoutines} />
-    ) : client && screen === "projects" ? (
-      // Projects (agent-friendly todo lists): owner-only view over the client store.
-      <ProjectsTab selectedId={openProjectId} onSelect={setOpenProjectId} />
+    ) : client && screen === "tasks" ? (
+      // Background tasks (Mini T3 Code): owner-only view over the client store.
+      <TasksTab
+        selectedId={openTaskId}
+        onSelect={setOpenTaskId}
+        auth={auth}
+        clock={clock}
+      />
     ) : client && screen === "wiki" ? (
       // OB-55: Sarel's vault. The screen asks the Hub for its pages itself (wiki.list has
       // no event), so the tab only decides when it is on.
@@ -311,7 +315,7 @@ export function App({
       onClosePane={backToChats}
       onOpenSettings={openSettings}
       onOpenRoutines={() => show("routines")}
-      onOpenProjects={() => show("projects")}
+      onOpenTasks={() => show("tasks")}
       onOpenWiki={() => show("wiki")}
     />
   ) : (

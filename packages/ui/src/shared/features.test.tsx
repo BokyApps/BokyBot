@@ -101,7 +101,7 @@ test("out-of-the-box defaults keep routines, projects and devices on and sharing
 });
 
 test("an area that is off has no button in the bar, and its fragment falls back to Chats without calling it", async () => {
-  for (const tab of ["routines", "projects"] as const) {
+  for (const tab of ["routines", "tasks"] as const) {
     const h = hub(structuredClone(ALL_OFF));
     const view = rtl.render(
       <App client={h.client} initialTab={tab} initialBots={[f.boss]} />,
@@ -110,12 +110,12 @@ test("an area that is off has no button in the bar, and its fragment falls back 
     const q = rtl.within(view.container);
     // OB-44: the Primary nav is gone; a switched-off area has no icon beside the gear.
     expect(q.queryByRole("navigation", { name: "Primary" })).toBeNull();
-    expect(q.queryByRole("button", { name: /Routines|Projects/ })).toBeNull();
+    expect(q.queryByRole("button", { name: /Routines|Tasks/ })).toBeNull();
     expect(q.getByRole("button", { name: "Settings" })).toBeTruthy();
     // The off screen fell back to the chats, and nothing of the refused area was asked for.
     expect(q.getByText(/No conversations yet/)).toBeTruthy();
     expect(
-      h.calls.filter((m) => /^(routine|project|device)\./.test(m)),
+      h.calls.filter((m) => /^(routine|task|project|device)\./.test(m)),
     ).toEqual([]);
     expect(h.calls.filter((m) => m === "hub.settings.get")).toHaveLength(1);
     await rtl.act(async () => view.unmount());
@@ -146,7 +146,7 @@ test("the owner's feature toggles restore the bar icons and settings stream chan
   expect(
     q.getAllByText(new RegExp(SCOPE_CUT_NOTE.replace(/[()]/g, "\\$&"))),
   ).toHaveLength(4);
-  for (const name of ["Routines", "Projects"]) {
+  for (const name of ["Routines", "Tasks"]) {
     await rtl.act(async () =>
       rtl.fireEvent.click(
         q.getByRole("switch", { name: new RegExp(`^${name}`) }),
@@ -165,7 +165,7 @@ test("the owner's feature toggles restore the bar icons and settings stream chan
     ]),
   );
   expect(q.queryByRole("button", { name: /Routines/ })).toBeNull();
-  expect(q.queryByRole("button", { name: /Projects/ })).toBeNull();
+  expect(q.queryByRole("button", { name: /Tasks/ })).toBeNull();
 });
 
 test("OB-105: the brain cards have no Hub-wide sandbox switch or badge, even with the old setting stored off", async () => {

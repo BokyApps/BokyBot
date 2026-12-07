@@ -37,13 +37,11 @@ import type {
   HubSettings,
   HubUpdateStatus,
   Message,
-  Project,
   Run,
   RuntimeLogin,
   SecretQuarantine,
   SecretRequest,
   Task,
-  TaskComment,
   ToolResultStatus,
   TraceStep,
   VaultItem,
@@ -126,12 +124,8 @@ export interface HubState {
    * box would read as running after a Hub restart.
    */
   readonly desktops: Readonly<Record<string, DesktopDeviceView>>;
-  /** Projects (agent-friendly todo lists), by id. */
-  readonly projects: Readonly<Record<string, Project>>;
-  /** Project tasks and subtasks, by id. */
+  /** Background tasks, by id. */
   readonly tasks: Readonly<Record<string, Task>>;
-  /** Comments on project tasks, by id. */
-  readonly taskComments: Readonly<Record<string, TaskComment>>;
   /** Conversations that were deleted (a bounded, oldest-first set of ids). */
   readonly deleted: Readonly<Record<string, true>>;
   /**
@@ -157,9 +151,7 @@ export interface PersistedSnapshot {
   readonly secretRequests: readonly SecretRequest[];
   readonly quarantines: readonly SecretQuarantine[];
   readonly devices: readonly Device[];
-  readonly projects: readonly Project[];
   readonly tasks: readonly Task[];
-  readonly taskComments: readonly TaskComment[];
   readonly deleted: readonly string[];
 }
 
@@ -199,9 +191,7 @@ export const initialState: HubState = Object.freeze({
   vaultItems: EMPTY_RECORD,
   devices: EMPTY_RECORD,
   desktops: EMPTY_RECORD,
-  projects: EMPTY_RECORD,
   tasks: EMPTY_RECORD,
-  taskComments: EMPTY_RECORD,
   deleted: EMPTY_RECORD,
   runtimeLogins: EMPTY_RECORD,
   botsVersion: 0,
@@ -358,23 +348,11 @@ class Draft {
           e.data.desktop.deviceId
         ] = e.data.desktop;
         break;
-      case "project.updated":
-        this.putProject(e.data.project);
-        break;
-      case "project.deleted":
-        this.removeProject(e.data.projectId);
-        break;
       case "task.updated":
         this.putTask(e.data.task);
         break;
       case "task.deleted":
         this.removeTask(e.data.taskId);
-        break;
-      case "task.comment.created":
-        this.putTaskComment(e.data.comment);
-        break;
-      case "task.comment.deleted":
-        this.removeTaskComment(e.data.commentId);
         break;
       case "hub.settings.changed":
         this.s.hubSettings = e.data.settings;
@@ -614,94 +592,17 @@ class Draft {
     this.s.devices = this.#w(this.s.devices);
     delete (this.s.devices as Record<string, Device>)[deviceId];
   }
-
-  putProject(p: Project): void {
-    this.changed = true;
-    this.s.projects = this.#w(this.s.projects);
-    (this.s.projects as Record<string, Project>)[p.id] = p;
-  }
-
-  /** A deleted project drops all of its tasks and comments too. */
-  removeProject(projectId: string): void {
-    if (own(this.s.projects, projectId)) {
-      this.changed = true;
-      this.s.projects = this.#w(this.s.projects);
-      delete (this.s.projects as Record<string, Project>)[projectId];
-    }
-    for (const task of Object.values(this.s.tasks)) {
-      if (task.projectId !== projectId) continue;
-      this.changed = true;
-      this.s.tasks = this.#w(this.s.tasks);
-      delete (this.s.tasks as Record<string, Task>)[task.id];
-    }
-    for (const comment of Object.values(this.s.taskComments)) {
-      if (comment.projectId !== projectId) continue;
-      this.changed = true;
-      this.s.taskComments = this.#w(this.s.taskComments);
-      delete (this.s.taskComments as Record<string, TaskComment>)[comment.id];
-    }
-  }
-
   putTask(t: Task): void {
     this.changed = true;
     this.s.tasks = this.#w(this.s.tasks);
     (this.s.tasks as Record<string, Task>)[t.id] = t;
   }
 
-  /**
-   * Deleting a task cascades to its subtask subtree and comments, and strips the deleted
-   * ids from any remaining task's `blockedBy` list.
-   */
   removeTask(taskId: string): void {
-    const toDelete = new Set<string>([taskId]);
-    let added = true;
-    while (added) {
-      added = false;
-      for (const t of Object.values(this.s.tasks)) {
-        if (
-          !toDelete.has(t.id) &&
-          t.parentTaskId !== undefined &&
-          toDelete.has(t.parentTaskId)
-        ) {
-          toDelete.add(t.id);
-          added = true;
-        }
-      }
-    }
-    for (const id of toDelete) {
-      if (!own(this.s.tasks, id)) continue;
-      this.changed = true;
-      this.s.tasks = this.#w(this.s.tasks);
-      delete (this.s.tasks as Record<string, Task>)[id];
-    }
-    for (const comment of Object.values(this.s.taskComments)) {
-      if (!toDelete.has(comment.taskId)) continue;
-      this.changed = true;
-      this.s.taskComments = this.#w(this.s.taskComments);
-      delete (this.s.taskComments as Record<string, TaskComment>)[comment.id];
-    }
-    for (const t of Object.values(this.s.tasks)) {
-      if (!t.blockedBy.some((b) => toDelete.has(b))) continue;
-      this.changed = true;
-      this.s.tasks = this.#w(this.s.tasks);
-      (this.s.tasks as Record<string, Task>)[t.id] = {
-        ...t,
-        blockedBy: t.blockedBy.filter((b) => !toDelete.has(b)),
-      };
-    }
-  }
-
-  putTaskComment(c: TaskComment): void {
+    if (!own(this.s.tasks, taskId)) return;
     this.changed = true;
-    this.s.taskComments = this.#w(this.s.taskComments);
-    (this.s.taskComments as Record<string, TaskComment>)[c.id] = c;
-  }
-
-  removeTaskComment(commentId: string): void {
-    if (!own(this.s.taskComments, commentId)) return;
-    this.changed = true;
-    this.s.taskComments = this.#w(this.s.taskComments);
-    delete (this.s.taskComments as Record<string, TaskComment>)[commentId];
+    this.s.tasks = this.#w(this.s.tasks);
+    delete (this.s.tasks as Record<string, Task>)[taskId];
   }
 
   finish(prev: HubState): HubState {
@@ -751,9 +652,7 @@ export function toSnapshot(state: HubState): PersistedSnapshot {
     secretRequests: Object.values(state.secretRequests),
     quarantines: Object.values(state.quarantines),
     devices: Object.values(state.devices),
-    projects: Object.values(state.projects),
     tasks: Object.values(state.tasks),
-    taskComments: Object.values(state.taskComments),
     deleted: Object.keys(state.deleted),
   };
 }
@@ -771,9 +670,7 @@ export function fromSnapshot(snapshot: PersistedSnapshot): HubState {
   for (const r of snapshot.secretRequests) draft.putSecretRequest(r);
   for (const q of snapshot.quarantines) draft.putQuarantine(q);
   for (const d of snapshot.devices) draft.putDevice(d);
-  for (const p of snapshot.projects) draft.putProject(p);
   for (const t of snapshot.tasks) draft.putTask(t);
-  for (const c of snapshot.taskComments) draft.putTaskComment(c);
   draft.s.lastSeq = snapshot.lastSeq;
   return draft.finish(initialState);
 }
@@ -794,9 +691,7 @@ export const NO_SCREEN_SESSIONS: readonly ScreenSessionGrant[] = Object.freeze(
 export const NO_SECRET_REQUESTS: readonly SecretRequest[] = Object.freeze([]);
 export const NO_QUARANTINES: readonly SecretQuarantine[] = Object.freeze([]);
 export const NO_VAULT_ITEMS: readonly VaultItem[] = Object.freeze([]);
-export const NO_PROJECTS: readonly Project[] = Object.freeze([]);
 export const NO_TASKS: readonly Task[] = Object.freeze([]);
-export const NO_TASK_COMMENTS: readonly TaskComment[] = Object.freeze([]);
 
 function memoByRef<K extends object, V>(compute: (k: K) => V): (k: K) => V {
   const cache = new WeakMap<K, V>();
@@ -912,92 +807,55 @@ export function selectDevice(
   return own(state.devices, deviceId);
 }
 
-const projectsNewestFirst = memoByRef(
-  (rec: HubState["projects"]): readonly Project[] =>
-    Object.values(rec).sort(
-      (a, b) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1),
-    ),
-);
-
-/** Projects, newest first. */
-export function selectProjects(state: HubState): readonly Project[] {
-  return projectsNewestFirst(state.projects);
-}
-
-export function selectProject(
-  state: HubState,
-  projectId: string,
-): Project | undefined {
-  return own(state.projects, projectId);
-}
-
-const compareTasks = (a: Task, b: Task): number =>
-  a.position - b.position ||
-  a.createdAt - b.createdAt ||
-  (a.id < b.id ? -1 : 1);
-
-const tasksByProject = memoByRef((rec: HubState["tasks"]) => {
-  const byProject = new Map<string, Task[]>();
-  for (const t of Object.values(rec)) {
-    const list = byProject.get(t.projectId);
-    if (list) list.push(t);
-    else byProject.set(t.projectId, [t]);
-  }
-  for (const list of byProject.values()) list.sort(compareTasks);
-  return byProject;
+const tasksOrdered = memoByRef((rec: HubState["tasks"]): readonly Task[] => {
+  const list = Object.values(rec);
+  if (list.length === 0) return NO_TASKS;
+  return list.sort((a, b) => {
+    if (a.state !== b.state) return a.state === "working" ? -1 : 1;
+    return (
+      b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    );
+  });
 });
 
-/** A project's tasks, ordered by position then creation time. */
-export function selectProjectTasks(
-  state: HubState,
-  projectId: string,
-): readonly Task[] {
-  return tasksByProject(state.tasks).get(projectId) ?? NO_TASKS;
+/** Background tasks: working first, then most recently updated, then id ascending. */
+export function selectTasks(state: HubState): readonly Task[] {
+  return tasksOrdered(state.tasks);
 }
 
 export function selectTask(state: HubState, taskId: string): Task | undefined {
   return own(state.tasks, taskId);
 }
 
-const subtasksByParent = memoByRef((rec: HubState["tasks"]) => {
-  const byParent = new Map<string, Task[]>();
-  for (const t of Object.values(rec)) {
-    if (t.parentTaskId === undefined) continue;
-    const list = byParent.get(t.parentTaskId);
-    if (list) list.push(t);
-    else byParent.set(t.parentTaskId, [t]);
-  }
-  for (const list of byParent.values()) list.sort(compareTasks);
-  return byParent;
-});
+const tasksByConversation = memoByRef(
+  (rec: HubState["tasks"]): ReadonlyMap<string, Task> => {
+    const byConversation = new Map<string, Task>();
+    for (const t of Object.values(rec)) {
+      byConversation.set(t.conversationId, t);
+    }
+    return byConversation;
+  },
+);
 
-/** A task's direct subtasks, ordered by position then creation time. */
-export function selectTaskSubtasks(
+/** Looks up the background task that owns `conversationId`, if any. */
+export function selectTaskByConversation(
   state: HubState,
-  taskId: string,
-): readonly Task[] {
-  return subtasksByParent(state.tasks).get(taskId) ?? NO_TASKS;
+  conversationId: string,
+): Task | undefined {
+  return tasksByConversation(state.tasks).get(conversationId);
 }
 
-const commentsByTask = memoByRef((rec: HubState["taskComments"]) => {
-  const byTask = new Map<string, TaskComment[]>();
-  for (const c of Object.values(rec)) {
-    const list = byTask.get(c.taskId);
-    if (list) list.push(c);
-    else byTask.set(c.taskId, [c]);
+const workingTaskCount = memoByRef((rec: HubState["tasks"]): number => {
+  let n = 0;
+  for (const t of Object.values(rec)) {
+    if (t.state === "working") n++;
   }
-  for (const list of byTask.values()) {
-    list.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
-  }
-  return byTask;
+  return n;
 });
 
-/** Comments on a task, oldest first. */
-export function selectTaskComments(
-  state: HubState,
-  taskId: string,
-): readonly TaskComment[] {
-  return commentsByTask(state.taskComments).get(taskId) ?? NO_TASK_COMMENTS;
+/** How many background tasks are currently in the `working` state. */
+export function selectWorkingTaskCount(state: HubState): number {
+  return workingTaskCount(state.tasks);
 }
 
 /** The trace tool a run uses to hand a sub-task to a helper (depth 1). */
@@ -1415,18 +1273,10 @@ export interface HubStore {
    * values `vault.reveal` returns never reach the store.
    */
   setVaultItems(items: readonly VaultItem[]): void;
-  /** Puts projects from an RPC answer (`project.list`, `project.get`, etc.), keeping newer stream versions. */
-  putProjects(projects: readonly Project[]): void;
-  /** Drops projects and their tasks/comments, as `project.deleted` would. */
-  removeProjects(projectIds: readonly string[]): void;
-  /** Puts tasks from an RPC answer (`project.get`, `task.list`, `task.get`, etc.), keeping newer stream versions. */
+  /** Puts tasks from an RPC answer (`task.list`, `task.get`, `task.create`, etc.), keeping newer stream versions. */
   putTasks(tasks: readonly Task[]): void;
-  /** Drops tasks (and their subtask subtrees, comments, and blocker links), as `task.deleted` would. */
+  /** Drops tasks by id, as `task.deleted` would. */
   removeTasks(taskIds: readonly string[]): void;
-  /** Hydrates comments from `task.get` / `task.comment.add`, deduplicated by id. */
-  putTaskComments(comments: readonly TaskComment[]): void;
-  /** Drops comments answered for `task.comment.delete`, as `task.comment.deleted` would. */
-  removeTaskComments(commentIds: readonly string[]): void;
   /** Drops cached devices absent from the Hub's current `deviceIds` list (reconciled on subscribe). */
   pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
@@ -1458,22 +1308,6 @@ export function createStore(initial: HubState = initialState): HubStore {
       for (const item of items) vaultItems[item.id] = item;
       set({ ...state, vaultItems });
     },
-    putProjects(projects) {
-      if (projects.length === 0) return;
-      const draft = new Draft(state);
-      for (const p of projects) {
-        const prev = own(state.projects, p.id);
-        if (prev && prev.updatedAt > p.updatedAt) continue;
-        draft.putProject(p);
-      }
-      set(draft.finish(state));
-    },
-    removeProjects(projectIds) {
-      if (projectIds.length === 0) return;
-      const draft = new Draft(state);
-      for (const id of projectIds) draft.removeProject(id);
-      set(draft.finish(state));
-    },
     putTasks(tasks) {
       if (tasks.length === 0) return;
       const draft = new Draft(state);
@@ -1489,19 +1323,6 @@ export function createStore(initial: HubState = initialState): HubStore {
       if (taskIds.length === 0) return;
       const draft = new Draft(state);
       for (const id of taskIds) draft.removeTask(id);
-      set(draft.finish(state));
-    },
-    putTaskComments(comments) {
-      const fresh = comments.filter((c) => own(state.taskComments, c.id) !== c);
-      if (fresh.length === 0) return;
-      const draft = new Draft(state);
-      for (const c of fresh) draft.putTaskComment(c);
-      set(draft.finish(state));
-    },
-    removeTaskComments(commentIds) {
-      if (commentIds.length === 0) return;
-      const draft = new Draft(state);
-      for (const id of commentIds) draft.removeTaskComment(id);
       set(draft.finish(state));
     },
     pruneDevices(validIds) {

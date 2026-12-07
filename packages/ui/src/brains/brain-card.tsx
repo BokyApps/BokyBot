@@ -15,7 +15,7 @@ export function BrainChip({
   tone = "quiet",
   children,
 }: {
-  tone?: "quiet" | "ready" | "alert" | "approval";
+  tone?: "quiet" | "ready" | "alert" | "approval" | "swarm";
   children: ReactNode;
 }) {
   const colors = {
@@ -23,6 +23,7 @@ export function BrainChip({
     ready: "border-border text-fg",
     alert: "border-danger text-danger",
     approval: "border-ok bg-ok/10 text-ok",
+    swarm: "border-accent/50 bg-accent/10 text-accent",
   } as const;
   return (
     <span
@@ -81,6 +82,35 @@ export function ApprovalToggle({
     >
       {active ? <ShieldCheck size={14} /> : null}
       Use for approvals
+    </button>
+  );
+}
+
+/**
+ * The "Allow swarm" switch on a brain card. Pressed means background tasks running on this
+ * brain may spawn a swarm of workers; the label stays the same either way so a screen reader
+ * hears one toggle whose pressed state changes.
+ */
+export function SwarmToggle({
+  active,
+  disabled,
+  className,
+  onToggle,
+}: {
+  active: boolean;
+  disabled: boolean;
+  className: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      className={`${className} inline-flex items-center gap-1.5 ${active ? "border-accent/50 font-medium text-accent" : ""}`}
+      disabled={disabled}
+      onClick={onToggle}
+    >
+      Allow swarm
     </button>
   );
 }

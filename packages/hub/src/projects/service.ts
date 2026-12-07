@@ -1,91 +1,209 @@
 import type { Database } from "bun:sqlite";
 import {
+  type Bot,
   type BotId,
+  type ConversationId,
+  type DeviceId,
   ErrorCode,
+  ManagedRuntimeId,
   newId,
-  PROJECT_TASKS_MAX,
-  PROJECTS_MAX,
-  Project,
-  type ProjectAuthor,
-  type ProjectId,
-  type ProjectStatus,
   RpcError,
-  TASK_COMMENTS_MAX,
+  type Run,
+  type RunId,
+  TASK_NOTE_MAX,
+  TASK_TITLE_MAX,
+  TASKS_MAX,
   Task,
-  TaskComment,
-  type TaskCommentId,
+  type TaskAuthor,
   type TaskId,
-  type TaskPriority,
-  type TaskStatus,
+  type TaskState,
+  Timestamp,
+  type TrustSource,
+  taskProse,
   type UserId,
 } from "@bokybot/protocol";
+import type { AgentLoop, RunOrigin, SendParams } from "../agent/runs/types.ts";
+import { effectiveBrainId } from "../bots/brain.ts";
 import { turnedOff } from "../features.ts";
 import type { ConnectionHandler } from "../handler.ts";
+import type { Logger } from "../log.ts";
 import type { BotsRepo } from "../storage/bots.ts";
+import type { ConversationsRepo } from "../storage/conversations.ts";
+import type { MessagesRepo } from "../storage/messages.ts";
+import type { Storage } from "../storage/repos.ts";
+import type { RuntimeSessionsRepo } from "../storage/runtime-sessions.ts";
+import type { UsersRepo } from "../storage/users.ts";
 import type { Clock } from "../storage/util.ts";
 import type { EventStream } from "../stream/event-stream.ts";
-import {
-  collectSubtreeIds,
-  validateBlockers,
-  validateParentTask,
-} from "./graph.ts";
-import { projectsRepo } from "./repo.ts";
+import { tasksRepo } from "./repo.ts";
 
-export interface ProjectServiceOptions {
+/** How often the scheduler checks for due scheduled tasks. */
+export const TASK_TICK_MS = 15_000;
+
+export interface SwarmBrainStorage {
+  modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
+  runtimeSettings?: Pick<
+    Storage["runtimeSettings"],
+    "allowSwarm" | "listAllowSwarm"
+  >;
+  runtimeAccounts?: Pick<Storage["runtimeAccounts"], "list">;
+}
+
+/**
+ * Resolves whether Swarm mode is enabled for `bot`'s active brain.
+ * Pool brains inherit `allowSwarm = true` from any pooled runtime account unless
+ * explicitly overridden on `harness:<rt>:pool`.
+ */
+export function resolveBrainSwarm(
+  storage: SwarmBrainStorage,
+  bot: Bot,
+): boolean {
+  const id = effectiveBrainId(storage, bot.userId, bot);
+  if (!id || !storage.runtimeSettings) return false;
+  if (id.startsWith("harness:") && id.endsWith(":pool")) {
+    const explicit = storage.runtimeSettings.listAllowSwarm().get(id);
+    if (explicit !== undefined) return explicit;
+    const parsedRt = ManagedRuntimeId.safeParse(
+      id.slice("harness:".length, -":pool".length),
+    );
+    if (!parsedRt.success) return false;
+    return (
+      storage.runtimeAccounts
+        ?.list(parsedRt.data)
+        .some((account) =>
+          storage.runtimeSettings?.allowSwarm(
+            `harness:${parsedRt.data}:${account.id}`,
+          ),
+        ) ?? false
+    );
+  }
+  return storage.runtimeSettings.allowSwarm(id);
+}
+
+export interface TaskServiceOptions {
   db: Database;
-  stream: Pick<EventStream, "commit">;
+  stream: Pick<EventStream, "commit" | "deleteConversation">;
   bots: Pick<BotsRepo, "get" | "list">;
+  conversations: Pick<
+    ConversationsRepo,
+    "create" | "get" | "update" | "reassignLead"
+  >;
+  messages: Pick<MessagesRepo, "create">;
+  runtimeSessions: Pick<RuntimeSessionsRepo, "clear">;
+  users: Pick<UsersRepo, "get">;
+  runtimeSettings?: Pick<
+    Storage["runtimeSettings"],
+    "allowSwarm" | "listAllowSwarm"
+  >;
+  modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
+  runtimeAccounts?: Pick<Storage["runtimeAccounts"], "list">;
+  send: (
+    userId: UserId,
+    params: SendParams,
+    origin?: RunOrigin,
+  ) => ReturnType<AgentLoop["send"]>;
+  stopConversation: (userId: UserId, conversationId: ConversationId) => number;
   isOwner: (userId: UserId) => boolean;
   isFeatureEnabled?: () => boolean;
+  logger?: Pick<Logger, "info" | "warn" | "error">;
   now?: Clock;
 }
 
-export interface CreateProjectInput {
-  name: string;
-  description?: string | undefined;
-}
-
-export interface UpdateProjectInput {
-  projectId: ProjectId;
-  name?: string | undefined;
-  description?: string | null | undefined;
-  status?: ProjectStatus | undefined;
-}
+export type ProjectServiceOptions = TaskServiceOptions;
 
 export interface ListTasksInput {
-  projectId: ProjectId;
-  status?: TaskStatus | undefined;
-  assigneeBotId?: BotId | undefined;
-  parentTaskId?: TaskId | null | undefined;
+  state?: TaskState | undefined;
+  botId?: BotId | undefined;
 }
 
 export interface CreateTaskInput {
-  projectId: ProjectId;
-  parentTaskId?: TaskId | undefined;
-  title: string;
-  description?: string | undefined;
-  status?: TaskStatus | undefined;
-  priority?: TaskPriority | undefined;
-  assigneeBotId?: BotId | undefined;
-  blockedBy?: readonly TaskId[] | undefined;
-  position?: number | undefined;
+  title?: string | undefined;
+  prompt: string;
+  botId: BotId;
+  sourceConversationId?: ConversationId | undefined;
+  scheduledAt?: number | undefined;
 }
 
 export interface UpdateTaskInput {
   taskId: TaskId;
-  parentTaskId?: TaskId | null | undefined;
   title?: string | undefined;
-  description?: string | null | undefined;
-  status?: TaskStatus | undefined;
-  priority?: TaskPriority | undefined;
-  assigneeBotId?: BotId | null | undefined;
-  blockedBy?: readonly TaskId[] | undefined;
-  position?: number | undefined;
+  state?: TaskState | undefined;
+  scheduledAt?: number | null | undefined;
 }
 
-export interface AddCommentInput {
+export interface HandoffTaskInput {
   taskId: TaskId;
-  body: string;
+  botId: BotId;
+  note?: string | undefined;
+}
+
+export interface RunTaskNowInput {
+  taskId: TaskId;
+  prompt?: string | undefined;
+}
+
+export interface TaskRunMeta {
+  sourceRunId?: RunId | undefined;
+  tainted?: boolean | undefined;
+  taintSources?: readonly TrustSource[] | undefined;
+  originDeviceId?: DeviceId | undefined;
+}
+
+export interface HandoffCallerMeta {
+  inTaskConversation?: boolean | undefined;
+  runId?: RunId | undefined;
+  originDeviceId?: DeviceId | undefined;
+}
+
+type RunLifecycleEvent = {
+  type: "run.started" | "run.updated" | "run.finished";
+  data: { run: Run };
+};
+
+interface PendingHandoffStart {
+  userId: UserId;
+  taskId: TaskId;
+  prompt: string;
+  originDeviceId?: DeviceId | undefined;
+}
+
+const SPOOFING_CHARS =
+  /\p{Cf}|[\u{E0100}-\u{E01EF}]|[\uFE00-\uFE0D]|[\uFE0E\uFE0F]{2,}/gu;
+
+function replaceControlWithSpace(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isCtrl =
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029;
+    out += isCtrl ? " " : ch;
+  }
+  return out;
+}
+
+function sanitizeSingleLine(text: string, max: number): string {
+  return replaceControlWithSpace(text)
+    .replace(SPOOFING_CHARS, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max)
+    .trim();
+}
+
+function titleFromPrompt(prompt: string): string {
+  const firstLine = prompt.split(/\r?\n/, 1)[0] ?? prompt;
+  const candidate = sanitizeSingleLine(firstLine, TASK_TITLE_MAX);
+  if (candidate && Task.shape.title.safeParse(candidate).success) {
+    return candidate;
+  }
+  const fallback = sanitizeSingleLine(prompt, TASK_TITLE_MAX);
+  if (fallback && Task.shape.title.safeParse(fallback).success) {
+    return fallback;
+  }
+  return "New task";
 }
 
 function parseField<T>(
@@ -103,18 +221,28 @@ function parseField<T>(
 }
 
 /**
- * Coordinates authorization, graph validation, atomic persistence, event emission,
- * and client RPC handling for agent-friendly project todo lists.
+ * Coordinates authorization, dedicated thread persistence, immediate/scheduled background
+ * execution, bot handoffs, run lifecycle synchronization, and client RPC handling for Tasks.
  */
-export function createProjectService(options: ProjectServiceOptions) {
-  const repo = projectsRepo(options.db);
+export function createProjectService(options: TaskServiceOptions) {
+  const repo = tasksRepo(options.db);
   const now = options.now ?? Date.now;
   const isFeatureEnabled = options.isFeatureEnabled ?? (() => true);
 
-  const assertAuthorizedActor = (
-    userId: UserId,
-    actor: ProjectAuthor,
-  ): void => {
+  const firing = new Set<TaskId>();
+  const pending = new Set<Promise<void>>();
+  const pendingHandoffStarts = new Map<RunId, PendingHandoffStart>();
+  const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
+  const conversationWaiters = new Map<ConversationId, Set<() => void>>();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+
+  const track = (promise: Promise<void>) => {
+    pending.add(promise);
+    void promise.finally(() => pending.delete(promise));
+  };
+
+  const assertAuthorizedActor = (userId: UserId, actor: TaskAuthor): void => {
     if (!options.isOwner(userId)) {
       throw new RpcError(ErrorCode.Forbidden, "owner only");
     }
@@ -126,13 +254,13 @@ export function createProjectService(options: ProjectServiceOptions) {
       if (!bot || bot.userId !== userId || bot.archivedAt !== undefined) {
         throw new RpcError(
           ErrorCode.Forbidden,
-          "Bot is not permitted to access owner projects",
+          "Bot is not permitted to access owner tasks",
         );
       }
     }
   };
 
-  const assertValidAssignee = (userId: UserId, botId: BotId): void => {
+  const requireValidBot = (userId: UserId, botId: BotId): Bot => {
     const bot = options.bots.get(userId, botId);
     if (!bot || bot.userId !== userId || bot.archivedAt !== undefined) {
       throw new RpcError(
@@ -140,273 +268,242 @@ export function createProjectService(options: ProjectServiceOptions) {
         `Unknown or archived bot: ${botId}`,
       );
     }
+    return bot;
   };
 
-  const listProjects = (
-    userId: UserId,
-    actor: ProjectAuthor,
-    status?: ProjectStatus,
-  ): Project[] => {
-    assertAuthorizedActor(userId, actor);
-    return repo.listProjects(userId, status);
-  };
+  const canSwarm = (bot: Bot): boolean =>
+    resolveBrainSwarm(
+      {
+        ...(options.modelPresets ? { modelPresets: options.modelPresets } : {}),
+        ...(options.runtimeSettings
+          ? { runtimeSettings: options.runtimeSettings }
+          : {}),
+        ...(options.runtimeAccounts
+          ? { runtimeAccounts: options.runtimeAccounts }
+          : {}),
+      },
+      bot,
+    );
 
-  const getProject = (
+  const markRunFailed = (
     userId: UserId,
-    actor: ProjectAuthor,
-    projectId: ProjectId,
-  ): { project: Project; tasks: Task[] } => {
-    assertAuthorizedActor(userId, actor);
-    const project = repo.getProject(userId, projectId);
-    if (!project) throw new RpcError(ErrorCode.NotFound, "Project not found");
-    return { project, tasks: repo.listTasks(userId, projectId) };
-  };
-
-  const createProject = (
-    userId: UserId,
-    actor: ProjectAuthor,
-    input: CreateProjectInput,
-  ): Project => {
-    assertAuthorizedActor(userId, actor);
-    const name = parseField(Project.shape.name, input.name, "project name");
-    const description =
-      input.description === undefined
-        ? undefined
-        : parseField(
-            Project.shape.description.unwrap(),
-            input.description,
-            "project description",
-          );
-
+    taskId: TaskId,
+    clearSchedule = false,
+  ): Task | null => {
     return options.stream.commit((emit) => {
-      if (repo.countProjects(userId) >= PROJECTS_MAX) {
-        throw new RpcError(
-          ErrorCode.Conflict,
-          `Maximum of ${PROJECTS_MAX} projects reached`,
-        );
-      }
-      const at = now();
-      const project: Project = {
-        id: newId("project"),
-        userId,
-        name,
-        ...(description === undefined ? {} : { description }),
-        status: "active",
-        createdBy: actor,
-        createdAt: at,
-        updatedAt: at,
-      };
-      const saved = repo.insertProject(project);
-      emit(userId, { type: "project.updated", data: { project: saved } });
-      return saved;
-    });
-  };
-
-  const updateProject = (
-    userId: UserId,
-    actor: ProjectAuthor,
-    input: UpdateProjectInput,
-  ): Project => {
-    assertAuthorizedActor(userId, actor);
-    const nextName =
-      input.name === undefined
-        ? undefined
-        : parseField(Project.shape.name, input.name, "project name");
-    const nextDescription =
-      input.description === undefined || input.description === null
-        ? input.description
-        : parseField(
-            Project.shape.description.unwrap(),
-            input.description,
-            "project description",
-          );
-
-    return options.stream.commit((emit) => {
-      const current = repo.getProject(userId, input.projectId);
-      if (!current) {
-        throw new RpcError(ErrorCode.NotFound, "Project not found");
-      }
-      const next: Project = {
+      const current = repo.get(userId, taskId);
+      if (!current) return null;
+      const next: Task = {
         ...current,
-        ...(nextName === undefined ? {} : { name: nextName }),
-        ...(input.status === undefined ? {} : { status: input.status }),
+        lastRunStatus: "failed",
         updatedAt: now(),
       };
-      if (nextDescription === null) {
-        delete next.description;
-      } else if (nextDescription !== undefined) {
-        next.description = nextDescription;
+      if (clearSchedule) delete next.scheduledAt;
+      const saved = repo.update(userId, next);
+      if (saved) {
+        emit(userId, { type: "task.updated", data: { task: saved } });
       }
-      const saved = repo.updateProject(userId, next);
-      if (!saved) {
-        throw new RpcError(ErrorCode.NotFound, "Project not found");
-      }
-      emit(userId, { type: "project.updated", data: { project: saved } });
       return saved;
     });
   };
 
-  const deleteProject = (
+  const startTaskRun = async (
     userId: UserId,
-    actor: ProjectAuthor,
-    projectId: ProjectId,
-  ): { ok: true; projectId: ProjectId } => {
-    assertAuthorizedActor(userId, actor);
-    return options.stream.commit((emit) => {
-      const current = repo.getProject(userId, projectId);
-      if (!current) {
-        throw new RpcError(ErrorCode.NotFound, "Project not found");
+    task: Task,
+    text: string,
+    runMeta?: TaskRunMeta,
+    clearScheduleOnFail = false,
+  ): Promise<Task> => {
+    try {
+      const sent = await options.send(
+        userId,
+        {
+          conversationId: task.conversationId,
+          text,
+          ...(runMeta?.originDeviceId
+            ? { originDeviceId: runMeta.originDeviceId }
+            : {}),
+        },
+        {
+          task: {
+            taskId: task.id,
+            ...(runMeta?.sourceRunId
+              ? { sourceRunId: runMeta.sourceRunId }
+              : {}),
+            ...(runMeta?.tainted
+              ? {
+                  tainted: true,
+                  taintSources: runMeta.taintSources?.length
+                    ? [...runMeta.taintSources]
+                    : ["model"],
+                }
+              : {}),
+            ...(runMeta?.originDeviceId
+              ? { originDeviceId: runMeta.originDeviceId }
+              : {}),
+          },
+        },
+      );
+      const latest = repo.get(userId, task.id);
+      if (latest && latest.lastRunId !== sent.runId) {
+        return (
+          options.stream.commit((emit) => {
+            const cur = repo.get(userId, task.id);
+            if (!cur || cur.lastRunId === sent.runId) return cur;
+            const next: Task = {
+              ...cur,
+              lastRunId: sent.runId,
+              lastRunStatus: "running",
+              updatedAt: now(),
+            };
+            if (cur.scheduledAt !== undefined) delete next.scheduledAt;
+            const updated = repo.update(userId, next);
+            if (updated) {
+              emit(userId, { type: "task.updated", data: { task: updated } });
+            }
+            return updated;
+          }) ?? latest
+        );
       }
-      repo.deleteProject(userId, projectId);
-      emit(userId, {
-        type: "project.deleted",
-        data: { projectId, userId },
+      return latest ?? task;
+    } catch (err) {
+      options.logger?.warn("a task run could not start", {
+        taskId: task.id,
+        error: err instanceof Error ? err.name : "unknown",
       });
-      return { ok: true, projectId };
+      return markRunFailed(userId, task.id, clearScheduleOnFail) ?? task;
+    }
+  };
+
+  const stopAndAwaitConversation = async (
+    userId: UserId,
+    conversationId: ConversationId,
+  ): Promise<void> => {
+    const stopped = options.stopConversation(userId, conversationId);
+    if (stopped <= 0) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        conversationWaiters.get(conversationId)?.delete(done);
+        resolve();
+      };
+      const timeout = setTimeout(done, 2_000);
+      timeout.unref?.();
+      let set = conversationWaiters.get(conversationId);
+      if (!set) {
+        set = new Set();
+        conversationWaiters.set(conversationId, set);
+      }
+      set.add(done);
     });
   };
 
   const listTasks = (
     userId: UserId,
-    actor: ProjectAuthor,
-    input: ListTasksInput,
+    actor: TaskAuthor,
+    input: ListTasksInput = {},
   ): Task[] => {
     assertAuthorizedActor(userId, actor);
-    const project = repo.getProject(userId, input.projectId);
-    if (!project) throw new RpcError(ErrorCode.NotFound, "Project not found");
-    return repo.listTasks(userId, project.id).filter((task) => {
-      if (input.status !== undefined && task.status !== input.status) {
-        return false;
-      }
-      if (
-        input.assigneeBotId !== undefined &&
-        task.assigneeBotId !== input.assigneeBotId
-      ) {
-        return false;
-      }
-      if (input.parentTaskId === null && task.parentTaskId !== undefined) {
-        return false;
-      }
-      if (
-        typeof input.parentTaskId === "string" &&
-        task.parentTaskId !== input.parentTaskId
-      ) {
-        return false;
-      }
-      return true;
+    const state =
+      input.state === undefined
+        ? undefined
+        : parseField(Task.shape.state, input.state, "task state");
+    const botId =
+      input.botId === undefined
+        ? undefined
+        : parseField(Task.shape.botId, input.botId, "botId");
+    return repo.list(userId, {
+      ...(state !== undefined ? { state } : {}),
+      ...(botId !== undefined ? { botId } : {}),
     });
   };
 
-  const getTask = (
-    userId: UserId,
-    actor: ProjectAuthor,
-    taskId: TaskId,
-  ): {
-    task: Task;
-    comments: TaskComment[];
-    blockers: Task[];
-    subtasks: Task[];
-  } => {
+  const getTask = (userId: UserId, actor: TaskAuthor, taskId: TaskId): Task => {
     assertAuthorizedActor(userId, actor);
-    const task = repo.getTask(userId, taskId);
+    const task = repo.get(userId, taskId);
     if (!task) throw new RpcError(ErrorCode.NotFound, "Task not found");
-    const allTasks = repo.listTasks(userId, task.projectId);
-    const tasksById = new Map(allTasks.map((t) => [t.id, t]));
-    const blockers = task.blockedBy
-      .map((id) => tasksById.get(id))
-      .filter((t): t is Task => t !== undefined);
-    const subtasks = allTasks.filter((t) => t.parentTaskId === task.id);
-    const comments = repo.listComments(userId, task.id);
-    return { task, comments, blockers, subtasks };
+    return task;
   };
 
-  const createTask = (
+  const createTask = async (
     userId: UserId,
-    actor: ProjectAuthor,
+    actor: TaskAuthor,
     input: CreateTaskInput,
-  ): Task => {
+    runMeta?: TaskRunMeta,
+  ): Promise<Task> => {
     assertAuthorizedActor(userId, actor);
-    const title = parseField(Task.shape.title, input.title, "task title");
-    const description =
-      input.description === undefined
+    const prompt = parseField(Task.shape.prompt, input.prompt, "task prompt");
+    const rawTitle = input.title?.trim();
+    const title =
+      rawTitle !== undefined && rawTitle.length > 0
+        ? parseField(Task.shape.title, input.title, "task title")
+        : titleFromPrompt(prompt);
+    const bot = requireValidBot(userId, input.botId);
+    const scheduledAt =
+      input.scheduledAt === undefined
         ? undefined
-        : parseField(
-            Task.shape.description.unwrap(),
-            input.description,
-            "task description",
-          );
+        : parseField(Timestamp, input.scheduledAt, "scheduledAt");
+    if (
+      input.sourceConversationId !== undefined &&
+      !options.conversations.get(userId, input.sourceConversationId)
+    ) {
+      throw new RpcError(ErrorCode.NotFound, "Source conversation not found");
+    }
 
-    return options.stream.commit((emit) => {
-      const project = repo.getProject(userId, input.projectId);
-      if (!project) throw new RpcError(ErrorCode.NotFound, "Project not found");
-      if (repo.countTasks(userId, project.id) >= PROJECT_TASKS_MAX) {
+    const saved = options.stream.commit((emit) => {
+      if (repo.count(userId) >= TASKS_MAX) {
         throw new RpcError(
           ErrorCode.Conflict,
-          `Maximum of ${PROJECT_TASKS_MAX} tasks reached for this project`,
+          `Maximum of ${TASKS_MAX} tasks reached`,
         );
       }
-
-      const allTasks = repo.listTasks(userId, project.id);
-      const tasksById = new Map(allTasks.map((t) => [t.id, t]));
-
-      const parentRes = validateParentTask(
-        tasksById,
-        undefined,
-        input.parentTaskId,
-      );
-      if (!parentRes.ok) {
-        throw new RpcError(ErrorCode.InvalidParams, parentRes.error);
-      }
-
-      const blockersRes = validateBlockers(
-        tasksById,
-        undefined,
-        input.blockedBy ?? [],
-      );
-      if (!blockersRes.ok) {
-        throw new RpcError(ErrorCode.InvalidParams, blockersRes.error);
-      }
-
-      if (input.assigneeBotId !== undefined) {
-        assertValidAssignee(userId, input.assigneeBotId);
-      }
-
-      const position =
-        input.position ??
-        repo.countSiblings(userId, project.id, parentRes.value);
       const at = now();
-      const task: Task = {
-        id: newId("task"),
-        projectId: project.id,
-        userId,
-        ...(parentRes.value === undefined
-          ? {}
-          : { parentTaskId: parentRes.value }),
+      const conversation = options.conversations.create(userId, {
+        id: newId("conversation"),
+        botId: bot.id,
         title,
-        ...(description === undefined ? {} : { description }),
-        status: input.status ?? "todo",
-        priority: input.priority ?? "medium",
-        ...(input.assigneeBotId === undefined
-          ? {}
-          : {
-              assigneeBotId: input.assigneeBotId,
-              assignedBy: actor,
-            }),
-        blockedBy: blockersRes.value,
-        position,
+        createdAt: at,
+        updatedAt: at,
+        kind: "topic",
+        expiryDays: null,
+      });
+      emit(userId, {
+        type: "conversation.created",
+        data: { conversation },
+      });
+
+      const task = repo.insert({
+        id: newId("task"),
+        userId,
+        botId: bot.id,
+        conversationId: conversation.id,
+        ...(input.sourceConversationId !== undefined
+          ? { sourceConversationId: input.sourceConversationId }
+          : {}),
+        title,
+        prompt,
+        state: "working",
+        ...(scheduledAt !== undefined ? { scheduledAt } : {}),
         createdBy: actor,
         createdAt: at,
         updatedAt: at,
-      };
-      const saved = repo.insertTask(task);
-      emit(userId, { type: "task.updated", data: { task: saved } });
-      return saved;
+      });
+      emit(userId, { type: "task.updated", data: { task } });
+      return task;
     });
+
+    if (scheduledAt === undefined || scheduledAt <= now()) {
+      return startTaskRun(userId, saved, saved.prompt, runMeta, true);
+    }
+    return saved;
   };
 
   const updateTask = (
     userId: UserId,
-    actor: ProjectAuthor,
+    actor: TaskAuthor,
     input: UpdateTaskInput,
   ): Task => {
     assertAuthorizedActor(userId, actor);
@@ -414,253 +511,451 @@ export function createProjectService(options: ProjectServiceOptions) {
       input.title === undefined
         ? undefined
         : parseField(Task.shape.title, input.title, "task title");
-    const nextDescription =
-      input.description === undefined || input.description === null
-        ? input.description
-        : parseField(
-            Task.shape.description.unwrap(),
-            input.description,
-            "task description",
-          );
+    const nextState =
+      input.state === undefined
+        ? undefined
+        : parseField(Task.shape.state, input.state, "task state");
+    const nextScheduledAt =
+      input.scheduledAt === undefined || input.scheduledAt === null
+        ? input.scheduledAt
+        : parseField(Timestamp, input.scheduledAt, "scheduledAt");
 
     return options.stream.commit((emit) => {
-      const current = repo.getTask(userId, input.taskId);
+      const current = repo.get(userId, input.taskId);
       if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
-
-      const allTasks = repo.listTasks(userId, current.projectId);
-      const tasksById = new Map(allTasks.map((t) => [t.id, t]));
-
-      let nextParent = current.parentTaskId;
-      if (input.parentTaskId === null) {
-        nextParent = undefined;
-      } else if (input.parentTaskId !== undefined) {
-        const parentRes = validateParentTask(
-          tasksById,
-          current.id,
-          input.parentTaskId,
+      if (
+        nextScheduledAt !== undefined &&
+        nextScheduledAt !== null &&
+        current.lastRunId !== undefined
+      ) {
+        throw new RpcError(
+          ErrorCode.Conflict,
+          "Cannot change scheduledAt after the task has already run",
         );
-        if (!parentRes.ok) {
-          throw new RpcError(ErrorCode.InvalidParams, parentRes.error);
-        }
-        nextParent = parentRes.value;
       }
-
-      let nextBlockers = current.blockedBy;
-      const replaceBlockers = input.blockedBy !== undefined;
-      if (input.blockedBy !== undefined) {
-        const blockersRes = validateBlockers(
-          tasksById,
-          current.id,
-          input.blockedBy,
-        );
-        if (!blockersRes.ok) {
-          throw new RpcError(ErrorCode.InvalidParams, blockersRes.error);
-        }
-        nextBlockers = blockersRes.value;
-      }
-
+      const at = now();
+      const resolvedState = nextState ?? current.state;
       const next: Task = {
         ...current,
-        ...(nextTitle === undefined ? {} : { title: nextTitle }),
-        ...(input.status === undefined ? {} : { status: input.status }),
-        ...(input.priority === undefined ? {} : { priority: input.priority }),
-        blockedBy: nextBlockers,
-        ...(input.position === undefined ? {} : { position: input.position }),
-        updatedAt: now(),
+        ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+        state: resolvedState,
+        updatedAt: at,
       };
-
-      if (nextParent === undefined) {
-        delete next.parentTaskId;
+      if (resolvedState === "settled") {
+        next.settledAt =
+          current.state === "settled" && current.settledAt !== undefined
+            ? current.settledAt
+            : at;
       } else {
-        next.parentTaskId = nextParent;
+        delete next.settledAt;
+      }
+      if (nextScheduledAt === null) {
+        delete next.scheduledAt;
+      } else if (nextScheduledAt !== undefined) {
+        next.scheduledAt = nextScheduledAt;
       }
 
-      if (nextDescription === null) {
-        delete next.description;
-      } else if (nextDescription !== undefined) {
-        next.description = nextDescription;
+      if (nextTitle !== undefined && nextTitle !== current.title) {
+        const updatedConv = options.conversations.update(
+          userId,
+          current.conversationId,
+          { title: nextTitle },
+        );
+        if (updatedConv) {
+          emit(userId, {
+            type: "conversation.updated",
+            data: { conversation: updatedConv },
+          });
+        }
       }
 
-      if (input.assigneeBotId === null) {
-        delete next.assigneeBotId;
-        delete next.assignedBy;
-      } else if (input.assigneeBotId !== undefined) {
-        assertValidAssignee(userId, input.assigneeBotId);
-        next.assigneeBotId = input.assigneeBotId;
-        next.assignedBy = actor;
-      }
-
-      const saved = repo.updateTask(userId, next, replaceBlockers);
+      const saved = repo.update(userId, next);
       if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
       emit(userId, { type: "task.updated", data: { task: saved } });
       return saved;
     });
   };
 
-  const deleteTask = (
+  const handoffTask = async (
     userId: UserId,
-    actor: ProjectAuthor,
-    taskId: TaskId,
-  ): { ok: true; projectId: ProjectId; taskId: TaskId } => {
+    actor: TaskAuthor,
+    input: HandoffTaskInput,
+    callerMeta?: HandoffCallerMeta,
+  ): Promise<Task> => {
     assertAuthorizedActor(userId, actor);
-    return options.stream.commit((emit) => {
-      const current = repo.getTask(userId, taskId);
+    const noteText =
+      input.note === undefined
+        ? undefined
+        : parseField(taskProse(TASK_NOTE_MAX), input.note, "handoff note");
+    const targetBot = requireValidBot(userId, input.botId);
+
+    const inTaskThread =
+      callerMeta?.inTaskConversation === true && callerMeta.runId !== undefined;
+    const preCheck = repo.get(userId, input.taskId);
+    if (!preCheck) throw new RpcError(ErrorCode.NotFound, "Task not found");
+    if (preCheck.botId === targetBot.id) {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "Task is already assigned to that bot",
+      );
+    }
+
+    if (!inTaskThread) {
+      await stopAndAwaitConversation(userId, preCheck.conversationId);
+    }
+
+    const updated = options.stream.commit((emit) => {
+      const current = repo.get(userId, input.taskId);
       if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
-
-      const allTasks = repo.listTasks(userId, current.projectId);
-      const deletedIds = collectSubtreeIds(allTasks, current.id);
-      const deletedSet = new Set(deletedIds);
-      const affectedIds = repo
-        .findDependentTaskIds(userId, current.projectId, deletedSet)
-        .filter((id) => !deletedSet.has(id));
-
-      repo.deleteTask(userId, current.id);
-
-      for (const id of deletedIds) {
-        emit(userId, {
-          type: "task.deleted",
-          data: { projectId: current.projectId, taskId: id, userId },
-        });
-      }
-      for (const affectedId of affectedIds) {
-        const refreshed = repo.getTask(userId, affectedId);
-        if (refreshed) {
-          emit(userId, { type: "task.updated", data: { task: refreshed } });
-        }
-      }
-
-      return { ok: true, projectId: current.projectId, taskId: current.id };
-    });
-  };
-
-  const addComment = (
-    userId: UserId,
-    actor: ProjectAuthor,
-    input: AddCommentInput,
-  ): TaskComment => {
-    assertAuthorizedActor(userId, actor);
-    const body = parseField(TaskComment.shape.body, input.body, "comment body");
-
-    return options.stream.commit((emit) => {
-      const task = repo.getTask(userId, input.taskId);
-      if (!task) throw new RpcError(ErrorCode.NotFound, "Task not found");
-      if (repo.countComments(userId, task.id) >= TASK_COMMENTS_MAX) {
+      if (current.botId === targetBot.id) {
         throw new RpcError(
-          ErrorCode.Conflict,
-          `Maximum of ${TASK_COMMENTS_MAX} comments reached for this task`,
+          ErrorCode.InvalidParams,
+          "Task is already assigned to that bot",
         );
       }
-      const comment: TaskComment = {
-        id: newId("taskComment"),
-        projectId: task.projectId,
-        taskId: task.id,
+      const oldBotName =
+        options.bots.get(userId, current.botId)?.name ?? current.botId;
+      const updatedConv = options.conversations.reassignLead(
         userId,
-        author: actor,
-        body,
-        createdAt: now(),
-      };
-      const saved = repo.insertComment(comment);
-      emit(userId, {
-        type: "task.comment.created",
-        data: { comment: saved },
+        current.conversationId,
+        targetBot.id,
+      );
+      if (!updatedConv) {
+        throw new RpcError(
+          ErrorCode.InvalidParams,
+          "Failed to reassign task conversation",
+        );
+      }
+      options.runtimeSessions.clear(userId, current.conversationId);
+
+      const at = now();
+      const label = sanitizeSingleLine(
+        `Handed off from ${sanitizeSingleLine(oldBotName, 80) || "Bot"} to ${sanitizeSingleLine(targetBot.name, 80) || "Bot"}`,
+        200,
+      );
+      const boundaryMsg = options.messages.create(userId, {
+        id: newId("message"),
+        conversationId: current.conversationId,
+        role: "system",
+        text: "",
+        final: true,
+        boundary: { kind: "brain", label: label || "Handed off" },
+        createdAt: at,
       });
+
+      const next: Task = {
+        ...current,
+        botId: targetBot.id,
+        handedOffFromBotId: current.botId,
+        state: "working",
+        updatedAt: at,
+      };
+      delete next.settledAt;
+      delete next.scheduledAt;
+
+      const saved = repo.update(userId, next);
+      if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
+
+      emit(userId, {
+        type: "conversation.updated",
+        data: { conversation: updatedConv },
+      });
+      emit(userId, {
+        type: "message.created",
+        data: { message: boundaryMsg },
+      });
+      emit(userId, { type: "task.updated", data: { task: saved } });
       return saved;
     });
+
+    const handoffPrompt =
+      noteText?.trim() ||
+      "Continue working on this task based on the conversation history above.";
+
+    if (inTaskThread && callerMeta?.runId) {
+      pendingHandoffStarts.set(callerMeta.runId, {
+        userId,
+        taskId: updated.id,
+        prompt: handoffPrompt,
+        ...(callerMeta.originDeviceId
+          ? { originDeviceId: callerMeta.originDeviceId }
+          : {}),
+      });
+      return updated;
+    }
+
+    return startTaskRun(
+      userId,
+      updated,
+      handoffPrompt,
+      callerMeta?.originDeviceId
+        ? { originDeviceId: callerMeta.originDeviceId }
+        : undefined,
+    );
   };
 
-  const deleteComment = (
+  const runTaskNow = async (
     userId: UserId,
-    actor: ProjectAuthor,
-    commentId: TaskCommentId,
-  ): {
-    ok: true;
-    projectId: ProjectId;
-    taskId: TaskId;
-    commentId: TaskCommentId;
-  } => {
+    actor: TaskAuthor,
+    input: RunTaskNowInput,
+  ): Promise<Task> => {
     assertAuthorizedActor(userId, actor);
-    return options.stream.commit((emit) => {
-      const comment = repo.getComment(userId, commentId);
-      if (!comment) throw new RpcError(ErrorCode.NotFound, "Comment not found");
-      repo.deleteComment(userId, commentId);
-      emit(userId, {
-        type: "task.comment.deleted",
-        data: {
-          projectId: comment.projectId,
-          taskId: comment.taskId,
-          commentId: comment.id,
-          userId,
-        },
-      });
-      return {
-        ok: true,
-        projectId: comment.projectId,
-        taskId: comment.taskId,
-        commentId: comment.id,
+    const nextPrompt =
+      input.prompt === undefined
+        ? undefined
+        : parseField(Task.shape.prompt, input.prompt, "task prompt");
+    const preCheck = repo.get(userId, input.taskId);
+    if (!preCheck) throw new RpcError(ErrorCode.NotFound, "Task not found");
+    requireValidBot(userId, preCheck.botId);
+
+    await stopAndAwaitConversation(userId, preCheck.conversationId);
+
+    const updated = options.stream.commit((emit) => {
+      const current = repo.get(userId, input.taskId);
+      if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
+      requireValidBot(userId, current.botId);
+      const next: Task = {
+        ...current,
+        ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
+        state: "working",
+        updatedAt: now(),
       };
+      delete next.scheduledAt;
+      delete next.settledAt;
+      const saved = repo.update(userId, next);
+      if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
+      emit(userId, { type: "task.updated", data: { task: saved } });
+      return saved;
+    });
+
+    return startTaskRun(userId, updated, nextPrompt ?? updated.prompt);
+  };
+
+  const deleteTask = (
+    userId: UserId,
+    actor: TaskAuthor,
+    taskId: TaskId,
+  ): { ok: true; taskId: TaskId } => {
+    assertAuthorizedActor(userId, actor);
+    const current = repo.get(userId, taskId);
+    if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
+    for (const [runId, entry] of pendingHandoffStarts) {
+      if (entry.taskId === current.id) {
+        pendingHandoffStarts.delete(runId);
+        const t = pendingTimers.get(runId);
+        if (t) {
+          clearTimeout(t);
+          pendingTimers.delete(runId);
+        }
+      }
+    }
+    options.stopConversation(userId, current.conversationId);
+    for (const notify of [
+      ...(conversationWaiters.get(current.conversationId) ?? []),
+    ]) {
+      notify();
+    }
+    options.stream.deleteConversation(userId, current.conversationId);
+    options.stream.commit((emit) => {
+      emit(userId, {
+        type: "task.deleted",
+        data: { taskId: current.id, userId },
+      });
+    });
+    return { ok: true, taskId: current.id };
+  };
+
+  const onRunSettled = (run: Run): void => {
+    const t = pendingTimers.get(run.id);
+    if (t) {
+      clearTimeout(t);
+      pendingTimers.delete(run.id);
+    }
+
+    const waiters = conversationWaiters.get(run.conversationId);
+    if (waiters) {
+      for (const notify of [...waiters]) notify();
+    }
+
+    const handoff = pendingHandoffStarts.get(run.id);
+    if (!handoff) return;
+    pendingHandoffStarts.delete(run.id);
+    if (closed || run.status !== "succeeded") return;
+    const task = repo.get(handoff.userId, handoff.taskId);
+    if (!task) return;
+    const p = startTaskRun(
+      handoff.userId,
+      task,
+      handoff.prompt,
+      handoff.originDeviceId
+        ? { originDeviceId: handoff.originDeviceId }
+        : undefined,
+    ).then(() => undefined);
+    track(p);
+  };
+
+  const onRunEvent = (event: RunLifecycleEvent): void => {
+    const run = event.data.run;
+    if (event.type === "run.finished") {
+      if (
+        pendingHandoffStarts.has(run.id) ||
+        conversationWaiters.has(run.conversationId)
+      ) {
+        const handle = setTimeout(() => onRunSettled(run), 0);
+        handle.unref?.();
+        pendingTimers.set(run.id, handle);
+      }
+    }
+    if (run.trigger !== "task" && run.trigger !== "user") return;
+    const current = repo.getByConversation(run.userId, run.conversationId);
+    if (!current) return;
+
+    if (
+      event.type !== "run.started" &&
+      current.lastRunId !== undefined &&
+      current.lastRunId !== run.id
+    ) {
+      return;
+    }
+
+    const nextState: TaskState =
+      event.type === "run.started" && current.state === "settled"
+        ? "working"
+        : current.state;
+    const changed =
+      current.lastRunId !== run.id ||
+      current.lastRunStatus !== run.status ||
+      current.state !== nextState;
+    if (!changed) return;
+
+    options.stream.commit((emit) => {
+      const latest = repo.get(run.userId, current.id);
+      if (!latest) return;
+      if (
+        event.type !== "run.started" &&
+        latest.lastRunId !== undefined &&
+        latest.lastRunId !== run.id
+      ) {
+        return;
+      }
+      const reopened =
+        event.type === "run.started" && latest.state === "settled";
+      const next: Task = {
+        ...latest,
+        lastRunId: run.id,
+        lastRunStatus: run.status,
+        state: reopened ? "working" : latest.state,
+        updatedAt: now(),
+      };
+      if (reopened) delete next.settledAt;
+      if (event.type === "run.started" && latest.scheduledAt !== undefined) {
+        delete next.scheduledAt;
+      }
+      const saved = repo.update(run.userId, next);
+      if (saved) {
+        emit(run.userId, { type: "task.updated", data: { task: saved } });
+      }
     });
   };
 
-  const userActor: ProjectAuthor = { kind: "user" };
+  const tick = (): void => {
+    if (closed || !isFeatureEnabled()) return;
+    const at = now();
+    for (const task of repo.dueScheduled(at)) {
+      if (firing.has(task.id)) continue;
+      const user = options.users.get(task.userId);
+      if (!user || user.disabled) continue;
+      const bot = options.bots.get(task.userId, task.botId);
+      if (!bot || bot.archivedAt !== undefined) continue;
+      firing.add(task.id);
+      const p = startTaskRun(task.userId, task, task.prompt, undefined, true)
+        .then(() => undefined)
+        .finally(() => {
+          firing.delete(task.id);
+        });
+      track(p);
+    }
+  };
+
+  const start = (): void => {
+    if (timer || closed || !isFeatureEnabled()) return;
+    timer = setInterval(tick, TASK_TICK_MS);
+    timer.unref?.();
+    tick();
+  };
+
+  const stop = (): void => {
+    if (timer) clearInterval(timer);
+    timer = undefined;
+  };
+
+  const close = (): Promise<void> => {
+    closed = true;
+    stop();
+    for (const handle of pendingTimers.values()) clearTimeout(handle);
+    pendingTimers.clear();
+    return Promise.allSettled([...pending]).then(() => undefined);
+  };
+
+  const beforeBotDelete = (botId: BotId): void => {
+    for (const task of repo.listByBot(botId)) {
+      options.stopConversation(task.userId, task.conversationId);
+    }
+  };
+
+  const userActor: TaskAuthor = { kind: "user" };
 
   const handler: ConnectionHandler = {
     client: {
       methods: {
-        "project.list": (conn, params) => ({
-          projects: listProjects(
-            conn.identity.userId,
-            userActor,
-            params.status,
-          ),
-        }),
-        "project.get": (conn, params) =>
-          getProject(conn.identity.userId, userActor, params.projectId),
-        "project.create": (conn, params) => ({
-          project: createProject(conn.identity.userId, userActor, params),
-        }),
-        "project.update": (conn, params) => ({
-          project: updateProject(conn.identity.userId, userActor, params),
-        }),
-        "project.delete": (conn, params) =>
-          deleteProject(conn.identity.userId, userActor, params.projectId),
         "task.list": (conn, params) => ({
           tasks: listTasks(conn.identity.userId, userActor, params),
         }),
-        "task.get": (conn, params) =>
-          getTask(conn.identity.userId, userActor, params.taskId),
-        "task.create": (conn, params) => ({
-          task: createTask(conn.identity.userId, userActor, params),
+        "task.get": (conn, params) => ({
+          task: getTask(conn.identity.userId, userActor, params.taskId),
+        }),
+        "task.create": async (conn, params) => ({
+          task: await createTask(conn.identity.userId, userActor, params),
         }),
         "task.update": (conn, params) => ({
           task: updateTask(conn.identity.userId, userActor, params),
         }),
+        "task.handoff": async (conn, params) => ({
+          task: await handoffTask(conn.identity.userId, userActor, params),
+        }),
+        "task.run": async (conn, params) => ({
+          task: await runTaskNow(conn.identity.userId, userActor, params),
+        }),
         "task.delete": (conn, params) =>
           deleteTask(conn.identity.userId, userActor, params.taskId),
-        "task.comment.add": (conn, params) => ({
-          comment: addComment(conn.identity.userId, userActor, params),
-        }),
-        "task.comment.delete": (conn, params) =>
-          deleteComment(conn.identity.userId, userActor, params.commentId),
       },
     },
   };
 
   return {
+    repo,
     handler,
-    listProjects,
-    getProject,
-    createProject,
-    updateProject,
-    deleteProject,
     listTasks,
     getTask,
     createTask,
     updateTask,
+    handoffTask,
+    runTaskNow,
     deleteTask,
-    addComment,
-    deleteComment,
+    onRunEvent,
+    onRunSettled,
+    tick,
+    start,
+    stop,
+    close,
+    beforeBotDelete,
+    getByConversation: (userId: UserId, conversationId: ConversationId) =>
+      repo.getByConversation(userId, conversationId),
     listBotsForUser: (userId: UserId) => options.bots.list(userId),
+    canSwarm,
   };
 }
 
+export { createProjectService as createTaskService };
 export type ProjectService = ReturnType<typeof createProjectService>;
+export type TaskService = ProjectService;

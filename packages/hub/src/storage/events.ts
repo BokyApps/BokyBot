@@ -81,17 +81,9 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
         ? { owner: a.deciderId }
         : { owner: a.userId, conversationId: a.conversationId };
     }
-    case "project.updated":
-      return { owner: e.data.project.userId };
-    case "project.deleted":
-      return { owner: e.data.userId };
     case "task.updated":
       return { owner: e.data.task.userId };
     case "task.deleted":
-      return { owner: e.data.userId };
-    case "task.comment.created":
-      return { owner: e.data.comment.userId };
-    case "task.comment.deleted":
       return { owner: e.data.userId };
     // OB-01: only ever sent to the bot's owner.
     case "bot.changed":

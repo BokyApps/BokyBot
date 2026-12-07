@@ -15,27 +15,24 @@ const PROJECT_METHODS = Object.keys(ClientToHub).filter((m) =>
   /^(project|task)\./.test(m),
 );
 
-describe("P-11 / INV-03: a node can't steer a project", () => {
-  test("the sweep below covers all project and task methods and removes legacy Project Mode methods", () => {
-    expect(PROJECT_METHODS).toHaveLength(12);
-    expect(PROJECT_METHODS).toEqual(
-      expect.arrayContaining([
-        "project.list",
-        "project.get",
-        "project.create",
-        "project.update",
-        "project.delete",
+describe("P-11 / INV-03: a node can't steer a task", () => {
+  test("the sweep below covers all task methods and removes legacy Project Mode and todo-project methods", () => {
+    expect(PROJECT_METHODS).toHaveLength(7);
+    expect(PROJECT_METHODS.sort()).toEqual(
+      [
         "task.list",
         "task.get",
         "task.create",
         "task.update",
+        "task.handoff",
+        "task.run",
         "task.delete",
-        "task.comment.add",
-        "task.comment.delete",
-      ]),
+      ].sort(),
     );
     expect(
-      Object.keys(ClientToHub).some((m) => /^(card|devTeam|lesson)\./.test(m)),
+      Object.keys(ClientToHub).some((m) =>
+        /^(card|devTeam|lesson|project|task\.comment)\./.test(m),
+      ),
     ).toBe(false);
   });
 
@@ -47,11 +44,10 @@ describe("P-11 / INV-03: a node can't steer a project", () => {
         node.peer,
         () =>
           node.peer.requestRaw(method, {
-            projectId: "prj_todoist1",
             taskId: "tsk_task0001",
-            name: "hijack",
+            botId: "bot_00000001",
             title: "hijack",
-            body: "hijack",
+            prompt: "hijack",
           }),
         {
           error: ErrorCode.MethodNotFound,

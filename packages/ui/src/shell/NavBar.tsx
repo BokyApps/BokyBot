@@ -16,27 +16,39 @@ export function BarFooter({
   activeTab,
   routinesOn,
   projectsOn,
+  workingTaskCount = 0,
+  taskNeedsAttention = false,
   auth,
   onOpenWiki,
   onOpenRoutines,
-  onOpenProjects,
+  onOpenTasks,
   onOpenSettings,
 }: {
   client: HubClient;
   isOwner: boolean;
   rail: boolean;
-  /** OB-44: the screen the bar is beside (Settings, Routines, Projects, Wiki, Chats). */
+  /** OB-44: the screen the bar is beside (Settings, Routines, Tasks, Wiki, Chats). */
   activeTab: Tab;
   /** DF-65: only a switched-on area keeps its button. */
   routinesOn: boolean;
   projectsOn: boolean;
+  workingTaskCount?: number;
+  taskNeedsAttention?: boolean;
   auth?: ShellAuth | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
   onOpenRoutines: () => void;
-  onOpenProjects: () => void;
+  onOpenTasks: () => void;
   onOpenSettings: () => void;
 }) {
+  const tasksTitle =
+    workingTaskCount > 0 && taskNeedsAttention
+      ? `Tasks (${workingTaskCount} working, needs attention)`
+      : workingTaskCount > 0
+        ? `Tasks (${workingTaskCount} working)`
+        : taskNeedsAttention
+          ? "Tasks (needs attention)"
+          : "Tasks";
   return (
     <div
       className={
@@ -78,11 +90,39 @@ export function BarFooter({
         ) : null}
         {projectsOn && isOwner ? (
           <BarButton
-            label="Projects"
+            label="Tasks"
+            title={tasksTitle}
             rail={rail}
-            active={activeTab === "projects"}
-            onClick={onOpenProjects}
-            icon={<ProjectsIcon />}
+            active={activeTab === "tasks"}
+            onClick={onOpenTasks}
+            icon={
+              <span className="relative inline-flex shrink-0">
+                <TasksIcon />
+                {taskNeedsAttention ? (
+                  <span
+                    aria-hidden="true"
+                    data-testid="tasks-attention-dot"
+                    className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-1 ring-surface"
+                  />
+                ) : rail && workingTaskCount > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    data-testid="tasks-working-dot"
+                    className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-accent ring-1 ring-surface"
+                  />
+                ) : null}
+              </span>
+            }
+            badge={
+              !rail && workingTaskCount > 0 ? (
+                <span
+                  data-testid="tasks-working-badge"
+                  className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent"
+                >
+                  {workingTaskCount}
+                </span>
+              ) : undefined
+            }
           />
         ) : null}
         <button
@@ -111,23 +151,27 @@ export function BarFooter({
  */
 function BarButton({
   label,
+  title,
   rail,
   active,
   onClick,
   icon,
+  badge,
 }: {
   label: string;
+  title?: string;
   rail: boolean;
   active: boolean;
   onClick: () => void;
   icon: ReactNode;
+  badge?: ReactNode;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
       aria-label={label}
-      title={label}
+      title={title ?? label}
       aria-current={active ? "page" : undefined}
       className={`flex min-h-11 items-center gap-1.5 rounded-card px-2 text-sm ${
         active ? "bg-surface-2 text-accent" : "text-muted hover:bg-surface-2"
@@ -135,6 +179,7 @@ function BarButton({
     >
       {icon}
       {rail ? null : <span>{label}</span>}
+      {rail ? null : badge}
     </button>
   );
 }
@@ -197,7 +242,7 @@ function RoutinesIcon() {
   );
 }
 
-function ProjectsIcon() {
+function TasksIcon() {
   return (
     <svg
       aria-hidden="true"

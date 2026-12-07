@@ -26,7 +26,7 @@ export function ShellOwner({
     () =>
       new Set<Tab>([
         ...(routines ? [] : (["routines"] as const)),
-        ...(projects ? [] : (["projects"] as const)),
+        ...(projects ? [] : (["tasks"] as const)),
       ]),
     [routines, projects],
   );

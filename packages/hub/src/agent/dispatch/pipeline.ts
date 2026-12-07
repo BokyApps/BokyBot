@@ -95,9 +95,8 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   memory_update: ["text"],
   wiki_write: ["title", "summary", "content"],
   wiki_ingest: ["title", "content", "url"],
-  project_manage: ["name", "description"],
-  task_manage: ["title", "description"],
-  task_comment: ["body"],
+  task_spawn: ["title", "prompt"],
+  task_handoff: ["note"],
 };
 
 /** A route refusal's wording is the Hub's own, but it is bounded and cleaned all the same. */

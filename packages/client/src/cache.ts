@@ -26,19 +26,17 @@ import {
   Conversation,
   Device,
   Message,
-  Project,
   Run,
   SecretQuarantine,
   SecretRequest,
   Task,
-  TaskComment,
   TraceStep,
 } from "@bokybot/protocol";
 import type { PersistedSnapshot } from "./store.ts";
 import { hubKey } from "./url.ts";
 
 /** Also the IndexedDB version: bump it to wipe every client's cache on the next open. */
-export const CACHE_SCHEMA_VERSION = 3;
+export const CACHE_SCHEMA_VERSION = 4;
 export const DEFAULT_DB_NAME = "bokybot-client";
 
 const SNAPSHOTS = "snapshots";
@@ -107,9 +105,7 @@ export function parseSnapshot(raw: unknown): PersistedSnapshot | undefined {
   const secretRequests = parseList(r.secretRequests, SecretRequest);
   const quarantines = parseList(r.quarantines, SecretQuarantine);
   const devices = parseList(r.devices, Device);
-  const projects = parseList(r.projects, Project);
   const tasks = parseList(r.tasks, Task);
-  const taskComments = parseList(r.taskComments, TaskComment);
   const deleted = parseList(r.deleted, {
     safeParse: (v) =>
       typeof v === "string" && v.length <= 80
@@ -125,9 +121,7 @@ export function parseSnapshot(raw: unknown): PersistedSnapshot | undefined {
     !secretRequests ||
     !quarantines ||
     !devices ||
-    !projects ||
     !tasks ||
-    !taskComments ||
     !deleted
   )
     return undefined;
@@ -141,9 +135,7 @@ export function parseSnapshot(raw: unknown): PersistedSnapshot | undefined {
     secretRequests,
     quarantines,
     devices,
-    projects,
     tasks,
-    taskComments,
     deleted,
   };
 }

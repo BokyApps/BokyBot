@@ -30,6 +30,7 @@ import {
   BrainCard,
   BrainChip,
   botCount,
+  SwarmToggle,
 } from "./brain-card.tsx";
 import { BrainLogo, providerMark } from "./brain-logos.tsx";
 import { ProviderModels } from "./ProviderModels";
@@ -161,6 +162,19 @@ export function ApiBrainCard({
       onApproval?.(r.brain);
       onChanged();
     });
+  const setSwarm = (allowSwarm: boolean) =>
+    void guarded(
+      `swarm:${p.id}`,
+      allowSwarm ? "allowing swarm" : "turning off swarm",
+      async () => {
+        if (!client.request) throw new Error("swarm unavailable");
+        await client.request("brain.swarm.set", {
+          brain: { kind: "api", providerId: p.id },
+          allowSwarm,
+        });
+        onChanged();
+      },
+    );
   const enabled = p.models.filter((m) => modelEnabled(m, p.modelFilter));
   const approvalUnavailable =
     isApproval &&
@@ -230,6 +244,9 @@ export function ApiBrainCard({
           <BrainChip>API</BrainChip>
           <BrainChip tone={state.tone}>{state.label}</BrainChip>
           {isApproval ? <BrainChip tone="approval">Approvals</BrainChip> : null}
+          {p.allowSwarm === true ? (
+            <BrainChip tone="swarm">Swarm</BrainChip>
+          ) : null}
           {approvalUnavailable ? (
             <BrainChip tone="alert">Unavailable</BrainChip>
           ) : null}
@@ -328,6 +345,12 @@ export function ApiBrainCard({
           </p>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">
+          <SwarmToggle
+            active={p.allowSwarm === true}
+            className={button}
+            disabled={busy !== undefined}
+            onToggle={() => setSwarm(p.allowSwarm !== true)}
+          />
           {p.mine ? (
             <button
               type="button"

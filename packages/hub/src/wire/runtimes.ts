@@ -365,6 +365,8 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     },
     accountStatus: (id, accountId, email) =>
       storage.runtimeAccounts.status(id, accountId, email),
+    allowSwarm: (runtimeId, accountId) =>
+      storage.runtimeSettings.allowSwarm(`harness:${runtimeId}:${accountId}`),
     dataDir: config.dataDir,
     env: config.runtimeEnv ?? {},
     managed: (id, signal) => runtimeManager.managed(id, signal),
@@ -681,6 +683,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
                 ? commandcode
                 : claudeCode,
     apiBrains: providers.apiBrains,
+    onChange: () => harnesses.invalidate(),
     now,
   });
 

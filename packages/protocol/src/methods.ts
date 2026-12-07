@@ -73,6 +73,7 @@ import {
   BotBrain,
   BotSandbox,
   BrainAccountId,
+  BrainRef,
   Conversation,
   Device,
   DeviceFact,
@@ -150,7 +151,6 @@ import {
   MemoryWriteId,
   MessageId,
   ModelPresetId,
-  ProjectId,
   ProviderId,
   PushSubscriptionId,
   QuarantineId,
@@ -161,7 +161,6 @@ import {
   SecretSourceId,
   SkillCuratorProposalId,
   SkillProposalId,
-  TaskCommentId,
   TaskId,
   ToolCallId,
   UserId,
@@ -176,18 +175,12 @@ import {
 import { ModelFilter } from "./model-filter.ts";
 import { DeviceCertificate, KeyCheckCode, UserCode } from "./pairing.ts";
 import {
-  PROJECT_DESCRIPTION_MAX,
-  PROJECT_TASKS_MAX,
-  Project,
-  ProjectStatus,
-  projectProse,
-  TASK_BLOCKERS_MAX,
-  TASK_COMMENTS_MAX,
-  TASK_DESCRIPTION_MAX,
+  TASK_NOTE_MAX,
+  TASK_PROMPT_MAX,
+  TASK_TITLE_MAX,
   Task,
-  TaskComment,
-  TaskPriority,
-  TaskStatus,
+  TaskState,
+  taskProse,
 } from "./projects.ts";
 import { ModelReasoning, ReasoningEffort } from "./reasoning.ts";
 import { Recipe, RecipeView } from "./recipe.ts";
@@ -1070,6 +1063,8 @@ export const ProviderView = Provider.omit({
   /** A key is stored for it. The key itself never leaves the Hub. */
   hasKey: z.boolean(),
   reasoning: ProviderReasoning.optional(),
+  /** Whether background tasks on this brain may spawn a swarm of workers. */
+  allowSwarm: z.boolean().optional(),
 });
 export type ProviderView = z.infer<typeof ProviderView>;
 
@@ -1382,6 +1377,11 @@ export const ClientToHub = {
   "brain.approval.set": request(
     z.object({ brain: BotBrain.nullable() }),
     z.object({ brain: BotBrain.nullable() }),
+  ),
+  /** Toggle whether background tasks on a brain may spawn a swarm of workers. */
+  "brain.swarm.set": request(
+    z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
+    z.object({ brain: BrainRef, allowSwarm: z.boolean() }),
   ),
   "runtime.install": request(
     z.object({ runtimeId: ManagedRuntimeId }),
@@ -3183,117 +3183,61 @@ export const ClientToHub = {
     z.object({ endpoint: PushSubscribeParams.shape.endpoint }),
     z.object({ removed: z.boolean() }),
   ),
-  // Projects: agent-friendly todo lists with subtasks, prerequisite blockers,
-  // bot assignments, and comments. Owner-only (INV-03/H-60); a member gets
-  // Forbidden before any lookup.
-  /** Lists the owner's projects, newest updated first. */
-  "project.list": request(
-    z.object({ status: ProjectStatus.optional() }),
-    z.object({ projects: z.array(Project).max(LIMITS.list) }),
-  ),
-  /** Reads one project and its tasks. NotFound for an unknown or other user's project. */
-  "project.get": request(
-    z.object({ projectId: ProjectId }),
-    z.object({
-      project: Project,
-      tasks: z.array(Task).max(PROJECT_TASKS_MAX),
-    }),
-  ),
-  /** Creates a project owned by the caller. */
-  "project.create": request(
-    z.object({
-      name: Project.shape.name,
-      description: Project.shape.description,
-    }),
-    z.object({ project: Project }),
-  ),
-  /** Updates a project's name, description, or status (`null` clears description). */
-  "project.update": request(
-    z.object({
-      projectId: ProjectId,
-      name: Project.shape.name.optional(),
-      description: projectProse(PROJECT_DESCRIPTION_MAX).nullable().optional(),
-      status: ProjectStatus.optional(),
-    }),
-    z.object({ project: Project }),
-  ),
-  /** Deletes a project and cascades all of its tasks and comments. */
-  "project.delete": request(
-    z.object({ projectId: ProjectId }),
-    z.object({ ok: z.literal(true), projectId: ProjectId }),
-  ),
-  /** Lists tasks in a project with optional status, assignee, or parent filters. */
+  // Tasks: background task threads run asynchronously by bots using their
+  // configured brain. Owner-only (INV-03/H-60); a member gets Forbidden before
+  // any lookup.
+  /** Lists the owner's background tasks, working tasks first then newest updated. */
   "task.list": request(
     z.object({
-      projectId: ProjectId,
-      status: TaskStatus.optional(),
-      assigneeBotId: BotId.optional(),
-      parentTaskId: TaskId.nullable().optional(),
+      state: TaskState.optional(),
+      botId: BotId.optional(),
     }),
-    z.object({ tasks: z.array(Task).max(PROJECT_TASKS_MAX) }),
+    z.object({ tasks: z.array(Task) }),
   ),
-  /** Reads one task along with its comments, prerequisite blockers, and direct subtasks. */
-  "task.get": request(
-    z.object({ taskId: TaskId }),
-    z.object({
-      task: Task,
-      comments: z.array(TaskComment).max(TASK_COMMENTS_MAX),
-      blockers: z.array(Task).max(TASK_BLOCKERS_MAX),
-      subtasks: z.array(Task).max(PROJECT_TASKS_MAX),
-    }),
-  ),
-  /** Creates a task (optionally as a subtask, assigned to a bot, or blocked by prerequisite tasks). */
+  /** Reads one background task. NotFound for an unknown or other user's task. */
+  "task.get": request(z.object({ taskId: TaskId }), z.object({ task: Task })),
+  /** Creates a background task and runs it now (or schedules it for `scheduledAt`). */
   "task.create": request(
     z.object({
-      projectId: ProjectId,
-      parentTaskId: TaskId.optional(),
-      title: Task.shape.title,
-      description: Task.shape.description,
-      status: TaskStatus.optional(),
-      priority: TaskPriority.optional(),
-      assigneeBotId: BotId.optional(),
-      blockedBy: z.array(TaskId).max(TASK_BLOCKERS_MAX).optional(),
-      position: Task.shape.position.optional(),
+      title: modelTextLine(TASK_TITLE_MAX).optional(),
+      prompt: taskProse(TASK_PROMPT_MAX),
+      botId: BotId,
+      sourceConversationId: ConversationId.optional(),
+      scheduledAt: Timestamp.optional(),
     }),
     z.object({ task: Task }),
   ),
-  /** Updates a task's fields, parent (null clears), assignee (null unassigns), blockers, or order. */
+  /** Renames a task, marks it working/settled, or updates a pending scheduled timestamp. */
   "task.update": request(
     z.object({
       taskId: TaskId,
-      parentTaskId: TaskId.nullable().optional(),
-      title: Task.shape.title.optional(),
-      description: projectProse(TASK_DESCRIPTION_MAX).nullable().optional(),
-      status: TaskStatus.optional(),
-      priority: TaskPriority.optional(),
-      assigneeBotId: BotId.nullable().optional(),
-      blockedBy: z.array(TaskId).max(TASK_BLOCKERS_MAX).optional(),
-      position: Task.shape.position.optional(),
+      title: modelTextLine(TASK_TITLE_MAX).optional(),
+      state: TaskState.optional(),
+      scheduledAt: Timestamp.nullable().optional(),
     }),
     z.object({ task: Task }),
   ),
-  /** Deletes a task and cascades any subtasks, comments, and inbound blocker links. */
+  /** Hands a task thread off to another bot (reassigns lead bot and runs if active/noted). */
+  "task.handoff": request(
+    z.object({
+      taskId: TaskId,
+      botId: BotId,
+      note: taskProse(TASK_NOTE_MAX).optional(),
+    }),
+    z.object({ task: Task }),
+  ),
+  /** Starts or triggers a task immediately (clearing any pending future schedule). */
+  "task.run": request(
+    z.object({
+      taskId: TaskId,
+      prompt: taskProse(TASK_PROMPT_MAX).optional(),
+    }),
+    z.object({ task: Task }),
+  ),
+  /** Deletes a task and its dedicated task conversation thread. */
   "task.delete": request(
     z.object({ taskId: TaskId }),
-    z.object({ ok: z.literal(true), projectId: ProjectId, taskId: TaskId }),
-  ),
-  /** Appends a comment authored by the owner to a task. */
-  "task.comment.add": request(
-    z.object({
-      taskId: TaskId,
-      body: TaskComment.shape.body,
-    }),
-    z.object({ comment: TaskComment }),
-  ),
-  /** Deletes a comment from a task. */
-  "task.comment.delete": request(
-    z.object({ commentId: TaskCommentId }),
-    z.object({
-      ok: z.literal(true),
-      projectId: ProjectId,
-      taskId: TaskId,
-      commentId: TaskCommentId,
-    }),
+    z.object({ ok: z.literal(true), taskId: TaskId }),
   ),
   /**
    * H-85: the Hub's own liveness. `lastBeatAt` moves every minute while the Hub runs;

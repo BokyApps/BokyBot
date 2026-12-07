@@ -11,7 +11,7 @@ export type Tab =
   | "chats"
   | "wiki"
   | "routines"
-  | "projects"
+  | "tasks"
   | "devices"
   | "registry"
   | "settings";
@@ -25,7 +25,7 @@ export const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: "chats", label: "Chats", icon: "💬" },
   { id: "wiki", label: "Wiki", icon: "📖" },
   { id: "routines", label: "Routines", icon: "⏰" },
-  { id: "projects", label: "Projects", icon: "🗂" },
+  { id: "tasks", label: "Tasks", icon: "🗂" },
   { id: "devices", label: "Devices", icon: "🖥" },
   { id: "registry", label: "Registry", icon: "🧩" },
   { id: "settings", label: "Settings", icon: "⚙" },
@@ -50,6 +50,7 @@ export function fragmentTab(hash: string): Tab | undefined {
   // A bare key (`#devices`) is a key with an empty value; `#token=…` has a value and is not one.
   const bare = [...params.keys()].find((key) => params.get(key) === "");
   const named = params.get("tab") ?? bare;
+  if (named === "projects") return "tasks";
   return isTab(named) ? named : undefined;
 }
 

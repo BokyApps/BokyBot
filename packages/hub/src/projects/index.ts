@@ -1,29 +1,29 @@
+export { type TasksRepo, tasksRepo } from "./repo.ts";
 export {
-  collectSubtreeIds,
-  type GraphTaskNode,
-  type GraphValidationResult,
-  validateBlockers,
-  validateParentTask,
-} from "./graph.ts";
-export { type ProjectsRepo, projectsRepo } from "./repo.ts";
-export {
-  type AddCommentInput,
-  type CreateProjectInput,
   type CreateTaskInput,
   createProjectService,
+  createTaskService,
+  type HandoffCallerMeta,
+  type HandoffTaskInput,
   type ListTasksInput,
   type ProjectService,
   type ProjectServiceOptions,
-  type UpdateProjectInput,
+  type RunTaskNowInput,
+  resolveBrainSwarm,
+  type SwarmBrainStorage,
+  TASK_TICK_MS,
+  type TaskRunMeta,
+  type TaskService,
+  type TaskServiceOptions,
   type UpdateTaskInput,
 } from "./service.ts";
 export {
   createProjectTools,
+  createTaskTools,
   type ProjectToolsOptions,
-  projectListDef,
-  projectManageDef,
-  taskCommentDef,
-  taskGetDef,
+  type TaskToolsOptions,
+  taskHandoffDef,
   taskListDef,
-  taskManageDef,
+  taskSettleDef,
+  taskSpawnDef,
 } from "./tools.ts";

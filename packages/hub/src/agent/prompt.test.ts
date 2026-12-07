@@ -23,12 +23,10 @@ import {
   wikiWriteDef,
 } from "../memory/wiki/tools.ts";
 import {
-  projectListDef,
-  projectManageDef,
-  taskCommentDef,
-  taskGetDef,
+  taskHandoffDef,
   taskListDef,
-  taskManageDef,
+  taskSettleDef,
+  taskSpawnDef,
 } from "../projects/index.ts";
 import { listBundled } from "../skills/install.ts";
 import { skillReadDef } from "../skills/tool.ts";
@@ -364,12 +362,10 @@ const HUB_TOOLS = new Set([
     wikiIngestDef,
     wikiDeleteDef,
     sendFileDef,
-    projectListDef,
-    projectManageDef,
+    taskSpawnDef,
     taskListDef,
-    taskGetDef,
-    taskManageDef,
-    taskCommentDef,
+    taskHandoffDef,
+    taskSettleDef,
   ].map((d) => d.spec.name),
   SUBAGENT_TOOL,
   DELEGATE_TOOL,
@@ -741,5 +737,59 @@ describe("DF-12 the identity section states the reasoning level", () => {
     expect(buildModelIdentity("Boss", model)).toContain(
       "Effective reasoning effort: provider default",
     );
+  });
+});
+
+describe("tasksSection in system prompt and runtime instructions", () => {
+  test("explains background task tools and Swarm vs Single-subagent mode", () => {
+    const { bot, devices } = botWith("Be useful.");
+    const taskId = newId("task");
+
+    const chatPrompt = buildSystemPrompt({
+      bot,
+      devices,
+      tools: ["task_spawn", "task_list", "task_handoff", "task_settle"],
+    });
+    expect(chatPrompt).toContain("## Background tasks");
+    expect(chatPrompt).toContain("task_spawn");
+    expect(chatPrompt).toContain("task_list");
+    expect(chatPrompt).toContain("task_handoff");
+    expect(chatPrompt).toContain("task_settle");
+    expect(chatPrompt).toContain("10 seconds");
+    expect(chatPrompt).not.toContain("Swarm mode is enabled");
+
+    const swarmPrompt = buildSystemPrompt({
+      bot,
+      devices,
+      tools: ["task_spawn", "task_settle"],
+      taskContext: { taskId, allowSwarm: true },
+    });
+    expect(swarmPrompt).toContain(taskId);
+    expect(swarmPrompt).toContain("Swarm mode is enabled");
+
+    const singleRuntime = buildRuntimeInstructions({
+      bot,
+      runtime: "claude-code",
+      cwd: "/srv/bot",
+      roots: ["/srv/bot"],
+      capabilities: "",
+      tools: [
+        {
+          name: "mcp_hub_task_handoff",
+          target: "task_handoff",
+          summary: "Hand off.",
+        },
+        {
+          name: "mcp_hub_task_settle",
+          target: "task_settle",
+          summary: "Settle.",
+        },
+      ],
+      taskContext: { taskId, allowSwarm: false },
+    });
+    expect(singleRuntime).toContain("## Background tasks");
+    expect(singleRuntime).toContain("mcp_hub_task_handoff");
+    expect(singleRuntime).toContain("mcp_hub_task_settle");
+    expect(singleRuntime).toContain("Single-subagent mode is active");
   });
 });

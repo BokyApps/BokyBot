@@ -18,12 +18,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  assembleHub,
-  createLogger,
-  projectsRepo,
-  startHub,
-} from "@bokybot/hub";
+import { assembleHub, createLogger, startHub, tasksRepo } from "@bokybot/hub";
 import { enableAllFeatures, testConfig } from "@bokybot/hub/testing";
 import {
   ClientToHub,
@@ -154,39 +149,28 @@ function seedOwned(
     nextRunAt: t + 86_400_000,
     createdAt: t,
   });
-  // H-60: a project of theirs with one task and one comment, written in the data layer
+  // Background task + dedicated thread of theirs, written in the data layer
   // (a member can't reach it over the wire, and nothing below may expose its data either).
-  const project = projectsRepo(s.db).insertProject({
-    ...fixtures.project,
-    id: newId("project"),
-    userId,
-    name: `${name}'s secret project`,
-    description: `${name}'s secret project plan`,
-    createdBy: { kind: "user" },
-    createdAt: t,
-    updatedAt: t,
-  });
-  const task = projectsRepo(s.db).insertTask({
-    ...fixtures.taskRoot,
-    id: newId("task"),
-    projectId: project.id,
-    userId,
+  const taskConversation = s.conversations.create(userId, {
+    id: newId("conversation"),
+    botId: bot.id,
+    kind: "topic",
     title: `${name}'s task`,
-    description: `${name}'s secret plans for the task`,
-    blockedBy: [],
-    createdBy: { kind: "user" },
+    expiryDays: null,
     createdAt: t,
     updatedAt: t,
   });
-  const comment = projectsRepo(s.db).insertComment({
-    ...fixtures.taskComment,
-    id: newId("taskComment"),
-    projectId: project.id,
-    taskId: task.id,
+  const task = tasksRepo(s.db).insert({
+    ...fixtures.taskWorking,
+    id: newId("task"),
     userId,
-    body: `${name}'s secret comment`,
-    author: { kind: "user" },
+    botId: bot.id,
+    conversationId: taskConversation.id,
+    title: `${name}'s task`,
+    prompt: `${name}'s secret plans for the task`,
+    createdBy: { kind: "user" },
     createdAt: t,
+    updatedAt: t,
   });
   // SEC-25: a memory write of theirs, waiting for their approval.
   const pendingWrite = s.memories.stage(userId, {
@@ -285,9 +269,7 @@ function seedOwned(
     memories: s.memories.list(userId),
     pendingMemory: s.memories.pending(userId),
     routines: routines.repo.list(userId),
-    projects: projectsRepo(s.db).listProjects(userId),
-    tasks: projectsRepo(s.db).listTasks(userId, project.id),
-    comments: projectsRepo(s.db).listComments(userId, task.id),
+    tasks: tasksRepo(s.db).list(userId),
     devices: s.devices.list(userId),
     providers: s.providers.list(userId),
     modelPresets: s.modelPresets.list(userId),
@@ -309,9 +291,8 @@ function seedOwned(
     run,
     approval,
     routine,
-    project,
+    taskConversation,
     task,
-    comment,
     pendingWrite,
     secretRequestId,
     secretHandle,
@@ -325,12 +306,11 @@ function seedOwned(
       modelPreset.id,
       bot.id,
       conversation.id,
+      taskConversation.id,
       message.id,
       run.id,
       routine.id,
-      project.id,
       task.id,
-      comment.id,
       approval.id,
       pendingWrite.id,
       secretRequestId,
@@ -973,31 +953,43 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       refused: NOT_FOUND,
     },
   ],
-  // H-60: Projects are the owner's alone, so a member is refused before any lookup;
-  // the owner aimed at a member's project, task, or comment finds nothing.
-  "project.create": [
+  // Background Tasks are the owner's alone, so a member is refused before any lookup;
+  // the owner aimed at a member's task or bot finds nothing / rejects foreign bot ids.
+  "task.create": [
     {
-      params: () => ({ name: "a project" }),
+      params: (v) => ({
+        title: "Planted",
+        prompt: "Do stuff",
+        botId: v.bot.id,
+      }),
       refused: FORBIDDEN,
       memberOnly: true,
+    },
+    {
+      params: (v) => ({
+        title: "Planted",
+        prompt: "Do stuff",
+        botId: v.bot.id,
+        sourceConversationId: v.conversation.id,
+      }),
+      refused: refusedWith(
+        ErrorCode.Forbidden,
+        ErrorCode.NotFound,
+        ErrorCode.InvalidParams,
+      ),
     },
   ],
   ...Object.fromEntries(
     (
       [
-        ["project.get", (v) => ({ projectId: v.project.id })],
-        [
-          "project.update",
-          (v) => ({ projectId: v.project.id, name: "hijacked" }),
-        ],
-        ["project.delete", (v) => ({ projectId: v.project.id })],
-        ["task.list", (v) => ({ projectId: v.project.id })],
         ["task.get", (v) => ({ taskId: v.task.id })],
-        ["task.create", (v) => ({ projectId: v.project.id, title: "Planted" })],
         ["task.update", (v) => ({ taskId: v.task.id, title: "Hijacked" })],
+        [
+          "task.handoff",
+          (v) => ({ taskId: v.task.id, botId: v.bot.id, note: "Hijacked" }),
+        ],
+        ["task.run", (v) => ({ taskId: v.task.id, prompt: "Hijacked" })],
         ["task.delete", (v) => ({ taskId: v.task.id })],
-        ["task.comment.add", (v) => ({ taskId: v.task.id, body: "Planted" })],
-        ["task.comment.delete", (v) => ({ commentId: v.comment.id })],
       ] as [string, Attempt["params"]][]
     ).map(([method, params]) => [
       method,
@@ -1005,7 +997,11 @@ const ATTEMPTS: Record<string, Attempt[]> = {
         { params, refused: FORBIDDEN, memberOnly: true },
         {
           params,
-          refused: refusedWith(ErrorCode.Forbidden, ErrorCode.NotFound),
+          refused: refusedWith(
+            ErrorCode.Forbidden,
+            ErrorCode.NotFound,
+            ErrorCode.InvalidParams,
+          ),
         },
       ],
     ]),
@@ -1024,7 +1020,7 @@ const LISTS: Record<string, Record<string, unknown>> = {
   "audit.list": {},
   "usage.get": {},
   "routine.list": {},
-  "project.list": {},
+  "task.list": {},
   "memory.list": {},
   "memory.pending": {},
   "secret.list": {},
@@ -1109,6 +1105,8 @@ const NO_TARGET: Record<string, string> = {
     "Hub-wide owner-only setting (OB-88); refused for non-owners, tested below and in brains.test",
   "brain.approval.set":
     "Hub-wide owner-only setting with recent sign-in (OB-88); refused for non-owners, tested below and in brains.test",
+  "brain.swarm.set":
+    "owner-only per-brain swarm toggle with directional step-up; member refusal and audit tested in tests/security/projects.test.ts and step-up.test.ts",
   "runtime.login.signOut":
     "owner-only sign-out; role and recent sign-in tested in runtimes.test",
   "runtime.pool.list":
@@ -1309,14 +1307,11 @@ describe("SEC-20: every client method refuses another user's objects, on the ass
     );
     // Valid for every one of them (unknown keys are stripped), so the schema can't answer
     // first with InvalidParams.
-    const { project, task, taskComment } = fixtures;
+    const { task } = fixtures;
     const params = {
-      projectId: project.id,
       taskId: task.id,
-      name: project.name,
       title: task.title,
-      description: task.description,
-      body: taskComment.body,
+      prompt: task.prompt,
     };
     const served: string[] = [];
     for (const method of unserved) {

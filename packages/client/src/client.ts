@@ -23,6 +23,7 @@
 import type {
   ApprovalMode,
   BotId,
+  BrainRef,
   BrowserHelp,
   BrowserHelpId,
   ConnectorId,
@@ -1531,74 +1532,27 @@ export class HubClient {
     return this.#request("vault.purge", { confirm });
   }
 
-  // Projects (agent-friendly todo lists). The owner's alone; the Hub refuses anyone else.
+  // Tasks (background task threads). The owner's alone; the Hub refuses anyone else.
 
-  /** Lists the owner's projects (`status` optional), newest updated first. */
-  async projectList(
-    input: ParamsIn<typeof ClientToHub, "project.list"> = {},
-  ): Promise<ResultOf<typeof ClientToHub, "project.list">> {
-    const r = await this.#request("project.list", input);
-    this.store.putProjects(r.projects);
-    return r;
-  }
-
-  /** Fetches one project and all of its tasks, hydrating the store. */
-  async projectGet(
-    projectId: string,
-  ): Promise<ResultOf<typeof ClientToHub, "project.get">> {
-    const r = await this.#request("project.get", { projectId });
-    this.store.putProjects([r.project]);
-    this.store.putTasks(r.tasks);
-    return r;
-  }
-
-  /** Creates a new project. */
-  async projectCreate(
-    input: ParamsIn<typeof ClientToHub, "project.create">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.create">> {
-    const r = await this.#request("project.create", input);
-    this.store.putProjects([r.project]);
-    return r;
-  }
-
-  /** Updates a project's name, description, or status. */
-  async projectUpdate(
-    input: ParamsIn<typeof ClientToHub, "project.update">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.update">> {
-    const r = await this.#request("project.update", input);
-    this.store.putProjects([r.project]);
-    return r;
-  }
-
-  /** Deletes a project and drops it (plus its tasks and comments) from the store. */
-  async projectDelete(
-    projectId: string,
-  ): Promise<ResultOf<typeof ClientToHub, "project.delete">> {
-    const r = await this.#request("project.delete", { projectId });
-    this.store.removeProjects([r.projectId]);
-    return r;
-  }
-
-  /** Lists tasks in a project (optional status/assigneeBotId/parentTaskId filters). */
+  /** Lists the owner's background tasks (`state`/`botId` optional), working tasks first. */
   async taskList(
-    input: ParamsIn<typeof ClientToHub, "task.list">,
+    input: ParamsIn<typeof ClientToHub, "task.list"> = {},
   ): Promise<ResultOf<typeof ClientToHub, "task.list">> {
     const r = await this.#request("task.list", input);
     this.store.putTasks(r.tasks);
     return r;
   }
 
-  /** Fetches one task with its comments, blockers, and subtasks. */
+  /** Fetches one background task and syncs it into the store. */
   async taskGet(
     taskId: string,
   ): Promise<ResultOf<typeof ClientToHub, "task.get">> {
     const r = await this.#request("task.get", { taskId });
-    this.store.putTasks([r.task, ...r.blockers, ...r.subtasks]);
-    this.store.putTaskComments(r.comments);
+    this.store.putTasks([r.task]);
     return r;
   }
 
-  /** Creates a task or subtask under a project. */
+  /** Creates a background task and starts or schedules it. */
   async taskCreate(
     input: ParamsIn<typeof ClientToHub, "task.create">,
   ): Promise<ResultOf<typeof ClientToHub, "task.create">> {
@@ -1607,7 +1561,7 @@ export class HubClient {
     return r;
   }
 
-  /** Updates a task's fields, assignee, parent, blockers, or position. */
+  /** Renames a task, marks it working/settled, or updates a scheduled time. */
   async taskUpdate(
     input: ParamsIn<typeof ClientToHub, "task.update">,
   ): Promise<ResultOf<typeof ClientToHub, "task.update">> {
@@ -1616,7 +1570,25 @@ export class HubClient {
     return r;
   }
 
-  /** Deletes a task (and its subtask subtree and comments) from the Hub and store. */
+  /** Hands a background task off to another bot. */
+  async taskHandoff(
+    input: ParamsIn<typeof ClientToHub, "task.handoff">,
+  ): Promise<ResultOf<typeof ClientToHub, "task.handoff">> {
+    const r = await this.#request("task.handoff", input);
+    this.store.putTasks([r.task]);
+    return r;
+  }
+
+  /** Starts or re-runs a background task immediately. */
+  async taskRun(
+    input: ParamsIn<typeof ClientToHub, "task.run">,
+  ): Promise<ResultOf<typeof ClientToHub, "task.run">> {
+    const r = await this.#request("task.run", input);
+    this.store.putTasks([r.task]);
+    return r;
+  }
+
+  /** Deletes a background task (and its thread) from the Hub and store. */
   async taskDelete(
     taskId: string,
   ): Promise<ResultOf<typeof ClientToHub, "task.delete">> {
@@ -1625,22 +1597,12 @@ export class HubClient {
     return r;
   }
 
-  /** Adds an owner comment on a task. */
-  async taskCommentAdd(
-    input: ParamsIn<typeof ClientToHub, "task.comment.add">,
-  ): Promise<ResultOf<typeof ClientToHub, "task.comment.add">> {
-    const r = await this.#request("task.comment.add", input);
-    this.store.putTaskComments([r.comment]);
-    return r;
-  }
-
-  /** Deletes a comment from a task and drops it from the store. */
-  async taskCommentDelete(
-    commentId: string,
-  ): Promise<ResultOf<typeof ClientToHub, "task.comment.delete">> {
-    const r = await this.#request("task.comment.delete", { commentId });
-    this.store.removeTaskComments([r.commentId]);
-    return r;
+  /** Toggles whether background tasks on a brain may spawn a swarm of workers. */
+  brainSwarmSet(
+    brain: BrainRef,
+    allowSwarm: boolean,
+  ): Promise<ResultOf<typeof ClientToHub, "brain.swarm.set">> {
+    return this.#request("brain.swarm.set", { brain, allowSwarm });
   }
 
   /** A device asking to join (H-12): its name and key fingerprint, never its check code. */

@@ -66,9 +66,15 @@ import {
   projectWorkspace,
 } from "../runtimes/folders.ts";
 import { skillReadTool } from "../skills/index.ts";
+import type { EventInput } from "../stream/index.ts";
 import { thinkTool, todoTool, webFetchTool } from "../tools/index.ts";
 import type { WireCapabilities } from "./capabilities.ts";
-import type { ConfigStepUpCall, ModelFor, WireContext } from "./common.ts";
+import {
+  type ConfigStepUpCall,
+  type ModelFor,
+  type WireContext,
+  wired,
+} from "./common.ts";
 import type { WireConnectors } from "./connectors.ts";
 import type { WireNodes } from "./nodes.ts";
 import type { WireRuntimes } from "./runtimes.ts";
@@ -183,14 +189,61 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     deps.runtimes.opencode,
     deps.runtimes.commandcode,
   ]);
+  let agentLoop: ReturnType<typeof createAgentLoop> | undefined;
   const projects = createProjectService({
     db: storage.db,
     stream,
     bots: storage.bots,
+    conversations: storage.conversations,
+    messages: storage.messages,
+    runtimeSessions: storage.runtimeSessions,
+    users: storage.users,
+    runtimeSettings: storage.runtimeSettings,
+    modelPresets: storage.modelPresets,
+    runtimeAccounts: storage.runtimeAccounts,
+    send: (userId, params, origin) =>
+      wired(agentLoop, "the agent loop").send(userId, params, origin),
+    stopConversation: (userId, conversationId) =>
+      wired(agentLoop, "the agent loop").stopConversation(
+        userId,
+        conversationId,
+      ),
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
     isFeatureEnabled: () => feature("projects"),
+    logger,
     now,
   });
+  let projectsEnabled = feature("projects");
+  const observeCommittedEvent = (event: EventInput) => {
+    if (
+      event.type === "run.started" ||
+      event.type === "run.updated" ||
+      event.type === "run.finished"
+    ) {
+      projects.onRunEvent(event);
+    } else if (event.type === "hub.settings.changed") {
+      const next = event.data.settings.features.projects;
+      if (next !== projectsEnabled) {
+        projectsEnabled = next;
+        if (next) projects.start();
+        else projects.stop();
+      }
+    }
+  };
+  const origCommit = stream.commit;
+  stream.commit = ((fn) => {
+    const captured: EventInput[] = [];
+    const result = origCommit((emit) =>
+      fn((userId, event) => {
+        captured.push(event);
+        emit(userId, event);
+      }),
+    );
+    for (const event of captured) {
+      observeCommittedEvent(event);
+    }
+    return result;
+  }) as typeof stream.commit;
   const projectTools = createProjectTools({
     service: projects,
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
@@ -457,9 +510,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     specialists: DEFAULT_SPECIALISTS,
     handoffs: {},
     onRunEnd: (userId, run) => {
+      projects.onRunSettled(run);
       deps.secrets.secrets.clearRun(userId, run.id);
       void learner.consider(userId, run);
     },
+    taskForConversation: (userId, conversationId) =>
+      projects.getByConversation(userId, conversationId),
     // RD-01: a `browser` `ask_person` registers its call so the node may ask its owner, and
     // ends it when the result arrives.
     browserHelp,
@@ -489,6 +545,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     logger,
     now,
   });
+  agentLoop = agent;
+  const origAgentClose = agent.close.bind(agent);
+  agent.close = async () => {
+    projects.stop();
+    await origAgentClose();
+    await projects.close();
+  };
 
   // DA-05: the LLM proxy also serves a user's bots as models (`bot/<botId>`), running them
   // through the same loop a chat uses.
@@ -538,6 +601,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     // OB-66: deleting a bot stops what it was doing before its chats and rows go.
     beforeBotDelete: (bot, chats) => {
       routines.deleteForBot(bot.id);
+      projects.beforeBotDelete(bot.id);
       agent.stopBot(bot.id);
       for (const chat of chats) {
         agent.stopConversation(chat.userId, chat.id);

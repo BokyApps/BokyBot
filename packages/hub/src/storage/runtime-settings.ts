@@ -68,5 +68,36 @@ export function runtimeSettingsRepo(db: Database) {
     /** Dedicated Hub-wide Approval Brain for Smart mode, or null for Automatic. */
     approvalBrainRef: approvalBrain,
     setApprovalBrain,
+    /** Whether a brain (`api:<provider>` or `harness:<runtime>:<account>`) allows spawning a swarm in Tasks. */
+    allowSwarm(brainId: string): boolean {
+      return (
+        db
+          .query<{ allow_swarm: number }, [string]>(
+            "SELECT allow_swarm FROM brain_settings WHERE brain_id = ?",
+          )
+          .get(brainId)?.allow_swarm === 1
+      );
+    },
+    listAllowSwarm(): Map<string, boolean> {
+      const rows = db
+        .query<{ brain_id: string; allow_swarm: number }, []>(
+          "SELECT brain_id, allow_swarm FROM brain_settings",
+        )
+        .all();
+      return new Map(rows.map((r) => [r.brain_id, r.allow_swarm === 1]));
+    },
+    setAllowSwarm(
+      brainId: string,
+      allow: boolean,
+      updatedAt = Date.now(),
+    ): void {
+      db.query(
+        `INSERT INTO brain_settings (brain_id, allow_swarm, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT (brain_id) DO UPDATE SET allow_swarm = excluded.allow_swarm, updated_at = excluded.updated_at`,
+      ).run(brainId, allow ? 1 : 0, updatedAt);
+    },
+    deleteBrainSettings(brainId: string): void {
+      db.query("DELETE FROM brain_settings WHERE brain_id = ?").run(brainId);
+    },
   };
 }

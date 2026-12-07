@@ -26,7 +26,7 @@ import { type HubTool, toolError } from "./tools/types.ts";
 const AREA: Record<HubFeature, string> = {
   sharing: "Bot sharing is",
   routines: "Routines are",
-  projects: "Projects are",
+  projects: "Tasks are",
   devices: "Devices are",
 };
 
@@ -185,6 +185,8 @@ export interface HubSettingsHandlerOptions {
   storage: Pick<Storage, "db" | "users" | "audit" | "hubSettings">;
   /** After a change is stored: start or idle what the switch governs. */
   onChange?(key: HubSettingKey, value: boolean): void;
+  /** Optional hook invoked when `"projects"` (Tasks) is toggled. */
+  onTasksToggle?(value: boolean): void;
   now?: () => number;
   stepUp(conn: ClientConnection, strict?: boolean): void;
 }
@@ -223,6 +225,7 @@ export function hubSettingsHandler(
             });
           })();
           options.onChange?.(key, value);
+          if (key === "projects") options.onTasksToggle?.(value);
           return storage.hubSettings.all();
         },
       },

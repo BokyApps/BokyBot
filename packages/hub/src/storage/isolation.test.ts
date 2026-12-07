@@ -34,34 +34,15 @@ function world(attackerRole: User["role"], victimRole: User["role"]) {
   };
 }
 
-/** One of each Project event, every entity in it the tenant's own. */
+/** One of each Task event, every entity in it the tenant's own. */
 function projectEvents(t: Tenant): [string, unknown][] {
   const userId = t.user.id;
   return [
-    ["project.updated", { project: { ...fixtures.project, userId } }],
     ["task.updated", { task: { ...fixtures.task, userId } }],
-    ["task.comment.created", { comment: { ...fixtures.taskComment, userId } }],
-    [
-      "task.comment.deleted",
-      {
-        projectId: fixtures.ids.project,
-        taskId: fixtures.ids.task2,
-        commentId: fixtures.ids.taskComment,
-        userId,
-      },
-    ],
     [
       "task.deleted",
       {
-        projectId: fixtures.ids.project,
         taskId: fixtures.ids.task2,
-        userId,
-      },
-    ],
-    [
-      "project.deleted",
-      {
-        projectId: fixtures.ids.project,
         userId,
       },
     ],

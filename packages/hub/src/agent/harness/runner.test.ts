@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   type Bot,
   defineTool,
+  newId,
   type ProviderId,
   type Run,
   type ToolSpec,
@@ -771,6 +772,125 @@ describe("harness/runner: executeRuntime", () => {
         decisions: ["allow", "allow"],
         authorized: 0,
       });
+    });
+
+    test("task runs set SessionSpec task flags and enforce swarm denial + 1-subagent cap when allowSwarm is false", async () => {
+      const seenSingle: {
+        isTaskRun?: boolean | undefined;
+        allowSwarm?: boolean | undefined;
+        instructions?: string | undefined;
+        decisions: ("allow" | "deny")[];
+      } = { decisions: [] };
+
+      const singleAdapter = makeFakeAdapter(async (spec) => {
+        seenSingle.isTaskRun = spec.isTaskRun;
+        seenSingle.allowSwarm = spec.allowSwarm;
+        seenSingle.instructions = spec.instructions;
+        seenSingle.decisions.push(
+          await spec.approve({ tool: "Swarm", risk: "write", args: {} }),
+          await spec.approve({ tool: "teamcreate", risk: "write", args: {} }),
+          await spec.approve({ tool: "Agent", risk: "write", args: {} }),
+          await spec.approve({
+            tool: "invoke_subagent",
+            risk: "write",
+            args: {},
+          }),
+          await spec.approve({ tool: "spawn_agent", risk: "write", args: {} }),
+        );
+        return makeFakeSession("sess_task_single", async function* () {
+          yield { type: "text", text: "done" };
+          yield { type: "done" };
+        });
+      });
+
+      const envSingle = setupRuntimeEnv({
+        adapter: singleAdapter,
+        authorize: async () => ({ decision: "allow" }),
+      });
+      await executeRuntime(
+        envSingle.deps,
+        envSingle.alice.user.id,
+        envSingle.bot,
+        envSingle.activeBrain,
+        envSingle.alice.run,
+        new AbortController().signal,
+        () => false,
+        {
+          unattended: false,
+          state: envSingle.state,
+          specs: [],
+          call: async () => hubAuthored("ok"),
+          devices: [],
+          roster: [],
+          devicePrompt: { list: "", reach: "" },
+          allowedDevices: "all",
+          taskContext: { allowSwarm: false, taskId: newId("task") },
+        },
+      );
+      expect(seenSingle.isTaskRun).toBe(true);
+      expect(seenSingle.allowSwarm).toBe(false);
+      expect(seenSingle.instructions).toContain(
+        "Single-subagent mode is active for this brain",
+      );
+      expect(seenSingle.decisions).toEqual([
+        "deny",
+        "deny",
+        "allow",
+        "deny",
+        "deny",
+      ]);
+
+      const seenSwarm: {
+        isTaskRun?: boolean | undefined;
+        allowSwarm?: boolean | undefined;
+        decisions: ("allow" | "deny")[];
+      } = { decisions: [] };
+      const swarmAdapter = makeFakeAdapter(async (spec) => {
+        seenSwarm.isTaskRun = spec.isTaskRun;
+        seenSwarm.allowSwarm = spec.allowSwarm;
+        seenSwarm.decisions.push(
+          await spec.approve({ tool: "Swarm", risk: "write", args: {} }),
+          await spec.approve({ tool: "TeamCreate", risk: "write", args: {} }),
+          await spec.approve({ tool: "Agent", risk: "write", args: {} }),
+          await spec.approve({
+            tool: "invoke_subagent",
+            risk: "write",
+            args: {},
+          }),
+        );
+        return makeFakeSession("sess_task_swarm", async function* () {
+          yield { type: "text", text: "done swarm" };
+          yield { type: "done" };
+        });
+      });
+
+      const envSwarm = setupRuntimeEnv({
+        adapter: swarmAdapter,
+        authorize: async () => ({ decision: "allow" }),
+      });
+      await executeRuntime(
+        envSwarm.deps,
+        envSwarm.alice.user.id,
+        envSwarm.bot,
+        envSwarm.activeBrain,
+        envSwarm.alice.run,
+        new AbortController().signal,
+        () => false,
+        {
+          unattended: false,
+          state: envSwarm.state,
+          specs: [],
+          call: async () => hubAuthored("ok"),
+          devices: [],
+          roster: [],
+          devicePrompt: { list: "", reach: "" },
+          allowedDevices: "all",
+          taskContext: { allowSwarm: true, taskId: newId("task") },
+        },
+      );
+      expect(seenSwarm.isTaskRun).toBe(true);
+      expect(seenSwarm.allowSwarm).toBe(true);
+      expect(seenSwarm.decisions).toEqual(["allow", "allow", "allow", "allow"]);
     });
   });
 });

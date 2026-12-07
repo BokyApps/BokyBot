@@ -15,16 +15,8 @@ import {
   TraceStep,
 } from "./domain.ts";
 import { HubSettings } from "./hub-settings.ts";
-import {
-  BotId,
-  ConversationId,
-  DeviceId,
-  ProjectId,
-  TaskCommentId,
-  TaskId,
-  UserId,
-} from "./ids.ts";
-import { Project, Task, TaskComment } from "./projects.ts";
+import { BotId, ConversationId, DeviceId, TaskId, UserId } from "./ids.ts";
+import { Task } from "./projects.ts";
 import { RecipeView } from "./recipe.ts";
 import { RuntimeLogin } from "./runtimes.ts";
 import { SecretHandle, SecretQuarantine, SecretRequest } from "./secrets.ts";
@@ -179,37 +171,12 @@ export const ScreenSessionChanged = event(
     expiresAt: Timestamp.nullable(),
   }),
 );
-/** Project created, updated, or archived. Upsert keyed by project id. */
-export const ProjectUpdated = event(
-  "project.updated",
-  z.object({ project: Project }),
-);
-/** Project removed along with its tasks and comments. */
-export const ProjectDeleted = event(
-  "project.deleted",
-  z.object({ projectId: ProjectId, userId: UserId }),
-);
-/** Task created, updated, reparented, reordered, or assigned. Upsert keyed by task id. */
+/** Background task created, updated, handed off, or settled. Upsert keyed by task id. */
 export const TaskUpdated = event("task.updated", z.object({ task: Task }));
-/** Task removed (with any subtasks/comments cascaded). */
+/** Background task deleted. */
 export const TaskDeleted = event(
   "task.deleted",
-  z.object({ projectId: ProjectId, taskId: TaskId, userId: UserId }),
-);
-/** New comment added to a task by the owner or a bot. */
-export const TaskCommentCreated = event(
-  "task.comment.created",
-  z.object({ comment: TaskComment }),
-);
-/** Comment deleted from a task. */
-export const TaskCommentDeleted = event(
-  "task.comment.deleted",
-  z.object({
-    projectId: ProjectId,
-    taskId: TaskId,
-    commentId: TaskCommentId,
-    userId: UserId,
-  }),
+  z.object({ taskId: TaskId, userId: UserId }),
 );
 
 /** DF-48: the owner's guided sign-in moved on. An upsert keyed by runtime id. */
@@ -335,12 +302,8 @@ export const Event = z.discriminatedUnion("type", [
   DeviceDeleted,
   DesktopUpdated,
   ScreenSessionChanged,
-  ProjectUpdated,
-  ProjectDeleted,
   TaskUpdated,
   TaskDeleted,
-  TaskCommentCreated,
-  TaskCommentDeleted,
   RuntimeLoginEvent,
   RecipeChanged,
   McpServerChanged,

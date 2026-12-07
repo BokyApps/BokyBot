@@ -199,20 +199,6 @@ export function checkModelPreset(
   }
 }
 
-function view(
-  p: Provider,
-  userId: UserId,
-  reasoning?: ProviderView["reasoning"],
-): ProviderView {
-  const { secretRef, userId: owner, ...rest } = p;
-  return {
-    ...rest,
-    mine: owner === userId,
-    hasKey: secretRef !== undefined,
-    ...(reasoning ? { reasoning } : {}),
-  };
-}
-
 /** A named model as a client sees it: no owner id, just whether the caller owns it. */
 function presetView(p: ModelPreset, mine: boolean) {
   const { userId: _owner, ...rest } = p;
@@ -246,6 +232,21 @@ function cleanModelId(value: unknown): string | null {
 
 export function createProviderService(options: ProviderServiceOptions) {
   const { storage, vault, logger } = options;
+  const view = (
+    p: Provider,
+    userId: UserId,
+    reasoning?: ProviderView["reasoning"],
+  ): ProviderView => {
+    const { secretRef, userId: owner, ...rest } = p;
+    const allowSwarm = storage.runtimeSettings?.allowSwarm(`api:${p.id}`);
+    return {
+      ...rest,
+      mine: owner === userId,
+      hasKey: secretRef !== undefined,
+      ...(reasoning ? { reasoning } : {}),
+      ...(allowSwarm ? { allowSwarm: true } : {}),
+    };
+  };
   // Default: the user's role as stored. Without a user store, nobody is the owner.
   const isOwner =
     options.isOwner ??
@@ -991,11 +992,17 @@ export function createProviderService(options: ProviderServiceOptions) {
         const current = storage.providers.get(userId, params.providerId);
         if (!current) return { removed: false };
         const removed = storage.providers.delete(userId, params.providerId);
-        if (removed && current.secretRef) {
-          if (current.auth === "oauth") subs.forget(userId, current.secretRef);
-          else dropKey(userId, current.secretRef);
+        if (removed) {
+          storage.runtimeSettings?.deleteBrainSettings(
+            `api:${params.providerId}`,
+          );
+          if (current.secretRef) {
+            if (current.auth === "oauth")
+              subs.forget(userId, current.secretRef);
+            else dropKey(userId, current.secretRef);
+          }
+          options.onChange?.();
         }
-        if (removed) options.onChange?.();
         return { removed };
       },
 
@@ -1706,6 +1713,7 @@ export function createProviderService(options: ProviderServiceOptions) {
           id: m,
           reasoning: reasoningFor(p, m)?.levels ?? [],
         }));
+      const allowSwarm = storage.runtimeSettings?.allowSwarm(`api:${p.id}`);
       return {
         id: `api:${p.id}`,
         ref: { kind: "api" as const, providerId: p.id },
@@ -1720,6 +1728,7 @@ export function createProviderService(options: ProviderServiceOptions) {
                   : "Test it first",
             }),
         models,
+        ...(allowSwarm ? { allowSwarm: true } : {}),
       };
     });
   }

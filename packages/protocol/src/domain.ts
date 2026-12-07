@@ -900,7 +900,7 @@ export const Run = z.object({
    * unasked) and can't change the owner's bots or settings.
    */
   trigger: z
-    .enum(["user", "routine", "delegation", "order", "email"])
+    .enum(["user", "routine", "delegation", "order", "email", "task"])
     .default("user"),
   /** For delegated, subagent and ordered runs: the run that started this one. */
   parentRunId: RunId.optional(),

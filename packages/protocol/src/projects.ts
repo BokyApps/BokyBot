@@ -6,34 +6,30 @@ import {
   SPOOF_MESSAGE,
   Timestamp,
 } from "./common.ts";
-import { BotId, ProjectId, TaskCommentId, TaskId, UserId } from "./ids.ts";
+import { RunStatus } from "./domain.ts";
+import { BotId, ConversationId, RunId, TaskId, UserId } from "./ids.ts";
 
 /*
- * Projects (agent-friendly todo list).
+ * Tasks (background task threads, mini T3 Code).
  *
- * A project holds a hierarchy of tasks (parentTaskId subtasks up to
- * TASK_SUBTASK_MAX_DEPTH), prerequisite links (blockedBy DAG), bot
- * assignments (assigneeBotId / assignedBy), and comments (TaskComment).
+ * Each task owns a dedicated conversation thread (`conversationId`) where an
+ * assigned bot works asynchronously in the background using its own brain,
+ * keeping the user's main chat free. Tasks can be Working or Settled, optionally
+ * scheduled for a future timestamp, observed live, steered, or handed off to
+ * another bot.
  */
 
-export const PROJECTS_MAX = 100;
-export const PROJECT_TASKS_MAX = 200;
-export const TASK_BLOCKERS_MAX = 20;
-export const TASK_COMMENTS_MAX = 500;
-export const TASK_SUBTASK_MAX_DEPTH = 3;
-
-export const PROJECT_NAME_MAX = 120;
-export const PROJECT_DESCRIPTION_MAX = 4_000;
+export const TASKS_MAX = 200;
 export const TASK_TITLE_MAX = 200;
-export const TASK_DESCRIPTION_MAX = 8_000;
-export const TASK_COMMENT_MAX = 4_000;
+export const TASK_PROMPT_MAX = 8_000;
+export const TASK_NOTE_MAX = 4_000;
 
 /**
- * Multi-line prose for project/task descriptions and task comments.
+ * Multi-line prose for task prompts and handoff notes.
  * Allows LF (`\n`) and TAB (`\t`) while rejecting all other control/bidi
  * characters and prompt-injection spoofing markers.
  */
-export const projectProse = (max: number) =>
+export const taskProse = (max: number) =>
   z
     .string()
     .trim()
@@ -45,59 +41,31 @@ export const projectProse = (max: number) =>
     )
     .refine(noSpoofing, SPOOF_MESSAGE);
 
-export const ProjectStatus = z.enum(["active", "archived"]);
-export type ProjectStatus = z.infer<typeof ProjectStatus>;
+export const TaskState = z.enum(["working", "settled"]);
+export type TaskState = z.infer<typeof TaskState>;
 
-export const TaskStatus = z.enum(["todo", "in_progress", "blocked", "done"]);
-export type TaskStatus = z.infer<typeof TaskStatus>;
-
-export const TaskPriority = z.enum(["low", "medium", "high", "urgent"]);
-export type TaskPriority = z.infer<typeof TaskPriority>;
-
-export const ProjectAuthor = z.discriminatedUnion("kind", [
+export const TaskAuthor = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("user") }),
   z.object({ kind: z.literal("bot"), botId: BotId }),
 ]);
-export type ProjectAuthor = z.infer<typeof ProjectAuthor>;
-
-export const Project = z.object({
-  id: ProjectId,
-  userId: UserId,
-  name: modelTextLine(PROJECT_NAME_MAX),
-  description: projectProse(PROJECT_DESCRIPTION_MAX).optional(),
-  status: ProjectStatus,
-  createdBy: ProjectAuthor,
-  createdAt: Timestamp,
-  updatedAt: Timestamp,
-});
-export type Project = z.infer<typeof Project>;
+export type TaskAuthor = z.infer<typeof TaskAuthor>;
 
 export const Task = z.object({
   id: TaskId,
-  projectId: ProjectId,
   userId: UserId,
-  parentTaskId: TaskId.optional(),
+  botId: BotId,
+  conversationId: ConversationId,
+  sourceConversationId: ConversationId.optional(),
   title: modelTextLine(TASK_TITLE_MAX),
-  description: projectProse(TASK_DESCRIPTION_MAX).optional(),
-  status: TaskStatus,
-  priority: TaskPriority,
-  assigneeBotId: BotId.optional(),
-  assignedBy: ProjectAuthor.optional(),
-  blockedBy: z.array(TaskId).max(TASK_BLOCKERS_MAX),
-  position: z.number().int().min(0),
-  createdBy: ProjectAuthor,
+  prompt: taskProse(TASK_PROMPT_MAX),
+  state: TaskState,
+  scheduledAt: Timestamp.optional(),
+  lastRunId: RunId.optional(),
+  lastRunStatus: RunStatus.optional(),
+  createdBy: TaskAuthor,
+  handedOffFromBotId: BotId.optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
+  settledAt: Timestamp.optional(),
 });
 export type Task = z.infer<typeof Task>;
-
-export const TaskComment = z.object({
-  id: TaskCommentId,
-  projectId: ProjectId,
-  taskId: TaskId,
-  userId: UserId,
-  author: ProjectAuthor,
-  body: projectProse(TASK_COMMENT_MAX),
-  createdAt: Timestamp,
-});
-export type TaskComment = z.infer<typeof TaskComment>;

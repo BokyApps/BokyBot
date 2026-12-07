@@ -723,18 +723,14 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `usage.get` | request | `{ targetUserId?, days? (1..31, default 7) }` → `{ days: { day, requests, inputTokens, outputTokens }[], dailyTokens \| null }`: the caller's LLM proxy use per UTC day with any use, newest first, and their budget. Another user's only for the owner (NotFound otherwise) |
 | `usage.setBudget` | request | `{ targetUserId, dailyTokens \| null }` → `{ dailyTokens }`: a user's daily proxy token budget; null removes it. Owner only (Forbidden otherwise). Step-up |
 | `audit.list` | request | `{ botId?, kind?, runId?, deviceId?, tool?, since?, until?, beforeId?, limit? (1..500, default 100) }` → `{ entries: AuditEntry[] }`: the caller's own audit rows, newest first (≤500). `botId` and `kind` narrow it to one bot's activity and one kind (SB-07); they only ever narrow the caller's own rows. A row carries an optional `summary`: one readable line about what happened, written by the Hub, never an argument or a secret. No arguments, no `detail` |
-| `project.list` | request | `{ status?: "active" \| "archived" }` → `{ projects: Project[] }` (`PROJECTS_MAX = 100`), updated newest first. Owner only; returns `Forbidden` if the caller is a member or the `projects` feature switch is off |
-| `project.get` | request | `{ projectId }` → `{ project: Project, tasks: Task[] }` (`PROJECT_TASKS_MAX = 200`): one project and its tasks in deterministic order. Owner only (`NotFound` for unknown IDs) |
-| `project.create` | request | `{ name (≤200, plain text), description? (≤4000) }` → `{ project }`: creates a project authored by `{ kind: "user" }`. Emits `project.updated` |
-| `project.update` | request | `{ projectId, name?, description? \| null, status?: "active" \| "archived" }` → `{ project }`: updates metadata or archives/unarchives the project (`description: null` clears it). Emits `project.updated` |
-| `project.delete` | request | `{ projectId }` → `{ ok: true, projectId }`: permanently deletes a project and cascades its tasks, blockers, and comments. Emits `project.deleted` |
-| `task.list` | request | `{ projectId, status?: "todo" \| "in_progress" \| "blocked" \| "done", assigneeBotId?, parentTaskId? \| null }` → `{ tasks: Task[] }`: lists tasks in a project with optional status, assignee, or parent filters (`parentTaskId: null` lists root tasks only) |
-| `task.get` | request | `{ taskId }` → `{ task: Task, comments: TaskComment[], blockers: Task[], subtasks: Task[] }`: fetches one task along with its resolved prerequisite tasks, direct subtasks, and persisted comments |
-| `task.create` | request | `{ projectId, parentTaskId?, title (≤200, plain text), description? (≤8000), status?, priority?: "low" \| "medium" \| "high" \| "urgent", assigneeBotId?, blockedBy? (≤20), position? }` → `{ task }`: creates a task or subtask (`TASK_SUBTASK_MAX_DEPTH = 3`, acyclic parent and prerequisite DAG within the same project). When `assigneeBotId` is set, attributes `assignedBy: { kind: "user" }`. Emits `task.updated` |
-| `task.update` | request | `{ taskId, parentTaskId? \| null, title?, description? \| null, status?, priority?, assigneeBotId? \| null, blockedBy?, position? }` → `{ task }`: edits task fields, moves subtasks (`parentTaskId: null` promotes to root), assigns/unassigns bots (`assignedBy` updated when `assigneeBotId` changes), or replaces `blockedBy` with cycle checking. Emits `task.updated` |
-| `task.delete` | request | `{ taskId }` → `{ ok: true, projectId, taskId }`: cascades deletion across the task's entire subtask subtree and their comments, strips deleted IDs from any remaining task's `blockedBy` list (emitting `task.updated` for affected dependents), and emits `task.deleted` for each removed task |
-| `task.comment.add` | request | `{ taskId, body (≤4000) }` → `{ comment: TaskComment }` (`TASK_COMMENTS_MAX = 500` per task): adds a comment authored by `{ kind: "user" }`. Emits `task.comment.created` |
-| `task.comment.delete` | request | `{ commentId }` → `{ ok: true, projectId, taskId, commentId }`: removes one comment from a task. Emits `task.comment.deleted` |
+| `task.list` | request | `{ state?: "working" \| "settled", botId? }` → `{ tasks: Task[] }` (`TASKS_MAX = 200`): lists the owner's background tasks, working first then newest updated. Owner only; returns `Forbidden` if the caller is a member or the `projects` feature switch is off |
+| `task.get` | request | `{ taskId }` → `{ task: Task }`: fetches one background task thread by id (`NotFound` for unknown IDs) |
+| `task.create` | request | `{ title? (≤200, plain text; derived from prompt if omitted), prompt (≤8000), botId, scheduledAt? }` → `{ task }`: creates a dedicated `topic` conversation (`expiryDays: null`) and a `Task` authored by `{ kind: "user" }`. Runs asynchronously right away unless `scheduledAt` is in the future. Emits `conversation.created` and `task.updated` |
+| `task.update` | request | `{ taskId, title?, state?: "working" \| "settled", scheduledAt? \| null }` → `{ task }`: renames a task (updating its thread title), transitions between `"working"` and `"settled"` (`settledAt` set when settled), or updates/clears `scheduledAt` before the task has run (`Conflict` if `lastRunId` is already set). Emits `task.updated` |
+| `task.handoff` | request | `{ taskId, botId, note? (≤4000) }` → `{ task }`: stops any active run on the thread, reassigns the lead bot on the task conversation, clears native runtime session state, appends a `brain` context boundary divider message, updates `botId`/`handedOffFromBotId`, marks `working`, and kicks off a new run for the receiving bot. Emits `conversation.updated`, `message.created`, and `task.updated` |
+| `task.run` | request | `{ taskId, prompt? }` → `{ task }`: stops any active run on the thread, clears `scheduledAt`, marks `working`, and immediately starts a fresh background run with `prompt` (or the task's stored prompt). Emits `task.updated` |
+| `task.delete` | request | `{ taskId }` → `{ ok: true, taskId }`: cancels any active run on the thread, deletes its conversation (and task row via cascade), and emits `task.deleted` |
+| `brain.swarm.set` | request | `{ brain: BrainRef, allowSwarm: boolean }` → `{ brain, allowSwarm }`: toggles per-brain background swarm mode (owner only; directional step-up — enabling requires 10-minute recent auth, disabling uses a live trusted session) and writes a `brain.swarm` audit record |
 | `hub.status` | request | `{}` → `{ startedAt, lastBeatAt, intervalMs, downtime }`: the Hub's own liveness (H-85). `lastBeatAt` moves every minute; `startedAt` is this boot's first beat. `downtime` is `{ from, to, ms }` for the gap before this boot, or null when there was none or it was shorter than two intervals. The screen shows the gap, never a guess |
 | `event` | notification (Hub → client) | one `Event` |
 | `ping` | request (both ways) | `{ t? }` → `{ t }` |
@@ -763,13 +759,15 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 - `approval.respond` must echo the approval's `argsHash`. The Hub rejects a decision whose hash doesn't
   match the pending call, so an approval only ever covers the exact arguments the user saw. Decisions are
   single use and expire to deny.
-- **Projects (agent-friendly todo lists).** Every `project.*` and `task.*` RPC is client-role only
-  (INV-03: from a node it returns `MethodNotFound`) and owner-only (`Forbidden` before any lookup for
-  members, or when the `projects` feature switch is off). The Hub also exposes six snake_case project tools
-  (`project_list`, `project_manage`, `task_list`, `task_get`, `task_manage`, `task_comment`) exclusively to
-  the owner's own bots when `projects` is enabled (`bot.userId === ownerId` and caller is the owner), letting
-  bots create projects, manage subtasks/blockers, assign tasks to each other (`assignedBy: { kind: "bot",
-  botId }`), and exchange comments against the exact same Hub service and validation rules.
+- **Tasks (background task threads).** Every `task.*` RPC is client-role only (INV-03: from a node
+  it returns `MethodNotFound`) and owner-only (`Forbidden` before any lookup for members, or
+  "Tasks are turned off for now" when the `projects` feature switch is off). Each task owns a
+  dedicated non-expiring `topic` conversation (`conversationId`) that runs asynchronously in a
+  decoupled background concurrency pool (`DEFAULT_MAX_ACTIVE_TASKS_PER_USER = 8`) so main chat remains
+  free. The Hub also exposes four snake_case tools (`task_spawn`, `task_list`, `task_handoff`,
+  `task_settle`) exclusively to the owner's active bots when Tasks are enabled (`bot.userId ===
+  ownerId`), letting bots spin up background tasks, hand tasks to other bots, and settle finished
+  work against the exact same Hub service and validation rules.
 - **Image attachments (U-23).** Not a method: `GET /api/attachments/<id>`, over the Hub's same-origin HTTP
   API, carrying the bytes of one attachment a `Message` or a `TraceStep` references. It answers only for the
   session that owns it (401 without a signed-in session, 404 for an unknown id or another user's, alike), with
@@ -1082,12 +1080,8 @@ notification. Each event is `{ seq, ts, type, data }`:
 | `screen_session.changed` | `{ deviceId, botId, conversationId, expiresAt \| null }`: a 10-minute screen-control grant was made (`expiresAt`) or ended (`null`). Sent only to the grant's user (RA-25) |
 | `browser.help` | `{ help }`: a `BrowserHelp` (RD-01) — `{ id (bhp_…), userId, runId, conversationId, botId, deviceId, host, reason, status: waiting\|watching\|done\|cancelled\|expired, createdAt, expiresAt }`. The bot's browser needs its owner; sent only to the bot's owner, and only while the run that asked is going. An upsert: `waiting` shows the Take over card, `watching` says someone is driving, a terminal status makes it go. Never carries what was typed |
 | `desktop.help` | `{ help }`: a `DesktopHelp` (RD-05) — `{ id (dhf_…), userId, runId, conversationId, botId, deviceId, boxId, reason, status: waiting\|done\|cancelled\|expired, createdAt, expiresAt }`. A bot's desktop box needs its owner; sent only to the run's user, and only while the run that asked is going. An upsert: `waiting` shows the Open desktop card (the box opens through the same `/desktop/session` cookie flow Settings → Devices uses), and a terminal status makes it go. Carries only the bot's one-line reason; nothing the person did inside the box ever reaches an event |
-| `project.updated` | `{ project }`: a `Project` was created, updated, or archived/unarchived |
-| `project.deleted` | `{ projectId, userId }`: a project and its subtree (tasks, blockers, comments) were deleted. Clients drop the project and all its tasks and comments |
-| `task.updated` | `{ task }`: a `Task` was created, edited, re-parented, assigned, blocked/unblocked, or moved between statuses |
-| `task.deleted` | `{ projectId, taskId, userId }`: a task was deleted (one event emitted per removed task in the deleted subtask subtree). Clients drop the task and its comments and strip it from remaining tasks' `blockedBy` arrays |
-| `task.comment.created` | `{ comment }`: a `TaskComment` was added to a task |
-| `task.comment.deleted` | `{ projectId, taskId, commentId, userId }`: a comment was removed from a task |
+| `task.updated` | `{ task }`: a `Task` was created, renamed, scheduled, handed off, updated with run status (`lastRunId` / `lastRunStatus`), or toggled between `working` and `settled` |
+| `task.deleted` | `{ taskId, userId }`: a background task and its thread were deleted. Clients drop the task from store |
 | `bot.changed` | `{ bot }`: one of the user's own bots was created, changed or archived (`archivedAt` set), by a client's `bot.*` call or a bot's `create_bot`/`update_bot` (OB-01). An upsert keyed by bot id; sent only to the bot's owner |
 | `bot.deleted` | `{ botId }`: the bot was deleted outright (OB-66). A tombstone with no owner in it, sent to the bot's owner, every user it was shared with and every user whose chat it was in; an open client reads `bot.list` again and drops it |
 
@@ -1228,7 +1222,16 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
   itself is a `tool_call` step named `runtime_<tool>` with `ToolCallStep.runtime` set (the UI's badge), approved
   through the Hub's policy. `bot.create`/`bot.update` set it with `brain` (DF-57): an `api` brain needs a
   provider and one of its models and sets `model` and `reasoningEffort`; a `harness` brain clears them, and if
-  that runtime is off it is turned on, which needs a recent sign-in (as `runtime.enable`); `null` leaves the
+  that runtime is off it is turned on, which needs a recent sign-in (as `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
+directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
+disabling uses a live trusted session) persists a per-brain swarm toggle in
+`brain_settings` (`harness:<runtimeId>:<accountId>`, `harness:<runtimeId>:pool`, or
+`api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
+task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
+task runs cap helper delegation at a single focused subagent (`allowSwarm` absent or
+`false` in `ProviderView` / `RuntimeAccountView` / `BrainView`).
+
+`runtime.enable`); `null` leaves the
   bot no brain of its own. A runtime this Hub doesn't have fails the run with `runtime_unavailable`.
 - **Bot personality and backup brain (OB-41):** `Bot.personality` (optional, ≤4000 characters) is the
   bot's voice and tone. The prompt builders add it after the instructions as its own
@@ -1307,36 +1310,30 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
   tainted the run. `userId` is the run's user; `deciderId`, when set, is the other user who decides it
   (the owner of a shared device) and the one whose stream carries it.
 - A paired `Device` carries its `publicKey` and the `certSerial` of its certificate.
-- **Projects (agent-friendly todo lists, `projects.ts`).** A `Project` is `{ id (prj_…), userId, name
-  (≤200), description? (≤4000), status: "active" | "archived", createdBy: ProjectAuthor, createdAt,
-  updatedAt }`. `ProjectAuthor` is `{ kind: "user" } | { kind: "bot", botId }`.
-- **Tasks (`Task`).** `{ id (tsk_…), projectId, userId, parentTaskId?, title (≤200), description? (≤8000),
-  status: "todo" | "in_progress" | "blocked" | "done", priority: "low" | "medium" | "high" | "urgent",
-  assigneeBotId?, assignedBy?: ProjectAuthor, blockedBy: TaskId[] (≤20), position (≥0 integer),
-  createdBy: ProjectAuthor, createdAt, updatedAt }`:
-  - **Hierarchy (`parentTaskId`):** subtasks live within the same project, form a strict acyclic tree,
-    and are capped at depth `TASK_SUBTASK_MAX_DEPTH` (`3`: root depth 0 → child 1 → grandchild 2 →
-    great-grandchild 3). Deleting a task cascades across its entire subtask subtree and removes every
-    comment inside it.
-  - **Prerequisites (`blockedBy`):** prerequisite tasks live within the same project and form an acyclic
-    DAG (self-links and direct/transitive cycles are rejected). Deleting a task strips it from every
-    remaining task's `blockedBy` list.
-  - **Bot assignment (`assigneeBotId`, `assignedBy`):** bots may assign or hand off tasks to any active
-    bot owned by the Hub owner (or clear assignment). `assignedBy` attributes who made the assignment
-    (`{ kind: "user" }` or `{ kind: "bot", botId }`).
-- **Task comments (`TaskComment`).** `{ id (tcm_…), projectId, taskId, userId, author: ProjectAuthor,
-  body (≤4000), createdAt }`, capped at `TASK_COMMENTS_MAX` (`500`) comments per task.
-- **Caps & untrusted text.** Each user holds at most `PROJECTS_MAX` (`100`) projects and each project holds
-  at most `PROJECT_TASKS_MAX` (`200`) tasks. Single-line strings (`Project.name`, `Task.title`) reject
-  control characters (including newlines), Unicode format (`Cf`) characters, and variation selectors;
-  multi-line prose (`Project.description`, `Task.description`, `TaskComment.body`) permits newlines and
-  tabs while rejecting other control, bidi override, and invisible characters. All user- and bot-written
-  project text is treated as untrusted text in clients and prompts (INV-15).
-- **Hub tools.** Six owner-bot Hub tools (`project_list`, `project_manage`, `task_list`, `task_get`,
-  `task_manage`, `task_comment`) expose the same repository and validation rules to active bots owned by
-  the Hub owner (`bot.userId === userId`) when the `projects` feature switch is on (`project_manage`,
-  `task_manage`, and `task_comment` mark `source: "hub"`, `taints: false`, `ownProjects: true`; reads
-  `project_list`, `task_list`, and `task_get` mark `source: "memory"` and taint runs).
+- **Tasks (background task threads, `projects.ts`).** A `Task` is `{ id (tsk_…), userId, botId,
+  conversationId, sourceConversationId?, title (≤200), prompt (≤8000), state: "working" | "settled",
+  scheduledAt?, lastRunId?, lastRunStatus?, createdBy: TaskAuthor, handedOffFromBotId?, createdAt,
+  updatedAt, settledAt? }`. `TaskAuthor` is `{ kind: "user" } | { kind: "bot", botId }`.
+  - **Dedicated thread (`conversationId`):** every task opens a `kind: "topic"`, `expiryDays: null`
+    conversation owned by `botId` (deleted on task deletion via foreign-key cascade). Clients stream
+    live messages, trace steps, approvals, and steering in the task view and exclude task threads from
+    ordinary chat lists.
+  - **Scheduled execution & ticker:** tasks created with a future `scheduledAt` stay queued until due;
+    the 15-second Hub ticker starts due `working` tasks automatically (or immediately via `task.run`).
+  - **Handoffs (`task.handoff`, `task_handoff`):** reassigns the task conversation lead bot, clears
+    native runtime sessions on that thread, posts a `brain` context boundary divider, attributes
+    `handedOffFromBotId`, and starts a run on the new bot (deferring until the active run settles when
+    called from inside the task's own running turn).
+  - **Caps & untrusted text:** each user holds at most `TASKS_MAX` (`200`) tasks. Single-line `Task.title`
+    rejects control characters (including newlines), Unicode format (`Cf`) characters, and variation
+    selectors; multi-line `Task.prompt` and handoff `note` (≤4000) permit newlines and tabs while
+    rejecting other control, bidi override, and invisible characters. All user- and bot-written task text
+    is treated as untrusted text in clients and prompts (INV-15).
+- **Hub tools.** Four owner-bot Hub tools (`task_spawn`, `task_list`, `task_handoff`, `task_settle`)
+  expose the background task service to active bots owned by the Hub owner (`bot.userId === userId`)
+  when the `projects` ("Tasks") feature switch is on (`task_spawn`, `task_handoff`, and `task_settle`
+  mark `source: "hub"`, `taints: false`, `ownProjects: true`, refuse unattended runs, and propagate taint
+  into newly spawned task runs; `task_list` marks `source: "memory"` and taints runs).
 
 ## Tools
 
@@ -2058,9 +2055,27 @@ Automatic (per-bot API model or Claude Code Sonnet / Codex `gpt-6-sol`). One
 Brain is configured and unavailable at judgement time, Smart mode fails closed
 and escalates to a human rather than falling back to the bot's own model.
 
+`brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
+directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
+disabling uses a live trusted session) persists a per-brain swarm toggle in
+`brain_settings` (`harness:<runtimeId>:<accountId>`, `harness:<runtimeId>:pool`, or
+`api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
+task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
+task runs cap helper delegation at a single focused subagent (`allowSwarm` absent or
+`false` in `ProviderView` / `RuntimeAccountView` / `BrainView`).
+
 `runtime.enable` (`{runtimeId: "claude-code" | "codex" | "grok" | "opencode", enabled}` →
 `{ok}`, DF-49; `codex` since DF-36, `grok` since OB-11, `opencode` since OB-12) is the owner's switch for an experimental runtime
-brain; each is off by default and each change writes a `runtime.enable` audit
+brain; each is off by default and each change writes a `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
+directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
+disabling uses a live trusted session) persists a per-brain swarm toggle in
+`brain_settings` (`harness:<runtimeId>:<accountId>`, `harness:<runtimeId>:pool`, or
+`api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
+task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
+task runs cap helper delegation at a single focused subagent (`allowSwarm` absent or
+`false` in `ProviderView` / `RuntimeAccountView` / `BrainView`).
+
+`runtime.enable` audit
 line. Every `runtime.list` row carries `enabled`. While a runtime is off,
 sessions of its existing bots are refused. Turned on, it still serves only the owner's own unshared
 bots. Same owner and recent sign-in rules as the other runtime methods.
@@ -2125,9 +2140,9 @@ an owner needing step-up). Changes are audited and emit `hub.settings.changed
 {settings}` to each active user's stream; clients also read once on connection.
 
 A switched-off feature returns `Forbidden` with a message naming the feature and
-containing "turned off for now". This covers `routine.*`, `project.*`, `task.*`,
-and the project Hub tools (`project_list`, `project_manage`, `task_list`, `task_get`,
-`task_manage`, `task_comment`), device management and external folder browsing, pairing,
+containing "turned off for now". This covers `routine.*`, `task.*`, and the background
+task Hub tools (`task_spawn`, `task_list`, `task_handoff`, `task_settle`), device
+management and external folder browsing, pairing,
 and bot-sharing changes or owner reads of member conversations. The built-in Hub
 node remains connected for chat tools; external node authentication is refused and
 logged while devices are off. Stored grants and feature data are preserved.

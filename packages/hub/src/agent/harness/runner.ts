@@ -50,10 +50,20 @@ import {
   DEFAULT_REASONING_FLUSH_MS,
   type Delegation,
   type FinishRunFn,
+  type TaskExecutionContext,
 } from "../runs/types.ts";
 import { HANDOFF_TOOL } from "../specialists.ts";
 import { cleanUntrusted } from "../untrusted.ts";
 import { runtimeSourceOf, runtimeToolName } from "./helpers.ts";
+
+const NATIVE_SWARM_TOOLS = new Set(["swarm", "teamcreate"]);
+const NATIVE_SUBAGENT_TOOLS = new Set([
+  "agent",
+  "task",
+  "invoke_subagent",
+  "spawn_agent",
+  "subagent",
+]);
 
 export interface HarnessBridgeParams {
   userId: UserId;
@@ -64,6 +74,7 @@ export interface HarnessBridgeParams {
   pipeline: Pick<ToolExecutionPipeline, "dispatchCall" | "refusedRow">;
   maxSubagentsPerTurn: number;
   maxSubagentsPerRun: number;
+  taskContext?: TaskExecutionContext | undefined;
   hasQueuedHandoff: () => boolean;
   executeGroupHandoff: (
     args: Record<string, unknown>,
@@ -174,6 +185,7 @@ export interface ExecuteRuntimeContext {
   /** RA-16: the device list and reach section, as an API run's prompt has them. */
   devicePrompt: { list: string; reach: string };
   allowedDevices: Bot["allowedDevices"];
+  taskContext?: TaskExecutionContext | undefined;
 }
 
 /**
@@ -361,6 +373,7 @@ export async function executeRuntime(
     roots: [fallbackWorkspace],
     workspace: fallbackWorkspace,
   };
+  let nativeSubagentsAllowed = 0;
   try {
     rulesDir = rulesFolderPath(runtimeOptions.dataDir, bot.id, userId);
     release = await options.runtimes?.registry.acquire?.(runtimeId, signal);
@@ -384,6 +397,7 @@ export async function executeRuntime(
         bots: ctx.roster,
         devices: ctx.devicePrompt,
         ...(primaryBotName ? { primaryBotName } : {}),
+        ...(ctx.taskContext ? { taskContext: ctx.taskContext } : {}),
       }),
     );
     // Written before the harness starts, at every open: what it loads is this run's rules.
@@ -418,9 +432,35 @@ export async function executeRuntime(
       // OB-99: from the run's provenance, which only the loop sets.
       personTyped: state.provenance.personTyped === true,
       servedProxy: state.provenance.servedProxy === true,
+      ...(ctx.taskContext !== undefined
+        ? { isTaskRun: true, allowSwarm: ctx.taskContext.allowSwarm }
+        : {}),
       approvals: approvalsNow,
       ownerOnly: ownerUnshared,
-      approve: async () => (signal.aborted || sessionEnded ? "deny" : "allow"),
+      approve: async (req) => {
+        if (signal.aborted || sessionEnded) return "deny";
+        if (ctx.taskContext !== undefined && !ctx.taskContext.allowSwarm) {
+          const nativeName = (req?.tool ?? "").trim().toLowerCase();
+          if (NATIVE_SWARM_TOOLS.has(nativeName)) {
+            note(
+              "warn",
+              `denied native swarm tool "${clip(cleanUntrusted(req?.tool ?? ""), 64)}": Swarm mode is disabled for this brain`,
+            );
+            return "deny";
+          }
+          if (NATIVE_SUBAGENT_TOOLS.has(nativeName)) {
+            if (nativeSubagentsAllowed >= 1) {
+              note(
+                "warn",
+                `denied native subagent tool "${clip(cleanUntrusted(req?.tool ?? ""), 64)}": single-subagent mode allows at most 1 subagent per task run`,
+              );
+              return "deny";
+            }
+            nativeSubagentsAllowed++;
+          }
+        }
+        return "allow";
+      },
     });
   } catch (e) {
     sessionEnded = true;

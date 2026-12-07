@@ -9,6 +9,7 @@
 import {
   type BotBrain,
   type BrainModel,
+  type BrainRef,
   type BrainView,
   ErrorCode,
   type HarnessView,
@@ -43,7 +44,13 @@ const MODELS_TIMEOUT_MS = 15_000;
 export interface BrainHandlerOptions {
   storage: Pick<
     Storage,
-    "db" | "users" | "audit" | "modelPresets" | "providers" | "runtimeSettings"
+    | "db"
+    | "users"
+    | "audit"
+    | "modelPresets"
+    | "providers"
+    | "runtimeSettings"
+    | "runtimeAccounts"
   >;
   /** DF-47's harness scan. */
   scan: () => Promise<HarnessView[]>;
@@ -54,6 +61,8 @@ export interface BrainHandlerOptions {
   ) => Pick<RuntimeAdapter, "models"> | undefined;
   /** The user's enabled providers as brains (`ProviderService.apiBrains`). */
   apiBrains: (userId: UserId) => Promise<BrainView[]>;
+  /** Called after per-brain settings change so cached scans can be invalidated. */
+  onChange?: () => void;
   now?: () => number;
 }
 
@@ -214,12 +223,14 @@ export function createBrains(options: BrainHandlerOptions): {
         : accounts;
       for (const a of rows) {
         const reason = a.reason;
+        const idKey = `harness:${id.data}:${a.id}`;
+        const allowSwarm = storage.runtimeSettings.allowSwarm(idKey);
         pending.push({
           id: id.data,
           accountId: a.id,
           reason,
           brain: {
-            id: `harness:${id.data}:${a.id}`,
+            id: idKey,
             ref: { kind: "harness", runtimeId: id.data, accountId: a.id },
             label: a.label
               ? `${NAMES[id.data]} – ${a.label}`.slice(0, 200)
@@ -228,6 +239,7 @@ export function createBrains(options: BrainHandlerOptions): {
             ready: reason === undefined,
             ...(a.pooled === true ? { pooled: true } : {}),
             ...(reason ? { reason } : {}),
+            ...(allowSwarm ? { allowSwarm: true } : {}),
           },
         });
       }
@@ -367,6 +379,53 @@ export function createBrains(options: BrainHandlerOptions): {
             });
           })();
           return { brain };
+        },
+        "brain.swarm.set": (conn, { brain, allowSwarm }) => {
+          owner(conn);
+          const userId = conn.identity.userId;
+          let id: string;
+          let normalized: BrainRef;
+          if (brain.kind === "harness") {
+            const parsed = ManagedRuntimeId.safeParse(brain.runtimeId);
+            if (!parsed.success) {
+              throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
+            }
+            if (
+              brain.accountId !== "default" &&
+              brain.accountId !== "pool" &&
+              !storage.runtimeAccounts.get(parsed.data, brain.accountId)
+            ) {
+              throw new RpcError(ErrorCode.NotFound, "account not found");
+            }
+            id = `harness:${parsed.data}:${brain.accountId}`;
+            normalized = {
+              kind: "harness",
+              runtimeId: parsed.data,
+              accountId: brain.accountId,
+            };
+          } else {
+            if (!storage.providers.get(userId, brain.providerId)) {
+              throw new RpcError(ErrorCode.NotFound, "provider not found");
+            }
+            id = `api:${brain.providerId}`;
+            normalized = { kind: "api", providerId: brain.providerId };
+          }
+          storage.db.transaction(() => {
+            const ts = now();
+            storage.runtimeSettings.setAllowSwarm(id, allowSwarm, ts);
+            const auditId = storage.audit.open({
+              userId,
+              ts,
+              kind: "brain.swarm",
+              detail: { brain: id, allowSwarm },
+            });
+            storage.audit.close(userId, auditId, {
+              status: "finished",
+              closedAt: ts,
+            });
+          })();
+          options.onChange?.();
+          return { brain: normalized, allowSwarm };
         },
       },
     },

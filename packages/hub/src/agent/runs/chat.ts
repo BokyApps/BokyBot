@@ -35,14 +35,16 @@ import {
 import type { HandoffCoordinator } from "./handoff.ts";
 import type { HistoryLoader } from "./history.ts";
 import { notFound, type TextSanitizers, titleFrom } from "./shared.ts";
-import type {
-  ActiveRun,
-  AgentLoop,
-  AgentLoopOptions,
-  FinishRunFn,
-  HandoffContext,
-  SendParams,
-  WaitingMessage,
+import {
+  type ActiveRun,
+  type AgentLoop,
+  type AgentLoopOptions,
+  DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
+  type FinishRunFn,
+  type HandoffContext,
+  type SendParams,
+  type TaskRunContext,
+  type WaitingMessage,
 } from "./types.ts";
 
 /** Sends remembered for resend dedupe: a resend comes seconds after, never this many later. */
@@ -58,6 +60,7 @@ export interface ChatCoordinatorDeps {
   orderedBy: Map<RunId, { botId: BotId; name: string }>;
   isClosing: () => boolean;
   maxActivePerUser: number;
+  maxActiveTasksPerUser?: number;
   now: () => number;
   finish: FinishRunFn;
   executeChatRun: (
@@ -69,6 +72,7 @@ export interface ChatCoordinatorDeps {
     fromHandoff?: HandoffContext,
     /** OB-99: a program, not a person, started it (`SendParams.automated`). */
     automated?: boolean,
+    fromTask?: TaskRunContext,
   ) => Promise<Run>;
 }
 
@@ -105,6 +109,7 @@ export function createChatCoordinator(
     orderedBy,
     isClosing,
     maxActivePerUser,
+    maxActiveTasksPerUser = DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
     now,
     finish,
     executeChatRun,
@@ -191,6 +196,9 @@ export function createChatCoordinator(
     }
     pendingFollowUps.delete(conversationId);
     startingFollowUp.add(conversationId);
+    const queuedIsTask =
+      list.some((w) => w.isTask) ||
+      Boolean(options.taskForConversation?.(userId, conversationId));
     void sendOnce(
       userId,
       {
@@ -201,7 +209,12 @@ export function createChatCoordinator(
         // OB-99: one program-sent message among them and the follow-up is not person-typed.
         ...(list.some((w) => w.automated) ? { automated: true as const } : {}),
       },
-      { queued: { messageId: message.id } },
+      {
+        queued: {
+          messageId: message.id,
+          ...(queuedIsTask ? { isTask: true } : {}),
+        },
+      },
     )
       .then(() => {
         startingFollowUp.delete(conversationId);
@@ -253,6 +266,7 @@ export function createChatCoordinator(
           userId: w.userId,
           ...(w.originDeviceId ? { originDeviceId: w.originDeviceId } : {}),
           ...(w.automated ? { automated: true as const } : {}),
+          ...(w.isTask ? { isTask: true as const } : {}),
         })),
         ...list,
       ]);
@@ -362,6 +376,9 @@ export function createChatCoordinator(
     // BE-01: mail to a bot's own address. The service decides verified/tainted; the loop
     // only carries it to the run and the message role.
     const fromEmail = emailOriginOf(origin);
+    // Background task thread run (immediate, scheduled, or handed off).
+    const fromTask =
+      origin !== undefined && "task" in origin ? origin.task : undefined;
     let bot: Bot | null;
     let conversationId: ConversationId;
     let created = false;
@@ -400,6 +417,10 @@ export function createChatCoordinator(
       created = main === null;
     }
     if (!bot) throw notFound();
+    const isTask =
+      fromTask !== undefined ||
+      fromQueue?.isTask === true ||
+      Boolean(options.taskForConversation?.(userId, conversationId));
     // SEC-33: a routine run offers at most the tools its bot had when the routine was made,
     // so an unattended job never silently gains a tool the bot was given later.
     if (
@@ -450,16 +471,20 @@ export function createChatCoordinator(
     }
     if (steerRun === undefined) {
       // A steer starts no run, so it doesn't count against the cap; a new one does.
+      // Interactive chats and background tasks use separate per-user concurrency pools.
       let mine = 0;
+      const limit = isTask ? maxActiveTasksPerUser : maxActivePerUser;
       for (const run of active.values()) {
-        if (run.userId === userId) mine++;
+        if (run.userId === userId && Boolean(run.isTask) === isTask) mine++;
       }
-      if (mine >= maxActivePerUser) {
+      if (mine >= limit) {
         // `botId` mints a new conversation per call, so the per-conversation check alone
         // would let one user start unbounded concurrent runs.
         throw new RpcError(
           ErrorCode.RateLimited,
-          "too many runs going at once",
+          isTask
+            ? "too many tasks going at once"
+            : "too many runs going at once",
         );
       }
     }
@@ -644,6 +669,13 @@ export function createChatCoordinator(
           emit(userId, { type: "message.updated", data: { message: taken } });
         }
       }
+      const taskTaint: TrustSource[] = fromTask?.tainted
+        ? fromTask.taintSources && fromTask.taintSources.length > 0
+          ? [...fromTask.taintSources]
+          : ["model"]
+        : [];
+      const combinedTaskTaint = [...taskTaint, ...uploadTaint];
+      const originDeviceId = params.originDeviceId ?? fromTask?.originDeviceId;
       const started = storage.runs.create(userId, {
         id: runId,
         conversationId,
@@ -655,26 +687,34 @@ export function createChatCoordinator(
           ? { trigger: "routine" as const, routineId: origin.routineId }
           : {}),
         ...(fromEmail ? emailRunFields(fromEmail) : {}),
-        ...(fromHandoff
+        ...(fromTask
           ? {
-              trigger: "delegation" as const,
-              parentRunId: fromHandoff.parentRunId,
-              tainted: fromHandoff.tainted || uploadTaint.length > 0,
-              taintSources: [...fromHandoff.taintSources, ...uploadTaint],
+              trigger: "task" as const,
+              ...(fromTask.sourceRunId
+                ? { parentRunId: fromTask.sourceRunId }
+                : {}),
+              ...(combinedTaskTaint.length > 0
+                ? { tainted: true, taintSources: combinedTaskTaint }
+                : {}),
             }
-          : fromOrder
+          : fromHandoff
             ? {
-                trigger: "order" as const,
-                parentRunId: fromOrder.parentRunId,
-                tainted: fromOrder.tainted || uploadTaint.length > 0,
-                taintSources: [...fromOrder.taintSources, ...uploadTaint],
+                trigger: "delegation" as const,
+                parentRunId: fromHandoff.parentRunId,
+                tainted: fromHandoff.tainted || uploadTaint.length > 0,
+                taintSources: [...fromHandoff.taintSources, ...uploadTaint],
               }
-            : uploadTaint.length > 0
-              ? { tainted: true, taintSources: uploadTaint }
-              : {}),
-        ...(params.originDeviceId
-          ? { originDeviceId: params.originDeviceId }
-          : {}),
+            : fromOrder
+              ? {
+                  trigger: "order" as const,
+                  parentRunId: fromOrder.parentRunId,
+                  tainted: fromOrder.tainted || uploadTaint.length > 0,
+                  taintSources: [...fromOrder.taintSources, ...uploadTaint],
+                }
+              : uploadTaint.length > 0
+                ? { tainted: true, taintSources: uploadTaint }
+                : {}),
+        ...(originDeviceId ? { originDeviceId } : {}),
       });
       emit(userId, { type: "run.started", data: { run: started } });
       touch(emit);
@@ -701,6 +741,7 @@ export function createChatCoordinator(
             ? { originDeviceId: params.originDeviceId }
             : {}),
           ...(params.automated ? { automated: true as const } : {}),
+          ...(ongoing.isTask ? { isTask: true as const } : {}),
         },
       ]);
       return {
@@ -738,6 +779,7 @@ export function createChatCoordinator(
             fromHandoff?.depth ?? 0,
             fromHandoff,
             params.automated === true,
+            fromTask,
           )
         : finish(userId, runId, "succeeded", undefined, undefined, {
             text: reply,
@@ -769,6 +811,7 @@ export function createChatCoordinator(
       botId: bot.id,
       controller,
       done,
+      ...(isTask ? { isTask: true } : {}),
     });
     void done.finally(() => active.delete(runId));
     const onRunEnd = options.onRunEnd;

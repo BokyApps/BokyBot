@@ -873,7 +873,27 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
     "hub.config.set": { kind: "strict" },
     "hub.update.apply": { kind: "strict" },
 
-    // 8 directional methods (widening strict, narrowing everyday, ambiguous {} fails closed).
+    // 9 directional methods (widening strict, narrowing everyday, ambiguous {} fails closed).
+    "brain.swarm.set": {
+      kind: "directional",
+      widen: {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+        },
+        allowSwarm: true,
+      },
+      narrow: {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+        },
+        allowSwarm: false,
+      },
+      stateDependent: false,
+    },
     "device.setPolicy": {
       kind: "directional",
       widen: { deviceId: "dev_1", mode: "yolo" },

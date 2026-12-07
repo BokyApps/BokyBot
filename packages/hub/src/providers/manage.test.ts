@@ -1839,3 +1839,54 @@ describe("DF-29 provider model filters", () => {
     }
   });
 });
+
+describe("per-brain allowSwarm on API providers", () => {
+  test("provider.list, provider.update, and apiBrains include allowSwarm: true only when enabled, and provider.remove deletes brain_settings", async () => {
+    const h = harness();
+    try {
+      const { provider } = await h.add(h.alice.user.id, { name: "SwarmAPI" });
+      await h.call(h.alice.user.id, "provider.test", {
+        providerId: provider.id,
+      });
+
+      const listBefore = await h.call(h.alice.user.id, "provider.list", {});
+      const viewBefore = listBefore.providers.find((p) => p.id === provider.id);
+      expect(viewBefore).toBeDefined();
+      expect(viewBefore).not.toHaveProperty("allowSwarm");
+
+      const brainsBefore = await h.service.apiBrains(h.alice.user.id);
+      const brainBefore = brainsBefore.find(
+        (b) => b.id === `api:${provider.id}`,
+      );
+      expect(brainBefore).toBeDefined();
+      expect(brainBefore).not.toHaveProperty("allowSwarm");
+
+      h.storage.runtimeSettings.setAllowSwarm(`api:${provider.id}`, true, 100);
+
+      const listAfter = await h.call(h.alice.user.id, "provider.list", {});
+      expect(
+        listAfter.providers.find((p) => p.id === provider.id)?.allowSwarm,
+      ).toBe(true);
+
+      const updated = await h.call(h.alice.user.id, "provider.update", {
+        providerId: provider.id,
+        name: "SwarmAPI2",
+      });
+      expect(updated.provider.allowSwarm).toBe(true);
+
+      const brainsAfter = await h.service.apiBrains(h.alice.user.id);
+      expect(
+        brainsAfter.find((b) => b.id === `api:${provider.id}`)?.allowSwarm,
+      ).toBe(true);
+
+      await h.call(h.alice.user.id, "provider.remove", {
+        providerId: provider.id,
+      });
+      expect(h.storage.runtimeSettings.allowSwarm(`api:${provider.id}`)).toBe(
+        false,
+      );
+    } finally {
+      h.storage.close();
+    }
+  });
+});

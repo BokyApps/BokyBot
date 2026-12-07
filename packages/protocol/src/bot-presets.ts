@@ -29,13 +29,11 @@ const COMMON_TOOLS = [
   "wiki_delete",
   // OB-31: hand the user a file they asked for, as a download.
   "send_file",
-  // Agent-friendly project todo lists, task graphs, assignments, and comments.
-  "project_list",
-  "project_manage",
+  // Background task threads, handoffs, and completion.
+  "task_spawn",
   "task_list",
-  "task_get",
-  "task_manage",
-  "task_comment",
+  "task_handoff",
+  "task_settle",
 ] as const;
 
 /**

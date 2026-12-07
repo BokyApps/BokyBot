@@ -1,20 +1,25 @@
 /**
- * Security & invariant suite for rewritten agent-friendly project todo lists.
+ * Security & invariant suite for background task threads ("Tasks") and per-brain
+ * swarm gating (`brain.swarm.set`).
  *
  * Covers:
- * - Owner-only RPC gate on all 12 `project.*` / `task.*` methods with no oracle and
- *   zero DB statements run for non-owners.
- * - Data-layer tenant isolation (INV-04) in `projectsRepo`.
- * - Feature-off gating across all 12 RPCs and all 6 Hub tools.
+ * - Owner-only RPC gate on all 7 `task.*` methods with no oracle and zero DB
+ *   statements run for non-owners.
+ * - Data-layer tenant isolation (INV-04) in `tasksRepo`.
+ * - Feature-off gating across all 7 `task.*` RPCs and all 4 Hub tools.
  * - Bot tool authorization (`isOwner` + `bot.userId === userId`) across owner's bots,
  *   members (including shared bots), and foreign bots.
- * - Bot-to-bot assignment checks (`assignedBy` attribution; rejecting unknown,
- *   archived, or other users' bots).
- * - Graph invariants (parent cycles, max depth `TASK_SUBTASK_MAX_DEPTH`, cross-project
- *   parents, blocker cycles, cross-project blockers).
- * - Plain-text sanitization/rejection of control, bidi override, and zero-width chars.
- * - Taint semantics (`project_list`/`task_list`/`task_get` taint via `source: "memory"`,
- *   while write tools keep `source: "hub"`, `taints: false`, `ownProjects: true`).
+ * - Unattended refusal (`refused_unattended`) on `task_spawn`, `task_handoff`, and
+ *   `task_settle`.
+ * - Control, bidi override, and zero-width character rejection across task `title`,
+ *   `prompt`, and handoff `note`.
+ * - Taint semantics & propagation (`task_list` marks `source: "memory"`, mutating tools
+ *   keep `source: "hub"`, `taints: false`, `ownProjects: true`; tainted `task_spawn`
+ *   propagates taint into the spawned background task run).
+ * - Per-brain swarm gating: background tasks with `allowSwarm = false` enforce at most
+ *   one focused subagent (`too_many_calls` on the 2nd), while `allowSwarm = true`
+ *   permits parallel subagents.
+ * - `brain.swarm.set` owner-only refusal for members and `"brain.swarm"` audit logging.
  */
 import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -29,8 +34,8 @@ import {
   createProjectService,
   createProjectTools,
   type HubToolContext,
-  projectsRepo,
   silentLogger,
+  tasksRepo,
 } from "@bokybot/hub";
 import {
   enableAllFeatures,
@@ -45,23 +50,20 @@ import {
   type Event,
   newId,
   RpcError,
-  TASK_SUBTASK_MAX_DEPTH,
-  type TaskId,
+  type Run,
   type UserId,
 } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 
-const PROJECT_METHODS = Object.keys(ClientToHub).filter((m) =>
-  /^(project|task)\./.test(m),
+const TASK_METHODS = Object.keys(ClientToHub).filter((m) =>
+  /^task\./.test(m),
 ) as (keyof typeof ClientToHub)[];
 
-const PROJECT_TOOL_NAMES = [
-  "project_list",
-  "project_manage",
+const TASK_TOOL_NAMES = [
+  "task_spawn",
   "task_list",
-  "task_get",
-  "task_manage",
-  "task_comment",
+  "task_handoff",
+  "task_settle",
 ] as const;
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -97,7 +99,7 @@ function setup(featureEnabled = true) {
     name: "Worker",
     avatar: "preset:coder",
     instructions: "",
-    tools: [...PROJECT_TOOL_NAMES],
+    tools: [...TASK_TOOL_NAMES],
     skills: [],
     allowedDevices: "all",
     visibility: "personal",
@@ -112,7 +114,7 @@ function setup(featureEnabled = true) {
     name: "SharedBot",
     avatar: "preset:boss",
     instructions: "",
-    tools: [...PROJECT_TOOL_NAMES],
+    tools: [...TASK_TOOL_NAMES],
     skills: [],
     allowedDevices: "all",
     visibility: "shared",
@@ -127,7 +129,7 @@ function setup(featureEnabled = true) {
     name: "Retired",
     avatar: "preset:boss",
     instructions: "",
-    tools: [...PROJECT_TOOL_NAMES],
+    tools: [...TASK_TOOL_NAMES],
     skills: [],
     allowedDevices: "all",
     visibility: "personal",
@@ -148,15 +150,49 @@ function setup(featureEnabled = true) {
     onEvents: (_u, es) => events.push(...es),
   });
   const statements: string[] = [];
+  const sentCalls: { userId: UserId; conversationId: string; text: string }[] =
+    [];
   const service = createProjectService({
     db: spied(storage.db, statements),
     stream,
     bots: storage.bots,
+    conversations: storage.conversations,
+    messages: storage.messages,
+    runtimeSessions: storage.runtimeSessions,
+    users: storage.users,
+    runtimeSettings: storage.runtimeSettings,
+    modelPresets: storage.modelPresets,
+    runtimeAccounts: storage.runtimeAccounts,
+    send: async (userId, params) => {
+      const conversationId = params.conversationId ?? sarel.conversation.id;
+      const runId = newId("run");
+      sentCalls.push({ userId, conversationId, text: params.text });
+      const run: Run = {
+        id: runId,
+        userId,
+        botId: sarel.bot.id,
+        conversationId,
+        trigger: "task",
+        status: "succeeded",
+        tainted: false,
+        taintSources: [],
+        startedAt: T0 + 10,
+        finishedAt: T0 + 11,
+      };
+      return {
+        runId,
+        conversationId,
+        messageId: newId("message"),
+        run,
+        done: Promise.resolve(run),
+      };
+    },
+    stopConversation: () => 0,
     isOwner: (u) => u === sarel.user.id,
     isFeatureEnabled: () => enabled,
     now: () => T0 + 10,
   });
-  const repo = projectsRepo(storage.db);
+  const repo = tasksRepo(storage.db);
   const tools = createProjectTools({
     service,
     isOwner: (u) => u === sarel.user.id,
@@ -194,6 +230,7 @@ function setup(featureEnabled = true) {
     byName,
     events,
     statements,
+    sentCalls,
     call,
     ctxFor,
     setEnabled: (v: boolean) => {
@@ -202,9 +239,11 @@ function setup(featureEnabled = true) {
   };
 }
 
-function errorOf(fn: () => unknown): { code: number; message: string } {
+async function errorOf(
+  fn: () => unknown,
+): Promise<{ code: number; message: string }> {
   try {
-    fn();
+    await fn();
   } catch (e) {
     if (e instanceof RpcError) return { code: e.code, message: e.message };
     throw e;
@@ -212,67 +251,45 @@ function errorOf(fn: () => unknown): { code: number; message: string } {
   throw new Error("Expected RpcError refusal");
 }
 
-function paramsFor(
-  projectId: string,
-  taskId: string,
-  commentId: string,
-): Record<string, unknown> {
+function paramsFor(taskId: string, botId: string): Record<string, unknown> {
   return {
-    projectId,
     taskId,
-    commentId,
-    name: "Hijack project",
-    description: "Planted description",
+    botId,
     title: "Planted task",
-    priority: "high",
-    body: "Planted comment",
+    prompt: "Planted prompt",
+    note: "Planted note",
   };
 }
 
-describe("Project todo list security & graph invariants", () => {
-  test("every project.* and task.* RPC refuses members before touching SQLite with zero oracle", () => {
+describe("Background Tasks & Brain Swarm security invariants", () => {
+  test("every task.* RPC refuses members before touching SQLite with zero oracle", async () => {
     const h = setup();
     expect(Object.keys(h.service.handler.client?.methods ?? {}).sort()).toEqual(
-      [...PROJECT_METHODS].sort(),
+      [...TASK_METHODS].sort(),
     );
-    expect(PROJECT_METHODS).toHaveLength(12);
+    expect(TASK_METHODS).toHaveLength(7);
 
-    const project = h.service.createProject(
+    const task = await h.service.createTask(
       h.sarel.user.id,
       { kind: "user" },
-      { name: "Sarel's roadmap" },
-    );
-    const task = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: project.id, title: "Confidential task" },
-    );
-    const comment = h.service.addComment(
-      h.sarel.user.id,
-      { kind: "user" },
-      { taskId: task.id, body: "Confidential note" },
+      {
+        title: "Confidential audit task",
+        prompt: "Inspect secret logs.",
+        botId: h.sarel.bot.id,
+        scheduledAt: T0 + 60_000,
+      },
     );
 
-    const beforeProject = h.call(h.sarel.user.id, "project.get", {
-      projectId: project.id,
-    });
+    const beforeTask = h.call(h.sarel.user.id, "task.get", { taskId: task.id });
     const eventCountBefore = h.events.length;
     h.statements.length = 0;
 
-    for (const method of PROJECT_METHODS) {
-      const real = errorOf(() =>
-        h.call(
-          h.anna.user.id,
-          method,
-          paramsFor(project.id, task.id, comment.id),
-        ),
+    for (const method of TASK_METHODS) {
+      const real = await errorOf(() =>
+        h.call(h.anna.user.id, method, paramsFor(task.id, h.sarel.bot.id)),
       );
-      const madeUp = errorOf(() =>
-        h.call(
-          h.anna.user.id,
-          method,
-          paramsFor(newId("project"), newId("task"), newId("taskComment")),
-        ),
+      const madeUp = await errorOf(() =>
+        h.call(h.anna.user.id, method, paramsFor(newId("task"), h.anna.bot.id)),
       );
       expect({ method, ...real }).toEqual({
         method,
@@ -284,67 +301,55 @@ describe("Project todo list security & graph invariants", () => {
 
     expect(h.statements).toEqual([]);
     expect(h.events).toHaveLength(eventCountBefore);
-    expect(
-      h.call(h.sarel.user.id, "project.get", { projectId: project.id }),
-    ).toEqual(beforeProject);
-    expect(h.statements.some((s) => s.includes("FROM projects"))).toBe(true);
+    expect(h.call(h.sarel.user.id, "task.get", { taskId: task.id })).toEqual(
+      beforeTask,
+    );
+    expect(h.statements.some((s) => s.includes("FROM tasks"))).toBe(true);
   });
 
-  test("projectsRepo enforces strict user_id tenant isolation (INV-04)", () => {
+  test("tasksRepo enforces strict user_id tenant isolation (INV-04)", async () => {
     const h = setup();
-    const project = h.service.createProject(
+    const task = await h.service.createTask(
       h.sarel.user.id,
       { kind: "user" },
-      { name: "Owner board" },
-    );
-    const task = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: project.id, title: "Task A" },
-    );
-    const comment = h.service.addComment(
-      h.sarel.user.id,
-      { kind: "user" },
-      { taskId: task.id, body: "Note A" },
+      {
+        title: "Owner background job",
+        prompt: "Run checks.",
+        botId: h.sarel.bot.id,
+        scheduledAt: T0 + 60_000,
+      },
     );
 
-    expect(h.repo.listProjects(h.anna.user.id)).toEqual([]);
-    expect(h.repo.getProject(h.anna.user.id, project.id)).toBeNull();
-    expect(h.repo.listTasks(h.anna.user.id, project.id)).toEqual([]);
-    expect(h.repo.getTask(h.anna.user.id, task.id)).toBeNull();
-    expect(h.repo.listComments(h.anna.user.id, task.id)).toEqual([]);
-    expect(h.repo.getComment(h.anna.user.id, comment.id)).toBeNull();
+    expect(h.repo.list(h.anna.user.id)).toEqual([]);
+    expect(h.repo.count(h.anna.user.id)).toBe(0);
+    expect(h.repo.get(h.anna.user.id, task.id)).toBeNull();
+    expect(
+      h.repo.getByConversation(h.anna.user.id, task.conversationId),
+    ).toBeNull();
 
     expect(
-      h.repo.updateProject(h.anna.user.id, { ...project, name: "Stolen" }),
+      h.repo.update(h.anna.user.id, { ...task, title: "Stolen" }),
     ).toBeNull();
-    expect(
-      h.repo.updateTask(h.anna.user.id, { ...task, title: "Stolen" }),
-    ).toBeNull();
-    expect(h.repo.deleteComment(h.anna.user.id, comment.id)).toBe(false);
-    expect(h.repo.deleteTask(h.anna.user.id, task.id)).toBe(false);
-    expect(h.repo.deleteProject(h.anna.user.id, project.id)).toBe(false);
+    expect(h.repo.delete(h.anna.user.id, task.id)).toBe(false);
 
-    expect(h.repo.getProject(h.sarel.user.id, project.id)?.name).toBe(
-      "Owner board",
+    expect(h.repo.get(h.sarel.user.id, task.id)?.title).toBe(
+      "Owner background job",
     );
-    expect(h.repo.getTask(h.sarel.user.id, task.id)?.title).toBe("Task A");
-    expect(h.repo.getComment(h.sarel.user.id, comment.id)?.body).toBe("Note A");
   });
 
-  test("feature-off gating refuses all 12 RPCs and all 6 Hub tools", async () => {
+  test("feature-off gating refuses all 7 task.* RPCs and all 4 Hub tools", async () => {
     const h = setup(false);
 
-    for (const method of PROJECT_METHODS) {
-      const refusal = errorOf(() =>
+    for (const method of TASK_METHODS) {
+      const refusal = await errorOf(() =>
         h.call(
           h.sarel.user.id,
           method,
-          paramsFor(newId("project"), newId("task"), newId("taskComment")),
+          paramsFor(newId("task"), h.sarel.bot.id),
         ),
       );
       expect(refusal.code).toBe(ErrorCode.Forbidden);
-      expect(refusal.message).toContain("Projects are turned off for now");
+      expect(refusal.message).toContain("Tasks are turned off for now");
     }
 
     for (const tool of h.tools) {
@@ -358,27 +363,27 @@ describe("Project todo list security & graph invariants", () => {
   test("bot tool authorization rejects members, shared-bot runs by members, and foreign bots", async () => {
     const h = setup(true);
 
-    for (const name of PROJECT_TOOL_NAMES) {
+    for (const name of TASK_TOOL_NAMES) {
       const tool = h.byName.get(name);
       if (!tool) throw new Error(`Missing tool ${name}`);
       // Owner's own bots are offered the tools.
       expect(tool.offeredTo?.(h.sarel.user.id, h.sarel.bot)).toBe(true);
       expect(tool.offeredTo?.(h.sarel.user.id, h.worker)).toBe(true);
-      // Members never get owner project tools — even on a bot shared by the owner.
+      // Members never get owner task tools — even on a bot shared by the owner.
       expect(tool.offeredTo?.(h.anna.user.id, h.anna.bot)).toBe(false);
       expect(tool.offeredTo?.(h.anna.user.id, h.sharedOwnerBot)).toBe(false);
       // Owner running with another user's bot is refused too.
       expect(tool.offeredTo?.(h.sarel.user.id, h.anna.bot)).toBe(false);
 
       const asMember = await tool.run(
-        { action: "list" },
+        {},
         h.ctxFor(h.anna.user.id, h.sharedOwnerBot),
       );
       expect(asMember.status).toBe("error");
       expect(asMember.error?.code).toBe("forbidden");
 
       const asForeignBot = await tool.run(
-        { action: "list" },
+        {},
         h.ctxFor(h.sarel.user.id, h.anna.bot),
       );
       expect(asForeignBot.status).toBe("error");
@@ -386,193 +391,46 @@ describe("Project todo list security & graph invariants", () => {
     }
   });
 
-  test("bot-to-bot assignment rejects unknown, archived, and other users' bots, and attributes valid handoffs", () => {
+  test("unattended runs refuse mutating task tools (task_spawn, task_handoff, task_settle)", async () => {
     const h = setup(true);
-    const project = h.service.createProject(
+    const task = await h.service.createTask(
       h.sarel.user.id,
-      { kind: "bot", botId: h.sarel.bot.id },
-      { name: "Multi-agent launch" },
-    );
-
-    const assigned = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "bot", botId: h.sarel.bot.id },
+      { kind: "user" },
       {
-        projectId: project.id,
-        title: "Build migration",
-        assigneeBotId: h.worker.id,
+        title: "Existing task",
+        prompt: "Wait for action.",
+        botId: h.sarel.bot.id,
+        scheduledAt: T0 + 60_000,
       },
     );
-    expect(assigned.assigneeBotId).toBe(h.worker.id);
-    expect(assigned.assignedBy).toEqual({ kind: "bot", botId: h.sarel.bot.id });
 
-    for (const badBotId of [newId("bot"), h.archivedBot.id, h.anna.bot.id]) {
-      const err = errorOf(() =>
-        h.service.createTask(
-          h.sarel.user.id,
-          { kind: "bot", botId: h.sarel.bot.id },
-          {
-            projectId: project.id,
-            title: "Bad assignee",
-            assigneeBotId: badBotId,
-          },
-        ),
-      );
-      expect(err.code).toBe(ErrorCode.InvalidParams);
-
-      const updErr = errorOf(() =>
-        h.service.updateTask(
-          h.sarel.user.id,
-          { kind: "bot", botId: h.sarel.bot.id },
-          { taskId: assigned.id, assigneeBotId: badBotId },
-        ),
-      );
-      expect(updErr.code).toBe(ErrorCode.InvalidParams);
+    for (const [name, args] of [
+      ["task_spawn", { title: "Job", prompt: "Do work" }],
+      ["task_handoff", { taskId: task.id, bot: h.worker.id }],
+      ["task_settle", { taskId: task.id, state: "settled" }],
+    ] as const) {
+      const tool = h.byName.get(name);
+      if (!tool) throw new Error(`Missing tool ${name}`);
+      const res = await tool.run(args, {
+        ...h.ctxFor(h.sarel.user.id, h.sarel.bot),
+        unattended: true,
+      });
+      expect(res.status).toBe("error");
+      expect(res.error?.code).toBe("refused_unattended");
     }
   });
 
-  test("task graph invariants reject self-links, parent/blocker cycles, depth > max, and cross-project edges", () => {
+  test("control, bidi override, and zero-width characters are rejected across title, prompt, and handoff note", async () => {
     const h = setup(true);
-    const p1 = h.service.createProject(
+    const task = await h.service.createTask(
       h.sarel.user.id,
       { kind: "user" },
-      { name: "Project One" },
-    );
-    const p2 = h.service.createProject(
-      h.sarel.user.id,
-      { kind: "user" },
-      { name: "Project Two" },
-    );
-
-    const d0 = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p1.id, title: "Depth 0" },
-    );
-    const d1 = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p1.id, parentTaskId: d0.id, title: "Depth 1" },
-    );
-    const d2 = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p1.id, parentTaskId: d1.id, title: "Depth 2" },
-    );
-    const d3 = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p1.id, parentTaskId: d2.id, title: "Depth 3" },
-    );
-    expect(TASK_SUBTASK_MAX_DEPTH).toBe(3);
-
-    // Depth 4 (> TASK_SUBTASK_MAX_DEPTH) refused
-    expect(
-      errorOf(() =>
-        h.service.createTask(
-          h.sarel.user.id,
-          { kind: "user" },
-          { projectId: p1.id, parentTaskId: d3.id, title: "Too deep" },
-        ),
-      ).code,
-    ).toBe(ErrorCode.InvalidParams);
-
-    // Self-parent and ancestor-to-descendant parent cycle refused
-    expect(
-      errorOf(() =>
-        h.service.updateTask(
-          h.sarel.user.id,
-          { kind: "user" },
-          { taskId: d0.id, parentTaskId: d0.id },
-        ),
-      ).code,
-    ).toBe(ErrorCode.InvalidParams);
-    expect(
-      errorOf(() =>
-        h.service.updateTask(
-          h.sarel.user.id,
-          { kind: "user" },
-          { taskId: d0.id, parentTaskId: d2.id },
-        ),
-      ).code,
-    ).toBe(ErrorCode.InvalidParams);
-
-    // Cross-project parent and cross-project blocker refused
-    const otherTask = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p2.id, title: "Other project task" },
-    );
-    expect(
-      errorOf(() =>
-        h.service.createTask(
-          h.sarel.user.id,
-          { kind: "user" },
-          { projectId: p1.id, parentTaskId: otherTask.id, title: "Cross" },
-        ),
-      ).code,
-    ).toBe(ErrorCode.InvalidParams);
-    expect(
-      errorOf(() =>
-        h.service.createTask(
-          h.sarel.user.id,
-          { kind: "user" },
-          {
-            projectId: p1.id,
-            blockedBy: [otherTask.id],
-            title: "Cross blocker",
-          },
-        ),
-      ).code,
-    ).toBe(ErrorCode.InvalidParams);
-
-    // Self-blocker and transitive blocker cycle (a <- b <- c <- a) refused
-    const a = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p1.id, title: "Node A" },
-    );
-    const b = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p1.id, title: "Node B", blockedBy: [a.id] },
-    );
-    const c = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: p1.id, title: "Node C", blockedBy: [b.id] },
-    );
-    expect(
-      errorOf(() =>
-        h.service.updateTask(
-          h.sarel.user.id,
-          { kind: "user" },
-          { taskId: a.id, blockedBy: [a.id] },
-        ),
-      ).code,
-    ).toBe(ErrorCode.InvalidParams);
-    expect(
-      errorOf(() =>
-        h.service.updateTask(
-          h.sarel.user.id,
-          { kind: "user" },
-          { taskId: a.id, blockedBy: [c.id as TaskId] },
-        ),
-      ).code,
-    ).toBe(ErrorCode.InvalidParams);
-  });
-
-  test("control, bidi override, and zero-width characters are rejected across project/task/comment text fields", () => {
-    const h = setup(true);
-    const project = h.service.createProject(
-      h.sarel.user.id,
-      { kind: "user" },
-      { name: "Clean project" },
-    );
-    const task = h.service.createTask(
-      h.sarel.user.id,
-      { kind: "user" },
-      { projectId: project.id, title: "Clean task" },
+      {
+        title: "Clean task",
+        prompt: "Clean prompt",
+        botId: h.sarel.bot.id,
+        scheduledAt: T0 + 60_000,
+      },
     );
 
     for (const poisoned of [
@@ -581,59 +439,67 @@ describe("Project todo list security & graph invariants", () => {
       "bad\u0007text",
     ]) {
       expect(
-        errorOf(() =>
-          h.service.createProject(
-            h.sarel.user.id,
-            { kind: "user" },
-            { name: poisoned },
-          ),
+        (
+          await errorOf(() =>
+            h.service.createTask(
+              h.sarel.user.id,
+              { kind: "user" },
+              { title: poisoned, prompt: "ok", botId: h.sarel.bot.id },
+            ),
+          )
         ).code,
       ).toBe(ErrorCode.InvalidParams);
       expect(
-        errorOf(() =>
-          h.service.updateProject(
-            h.sarel.user.id,
-            { kind: "user" },
-            { projectId: project.id, description: poisoned },
-          ),
+        (
+          await errorOf(() =>
+            h.service.createTask(
+              h.sarel.user.id,
+              { kind: "user" },
+              { title: "ok", prompt: poisoned, botId: h.sarel.bot.id },
+            ),
+          )
         ).code,
       ).toBe(ErrorCode.InvalidParams);
       expect(
-        errorOf(() =>
-          h.service.createTask(
-            h.sarel.user.id,
-            { kind: "user" },
-            { projectId: project.id, title: poisoned },
-          ),
+        (
+          await errorOf(() =>
+            h.service.updateTask(
+              h.sarel.user.id,
+              { kind: "user" },
+              { taskId: task.id, title: poisoned },
+            ),
+          )
         ).code,
       ).toBe(ErrorCode.InvalidParams);
       expect(
-        errorOf(() =>
-          h.service.updateTask(
-            h.sarel.user.id,
-            { kind: "user" },
-            { taskId: task.id, description: poisoned },
-          ),
+        (
+          await errorOf(() =>
+            h.service.handoffTask(
+              h.sarel.user.id,
+              { kind: "user" },
+              { taskId: task.id, botId: h.worker.id, note: poisoned },
+            ),
+          )
         ).code,
       ).toBe(ErrorCode.InvalidParams);
       expect(
-        errorOf(() =>
-          h.service.addComment(
-            h.sarel.user.id,
-            { kind: "user" },
-            { taskId: task.id, body: poisoned },
-          ),
+        (
+          await errorOf(() =>
+            h.service.runTaskNow(
+              h.sarel.user.id,
+              { kind: "user" },
+              { taskId: task.id, prompt: poisoned },
+            ),
+          )
         ).code,
       ).toBe(ErrorCode.InvalidParams);
     }
   });
 
-  test("taint semantics and assembled Hub bot offering preserve INV-10 boundaries", async () => {
+  test("taint semantics, assembled Hub offering, and taint propagation into spawned task runs preserve INV-10 boundaries", async () => {
     const h = setup(true);
-    for (const readName of ["project_list", "task_list", "task_get"]) {
-      expect(h.byName.get(readName)?.source).toBe("memory");
-    }
-    for (const writeName of ["project_manage", "task_manage", "task_comment"]) {
+    expect(h.byName.get("task_list")?.source).toBe("memory");
+    for (const writeName of ["task_spawn", "task_handoff", "task_settle"]) {
       const tool = h.byName.get(writeName);
       if (!tool) throw new Error(`Missing tool ${writeName}`);
       expect(tool.source).toBe("hub");
@@ -642,9 +508,43 @@ describe("Project todo list security & graph invariants", () => {
     }
 
     const dir = mkdtempSync(join(tmpdir(), "sec-proj-hub-"));
+    let ownerTools: string[] = [];
+    let memberTools: string[] = [];
+    let llmCall = 0;
     const llm = new mockLlm.MockLlm([
-      mockLlm.reply({ text: "owner ok" }),
-      mockLlm.reply({ text: "member ok" }),
+      // 0: owner main chat first turn calls task_list (taints run via source: "memory")
+      (req) => {
+        llmCall += 1;
+        if (llmCall === 1) {
+          ownerTools = (req.tools ?? []).map((t) => t.name);
+        }
+        return [
+          {
+            type: "tool_call",
+            name: "task_list",
+            args: {},
+          },
+        ];
+      },
+      // 1: owner main chat second turn calls task_spawn while tainted
+      () => [
+        {
+          type: "tool_call",
+          name: "task_spawn",
+          args: {
+            title: "Tainted spawn",
+            prompt: "Run follow-up diagnostics.",
+          },
+        },
+      ],
+      // 2 & 3: respond cleanly regardless of whether child task run or parent main turn wins race
+      () => [{ type: "text", text: "Done." }],
+      () => [{ type: "text", text: "Task finished." }],
+      // 4: member main chat inspect offered tools
+      (req) => {
+        memberTools = (req.tools ?? []).map((t) => t.name);
+        return [{ type: "text", text: "member ok" }];
+      },
     ]);
     const assembled = await assembleHub(testConfig({ dataDir: dir }), {
       logger: silentLogger,
@@ -659,6 +559,8 @@ describe("Project todo list security & graph invariants", () => {
     enableAllFeatures(assembled.storage);
 
     const ownerId = BOOTSTRAP_USER_ID;
+    // Allow yolo on owner so tainted write `task_spawn` runs immediately without interactive approval card.
+    assembled.storage.users.update(ownerId, { approvalMode: "yolo" });
     const memberId = assembled.storage.users.create({
       id: newId("user"),
       displayName: "Member",
@@ -671,7 +573,7 @@ describe("Project todo list security & graph invariants", () => {
       name: "SharedBot",
       avatar: "preset:boss",
       instructions: "",
-      tools: [...PROJECT_TOOL_NAMES],
+      tools: [...TASK_TOOL_NAMES],
       skills: [],
       allowedDevices: "all",
       visibility: "shared",
@@ -685,17 +587,223 @@ describe("Project todo list security & graph invariants", () => {
     await (
       await assembled.agent.send(ownerId, { botId: ownerBot.id, text: "hi" })
     ).done;
-    const ownerTools = (llm.requests[0]?.tools ?? []).map((t) => t.name);
-    for (const name of PROJECT_TOOL_NAMES) {
+    for (const name of TASK_TOOL_NAMES) {
       expect(ownerTools).toContain(name);
     }
+
+    // Verify the spawned background task run inherited the parent run's taint.
+    const tasks = assembled.projects.listTasks(ownerId, { kind: "user" });
+    expect(tasks).toHaveLength(1);
+    const spawned = tasks[0];
+    if (!spawned) throw new Error("Expected spawned task");
+    for (let i = 0; i < 100; i++) {
+      const latest = assembled.projects.getTask(
+        ownerId,
+        { kind: "user" },
+        spawned.id,
+      );
+      if (latest.lastRunId && latest.lastRunStatus !== "running") break;
+      await Bun.sleep(10);
+    }
+    const taskRuns = assembled.storage.runs.list(ownerId, {
+      conversationId: spawned.conversationId,
+    });
+    expect(taskRuns).toHaveLength(1);
+    expect(taskRuns[0]?.trigger).toBe("task");
+    expect(taskRuns[0]?.tainted).toBe(true);
+    expect(taskRuns[0]?.taintSources).toContain("memory");
 
     await (
       await assembled.agent.send(memberId, { botId: ownerBot.id, text: "hi" })
     ).done;
-    const memberTools = (llm.requests[1]?.tools ?? []).map((t) => t.name);
-    for (const name of PROJECT_TOOL_NAMES) {
+    for (const name of TASK_TOOL_NAMES) {
       expect(memberTools).not.toContain(name);
     }
+  });
+
+  test("allowSwarm = false caps background task runs at 1 subagent while allowSwarm = true permits parallel subagents", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sec-swarm-"));
+    const llm = new mockLlm.MockLlm([
+      // Single-subagent mode: parent tries 2 subagent calls in parallel
+      {
+        when: (t) => t.includes("CHECK_SINGLE"),
+        turn: mockLlm.reply({
+          toolCalls: [
+            { name: "subagent", args: { task: "CHILD_TASK one" } },
+            { name: "subagent", args: { task: "CHILD_TASK two" } },
+          ],
+        }),
+      },
+      // Swarm mode: parent tries 2 subagent calls in parallel
+      {
+        when: (t) => t.includes("CHECK_SWARM"),
+        turn: mockLlm.reply({
+          toolCalls: [
+            { name: "subagent", args: { task: "CHILD_TASK alpha" } },
+            { name: "subagent", args: { task: "CHILD_TASK beta" } },
+          ],
+        }),
+      },
+      {
+        when: (t) => t.startsWith("CHILD_TASK"),
+        turn: mockLlm.reply({ text: "child ok" }),
+        repeat: true,
+      },
+      mockLlm.reply({ text: "parent finished single" }),
+      mockLlm.reply({ text: "parent finished swarm" }),
+    ]);
+
+    const assembled = await assembleHub(testConfig({ dataDir: dir }), {
+      logger: silentLogger,
+      model: { llm, model: "scripted" },
+      judge: null,
+      now: () => T0,
+    });
+    cleanups.push(async () => {
+      await assembled.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    enableAllFeatures(assembled.storage);
+
+    const ownerId = BOOTSTRAP_USER_ID;
+    const provider = assembled.storage.providers.create(ownerId, {
+      id: newId("provider"),
+      scope: "user",
+      name: "Test API",
+      kind: "openai-compatible",
+      auth: "api_key",
+      enabled: true,
+      createdAt: T0,
+    });
+    const bot = assembled.storage.bots.create(ownerId, {
+      id: newId("bot"),
+      name: "SwarmBot",
+      avatar: "preset:coder",
+      instructions: "",
+      tools: ["subagent"],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "personal",
+      sharedWith: [],
+      createdAt: T0,
+      updatedAt: T0,
+      sandbox: { mode: "sandboxed" },
+      model: { providerId: provider.id, model: "scripted" },
+      brain: { kind: "api", providerId: provider.id, model: "scripted" },
+    });
+
+    // 1. allowSwarm is false by default: 2nd subagent call is refused with too_many_calls.
+    const singleTask = await assembled.projects.createTask(
+      ownerId,
+      { kind: "user" },
+      { title: "Single job", prompt: "CHECK_SINGLE", botId: bot.id },
+    );
+    const singleRunId = singleTask.lastRunId;
+    if (!singleRunId) throw new Error("Expected singleRunId");
+    for (let i = 0; i < 100; i++) {
+      const r = assembled.storage.runs.get(ownerId, singleRunId);
+      if (r && r.status !== "running") break;
+      await Bun.sleep(10);
+    }
+    const afterSingleChildCount = llm.requests.filter((r) => {
+      const last = r.messages.at(-1);
+      return (
+        last?.role === "user" && String(last.content).startsWith("CHILD_TASK")
+      );
+    }).length;
+    expect(afterSingleChildCount).toBe(1);
+    const singleRefused = llm.requests.some((r) =>
+      r.messages.some(
+        (m) =>
+          m.role === "tool" && String(m.content).includes('"too_many_calls"'),
+      ),
+    );
+    expect(singleRefused).toBe(true);
+
+    // 2. Enable allowSwarm on this API brain: both subagents execute.
+    assembled.storage.runtimeSettings.setAllowSwarm(
+      `api:${provider.id}`,
+      true,
+      T0 + 5,
+    );
+    const swarmTask = await assembled.projects.createTask(
+      ownerId,
+      { kind: "user" },
+      { title: "Swarm job", prompt: "CHECK_SWARM", botId: bot.id },
+    );
+    const swarmRunId = swarmTask.lastRunId;
+    if (!swarmRunId) throw new Error("Expected swarmRunId");
+    for (let i = 0; i < 100; i++) {
+      const r = assembled.storage.runs.get(ownerId, swarmRunId);
+      if (r && r.status !== "running") break;
+      await Bun.sleep(10);
+    }
+    const totalChildCount = llm.requests.filter((r) => {
+      const last = r.messages.at(-1);
+      return (
+        last?.role === "user" && String(last.content).startsWith("CHILD_TASK")
+      );
+    }).length;
+    expect(totalChildCount).toBe(3); // 1 from single + 2 from swarm
+  });
+
+  test("brain.swarm.set refuses members without touching brain_settings and audits owner updates", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sec-brainswarm-"));
+    const assembled = await assembleHub(testConfig({ dataDir: dir }), {
+      logger: silentLogger,
+      now: () => T0,
+    });
+    cleanups.push(async () => {
+      await assembled.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const ownerId = BOOTSTRAP_USER_ID;
+    const memberId = assembled.storage.users.create({
+      id: newId("user"),
+      displayName: "Member",
+      role: "member",
+      createdAt: T0,
+    }).id;
+    const brain = {
+      kind: "harness" as const,
+      runtimeId: "claude-code" as const,
+      accountId: "default",
+    };
+    const brainId = "harness:claude-code:default";
+
+    const methods = assembled.handler.client?.methods as Record<
+      string,
+      (c: ClientConnection, p: unknown) => unknown
+    >;
+    const setSwarm = methods["brain.swarm.set"];
+    if (!setSwarm) throw new Error("Missing brain.swarm.set handler");
+    const callAs = (userId: UserId, params: unknown) =>
+      setSwarm(
+        { identity: { role: "client", userId } } as unknown as ClientConnection,
+        ClientToHub["brain.swarm.set"].params.parse(params),
+      );
+
+    // Member is refused and brain_settings stays untouched.
+    const memberRefusal = await errorOf(() =>
+      callAs(memberId, { brain, allowSwarm: true }),
+    );
+    expect(memberRefusal.code).toBe(ErrorCode.Forbidden);
+    expect(assembled.storage.runtimeSettings.allowSwarm(brainId)).toBe(false);
+    expect(
+      assembled.storage.audit.list(ownerId, { kind: "brain.swarm" }),
+    ).toHaveLength(0);
+
+    // Owner updates allowSwarm and writes a brain.swarm audit entry.
+    expect(await callAs(ownerId, { brain, allowSwarm: true })).toEqual({
+      brain,
+      allowSwarm: true,
+    });
+    expect(assembled.storage.runtimeSettings.allowSwarm(brainId)).toBe(true);
+    const audits = assembled.storage.audit.list(ownerId, {
+      kind: "brain.swarm",
+    });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.detail).toEqual({ brain: brainId, allowSwarm: true });
   });
 });

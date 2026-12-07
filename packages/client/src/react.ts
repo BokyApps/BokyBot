@@ -24,12 +24,10 @@ import type {
   DesktopHelp,
   Device,
   Message,
-  Project,
   Run,
   SecretQuarantine,
   SecretRequest,
   Task,
-  TaskComment,
   TraceStep,
   VaultItem,
 } from "@bokybot/protocol";
@@ -49,13 +47,10 @@ import {
   NO_BROWSER_HELPS,
   NO_DESKTOP_HELPS,
   NO_MESSAGES,
-  NO_PROJECTS,
   NO_QUARANTINES,
   NO_SCREEN_SESSIONS,
   NO_SECRET_REQUESTS,
   NO_STEPS,
-  NO_TASK_COMMENTS,
-  NO_TASKS,
   type ScreenSessionGrant,
   selectActiveRun,
   selectConversation,
@@ -68,20 +63,18 @@ import {
   selectDevices,
   selectMessages,
   selectPendingApprovals,
-  selectProject,
-  selectProjects,
-  selectProjectTasks,
   selectQuarantines,
   selectRun,
   selectRunApprovals,
   selectTask,
-  selectTaskComments,
-  selectTaskSubtasks,
+  selectTaskByConversation,
+  selectTasks,
   selectTrace,
   selectVaultItems,
   selectWaitingApprovals,
   selectWaitingBrowserHelps,
   selectWaitingDesktopHelps,
+  selectWorkingTaskCount,
 } from "./store.ts";
 
 const HubContext = createContext<HubClient | null>(null);
@@ -212,48 +205,26 @@ export function useDesktop(
   );
 }
 
-/** Projects, newest first. */
-export function useProjects(): readonly Project[] {
-  return useHubSelector(selectProjects);
-}
-
-export function useProject(
-  projectId: string | null | undefined,
-): Project | undefined {
-  return useHubSelector((s) =>
-    projectId ? selectProject(s, projectId) : undefined,
-  );
-}
-
-/** A project's tasks, ordered by position then creation time. */
-export function useProjectTasks(
-  projectId: string | null | undefined,
-): readonly Task[] {
-  return useHubSelector((s) =>
-    projectId ? selectProjectTasks(s, projectId) : NO_TASKS,
-  );
+/** Background tasks: working first, then most recently updated. */
+export function useTasks(): readonly Task[] {
+  return useHubSelector(selectTasks);
 }
 
 export function useTask(taskId: string | null | undefined): Task | undefined {
   return useHubSelector((s) => (taskId ? selectTask(s, taskId) : undefined));
 }
 
-/** A task's direct subtasks, ordered by position then creation time. */
-export function useTaskSubtasks(
-  taskId: string | null | undefined,
-): readonly Task[] {
+export function useTaskByConversation(
+  conversationId: string | null | undefined,
+): Task | undefined {
   return useHubSelector((s) =>
-    taskId ? selectTaskSubtasks(s, taskId) : NO_TASKS,
+    conversationId ? selectTaskByConversation(s, conversationId) : undefined,
   );
 }
 
-/** Comments on a task, oldest first. */
-export function useTaskComments(
-  taskId: string | null | undefined,
-): readonly TaskComment[] {
-  return useHubSelector((s) =>
-    taskId ? selectTaskComments(s, taskId) : NO_TASK_COMMENTS,
-  );
+/** Count of background tasks currently in the `working` state. */
+export function useWorkingTaskCount(): number {
+  return useHubSelector(selectWorkingTaskCount);
 }
 
 /** Approvals waiting for a decision, oldest first. */

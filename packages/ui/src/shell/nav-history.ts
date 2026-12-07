@@ -32,7 +32,7 @@ import {
 } from "./tabs.ts";
 
 /** A screen of its own. Settings is an overlay now, and Devices/Registry live inside it. */
-export type NavScreen = "chats" | "wiki" | "routines" | "projects";
+export type NavScreen = "chats" | "wiki" | "routines" | "tasks";
 
 /** What can sit on top of a screen and be closed by Back. */
 export type NavOverlay = "settings" | "chats" | "lightbox" | "more";
@@ -133,7 +133,7 @@ export function useNav(): NavController | undefined {
   return useContext(NavContext);
 }
 
-const SCREENS: readonly NavScreen[] = ["chats", "wiki", "routines", "projects"];
+const SCREENS: readonly NavScreen[] = ["chats", "wiki", "routines", "tasks"];
 const OVERLAYS: readonly NavOverlay[] = [
   "settings",
   "chats",
@@ -322,7 +322,7 @@ export function navFromHash(hash: string): NavState | undefined {
       index: 0,
     };
   }
-  if (tab === "routines" || tab === "projects")
+  if (tab === "routines" || tab === "tasks")
     return { v: 1, screen: tab, index: 0 };
   return undefined;
 }

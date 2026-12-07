@@ -1,7 +1,4 @@
-import {
-  needsUserConfirmation,
-  type ScreenSessionGrant,
-} from "@bokybot/client";
+import type { HubClient, ScreenSessionGrant } from "@bokybot/client";
 import {
   useActiveRun,
   useConnection,
@@ -18,24 +15,21 @@ import {
   useHubSelector,
   useMessages,
   useRun,
+  useTasks,
   useTrace,
   useWaitingApprovals,
 } from "@bokybot/client/react";
-import {
-  type Approval,
-  type ApprovalScope,
-  type Attachment,
-  type Bot,
-  type BrowserHelp,
-  type Conversation,
-  type ConversationId,
-  type EmbedXPostResult,
-  ErrorCode,
-  type ProviderView,
-  RunId,
-  type SecretRequest,
-  TERMINAL_RUN_STATUSES,
+import type {
+  Attachment,
+  Bot,
+  BrowserHelp,
+  Conversation,
+  ConversationId,
+  EmbedXPostResult,
+  ProviderView,
+  SecretRequest,
 } from "@bokybot/protocol";
+import { RunId, TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
 import {
   type ReactNode,
   useCallback,
@@ -52,17 +46,10 @@ import {
   takeBossChatRequest,
 } from "../bots/boss-chat-request.ts";
 import { userAvatar } from "../bots/pixel-avatar.ts";
+import { ApprovalCard } from "../chat/ApprovalCard";
 import {
-  ApprovalCard,
-  approvalRespondParams,
-  decisionErrorText,
-  REAUTH_UNAVAILABLE,
-} from "../chat/ApprovalCard";
-import {
-  CONFIRM_CANCELLED,
-  CONFIRM_UNAVAILABLE,
-  DESTRUCTIVE_REASON,
   useApprovalConfirm,
+  useApprovalResponder,
 } from "../chat/approval-confirm.ts";
 import { useChatVoice } from "../chat/ChatVoice.tsx";
 import { clearDraft } from "../chat/drafts.ts";
@@ -117,7 +104,7 @@ export function ChatTab({
   onClosePane,
   onOpenSettings,
   onOpenRoutines,
-  onOpenProjects,
+  onOpenTasks,
   onOpenWiki,
 }: {
   initialTraceRunId: string | undefined;
@@ -130,7 +117,7 @@ export function ChatTab({
   xPostImage?: ((attachment: Attachment) => string) | undefined;
   auth: ShellAuth;
   clock: (() => number) | undefined;
-  /** OB-44: the screen the bar is beside (Settings, Routines, Projects, Wiki, Chats). */
+  /** OB-44: the screen the bar is beside (Settings, Routines, Tasks, Wiki, Chats). */
   activeTab: Tab;
   /** AA-02: a conversation or bot to open, from native or a deep link. */
   openRequest?: OpenRequest | undefined;
@@ -145,7 +132,7 @@ export function ChatTab({
   onClosePane?: (() => void) | undefined;
   onOpenSettings: () => void;
   onOpenRoutines: () => void;
-  onOpenProjects: () => void;
+  onOpenTasks: () => void;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
 }) {
@@ -163,7 +150,7 @@ export function ChatTab({
     [client, initialXPosts, xPostImage],
   );
   // OB-44: the bar's footer is the owner's usage, then Settings, then the areas that keep a
-  // screen of their own: Wiki for everyone, and Routines and Projects while their switches are
+  // screen of their own: Wiki for everyone, and Routines and Tasks while their switches are
   // on.
   const isOwner = currentUser?.role === "owner";
   const routinesOn = useFeature("routines");
@@ -172,6 +159,7 @@ export function ChatTab({
   // live set is everything the sidebar can show. Card-run conversations are archived and
   // never chats.
   const conversations = useConversations();
+  const tasks = useTasks();
   const [bots, setBots] = useState<readonly Bot[]>(initialBots ?? []);
   const [botsLoaded, setBotsLoaded] = useState(initialBots !== undefined);
   /**
@@ -213,6 +201,28 @@ export function ChatTab({
   // Every run's steps, so each reply can show the devices it touched (U-15).
   const stepsByRun = useHubSelector((s) => s.steps);
   const connection = useConnectionState();
+  const fetchedTasksFor = useRef<HubClient | undefined>(undefined);
+  useEffect(() => {
+    if (connection !== "live" || !isOwner || !projectsOn) return;
+    if (fetchedTasksFor.current === client) return;
+    if (typeof client.taskList !== "function") return;
+    fetchedTasksFor.current = client;
+    void client.taskList({}).catch(() => {
+      if (fetchedTasksFor.current === client)
+        fetchedTasksFor.current = undefined;
+    });
+  }, [client, connection, isOwner, projectsOn]);
+  const taskConversationIds = useMemo(
+    () => new Set<string>(tasks.map((t) => t.conversationId)),
+    [tasks],
+  );
+  const chatConversations = useMemo(
+    () =>
+      taskConversationIds.size === 0
+        ? conversations
+        : conversations.filter((c) => !taskConversationIds.has(c.id)),
+    [conversations, taskConversationIds],
+  );
   // The conversation's approvals (U-14): pending cards ask in the chat, decided ones
   // show their outcome in the trace (OB-24). An approval only reaches this connection if this user decides it
   // (H-13), so nothing about the decider rule can be fixed up here.
@@ -244,16 +254,12 @@ export function ChatTab({
   const [screenSessionError, setScreenSessionError] = useState<
     { key: string; message: string } | undefined
   >();
-  const [busyApprovalId, setBusyApprovalId] = useState<Approval["id"]>();
-  const [approvalError, setApprovalError] = useState<
-    { id: Approval["id"]; message: string } | undefined
-  >();
-  // "Always for this device" changes a device's policy, so the Hub asks for a recent
-  // sign-in first (STEP_UP_WHEN, H-13): the confirmed decision retries once.
-  // SEC-30 (T3.09): a destructive approval asks for the same confirmation *before* the
-  // decision goes out, so a lost phone that is unlocked cannot approve `rm` from the lock
-  // screen.
   const confirm = useApprovalConfirm();
+  const { busyApprovalId, approvalError, respond } = useApprovalResponder({
+    client,
+    hasSession: auth !== undefined,
+    confirm,
+  });
   // U-30: stopping a run from its live view. The failure stays a fixed sentence: the Hub's
   // error text can quote the run, and none of it belongs in the DOM.
   const [stoppingRunId, setStoppingRunId] = useState<string>();
@@ -272,69 +278,6 @@ export function ChatTab({
       // Only this run's own wait ends here: another stop started meanwhile keeps its.
       setStoppingRunId((busy) => (busy === runId ? undefined : busy));
     }
-  };
-
-  /**
-   * The decision that goes to the Hub. The params carry the approval's own `argsHash`, so
-   * the Hub can only ever apply the decision to the arguments the user was shown (H-13).
-   * A failure stays on the card as a fixed sentence; the Hub's error text can quote the
-   * call, and none of it belongs in the DOM.
-   */
-  const send = async (
-    approval: Approval,
-    decision: "approve" | "deny" | "self_entry",
-    scope: ApprovalScope,
-  ) => {
-    setBusyApprovalId(approval.id);
-    setApprovalError(undefined);
-    try {
-      await client.approvalRespond(
-        approvalRespondParams(approval, decision, scope),
-      );
-    } catch (e) {
-      if ((e as { code?: number }).code === ErrorCode.ReauthRequired && auth) {
-        // H-13's step-up: the Hub wants a recent sign-in. Ask for one and retry the
-        // decision once. The person has just proved who they are, so the destructive
-        // question is not asked again.
-        const ok = await confirm.ask();
-        if (ok) await send(approval, decision, scope);
-      } else {
-        // A reauth this session can't give still says why nothing happened.
-        const message = decisionErrorText(e) ?? REAUTH_UNAVAILABLE;
-        setApprovalError({ id: approval.id, message });
-      }
-    } finally {
-      // Only this card's own wait ends here: another card answered meanwhile keeps its.
-      setBusyApprovalId((busy) => (busy === approval.id ? undefined : busy));
-    }
-  };
-
-  /**
-   * Answers a card (U-14).
-   *
-   * SEC-30 (T3.09): a destructive call is approved only after the person confirmed it's
-   * them, so an unlocked phone cannot approve `rm` from the lock screen. A denial is
-   * never held back: refusing must always be possible.
-   */
-  const respond = async (
-    approval: Approval,
-    decision: "approve" | "deny" | "self_entry",
-    scope: ApprovalScope,
-  ) => {
-    if (needsUserConfirmation(approval, decision)) {
-      if (!auth) {
-        // No session to confirm with: nothing is sent, and the card says so.
-        setApprovalError({ id: approval.id, message: CONFIRM_UNAVAILABLE });
-        return;
-      }
-      const ok = await confirm.ask(DESTRUCTIVE_REASON);
-      if (!ok) {
-        // The person backed out of the confirmation: nothing was sent.
-        setApprovalError({ id: approval.id, message: CONFIRM_CANCELLED });
-        return;
-      }
-    }
-    await send(approval, decision, scope);
   };
 
   /**
@@ -488,8 +431,8 @@ export function ChatTab({
   const android = useAndroidBridge();
   useEffect(() => {
     if (!android?.helloed || !botsLoaded) return;
-    return scheduleBotsToNative(android.bridge, bots, conversations);
-  }, [android, bots, botsLoaded, conversations]);
+    return scheduleBotsToNative(android.bridge, bots, chatConversations);
+  }, [android, bots, botsLoaded, chatConversations]);
 
   /**
    * OB-81: a chat this app just opened may not be in the store for a moment: a create's
@@ -700,6 +643,37 @@ export function ChatTab({
       ? activity[selected.id]?.run?.id
       : undefined
     : undefined;
+  const { workingTaskCount, taskNeedsAttention } = useMemo(() => {
+    let working = 0;
+    let attention = false;
+    const workingConvs = new Set<string>();
+    for (const t of tasks) {
+      if (t.state !== "working") continue;
+      working++;
+      if (t.lastRunStatus === "awaiting_approval") {
+        attention = true;
+        continue;
+      }
+      const latestRunId = allRunIds[t.conversationId]?.at(-1);
+      if (
+        latestRunId !== undefined &&
+        runs[latestRunId]?.status === "awaiting_approval"
+      ) {
+        attention = true;
+        continue;
+      }
+      workingConvs.add(t.conversationId);
+    }
+    if (!attention && workingConvs.size > 0) {
+      for (const req of Object.values(allSecretRequests)) {
+        if (req.status === "pending" && workingConvs.has(req.conversationId)) {
+          attention = true;
+          break;
+        }
+      }
+    }
+    return { workingTaskCount: working, taskNeedsAttention: attention };
+  }, [tasks, allRunIds, runs, allSecretRequests]);
 
   // Confirming identity for a policy change (H-13): the conversation comes back after,
   // with the approved decision retried exactly once. SEC-30 (T3.09): the same screen is
@@ -767,7 +741,7 @@ export function ChatTab({
       <ChatView
         providers={initialProviders}
         voice={voice}
-        conversations={conversations}
+        conversations={chatConversations}
         selected={selected}
         messages={messages}
         bots={bots}
@@ -824,10 +798,12 @@ export function ChatTab({
             activeTab={activeTab}
             routinesOn={routinesOn}
             projectsOn={projectsOn}
+            workingTaskCount={workingTaskCount}
+            taskNeedsAttention={taskNeedsAttention}
             auth={auth}
             onOpenWiki={onOpenWiki}
             onOpenRoutines={onOpenRoutines}
-            onOpenProjects={onOpenProjects}
+            onOpenTasks={onOpenTasks}
             onOpenSettings={onOpenSettings}
           />
         )}

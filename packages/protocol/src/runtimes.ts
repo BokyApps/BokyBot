@@ -121,6 +121,8 @@ export const RuntimeAccountView = z.object({
    * no credential. A pooled Grok account can still be moved (it already is) or signed out.
    */
   pooled: z.boolean().optional(),
+  /** Whether background tasks on this brain may spawn a swarm of workers. */
+  allowSwarm: z.boolean().optional(),
 });
 export type RuntimeAccountView = z.infer<typeof RuntimeAccountView>;
 
@@ -229,5 +231,7 @@ export const BrainView = z.object({
   pooled: z.boolean().optional(),
   /** The brain's own list; a harness that couldn't list its models has none. */
   models: z.array(BrainModel).max(1024),
+  /** Whether background tasks on this brain may spawn a swarm of workers. */
+  allowSwarm: z.boolean().optional(),
 });
 export type BrainView = z.infer<typeof BrainView>;

@@ -158,6 +158,10 @@ export interface SessionSpec {
    * served endpoint (`SendParams.automated`), never from the wire. Absent means false.
    */
   servedProxy?: boolean;
+  /** True when running inside a background Task thread. */
+  isTaskRun?: boolean;
+  /** Whether background tasks on this brain may spawn a swarm of workers. */
+  allowSwarm?: boolean;
   /**
    * HA-01: who approves this session's native calls, re-read on every call (the owner may
    * change the bot's approvals mid-run). An adapter sets its harness's native mode from the

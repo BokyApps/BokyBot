@@ -12,7 +12,19 @@
  * (`needsUserConfirmation`), so every app asks the same way. This is the UI's part: the
  * question, and the answer.
  */
+import { type HubClient, needsUserConfirmation } from "@bokybot/client";
+import {
+  type Approval,
+  type ApprovalScope,
+  ErrorCode,
+} from "@bokybot/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type ApprovalDecision,
+  approvalRespondParams,
+  decisionErrorText,
+  REAUTH_UNAVAILABLE,
+} from "./ApprovalCard";
 
 /** Why the person is being asked, for a destructive call. */
 export const DESTRUCTIVE_REASON =
@@ -74,4 +86,88 @@ export function useApprovalConfirm(): ApprovalConfirm {
     ask,
     done,
   };
+}
+
+export interface ApprovalResponder {
+  busyApprovalId: Approval["id"] | undefined;
+  approvalError: { id: Approval["id"]; message: string } | undefined;
+  respond: (
+    approval: Approval,
+    decision: ApprovalDecision,
+    scope: ApprovalScope,
+  ) => Promise<void>;
+}
+
+/**
+ * Single SEC-30 approval decision sender shared by Chats and Tasks.
+ * Enforces destructive-action re-confirmation via `needsUserConfirmation`,
+ * forwards `approval.respond`, and handles one-shot step-up retry on `ReauthRequired`.
+ */
+export function useApprovalResponder({
+  client,
+  hasSession,
+  confirm,
+}: {
+  client: Pick<HubClient, "approvalRespond">;
+  hasSession: boolean;
+  confirm: ApprovalConfirm;
+}): ApprovalResponder {
+  const [busyApprovalId, setBusyApprovalId] = useState<Approval["id"]>();
+  const [approvalError, setApprovalError] = useState<
+    { id: Approval["id"]; message: string } | undefined
+  >();
+
+  const send = useCallback(
+    async (
+      approval: Approval,
+      decision: ApprovalDecision,
+      scope: ApprovalScope,
+    ) => {
+      setBusyApprovalId(approval.id);
+      setApprovalError(undefined);
+      try {
+        await client.approvalRespond(
+          approvalRespondParams(approval, decision, scope),
+        );
+      } catch (e) {
+        if (
+          (e as { code?: number }).code === ErrorCode.ReauthRequired &&
+          hasSession
+        ) {
+          const ok = await confirm.ask();
+          if (ok) await send(approval, decision, scope);
+        } else {
+          const message = decisionErrorText(e) ?? REAUTH_UNAVAILABLE;
+          setApprovalError({ id: approval.id, message });
+        }
+      } finally {
+        setBusyApprovalId((busy) => (busy === approval.id ? undefined : busy));
+      }
+    },
+    [client, confirm, hasSession],
+  );
+
+  const respond = useCallback(
+    async (
+      approval: Approval,
+      decision: ApprovalDecision,
+      scope: ApprovalScope,
+    ) => {
+      if (needsUserConfirmation(approval, decision)) {
+        if (!hasSession) {
+          setApprovalError({ id: approval.id, message: CONFIRM_UNAVAILABLE });
+          return;
+        }
+        const ok = await confirm.ask(DESTRUCTIVE_REASON);
+        if (!ok) {
+          setApprovalError({ id: approval.id, message: CONFIRM_CANCELLED });
+          return;
+        }
+      }
+      await send(approval, decision, scope);
+    },
+    [confirm, hasSession, send],
+  );
+
+  return { busyApprovalId, approvalError, respond };
 }

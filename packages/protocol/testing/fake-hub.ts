@@ -34,10 +34,8 @@
  *   fixtures — copied at start, so an update is visible to the next list. `routine.runs`
  *   and `routine.update` return `NotFound` for an id that is not one of them, as the Hub
  *   does for another user's (INV-04).
- * - **Projects & tasks**: `project.*`, `task.*`, and `task.comment.*` mutate in-memory
- *   copies of the `projects` / `tasks` / `taskComments` fixtures and emit the corresponding
- *   events (`project.updated`, `project.deleted`, `task.updated`, `task.deleted`,
- *   `task.comment.created`, `task.comment.deleted`).
+ * - **Tasks**: `task.*` mutate in-memory copies of the `tasks` fixture and emit the
+ *   corresponding events (`task.updated`, `task.deleted`).
  * - **Nodes** (`/ws/node`): `node.hello` -> `node.auth` binds the connection to a device from
  *   `devices` (default: the fixtures' vm, pc and phone): the one whose `info.hostname` matches
  *   the hello, else the first device with no node connected.
@@ -116,8 +114,6 @@ import type {
   MethodTable,
   ParamsIn,
   ParamsOf,
-  Project,
-  ProjectId,
   RegistryEntryView,
   RequestMethods,
   ResultIn,
@@ -134,8 +130,6 @@ import type {
   TakeoverInput,
   TakeoverViewport,
   Task,
-  TaskComment,
-  TaskCommentId,
   TaskId,
   ToolCallId,
   ToolCallParams,
@@ -146,6 +140,7 @@ import type {
   UserId,
 } from "../src/index.ts";
 import {
+  brainId,
   ClientToHub,
   DEFAULT_TOPIC_EXPIRY_DAYS,
   decodeFrame,
@@ -381,12 +376,8 @@ export interface FakeHubOptions {
    * the fixture routine's one run.
    */
   routineRuns?: Map<RoutineId, Run[]>;
-  /** Projects served by `project.list` / `project.get`. Default: `[fixtures.project]`. */
-  projects?: Project[];
-  /** Tasks served by `project.get` / `task.*`. Default: `[fixtures.taskRoot, fixtures.task]`. */
+  /** Tasks served by `task.*`. Default: `[fixtures.taskWorking, fixtures.task]`. */
   tasks?: Task[];
-  /** Task comments served by `task.get`. Default: `[fixtures.taskComment]`. */
-  taskComments?: TaskComment[];
   /**
    * SV-03: vault items the hub starts with, each with the values a real Hub would seal.
    * Copied, so a test that adds or deletes one never leaks into another test sharing the
@@ -804,11 +795,10 @@ export class FakeHub {
   /** Mutable, so `routine.update` is visible to the next `routine.list`. */
   private readonly routines: Map<RoutineId, Routine>;
   private readonly routineRuns: Map<RoutineId, Run[]>;
-  private readonly projects: Map<ProjectId, Project>;
   private readonly tasks: Map<TaskId, Task>;
-  private readonly taskComments: Map<TaskCommentId, TaskComment>;
   private readonly gitAccounts = new Map<GitAccountId, GitAccountView>();
   private readonly gitRepos: GitRepoSummary[];
+  private readonly brainSwarm = new Map<string, boolean>();
   /** SV-03: vault items and their values, by handle. Values stay out of events and logs. */
   private readonly vault = new Map<
     SecretHandle,
@@ -935,22 +925,10 @@ export class FakeHub {
         ? [...options.routineRuns].map(([id, runs]) => [id, [...runs]] as const)
         : [[fixtures.ids.routine, [fixtures.routineRun]]],
     );
-    this.projects = new Map(
-      (options.projects ?? [fixtures.project]).map((p) => [
-        p.id,
-        structuredClone(p),
-      ]),
-    );
     this.tasks = new Map(
-      (options.tasks ?? [fixtures.taskRoot, fixtures.task]).map((t) => [
+      (options.tasks ?? [fixtures.taskWorking, fixtures.task]).map((t) => [
         t.id,
         structuredClone(t),
-      ]),
-    );
-    this.taskComments = new Map(
-      (options.taskComments ?? [fixtures.taskComment]).map((c) => [
-        c.id,
-        structuredClone(c),
       ]),
     );
     for (const acc of options.gitAccounts ?? []) {
@@ -2154,133 +2132,36 @@ export class FakeHub {
         this.respond(conn, ClientToHub, msg.method, msg.id, { runs });
         return;
       }
-      case "project.list": {
-        const projects = [...this.projects.values()]
-          .filter(
-            (p) =>
-              msg.params.status === undefined || p.status === msg.params.status,
-          )
-          .sort((a, b) => b.updatedAt - a.updatedAt)
-          .map((p) => structuredClone(p));
-        this.respond(conn, ClientToHub, msg.method, msg.id, { projects });
-        return;
-      }
-      case "project.get": {
-        const project = this.projects.get(msg.params.projectId);
-        if (!project) throw new RpcError(ErrorCode.NotFound, "not found");
-        const tasks = [...this.tasks.values()]
-          .filter((t) => t.projectId === project.id)
-          .sort((a, b) => a.position - b.position || a.createdAt - b.createdAt)
-          .map((t) => structuredClone(t));
+      case "brain.swarm.set": {
+        const key = brainId(msg.params.brain);
+        if (key) this.brainSwarm.set(key, msg.params.allowSwarm);
         this.respond(conn, ClientToHub, msg.method, msg.id, {
-          project: structuredClone(project),
-          tasks,
-        });
-        return;
-      }
-      case "project.create": {
-        const at = this.now();
-        const project: Project = {
-          id: newId("project"),
-          userId: this.user.id,
-          name: msg.params.name,
-          ...(msg.params.description === undefined
-            ? {}
-            : { description: msg.params.description }),
-          status: "active",
-          createdBy: { kind: "user" },
-          createdAt: at,
-          updatedAt: at,
-        };
-        this.projects.set(project.id, project);
-        this.emit({
-          type: "project.updated",
-          data: { project: structuredClone(project) },
-        });
-        this.respond(conn, ClientToHub, msg.method, msg.id, {
-          project: structuredClone(project),
-        });
-        return;
-      }
-      case "project.update": {
-        const current = this.projects.get(msg.params.projectId);
-        if (!current) throw new RpcError(ErrorCode.NotFound, "not found");
-        const project: Project = {
-          ...current,
-          ...(msg.params.name === undefined ? {} : { name: msg.params.name }),
-          ...(msg.params.status === undefined
-            ? {}
-            : { status: msg.params.status }),
-          updatedAt: this.now(),
-        };
-        if (msg.params.description === null) {
-          delete project.description;
-        } else if (msg.params.description !== undefined) {
-          project.description = msg.params.description;
-        }
-        this.projects.set(project.id, project);
-        this.emit({
-          type: "project.updated",
-          data: { project: structuredClone(project) },
-        });
-        this.respond(conn, ClientToHub, msg.method, msg.id, {
-          project: structuredClone(project),
-        });
-        return;
-      }
-      case "project.delete": {
-        const current = this.projects.get(msg.params.projectId);
-        if (!current) throw new RpcError(ErrorCode.NotFound, "not found");
-        this.projects.delete(current.id);
-        for (const [taskId, t] of this.tasks) {
-          if (t.projectId === current.id) this.tasks.delete(taskId);
-        }
-        for (const [commentId, c] of this.taskComments) {
-          if (c.projectId === current.id) this.taskComments.delete(commentId);
-        }
-        this.emit({
-          type: "project.deleted",
-          data: { projectId: current.id, userId: this.user.id },
-        });
-        this.respond(conn, ClientToHub, msg.method, msg.id, {
-          ok: true,
-          projectId: current.id,
+          brain: msg.params.brain,
+          allowSwarm: msg.params.allowSwarm,
         });
         return;
       }
       case "task.list": {
-        const project = this.projects.get(msg.params.projectId);
-        if (!project) throw new RpcError(ErrorCode.NotFound, "not found");
         const tasks = [...this.tasks.values()]
           .filter((t) => {
-            if (t.projectId !== project.id) return false;
             if (
-              msg.params.status !== undefined &&
-              t.status !== msg.params.status
+              msg.params.state !== undefined &&
+              t.state !== msg.params.state
             ) {
               return false;
             }
             if (
-              msg.params.assigneeBotId !== undefined &&
-              t.assigneeBotId !== msg.params.assigneeBotId
-            ) {
-              return false;
-            }
-            if (
-              msg.params.parentTaskId === null &&
-              t.parentTaskId !== undefined
-            ) {
-              return false;
-            }
-            if (
-              typeof msg.params.parentTaskId === "string" &&
-              t.parentTaskId !== msg.params.parentTaskId
+              msg.params.botId !== undefined &&
+              t.botId !== msg.params.botId
             ) {
               return false;
             }
             return true;
           })
-          .sort((a, b) => a.position - b.position || a.createdAt - b.createdAt)
+          .sort((a, b) => {
+            if (a.state !== b.state) return a.state === "working" ? -1 : 1;
+            return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt;
+          })
           .map((t) => structuredClone(t));
         this.respond(conn, ClientToHub, msg.method, msg.id, { tasks });
         return;
@@ -2288,69 +2169,49 @@ export class FakeHub {
       case "task.get": {
         const task = this.tasks.get(msg.params.taskId);
         if (!task) throw new RpcError(ErrorCode.NotFound, "not found");
-        const comments = [...this.taskComments.values()]
-          .filter((c) => c.taskId === task.id)
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .map((c) => structuredClone(c));
-        const blockers = task.blockedBy
-          .map((id) => this.tasks.get(id))
-          .filter((t): t is Task => t !== undefined)
-          .map((t) => structuredClone(t));
-        const subtasks = [...this.tasks.values()]
-          .filter((t) => t.parentTaskId === task.id)
-          .sort((a, b) => a.position - b.position || a.createdAt - b.createdAt)
-          .map((t) => structuredClone(t));
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           task: structuredClone(task),
-          comments,
-          blockers,
-          subtasks,
         });
         return;
       }
       case "task.create": {
-        const project = this.projects.get(msg.params.projectId);
-        if (!project) throw new RpcError(ErrorCode.NotFound, "not found");
-        if (msg.params.parentTaskId !== undefined) {
-          const parent = this.tasks.get(msg.params.parentTaskId);
-          if (!parent || parent.projectId !== project.id) {
-            throw new RpcError(ErrorCode.InvalidParams, "invalid parentTaskId");
-          }
-        }
-        const blockedBy = [...new Set(msg.params.blockedBy ?? [])];
-        for (const blockerId of blockedBy) {
-          const blocker = this.tasks.get(blockerId);
-          if (!blocker || blocker.projectId !== project.id) {
-            throw new RpcError(ErrorCode.InvalidParams, "invalid blockedBy");
-          }
-        }
-        const siblingCount = [...this.tasks.values()].filter(
-          (t) =>
-            t.projectId === project.id &&
-            t.parentTaskId === msg.params.parentTaskId,
-        ).length;
+        const bot = this.bots.find((b) => b.id === msg.params.botId);
+        if (!bot) throw new RpcError(ErrorCode.NotFound, "bot not found");
         const at = this.now();
+        const conversationId = newId("conversation");
+        const title =
+          msg.params.title?.trim() ||
+          msg.params.prompt.split(/\r?\n/)[0]?.slice(0, 80) ||
+          "New task";
+        const conversation: Conversation = {
+          id: conversationId,
+          userId: this.user.id,
+          botId: bot.id,
+          title,
+          createdAt: at,
+          updatedAt: at,
+          kind: "topic",
+          expiryDays: null,
+        };
+        this.conversations.set(conversation.id, conversation);
+        this.emit({ type: "conversation.created", data: { conversation } });
+        const scheduled =
+          msg.params.scheduledAt !== undefined && msg.params.scheduledAt > at;
         const task: Task = {
           id: newId("task"),
-          projectId: project.id,
           userId: this.user.id,
-          ...(msg.params.parentTaskId === undefined
+          botId: bot.id,
+          conversationId,
+          ...(msg.params.sourceConversationId === undefined
             ? {}
-            : { parentTaskId: msg.params.parentTaskId }),
-          title: msg.params.title,
-          ...(msg.params.description === undefined
+            : { sourceConversationId: msg.params.sourceConversationId }),
+          title,
+          prompt: msg.params.prompt,
+          state: "working",
+          ...(msg.params.scheduledAt === undefined
             ? {}
-            : { description: msg.params.description }),
-          status: msg.params.status ?? "todo",
-          priority: msg.params.priority ?? "medium",
-          ...(msg.params.assigneeBotId === undefined
-            ? {}
-            : {
-                assigneeBotId: msg.params.assigneeBotId,
-                assignedBy: { kind: "user" as const },
-              }),
-          blockedBy,
-          position: msg.params.position ?? siblingCount,
+            : { scheduledAt: msg.params.scheduledAt }),
+          ...(scheduled ? {} : { lastRunStatus: "running" as const }),
           createdBy: { kind: "user" },
           createdAt: at,
           updatedAt: at,
@@ -2368,45 +2229,76 @@ export class FakeHub {
       case "task.update": {
         const current = this.tasks.get(msg.params.taskId);
         if (!current) throw new RpcError(ErrorCode.NotFound, "not found");
+        const at = this.now();
+        const nextState = msg.params.state ?? current.state;
         const task: Task = {
           ...current,
           ...(msg.params.title === undefined
             ? {}
             : { title: msg.params.title }),
-          ...(msg.params.status === undefined
-            ? {}
-            : { status: msg.params.status }),
-          ...(msg.params.priority === undefined
-            ? {}
-            : { priority: msg.params.priority }),
-          ...(msg.params.blockedBy === undefined
-            ? {}
-            : { blockedBy: [...new Set(msg.params.blockedBy)] }),
-          ...(msg.params.position === undefined
-            ? {}
-            : { position: msg.params.position }),
-          updatedAt: this.now(),
+          state: nextState,
+          updatedAt: at,
         };
-        if (msg.params.parentTaskId === null) {
-          delete task.parentTaskId;
-        } else if (msg.params.parentTaskId !== undefined) {
-          if (msg.params.parentTaskId === task.id) {
-            throw new RpcError(ErrorCode.InvalidParams, "self parent");
-          }
-          task.parentTaskId = msg.params.parentTaskId;
+        if (nextState === "settled") {
+          task.settledAt = current.settledAt ?? at;
+        } else {
+          delete task.settledAt;
         }
-        if (msg.params.description === null) {
-          delete task.description;
-        } else if (msg.params.description !== undefined) {
-          task.description = msg.params.description;
+        if (msg.params.scheduledAt === null) {
+          delete task.scheduledAt;
+        } else if (msg.params.scheduledAt !== undefined) {
+          task.scheduledAt = msg.params.scheduledAt;
         }
-        if (msg.params.assigneeBotId === null) {
-          delete task.assigneeBotId;
-          delete task.assignedBy;
-        } else if (msg.params.assigneeBotId !== undefined) {
-          task.assigneeBotId = msg.params.assigneeBotId;
-          task.assignedBy = { kind: "user" };
-        }
+        this.tasks.set(task.id, task);
+        this.emit({
+          type: "task.updated",
+          data: { task: structuredClone(task) },
+        });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          task: structuredClone(task),
+        });
+        return;
+      }
+      case "task.handoff": {
+        const current = this.tasks.get(msg.params.taskId);
+        if (!current) throw new RpcError(ErrorCode.NotFound, "not found");
+        const bot = this.bots.find((b) => b.id === msg.params.botId);
+        if (!bot) throw new RpcError(ErrorCode.NotFound, "bot not found");
+        const at = this.now();
+        const task: Task = {
+          ...current,
+          botId: bot.id,
+          handedOffFromBotId: current.botId,
+          state: "working",
+          lastRunStatus: "running",
+          updatedAt: at,
+        };
+        delete task.settledAt;
+        this.tasks.set(task.id, task);
+        this.emit({
+          type: "task.updated",
+          data: { task: structuredClone(task) },
+        });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          task: structuredClone(task),
+        });
+        return;
+      }
+      case "task.run": {
+        const current = this.tasks.get(msg.params.taskId);
+        if (!current) throw new RpcError(ErrorCode.NotFound, "not found");
+        const at = this.now();
+        const task: Task = {
+          ...current,
+          ...(msg.params.prompt === undefined
+            ? {}
+            : { prompt: msg.params.prompt }),
+          state: "working",
+          lastRunStatus: "running",
+          updatedAt: at,
+        };
+        delete task.settledAt;
+        delete task.scheduledAt;
         this.tasks.set(task.id, task);
         this.emit({
           type: "task.updated",
@@ -2420,96 +2312,22 @@ export class FakeHub {
       case "task.delete": {
         const current = this.tasks.get(msg.params.taskId);
         if (!current) throw new RpcError(ErrorCode.NotFound, "not found");
-        const toDelete = new Set<TaskId>([current.id]);
-        let added = true;
-        while (added) {
-          added = false;
-          for (const t of this.tasks.values()) {
-            if (
-              !toDelete.has(t.id) &&
-              t.parentTaskId !== undefined &&
-              toDelete.has(t.parentTaskId)
-            ) {
-              toDelete.add(t.id);
-              added = true;
-            }
-          }
-        }
-        for (const id of toDelete) {
-          this.tasks.delete(id);
-          for (const [commentId, c] of this.taskComments) {
-            if (c.taskId === id) this.taskComments.delete(commentId);
-          }
-          this.emit({
-            type: "task.deleted",
-            data: {
-              projectId: current.projectId,
-              taskId: id,
-              userId: this.user.id,
-            },
-          });
-        }
-        for (const t of this.tasks.values()) {
-          if (t.blockedBy.some((b) => toDelete.has(b))) {
-            const updated: Task = {
-              ...t,
-              blockedBy: t.blockedBy.filter((b) => !toDelete.has(b)),
-              updatedAt: this.now(),
-            };
-            this.tasks.set(updated.id, updated);
-            this.emit({
-              type: "task.updated",
-              data: { task: structuredClone(updated) },
-            });
-          }
-        }
-        this.respond(conn, ClientToHub, msg.method, msg.id, {
-          ok: true,
-          projectId: current.projectId,
-          taskId: current.id,
-        });
-        return;
-      }
-      case "task.comment.add": {
-        const task = this.tasks.get(msg.params.taskId);
-        if (!task) throw new RpcError(ErrorCode.NotFound, "not found");
-        const comment: TaskComment = {
-          id: newId("taskComment"),
-          projectId: task.projectId,
-          taskId: task.id,
-          userId: this.user.id,
-          author: { kind: "user" },
-          body: msg.params.body,
-          createdAt: this.now(),
-        };
-        this.taskComments.set(comment.id, comment);
+        this.tasks.delete(current.id);
+        this.conversations.delete(current.conversationId);
         this.emit({
-          type: "task.comment.created",
-          data: { comment: structuredClone(comment) },
+          type: "conversation.deleted",
+          data: { conversationId: current.conversationId },
         });
-        this.respond(conn, ClientToHub, msg.method, msg.id, {
-          comment: structuredClone(comment),
-        });
-        return;
-      }
-      case "task.comment.delete": {
-        const comment = this.taskComments.get(msg.params.commentId);
-        if (!comment) throw new RpcError(ErrorCode.NotFound, "not found");
-        this.taskComments.delete(comment.id);
         this.emit({
-          type: "task.comment.deleted",
+          type: "task.deleted",
           data: {
-            projectId: comment.projectId,
-            taskId: comment.taskId,
-            commentId: comment.id,
+            taskId: current.id,
             userId: this.user.id,
           },
         });
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           ok: true,
-          projectId: comment.projectId,
-          taskId: comment.taskId,
-          commentId: comment.id,
+          taskId: current.id,
         });
         return;
       }

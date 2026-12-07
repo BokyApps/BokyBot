@@ -1,12 +1,19 @@
 /**
- * End-to-end journey for rewritten agent-friendly project todo lists.
+ * End-to-end journey for Background Task Threads ("Tasks", mini T3 Code) and the
+ * per-brain "Allow swarm" toggle (`brain.swarm.set`).
  *
- * Exercises the full stack: real `assembleHub` + `startHub` + `HubClient` WebSocket
- * store hydration, owner's active bots collaborating via the 6 project Hub tools
- * (`project_list`, `project_manage`, `task_list`, `task_get`, `task_manage`,
- * `task_comment`), bot-to-bot task handoffs (`assignedBy: { kind: "bot", botId }`),
- * subtasks, prerequisite blockers (`blockedBy`), comments, owner UI/RPC edits, and
- * cascading deletes across Hub SQLite and the live client store.
+ * Exercises the full stack: real `assembleHub` + `startHub` + passkey login + `HubClient`
+ * WebSocket hydration:
+ * - Main-chat bot spawns a background task via `task_spawn` while immediately answering and
+ *   keeping the main conversation free for concurrent chatting.
+ * - Live WebSocket events hydrate `HubClient.store` (`task.updated`, task conversation
+ *   messages/runs, `selectWorkingTaskCount`).
+ * - User steers the running/idle background task directly inside its dedicated thread.
+ * - Handing the task off to another bot (`client.taskHandoff`) preserves thread history,
+ *   adds a handoff boundary message, updates `botId` / `handedOffFromBotId`, and starts
+ *   the new bot's run.
+ * - Toggling `brain.swarm.set` updates persisted per-brain swarm policy.
+ * - Settling (`task.update`) and deleting (`task.delete`) stay live-synced through `HubClient`.
  */
 import {
   afterEach,
@@ -21,10 +28,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   HubClient,
-  selectProjects,
-  selectProjectTasks,
-  selectTaskComments,
-  selectTaskSubtasks,
+  selectMessages,
+  selectTask,
+  selectTaskByConversation,
+  selectTasks,
+  selectWorkingTaskCount,
 } from "@bokybot/client";
 import {
   assembleHub,
@@ -35,7 +43,7 @@ import {
   startHub,
 } from "@bokybot/hub";
 import { enableAllFeatures, testConfig } from "@bokybot/hub/testing";
-import { newId, type ProjectId, type TaskId } from "@bokybot/protocol";
+import { newId } from "@bokybot/protocol";
 import { mockLlm } from "@bokybot/protocol/testing";
 import { SoftAuthenticator } from "../security/harness/webauthn.ts";
 
@@ -43,13 +51,11 @@ setDefaultTimeout(30_000);
 
 const PASSWORD = "correct horse battery staple";
 const { MockLlm } = mockLlm;
-const PROJECT_TOOL_NAMES = [
-  "project_list",
-  "project_manage",
+const TASK_TOOL_NAMES = [
+  "task_spawn",
   "task_list",
-  "task_get",
-  "task_manage",
-  "task_comment",
+  "task_handoff",
+  "task_settle",
 ] as const;
 
 let cleanups: (() => Promise<void> | void)[] = [];
@@ -82,199 +88,64 @@ async function eventually<T>(
 type PasskeyOptions = { ceremony: string; options: { challenge: string } };
 type WsInit = { headers: Record<string, string> };
 
-function extractId(text: string, prefix: string): string {
-  const match = text.match(new RegExp(`\\b(${prefix}_[a-z0-9]+)\\b`));
-  if (!match?.[1]) {
-    throw new Error(`Could not find ${prefix}_* ID in: ${text}`);
-  }
-  return match[1];
-}
-
-describe("Projects end-to-end flow", () => {
-  test("bots create, assign, block/subtask, and comment on tasks while HubClient stays live-synced and handles owner edits + cascading deletes", async () => {
-    const dir = tempDir("e2e-projects-");
+describe("Tasks end-to-end flow", () => {
+  test("bot spawns background task while main chat stays free, client steers, hands off, toggles brain swarm, settles, and deletes", async () => {
+    const dir = tempDir("e2e-tasks-");
     const config = testConfig({ dataDir: dir });
 
-    let capturedProjectId: string | undefined;
-    let capturedRootId: string | undefined;
-    let capturedBlockerId: string | undefined;
-    let capturedSubtaskId: string | undefined;
-
+    let spawnedTaskStarted = false;
     const llm = new MockLlm([
-      // Boss turn 1: create project
-      [
-        {
-          type: "tool_call",
-          name: "project_manage",
-          args: {
-            action: "create",
-            name: "Q4 API Launch",
-            description: "Ship endpoints and docs cleanly",
-          },
+      // Main chat turn 1: Boss calls task_spawn to offload slow work
+      {
+        when: (t) => t.includes("Configure this staging server"),
+        turn: mockLlm.reply({
+          toolCalls: [
+            {
+              name: "task_spawn",
+              args: {
+                title: "Configure staging server",
+                prompt:
+                  "TASK_INITIAL: Install Nginx, firewall rules, and TLS certs.",
+              },
+            },
+          ],
+        }),
+      },
+      // Main chat turn 1 after tool result OR any other main chat turn
+      {
+        when: (t) => t.includes("Keep chatting on main thread?"),
+        turn: mockLlm.reply({
+          text: "Yes, the main thread is completely free while the background task runs.",
+        }),
+      },
+      // Background task initial run
+      {
+        when: (t) => t.includes("TASK_INITIAL:"),
+        turn: () => {
+          spawnedTaskStarted = true;
+          return [
+            { type: "text", text: "Nginx installed and firewall configured." },
+          ];
         },
-      ],
-      // Boss turn 2: read created projectId and create root task + prerequisite blocker task
-      (req) => {
-        const lastTool = [...req.messages]
-          .reverse()
-          .find((m) => m.role === "tool");
-        if (lastTool?.role !== "tool") {
-          throw new Error("Missing project_manage tool result");
-        }
-        capturedProjectId = extractId(lastTool.content, "prj");
-        return [
-          {
-            type: "tool_call",
-            callId: "call_root",
-            name: "task_manage",
-            args: {
-              action: "create",
-              projectId: capturedProjectId,
-              title: "Ship authentication",
-              priority: "high",
-              status: "in_progress",
-            },
-          },
-          {
-            type: "tool_call",
-            callId: "call_blocker",
-            name: "task_manage",
-            args: {
-              action: "create",
-              projectId: capturedProjectId,
-              title: "Provision staging DB",
-              priority: "urgent",
-              assignee: "Boss",
-            },
-          },
-        ];
       },
-      // Boss turn 3: create subtask under root blocked by blocker and assign to Worker
-      (req) => {
-        const toolMsgs = req.messages.filter((m) => m.role === "tool");
-        const rootMsg = toolMsgs.find(
-          (m) => m.role === "tool" && m.callId === "call_root",
-        );
-        const blockerMsg = toolMsgs.find(
-          (m) => m.role === "tool" && m.callId === "call_blocker",
-        );
-        if (
-          rootMsg?.role !== "tool" ||
-          blockerMsg?.role !== "tool" ||
-          !capturedProjectId
-        ) {
-          throw new Error("Missing task_manage results");
-        }
-        capturedRootId = extractId(rootMsg.content, "tsk");
-        capturedBlockerId = extractId(blockerMsg.content, "tsk");
-        return [
-          {
-            type: "tool_call",
-            name: "task_manage",
-            args: {
-              action: "create",
-              projectId: capturedProjectId,
-              parentTaskId: capturedRootId,
-              title: "Implement token endpoint",
-              description: "Handle passkey + session issue",
-              priority: "high",
-              status: "blocked",
-              assignee: "Worker",
-              blockedBy: [capturedBlockerId],
-            },
-          },
-        ];
+      // User steering turn inside the background task thread
+      {
+        when: (t) => t.includes("Also enable HTTP/3 QUIC."),
+        turn: mockLlm.reply({
+          text: "Added HTTP/3 QUIC listener settings to the Nginx config.",
+        }),
       },
-      // Boss turn 4: add handoff comment on assigned subtask
-      (req) => {
-        const lastTool = [...req.messages]
-          .reverse()
-          .find((m) => m.role === "tool");
-        if (lastTool?.role !== "tool") {
-          throw new Error("Missing subtask result");
-        }
-        capturedSubtaskId = extractId(lastTool.content, "tsk");
-        return [
-          {
-            type: "tool_call",
-            name: "task_comment",
-            args: {
-              taskId: capturedSubtaskId,
-              body: "Assigned to Worker; blocked until staging DB is ready.",
-            },
-          },
-        ];
+      // Handoff run on Worker bot in the same task thread
+      {
+        when: (t) => t.includes("Verify TLS certificates and reload Nginx."),
+        turn: mockLlm.reply({
+          text: "TLS certificates verified and Nginx reloaded cleanly.",
+        }),
       },
-      // Boss turn 5: final reply
-      [
-        {
-          type: "text",
-          text: "Created project and delegated subtask to Worker.",
-        },
-      ],
-      // Worker turn 1: list tasks assigned to Worker
-      () => {
-        if (!capturedProjectId) throw new Error("Missing projectId");
-        return [
-          {
-            type: "tool_call",
-            name: "task_list",
-            args: { projectId: capturedProjectId, assignee: "Worker" },
-          },
-        ];
-      },
-      // Worker turn 2: inspect subtask details via task_get
-      () => {
-        if (!capturedSubtaskId) throw new Error("Missing subtaskId");
-        return [
-          {
-            type: "tool_call",
-            name: "task_get",
-            args: { taskId: capturedSubtaskId },
-          },
-        ];
-      },
-      // Worker turn 3: mark blocker done, mark subtask done, and post completion comment
-      () => {
-        if (!capturedBlockerId || !capturedSubtaskId) {
-          throw new Error("Missing task IDs for Worker update");
-        }
-        return [
-          {
-            type: "tool_call",
-            name: "task_manage",
-            args: {
-              action: "update",
-              taskId: capturedBlockerId,
-              status: "done",
-            },
-          },
-          {
-            type: "tool_call",
-            name: "task_manage",
-            args: {
-              action: "update",
-              taskId: capturedSubtaskId,
-              status: "done",
-            },
-          },
-          {
-            type: "tool_call",
-            name: "task_comment",
-            args: {
-              taskId: capturedSubtaskId,
-              body: "Staging DB provisioned and token endpoint completed.",
-            },
-          },
-        ];
-      },
-      // Worker turn 4: final reply
-      [
-        {
-          type: "text",
-          text: "Completed the blocker and token endpoint subtask.",
-        },
-      ],
+      // Fallback for Boss post-tool reply in main chat
+      mockLlm.reply({
+        text: "Spawned background task 'Configure staging server'; we can keep chatting here.",
+      }),
     ]);
 
     const model: ResolvedModel = { llm, model: "scripted" };
@@ -289,14 +160,24 @@ describe("Projects end-to-end flow", () => {
     const boss = ensureDefaultBot(assembled.storage, ownerId);
     if (!boss) throw new Error("Expected default boss bot");
     assembled.storage.bots.update(ownerId, boss.id, {
-      tools: [...boss.tools, ...PROJECT_TOOL_NAMES],
+      tools: [...boss.tools, ...TASK_TOOL_NAMES],
+    });
+
+    const provider = assembled.storage.providers.create(ownerId, {
+      id: newId("provider"),
+      scope: "user",
+      name: "Primary API",
+      kind: "openai-compatible",
+      auth: "api_key",
+      enabled: true,
+      createdAt: Date.now(),
     });
     const worker = assembled.storage.bots.create(ownerId, {
       id: newId("bot"),
       name: "Worker",
       avatar: "preset:coder",
       instructions: "",
-      tools: [...PROJECT_TOOL_NAMES],
+      tools: [...TASK_TOOL_NAMES],
       skills: [],
       allowedDevices: "all",
       visibility: "personal",
@@ -304,7 +185,8 @@ describe("Projects end-to-end flow", () => {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       sandbox: { mode: "sandboxed" },
-      brain: { kind: "api" },
+      model: { providerId: provider.id, model: "scripted" },
+      brain: { kind: "api", providerId: provider.id, model: "scripted" },
     });
 
     const server = await startHub(config, {
@@ -380,107 +262,129 @@ describe("Projects end-to-end flow", () => {
     cleanups.push(() => client.close());
     await client.connect();
 
-    // Turn 1: Boss creates project, root task, blocker task, Worker subtask + handoff comment
-    await (
-      await assembled.agent.send(ownerId, {
-        botId: boss.id,
-        text: "Set up Q4 API Launch project and assign token work to Worker.",
-      })
-    ).done;
-
-    const projectId = capturedProjectId as ProjectId;
-    const rootId = capturedRootId as TaskId;
-    const blockerId = capturedBlockerId as TaskId;
-    const subtaskId = capturedSubtaskId as TaskId;
-
-    // Live WebSocket events hydrate HubClient store without manual refetch
-    await eventually(() =>
-      selectTaskComments(client.store.getState(), subtaskId).length === 1
-        ? true
-        : undefined,
-    );
-    expect(selectProjects(client.store.getState()).map((p) => p.name)).toEqual([
-      "Q4 API Launch",
-    ]);
-    const liveSubtasks = selectTaskSubtasks(client.store.getState(), rootId);
-    expect(liveSubtasks).toHaveLength(1);
-    expect(liveSubtasks[0]).toMatchObject({
-      id: subtaskId,
-      assigneeBotId: worker.id,
-      assignedBy: { kind: "bot", botId: boss.id },
-      blockedBy: [blockerId],
-      status: "blocked",
+    // 1. Main chat Boss spawns a background task cleanly
+    const mainChat = await client.chatSend({
+      botId: boss.id,
+      text: "Configure this staging server",
     });
 
-    // Turn 2: Worker inspects its assigned task via task_list + task_get and completes both tasks
-    await (
-      await assembled.agent.send(ownerId, {
-        botId: worker.id,
-        text: "Check your assigned tasks in Q4 API Launch and finish them.",
-      })
-    ).done;
+    const spawned = await eventually(() => {
+      const list = selectTasks(client.store.getState());
+      const first = list[0];
+      return first && first.lastRunStatus === "succeeded" ? first : undefined;
+    });
+    expect(spawnedTaskStarted).toBe(true);
+    expect(spawned.title).toBe("Configure staging server");
+    expect(spawned.botId).toBe(boss.id);
+    expect(spawned.state).toBe("working");
+    expect(spawned.createdBy).toEqual({ kind: "bot", botId: boss.id });
+    expect(spawned.sourceConversationId).toBe(mainChat.conversationId);
+    expect(
+      selectTaskByConversation(client.store.getState(), spawned.conversationId)
+        ?.id,
+    ).toBe(spawned.id);
+    expect(selectWorkingTaskCount(client.store.getState())).toBe(1);
 
+    // Task thread has the bot's reply hydrated over the WebSocket stream
     await eventually(() =>
-      selectTaskComments(client.store.getState(), subtaskId).length === 2
+      selectMessages(client.store.getState(), spawned.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("Nginx installed and firewall configured."),
+      )
         ? true
         : undefined,
     );
-    const hydratedAfterWorker = selectProjectTasks(
+
+    // 2. Main chat remains responsive for concurrent chatting
+    await client.chatSend({
+      conversationId: mainChat.conversationId,
+      text: "Keep chatting on main thread?",
+    });
+    await eventually(() =>
+      selectMessages(client.store.getState(), mainChat.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("main thread is completely free"),
+      )
+        ? true
+        : undefined,
+    );
+
+    // 3. User steers inside the background task's dedicated thread
+    await client.chatSend({
+      conversationId: spawned.conversationId,
+      text: "Also enable HTTP/3 QUIC.",
+    });
+    await eventually(() =>
+      selectMessages(client.store.getState(), spawned.conversationId).some(
+        (m) =>
+          m.role === "assistant" && m.text.includes("HTTP/3 QUIC listener"),
+      )
+        ? true
+        : undefined,
+    );
+
+    // 4. Hand off the task to Worker via client.taskHandoff
+    const handed = await client.taskHandoff({
+      taskId: spawned.id,
+      botId: worker.id,
+      note: "Verify TLS certificates and reload Nginx.",
+    });
+    expect(handed.task.botId).toBe(worker.id);
+    expect(handed.task.handedOffFromBotId).toBe(boss.id);
+    expect(handed.task.state).toBe("working");
+
+    await eventually(() =>
+      selectMessages(client.store.getState(), spawned.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("TLS certificates verified and Nginx reloaded"),
+      )
+        ? true
+        : undefined,
+    );
+    const threadMsgs = selectMessages(
       client.store.getState(),
-      projectId,
+      spawned.conversationId,
     );
-    expect(hydratedAfterWorker.find((t) => t.id === blockerId)?.status).toBe(
-      "done",
-    );
-    expect(hydratedAfterWorker.find((t) => t.id === subtaskId)?.status).toBe(
-      "done",
-    );
+    expect(threadMsgs.some((m) => m.boundary?.kind === "brain")).toBe(true);
 
-    // Owner reads and adjusts tasks/projects via HubClient RPCs
-    const loaded = await client.projectGet(projectId);
-    expect(loaded.tasks).toHaveLength(3);
+    // 5. Toggle per-brain "Allow swarm" on and off via client.brainSwarmSet
+    const apiBrain = { kind: "api" as const, providerId: provider.id };
+    const enabledRes = await client.brainSwarmSet(apiBrain, true);
+    expect(enabledRes).toEqual({ brain: apiBrain, allowSwarm: true });
+    expect(
+      assembled.storage.runtimeSettings.allowSwarm(`api:${provider.id}`),
+    ).toBe(true);
 
-    const updatedProject = await client.projectUpdate({
-      projectId,
-      name: "Q4 API Launch (Verified)",
-      status: "archived",
+    const disabledRes = await client.brainSwarmSet(apiBrain, false);
+    expect(disabledRes).toEqual({ brain: apiBrain, allowSwarm: false });
+    expect(
+      assembled.storage.runtimeSettings.allowSwarm(`api:${provider.id}`),
+    ).toBe(false);
+
+    // 6. Fetch via taskGet & taskList, settle via taskUpdate, then delete via taskDelete
+    const fetched = await client.taskGet(spawned.id);
+    expect(fetched.task.id).toBe(spawned.id);
+    const listed = await client.taskList();
+    expect(listed.tasks.map((t) => t.id)).toEqual([spawned.id]);
+
+    const settled = await client.taskUpdate({
+      taskId: spawned.id,
+      state: "settled",
     });
-    expect(updatedProject.project.status).toBe("archived");
+    expect(settled.task.state).toBe("settled");
+    expect(settled.task.settledAt).toBeDefined();
+    expect(selectWorkingTaskCount(client.store.getState())).toBe(0);
 
-    const ownerComment = await client.taskCommentAdd({
-      taskId: rootId,
-      body: "Owner verified launch checklist.",
-    });
-    expect(ownerComment.comment.author).toEqual({ kind: "user" });
-
-    // Create a dependent task blocked by rootId so deleting rootId verifies blocker stripping + subtree cascade
-    const followUp = await client.taskCreate({
-      projectId,
-      title: "Announce release",
-      blockedBy: [rootId],
-    });
-    const delTask = await client.taskDelete(rootId);
-    expect(delTask).toEqual({
-      ok: true,
-      projectId,
-      taskId: rootId,
-    });
-
-    await eventually(() => {
-      const tasks = selectProjectTasks(client.store.getState(), projectId);
-      const dependent = tasks.find((t) => t.id === followUp.task.id);
-      return tasks.length === 2 && dependent?.blockedBy.length === 0
-        ? true
-        : undefined;
-    });
-    expect(selectTaskComments(client.store.getState(), rootId)).toEqual([]);
-    expect(selectTaskComments(client.store.getState(), subtaskId)).toEqual([]);
-
-    // Delete entire project -> cascades cleanup in client store & Hub DB
-    await client.projectDelete(projectId);
+    const del = await client.taskDelete(spawned.id);
+    expect(del).toEqual({ ok: true, taskId: spawned.id });
     await eventually(() =>
-      selectProjects(client.store.getState()).length === 0 ? true : undefined,
+      selectTask(client.store.getState(), spawned.id) === undefined
+        ? true
+        : undefined,
     );
-    expect(selectProjectTasks(client.store.getState(), projectId)).toEqual([]);
+    expect(selectTasks(client.store.getState())).toEqual([]);
   });
 });

@@ -178,6 +178,9 @@ export function runtimeAccountHandler(options: {
               // OB-88: never swap or clear `approval_brain` when an account is removed;
               // leaving the stale selection makes judging fail closed to a person.
               storage.runtimeAccounts.remove(runtimeId, accountId);
+              storage.runtimeSettings.deleteBrainSettings(
+                `harness:${runtimeId}:${accountId}`,
+              );
             })();
             // OB-58: a removed account is gone from the next scan too.
             options.invalidate?.();

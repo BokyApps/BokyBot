@@ -31,6 +31,7 @@ import type {
   RunId,
   UserId,
 } from "@bokybot/protocol";
+import { resolveBrainSwarm } from "../projects/service.ts";
 import { DEFAULT_MAX_IMAGES } from "../providers/images.ts";
 import type { LlmMessage } from "../providers/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
@@ -45,6 +46,7 @@ import { DEFAULT_MAX_HANDOFFS } from "./handoff.ts";
 import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
+import { buildSystemPrompt } from "./prompt.ts";
 import { routineDescended } from "./provenance.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
@@ -70,12 +72,15 @@ import {
   type AgentLoopOptions,
   DEFAULT_HISTORY_MESSAGES,
   DEFAULT_MAX_ACTIVE_PER_USER,
+  DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
   DEFAULT_MAX_CALLS_PER_TURN,
   DEFAULT_MAX_STEPS,
   DEFAULT_REASONING_FLUSH_MS,
   type Delegation,
   type HandoffContext,
   type LoopLimits,
+  type TaskExecutionContext,
+  type TaskRunContext,
 } from "./runs/types.ts";
 import {
   DEFAULT_SUBAGENT_STEPS,
@@ -97,6 +102,7 @@ export {
   type CallToAuthorize,
   DEFAULT_HISTORY_MESSAGES,
   DEFAULT_MAX_ACTIVE_PER_USER,
+  DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
   DEFAULT_MAX_CALLS_PER_TURN,
   DEFAULT_MAX_STEPS,
   DEFAULT_REASONING_FLUSH_MS,
@@ -106,6 +112,8 @@ export {
   type ResolvedModel,
   type RunOrigin,
   type SendParams,
+  type TaskExecutionContext,
+  type TaskRunContext,
 } from "./runs/types.ts";
 
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
@@ -128,6 +136,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     historyLimit: options.historyMessages ?? DEFAULT_HISTORY_MESSAGES,
     toolOutputChars: options.toolOutputChars ?? DEFAULT_TOOL_OUTPUT_CHARS,
     maxActivePerUser: options.maxActivePerUser ?? DEFAULT_MAX_ACTIVE_PER_USER,
+    maxActiveTasksPerUser:
+      options.maxActiveTasksPerUser ?? DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
     sessionBudget: options.sessionTokenBudget ?? 0,
   };
 
@@ -192,6 +202,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     handoffDepth: number,
     fromHandoff?: HandoffContext,
     automated = false,
+    fromTask?: TaskRunContext,
   ): Promise<Run> {
     const signal = controller.signal;
     // OB-99: read by `executeTurnLoop` for this run's `personTyped`; gone when it ends.
@@ -226,6 +237,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         undefined,
         handoffDepth,
         fromHandoff,
+        fromTask,
       );
     } finally {
       if (deadline !== undefined) clearTimeout(deadline);
@@ -246,6 +258,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     orderedBy,
     isClosing: () => closing,
     maxActivePerUser: limits.maxActivePerUser,
+    maxActiveTasksPerUser: limits.maxActiveTasksPerUser,
     now,
     finish,
     executeChatRun,
@@ -260,6 +273,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     delegation?: Delegation,
     handoffDepth = 0,
     fromHandoff?: HandoffContext,
+    fromTask?: TaskRunContext,
   ): Promise<Run> {
     const { id: runId, conversationId } = run;
     /** Where a find in this run came from (H-64): the run's user owns it unless a device's owner does. */
@@ -281,8 +295,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // Only the run a person started can ask them; its delegations and handoffs ask the
     // same person (SEC-33). A handoff carries the root's `unattended` (review 90 #6).
     const unattended =
-      run.trigger === "order"
-        ? // DF-15: the target answers in the user's own chat, so an ask still reaches them.
+      run.trigger === "order" || run.trigger === "task"
+        ? // DF-15 / Tasks: the target answers in the user's own chat or task thread, so asks reach them.
           false
         : (delegation?.unattended ??
           fromHandoff?.unattended ??
@@ -291,7 +305,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // RA-24 review, RA-25: an `order` run is attended, but it still came from wherever its
     // parent did; the auto-granted device tools must not reach a routine's child by that
     // route, and neither may a screen-control grant (provenance.ts).
-    const fromRoutine = routineDescended(storage.runs, userId, run);
+    const fromRoutine =
+      run.trigger === "task"
+        ? run.parentRunId !== undefined &&
+          routineDescended(storage.runs, userId, run)
+        : routineDescended(storage.runs, userId, run);
     // OB-99: only a turn a person typed here counts; anything another bot, a schedule, mail,
     // or a program started does not. From the run's own record, never the wire.
     const personTyped =
@@ -330,6 +348,43 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       },
     });
 
+    const convTask = !delegation
+      ? (options.taskForConversation?.(userId, conversationId) ?? undefined)
+      : undefined;
+    const taskInfo = delegation
+      ? undefined
+      : fromTask
+        ? { taskId: fromTask.taskId }
+        : convTask
+          ? { taskId: convTask.id }
+          : undefined;
+    const taskContext: TaskExecutionContext | undefined = taskInfo
+      ? {
+          taskId: taskInfo.taskId,
+          allowSwarm: resolveBrainSwarm(storage, bot),
+        }
+      : undefined;
+    const effectiveLimits: LoopLimits =
+      taskContext === undefined
+        ? limits
+        : taskContext.allowSwarm
+          ? {
+              ...limits,
+              maxSubagentsPerTurn: Math.max(limits.maxSubagentsPerTurn, 6),
+              maxSubagentsPerRun: Math.max(limits.maxSubagentsPerRun, 16),
+              subagentTurnsPerRun: Math.max(limits.subagentTurnsPerRun, 48),
+            }
+          : {
+              ...limits,
+              maxSubagentsPerTurn: 1,
+              maxSubagentsPerRun: 1,
+              subagentTurnsPerRun: limits.subagentSteps,
+            };
+
+    if (fromTask?.tainted && fromTask.taintSources?.length) {
+      state.markTainted(fromTask.taintSources);
+    }
+
     // A handoff can only narrow the devices the run that handed over could reach (INV-16).
     const allowedDevices = fromHandoff
       ? intersectDevices(fromHandoff.allowedDevices, bot.allowedDevices)
@@ -362,6 +417,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       handoffDepth,
       maxHandoffs: limits.maxHandoffs,
       runtimeBrain,
+      taskContext,
     });
 
     // A delegated bot sees its task, never the conversation it was delegated from.
@@ -512,9 +568,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     });
 
     const { tooMany, tooManySubagents } = createTooManyHelpers({
-      maxCallsPerTurn: limits.maxCallsPerTurn,
-      maxSubagentsPerTurn: limits.maxSubagentsPerTurn,
-      maxSubagentsPerRun: limits.maxSubagentsPerRun,
+      maxCallsPerTurn: effectiveLimits.maxCallsPerTurn,
+      maxSubagentsPerTurn: effectiveLimits.maxSubagentsPerTurn,
+      maxSubagentsPerRun: effectiveLimits.maxSubagentsPerRun,
       note,
       pipeline,
     });
@@ -597,6 +653,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             unattended,
             state,
             ...(delegation ? { delegation } : {}),
+            ...(taskContext ? { taskContext } : {}),
             specs: prepared.enabled,
             devices: prepared.handles,
             allowedDevices,
@@ -612,8 +669,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               enabled: prepared.enabled,
               state,
               pipeline,
-              maxSubagentsPerTurn: limits.maxSubagentsPerTurn,
-              maxSubagentsPerRun: limits.maxSubagentsPerRun,
+              maxSubagentsPerTurn: effectiveLimits.maxSubagentsPerTurn,
+              maxSubagentsPerRun: effectiveLimits.maxSubagentsPerRun,
+              taskContext,
               hasQueuedHandoff: () => handoffs.hasQueued(runId),
               executeGroupHandoff,
               tooManySubagents,
@@ -624,8 +682,18 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
 
       return await executeApiConversation({
-        options,
-        limits,
+        options:
+          taskContext === undefined
+            ? options
+            : {
+                ...options,
+                systemPrompt: (ctx) =>
+                  (options.systemPrompt ?? buildSystemPrompt)({
+                    ...ctx,
+                    taskContext,
+                  }),
+              },
+        limits: effectiveLimits,
         specialists,
         sanitizers,
         userId,

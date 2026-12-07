@@ -601,6 +601,24 @@ const samples: Record<
         },
       },
     },
+    "brain.swarm.set": {
+      params: {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+        },
+        allowSwarm: true,
+      },
+      result: {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "default",
+        },
+        allowSwarm: true,
+      },
+    },
     "runtime.install": { params: { runtimeId: "codex" }, result: { ok: true } },
     "runtime.cancel": { params: { runtimeId: "codex" }, result: { ok: true } },
     "runtime.enable": {
@@ -2189,100 +2207,56 @@ const samples: Record<
       params: { endpoint: "https://push.example/sub/abc" },
       result: { removed: true },
     },
-    // Projects (agent-friendly todo lists).
-    "project.list": {
-      params: { status: "active" as const },
-      result: { projects: [f.project] },
-    },
-    "project.get": {
-      params: { projectId: f.ids.project },
-      result: { project: f.project, tasks: [f.taskRoot, f.task] },
-    },
-    "project.create": {
-      params: {
-        name: f.project.name,
-        description: f.project.description,
-      },
-      result: { project: f.project },
-    },
-    "project.update": {
-      params: {
-        projectId: f.ids.project,
-        name: "Renamed project",
-        description: null,
-        status: "archived" as const,
-      },
-      result: { project: { ...f.project, status: "archived" as const } },
-    },
-    "project.delete": {
-      params: { projectId: f.ids.project },
-      result: { ok: true as const, projectId: f.ids.project },
-    },
+    // Background tasks (mini T3 Code).
     "task.list": {
       params: {
-        projectId: f.ids.project,
-        status: "in_progress" as const,
-        assigneeBotId: f.ids.boss,
-        parentTaskId: null,
+        state: "working" as const,
+        botId: f.ids.boss,
       },
-      result: { tasks: [f.task] },
+      result: { tasks: [f.taskWorking] },
     },
     "task.get": {
       params: { taskId: f.ids.task2 },
-      result: {
-        task: f.task,
-        comments: [f.taskComment],
-        blockers: [f.taskRoot],
-        subtasks: [],
-      },
+      result: { task: f.task },
     },
     "task.create": {
       params: {
-        projectId: f.ids.project,
-        parentTaskId: f.ids.task1,
-        title: "Write API tests",
-        description: "Verify create, list, complete, and delete.",
-        status: "todo" as const,
-        priority: "high" as const,
-        assigneeBotId: f.ids.boss,
-        blockedBy: [f.ids.task1],
-        position: 1,
+        title: "Configure Caddy",
+        prompt: "Check Caddyfile and configure TLS headers.",
+        botId: f.ids.boss,
+        sourceConversationId: f.ids.conversation,
       },
-      result: { task: f.task },
+      result: { task: f.taskWorking },
     },
     "task.update": {
       params: {
         taskId: f.ids.task2,
-        parentTaskId: null,
         title: "Updated title",
-        description: null,
-        status: "done" as const,
-        priority: "urgent" as const,
-        assigneeBotId: null,
-        blockedBy: [],
-        position: 0,
+        state: "settled" as const,
+        scheduledAt: null,
       },
       result: { task: f.task },
+    },
+    "task.handoff": {
+      params: {
+        taskId: f.ids.task2,
+        botId: f.ids.boss,
+        note: "Please verify the configuration.",
+      },
+      result: { task: f.taskWorking },
+    },
+    "task.run": {
+      params: {
+        taskId: f.ids.task2,
+        prompt: "Re-run the verification check.",
+      },
+      result: { task: f.taskWorking },
     },
     "task.delete": {
       params: { taskId: f.ids.task2 },
       result: {
         ok: true as const,
-        projectId: f.ids.project,
         taskId: f.ids.task2,
-      },
-    },
-    "task.comment.add": {
-      params: { taskId: f.ids.task2, body: f.taskComment.body },
-      result: { comment: f.taskComment },
-    },
-    "task.comment.delete": {
-      params: { commentId: f.ids.taskComment },
-      result: {
-        ok: true as const,
-        projectId: f.ids.project,
-        taskId: f.ids.task2,
-        commentId: f.ids.taskComment,
       },
     },
     "hub.status": {

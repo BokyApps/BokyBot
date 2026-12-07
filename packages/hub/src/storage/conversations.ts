@@ -243,6 +243,57 @@ export function conversationsRepo(
       return ordered;
     },
 
+    /**
+     * Reassigns a task conversation's lead bot (`bot_id`) to `newBotId`, validating that the
+     * target bot is active and visible to `userId`, and placing `newBotId` first in
+     * `conversation_participant_bots`.
+     */
+    reassignLead(
+      userId: UserId,
+      conversationId: ConversationId,
+      newBotId: BotId,
+    ): Conversation | null {
+      return atomically(db, () => {
+        const conversation = get(userId, conversationId);
+        if (!conversation) return null;
+        const visibleBot = db
+          .query<{ id: string }, [string, string, number]>(
+            `SELECT id FROM bots
+             WHERE id = ?1 AND archived_at IS NULL
+               AND (user_id = ?2 OR (?3 = 1 AND visibility = 'shared'
+                 AND EXISTS (SELECT 1 FROM json_each(shared_with) WHERE value = ?2)
+                 AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)))`,
+          )
+          .get(newBotId, userId, sharing() ? 1 : 0);
+        if (!visibleBot) return null;
+        const ts = now();
+        db.query(
+          "UPDATE conversations SET bot_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        ).run(newBotId, ts, conversationId, userId);
+        const existing = participantsOf(userId, conversationId);
+        const ordered: BotId[] = [newBotId];
+        for (const id of existing) {
+          if (!ordered.includes(id)) ordered.push(id);
+        }
+        db.query(
+          `UPDATE conversation_participant_bots SET removed_at = ?
+           WHERE user_id = ? AND conversation_id = ? AND removed_at IS NULL`,
+        ).run(ts, userId, conversationId);
+        const insert = db.query(
+          `INSERT INTO conversation_participant_bots
+             (user_id, conversation_id, bot_id, position, added_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (conversation_id, bot_id) DO UPDATE SET
+             position = excluded.position, added_at = excluded.added_at,
+             removed_at = NULL`,
+        );
+        ordered.forEach((id, position) => {
+          insert.run(userId, conversationId, id, position, ts);
+        });
+        return get(userId, conversationId);
+      });
+    },
+
     /** The user's conversations, most recently updated first. */
     list(
       userId: UserId,

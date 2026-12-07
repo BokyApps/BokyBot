@@ -4,12 +4,12 @@ import type {
   EventOf,
   MethodTable,
   ParamsIn,
-  Project,
   RequestMethods,
   Routine,
   RpcErrorBody,
   RpcId,
   Run,
+  Task,
   ToolCallParams,
   TraceStep,
 } from "../src/index.ts";
@@ -1293,47 +1293,47 @@ describe("scripted run", () => {
 
 // ── Routines (P-10, H-30) ───────────────────────────────────────────────────────
 
-describe("projects and tasks", () => {
-  test("creates an active project and emits project.updated", async () => {
+describe("tasks", () => {
+  test("creates a background task and emits conversation.created and task.updated", async () => {
     const hub = await startHub();
     const peer = await connectClient(hub);
-    const reply = await peer.request("project.create", {
-      name: "Todoist clone",
-      description: "Track subtasks and blockers.",
+    const reply = await peer.request("task.create", {
+      title: "Configure Caddy",
+      prompt: "Check Caddyfile and reload service.",
+      botId: fixtures.ids.boss,
     });
     expect(reply.ok).toBe(true);
-    if (!reply.ok) throw new Error("project.create failed");
-    const { project } = reply.result as { project: Project };
-    expect(project.name).toBe("Todoist clone");
-    expect(project.description).toBe("Track subtasks and blockers.");
-    expect(project.status).toBe("active");
-    expect(hub.log.some((e) => e.type === "project.updated")).toBe(true);
+    if (!reply.ok) throw new Error("task.create failed");
+    const { task } = reply.result as { task: Task };
+    expect(task.title).toBe("Configure Caddy");
+    expect(task.state).toBe("working");
+    expect(task.botId).toBe(fixtures.ids.boss);
+    expect(hub.log.some((e) => e.type === "conversation.created")).toBe(true);
+    expect(hub.log.some((e) => e.type === "task.updated")).toBe(true);
   });
 
-  test("creates subtasks with blockers, comments, and emits events", async () => {
+  test("hands off, settles, and deletes a task", async () => {
     const hub = await startHub();
     const peer = await connectClient(hub);
     const created = await peer.request("task.create", {
-      projectId: fixtures.ids.project,
-      parentTaskId: fixtures.ids.task1,
-      title: "Verify blockers",
-      assigneeBotId: fixtures.ids.boss,
-      blockedBy: [fixtures.ids.task1],
+      prompt: "Audit nightly backups",
+      botId: fixtures.ids.boss,
     });
     expect(created.ok).toBe(true);
     if (!created.ok) throw new Error("task.create failed");
-    const { task } = created.result as {
-      task: { id: string; parentTaskId?: string };
-    };
-    expect(task.parentTaskId).toBe(fixtures.ids.task1);
+    const { task } = created.result as { task: Task };
 
-    const commented = await peer.request("task.comment.add", {
-      taskId: task.id as typeof fixtures.ids.task1,
-      body: "Ready once auth middleware lands.",
+    const settled = await peer.request("task.update", {
+      taskId: task.id,
+      state: "settled",
     });
-    expect(commented.ok).toBe(true);
-    expect(hub.log.some((e) => e.type === "task.updated")).toBe(true);
-    expect(hub.log.some((e) => e.type === "task.comment.created")).toBe(true);
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) throw new Error("task.update failed");
+    expect((settled.result as { task: Task }).task.state).toBe("settled");
+
+    const deleted = await peer.request("task.delete", { taskId: task.id });
+    expect(deleted.ok).toBe(true);
+    expect(hub.log.some((e) => e.type === "task.deleted")).toBe(true);
   });
 });
 

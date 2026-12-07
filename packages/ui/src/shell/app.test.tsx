@@ -51,7 +51,7 @@ function clientWith(
     subscribeConnection: () => () => {},
     connect: () => Promise.resolve(),
     close: () => Promise.resolve(),
-    projectList: () => Promise.resolve({ projects: [] }),
+    taskList: () => Promise.resolve({ tasks: [] }),
   } as unknown as HubClient;
 }
 
@@ -317,29 +317,26 @@ describe("the app shell", () => {
   });
 });
 
-describe("the projects tab", () => {
-  test("an owner gets the Projects tab and the board's empty state", () => {
+describe("the tasks tab", () => {
+  test("an owner gets the Tasks tab and the board's empty state", () => {
     const html = renderToStaticMarkup(
-      <App client={clientWith([f.vm])} initialTab="projects" />,
+      <App client={clientWith([f.vm])} initialTab="tasks" />,
     );
-    expect(html).toContain("Projects");
-    expect(html).toContain("No projects yet.");
+    expect(html).toContain("Tasks");
+    expect(html).toContain("No tasks yet.");
     expect(html).toContain('aria-current="page"');
   });
 
-  test("a member gets no Projects entry, and a hand-typed #projects stays owner-only", () => {
+  test("a member gets no Tasks entry, and a hand-typed #tasks stays owner-only", () => {
     const html = renderToStaticMarkup(
-      <App
-        client={clientWith([f.vm], "live", f.member)}
-        initialTab="projects"
-      />,
+      <App client={clientWith([f.vm], "live", f.member)} initialTab="tasks" />,
     );
-    // No Projects tab was drawn, even though the fragment asked for that screen, so no tab is
+    // No Tasks tab was drawn, even though the fragment asked for that screen, so no tab is
     // marked current.
     expect(html).not.toContain('aria-current="page"');
     // And reaching it anyway shows the owner-only notice, never a list.
-    expect(html).toContain("Projects are available to the Hub owner.");
-    expect(html).not.toContain("No projects yet.");
+    expect(html).toContain("Tasks are available to the Hub owner.");
+    expect(html).not.toContain("No tasks yet.");
   });
 });
 

@@ -65,6 +65,8 @@ export interface HarnessScanOptions {
     accountId: string,
     email: string | null,
   ): void;
+  /** Whether background tasks on this account brain may spawn a swarm. */
+  allowSwarm?(id: ManagedRuntimeId, accountId: string): boolean;
   dataDir: string;
   /** The Hub's environment: `PATH` and `HOME` for the lookup, the allow-list for the child. */
   env: Readonly<Record<string, string | undefined>>;
@@ -548,6 +550,7 @@ export function harnessScanner(options: HarnessScanOptions) {
               ready: !reason,
               ...(status.pooled ? { pooled: true } : {}),
               ...(reason ? { reason } : {}),
+              ...(options.allowSwarm?.(id, a.id) ? { allowSwarm: true } : {}),
             };
           }),
         );

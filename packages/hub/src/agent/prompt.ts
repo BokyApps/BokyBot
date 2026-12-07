@@ -16,6 +16,7 @@ import type { Storage } from "../storage/index.ts";
 import { DELEGATE_TOOL } from "./delegate.ts";
 import { LIST_BOTS_TOOL, type RosterEntry } from "./list-bots.ts";
 import { ORDER_TOOL } from "./order.ts";
+import type { TaskExecutionContext } from "./runs/types.ts";
 import { cleanUntrusted, contentFence, fenceUntrusted } from "./untrusted.ts";
 
 /** D-09: only display metadata, never provider URLs, vault refs or credentials (INV-07). */
@@ -170,33 +171,47 @@ function knowledgeSection(tools: KnowledgeTools): string {
   return lines.join("\n");
 }
 
-function projectsSection(tools: KnowledgeTools): string {
+function tasksSection(
+  tools: KnowledgeTools,
+  taskContext?: TaskExecutionContext,
+): string {
   const { has, name } = tools;
   const hasAny =
-    has("project_list") ||
-    has("project_manage") ||
+    has("task_spawn") ||
     has("task_list") ||
-    has("task_get") ||
-    has("task_manage") ||
-    has("task_comment");
+    has("task_handoff") ||
+    has("task_settle") ||
+    taskContext !== undefined;
   if (!hasAny) return "";
-  const lines = [
-    "## Projects",
-    "Projects are shared agent-friendly todo lists for organizing long-running, multi-step, or collaborative work across bots.",
-  ];
-  if (has("project_list") && has("project_manage")) {
+  const lines = ["## Background tasks"];
+  if (has("task_spawn")) {
     lines.push(
-      `Use ${name("project_list")} to inspect projects and ${name("project_manage")} to create, update, archive, or delete them.`,
+      `For work taking longer than ~10 seconds (deep research, multi-file edits, builds, long checks), spawn a background task thread with ${name("task_spawn")} so the main chat stays free and responsive.`,
     );
   }
-  if (has("task_list") && has("task_get") && has("task_manage")) {
+  if (has("task_list")) {
     lines.push(
-      `Track tasks under a project with ${name("task_list")}, ${name("task_get")}, and ${name("task_manage")}: split complex tasks into subtasks (parentTaskId), link prerequisite tasks (blockedBy), and assign tasks between bots with assignee/assigneeBotId.`,
+      `List your owner's background tasks and check their status with ${name("task_list")}.`,
     );
   }
-  if (has("task_comment")) {
+  if (has("task_handoff")) {
     lines.push(
-      `Post progress notes, blockers, and handoff context on tasks with ${name("task_comment")}.`,
+      `Hand off a background task thread to another bot suited for the next stage with ${name("task_handoff")}.`,
+    );
+  }
+  if (has("task_settle")) {
+    lines.push(
+      `When a background task is complete, mark it settled with ${name("task_settle")}.`,
+    );
+  }
+  if (taskContext) {
+    const scopeLabel = taskContext.taskId
+      ? `background task ${taskContext.taskId}`
+      : "a background task";
+    lines.push(
+      taskContext.allowSwarm
+        ? `You are running inside ${scopeLabel}. Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work.`
+        : `You are running inside ${scopeLabel}. Single-subagent mode is active for this brain: swarms are disabled and you may use at most one subagent in this run; otherwise do the work directly.`,
     );
   }
   return lines.join("\n");
@@ -333,12 +348,14 @@ export function buildRuntimeInstructions(ctx: {
   devices?: { list: string; reach: string };
   /** OB-51: the user's primary bot's name, from storage. Absent: none (or unknown). */
   primaryBotName?: string;
+  /** Background task execution context when running inside a task thread. */
+  taskContext?: TaskExecutionContext;
 }): string {
   return [
     STYLE,
     SAFETY,
     knowledgeSection(runtimeKnowledgeTools(ctx.tools ?? [])),
-    projectsSection(runtimeKnowledgeTools(ctx.tools ?? [])),
+    tasksSection(runtimeKnowledgeTools(ctx.tools ?? []), ctx.taskContext),
     settingsSection(
       ctx.bot,
       ctx.primaryBotName,
@@ -392,6 +409,8 @@ export function buildSystemPrompt(ctx: {
   tools?: readonly string[];
   /** OB-51: the user's primary bot's name, from storage. Absent: none (or unknown). */
   primaryBotName?: string;
+  /** Background task execution context when running inside a task thread. */
+  taskContext?: TaskExecutionContext;
   now?: () => number;
 }): string {
   const sections: string[] = [];
@@ -412,8 +431,11 @@ export function buildSystemPrompt(ctx: {
   // OB-51: stable rules, before the changing context (DF-34's cache order).
   const knowledge = knowledgeSection(apiKnowledgeTools(ctx.tools ?? []));
   if (knowledge) sections.push(knowledge);
-  const projects = projectsSection(apiKnowledgeTools(ctx.tools ?? []));
-  if (projects) sections.push(projects);
+  const tasks = tasksSection(
+    apiKnowledgeTools(ctx.tools ?? []),
+    ctx.taskContext,
+  );
+  if (tasks) sections.push(tasks);
   sections.push(
     settingsSection(
       ctx.bot,

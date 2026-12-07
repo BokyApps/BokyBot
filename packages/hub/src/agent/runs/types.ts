@@ -27,6 +27,8 @@ import type {
   Run,
   RunId,
   SafetyPreset,
+  Task,
+  TaskId,
   ToolCallId,
   ToolDef,
   ToolSpec,
@@ -63,6 +65,7 @@ export const DEFAULT_REASONING_FLUSH_MS = 250;
 /** Most history messages sent to the model. H-23 replaces this with real budgeting. */
 export const DEFAULT_HISTORY_MESSAGES = 50;
 export const DEFAULT_MAX_ACTIVE_PER_USER = 4;
+export const DEFAULT_MAX_ACTIVE_TASKS_PER_USER = 8;
 
 /** What `authorize` sees: one call, fully resolved, before anything is sent. */
 export interface CallToAuthorize {
@@ -189,7 +192,10 @@ export interface AgentLoopOptions {
     | "runtimeSessions"
     | "devices"
     | "users"
-  >;
+  > &
+    Partial<
+      Pick<Storage, "modelPresets" | "runtimeSettings" | "runtimeAccounts">
+    >;
   /**
    * The event log. `deleteConversation` is the only way a `conversation.deleted` tombstone is
    * written (OB-66's chat deletion), so the same object carries it.
@@ -262,6 +268,8 @@ export interface AgentLoopOptions {
     tools?: readonly string[];
     /** OB-51: the user's primary bot's name, from storage. */
     primaryBotName?: string;
+    /** Background task execution context when running inside a task thread. */
+    taskContext?: TaskExecutionContext;
   }) => string;
   /** Installed skills (K-01), read per run; the bot's enabled ones are listed in the prompt. */
   skills?: () => readonly Skill[];
@@ -312,6 +320,13 @@ export interface AgentLoopOptions {
   ) => Promise<string | null>;
   /** Runs one user may have going at once. */
   maxActivePerUser?: number;
+  /** Concurrent background task runs one user may have going at once. */
+  maxActiveTasksPerUser?: number;
+  /** Resolves a conversation back to its background task, when it belongs to one. */
+  taskForConversation?: (
+    userId: UserId,
+    conversationId: ConversationId,
+  ) => Pick<Task, "id"> | null;
   /**
    * Subagents (H-40): a bot that enables the `subagent` tool may hand tasks to fresh
    * conversations, at most `perTurn` at once, each with at most `maxSteps` model turns.
@@ -561,6 +576,19 @@ export interface EmailRunContext {
   attachments?: Attachment[];
 }
 
+export interface TaskExecutionContext {
+  taskId: TaskId;
+  allowSwarm: boolean;
+}
+
+export interface TaskRunContext {
+  taskId: TaskId;
+  sourceRunId?: RunId;
+  tainted?: boolean;
+  taintSources?: TrustSource[];
+  originDeviceId?: DeviceId;
+}
+
 /** What started a run when it wasn't the user typing (H-30, H-51, DF-15). */
 export type RunOrigin =
   | {
@@ -586,11 +614,15 @@ export type RunOrigin =
        * message is already stored and is the run's trigger; no new message is written and
        * no wire client chooses this (the Hub mints it when a run ends).
        */
-      queued: { messageId: MessageId };
+      queued: { messageId: MessageId; isTask?: boolean };
     }
   | {
       /** BE-01: mail to a bot's own address woke it in that mail thread's topic. */
       email: EmailRunContext;
+    }
+  | {
+      /** Background task thread run. */
+      task: TaskRunContext;
     };
 
 // ── Internal shared types across loop.ts, runs/*, harness/* ──
@@ -602,6 +634,8 @@ export interface ActiveRun {
   botId: BotId;
   controller: AbortController;
   done: Promise<Run>;
+  /** Background task runs use a separate concurrency pool from interactive chats. */
+  isTask?: boolean;
 }
 
 /**
@@ -626,6 +660,8 @@ export interface WaitingMessage {
   originDeviceId?: DeviceId;
   /** OB-99: sent by a program (DA-05's served bot), so its follow-up is not person-typed. */
   automated?: true;
+  /** Queued inside a background task conversation. */
+  isTask?: true;
 }
 
 export type Outcome =
@@ -716,5 +752,6 @@ export interface LoopLimits {
   historyLimit: number;
   toolOutputChars: number;
   maxActivePerUser: number;
+  maxActiveTasksPerUser: number;
   sessionBudget: number;
 }

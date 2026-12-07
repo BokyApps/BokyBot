@@ -20,14 +20,12 @@ import {
   useHubClient,
   useMessages,
   usePendingApprovals,
-  useProject,
-  useProjects,
-  useProjectTasks,
   useRun,
   useTask,
-  useTaskComments,
-  useTaskSubtasks,
+  useTaskByConversation,
+  useTasks,
   useTrace,
+  useWorkingTaskCount,
 } from "./react.ts";
 
 withDom();
@@ -392,63 +390,60 @@ describe("hooks", () => {
     expect((globalThis as { __pwned?: boolean }).__pwned).toBeUndefined();
   });
 
-  test("project, task, subtask, and comment hooks track live events and return stable empties", async () => {
+  test("task hooks track live task.updated and task.deleted events and return stable empties", async () => {
     const hub = await startHub();
     const client = makeClient(hub);
-    function ProjectProbe() {
-      const projects = useProjects();
-      const project = useProject(ids.project);
-      const tasks = useProjectTasks(ids.project);
-      const task = useTask(fixtures.task.id);
-      const subtasks = useTaskSubtasks(fixtures.taskRoot.id);
-      const comments = useTaskComments(fixtures.task.id);
+    function TaskProbe() {
+      const tasks = useTasks();
+      const task = useTask(fixtures.taskWorking.id);
+      const byConv = useTaskByConversation(fixtures.taskWorking.conversationId);
+      const workingCount = useWorkingTaskCount();
       return (
         <div>
-          <span data-testid="p-count">{projects.length}</span>
-          <span data-testid="p-name">{project?.name ?? "none"}</span>
           <span data-testid="t-titles">
-            {tasks.map((t) => t.title).join("|")}
+            {tasks.map((t) => `${t.id}:${t.state}`).join("|")}
           </span>
-          <span data-testid="t-status">{task?.status ?? "none"}</span>
-          <span data-testid="st-count">{subtasks.length}</span>
-          <span data-testid="c-count">{comments.length}</span>
+          <span data-testid="t-state">{task?.state ?? "none"}</span>
+          <span data-testid="t-byconv">{byConv?.id ?? "none"}</span>
+          <span data-testid="t-working">{workingCount}</span>
         </div>
       );
     }
     const view = rtl.render(
       <HubProvider client={client}>
-        <ProjectProbe />
+        <TaskProbe />
       </HubProvider>,
     );
     await waitFor(() => client.state === "live");
-    expect(text(view, "p-count")).toBe("0");
+    expect(text(view, "t-titles")).toBe("");
+    expect(text(view, "t-working")).toBe("0");
 
-    hub.emit({
-      type: "project.updated",
-      data: { project: fixtures.project },
-    });
-    hub.emit({
-      type: "task.updated",
-      data: { task: fixtures.taskRoot },
-    });
     hub.emit({
       type: "task.updated",
       data: { task: fixtures.task },
     });
     hub.emit({
-      type: "task.comment.created",
-      data: { comment: fixtures.taskComment },
+      type: "task.updated",
+      data: { task: fixtures.taskWorking },
     });
 
     await rtl.waitFor(() => {
-      expect(text(view, "p-count")).toBe("1");
-      expect(text(view, "p-name")).toBe(fixtures.project.name);
       expect(text(view, "t-titles")).toBe(
-        `${fixtures.taskRoot.title}|${fixtures.task.title}`,
+        `${fixtures.taskWorking.id}:working|${fixtures.task.id}:settled`,
       );
-      expect(text(view, "t-status")).toBe(fixtures.task.status);
-      expect(text(view, "st-count")).toBe("1");
-      expect(text(view, "c-count")).toBe("1");
+      expect(text(view, "t-state")).toBe("working");
+      expect(text(view, "t-byconv")).toBe(fixtures.taskWorking.id);
+      expect(text(view, "t-working")).toBe("1");
+    });
+
+    hub.emit({
+      type: "task.deleted",
+      data: { taskId: fixtures.taskWorking.id, userId: ids.owner },
+    });
+    await rtl.waitFor(() => {
+      expect(text(view, "t-titles")).toBe(`${fixtures.task.id}:settled`);
+      expect(text(view, "t-state")).toBe("none");
+      expect(text(view, "t-working")).toBe("0");
     });
   });
 });

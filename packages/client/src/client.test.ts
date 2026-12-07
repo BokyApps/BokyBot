@@ -1111,116 +1111,93 @@ describe("the routine calls the routines screen makes (U-22)", () => {
   });
 });
 
-describe("Projects, tasks, and comments RPCs", () => {
-  test("projectList, projectGet, projectCreate, projectUpdate, projectDelete sync through the Hub and store", async () => {
+describe("Background tasks and brain swarm RPCs", () => {
+  test("taskList, taskGet, taskCreate, taskUpdate, taskHandoff, taskRun, taskDelete sync through the Hub and store", async () => {
     const hub = await startHub();
     const client = makeClient(hub);
     await client.connect();
     await live(client);
 
-    const listed = await client.projectList();
-    expect(listed.projects.map((p) => p.id)).toEqual([ids.project]);
-    expect(client.store.getState().projects[ids.project]?.name).toBe(
-      fixtures.project.name,
-    );
-
-    const created = await client.projectCreate({
-      name: "Second project",
-      description: "Details",
-    });
-    expect(created.project.name).toBe("Second project");
-    expect(client.store.getState().projects[created.project.id]?.name).toBe(
-      "Second project",
-    );
-
-    const updated = await client.projectUpdate({
-      projectId: created.project.id,
-      status: "archived",
-      description: null,
-    });
-    expect(updated.project.status).toBe("archived");
-    expect(updated.project.description).toBeUndefined();
-
-    const loaded = await client.projectGet(ids.project);
-    expect(loaded.project.id).toBe(ids.project);
-    expect(loaded.tasks.map((t) => t.id)).toEqual([ids.task1, ids.task2]);
-    expect(client.store.getState().tasks[ids.task2]?.title).toBe(
-      fixtures.task.title,
-    );
-
-    const removed = await client.projectDelete(created.project.id);
-    expect(removed).toEqual({ ok: true, projectId: created.project.id });
-    expect(
-      client.store.getState().projects[created.project.id],
-    ).toBeUndefined();
-
-    const err = (await client
-      .projectGet("prj_unknown01")
-      .catch((e) => e)) as RpcError;
-    expect(err.code).toBe(ErrorCode.NotFound);
-  });
-
-  test("taskList, taskGet, taskCreate, taskUpdate, taskDelete and taskComment* hydrate and clean up store", async () => {
-    const hub = await startHub();
-    const client = makeClient(hub);
-    await client.connect();
-    await live(client);
-
-    const listed = await client.taskList({ projectId: ids.project });
+    const listed = await client.taskList();
     expect(listed.tasks.map((t) => t.id)).toEqual([ids.task1, ids.task2]);
+    expect(client.store.getState().tasks[ids.task1]?.title).toBe(
+      fixtures.taskWorking.title,
+    );
 
     const fetched = await client.taskGet(ids.task2);
     expect(fetched.task.id).toBe(ids.task2);
-    expect(fetched.comments.map((c) => c.id)).toEqual([ids.taskComment]);
-    expect(client.store.getState().taskComments[ids.taskComment]?.body).toBe(
-      fixtures.taskComment.body,
-    );
+    expect(client.store.getState().tasks[ids.task2]).toEqual(fetched.task);
 
     const created = await client.taskCreate({
-      projectId: ids.project,
-      parentTaskId: ids.task1,
-      title: "New subtask",
-      priority: "high",
-      assigneeBotId: ids.boss,
-      blockedBy: [ids.task1],
+      title: "Configure Caddy",
+      prompt: "Check Caddyfile and reload service.",
+      botId: ids.boss,
+      sourceConversationId: ids.conversation,
     });
-    expect(created.task.parentTaskId).toBe(ids.task1);
+    expect(created.task.title).toBe("Configure Caddy");
+    expect(created.task.state).toBe("working");
     expect(client.store.getState().tasks[created.task.id]).toEqual(
       created.task,
     );
 
     const updated = await client.taskUpdate({
       taskId: created.task.id,
-      status: "in_progress",
-      assigneeBotId: null,
-      blockedBy: [],
+      title: "Caddy TLS check",
+      state: "settled",
     });
-    expect(updated.task.status).toBe("in_progress");
-    expect(updated.task.assigneeBotId).toBeUndefined();
-    expect(updated.task.blockedBy).toEqual([]);
-
-    const added = await client.taskCommentAdd({
-      taskId: created.task.id,
-      body: "Looks good",
-    });
-    expect(added.comment.body).toBe("Looks good");
-    expect(client.store.getState().taskComments[added.comment.id]).toEqual(
-      added.comment,
+    expect(updated.task.title).toBe("Caddy TLS check");
+    expect(updated.task.state).toBe("settled");
+    expect(client.store.getState().tasks[created.task.id]).toEqual(
+      updated.task,
     );
 
-    const delComment = await client.taskCommentDelete(added.comment.id);
-    expect(delComment.ok).toBe(true);
-    expect(
-      client.store.getState().taskComments[added.comment.id],
-    ).toBeUndefined();
-
-    const delTask = await client.taskDelete(created.task.id);
-    expect(delTask).toEqual({
-      ok: true,
-      projectId: ids.project,
+    const handedOff = await client.taskHandoff({
       taskId: created.task.id,
+      botId: ids.boss,
+      note: "Please verify headers.",
     });
+    expect(handedOff.task.state).toBe("working");
+    expect(handedOff.task.handedOffFromBotId).toBe(ids.boss);
+    expect(client.store.getState().tasks[created.task.id]).toEqual(
+      handedOff.task,
+    );
+
+    const rerun = await client.taskRun({
+      taskId: created.task.id,
+      prompt: "Run checks again.",
+    });
+    expect(rerun.task.state).toBe("working");
+    expect(rerun.task.prompt).toBe("Run checks again.");
+    expect(client.store.getState().tasks[created.task.id]).toEqual(rerun.task);
+
+    const deleted = await client.taskDelete(created.task.id);
+    expect(deleted).toEqual({ ok: true, taskId: created.task.id });
     expect(client.store.getState().tasks[created.task.id]).toBeUndefined();
+
+    const err = (await client
+      .taskGet("tsk_unknown01")
+      .catch((e) => e)) as RpcError;
+    expect(err.code).toBe(ErrorCode.NotFound);
+  });
+
+  test("brainSwarmSet calls brain.swarm.set with the BrainRef and boolean", async () => {
+    const hub = await startHub();
+    const client = makeClient(hub);
+    await client.connect();
+    await live(client);
+
+    const res = await client.brainSwarmSet(
+      { kind: "api", providerId: ids.provider },
+      true,
+    );
+    expect(res).toEqual({
+      brain: { kind: "api", providerId: ids.provider },
+      allowSwarm: true,
+    });
+    const sent = hub.received.filter((c) => c.method === "brain.swarm.set");
+    expect(sent.map((c) => c.params)).toEqual([
+      { brain: { kind: "api", providerId: ids.provider }, allowSwarm: true },
+    ]);
   });
 });
 
@@ -1315,6 +1292,13 @@ describe("M5 read cache and single-flight deduplication", () => {
                 sent.push({ method: frame.method, params: frame.params });
                 reply({ ok: true, models: [] });
                 return;
+              case "brain.swarm.set":
+                sent.push({ method: frame.method, params: frame.params });
+                reply({
+                  brain: { kind: "api", providerId: ids.provider },
+                  allowSwarm: true,
+                });
+                return;
             }
           }
         }
@@ -1392,6 +1376,18 @@ describe("M5 read cache and single-flight deduplication", () => {
     expect(
       mock.sent.filter((s) => s.method === "capability.list"),
     ).toHaveLength(2);
+
+    await client.brainSwarmSet({ kind: "api", providerId: ids.provider }, true);
+    await client.providerList();
+    await client.request("brain.list", {});
+    await client.request("runtime.scan", { fresh: false });
+    expect(mock.sent.filter((s) => s.method === "provider.list")).toHaveLength(
+      3,
+    );
+    expect(mock.sent.filter((s) => s.method === "brain.list")).toHaveLength(3);
+    expect(mock.sent.filter((s) => s.method === "runtime.scan")).toHaveLength(
+      1,
+    );
   });
 
   test("disconnect clears read cache so post-reconnect reads ask the Hub again", async () => {
