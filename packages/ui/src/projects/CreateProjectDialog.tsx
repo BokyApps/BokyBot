@@ -170,7 +170,7 @@ export function CreateProjectDialog({
   const availableDevices = devices.filter((d) => d.revokedAt === undefined);
   const onlineDevices = availableDevices.filter((d) => d.status === "online");
 
-  // Auto-select the sole online device (typically "Hub (this server)") for Device Folder
+  // Auto-select the sole online paired device for Device Folder
   // mode so owners do not have to pick it manually unless they want another device.
   useEffect(() => {
     if (

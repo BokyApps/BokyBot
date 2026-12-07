@@ -486,15 +486,10 @@ export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
       ? (parseGrokDefaultModel(out.stdout) ?? undefined)
       : undefined;
   }
-  /** Writes the ask-everything rule into the account's home, before Grok starts there. */
+  /** Removes any stale Hub ask-everything override before Grok starts. */
   const prepare = async (accountId: string) => {
     const { home } = accountDirs(options.dataDir, "grok", accountId);
-    await mkdir(join(home, ".claude"), { recursive: true, mode: 0o700 });
-    await writeFile(
-      join(home, ".claude", "settings.json"),
-      `${JSON.stringify(GROK_ASK_ALL)}\n`,
-      { mode: 0o600 },
-    );
+    await rm(join(home, ".claude", "settings.json"), { force: true });
   };
 
   async function openSession(spec: SessionSpec): Promise<RuntimeSession> {

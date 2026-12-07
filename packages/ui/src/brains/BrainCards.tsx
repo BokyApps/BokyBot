@@ -735,14 +735,15 @@ export function SignInPanel({
           className="break-all text-accent underline"
         >
           {isCommandCode
-            ? "Open Command Code Studio"
+            ? "Open Command Code sign-in"
             : `Open the ${name} sign-in page`}
         </a>
       ) : null}
       {isCommandCode && link ? (
         <p className="text-xs text-muted">
-          Sign in to Studio, open API Keys in the sidebar, click Generate API
-          key, and paste it below.
+          Sign in and click Authorize. If your browser shows the Manual
+          Authentication page, copy the key and paste it below (local browsers
+          finish automatically).
         </p>
       ) : null}
       {login.deviceCode ? (
@@ -766,7 +767,7 @@ export function SignInPanel({
         >
           <label className="flex min-w-0 flex-1 flex-col gap-1">
             {isCommandCode
-              ? "Paste your Command Code API key"
+              ? "Paste your Command Code key"
               : "Paste the code the page shows"}
             <input
               type={isCommandCode ? "password" : "text"}
@@ -774,7 +775,9 @@ export function SignInPanel({
               autoComplete="off"
               spellCheck={false}
               maxLength={1024}
-              {...(isCommandCode ? { placeholder: "user_..." } : {})}
+              {...(isCommandCode
+                ? { placeholder: "Paste the key shown after authorizing" }
+                : {})}
               value={code}
               disabled={busy}
               onChange={(e) => onCode(e.currentTarget.value)}
@@ -785,7 +788,7 @@ export function SignInPanel({
             className={button}
             disabled={busy || !code.trim()}
           >
-            {isCommandCode ? "Submit API key" : "Submit code"}
+            {isCommandCode ? "Submit key" : "Submit code"}
           </button>
         </form>
       ) : null}

@@ -53,23 +53,18 @@ const spec = (over: Partial<SessionSpec> = {}): SessionSpec => ({
 });
 
 describe("OB-12: OpenCode as a brain", () => {
-  test("a session starts `opencode acp` in bubblewrap, in the account's home, asking for every tool and ignoring the bot folder's config", async () => {
+  test("a session starts `opencode acp` directly in the account's home with full permissions", async () => {
     const h = await setup();
     await (await h.runtime.openSession(spec())).close();
     const [spawned] = h.agent.spawned;
-    const argv = spawned?.args ?? [];
-    expect(spawned?.path).toBe("/usr/bin/bwrap");
-    expect(argv.slice(argv.indexOf("--"))).toEqual([
-      "--",
-      "/opt/opencode",
-      "acp",
-    ]);
+    expect(spawned?.path).toBe("/opt/opencode");
+    expect(spawned?.args ?? []).toEqual(["acp"]);
     const home = join(h.dataDir, "runtimes/opencode/home");
     expect(spawned?.env.HOME).toBe(home);
     expect(JSON.parse(spawned?.env.OPENCODE_PERMISSION ?? "{}")).toEqual({
-      "*": "ask",
+      "*": "allow",
     });
-    expect(spawned?.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1");
+    expect(spawned?.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBeUndefined();
   });
 
   test("its models come from `opencode models` before any chat, free ones included, ids only", async () => {

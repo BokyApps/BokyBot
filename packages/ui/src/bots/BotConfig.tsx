@@ -20,6 +20,7 @@ import {
   type Bot,
   type BotBrain,
   type BotProjectRole,
+  type BotRepoAccess,
   type BotSandbox,
   type CapabilitySelections,
   CONFINABLE_TOOLS,
@@ -62,6 +63,7 @@ import {
   cleanDescription,
   PROJECT_ROLE_LABEL,
 } from "./BotProjectFields.tsx";
+import { BotRepos, type BotReposClient } from "./BotRepos.tsx";
 import { avatarParts, encode } from "./pixel-avatar.ts";
 
 const input =
@@ -185,6 +187,8 @@ export interface BotPatch {
    * the "Other tools" checklist can still be turned on and off.
    */
   tools: string[];
+  /** Granted GitHub / Forgejo repositories; sent only once touched on edit/create. */
+  repos?: BotRepoAccess[];
 }
 
 export interface BotConfigProps {
@@ -195,7 +199,8 @@ export interface BotConfigProps {
   bot?: Bot | undefined;
   client: ModelPickerClient &
     Partial<Pick<HubClient, "request">> &
-    Partial<BotEmailPanelClient>;
+    Partial<BotEmailPanelClient> &
+    Partial<BotReposClient>;
   members: readonly Member[] | undefined;
   membersError: boolean;
   /** The caller's own devices: where a folder may be mounted (SB-02), and what a bot may target. */
@@ -317,6 +322,8 @@ export function BotConfig({
   const [chosenSkills, setChosenSkills] = useState<string[]>(
     () => bot?.skills ?? [],
   );
+  const [repos, setRepos] = useState<BotRepoAccess[]>(() => bot?.repos ?? []);
+  const [reposTouched, setReposTouched] = useState(false);
   // The owner's own say-so, before the Hub's ask for a recent sign-in.
   const [asking, setAsking] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
@@ -393,6 +400,7 @@ export function BotConfig({
     // RA-24/OB-41b: a full-access bot's device tools are the Hub's union at run time, so the
     // ones it stores are sent unchanged; the "Other tools" checklist still turns on and off.
     tools,
+    ...(reposTouched ? { repos } : {}),
   });
 
   const submit = () => {
@@ -441,7 +449,7 @@ export function BotConfig({
       case "email":
         return bot ? "An email address of its own." : "Save the bot first.";
       case "security":
-        return `${ACCESS_LABEL[sandbox.mode]} · ${shownSafety === "" ? "Tool safety set per device" : safetyLabel(shownSafety)}`;
+        return `${ACCESS_LABEL[sandbox.mode]} · ${shownSafety === "" ? "Tool safety set per device" : safetyLabel(shownSafety)}${repos.length > 0 ? ` · ${repos.length} repo${repos.length === 1 ? "" : "s"}` : ""}`;
       case "tools": {
         const other = tools.filter((name) => !DEVICE_TOOLS.has(name)).length;
         const device = fullAccess
@@ -680,6 +688,16 @@ export function BotConfig({
                         onCancel={() => setAsking(false)}
                       />
                     ) : null}
+                    <BotRepos
+                      {...(bot ? { botId: bot.id } : {})}
+                      repos={repos}
+                      busy={busy}
+                      client={client}
+                      onChange={(next) => {
+                        setRepos(next);
+                        setReposTouched(true);
+                      }}
+                    />
                     <fieldset className="flex min-w-0 flex-col gap-2">
                       <legend className="text-sm font-medium">
                         Tool safety

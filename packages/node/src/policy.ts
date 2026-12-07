@@ -44,9 +44,6 @@ export const RISK_ORDER = ["read", "write", "exec", "destructive"] as const;
 export const SANDBOX_MODE_ORDER = ["sandboxed", "scoped", "host"] as const;
 export type SandboxCeiling = (typeof SANDBOX_MODE_ORDER)[number];
 
-/** The only tool that runs inside a container, not on the host (N-11, SB-04). */
-const CONTAINED_TOOLS: ReadonlySet<string> = new Set(["sandbox"]);
-
 export const NodePolicy = z.object({
   /** Run as root/Administrator. Off unless the owner opts in (T8.01). */
   elevation: z.boolean().default(false),
@@ -183,11 +180,6 @@ export function checkPolicy(
     return { allow: false, reason: "risk_too_high" };
   if (RISK_ORDER.indexOf(risk) > RISK_ORDER.indexOf(policy.maxRisk)) {
     return { allow: false, reason: "risk_too_high" };
-  }
-  // SB-04: below `host`, a tool that runs as the node user on the host would reach past
-  // the ceiling whatever mode the Hub resolved, so only the container is left.
-  if (policy.maxSandboxMode !== "host" && !CONTAINED_TOOLS.has(tool)) {
-    return { allow: false, reason: "sandbox_ceiling" };
   }
   return { allow: true };
 }

@@ -238,6 +238,12 @@ export interface AgentLoopOptions {
   hubToolsFor?: (userId: UserId, bot: Bot) => readonly HubTool[];
   capabilityTools?: (userId: UserId, bot: Bot) => readonly string[];
   capabilityContext?: (bot: Bot) => string;
+  gitRepoContext?: (userId: UserId, bot: Bot) => string;
+  prepareRepos?: (
+    userId: UserId,
+    bot: Bot,
+    signal: AbortSignal,
+  ) => Promise<void>;
   /**
    * SB-03 (INV-26): the node's own `maxSandboxMode` for a device (SB-04, OQ-09), a ceiling
    * the Hub cannot raise. Absent (the default): the node has said nothing, so the Hub caps
@@ -270,6 +276,7 @@ export interface AgentLoopOptions {
     /** What the bot may really reach, per device (SB-09). */
     access: string;
     skills: string;
+    repos?: string;
     /** OB-51: the Hub tools this run has, by name. */
     tools?: readonly string[];
     /** OB-51: the user's primary bot's name, from storage. */

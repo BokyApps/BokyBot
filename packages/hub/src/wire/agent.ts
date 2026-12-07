@@ -173,10 +173,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     vaultLogins,
     vaultPasskeys,
     vaultCards,
+    vaultSsh,
   } = deps.secrets;
   const composio = deps.connectors.composio;
   const remoteMcp = deps.connectors.remoteMcp;
   const agentMail = deps.connectors.agentMail;
+  const gitRepos = deps.connectors.gitRepos;
   const connectorHubTools = deps.connectors.connectorHubTools;
   const bossRecipes = deps.capabilities.bossRecipes;
   const capabilityTools = deps.capabilities.capabilityTools;
@@ -404,6 +406,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     ...connectorHubTools,
     // BE-02: send and reply by email from the bot's own AgentMail address.
     ...agentMail.tools,
+    ...gitRepos.tools,
     // DA-06: a scratchpad to reason in, and a plan for the conversation. Both are the
     // model's own text, so neither taints the run (see `HubTool.taints`).
     thinkTool,
@@ -429,6 +432,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     ...vaultPasskeys.tools,
     // SV-07: fill a saved payment card into a checkout page, after a person approves.
     ...vaultCards.tools,
+    // SSH: run remote commands using a saved Secret Vault SSH key without revealing the key.
+    ...vaultSsh.tools,
     ...(secrets.storeTool ? [secrets.storeTool] : []),
     featureTool(proposals.tool, "projects", feature),
     // OB-01: bots manage bots. Read lazily: the brain list and the bot manager are built
@@ -521,10 +526,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       ...remoteMcp.toolsFor(userId, bot),
     ],
     capabilityTools: (userId, bot) =>
-      capabilityTools
+      [...capabilityTools, ...gitRepos.tools]
         .filter((t) => t.offeredTo?.(userId, bot))
         .map((t) => t.def.spec.name),
     capabilityContext: capabilities.context,
+    gitRepoContext: (userId, bot) => gitRepos.promptContext(userId, bot),
+    prepareRepos: (userId, bot, signal) =>
+      gitRepos.prepareBotRepos(userId, bot, signal),
     // SB-03b: the node's own ceiling (SB-04, OQ-09) caps the run before it is dispatched.
     sandboxCeiling: (deviceId) => nodes.registry.get(deviceId)?.maxSandboxMode,
     quarantine,
@@ -756,6 +764,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       }
     },
     hubDataDir: config.dataDir,
+    gitAccounts: {
+      get: (userId, id) => gitRepos.getAccount(userId, id),
+    },
+    onBotReposChange: (userId, botId, current, removed) =>
+      gitRepos.onBotReposChange(userId, botId, current, removed),
     now,
   });
 

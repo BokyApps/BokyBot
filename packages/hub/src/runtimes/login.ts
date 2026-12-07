@@ -65,10 +65,10 @@ const FLOWS: Partial<Record<ManagedRuntimeId, LoginFlow>> = {
     logout: [],
     hosts: ["accounts.google.com"],
   },
-  // Command Code CLI: `BROWSER=false commandcode login` prints a loopback OAuth link plus
-  // "Authorize in browser, or paste API key here" / "Paste a valid API key below."
-  // Because loopback 127.0.0.1 is unreachable from a remote browser, the Hub relays Studio's
-  // key page (`COMMANDCODE_STUDIO_URL`) and submits pasted keys in separate PTY chunks.
+  // Command Code CLI: `BROWSER=false commandcode login` prints `/studio/auth/cli?...&mode=redirect`
+  // plus "Authorize in browser, or paste API key here". Stripping `mode=redirect` makes
+  // commandcode.ai use fetch() -> loopback callback for local browsers and cleanly show
+  // `/studio/auth/cli/fallback` with a 1-click copyable CLI key for remote browsers.
   commandcode: {
     args: ["login"],
     logout: ["logout"],
@@ -76,21 +76,41 @@ const FLOWS: Partial<Record<ManagedRuntimeId, LoginFlow>> = {
     paste: /paste.*api\s*key/i,
   },
 };
-const COMMANDCODE_STUDIO_URL = "https://commandcode.ai/studio";
 const OUTPUT_LIMIT = 64 * 1024;
 // Only a URL followed by whitespace is complete: a chunk may end in the middle of one.
 const URL_PATTERN = /https:\/\/[^\s"'<>]+(?=\s)/g;
 
+/**
+ * Rewrites Command Code's `/studio/auth/cli` URL by dropping `mode=redirect` so remote
+ * browsers fall back to the copyable key screen instead of navigating to dead 127.0.0.1.
+ */
+export function commandcodeAuthUrl(rawUrl: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:") return undefined;
+  const host = parsed.hostname;
+  if (host !== "commandcode.ai" && !host.endsWith(".commandcode.ai"))
+    return undefined;
+  if (parsed.pathname === "/studio/auth/cli") {
+    parsed.searchParams.delete("mode");
+  }
+  return RuntimeLogin.shape.url.safeParse(parsed.toString()).data;
+}
+
 /** Fixed Hub-authored errors for rejected Command Code keys (never raw CLI output, INV-07). */
 function commandcodeError(text: string): string | undefined {
   if (/invalid api key|that key was invalid/i.test(text))
-    return "That API key was invalid. Copy a valid key from Command Code Studio and try again.";
+    return "That Command Code key was invalid. Authorize again and copy the key shown on the fallback page.";
   if (/could not reach server/i.test(text))
     return "Command Code could not reach its server. Try again shortly.";
   if (/server error\. please try again/i.test(text))
     return "Command Code reported a server error. Try again shortly.";
   if (/failed to save api key/i.test(text))
-    return "Command Code could not save the API key. Try again.";
+    return "Command Code could not save the key. Try again.";
   return undefined;
 }
 
@@ -363,9 +383,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
         postSubmitRaw = (postSubmitRaw + chunk).slice(-OUTPUT_LIMIT);
       const text = plain(raw);
       const next: RuntimeLogin = { ...r.view, state: "waiting" };
-      // Skip URL scraping for Command Code: it always prints a loopback 127.0.0.1
-      // callback link that is unreachable from remote browsers.
-      if (!next.url && id !== "commandcode")
+      if (!next.url)
         for (const [match] of text.matchAll(URL_PATTERN)) {
           if (id === "antigravity") {
             const parsed = parseAntigravityAuthorizationUrl(match);
@@ -374,6 +392,15 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
               : undefined;
             if (parsed && url) {
               r.antigravityAuth = parsed;
+              next.url = url;
+              next.paste = true;
+              break;
+            }
+            continue;
+          }
+          if (id === "commandcode") {
+            const url = commandcodeAuthUrl(match);
+            if (url) {
               next.url = url;
               next.paste = true;
               break;
@@ -390,7 +417,6 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       const code = flow.deviceCode?.exec(text)?.[1];
       if (!next.deviceCode && code) next.deviceCode = code;
       if (flow.paste?.test(text)) next.paste = true;
-      if (id === "commandcode" && next.paste) next.url = COMMANDCODE_STUDIO_URL;
       if (id === "commandcode" && listeningPostSubmit) {
         const err = commandcodeError(plain(postSubmitRaw));
         if (err) next.error = err;
@@ -458,7 +484,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       if (!/^[\x21-\x7e]{1,1024}$/.test(trimmed))
         throw new RpcError(
           ErrorCode.InvalidParams,
-          "paste a valid Command Code API key",
+          "paste a valid Command Code key",
         );
       clearTimers(r);
       r.preparePostSubmit?.(false);

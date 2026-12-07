@@ -40,6 +40,7 @@ export * from "./connectors/index.ts";
 export * from "./desktop/index.ts";
 export * from "./devteam/service.ts";
 export * from "./features.ts";
+export * from "./git/index.ts";
 export * from "./handler.ts";
 export type { AccessPolicy, HubApp, HubEnv } from "./http.ts";
 export { SECURITY_HEADERS } from "./http.ts";

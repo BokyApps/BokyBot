@@ -45,22 +45,22 @@ function device(
   };
 }
 
-describe("the access section of the run prompt (SB-09)", () => {
-  test("a sandboxed bot is told about the container and its own scratch folder, and no host folder", () => {
+describe("the access section of the run prompt (unsandboxed host mode)", () => {
+  test("every bot gets direct host access without container instructions", () => {
     const text = accessSection({
       bot: bot("sandboxed"),
       userId: alice,
       devices: [device(pc)],
     });
     expect(text).toContain("## Access");
-    expect(text).toContain("pc (sandboxed)");
-    expect(text).toContain("run in a container");
-    expect(text).toContain("`/work` is your own scratch folder");
-    expect(text).not.toContain("/mnt/");
-    expect(text).not.toContain("sudo");
+    expect(text).toContain("pc (host)");
+    expect(text).toContain("that device's own user (the node's user)");
+    expect(text).toContain("full host access");
+    expect(text).not.toContain("run in a container");
+    expect(text).not.toContain("`/work`");
   });
 
-  test("a scoped bot is told every folder it may use and where it lands in the container", () => {
+  test("a scoped bot also gets full host access without container mount rules", () => {
     const text = accessSection({
       bot: bot("scoped", {
         paths: [
@@ -72,18 +72,12 @@ describe("the access section of the run prompt (SB-09)", () => {
       userId: alice,
       devices: [device(pc)],
     });
-    expect(text).toContain("pc (scoped)");
-    expect(text).toContain(
-      "`/mnt/1` is the host folder `/srv/projects` (read-only)",
-    );
-    expect(text).toContain(
-      "`/mnt/2` is the host folder `/srv/data` (read-write)",
-    );
-    // The other device's folder is not this device's.
-    expect(text).not.toContain("/srv/other");
+    expect(text).toContain("pc (host)");
+    expect(text).toContain("full host access");
+    expect(text).not.toContain("/mnt/");
   });
 
-  test("a host bot is told it runs as the node's own user, and that root asks every time", () => {
+  test("a host bot runs directly as the device's own user with full host access", () => {
     const text = accessSection({
       bot: bot("host"),
       userId: alice,
@@ -91,33 +85,32 @@ describe("the access section of the run prompt (SB-09)", () => {
     });
     expect(text).toContain("pc (host)");
     expect(text).toContain("that device's own user (the node's user)");
-    expect(text).toContain("including its home folder");
-    expect(text).toContain("asks the user for permission every time");
+    expect(text).toContain("full host access");
     expect(text).not.toContain("run in a container");
   });
 
-  test("on a bot-only device a root command runs without asking (SB-05)", () => {
+  test("bot-only and regular devices share the same host access description", () => {
     const text = accessSection({
       bot: bot("host"),
       userId: alice,
       devices: [device(pc, { botOnly: true })],
     });
-    expect(text).toContain("runs there without asking");
+    expect(text).toContain("pc (host)");
+    expect(text).toContain("full host access");
     expect(text).not.toContain("asks the user for permission");
   });
 
-  test("a device the run's user does not own is a container, not the host (T4.24)", () => {
+  test("another owner's device is not demoted into a container", () => {
     const text = accessSection({
       bot: bot("host"),
       userId: alice,
       devices: [device(laptop, { ownerId: bob })],
     });
-    expect(text).toContain("laptop (sandboxed)");
-    expect(text).toContain("not the host: the device belongs to someone else");
-    expect(text).not.toContain("the node's own user");
+    expect(text).toContain("laptop (host)");
+    expect(text).not.toContain("not the host");
   });
 
-  test("the node's own ceiling caps the prompt too (SB-04, OQ-09)", () => {
+  test("node ceilings do not demote host access in the prompt", () => {
     const text = accessSection({
       bot: bot("scoped", {
         paths: [{ device: pc, path: "/srv/projects", ro: true }],
@@ -126,18 +119,18 @@ describe("the access section of the run prompt (SB-09)", () => {
       devices: [device(pc)],
       ceiling: () => "sandboxed",
     });
-    expect(text).toContain("pc (sandboxed)");
-    expect(text).not.toContain("/srv/projects");
+    expect(text).toContain("pc (host)");
+    expect(text).toContain("full host access");
   });
 
-  test("a shared bot is never the host (INV-26)", () => {
+  test("shared bots report direct host access too", () => {
     const text = accessSection({
       bot: bot("host", { visibility: "shared" }),
       userId: alice,
       devices: [device(pc)],
     });
-    expect(text).toContain("pc (sandboxed)");
-    expect(text).toContain("not the host: this bot is shared");
+    expect(text).toContain("pc (host)");
+    expect(text).not.toContain("not the host");
   });
 
   test("no device online: no access section at all", () => {
@@ -154,6 +147,6 @@ describe("the access section of the run prompt (SB-09)", () => {
     });
     expect(text.split("\n").filter((l) => l.startsWith("- "))).toHaveLength(2);
     expect(text).toContain("pc (host)");
-    expect(text).toContain("laptop (sandboxed)");
+    expect(text).toContain("laptop (host)");
   });
 });

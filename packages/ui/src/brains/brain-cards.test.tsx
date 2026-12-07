@@ -557,7 +557,7 @@ describe("each card has exactly one state and at most one button", () => {
     expect(c.getByRole("button", { name: "Use for my bots" })).toBeTruthy();
   });
 
-  test("Command Code sign-in directs to Studio API Keys, masks the key input, and displays Hub-authored errors", async () => {
+  test("Command Code sign-in relays the CLI auth URL, masks the key input, and displays Hub-authored errors", async () => {
     const h = hub({
       id: "commandcode",
       found: "system",
@@ -572,41 +572,43 @@ describe("each card has exactly one state and at most one button", () => {
     const c = card(q, "Command Code");
     await click(c.getByRole("button", { name: "Sign in" }));
 
+    const cliAuthUrl =
+      "https://commandcode.ai/studio/auth/cli?callback=http%3A%2F%2F127.0.0.1%3A36355%2Fcallback&state=xyz";
     await h.login({
       runtimeId: "commandcode",
       state: "waiting",
-      url: "https://commandcode.ai/studio",
+      url: cliAuthUrl,
       paste: true,
     });
-    const link = c.getByRole("link", { name: "Open Command Code Studio" });
-    expect(link.getAttribute("href")).toBe("https://commandcode.ai/studio");
+    const link = c.getByRole("link", { name: "Open Command Code sign-in" });
+    expect(link.getAttribute("href")).toBe(cliAuthUrl);
     expect(
       c.getByText(
-        "Sign in to Studio, open API Keys in the sidebar, click Generate API key, and paste it below.",
+        "Sign in and click Authorize. If your browser shows the Manual Authentication page, copy the key and paste it below (local browsers finish automatically).",
       ),
     ).toBeTruthy();
 
     const input = c.getByLabelText(
-      "Paste your Command Code API key",
+      "Paste your Command Code key",
     ) as HTMLInputElement;
     expect(input.type).toBe("password");
-    expect(input.placeholder).toBe("user_...");
+    expect(input.placeholder).toBe("Paste the key shown after authorizing");
 
     const submit = c.getByRole("button", {
-      name: "Submit API key",
+      name: "Submit key",
     }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
 
     await h.login({
       runtimeId: "commandcode",
       state: "waiting",
-      url: "https://commandcode.ai/studio",
+      url: cliAuthUrl,
       paste: true,
       error:
-        "That API key was invalid. Copy a valid key from Command Code Studio and try again.",
+        "That Command Code key was invalid. Authorize again and copy the key shown on the fallback page.",
     });
     expect(c.getByRole("alert").textContent).toBe(
-      "That API key was invalid. Copy a valid key from Command Code Studio and try again.",
+      "That Command Code key was invalid. Authorize again and copy the key shown on the fallback page.",
     );
 
     await rtl.act(async () =>

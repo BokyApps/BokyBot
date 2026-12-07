@@ -18,6 +18,8 @@ import type {
   DeviceInfo,
   DevTeam,
   Event,
+  GitAccountView,
+  GitRepoSummary,
   HubSettings,
   McpConnectorView,
   Message,
@@ -46,6 +48,7 @@ import {
   DesktopBoxId,
   DesktopHelpId,
   DeviceId as DeviceIdSchema,
+  GitAccountId,
   MessageId,
   ModelPresetId,
   ProjectId,
@@ -101,6 +104,7 @@ export const ids = {
   recipe: RecipeId.parse("rcp_recipe0001"),
   desktopBox: DesktopBoxId.parse("dsb_desk0000001"),
   desktopHelp: DesktopHelpId.parse("dhf_help0001"),
+  gitAccount: GitAccountId.parse("git_forgejo01"),
   step: (n: number) =>
     TraceStepId.parse(`stp_step${String(n).padStart(4, "0")}`),
 };
@@ -651,6 +655,26 @@ export const vaultPasskey: VaultItem = {
   updatedAt: T0 + 3_000,
 };
 
+/** SSH private key fixture with derived non-secret public metadata. */
+export const vaultSshKey: VaultItem = {
+  id: "vlt_00000000000000000000000004",
+  type: "ssh_key",
+  name: "Prod Server",
+  sshUsername: "deploy",
+  hosts: ["203.0.113.10"],
+  publicKey:
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeHubPublicKeyForTestingOnly00000000000000 bokybot@test",
+  fingerprint: "SHA256:fakehubfingerprint00000000000000000000000000",
+  keyType: "ed25519",
+  hasPassphrase: false,
+  bots: "all",
+  status: "active",
+  source: "settings",
+  hasNote: false,
+  createdAt: T0 + 4_000,
+  updatedAt: T0 + 4_000,
+};
+
 /** RD-02: one running desktop box on the desktop device, and its device side. */
 export const desktopBox: DesktopBoxView = {
   id: ids.desktopBox,
@@ -666,6 +690,31 @@ export const desktopDevice: DesktopDeviceView = {
   online: true,
   runtime: "podman",
   boxes: [desktopBox],
+};
+
+export const gitAccount: GitAccountView = {
+  id: ids.gitAccount,
+  provider: "forgejo",
+  label: "Team Forgejo",
+  baseUrl: "https://git.example.com",
+  username: "alice",
+  email: "alice@example.com",
+  status: "connected",
+  createdAt: T0,
+  updatedAt: T0,
+};
+
+export const gitRepo: GitRepoSummary = {
+  accountId: ids.gitAccount,
+  provider: "forgejo",
+  owner: "acme",
+  name: "web-app",
+  fullName: "acme/web-app",
+  description: "Infrastructure manifests and runbooks",
+  defaultBranch: "main",
+  private: true,
+  htmlUrl: "https://git.example.com/acme/web-app",
+  cloneUrl: "https://git.example.com/acme/web-app.git",
 };
 
 export const events: Event[] = [
@@ -927,5 +976,11 @@ export const events: Event[] = [
         requestId: null,
       },
     },
+  },
+  {
+    seq: 42,
+    ts: T0 + 110_000,
+    type: "device.deleted",
+    data: { deviceId: ids.phone },
   },
 ];

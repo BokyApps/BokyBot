@@ -33,6 +33,7 @@ import type {
   DeviceId,
   EmailAddressId,
   Event,
+  GitAccountId,
   MemoryWriteId,
   ModelRef,
   ParamsIn,
@@ -1228,6 +1229,53 @@ export class HubClient {
     return this.#request("connector.test", { id });
   }
 
+  /** Connected GitHub and self-hosted Forgejo PAT accounts. */
+  gitAccountList(): Promise<ResultOf<typeof ClientToHub, "git.account.list">> {
+    return this.#request("git.account.list", {});
+  }
+
+  /** Verifies a GitHub or Forgejo PAT, stores it in the Vault, and connects the account. */
+  gitAccountAdd(
+    input: ParamsIn<typeof ClientToHub, "git.account.add">,
+  ): Promise<ResultOf<typeof ClientToHub, "git.account.add">> {
+    return this.#request("git.account.add", input);
+  }
+
+  /** Updates a connected GitHub or Forgejo account's label, token, or commit email. */
+  gitAccountUpdate(
+    input: ParamsIn<typeof ClientToHub, "git.account.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "git.account.update">> {
+    return this.#request("git.account.update", input);
+  }
+
+  /** Removes a GitHub or Forgejo account, its Vault secret, and any bot repo grants. */
+  gitAccountRemove(
+    id: GitAccountId,
+  ): Promise<ResultOf<typeof ClientToHub, "git.account.remove">> {
+    return this.#request("git.account.remove", { id });
+  }
+
+  /** Re-checks a connected GitHub or Forgejo account and returns its updated view. */
+  gitAccountTest(
+    id: GitAccountId,
+  ): Promise<ResultOf<typeof ClientToHub, "git.account.test">> {
+    return this.#request("git.account.test", { id });
+  }
+
+  /** Browses repositories accessible to a connected GitHub or Forgejo account. */
+  gitRepos(
+    input: ParamsIn<typeof ClientToHub, "git.repos">,
+  ): Promise<ResultOf<typeof ClientToHub, "git.repos">> {
+    return this.#request("git.repos", input);
+  }
+
+  /** Syncs (clones or fast-forwards) the Git repositories attached to a bot. */
+  gitBotSync(
+    input: ParamsIn<typeof ClientToHub, "git.bot.sync">,
+  ): Promise<ResultOf<typeof ClientToHub, "git.bot.sync">> {
+    return this.#request("git.bot.sync", input);
+  }
+
   // CN-09: Composio, the optional "lots of apps" connector. Its status never carries the
   // key; connecting is the only call that sends one.
 
@@ -1436,6 +1484,13 @@ export class HubClient {
     input: ParamsIn<typeof ClientToHub, "vault.add">,
   ): Promise<ResultOf<typeof ClientToHub, "vault.add">> {
     return this.#request("vault.add", input);
+  }
+
+  /** Generates a fresh Ed25519 SSH keypair on the Hub and stores it in the Secret Vault. */
+  vaultSshGenerate(
+    input: ParamsIn<typeof ClientToHub, "vault.ssh.generate">,
+  ): Promise<ResultOf<typeof ClientToHub, "vault.ssh.generate">> {
+    return this.#request("vault.ssh.generate", input);
   }
 
   /** Changes an item; needs a recent sign-in (`ReauthRequired` otherwise). */
@@ -2419,8 +2474,13 @@ export class HubClient {
     this.#set({ state: "syncing", user: auth.user });
     this.#releaseWaiters(s);
 
-    const headSeq = await this.#subscribe(s, timeout);
+    const sub = await this.#subscribe(s, timeout);
     if (!current()) return;
+    if (sub.deviceIds !== undefined) {
+      this.store.pruneDevices(new Set(sub.deviceIds));
+      this.#persistSoon();
+    }
+    const headSeq = sub.headSeq;
     s.subscribed = true;
     s.headSeq = headSeq;
     this.#set({ headSeq });
@@ -2469,12 +2529,15 @@ export class HubClient {
   }
 
   /** Subscribes from the last applied `seq`. On `CursorExpired`: reset everything and start from 0. */
-  async #subscribe(s: Session, timeout: number): Promise<number> {
+  async #subscribe(
+    s: Session,
+    timeout: number,
+  ): Promise<{ headSeq: number; deviceIds: readonly string[] | undefined }> {
     let cursor = this.store.getState().lastSeq;
     for (;;) {
       try {
         const r = await s.request("client.subscribe", { cursor }, timeout);
-        return r.headSeq;
+        return { headSeq: r.headSeq, deviceIds: r.deviceIds };
       } catch (e) {
         // From 0 there is nothing left to reset: don't loop.
         if (

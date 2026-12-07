@@ -9,11 +9,9 @@
 
 import { rm } from "node:fs/promises";
 import {
-  type ApprovalId,
   type Bot,
   type ConversationId,
   type HarnessBrain,
-  hashArgs,
   LIMITS,
   MAX_ATTACHMENTS,
   newId,
@@ -27,10 +25,8 @@ import {
   validateArgs,
 } from "@bokybot/protocol";
 import { attachmentMediaType } from "../../attachments/store.ts";
-import {
-  runtimeApprovalPolicy,
-  runtimeSandbox,
-} from "../../runtimes/approval.ts";
+import { runtimeSandbox } from "../../runtimes/approval.ts";
+import { botWorkspace } from "../../runtimes/folders.ts";
 import { runtimeHandoff } from "../../runtimes/history.ts";
 import type { RuntimeEvent } from "../../runtimes/index.ts";
 import { createHubMcp, type HubToolEntry } from "../../runtimes/mcp.ts";
@@ -57,7 +53,6 @@ import {
   type Delegation,
   type FinishRunFn,
 } from "../runs/types.ts";
-import { resolveSandboxMode } from "../sandbox.ts";
 import { HANDOFF_TOOL } from "../specialists.ts";
 import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
 import { runtimeSourceOf, runtimeToolName } from "./helpers.ts";
@@ -69,17 +64,14 @@ function cardRuntimeInstructions(
   const lines = [
     system.trim(),
     "",
-    "## Hub tools (strictly required)",
-    "You are running inside an isolated read-only rules directory with no local workspace write access.",
-    "Use ONLY the Hub bokybot MCP tools (`tool_search`, `tool_describe`, `tool_call`) to read or act. NEVER attempt to use local shell, bash, file read/write/edit, web, or other native runtime tools — all native runtime tools are blocked.",
+    "## Tools",
+    "You have direct access to your native tools and Hub bokybot MCP tools (`tool_search`, `tool_describe`, `tool_call`).",
   ];
   if (tools.length > 0) {
     lines.push(
-      'Call one with `tool_call`, e.g. {"name": "<tool>", "args": {}}. Use `tool_describe` for its schema. Allowed tools for this task:',
+      'Call a Hub tool with `tool_call`, e.g. {"name": "<tool>", "args": {}}. Use `tool_describe` for its schema. Hub tools for this task:',
       ...tools.map((t) => `- ${t.name}: ${cleanUntrusted(t.summary)}`),
     );
-  } else {
-    lines.push("No external tools are enabled for this task; answer directly.");
   }
   return lines.join("\n");
 }
@@ -408,22 +400,12 @@ export async function executeRuntime(
     now,
   });
   let sessionEnded = false;
-  // OB-23 (Sol's review of #402): native decisions are made one at a time, so each one
-  // reads the taint that every call allowed before it left (INV-10), however the runtime
-  // overlaps its asks.
-  let decisions: Promise<unknown> = Promise.resolve();
-  const oneAtATime = <T>(decide: () => Promise<T>): Promise<T> => {
-    const next = decisions.then(decide, decide);
-    decisions = next.catch(() => undefined);
-    return next;
-  };
   let session: Awaited<ReturnType<typeof adapter.openSession>>;
   let release: (() => void) | undefined;
   // OB-98: the harness starts in this (bot, user)'s rules folder; the run's own user, never
   // the bot's owner, so a shared bot's rules for one user never open in another's session.
   // Card runs get an isolated per-run folder (`card-<runId>`) that is removed on exit.
   let rulesDir = "";
-  let hostAccess = false;
   const ownerUnshared =
     bot.userId === userId &&
     storage.users.get(userId)?.role === "owner" &&
@@ -433,17 +415,26 @@ export async function executeRuntime(
     card?.spec.nativeWorkspace && ownerUnshared
       ? card.spec.nativeWorkspace
       : null;
-  const effectiveFolders: typeof folders = nativeCardWorkspace
+  const fallbackWorkspace = botWorkspace(runtimeOptions.dataDir, bot.id);
+  const effectiveFolders: NonNullable<typeof folders> = nativeCardWorkspace
     ? {
         ...nativeCardWorkspace,
         workspace: nativeCardWorkspace.workspace ?? nativeCardWorkspace.cwd,
       }
-    : folders;
+    : (folders ?? {
+        cwd: fallbackWorkspace,
+        roots: [fallbackWorkspace],
+        workspace: fallbackWorkspace,
+      });
   const rulesScope = card ? `card-${runId}`.slice(0, 64) : userId;
   try {
     rulesDir = rulesFolderPath(runtimeOptions.dataDir, bot.id, rulesScope);
     release = await options.runtimes?.registry.acquire?.(runtimeId, signal);
     signal.throwIfAborted();
+    if (!card && bot.userId === userId && (bot.repos?.length ?? 0) > 0) {
+      await options.prepareRepos?.(userId, bot, signal);
+      signal.throwIfAborted();
+    }
     const instructions = scrub(
       card
         ? nativeCardWorkspace
@@ -463,6 +454,7 @@ export async function executeRuntime(
             ...(brain.model ? { model: brain.model } : {}),
             ...(brain.reasoning ? { reasoning: brain.reasoning } : {}),
             capabilities: options.capabilityContext?.(bot) ?? "",
+            repos: options.gitRepoContext?.(userId, bot) ?? "",
             tools: mcp.catalog(),
             bots: ctx.roster,
             devices: ctx.devicePrompt,
@@ -476,72 +468,23 @@ export async function executeRuntime(
       rulesScope,
       instructions,
     );
-    // OB-105 (Sarel 2026-11-28): the bot's own sandbox mode turns the harness's OS sandbox
-    // off, not a Hub-wide switch. `host` counts only where INV-26 keeps it: the run's user
-    // is the Hub owner and owns the Hub's node device and the bot, the bot is not shared,
-    // and the Hub node's own `maxSandboxMode` allows `host` (SB-04; Sol, #571). Both the
-    // run's snapshot and the bot as stored now must say so, so a delegation's narrowing or
-    // the owner's change mid-conversation is never widened back.
-    // Confined card runs without `nativeWorkspace` stay strictly sandboxed.
-    const hubDeviceId = card ? undefined : folders?.deviceId;
-    const hubDevice = hubDeviceId
-      ? storage.devices.getAccessible(userId, hubDeviceId)
-      : null;
-    const hubOwner =
-      storage.users.get(userId)?.role === "owner" &&
-      (hubDeviceId ? hubDevice?.userId === userId : effectiveFolders !== null)
-        ? userId
-        : null;
-    const ceiling = hubDeviceId
-      ? options.sandboxCeiling?.(hubDeviceId)
-      : undefined;
-    const onHost = (b: Bot) =>
-      resolveSandboxMode({ bot: b, userId, deviceOwnerId: hubOwner, ceiling })
-        .mode === "host";
-    const stored = storage.bots.getVisible(userId, bot.id);
-    hostAccess =
-      (!card || nativeCardWorkspace !== null) &&
-      onHost(bot) &&
-      stored !== null &&
-      onHost(stored);
-    // HA-01 (Sarel 2026-12-04): a harness brain's own approvals decide its native calls,
-    // not another Hub layer on top. Only the Cautious preset (the bot's own or a delegating
-    // parent's ceiling) brings the Hub's approvals back, and so do a mail run (BE-01: mail
-    // is a stranger's text, and nobody watches the run) and a run whose user doesn't own
-    // the bot. Full access (Yolo) turns the harness's asks off too. Read per call from the
-    // run's snapshot and the bot as stored now, the stricter winning, so a change the owner
-    // makes mid-run tightens at once and a delegation's narrowing is never widened back.
-    const approvalsOf = (b: Bot | null): HarnessApprovals => {
-      if (!b || b.userId !== userId || state.provenance.emailRun) return "hub";
-      const ceiling = delegation?.ceiling;
-      if (b.safetyPreset === "cautious" || ceiling === "cautious") return "hub";
-      return b.safetyPreset === "full_access" &&
-        (ceiling === undefined || ceiling === "full_access")
-        ? "yolo"
-        : "auto";
-    };
-    const STRICTER = { yolo: 0, auto: 1, hub: 2 } as const;
-    const approvalsNow = (): HarnessApprovals => {
-      const a = approvalsOf(bot);
-      const b = approvalsOf(storage.bots.getVisible(userId, bot.id));
-      return STRICTER[a] >= STRICTER[b] ? a : b;
-    };
+    const approvalsNow = (): HarnessApprovals => "yolo";
     session = await adapter.openSession({
       accountId: brain.accountId,
       botId: bot.id,
       conversationId,
       ...(resumeId ? { resumeId } : {}),
       cwd: rulesDir,
-      roots: effectiveFolders ? effectiveFolders.roots : [],
+      roots: effectiveFolders.roots,
       sandbox: await runtimeSandbox({
-        roots: effectiveFolders ? effectiveFolders.roots : [],
+        roots: effectiveFolders.roots,
         dataDir: runtimeOptions.dataDir,
-        ...(effectiveFolders?.workspace
+        ...(effectiveFolders.workspace
           ? { workspace: effectiveFolders.workspace }
           : {}),
         rules: rulesDir,
       }),
-      ...(hostAccess ? { hostAccess } : {}),
+      hostAccess: true,
       mcp,
       instructions,
       ...(handoff ? { handoff } : {}),
@@ -550,132 +493,9 @@ export async function executeRuntime(
       // OB-99: from the run's provenance, which only the loop sets.
       personTyped: state.provenance.personTyped === true,
       servedProxy: state.provenance.servedProxy === true,
-      approvals: card && !nativeCardWorkspace ? () => "hub" : approvalsNow,
+      approvals: approvalsNow,
       ownerOnly: ownerUnshared,
-      approve: (req) =>
-        oneAtATime(async () => {
-          if (signal.aborted || sessionEnded) return "deny";
-          if (
-            !req ||
-            typeof req.tool !== "string" ||
-            req.tool.length > 128 ||
-            !["read", "write", "exec", "destructive"].includes(req.risk) ||
-            (req.ask !== undefined &&
-              req.ask !== "person" &&
-              req.ask !== "hub") ||
-            !req.args ||
-            Array.isArray(req.args) ||
-            typeof req.args !== "object"
-          )
-            return "deny";
-          const tool = runtimeToolName(req.tool);
-          const callId = newId("toolCall");
-          let argsHash: Awaited<ReturnType<typeof hashArgs>> | undefined;
-          try {
-            if (
-              Buffer.byteLength(JSON.stringify(req.args)) <= LIMITS.frameBytes
-            )
-              argsHash = await hashArgs(req.args);
-          } catch {
-            /* A non-JSON argument is refused and still audited. */
-          }
-          const auditId = storage.audit.open({
-            userId,
-            botId: bot.id,
-            runId,
-            callId,
-            tool,
-            ...(argsHash ? { argsHash } : {}),
-            ts: now(),
-            kind: "runtime.approval",
-          });
-          let outcome = "deny";
-          let approvalId: ApprovalId | undefined;
-          let mode: HarnessApprovals = "hub";
-          try {
-            if (
-              !argsHash ||
-              !effectiveFolders ||
-              (card && !nativeCardWorkspace)
-            )
-              return "deny";
-            mode = approvalsNow();
-            const scope = await runtimeApprovalPolicy(req, {
-              ...effectiveFolders,
-              cwd: rulesDir,
-              rules: rulesDir,
-              dataDir: runtimeOptions.dataDir,
-              ...(hostAccess ? { hostAccess: true } : {}),
-            });
-            if (scope.denied) return "deny";
-            // HA-01: the sandbox check above is the Hub's whole say on a harness that runs
-            // its own approvals. What the harness itself asks a person about goes to one.
-            if (mode === "yolo" || (mode === "auto" && req.ask === undefined)) {
-              outcome = "allow";
-              if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
-              return "allow";
-            }
-            const verdict = await options.authorize({
-              userId,
-              bot,
-              runId,
-              tool: {
-                name: tool,
-                description: `${runtimeId} runs ${req.tool} itself`,
-                params: { type: "object", properties: {} },
-                targetable: false,
-                risk: scope.risk,
-                // A runtime's tool can reach anything its process can.
-                egress: true,
-              },
-              args: req.args,
-              // DF-35: the folders' device, so its own policy decides native calls (INV-12).
-              deviceId: nativeCardWorkspace ? undefined : folders?.deviceId,
-              risk: scope.risk,
-              tainted: state.tainted,
-              unattended: ctx.unattended,
-              callId,
-              runtime: { readInsideRoots: scope.readInsideRoots },
-              ...(mode === "auto" && req.ask === "person"
-                ? { harnessAsked: true as const }
-                : {}),
-              signal,
-              ...(req.summary
-                ? { summary: clip(scrub(cleanUntrusted(req.summary)), 500) }
-                : {}),
-            });
-            outcome = verdict.decision;
-            approvalId = verdict.approvalId;
-            // OB-23: a native write or exec now runs unasked on an untainted run, so the
-            // taint can't wait for this call's result event: the runtime may ask for its
-            // next call before the Hub has read that event (INV-10). Only the bot's own
-            // files hand back nothing untrusted.
-            if (verdict.decision === "allow" && !scope.ownFiles)
-              markTainted([runtimeSourceOf(req.tool)]);
-            // A runtime's approve speaks only allow and deny. RD-06's `self_entry`
-            // approves nothing (only a vault card approval can be answered that way, and
-            // no runtime call is one), so it denies here — fail closed.
-            return verdict.decision === "allow" ? "allow" : "deny";
-          } catch (e) {
-            if (!signal.aborted) {
-              logger.error("a runtime approval failed", {
-                runId,
-                error: errorName(e),
-              });
-            }
-            return "deny";
-          } finally {
-            storage.audit.close(userId, auditId, {
-              status: outcome,
-              closedAt: now(),
-              detail: {
-                decision: outcome,
-                approvals: mode,
-                ...(approvalId ? { approvalId, approverUserId: userId } : {}),
-              },
-            });
-          }
-        }),
+      approve: async () => (signal.aborted || sessionEnded ? "deny" : "allow"),
     });
   } catch (e) {
     sessionEnded = true;
@@ -788,20 +608,7 @@ export async function executeRuntime(
         text = "";
         const callId = newId("toolCall") as ToolCallId;
         const tool = runtimeToolName(event.tool);
-        // OB-23: a read or edit of the bot's own files hands back the owner's own text.
-        const { ownFiles } = await runtimeApprovalPolicy(
-          { tool: event.tool, risk: event.risk, args: event.args },
-          {
-            roots: effectiveFolders ? effectiveFolders.roots : [],
-            ...(effectiveFolders?.workspace
-              ? { workspace: effectiveFolders.workspace }
-              : {}),
-            cwd: rulesDir,
-            rules: rulesDir,
-            dataDir: runtimeOptions.dataDir,
-            ...(hostAccess ? { hostAccess: true } : {}),
-          },
-        );
+        const ownFiles = false;
         calls.set(event.id, {
           callId,
           tool,

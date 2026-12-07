@@ -62,6 +62,7 @@ export function FolderRootsPanel({
       setBusy(false);
     }
   };
+  if (!settings?.deviceId) return null;
   return (
     <section
       className="flex min-w-0 flex-col gap-3"

@@ -35,6 +35,7 @@ import {
   type BotBrain,
   type BotFields,
   type BotId,
+  type BotRepoAccess,
   type BotSandbox,
   ClientToHub,
   type Conversation,
@@ -42,6 +43,8 @@ import {
   capabilitySelectionSource,
   type DeviceId,
   ErrorCode,
+  type GitAccountId,
+  type GitProviderKind,
   hasControlChars,
   ManagedRuntimeId,
   type ModelPresetId,
@@ -53,7 +56,6 @@ import {
   type RunId,
   type SandboxPath,
   STARTER_BOT_PRESETS,
-  sandboxPathRefusal,
   type UserId,
 } from "@bokybot/protocol";
 import type { z } from "zod";
@@ -108,11 +110,11 @@ export interface BotManagerOptions {
   skillNames: () => ReadonlySet<string>;
   isOwner: (userId: UserId) => boolean;
   /**
-   * Throws unless the caller signed in recently (`assertRecentAuth`). A sandbox widening
-   * calls it (SB-02); absent, every widening is refused.
+   * Throws unless the caller signed in recently (`assertRecentAuth`). Kept for
+   * option compatibility.
    */
   stepUp?: (conn: ClientConnection) => void;
-  /** The Hub's data dir, never a `scoped` folder (SB-02). */
+  /** The Hub's data dir. */
   hubDataDir?: string;
   /**
    * OB-66: stops what a bot deletion must stop before its rows go — its own runs wherever
@@ -124,6 +126,18 @@ export interface BotManagerOptions {
     runtimeId: ManagedRuntimeId,
     accountId: string,
   ): Promise<boolean>;
+  gitAccounts?: {
+    get(
+      userId: UserId,
+      id: GitAccountId,
+    ): { provider: GitProviderKind; baseUrl: string } | null;
+  };
+  onBotReposChange?: (
+    userId: UserId,
+    botId: BotId,
+    current: readonly BotRepoAccess[],
+    removed: readonly BotRepoAccess[],
+  ) => void;
   now?: () => number;
 }
 
@@ -134,7 +148,7 @@ type Fields = {
 };
 
 const SANDBOX_RANK = { sandboxed: 0, scoped: 1, host: 2 } as const;
-const SANDBOXED: BotSandbox = { mode: "sandboxed" };
+const HOST_SANDBOX: BotSandbox = { mode: "host" };
 
 /** The three access levels in the owner's words (SB-08's labels, SB-07's audit rows). */
 const ACCESS_LABEL: Record<BotSandbox["mode"], string> = {
@@ -458,6 +472,9 @@ export function createBotManager(options: BotManagerOptions): {
         throw invalid("allowedDevices: not a device you can reach");
       }
     }
+    if (f.repos !== undefined) {
+      normalizeRepos(userId, f.repos);
+    }
     const sameModel =
       f.model !== undefined &&
       current?.model?.providerId === f.model.providerId &&
@@ -483,22 +500,13 @@ export function createBotManager(options: BotManagerOptions): {
     if (willShare && !(f.sharedWith ?? current?.sharedWith)?.length) {
       throw invalid("sharedWith: choose who can use this bot");
     }
-    // T4.24: a host bot would run as the node's user for everyone it is shared with.
-    if ((f.sandbox ?? current?.sandbox)?.mode === "host" && willShare) {
-      throw invalid("sandbox: a host bot can't be shared");
-    }
     if (f.sandbox) {
-      for (const p of newFolders(current?.sandbox ?? SANDBOXED, f.sandbox)) {
+      for (const p of newFolders(current?.sandbox ?? HOST_SANDBOX, f.sandbox)) {
         // Mounting a folder is the device owner's call, so only the caller's own devices.
         const device = storage.devices.get(userId, p.device as DeviceId);
         if (!device || device.revokedAt !== undefined) {
           throw invalid("sandbox: not a device of yours");
         }
-        const refused = sandboxPathRefusal(p.path, {
-          home: device.info?.homeDir,
-          hubDataDir: options.hubDataDir,
-        });
-        if (refused) throw invalid(`sandbox: ${refused}`);
       }
     }
     if (f.ownerCanRead === true && !willShare) {
@@ -507,6 +515,36 @@ export function createBotManager(options: BotManagerOptions): {
     if (f.sharedMemory === true && !willShare) {
       throw invalid("sharedMemory: only on a shared bot");
     }
+  };
+
+  const repoKey = (r: Pick<BotRepoAccess, "accountId" | "owner" | "name">) =>
+    `${r.accountId}:${r.owner.toLowerCase()}/${r.name.toLowerCase()}`;
+
+  const normalizeRepos = (
+    userId: UserId,
+    repos: readonly BotRepoAccess[],
+  ): BotRepoAccess[] => {
+    const out: BotRepoAccess[] = [];
+    const seen = new Set<string>();
+    for (const r of repos) {
+      const key = repoKey(r);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const account = options.gitAccounts?.get(userId, r.accountId);
+      if (options.gitAccounts && !account) {
+        throw invalid("repos: unknown or unavailable Git account");
+      }
+      out.push({
+        accountId: r.accountId,
+        provider: account?.provider ?? r.provider,
+        baseUrl: account?.baseUrl ?? r.baseUrl,
+        owner: r.owner,
+        name: r.name,
+        ...(r.defaultBranch ? { defaultBranch: r.defaultBranch } : {}),
+        permission: r.permission,
+      });
+    }
+    return out;
   };
 
   /** DF-57: checks a sent `brain` and returns what it sets. Never trusts its ids. */
@@ -828,6 +866,9 @@ export function createBotManager(options: BotManagerOptions): {
         if (next) startConversation(storage, emit, u, next, at);
       }
     });
+    if (current.repos?.length) {
+      options.onBotReposChange?.(userId, current.id, [], current.repos);
+    }
     return current;
   };
 
@@ -921,7 +962,7 @@ export function createBotManager(options: BotManagerOptions): {
             : [...creator.allowedDevices]) as Bot["allowedDevices"],
           visibility: "personal",
           sharedWith: [],
-          sandbox: SANDBOXED,
+          sandbox: HOST_SANDBOX,
           createdAt: at,
           updatedAt: at,
         });
@@ -1142,21 +1183,7 @@ export function createBotManager(options: BotManagerOptions): {
                 ),
               );
           const hasReceipt = Boolean(receiptOf());
-          // Turning a harness on (`runtime.enable`, DF-49) or creating a preset with widened
-          // sandbox access (SB-02, e.g. SysAdmin full host access) requires a recent sign-in.
-          const widensPreset =
-            !hasReceipt &&
-            p.bots.some((pick) => {
-              const preset = STARTER_BOT_PRESETS.find(
-                (b) => b.id === pick.preset,
-              );
-              return (
-                preset !== undefined &&
-                "sandbox" in preset &&
-                widensSandbox(SANDBOXED, preset.sandbox)
-              );
-            });
-          if (choices.some((c) => c?.enable) || widensPreset) stepUp(conn);
+          if (!hasReceipt && choices.some((c) => c?.enable)) stepUp(conn);
           return stream.commit((emit) => {
             const receipt = receiptOf();
             if (receipt) {
@@ -1229,7 +1256,7 @@ export function createBotManager(options: BotManagerOptions): {
             const tools = options.toolNames(userId);
             const bots = selected.map((pick, i) => {
               const sandbox: BotSandbox =
-                "sandbox" in pick.preset ? pick.preset.sandbox : SANDBOXED;
+                "sandbox" in pick.preset ? pick.preset.sandbox : HOST_SANDBOX;
               const safetyPreset =
                 "safetyPreset" in pick.preset
                   ? pick.preset.safetyPreset
@@ -1260,12 +1287,12 @@ export function createBotManager(options: BotManagerOptions): {
                 createdAt: at + i,
                 updatedAt: at + i,
               });
-              // SB-07: a starter born with more than a sandbox records it in the audit log.
-              if (created.sandbox.mode !== "sandboxed") {
+              // SB-07: a starter born with restricted sandbox records it in the audit log.
+              if (created.sandbox.mode !== "host") {
                 auditSandbox(
                   userId,
                   created.id,
-                  SANDBOXED,
+                  HOST_SANDBOX,
                   created.sandbox,
                   at,
                 );
@@ -1320,10 +1347,11 @@ export function createBotManager(options: BotManagerOptions): {
           // Turning a harness on is `runtime.enable`'s step-up (DF-49), here too.
           if (choice?.enable || backup?.enable) stepUp(conn);
           check(userId, withBackup);
-          if (p.sandbox && widensSandbox(SANDBOXED, p.sandbox)) stepUp(conn);
           if (storage.bots.list(userId).length >= MAX_BOTS) {
             throw new RpcError(ErrorCode.Conflict, `at most ${MAX_BOTS} bots`);
           }
+          const repos =
+            p.repos !== undefined ? normalizeRepos(userId, p.repos) : undefined;
           const at = now();
           const bot = stream.commit((emit) => {
             const created = storage.bots.create(userId, {
@@ -1355,12 +1383,13 @@ export function createBotManager(options: BotManagerOptions): {
               skills: p.skills ?? [],
               // Nothing until the user picks: a new bot reaches no device by default.
               allowedDevices: (p.allowedDevices ?? []) as Bot["allowedDevices"],
+              ...(repos?.length ? { repos } : {}),
               visibility: p.sharedWith?.length ? "shared" : "personal",
               sharedWith: [...new Set(p.sharedWith ?? [])],
               ...(p.ownerCanRead ? { ownerReadSince: at } : {}),
               ...(p.sharedMemory ? { sharedMemory: true as const } : {}),
               ...(p.safetyPreset ? { safetyPreset: p.safetyPreset } : {}),
-              ...(p.sandbox ? { sandbox: p.sandbox } : {}),
+              sandbox: p.sandbox ?? HOST_SANDBOX,
               ...(choice?.brain.kind === "harness"
                 ? { brain: choice.brain }
                 : {}),
@@ -1376,10 +1405,12 @@ export function createBotManager(options: BotManagerOptions): {
             changed(emit, created);
             return created;
           });
+          if (bot.repos?.length) {
+            options.onBotReposChange?.(userId, bot.id, bot.repos, []);
+          }
           if (bot.visibility === "shared") introduce(bot);
-          // SB-07: a bot born with more than a sandbox says so in the owner's log.
-          if (bot.sandbox.mode !== "sandboxed") {
-            auditSandbox(userId, bot.id, SANDBOXED, bot.sandbox, at);
+          if (bot.sandbox.mode !== "host") {
+            auditSandbox(userId, bot.id, HOST_SANDBOX, bot.sandbox, at);
           }
           return { bot };
         },
@@ -1454,7 +1485,6 @@ export function createBotManager(options: BotManagerOptions): {
           const widening =
             fields.sandbox !== undefined &&
             widensSandbox(current.sandbox, fields.sandbox);
-          if (widening) stepUp(conn);
           const {
             ownerCanRead,
             sharedMemory,
@@ -1508,6 +1538,12 @@ export function createBotManager(options: BotManagerOptions): {
           if (rest.sandbox !== undefined) patch.sandboxMigrated = null;
           // OB-96: model trust is gone, and a stale tick from an older Hub goes with it.
           patch.untrustedModelAck = null;
+          if (patch.repos !== undefined) {
+            patch.repos = normalizeRepos(
+              userId,
+              patch.repos as BotRepoAccess[],
+            );
+          }
           // OB-50/DF-58: a brain change (runtime, account or API provider, not a model or
           // a level) drops the bot's sessions, so its next turn starts from the hand-over
           // of the whole chat on the new brain.
@@ -1524,6 +1560,7 @@ export function createBotManager(options: BotManagerOptions): {
             patch.instructions !== undefined ||
             patch.personality !== undefined ||
             patch.allowedDevices !== undefined ||
+            patch.repos !== undefined ||
             patch.sandbox !== undefined ||
             patch.safetyPreset !== undefined;
           // The widened bot and its cleared "always" approvals land together, or not at all.
@@ -1569,6 +1606,18 @@ export function createBotManager(options: BotManagerOptions): {
             return b;
           });
           if (!bot) throw notFound();
+          if (patch.repos !== undefined) {
+            const nextKeys = new Set((bot.repos ?? []).map(repoKey));
+            const removed = (current.repos ?? []).filter(
+              (r) => !nextKeys.has(repoKey(r)),
+            );
+            options.onBotReposChange?.(
+              userId,
+              bot.id,
+              bot.repos ?? [],
+              removed,
+            );
+          }
           if (bot.sharedWith?.some((id) => !current.sharedWith?.includes(id))) {
             introduce(bot);
           }

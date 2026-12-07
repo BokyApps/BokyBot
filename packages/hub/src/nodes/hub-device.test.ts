@@ -20,7 +20,6 @@ import {
   createHubNode,
   ensureHubDevice,
   HUB_DEVICE_NAME,
-  HUB_WORKSPACE_HOME,
   hostRefusal,
   hubNodeCommand,
   hubNodeUrl,
@@ -322,35 +321,56 @@ test("isContainerizedHub detects container markers and tmpfs home mounts", () =>
   ).toBe(false);
 });
 
-test("containerized createHubNode provisions persistent hub-home/bokybot-projects and passes BOKY_HUB_WORKSPACE_HOME", async () => {
-  const { base } = await setup();
+test("containerized createHubNode does not register or spawn a Hub device and cleans up legacy Hub (this server) rows", async () => {
+  const { storage, owner, base } = await setup();
   const dataDir = mkdtempSync(join(tmpdir(), "df16-container-data-"));
   dirs.push(dataDir);
-  let env: Record<string, string> = {};
+
+  // Seed a legacy Hub device identity + DB row alongside a real paired desktop node.
+  const legacyId = (await ensureHubDevice(base)) as DeviceId;
+  expect(storage.devices.get(owner.user.id, legacyId)?.name).toBe(
+    HUB_DEVICE_NAME,
+  );
+  const existingCount = storage.devices.list(owner.user.id).length;
+  expect(existingCount).toBe(2);
+
+  let spawned = 0;
+  const published: { userId: string; event: unknown }[] = [];
   const node = createHubNode({
     ...base,
+    events: {
+      publish(userId, event) {
+        published.push({ userId, event });
+      },
+    },
+    now: () => 123_456,
     dataDir,
     bindHost: "0.0.0.0",
     command: () => ["bun", "run", "/app/boky-node.js"],
     host: () => ({ uid: 1000, groups: [1000], groupFile: "" }),
     containerized: () => true,
-    spawn: (_c, e) => {
-      env = e;
+    spawn: () => {
+      spawned++;
       return { exited: new Promise(() => {}), kill() {} };
     },
   });
-  expect(await node.start(8080)).not.toBeNull();
-  const expectedHome = join(dataDir, HUB_WORKSPACE_HOME);
-  expect(statSync(expectedHome).isDirectory()).toBe(true);
-  expect(statSync(join(expectedHome, "bokybot-projects")).isDirectory()).toBe(
-    true,
-  );
-  expect(statSync(expectedHome).mode & 0o777).toBe(0o700);
-  expect(env.HOME).toBe(expectedHome);
-  expect(env.BOKY_HUB_WORKSPACE_HOME).toBe(expectedHome);
-  expect(env.BOKY_NODE_HOME).toBe(base.home);
-  expect(env.BOKY_HUB_DATA_DIR).toBe(dataDir);
-  node.stop();
+
+  expect(await node.start(8080)).toBeNull();
+  expect(node.deviceId()).toBeUndefined();
+  expect(spawned).toBe(0);
+  expect(storage.devices.get(owner.user.id, legacyId)).toBeNull();
+  expect(storage.devices.list(owner.user.id)).toEqual([owner.device]);
+  expect(published).toEqual([
+    {
+      userId: owner.user.id,
+      event: {
+        ts: 123_456,
+        type: "device.deleted",
+        data: { deviceId: legacyId },
+      },
+    },
+  ]);
+  expect(await loadIdentity(base.home)).toBeNull();
 });
 
 test("native createHubNode provisions ~/bokybot-projects without setting BOKY_HUB_WORKSPACE_HOME", async () => {

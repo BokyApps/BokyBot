@@ -126,6 +126,14 @@ import {
   MkdirResult,
 } from "./folders.ts";
 import {
+  BotRepoAccess,
+  GitAccountAddParams,
+  GitAccountUpdateParams,
+  GitAccountView,
+  GitRepoSummary,
+  GitRepoSyncEntry,
+} from "./git.ts";
+import {
   ConfigSettingValue,
   HubConfigDiagnostics,
   RuntimeConfigKey,
@@ -143,6 +151,7 @@ import {
   DesktopHelpId,
   DeviceId,
   EmailAddressId,
+  GitAccountId,
   LessonId,
   MemoryWriteId,
   MessageId,
@@ -213,6 +222,7 @@ import {
   SECRET_VALUE_MAX,
   SecretDelivery,
   SecretHandle,
+  SecretHost,
   SecretRequest,
   SecretRequestStatus,
   SecretSourceRecord,
@@ -229,12 +239,15 @@ import {
 } from "./signing.ts";
 import { ArgsHash, ToolName, ToolSpec } from "./tools.ts";
 import {
+  SshUsername,
   VAULT_BULK_MAX,
+  VaultBots,
   VaultExpiresIn,
   VaultItem,
   VaultItemFields,
   VaultItemName,
   VaultItemType,
+  VaultItemUpdateFields,
   VaultTotpCode,
   VaultValues,
 } from "./vault.ts";
@@ -1212,6 +1225,7 @@ export const BotFields = z.object({
   allowedDevices: z
     .union([z.literal("all"), z.array(DeviceId).max(LIMITS.list)])
     .optional(),
+  repos: z.array(BotRepoAccess).max(LIMITS.list).optional(),
   visibility: z.enum(["personal", "shared"]).optional(),
   /** Replace the chosen Hub users; empty revokes every grant (D-06). */
   sharedWith: z.array(UserId).max(LIMITS.list).optional(),
@@ -1525,7 +1539,10 @@ export const ClientToHub = {
    */
   "client.subscribe": request(
     z.object({ cursor: z.number().int().nonnegative() }),
-    z.object({ headSeq: z.number().int().nonnegative() }),
+    z.object({
+      headSeq: z.number().int().nonnegative(),
+      deviceIds: z.array(DeviceId).max(LIMITS.list).optional(),
+    }),
   ),
   "chat.send": request(
     ChatSendParams,
@@ -1760,7 +1777,7 @@ export const ClientToHub = {
   "vault.update": request(
     z.object({
       id: SecretHandle,
-      fields: VaultItemFields.partial().optional(),
+      fields: VaultItemUpdateFields.optional(),
       values: VaultValues.optional(),
       expiresIn: VaultExpiresIn.nullable().optional(),
     }),
@@ -1805,6 +1822,22 @@ export const ClientToHub = {
     z.object({ deleted: z.number().int().nonnegative() }),
   ),
   /**
+   * Generates a new Ed25519 SSH keypair on the Hub and stores it in the Secret Vault.
+   * Only the non-secret item metadata (including `publicKey` and `fingerprint`) is
+   * returned; the private key never leaves the Hub unless revealed after step-up.
+   */
+  "vault.ssh.generate": request(
+    z.object({
+      name: VaultItemName,
+      sshUsername: SshUsername.optional(),
+      hosts: z.array(SecretHost).min(1).max(16).optional(),
+      bots: VaultBots.optional(),
+      expiresIn: VaultExpiresIn.optional(),
+      note: z.string().min(1).max(SECRET_VALUE_MAX).optional(),
+    }),
+    z.object({ item: VaultItem }),
+  ),
+  /**
    * CN-04a: the caller's connectors, and the catalogue the Settings tiles are built from.
    * A connector's view names its account and where it goes, never its app password or a
    * calendar feed's secret path.
@@ -1844,6 +1877,55 @@ export const ClientToHub = {
   "connector.test": request(
     z.object({ id: ConnectorId }),
     z.object({ connector: ConnectorView }),
+  ),
+  /** List connected GitHub & Forgejo accounts (metadata only, tokens stay in Vault). */
+  "git.account.list": request(
+    z.object({}),
+    z.object({ accounts: z.array(GitAccountView).max(LIMITS.list) }),
+  ),
+  /** Verify a GitHub or Forgejo PAT, save it in the Secret Vault, and return the account. */
+  "git.account.add": request(
+    GitAccountAddParams,
+    z.object({ account: GitAccountView }),
+  ),
+  /** Update a connected GitHub/Forgejo account's label, token, or commit email. */
+  "git.account.update": request(
+    GitAccountUpdateParams,
+    z.object({ account: GitAccountView }),
+  ),
+  /** Remove a GitHub/Forgejo account, its Vault secret, and any bot repo references. */
+  "git.account.remove": request(
+    z.object({ id: GitAccountId }),
+    z.object({ removed: z.boolean() }),
+  ),
+  /** Re-verify a connected GitHub/Forgejo account against `/user` and update its status. */
+  "git.account.test": request(
+    z.object({ id: GitAccountId }),
+    z.object({ account: GitAccountView }),
+  ),
+  /** Browse/search repositories accessible to a connected GitHub/Forgejo account. */
+  "git.repos": request(
+    z.object({
+      accountId: GitAccountId,
+      query: z.string().max(200).optional(),
+      page: z.number().int().min(1).max(100).optional(),
+    }),
+    z.object({
+      repos: z.array(GitRepoSummary).max(LIMITS.list),
+      hasMore: z.boolean(),
+    }),
+  ),
+  /** Clone or pull/sync the Git repositories attached to a bot into its workspace. */
+  "git.bot.sync": request(
+    z.object({
+      botId: BotId,
+      accountId: GitAccountId.optional(),
+      owner: z.string().max(128).optional(),
+      name: z.string().max(128).optional(),
+    }),
+    z.object({
+      results: z.array(GitRepoSyncEntry).max(LIMITS.list),
+    }),
   ),
   /**
    * CN-09: the caller's optional Composio account and the apps linked through it.

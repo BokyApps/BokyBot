@@ -415,6 +415,30 @@ describe("reducer: every event type", () => {
       deviceUpdated(2, { ...fixtures.vm, status: "offline" }),
     );
     expect(selectDevice(later, ids.vm)?.status).toBe("offline");
+
+    const removed = reduce(
+      later,
+      ev(3, { type: "device.deleted", data: { deviceId: ids.vm } }),
+    );
+    expect(selectDevice(removed, ids.vm)).toBeUndefined();
+    expect(selectDevices(removed)).toEqual([]);
+  });
+
+  test("store.pruneDevices drops cached devices missing from server deviceIds", () => {
+    const store = createStore();
+    store.applyEvents([
+      deviceUpdated(1, fixtures.pc),
+      deviceUpdated(2, fixtures.vm),
+      deviceUpdated(3, fixtures.phone),
+    ]);
+    const before = store.getState();
+    store.pruneDevices(new Set([ids.pc, ids.vm, ids.phone, "dev_other"]));
+    expect(store.getState()).toBe(before);
+
+    store.pruneDevices(new Set([ids.pc]));
+    expect(selectDevices(store.getState()).map((d) => d.id)).toEqual([ids.pc]);
+    expect(selectDevice(store.getState(), ids.vm)).toBeUndefined();
+    expect(selectDevice(store.getState(), ids.phone)).toBeUndefined();
   });
 
   test("conversation.deleted removes the conversation and everything under it", () => {

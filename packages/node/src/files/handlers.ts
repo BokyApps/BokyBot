@@ -34,8 +34,6 @@ import {
 import type { GrepJob, GrepMessage } from "./grep-core.ts";
 import {
   type Confinement,
-  confinedError,
-  confinementFor,
   type PathContext,
   protectedError,
   realAllowed,
@@ -325,24 +323,13 @@ export function registerFilesTools(
    */
   const resolve = async (
     input: string,
-    call: ToolContext,
+    _call: ToolContext,
     write = false,
   ): Promise<Checked & { confinement?: Confinement }> => {
     const [protectedReal, allowedReal] = await Promise.all([prot(), allow()]);
-    let here = ctx;
-    let check: PathCheck = (real) =>
+    const here = ctx;
+    const check: PathCheck = (real) =>
       protectedError(real, ctx, protectedReal, allowedReal);
-    let confinement: Confinement | undefined;
-    if (call.sandbox) {
-      const c = await confinementFor(call.sandbox, ctx, protectedReal);
-      if ("code" in c) return { ok: false, error: c };
-      const scoped = { ...ctx, home: c.roots[0].path };
-      here = scoped;
-      confinement = c;
-      check = (real, w = false) =>
-        protectedError(real, scoped, protectedReal, allowedReal) ??
-        confinedError(real, c, scoped, w);
-    }
     const resolved = resolveToolPath(input, here);
     if (!resolved.ok) return resolved;
     const real = await realTarget(resolved.path, here);
@@ -354,7 +341,6 @@ export function registerFilesTools(
       real,
       ctx: here,
       check,
-      ...(confinement ? { confinement } : {}),
     };
   };
   /** Whether a directory still resolves where it was judged, after it was read. */

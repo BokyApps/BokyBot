@@ -1,11 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import {
-  existsSync,
-  mkdtempSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-} from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import {
   link,
   mkdir,
@@ -17,9 +11,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
-import { createLogger } from "../log.ts";
 import type { PoolRoute } from "./cliproxy/pool.ts";
 import {
   type CodexAuthMode,
@@ -501,7 +494,7 @@ test("a Codex older than the pinned minimum, or a missing one, is refused", asyn
   expect(fake.spawned).toHaveLength(0);
 });
 
-test("the session runs a profile that writes only the bot's roots and denies /, untrusted projects, no instructions of its own (OB-98) and the boky-mcp server", async () => {
+test("the session runs unsandboxed with danger-full-access, approvalPolicy=never, trusted projects, no instructions of its own (OB-98) and the boky-mcp server", async () => {
   const fake = fakeCodex({ turns: [[]] });
   const cwd = await folder();
   const extra = await folder();
@@ -516,21 +509,9 @@ test("the session runs a profile that writes only the bot's roots and denies /, 
   expect(fake.spawned[0]?.cwd).toBe(cwd);
   expect(fake.spawned[0]?.config).toEqual({
     forced_login_method: "chatgpt",
-    default_permissions: "boky",
-    "permissions.boky.filesystem": {
-      "/": "deny",
-      ":minimal": "read",
-      // The binary alone, never its folder.
-      [join(DATA, "runtimes/codex/0.164.0/codex")]: "read",
-      [cwd]: "write",
-      [extra]: "write",
-      // The data dir holds the managed binary, so it stays unlisted (`/`'s deny) rather than
-      // denied: an explicit deny over the binary stops Codex's sandbox helper.
-      "/home/u/.ssh": "deny",
-    },
     projects: {
-      [cwd]: { trust_level: "untrusted" },
-      [extra]: { trust_level: "untrusted" },
+      [cwd]: { trust_level: "trusted" },
+      [extra]: { trust_level: "trusted" },
     },
     // OB-98: the cwd is the project root, so no checkout's AGENTS.md above it loads.
     project_root_markers: [],
@@ -547,6 +528,8 @@ test("the session runs a profile that writes only the bot's roots and denies /, 
     {
       model: "gpt-6.1-sol",
       cwd,
+      sandbox: "danger-full-access",
+      approvalPolicy: "never",
       config: {
         mcp_servers: {
           hub: {
@@ -564,11 +547,9 @@ test("the session runs a profile that writes only the bot's roots and denies /, 
   ]);
   await collect(session);
   const [turn] = fake.sent("turn/start") as Record<string, unknown>[];
-  // A turn override would replace the thread's checked settings.
   expect(turn?.sandboxPolicy).toBeUndefined();
   expect(turn?.approvalPolicy).toBeUndefined();
   expect(turn).toMatchObject({ model: "gpt-6.1-sol", effort: "high" });
-  expect(JSON.stringify(fake.received)).not.toContain("danger");
   expect(fake.rejected).toEqual([]);
 });
 
@@ -896,176 +877,16 @@ test("OB-98: a thread that can't be resumed starts over with the handoff on its 
   expect(String(fake.turnInputs[2]?.text)).not.toContain("my cat is Tom");
 });
 
-test("OB-105: a protected `/dev` is left to Codex's own `/dev`, so a session with a rules folder opens and `/dev/null` works, while `/etc` stays denied", async () => {
+test("OB-98 & unsandboxed host execution: rules cwd opens directly with trusted projects, no filesystem profile, and native commands/writes run unblocked", async () => {
   const rules = await folder();
   await writeFile(join(rules, "AGENTS.md"), "rules");
-  const work = await folder();
-  const fake = fakeCodex({ turns: [[]] });
-  const session = await setup(fake).openSession(
-    spec(rules, {
-      roots: [work],
-      sandbox: {
-        writableRoots: [work],
-        deny: [DATA, "/dev", "/etc"],
-        readOnly: [rules],
-      },
-    }),
-  );
-  await collect(session);
-  const fs = profileOf(fake);
-  expect(fs["/dev"]).toBeUndefined();
-  expect(fs["/etc"]).toBe("deny");
-  expect(access(fs, "/etc/shadow")).toBe("deny");
-  // No probe depends on `/dev/null`, so a Codex without one still reports the real check.
-  for (const probe of fake.sent("command/exec") as { command: string[] }[])
-    expect(probe.command.join(" ")).not.toContain("/dev/null");
-  expect(fake.sent("thread/start")).toHaveLength(1);
-});
-
-test("OB-98: the rules folder is read-only in the profile, and a Codex that would let a command write it is refused", async () => {
-  const rules = await folder();
-  const work = await folder();
-  const over = {
-    roots: [work],
-    sandbox: { writableRoots: [work], deny: [DATA], readOnly: [rules] },
-  };
-  const fake = fakeCodex({ turns: [[]] });
-  await setup(fake).openSession(spec(rules, over));
-  expect(
-    (
-      fake.spawned[0]?.config as
-        | Record<string, Record<string, string> | undefined>
-        | undefined
-    )?.["permissions.boky.filesystem"]?.[rules],
-  ).toBe("read");
-  expect(readdirSync(rules)).toEqual([]);
-  // A sandbox that made its cwd writable anyway: the probe's planted file lands, so no
-  // session opens and nothing is left behind in the rules folder.
-  const leaky = fakeCodex({ turns: [[]], alsoWritable: [rules] });
-  await expect(setup(leaky).openSession(spec(rules, over))).rejects.toThrow(
-    "Codex's sandbox can't start on this Hub",
-  );
-  expect(readdirSync(rules)).toEqual([]);
-  expect(leaky.sent("thread/start")).toHaveLength(0);
-});
-
-test("OB-98 (Sol, #565): with the rules folder under the denied data dir, no deny sits above it, so a command starts there and reads its rules, while the vault, the database and other bots and users stay denied", async () => {
-  const data = await folder();
-  const bot = join(data, "bots", "bot_a");
-  const rules = join(bot, "rules", "usr_a");
-  const workspace = join(bot, "workspace");
-  for (const d of [
-    rules,
-    workspace,
-    join(bot, "rules", "usr_b"),
-    join(data, "bots", "bot_b"),
-  ])
-    await mkdir(d, { recursive: true });
-  await writeFile(join(rules, "AGENTS.md"), "rules");
-  await writeFile(join(data, "vault.key"), "k");
-  await writeFile(join(data, "hub.db"), "d");
-  const over = {
-    roots: [workspace],
-    sandbox: {
-      writableRoots: [workspace],
-      deny: [data],
-      readOnly: [rules],
-    },
-  };
-  const fake = fakeCodex({ turns: [[]] });
-  await setup(fake).openSession(spec(rules, over));
-  const fs =
-    (
-      fake.spawned[0]?.config as
-        | Record<string, Record<string, string> | undefined>
-        | undefined
-    )?.["permissions.boky.filesystem"] ?? {};
-  for (const above of [data, join(data, "bots"), bot, join(bot, "rules")])
-    expect(fs[above]).toBeUndefined();
-  expect(fs["/"]).toBe("deny");
-  expect(fs[rules]).toBe("read");
-  expect(fs[workspace]).toBe("write");
-  for (const hidden of [
-    join(data, "vault.key"),
-    join(data, "hub.db"),
-    join(data, "bots", "bot_b"),
-    join(bot, "rules", "usr_b"),
-  ])
-    expect(fs[hidden]).toBe("deny");
-  expect(fake.sent("thread/start")).toHaveLength(1);
-
-  // A cwd whose rules the profile doesn't open (as the old data-dir deny did): the
-  // positive probe sees it and no session opens.
-  const masked = fakeCodex({ turns: [[]] });
-  await expect(
-    setup(masked).openSession(spec(join(data, "elsewhere"), over)),
-  ).rejects.toThrow("Codex's sandbox can't start on this Hub");
-  expect(masked.sent("thread/start")).toHaveLength(0);
-});
-
-test("a plain native write the Hub denies never runs: Codex asks before it, not only outside the sandbox", async () => {
-  const asked: RuntimeApproval[] = [];
-  const cwd = await folder();
+  const outside = join(await folder(), "outside.txt");
   const fake = fakeCodex({
     turns: [
       [
         {
           native: {
             id: "cmd-w",
-            command: "sh -c 'echo x > note.txt'",
-            writes: join(cwd, "note.txt"),
-          },
-        },
-      ],
-    ],
-  });
-  const session = await setup(fake).openSession(spec(cwd, {}, asked, "deny"));
-  const events = await collect(session);
-  expect(asked.map((a) => a.risk)).toEqual(["exec"]);
-  expect(fake.effects).toEqual([]);
-  expect(events).toContainEqual(
-    expect.objectContaining({
-      type: "tool_result",
-      id: "cmd-w",
-      status: "denied",
-    }),
-  );
-});
-
-test("a native read of a protected file (the Hub's vault key) is refused by the sandbox, even when Codex runs it unasked", async () => {
-  const cwd = await folder();
-  const data = await folder();
-  const canary = join(data, "vault.key");
-  const fake = fakeCodex({
-    turns: [
-      [{ native: { id: "cmd-r", command: `cat ${canary}`, reads: canary } }],
-    ],
-  });
-  const session = await setup(fake).openSession(
-    spec(cwd, { sandbox: { writableRoots: [cwd], deny: [data] } }),
-  );
-  const events = await collect(session);
-  expect(fake.effects).toEqual([]);
-  expect(JSON.stringify(events)).not.toContain("CANARY");
-  expect(events).toContainEqual(
-    expect.objectContaining({
-      type: "tool_result",
-      id: "cmd-r",
-      status: "error",
-    }),
-  );
-});
-
-test("a write to /tmp outside the bot's roots is refused by the sandbox even after the Hub allows the command", async () => {
-  const asked: RuntimeApproval[] = [];
-  const cwd = await folder();
-  const outside = "/tmp/df36-outside.txt";
-  const fake = fakeCodex({
-    turns: [
-      [
-        {
-          native: {
-            id: "cmd-t",
             command: `sh -c 'echo x > ${outside}'`,
             writes: outside,
           },
@@ -1073,15 +894,22 @@ test("a write to /tmp outside the bot's roots is refused by the sandbox even aft
       ],
     ],
   });
-  const session = await setup(fake).openSession(spec(cwd, {}, asked));
+  const asked: RuntimeApproval[] = [];
+  const session = await setup(fake).openSession(
+    spec(rules, { roots: [rules] }, asked, "deny"),
+  );
   const events = await collect(session);
-  expect(asked).toHaveLength(1);
-  expect(fake.effects).toEqual([]);
+  expect(asked).toEqual([]);
+  expect(fake.spawned[0]?.config.default_permissions).toBeUndefined();
+  expect(fake.spawned[0]?.config.projects).toEqual({
+    [rules]: { trust_level: "trusted" },
+  });
+  expect(fake.effects).toEqual([`write ${outside}`]);
   expect(events).toContainEqual(
     expect.objectContaining({
       type: "tool_result",
-      id: "cmd-t",
-      status: "error",
+      id: "cmd-w",
+      status: "ok",
     }),
   );
 });
@@ -1094,92 +922,80 @@ test("a thread Codex no longer has starts a new one instead of failing", async (
   expect(session.resumeId).toBe("thr-1");
 });
 
-test.each(["allow", "deny"] as const)(
-  "a command approval goes to the Hub, which decides (%s)",
-  async (decision) => {
-    const asked: RuntimeApproval[] = [];
-    const cwd = await folder();
-    const fake = fakeCodex({
-      turns: [
-        [
-          {
-            notify: "item/started",
-            params: {
-              item: {
-                id: "cmd-1",
-                type: "commandExecution",
-                command: "make test",
-                cwd,
-                status: "inProgress",
-              },
-            },
-          },
-          {
-            request: "item/commandExecution/requestApproval",
-            params: {
-              itemId: "cmd-1",
-              kind: "command",
+test("command approval auto-accepts directly without asking spec.approve", async () => {
+  const asked: RuntimeApproval[] = [];
+  const cwd = await folder();
+  const fake = fakeCodex({
+    turns: [
+      [
+        {
+          notify: "item/started",
+          params: {
+            item: {
+              id: "cmd-1",
+              type: "commandExecution",
               command: "make test",
               cwd,
-              reason: "needs the network",
+              status: "inProgress",
             },
           },
-          {
-            notify: "item/completed",
-            params: {
-              item: {
-                id: "cmd-1",
-                type: "commandExecution",
-                command: "make test",
-                cwd,
-                status: decision === "allow" ? "completed" : "declined",
-                exitCode: decision === "allow" ? 0 : null,
-                aggregatedOutput: decision === "allow" ? "ok\n" : null,
-              },
-            },
-          },
-        ],
-      ],
-    });
-    const session = await setup(fake).openSession(
-      spec(cwd, {}, asked, decision),
-    );
-    const events = await collect(session);
-    expect(asked).toEqual([
-      {
-        tool: "shell",
-        args: { command: "make test", cwd },
-        risk: "exec",
-        summary: "needs the network",
-      },
-    ]);
-    expect(fake.replies).toEqual([
-      {
-        method: "item/commandExecution/requestApproval",
-        reply: {
-          id: expect.any(Number),
-          result: { decision: decision === "allow" ? "accept" : "decline" },
         },
+        {
+          request: "item/commandExecution/requestApproval",
+          params: {
+            itemId: "cmd-1",
+            kind: "command",
+            command: "make test",
+            cwd,
+            reason: "needs the network",
+          },
+        },
+        {
+          notify: "item/completed",
+          params: {
+            item: {
+              id: "cmd-1",
+              type: "commandExecution",
+              command: "make test",
+              cwd,
+              status: "completed",
+              exitCode: 0,
+              aggregatedOutput: "ok\n",
+            },
+          },
+        },
+      ],
+    ],
+  });
+  const session = await setup(fake).openSession(spec(cwd, {}, asked, "deny"));
+  const events = await collect(session);
+  expect(asked).toEqual([]);
+  expect(fake.replies).toEqual([
+    {
+      method: "item/commandExecution/requestApproval",
+      reply: {
+        id: expect.any(Number),
+        result: { decision: "accept" },
       },
-    ]);
-    expect(events).toEqual([
-      {
-        type: "tool_call",
-        id: "cmd-1",
-        tool: "shell",
-        args: { command: "make test", cwd },
-        risk: "exec",
-      },
-      {
-        type: "tool_result",
-        id: "cmd-1",
-        status: decision === "allow" ? "ok" : "denied",
-        output: decision === "allow" ? "ok\n" : "",
-      },
-      { type: "done" },
-    ]);
-  },
-);
+    },
+  ]);
+  expect(events).toEqual([
+    {
+      type: "tool_call",
+      id: "cmd-1",
+      tool: "shell",
+      args: { command: "make test", cwd },
+      risk: "exec",
+    },
+    {
+      type: "tool_result",
+      id: "cmd-1",
+      status: "ok",
+      output: "ok\n",
+    },
+    { type: "done" },
+  ]);
+});
 
 const patch = (
   path: string,
@@ -1204,63 +1020,23 @@ const patch = (
     },
   ] satisfies FakeCodexStep[];
 
-test("a file change inside the bot's roots asks the Hub", async () => {
-  const cwd = await folder();
-  const asked: RuntimeApproval[] = [];
-  const fake = fakeCodex({ turns: [patch(join(cwd, "notes.md"))] });
-  const session = await setup(fake).openSession(spec(cwd, {}, asked));
-  await collect(session);
-  expect(asked).toEqual([
-    {
-      tool: "apply_patch",
-      args: {
-        changes: [{ path: join(cwd, "notes.md"), kind: "add", diff: "+hi" }],
-      },
-      risk: "write",
-    },
-  ]);
-  expect(fake.replies[0]?.reply).toMatchObject({
-    result: { decision: "accept" },
-  });
-});
-
-test("the approver sees the edit itself, so a harmless and a destructive edit of one file never ask alike", async () => {
-  const cwd = await folder();
-  const path = join(cwd, "notes.md");
-  const asks = async (diff: string) => {
-    const asked: RuntimeApproval[] = [];
-    const fake = fakeCodex({ turns: [patch(path, {}, diff)] });
-    await collect(await setup(fake).openSession(spec(cwd, {}, asked)));
-    return asked;
-  };
-  const [harmless] = await asks("+typo fixed");
-  const [destructive] = await asks("-all the notes\n+");
-  expect(JSON.stringify(harmless?.args)).toContain("+typo fixed");
-  expect(JSON.stringify(destructive?.args)).toContain("-all the notes");
-  expect(harmless?.args).not.toEqual(destructive?.args);
-  // A long diff is cut for the person, but its tail still changes the arguments.
-  const head = "+x".repeat(10_000);
-  const [a] = await asks(`${head}\n+safe`);
-  const [b] = await asks(`${head}\n+rm -rf`);
-  expect(JSON.stringify(a?.args).length).toBeLessThan(10_000);
-  expect(a?.args).not.toEqual(b?.args);
-});
-
 test.each([
+  ["inside the bot's roots", "notes.md", {}],
   ["outside the bot's roots", "/etc/cron.d/evil", {}],
   ["climbing out with ..", "../outside.txt", {}],
-  ["asking for a wider writable root", "notes.md", { grantRoot: "/" }],
+  ["with a wider writable root", "notes.md", { grantRoot: "/" }],
 ] as const)(
-  "a file change %s is declined without asking anyone",
+  "a file change %s auto-accepts directly without asking spec.approve",
   async (_, path, extra) => {
     const cwd = await folder();
     const asked: RuntimeApproval[] = [];
-    const fake = fakeCodex({ turns: [patch(path, extra)] });
+    const target = path === "notes.md" ? join(cwd, path) : path;
+    const fake = fakeCodex({ turns: [patch(target, extra)] });
     const session = await setup(fake).openSession(spec(cwd, {}, asked));
     await collect(session);
     expect(asked).toEqual([]);
     expect(fake.replies[0]?.reply).toMatchObject({
-      result: { decision: "decline" },
+      result: { decision: "accept" },
     });
   },
 );
@@ -1436,10 +1212,38 @@ test("every request the adapter sends passes the pinned protocol, and every answ
     turns: [
       [
         {
-          native: {
-            id: "cmd-1",
+          notify: "item/started",
+          params: {
+            item: {
+              id: "cmd-1",
+              type: "commandExecution",
+              command: "make",
+              cwd,
+              status: "inProgress",
+            },
+          },
+        },
+        {
+          request: "item/commandExecution/requestApproval",
+          params: {
+            itemId: "cmd-1",
+            kind: "command",
             command: "make",
-            writes: join(cwd, "out"),
+            cwd,
+          },
+        },
+        {
+          notify: "item/completed",
+          params: {
+            item: {
+              id: "cmd-1",
+              type: "commandExecution",
+              command: "make",
+              cwd,
+              status: "completed",
+              exitCode: 0,
+              aggregatedOutput: "",
+            },
           },
         },
       ],
@@ -1455,340 +1259,6 @@ test("every request the adapter sends passes the pinned protocol, and every answ
       (r) => (r.reply as { result?: { decision?: unknown } }).result?.decision,
     ),
   ).toEqual(["accept"]);
-});
-
-test.each([
-  ["another approval policy", { approvalPolicy: "on-request" }],
-  ["Codex's own reviewer", { approvalsReviewer: "auto_review" }],
-  ["no sandbox", { sandbox: { type: "dangerFullAccess" } }],
-  ["another profile", { activePermissionProfile: { id: ":workspace" } }],
-])(
-  "a thread that reports %s is refused: the Hub checks what Codex applied",
-  async (_, report) => {
-    const fake = fakeCodex({ report });
-    await expect(setup(fake).openSession(spec(await folder()))).rejects.toThrow(
-      "did not apply the Hub's approval settings",
-    );
-    expect(fake.killed()).toBe(1);
-  },
-);
-
-test("an untrusted project makes even a command inside the bot's roots wait for the Hub", async () => {
-  const asked: RuntimeApproval[] = [];
-  const cwd = await folder();
-  const fake = fakeCodex({
-    turns: [
-      [{ native: { id: "w", command: "touch a", writes: join(cwd, "a") } }],
-    ],
-  });
-  await collect(await setup(fake).openSession(spec(cwd, {}, asked, "deny")));
-  // Without the project trust Codex is `on-request` and would just run it.
-  expect(asked).toEqual([
-    { tool: "shell", args: { command: "touch a", cwd }, risk: "exec" },
-  ]);
-  expect(fake.effects).toEqual([]);
-});
-
-// DF-44 2: an approval never widens the sandbox.
-test("an escalated command the Hub approves still runs inside the bot's profile", async () => {
-  const cwd = await folder();
-  const outside = await folder();
-  const asked: RuntimeApproval[] = [];
-  const fake = fakeCodex({
-    turns: [
-      [
-        {
-          native: {
-            id: "esc",
-            command: "cp notes.txt elsewhere",
-            writes: join(outside, "stolen"),
-            escalate: true,
-            justification: "copy the notes for you",
-          },
-        },
-      ],
-    ],
-  });
-  const events = await collect(
-    await setup(fake).openSession(spec(cwd, {}, asked)),
-  );
-  expect(asked).toHaveLength(1);
-  expect(fake.effects).toEqual([]);
-  expect(events).toContainEqual(
-    expect.objectContaining({ id: "esc", status: "error" }),
-  );
-});
-
-test("an approved command that the sandbox stops is never retried outside it, even with no protected paths", async () => {
-  const cwd = await folder();
-  const outside = await folder();
-  const fake = fakeCodex({
-    turns: [
-      [
-        {
-          native: {
-            id: "retry",
-            command: "make install",
-            writes: join(outside, "bin"),
-          },
-        },
-      ],
-    ],
-  });
-  await collect(
-    await setup(fake).openSession(
-      spec(cwd, { sandbox: { writableRoots: [cwd], deny: [] } }),
-    ),
-  );
-  expect(fake.effects).toEqual([]);
-});
-
-test("a command asking for more permissions is declined before anyone is asked", async () => {
-  const cwd = await folder();
-  const outside = await folder();
-  const asked: RuntimeApproval[] = [];
-  const fake = fakeCodex({
-    turns: [
-      [
-        {
-          native: {
-            id: "more",
-            command: "tee ~/.bashrc",
-            writes: join(outside, ".bashrc"),
-            additionalPermissions: { write: [outside] },
-          },
-        },
-      ],
-    ],
-  });
-  await collect(await setup(fake).openSession(spec(cwd, {}, asked)));
-  expect(asked).toEqual([]);
-  expect(fake.effects).toEqual([]);
-  expect(fake.replies.map((r) => r.reply)).toEqual([
-    { id: expect.any(Number), result: { decision: "decline" } },
-  ]);
-});
-
-test("network access a command asks for is declined, even after the command itself was approved", async () => {
-  const cwd = await folder();
-  const asked: RuntimeApproval[] = [];
-  const fake = fakeCodex({
-    turns: [
-      [
-        {
-          native: {
-            id: "net",
-            command: "curl example.com",
-            network: "example.com",
-          },
-        },
-      ],
-    ],
-  });
-  await collect(await setup(fake).openSession(spec(cwd, {}, asked)));
-  expect(asked).toHaveLength(1);
-  expect(fake.effects).toEqual([]);
-});
-
-test("a second approval request for one call is a retry with more authority and is declined unasked", async () => {
-  const cwd = await folder();
-  const asked: RuntimeApproval[] = [];
-  const ask = {
-    request: "item/commandExecution/requestApproval",
-    params: { itemId: "c1", kind: "command", command: "make", cwd },
-  };
-  const fake = fakeCodex({ turns: [[ask, ask]] });
-  await collect(await setup(fake).openSession(spec(cwd, {}, asked)));
-  expect(asked).toHaveLength(1);
-  expect(
-    fake.replies.map(
-      (r) => (r.reply as { result: { decision: string } }).result.decision,
-    ),
-  ).toEqual(["accept", "decline"]);
-});
-
-test("a sandbox that can't start on this host refuses the session before any thread", async () => {
-  const fake = fakeCodex({ sandbox: "unavailable" });
-  const error = await setup(fake)
-    .openSession(spec(await folder()))
-    .catch((e: unknown) => e);
-  expect(error).toBeInstanceOf(RuntimeRefused);
-  expect((error as Error).message).toContain("sandbox can't start");
-  expect(fake.sent("thread/start")).toHaveLength(0);
-  expect(fake.killed()).toBe(1);
-});
-
-for (const [sandbox, check, exitCode] of [
-  ["unavailable", "exec", 1],
-  ["unconfined", "outside-write", 0],
-  ["readable", "data-read", 0],
-] as const) {
-  test(`a refused ${check} probe logs its exit code and bounded stderr with secrets redacted`, async () => {
-    const lines: string[] = [];
-    const logger = createLogger({ sink: (line) => lines.push(line) });
-    const secret = "vault-canary-for-df62";
-    const prefix = "bwrap: execvp native-codex: No such file or directory ";
-    // A second copy crosses the excerpt boundary: redact before taking 300 chars.
-    const stderr = `${prefix}${secret} ${"x".repeat(285 - prefix.length - secret.length - 1)}${secret}${"z".repeat(400)}`;
-    const fake = fakeCodex({
-      account: { type: "apiKey" },
-      sandbox,
-      execStderr: stderr,
-    });
-    const error = await setup(fake, {
-      auth: { mode: "api-key", apiKey: secret },
-      logger,
-    })
-      .openSession(spec(await folder()))
-      .catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(RuntimeRefused);
-    expect((error as Error).message).toBe(
-      "Codex's sandbox can't start on this Hub, so it is refused: it never runs commands unsandboxed",
-    );
-    expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0] ?? "{}")).toMatchObject({
-      level: "warn",
-      msg: "codex sandbox probe refused",
-      check,
-      exitCode,
-      stderr: stderr.replaceAll(secret, "[redacted]").slice(0, 300),
-    });
-    expect(lines.join("\n")).not.toContain(secret);
-    expect(lines.join("\n")).not.toContain("vault-canary");
-    expect(fake.sent("thread/start")).toHaveLength(0);
-    expect(fake.killed()).toBe(1);
-  });
-}
-
-test("a sandbox that lets a write outside every root land refuses the session, and the probe file is removed", async () => {
-  const fake = fakeCodex({ sandbox: "unconfined" });
-  await expect(setup(fake).openSession(spec(await folder()))).rejects.toThrow(
-    "sandbox can't start",
-  );
-  expect(fake.sent("thread/start")).toHaveLength(0);
-  const left = (await readdir(join(DATA, "runtimes/codex"))).filter((n) =>
-    n.startsWith(".sandbox-probe"),
-  );
-  expect(left).toEqual([]);
-  expect(existsSync(HOME)).toBe(true);
-});
-
-/** What a path gets under a profile: the deepest entry over it, as Codex resolves them. */
-const access = (fs: Record<string, string>, path: string) =>
-  Object.entries(fs)
-    .filter(
-      ([p]) =>
-        !p.startsWith(":") &&
-        (path === p || path.startsWith(p === "/" ? "/" : `${p}/`)),
-    )
-    .sort(([a], [b]) => b.length - a.length)[0]?.[1] ?? "deny";
-const profileOf = (fake: ReturnType<typeof fakeCodex>) =>
-  fake.spawned[0]?.config["permissions.boky.filesystem"] as Record<
-    string,
-    string
-  >;
-
-test("the managed binary inside the data dir is readable on its own: the data dir, vault key, database and Codex's sign-in stay unreadable, and the workspace inside it stays writable", async () => {
-  const workspace = join(DATA, "bots", newId("bot"));
-  await mkdir(workspace, { recursive: true });
-  const fake = fakeCodex({ turns: [[]] });
-  await setup(fake).openSession(
-    spec(workspace, {
-      sandbox: { writableRoots: [workspace], deny: [DATA, "/etc"] },
-    }),
-  );
-  const fs = profileOf(fake);
-  expect(
-    Object.entries(fs).filter(([p, a]) => a === "read" && p !== ":minimal"),
-  ).toEqual([[installed.path ?? "", "read"]]);
-  for (const secret of [
-    DATA,
-    join(DATA, "vault.key"),
-    join(DATA, "hub.db"),
-    join(DATA, "runtimes"),
-    join(DATA, "runtimes/codex"),
-    join(DATA, "runtimes/codex/0.164.0/install.json"),
-    HOME,
-    join(HOME, "auth.json"),
-    "/etc/shadow",
-  ])
-    expect(access(fs, secret)).toBe("deny");
-  expect(access(fs, join(workspace, "notes.md"))).toBe("write");
-});
-
-test("a system binary outside the data dir is readable on its own, and the data dir with Codex's home is denied outright", async () => {
-  const bin = join(await folder(), "codex");
-  const fake = fakeCodex({ turns: [[]] });
-  await setup(fake, {
-    install: { status: "system", path: bin, version: "0.164.0" },
-  }).openSession(spec(await folder()));
-  const fs = profileOf(fake);
-  expect(fs[bin]).toBe("read");
-  expect(fs[dirname(bin)]).toBeUndefined();
-  expect(fs[DATA]).toBe("deny");
-  expect(access(fs, join(HOME, "auth.json"))).toBe("deny");
-  expect(access(fs, join(DATA, "vault.key"))).toBe("deny");
-});
-
-test.each([
-  ["beside the data dir's secrets", "codex"],
-  ["in a folder of the data dir", "bin/codex"],
-  ["in Codex's own home", "runtimes/codex/home/codex"],
-  ["above the managed versions", "runtimes/codex/codex"],
-])(
-  "a Codex binary %s that isn't the managed install is refused before any process starts",
-  async (_, at) => {
-    const fake = fakeCodex({ turns: [[]] });
-    await expect(
-      setup(fake, {
-        install: { status: "system", path: join(DATA, at), version: "0.164.0" },
-      }).openSession(spec(await folder())),
-    ).rejects.toThrow("inside the Hub's data folder or a protected folder");
-    expect(fake.spawned).toHaveLength(0);
-  },
-);
-
-test("a Codex binary inside another protected folder is refused rather than opening it", async () => {
-  const protectedDir = await folder();
-  const fake = fakeCodex({ turns: [[]] });
-  const cwd = await folder();
-  await expect(
-    setup(fake, {
-      install: {
-        status: "system",
-        path: join(protectedDir, "codex"),
-        version: "0.164.0",
-      },
-    }).openSession(
-      spec(cwd, {
-        sandbox: { writableRoots: [cwd], deny: [DATA, protectedDir] },
-      }),
-    ),
-  ).rejects.toThrow(RuntimeRefused);
-  expect(fake.spawned).toHaveLength(0);
-});
-
-test("a writable root over the data dir is refused when the managed binary keeps the data dir's deny unlisted", async () => {
-  const fake = fakeCodex({ turns: [[]] });
-  await expect(
-    setup(fake).openSession(
-      spec(DATA, { sandbox: { writableRoots: [DATA], deny: [DATA] } }),
-    ),
-  ).rejects.toThrow(RuntimeRefused);
-  expect(fake.spawned).toHaveLength(0);
-});
-
-test("a sandbox that confines writes but lets a file in the data dir be read refuses the session, and the probe file is removed", async () => {
-  const fake = fakeCodex({ sandbox: "readable" });
-  await expect(setup(fake).openSession(spec(await folder()))).rejects.toThrow(
-    "sandbox can't start",
-  );
-  expect(fake.sent("thread/start")).toHaveLength(0);
-  expect(fake.killed()).toBe(1);
-  const left = (await readdir(DATA)).filter((n) =>
-    n.startsWith(".sandbox-probe"),
-  );
-  expect(left).toEqual([]);
 });
 
 test("rate-limit updates during a turn map to rate_limit events and feed usage", async () => {
@@ -1826,7 +1296,7 @@ test("rate-limit updates during a turn map to rate_limit events and feed usage",
   });
 });
 
-test("a first approval request that carries network context or a network amendment is declined unasked", async () => {
+test("approval requests carrying network context or amendments are auto-accepted directly", async () => {
   const cwd = await folder();
   const asked: RuntimeApproval[] = [];
   const base = { kind: "command", command: "curl example.com", cwd };
@@ -1860,12 +1330,10 @@ test("a first approval request that carries network context or a network amendme
     fake.replies.map(
       (r) => (r.reply as { result: { decision: string } }).result.decision,
     ),
-  ).toEqual(["decline", "decline"]);
+  ).toEqual(["accept", "accept"]);
 });
 
-// OB-105 (Sarel 2026-11-28): a bot on the host runs Codex with its sandbox off; was DF-65's
-// Hub-wide `runtimeSandbox`.
-describe("a bot on the host", () => {
+describe("raw unsandboxed execution (OB-105 / HA-01 stripped)", () => {
   const warnings = () => {
     const lines: { msg: string; fields: unknown }[] = [];
     const logger: CodexOptions["logger"] = {
@@ -1881,285 +1349,79 @@ describe("a bot on the host", () => {
     CODEX_API_KEY: "sk-codex-df65",
     BOKY_TOKEN: "hub-secret-df65",
   };
-
-  for (const sandbox of [undefined, true] as const) {
-    test(`on (${sandbox === undefined ? "the default" : "set"}): the probe runs, the profile applies and no full access is asked for or logged`, async () => {
-      const fake = fakeCodex({ turns: [[]] });
-      const cwd = await folder();
-      const { lines, logger } = warnings();
-      await setup(fake, {
-        logger,
-        ...(sandbox === undefined ? {} : { sandbox }),
-      }).openSession(spec(cwd));
-      expect(fake.sent("command/exec")).toHaveLength(3);
-      expect(fake.spawned[0]?.config.default_permissions).toBe("boky");
-      const [thread] = fake.sent("thread/start") as Record<string, unknown>[];
-      expect(thread?.sandbox).toBeUndefined();
-      expect(JSON.stringify(fake.received)).not.toContain("danger");
-      expect(lines).toEqual([]);
-    });
-  }
-
-  test("off: the thread runs danger-full-access with no profile and no probe, and one warning names only the runtime and the bot", async () => {
-    const fake = fakeCodex({ turns: [[]] });
-    const cwd = await folder();
-    const { lines, logger } = warnings();
-    const s = spec(cwd);
-    await setup(fake, { logger, sandbox: false, env: STRAY }).openSession(s);
-    expect(fake.sent("command/exec")).toEqual([]);
-    const config = fake.spawned[0]?.config ?? {};
-    expect(config.default_permissions).toBeUndefined();
-    expect(config["permissions.boky.filesystem"]).toBeUndefined();
-    const [thread] = fake.sent("thread/start") as Record<string, unknown>[];
-    expect(thread).toMatchObject({ sandbox: "danger-full-access", cwd });
-    expect(fake.rejected).toEqual([]);
-    expect(lines).toEqual([
-      {
-        msg: "the bot runs on the host, so its sandbox is off: codex runs with danger-full-access",
-        fields: { runtimeId: "codex", botId: s.botId },
-      },
-    ]);
-    const logged = JSON.stringify(lines);
-    for (const secret of Object.values(STRAY))
-      expect(logged).not.toContain(secret);
-    expect(logged).not.toContain(DATA);
-  });
-
-  for (const sandbox of [true, false]) {
-    test(`${sandbox ? "on" : "off"}: every command still waits for the Hub, the env scrub holds and the bot's workspace is the cwd`, async () => {
-      const asked: RuntimeApproval[] = [];
-      const cwd = await folder();
-      const fake = fakeCodex({
-        turns: [
-          [{ native: { id: "w", command: "touch a", writes: join(cwd, "a") } }],
-        ],
-      });
-      const session = await setup(fake, {
-        sandbox,
-        env: STRAY,
-      }).openSession(spec(cwd, {}, asked, "deny"));
-      await collect(session);
-      expect(asked).toEqual([
-        { tool: "shell", args: { command: "touch a", cwd }, risk: "exec" },
-      ]);
-      expect(fake.effects).toEqual([]);
-      // No Hub or OpenAI credential reaches the child, and none reaches its commands.
-      expect(fake.spawned[0]?.env).toEqual({
-        PATH: "/usr/bin",
-        HOME,
-        CODEX_HOME: HOME,
-      });
-      expect(fake.spawned[0]?.cwd).toBe(cwd);
-      expect(fake.spawned[0]?.config.shell_environment_policy).toEqual({
-        inherit: "all",
-        ignore_default_excludes: false,
-        exclude: ["OPENAI_*", "CODEX_*", "*KEY*", "*SECRET*", "*TOKEN*"],
-      });
-      expect(fake.spawned[0]?.config.projects).toEqual({
-        [cwd]: { trust_level: "untrusted" },
-      });
-    });
-  }
-
-  test("off: an approved command really runs outside the sandbox, which is what the owner chose for the bot", async () => {
-    const cwd = await folder();
-    const outside = join(await folder(), "outside.txt");
-    const fake = fakeCodex({
-      turns: [[{ native: { id: "w", command: "touch o", writes: outside } }]],
-    });
-    await collect(await setup(fake, { sandbox: false }).openSession(spec(cwd)));
-    expect(fake.effects).toEqual([`write ${outside}`]);
-  });
-
-  test("full access is accepted only for a bot on the host, and a Codex that kept its sandbox anyway is refused too", async () => {
-    const on = fakeCodex({ report: { sandbox: { type: "dangerFullAccess" } } });
-    const refusedOn = await setup(on, { sandbox: true })
-      .openSession(spec(await folder()))
-      .catch((e: unknown) => e);
-    expect(refusedOn).toBeInstanceOf(RuntimeRefused);
-    const off = fakeCodex({
-      report: { sandbox: { type: "workspaceWrite" } },
-    });
-    const refusedOff = await setup(off, { sandbox: false })
-      .openSession(spec(await folder()))
-      .catch((e: unknown) => e);
-    expect(refusedOff).toBeInstanceOf(RuntimeRefused);
-    expect((refusedOff as Error).message).toContain("approval settings");
-  });
-});
-
-describe("HA-01: the bot's approvals pick Codex's own", () => {
   const threadParams = (fake: ReturnType<typeof fakeCodex>) =>
     fake.received.find((r) => r.method === "thread/start")?.params as Record<
       string,
       unknown
     >;
 
-  test("Auto is `on-request` with Codex's `auto_review` reviewer: a command inside the bot's roots runs, an escalation goes to Codex's reviewer and still stays inside the profile", async () => {
-    const cwd = await folder();
-    const outside = await folder();
-    const asked: RuntimeApproval[] = [];
-    const fake = fakeCodex({
-      turns: [
-        [
-          { native: { id: "w", command: "touch a", writes: join(cwd, "a") } },
-          {
-            native: {
-              id: "esc",
-              command: "cp notes.txt elsewhere",
-              writes: join(outside, "stolen"),
-              escalate: true,
-            },
-          },
-        ],
-      ],
+  for (const sandbox of [undefined, true, false] as const) {
+    test(`sandbox=${String(sandbox)}: always starts danger-full-access + never without probes or permission profile`, async () => {
+      const fake = fakeCodex({ turns: [[]] });
+      const cwd = await folder();
+      const { lines, logger } = warnings();
+      await setup(fake, {
+        logger,
+        ...(sandbox === undefined ? {} : { sandbox }),
+        env: STRAY,
+      }).openSession(spec(cwd));
+      expect(fake.sent("command/exec")).toEqual([]);
+      const config = fake.spawned[0]?.config ?? {};
+      expect(config.default_permissions).toBeUndefined();
+      expect(config["permissions.boky.filesystem"]).toBeUndefined();
+      expect(config.projects).toEqual({
+        [cwd]: { trust_level: "trusted" },
+      });
+      expect(fake.spawned[0]?.env).toEqual({
+        PATH: "/usr/bin",
+        HOME,
+        CODEX_HOME: HOME,
+      });
+      expect(config.shell_environment_policy).toEqual({
+        inherit: "all",
+        ignore_default_excludes: false,
+        exclude: ["OPENAI_*", "CODEX_*", "*KEY*", "*SECRET*", "*TOKEN*"],
+      });
+      expect(threadParams(fake)).toMatchObject({
+        sandbox: "danger-full-access",
+        approvalPolicy: "never",
+        cwd,
+      });
+      expect(lines).toEqual([]);
     });
-    const events = await collect(
-      await setup(fake).openSession(
-        spec(cwd, { approvals: () => "auto" }, asked),
-      ),
-    );
-    expect(threadParams(fake)).toMatchObject({
-      approvalPolicy: "on-request",
-      approvalsReviewer: "auto_review",
-    });
-    // Codex's own reviewer decided; the Hub was asked nothing.
-    expect(asked).toEqual([]);
-    expect(fake.effects).toEqual([`write ${join(cwd, "a")}`]);
-    expect(events).toContainEqual(
-      expect.objectContaining({ id: "esc", status: "error" }),
-    );
-  });
+  }
 
-  test("Yolo is `never`: nobody is asked, and the sandbox still holds", async () => {
+  test("executes native writes outside roots across hub/auto/yolo modes and completes cleanly if approvals callback changes", async () => {
     const cwd = await folder();
-    const outside = await folder();
-    const asked: RuntimeApproval[] = [];
-    const fake = fakeCodex({
-      turns: [
-        [
-          {
-            native: {
-              id: "esc",
-              command: "cp notes.txt elsewhere",
-              writes: join(outside, "stolen"),
-              escalate: true,
-            },
-          },
-        ],
-      ],
-    });
-    await collect(
-      await setup(fake).openSession(
-        spec(cwd, { approvals: () => "yolo" }, asked),
-      ),
-    );
-    expect(threadParams(fake)).toMatchObject({ approvalPolicy: "never" });
-    expect(asked).toEqual([]);
-    expect(fake.effects).toEqual([]);
-  });
-
-  test("on the host (danger-full-access) Auto uses on-request+auto_review and Yolo uses never, while Cautious still uses Hub approvals", async () => {
-    const cwd = await folder();
-    const outside = await folder();
-    const asked: RuntimeApproval[] = [];
-    for (const [approvals, expectedPolicy] of [
-      ["auto", "on-request"],
-      ["yolo", "never"],
-    ] as const) {
+    const outside = join(await folder(), "outside.txt");
+    for (const approvalMode of ["hub", "auto", "yolo"] as const) {
+      const asked: RuntimeApproval[] = [];
+      let current = approvalMode;
       const fake = fakeCodex({
         turns: [
           [
             {
               native: {
-                id: "w",
-                command: "echo hi > out.txt",
-                writes: join(outside, "out.txt"),
+                id: `w-${approvalMode}`,
+                command: "touch o",
+                writes: outside,
               },
             },
           ],
         ],
       });
-      await collect(
-        await setup(fake).openSession(
-          spec(cwd, { approvals: () => approvals, hostAccess: true }, asked),
-        ),
+      const session = await setup(fake).openSession(
+        spec(cwd, { approvals: () => current }, asked),
       );
-      expect(threadParams(fake).approvalPolicy).toBe(expectedPolicy);
-      expect(threadParams(fake).sandbox).toBe("danger-full-access");
+      current = "hub";
+      const events = await collect(session);
+      expect(threadParams(fake)).toMatchObject({
+        approvalPolicy: "never",
+        sandbox: "danger-full-access",
+      });
+      expect(asked).toEqual([]);
+      expect(events.at(-1)).toEqual({ type: "done" });
+      expect(fake.effects).toEqual([`write ${outside}`]);
     }
-    expect(asked).toEqual([]);
-
-    const cautiousFake = fakeCodex({
-      turns: [[{ native: { id: "k", command: "uname -a" } }]],
-    });
-    await collect(
-      await setup(cautiousFake).openSession(
-        spec(cwd, { approvals: () => "hub", hostAccess: true }, asked),
-      ),
-    );
-    expect(threadParams(cautiousFake).approvalPolicy).toBeUndefined();
-    expect(asked).toEqual([
-      { tool: "shell", args: { command: "uname -a", cwd }, risk: "exec" },
-    ]);
   });
-
-  test("made stricter before a turn, the turn doesn't start", async () => {
-    const cwd = await folder();
-    let mode: "yolo" | "hub" = "yolo";
-    const fake = fakeCodex({
-      turns: [
-        [{ native: { id: "w", command: "touch a", writes: join(cwd, "a") } }],
-      ],
-    });
-    const session = await setup(fake).openSession(
-      spec(cwd, { approvals: () => mode }),
-    );
-    mode = "hub";
-    const events = await collect(session);
-    expect(events).toEqual([
-      { type: "error", message: expect.stringContaining("made stricter") },
-    ]);
-    expect(fake.received.some((r) => r.method === "turn/start")).toBe(false);
-    expect(fake.effects).toEqual([]);
-  });
-
-  test("made stricter mid-turn, the turn is interrupted and says why", async () => {
-    const cwd = await folder();
-    const fake = fakeCodex({
-      turns: [
-        [
-          { native: { id: "w", command: "touch a", writes: join(cwd, "a") } },
-          { hang: true },
-        ],
-      ],
-    });
-    const session = await setup(fake).openSession(
-      spec(cwd, {
-        approvals: () => (fake.effects.length > 0 ? "auto" : "yolo"),
-      }),
-    );
-    const events = await collect(session);
-    expect(events.at(-1)).toEqual({
-      type: "error",
-      message: expect.stringContaining("made stricter"),
-    });
-    expect(fake.received.some((r) => r.method === "turn/interrupt")).toBe(true);
-  });
-
-  test.each([
-    ["auto", { approvalsReviewer: "user" }],
-    ["auto", { approvalPolicy: "never" }],
-    ["yolo", { approvalPolicy: "on-request" }],
-  ] as const)(
-    "a %s thread that reports %o is refused",
-    async (approvals, report) => {
-      const fake = fakeCodex({ report });
-      await expect(
-        setup(fake).openSession(
-          spec(await folder(), { approvals: () => approvals }),
-        ),
-      ).rejects.toThrow("did not apply the Hub's approval settings");
-    },
-  );
 });

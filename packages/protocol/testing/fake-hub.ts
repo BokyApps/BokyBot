@@ -108,6 +108,9 @@ import type {
   DeviceInfo,
   Ed25519PublicKey,
   ErrorInfo,
+  GitAccountId,
+  GitAccountView,
+  GitRepoSummary,
   HubSettings,
   HubUpdateStatus,
   Inbound,
@@ -333,6 +336,12 @@ export interface FakeHubOptions {
   bots?: Bot[];
   /** Devices a node can authenticate as. Default: the fixtures' vm, pc and phone. */
   devices?: Device[];
+  /** Override the authoritative `deviceIds` returned by `client.subscribe`. */
+  subscribeDeviceIds?: readonly DeviceId[];
+  /** Seeded GitHub/Forgejo accounts for `git.*` methods. */
+  gitAccounts?: GitAccountView[];
+  /** Seeded Git repositories for `git.repos`. */
+  gitRepos?: GitRepoSummary[];
   /** Events appended to the log at start (their `seq`, if any, must be increasing). */
   initialEvents?: NewEvent[];
   /** Send scripted tool calls to a connected node (default true). False simulates them all. */
@@ -794,12 +803,15 @@ export class FakeHub {
   private readonly hubSettings: HubSettings;
   private hubUpdate: HubUpdateStatus;
   private readonly devices: Device[];
+  private readonly subscribeDeviceIds: readonly DeviceId[] | undefined;
   private readonly registry: RegistryEntryView[];
   /** Mutable, so `routine.update` is visible to the next `routine.list`. */
   private readonly routines: Map<RoutineId, Routine>;
   private readonly routineRuns: Map<RoutineId, Run[]>;
   private readonly projects: Map<ProjectId, Project>;
   private readonly lessons: Lesson[];
+  private readonly gitAccounts = new Map<GitAccountId, GitAccountView>();
+  private readonly gitRepos: GitRepoSummary[];
   /** SV-03: vault items and their values, by handle. Values stay out of events and logs. */
   private readonly vault = new Map<
     SecretHandle,
@@ -916,6 +928,7 @@ export class FakeHub {
       fixtures.pc,
       fixtures.phone,
     ];
+    this.subscribeDeviceIds = options.subscribeDeviceIds;
     this.registry = (options.registry ?? []).map((e) => ({ ...e }));
     this.routines = new Map(
       (options.routines ?? [fixtures.routine]).map((r) => [r.id, { ...r }]),
@@ -929,6 +942,10 @@ export class FakeHub {
       (options.projects ?? [fixtures.project]).map((p) => [p.id, { ...p }]),
     );
     this.lessons = (options.lessons ?? []).map((lesson) => ({ ...lesson }));
+    for (const acc of options.gitAccounts ?? []) {
+      this.gitAccounts.set(acc.id, { ...acc });
+    }
+    this.gitRepos = (options.gitRepos ?? []).map((r) => ({ ...r }));
     for (const { item, values } of options.vaultItems ?? []) {
       this.vault.set(item.id, {
         item: structuredClone(item),
@@ -1799,7 +1816,12 @@ export class FakeHub {
               : "cursor is older than the log: resubscribe from 0",
           );
         }
-        this.respond(conn, ClientToHub, msg.method, msg.id, { headSeq: head });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          headSeq: head,
+          ...(this.subscribeDeviceIds
+            ? { deviceIds: [...this.subscribeDeviceIds] }
+            : {}),
+        });
         for (const event of this.events) {
           if (event.seq > cursor) {
             this.send(conn, encodeNotification(HubToClient, "event", event));
@@ -2001,6 +2023,12 @@ export class FakeHub {
       case "vault.purge": {
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           deleted: this.vaultPurge(),
+        });
+        return;
+      }
+      case "vault.ssh.generate": {
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          item: this.vaultSshGenerate(msg.params),
         });
         return;
       }
@@ -2286,6 +2314,141 @@ export class FakeHub {
         });
         return;
       }
+      case "git.account.list": {
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          accounts: [...this.gitAccounts.values()],
+        });
+        return;
+      }
+      case "git.account.add": {
+        const at = this.now();
+        const verified = msg.params.verify !== false;
+        const username =
+          msg.params.username?.trim() || (verified ? "fake-user" : undefined);
+        const baseUrl =
+          msg.params.baseUrl?.trim() ||
+          (msg.params.provider === "github"
+            ? "https://github.com"
+            : "https://git.example.com");
+        const account: GitAccountView = {
+          id: newId("gitAccount"),
+          provider: msg.params.provider,
+          label: msg.params.label,
+          baseUrl,
+          ...(username ? { username } : {}),
+          ...(msg.params.email ? { email: msg.params.email } : {}),
+          status: verified ? "connected" : "unverified",
+          createdAt: at,
+          updatedAt: at,
+        };
+        this.gitAccounts.set(account.id, account);
+        this.respond(conn, ClientToHub, msg.method, msg.id, { account });
+        return;
+      }
+      case "git.account.update": {
+        const cur = this.gitAccounts.get(msg.params.id);
+        if (!cur) throw new RpcError(ErrorCode.NotFound, "not found");
+        const updated: GitAccountView = {
+          ...cur,
+          ...(msg.params.label !== undefined
+            ? { label: msg.params.label }
+            : {}),
+          ...(msg.params.email === null
+            ? {}
+            : msg.params.email !== undefined
+              ? { email: msg.params.email }
+              : cur.email !== undefined
+                ? { email: cur.email }
+                : {}),
+          updatedAt: this.now(),
+        };
+        if (msg.params.email === null) delete updated.email;
+        if (msg.params.username === null) {
+          delete updated.username;
+        } else if (msg.params.username !== undefined) {
+          const trimmedUsername = msg.params.username.trim();
+          if (trimmedUsername) {
+            updated.username = trimmedUsername;
+          } else {
+            delete updated.username;
+          }
+        }
+        if (msg.params.token !== undefined) {
+          const verified = msg.params.verify !== false;
+          updated.status = verified ? "connected" : "unverified";
+          delete updated.lastError;
+          if (
+            verified &&
+            msg.params.username === undefined &&
+            !updated.username
+          ) {
+            updated.username = "fake-user";
+          }
+        }
+        this.gitAccounts.set(updated.id, updated);
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          account: updated,
+        });
+        return;
+      }
+      case "git.account.remove": {
+        const removed = this.gitAccounts.delete(msg.params.id);
+        this.respond(conn, ClientToHub, msg.method, msg.id, { removed });
+        return;
+      }
+      case "git.account.test": {
+        const cur = this.gitAccounts.get(msg.params.id);
+        if (!cur) throw new RpcError(ErrorCode.NotFound, "not found");
+        const account: GitAccountView = {
+          ...cur,
+          username: cur.username ?? "fake-user",
+          status: "connected",
+          updatedAt: this.now(),
+        };
+        delete account.lastError;
+        this.gitAccounts.set(account.id, account);
+        this.respond(conn, ClientToHub, msg.method, msg.id, { account });
+        return;
+      }
+      case "git.repos": {
+        const q = msg.params.query?.trim().toLowerCase() ?? "";
+        const filtered = this.gitRepos.filter(
+          (r) =>
+            r.accountId === msg.params.accountId &&
+            (!q ||
+              r.fullName.toLowerCase().includes(q) ||
+              (r.description?.toLowerCase().includes(q) ?? false)),
+        );
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          repos: filtered,
+          hasMore: false,
+        });
+        return;
+      }
+      case "git.bot.sync": {
+        const bot = this.bots.find((b) => b.id === msg.params.botId);
+        if (!bot) throw new RpcError(ErrorCode.NotFound, "not found");
+        const results = (bot.repos ?? [])
+          .filter(
+            (r) =>
+              (!msg.params.accountId || r.accountId === msg.params.accountId) &&
+              (!msg.params.owner || r.owner === msg.params.owner) &&
+              (!msg.params.name || r.name === msg.params.name),
+          )
+          .map((r) => ({
+            accountId: r.accountId,
+            owner: r.owner,
+            name: r.name,
+            ok: true,
+            status: "clean" as const,
+            branch: r.defaultBranch ?? "main",
+            headSha: "000000000000",
+            defaultBranch: r.defaultBranch ?? "main",
+            localPath: `/fake-workspace/repos/${r.owner}/${r.name}`,
+          }));
+        this.respond(conn, ClientToHub, msg.method, msg.id, { results });
+        return;
+      }
       case "ping":
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           t: msg.params.t ?? this.now(),
@@ -2512,6 +2675,35 @@ export class FakeHub {
     return item;
   }
 
+  private vaultSshGenerate(
+    params: ParamsIn<typeof ClientToHub, "vault.ssh.generate">,
+  ): VaultItem {
+    const publicKey =
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeHubGeneratedPublicKey00000000000000000 bokybot@generated";
+    const privateKey =
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nc2gtZWQyNTUxOQAAACBGW1NzaEdlbmVyYXRlZEtleUZha2VPbmx5MDAwMDAwMDAw\n-----END OPENSSH PRIVATE KEY-----\n";
+    return this.vaultAdd({
+      type: "ssh_key",
+      fields: {
+        name: params.name,
+        ...(params.sshUsername !== undefined
+          ? { sshUsername: params.sshUsername }
+          : {}),
+        ...(params.hosts !== undefined ? { hosts: params.hosts } : {}),
+        ...(params.bots !== undefined ? { bots: params.bots } : {}),
+      },
+      values: {
+        type: "ssh_key",
+        privateKey,
+        publicKey,
+        ...(params.note !== undefined ? { note: params.note } : {}),
+      },
+      ...(params.expiresIn !== undefined
+        ? { expiresIn: params.expiresIn }
+        : {}),
+    });
+  }
+
   private vaultUpdate(
     params: ParamsIn<typeof ClientToHub, "vault.update">,
   ): VaultItem {
@@ -2533,14 +2725,22 @@ export class FakeHub {
     const keep = <T>(next: T | undefined, prev: T | undefined) => next ?? prev;
     if (keep(patch.service, current.service) !== undefined)
       merged.service = keep(patch.service, current.service);
-    if (keep(patch.hosts, current.hosts) !== undefined)
-      merged.hosts = keep(patch.hosts, current.hosts);
+    const nextHosts =
+      patch.hosts === null ? undefined : keep(patch.hosts, current.hosts);
+    if (nextHosts !== undefined) merged.hosts = nextHosts;
     if (keep(patch.envName, current.envName) !== undefined)
       merged.envName = keep(patch.envName, current.envName);
     if (keep(patch.sites, current.sites) !== undefined)
       merged.sites = keep(patch.sites, current.sites);
     if (keep(patch.useFor, current.useFor) !== undefined)
       merged.useFor = keep(patch.useFor, current.useFor);
+    if (keep(patch.device, current.device) !== undefined)
+      merged.device = keep(patch.device, current.device);
+    const nextSshUsername =
+      patch.sshUsername === null
+        ? undefined
+        : keep(patch.sshUsername, current.sshUsername);
+    if (nextSshUsername !== undefined) merged.sshUsername = nextSshUsername;
     const fields = VaultItemFields.parse(merged);
     const values =
       params.values === undefined
@@ -2725,6 +2925,21 @@ export class FakeHub {
         if (device === undefined)
           throw invalid("fields.device: must be a device you own");
         derived = { device: device.id, hasPassword: true };
+        break;
+      }
+      case "ssh_key": {
+        derived = {
+          ...(fields.sshUsername !== undefined
+            ? { sshUsername: fields.sshUsername }
+            : {}),
+          ...(fields.hosts !== undefined ? { hosts: fields.hosts } : {}),
+          publicKey:
+            values.publicKey ??
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeHubPublicKeyForTestingOnly00000000000000",
+          fingerprint: "SHA256:fakehubfingerprint00000000000000000000000000",
+          keyType: "ed25519",
+          hasPassphrase: values.passphrase !== undefined,
+        };
         break;
       }
     }

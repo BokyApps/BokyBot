@@ -28,9 +28,13 @@ import {
   mcpToolName,
   RpcError,
 } from "@bokybot/protocol";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { visible } from "../shared/text.ts";
 import { openWiki } from "../wiki/open-wiki.ts";
+import {
+  type GitAccountsClient,
+  GitAccountsSection,
+} from "./GitAccountsSection.tsx";
 
 export type ConnectorsPanelClient = Pick<
   HubClient,
@@ -52,7 +56,8 @@ export type ConnectorsPanelClient = Pick<
   | "mcpServerRemove"
   | "mcpServerRisk"
 > &
-  Partial<Pick<HubClient, "botList" | "botUpdate">> & {
+  Partial<Pick<HubClient, "botList" | "botUpdate">> &
+  Partial<GitAccountsClient> & {
     /**
      * CN-01b: a finished sign-in arrives as `mcpServer.changed`, so the open Settings tab
      * updates without a reload. Optional, so a static render or a small test can omit it.
@@ -2009,6 +2014,25 @@ export function ConnectorsSection({
     }
   };
 
+  const gitClient = useMemo<GitAccountsClient | undefined>(() => {
+    if (
+      !client.gitAccountList ||
+      !client.gitAccountAdd ||
+      !client.gitAccountUpdate ||
+      !client.gitAccountRemove ||
+      !client.gitAccountTest
+    ) {
+      return undefined;
+    }
+    return {
+      gitAccountList: client.gitAccountList.bind(client),
+      gitAccountAdd: client.gitAccountAdd.bind(client),
+      gitAccountUpdate: client.gitAccountUpdate.bind(client),
+      gitAccountRemove: client.gitAccountRemove.bind(client),
+      gitAccountTest: client.gitAccountTest.bind(client),
+    };
+  }, [client]);
+
   if (!data) {
     return (
       <section aria-label="Connectors" className="flex flex-col gap-3">
@@ -2178,6 +2202,7 @@ export function ConnectorsSection({
             : {})}
         />
       </div>
+      {gitClient ? <GitAccountsSection client={gitClient} /> : null}
       <McpServers
         client={client}
         {...(initialMcp !== undefined ? { initial: initialMcp } : {})}

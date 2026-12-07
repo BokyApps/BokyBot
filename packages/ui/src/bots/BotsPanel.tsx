@@ -59,6 +59,7 @@ import {
   type ToolCatalogEntry,
 } from "./BotConfig.tsx";
 import { projectHints } from "./BotProjectFields.tsx";
+import type { BotReposClient } from "./BotRepos.tsx";
 import { BOT_EDIT_REQUESTED, takeBotEditRequest } from "./bot-edit-request.ts";
 
 const primary =
@@ -78,7 +79,8 @@ export interface BotsPanelProps {
     "botList" | "botCreate" | "botUpdate" | "botDelete" | "skillCuratorStatus"
   > &
     ModelPickerClient &
-    Partial<Pick<HubClient, "request" | "store">>;
+    Partial<Pick<HubClient, "request" | "store">> &
+    Partial<BotReposClient>;
   api: AuthApi;
   /** Whether the user has TOTP on, for the re-auth prompt. */
   totp?: boolean;
@@ -357,6 +359,7 @@ export function BotsPanel({
             : {}),
           // RA-24/OB-41b: every enabled tool, device and other alike.
           tools: patch.tools,
+          ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
         };
         const r =
           editing === "new"

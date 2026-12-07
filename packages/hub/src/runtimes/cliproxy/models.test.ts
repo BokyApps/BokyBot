@@ -10,6 +10,7 @@ import {
   codexDefault,
   listedModel,
   pinnedBrainModel,
+  pinnedClaudeModel,
   plainModel,
   poolModelIds,
 } from "./models.ts";
@@ -144,5 +145,73 @@ describe("defaults", () => {
       ]),
     ).toBe("gpt-6.1-sol");
     expect(codexDefault(["gpt-image-2", "codex-auto-review"])).toBeNull();
+  });
+
+  test("pinnedClaudeModel resolves aliases, suffixes, foreign prefixes, and unpinned plain names", () => {
+    const defaults = {
+      model: "claude-sonnet-5-5",
+      opus: "claude-opus-5-5",
+      sonnet: "claude-sonnet-5-5",
+      haiku: "claude-haiku-5-5",
+      fable: "claude-fable-5-2",
+    };
+    expect(pinnedClaudeModel("c-one", "opus", defaults)).toBe(
+      "c-one/claude-opus-5-5",
+    );
+    expect(pinnedClaudeModel("c-one", "sonnet", defaults)).toBe(
+      "c-one/claude-sonnet-5-5",
+    );
+    expect(pinnedClaudeModel("c-one", "haiku", defaults)).toBe(
+      "c-one/claude-haiku-5-5",
+    );
+    expect(pinnedClaudeModel("c-one", "fable", defaults)).toBe(
+      "c-one/claude-fable-5-2",
+    );
+    expect(pinnedClaudeModel("c-one", "default", defaults)).toBe(
+      "c-one/claude-sonnet-5-5",
+    );
+    expect(pinnedClaudeModel("c-one", "best", defaults)).toBe(
+      "c-one/claude-fable-5-2",
+    );
+    expect(
+      pinnedClaudeModel("c-one", "best", {
+        model: defaults.model,
+        opus: defaults.opus,
+        sonnet: defaults.sonnet,
+        haiku: defaults.haiku,
+      }),
+    ).toBe("c-one/claude-opus-5-5");
+    expect(pinnedClaudeModel("c-one", "opus[1m]", defaults)).toBe(
+      "c-one/claude-opus-5-5[1m]",
+    );
+    expect(pinnedClaudeModel("c-one", "opusplan", defaults)).toBe("opusplan");
+    expect(pinnedClaudeModel("c-one", "opusplan[1m]", defaults)).toBe(
+      "opusplan[1m]",
+    );
+    expect(pinnedClaudeModel("c-one", "g-other/opus", defaults)).toBe(
+      "c-one/claude-opus-5-5",
+    );
+    expect(pinnedClaudeModel("c-one", "c-other/opus[1m]", defaults)).toBe(
+      "c-one/claude-opus-5-5[1m]",
+    );
+    expect(
+      pinnedClaudeModel("c-one", "c-other/claude-opus-4-6", defaults),
+    ).toBe("c-one/claude-opus-4-6");
+    expect(() => pinnedClaudeModel("c-one", "opus", null)).toThrow(
+      "model name",
+    );
+    expect(() =>
+      pinnedClaudeModel("c-one", "fable", {
+        model: defaults.model,
+        opus: defaults.opus,
+        sonnet: defaults.sonnet,
+        haiku: defaults.haiku,
+      }),
+    ).toThrow("model name");
+    expect(pinnedClaudeModel(null, "c-other/opus")).toBe("opus");
+    expect(pinnedClaudeModel(null, "c-other/opus[1m]")).toBe("opus[1m]");
+    expect(pinnedClaudeModel(null, "c-other/claude-opus-5-5")).toBe(
+      "claude-opus-5-5",
+    );
   });
 });

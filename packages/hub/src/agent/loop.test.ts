@@ -4145,6 +4145,7 @@ describe("SV-04: the vault tools every bot is offered", () => {
           stub("vault_sign_in"),
           stub("vault_fill_totp"),
           stub("vault_fill_card"),
+          stub("vault_ssh"),
         ],
       },
     });
@@ -4154,6 +4155,7 @@ describe("SV-04: the vault tools every bot is offered", () => {
         "vault_sign_in",
         "vault_fill_totp",
         "vault_fill_card",
+        "vault_ssh",
       ]),
     );
   });

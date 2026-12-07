@@ -30,6 +30,9 @@ import { v106RuntimeAntigravity } from "./v106_runtime_antigravity.ts";
 import { v107VaultSudo } from "./v107_vault_sudo.ts";
 import { v108BotKanbanProjects } from "./v108_bot_kanban_projects.ts";
 import { v109ProjectRoomNotes } from "./v109_project_room_notes.ts";
+import { v110GitRepos } from "./v110_git_repos.ts";
+import { v111VaultSshKey } from "./v111_vault_ssh_key.ts";
+import { v112GitAccountUnverified } from "./v112_git_account_unverified.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -49,6 +52,9 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v107VaultSudo,
   v108BotKanbanProjects,
   v109ProjectRoomNotes,
+  v110GitRepos,
+  v111VaultSshKey,
+  v112GitAccountUnverified,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

@@ -763,7 +763,7 @@ test("DF-25 preserves existing bots and attachments while adding unconfigured ca
   expect(migrate(db).applied).toEqual([
     65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
     84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
-    102, 103, 104, 105, 106, 107, 108, 109,
+    102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
   ]);
   expect(history().slice(0, 64)).toEqual(beforeHistory);
   expect(db.query("SELECT * FROM users").all()).toEqual(beforeUsers);
@@ -777,6 +777,7 @@ test("DF-25 preserves existing bots and attachments while adding unconfigured ca
     description: null,
     specialties_json: null,
     project_role: null,
+    repos: null,
     // SV-02 (version 83) offers `vault_list` to every bot, as 78 did the wiki tools.
     tools: '["shell","vault_list"]',
   });
@@ -838,7 +839,7 @@ test("DF-24 adds optional avatars without changing existing users and keeps them
   expect(migrate(db).applied).toEqual([
     65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
     84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
-    102, 103, 104, 105, 106, 107, 108, 109,
+    102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
   ]);
   expect(migrate(db).applied).toEqual([]);
   expect(
@@ -937,7 +938,7 @@ test("DF-49 upgrades every Hub with Claude Code off, even one with Claude Code b
   expect(migrate(db).applied).toEqual([
     69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87,
     88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
-    105, 106, 107, 108, 109,
+    105, 106, 107, 108, 109, 110, 111, 112,
   ]);
   const settings = runtimeSettingsRepo(db);
   expect(settings.enabled("claude-code")).toBe(false);
@@ -970,7 +971,8 @@ test("OB-11 lets Grok have accounts and an owner switch, keeps every runtime row
   expect(MIGRATIONS.find((m) => m.name === "runtime_grok")?.version).toBe(76);
   expect(migrate(db).applied).toEqual([
     76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94,
-    95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+    111, 112,
   ]);
   expect(
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1048,7 +1050,7 @@ test("OB-59 creates the profile-migration ledger and takes memory_update out of 
   insert.run("bot_without", "Without", '["shell","memory_search"]');
   expect(migrate(db).applied).toEqual([
     86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
-    104, 105, 106, 107, 108, 109,
+    104, 105, 106, 107, 108, 109, 110, 111, 112,
   ]);
   const tools = (id: string) =>
     JSON.parse(
@@ -1088,7 +1090,8 @@ test("OB-12 lets OpenCode have accounts and an owner switch and keeps every runt
   );
   expect(migrate(db).applied).toEqual([
     77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
-    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+    112,
   ]);
   expect([
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1125,7 +1128,7 @@ test("OB-29 lets Command Code have accounts and an owner switch and keeps every 
   ).toBe(79);
   expect(migrate(db).applied).toEqual([
     79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
-    98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
   ]);
   expect([
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1176,7 +1179,7 @@ test("OB-31 lets attachments be sent files up to 1 GiB, keeps every row, and giv
   );
   expect(migrate(db).applied).toEqual([
     80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98,
-    99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
   ]);
   expect(
     db
@@ -1764,6 +1767,7 @@ test("DF-65 adds the owner's switches as a new table, with every feature off and
   expect(migrate(db).applied).toEqual([
     75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
     94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    110, 111, 112,
   ]);
   for (const [name, rows] of Object.entries(before)) {
     // Version 102 (OB-89) drops the default brain's table and 104 (OB-96) the trusted-model
@@ -1815,7 +1819,7 @@ test("AA-03 adds a subscription's content mode, existing rows read as content-fr
   );
   expect(migrate(db).applied).toEqual([
     82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
-    101, 102, 103, 104, 105, 106, 107, 108, 109,
+    101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
   ]);
   expect(
     db
@@ -1939,7 +1943,7 @@ test("OB-66 keeps a card run's record when the Project Mode bot it ran under is 
   db.exec("PRAGMA foreign_keys = ON");
   expect(migrate(db).applied).toEqual([
     90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
-    107, 108, 109,
+    107, 108, 109, 110, 111, 112,
   ]);
   expect(
     db.query("SELECT id, run_record FROM conversations ORDER BY id").all(),
@@ -1994,7 +1998,7 @@ test("OB-66 purges archived chats and archived bots once, and keeps a card run's
   );
   expect(migrate(db).applied).toEqual([
     90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
-    107, 108, 109,
+    107, 108, 109, 110, 111, 112,
   ]);
   // Archived chats are gone with their messages and events; live ones stay.
   expect(
@@ -2384,9 +2388,9 @@ describe("RF-14: v100_hub_config_settings", () => {
     );
     expect(schemaVersion(db)).toBe(99);
     expect(migrate(db).applied).toEqual([
-      100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
     ]);
-    expect(schemaVersion(db)).toBe(109);
+    expect(schemaVersion(db)).toBe(112);
     expect(migrate(db).applied).toEqual([]);
 
     const repo = hubConfigSettingsRepo(db, () => 1_700_000_000_000);
@@ -2454,9 +2458,9 @@ describe("v101_approval_brain", () => {
     );
     expect(schemaVersion(db)).toBe(100);
     expect(migrate(db).applied).toEqual([
-      101, 102, 103, 104, 105, 106, 107, 108, 109,
+      101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
     ]);
-    expect(schemaVersion(db)).toBe(109);
+    expect(schemaVersion(db)).toBe(112);
     expect(migrate(db).applied).toEqual([]);
 
     const settings = runtimeSettingsRepo(db);
@@ -2572,7 +2576,7 @@ describe("v102_drop_default_brain (OB-89)", () => {
     seed(JSON.stringify(harness));
     const before = rows();
     expect(migrate(db).applied).toEqual([
-      102, 103, 104, 105, 106, 107, 108, 109,
+      102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
     ]);
     const after = rows();
     for (const id of ["b_bare", "b_null", "b_effort"])
@@ -2721,7 +2725,9 @@ describe("v104_drop_model_trust (OB-96)", () => {
     db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('u', 'Owner', 'owner', 1, 0);
       INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at, untrusted_model_ack)
         VALUES ('b', 'u', 'SysAdmin', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 1, 2, 'x:free');`);
-    expect(migrate(db).applied).toEqual([104, 105, 106, 107, 108, 109]);
+    expect(migrate(db).applied).toEqual([
+      104, 105, 106, 107, 108, 109, 110, 111, 112,
+    ]);
     expect(
       db
         .query<{ n: number }, []>(
@@ -2757,7 +2763,9 @@ describe("v105_wiki_delete_tool (OB-97)", () => {
     insert.run("b_wiki", "Wiki", '["wiki_read","wiki_write"]');
     insert.run("b_has", "Has", '["wiki_write","wiki_delete"]');
     insert.run("b_none", "None", '["wiki_read","shell"]');
-    expect(migrate(db).applied).toEqual([105, 106, 107, 108, 109]);
+    expect(migrate(db).applied).toEqual([
+      105, 106, 107, 108, 109, 110, 111, 112,
+    ]);
     const tools = (id: string) =>
       JSON.parse(
         db
@@ -2787,7 +2795,7 @@ describe("v106_runtime_antigravity (OB-99)", () => {
         "INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('antigravity', 1)",
       ),
     ).toThrow();
-    expect(migrate(db).applied).toEqual([106, 107, 108, 109]);
+    expect(migrate(db).applied).toEqual([106, 107, 108, 109, 110, 111, 112]);
     db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('antigravity', 1);
       INSERT INTO runtime_accounts (id, runtime_id, label, created_at) VALUES ('default', 'antigravity', '', 8);`);
     expect(
@@ -2833,7 +2841,7 @@ describe("v107_vault_sudo (SV-12)", () => {
       db.exec(row("vlt_0000000000000000000000000b", "sudo")),
     ).toThrow();
     const before = db.query("SELECT * FROM vault_items").all();
-    expect(migrate(db).applied).toEqual([107, 108, 109]);
+    expect(migrate(db).applied).toEqual([107, 108, 109, 110, 111, 112]);
     expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
     db.exec(row("vlt_0000000000000000000000000b", "sudo"));
     expect(() =>
@@ -2857,8 +2865,8 @@ describe("v108_bot_kanban_projects", () => {
       db,
       MIGRATIONS.filter((m) => m.version < 108),
     );
-    expect(migrate(db).applied).toEqual([108, 109]);
-    expect(schemaVersion(db)).toBe(109);
+    expect(migrate(db).applied).toEqual([108, 109, 110, 111, 112]);
+    expect(schemaVersion(db)).toBe(112);
     expect(migrate(db).applied).toEqual([]);
     const tables = db
       .query<{ name: string }, []>(
@@ -2893,8 +2901,8 @@ describe("v109_project_room_notes", () => {
       INSERT INTO card_notes (id, project_id, card_id, user_id, author, bot_id, model, text, reason, created_at)
         VALUES ('cnt_1', 'prj_1', 'crd_1', 'usr_owner01', 'orchestrator', NULL, NULL, 'Worker matched', 'best match', 10);
     `);
-    expect(migrate(db).applied).toEqual([109]);
-    expect(schemaVersion(db)).toBe(109);
+    expect(migrate(db).applied).toEqual([109, 110, 111, 112]);
+    expect(schemaVersion(db)).toBe(112);
     db.exec(`
       INSERT INTO card_notes (id, project_id, card_id, user_id, author, bot_id, model, text, reason, created_at)
         VALUES ('cnt_room', 'prj_1', NULL, 'usr_owner01', 'owner', NULL, NULL, 'Keep UI minimal', 'Room message', 20);
@@ -2917,5 +2925,118 @@ describe("v109_project_room_notes", () => {
         .all()
         .map((r) => r.name),
     ).toEqual(["idx_card_notes_card", "idx_card_notes_project"]);
+  });
+});
+
+describe("v110_git_repos", () => {
+  test("upgrades cleanly from v109, creates git_accounts table, and adds valid bots.repos column", () => {
+    const db = new Database(":memory:");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 109),
+    );
+    expect(migrate(db).applied).toEqual([110, 111, 112]);
+    expect(schemaVersion(db)).toBe(112);
+    expect(migrate(db).applied).toEqual([]);
+    const tables = db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'git_accounts'",
+      )
+      .all();
+    expect(tables.map((t) => t.name)).toEqual(["git_accounts"]);
+    db.exec(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_0123456789abcdefghjkmnpqrs', 'Ann', 'owner', 1, 0)",
+    );
+    expect(() =>
+      db.exec(
+        "INSERT INTO git_accounts (id, user_id, provider, label, base_url, vault_ref, status, created_at, updated_at) VALUES ('git_bad', 'usr_0123456789abcdefghjkmnpqrs', 'bitbucket', 'Bad', 'https://bitbucket.org', 'vlt_1', 'connected', 1, 1)",
+      ),
+    ).toThrow();
+    expect(() =>
+      db.exec(
+        "INSERT INTO bots (id, user_id, name, avatar, instructions, personality, tools, skills, allowed_devices, visibility, shared_with, created_at, updated_at, sandbox, repos) VALUES ('bot_0123456789abcdefghjkmnpqrs', 'usr_0123456789abcdefghjkmnpqrs', 'B', 'preset:default', '', '', '[]', '[]', '[]', 'personal', '[]', 1, 1, '{\"mode\":\"sandboxed\"}', 'not-json')",
+      ),
+    ).toThrow();
+    db.exec(
+      "INSERT INTO git_accounts (id, user_id, provider, label, base_url, username, email, vault_ref, status, created_at, updated_at) VALUES ('git_0123456789abcdefghjkmnpqrs', 'usr_0123456789abcdefghjkmnpqrs', 'forgejo', 'Work', 'https://git.example.com', 'alice', 'alice@example.com', 'vlt_1', 'connected', 1, 1)",
+    );
+    db.exec(
+      'INSERT INTO bots (id, user_id, name, avatar, instructions, personality, tools, skills, allowed_devices, visibility, shared_with, created_at, updated_at, sandbox, repos) VALUES (\'bot_0123456789abcdefghjkmnpqrs\', \'usr_0123456789abcdefghjkmnpqrs\', \'B\', \'preset:default\', \'\', \'\', \'[]\', \'[]\', \'[]\', \'personal\', \'[]\', 1, 1, \'{"mode":"sandboxed"}\', \'[{"accountId":"git_0123456789abcdefghjkmnpqrs","provider":"forgejo","baseUrl":"https://git.example.com","owner":"acme","name":"web-app","permission":"branch_pr"}]\')',
+    );
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+});
+
+describe("v111_vault_ssh_key", () => {
+  test("upgrades cleanly from v110, preserves existing rows, and accepts ssh_key type only in known set", () => {
+    const db = new Database(":memory:");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 110),
+    );
+    db.exec(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_0123456789abcdefghjkmnpqrs', 'Ann', 'owner', 1, 0)",
+    );
+    const row = (id: string, type: string) =>
+      `INSERT INTO vault_items (id, user_id, type, name, fields, bots, status, source, bot_id, has_username, has_password, has_totp, has_note, rp_id, brand, last4, expires_at, created_at, updated_at, last_used_at) VALUES ('${id}', 'usr_0123456789abcdefghjkmnpqrs', '${type}', 'n', '{}', '"all"', 'active', 'settings', NULL, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 2, 3, NULL)`;
+    db.exec(row("vlt_0000000000000000000000000a", "sudo"));
+    expect(() =>
+      db.exec(row("vlt_0000000000000000000000000b", "ssh_key")),
+    ).toThrow();
+    const before = db.query("SELECT * FROM vault_items").all();
+    expect(migrate(db).applied).toEqual([111, 112]);
+    expect(schemaVersion(db)).toBe(112);
+    expect(migrate(db).applied).toEqual([]);
+    expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
+    db.exec(row("vlt_0000000000000000000000000b", "ssh_key"));
+    expect(() =>
+      db.exec(row("vlt_0000000000000000000000000c", "gpg")),
+    ).toThrow();
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(
+      db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'vault_items' AND name LIKE 'idx_%' ORDER BY name",
+        )
+        .all()
+        .map((r) => r.name),
+    ).toEqual(["idx_vault_items_expires", "idx_vault_items_user"]);
+  });
+});
+
+describe("v112_git_account_unverified", () => {
+  test("upgrades cleanly from v111, preserves existing rows, and accepts unverified status only in known set", () => {
+    const db = new Database(":memory:");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 111),
+    );
+    db.exec(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES ('usr_0123456789abcdefghjkmnpqrs', 'Ann', 'owner', 1, 0)",
+    );
+    const insertAccount = (id: string, status: string) =>
+      `INSERT INTO git_accounts (id, user_id, provider, label, base_url, username, email, vault_ref, status, created_at, updated_at) VALUES ('${id}', 'usr_0123456789abcdefghjkmnpqrs', 'forgejo', 'Work', 'https://git.example.com', 'alice', NULL, 'vlt_1', '${status}', 1, 1)`;
+    db.exec(insertAccount("git_0000000000000000000000000a", "connected"));
+    expect(() =>
+      db.exec(insertAccount("git_0000000000000000000000000b", "unverified")),
+    ).toThrow();
+    const before = db.query("SELECT * FROM git_accounts").all();
+    expect(migrate(db).applied).toEqual([112]);
+    expect(schemaVersion(db)).toBe(112);
+    expect(migrate(db).applied).toEqual([]);
+    expect(db.query("SELECT * FROM git_accounts").all()).toEqual(before);
+    db.exec(insertAccount("git_0000000000000000000000000b", "unverified"));
+    expect(() =>
+      db.exec(insertAccount("git_0000000000000000000000000c", "bogus")),
+    ).toThrow();
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(
+      db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'git_accounts' AND name LIKE 'idx_%' ORDER BY name",
+        )
+        .all()
+        .map((r) => r.name),
+    ).toEqual(["idx_git_accounts_user"]);
   });
 });

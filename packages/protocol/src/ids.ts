@@ -46,6 +46,8 @@ export const ID_PREFIXES = {
   desktopBox: "dsb",
   // RD-05: one time-limited hand-off of a desktop box to its owner.
   desktopHelp: "dhf",
+  // GitHub / Forgejo account PAT connection for bot & project repository access.
+  gitAccount: "git",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -126,6 +128,8 @@ export const DesktopBoxId = idSchema("desktopBox");
 export type DesktopBoxId = z.infer<typeof DesktopBoxId>;
 export const DesktopHelpId = idSchema("desktopHelp");
 export type DesktopHelpId = z.infer<typeof DesktopHelpId>;
+export const GitAccountId = idSchema("gitAccount");
+export type GitAccountId = z.infer<typeof GitAccountId>;
 
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lowercase
 

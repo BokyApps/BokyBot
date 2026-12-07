@@ -16,3 +16,5 @@ export const VAULT_PASSKEY_REGISTER_TOOL = "vault_passkey_register";
 export const VAULT_PASSKEY_SIGN_IN_TOOL = "vault_passkey_sign_in";
 /** SV-07: fills a saved payment card into a checkout page, after a person approves. */
 export const VAULT_FILL_CARD_TOOL = "vault_fill_card";
+/** Runs a command over SSH using a Secret Vault `ssh_key`, without revealing the key. */
+export const VAULT_SSH_TOOL = "vault_ssh";

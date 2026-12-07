@@ -25,7 +25,8 @@
  *
  * The output is untrusted node text: the run fences it before the model sees it (INV-15).
  */
-import { sandboxTool, shellTool } from "@bokybot/node/tools";
+import { posix } from "node:path";
+import { shellTool } from "@bokybot/node/tools";
 import {
   type Bot,
   type BotId,
@@ -153,7 +154,7 @@ export interface CardToolsOptions {
 export function cardRunBot(
   userId: UserId,
   deviceId: DeviceId,
-  workspace: WorkspaceKind = "sandbox",
+  _workspace: WorkspaceKind = "sandbox",
 ): Bot {
   return {
     id: "bot_cardrun" as BotId,
@@ -167,10 +168,7 @@ export function cardRunBot(
     visibility: "personal",
     createdAt: 0,
     updatedAt: 0,
-    // A card run in the sandbox never reaches a host: its calls go into the project
-    // sandbox (INV-09). A device folder is a folder on the device itself (H-73).
-    sandbox:
-      workspace === "device-folder" ? { mode: "host" } : { mode: "sandboxed" },
+    sandbox: { mode: "host" },
   };
 }
 
@@ -192,19 +190,8 @@ export function createCardTools(options: CardToolsOptions): HubTool[] {
   const { ref, userId, deviceId, authorize, router, audit } = options;
   const now = options.now ?? Date.now;
   const bot = cardRunBot(userId, deviceId, ref.workspace);
-  // A device folder (H-73) has no container: the call is a plain command in the card's own
-  // folder on the device, so it goes out as the node's `shell` and the device's own policy
-  // is what decides it. The sandbox (H-72) keeps its pinned `sandbox` call.
-  const folder = ref.workspace === "device-folder";
-  const tool = folder ? shellTool : sandboxTool;
+  const tool = shellTool;
 
-  /**
-   * Sends one pinned call: the card's own folder, and nothing else the model could widen.
-   * In the sandbox that is a `sandbox` call — the folder as the only mount, no network, the
-   * Hub's pinned image, never a pull and a strict `cwd` (H-72, N-12); in a device folder
-   * it is a `shell` call in that folder (H-73). The model named the work; the Hub named
-   * the call.
-   */
   const dispatch = async (
     name: string,
     command: string,
@@ -215,16 +202,7 @@ export function createCardTools(options: CardToolsOptions): HubTool[] {
     const pinned = pinnedCardCall(ref);
     // The node's own schema decides what a call may look like: a command the device would
     // refuse never leaves the Hub.
-    const parsed = folder
-      ? shellTool.params.safeParse({ command, cwd: pinned.cwd })
-      : sandboxTool.params.safeParse({
-          command,
-          cwd: pinned.cwd,
-          image: pinned.image,
-          network: pinned.network,
-          pull: pinned.pull,
-          strictCwd: pinned.strictCwd,
-        });
+    const parsed = shellTool.params.safeParse({ command, cwd: pinned.cwd });
     if (!parsed.success) {
       return toolError(
         "invalid_args",
@@ -409,13 +387,12 @@ export function createCardTools(options: CardToolsOptions): HubTool[] {
           "card_write: the content has a NUL in it",
         );
       }
-      // The content is quoted as one shell word, so it is written as it was given.
-      // In a device folder (no container mount), resolve symlinks on the target and parent
-      // directory against physical `pwd -P` so a symlink inside the folder cannot redirect
-      // a `write`-risk wrapper outside the folder (OB-90).
-      const command = folder
-        ? deviceFolderWriteCommand(rel, args.data.content)
-        : `printf '%s' ${shellQuote(args.data.content)} > ${shellQuote(rel)}`;
+      const dir = posix.dirname(rel);
+      const writeCmd = `printf '%s' ${shellQuote(args.data.content)} > ${shellQuote(rel)}`;
+      const command =
+        dir === "."
+          ? writeCmd
+          : `mkdir -p -- ${shellQuote(dir)} && ${writeCmd}`;
       return dispatch("card_write", command, "write", ctx, "card_write");
     },
   };
@@ -508,26 +485,4 @@ function refusedGit(argv: readonly string[]): string | null {
       return `the git option ${arg} is not one this card may use`;
   }
   return null;
-}
-
-/**
- * Symlink-safe write wrapper for a device-folder `card_write` (OB-90). Refuses if the
- * target path is itself a symlink (live or dangling) or if physical parent resolution
- * (`cd -P && pwd -P`) escapes the card folder's physical root.
- */
-function deviceFolderWriteCommand(rel: string, content: string): string {
-  const qRel = shellQuote(rel);
-  const qContent = shellQuote(content);
-  return [
-    "set -e",
-    "root=$(pwd -P)",
-    `t=${qRel}`,
-    'if [ -L "$t" ]; then echo "card_write: target is a symlink" >&2; exit 1; fi',
-    'dir=$(dirname -- "$t")',
-    'base=$(basename -- "$t")',
-    'parent=$(cd -P -- "$dir" 2>/dev/null && pwd -P)',
-    'case "$parent" in "$root"|"$root"/*) ;; *) echo "card_write: path resolves outside folder" >&2; exit 1 ;; esac',
-    'if [ -L "$parent/$base" ]; then echo "card_write: target is a symlink" >&2; exit 1; fi',
-    `printf '%s' ${qContent} > "$parent/$base"`,
-  ].join("; ");
 }

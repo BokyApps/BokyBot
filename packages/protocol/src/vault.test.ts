@@ -9,6 +9,7 @@ import {
   type MethodTable,
   NodeToHub,
   SecretRequest,
+  SshUsername,
   VAULT_SERVICES,
   VaultEnvName,
   VaultItem,
@@ -128,6 +129,30 @@ describe("item values", () => {
       VaultValues.safeParse({ type: "api_key", key: "k".repeat(16 * 1024 + 1) })
         .success,
     ).toBe(false);
+  });
+
+  test("an ssh_key accepts privateKey, optional passphrase, and strips raw secrets from VaultItem", () => {
+    const parsed = VaultValues.parse({
+      type: "ssh_key",
+      privateKey:
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+      passphrase: "top secret passphrase",
+    });
+    expect(parsed.type).toBe("ssh_key");
+    const item = VaultItem.parse({
+      ...f.vaultSshKey,
+      privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n",
+      passphrase: "should-be-stripped",
+    });
+    expect(JSON.stringify(item)).not.toContain("BEGIN OPENSSH");
+    expect(JSON.stringify(item)).not.toContain("should-be-stripped");
+  });
+
+  test("SshUsername rejects leading hyphens and shell characters", () => {
+    expect(SshUsername.safeParse("deploy").success).toBe(true);
+    expect(SshUsername.safeParse("deploy_bot-1").success).toBe(true);
+    expect(SshUsername.safeParse("-oProxyCommand=id").success).toBe(false);
+    expect(SshUsername.safeParse("root;id").success).toBe(false);
   });
 });
 

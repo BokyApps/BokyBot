@@ -24,6 +24,7 @@ export {
   VAULT_PASSKEY_SIGN_IN_TOOL,
   VAULT_RUN_TOOL,
   VAULT_SIGN_IN_TOOL,
+  VAULT_SSH_TOOL,
 } from "./names.ts";
 export {
   createVaultPasskeys,
@@ -49,6 +50,16 @@ export {
   type VaultUseOptions,
   type VaultValuesOf,
 } from "./service.ts";
+export {
+  createVaultSsh,
+  fingerprintOfPublicKey,
+  generateSshKeypair,
+  inspectSshPrivateKey,
+  scrubSshText,
+  sshHostAllowed,
+  type VaultSsh,
+  type VaultSshOptions,
+} from "./ssh.ts";
 export {
   decodeBase32,
   parseTotp,

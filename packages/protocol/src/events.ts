@@ -157,6 +157,10 @@ export const DeviceUpdated = event(
   "device.updated",
   z.object({ device: Device }),
 );
+export const DeviceDeleted = event(
+  "device.deleted",
+  z.object({ deviceId: DeviceId }),
+);
 /**
  * RD-02: one device's desktop side changed (a box started, is pulling, stopped, was
  * deleted, or its node came or went). Sent only to the device's owner: a shared user may
@@ -345,6 +349,7 @@ export const Event = z.discriminatedUnion("type", [
   VaultRemoved,
   DeviceStatusEvent,
   DeviceUpdated,
+  DeviceDeleted,
   DesktopUpdated,
   ScreenSessionChanged,
   ProjectProposed,

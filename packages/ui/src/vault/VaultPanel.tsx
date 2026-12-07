@@ -67,7 +67,8 @@ export type VaultPanelClient = Pick<
   | "vaultDelete"
   | "vaultRevoke"
   | "vaultPurge"
->;
+> &
+  Partial<Pick<HubClient, "vaultSshGenerate">>;
 
 /** The section also loads the list and the bots. */
 export type VaultClient = VaultPanelClient &
@@ -80,6 +81,7 @@ const TYPE_CHIPS: readonly { id: VaultTypeFilter; label: string }[] = [
   { id: "passkey", label: "Passkeys" },
   { id: "card", label: "Cards" },
   { id: "sudo", label: "Sudo" },
+  { id: "ssh_key", label: "SSH keys" },
 ];
 
 const STATUS_OPTIONS: readonly { id: VaultStatusFilter; label: string }[] = [
@@ -97,6 +99,7 @@ const ADD_TYPES: readonly {
   { type: "login", label: "Login" },
   { type: "card", label: "Card" },
   { type: "sudo", label: "Sudo password" },
+  { type: "ssh_key", label: "SSH key" },
   { type: "passkey", label: "Passkey" },
 ];
 
@@ -251,6 +254,41 @@ function RevealedValues({
           value={values.password}
           onCopy={onCopy}
         />
+      ) : null}
+      {values.type === "ssh_key" ? (
+        <>
+          {values.publicKey !== undefined ? (
+            <RevealedField
+              label="Public key"
+              value={values.publicKey}
+              onCopy={onCopy}
+            />
+          ) : null}
+          <div className="flex min-w-0 flex-wrap items-start gap-2">
+            <dt className="w-28 shrink-0 pt-1 text-xs text-muted">
+              Private key
+            </dt>
+            <dd className="min-w-0 flex-1">
+              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-fg">
+                {values.privateKey}
+              </pre>
+            </dd>
+            <button
+              type="button"
+              onClick={() => onCopy(values.privateKey)}
+              className="min-h-9 shrink-0 rounded-card border border-border px-2 text-xs text-fg"
+            >
+              Copy private key
+            </button>
+          </div>
+          {values.passphrase !== undefined ? (
+            <RevealedField
+              label="Passphrase"
+              value={values.passphrase}
+              onCopy={onCopy}
+            />
+          ) : null}
+        </>
       ) : null}
       {values.type === "card" ? (
         <>
@@ -600,6 +638,21 @@ export function VaultPanel({
         ? "Copied. The clipboard is cleared when the value hides."
         : "Couldn't copy: this browser didn't allow it.",
     );
+  };
+
+  const copyPublicKey = async (value: string) => {
+    const clipboard =
+      typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard) {
+      setMessage("Couldn't copy: this browser didn't allow it.");
+      return;
+    }
+    try {
+      await clipboard.writeText(value);
+      setMessage("Copied public key.");
+    } catch {
+      setMessage("Couldn't copy: this browser didn't allow it.");
+    }
   };
 
   const selectedItems = items.filter((item) => selected.has(item.id));
@@ -973,6 +1026,20 @@ export function VaultPanel({
                     <p className="font-mono text-sm text-muted">••••••••</p>
                   </div>
                   <div className="flex shrink-0 flex-wrap gap-1">
+                    {item.type === "ssh_key" && item.publicKey ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          if (item.publicKey) {
+                            void copyPublicKey(item.publicKey);
+                          }
+                        }}
+                        className="min-h-9 rounded-card border border-border px-2 text-xs text-fg disabled:opacity-50"
+                      >
+                        Copy public key
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       disabled={busy}

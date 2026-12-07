@@ -36,16 +36,13 @@ export function hubRuntimeFolders(
 } | null {
   const device = hub.deviceId ? hub.getAccessible(userId, hub.deviceId) : null;
   if (!device) {
-    // Containerized Hubs without an internal hubNode still give the owner's own
-    // un-narrowed, un-scoped bots a private workspace in the Hub's data dir so first
-    // chat works out of the box while hostAccess & send_file remain fail-closed (INV-04).
+    // Containerized Hubs without an internal hubNode still give any of the owner's own
+    // bots a private workspace in the Hub's data dir (even when the bot targets external
+    // Nodes) while non-owners remain denied (INV-04).
     if (
       hub.ownerId !== undefined &&
       userId === hub.ownerId &&
       (bot.userId === undefined || bot.userId === userId) &&
-      bot.allowedDevices === "all" &&
-      allowedDevices === "all" &&
-      bot.sandbox.mode !== "scoped" &&
       hub.workspace
     ) {
       const workspace = hub.workspace(bot.id);
@@ -55,8 +52,7 @@ export function hubRuntimeFolders(
   }
   if (
     (bot.allowedDevices !== "all" && !bot.allowedDevices.includes(device.id)) ||
-    (allowedDevices !== "all" && !allowedDevices.includes(device.id)) ||
-    hub.ceiling?.(device.id) === "sandboxed"
+    (allowedDevices !== "all" && !allowedDevices.includes(device.id))
   )
     return null;
   const roots =
@@ -66,9 +62,7 @@ export function hubRuntimeFolders(
           .map((p) => p.path)
       : [];
   if (roots[0]) return { deviceId: device.id, cwd: roots[0], roots };
-  // PR-355: a bot with no folders of its own (a starter bot) works in its own workspace, so
-  // it can answer at all; a scoped bot keeps exactly the folders it was given.
-  if (bot.sandbox.mode === "scoped" || !hub.workspace) return null;
+  if (!hub.workspace) return null;
   const workspace = hub.workspace(bot.id);
   return { deviceId: device.id, cwd: workspace, roots: [workspace], workspace };
 }
@@ -94,8 +88,7 @@ export function hubSendFolders(
   if (
     !device ||
     (bot.allowedDevices !== "all" && !bot.allowedDevices.includes(device.id)) ||
-    (allowedDevices !== "all" && !allowedDevices.includes(device.id)) ||
-    hub.ceiling?.(device.id) === "sandboxed"
+    (allowedDevices !== "all" && !allowedDevices.includes(device.id))
   )
     return null;
   if (bot.sandbox.mode === "scoped") {

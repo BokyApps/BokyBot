@@ -1621,6 +1621,15 @@ const samples: Record<
       result: { changed: 1 },
     },
     "vault.purge": { params: { confirm: "PURGE" }, result: { deleted: 3 } },
+    "vault.ssh.generate": {
+      params: {
+        name: "Prod Server",
+        sshUsername: "deploy",
+        hosts: ["203.0.113.10"],
+        bots: "all",
+      },
+      result: { item: f.vaultSshKey },
+    },
     "connector.list": {
       params: {},
       result: {
@@ -1683,6 +1692,130 @@ const samples: Record<
           createdAt: 1_791_000_000_000,
           updatedAt: 1_791_000_000_000,
         },
+      },
+    },
+    "git.account.list": {
+      params: {},
+      result: {
+        accounts: [
+          {
+            id: "git_0123456789abcdefghjkmnpqrs",
+            provider: "forgejo",
+            label: "Team Forgejo",
+            baseUrl: "https://git.example.com",
+            username: "alice",
+            email: "alice@example.com",
+            status: "connected",
+            createdAt: 1_791_000_000_000,
+            updatedAt: 1_791_000_000_000,
+          },
+        ],
+      },
+    },
+    "git.account.add": {
+      params: {
+        provider: "github",
+        label: "Personal GitHub",
+        token: "ghp_exampletoken1234567890",
+        email: "alex@example.com",
+      },
+      result: {
+        account: {
+          id: "git_0123456789abcdefghjkmnpqrs",
+          provider: "github",
+          label: "Personal GitHub",
+          baseUrl: "https://github.com",
+          username: "alex",
+          email: "alex@example.com",
+          status: "connected",
+          createdAt: 1_791_000_000_000,
+          updatedAt: 1_791_000_000_000,
+        },
+      },
+    },
+    "git.account.update": {
+      params: {
+        id: "git_0123456789abcdefghjkmnpqrs",
+        label: "Work Forgejo",
+        email: null,
+      },
+      result: {
+        account: {
+          id: "git_0123456789abcdefghjkmnpqrs",
+          provider: "forgejo",
+          label: "Work Forgejo",
+          baseUrl: "https://git.example.com",
+          username: "alice",
+          status: "connected",
+          createdAt: 1_791_000_000_000,
+          updatedAt: 1_791_000_100_000,
+        },
+      },
+    },
+    "git.account.remove": {
+      params: { id: "git_0123456789abcdefghjkmnpqrs" },
+      result: { removed: true },
+    },
+    "git.account.test": {
+      params: { id: "git_0123456789abcdefghjkmnpqrs" },
+      result: {
+        account: {
+          id: "git_0123456789abcdefghjkmnpqrs",
+          provider: "github",
+          label: "Personal GitHub",
+          baseUrl: "https://github.com",
+          username: "alex",
+          status: "connected",
+          createdAt: 1_791_000_000_000,
+          updatedAt: 1_791_000_200_000,
+        },
+      },
+    },
+    "git.repos": {
+      params: {
+        accountId: "git_0123456789abcdefghjkmnpqrs",
+        query: "infra",
+        page: 1,
+      },
+      result: {
+        repos: [
+          {
+            accountId: "git_0123456789abcdefghjkmnpqrs",
+            provider: "forgejo",
+            owner: "acme",
+            name: "web-app",
+            fullName: "acme/web-app",
+            defaultBranch: "main",
+            private: true,
+            htmlUrl: "https://git.example.com/acme/web-app",
+            cloneUrl: "https://git.example.com/acme/web-app.git",
+          },
+        ],
+        hasMore: false,
+      },
+    },
+    "git.bot.sync": {
+      params: {
+        botId: "bot_0123456789abcdefghjkmnpqrs",
+        accountId: "git_0123456789abcdefghjkmnpqrs",
+        owner: "acme",
+        name: "web-app",
+      },
+      result: {
+        results: [
+          {
+            accountId: "git_0123456789abcdefghjkmnpqrs",
+            owner: "acme",
+            name: "web-app",
+            ok: true,
+            status: "cloned",
+            branch: "main",
+            headSha: "abcdef123456",
+            defaultBranch: "main",
+            localPath:
+              "/data/bots/bot_0123456789abcdefghjkmnpqrs/workspace/repos/git.example.com/acme/web-app",
+          },
+        ],
       },
     },
     "composio.status": {

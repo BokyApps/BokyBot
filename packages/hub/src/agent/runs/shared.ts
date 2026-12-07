@@ -53,6 +53,7 @@ export const ALWAYS_OFFERED_TOOLS: ReadonlySet<string> = new Set([
   "vault_passkey_register",
   "vault_passkey_sign_in",
   "vault_fill_card",
+  "vault_ssh",
 ]);
 
 export const notFound = (): RpcError =>

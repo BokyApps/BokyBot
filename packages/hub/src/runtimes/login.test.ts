@@ -426,7 +426,6 @@ esac
   expect(waiting).toEqual({
     runtimeId: "commandcode",
     state: "waiting",
-    url: "https://commandcode.ai/studio",
     paste: true,
   });
   login.submit("commandcode", "cc-secret-key-123");
@@ -531,7 +530,7 @@ if (cmd === "login") {
   expect(waiting).toEqual({
     runtimeId: "commandcode",
     state: "waiting",
-    url: "https://commandcode.ai/studio",
+    url: "https://commandcode.ai/studio/auth/cli?callback=http%3A%2F%2F127.0.0.1%3A36355%2Fcallback&state=xyz",
     paste: true,
   });
 
@@ -551,7 +550,7 @@ if (cmd === "login") {
     throw new Error(`no error event: ${JSON.stringify(events)}`);
   })();
   expect(withErr.error).toBe(
-    "That API key was invalid. Copy a valid key from Command Code Studio and try again.",
+    "That Command Code key was invalid. Authorize again and copy the key shown on the fallback page.",
   );
   expect(withErr.error).not.toContain("raw_secret_marker");
 

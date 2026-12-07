@@ -112,8 +112,9 @@ COPY --from=build /app/packages/hub/src/memory/wiki/platform /app/platform
 # `failIfUnavailable`, and on Linux that sandbox needs both, so without them it never answers.
 # `bash`, `git`, `curl`, `jq`: Antigravity (`run_command`), Claude Code (`Bash`), Codex, and
 # SysAdmin bots expect `bash` and standard CLI utilities in `$PATH`.
+# `openssh-client`: provides `ssh` and `ssh-keygen` for Secret Vault SSH keys (`ssh_key`, `vault_ssh`).
 RUN apk upgrade --no-cache \
- && apk add --no-cache nodejs npm bubblewrap socat bash git curl jq \
+ && apk add --no-cache nodejs npm bubblewrap socat bash git curl jq openssh-client \
  && npm install -g --ignore-scripts command-code@1.95.0 \
  && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data

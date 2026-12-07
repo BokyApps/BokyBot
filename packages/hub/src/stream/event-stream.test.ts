@@ -46,7 +46,7 @@ describe("subscribe and replay", () => {
     const alice = await hub.client("alice");
 
     const res = await subscribe(alice, 0);
-    expect(res).toEqual({ result: { headSeq: 3 } });
+    expect(res).toMatchObject({ result: { headSeq: 3 } });
     expect(seqs(await nextEvents(alice, 3))).toEqual([1, 2, 3]);
   });
 
@@ -540,10 +540,10 @@ describe("re-review regressions (H-03)", () => {
     storage.devices.update(alice.user.id, alice.device.id, { sharedWith: [] });
 
     const fresh = await hub.client("bob");
-    expect(await subscribe(fresh, 0)).toEqual({ result: { headSeq: 1 } });
+    expect(await subscribe(fresh, 0)).toMatchObject({ result: { headSeq: 1 } });
     // A client that already had seq 2 is not sent backwards or reset.
     const old = await hub.client("bob");
-    expect(await subscribe(old, 2)).toEqual({ result: { headSeq: 2 } });
+    expect(await subscribe(old, 2)).toMatchObject({ result: { headSeq: 2 } });
   });
 });
 
@@ -635,12 +635,14 @@ describe("terminal secret cards and older clients (OB-92)", () => {
     const old = await h.client("alice");
     const res = await subscribe(old, 0);
     // headSeq is the last event this client will get (the seed's and "before"), not the card.
-    expect(res).toEqual({ result: { headSeq: 2 } });
+    expect(res).toMatchObject({ result: { headSeq: 2 } });
     const replayed = await nextEvents(old, 2);
     expect(replayed.map((e) => e.type)).not.toContain("secret.requested");
 
     const current = await h.client("alice", [CLIENT_FEATURE_SECRET_TERMINAL]);
-    expect(await subscribe(current, 0)).toEqual({ result: { headSeq: 3 } });
+    expect(await subscribe(current, 0)).toMatchObject({
+      result: { headSeq: 3 },
+    });
     const all = await nextEvents(current, 3);
     expect(all.at(-1)?.type).toBe("secret.requested");
 
@@ -697,7 +699,7 @@ describe("run-scoped sudo secret cards and older clients (OB-95)", () => {
     h.stream.publish(h.alice.user.id, sudoCard(h));
 
     const old = await h.client("alice", [CLIENT_FEATURE_SECRET_TERMINAL]);
-    expect(await subscribe(old, 0)).toEqual({ result: { headSeq: 2 } });
+    expect(await subscribe(old, 0)).toMatchObject({ result: { headSeq: 2 } });
     const replayed = await nextEvents(old, 2);
     expect(replayed.map((e) => e.type)).not.toContain("secret.requested");
     expect(
@@ -708,7 +710,9 @@ describe("run-scoped sudo secret cards and older clients (OB-95)", () => {
       CLIENT_FEATURE_SECRET_TERMINAL,
       CLIENT_FEATURE_SECRET_SUDO,
     ]);
-    expect(await subscribe(current, 0)).toEqual({ result: { headSeq: 3 } });
+    expect(await subscribe(current, 0)).toMatchObject({
+      result: { headSeq: 3 },
+    });
     expect(
       h.stream.hasClientFeature(h.alice.user.id, CLIENT_FEATURE_SECRET_SUDO),
     ).toBe(true);
@@ -727,5 +731,24 @@ describe("run-scoped sudo secret cards and older clients (OB-95)", () => {
       "secret.requested",
       "message.created",
     ]);
+  });
+
+  test("client.subscribe returns authoritative deviceIds and replays device.deleted after deletion", async () => {
+    hub = await startStreamHub();
+    const h = hub;
+    const deleted = h.alice.device.id;
+    h.storage.devices.delete(h.alice.user.id, deleted);
+    h.stream.publish(h.alice.user.id, {
+      type: "device.deleted",
+      data: { deviceId: deleted },
+    });
+
+    const alice = await h.client("alice");
+    const res = await subscribe(alice, 0);
+    expect(res).toMatchObject({
+      result: { headSeq: 2, deviceIds: [] },
+    });
+    const events = await nextEvents(alice, 2);
+    expect(events.map((e) => e.type)).toContain("device.deleted");
   });
 });

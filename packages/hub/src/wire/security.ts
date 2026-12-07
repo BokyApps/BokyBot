@@ -54,6 +54,7 @@ import {
 import { createVaultCards } from "../vault-items/cards.ts";
 import {
   createVaultItems,
+  createVaultSsh,
   VAULT_SWEEP_MS,
   type VaultItems,
 } from "../vault-items/index.ts";
@@ -406,6 +407,7 @@ export interface WireSecrets {
   vaultLogins: ReturnType<typeof createVaultLogins>;
   vaultPasskeys: ReturnType<typeof createVaultPasskeys>;
   vaultCards: ReturnType<typeof createVaultCards>;
+  vaultSsh: ReturnType<typeof createVaultSsh>;
 }
 
 export function wireSecrets(deps: WireSecretsDeps): WireSecrets {
@@ -614,6 +616,13 @@ export function wireSecrets(deps: WireSecretsDeps): WireSecrets {
     logger,
     now,
   });
+  const vaultSsh = createVaultSsh({
+    items: vaultItems,
+    audit: storage.audit,
+    dataDir: config.dataDir,
+    logger,
+    now,
+  });
   return {
     secrets,
     vaultItems,
@@ -623,6 +632,7 @@ export function wireSecrets(deps: WireSecretsDeps): WireSecrets {
     vaultLogins,
     vaultPasskeys,
     vaultCards,
+    vaultSsh,
   };
 }
 

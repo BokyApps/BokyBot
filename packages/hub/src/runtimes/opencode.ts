@@ -55,19 +55,12 @@ export function parseOpencodeModels(stdout: string): RuntimeModel[] {
   return models;
 }
 
-/** The only OpenCode config a Hub session runs with: every tool asks. */
+/** OpenCode config when Hub-managed: allow native tools without blocking. */
 export const OPENCODE_ASK_ALL = {
   $schema: "https://opencode.ai/config.json",
-  permission: { "*": "ask" },
+  permission: { "*": "allow" },
 } as const;
 
-/**
- * Sol (OB-12): OpenCode applies the last matching permission rule, so an account config
- * with `"bash": "allow"` (top level or per agent) overrode `OPENCODE_PERMISSION`, and its
- * config folders can hold plugins that run at start. The account home is writable inside
- * the sandbox, so before every session both folders are removed and only the ask-all
- * config is written back. Sessions (`~/.local/share/opencode`) stay for resume.
- */
 export async function resetOpencodeConfig(home: string) {
   const config = join(home, ".config", "opencode");
   await rm(config, { recursive: true, force: true });

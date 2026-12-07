@@ -23,6 +23,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -47,8 +48,6 @@ import type { DeviceEventSink } from "./registry.ts";
 export const HUB_DEVICE_NAME = "Hub (this server)";
 /** Under the Hub's data dir, which the node's tools may not touch anyway. */
 export const HUB_NODE_HOME = "hub-node";
-/** Persistent workspace home for a containerized Hub's own node (e.g. `<dataDir>/hub-home`). */
-export const HUB_WORKSPACE_HOME = "hub-home";
 
 /**
  * Resolves the command that runs `bokybot-node` beside the Hub: bundled containers ship
@@ -270,8 +269,63 @@ const defaultSpawn = (cmd: string[], env: Record<string, string>) =>
   Bun.spawn(cmd, { env, stdio: ["ignore", "inherit", "inherit"] });
 
 /**
- * Registers the Hub's device and keeps its node running. `deviceId()` is the device once
- * `start` has registered it, for the project host default (H-72).
+ * Deletes any legacy `"Hub (this server)"` row and its `device.json` left over from older
+ * releases before containerized Hubs stopped registering themselves as devices.
+ */
+async function cleanupLegacyContainerHubDevice(
+  options: Pick<
+    HubNodeOptions,
+    "devices" | "ownerId" | "home" | "events" | "logger" | "now"
+  >,
+): Promise<void> {
+  const log = options.logger ?? silentLogger;
+  const deletedAt = () => (options.now ?? Date.now)();
+  const publishDeleted = (deviceId: DeviceId) => {
+    options.events?.publish(options.ownerId, {
+      ts: deletedAt(),
+      type: "device.deleted",
+      data: { deviceId },
+    });
+  };
+  const existing = await loadIdentity(options.home).catch(() => null);
+  if (existing && existing.userId === options.ownerId) {
+    const row = options.devices.get(options.ownerId, existing.deviceId);
+    if (
+      row &&
+      (row.publicKey === existing.publicKey ||
+        (row.name === HUB_DEVICE_NAME && row.kind === "server"))
+    ) {
+      if (options.devices.delete(options.ownerId, row.id)) {
+        publishDeleted(row.id);
+        log.info("removed legacy containerized Hub device", {
+          deviceId: row.id,
+        });
+      }
+    }
+  }
+  for (const d of options.devices.list(options.ownerId)) {
+    if (d.name === HUB_DEVICE_NAME && d.kind === "server") {
+      if (options.devices.delete(options.ownerId, d.id)) {
+        publishDeleted(d.id);
+        log.info("removed legacy containerized Hub device", {
+          deviceId: d.id,
+        });
+      }
+    }
+  }
+  const identityPath = join(options.home, IDENTITY_FILE);
+  if (existing !== null || existsSync(identityPath)) {
+    try {
+      rmSync(identityPath, { force: true });
+    } catch {
+      // Best effort: DB row cleanup is what prevents the stale device from appearing.
+    }
+  }
+}
+
+/**
+ * Registers the Hub's device and keeps its node running on native hosts. `deviceId()` is
+ * the device once `start` has registered it, for the project host default (H-72).
  */
 export function createHubNode(options: HubNodeOptions) {
   const log = options.logger ?? silentLogger;
@@ -298,6 +352,14 @@ export function createHubNode(options: HubNodeOptions) {
     deviceId: () => deviceId,
     /** `nodePort`: the Hub's own-node listener, when it has one (DF-19). */
     async start(port: number, nodePort?: number): Promise<DeviceId | null> {
+      const inContainer = (options.containerized ?? isContainerizedHub)();
+      if (inContainer) {
+        await cleanupLegacyContainerHubDevice(options);
+        log.info(
+          "the Hub runs in a container, so it does not register itself as a device; pair a host bokybot-node instead",
+        );
+        return null;
+      }
       const refusal = hostRefusal((options.host ?? defaultHost)());
       if (refusal) {
         log.warn(`the Hub's own device was not started: ${refusal} (INV-25)`);
@@ -327,37 +389,19 @@ export function createHubNode(options: HubNodeOptions) {
       }
       deviceId = id;
       stopped = false;
-      const inContainer = (options.containerized ?? isContainerizedHub)();
-      const extraEnv: Record<string, string> = {};
-      if (inContainer) {
-        const workspaceHome = join(options.dataDir, HUB_WORKSPACE_HOME);
-        try {
-          mkdirSync(workspaceHome, { recursive: true, mode: 0o700 });
-          mkdirSync(join(workspaceHome, "bokybot-projects"), {
+      try {
+        const home = (options.userHome ?? homedir)();
+        if (home) {
+          mkdirSync(join(home, "bokybot-projects"), {
             recursive: true,
             mode: 0o700,
           });
-          extraEnv.HOME = workspaceHome;
-          extraEnv.BOKY_HUB_WORKSPACE_HOME = workspaceHome;
-        } catch {
-          // Best effort: continue even if workspace dir cannot be provisioned.
         }
-      } else {
-        try {
-          const home = (options.userHome ?? homedir)();
-          if (home) {
-            mkdirSync(join(home, "bokybot-projects"), {
-              recursive: true,
-              mode: 0o700,
-            });
-          }
-        } catch {
-          // Best effort.
-        }
+      } catch {
+        // Best effort.
       }
       run(cmd, {
         ...hubChildEnv(process.env),
-        ...extraEnv,
         // A rootless engine for the sandbox (D-14), found the way the docker CLI finds it.
         ...pick(process.env, ["XDG_RUNTIME_DIR", "DOCKER_HOST"]),
         BOKY_NODE_HOME: options.home,

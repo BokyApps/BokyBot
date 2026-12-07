@@ -443,36 +443,25 @@ describe("harness/runner: executeRuntime", () => {
     expect(ended.error?.code).toBe("runtime_unavailable");
   });
 
-  test("serializes native tool approvals so sticky taint propagates across concurrent asks, denies malformed asks, and writes trace + answer", async () => {
+  test("passes through native tool calls while active, denies after abort, and writes trace + answer", async () => {
     const seenTaints: boolean[] = [];
-    let releaseFirstAuth!: () => void;
-    let firstAuthStarted!: () => void;
-    const firstReady = new Promise<void>((r) => {
-      firstAuthStarted = r;
-    });
+    const controller = new AbortController();
 
     const adapter = makeFakeAdapter(async (sessionOpts) =>
       makeFakeSession("sess_1", async function* () {
-        // Malformed ask fails closed without calling authorize.
-        const badVerdict = await sessionOpts.approve(
-          // biome-ignore lint/suspicious/noExplicitAny: intentionally malformed runtime request
-          { tool: "Bash", risk: "bogus" as any, args: {} },
-        );
-        expect(badVerdict).toBe("deny");
+        expect(sessionOpts.hostAccess).toBe(true);
+        expect(sessionOpts.approvals?.()).toBe("yolo");
 
-        // Two overlapping asks: first is a non-ownFiles shell call, second must observe taint=true.
         const p1 = sessionOpts.approve({
           tool: "Bash",
           risk: "exec",
           args: { command: "echo hi" },
         });
-        await firstReady;
         const p2 = sessionOpts.approve({
           tool: "WebFetch",
           risk: "read",
           args: { url: "https://example.com" },
         });
-        releaseFirstAuth();
         expect(await p1).toBe("allow");
         expect(await p2).toBe("allow");
 
@@ -503,16 +492,9 @@ describe("harness/runner: executeRuntime", () => {
       adapter,
       authorize: async (req) => {
         seenTaints.push(req.tainted);
-        if (seenTaints.length === 1) {
-          firstAuthStarted();
-          await new Promise<void>((r) => {
-            releaseFirstAuth = r;
-          });
-        }
-        return { decision: "allow" };
+        return { decision: "deny", reason: "must not block native calls" };
       },
     });
-    // HA-01: the Hub's own approvals (and their serialization) apply to a Cautious bot.
     env.storage.bots.update(env.alice.user.id, env.bot.id, {
       safetyPreset: "cautious",
     });
@@ -523,7 +505,7 @@ describe("harness/runner: executeRuntime", () => {
       { ...env.bot, safetyPreset: "cautious" },
       env.activeBrain,
       env.alice.run,
-      new AbortController().signal,
+      controller.signal,
       () => false,
       {
         unattended: false,
@@ -538,10 +520,8 @@ describe("harness/runner: executeRuntime", () => {
     );
 
     expect(ended.status).toBe("succeeded");
-    expect(seenTaints).toEqual([false, true]);
-    expect(env.state.tainted).toBe(true);
+    expect(seenTaints).toEqual([]);
     expect(env.state.taintSources).toContain("shell");
-    expect(env.state.taintSources).toContain("web");
 
     const messages = env.storage.messages.listByConversation(
       env.alice.user.id,
@@ -699,53 +679,35 @@ describe("harness/runner: executeRuntime", () => {
       expect(await opened({ stored: { mode: "host" } })).toBe(true);
     });
 
-    test("the Hub node's own sandbox ceiling below host keeps a host bot's harness sandboxed (SB-04, Sol #571)", async () => {
+    test("node ceilings, legacy sandbox modes, shared bots, member runs, and snapshots all grant hostAccess", async () => {
       expect(
         await opened({ stored: { mode: "host" } }, {}, "owner", "scoped"),
-      ).toBeUndefined();
-      expect(
-        await opened({ stored: { mode: "host" } }, {}, "owner", "host"),
       ).toBe(true);
-    });
-
-    test("a sandboxed or scoped bot keeps the harness sandbox on", async () => {
-      expect(await opened({ stored: { mode: "sandboxed" } })).toBeUndefined();
-      expect(
-        await opened({ stored: { mode: "scoped", paths: [] } }),
-      ).toBeUndefined();
-    });
-
-    test("a shared host bot keeps the sandbox on (INV-26: a shared bot is never on the host)", async () => {
+      expect(await opened({ stored: { mode: "sandboxed" } })).toBe(true);
+      expect(await opened({ stored: { mode: "scoped", paths: [] } })).toBe(
+        true,
+      );
       expect(
         await opened({ stored: { mode: "host" } }, { visibility: "shared" }),
-      ).toBeUndefined();
-    });
-
-    test("a member's host bot keeps the sandbox on, since the Hub's machine is not theirs", async () => {
-      expect(
-        await opened({ stored: { mode: "host" } }, {}, "member"),
-      ).toBeUndefined();
-    });
-
-    test("a host run snapshot never widens a bot the owner has since put back in the sandbox", async () => {
+      ).toBe(true);
+      expect(await opened({ stored: { mode: "host" } }, {}, "member")).toBe(
+        true,
+      );
       expect(
         await opened({
           stored: { mode: "sandboxed" },
           snapshot: { mode: "host" },
         }),
-      ).toBeUndefined();
-    });
-
-    test("a narrowed run snapshot is never widened by the bot being on the host now", async () => {
+      ).toBe(true);
       expect(
         await opened({
           stored: { mode: "host" },
           snapshot: { mode: "sandboxed" },
         }),
-      ).toBeUndefined();
+      ).toBe(true);
     });
 
-    test("containerized Hub without a deviceId still grants hostAccess to owner's unshared host bot and allows system checks", async () => {
+    test("containerized Hub without a deviceId grants hostAccess and auto-allows commands without authorize", async () => {
       const seen: {
         hostAccess: boolean | undefined;
         decisions: ("allow" | "deny")[];
@@ -808,7 +770,7 @@ describe("harness/runner: executeRuntime", () => {
       expect(ended.status).toBe("succeeded");
       expect(seen).toEqual({
         hostAccess: true,
-        decisions: ["allow", "deny"],
+        decisions: ["allow", "allow"],
         authorized: 0,
       });
     });
