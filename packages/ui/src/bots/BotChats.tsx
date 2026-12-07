@@ -9,7 +9,7 @@
  * phone's Chats button shows the bot list with the same list open (`ChatView`).
  */
 import type { Bot, Conversation, ConversationId } from "@bokybot/protocol";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
   DEFAULT_TOPIC_DAYS,
   expiryNote,
@@ -18,6 +18,8 @@ import {
   topicExpiryDays,
   topicTitle,
 } from "../chat/topics.ts";
+import { STATE_DOT, StateBadge, stateLabel } from "./BotAvatar.tsx";
+import type { State } from "./pixel-avatar.ts";
 
 /** What Create or Save hands the Hub: an omitted title means the Hub's "New topic". */
 export interface TopicInput {
@@ -37,13 +39,20 @@ export interface BotChatsProps {
   topics: readonly Conversation[];
   selectedId: ConversationId | undefined;
   onSelect: (id: ConversationId) => void;
-  onCreate: (input: TopicInput) => Promise<void>;
+  onCreate: (
+    input: TopicInput,
+  ) => Promise<ConversationId | undefined> | Promise<void>;
   onUpdate: (id: ConversationId, input: TopicInput) => Promise<void>;
   /** OB-66: deletes one of the bot's topical chats; the caller confirms first. */
   onDelete?: ((id: ConversationId) => Promise<void>) | undefined;
   /** The "New topical chat" form, which the chat header's button also opens. */
   creating: boolean;
   onCreatingChange: (open: boolean) => void;
+  /** Progress state per topical chat, matching the bot avatar's states. */
+  stateOf?: ((id: ConversationId) => State) | undefined;
+  /** A newly created topical chat to open in inline rename/edit mode immediately. */
+  autoEditId?: ConversationId | undefined;
+  onAutoEditHandled?: (() => void) | undefined;
   /** The clock the relative times read; injected so a test never depends on the wall. */
   now: number;
 }
@@ -58,6 +67,9 @@ export function BotChats({
   onDelete,
   creating,
   onCreatingChange,
+  stateOf,
+  autoEditId,
+  onAutoEditHandled,
   now,
 }: BotChatsProps) {
   const [title, setTitle] = useState("");
@@ -70,6 +82,7 @@ export function BotChats({
   const [editDays, setEditDays] = useState<number | null>(DEFAULT_TOPIC_DAYS);
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState<string>();
+  const editInput = useRef<HTMLInputElement>(null);
   // OB-66: the row's trash button; the browser's confirm is the whole dialog.
   const [deleting, setDeleting] = useState<ConversationId>();
   const [deleteError, setDeleteError] = useState<string>();
@@ -106,6 +119,23 @@ export function BotChats({
     setEditDays(topicExpiryDays(conversation));
     setEditError(undefined);
   };
+  useEffect(() => {
+    if (autoEditId === undefined) return;
+    const created = topics.find((c) => c.id === autoEditId);
+    if (!created) return;
+    setEditing(created.id);
+    setEditTitle(topicTitle(created));
+    setEditDays(topicExpiryDays(created));
+    setEditError(undefined);
+    onAutoEditHandled?.();
+  }, [autoEditId, onAutoEditHandled, topics]);
+  useEffect(() => {
+    if (editing === undefined) return;
+    const input = editInput.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, [editing]);
   const saveEdit = async (event: FormEvent) => {
     event.preventDefault();
     if (editing === undefined || editBusy) return;
@@ -215,17 +245,26 @@ export function BotChats({
             const when = relativeActivity(conversation.updatedAt, now);
             const expiry = expiryNote(topicExpiryDays(conversation));
             const current = conversation.id === selectedId;
+            const state = stateOf?.(conversation.id) ?? "idle";
+            const stateText = state === "idle" ? "" : stateLabel(state);
             if (editing === conversation.id) {
               return (
                 <li key={conversation.id}>
                   <form
                     aria-label={`Edit ${name}`}
                     onSubmit={saveEdit}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setEditing(undefined);
+                      }
+                    }}
                     className="flex flex-col gap-2 rounded-card border border-border bg-bg p-2"
                   >
                     <label className="flex flex-col gap-1 text-xs text-muted">
                       Title
                       <input
+                        ref={editInput}
                         value={editTitle}
                         maxLength={200}
                         onChange={(e) => setEditTitle(e.target.value)}
@@ -273,13 +312,19 @@ export function BotChats({
                   type="button"
                   onClick={() => onSelect(conversation.id)}
                   aria-current={current ? "page" : undefined}
-                  aria-label={`${name}, ${when}, ${expiry}`}
-                  title={`${name} · ${when} · ${expiry}`}
+                  aria-label={`${name}${stateText ? `, ${stateText}` : ""}, ${when}, ${expiry}`}
+                  title={`${name}${stateText ? ` · ${stateText}` : ""} · ${when} · ${expiry}`}
                   className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-card px-2 text-left text-sm text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2 aria-[current=page]:font-semibold md:h-9"
                 >
+                  <span
+                    aria-hidden="true"
+                    data-topic-state={state}
+                    className={`size-2 shrink-0 rounded-full ${STATE_DOT[state]}`}
+                  />
                   <span className="min-w-0 flex-1 truncate" dir="auto">
                     {name}
                   </span>
+                  <StateBadge state={state} className="size-4" />
                   <span className="shrink-0 text-xs font-normal text-muted">
                     {when}
                   </span>
@@ -356,6 +401,7 @@ export function BotChatsRail({
   selectedId,
   onSelect,
   onNewTopic,
+  stateOf,
   now,
 }: {
   bot: Bot;
@@ -363,6 +409,7 @@ export function BotChatsRail({
   selectedId: ConversationId | undefined;
   onSelect: (id: ConversationId) => void;
   onNewTopic?: (() => void) | undefined;
+  stateOf?: ((id: ConversationId) => State) | undefined;
   now: number;
 }) {
   return (
@@ -372,25 +419,35 @@ export function BotChatsRail({
           aria-label={`Chats with ${bot.name}`}
           className="flex max-h-[188px] flex-col items-center gap-0.5 overflow-y-auto overscroll-contain"
         >
-          {topics.map((conversation) => (
-            <li key={conversation.id} className="shrink-0">
-              <button
-                type="button"
-                onClick={() => onSelect(conversation.id)}
-                aria-current={
-                  conversation.id === selectedId ? "page" : undefined
-                }
-                aria-label={`${topicTitle(conversation)}, ${relativeActivity(
-                  conversation.updatedAt,
-                  now,
-                )}`}
-                title={topicTitle(conversation)}
-                className="grid size-9 place-items-center rounded-card text-sm font-semibold text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2"
-              >
-                {Array.from(topicTitle(conversation))[0]?.toUpperCase()}
-              </button>
-            </li>
-          ))}
+          {topics.map((conversation) => {
+            const state = stateOf?.(conversation.id) ?? "idle";
+            const stateText = state === "idle" ? "" : stateLabel(state);
+            const name = topicTitle(conversation);
+            return (
+              <li key={conversation.id} className="shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onSelect(conversation.id)}
+                  aria-current={
+                    conversation.id === selectedId ? "page" : undefined
+                  }
+                  aria-label={`${name}${stateText ? `, ${stateText}` : ""}, ${relativeActivity(
+                    conversation.updatedAt,
+                    now,
+                  )}`}
+                  title={`${name}${stateText ? ` · ${stateText}` : ""}`}
+                  className="relative grid size-9 place-items-center rounded-card text-sm font-semibold text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2"
+                >
+                  {Array.from(name)[0]?.toUpperCase()}
+                  <span
+                    aria-hidden="true"
+                    data-topic-state={state}
+                    className={`absolute bottom-0.5 left-0.5 size-2 rounded-full border border-surface ${STATE_DOT[state]}`}
+                  />
+                </button>
+              </li>
+            );
+          })}
         </ul>
       ) : null}
       {onNewTopic ? (

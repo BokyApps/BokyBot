@@ -7,6 +7,7 @@ import { BotFields } from "@bokybot/protocol";
 import {
   avatarParts,
   BASE,
+  badgeFrameUrl,
   decode,
   encode,
   FPS,
@@ -189,6 +190,26 @@ describe("the drawing", () => {
     expect(still(BASE, "6 14 20 10")).not.toBe(still(BASE, "6 12 20 20"));
     // ...and one keyed on the crop alone would confuse two different looks.
     expect(still(BASE)).not.toBe(still(PRESETS[9]?.s ?? BASE));
+  });
+
+  test("standalone progress badges render an SVG data URI for every non-idle state and none for idle", () => {
+    expect(badgeFrameUrl("idle", 0, false)).toBeUndefined();
+    expect(badgeFrameUrl("idle", 0, true)).toBeUndefined();
+    for (const st of STATES) {
+      if (st.k === "idle") continue;
+      const key = badgeFrameUrl(st.k, 0, true);
+      expect(key).toBeDefined();
+      expect(svgOf(key as string)).toContain("<svg");
+      // Reduced motion holds the same key frame regardless of tick.
+      expect(badgeFrameUrl(st.k, 7, true)).toBe(key);
+    }
+    // Animated progress badges advance across frames.
+    expect(badgeFrameUrl("thinking", 3, false)).not.toBe(
+      badgeFrameUrl("thinking", 0, false),
+    );
+    expect(badgeFrameUrl("working", 2, false)).not.toBe(
+      badgeFrameUrl("working", 0, false),
+    );
   });
 });
 

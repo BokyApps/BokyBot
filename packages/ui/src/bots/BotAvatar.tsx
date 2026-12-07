@@ -6,12 +6,30 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
   avatarParts,
+  badgeFrameUrl,
   encode,
   FPS,
   frameUrl,
   type Parts,
+  STATES,
   type State,
 } from "./pixel-avatar.ts";
+
+/** The status dot's colour per state: busy is green, waiting on you amber, blocked red. */
+export const STATE_DOT: Record<State, string> = {
+  idle: "bg-muted",
+  listening: "bg-ok",
+  thinking: "bg-ok",
+  talking: "bg-ok",
+  working: "bg-ok",
+  done: "bg-accent",
+  review: "bg-amber-500",
+  error: "bg-danger",
+};
+
+/** Human-readable name for a bot/chat state (e.g. "Thinking", "Task done", "Blocked"). */
+export const stateLabel = (state: State): string =>
+  STATES.find((s) => s.k === state)?.n ?? "";
 
 /**
  * The shared frame counter: one timer while any avatar is mounted, none otherwise. Under reduced
@@ -134,6 +152,30 @@ export function PixelSprite({
           f < 0,
         ),
       }}
+    />
+  );
+}
+
+/**
+ * Standalone pixel-art progress badge for a non-idle state, sharing the same frame ticker
+ * as `BotAvatar` so topical chat rows animate in lockstep with avatars.
+ */
+export function StateBadge({
+  state,
+  className = "size-4",
+}: {
+  state: State;
+  className?: string;
+}) {
+  const f = useSyncExternalStore(ticker.subscribe, ticker.frame, still);
+  const bg = badgeFrameUrl(state, Math.max(f, 0), f < 0);
+  if (bg === undefined) return null;
+  return (
+    <span
+      aria-hidden="true"
+      data-state-badge={state}
+      className={`pixel-sprite block shrink-0 ${className}`}
+      style={{ backgroundImage: bg }}
     />
   );
 }

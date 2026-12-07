@@ -5,23 +5,10 @@
  */
 import type { Bot, Conversation } from "@bokybot/protocol";
 import { type ReactNode, useState } from "react";
-import { BotAvatar } from "../bots/BotAvatar.tsx";
+import { BotAvatar, STATE_DOT, stateLabel } from "../bots/BotAvatar.tsx";
 import { useHoldToReorder } from "../bots/bot-order.ts";
-import { STATES, type State } from "../bots/pixel-avatar.ts";
+import type { State } from "../bots/pixel-avatar.ts";
 import { type Activity, previewText } from "./activity.ts";
-
-/** The status dot's colour per state: busy is green, waiting on you amber, blocked red. */
-const DOT: Record<State, string> = {
-  idle: "bg-muted",
-  listening: "bg-ok",
-  thinking: "bg-ok",
-  talking: "bg-ok",
-  working: "bg-ok",
-  done: "bg-accent",
-  review: "bg-amber-500",
-  error: "bg-danger",
-};
-const label = (state: State) => STATES.find((s) => s.k === state)?.n ?? "";
 
 /**
  * The bots (U-11, U-12): a search button, then a row per bot with its avatar, name, last
@@ -132,7 +119,7 @@ export function BotList({
             const state = stateOf(b.id, id);
             const star = b.id === primary?.id;
             const preview = previewText(id ? activity[id]?.preview : undefined);
-            const name = `${b.name}${star ? ", primary bot" : ""}, ${label(state)}${
+            const name = `${b.name}${star ? ", primary bot" : ""}, ${stateLabel(state)}${
               unreadCount > 0 ? `, ${unreadCount} unread` : ""
             }${preview ? `: ${preview}` : ""}`;
             const row = drag.rowDrag(b.id);
@@ -160,7 +147,7 @@ export function BotList({
                   />
                   <span
                     aria-hidden="true"
-                    className={`absolute bottom-0 left-0 size-3.5 rounded-full border-2 border-surface ${DOT[state]}`}
+                    className={`absolute bottom-0 left-0 size-3.5 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
                   />
                   {star ? (
                     <span
@@ -243,7 +230,7 @@ export function BotList({
                     type="button"
                     aria-current={open ? "true" : undefined}
                     // The name, the state and the preview, in one sentence for a screen reader.
-                    aria-label={`${b.name}${star ? ", primary bot" : ""}, ${label(state)}${unreadCount > 0 ? `, ${unreadCount} unread` : ""}${preview ? `: ${preview}` : ""}`}
+                    aria-label={`${b.name}${star ? ", primary bot" : ""}, ${stateLabel(state)}${unreadCount > 0 ? `, ${unreadCount} unread` : ""}${preview ? `: ${preview}` : ""}`}
                     {...(open ? { "aria-expanded": true } : {})}
                     {...(!star && hint ? { title: hint } : {})}
                     {...(!star && onReorder
@@ -275,7 +262,7 @@ export function BotList({
                       />
                       <span
                         aria-hidden="true"
-                        className={`absolute -bottom-1 -left-1 size-4 rounded-full border-2 border-surface ${DOT[state]}`}
+                        className={`absolute -bottom-1 -left-1 size-4 rounded-full border-2 border-surface ${STATE_DOT[state]}`}
                       />
                       {star ? (
                         <span

@@ -23,7 +23,10 @@ import {
 import { ChatView, type ChatViewProps } from "./index.ts";
 
 withDom();
-afterEach(() => rtl.cleanup());
+afterEach(() => {
+  rtl.cleanup();
+  window.localStorage.clear();
+});
 
 const png = (name = "image.png", type = "image/png") =>
   new File(["png-bytes"], name, { type });

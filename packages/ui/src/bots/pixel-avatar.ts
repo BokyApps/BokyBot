@@ -884,18 +884,11 @@ const SWEAT = [[1, 0], [0, 1], [1, 1], [2, 1], [0, 2], [1, 2], [2, 2], [1, 3]] a
 const SPARKS = [[3, 6], [2, 17], [6, 27], [26, 28], [29, 18], [11, 1], [21, 1]] as const;
 type Pts = readonly (readonly [number, number])[];
 
-/** One 32×32 frame: the shifted head, then the overlays drawn in final grid coordinates. */
-function compose(s: Parts, a: Anim): Grid {
-  const H = render(s, a);
-  const F: Grid = new Array(N * N).fill(undefined);
-  for (let y = 0; y < N; y++)
-    for (let x = 0; x < N; x++) {
-      const c = H[y * N + x];
-      if (!c) continue;
-      const nx = x + a.dx + (a.shear && y < 17 ? a.shear : 0);
-      const ny = y + a.dy;
-      if (nx >= 0 && nx < N && ny >= 0 && ny < N) F[ny * N + nx] = c;
-    }
+/**
+ * Draws the state overlays onto a 32×32 grid `F`. Shared by `compose` (full avatar) and
+ * `badgeFrameUrl` (standalone progress indicator beside topical chat names).
+ */
+function paintOverlays(F: Grid, ov: Anim["ov"]) {
   const put = (x: number, y: number, c: string) => {
     if (x >= 0 && x < N && y >= 0 && y < N) F[y * N + x] = C(c);
   };
@@ -925,7 +918,7 @@ function compose(s: Parts, a: Anim): Grid {
       ink,
     );
   };
-  for (const [kind, v] of a.ov) {
+  for (const [kind, v] of ov) {
     if (kind === "bubble") {
       box("#5a3b26", "#f4e4c4");
       for (let i = 0; i < v; i++) put(25 + i * 2, 4, "#5a3b26");
@@ -1046,6 +1039,21 @@ function compose(s: Parts, a: Anim): Grid {
       }
     }
   }
+}
+
+/** One 32×32 frame: the shifted head, then the overlays drawn in final grid coordinates. */
+function compose(s: Parts, a: Anim): Grid {
+  const H = render(s, a);
+  const F: Grid = new Array(N * N).fill(undefined);
+  for (let y = 0; y < N; y++)
+    for (let x = 0; x < N; x++) {
+      const c = H[y * N + x];
+      if (!c) continue;
+      const nx = x + a.dx + (a.shear && y < 17 ? a.shear : 0);
+      const ny = y + a.dy;
+      if (nx >= 0 && nx < N && ny >= 0 && ny < N) F[ny * N + nx] = c;
+    }
+  paintOverlays(F, a.ov);
   return F;
 }
 
@@ -1097,6 +1105,58 @@ export function frameUrl(s: Parts, st: State, f: number, rm: boolean): string {
   }
   return u;
 }
+const BADGE_FRAMES = new Map<string, string>();
+/**
+ * Standalone pixel-art progress badge for a non-idle state (shown next to topical chat
+ * names, matching the avatar's own overlays). Returns `undefined` for `idle`.
+ */
+export function badgeFrameUrl(
+  st: State,
+  f: number,
+  rm: boolean,
+): string | undefined {
+  if (st === "idle") return undefined;
+  let ov: Anim["ov"];
+  let box = "22 -1 11 11";
+  switch (st) {
+    case "thinking":
+      ov = [["bubble", rm ? 3 : Math.floor(f / 3) % 4]];
+      box = "21 0 11 11";
+      break;
+    case "working":
+      ov = [["gear", rm ? 0 : Math.floor(f / 2) % 2]];
+      break;
+    case "done":
+      ov = [["check", 1]];
+      break;
+    case "review":
+      ov = [["bang", rm ? 1 : f % 6 < 4 ? 1 : 0]];
+      break;
+    case "error":
+      ov = [["xbadge", 1]];
+      break;
+    case "listening":
+      ov = [["waves", rm ? 2 : ([1, 2, 2, 0][f % 4] ?? 0)]];
+      box = "-3 16 11 11";
+      break;
+    case "talking": {
+      const m = rm ? "open" : TALK[f % TALK.length];
+      ov = [["speech", m ? (m === "open" ? 2 : 1) : 0]];
+      box = "22 19 11 11";
+      break;
+    }
+  }
+  const key = `${st}|${JSON.stringify(ov)}`;
+  let u = BADGE_FRAMES.get(key);
+  if (u === undefined) {
+    const F: Grid = new Array(N * N).fill(undefined);
+    paintOverlays(F, ov);
+    u = url(F, box);
+    BADGE_FRAMES.set(key, u);
+  }
+  return u;
+}
+
 /** One still frame, optionally cropped to an SVG viewBox (the builder's eye and face chips). */
 const STILLS = new Map<string, string>();
 export function still(s: Parts, box?: string): string {
