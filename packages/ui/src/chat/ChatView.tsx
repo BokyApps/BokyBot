@@ -85,14 +85,6 @@ export function ChatView({
   onQuarantineDiscard,
   busyQuarantineId,
   quarantineError,
-  projectOffers = [],
-  onStartProject,
-  onCancelProject,
-  busyProjectOfferId,
-  projectOfferError,
-  onOpenProject,
-  projectDevices = [],
-  onPickProjectDevice,
   devices = [],
   stepsByRun = {},
   trace,
@@ -411,14 +403,6 @@ export function ChatView({
             onQuarantineDiscard={onQuarantineDiscard}
             busyQuarantineId={busyQuarantineId}
             quarantineError={quarantineError}
-            projectOffers={projectOffers}
-            onStartProject={onStartProject}
-            onCancelProject={onCancelProject}
-            busyProjectOfferId={busyProjectOfferId}
-            projectOfferError={projectOfferError}
-            onOpenProject={onOpenProject}
-            projectDevices={projectDevices}
-            onPickProjectDevice={onPickProjectDevice}
             devices={devices}
             stepsByRun={stepsByRun}
             trace={trace}

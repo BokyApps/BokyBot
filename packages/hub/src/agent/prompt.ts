@@ -170,6 +170,38 @@ function knowledgeSection(tools: KnowledgeTools): string {
   return lines.join("\n");
 }
 
+function projectsSection(tools: KnowledgeTools): string {
+  const { has, name } = tools;
+  const hasAny =
+    has("project_list") ||
+    has("project_manage") ||
+    has("task_list") ||
+    has("task_get") ||
+    has("task_manage") ||
+    has("task_comment");
+  if (!hasAny) return "";
+  const lines = [
+    "## Projects",
+    "Projects are shared agent-friendly todo lists for organizing long-running, multi-step, or collaborative work across bots.",
+  ];
+  if (has("project_list") && has("project_manage")) {
+    lines.push(
+      `Use ${name("project_list")} to inspect projects and ${name("project_manage")} to create, update, archive, or delete them.`,
+    );
+  }
+  if (has("task_list") && has("task_get") && has("task_manage")) {
+    lines.push(
+      `Track tasks under a project with ${name("task_list")}, ${name("task_get")}, and ${name("task_manage")}: split complex tasks into subtasks (parentTaskId), link prerequisite tasks (blockedBy), and assign tasks between bots with assignee/assigneeBotId.`,
+    );
+  }
+  if (has("task_comment")) {
+    lines.push(
+      `Post progress notes, blockers, and handoff context on tasks with ${name("task_comment")}.`,
+    );
+  }
+  return lines.join("\n");
+}
+
 /**
  * OB-51: only the primary bot changes BokyBot's settings. Its name comes from storage and
  * is quoted and cleaned like any other name, never from the model.
@@ -305,6 +337,7 @@ export function buildRuntimeInstructions(ctx: {
     STYLE,
     SAFETY,
     knowledgeSection(runtimeKnowledgeTools(ctx.tools ?? [])),
+    projectsSection(runtimeKnowledgeTools(ctx.tools ?? [])),
     settingsSection(
       ctx.bot,
       ctx.primaryBotName,
@@ -376,6 +409,8 @@ export function buildSystemPrompt(ctx: {
   // OB-51: stable rules, before the changing context (DF-34's cache order).
   const knowledge = knowledgeSection(apiKnowledgeTools(ctx.tools ?? []));
   if (knowledge) sections.push(knowledge);
+  const projects = projectsSection(apiKnowledgeTools(ctx.tools ?? []));
+  if (projects) sections.push(projects);
   sections.push(
     settingsSection(
       ctx.bot,
@@ -412,9 +447,6 @@ export function defaultBotInputs(now: number): NewBot[] {
     ...(i === 0 ? { primary: true as const } : {}),
     name: d.name,
     avatar: `preset:${d.name.toLowerCase()}`,
-    description: d.description,
-    specialties: [...d.specialties],
-    projectRole: d.projectRole,
     instructions: d.instructions,
     tools: [...d.tools],
     allowedDevices: "all",

@@ -20,8 +20,6 @@ import {
   ScreenSessionNotice,
   screenSessionKey,
 } from "../devices/ScreenSessionNotice.tsx";
-import type { ProjectOfferView } from "../projects/StartProjectCard.tsx";
-import { StartProjectCard } from "../projects/StartProjectCard.tsx";
 import { QuarantineCard } from "../quarantine/QuarantineCard.tsx";
 import { SecretCard, secretLeavesNoCard } from "../vault/SecretCard.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
@@ -73,14 +71,6 @@ export function FlowCards({
   onQuarantineDiscard,
   busyQuarantineId,
   quarantineError,
-  projectOffers,
-  onStartProject,
-  onCancelProject,
-  busyProjectOfferId,
-  projectOfferError,
-  onOpenProject,
-  projectDevices,
-  onPickProjectDevice,
 }: {
   approvals: readonly Approval[];
   onApproval: ChatViewProps["onApproval"];
@@ -114,14 +104,6 @@ export function FlowCards({
   onQuarantineDiscard: ChatViewProps["onQuarantineDiscard"];
   busyQuarantineId: ChatViewProps["busyQuarantineId"];
   quarantineError: ChatViewProps["quarantineError"];
-  projectOffers: readonly ProjectOfferView[];
-  onStartProject: ChatViewProps["onStartProject"];
-  onCancelProject: ChatViewProps["onCancelProject"];
-  busyProjectOfferId: ChatViewProps["busyProjectOfferId"];
-  projectOfferError: ChatViewProps["projectOfferError"];
-  onOpenProject: ChatViewProps["onOpenProject"];
-  projectDevices: ChatViewProps["projectDevices"];
-  onPickProjectDevice: ChatViewProps["onPickProjectDevice"];
 }) {
   return (
     <>
@@ -280,29 +262,6 @@ export function FlowCards({
               }
               onKeep={onQuarantineKeep}
               onDiscard={onQuarantineDiscard}
-            />
-          </div>
-        </li>
-      ))}
-      {/* U-36: project offers (P-11's `project.proposed`), after the secret
-          requests. A pending one asks Start or Cancel; a resolved one stays as
-          its outcome, and a started one links to the project's screen. */}
-      {projectOffers.map((offer) => (
-        <li key={offer.id} className="flex justify-start">
-          <div className="w-full min-w-0 max-w-[88%] md:max-w-[72%]">
-            <StartProjectCard
-              offer={offer}
-              busy={offer.id === busyProjectOfferId}
-              error={
-                projectOfferError?.id === offer.id
-                  ? projectOfferError.message
-                  : undefined
-              }
-              onStart={onStartProject}
-              onCancel={onCancelProject}
-              onOpenProject={onOpenProject}
-              devices={projectDevices}
-              onPickDevice={onPickProjectDevice}
             />
           </div>
         </li>

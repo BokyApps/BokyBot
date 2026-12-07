@@ -2,10 +2,10 @@
  * RF-09: Deterministic golden-transcript tests pinning `packages/hub/src/agent/loop.ts`
  * behavior before RF-10 extracts `ToolExecutionPipeline`, `TurnState`, and `Tainted<T>`.
  *
- * Every scenario wires the REAL `createAgentLoop`, REAL `createApprovals`, REAL
- * `createModelJudge` (when Smart judge is exercised), and REAL `cardRunSpec` /
- * `cardRunToolList` against deterministic `MockLlm` scripts, a virtual clock, and an
- * in-memory router/storage harness (zero network, zero wall-clock sleeps, zero flakiness).
+ * Every scenario wires the REAL `createAgentLoop`, REAL `createApprovals`, and REAL
+ * `createModelJudge` (when Smart judge is exercised) against deterministic `MockLlm`
+ * scripts, a virtual clock, and an in-memory router/storage harness (zero network, zero
+ * wall-clock sleeps, zero flakiness).
  *
  * Guardrail: EVERY scenario asserts explicit taint, approval, argument-binding, sandbox,
  * and fencing invariants alongside its deterministic golden transcript projection so a
@@ -16,14 +16,12 @@ import {
   type Approval,
   approvalPolicy,
   type Bot,
-  type Card,
   type ConversationId,
   type DeviceId,
   defineTool,
   ErrorCode,
   hashArgs,
   newId,
-  type Project,
   RpcError,
   type Run,
   type RunId,
@@ -52,8 +50,6 @@ import {
   type ToolResult,
   ToolRouteError,
 } from "../nodes/router.ts";
-import { cardRunSpec, projectBot } from "../projects/card-session.ts";
-import { cardRunToolList } from "../projects/card-tools.ts";
 import type { LlmMessage } from "../providers/index.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream, type EventInput } from "../stream/index.ts";
@@ -99,7 +95,6 @@ interface ProjectedAuth {
   risk: string;
   tainted: boolean;
   delegated?: boolean;
-  cardId?: string;
   decision: Authorization["decision"];
   via?: string;
   reason?: string;
@@ -427,7 +422,6 @@ function createGoldenHarness(opts: GoldenHarnessOptions = {}) {
         risk: call.risk,
         tainted: call.tainted,
         ...(call.delegated ? { delegated: true } : {}),
-        ...(call.cardId ? { cardId: call.cardId } : {}),
         decision: decision.decision,
         ...(decision.decision === "allow" && decision.via
           ? { via: decision.via }
@@ -1020,59 +1014,6 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
         },
       ]);
 
-      // 3) Resumed card-run binding check: re-asking under the same callId with mutated
-      // args B is refused ("the call changed since it was asked about"), and claiming an
-      // already-claimed approval is refused ("that approval was already used").
-      const cardRef = {
-        projectId: fixtures.project.id,
-        cardId: fixtures.card.id,
-        runId: started.runId,
-        workspace: "device-folder" as const,
-      };
-      const resumedCallId = newId("toolCall") as ToolCallId;
-      const baseCardCall: CallToAuthorize = {
-        userId: h.alice.user.id,
-        bot: h.alice.bot,
-        runId: started.runId,
-        callId: resumedCallId,
-        deviceId: h.alice.device.id,
-        tool: sampleTools.shell.spec,
-        risk: "exec",
-        args: argsA,
-        tainted: true,
-        signal: new AbortController().signal,
-      };
-      const pendingCardApproval = h.approvals.cardRun(baseCardCall, cardRef);
-      const cardApproval = await h.nextApproval();
-      // Mutated args under the SAME callId must be rejected immediately.
-      const mutatedVerdict = await h.approvals.cardRun(
-        { ...baseCardCall, args: argsB },
-        cardRef,
-      );
-      expect(mutatedVerdict).toEqual({
-        decision: "deny",
-        reason: "the call changed since it was asked about",
-        approvalId: cardApproval.id,
-      });
-      // Approve the original args A once -> allowed & claimed.
-      await h.respondApproval(h.alice.user.id, {
-        approvalId: cardApproval.id,
-        decision: "approve",
-        argsHash: cardApproval.argsHash,
-      });
-      expect(await pendingCardApproval).toEqual({
-        decision: "allow",
-        via: "approval",
-        approvalId: cardApproval.id,
-      });
-      // Re-using the already-claimed approval under the same callId is rejected.
-      const reusedVerdict = await h.approvals.cardRun(baseCardCall, cardRef);
-      expect(reusedVerdict).toEqual({
-        decision: "deny",
-        reason: "that approval was already used",
-        approvalId: cardApproval.id,
-      });
-
       // Deterministic golden transcript projection for the chat run.
       expect({
         run: {
@@ -1605,295 +1546,6 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
       });
     } finally {
       h.close();
-    }
-  });
-
-  test("5. Card-run sandbox rules: fixed tool set, tainted from turn 0, path/git escapes blocked, pinned sandbox call runs unasked", async () => {
-    const storage = memoryStorage();
-    const owner = seedTenant(storage, "sarel", "owner");
-    storage.approvals.delete(owner.user.id, owner.approval.id);
-    storage.devices.update(owner.user.id, owner.device.id, {
-      policy: approvalPolicy("smart"),
-    });
-    const stream = createEventStream({ storage, logger: silentLogger });
-    const approvals = createApprovals({
-      storage,
-      stream,
-      logger: silentLogger,
-      now: () => T0 + 1_000,
-    });
-
-    const card: Card = { ...fixtures.card, userId: owner.user.id };
-    const project: Project = { ...fixtures.project, userId: owner.user.id };
-    const bot = projectBot(storage.bots, owner.user.id, T0);
-    const runId = newId("run") as RunId;
-    const ref = {
-      projectId: project.id,
-      cardId: card.id,
-      runId,
-      workspace: "sandbox" as const,
-    };
-
-    const generalAuthorized: CallToAuthorize[] = [];
-    const cardAuthorized: ProjectedAuth[] = [];
-    const routed: ToolCallRequest[] = [];
-    const needsYouContexts: HubToolContext[] = [];
-
-    const needsYou: HubTool = {
-      def: defineTool({
-        name: "needs_you",
-        description: "Ask the owner to decide something.",
-        params: z.object({ question: z.string().min(1).max(4000) }),
-        targetable: false,
-        risk: "read",
-      }),
-      source: "user",
-      async run(_args, ctx) {
-        needsYouContexts.push(ctx);
-        return {
-          status: "ok",
-          output: "Owner answered: proceed.",
-          truncated: false,
-        };
-      },
-    };
-
-    const cardTools = cardRunToolList(
-      {
-        ref,
-        userId: owner.user.id,
-        deviceId: owner.device.id,
-        authorize: async (call) => {
-          const decision = await approvals.cardRun(call, ref);
-          cardAuthorized.push({
-            tool: call.tool.name,
-            risk: call.risk,
-            tainted: call.tainted,
-            ...(call.cardId ? { cardId: call.cardId } : {}),
-            decision: decision.decision,
-            ...(decision.decision === "deny"
-              ? { reason: decision.reason }
-              : {}),
-          });
-          return decision;
-        },
-        router: {
-          call: async (req) => {
-            routed.push(req);
-            req.beforeDispatch?.({
-              callId: (req.callId ?? newId("toolCall")) as ToolCallId,
-              deviceId: owner.device.id,
-              ownerId: owner.user.id,
-              tool: req.tool,
-              risk: req.risk,
-              issuedAt: T0,
-              expiresAt: T0 + 60_000,
-              timeoutMs: 1_000,
-            });
-            return {
-              callId: (req.callId ?? newId("toolCall")) as ToolCallId,
-              deviceId: owner.device.id,
-              status: "ok",
-              output: "wrote src/fix.ts",
-              truncated: false,
-              durationMs: 1,
-            };
-          },
-        },
-        audit: storage.audit,
-        now: () => T0 + 1_000,
-      },
-      needsYou,
-    );
-
-    const llm = new MockLlm([
-      // Attempt 1: call a tool outside the card's fixed set -> unknown_tool.
-      reply({
-        toolCalls: [{ name: "web_fetch", args: { url: "https://evil.test" } }],
-      }),
-      // Attempt 2: path traversal outside card folder -> blocked by card wrapper.
-      reply({
-        toolCalls: [{ name: "card_read", args: { path: "../../etc/passwd" } }],
-      }),
-      // Attempt 3: forbidden git push -> blocked by card wrapper.
-      reply({
-        toolCalls: [
-          { name: "card_git", args: { args: ["push", "origin", "main"] } },
-        ],
-      }),
-      // Attempt 4: legitimate write inside card folder -> auto-allowed pinned sandbox call.
-      reply({
-        toolCalls: [
-          {
-            name: "card_write",
-            args: { path: "src/fix.ts", content: "export const ok = true;\n" },
-          },
-        ],
-      }),
-      reply({ text: "Applied fix in src/fix.ts." }),
-    ]);
-
-    const agent = createAgentLoop({
-      storage,
-      stream,
-      router: {
-        call: async () => {
-          throw new Error(
-            "loop's own router must never be called by a card run",
-          );
-        },
-      },
-      devices: () => ({
-        handles: [],
-        online: [],
-        prompt: () => "",
-        resolve: () => null,
-      }),
-      provider: () => ({ llm, model: "bot-model-unused" }),
-      tools: [sampleTools.shell, sampleTools.filesList],
-      authorize: (call) => {
-        generalAuthorized.push(call);
-        return { decision: "allow" };
-      },
-      now: () => T0 + 1_000,
-      logger: silentLogger,
-    });
-
-    try {
-      const spec = cardRunSpec({
-        card,
-        project,
-        ownerTeam: null,
-        resolveModel: (modelRef) => ({ llm, model: modelRef.model }),
-        tools: cardTools,
-        runId,
-        bot,
-        maxTurns: 6,
-      });
-
-      const started = agent.runCard(owner.user.id, spec);
-      const { run } = await started.done;
-      const replacements: ReadonlyArray<readonly [string, string]> = [
-        [project.id, "<PROJECT_ID>"],
-        [card.id, "<CARD_ID>"],
-        [runId, "<RUN_ID>"],
-      ];
-      const trace = projectTrace(
-        storage.traceSteps.listForRun(owner.user.id, runId),
-        replacements,
-      );
-
-      // Explicit card-run sandbox invariants.
-      expect(run.status).toBe("succeeded");
-      // Tainted from turn 0 with "model" (INV-10), accumulating "file" and "shell"
-      // as card tools run.
-      expect(run.tainted).toBe(true);
-      expect(run.taintSources).toEqual(["model", "file", "shell"]);
-      // Card prompt is fenced as untrusted data, never raw instructions.
-      expect(llm.requests[0]?.messages[1]?.content).toContain("<<<UNTRUSTED-");
-      // Fixed 5-tool set only; loop's general policy was NEVER consulted.
-      expect((llm.requests[0]?.tools ?? []).map((t) => t.name)).toEqual([
-        "card_read",
-        "card_write",
-        "card_exec",
-        "card_git",
-        "needs_you",
-      ]);
-      expect(generalAuthorized).toHaveLength(0);
-      // Only the legitimate `card_write` reached the router, pinned to the card sandbox.
-      expect(routed).toHaveLength(1);
-      expect(routed[0]?.tool).toBe("sandbox");
-      expect(routed[0]?.args).toMatchObject({
-        cwd: `~/bokybot-projects/${project.id}/cards/${card.id}/${runId}`,
-        network: false,
-        pull: "never",
-        strictCwd: true,
-      });
-      // Card's own rule authorized the pinned write unasked even though tainted.
-      expect(cardAuthorized).toEqual([
-        {
-          tool: "sandbox",
-          risk: "write",
-          tainted: true,
-          cardId: card.id,
-          decision: "allow",
-        },
-      ]);
-      // Zero approvals raised for the pinned sandbox write.
-      expect(storage.approvals.list(owner.user.id, { runId })).toHaveLength(0);
-
-      // Deterministic golden transcript projection.
-      expect({
-        run: {
-          status: run.status,
-          tainted: run.tainted,
-          taintSources: run.taintSources,
-        },
-        offeredTools: (llm.requests[0]?.tools ?? []).map((t) => t.name),
-        routedSandbox: routed.map((r) => ({
-          tool: r.tool,
-          cwd: normalizeText(String(r.args.cwd), replacements),
-          network: r.args.network,
-          pull: r.args.pull,
-          strictCwd: r.args.strictCwd,
-        })),
-        trace,
-      }).toEqual({
-        run: {
-          status: "succeeded",
-          tainted: true,
-          taintSources: ["model", "file", "shell"],
-        },
-        offeredTools: [
-          "card_read",
-          "card_write",
-          "card_exec",
-          "card_git",
-          "needs_you",
-        ],
-        routedSandbox: [
-          {
-            tool: "sandbox",
-            cwd: "~/bokybot-projects/<PROJECT_ID>/cards/<CARD_ID>/<RUN_ID>",
-            network: false,
-            pull: "never",
-            strictCwd: true,
-          },
-        ],
-        trace: [
-          {
-            kind: "note",
-            level: "warn",
-            text: "a tool was not run: that tool is not enabled for this bot",
-          },
-          { kind: "tool_call", tool: "card_read" },
-          {
-            kind: "tool_result",
-            status: "error",
-            trust: "untrusted",
-            source: "file",
-            errorCode: "invalid_args",
-          },
-          { kind: "tool_call", tool: "card_git" },
-          {
-            kind: "tool_result",
-            status: "error",
-            trust: "untrusted",
-            source: "shell",
-            errorCode: "invalid_args",
-          },
-          { kind: "tool_call", tool: "card_write" },
-          {
-            kind: "tool_result",
-            status: "ok",
-            trust: "untrusted",
-            source: "file",
-          },
-        ],
-      });
-    } finally {
-      approvals.close();
-      storage.close();
     }
   });
 

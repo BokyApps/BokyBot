@@ -2056,177 +2056,101 @@ const samples: Record<
       params: { endpoint: "https://push.example/sub/abc" },
       result: { removed: true },
     },
-    // P-11: Project Mode.
-    "project.create": {
-      params: { goal: f.project.goal, workspace: { deviceId: f.ids.pc } },
-      result: { project: f.project },
+    // Projects (agent-friendly todo lists).
+    "project.list": {
+      params: { status: "active" as const },
+      result: { projects: [f.project] },
     },
-    "project.list": { params: {}, result: { projects: [f.project] } },
     "project.get": {
       params: { projectId: f.ids.project },
-      result: { project: f.project, cards: [f.card] },
+      result: { project: f.project, tasks: [f.taskRoot, f.task] },
     },
-    "project.approvePlan": {
-      params: { projectId: f.ids.project },
+    "project.create": {
+      params: {
+        name: f.project.name,
+        description: f.project.description,
+      },
       result: { project: f.project },
     },
-    "project.pause": {
-      params: { projectId: f.ids.project },
-      result: { project: { ...f.project, status: "paused" } },
+    "project.update": {
+      params: {
+        projectId: f.ids.project,
+        name: "Renamed project",
+        description: null,
+        status: "archived" as const,
+      },
+      result: { project: { ...f.project, status: "archived" as const } },
     },
-    "project.resume": {
+    "project.delete": {
       params: { projectId: f.ids.project },
-      result: { project: f.project },
+      result: { ok: true as const, projectId: f.ids.project },
     },
-    "project.stop": {
-      params: { projectId: f.ids.project },
-      result: { project: { ...f.project, status: "stopped" } },
+    "task.list": {
+      params: {
+        projectId: f.ids.project,
+        status: "in_progress" as const,
+        assigneeBotId: f.ids.boss,
+        parentTaskId: null,
+      },
+      result: { tasks: [f.task] },
     },
-    "project.export": {
-      params: { projectId: f.ids.project },
+    "task.get": {
+      params: { taskId: f.ids.task2 },
       result: {
-        path: "export/main-0123456789abcdef0123456789abcdef01234567.bundle",
-        sha: "0123456789abcdef0123456789abcdef01234567",
+        task: f.task,
+        comments: [f.taskComment],
+        blockers: [f.taskRoot],
+        subtasks: [],
       },
     },
-    "project.exportBoard": {
-      params: { projectId: f.ids.project },
-      result: {
-        export: {
-          kind: "board",
-          projectId: f.ids.project,
-          goal: f.project.goal,
-          exportedAt: f.project.updatedAt,
-          completedCount: 1,
-          totalCount: 1,
-          cards: [
-            {
-              id: f.card.id,
-              title: f.card.title,
-              column: f.card.column,
-              doneWhen: f.card.doneWhen,
-            },
-          ],
-        },
-      },
-    },
-    "project.addCard": {
+    "task.create": {
       params: {
         projectId: f.ids.project,
-        title: "Dark mode",
-        description: "",
-        doneWhen: "the today view passes the contrast check in dark mode",
-        deps: [],
-        tier: "low",
-        tags: ["ui"],
+        parentTaskId: f.ids.task1,
+        title: "Write API tests",
+        description: "Verify create, list, complete, and delete.",
+        status: "todo" as const,
+        priority: "high" as const,
+        assigneeBotId: f.ids.boss,
+        blockedBy: [f.ids.task1],
+        position: 1,
       },
-      result: { card: f.card },
+      result: { task: f.task },
     },
-    "project.setLimits": {
+    "task.update": {
       params: {
-        projectId: f.ids.project,
-        limits: { ...f.project.limits, tokenCap: 5_000_000 },
-      },
-      result: { project: f.project },
-    },
-    "project.setUpdates": {
-      params: {
-        projectId: f.ids.project,
-        updates: { intervalMs: 0, digestTime: "08:00", timezone: "UTC" },
-      },
-      result: { project: f.project },
-    },
-    "project.setTeam": {
-      params: { projectId: f.ids.project, team: f.devTeam },
-      result: { project: f.project },
-    },
-    "project.setBotTeam": {
-      params: {
-        projectId: f.ids.project,
-        botTeam: {
-          plannerBotId: f.ids.boss,
-          leadBotId: f.ids.boss,
-          workerBotIds: [f.ids.boss],
-          autoMatch: true,
-        },
-      },
-      result: { project: f.project },
-    },
-    "project.setArtifactRoots": {
-      params: {
-        projectId: f.ids.project,
-        roots: {
-          worktrees: ["/srv/worktrees"],
-          caches: ["/srv/cache"],
-          builds: [],
-        },
-      },
-      result: {
-        roots: {
-          worktrees: ["/srv/worktrees"],
-          caches: ["/srv/cache"],
-          builds: [],
-        },
-      },
-    },
-    "project.replan": {
-      params: {
-        projectId: f.ids.project,
-        instruction: "Add a documentation card",
-      },
-      result: { project: f.project },
-    },
-    "project.leadAct": {
-      params: {
-        projectId: f.ids.project,
-        instruction: "Assign idle cards to best suited bots",
-      },
-      result: { runId: f.ids.run },
-    },
-    "card.get": {
-      params: { cardId: f.ids.card2 },
-      result: { card: f.card },
-    },
-    "card.notes": {
-      params: { projectId: f.ids.project, cardId: f.ids.card2, limit: 20 },
-      result: { notes: [f.cardNote] },
-    },
-    "card.setTier": {
-      params: { cardId: f.ids.card2, tier: "high" },
-      result: { card: { ...f.card, tier: "high" } },
-    },
-    "card.assignBot": {
-      params: {
-        cardId: f.ids.card2,
-        botId: f.ids.boss,
-        pin: true,
-        reason: "Best match for architecture",
-      },
-      result: { card: f.card },
-    },
-    "card.move": {
-      params: { cardId: f.ids.card2, column: "blocked" },
-      result: { card: f.card },
-    },
-    "card.accept": {
-      params: { cardId: f.ids.card2, notes: "Looks solid" },
-      result: { card: f.card },
-    },
-    "card.update": {
-      params: {
-        cardId: f.ids.card2,
+        taskId: f.ids.task2,
+        parentTaskId: null,
         title: "Updated title",
-        tags: ["ui"],
+        description: null,
+        status: "done" as const,
+        priority: "urgent" as const,
+        assigneeBotId: null,
+        blockedBy: [],
+        position: 0,
       },
-      result: { card: f.card },
+      result: { task: f.task },
     },
-    "card.delete": {
-      params: { cardId: f.ids.card2 },
-      result: { ok: true, projectId: f.ids.project, cardId: f.ids.card2 },
+    "task.delete": {
+      params: { taskId: f.ids.task2 },
+      result: {
+        ok: true as const,
+        projectId: f.ids.project,
+        taskId: f.ids.task2,
+      },
     },
-    "card.answer": {
-      params: { cardId: f.ids.card2, answer: "Use SQLite, not Postgres" },
-      result: { card: f.card },
+    "task.comment.add": {
+      params: { taskId: f.ids.task2, body: f.taskComment.body },
+      result: { comment: f.taskComment },
+    },
+    "task.comment.delete": {
+      params: { commentId: f.ids.taskComment },
+      result: {
+        ok: true as const,
+        projectId: f.ids.project,
+        taskId: f.ids.task2,
+        commentId: f.ids.taskComment,
+      },
     },
     "hub.status": {
       params: {},
@@ -2403,55 +2327,6 @@ const samples: Record<
         requestId: null,
       },
     },
-    "devTeam.get": {
-      params: {},
-      result: { team: null },
-    },
-    "devTeam.set": {
-      params: { team: f.devTeam },
-      result: { team: f.devTeam },
-    },
-    "lesson.list": {
-      params: {},
-      result: {
-        lessons: [
-          {
-            id: "lsn_0123456789ab",
-            userId: f.ids.owner,
-            projectId: f.ids.project,
-            whatHappened: "A worker ran out of memory.",
-            rootCause: "Twelve lanes started at once.",
-            structuralFix:
-              "Admission checks free memory before a worker starts.",
-            guardRule: "H-88",
-            status: "open",
-            createdAt: 1_791_000_000_000,
-          },
-        ],
-      },
-    },
-    "lesson.add": {
-      params: {
-        projectId: f.ids.project,
-        whatHappened: "A worker ran out of memory.",
-        rootCause: "Twelve lanes started at once.",
-        structuralFix: "Admission checks free memory before a worker starts.",
-        guardRule: "H-88",
-      },
-      result: {
-        lesson: {
-          id: "lsn_0123456789ab",
-          userId: f.ids.owner,
-          projectId: f.ids.project,
-          whatHappened: "A worker ran out of memory.",
-          rootCause: "Twelve lanes started at once.",
-          structuralFix: "Admission checks free memory before a worker starts.",
-          guardRule: "H-88",
-          status: "open",
-          createdAt: 1_791_000_000_000,
-        },
-      },
-    },
     "desktop.list": {
       params: { deviceId: f.ids.pc },
       result: { desktop: f.desktopDevice },
@@ -2476,22 +2351,6 @@ const samples: Record<
         confirm: true as const,
       },
       result: { desktop: { ...f.desktopDevice, boxes: [] } },
-    },
-    "lesson.close": {
-      params: { lessonId: "lsn_0123456789ab" },
-      result: {
-        lesson: {
-          id: "lsn_0123456789ab",
-          userId: f.ids.owner,
-          whatHappened: "A lesson.",
-          rootCause: "A cause.",
-          structuralFix: "A fix.",
-          guardCardId: f.ids.card2,
-          status: "closed",
-          createdAt: 1_791_000_000_000,
-          closedAt: 1_791_000_001_000,
-        },
-      },
     },
     "takeover.start": {
       params: {

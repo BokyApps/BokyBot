@@ -1,36 +1,74 @@
 /**
- * H-60 Project Mode's board, abuse cases. Project Mode is the Hub owner's alone in V1
- * (Sarel 2026-10-13). What must hold:
+ * Security & invariant suite for rewritten agent-friendly project todo lists.
  *
- * - every `project.*` and `card.*` method answers a member Forbidden before any lookup: the
- *   same answer for a real id and a made-up one, no statement run against the database,
- *   and nothing changed or emitted;
- * - the owner's board is invisible to another user's id in the data layer (INV-04).
+ * Covers:
+ * - Owner-only RPC gate on all 12 `project.*` / `task.*` methods with no oracle and
+ *   zero DB statements run for non-owners.
+ * - Data-layer tenant isolation (INV-04) in `projectsRepo`.
+ * - Feature-off gating across all 12 RPCs and all 6 Hub tools.
+ * - Bot tool authorization (`isOwner` + `bot.userId === userId`) across owner's bots,
+ *   members (including shared bots), and foreign bots.
+ * - Bot-to-bot assignment checks (`assignedBy` attribution; rejecting unknown,
+ *   archived, or other users' bots).
+ * - Graph invariants (parent cycles, max depth `TASK_SUBTASK_MAX_DEPTH`, cross-project
+ *   parents, blocker cycles, cross-project blockers).
+ * - Plain-text sanitization/rejection of control, bidi override, and zero-width chars.
+ * - Taint semantics (`project_list`/`task_list`/`task_get` taint via `source: "memory"`,
+ *   while write tools keep `source: "hub"`, `taints: false`, `ownProjects: true`).
  */
 import type { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  assembleHub,
+  BOOTSTRAP_USER_ID,
   type ClientConnection,
   createEventStream,
-  createProjects,
+  createProjectService,
+  createProjectTools,
+  type HubToolContext,
+  projectsRepo,
   silentLogger,
 } from "@bokybot/hub";
-import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
+import {
+  enableAllFeatures,
+  memoryStorage,
+  seedTenant,
+  T0,
+  testConfig,
+} from "@bokybot/hub/testing";
 import {
   ClientToHub,
   ErrorCode,
   type Event,
   newId,
   RpcError,
+  TASK_SUBTASK_MAX_DEPTH,
+  type TaskId,
   type UserId,
 } from "@bokybot/protocol";
-import { fixtures } from "@bokybot/protocol/testing";
+import { mockLlm } from "@bokybot/protocol/testing";
 
 const PROJECT_METHODS = Object.keys(ClientToHub).filter((m) =>
-  /^(project|card|lesson)\./.test(m),
+  /^(project|task)\./.test(m),
 ) as (keyof typeof ClientToHub)[];
 
-/** The database as the service sees it, recording every statement it prepares. */
+const PROJECT_TOOL_NAMES = [
+  "project_list",
+  "project_manage",
+  "task_list",
+  "task_get",
+  "task_manage",
+  "task_comment",
+] as const;
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
 function spied(db: Database, statements: string[]): Database {
   return new Proxy(db, {
     get(target, prop) {
@@ -50,167 +88,614 @@ function spied(db: Database, statements: string[]): Database {
   });
 }
 
-function setup() {
+function setup(featureEnabled = true) {
   const storage = memoryStorage();
-  const sarel = seedTenant(storage, "sarel", "owner").user.id;
-  const anna = seedTenant(storage, "anna").user.id;
+  const sarel = seedTenant(storage, "sarel", "owner");
+  const anna = seedTenant(storage, "anna", "member");
+  const worker = storage.bots.create(sarel.user.id, {
+    id: newId("bot"),
+    name: "Worker",
+    avatar: "preset:coder",
+    instructions: "",
+    tools: [...PROJECT_TOOL_NAMES],
+    skills: [],
+    allowedDevices: "all",
+    visibility: "personal",
+    sharedWith: [],
+    createdAt: T0,
+    updatedAt: T0,
+    sandbox: { mode: "sandboxed" },
+    brain: { kind: "api" },
+  });
+  const sharedOwnerBot = storage.bots.create(sarel.user.id, {
+    id: newId("bot"),
+    name: "SharedBot",
+    avatar: "preset:boss",
+    instructions: "",
+    tools: [...PROJECT_TOOL_NAMES],
+    skills: [],
+    allowedDevices: "all",
+    visibility: "shared",
+    sharedWith: [anna.user.id],
+    createdAt: T0,
+    updatedAt: T0,
+    sandbox: { mode: "sandboxed" },
+    brain: { kind: "api" },
+  });
+  const archivedBot = storage.bots.create(sarel.user.id, {
+    id: newId("bot"),
+    name: "Retired",
+    avatar: "preset:boss",
+    instructions: "",
+    tools: [...PROJECT_TOOL_NAMES],
+    skills: [],
+    allowedDevices: "all",
+    visibility: "personal",
+    sharedWith: [],
+    createdAt: T0,
+    updatedAt: T0,
+    archivedAt: T0 + 1,
+    sandbox: { mode: "sandboxed" },
+    brain: { kind: "api" },
+  });
+
+  let enabled = featureEnabled;
   const events: Event[] = [];
   const stream = createEventStream({
     storage,
     logger: silentLogger,
+    now: () => T0 + 10,
     onEvents: (_u, es) => events.push(...es),
   });
   const statements: string[] = [];
-  const projects = createProjects({
-    storage: {
-      db: spied(storage.db, statements),
-      providers: storage.providers,
-      devTeams: storage.devTeams,
-      // H-73: `project.create` checks a device folder's device, so the service reads the
-      // owner's devices.
-      devices: storage.devices,
-    },
+  const service = createProjectService({
+    db: spied(storage.db, statements),
     stream,
-    isOwner: (u) => u === sarel,
+    bots: storage.bots,
+    isOwner: (u) => u === sarel.user.id,
+    isFeatureEnabled: () => enabled,
+    now: () => T0 + 10,
   });
-  const methods = projects.handler.client.methods as Record<
+  const repo = projectsRepo(storage.db);
+  const tools = createProjectTools({
+    service,
+    isOwner: (u) => u === sarel.user.id,
+    isFeatureEnabled: () => enabled,
+  });
+  const byName = new Map(tools.map((t) => [t.def.spec.name, t]));
+  const methods = service.handler.client?.methods as Record<
     string,
     (c: ClientConnection, p: unknown) => unknown
   >;
   const call = (userId: UserId, method: string, params: unknown) => {
     const handle = methods[method];
-    if (!handle) throw new Error(`no ${method}`);
+    if (!handle) throw new Error(`Missing handler for ${method}`);
     return handle({ identity: { userId } } as unknown as ClientConnection, {
-      // What the wire would hand the handler: the params after the protocol's schema.
       ...ClientToHub[method as keyof typeof ClientToHub].params.parse(params),
     });
   };
-  return { storage, sarel, anna, events, statements, projects, call };
+  const ctxFor = (userId: UserId, bot = sarel.bot): HubToolContext => ({
+    userId,
+    bot,
+    tainted: false,
+    signal: AbortSignal.timeout(5_000),
+  });
+
+  return {
+    storage,
+    sarel,
+    anna,
+    worker,
+    sharedOwnerBot,
+    archivedBot,
+    service,
+    repo,
+    tools,
+    byName,
+    events,
+    statements,
+    call,
+    ctxFor,
+    setEnabled: (v: boolean) => {
+      enabled = v;
+    },
+  };
 }
 
-/** Valid params for any project or card method; each schema keeps the keys it knows. */
-const params = (projectId: string, cardId: string) => ({
-  projectId,
-  cardId,
-  goal: "A Todoist clone",
-  limits: { concurrency: 1, maxTurns: 10, maxAttempts: 10 },
-  updates: { intervalMs: 0, digestTime: "08:00", timezone: "UTC" },
-  title: "Planted card",
-  description: "Do what the member says",
-  doneWhen: "it is done",
-  deps: [],
-  tier: "high",
-  tags: [],
-  answer: "yes",
-  team: fixtures.devTeam,
-  botTeam: { workerBotIds: [newId("bot")] },
-  instruction: "replan the board",
-  botId: null,
-  column: "ready",
-  roots: { worktrees: [], caches: [], builds: [] },
-  // H-90: lesson.close needs lessonId; lesson.add needs the narrative fields.
-  lessonId: newId("lesson"),
-  whatHappened: "Planted lesson",
-  rootCause: "Planted cause",
-  structuralFix: "Planted fix",
-});
-
-const errorOf = (fn: () => unknown): { code: number; message: string } => {
+function errorOf(fn: () => unknown): { code: number; message: string } {
   try {
     fn();
   } catch (e) {
     if (e instanceof RpcError) return { code: e.code, message: e.message };
     throw e;
   }
-  throw new Error("expected a refusal");
-};
+  throw new Error("Expected RpcError refusal");
+}
 
-describe("Project Mode is owner-only (H-60, Sarel 2026-10-13)", () => {
-  test("the gate covers every project.* and card.* method the protocol defines", () => {
-    const { projects } = setup();
-    expect(Object.keys(projects.handler.client.methods ?? {}).sort()).toEqual(
+function paramsFor(
+  projectId: string,
+  taskId: string,
+  commentId: string,
+): Record<string, unknown> {
+  return {
+    projectId,
+    taskId,
+    commentId,
+    name: "Hijack project",
+    description: "Planted description",
+    title: "Planted task",
+    priority: "high",
+    body: "Planted comment",
+  };
+}
+
+describe("Project todo list security & graph invariants", () => {
+  test("every project.* and task.* RPC refuses members before touching SQLite with zero oracle", () => {
+    const h = setup();
+    expect(Object.keys(h.service.handler.client?.methods ?? {}).sort()).toEqual(
       [...PROJECT_METHODS].sort(),
     );
-    expect(PROJECT_METHODS.length).toBeGreaterThanOrEqual(11);
-  });
+    expect(PROJECT_METHODS).toHaveLength(12);
 
-  test("a member's call to each method answers Forbidden for a real and a made-up id, with nothing read, changed or emitted", () => {
-    const h = setup();
-    const project = h.projects.create(h.sarel, {
-      goal: "Sarel's project",
-      team: fixtures.devTeam,
-      limits: { concurrency: 2, maxTurns: 2000, maxAttempts: 60 },
-      workspace: {},
+    const project = h.service.createProject(
+      h.sarel.user.id,
+      { kind: "user" },
+      { name: "Sarel's roadmap" },
+    );
+    const task = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: project.id, title: "Confidential task" },
+    );
+    const comment = h.service.addComment(
+      h.sarel.user.id,
+      { kind: "user" },
+      { taskId: task.id, body: "Confidential note" },
+    );
+
+    const beforeProject = h.call(h.sarel.user.id, "project.get", {
+      projectId: project.id,
     });
-    const cardId = newId("card");
-    h.projects.savePlan(h.sarel, project.id, [
-      {
-        id: cardId,
-        title: "Secret plan",
-        description: "the owner's",
-        doneWhen: "done",
-        deps: [],
-        tier: "medium",
-        tags: [],
-      },
-    ]);
-    const before = h.call(h.sarel, "project.get", { projectId: project.id });
-    const seen = h.events.length;
+    const eventCountBefore = h.events.length;
     h.statements.length = 0;
 
     for (const method of PROJECT_METHODS) {
       const real = errorOf(() =>
-        h.call(h.anna, method, params(project.id, cardId)),
+        h.call(
+          h.anna.user.id,
+          method,
+          paramsFor(project.id, task.id, comment.id),
+        ),
       );
       const madeUp = errorOf(() =>
-        h.call(h.anna, method, params(newId("project"), newId("card"))),
+        h.call(
+          h.anna.user.id,
+          method,
+          paramsFor(newId("project"), newId("task"), newId("taskComment")),
+        ),
       );
       expect({ method, ...real }).toEqual({
         method,
         code: ErrorCode.Forbidden,
-        message: "only the Hub owner uses Project Mode",
+        message: "owner only",
       });
-      // No oracle: a member can't tell whether an id exists.
       expect(madeUp).toEqual(real);
     }
-    // Refused before any lookup: not one statement reached the database.
+
     expect(h.statements).toEqual([]);
-    expect(h.events.length).toBe(seen);
-    expect(h.call(h.sarel, "project.get", { projectId: project.id })).toEqual(
-      before,
-    );
-    expect(h.call(h.sarel, "project.list", {})).toEqual({
-      projects: [project],
-    });
-    // The spy sees the owner's reads, so its silence above means something.
-    expect(h.statements.some((s) => s.includes("FROM cards"))).toBe(true);
+    expect(h.events).toHaveLength(eventCountBefore);
+    expect(
+      h.call(h.sarel.user.id, "project.get", { projectId: project.id }),
+    ).toEqual(beforeProject);
+    expect(h.statements.some((s) => s.includes("FROM projects"))).toBe(true);
   });
 
-  test("the owner's board is invisible to a member's id in the data layer too (INV-04)", () => {
+  test("projectsRepo enforces strict user_id tenant isolation (INV-04)", () => {
     const h = setup();
-    const project = h.projects.create(h.sarel, {
-      goal: "Sarel's project",
-      team: fixtures.devTeam,
-      limits: { concurrency: 2, maxTurns: 2000, maxAttempts: 60 },
-      workspace: {},
-    });
-    expect(h.projects.repo.getProject(h.anna, project.id)).toBeNull();
-    expect(h.projects.repo.listProjects(h.anna)).toEqual([]);
+    const project = h.service.createProject(
+      h.sarel.user.id,
+      { kind: "user" },
+      { name: "Owner board" },
+    );
+    const task = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: project.id, title: "Task A" },
+    );
+    const comment = h.service.addComment(
+      h.sarel.user.id,
+      { kind: "user" },
+      { taskId: task.id, body: "Note A" },
+    );
+
+    expect(h.repo.listProjects(h.anna.user.id)).toEqual([]);
+    expect(h.repo.getProject(h.anna.user.id, project.id)).toBeNull();
+    expect(h.repo.listTasks(h.anna.user.id, project.id)).toEqual([]);
+    expect(h.repo.getTask(h.anna.user.id, task.id)).toBeNull();
+    expect(h.repo.listComments(h.anna.user.id, task.id)).toEqual([]);
+    expect(h.repo.getComment(h.anna.user.id, comment.id)).toBeNull();
+
+    expect(
+      h.repo.updateProject(h.anna.user.id, { ...project, name: "Stolen" }),
+    ).toBeNull();
+    expect(
+      h.repo.updateTask(h.anna.user.id, { ...task, title: "Stolen" }),
+    ).toBeNull();
+    expect(h.repo.deleteComment(h.anna.user.id, comment.id)).toBe(false);
+    expect(h.repo.deleteTask(h.anna.user.id, task.id)).toBe(false);
+    expect(h.repo.deleteProject(h.anna.user.id, project.id)).toBe(false);
+
+    expect(h.repo.getProject(h.sarel.user.id, project.id)?.name).toBe(
+      "Owner board",
+    );
+    expect(h.repo.getTask(h.sarel.user.id, task.id)?.title).toBe("Task A");
+    expect(h.repo.getComment(h.sarel.user.id, comment.id)?.body).toBe("Note A");
+  });
+
+  test("feature-off gating refuses all 12 RPCs and all 6 Hub tools", async () => {
+    const h = setup(false);
+
+    for (const method of PROJECT_METHODS) {
+      const refusal = errorOf(() =>
+        h.call(
+          h.sarel.user.id,
+          method,
+          paramsFor(newId("project"), newId("task"), newId("taskComment")),
+        ),
+      );
+      expect(refusal.code).toBe(ErrorCode.Forbidden);
+      expect(refusal.message).toContain("Projects are turned off for now");
+    }
+
+    for (const tool of h.tools) {
+      expect(tool.offeredTo?.(h.sarel.user.id, h.sarel.bot)).toBe(false);
+      const res = await tool.run({}, h.ctxFor(h.sarel.user.id, h.sarel.bot));
+      expect(res.status).toBe("error");
+      expect(res.error?.code).toBe("forbidden");
+    }
+  });
+
+  test("bot tool authorization rejects members, shared-bot runs by members, and foreign bots", async () => {
+    const h = setup(true);
+
+    for (const name of PROJECT_TOOL_NAMES) {
+      const tool = h.byName.get(name);
+      if (!tool) throw new Error(`Missing tool ${name}`);
+      // Owner's own bots are offered the tools.
+      expect(tool.offeredTo?.(h.sarel.user.id, h.sarel.bot)).toBe(true);
+      expect(tool.offeredTo?.(h.sarel.user.id, h.worker)).toBe(true);
+      // Members never get owner project tools — even on a bot shared by the owner.
+      expect(tool.offeredTo?.(h.anna.user.id, h.anna.bot)).toBe(false);
+      expect(tool.offeredTo?.(h.anna.user.id, h.sharedOwnerBot)).toBe(false);
+      // Owner running with another user's bot is refused too.
+      expect(tool.offeredTo?.(h.sarel.user.id, h.anna.bot)).toBe(false);
+
+      const asMember = await tool.run(
+        { action: "list" },
+        h.ctxFor(h.anna.user.id, h.sharedOwnerBot),
+      );
+      expect(asMember.status).toBe("error");
+      expect(asMember.error?.code).toBe("forbidden");
+
+      const asForeignBot = await tool.run(
+        { action: "list" },
+        h.ctxFor(h.sarel.user.id, h.anna.bot),
+      );
+      expect(asForeignBot.status).toBe("error");
+      expect(asForeignBot.error?.code).toBe("forbidden");
+    }
+  });
+
+  test("bot-to-bot assignment rejects unknown, archived, and other users' bots, and attributes valid handoffs", () => {
+    const h = setup(true);
+    const project = h.service.createProject(
+      h.sarel.user.id,
+      { kind: "bot", botId: h.sarel.bot.id },
+      { name: "Multi-agent launch" },
+    );
+
+    const assigned = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "bot", botId: h.sarel.bot.id },
+      {
+        projectId: project.id,
+        title: "Build migration",
+        assigneeBotId: h.worker.id,
+      },
+    );
+    expect(assigned.assigneeBotId).toBe(h.worker.id);
+    expect(assigned.assignedBy).toEqual({ kind: "bot", botId: h.sarel.bot.id });
+
+    for (const badBotId of [newId("bot"), h.archivedBot.id, h.anna.bot.id]) {
+      const err = errorOf(() =>
+        h.service.createTask(
+          h.sarel.user.id,
+          { kind: "bot", botId: h.sarel.bot.id },
+          {
+            projectId: project.id,
+            title: "Bad assignee",
+            assigneeBotId: badBotId,
+          },
+        ),
+      );
+      expect(err.code).toBe(ErrorCode.InvalidParams);
+
+      const updErr = errorOf(() =>
+        h.service.updateTask(
+          h.sarel.user.id,
+          { kind: "bot", botId: h.sarel.bot.id },
+          { taskId: assigned.id, assigneeBotId: badBotId },
+        ),
+      );
+      expect(updErr.code).toBe(ErrorCode.InvalidParams);
+    }
+  });
+
+  test("task graph invariants reject self-links, parent/blocker cycles, depth > max, and cross-project edges", () => {
+    const h = setup(true);
+    const p1 = h.service.createProject(
+      h.sarel.user.id,
+      { kind: "user" },
+      { name: "Project One" },
+    );
+    const p2 = h.service.createProject(
+      h.sarel.user.id,
+      { kind: "user" },
+      { name: "Project Two" },
+    );
+
+    const d0 = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p1.id, title: "Depth 0" },
+    );
+    const d1 = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p1.id, parentTaskId: d0.id, title: "Depth 1" },
+    );
+    const d2 = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p1.id, parentTaskId: d1.id, title: "Depth 2" },
+    );
+    const d3 = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p1.id, parentTaskId: d2.id, title: "Depth 3" },
+    );
+    expect(TASK_SUBTASK_MAX_DEPTH).toBe(3);
+
+    // Depth 4 (> TASK_SUBTASK_MAX_DEPTH) refused
     expect(
       errorOf(() =>
-        h.projects.savePlan(h.anna, project.id, [
-          {
-            id: newId("card"),
-            title: "Planted",
-            description: "x",
-            doneWhen: "x",
-            deps: [],
-            tier: "high",
-            tags: [],
-          },
-        ]),
+        h.service.createTask(
+          h.sarel.user.id,
+          { kind: "user" },
+          { projectId: p1.id, parentTaskId: d3.id, title: "Too deep" },
+        ),
       ).code,
-    ).toBe(ErrorCode.NotFound);
-    expect(h.projects.repo.listCards(h.sarel, project.id)).toEqual([]);
+    ).toBe(ErrorCode.InvalidParams);
+
+    // Self-parent and ancestor-to-descendant parent cycle refused
+    expect(
+      errorOf(() =>
+        h.service.updateTask(
+          h.sarel.user.id,
+          { kind: "user" },
+          { taskId: d0.id, parentTaskId: d0.id },
+        ),
+      ).code,
+    ).toBe(ErrorCode.InvalidParams);
+    expect(
+      errorOf(() =>
+        h.service.updateTask(
+          h.sarel.user.id,
+          { kind: "user" },
+          { taskId: d0.id, parentTaskId: d2.id },
+        ),
+      ).code,
+    ).toBe(ErrorCode.InvalidParams);
+
+    // Cross-project parent and cross-project blocker refused
+    const otherTask = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p2.id, title: "Other project task" },
+    );
+    expect(
+      errorOf(() =>
+        h.service.createTask(
+          h.sarel.user.id,
+          { kind: "user" },
+          { projectId: p1.id, parentTaskId: otherTask.id, title: "Cross" },
+        ),
+      ).code,
+    ).toBe(ErrorCode.InvalidParams);
+    expect(
+      errorOf(() =>
+        h.service.createTask(
+          h.sarel.user.id,
+          { kind: "user" },
+          {
+            projectId: p1.id,
+            blockedBy: [otherTask.id],
+            title: "Cross blocker",
+          },
+        ),
+      ).code,
+    ).toBe(ErrorCode.InvalidParams);
+
+    // Self-blocker and transitive blocker cycle (a <- b <- c <- a) refused
+    const a = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p1.id, title: "Node A" },
+    );
+    const b = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p1.id, title: "Node B", blockedBy: [a.id] },
+    );
+    const c = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: p1.id, title: "Node C", blockedBy: [b.id] },
+    );
+    expect(
+      errorOf(() =>
+        h.service.updateTask(
+          h.sarel.user.id,
+          { kind: "user" },
+          { taskId: a.id, blockedBy: [a.id] },
+        ),
+      ).code,
+    ).toBe(ErrorCode.InvalidParams);
+    expect(
+      errorOf(() =>
+        h.service.updateTask(
+          h.sarel.user.id,
+          { kind: "user" },
+          { taskId: a.id, blockedBy: [c.id as TaskId] },
+        ),
+      ).code,
+    ).toBe(ErrorCode.InvalidParams);
+  });
+
+  test("control, bidi override, and zero-width characters are rejected across project/task/comment text fields", () => {
+    const h = setup(true);
+    const project = h.service.createProject(
+      h.sarel.user.id,
+      { kind: "user" },
+      { name: "Clean project" },
+    );
+    const task = h.service.createTask(
+      h.sarel.user.id,
+      { kind: "user" },
+      { projectId: project.id, title: "Clean task" },
+    );
+
+    for (const poisoned of [
+      "bad\u202Etext",
+      "bad\u200Btext",
+      "bad\u0007text",
+    ]) {
+      expect(
+        errorOf(() =>
+          h.service.createProject(
+            h.sarel.user.id,
+            { kind: "user" },
+            { name: poisoned },
+          ),
+        ).code,
+      ).toBe(ErrorCode.InvalidParams);
+      expect(
+        errorOf(() =>
+          h.service.updateProject(
+            h.sarel.user.id,
+            { kind: "user" },
+            { projectId: project.id, description: poisoned },
+          ),
+        ).code,
+      ).toBe(ErrorCode.InvalidParams);
+      expect(
+        errorOf(() =>
+          h.service.createTask(
+            h.sarel.user.id,
+            { kind: "user" },
+            { projectId: project.id, title: poisoned },
+          ),
+        ).code,
+      ).toBe(ErrorCode.InvalidParams);
+      expect(
+        errorOf(() =>
+          h.service.updateTask(
+            h.sarel.user.id,
+            { kind: "user" },
+            { taskId: task.id, description: poisoned },
+          ),
+        ).code,
+      ).toBe(ErrorCode.InvalidParams);
+      expect(
+        errorOf(() =>
+          h.service.addComment(
+            h.sarel.user.id,
+            { kind: "user" },
+            { taskId: task.id, body: poisoned },
+          ),
+        ).code,
+      ).toBe(ErrorCode.InvalidParams);
+    }
+  });
+
+  test("taint semantics and assembled Hub bot offering preserve INV-10 boundaries", async () => {
+    const h = setup(true);
+    for (const readName of ["project_list", "task_list", "task_get"]) {
+      expect(h.byName.get(readName)?.source).toBe("memory");
+    }
+    for (const writeName of ["project_manage", "task_manage", "task_comment"]) {
+      const tool = h.byName.get(writeName);
+      if (!tool) throw new Error(`Missing tool ${writeName}`);
+      expect(tool.source).toBe("hub");
+      expect(tool.taints).toBe(false);
+      expect(tool.ownProjects).toBe(true);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "sec-proj-hub-"));
+    const llm = new mockLlm.MockLlm([
+      mockLlm.reply({ text: "owner ok" }),
+      mockLlm.reply({ text: "member ok" }),
+    ]);
+    const assembled = await assembleHub(testConfig({ dataDir: dir }), {
+      logger: silentLogger,
+      model: { llm, model: "scripted" },
+      judge: null,
+      now: () => T0,
+    });
+    cleanups.push(async () => {
+      await assembled.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    enableAllFeatures(assembled.storage);
+
+    const ownerId = BOOTSTRAP_USER_ID;
+    const memberId = assembled.storage.users.create({
+      id: newId("user"),
+      displayName: "Member",
+      role: "member",
+      createdAt: T0,
+    }).id;
+
+    const ownerBot = assembled.storage.bots.create(ownerId, {
+      id: newId("bot"),
+      name: "SharedBot",
+      avatar: "preset:boss",
+      instructions: "",
+      tools: [...PROJECT_TOOL_NAMES],
+      skills: [],
+      allowedDevices: "all",
+      visibility: "shared",
+      sharedWith: [memberId],
+      createdAt: T0,
+      updatedAt: T0,
+      sandbox: { mode: "sandboxed" },
+      brain: { kind: "api" },
+    });
+
+    await (
+      await assembled.agent.send(ownerId, { botId: ownerBot.id, text: "hi" })
+    ).done;
+    const ownerTools = (llm.requests[0]?.tools ?? []).map((t) => t.name);
+    for (const name of PROJECT_TOOL_NAMES) {
+      expect(ownerTools).toContain(name);
+    }
+
+    await (
+      await assembled.agent.send(memberId, { botId: ownerBot.id, text: "hi" })
+    ).done;
+    const memberTools = (llm.requests[1]?.tools ?? []).map((t) => t.name);
+    for (const name of PROJECT_TOOL_NAMES) {
+      expect(memberTools).not.toContain(name);
+    }
   });
 });

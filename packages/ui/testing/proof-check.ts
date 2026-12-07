@@ -1037,29 +1037,6 @@ const EXPECTED: readonly Expectation[] = [
     present: ['data-theme="dark"', "Claude Code – owner@example.com"],
   },
   {
-    // U-35: the Project Mode dev team. A saved team with every tier picked and the
-    // orchestrator; the per-project caps live on each project's screen, not here.
-    file: "settings-dev-team-light.html",
-    present: [
-      "Project Mode",
-      "High",
-      "Medium",
-      "Low",
-      "Trivial",
-      "Orchestrator",
-      "Save dev team",
-      '<option value="anthropic/claude-sonnet-4" selected="">',
-      '<option value="openai/gpt-5" selected="">',
-      'data-theme="light"',
-    ],
-    absent: ["secretRef", "vault:", "Token cap", "Cards at once"],
-  },
-  {
-    file: "settings-dev-team-no-provider-light.html",
-    present: ["No provider is ready to run a project", 'data-theme="light"'],
-    absent: ["Orchestrator"],
-  },
-  {
     // OB-59: Settings → Memory says where what the bots know lives now, and opens it. The
     // U-13 profile editors and SEC-25's pending list are gone with profile memory.
     file: "settings-memory-light.html",
@@ -1077,66 +1054,6 @@ const EXPECTED: readonly Expectation[] = [
       'data-theme="dark"',
       "What bots know about you and your systems now lives in the Wiki.",
     ],
-  },
-  // U-40: the card detail. One state per column; the diff and review note carry HTML-looking
-  // payloads that must reach the page escaped, never as tags.
-  {
-    file: "card-detail-blocked-light.html",
-    present: [
-      'role="dialog"',
-      "Build the login form",
-      "Blocked",
-      "medium tier",
-      "Done when",
-      "A test proves a wrong password is refused.",
-      "Review notes",
-      "&lt;b&gt;not markup&lt;/b&gt;",
-      "Diff",
-      "wrong-password",
-      "This card has not run yet.",
-      "Not reviewed yet.",
-      'data-theme="light"',
-    ],
-    absent: ["<b>", "<img"],
-  },
-  {
-    file: "card-detail-blocked-dark.html",
-    present: ['data-theme="dark"', "Build the login form", "Blocked"],
-  },
-  {
-    file: "card-detail-ready-light.html",
-    present: ["Ready", "Build the login form", "This card has not run yet."],
-  },
-  {
-    file: "card-detail-in-progress-light.html",
-    present: [
-      "In Progress",
-      "Run running",
-      "Reasoning",
-      "Tool call",
-      "files_list",
-      "Two devices are involved",
-      "Not reviewed yet.",
-    ],
-    absent: ["Run succeeded"],
-  },
-  {
-    file: "card-detail-for-review-light.html",
-    present: [
-      "For Review",
-      "Not passed.",
-      "The empty-password path is untested.",
-      "Run succeeded",
-      "files_list",
-    ],
-  },
-  {
-    file: "card-detail-complete-light.html",
-    present: ["Complete", "Passed.", "12 tests green."],
-  },
-  {
-    file: "card-detail-complete-dark.html",
-    present: ['data-theme="dark"', "Complete", "Passed."],
   },
   // OB-60: the long-term memory browser: the count, search and bot filter, every date
   // group, a Load more, and model-written text (including HTML) shown as characters.
@@ -1470,112 +1387,31 @@ const EXPECTED: readonly Expectation[] = [
     ],
   },
   {
-    // U-39: the Project Mode board: five columns, overall and per-column progress, the notes
-    // and the untrusted-folder warning, with every model string as text.
     file: "projects-light.html",
     present: [
       "Projects",
-      "A Todoist clone",
-      "Track the household budget",
-      "Blocked",
-      "Ready",
-      "In Progress",
-      "For Review",
-      "Complete",
-      'role="progressbar"',
-      "2 of 6 (33%)",
-      "Task list view",
-      "Routed to the medium tier",
-      "Because: a small CRUD change with tests",
-      "~/bokybot-projects/prj_todoist1",
-      "untrusted",
-      "Export",
+      "Todoist clone",
+      "Auth middleware",
+      "Task list API",
+      "Started working on the CRUD endpoints and tests.",
+      "Boss",
+      "1 of 2 tasks done",
       'data-theme="light"',
     ],
     absent: ["<img"],
   },
   {
     file: "projects-dark.html",
-    present: ['data-theme="dark"', "A Todoist clone", "untrusted"],
+    present: ['data-theme="dark"', "Todoist clone", "Task list API"],
   },
   {
     file: "projects-empty-light.html",
     present: ["No projects yet."],
-    absent: ['role="progressbar"'],
+    absent: ["Task list API"],
   },
   {
-    // U-41: the controls in the board. Pause and Stop for a running project, the cap it has,
-    // each "needs you" kind on its own control (a masked secret field, U-14's approval card),
-    // and Export beside the untrusted-folder note. Model text stays text.
-    file: "projects-controls-light.html",
-    present: [
-      'aria-label="Project controls"',
-      ">Pause<",
-      ">Stop<",
-      "Pauses at 250,000 tokens.",
-      "Clear cap",
-      "Needs you",
-      "SQLite or Postgres for a one-page app?",
-      'type="password"',
-      "Approval needed",
-      "Export code",
-      "Card folders are untrusted",
-      "Add a card",
-      'data-theme="light"',
-    ],
-    absent: ["Approve plan", "<img"],
-  },
-  {
-    file: "projects-controls-dark.html",
-    present: ['data-theme="dark"', "Export code", "Needs you"],
-  },
-  {
-    // A plan waiting for the owner: Approve is offered; Pause and Stop are not yet.
-    file: "projects-controls-approve-light.html",
-    present: ["Approve plan", "No token cap", "Export code"],
-    absent: [">Pause<", ">Stop<", "Clear cap"],
-  },
-  {
-    // The sixth tab inside the app shell: it fits the phone's bottom bar and the desktop sidebar.
     file: "projects-tab-light.html",
-    present: ['aria-current="page"', "Projects", "A Todoist clone"],
-  },
-  {
-    // U-42: the tier bars count `tierBoard` (2 high, 5 medium, 3 low) and the project's model
-    // turns (2 high, 6 medium, 2 low), and the team rows name each model with its provider;
-    // medium and the orchestrator are this project's own.
-    file: "project-team-light.html",
-    present: [
-      "Where the work went",
-      "2 cards (20%)",
-      "5 cards (50%)",
-      "3 cards (30%)",
-      "Model turns",
-      "6 turns (60%)",
-      "w-[20%]",
-      "w-[50%]",
-      "w-[60%]",
-      "This project&#x27;s team",
-      "OpenRouter · claude-opus",
-      "Anthropic API · claude-sonnet-4-5",
-      "Anthropic API · claude-opus-4-1",
-      "This project",
-      "Your team",
-      "Use your team&#x27;s model",
-      "Save team",
-      'data-theme="light"',
-    ],
-    absent: ["<img", ">Trivial<", "style="],
-  },
-  {
-    file: "project-team-dark.html",
-    present: ['data-theme="dark"', "Where the work went", "Save team"],
-  },
-  {
-    // Every slot still matches the owner's team, so no row is the project's own.
-    file: "project-team-inherited-light.html",
-    present: ["Your team", "OpenRouter · jev"],
-    absent: [">This project<", "Use your team&#x27;s model"],
+    present: ['aria-current="page"', "Projects", "Todoist clone"],
   },
   {
     // RD-05: the hand-off card's ask — the bot's one line as text, the box's owner only.

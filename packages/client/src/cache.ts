@@ -23,23 +23,22 @@
  */
 import {
   Approval,
-  Card,
-  CardNote,
   Conversation,
   Device,
   Message,
   Project,
-  ProjectProposal,
   Run,
   SecretQuarantine,
   SecretRequest,
+  Task,
+  TaskComment,
   TraceStep,
 } from "@bokybot/protocol";
 import type { PersistedSnapshot } from "./store.ts";
 import { hubKey } from "./url.ts";
 
 /** Also the IndexedDB version: bump it to wipe every client's cache on the next open. */
-export const CACHE_SCHEMA_VERSION = 2;
+export const CACHE_SCHEMA_VERSION = 3;
 export const DEFAULT_DB_NAME = "bokybot-client";
 
 const SNAPSHOTS = "snapshots";
@@ -109,13 +108,8 @@ export function parseSnapshot(raw: unknown): PersistedSnapshot | undefined {
   const quarantines = parseList(r.quarantines, SecretQuarantine);
   const devices = parseList(r.devices, Device);
   const projects = parseList(r.projects, Project);
-  const cards = parseList(r.cards, Card);
-  const cardNotes = parseList(r.cardNotes, CardNote);
-  // Optional: a record written before the Start project card (U-36) has none.
-  const projectProposals =
-    r.projectProposals === undefined
-      ? []
-      : parseList(r.projectProposals, ProjectProposal);
+  const tasks = parseList(r.tasks, Task);
+  const taskComments = parseList(r.taskComments, TaskComment);
   const deleted = parseList(r.deleted, {
     safeParse: (v) =>
       typeof v === "string" && v.length <= 80
@@ -132,9 +126,8 @@ export function parseSnapshot(raw: unknown): PersistedSnapshot | undefined {
     !quarantines ||
     !devices ||
     !projects ||
-    !projectProposals ||
-    !cards ||
-    !cardNotes ||
+    !tasks ||
+    !taskComments ||
     !deleted
   )
     return undefined;
@@ -149,9 +142,8 @@ export function parseSnapshot(raw: unknown): PersistedSnapshot | undefined {
     quarantines,
     devices,
     projects,
-    projectProposals,
-    cards,
-    cardNotes,
+    tasks,
+    taskComments,
     deleted,
   };
 }

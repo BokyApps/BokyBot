@@ -6,7 +6,7 @@
  * What must hold:
  * - only the Hub owner's bot flagged `primary` is offered `read_settings`, `change_setting`
  *   and `change_power`: a member's Boss, a non-primary bot with the names stored on it, a
- *   routine's run, a delegated child and a card run get none of them;
+ *   routine's run and a delegated child get none of them;
  * - a widening sent to `change_setting` is refused by the Hub, never applied silently;
  * - `change_power` asks a person in Smart even when the run is tainted, and Smart's judge
  *   never sees it (the `alwaysAskTool` wiring in `assemble.ts`);
@@ -30,7 +30,6 @@ import {
   createAgentLoop,
   createEventStream,
   ensureDefaultBot,
-  type HubTool,
   type HubToolContext,
   READ_SETTINGS_TOOL,
   REAUTH_MS,
@@ -39,8 +38,6 @@ import {
 import { memoryStorage, seedTenant, testConfig } from "@bokybot/hub/testing";
 import {
   type BotId,
-  type CardId,
-  defineTool,
   ErrorCode,
   type ModelPresetId,
   newId,
@@ -300,38 +297,6 @@ describe("SEC OB-52: who is offered the Hub's settings tools", () => {
     for (const name of CONFIG_TOOL_NAMES) expect(child).not.toContain(name);
     // The parent still had them, so the refusal is about delegation, not the bot.
     for (const name of CONFIG_TOOL_NAMES) expect(h.offered(0)).toContain(name);
-  });
-
-  test("a card run offers only its fixed set, never a config tool stored on its bot", async () => {
-    const h = loopSetup([reply({ text: "done" })]);
-    const bot = h.storage.bots.get(h.alice.user.id, h.alice.bot.id);
-    if (!bot) throw new Error("no bot");
-    const cardRead: HubTool = {
-      def: defineTool({
-        name: "card_read",
-        description: "Read the card's folder",
-        params: sampleTools.launchctl.params,
-        targetable: false,
-        risk: "read",
-      }),
-      source: "hub",
-      run: async () => ({ status: "ok", output: "ok", truncated: false }),
-    };
-    const cardLlm = new MockLlm([reply({ text: "done" })]);
-    const started = h.agent.runCard(h.alice.user.id, {
-      runId: newId("run") as RunId,
-      cardId: newId("card") as CardId,
-      bot,
-      model: { llm: cardLlm, model: "m" },
-      tools: [cardRead],
-      system: "You work a card.",
-      task: "Do the card.",
-      title: "A card",
-    });
-    await started.done;
-    const names = (cardLlm.requests[0]?.tools ?? []).map((t) => t.name);
-    expect(names).toContain("card_read");
-    for (const name of CONFIG_TOOL_NAMES) expect(names).not.toContain(name);
   });
 });
 

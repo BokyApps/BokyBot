@@ -7,7 +7,6 @@
  * and every Hub-bridged tool call routes through `ToolExecutionPipeline` (INV-11).
  */
 
-import { rm } from "node:fs/promises";
 import {
   type ApprovalId,
   type Bot,
@@ -33,7 +32,7 @@ import {
 } from "../../runtimes/approval.ts";
 import { runtimeHandoff } from "../../runtimes/history.ts";
 import type { RuntimeEvent } from "../../runtimes/index.ts";
-import { createHubMcp, type HubToolEntry } from "../../runtimes/mcp.ts";
+import { createHubMcp } from "../../runtimes/mcp.ts";
 import { rulesFolderPath, writeRulesFolder } from "../../runtimes/rules.ts";
 import { type HarnessApprovals, RuntimeRefused } from "../../runtimes/types.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
@@ -52,37 +51,14 @@ import {
 } from "../runs/shared.ts";
 import {
   type AgentLoopOptions,
-  type CardContext,
   DEFAULT_REASONING_FLUSH_MS,
   type Delegation,
   type FinishRunFn,
 } from "../runs/types.ts";
 import { resolveSandboxMode } from "../sandbox.ts";
 import { HANDOFF_TOOL } from "../specialists.ts";
-import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
+import { cleanUntrusted } from "../untrusted.ts";
 import { runtimeSourceOf, runtimeToolName } from "./helpers.ts";
-
-function cardRuntimeInstructions(
-  system: string,
-  tools: readonly HubToolEntry[],
-): string {
-  const lines = [
-    system.trim(),
-    "",
-    "## Hub tools (strictly required)",
-    "You are running inside an isolated read-only rules directory with no local workspace write access.",
-    "Use ONLY the Hub bokybot MCP tools (`tool_search`, `tool_describe`, `tool_call`) to read or act. NEVER attempt to use local shell, bash, file read/write/edit, web, or other native runtime tools — all native runtime tools are blocked.",
-  ];
-  if (tools.length > 0) {
-    lines.push(
-      'Call one with `tool_call`, e.g. {"name": "<tool>", "args": {}}. Use `tool_describe` for its schema. Allowed tools for this task:',
-      ...tools.map((t) => `- ${t.name}: ${cleanUntrusted(t.summary)}`),
-    );
-  } else {
-    lines.push("No external tools are enabled for this task; answer directly.");
-  }
-  return lines.join("\n");
-}
 
 export interface HarnessBridgeParams {
   userId: UserId;
@@ -192,8 +168,6 @@ export interface ExecuteRuntimeContext {
   /** RF-10: the run's own state: its taint (INV-10, OB-68) and its step counter. */
   state: TurnState;
   delegation?: Delegation;
-  /** H-67: when set, this is an isolated card/lead run with strict Hub MCP-only tools. */
-  card?: CardContext;
   specs: ToolSpec[];
   call: (
     name: string,
@@ -240,7 +214,7 @@ export async function executeRuntime(
   const { scrub, scrubStep, held, untrustedText } = sanitizers;
   const { id: runId, conversationId } = run;
   const { runtimeId } = brain;
-  const { state, delegation, card } = ctx;
+  const { state, delegation } = ctx;
   const usage: Usage = { inputTokens: 0, outputTokens: 0 };
   const { putStep: put, note } = createRunTraceWriters({
     storage,
@@ -263,28 +237,25 @@ export async function executeRuntime(
     return finish(userId, runId, "failed", { code, message }, usage);
   };
   const stopped = () =>
-    card?.parked()
-      ? (storage.runs.get(userId, runId) ?? run)
-      : timedOut()
-        ? finish(
-            userId,
-            runId,
-            "failed",
-            {
-              code: "timeout",
-              message: `the run took longer than ${maxRunMs} ms`,
-            },
-            usage,
-          )
-        : finish(userId, runId, "cancelled", undefined, usage);
+    timedOut()
+      ? finish(
+          userId,
+          runId,
+          "failed",
+          {
+            code: "timeout",
+            message: `the run took longer than ${maxRunMs} ms`,
+          },
+          usage,
+        )
+      : finish(userId, runId, "cancelled", undefined, usage);
 
   const runtimeOptions = options.runtimes;
   const adapter = runtimeOptions?.registry.get(runtimeId);
-  const folders =
-    !card && adapter
-      ? options.runtimes?.folders(userId, bot, ctx.allowedDevices)
-      : null;
-  if (!adapter || !runtimeOptions || (!card && !folders)) {
+  const folders = adapter
+    ? options.runtimes?.folders(userId, bot, ctx.allowedDevices)
+    : null;
+  if (!adapter || !runtimeOptions || !folders) {
     logger.warn("a run was refused: its runtime is not available", {
       runId,
       botId: bot.id,
@@ -298,31 +269,26 @@ export async function executeRuntime(
   }
 
   // The runtime's session holds the conversation, so only this turn's words are sent. A
-  // delegated run sends its task, never the conversation it came from (H-41). A card run
-  // gets only its fenced card text (INV-15) and never reads chat history.
-  const past =
-    card || delegation
-      ? null
-      : await historyLoader.loadHistory(
-          userId,
-          conversationId,
-          run.triggerMessageId,
-        );
-  markTainted(
-    card ? ["model"] : delegation ? delegation.taint : (past?.taint ?? []),
-  );
+  // delegated run sends its task, never the conversation it came from (H-41).
+  const past = delegation
+    ? null
+    : await historyLoader.loadHistory(
+        userId,
+        conversationId,
+        run.triggerMessageId,
+      );
+  markTainted(delegation ? delegation.taint : (past?.taint ?? []));
   if (bot.userId !== userId) markTainted(["other_user"]);
   const lastUser = past
     ? past.messages.findLastIndex((m) => m.role === "user")
     : -1;
   // OB-47: a runtime gets this turn's attachments whole — text fenced, a note for files it
   // cannot open, images as bytes — because its own session was not told about them.
-  const trigger =
-    card || delegation
-      ? null
-      : run.triggerMessageId
-        ? storage.messages.get(userId, run.triggerMessageId)
-        : null;
+  const trigger = delegation
+    ? null
+    : run.triggerMessageId
+      ? storage.messages.get(userId, run.triggerMessageId)
+      : null;
   const turn = trigger
     ? await historyLoader.renderModelUserTurn(userId, trigger, {
         ownerId: userId,
@@ -332,14 +298,12 @@ export async function executeRuntime(
         source: { kind: "message" },
       })
     : null;
-  const input = card
-    ? fenceUntrusted("model", cleanUntrusted(card.task))
-    : delegation
-      ? delegation.task
-      : (turn?.content ?? past?.messages[lastUser]?.content ?? "");
+  const input = delegation
+    ? delegation.task
+    : (turn?.content ?? past?.messages[lastUser]?.content ?? "");
   // DF-39: a runtime that can't resume (or a switched one) starts from this, not from nothing.
   const handoff =
-    !card && past && lastUser > 0
+    past && lastUser > 0
       ? scrub(cleanUntrusted(runtimeHandoff(past.messages.slice(0, lastUser))))
       : "";
 
@@ -347,26 +311,24 @@ export async function executeRuntime(
   const sessionKey =
     `${runtimeId}:${brain.accountId}:${bot.id}` as typeof runtimeId;
   // DF-51: a session from before PR-355 is claimed only where it was this bot's alone.
-  const resumeId = card
-    ? undefined
-    : (storage.runtimeSessions.get(userId, conversationId, sessionKey) ??
-      (brain.accountId === "default"
-        ? storage.runtimeSessions.claimLegacy(
-            userId,
-            conversationId,
-            runtimeId,
-            bot.id,
-            sessionKey,
-          )
-        : null) ??
-      undefined);
+  const resumeId =
+    storage.runtimeSessions.get(userId, conversationId, sessionKey) ??
+    (brain.accountId === "default"
+      ? storage.runtimeSessions.claimLegacy(
+          userId,
+          conversationId,
+          runtimeId,
+          bot.id,
+          sessionKey,
+        )
+      : null) ??
+    undefined;
   const restartsSeen = restarts.get(conversationId) ?? 0;
   // OB-50: a brain change bumps this bot's generation and drops its sessions. A turn
   // that started on the old brain finishes on it, but must not write its session back,
   // or switching back would resume one that missed the turns in between.
   const brainGenerationSeen = storage.runtimeSessions.brainGeneration(bot.id);
   const keep = (id: string | undefined) => {
-    if (card) return;
     if ((restarts.get(conversationId) ?? 0) !== restartsSeen) return;
     if (storage.runtimeSessions.brainGeneration(bot.id) !== brainGenerationSeen)
       return;
@@ -401,37 +363,33 @@ export async function executeRuntime(
   let release: (() => void) | undefined;
   // OB-98: the harness starts in this (bot, user)'s rules folder; the run's own user, never
   // the bot's owner, so a shared bot's rules for one user never open in another's session.
-  // Card runs get an isolated per-run folder (`card-<runId>`) that is removed on exit.
   let rulesDir = "";
   let hostAccess = false;
-  const rulesScope = card ? `card-${runId}`.slice(0, 64) : userId;
   try {
-    rulesDir = rulesFolderPath(runtimeOptions.dataDir, bot.id, rulesScope);
+    rulesDir = rulesFolderPath(runtimeOptions.dataDir, bot.id, userId);
     release = await options.runtimes?.registry.acquire?.(runtimeId, signal);
     signal.throwIfAborted();
     const instructions = scrub(
-      card
-        ? cardRuntimeInstructions(card.spec.system, mcp.catalog())
-        : buildRuntimeInstructions({
-            bot,
-            runtime: runtimeId,
-            cwd: folders?.cwd ?? "",
-            roots: folders?.roots ?? [],
-            rules: rulesDir,
-            ...(brain.model ? { model: brain.model } : {}),
-            ...(brain.reasoning ? { reasoning: brain.reasoning } : {}),
-            capabilities: options.capabilityContext?.(bot) ?? "",
-            tools: mcp.catalog(),
-            bots: ctx.roster,
-            devices: ctx.devicePrompt,
-            ...(primaryBotName ? { primaryBotName } : {}),
-          }),
+      buildRuntimeInstructions({
+        bot,
+        runtime: runtimeId,
+        cwd: folders?.cwd ?? "",
+        roots: folders?.roots ?? [],
+        rules: rulesDir,
+        ...(brain.model ? { model: brain.model } : {}),
+        ...(brain.reasoning ? { reasoning: brain.reasoning } : {}),
+        capabilities: options.capabilityContext?.(bot) ?? "",
+        tools: mcp.catalog(),
+        bots: ctx.roster,
+        devices: ctx.devicePrompt,
+        ...(primaryBotName ? { primaryBotName } : {}),
+      }),
     );
     // Written before the harness starts, at every open: what it loads is this run's rules.
     await writeRulesFolder(
       runtimeOptions.dataDir,
       bot.id,
-      rulesScope,
+      userId,
       instructions,
     );
     // OB-105 (Sarel 2026-11-28): the bot's own sandbox mode turns the harness's OS sandbox
@@ -440,8 +398,8 @@ export async function executeRuntime(
     // and the Hub node's own `maxSandboxMode` allows `host` (SB-04; Sol, #571). Both the
     // run's snapshot and the bot as stored now must say so, so a delegation's narrowing or
     // the owner's change mid-conversation is never widened back.
-    // No Hub device named: no host access (fail closed). Card runs are always sandboxed.
-    const hubDeviceId = card ? undefined : folders?.deviceId;
+    // No Hub device named: no host access (fail closed).
+    const hubDeviceId = folders?.deviceId;
     const hubDevice = hubDeviceId
       ? storage.devices.getAccessible(userId, hubDeviceId)
       : null;
@@ -457,7 +415,7 @@ export async function executeRuntime(
       resolveSandboxMode({ bot: b, userId, deviceOwnerId: hubOwner, ceiling })
         .mode === "host";
     const stored = storage.bots.getVisible(userId, bot.id);
-    hostAccess = !card && onHost(bot) && stored !== null && onHost(stored);
+    hostAccess = onHost(bot) && stored !== null && onHost(stored);
     // HA-01 (Sarel 2026-12-04): a harness brain's own approvals decide its native calls,
     // not another Hub layer on top. Only the Cautious preset (the bot's own or a delegating
     // parent's ceiling) brings the Hub's approvals back, and so do a mail run (BE-01: mail
@@ -486,13 +444,11 @@ export async function executeRuntime(
       conversationId,
       ...(resumeId ? { resumeId } : {}),
       cwd: rulesDir,
-      roots: card ? [] : (folders?.roots ?? []),
+      roots: folders?.roots ?? [],
       sandbox: await runtimeSandbox({
-        roots: card ? [] : (folders?.roots ?? []),
+        roots: folders?.roots ?? [],
         dataDir: runtimeOptions.dataDir,
-        ...(!card && folders?.workspace
-          ? { workspace: folders.workspace }
-          : {}),
+        ...(folders?.workspace ? { workspace: folders.workspace } : {}),
         rules: rulesDir,
       }),
       ...(hostAccess ? { hostAccess } : {}),
@@ -504,7 +460,7 @@ export async function executeRuntime(
       // OB-99: from the run's provenance, which only the loop sets.
       personTyped: state.provenance.personTyped === true,
       servedProxy: state.provenance.servedProxy === true,
-      approvals: card ? () => "hub" : approvalsNow,
+      approvals: approvalsNow,
       ownerOnly:
         bot.userId === userId &&
         storage.users.get(userId)?.role === "owner" &&
@@ -551,7 +507,7 @@ export async function executeRuntime(
           let approvalId: ApprovalId | undefined;
           let mode: HarnessApprovals = "hub";
           try {
-            if (!argsHash || card || !folders) return "deny";
+            if (!argsHash || !folders) return "deny";
             mode = approvalsNow();
             const scope = await runtimeApprovalPolicy(req, {
               ...folders,
@@ -634,11 +590,7 @@ export async function executeRuntime(
     sessionEnded = true;
     mcp.close();
     release?.();
-    if (card && rulesDir) {
-      await rm(rulesDir, { recursive: true, force: true }).catch(() => {});
-    }
     if (signal.aborted) return stopped();
-    card?.onModelCall(true);
     logger.warn("a runtime session failed to open", {
       runId,
       error: errorName(e),
@@ -745,10 +697,8 @@ export async function executeRuntime(
         const { ownFiles } = await runtimeApprovalPolicy(
           { tool: event.tool, risk: event.risk, args: event.args },
           {
-            roots: card ? [] : (folders?.roots ?? []),
-            ...(!card && folders?.workspace
-              ? { workspace: folders.workspace }
-              : {}),
+            roots: folders?.roots ?? [],
+            ...(folders?.workspace ? { workspace: folders.workspace } : {}),
             cwd: rulesDir,
             rules: rulesDir,
             dataDir: runtimeOptions.dataDir,
@@ -857,31 +807,21 @@ export async function executeRuntime(
     void session.close().then(
       () => {
         release?.();
-        if (card && rulesDir) {
-          void rm(rulesDir, { recursive: true, force: true }).catch(() => {});
-        }
       },
-      () => {
-        if (card && rulesDir) {
-          void rm(rulesDir, { recursive: true, force: true }).catch(() => {});
-        }
-      },
+      () => {},
     );
   }
 
   if (signal.aborted) return stopped();
   if (!terminal || broken) {
-    card?.onModelCall(true);
     return fail("runtime_error", `${runtimeId} ended without finishing`);
   }
   if (terminal.type === "error") {
-    card?.onModelCall(true);
     return fail(
       "runtime_error",
       `${runtimeId} failed: ${clip(cleanUntrusted(terminal.message), 500)}`,
     );
   }
-  card?.onModelCall(false);
   const answer = text.trim();
   // DF-64b: a turn that handed the conversation on needs no answer of its own; the
   // peer's run answers.
@@ -899,7 +839,6 @@ export async function executeRuntime(
     exposed: true,
   });
   const finalText = clip(heldText, MESSAGE_TEXT);
-  card?.onAnswer(heldText);
   if (delegation) {
     // The report goes to the parent run, never into the chat as a reply (INV-06).
     delegation.report = finalText;
@@ -912,7 +851,7 @@ export async function executeRuntime(
       ? { attachments: state.attachments.slice(0, MAX_ATTACHMENTS) }
       : {}),
   });
-  if (ended.status === "succeeded" && options.afterRun && !card) {
+  if (ended.status === "succeeded" && options.afterRun) {
     try {
       options.afterRun(userId, bot, ended, finalText);
     } catch (e) {

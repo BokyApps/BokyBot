@@ -22,7 +22,14 @@ import {
   wikiSearchDef,
   wikiWriteDef,
 } from "../memory/wiki/tools.ts";
-import { PROJECT_PROPOSE_TOOL } from "../projects/index.ts";
+import {
+  projectListDef,
+  projectManageDef,
+  taskCommentDef,
+  taskGetDef,
+  taskListDef,
+  taskManageDef,
+} from "../projects/index.ts";
 import { listBundled } from "../skills/install.ts";
 import { skillReadDef } from "../skills/tool.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
@@ -357,12 +364,17 @@ const HUB_TOOLS = new Set([
     wikiIngestDef,
     wikiDeleteDef,
     sendFileDef,
+    projectListDef,
+    projectManageDef,
+    taskListDef,
+    taskGetDef,
+    taskManageDef,
+    taskCommentDef,
   ].map((d) => d.spec.name),
   SUBAGENT_TOOL,
   DELEGATE_TOOL,
   ORDER_TOOL,
   HANDOFF_TOOL,
-  PROJECT_PROPOSE_TOOL,
 ]);
 
 describe("OB-51 bots know BokyBot and look in the wiki and memory first", () => {

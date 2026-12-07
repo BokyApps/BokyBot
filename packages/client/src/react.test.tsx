@@ -20,7 +20,13 @@ import {
   useHubClient,
   useMessages,
   usePendingApprovals,
+  useProject,
+  useProjects,
+  useProjectTasks,
   useRun,
+  useTask,
+  useTaskComments,
+  useTaskSubtasks,
   useTrace,
 } from "./react.ts";
 
@@ -384,6 +390,66 @@ describe("hooks", () => {
     );
     expect(view.container.querySelector("img")).toBeNull();
     expect((globalThis as { __pwned?: boolean }).__pwned).toBeUndefined();
+  });
+
+  test("project, task, subtask, and comment hooks track live events and return stable empties", async () => {
+    const hub = await startHub();
+    const client = makeClient(hub);
+    function ProjectProbe() {
+      const projects = useProjects();
+      const project = useProject(ids.project);
+      const tasks = useProjectTasks(ids.project);
+      const task = useTask(fixtures.task.id);
+      const subtasks = useTaskSubtasks(fixtures.taskRoot.id);
+      const comments = useTaskComments(fixtures.task.id);
+      return (
+        <div>
+          <span data-testid="p-count">{projects.length}</span>
+          <span data-testid="p-name">{project?.name ?? "none"}</span>
+          <span data-testid="t-titles">
+            {tasks.map((t) => t.title).join("|")}
+          </span>
+          <span data-testid="t-status">{task?.status ?? "none"}</span>
+          <span data-testid="st-count">{subtasks.length}</span>
+          <span data-testid="c-count">{comments.length}</span>
+        </div>
+      );
+    }
+    const view = rtl.render(
+      <HubProvider client={client}>
+        <ProjectProbe />
+      </HubProvider>,
+    );
+    await waitFor(() => client.state === "live");
+    expect(text(view, "p-count")).toBe("0");
+
+    hub.emit({
+      type: "project.updated",
+      data: { project: fixtures.project },
+    });
+    hub.emit({
+      type: "task.updated",
+      data: { task: fixtures.taskRoot },
+    });
+    hub.emit({
+      type: "task.updated",
+      data: { task: fixtures.task },
+    });
+    hub.emit({
+      type: "task.comment.created",
+      data: { comment: fixtures.taskComment },
+    });
+
+    await rtl.waitFor(() => {
+      expect(text(view, "p-count")).toBe("1");
+      expect(text(view, "p-name")).toBe(fixtures.project.name);
+      expect(text(view, "t-titles")).toBe(
+        `${fixtures.taskRoot.title}|${fixtures.task.title}`,
+      );
+      expect(text(view, "t-status")).toBe(fixtures.task.status);
+      expect(text(view, "st-count")).toBe("1");
+      expect(text(view, "c-count")).toBe("1");
+    });
   });
 });
 

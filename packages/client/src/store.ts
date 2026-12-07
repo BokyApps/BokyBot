@@ -27,8 +27,6 @@ import type {
   Approval,
   BotId,
   BrowserHelp,
-  Card,
-  CardNote,
   Conversation,
   ConversationId,
   DesktopDeviceView,
@@ -40,12 +38,12 @@ import type {
   HubUpdateStatus,
   Message,
   Project,
-  ProjectProposal,
-  ProjectUpdateNote,
   Run,
   RuntimeLogin,
   SecretQuarantine,
   SecretRequest,
+  Task,
+  TaskComment,
   ToolResultStatus,
   TraceStep,
   VaultItem,
@@ -53,13 +51,6 @@ import type {
 import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
 
 // ── State ───────────────────────────────────────────────────────────────────────
-
-/** One `project.updated` note the owner's stream carried, kept for the digest history (U-43). */
-export interface ProjectUpdateEntry extends ProjectUpdateNote {
-  /** Synthetic: a note carries no id, so the project and the note's own fields key it. */
-  readonly id: string;
-  readonly projectId: string;
-}
 
 /**
  * RA-25: a live screen-control grant, as the Hub announced it. In memory only: a Hub
@@ -135,19 +126,12 @@ export interface HubState {
    * box would read as running after a Hub restart.
    */
   readonly desktops: Readonly<Record<string, DesktopDeviceView>>;
-  /** Project Mode: projects the owner started, by id (P-11/U-39). */
+  /** Projects (agent-friendly todo lists), by id. */
   readonly projects: Readonly<Record<string, Project>>;
-  /**
-   * Projects the chat bot proposed (H-68), by id: the Start project card (U-36) reads
-   * them. A proposal is not a project: nothing exists until the owner taps Start.
-   */
-  readonly projectProposals: Readonly<Record<string, ProjectProposal>>;
-  /** A project's cards, by id. The board is the project's plan. */
-  readonly cards: Readonly<Record<string, Card>>;
-  /** Orchestrator and reviewer notes on cards, by id (U-39's "decisions and reasons"). */
-  readonly cardNotes: Readonly<Record<string, CardNote>>;
-  /** H-82's progress and digest notes, by synthetic id, newest first per project (U-43). */
-  readonly projectUpdates: Readonly<Record<string, ProjectUpdateEntry>>;
+  /** Project tasks and subtasks, by id. */
+  readonly tasks: Readonly<Record<string, Task>>;
+  /** Comments on project tasks, by id. */
+  readonly taskComments: Readonly<Record<string, TaskComment>>;
   /** Conversations that were deleted (a bounded, oldest-first set of ids). */
   readonly deleted: Readonly<Record<string, true>>;
   /**
@@ -174,10 +158,8 @@ export interface PersistedSnapshot {
   readonly quarantines: readonly SecretQuarantine[];
   readonly devices: readonly Device[];
   readonly projects: readonly Project[];
-  /** Optional: a cache written before the Start project card (U-36) has none. */
-  readonly projectProposals?: readonly ProjectProposal[];
-  readonly cards: readonly Card[];
-  readonly cardNotes: readonly CardNote[];
+  readonly tasks: readonly Task[];
+  readonly taskComments: readonly TaskComment[];
   readonly deleted: readonly string[];
 }
 
@@ -218,10 +200,8 @@ export const initialState: HubState = Object.freeze({
   devices: EMPTY_RECORD,
   desktops: EMPTY_RECORD,
   projects: EMPTY_RECORD,
-  projectProposals: EMPTY_RECORD,
-  cards: EMPTY_RECORD,
-  cardNotes: EMPTY_RECORD,
-  projectUpdates: EMPTY_RECORD,
+  tasks: EMPTY_RECORD,
+  taskComments: EMPTY_RECORD,
   deleted: EMPTY_RECORD,
   runtimeLogins: EMPTY_RECORD,
   botsVersion: 0,
@@ -375,24 +355,23 @@ class Draft {
           e.data.desktop.deviceId
         ] = e.data.desktop;
         break;
-      case "project.proposed":
-        // The Start project card (H-68/U-36) reads this; the board (U-39) doesn't need it.
-        this.putProjectProposal(e.data.proposal);
-        break;
       case "project.updated":
         this.putProject(e.data.project);
-        if (e.data.note !== undefined) {
-          this.putProjectUpdate(e.data.project.id, e.data.note);
-        }
         break;
-      case "card.updated":
-        this.putCard(e.data.card);
+      case "project.deleted":
+        this.removeProject(e.data.projectId);
         break;
-      case "card.note":
-        this.putCardNote(e.data.note);
+      case "task.updated":
+        this.putTask(e.data.task);
         break;
-      case "card.deleted":
-        this.removeCard(e.data.cardId);
+      case "task.deleted":
+        this.removeTask(e.data.taskId);
+        break;
+      case "task.comment.created":
+        this.putTaskComment(e.data.comment);
+        break;
+      case "task.comment.deleted":
+        this.removeTaskComment(e.data.commentId);
         break;
       case "hub.settings.changed":
         this.s.hubSettings = e.data.settings;
@@ -479,14 +458,6 @@ class Draft {
       if (help.conversationId !== id) continue;
       this.s.desktopHelps = this.#w(this.s.desktopHelps);
       delete (this.s.desktopHelps as Record<string, DesktopHelp>)[help.id];
-    }
-    // A proposal belongs to its conversation: with the conversation gone, its offer is too.
-    for (const proposal of Object.values(this.s.projectProposals)) {
-      if (proposal.conversationId !== id) continue;
-      this.s.projectProposals = this.#w(this.s.projectProposals);
-      delete (this.s.projectProposals as Record<string, ProjectProposal>)[
-        proposal.id
-      ];
     }
     this.addTombstone(id);
   }
@@ -640,47 +611,87 @@ class Draft {
     (this.s.projects as Record<string, Project>)[p.id] = p;
   }
 
-  putProjectProposal(p: ProjectProposal): void {
-    this.changed = true;
-    this.s.projectProposals = this.#w(this.s.projectProposals);
-    (this.s.projectProposals as Record<string, ProjectProposal>)[p.id] = p;
-  }
-
-  putCard(c: Card): void {
-    this.changed = true;
-    this.s.cards = this.#w(this.s.cards);
-    (this.s.cards as Record<string, Card>)[c.id] = c;
-  }
-
-  /** A deleted card goes with its notes, so no ghost card or orphan note stays on the board. */
-  removeCard(cardId: string): void {
-    this.changed = true;
-    if (own(this.s.cards, cardId)) {
-      this.s.cards = this.#w(this.s.cards);
-      delete (this.s.cards as Record<string, Card>)[cardId];
+  /** A deleted project drops all of its tasks and comments too. */
+  removeProject(projectId: string): void {
+    if (own(this.s.projects, projectId)) {
+      this.changed = true;
+      this.s.projects = this.#w(this.s.projects);
+      delete (this.s.projects as Record<string, Project>)[projectId];
     }
-    for (const note of Object.values(this.s.cardNotes)) {
-      if (note.cardId !== cardId) continue;
-      this.s.cardNotes = this.#w(this.s.cardNotes);
-      delete (this.s.cardNotes as Record<string, CardNote>)[note.id];
+    for (const task of Object.values(this.s.tasks)) {
+      if (task.projectId !== projectId) continue;
+      this.changed = true;
+      this.s.tasks = this.#w(this.s.tasks);
+      delete (this.s.tasks as Record<string, Task>)[task.id];
+    }
+    for (const comment of Object.values(this.s.taskComments)) {
+      if (comment.projectId !== projectId) continue;
+      this.changed = true;
+      this.s.taskComments = this.#w(this.s.taskComments);
+      delete (this.s.taskComments as Record<string, TaskComment>)[comment.id];
     }
   }
 
-  putProjectUpdate(projectId: string, note: ProjectUpdateNote): void {
+  putTask(t: Task): void {
     this.changed = true;
-    this.s.projectUpdates = this.#w(this.s.projectUpdates);
-    const id = `${projectId}:${note.kind}:${note.createdAt}`;
-    (this.s.projectUpdates as Record<string, ProjectUpdateEntry>)[id] = {
-      ...note,
-      id,
-      projectId,
-    };
+    this.s.tasks = this.#w(this.s.tasks);
+    (this.s.tasks as Record<string, Task>)[t.id] = t;
   }
 
-  putCardNote(n: CardNote): void {
+  /**
+   * Deleting a task cascades to its subtask subtree and comments, and strips the deleted
+   * ids from any remaining task's `blockedBy` list.
+   */
+  removeTask(taskId: string): void {
+    const toDelete = new Set<string>([taskId]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const t of Object.values(this.s.tasks)) {
+        if (
+          !toDelete.has(t.id) &&
+          t.parentTaskId !== undefined &&
+          toDelete.has(t.parentTaskId)
+        ) {
+          toDelete.add(t.id);
+          added = true;
+        }
+      }
+    }
+    for (const id of toDelete) {
+      if (!own(this.s.tasks, id)) continue;
+      this.changed = true;
+      this.s.tasks = this.#w(this.s.tasks);
+      delete (this.s.tasks as Record<string, Task>)[id];
+    }
+    for (const comment of Object.values(this.s.taskComments)) {
+      if (!toDelete.has(comment.taskId)) continue;
+      this.changed = true;
+      this.s.taskComments = this.#w(this.s.taskComments);
+      delete (this.s.taskComments as Record<string, TaskComment>)[comment.id];
+    }
+    for (const t of Object.values(this.s.tasks)) {
+      if (!t.blockedBy.some((b) => toDelete.has(b))) continue;
+      this.changed = true;
+      this.s.tasks = this.#w(this.s.tasks);
+      (this.s.tasks as Record<string, Task>)[t.id] = {
+        ...t,
+        blockedBy: t.blockedBy.filter((b) => !toDelete.has(b)),
+      };
+    }
+  }
+
+  putTaskComment(c: TaskComment): void {
     this.changed = true;
-    this.s.cardNotes = this.#w(this.s.cardNotes);
-    (this.s.cardNotes as Record<string, CardNote>)[n.id] = n;
+    this.s.taskComments = this.#w(this.s.taskComments);
+    (this.s.taskComments as Record<string, TaskComment>)[c.id] = c;
+  }
+
+  removeTaskComment(commentId: string): void {
+    if (!own(this.s.taskComments, commentId)) return;
+    this.changed = true;
+    this.s.taskComments = this.#w(this.s.taskComments);
+    delete (this.s.taskComments as Record<string, TaskComment>)[commentId];
   }
 
   finish(prev: HubState): HubState {
@@ -731,9 +742,8 @@ export function toSnapshot(state: HubState): PersistedSnapshot {
     quarantines: Object.values(state.quarantines),
     devices: Object.values(state.devices),
     projects: Object.values(state.projects),
-    projectProposals: Object.values(state.projectProposals),
-    cards: Object.values(state.cards),
-    cardNotes: Object.values(state.cardNotes),
+    tasks: Object.values(state.tasks),
+    taskComments: Object.values(state.taskComments),
     deleted: Object.keys(state.deleted),
   };
 }
@@ -752,9 +762,8 @@ export function fromSnapshot(snapshot: PersistedSnapshot): HubState {
   for (const q of snapshot.quarantines) draft.putQuarantine(q);
   for (const d of snapshot.devices) draft.putDevice(d);
   for (const p of snapshot.projects) draft.putProject(p);
-  for (const p of snapshot.projectProposals ?? []) draft.putProjectProposal(p);
-  for (const c of snapshot.cards) draft.putCard(c);
-  for (const n of snapshot.cardNotes) draft.putCardNote(n);
+  for (const t of snapshot.tasks) draft.putTask(t);
+  for (const c of snapshot.taskComments) draft.putTaskComment(c);
   draft.s.lastSeq = snapshot.lastSeq;
   return draft.finish(initialState);
 }
@@ -775,15 +784,9 @@ export const NO_SCREEN_SESSIONS: readonly ScreenSessionGrant[] = Object.freeze(
 export const NO_SECRET_REQUESTS: readonly SecretRequest[] = Object.freeze([]);
 export const NO_QUARANTINES: readonly SecretQuarantine[] = Object.freeze([]);
 export const NO_VAULT_ITEMS: readonly VaultItem[] = Object.freeze([]);
-export const NO_PROJECT_UPDATES: readonly ProjectUpdateEntry[] = Object.freeze(
-  [],
-);
 export const NO_PROJECTS: readonly Project[] = Object.freeze([]);
-export const NO_PROJECT_PROPOSALS: readonly ProjectProposal[] = Object.freeze(
-  [],
-);
-export const NO_CARDS: readonly Card[] = Object.freeze([]);
-export const NO_CARD_NOTES: readonly CardNote[] = Object.freeze([]);
+export const NO_TASKS: readonly Task[] = Object.freeze([]);
+export const NO_TASK_COMMENTS: readonly TaskComment[] = Object.freeze([]);
 
 function memoByRef<K extends object, V>(compute: (k: K) => V): (k: K) => V {
   const cache = new WeakMap<K, V>();
@@ -906,7 +909,7 @@ const projectsNewestFirst = memoByRef(
     ),
 );
 
-/** The owner's projects, newest first (`project.list`'s order). */
+/** Projects, newest first. */
 export function selectProjects(state: HubState): readonly Project[] {
   return projectsNewestFirst(state.projects);
 }
@@ -918,123 +921,76 @@ export function selectProject(
   return own(state.projects, projectId);
 }
 
-const proposalsByConversation = memoByRef(
-  (rec: HubState["projectProposals"]) => {
-    const byConversation = new Map<string, ProjectProposal[]>();
-    const oldestFirst = Object.values(rec).sort(
-      (a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1),
-    );
-    for (const p of oldestFirst) {
-      const list = byConversation.get(p.conversationId);
-      if (list) list.push(p);
-      else byConversation.set(p.conversationId, [p]);
-    }
-    return byConversation;
-  },
-);
+const compareTasks = (a: Task, b: Task): number =>
+  a.position - b.position ||
+  a.createdAt - b.createdAt ||
+  (a.id < b.id ? -1 : 1);
 
-/**
- * The projects the chat bot proposed in this conversation, oldest first (U-36: the Start
- * project card). A proposal is not a project: nothing exists until the owner taps Start.
- */
-export function selectConversationProjectProposals(
+const tasksByProject = memoByRef((rec: HubState["tasks"]) => {
+  const byProject = new Map<string, Task[]>();
+  for (const t of Object.values(rec)) {
+    const list = byProject.get(t.projectId);
+    if (list) list.push(t);
+    else byProject.set(t.projectId, [t]);
+  }
+  for (const list of byProject.values()) list.sort(compareTasks);
+  return byProject;
+});
+
+/** A project's tasks, ordered by position then creation time. */
+export function selectProjectTasks(
   state: HubState,
-  conversationId: string,
-): readonly ProjectProposal[] {
-  return (
-    proposalsByConversation(state.projectProposals).get(conversationId) ??
-    NO_PROJECT_PROPOSALS
-  );
+  projectId: string,
+): readonly Task[] {
+  return tasksByProject(state.tasks).get(projectId) ?? NO_TASKS;
 }
 
-const cardsByProject = memoByRef((rec: HubState["cards"]) => {
-  const byProject = new Map<string, Card[]>();
+export function selectTask(state: HubState, taskId: string): Task | undefined {
+  return own(state.tasks, taskId);
+}
+
+const subtasksByParent = memoByRef((rec: HubState["tasks"]) => {
+  const byParent = new Map<string, Task[]>();
+  for (const t of Object.values(rec)) {
+    if (t.parentTaskId === undefined) continue;
+    const list = byParent.get(t.parentTaskId);
+    if (list) list.push(t);
+    else byParent.set(t.parentTaskId, [t]);
+  }
+  for (const list of byParent.values()) list.sort(compareTasks);
+  return byParent;
+});
+
+/** A task's direct subtasks, ordered by position then creation time. */
+export function selectTaskSubtasks(
+  state: HubState,
+  taskId: string,
+): readonly Task[] {
+  return subtasksByParent(state.tasks).get(taskId) ?? NO_TASKS;
+}
+
+const commentsByTask = memoByRef((rec: HubState["taskComments"]) => {
+  const byTask = new Map<string, TaskComment[]>();
   for (const c of Object.values(rec)) {
-    const list = byProject.get(c.projectId);
+    const list = byTask.get(c.taskId);
     if (list) list.push(c);
-    else byProject.set(c.projectId, [c]);
+    else byTask.set(c.taskId, [c]);
   }
-  for (const list of byProject.values()) {
+  for (const list of byTask.values()) {
     list.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
   }
-  return byProject;
+  return byTask;
 });
 
-/** A project's cards, oldest first. The board is the plan (P-11). */
-export function selectProjectCards(
+/** Comments on a task, oldest first. */
+export function selectTaskComments(
   state: HubState,
-  projectId: string,
-): readonly Card[] {
-  return cardsByProject(state.cards).get(projectId) ?? NO_CARDS;
+  taskId: string,
+): readonly TaskComment[] {
+  return commentsByTask(state.taskComments).get(taskId) ?? NO_TASK_COMMENTS;
 }
 
-const notesByProject = memoByRef((rec: HubState["cardNotes"]) => {
-  const byProject = new Map<string, CardNote[]>();
-  for (const n of Object.values(rec)) {
-    const list = byProject.get(n.projectId);
-    if (list) list.push(n);
-    else byProject.set(n.projectId, [n]);
-  }
-  for (const list of byProject.values()) {
-    list.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
-  }
-  return byProject;
-});
-
-const updatesByProject = memoByRef((rec: HubState["projectUpdates"]) => {
-  const byProject = new Map<string, ProjectUpdateEntry[]>();
-  for (const u of Object.values(rec)) {
-    const list = byProject.get(u.projectId);
-    if (list) list.push(u);
-    else byProject.set(u.projectId, [u]);
-  }
-  for (const list of byProject.values()) {
-    list.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1));
-  }
-  return byProject;
-});
-
-/** A project's H-82 progress and digest notes, newest first (U-43's history). */
-export function selectProjectUpdates(
-  state: HubState,
-  projectId: string | undefined,
-): readonly ProjectUpdateEntry[] {
-  if (projectId === undefined) return NO_PROJECT_UPDATES;
-  return (
-    updatesByProject(state.projectUpdates).get(projectId) ?? NO_PROJECT_UPDATES
-  );
-}
-
-/** A project's orchestrator and reviewer notes, oldest first. */
-export function selectProjectNotes(
-  state: HubState,
-  projectId: string,
-): readonly CardNote[] {
-  return notesByProject(state.cardNotes).get(projectId) ?? NO_CARD_NOTES;
-}
-
-const notesByCard = memoByRef((rec: HubState["cardNotes"]) => {
-  const byCard = new Map<string, CardNote[]>();
-  for (const n of Object.values(rec)) {
-    const list = byCard.get(n.cardId);
-    if (list) list.push(n);
-    else byCard.set(n.cardId, [n]);
-  }
-  for (const list of byCard.values()) {
-    list.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
-  }
-  return byCard;
-});
-
-/** One card's notes (live `card.note` events and hydrated `card.notes` pages), oldest first. */
-export function selectCardNotes(
-  state: HubState,
-  cardId: string,
-): readonly CardNote[] {
-  return notesByCard(state.cardNotes).get(cardId) ?? NO_CARD_NOTES;
-}
-
-/** The trace tool a card run uses to hand a sub-task to a helper (depth 1). */
+/** The trace tool a run uses to hand a sub-task to a helper (depth 1). */
 export const SUBAGENT_TOOL = "subagent";
 
 /** One `subagent` call in a run's trace, paired with its result once it arrives. */
@@ -1449,18 +1405,18 @@ export interface HubStore {
    * values `vault.reveal` returns never reach the store.
    */
   setVaultItems(items: readonly VaultItem[]): void;
-  /**
-   * Puts cards as an RPC answered them (`card.get`'s full card, a mutation's result), so the
-   * board and detail show them before the matching `card.updated` event arrives.
-   */
-  putCards(cards: readonly Card[]): void;
-  /**
-   * Hydrates persisted notes from `card.notes`, deduplicated by note id (a live `card.note`
-   * event and a page can carry the same note). Selectors sort them by time.
-   */
-  putCardNotes(notes: readonly CardNote[]): void;
-  /** Drops cards (and their notes) `card.delete` answered for, as `card.deleted` would. */
-  removeCards(cardIds: readonly string[]): void;
+  /** Puts projects from an RPC answer (`project.list`, `project.get`, etc.), keeping newer stream versions. */
+  putProjects(projects: readonly Project[]): void;
+  /** Drops projects and their tasks/comments, as `project.deleted` would. */
+  removeProjects(projectIds: readonly string[]): void;
+  /** Puts tasks from an RPC answer (`project.get`, `task.list`, `task.get`, etc.), keeping newer stream versions. */
+  putTasks(tasks: readonly Task[]): void;
+  /** Drops tasks (and their subtask subtrees, comments, and blocker links), as `task.deleted` would. */
+  removeTasks(taskIds: readonly string[]): void;
+  /** Hydrates comments from `task.get` / `task.comment.add`, deduplicated by id. */
+  putTaskComments(comments: readonly TaskComment[]): void;
+  /** Drops comments answered for `task.comment.delete`, as `task.comment.deleted` would. */
+  removeTaskComments(commentIds: readonly string[]): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
@@ -1490,29 +1446,50 @@ export function createStore(initial: HubState = initialState): HubStore {
       for (const item of items) vaultItems[item.id] = item;
       set({ ...state, vaultItems });
     },
-    putCards(cards) {
-      if (cards.length === 0) return;
+    putProjects(projects) {
+      if (projects.length === 0) return;
       const draft = new Draft(state);
-      for (const c of cards) {
-        // An answer older than the card the stream already brought never replaces it.
-        const prev = own(state.cards, c.id);
-        if (prev && prev.updatedAt > c.updatedAt) continue;
-        draft.putCard(c);
+      for (const p of projects) {
+        const prev = own(state.projects, p.id);
+        if (prev && prev.updatedAt > p.updatedAt) continue;
+        draft.putProject(p);
       }
       set(draft.finish(state));
     },
-    putCardNotes(notes) {
-      const fresh = notes.filter((n) => own(state.cardNotes, n.id) !== n);
-      if (fresh.length === 0) return;
+    removeProjects(projectIds) {
+      if (projectIds.length === 0) return;
       const draft = new Draft(state);
-      for (const n of fresh) draft.putCardNote(n);
+      for (const id of projectIds) draft.removeProject(id);
       set(draft.finish(state));
     },
-    removeCards(cardIds) {
-      const gone = cardIds.filter((id) => own(state.cards, id) !== undefined);
-      if (gone.length === 0) return;
+    putTasks(tasks) {
+      if (tasks.length === 0) return;
       const draft = new Draft(state);
-      for (const id of gone) draft.removeCard(id);
+      for (const t of tasks) {
+        // An answer older than the task the stream already brought never replaces it.
+        const prev = own(state.tasks, t.id);
+        if (prev && prev.updatedAt > t.updatedAt) continue;
+        draft.putTask(t);
+      }
+      set(draft.finish(state));
+    },
+    removeTasks(taskIds) {
+      if (taskIds.length === 0) return;
+      const draft = new Draft(state);
+      for (const id of taskIds) draft.removeTask(id);
+      set(draft.finish(state));
+    },
+    putTaskComments(comments) {
+      const fresh = comments.filter((c) => own(state.taskComments, c.id) !== c);
+      if (fresh.length === 0) return;
+      const draft = new Draft(state);
+      for (const c of fresh) draft.putTaskComment(c);
+      set(draft.finish(state));
+    },
+    removeTaskComments(commentIds) {
+      if (commentIds.length === 0) return;
+      const draft = new Draft(state);
+      for (const id of commentIds) draft.removeTaskComment(id);
       set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),

@@ -69,13 +69,9 @@ import {
   AuditEntry,
   AuditText,
   Avatar,
-  BOT_DESCRIPTION_MAX,
-  BOT_SPECIALTIES_MAX,
   Bot,
   BotBrain,
-  BotProjectRole,
   BotSandbox,
-  BotSpecialtyTag,
   BrainAccountId,
   Conversation,
   Device,
@@ -136,14 +132,12 @@ import {
   AttachmentId,
   BotId,
   BrowserHelpId,
-  CardId,
   ConnectorId,
   ConversationId,
   DesktopBoxId,
   DesktopHelpId,
   DeviceId,
   EmailAddressId,
-  LessonId,
   MemoryWriteId,
   MessageId,
   ModelPresetId,
@@ -158,6 +152,8 @@ import {
   SecretSourceId,
   SkillCuratorProposalId,
   SkillProposalId,
+  TaskCommentId,
+  TaskId,
   ToolCallId,
   UserId,
   WikiWriteId,
@@ -171,26 +167,18 @@ import {
 import { ModelFilter } from "./model-filter.ts";
 import { DeviceCertificate, KeyCheckCode, UserCode } from "./pairing.ts";
 import {
-  ArtifactRoots,
-  CARD_ANSWER_MAX,
-  CARD_NOTES_PAGE_MAX,
-  Card,
-  CardFields,
-  CardNote,
-  DevTeam,
-  DevTier,
-  LESSON_TEXT_MAX,
-  Lesson,
-  PROJECT_CARDS_MAX,
+  PROJECT_DESCRIPTION_MAX,
+  PROJECT_TASKS_MAX,
   Project,
-  ProjectBoardExport,
-  ProjectBotTeam,
-  ProjectGoal,
-  ProjectLimits,
-  ProjectMode,
-  ProjectTeam,
-  ProjectUpdateSettings,
-  ProjectWorkspace,
+  ProjectStatus,
+  projectProse,
+  TASK_BLOCKERS_MAX,
+  TASK_COMMENTS_MAX,
+  TASK_DESCRIPTION_MAX,
+  Task,
+  TaskComment,
+  TaskPriority,
+  TaskStatus,
 } from "./projects.ts";
 import { ModelReasoning, ReasoningEffort } from "./reasoning.ts";
 import { Recipe, RecipeView } from "./recipe.ts";
@@ -1173,16 +1161,6 @@ export const BotFields = z.object({
    * uploads, and never a remote URL.
    */
   avatar: Avatar.optional(),
-  /** Owner-managed short summary of what this bot is best at (null clears on update). */
-  description: modelTextLine(BOT_DESCRIPTION_MAX).nullable().optional(),
-  /** Owner-managed specialty slugs for Kanban matching (null clears on update). */
-  specialties: z
-    .array(BotSpecialtyTag)
-    .max(BOT_SPECIALTIES_MAX)
-    .nullable()
-    .optional(),
-  /** Owner-managed project role hint (`lead | planner | worker | reviewer`, null clears). */
-  projectRole: BotProjectRole.nullable().optional(),
   instructions: z.string().max(LIMITS.instructions).optional(),
   /**
    * OB-41: the bot's voice and tone, appended after its instructions. It changes how the
@@ -3123,222 +3101,117 @@ export const ClientToHub = {
     z.object({ endpoint: PushSubscribeParams.shape.endpoint }),
     z.object({ removed: z.boolean() }),
   ),
-  // Project Mode (P-11). Client role only (INV-03), never a bot tool (INV-08), and the Hub
-  // owner's alone in V1: a member gets Forbidden before any lookup (H-60, H-69).
-  /**
-   * Starts a project from the Start project card (H-68), or from the Project Mode screen.
-   * Starts planning; card runs start only after `project.approvePlan`. The team comes
-   * from `devTeam.get`, the limits are H-76's defaults until `project.setLimits`.
-   * Errors: InvalidParams with the reason when there is no dev team yet, or no sandbox to
-   * run on (H-72: the Hub's host without one, or a device that isn't the owner's own).
-   */
-  "project.create": request(
-    z.object({
-      goal: ProjectGoal,
-      workspace: ProjectWorkspace.optional(),
-      mode: ProjectMode.optional(),
-      botTeam: ProjectBotTeam.optional(),
-    }),
-    z.object({ project: Project }),
-  ),
-  /** The owner's projects, newest first. */
+  // Projects: agent-friendly todo lists with subtasks, prerequisite blockers,
+  // bot assignments, and comments. Owner-only (INV-03/H-60); a member gets
+  // Forbidden before any lookup.
+  /** Lists the owner's projects, newest updated first. */
   "project.list": request(
-    z.object({}),
+    z.object({ status: ProjectStatus.optional() }),
     z.object({ projects: z.array(Project).max(LIMITS.list) }),
   ),
-  /** One project and its board (lean cards without full output/diff to stay under frameBytes). NotFound for an unknown id. */
+  /** Reads one project and its tasks. NotFound for an unknown or other user's project. */
   "project.get": request(
     z.object({ projectId: ProjectId }),
     z.object({
       project: Project,
-      cards: z.array(Card).max(PROJECT_CARDS_MAX),
+      tasks: z.array(Task).max(PROJECT_TASKS_MAX),
     }),
   ),
-  /**
-   * The owner approves the plan (H-74): its cards leave the waiting state. Only this call
-   * does it; nothing in a card, a README or a model's answer can. Conflict when the
-   * project isn't `awaiting_approval` (or has no held cards).
-   */
-  "project.approvePlan": request(
-    z.object({ projectId: ProjectId }),
+  /** Creates a project owned by the caller. */
+  "project.create": request(
+    z.object({
+      name: Project.shape.name,
+      description: Project.shape.description,
+    }),
     z.object({ project: Project }),
   ),
-  /** No new card run starts; running ones finish (H-76). */
-  "project.pause": request(
-    z.object({ projectId: ProjectId }),
-    z.object({ project: Project }),
-  ),
-  "project.resume": request(
-    z.object({ projectId: ProjectId }),
-    z.object({ project: Project }),
-  ),
-  /** Cancels every run in the project at once; nothing starts after it (H-76). */
-  "project.stop": request(
-    z.object({ projectId: ProjectId }),
-    z.object({ project: Project }),
-  ),
-  /**
-   * The only way the code leaves (H-72): the Hub writes a `git bundle` of `main` at the
-   * recorded SHA, and nothing else, to `export/` in the project's folder; `git clone` of it
-   * is a clean copy. `path` is that file's path relative to the project's folder (H-72), and
-   * it names `sha`, the recorded `main` the bundle holds, so the UI shows the file the SHA
-   * describes and nothing else. V1 has no download endpoint: U-41 shows `path`, relative to
-   * the project's folder, and the owner copies the bundle out. Card folders are untrusted
-   * and must not be copied or opened.
-   */
-  "project.export": request(
-    z.object({ projectId: ProjectId }),
-    z
-      .object({
-        path: z.string().regex(/^export\/main-[0-9a-f]{40}\.bundle$/),
-        sha: z.string().regex(/^[0-9a-f]{40}$/),
-      })
-      .refine(
-        (r) => r.path === `export/main-${r.sha}.bundle`,
-        "path names the exported sha",
-      ),
-  ),
-  /** Exports accepted deliverables from a workspace-free Bot Board project (owner-only). */
-  "project.exportBoard": request(
-    z.object({ projectId: ProjectId }),
-    z.object({ export: ProjectBoardExport }),
-  ),
-  /** The owner adds a card; deps must be cards of the same project (H-60 refuses a cycle). */
-  "project.addCard": request(
-    CardFields.extend({ projectId: ProjectId }),
-    z.object({ card: Card }),
-  ),
-  /** Replaces the project's limits; leaving out `tokenCap` removes the cap. */
-  "project.setLimits": request(
-    z.object({ projectId: ProjectId, limits: ProjectLimits }),
-    z.object({ project: Project }),
-  ),
-  /** H-82: replaces this project's update interval and local digest schedule. */
-  "project.setUpdates": request(
-    z.object({ projectId: ProjectId, updates: ProjectUpdateSettings }),
-    z.object({ project: Project }),
-  ),
-  /**
-   * Declares where the project's artifacts live (H-89): the worktrees its card runs
-   * use, the caches they fill and the build outputs they leave. The janitor cleans these
-   * roots and nothing else, and never touches a live card's workspace. Owner-only;
-   * InvalidParams names the rule when a path isn't one the janitor may clean.
-   */
-  "project.setArtifactRoots": request(
-    z.object({ projectId: ProjectId, roots: ArtifactRoots }),
-    z.object({ roots: ArtifactRoots }),
-  ),
-  /**
-   * Overrides one project's team (P-12, for U-42); the owner's own team (`devTeam.set`)
-   * and every other project keep theirs. Checked like `devTeam.set`: InvalidParams names
-   * the rule, never the model. NotFound for an unknown or another user's project,
-   * Conflict for a `stopped` or `complete` one.
-   */
-  "project.setTeam": request(
-    z.object({ projectId: ProjectId, team: ProjectTeam }),
-    z.object({ project: Project }),
-  ),
-  /** Sets the collaborative Bot Team (Lead Bot, Planning Bot, Worker Bots) on one project. */
-  "project.setBotTeam": request(
-    z.object({ projectId: ProjectId, botTeam: ProjectBotTeam }),
-    z.object({ project: Project }),
-  ),
-  /** Runs the Planning Bot to stage additional/revised held cards without clobbering started work. */
-  "project.replan": request(
+  /** Updates a project's name, description, or status (`null` clears description). */
+  "project.update": request(
     z.object({
       projectId: ProjectId,
-      instruction: modelTextLine(CARD_ANSWER_MAX).optional(),
+      name: Project.shape.name.optional(),
+      description: projectProse(PROJECT_DESCRIPTION_MAX).nullable().optional(),
+      status: ProjectStatus.optional(),
     }),
     z.object({ project: Project }),
   ),
-  /**
-   * Owner-initiated Project Lead Bot turn: returns a `runId` immediately so the client
-   * streams progress over ordinary run/trace events without hitting the RPC timeout.
-   */
-  "project.leadAct": request(
+  /** Deletes a project and cascades all of its tasks and comments. */
+  "project.delete": request(
+    z.object({ projectId: ProjectId }),
+    z.object({ ok: z.literal(true), projectId: ProjectId }),
+  ),
+  /** Lists tasks in a project with optional status, assignee, or parent filters. */
+  "task.list": request(
     z.object({
       projectId: ProjectId,
-      instruction: modelTextLine(CARD_ANSWER_MAX),
+      status: TaskStatus.optional(),
+      assigneeBotId: BotId.optional(),
+      parentTaskId: TaskId.nullable().optional(),
     }),
-    z.object({ runId: RunId }),
+    z.object({ tasks: z.array(Task).max(PROJECT_TASKS_MAX) }),
   ),
-  /** Reads one card in full, including full `output` and `diff` omitted from `project.get`. */
-  "card.get": request(z.object({ cardId: CardId }), z.object({ card: Card })),
-  /** Paginated persisted card notes for a project (or one card), newest first. */
-  "card.notes": request(
+  /** Reads one task along with its comments, prerequisite blockers, and direct subtasks. */
+  "task.get": request(
+    z.object({ taskId: TaskId }),
+    z.object({
+      task: Task,
+      comments: z.array(TaskComment).max(TASK_COMMENTS_MAX),
+      blockers: z.array(Task).max(TASK_BLOCKERS_MAX),
+      subtasks: z.array(Task).max(PROJECT_TASKS_MAX),
+    }),
+  ),
+  /** Creates a task (optionally as a subtask, assigned to a bot, or blocked by prerequisite tasks). */
+  "task.create": request(
     z.object({
       projectId: ProjectId,
-      cardId: CardId.optional(),
-      limit: z.number().int().min(1).max(CARD_NOTES_PAGE_MAX).optional(),
+      parentTaskId: TaskId.optional(),
+      title: Task.shape.title,
+      description: Task.shape.description,
+      status: TaskStatus.optional(),
+      priority: TaskPriority.optional(),
+      assigneeBotId: BotId.optional(),
+      blockedBy: z.array(TaskId).max(TASK_BLOCKERS_MAX).optional(),
+      position: Task.shape.position.optional(),
     }),
-    z.object({ notes: z.array(CardNote).max(CARD_NOTES_PAGE_MAX) }),
+    z.object({ task: Task }),
   ),
-  /** The only way a card's tier moves other than H-71's escalation. */
-  "card.setTier": request(
-    z.object({ cardId: CardId, tier: DevTier }),
-    z.object({ card: Card }),
-  ),
-  /**
-   * Assigns or pins a Worker Bot to a card (`botId: null` clears pin and re-runs auto-matching).
-   * Refused while the card has a live run or is complete.
-   */
-  "card.assignBot": request(
+  /** Updates a task's fields, parent (null clears), assignee (null unassigns), blockers, or order. */
+  "task.update": request(
     z.object({
-      cardId: CardId,
-      botId: BotId.nullable(),
-      pin: z.boolean().optional(),
-      reason: modelTextLine(CARD_ANSWER_MAX).optional(),
+      taskId: TaskId,
+      parentTaskId: TaskId.nullable().optional(),
+      title: Task.shape.title.optional(),
+      description: projectProse(TASK_DESCRIPTION_MAX).nullable().optional(),
+      status: TaskStatus.optional(),
+      priority: TaskPriority.optional(),
+      assigneeBotId: BotId.nullable().optional(),
+      blockedBy: z.array(TaskId).max(TASK_BLOCKERS_MAX).optional(),
+      position: Task.shape.position.optional(),
     }),
-    z.object({ card: Card }),
+    z.object({ task: Task }),
   ),
-  /**
-   * Owner park/unpark move (`blocked` <-> `ready`). Never skips execution, review or merge;
-   * sets/clears `parked` so tick/freeDependents respect an explicit owner hold.
-   */
-  "card.move": request(
+  /** Deletes a task and cascades any subtasks, comments, and inbound blocker links. */
+  "task.delete": request(
+    z.object({ taskId: TaskId }),
+    z.object({ ok: z.literal(true), projectId: ProjectId, taskId: TaskId }),
+  ),
+  /** Appends a comment authored by the owner to a task. */
+  "task.comment.add": request(
     z.object({
-      cardId: CardId,
-      column: z.enum(["blocked", "ready"]),
+      taskId: TaskId,
+      body: TaskComment.shape.body,
     }),
-    z.object({ card: Card }),
+    z.object({ comment: TaskComment }),
   ),
-  /**
-   * Explicit owner acceptance of a `for_review` card (board completion bound to `outputDigest`,
-   * or git merge of the reviewed commit). Refused if not `for_review` or a run is active.
-   */
-  "card.accept": request(
+  /** Deletes a comment from a task. */
+  "task.comment.delete": request(
+    z.object({ commentId: TaskCommentId }),
     z.object({
-      cardId: CardId,
-      notes: modelTextLine(CARD_ANSWER_MAX).optional(),
+      ok: z.literal(true),
+      projectId: ProjectId,
+      taskId: TaskId,
+      commentId: TaskCommentId,
     }),
-    z.object({ card: Card }),
-  ),
-  /** Edits a `blocked`, `ready`, or `held` card (validates full prospective dependency graph). */
-  "card.update": request(
-    z.object({
-      cardId: CardId,
-      title: CardFields.shape.title.optional(),
-      description: CardFields.shape.description.optional(),
-      doneWhen: CardFields.shape.doneWhen.optional(),
-      tags: CardFields.shape.tags.optional(),
-      deps: CardFields.shape.deps.optional(),
-    }),
-    z.object({ card: Card }),
-  ),
-  /** Deletes a never-started card (`attempts === 0`, no active run, no inbound dependents). */
-  "card.delete": request(
-    z.object({ cardId: CardId }),
-    z.object({ ok: z.literal(true), projectId: ProjectId, cardId: CardId }),
-  ),
-  /**
-   * Answers a "needs you" decision (H-77) with a short, non-secret text, which reaches the
-   * run fenced as the owner's words. A key or password goes through `secret.submit`, a
-   * tool-call approval through `approval.respond`: this text never approves a call.
-   * Conflict when the card isn't waiting for a decision.
-   */
-  "card.answer": request(
-    z.object({ cardId: CardId, answer: modelTextLine(CARD_ANSWER_MAX) }),
-    z.object({ card: Card }),
   ),
   /**
    * H-85: the Hub's own liveness. `lastBeatAt` moves every minute while the Hub runs;
@@ -3399,44 +3272,6 @@ export const ClientToHub = {
   "hub.update.dismiss": request(
     z.object({ version: modelTextLine(128).optional() }),
     HubUpdateStatus,
-  ),
-  /** The owner's dev team (H-69), null until one is saved. */
-  "devTeam.get": request(z.object({}), z.object({ team: DevTeam.nullable() })),
-  /**
-   * InvalidParams names the rule: workers with fewer than two distinct models, or a
-   * provider or model the owner can't use (H-16). Running projects keep their team.
-   */
-  "devTeam.set": request(
-    z.object({ team: DevTeam }),
-    z.object({ team: DevTeam }),
-  ),
-  /**
-   * H-90: the owner's incident lessons, newest first. `projectId` narrows it to one
-   * project; without one every lesson is listed (the digest's view).
-   */
-  "lesson.list": request(
-    z.object({ projectId: ProjectId.optional() }),
-    z.object({ lessons: z.array(Lesson).max(LIMITS.list) }),
-  ),
-  /**
-   * H-90: records a lesson. The guard may be left out while the lesson is open; the
-   * close refuses one with neither a rule nor a card.
-   */
-  "lesson.add": request(
-    z.object({
-      projectId: ProjectId.optional(),
-      whatHappened: modelTextLine(LESSON_TEXT_MAX),
-      rootCause: modelTextLine(LESSON_TEXT_MAX),
-      structuralFix: modelTextLine(LESSON_TEXT_MAX),
-      guardRule: modelTextLine(LESSON_TEXT_MAX).optional(),
-      guardCardId: CardId.optional(),
-    }),
-    z.object({ lesson: Lesson }),
-  ),
-  /** H-90: closes a lesson. Conflict when it has no linked rule or card. */
-  "lesson.close": request(
-    z.object({ lessonId: LessonId }),
-    z.object({ lesson: Lesson }),
   ),
   ping: Ping,
 } as const;

@@ -7,8 +7,6 @@ import type {
   Attachment,
   Bot,
   BrowserHelp,
-  Card,
-  CardNote,
   Conversation,
   DesktopBoxView,
   DesktopDeviceView,
@@ -16,20 +14,20 @@ import type {
   Device,
   DeviceId,
   DeviceInfo,
-  DevTeam,
   Event,
   HubSettings,
   McpConnectorView,
   Message,
   ModelPreset,
   Project,
-  ProjectProposal,
   Provider,
   RecipeView,
   Routine,
   Run,
   SecretQuarantine,
   SecretRequest,
+  Task,
+  TaskComment,
   TraceStep,
   User,
   VaultItem,
@@ -39,8 +37,6 @@ import {
   AttachmentId,
   BotId,
   BrowserHelpId,
-  CardId,
-  CardNoteId,
   ConnectorId,
   ConversationId,
   DesktopBoxId,
@@ -49,7 +45,6 @@ import {
   MessageId,
   ModelPresetId,
   ProjectId,
-  ProjectProposalId,
   ProviderId,
   QuarantineId,
   quarantinePlaceholder,
@@ -57,6 +52,8 @@ import {
   RoutineId,
   RunId,
   SecretRequestId,
+  TaskCommentId,
+  TaskId,
   ToolCallId,
   TraceStepId,
   UserId,
@@ -94,10 +91,9 @@ export const ids = {
   connector: ConnectorId.parse("con_bokydo0001"),
   shot: AttachmentId.parse("att_shot00001"),
   project: ProjectId.parse("prj_todoist1"),
-  proposal: ProjectProposalId.parse("ppr_todoist1"),
-  card1: CardId.parse("crd_card0001"),
-  card2: CardId.parse("crd_card0002"),
-  cardNote: CardNoteId.parse("cnt_note0001"),
+  task1: TaskId.parse("tsk_task0001"),
+  task2: TaskId.parse("tsk_task0002"),
+  taskComment: TaskCommentId.parse("tcm_comm0001"),
   recipe: RecipeId.parse("rcp_recipe0001"),
   desktopBox: DesktopBoxId.parse("dsb_desk0000001"),
   desktopHelp: DesktopHelpId.parse("dhf_help0001"),
@@ -508,80 +504,58 @@ export const quarantine: SecretQuarantine = {
 
 const { finishedAt: _, ...runningRun } = run;
 
-/** Project Mode (P-11): two models across the worker tiers, a cheap orchestrator. */
-export const devTeam: DevTeam = {
-  tiers: {
-    high: { providerId: ids.provider, model: "claude-opus" },
-    medium: { providerId: ids.provider, model: "glm-5.3" },
-    low: { providerId: ids.provider, model: "deepseek-chat" },
-  },
-  orchestrator: { providerId: ids.provider, model: "jev" },
-};
-
-export const proposal: ProjectProposal = {
-  id: ids.proposal,
-  userId: ids.owner,
-  conversationId: ids.conversation,
-  runId: ids.run,
-  goal: "A Todoist clone: lists, tasks with due dates, and a today view",
-  createdAt: T0 + 60_000,
-};
-
 export const project: Project = {
   id: ids.project,
   userId: ids.owner,
-  goal: proposal.goal,
-  status: "running",
-  team: devTeam,
-  limits: { concurrency: 2, maxTurns: 2000, maxAttempts: 60 },
-  workspace: {},
-  // H-91: the running card is medium-tier, and two finished runs spread over low and
-  // high; a tier with no run reads zero.
-  orchestratorTurns: 2,
-  turnsByTier: { trivial: 0, low: 2, medium: 6, high: 1 },
+  name: "Todoist clone",
+  description: "Lists, tasks with due dates, and a today view",
+  status: "active",
+  createdBy: { kind: "user" },
   createdAt: T0 + 61_000,
   updatedAt: T0 + 70_000,
 };
 
-export const card: Card = {
-  id: ids.card2,
+export const taskRoot: Task = {
+  id: ids.task1,
   projectId: ids.project,
   userId: ids.owner,
+  title: "Auth middleware",
+  status: "done",
+  priority: "high",
+  assigneeBotId: ids.boss,
+  assignedBy: { kind: "user" },
+  blockedBy: [],
+  position: 0,
+  createdBy: { kind: "user" },
+  createdAt: T0 + 62_000,
+  updatedAt: T0 + 64_000,
+};
+
+export const task: Task = {
+  id: ids.task2,
+  projectId: ids.project,
+  userId: ids.owner,
+  parentTaskId: ids.task1,
   title: "Task list API",
   description: "CRUD for tasks behind the existing auth middleware.",
-  doneWhen: "tests create, list, complete and delete a task",
-  deps: [ids.card1],
-  tier: "medium",
-  tags: ["api"],
-  column: "in_progress",
-  assignee: devTeam.tiers.medium,
-  runId: ids.run,
-  attempts: 1,
-  // H-72/H-75: the card's work as a diff, so a client shows it (U-40). The Hub leaves it
-  // out until a run's work is reviewed; the fixture carries one so the fake hub's board
-  // shows a real diff.
-  diff: [
-    "--- a/src/tasks.ts",
-    "+++ b/src/tasks.ts",
-    "@@ -1,3 +1,4 @@",
-    " export function listTasks() {",
-    "-  return [];",
-    "+  return db.tasks.all();",
-    " }",
-  ].join("\n"),
+  status: "in_progress",
+  priority: "medium",
+  assigneeBotId: ids.boss,
+  assignedBy: { kind: "bot", botId: ids.boss },
+  blockedBy: [ids.task1],
+  position: 0,
+  createdBy: { kind: "bot", botId: ids.boss },
   createdAt: T0 + 65_000,
   updatedAt: T0 + 70_000,
 };
 
-export const cardNote: CardNote = {
-  id: ids.cardNote,
+export const taskComment: TaskComment = {
+  id: ids.taskComment,
   projectId: ids.project,
-  cardId: ids.card2,
+  taskId: ids.task2,
   userId: ids.owner,
-  author: "orchestrator",
-  model: devTeam.orchestrator,
-  text: "Routed to the medium tier",
-  reason: "a small CRUD change with tests, no security surface",
+  author: { kind: "bot", botId: ids.boss },
+  body: "Started working on the CRUD endpoints and tests.",
   createdAt: T0 + 70_000,
 };
 
@@ -781,20 +755,34 @@ export const events: Event[] = [
       quarantine: { ...quarantine, status: "kept", resolvedAt: T0 + 70_000 },
     },
   },
+  { seq: 23, ts: T0 + 80_000, type: "project.updated", data: { project } },
+  { seq: 24, ts: T0 + 85_000, type: "task.updated", data: { task } },
   {
-    seq: 23,
-    ts: T0 + 80_000,
-    type: "project.proposed",
-    data: { proposal },
+    seq: 25,
+    ts: T0 + 90_000,
+    type: "task.comment.created",
+    data: { comment: taskComment },
   },
-  { seq: 24, ts: T0 + 90_000, type: "project.updated", data: { project } },
-  { seq: 25, ts: T0 + 90_000, type: "card.updated", data: { card } },
-  { seq: 26, ts: T0 + 90_000, type: "card.note", data: { note: cardNote } },
+  {
+    seq: 26,
+    ts: T0 + 92_000,
+    type: "task.comment.deleted",
+    data: {
+      projectId: ids.project,
+      taskId: ids.task2,
+      commentId: ids.taskComment,
+      userId: ids.owner,
+    },
+  },
   {
     seq: 27,
     ts: T0 + 95_000,
-    type: "janitor.alert",
-    data: { alert: { kind: "disk", usedPercent: 91, at: T0 + 95_000 } },
+    type: "task.deleted",
+    data: {
+      projectId: ids.project,
+      taskId: ids.task2,
+      userId: ids.owner,
+    },
   },
   {
     seq: 28,
@@ -896,10 +884,9 @@ export const events: Event[] = [
   {
     seq: 40,
     ts: T0 + 108_000,
-    type: "card.deleted",
+    type: "project.deleted",
     data: {
       projectId: ids.project,
-      cardId: ids.card2,
       userId: ids.owner,
     },
   },

@@ -165,9 +165,9 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     expect(getRunStarts()).toBe(2);
   });
 
-  test("enforces maxActivePerUser for chat runs while ignoring card runs", async () => {
+  test("enforces maxActivePerUser for chat runs", async () => {
     let releaseFirst!: () => void;
-    const { storage, alice, active, coordinator, finish } = setup({
+    const { storage, alice, coordinator, finish } = setup({
       maxActivePerUser: 1,
       executeChatRun: async (userId, _bot, run) => {
         await new Promise<void>((r) => {
@@ -175,16 +175,6 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
         });
         return finish(userId, run.id, "succeeded");
       },
-    });
-
-    // Put a card run in `active` — must NOT count against the chat run cap
-    active.set(newId("run"), {
-      userId: alice.user.id,
-      botId: alice.bot.id,
-      conversationId: newId("conversation"),
-      controller: new AbortController(),
-      card: true,
-      done: Promise.resolve(alice.run),
     });
 
     const first = await coordinator.send(alice.user.id, {
@@ -244,7 +234,6 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
               fromRoutine: false,
               delegated: false,
               fromHandoff: false,
-              cardRun: false,
             },
           });
           await coordinator.takeSteering({

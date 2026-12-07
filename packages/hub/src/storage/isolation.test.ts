@@ -34,24 +34,37 @@ function world(attackerRole: User["role"], victimRole: User["role"]) {
   };
 }
 
-/** One of each Project Mode event (P-11), every entity in it the tenant's own. */
+/** One of each Project event, every entity in it the tenant's own. */
 function projectEvents(t: Tenant): [string, unknown][] {
   const userId = t.user.id;
   return [
+    ["project.updated", { project: { ...fixtures.project, userId } }],
+    ["task.updated", { task: { ...fixtures.task, userId } }],
+    ["task.comment.created", { comment: { ...fixtures.taskComment, userId } }],
     [
-      "project.proposed",
+      "task.comment.deleted",
       {
-        proposal: {
-          ...fixtures.proposal,
-          userId,
-          conversationId: t.conversation.id,
-          runId: t.run.id,
-        },
+        projectId: fixtures.ids.project,
+        taskId: fixtures.ids.task2,
+        commentId: fixtures.ids.taskComment,
+        userId,
       },
     ],
-    ["project.updated", { project: { ...fixtures.project, userId } }],
-    ["card.updated", { card: { ...fixtures.card, userId } }],
-    ["card.note", { note: { ...fixtures.cardNote, userId } }],
+    [
+      "task.deleted",
+      {
+        projectId: fixtures.ids.project,
+        taskId: fixtures.ids.task2,
+        userId,
+      },
+    ],
+    [
+      "project.deleted",
+      {
+        projectId: fixtures.ids.project,
+        userId,
+      },
+    ],
   ];
 }
 
@@ -503,20 +516,7 @@ for (const [attacker, victim] of [
         expect(() => feed(data, type)).toThrow(/another user/);
       }
       // The entity's user is the caller, but the conversation it carries is the
-      // victim's: the conversation half of the check refuses it too (INV-05), for an
-      // existing event type as much as for a Project Mode one.
-      expect(() =>
-        feed(
-          {
-            proposal: {
-              ...fixtures.proposal,
-              userId: xid,
-              conversationId: v.conversation.id,
-            },
-          },
-          "project.proposed",
-        ),
-      ).toThrow(/another user's conversation/);
+      // victim's: the conversation half of the check refuses it too (INV-05).
       expect(() =>
         feed(
           { run: { ...x.run, conversationId: v.conversation.id } },
@@ -534,10 +534,11 @@ for (const [attacker, victim] of [
       });
       expect(s.events.headSeq(vid)).toBe(1);
 
-      // The attacker's own Project Mode events still go in: the owner check reads the
+      // The attacker's own Project events still go in: the owner check reads the
       // entity's user, not some other id that would refuse everyone (INV-05).
-      for (const [type, data] of projectEvents(x)) feed(data, type);
-      expect(s.events.headSeq(xid)).toBe(6);
+      const added = projectEvents(x);
+      for (const [type, data] of added) feed(data, type);
+      expect(s.events.headSeq(xid)).toBe(2 + added.length);
       expect(s.events.headSeq(vid)).toBe(1);
       unchanged();
     });

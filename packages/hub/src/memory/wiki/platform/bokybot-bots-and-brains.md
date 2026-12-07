@@ -85,7 +85,7 @@ the bot's sandbox.
 
 What a bot should say if asked: "Antigravity is Google's Gemini through your own Antigravity
 subscription. The Hub has one Antigravity account, yours, and runs your own unshared bots
-through the official agy client for chats, routines, delegations, and Project Mode — never
+through the official agy client for chats, routines, and delegations — never
 shared, never served as an OpenAI-compatible proxy, never in the account pool, and never as
 approvals or a backup. It shows no usage bars, because the Hub never asks Google for them."
 

@@ -27,7 +27,9 @@ const OWN_TABLES = [
   "vault_entries",
   "vault_items",
   "projects",
-  "cards",
+  "tasks",
+  "task_blockers",
+  "task_comments",
 ];
 
 interface Col {
@@ -180,7 +182,9 @@ describe("child rows are tied to their parent's user by composite foreign keys (
     ["runs", ["conversation_id", "user_id"], "conversations"],
     ["trace_steps", ["run_id", "conversation_id", "user_id"], "runs"],
     ["approvals", ["run_id", "conversation_id", "user_id"], "runs"],
-    ["cards", ["project_id", "user_id"], "projects"],
+    ["tasks", ["project_id", "user_id"], "projects"],
+    ["task_blockers", ["project_id", "user_id"], "projects"],
+    ["task_comments", ["task_id", "project_id", "user_id"], "tasks"],
   ];
   for (const [table, from, parent] of composite) {
     test(`${table} -> ${parent}`, () => {
@@ -746,7 +750,11 @@ describe("SQL is never built from strings", () => {
    * Every module that owns SQL, not just this directory: the rule is about the code, and a new
    * data module elsewhere would otherwise be outside it by accident. `memory/` is the first.
    */
-  const dirs = [import.meta.dir, join(import.meta.dir, "..", "memory")];
+  const dirs = [
+    import.meta.dir,
+    join(import.meta.dir, "..", "memory"),
+    join(import.meta.dir, "..", "projects"),
+  ];
   const files = dirs.flatMap((dir) =>
     readdirSync(dir)
       .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))

@@ -6,7 +6,6 @@
 import type {
   Attachment,
   Bot,
-  CardId,
   ConversationId,
   ErrorInfo,
   RunId,
@@ -31,11 +30,6 @@ export interface HubToolContext {
   runId?: RunId;
   /** This call's id, as the trace records it (H-61's card sits beside it). */
   callId?: ToolCallId;
-  /**
-   * The card a card run is working (H-77, set by H-67): the `needs_you` tool asks against
-   * it. Absent for a chat or routine run.
-   */
-  cardId?: CardId;
   /** The conversation the run is in, for state that outlives one message (DA-06's `todo`). */
   conversationId?: ConversationId;
   /** A run nobody is watching (a routine's, H-30): it can't change what runs unattended. */
@@ -107,8 +101,8 @@ export interface HubTool {
   summarize?(args: Record<string, unknown>, userId: UserId): string;
   /**
    * Whether a run of `userId`'s is offered this tool at all, even on a bot that enables it.
-   * Absent: everyone's. A run that isn't offered it gets "unknown tool" for a call (H-68:
-   * `project_propose` is the Hub owner's alone in V1).
+   * Absent: everyone's. A run that isn't offered it gets "unknown tool" for a call (e.g.
+   * project/task tools are restricted to the Hub owner).
    */
   offeredTo?: (userId: UserId, bot?: Bot) => boolean;
   /**
@@ -118,6 +112,12 @@ export interface HubTool {
    * its credentials held, and the tool itself still refuses anyone else's bot.
    */
   ownWiki?: true;
+  /**
+   * Agent project/task tracking writes only affect the owner's own project todo list
+   * (offered only to the owner's own bots), so bots can create, assign, and comment on
+   * tasks autonomously without approval cards, while still audited and credential-quarantined.
+   */
+  ownProjects?: true;
   /**
    * OB-68 (Sarel 2026-11-13): the tool is part of the owner's own BokyBot configuration.
    * Its taint still fences the output and still stops every other write (INV-10); this only

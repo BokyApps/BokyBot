@@ -89,8 +89,7 @@ page, and the browser reloads, so nothing from the signed-in session is left on 
 
 ## Advanced
 
-Owner only. Feature switches, skills a bot has drafted (approve, review or reject), and
-Project Mode's controls.
+Owner only. Feature switches and skills a bot has drafted (approve, review or reject).
 
 ## Settings from chat
 

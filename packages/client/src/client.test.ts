@@ -1111,129 +1111,116 @@ describe("the routine calls the routines screen makes (U-22)", () => {
   });
 });
 
-describe("the project team override U-42 saves with (P-12)", () => {
-  test("projectSetTeam reaches the Hub as project.setTeam and answers with the updated project; an unknown project or a one-model team is refused", async () => {
+describe("Projects, tasks, and comments RPCs", () => {
+  test("projectList, projectGet, projectCreate, projectUpdate, projectDelete sync through the Hub and store", async () => {
     const hub = await startHub();
     const client = makeClient(hub);
     await client.connect();
     await live(client);
 
-    const ref = (model: string) => ({ providerId: ids.provider, model });
-    const team = {
-      tiers: {
-        high: ref("glm-5.3"),
-        medium: ref("claude-opus"),
-        low: ref("jev"),
-      },
-      orchestrator: ref("deepseek-chat"),
-    };
-    const { project } = await client.projectSetTeam({
-      projectId: ids.project,
-      team,
+    const listed = await client.projectList();
+    expect(listed.projects.map((p) => p.id)).toEqual([ids.project]);
+    expect(client.store.getState().projects[ids.project]?.name).toBe(
+      fixtures.project.name,
+    );
+
+    const created = await client.projectCreate({
+      name: "Second project",
+      description: "Details",
     });
-    expect(project).toMatchObject({ id: ids.project, team });
-
-    const refused = async (params: { projectId: string; team: typeof team }) =>
-      (
-        (await client
-          .projectSetTeam(params as Parameters<typeof client.projectSetTeam>[0])
-          .catch((e) => e)) as RpcError
-      ).code;
-    expect(await refused({ projectId: "prj_unknown01", team })).toBe(
-      ErrorCode.NotFound,
-    );
-    const oneModel = {
-      ...team,
-      tiers: { high: ref("jev"), medium: ref("jev"), low: ref("jev") },
-    };
-    expect(await refused({ projectId: ids.project, team: oneModel })).toBe(
-      ErrorCode.InvalidParams,
+    expect(created.project.name).toBe("Second project");
+    expect(client.store.getState().projects[created.project.id]?.name).toBe(
+      "Second project",
     );
 
-    const sent = hub.received.filter((c) => c.method === "project.setTeam");
-    expect(sent.map((c) => c.params)).toEqual([
-      { projectId: ids.project, team },
-      { projectId: "prj_unknown01", team },
-      { projectId: ids.project, team: oneModel },
-    ]);
+    const updated = await client.projectUpdate({
+      projectId: created.project.id,
+      status: "archived",
+      description: null,
+    });
+    expect(updated.project.status).toBe("archived");
+    expect(updated.project.description).toBeUndefined();
+
+    const loaded = await client.projectGet(ids.project);
+    expect(loaded.project.id).toBe(ids.project);
+    expect(loaded.tasks.map((t) => t.id)).toEqual([ids.task1, ids.task2]);
+    expect(client.store.getState().tasks[ids.task2]?.title).toBe(
+      fixtures.task.title,
+    );
+
+    const removed = await client.projectDelete(created.project.id);
+    expect(removed).toEqual({ ok: true, projectId: created.project.id });
+    expect(
+      client.store.getState().projects[created.project.id],
+    ).toBeUndefined();
+
+    const err = (await client
+      .projectGet("prj_unknown01")
+      .catch((e) => e)) as RpcError;
+    expect(err.code).toBe(ErrorCode.NotFound);
   });
 
-  test("the project with per-tier turns reaches the store, and a setTeam answer keeps them (H-91)", async () => {
-    const hub = await startHub({
-      // The fake hub's log is what the client replays; the fixture project arrives as a
-      // `project.updated` event.
-      initialEvents: [
-        { type: "project.updated", data: { project: fixtures.project } },
-      ],
-    });
+  test("taskList, taskGet, taskCreate, taskUpdate, taskDelete and taskComment* hydrate and clean up store", async () => {
+    const hub = await startHub();
     const client = makeClient(hub);
     await client.connect();
     await live(client);
 
-    // The fake hub serves the fixture project (its `project.updated` is in the log);
-    // the per-tier counts the fixture carries pass through untouched.
-    const stored = client.store.getState().projects[ids.project];
-    expect(stored).toBeDefined();
-    expect(stored?.orchestratorTurns).toBe(2);
-    expect(stored?.turnsByTier).toEqual({
-      trivial: 0,
-      low: 2,
-      medium: 6,
-      high: 1,
-    });
+    const listed = await client.taskList({ projectId: ids.project });
+    expect(listed.tasks.map((t) => t.id)).toEqual([ids.task1, ids.task2]);
 
-    const ref = (model: string) => ({ providerId: ids.provider, model });
-    const team = {
-      tiers: {
-        high: ref("glm-5.3"),
-        medium: ref("claude-opus"),
-        low: ref("jev"),
-      },
-      orchestrator: ref("deepseek-chat"),
-    };
-    const { project } = await client.projectSetTeam({
+    const fetched = await client.taskGet(ids.task2);
+    expect(fetched.task.id).toBe(ids.task2);
+    expect(fetched.comments.map((c) => c.id)).toEqual([ids.taskComment]);
+    expect(client.store.getState().taskComments[ids.taskComment]?.body).toBe(
+      fixtures.taskComment.body,
+    );
+
+    const created = await client.taskCreate({
       projectId: ids.project,
-      team,
+      parentTaskId: ids.task1,
+      title: "New subtask",
+      priority: "high",
+      assigneeBotId: ids.boss,
+      blockedBy: [ids.task1],
     });
-    expect(project.orchestratorTurns).toBe(2);
-    expect(project.turnsByTier).toEqual({
-      trivial: 0,
-      low: 2,
-      medium: 6,
-      high: 1,
+    expect(created.task.parentTaskId).toBe(ids.task1);
+    expect(client.store.getState().tasks[created.task.id]).toEqual(
+      created.task,
+    );
+
+    const updated = await client.taskUpdate({
+      taskId: created.task.id,
+      status: "in_progress",
+      assigneeBotId: null,
+      blockedBy: [],
     });
-  });
-});
+    expect(updated.task.status).toBe("in_progress");
+    expect(updated.task.assigneeBotId).toBeUndefined();
+    expect(updated.task.blockedBy).toEqual([]);
 
-describe("the dev team calls the Project Mode settings make (U-35)", () => {
-  test("get and set reach the Hub under their protocol names, with only what was sent", async () => {
-    const hub = await startHub();
-    // The fake hub does not model dev teams yet (owed to H-69/P-04), so each call runs to
-    // its timeout; what is checked is what reached the hub, not the answer.
-    const client = makeClient(hub, { requestTimeoutMs: 50 });
-    await client.connect();
-    await live(client);
+    const added = await client.taskCommentAdd({
+      taskId: created.task.id,
+      body: "Looks good",
+    });
+    expect(added.comment.body).toBe("Looks good");
+    expect(client.store.getState().taskComments[added.comment.id]).toEqual(
+      added.comment,
+    );
 
-    // P-11's DevTeam: high, medium, low and the orchestrator are required, trivial optional.
-    const team = {
-      tiers: {
-        high: { providerId: ids.provider, model: "claude-opus" },
-        medium: { providerId: ids.provider, model: "glm-5.3" },
-        low: { providerId: ids.provider, model: "deepseek-chat" },
-      },
-      orchestrator: { providerId: ids.provider, model: "jev" },
-    };
-    const calls = [
-      () => client.devTeamGet(),
-      () => client.devTeamSet({ team }),
-    ];
-    for (const call of calls) await call().catch(() => {});
+    const delComment = await client.taskCommentDelete(added.comment.id);
+    expect(delComment.ok).toBe(true);
+    expect(
+      client.store.getState().taskComments[added.comment.id],
+    ).toBeUndefined();
 
-    const sent = hub.received.filter((c) => c.method.startsWith("devTeam."));
-    expect(sent.map((c) => [c.method, c.params])).toEqual([
-      ["devTeam.get", {}],
-      ["devTeam.set", { team }],
-    ]);
+    const delTask = await client.taskDelete(created.task.id);
+    expect(delTask).toEqual({
+      ok: true,
+      projectId: ids.project,
+      taskId: created.task.id,
+    });
+    expect(client.store.getState().tasks[created.task.id]).toBeUndefined();
   });
 });
 

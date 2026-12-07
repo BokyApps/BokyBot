@@ -118,8 +118,6 @@ export interface WireHandlerDeps extends WireContext {
   capabilities: WireCapabilities;
   approvals: WireApprovals["approvals"];
   quarantine: WireApprovals["quarantine"];
-  /** H-69: the owner's dev team (the usage screen reads it through the handler). */
-  devTeams: WireProviders["devTeams"];
   secrets: WireSecrets;
   connectors: WireConnectors;
   sweeps: WireSweeps;
@@ -143,7 +141,7 @@ export interface WireHandler {
 }
 
 export function wireHandler(deps: WireHandlerDeps): WireHandler {
-  const { config, logger, now, sessions, accounts, devTeams } = deps;
+  const { config, logger, now, sessions, accounts } = deps;
   const { feature, storage, stream, facts, mcpPins, xEmbeds, audit, push } =
     deps.boot;
   const {
@@ -260,7 +258,6 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     desktop.handler,
     xEmbeds.handler,
     sweeps.storedSweep.handler,
-    devTeams.handler,
     hubStatus.handler,
     hubUpdates.handler,
     hubSettingsHandler({
@@ -287,13 +284,6 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
         if (key === "routines") {
           if (value) agent.routines.start();
           else agent.routines.stop();
-        }
-        // DF-65: recover boot orphans once; later enables only catch up the tick.
-        if (key === "projects") {
-          if (value) {
-            agent.projectTicks.start();
-            void agent.projectTicks.recover();
-          } else agent.projectTicks.close();
         }
         // Paired devices stay paired; their live connections end until devices are on.
         if (key === "devices" && !value)

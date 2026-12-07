@@ -17,19 +17,14 @@ import {
 import { HubSettings } from "./hub-settings.ts";
 import {
   BotId,
-  CardId,
   ConversationId,
   DeviceId,
   ProjectId,
+  TaskCommentId,
+  TaskId,
   UserId,
 } from "./ids.ts";
-import {
-  Card,
-  CardNote,
-  Project,
-  ProjectProposal,
-  ProjectUpdateNote,
-} from "./projects.ts";
+import { Project, Task, TaskComment } from "./projects.ts";
 import { RecipeView } from "./recipe.ts";
 import { RuntimeLogin } from "./runtimes.ts";
 import { SecretHandle, SecretQuarantine, SecretRequest } from "./secrets.ts";
@@ -180,48 +175,36 @@ export const ScreenSessionChanged = event(
     expiresAt: Timestamp.nullable(),
   }),
 );
-/**
- * The chat bot proposed a project (H-68): the chat shows a Start project card. Nothing
- * exists until the owner sends `project.create`.
- */
-export const ProjectProposed = event(
-  "project.proposed",
-  z.object({ proposal: ProjectProposal }),
-);
-/** Created, its status, limits or team changed. An upsert keyed by project id. */
+/** Project created, updated, or archived. Upsert keyed by project id. */
 export const ProjectUpdated = event(
   "project.updated",
-  z.object({ project: Project, note: ProjectUpdateNote.optional() }),
+  z.object({ project: Project }),
 );
-/**
- * A card added, moved, re-tiered or marked "needs you". Its run streams through the
- * ordinary run and trace events.
- */
-export const CardUpdated = event("card.updated", z.object({ card: Card }));
-/** A never-started card was removed from the board (or replaced during replan). */
-export const CardDeleted = event(
-  "card.deleted",
-  z.object({ projectId: ProjectId, cardId: CardId, userId: UserId }),
+/** Project removed along with its tasks and comments. */
+export const ProjectDeleted = event(
+  "project.deleted",
+  z.object({ projectId: ProjectId, userId: UserId }),
 );
-/** An orchestrator's or reviewer's note on a card, with its reason. */
-export const CardNoteEvent = event("card.note", z.object({ note: CardNote }));
-
-/**
- * H-89: the Hub's disk is nearly full (90% or more), so the owner has to free it. The
- * alert says how full the disk is, never a path or a file name.
- */
-export const JanitorAlert = z.object({
-  kind: z.literal("disk"),
-  /** How full the disk is, 0 to 100. */
-  usedPercent: z.number().min(0).max(100),
-  at: Timestamp,
-});
-export type JanitorAlert = z.infer<typeof JanitorAlert>;
-
-export const JanitorAlertEvent = event(
-  "janitor.alert",
+/** Task created, updated, reparented, reordered, or assigned. Upsert keyed by task id. */
+export const TaskUpdated = event("task.updated", z.object({ task: Task }));
+/** Task removed (with any subtasks/comments cascaded). */
+export const TaskDeleted = event(
+  "task.deleted",
+  z.object({ projectId: ProjectId, taskId: TaskId, userId: UserId }),
+);
+/** New comment added to a task by the owner or a bot. */
+export const TaskCommentCreated = event(
+  "task.comment.created",
+  z.object({ comment: TaskComment }),
+);
+/** Comment deleted from a task. */
+export const TaskCommentDeleted = event(
+  "task.comment.deleted",
   z.object({
-    alert: JanitorAlert,
+    projectId: ProjectId,
+    taskId: TaskId,
+    commentId: TaskCommentId,
+    userId: UserId,
   }),
 );
 
@@ -347,12 +330,12 @@ export const Event = z.discriminatedUnion("type", [
   DeviceUpdated,
   DesktopUpdated,
   ScreenSessionChanged,
-  ProjectProposed,
   ProjectUpdated,
-  CardUpdated,
-  CardDeleted,
-  CardNoteEvent,
-  JanitorAlertEvent,
+  ProjectDeleted,
+  TaskUpdated,
+  TaskDeleted,
+  TaskCommentCreated,
+  TaskCommentDeleted,
   RuntimeLoginEvent,
   RecipeChanged,
   McpServerChanged,

@@ -60,13 +60,11 @@ export interface WireStorageDeps extends WireContext {
    */
   pushSend?: PushSender;
   /**
-   * H-84: a card run's wake-ups wait out its project's quiet hours. Late-bound: the
-   * projects service wires later, so the closure reads whatever is assigned by then.
+   * Optional push hold predicate.
    */
-  heldPush: (event: Event) => boolean;
+  heldPush?: (event: Event) => boolean;
   /**
-   * H-82: project summaries observe committed facts. Late-bound like `heldPush`; best
-   * effort, after the commit, and never able to roll back the original event.
+   * Best-effort observer for committed events, never able to roll back the original event.
    */
   observe?: (userId: UserId, events: readonly Event[]) => void;
 }
@@ -213,8 +211,7 @@ export async function wireStorage(deps: WireStorageDeps): Promise<WireStorage> {
         subject: config.push.subject,
         now,
       }),
-    // H-84: a card run's wake-ups wait out its project's quiet hours.
-    held: deps.heldPush,
+    held: deps.heldPush ?? (() => false),
     logger,
     now,
   });

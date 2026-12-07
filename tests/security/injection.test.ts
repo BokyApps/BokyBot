@@ -451,9 +451,14 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       "gui_windows",
       "memory_search",
       "memory_update",
-      // H-68: only emits a Start project card (`project.proposed`) in the owner's runs;
-      // creating, approving or steering a project stays a client-role method (INV-08).
-      "project_propose",
+      // Agent-friendly project todo lists, owner-only, gated on `projects` feature and
+      // restricted to bots owned by the owner. Reads taint; mutations stay scoped to owner's projects.
+      "project_list",
+      "project_manage",
+      "task_comment",
+      "task_get",
+      "task_list",
+      "task_manage",
       // H-30: the caller's own routines on this bot only; refused unattended or tainted.
       "routines",
       "sandbox",
@@ -549,7 +554,7 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       // read and change the Hub's settings through the same client handlers Settings uses.
       // `change_power` always asks a person (never Smart's judge); secrets, keys, sign-ins,
       // pairing, passkeys and the audit log are not actions. Non-primary bots, members,
-      // card runs, routines and delegated children are never offered them.
+      // routines and delegated children are never offered them.
       // `tests/security/boss-config.test.ts`.
       "read_settings",
       "change_setting",

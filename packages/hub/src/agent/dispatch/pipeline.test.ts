@@ -83,7 +83,6 @@ function harness(
       fromRoutine: false,
       delegated: false,
       fromHandoff: false,
-      cardRun: false,
     },
   });
   const deviceId = alice.device.id as DeviceId;
@@ -144,7 +143,6 @@ function harness(
     desktopHelp: undefined,
     sandboxCeiling: undefined,
     modelInUse: () => "m1",
-    cardId: undefined,
     ceiling: undefined,
     allowedDevices: "all",
     directory,

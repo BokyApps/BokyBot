@@ -39,7 +39,6 @@ describe("runs/handoff: group handoff coordinator (H-51, DF-64b)", () => {
         fromRoutine: false,
         delegated: false,
         fromHandoff: false,
-        cardRun: false,
       },
     });
     const { putStep, note } = createRunTraceWriters({

@@ -354,16 +354,11 @@ describe("what its buttons decide", () => {
     ]);
   });
 
-  test("a non-GUI card, or a card run's, never offers the screen session", () => {
-    for (const over of [
-      { tool: "files_write" },
-      { tool: "gui_mouse", cardId: "crd_00000001" as Approval["cardId"] },
-    ] as const) {
-      const approval = policyAsk(over);
-      expect(canScreenSession(approval)).toBe(false);
-      const html = render(approval, { withResponder: true });
-      expect(html).not.toContain("Allow screen control");
-    }
+  test("a non-GUI card never offers the screen session", () => {
+    const approval = policyAsk({ tool: "files_write" });
+    expect(canScreenSession(approval)).toBe(false);
+    const html = render(approval, { withResponder: true });
+    expect(html).not.toContain("Allow screen control");
   });
 
   test("a screen-session approval says what it was", () => {

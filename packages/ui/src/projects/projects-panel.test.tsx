@@ -1,366 +1,207 @@
-/**
- * U-39: the Project Mode screen. The markup tests pin what the board promises (five columns,
- * progress, the notes and the untrusted-folder warning) and that model text renders as text.
- * The DOM test proves a live `card.updated` moves a card against the fake hub's fixtures (P-04,
- * P-11), through the real `App`, the real `HubClient` and the real store.
- */
 import { afterEach, describe, expect, test } from "bun:test";
-import { HubClient } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import type { Card, DevTier } from "@bokybot/protocol";
-import { FakeHub, fixtures as f } from "@bokybot/protocol/testing";
+import type {
+  BotId,
+  Project,
+  Task,
+  TaskComment,
+  TaskCommentId,
+  TaskId,
+} from "@bokybot/protocol";
+import { fixtures } from "@bokybot/protocol/testing";
+import { useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  awaitingProject,
-  boardCards,
-  htmlCard,
-  movedCard,
-  movedCardEvent,
-  note,
-  project,
-  readyCard,
-} from "../../testing/project-board.ts";
-import {
-  inheritedProject,
-  overridingProject,
-  ownerTeam,
-  providers,
-} from "../../testing/project-team.ts";
-import { App } from "../App.tsx";
 import { ProjectsPanel } from "./ProjectsPanel.tsx";
-import type { ProjectTeamClient } from "./ProjectTeamPanel.tsx";
-import {
-  CARD_FOLDERS_UNTRUSTED,
-  CONTROL_FAILED,
-  projectFolder,
-} from "./projects.ts";
 
 withDom();
 
-const hubs: FakeHub[] = [];
-const clients: HubClient[] = [];
-
-afterEach(async () => {
+afterEach(() => {
   rtl.cleanup();
-  await Promise.all(clients.splice(0).map((c) => c.close()));
-  await Promise.all(hubs.splice(0).map((h) => h.stop()));
 });
 
-const panel = (
-  props: Partial<Parameters<typeof ProjectsPanel>[0]> = {},
-): string =>
-  renderToStaticMarkup(
-    <ProjectsPanel
-      owner
-      projects={[project, awaitingProject]}
-      selected={project}
-      cards={boardCards}
-      notes={[note]}
-      onSelect={() => {}}
-      {...props}
-    />,
-  );
+const evil = `<img src=x onerror="window.__xss = true">`;
 
-describe("the board", () => {
-  test("renders the five columns, each with its count", () => {
-    const html = panel();
-    for (const label of [
-      "Blocked",
-      "Ready",
-      "In Progress",
-      "For Review",
-      "Complete",
-    ]) {
-      expect(html).toContain(`aria-label="${label}"`);
-    }
-    expect(html).toContain("Add a task");
-  });
+function sampleData() {
+  const project: Project = fixtures.project;
+  const root: Task = fixtures.taskRoot;
+  const child: Task = {
+    ...fixtures.task,
+    title: "Implement CRUD endpoints",
+    status: "blocked",
+    priority: "high",
+  };
+  const comment: TaskComment = fixtures.taskComment;
+  return { project, root, child, comment };
+}
 
-  test("shows overall progress bar and compact inline per-column counts", () => {
-    const html = panel();
-    // The overall bar is Complete out of all cards: 2 of 6, 33%.
-    expect(html).toContain("Overall progress");
-    expect(html).toContain("2 of 6 (33%)");
-    expect(html).toContain('role="progressbar"');
-    expect(html).toContain('aria-valuenow="33"');
-    expect(html.match(/role="progressbar"/g)).toHaveLength(1);
-    for (const label of [
-      "Blocked",
-      "Ready",
-      "In Progress",
-      "For Review",
-      "Complete",
-    ]) {
-      expect(html).toContain(label);
-    }
-    expect(html).toContain("Project settings &amp; details");
-    expect(html).not.toContain("<details open");
-  });
-
-  test("lists the projects and shows the open one's status", () => {
-    const html = panel();
-    expect(html).toContain(project.goal);
-    expect(html).toContain(awaitingProject.goal);
-    expect(html).toContain("running");
-    expect(html).toContain("waiting for you to approve the plan");
-  });
-
-  test("shows the goal and the orchestrator's decisions with their reasons", () => {
-    const html = panel();
-    expect(html).toContain("Goal");
-    expect(html).toContain("Orchestrator&#x27;s decisions");
-    expect(html).toContain(note.text);
-    expect(html).toContain(`Because: ${note.reason}`);
-  });
-
-  test("says a member has no Project Mode entry, instead of an empty board", () => {
-    const html = panel({ owner: false });
-    expect(html).toContain("Project Mode is the Hub owner&#x27;s");
-    expect(html).not.toContain("Board");
-    expect(html).not.toContain('aria-label="Blocked"');
-  });
-
-  test("says so when there are no projects yet", () => {
-    const html = panel({
-      projects: [],
-      selected: undefined,
-      cards: [],
-      notes: [],
-    });
+describe("ProjectsPanel", () => {
+  test("renders empty state safely when there are no projects", () => {
+    const html = renderToStaticMarkup(
+      <ProjectsPanel
+        projects={[]}
+        tasks={[]}
+        comments={[]}
+        bots={[fixtures.boss]}
+        onSelectProject={() => {}}
+        onSelectTask={() => {}}
+      />,
+    );
     expect(html).toContain("No projects yet.");
   });
-});
 
-describe("the card's own tier (U-40)", () => {
-  const open = boardCards.find((c) => c.column === "ready") as Card;
-  const done = boardCards.find((c) => c.column === "complete") as Card;
+  test("renders project tree, blockers, assignee badge, comments, and escapes XSS strings as plain text", () => {
+    const { project, root, child, comment } = sampleData();
+    const evilProject: Project = { ...project, name: `Bad ${evil}` };
+    const evilTask: Task = { ...child, title: `Task ${evil}` };
+    const evilComment: TaskComment = { ...comment, body: `Note ${evil}` };
 
-  const board = (
-    onSetTier: (cardId: string, tier: DevTier) => void | Promise<void>,
-  ) =>
-    rtl.render(
+    const html = renderToStaticMarkup(
       <ProjectsPanel
-        owner
-        projects={[project]}
-        selected={project}
-        cards={boardCards}
-        notes={[]}
-        onSelect={() => {}}
-        onSetTier={onSetTier}
+        projects={[evilProject]}
+        selectedProjectId={evilProject.id}
+        tasks={[root, evilTask]}
+        selectedTaskId={evilTask.id}
+        comments={[evilComment]}
+        bots={[fixtures.boss]}
+        onSelectProject={() => {}}
+        onSelectTask={() => {}}
       />,
     );
 
-  test("the board card carries its tier, and changing it sends one tier change", async () => {
-    const sent: { cardId: string; tier: DevTier }[] = [];
-    const view = board((cardId, tier) => {
-      sent.push({ cardId, tier });
-    });
-    const q = rtl.within(view.container);
-    await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText(`Tier of ${open.title}`), {
-        target: { value: "high" },
-      });
-    });
-    expect(sent).toEqual([{ cardId: open.id, tier: "high" }]);
+    expect(html).not.toContain("<img src=x");
+    expect(html).toContain("&lt;img src=x");
+    expect(html).toContain("1 of 2 tasks done");
+    expect(html).toContain(fixtures.boss.name);
+    expect(html).toContain("0/1 subtasks");
   });
 
-  test("a Complete card offers no tier change, which the Hub would refuse, while an open card still does", () => {
-    const html = panel({ onSetTier: () => {} });
-    expect(html).not.toContain(`aria-label="Tier of ${done.title}"`);
-    expect(html).toContain(`aria-label="Tier of ${open.title}"`);
-  });
+  test("supports creating projects, quick adding tasks, filtering, editing drawer, and adding comments", async () => {
+    const { project, root, child, comment } = sampleData();
+    const calls: string[] = [];
 
-  test("a refused tier change says so in a fixed sentence, never the Hub's own error", async () => {
-    const view = board(() => Promise.reject(new Error("the hub said no")));
-    const q = rtl.within(view.container);
-    await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText(`Tier of ${open.title}`), {
-        target: { value: "high" },
-      });
-    });
-    const alert = q.getByRole("alert");
-    expect(alert.textContent).toBe(CONTROL_FAILED);
-    expect(alert.textContent).not.toContain("the hub said no");
-  });
-
-  test("while a tier change is in flight the control is busy and a second change sends nothing", async () => {
-    let release = () => {};
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const sent: string[] = [];
-    const view = board((cardId) => {
-      sent.push(cardId);
-      return pending;
-    });
-    const q = rtl.within(view.container);
-    await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText(`Tier of ${open.title}`), {
-        target: { value: "high" },
-      });
-    });
-    const select = q.getByLabelText(
-      `Tier of ${open.title}`,
-    ) as HTMLSelectElement;
-    expect(select.disabled).toBe(true);
-    await rtl.act(async () => {
-      rtl.fireEvent.change(select, { target: { value: "trivial" } });
-    });
-    expect(sent).toEqual([open.id]);
-    await rtl.act(async () => {
-      release();
-    });
-  });
-});
-
-describe("the untrusted folder", () => {
-  test("names the id-derived folder and says card folders are untrusted and exported", () => {
-    const html = panel();
-    expect(html).toContain(projectFolder(project.id));
-    expect(html).toContain("untrusted");
-    expect(html).toContain("Export");
-    expect(html).toContain(CARD_FOLDERS_UNTRUSTED.slice(0, 20));
-  });
-});
-
-describe("model-written text", () => {
-  test("a card title containing HTML renders as text, never as markup (INV-21)", () => {
-    const html = panel({ cards: [htmlCard] });
-    expect(html).toContain("&lt;img");
-    expect(html).not.toContain("<img");
-  });
-
-  test("a hostile goal renders as text too", () => {
-    const html = panel({
-      selected: { ...project, goal: "<script>alert(1)</script>" },
-    });
-    expect(html).toContain("&lt;script&gt;");
-    expect(html).not.toContain("<script>");
-  });
-
-  test("a card title's hidden characters show, on the button that opens the card too (INV-21, U-40)", () => {
-    const spoofed = { ...htmlCard, title: "Fix login‮txt.exe" };
-    for (const onOpenCard of [undefined, () => {}]) {
-      const html = panel({ cards: [spoofed], onOpenCard });
-      expect(html).toContain("Fix login\\u{202e}txt.exe");
-      expect(html).not.toContain("‮");
-    }
-  });
-});
-
-describe("the project's team and tiers (U-42)", () => {
-  test("each tier's share of the open project's cards is shown, counted from the board", () => {
-    // `boardCards`: three low, two medium and one trivial card of six.
-    const html = panel();
-    expect(html).toContain("Where the work went");
-    expect(html).toContain("3 cards (50%)");
-    expect(html).toContain("2 cards (33%)");
-    expect(html).toContain("1 card (17%)");
-  });
-
-  test("with no client that can save a team, the team panel is not offered", () => {
-    // `HubClient` has no `project.setTeam` yet: a Save that can only fail is worse than none.
-    expect(panel()).not.toContain("This project&#x27;s team");
-  });
-
-  test("switching projects shows the new project's team, not the last one's unsaved edit", async () => {
-    const teamClient: ProjectTeamClient = {
-      providerList: () => new Promise<never>(() => {}),
-      providerTest: async () => ({ ok: true, models: [] }),
-      projectSetTeam: () => new Promise<never>(() => {}),
-    };
-    const first = { ...project, ...overridingProject };
-    const second = { ...awaitingProject, ...inheritedProject };
-    const props = {
-      owner: true,
-      projects: [first, second],
-      cards: [],
-      notes: [],
-      onSelect: () => {},
-      teamClient,
-      devTeam: ownerTeam,
-    };
-    const view = rtl.render(<ProjectsPanel {...props} selected={first} />);
-    const q = rtl.within(view.container);
-    expect(q.getAllByText("This project")).toHaveLength(2);
-
-    // An unsaved edit on the first project: its medium tier back to the owner's model.
-    await rtl.act(async () => {
-      rtl.fireEvent.click(
-        q.getByLabelText("Use your team's model for the medium tier"),
+    function Harness() {
+      const [projects, setProjects] = useState<Project[]>([project]);
+      const [tasks, setTasks] = useState<Task[]>([root, child]);
+      const [comments, setComments] = useState<TaskComment[]>([comment]);
+      const [selProject, setSelProject] = useState<string | undefined>(
+        project.id,
       );
+      const [selTask, setSelTask] = useState<TaskId | undefined>();
+
+      return (
+        <ProjectsPanel
+          projects={projects}
+          selectedProjectId={selProject}
+          onSelectProject={setSelProject}
+          tasks={tasks}
+          selectedTaskId={selTask}
+          onSelectTask={setSelTask}
+          comments={comments.filter((c) => c.taskId === selTask)}
+          bots={[fixtures.boss]}
+          onCreateProject={async (input) => {
+            calls.push(`createProject:${input.name}`);
+            const next: Project = {
+              ...project,
+              id: "prj_second01" as Project["id"],
+              name: input.name,
+              createdAt: project.createdAt + 1000,
+              updatedAt: project.updatedAt + 1000,
+            };
+            setProjects((p) => [next, ...p]);
+            return next;
+          }}
+          onCreateTask={async (input) => {
+            calls.push(`createTask:${input.title}`);
+            const created: Task = {
+              ...root,
+              id: `tsk_new00${tasks.length + 1}` as TaskId,
+              projectId: input.projectId,
+              parentTaskId: input.parentTaskId,
+              title: input.title,
+              status: input.status ?? "todo",
+              priority: input.priority ?? "medium",
+              assigneeBotId: input.assigneeBotId,
+              blockedBy: input.blockedBy ?? [],
+              position: tasks.length,
+            };
+            setTasks((t) => [...t, created]);
+          }}
+          onUpdateTask={async (patch) => {
+            calls.push(`updateTask:${patch.taskId}:${patch.status ?? ""}`);
+            setTasks((list) =>
+              list.map((t) =>
+                t.id === patch.taskId
+                  ? {
+                      ...t,
+                      ...(patch.status !== undefined
+                        ? { status: patch.status }
+                        : {}),
+                      ...(patch.assigneeBotId !== undefined
+                        ? { assigneeBotId: patch.assigneeBotId ?? undefined }
+                        : {}),
+                    }
+                  : t,
+              ),
+            );
+          }}
+          onDeleteTask={async (id) => {
+            calls.push(`deleteTask:${id}`);
+            setTasks((list) => list.filter((t) => t.id !== id));
+          }}
+          onAddComment={async (taskId, body) => {
+            calls.push(`addComment:${taskId}:${body}`);
+            const c: TaskComment = {
+              ...comment,
+              id: `tcm_new00${comments.length + 1}` as TaskCommentId,
+              taskId,
+              body,
+              author: { kind: "user" },
+            };
+            setComments((list) => [...list, c]);
+          }}
+          onDeleteComment={async (id) => {
+            calls.push(`deleteComment:${id}`);
+            setComments((list) => list.filter((c) => c.id !== id));
+          }}
+        />
+      );
+    }
+
+    const view = rtl.render(<Harness />);
+    expect(view.getByRole("heading", { name: "Todoist clone" })).toBeTruthy();
+
+    // Quick add a task
+    const quickInput = view.getByPlaceholderText("Quick add a task…");
+    rtl.fireEvent.change(quickInput, { target: { value: "Write e2e specs" } });
+    rtl.fireEvent.click(view.getByRole("button", { name: "Add task" }));
+    await rtl.waitFor(() => {
+      expect(view.getByText("Write e2e specs")).toBeTruthy();
     });
-    expect(q.getAllByText("This project")).toHaveLength(1);
+    expect(calls).toContain("createTask:Write e2e specs");
 
-    // The second project's rows are its own, from a fresh panel: without the key the first
-    // project's draft (orchestrator still Anthropic) would stay on screen.
-    view.rerender(<ProjectsPanel {...props} selected={second} />);
-    expect(q.queryByText("This project")).toBeNull();
-    expect(q.queryByText(`${providers[1]?.name} · claude-opus-4-1`)).toBeNull();
-  });
-});
+    // Search filter narrows list while keeping parent of matching subtask
+    const search = view.getByPlaceholderText("Search tasks…");
+    rtl.fireEvent.change(search, { target: { value: "CRUD" } });
+    expect(view.queryByText("Write e2e specs")).toBeNull();
+    expect(view.getByText("Auth middleware")).toBeTruthy();
+    expect(view.getByText("Implement CRUD endpoints")).toBeTruthy();
+    rtl.fireEvent.change(search, { target: { value: "" } });
 
-/** Polls until `check` holds; bounded tightly so a broken flow fails fast. */
-async function until<T>(
-  check: () => T | undefined | null | false,
-  label: string,
-): Promise<T> {
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    const value = check();
-    if (value !== undefined && value !== null && value !== false) return value;
-    if (Date.now() > deadline)
-      throw new Error(`timed out waiting for ${label}`);
-    await rtl.act(() => new Promise((r) => setTimeout(r, 5)));
-  }
-}
-
-describe("live events against the fake hub", () => {
-  test("a card.updated event moves a card to its new column without a re-read", async () => {
-    const hub = await FakeHub.start({
-      hubSettings: f.enabledHubSettings,
-      bots: [f.boss],
-      now: () => f.project.updatedAt + 1_000,
-      initialEvents: [
-        { type: "project.updated", data: { project } },
-        // The board starts with the ready card in Ready.
-        { type: "card.updated", data: { card: readyCard } },
-      ],
+    // Select child task -> drawer opens -> assign bot / add comment
+    rtl.fireEvent.click(
+      view.getByRole("button", { name: "Implement CRUD endpoints" }),
+    );
+    const commentBox = await view.findByPlaceholderText(
+      "Write a comment or handoff note…",
+    );
+    rtl.fireEvent.change(commentBox, {
+      target: { value: "Ready for handoff" },
     });
-    hubs.push(hub);
-    const client = new HubClient({
-      url: hub.clientUrl,
-      token: hub.clientToken,
-      cache: false,
-      requestTimeoutMs: 2000,
+    rtl.fireEvent.click(view.getByRole("button", { name: "Add comment" }));
+    await rtl.waitFor(() => {
+      expect(view.getByText("Ready for handoff")).toBeTruthy();
     });
-    clients.push(client);
-    // U-42: the team panel asks the fake hub for these two, which it does not serve yet, so
-    // answer them here; this test is about a card moving between columns.
-    client.providerList = async () => ({ providers: [] });
-    client.devTeamGet = async () => ({ team: f.devTeam });
-
-    const view = rtl.render(<App client={client} initialTab="projects" />);
-    const q = rtl.within(view.container);
-
-    await until(() => {
-      const region = q.queryByRole("region", { name: "Ready" });
-      return region?.querySelector("li") ? true : undefined;
-    }, "the ready card to render");
-
-    // The Hub moves it: one `card.updated`, the way H-60 does.
-    await rtl.act(async () => {
-      hub.emit(movedCardEvent);
-    });
-
-    await until(() => {
-      const inProgress = q.queryByRole("region", { name: "In Progress" });
-      return inProgress?.textContent?.includes(movedCard.title)
-        ? true
-        : undefined;
-    }, "the card to move to In Progress");
-
-    const ready = q.getByRole("region", { name: "Ready" });
-    expect(ready.textContent).not.toContain(movedCard.title);
+    expect(calls).toContain(`addComment:${child.id}:Ready for handoff`);
+    expect((globalThis as { __xss?: boolean }).__xss).toBeUndefined();
   });
 });

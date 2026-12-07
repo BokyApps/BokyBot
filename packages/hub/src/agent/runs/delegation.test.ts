@@ -89,7 +89,6 @@ describe("runs/delegation: childToolsFor & createTooManyHelpers", () => {
         fromRoutine: false,
         delegated: false,
         fromHandoff: false,
-        cardRun: false,
       },
     });
     const { note } = createRunTraceWriters({
@@ -170,7 +169,6 @@ describe("runs/delegation: executeDelegation & executeOrder", () => {
         fromRoutine: false,
         delegated: false,
         fromHandoff: false,
-        cardRun: false,
       },
     });
     const { putStep, note } = createRunTraceWriters({

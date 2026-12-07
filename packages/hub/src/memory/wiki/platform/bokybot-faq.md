@@ -112,52 +112,26 @@ Back up the Hub's data directory (the `hub-data` volume in the Docker install) a
 what the bots know about you and your systems lives now. Long-term memory lives in the Hub's
 SQLite database.
 
-## What is Project Mode?
+## What are Projects?
 
-The Hub owner's Kanban: a project's goal is planned into cards on a five-column board
-(Blocked, Ready, In Progress, For Review, Complete), you approve the plan, and the cards are
-worked while you watch. Start one from a chat's Start project card or with **+ New Project**
-on the Projects screen. Members cannot start or steer projects in V1. A project runs either on
-your **dev team of models** (tiers plus an orchestrator) or on a **team of your bots**.
+The Hub owner's agent-friendly project todo list: a project holds tasks that bots can create,
+assign to each other, break into subtasks, link with prerequisites (blockers), and discuss
+with comments while tracking long-running or complex work. Bots use the Hub tools
+(`project_list`, `project_manage`, `task_list`, `task_get`, `task_manage`, `task_comment`),
+and the owner can view and adjust projects, tasks, assignees, blockers, subtasks, and comments on
+the **Projects** screen. Projects are owner-only: shared bots and member accounts cannot read
+or modify them.
 
-## What is a Bot Board?
+## How do bots coordinate on project tasks?
 
-A project in Bot Board mode needs no workspace: no Docker, no git repo. Your bots plan the goal
-into cards and each card produces a written **deliverable** you can read, copy, accept and
-export (Markdown or JSON). A Git Workspace (the sandbox) or a Device Folder can also be worked
-by bots, for code.
-
-## How do bots work together on a project?
-
-- **Planning Bot** breaks the goal into cards: title, description, done-when line,
-  dependencies, specialty tags and a suggested bot. Re-plan adds or revises cards without
-  touching started work. Every planned card waits for your approval before it runs.
-- **Project Lead Bot** acts only when you ask it ("Ask Lead" on the board). It can read the
-  board, assign cards to bots, add or split cards (which wait for your approval) and ask you a
-  question. It never skips your approval or a review.
-- **Worker Bots** work the cards with their own brain (API or harness) and persona. Leave the
-  roster empty to let every eligible bot take cards. Harness-brain bots run inside an
-  isolated read-only rules directory using only the project's scoped Hub tools.
-- **Subagents**: a worker may hand a sub-task to a helper (`subagent`, one level deep, inside
-  the card's limits). The board shows how many are working; the card detail lists them.
-- Work is reviewed by a bot on a **different model** than the one that did it. When there is
-  none, the card waits for you to accept it.
-
-## How does a card find the right bot?
-
-Each bot has owner-set **Description**, **Specialties** (tags like `research`, `writing`,
-`coding`, `testing`) and **Project role** (Worker, Lead, Planner, Reviewer) under Bots >
-the bot > Projects. The Hub first keeps only bots that can work the card right now, then scores
-them on specialty and tag overlap, fit, the planner's suggestion and earlier failures, with
-current load as the tie-break. You can always assign or pin a bot yourself from the card. Only
-you can change a bot's specialties and role; a bot can't rewrite them.
-
-## What can I do with a card?
-
-Open it to see the deliverable, the diff, the subagents and the planner, lead, reviewer and
-your own notes. Drag a card between Blocked and Ready (or use Park / Unpark) to hold it back
-or release it. Accept a For Review card, edit or delete a card that has never started, and
-assign or pin its bot.
+- Any of the owner's active bots can create projects and tasks, update status (`todo`,
+  `in_progress`, `blocked`, `done`) or priority (`low`, `medium`, `high`, `urgent`), assign or
+  reassign tasks to another active bot by ID or name, nest subtasks, add prerequisite blockers
+  between tasks in the same project, and post progress comments.
+- Tasks with unfinished blockers stay flagged so bots and the owner can see what must finish
+  first; cycles and deep nesting beyond three subtask levels are rejected by the Hub.
+- You can step in at any time from the **Projects** tab to create, edit, archive, reprioritize,
+  reassign, comment on, or delete projects and tasks.
 
 ## A bot cannot see my device. Why?
 

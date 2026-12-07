@@ -137,8 +137,7 @@ export function createChatCoordinator(
     conversationId: ConversationId,
   ): { runId: RunId; run: ActiveRun } | undefined => {
     for (const [runId, run] of active) {
-      if (run.conversationId === conversationId && !run.card)
-        return { runId, run };
+      if (run.conversationId === conversationId) return { runId, run };
     }
     return undefined;
   };
@@ -439,13 +438,11 @@ export function createChatCoordinator(
     // it (steering) instead of failing. An internal send — a handoff, an order, the
     // follow-up below — keeps the old rule: a conversation runs one chat run at a time.
     let steerRun: RunId | undefined;
-    let cardRunGoing = false;
     for (const [id, run] of active) {
       if (run.conversationId !== conversationId) continue;
-      if (run.card) cardRunGoing = true;
-      else if (steerRun === undefined) steerRun = id;
+      if (steerRun === undefined) steerRun = id;
     }
-    if (cardRunGoing || (origin !== undefined && steerRun !== undefined)) {
+    if (origin !== undefined && steerRun !== undefined) {
       throw new RpcError(
         ErrorCode.Conflict,
         "a run is already going in this conversation",
@@ -455,8 +452,7 @@ export function createChatCoordinator(
       // A steer starts no run, so it doesn't count against the cap; a new one does.
       let mine = 0;
       for (const run of active.values()) {
-        // A card run (H-67) is bounded by its project's own cap (H-76), not by the chat cap.
-        if (run.userId === userId && !run.card) mine++;
+        if (run.userId === userId) mine++;
       }
       if (mine >= maxActivePerUser) {
         // `botId` mints a new conversation per call, so the per-conversation check alone

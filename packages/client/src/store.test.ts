@@ -5,9 +5,12 @@ import type {
   Device,
   Event,
   Message,
+  Project,
   Run,
   SecretQuarantine,
   SecretRequest,
+  Task,
+  TaskComment,
   TraceStep,
 } from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
@@ -22,7 +25,6 @@ import {
   reduce,
   selectActiveRun,
   selectConversationApprovals,
-  selectConversationProjectProposals,
   selectConversationQuarantines,
   selectConversationScreenSessions,
   selectConversationSecretRequests,
@@ -32,13 +34,14 @@ import {
   selectMessages,
   selectPendingApprovals,
   selectProject,
-  selectProjectCards,
-  selectProjectNotes,
   selectProjects,
-  selectProjectUpdates,
+  selectProjectTasks,
   selectQuarantines,
   selectRun,
   selectRunApprovals,
+  selectTask,
+  selectTaskComments,
+  selectTaskSubtasks,
   selectTrace,
   selectWaitingApprovals,
   toSnapshot,
@@ -644,11 +647,11 @@ describe("reducer: seq rules", () => {
 
   test("the whole fixture stream ends with the conversation deleted", () => {
     const s = apply(...fixtures.events);
-    // Two secret-entry events (P-08), two quarantine events (P-09), four Project Mode
-    // events (P-11), the janitor's disk alert (H-89), a sign-in step (DF-48), and Hub settings (DF-65) follow
+    // Two secret-entry events (P-08), two quarantine events (P-09), four project
+    // events, the janitor's disk alert (H-89), a sign-in step (DF-48), and Hub settings (DF-65) follow
     // the delete. A hold isn't
-    // the conversation's (U-34), so the kept one stays for Settings; projects and cards
-    // aren't part of this store.
+    // the conversation's (U-34), so the kept one stays for Settings; deleted projects
+    // drop their tasks and comments too.
     expect(s.lastSeq).toBe(fixtures.events.at(-1)?.seq ?? 0);
     expect(Object.values(s.quarantines).map((q) => q.status)).toEqual(["kept"]);
     expect(s.conversations).toEqual({});
@@ -989,100 +992,152 @@ describe("snapshots", () => {
   });
 });
 
-describe("Project Mode (P-11/U-39)", () => {
-  const { project, card, cardNote } = fixtures;
+describe("Projects, tasks, subtasks, and comments", () => {
+  const { project, taskRoot, task, taskComment } = fixtures;
 
-  test("project.updated, card.updated and card.note upsert by id", () => {
+  test("project.updated, task.updated, and task.comment.created upsert by id and select in order", () => {
     const s = apply(
       ev(1, { type: "project.updated", data: { project } }),
-      ev(2, { type: "card.updated", data: { card } }),
-      ev(3, { type: "card.note", data: { note: cardNote } }),
+      ev(2, { type: "task.updated", data: { task } }),
+      ev(3, { type: "task.updated", data: { task: taskRoot } }),
+      ev(4, { type: "task.comment.created", data: { comment: taskComment } }),
     );
     expect(selectProjects(s)).toEqual([project]);
     expect(selectProject(s, project.id)).toEqual(project);
-    expect(selectProjectCards(s, project.id)).toEqual([card]);
-    expect(selectProjectNotes(s, project.id)).toEqual([cardNote]);
-  });
-
-  test("project.updated notes are kept newest first for the digest history (U-43)", () => {
-    const counts = {
-      blocked: 0,
-      ready: 1,
-      in_progress: 1,
-      for_review: 0,
-      complete: 2,
-    };
-    const note = (createdAt: number, text: string) => ({
-      kind: "digest" as const,
-      createdAt,
-      text,
-      counts,
-      moved: 1,
-      merged: 0,
-      waitingOnYou: 1,
-      limits: 0,
-      stuck: [],
-    });
-    const older = note(1_000, "Morning digest: one move.");
-    const newer = note(2_000, "Project update: two moves.");
-    const s = apply(
-      ev(1, { type: "project.updated", data: { project, note: older } }),
-      ev(2, { type: "project.updated", data: { project, note: newer } }),
-    );
-    expect(selectProjectUpdates(s, project.id).map((u) => u.text)).toEqual([
-      newer.text,
-      older.text,
+    expect(selectProjectTasks(s, project.id).map((t) => t.id)).toEqual([
+      taskRoot.id,
+      task.id,
     ]);
-    expect(selectProjectUpdates(s, "prj_other0001")).toEqual([]);
+    expect(selectTask(s, task.id)).toEqual(task);
+    expect(selectTaskSubtasks(s, taskRoot.id)).toEqual([task]);
+    expect(selectTaskComments(s, task.id)).toEqual([taskComment]);
   });
 
-  test("a second card.updated for the same id moves the card, not duplicates it", () => {
-    const moved = { ...card, column: "complete" as const };
+  test("task.updated replaces an existing task rather than duplicating it, and survives a snapshot", () => {
+    const moved: Task = {
+      ...task,
+      status: "done",
+      updatedAt: task.updatedAt + 1_000,
+    };
     const s = apply(
-      ev(1, { type: "card.updated", data: { card } }),
-      ev(2, { type: "card.updated", data: { card: moved } }),
+      ev(1, { type: "project.updated", data: { project } }),
+      ev(2, { type: "task.updated", data: { task } }),
+      ev(3, { type: "task.updated", data: { task: moved } }),
     );
-    const cards = selectProjectCards(s, project.id);
-    expect(cards).toHaveLength(1);
-    expect(cards[0]?.column).toBe("complete");
-  });
-
-  test("a card belongs to its project's board only, and survives a snapshot", () => {
-    const s = apply(
-      ev(1, { type: "card.updated", data: { card } }),
-      ev(2, { type: "project.updated", data: { project } }),
-    );
-    expect(selectProjectCards(s, "prj_other0001")).toEqual([]);
+    const tasks = selectProjectTasks(s, project.id);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]?.status).toBe("done");
+    expect(selectProjectTasks(s, "prj_other0001")).toEqual([]);
     expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
   });
 
-  test("project.proposed keeps the proposal for the chat's Start card (U-36)", () => {
+  test("task.deleted cascades to descendant subtasks and comments, and clears blockedBy refs", () => {
+    const grandchild: Task = {
+      ...task,
+      id: "tsk_child002" as Task["id"],
+      parentTaskId: task.id,
+      title: "Nested child",
+      blockedBy: [],
+      position: 1,
+    };
+    const dependent: Task = {
+      ...taskRoot,
+      id: "tsk_dep00003" as Task["id"],
+      title: "Dependent",
+      blockedBy: [task.id, taskRoot.id],
+      position: 2,
+    };
+    const commentOnChild: TaskComment = {
+      ...taskComment,
+      id: "tcm_child002" as TaskComment["id"],
+      taskId: grandchild.id,
+    };
     const s = apply(
-      ev(1, {
-        type: "project.proposed",
-        data: { proposal: fixtures.proposal },
+      ev(1, { type: "project.updated", data: { project } }),
+      ev(2, { type: "task.updated", data: { task: taskRoot } }),
+      ev(3, { type: "task.updated", data: { task } }),
+      ev(4, { type: "task.updated", data: { task: grandchild } }),
+      ev(5, { type: "task.updated", data: { task: dependent } }),
+      ev(6, { type: "task.comment.created", data: { comment: taskComment } }),
+      ev(7, {
+        type: "task.comment.created",
+        data: { comment: commentOnChild },
+      }),
+      ev(8, {
+        type: "task.deleted",
+        data: { projectId: project.id, taskId: task.id, userId: ids.owner },
       }),
     );
-    expect(
-      selectConversationProjectProposals(s, fixtures.proposal.conversationId),
-    ).toEqual([fixtures.proposal]);
-    // Another conversation's chat never shows this offer.
-    expect(selectConversationProjectProposals(s, "cnv_other0001")).toEqual([]);
-    // A proposal is not a project: nothing exists until the owner taps Start.
-    expect(selectProjects(s)).toEqual([]);
-    // It survives a snapshot, so a reload keeps the card.
-    expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
+    expect(selectTask(s, task.id)).toBeUndefined();
+    expect(selectTask(s, grandchild.id)).toBeUndefined();
+    expect(selectTask(s, taskRoot.id)).toEqual(taskRoot);
+    expect(selectTask(s, dependent.id)?.blockedBy).toEqual([taskRoot.id]);
+    expect(selectTaskComments(s, task.id)).toEqual([]);
+    expect(selectTaskComments(s, grandchild.id)).toEqual([]);
   });
 
-  test("an event for an unknown board is ignored, not invented", () => {
+  test("project.deleted removes the project and all of its tasks and comments", () => {
+    const otherProject: Project = {
+      ...project,
+      id: "prj_other0001" as Project["id"],
+      name: "Other project",
+    };
     const s = apply(
-      ev(1, {
-        type: "project.proposed",
-        data: { proposal: fixtures.proposal },
+      ev(1, { type: "project.updated", data: { project } }),
+      ev(2, { type: "project.updated", data: { project: otherProject } }),
+      ev(3, { type: "task.updated", data: { task: taskRoot } }),
+      ev(4, { type: "task.updated", data: { task } }),
+      ev(5, { type: "task.comment.created", data: { comment: taskComment } }),
+      ev(6, {
+        type: "project.deleted",
+        data: { projectId: project.id, userId: ids.owner },
       }),
     );
-    expect(selectProjects(s)).toEqual([]);
-    expect(s.lastSeq).toBe(1);
+    expect(selectProjects(s)).toEqual([otherProject]);
+    expect(selectProjectTasks(s, project.id)).toEqual([]);
+    expect(selectTaskComments(s, task.id)).toEqual([]);
+  });
+
+  test("task.comment.deleted drops a comment by id", () => {
+    const s = apply(
+      ev(1, { type: "task.comment.created", data: { comment: taskComment } }),
+      ev(2, {
+        type: "task.comment.deleted",
+        data: {
+          projectId: project.id,
+          taskId: task.id,
+          commentId: taskComment.id,
+          userId: ids.owner,
+        },
+      }),
+    );
+    expect(selectTaskComments(s, task.id)).toEqual([]);
+  });
+
+  test("store putProjects/putTasks keep newer streamed versions and remove* mirror cascades", () => {
+    const store = createStore();
+    store.applyEvents([
+      ev(1, { type: "project.updated", data: { project } }),
+      ev(2, { type: "task.updated", data: { task } }),
+      ev(3, { type: "task.comment.created", data: { comment: taskComment } }),
+    ]);
+    store.putProjects([
+      { ...project, name: "Stale", updatedAt: project.updatedAt - 1 },
+    ]);
+    store.putTasks([
+      { ...task, title: "Stale", updatedAt: task.updatedAt - 1 },
+    ]);
+    expect(selectProject(store.getState(), project.id)?.name).toBe(
+      project.name,
+    );
+    expect(selectTask(store.getState(), task.id)?.title).toBe(task.title);
+
+    store.removeTaskComments([taskComment.id]);
+    expect(selectTaskComments(store.getState(), task.id)).toEqual([]);
+    store.removeTasks([task.id]);
+    expect(selectTask(store.getState(), task.id)).toBeUndefined();
+    store.removeProjects([project.id]);
+    expect(selectProjects(store.getState())).toEqual([]);
   });
 });
 

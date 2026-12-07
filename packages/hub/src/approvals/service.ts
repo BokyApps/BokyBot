@@ -63,12 +63,10 @@ import {
 } from "@bokybot/protocol";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
 import { routineDescended } from "../agent/provenance.ts";
-import { HUB_CARD_WRAPPER } from "../agent/runs/types.ts";
 import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
-import { type CardRunRef, decideCardRunCall } from "../projects/card-run.ts";
 import { SECRET_WRITE_FILE_TOOL } from "../secrets/use.ts";
 import type { Storage } from "../storage/index.ts";
 import type { Emit, EventStream } from "../stream/index.ts";
@@ -88,11 +86,6 @@ import { createTerminalLines } from "./terminal-lines.ts";
 
 /** How long a person has to answer before the call is refused. */
 export const APPROVAL_TTL_MS = 5 * 60_000;
-/**
- * How long a *card run's* approval waits (H-77, Sarel 2026-10-13): a card run may pause for
- * hours, and the owner may be away; still, it expires to deny. Chat's stays five minutes.
- */
-export const CARD_APPROVAL_TTL_MS = 24 * 60 * 60_000;
 /** Approvals one run may have waiting at once: an injected run can't flood its user. */
 export const MAX_PENDING_PER_RUN = 8;
 /**
@@ -574,15 +567,8 @@ export function createApprovals(options: ApprovalsOptions) {
     userId: UserId,
     id: ApprovalId,
     status: "expired" | "cancelled",
-    shutdown = false,
   ) => {
     stream.commit((emit) => {
-      // H-77: a card run's approval outlives its process. A shutdown only releases the
-      // waiting call; the row stays pending for the resumed run to rejoin. A run aborted
-      // for any other reason (cancel, stop, deadline) and expiry still write through.
-      if (shutdown && storage.approvals.get(userId, id)?.cardId !== undefined) {
-        return;
-      }
       const settled = storage.approvals.resolve(userId, id, {
         status,
         decidedAt: now(),
@@ -620,8 +606,7 @@ export function createApprovals(options: ApprovalsOptions) {
    * OB-96: the bot is on Yolo (and so is every ceiling it runs under), it is the run's
    * user's own bot and not shared, and the call stays on that user's own device or is a
    * Hub tool. Then the bot acts as the user: the device's own policy no longer adds asks.
-   * A card run keeps its card's rule, and a change to the bot's own power still goes to a
-   * person (OB-52, `botConfigChange`).
+   * A change to the bot's own power still goes to a person (OB-52, `botConfigChange`).
    */
   const ownerYolo = (
     call: CallToAuthorize,
@@ -635,7 +620,6 @@ export function createApprovals(options: ApprovalsOptions) {
       bot.userId === call.userId &&
       bot.visibility !== "shared" &&
       (device === null || device.userId === call.userId) &&
-      call.cardId === undefined &&
       call.botConfigChange !== "review"
     );
   };
@@ -694,11 +678,7 @@ export function createApprovals(options: ApprovalsOptions) {
   };
 
   /** The policy's verdict now, from the device's or the user's current policy. */
-  const verdictFor = (
-    call: CallToAuthorize,
-    inspectTerminal = true,
-    classifyCommand = true,
-  ) => {
+  const verdictFor = (call: CallToAuthorize, inspectTerminal = true) => {
     const device = reachable(call);
     // Whether this call asks for root on the host (SB-05), and the committed line state
     // for `terminal_send` (RA-19 / OB-90). Read-only here: state commits only on allow.
@@ -715,21 +695,18 @@ export function createApprovals(options: ApprovalsOptions) {
     const declaredRisk = call.declaredRisk ?? call.risk;
     // OB-90: the Hub classifies shell/terminal/app commands conservatively from the actual
     // command line (for `terminal_send`, at submission against the committed line state),
-    // never lowering `call.risk`. Only `cardRun` may opt out for Hub-generated wrappers
-    // carrying the unforgeable `HUB_CARD_WRAPPER` marker; `authorize()` always classifies.
-    const risk = classifyCommand
-      ? effectiveCommandRisk(
-          { tool: call.tool.name, args: call.args },
-          call.risk,
-          terminal
-            ? {
-                submitted: terminal.submitted,
-                line: terminal.submittedLine,
-                reliable: terminal.reliable,
-              }
-            : undefined,
-        )
-      : call.risk;
+    // never lowering `call.risk`.
+    const risk = effectiveCommandRisk(
+      { tool: call.tool.name, args: call.args },
+      call.risk,
+      terminal
+        ? {
+            submitted: terminal.submitted,
+            line: terminal.submittedLine,
+            reliable: terminal.reliable,
+          }
+        : undefined,
+    );
     const terminalLine =
       call.tool.name === "terminal_send" && terminal !== null
         ? terminal.submitted && terminal.submittedLine !== ""
@@ -1306,99 +1283,6 @@ export function createApprovals(options: ApprovalsOptions) {
       sourceAt,
       privileged,
       terminalLine,
-      undefined,
-      terminal?.version,
-    );
-  }
-
-  /**
-   * H-67: a card run's call. The card run's rule (projects/card-run.ts) decides, and the
-   * approvals service carries it out:
-   *
-   * - The card's own pinned call runs without asking — a write, an exec, or a read the
-   *   device allows — in Manual, in Smart and in YOLO alike, although the run is tainted
-   *   (INV-10; Sarel 2026-10-13, `decisions.md`).
-   * - Anything else asks the owner: a call with another `cwd`, `network: true` or another
-   *   image, and every destructive call. Never Smart's model, never YOLO.
-   * - A device folder (H-73) never gets that grant: the sandbox's auto-approve is for the
-   *   sandbox (Sarel 2026-10-13), so a card run whose folder is on the owner's device
-   *   follows that device's own policy instead (device-folder.ts).
-   * - The approval is bound to the card run's own card, so it waits 24 hours rather than
-   *   chat's five minutes, survives a Hub restart, and a resumed run claims it once
-   *   (H-77).
-   *
-   * The card run is tainted from its first call (INV-10): the caller can't say otherwise,
-   * so the policy is read as if it were.
-   */
-  async function cardRun(
-    call: CallToAuthorize,
-    ref: CardRunRef,
-    onAsk?: (approvalId: ApprovalId) => void,
-  ): Promise<Authorization> {
-    // The card run's own card and its own taint, whatever the caller passed: the approval
-    // waits 24 hours rather than chat's five minutes and is bound to that card (H-77),
-    // and the run is tainted from its first call (INV-10). OB-68's exemption is never a
-    // card run's, so the caller's flag does not travel.
-    const { botConfigChange: _notACardRun, ...caller } = call;
-    const cardCall: CallToAuthorize = {
-      ...caller,
-      cardId: ref.cardId,
-      tainted: true,
-    };
-    // OB-90: only Hub-generated card wrappers (`card_read`, `card_write`, `card_git`, marked
-    // with the unforgeable `HUB_CARD_WRAPPER` symbol in `projects/card-tools.ts`) skip
-    // re-classifying the generated shell command. `card_exec` and any unmarked call are
-    // always classified.
-    const hubWrapper = cardCall[HUB_CARD_WRAPPER];
-    const classifyCardCommand =
-      hubWrapper !== "card_read" &&
-      hubWrapper !== "card_write" &&
-      hubWrapper !== "card_git";
-    const {
-      device,
-      verdict,
-      dispatched,
-      sourceAt,
-      privileged,
-      terminalLine,
-      terminal,
-      risk,
-    } = verdictFor(cardCall, true, classifyCardCommand);
-    // The card run's rule, in one place (card-run.ts): the card's own pinned call runs
-    // unasked in the sandbox, a device folder follows its device's own policy, a call that
-    // is not the card's own asks the owner, and a risk the owner denied — of the kind of
-    // call the model made or of the risk the node is told to carry — stays denied (INV-12).
-    let decided = decideCardRunCall({
-      verdict,
-      ...(dispatched ? { dispatchedVerdict: dispatched } : {}),
-      risk,
-      args: cardCall.args,
-      ref,
-    });
-    // H-66: a place that held a secret asks a person in every mode, YOLO included, so
-    // even the card's own pinned call asks when it reaches one.
-    if (decided.decision === "allow" && sourceAt !== undefined) {
-      decided = { decision: "needs-you", reason: "policy" };
-    }
-    if (decided.decision === "allow") {
-      commitTerminal(cardCall);
-      return { decision: "allow" };
-    }
-    if (decided.decision === "deny") {
-      return { decision: "deny", reason: decided.reason };
-    }
-    const run = storage.runs.get(cardCall.userId, cardCall.runId);
-    if (!run) return { decision: "deny", reason: "the run ended" };
-    // `ask`, never the judge: a card run's ask goes to the owner.
-    return ask(
-      risk === cardCall.risk ? cardCall : { ...cardCall, risk },
-      run.conversationId,
-      device,
-      decided.reason,
-      undefined,
-      privileged,
-      terminalLine,
-      onAsk,
       terminal?.version,
     );
   }
@@ -1412,8 +1296,6 @@ export function createApprovals(options: ApprovalsOptions) {
     privileged = false,
     /** The full reconstructed line a terminal_send submits (RA-19 / OB-90). */
     terminalLine?: string,
-    /** H-67: told the approval's id once the call waits on it (the card goes Blocked). */
-    onAsk?: (approvalId: ApprovalId) => void,
     /** OB-90: committed terminal state version this approval is bound to. */
     expectedTerminalVersion?: number,
   ): Promise<Authorization> {
@@ -1453,89 +1335,58 @@ export function createApprovals(options: ApprovalsOptions) {
         ? ` — this place held a secret on ${isoDate(sourceAt)}`
         : "";
     const run = storage.runs.get(userId, runId);
-    // H-77: a card run that resumes after a restart re-asks for the call it was waiting on,
-    // under the same run and call id. It meets the approval it raised, which stays bound to
-    // what it showed (INV-13): other arguments or another device are refused, not re-asked.
-    const prior = call.cardId
-      ? storage.approvals.forCall(userId, runId, call.callId)
-      : null;
-    if (prior) {
-      if (
-        prior.cardId !== call.cardId ||
-        prior.argsHash !== argsHash ||
-        prior.deviceId !== device?.id
-      ) {
-        return {
-          decision: "deny",
-          reason: "the call changed since it was asked about",
-          approvalId: prior.id,
-        };
-      }
-      if (prior.status !== "pending") {
-        return decided(call, prior.id, prior.status);
-      }
-      if (at >= prior.expiresAt) {
-        close(userId, prior.id, "expired");
-        return decided(call, prior.id, "expired");
-      }
-    }
-    const approval =
-      prior ??
-      stream.commit((emit) => {
-        const created = storage.approvals.create(userId, {
-          id: newId("approval"),
-          runId,
-          conversationId,
-          callId: call.callId,
-          ...(decider !== userId ? { deciderId: decider } : {}),
-          ...(device ? { deviceId: device.id } : {}),
-          ...(call.cardId ? { cardId: call.cardId } : {}),
-          tool: call.tool.name,
-          risk: call.risk,
-          // SB-05: a privileged card names the exact command, where it runs and that it
-          // wants root. The card's arguments show the command, the cwd and the
-          // environment in full.
-          summary: (() => {
-            const raw = `${
-              privileged
-                ? privilegedSummary(
-                    call.args,
-                    device ? device.name : "the Hub",
-                    call.tool.name,
-                    terminalLine,
-                  )
-                : (call.summary ??
-                  (call.tool.name === "terminal_send" &&
-                  terminalLine !== undefined
-                    ? `${call.tool.name} (${call.risk}) on ${device ? device.name : "the Hub"}: ${terminalLine}`
-                    : `${call.tool.name} (${call.risk}) on ${device ? device.name : "the Hub"}`))
-            }${held}`;
-            // Protocol `Approval.summary` caps at 2000 chars; `args.line` always holds the full line.
-            return raw.length > 2000 ? `${raw.slice(0, 1999)}…` : raw;
-          })(),
-          // A privileged command is approved one at a time: the card never offers an
-          // "always" for it (SB-05).
-          ...(privileged ? { privileged: true as const } : {}),
-          args: shownArgs,
-          argsHash,
-          reason,
-          ...(reason === "tainted" && run?.taintSources
-            ? { taintSources: run.taintSources.slice(0, 16) }
-            : {}),
-          status: "pending",
-          createdAt: at,
-          // A card run's wait is 24 hours, not chat's five minutes (H-77).
-          expiresAt: at + (call.cardId ? CARD_APPROVAL_TTL_MS : ttlMs),
-        });
-        emit(decider, {
-          type: "approval.requested",
-          data: { approval: created },
-        });
-        return created;
+    const approval = stream.commit((emit) => {
+      const created = storage.approvals.create(userId, {
+        id: newId("approval"),
+        runId,
+        conversationId,
+        callId: call.callId,
+        ...(decider !== userId ? { deciderId: decider } : {}),
+        ...(device ? { deviceId: device.id } : {}),
+        tool: call.tool.name,
+        risk: call.risk,
+        // SB-05: a privileged card names the exact command, where it runs and that it
+        // wants root. The card's arguments show the command, the cwd and the
+        // environment in full.
+        summary: (() => {
+          const raw = `${
+            privileged
+              ? privilegedSummary(
+                  call.args,
+                  device ? device.name : "the Hub",
+                  call.tool.name,
+                  terminalLine,
+                )
+              : (call.summary ??
+                (call.tool.name === "terminal_send" &&
+                terminalLine !== undefined
+                  ? `${call.tool.name} (${call.risk}) on ${device ? device.name : "the Hub"}: ${terminalLine}`
+                  : `${call.tool.name} (${call.risk}) on ${device ? device.name : "the Hub"}`))
+          }${held}`;
+          // Protocol `Approval.summary` caps at 2000 chars; `args.line` always holds the full line.
+          return raw.length > 2000 ? `${raw.slice(0, 1999)}…` : raw;
+        })(),
+        // A privileged command is approved one at a time: the card never offers an
+        // "always" for it (SB-05).
+        ...(privileged ? { privileged: true as const } : {}),
+        args: shownArgs,
+        argsHash,
+        reason,
+        ...(reason === "tainted" && run?.taintSources
+          ? { taintSources: run.taintSources.slice(0, 16) }
+          : {}),
+        status: "pending",
+        createdAt: at,
+        expiresAt: at + ttlMs,
       });
+      emit(decider, {
+        type: "approval.requested",
+        data: { approval: created },
+      });
+      return created;
+    });
     pendingPerRun.set(runId, (pendingPerRun.get(runId) ?? 0) + 1);
     setRunStatus(userId, runId, "running", "awaiting_approval");
-    onAsk?.(approval.id);
 
     const status = await new Promise<Approval["status"]>((resolve) => {
       let done = false;
@@ -1575,27 +1426,6 @@ export function createApprovals(options: ApprovalsOptions) {
     expectedTerminalVersion?: number,
   ): Authorization {
     if (status === "approved") {
-      // A card run's approval outlives its process, so it is claimed: one call, once, even
-      // when a resumed run asks again (H-77, INV-13).
-      const at = now();
-      if (
-        call.cardId &&
-        !storage.approvals.claim(call.userId, approvalId, at)
-      ) {
-        // claim also refuses once expires_at passes: say which (review #125).
-        const expiresAt = storage.approvals.get(
-          call.userId,
-          approvalId,
-        )?.expiresAt;
-        return {
-          decision: "deny",
-          reason:
-            expiresAt === undefined || at >= expiresAt
-              ? "nobody approved it in time"
-              : "that approval was already used",
-          approvalId,
-        };
-      }
       // OB-90: an approval for `terminal_send` is bound to the committed terminal line
       // state it was inspected against; if another send mutated the session while waiting,
       // void the approval instead of executing an unknown line.
@@ -1614,13 +1444,7 @@ export function createApprovals(options: ApprovalsOptions) {
       }
       // The policy may have changed while the person decided (the owner set the device to
       // deny, or stopped sharing it): an approval can't outlast that (review M3).
-      const hubWrapper = call[HUB_CARD_WRAPPER];
-      const recheckClassify =
-        call.cardId === undefined ||
-        (hubWrapper !== "card_read" &&
-          hubWrapper !== "card_write" &&
-          hubWrapper !== "card_git");
-      const current = verdictFor(call, false, recheckClassify).verdict;
+      const current = verdictFor(call, false).verdict;
       if (current.decision === "deny") {
         return { ...current, approvalId };
       }
@@ -1690,12 +1514,8 @@ export function createApprovals(options: ApprovalsOptions) {
           // Where it is stored: with the run, under the run's user.
           const owner = approval.userId;
           if (approval.status !== "pending") return { status: approval.status };
-          // A card run's approval survives a restart (H-77): the resumed run claims the
-          // decision recorded here, so it may have no waiter yet. A chat approval with no
-          // waiter belongs to a run that died: nothing may act on it.
-          const kept =
-            (waiters.get(approval.id)?.size ?? 0) > 0 ||
-            approval.cardId !== undefined;
+          // A chat approval with no waiter belongs to a run that died: nothing may act on it.
+          const kept = (waiters.get(approval.id)?.size ?? 0) > 0;
           if (!kept || now() >= approval.expiresAt) {
             close(owner, approval.id, kept ? "expired" : "cancelled");
             return {
@@ -1768,8 +1588,7 @@ export function createApprovals(options: ApprovalsOptions) {
           const always =
             p.decision === "approve" && p.scope === "always_device";
           // RA-25: "Allow screen control for 10 minutes". Only a GUI-tool approval on a
-          // device can carry it, and only as an approval: a denial or a card run's
-          // unattended approval never gets one.
+          // device can carry it, and only as an approval: a denial never gets one.
           const screenSession =
             p.decision === "approve" && p.scope === "screen_session";
           let screenGrant:
@@ -1792,11 +1611,6 @@ export function createApprovals(options: ApprovalsOptions) {
             if (approval.privileged) {
               throw invalid(
                 "a screen session is never for a privileged command",
-              );
-            }
-            if (approval.cardId !== undefined) {
-              throw invalid(
-                "a card run's screen approval is approved one at a time",
               );
             }
             // H-66: a place that held a secret asks a person on every call, so a session
@@ -2142,11 +1956,6 @@ export function createApprovals(options: ApprovalsOptions) {
       return verdictFor(call).verdict;
     },
     /**
-     * H-67: the card run's `authorize` hook. The card run's own rule decides what runs
-     * without asking; everything else asks the owner (never Smart's model).
-     */
-    cardRun,
-    /**
      * OB-52: consumes the proof a step-up approval click earned for this call: the decider's
      * recently signed-in session. Undefined when no click proved one, when it was already
      * consumed, or when it has gone stale; the config tool then fails closed.
@@ -2203,7 +2012,7 @@ export function createApprovals(options: ApprovalsOptions) {
     /** Cancels every pending approval: their calls are refused. */
     close() {
       for (const [id, set] of [...waiters]) {
-        for (const w of [...set]) close(w.userId, id, "cancelled", true);
+        for (const w of [...set]) close(w.userId, id, "cancelled");
       }
     },
   };

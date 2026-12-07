@@ -40,12 +40,11 @@ import { browserScreens } from "./scenarios/browser-help.tsx";
 import { chatScreens } from "./scenarios/chats.tsx";
 import { connectorScreens } from "./scenarios/connectors.tsx";
 import { desktopHandoffScreens } from "./scenarios/desktop-handoff.tsx";
-import { devTeamScreens } from "./scenarios/dev-team.tsx";
 import { deviceScreens } from "./scenarios/devices.tsx";
 import { cssFileName, out, page, type Screen } from "./scenarios/harness.tsx";
 import { hubKeyScreens } from "./scenarios/hub-key.tsx";
 import { memoryScreens } from "./scenarios/memory.tsx";
-import { cardDetailScreens, projectScreens } from "./scenarios/projects.tsx";
+import { projectScreens } from "./scenarios/projects.tsx";
 import { providerScreens } from "./scenarios/providers.tsx";
 import { quarantineScreens } from "./scenarios/quarantine.tsx";
 import { registryScreens } from "./scenarios/registry.tsx";
@@ -93,9 +92,7 @@ const SCREENS: readonly Screen[] = [
   ...brainScreens,
   ...quarantineScreens,
   ...vaultScreens,
-  ...devTeamScreens,
   ...memoryScreens.pointer,
-  ...cardDetailScreens,
   ...memoryScreens.longTerm,
   ...browserScreens,
   ...desktopHandoffScreens,

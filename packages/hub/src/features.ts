@@ -93,8 +93,7 @@ function needs(
   };
   const area = method.slice(0, method.indexOf("."));
   if (area === "routine") return ["routines"];
-  if (["project", "card", "devTeam", "lesson"].includes(area))
-    return ["projects"];
+  if (["project", "task"].includes(area)) return ["projects"];
   const out: HubFeature[] = [];
   if (method.startsWith("device.")) out.push("devices");
   if (method === "fs.listDirs" || method === "fs.mkdir") {

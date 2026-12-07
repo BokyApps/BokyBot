@@ -81,19 +81,18 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
         ? { owner: a.deciderId }
         : { owner: a.userId, conversationId: a.conversationId };
     }
-    case "project.proposed":
-      return {
-        owner: e.data.proposal.userId,
-        conversationId: e.data.proposal.conversationId,
-      };
     case "project.updated":
       return { owner: e.data.project.userId };
-    case "card.updated":
-      return { owner: e.data.card.userId };
-    case "card.deleted":
+    case "project.deleted":
       return { owner: e.data.userId };
-    case "card.note":
-      return { owner: e.data.note.userId };
+    case "task.updated":
+      return { owner: e.data.task.userId };
+    case "task.deleted":
+      return { owner: e.data.userId };
+    case "task.comment.created":
+      return { owner: e.data.comment.userId };
+    case "task.comment.deleted":
+      return { owner: e.data.userId };
     // OB-01: only ever sent to the bot's owner.
     case "bot.changed":
       return { owner: e.data.bot.userId };
@@ -108,11 +107,8 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
     // owner's stream is ever sent one.
     case "mcpServer.changed":
       return {};
-    // The janitor's disk alert (H-89): the Hub's own news for its owner, and no entity
-    // of anybody else's, so there is no owner to check.
     case "hub.settings.changed":
     case "hub.update.changed":
-    case "janitor.alert":
     // DF-48: the owner's own sign-in progress, sent only to the caller who started it.
     case "runtime.login":
       return {};
