@@ -255,6 +255,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     connectors.agentMail.handler,
     connectors.composio.handler,
     connectors.remoteMcp.handler,
+    connectors.gitRepos.handler,
     desktop.handler,
     xEmbeds.handler,
     sweeps.storedSweep.handler,

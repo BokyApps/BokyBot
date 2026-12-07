@@ -500,7 +500,13 @@ export function createEventStream(options: EventStreamOptions): EventStream {
           if (set) set.add(sub);
           else byUser.set(userId, new Set([sub]));
           void replay(sub, sub.generation);
-          return { headSeq };
+          const deviceIds = [
+            ...new Set([
+              ...storage.devices.list(userId).map((d) => d.id),
+              ...storage.devices.listAccessible(userId).map((d) => d.id),
+            ]),
+          ];
+          return { headSeq, deviceIds };
         },
       },
     },

@@ -9,11 +9,20 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { HubClient } from "@bokybot/client";
 import { HubProvider } from "@bokybot/client/react";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import type { VaultItem, VaultValues } from "@bokybot/protocol";
+import {
+  ErrorCode,
+  RpcError,
+  type VaultItem,
+  type VaultValues,
+} from "@bokybot/protocol";
 import { FakeHub, fixtures as f } from "@bokybot/protocol/testing";
 import type { AuthApi } from "../settings/auth-api.ts";
 import { VaultSection } from "./VaultPanel.tsx";
-import { VAULT_CARD_WARNING } from "./vault.ts";
+import {
+  VAULT_CARD_WARNING,
+  VAULT_SSH_KEY_ERROR,
+  VAULT_SSH_PASSPHRASE_REQUIRED_ERROR,
+} from "./vault.ts";
 
 withDom();
 
@@ -203,6 +212,13 @@ function valuesFor(item: VaultItem): VaultValues {
       };
     case "sudo":
       return { type: "sudo", password: "pc-sudo-pw" };
+    case "ssh_key":
+      return {
+        type: "ssh_key",
+        privateKey:
+          "-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----\n",
+        publicKey: item.publicKey,
+      };
     case "passkey":
       return {
         type: "passkey",
@@ -836,5 +852,159 @@ describe("SV-03: bulk actions, purge and the danger zone", () => {
       "the purged vault",
     );
     expect(s.hub.received.some((c) => c.method === "vault.purge")).toBe(true);
+  });
+});
+
+describe("SSH keys in Vault panel", () => {
+  test("adds via paste/file, generates Ed25519, filters by SSH keys chip, copies public key without step-up, reveals and edits/clears", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+
+    // 1. Add pasted SSH key with username and hosts
+    await s.click("Add");
+    await s.click("SSH key");
+    await s.input("Name", "Prod Bastion");
+    await s.input(
+      "Private key",
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    await s.input("Default username (optional)", "deploy");
+    await s.input(
+      "Allowed hosts (optional)",
+      "10.0.0.10, bastion.example:2222",
+    );
+    await s.click("Add item");
+    await until(() => s.hasRow("Prod Bastion"), "the pasted ssh key");
+    expect(s.view.container.textContent).toContain("ED25519");
+    expect(s.view.container.textContent).toContain("deploy@10.0.0.10 +1");
+    expect(s.view.container.textContent).not.toContain("abc123");
+
+    // 2. Generate Ed25519 key via hub RPC
+    await s.click("Add");
+    await s.click("SSH key");
+    await s.click("Generate Ed25519 key");
+    await s.input("Name", "Prod Deploy");
+    await s.input("Default username (optional)", "deploy");
+    await s.input("Allowed hosts (optional)", "203.0.113.10");
+    await s.click("Generate key");
+    await until(() => s.hasRow("Prod Deploy"), "the generated ssh key");
+    const genReq = s.hub.received.find(
+      (c) => c.method === "vault.ssh.generate",
+    );
+    expect(genReq?.params).toMatchObject({
+      name: "Prod Deploy",
+      sshUsername: "deploy",
+      hosts: ["203.0.113.10"],
+      bots: "all",
+    });
+
+    // 3. Filter chip shows only SSH keys
+    await s.click("SSH keys");
+    expect(s.hasRow("Prod Bastion")).toBe(true);
+    expect(s.hasRow("Prod Deploy")).toBe(true);
+    expect(s.hasRow("Facebook")).toBe(false);
+
+    // 4. Copy public key works with zero step-up
+    const prevDesc = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => {
+          copied = text;
+        },
+      },
+      configurable: true,
+    });
+    try {
+      await s.act(() =>
+        rtl.fireEvent.click(
+          s.row("Prod Deploy").getByRole("button", { name: "Copy public key" }),
+        ),
+      );
+      await until(
+        () => s.q.queryByText("Copied public key."),
+        "copied public key status",
+      );
+      expect(copied).toMatch(/^ssh-ed25519 /);
+      expect(s.reauths()).toBe(0);
+    } finally {
+      if (prevDesc) Object.defineProperty(navigator, "clipboard", prevDesc);
+    }
+
+    // 5. Reveal shows private key & public key
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Prod Deploy").getByRole("button", { name: "Show" }),
+      ),
+    );
+    await until(
+      () => s.row("Prod Deploy").queryByLabelText("Revealed values"),
+      "revealed ssh values",
+    );
+    expect(
+      s.row("Prod Deploy").getByLabelText("Revealed values").textContent,
+    ).toContain("-----BEGIN OPENSSH PRIVATE KEY-----");
+
+    // 6. Edit clears optional sshUsername & hosts cleanly
+    await s.act(() =>
+      rtl.fireEvent.click(
+        s.row("Prod Deploy").getByRole("button", { name: "Edit" }),
+      ),
+    );
+    await until(() => s.q.queryByText("Edit Prod Deploy"), "edit ssh key form");
+    await s.input("Default username (optional)", "");
+    await s.input("Allowed hosts (optional)", "");
+    await s.click("Save changes");
+    await until(
+      () => s.q.queryByText("Edit Prod Deploy") === null,
+      "edit form closed",
+    );
+    const updateReq = s.updates.at(-1);
+    expect(updateReq?.fields).toMatchObject({
+      name: "Prod Deploy",
+      sshUsername: null,
+      hosts: null,
+    });
+  });
+
+  test("clears stale client validation errors and surfaces field-specific Hub rejections", async () => {
+    const s = await open({
+      items: [f.vaultItem],
+    });
+    await until(() => s.q.queryByText("Facebook"), "the list");
+
+    await s.click("Add");
+    await s.click("SSH key");
+    await s.input("Name", "Prod Server");
+    await s.input(
+      "Private key",
+      "-----BEGIN OPENSSH PRIVATE KEY-----\ntruncated",
+    );
+    await s.click("Add item");
+
+    const clientAlert = await until(
+      () => s.q.queryByRole("alert"),
+      "client SSH validation alert",
+    );
+    expect(clientAlert.textContent).toBe(VAULT_SSH_KEY_ERROR);
+
+    s.client.vaultAdd = async () => {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "values.passphrase: this private key requires a passphrase",
+      );
+    };
+    await s.input(
+      "Private key",
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----",
+    );
+    await s.click("Add item");
+
+    await until(
+      () =>
+        s.q.queryByRole("alert")?.textContent ===
+        VAULT_SSH_PASSPHRASE_REQUIRED_ERROR,
+      "Hub passphrase-required alert",
+    );
   });
 });

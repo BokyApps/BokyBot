@@ -100,6 +100,20 @@ export function BotCard({
                 </strong>{" "}
                 {deviceNames(devices, bot.allowedDevices)}
               </span>
+              {(bot.repos?.length ?? 0) > 0 ? (
+                <span className={wraps}>
+                  <strong className="font-semibold text-fg">
+                    Repositories:
+                  </strong>{" "}
+                  {(bot.repos ?? [])
+                    .slice(0, 3)
+                    .map((r) => `${r.owner}/${r.name}`)
+                    .join(", ")}
+                  {(bot.repos?.length ?? 0) > 3
+                    ? ` +${(bot.repos?.length ?? 0) - 3} more`
+                    : ""}
+                </span>
+              ) : null}
             </span>
           </span>
           <span className="flex min-w-0 flex-col gap-1 text-sm text-muted md:flex-1">

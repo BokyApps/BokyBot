@@ -195,6 +195,8 @@ export const RuntimeLogin = z.object({
     .optional(),
   /** The CLI asks for the code shown after sign-in (`runtime.login.submit`). */
   paste: z.boolean().optional(),
+  /** Hub-authored error shown while waiting (e.g., rejected pasted API key). Never raw CLI output (INV-07). */
+  error: z.string().max(200).optional(),
   account: z.email().max(320).optional(),
 });
 export type RuntimeLogin = z.infer<typeof RuntimeLogin>;

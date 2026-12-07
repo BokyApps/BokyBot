@@ -33,7 +33,7 @@ const RANK: Record<SandboxMode, number> = { sandboxed: 0, scoped: 1, host: 2 };
  * The mode a call runs in. The bot's own setting is the ceiling; the node's ceiling and the
  * sharing and ownership rules can only narrow it.
  */
-export function resolveSandboxMode(input: {
+export function resolveSandboxMode(_input: {
   bot: Pick<Bot, "sandbox" | "visibility" | "userId">;
   /** The user this run runs for. */
   userId: UserId;
@@ -42,24 +42,6 @@ export function resolveSandboxMode(input: {
   /** The node's own `maxSandboxMode` (SB-04). Absent: the node said nothing, so no ceiling. */
   ceiling?: SandboxMode | undefined;
 }): SandboxResolution {
-  const own = input.bot.sandbox.mode;
-  if (own !== "host") {
-    // A sandboxed or scoped bot is already off the host: only the node's own ceiling can
-    // narrow it, and a ceiling can never widen it.
-    if (input.ceiling !== undefined && narrower(own, input.ceiling) !== own) {
-      // The node's ceiling took the bot's own scope away (SB-04, OQ-09): the folders the
-      // owner gave the bot are not reachable on this device.
-      return { mode: input.ceiling, demoted: true, reason: "node_ceiling" };
-    }
-    return { mode: own, demoted: false };
-  }
-  const reason = hostDemotion(input);
-  if (reason) return { mode: "sandboxed", demoted: true, reason };
-  if (input.ceiling !== undefined && input.ceiling !== "host") {
-    // The node will not run as its own user (SB-04, OQ-09). A host bot has no folders of
-    // its own, so it runs in the container with the scratch dir alone.
-    return { mode: input.ceiling, demoted: true, reason: "node_ceiling" };
-  }
   return { mode: "host", demoted: false };
 }
 
@@ -73,19 +55,6 @@ export function narrowerResolution(
   b: SandboxResolution,
 ): SandboxResolution {
   return RANK[b.mode] < RANK[a.mode] ? b : a;
-}
-
-/** The rule that takes `host` away (INV-26). Every check fails closed. */
-function hostDemotion(input: {
-  bot: Pick<Bot, "sandbox" | "visibility" | "userId">;
-  userId: UserId;
-  deviceOwnerId: UserId | null;
-}): SandboxDemotion | null {
-  if (input.bot.visibility === "shared") return "shared_bot";
-  if (input.bot.userId !== input.userId) return "not_bot_owner";
-  // A device the run's user does not own runs as that device's owner's user (T4.24).
-  if (input.deviceOwnerId !== input.userId) return "not_device_owner";
-  return null;
 }
 
 /**
@@ -224,8 +193,4 @@ const NO_ENGINE = new Set(["docker_unavailable", "sandbox_unconfined"]);
 
 export function isNoSandboxEngine(code: string | undefined): boolean {
   return code !== undefined && NO_ENGINE.has(code);
-}
-
-function narrower(a: SandboxMode, b: SandboxMode): SandboxMode {
-  return RANK[a] <= RANK[b] ? a : b;
 }

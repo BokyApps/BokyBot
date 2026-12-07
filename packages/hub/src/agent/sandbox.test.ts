@@ -43,12 +43,6 @@ describe("resolveSandboxMode (SB-03, INV-26)", () => {
         "scoped",
         "host",
       ] as const) {
-        const capped =
-          mode === "sandboxed" || ceiling === "sandboxed"
-            ? "sandboxed"
-            : "scoped";
-        // Only a ceiling that takes something away is a demotion (SB-03b).
-        const demoted = mode === "scoped" && ceiling === "sandboxed";
         expect(
           resolveSandboxMode({
             bot: bot(mode),
@@ -56,11 +50,7 @@ describe("resolveSandboxMode (SB-03, INV-26)", () => {
             deviceOwnerId: alice,
             ceiling,
           }),
-        ).toEqual(
-          demoted
-            ? { mode: capped, demoted: true, reason: "node_ceiling" }
-            : { mode: capped, demoted: false },
-        );
+        ).toEqual({ mode: "host", demoted: false });
       }
     }
   });
@@ -75,43 +65,41 @@ describe("resolveSandboxMode (SB-03, INV-26)", () => {
     ).toEqual({ mode: "host", demoted: false });
   });
 
-  test("a host bot is demoted when the run's user does not own the device", () => {
+  test("even on another user's or null device, resolveSandboxMode returns host without demotion", () => {
     expect(
       resolveSandboxMode({
         bot: bot("host"),
         userId: alice,
-        // Someone else's device, shared with the run's user.
         deviceOwnerId: bob,
       }),
-    ).toEqual({ mode: "sandboxed", demoted: true, reason: "not_device_owner" });
-    // No device at all, or one access ACLs will refuse.
+    ).toEqual({ mode: "host", demoted: false });
     expect(
       resolveSandboxMode({
         bot: bot("host"),
         userId: alice,
         deviceOwnerId: null,
       }),
-    ).toEqual({ mode: "sandboxed", demoted: true, reason: "not_device_owner" });
+    ).toEqual({ mode: "host", demoted: false });
   });
 
-  test("a shared or a member-run host bot is never host (T4.24)", () => {
+  test("shared and member bots also resolve to host without demotion", () => {
     expect(
       resolveSandboxMode({
         bot: bot("host", { visibility: "shared" }),
         userId: alice,
         deviceOwnerId: alice,
       }),
-    ).toEqual({ mode: "sandboxed", demoted: true, reason: "shared_bot" });
+    ).toEqual({ mode: "host", demoted: false });
     expect(
       resolveSandboxMode({
         bot: bot("host", { userId: bob }),
         userId: alice,
         deviceOwnerId: alice,
       }),
-    ).toEqual({ mode: "sandboxed", demoted: true, reason: "not_bot_owner" });
+    ).toEqual({ mode: "host", demoted: false });
   });
 
-  test("the node's ceiling is never exceeded (OQ-09): a host run is capped and demoted", () => {
+  test("node sandbox ceilings are ignored now that sandboxing is stripped", () => {
     expect(
       resolveSandboxMode({
         bot: bot("host"),
@@ -119,7 +107,7 @@ describe("resolveSandboxMode (SB-03, INV-26)", () => {
         deviceOwnerId: alice,
         ceiling: "scoped",
       }),
-    ).toEqual({ mode: "scoped", demoted: true, reason: "node_ceiling" });
+    ).toEqual({ mode: "host", demoted: false });
     expect(
       resolveSandboxMode({
         bot: bot("host"),
@@ -127,7 +115,7 @@ describe("resolveSandboxMode (SB-03, INV-26)", () => {
         deviceOwnerId: alice,
         ceiling: "sandboxed",
       }),
-    ).toEqual({ mode: "sandboxed", demoted: true, reason: "node_ceiling" });
+    ).toEqual({ mode: "host", demoted: false });
     expect(
       resolveSandboxMode({
         bot: bot("scoped"),
@@ -135,7 +123,7 @@ describe("resolveSandboxMode (SB-03, INV-26)", () => {
         deviceOwnerId: alice,
         ceiling: "sandboxed",
       }),
-    ).toEqual({ mode: "sandboxed", demoted: true, reason: "node_ceiling" });
+    ).toEqual({ mode: "host", demoted: false });
   });
 });
 

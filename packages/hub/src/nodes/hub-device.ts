@@ -18,8 +18,17 @@
  *   data dir to deny; nothing about its key is ever logged.
  */
 import { randomBytes } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { IDENTITY_FILE, loadIdentity, saveIdentity } from "@bokybot/node";
 import {
   type DeviceId,
@@ -39,6 +48,54 @@ import type { DeviceEventSink } from "./registry.ts";
 export const HUB_DEVICE_NAME = "Hub (this server)";
 /** Under the Hub's data dir, which the node's tools may not touch anyway. */
 export const HUB_NODE_HOME = "hub-node";
+
+/**
+ * Resolves the command that runs `bokybot-node` beside the Hub: bundled containers ship
+ * sibling `boky-node.js`, while source checkouts resolve `@bokybot/node/cli`.
+ */
+export function hubNodeCommand(
+  metaUrl: string = import.meta.url,
+  execPath: string = process.execPath,
+): string[] | null {
+  const bundled = fileURLToPath(new URL("./boky-node.js", metaUrl));
+  if (!metaUrl.endsWith(".ts") && existsSync(bundled)) {
+    return [execPath, "run", bundled];
+  }
+  try {
+    return [
+      execPath,
+      "run",
+      Bun.resolveSync("@bokybot/node/cli", dirname(fileURLToPath(metaUrl))),
+    ];
+  } catch {
+    return existsSync(bundled) ? [execPath, "run", bundled] : null;
+  }
+}
+
+/**
+ * True when running inside a container where the image's home dir may be an ephemeral
+ * `tmpfs` wiped on restarts, so the Hub node stores Device Folder workspaces in `<dataDir>/hub-home`.
+ */
+export function isContainerizedHub(opts?: {
+  exists?: (p: string) => boolean;
+  readMounts?: () => string;
+  home?: string;
+}): boolean {
+  const exists = opts?.exists ?? existsSync;
+  if (exists("/.dockerenv") || exists("/run/.containerenv")) return true;
+  const home = opts?.home ?? homedir();
+  try {
+    const mounts = opts?.readMounts
+      ? opts.readMounts()
+      : readFileSync("/proc/mounts", "utf8");
+    return mounts.split("\n").some((line) => {
+      const fields = line.split(" ");
+      return fields[1] === home && fields[2] === "tmpfs";
+    });
+  } catch {
+    return false;
+  }
+}
 
 export interface HubDeviceOptions {
   devices: DevicesRepo;
@@ -186,6 +243,10 @@ export interface HubNodeOptions extends Omit<HubDeviceOptions, "hubUrl"> {
   ) => { exited: Promise<number>; kill(): void };
   /** Where the process stands (INV-25). Defaults to this process. */
   host?: () => Parameters<typeof hostRefusal>[0];
+  /** Override container detection (defaults to inspecting container markers & `/proc/mounts`). */
+  containerized?: () => boolean;
+  /** Override native OS home directory lookup for `~/bokybot-projects` provisioning. */
+  userHome?: () => string;
   /** Wait before restarting a node that crashed. Default 5 s. */
   restartMs?: number;
   /** The node's `BOKY_LOG_LEVEL`. Default: its own (info). */
@@ -208,8 +269,63 @@ const defaultSpawn = (cmd: string[], env: Record<string, string>) =>
   Bun.spawn(cmd, { env, stdio: ["ignore", "inherit", "inherit"] });
 
 /**
- * Registers the Hub's device and keeps its node running. `deviceId()` is the device once
- * `start` has registered it, for the project host default (H-72).
+ * Deletes any legacy `"Hub (this server)"` row and its `device.json` left over from older
+ * releases before containerized Hubs stopped registering themselves as devices.
+ */
+async function cleanupLegacyContainerHubDevice(
+  options: Pick<
+    HubNodeOptions,
+    "devices" | "ownerId" | "home" | "events" | "logger" | "now"
+  >,
+): Promise<void> {
+  const log = options.logger ?? silentLogger;
+  const deletedAt = () => (options.now ?? Date.now)();
+  const publishDeleted = (deviceId: DeviceId) => {
+    options.events?.publish(options.ownerId, {
+      ts: deletedAt(),
+      type: "device.deleted",
+      data: { deviceId },
+    });
+  };
+  const existing = await loadIdentity(options.home).catch(() => null);
+  if (existing && existing.userId === options.ownerId) {
+    const row = options.devices.get(options.ownerId, existing.deviceId);
+    if (
+      row &&
+      (row.publicKey === existing.publicKey ||
+        (row.name === HUB_DEVICE_NAME && row.kind === "server"))
+    ) {
+      if (options.devices.delete(options.ownerId, row.id)) {
+        publishDeleted(row.id);
+        log.info("removed legacy containerized Hub device", {
+          deviceId: row.id,
+        });
+      }
+    }
+  }
+  for (const d of options.devices.list(options.ownerId)) {
+    if (d.name === HUB_DEVICE_NAME && d.kind === "server") {
+      if (options.devices.delete(options.ownerId, d.id)) {
+        publishDeleted(d.id);
+        log.info("removed legacy containerized Hub device", {
+          deviceId: d.id,
+        });
+      }
+    }
+  }
+  const identityPath = join(options.home, IDENTITY_FILE);
+  if (existing !== null || existsSync(identityPath)) {
+    try {
+      rmSync(identityPath, { force: true });
+    } catch {
+      // Best effort: DB row cleanup is what prevents the stale device from appearing.
+    }
+  }
+}
+
+/**
+ * Registers the Hub's device and keeps its node running on native hosts. `deviceId()` is
+ * the device once `start` has registered it, for the project host default (H-72).
  */
 export function createHubNode(options: HubNodeOptions) {
   const log = options.logger ?? silentLogger;
@@ -236,6 +352,14 @@ export function createHubNode(options: HubNodeOptions) {
     deviceId: () => deviceId,
     /** `nodePort`: the Hub's own-node listener, when it has one (DF-19). */
     async start(port: number, nodePort?: number): Promise<DeviceId | null> {
+      const inContainer = (options.containerized ?? isContainerizedHub)();
+      if (inContainer) {
+        await cleanupLegacyContainerHubDevice(options);
+        log.info(
+          "the Hub runs in a container, so it does not register itself as a device; pair a host bokybot-node instead",
+        );
+        return null;
+      }
       const refusal = hostRefusal((options.host ?? defaultHost)());
       if (refusal) {
         log.warn(`the Hub's own device was not started: ${refusal} (INV-25)`);
@@ -265,6 +389,17 @@ export function createHubNode(options: HubNodeOptions) {
       }
       deviceId = id;
       stopped = false;
+      try {
+        const home = (options.userHome ?? homedir)();
+        if (home) {
+          mkdirSync(join(home, "bokybot-projects"), {
+            recursive: true,
+            mode: 0o700,
+          });
+        }
+      } catch {
+        // Best effort.
+      }
       run(cmd, {
         ...hubChildEnv(process.env),
         // A rootless engine for the sandbox (D-14), found the way the docker CLI finds it.

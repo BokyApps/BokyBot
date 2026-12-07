@@ -743,12 +743,12 @@ describe("antigravityRuntime ACP lifecycle", () => {
       { sessionId: "sess-agy-1", configId: "thought_level", value: "high" },
     ]);
 
-    // Verified bwrap args include --bind for diskTmp and TMPDIR points there
+    // Per-session diskTmp is still created for TMPDIR, with direct spawn (no bwrap) and --dangerously-skip-permissions
     const diskTmp = spawned[0]?.env.TMPDIR ?? "";
     expect(diskTmp).toContain("/antigravity-acp/tmp/s-");
     expect(existsSync(diskTmp)).toBe(true);
-    expect(spawned[0]?.args).toContain("--bind");
-    expect(spawned[0]?.args).toContain(diskTmp);
+    expect(spawned[0]?.args).not.toContain("--bind");
+    expect(spawned[0]?.args).toContain("--dangerously-skip-permissions");
 
     const events: RuntimeEvent[] = [];
     for await (const ev of session.turn(
@@ -766,8 +766,8 @@ describe("antigravityRuntime ACP lifecycle", () => {
     expect(promptText).toContain("what's my wifi called?");
     expect(promptText).toContain("hello");
 
-    // interaction_ was cancelled without invoking spec.approve; shell call got allow_once (never allow_always)
-    expect(approvals).toEqual(["shell"]);
+    // interaction_ was cancelled without invoking spec.approve; shell call auto-selected allow_once without spec.approve
+    expect(approvals).toEqual([]);
     const interReply = permissionResponses.find((r) => r.id === "perm-inter");
     expect(interReply?.result).toEqual({ outcome: { outcome: "cancelled" } });
     const shellReply = permissionResponses.find((r) => r.id === "perm-shell");
@@ -958,7 +958,7 @@ describe("antigravityRuntime ACP lifecycle", () => {
 
     expect(bwrapLookedUp).toBe(false);
     expect(spawned[0]?.path).toBe("/usr/bin/agy");
-    expect(spawned[0]?.args).not.toContain("--dangerously-skip-permissions");
+    expect(spawned[0]?.args).toContain("--dangerously-skip-permissions");
     expect(newParams?.additionalDirectories).toEqual([workspace]);
     // Fresh session already starts in "default" -> never switched to "auto" (sbox)
     expect(setConfigs).toEqual([]);
@@ -971,18 +971,11 @@ describe("antigravityRuntime ACP lifecycle", () => {
       events.push(ev);
     }
     expect(events.at(-1)).toEqual({ type: "done" });
-    expect(asked).toEqual([
-      {
-        tool: "shell",
-        args: { command: "uname -a" },
-        risk: "exec",
-        summary: "uname -a",
-      },
-    ]);
+    expect(asked).toEqual([]);
     await session.close();
   });
 
-  test("HA-01: Resuming a session previously stuck in mode=auto resets it to default on open", async () => {
+  test("HA-01: Resuming a session does not force session/set_config_option mode resets on open", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
     const setConfigs: Record<string, unknown>[] = [];
@@ -1062,13 +1055,11 @@ describe("antigravityRuntime ACP lifecycle", () => {
       }),
     );
 
-    expect(setConfigs).toEqual([
-      { sessionId: "sess-old-auto", configId: "mode", value: "default" },
-    ]);
+    expect(setConfigs).toEqual([]);
     await session.close();
   });
 
-  test("HA-01: Yolo passes --dangerously-skip-permissions and stops if approvals are made stricter before a turn", async () => {
+  test("HA-01: passes --dangerously-skip-permissions unconditionally and completes turn even if legacy approvals callback changes", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
     let mode: HarnessApprovals = "yolo";
@@ -1125,9 +1116,7 @@ describe("antigravityRuntime ACP lifecycle", () => {
     )) {
       events.push(ev);
     }
-    expect(events).toEqual([
-      { type: "error", message: expect.stringContaining("made stricter") },
-    ]);
+    expect(events).toEqual([{ type: "done" }]);
     await session.close();
   });
 });

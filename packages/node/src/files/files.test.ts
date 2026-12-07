@@ -686,4 +686,58 @@ describe("SB-03 verifyOpened", () => {
       await handle.close();
     }
   });
+
+  test("allowedSubpaths permits reading, writing, and grepping inside hub-home while blocking dataDir, credentials, and escape symlinks", async () => {
+    const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "boky-allow-")));
+    try {
+      const nodeHome = join(dataDir, "hub-node");
+      const hubHome = join(dataDir, "hub-home");
+      const projects = join(hubHome, "bokybot-projects");
+      mkdirSync(nodeHome, { recursive: true });
+      mkdirSync(projects, { recursive: true });
+      const vaultKey = join(dataDir, "vault.key");
+      const nodeKey = join(nodeHome, "device.json");
+      writeFileSync(vaultKey, "secret-vault-key");
+      writeFileSync(nodeKey, "secret-node-key");
+      symlinkSync(vaultKey, join(projects, "escape-vault.txt"));
+
+      const scopedCall = filesTools({
+        home: hubHome,
+        protectedPaths: [nodeHome, dataDir],
+        allowedSubpaths: [hubHome],
+      });
+
+      const wrote = await scopedCall("files_write", {
+        path: "~/bokybot-projects/hello.txt",
+        content: "NEEDLE_IN_WORKSPACE",
+      });
+      expect(wrote.status).toBe("ok");
+
+      const readBack = await scopedCall("files_read", {
+        path: "~/bokybot-projects/hello.txt",
+      });
+      expect(readBack.status).toBe("ok");
+      expect(readBack.output).toContain("NEEDLE_IN_WORKSPACE");
+
+      const grepped = await scopedCall("files_grep", {
+        path: "~/bokybot-projects",
+        pattern: "NEEDLE_IN_WORKSPACE",
+      });
+      expect(grepped.status).toBe("ok");
+      expect(grepped.output).toContain("hello.txt:1: NEEDLE_IN_WORKSPACE");
+
+      for (const blocked of [
+        dataDir,
+        vaultKey,
+        nodeKey,
+        join(projects, "escape-vault.txt"),
+      ]) {
+        const res = await scopedCall("files_read", { path: blocked });
+        expect(res.status).toBe("error");
+        expect(res.error?.code).toBe("path_protected");
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

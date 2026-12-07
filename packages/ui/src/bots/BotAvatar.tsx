@@ -162,18 +162,28 @@ export function PixelSprite({
  */
 export function StateBadge({
   state,
+  doneRunId,
+  onDone,
   className = "size-4",
 }: {
   state: State;
+  /** Run whose done state should play once, when this badge is in the open chat. */
+  doneRunId?: string | undefined;
+  onDone?: ((runId: string) => void) | undefined;
   className?: string;
 }) {
   const f = useSyncExternalStore(ticker.subscribe, ticker.frame, still);
-  const bg = badgeFrameUrl(state, Math.max(f, 0), f < 0);
+  const displayed = useDoneOnce(state, doneRunId, f, onDone);
+  const bg = badgeFrameUrl(
+    displayed.state,
+    displayed.frame ?? Math.max(f, 0),
+    f < 0,
+  );
   if (bg === undefined) return null;
   return (
     <span
       aria-hidden="true"
-      data-state-badge={state}
+      data-state-badge={displayed.state}
       className={`pixel-sprite block shrink-0 ${className}`}
       style={{ backgroundImage: bg }}
     />

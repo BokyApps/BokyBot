@@ -29,7 +29,11 @@ import { v105WikiDeleteTool } from "./v105_wiki_delete_tool.ts";
 import { v106RuntimeAntigravity } from "./v106_runtime_antigravity.ts";
 import { v107VaultSudo } from "./v107_vault_sudo.ts";
 import { v108BotKanbanProjects } from "./v108_bot_kanban_projects.ts";
-import { v109AgentProjects } from "./v109_agent_projects.ts";
+import { v109ProjectRoomNotes } from "./v109_project_room_notes.ts";
+import { v110GitRepos } from "./v110_git_repos.ts";
+import { v111VaultSshKey } from "./v111_vault_ssh_key.ts";
+import { v112GitAccountUnverified } from "./v112_git_account_unverified.ts";
+import { v113AgentProjects } from "./v113_agent_projects.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -48,7 +52,11 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v106RuntimeAntigravity,
   v107VaultSudo,
   v108BotKanbanProjects,
-  v109AgentProjects,
+  v109ProjectRoomNotes,
+  v110GitRepos,
+  v111VaultSshKey,
+  v112GitAccountUnverified,
+  v113AgentProjects,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

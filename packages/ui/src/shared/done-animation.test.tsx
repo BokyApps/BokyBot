@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import { BotAvatar } from "../bots/BotAvatar.tsx";
+import { BotAvatar, StateBadge } from "../bots/BotAvatar.tsx";
 
 withDom();
 
@@ -87,5 +87,69 @@ describe("a completed run's avatar animation (OB-U3)", () => {
     } finally {
       globalThis.matchMedia = real;
     }
+  });
+});
+
+describe("StateBadge done animation", () => {
+  test("plays one done cycle for the open topic, notifies onDone, and clears", async () => {
+    jest.useFakeTimers();
+    const completed: string[] = [];
+    const view = rtl.render(
+      <StateBadge
+        state="done"
+        doneRunId="run_0000000000010"
+        onDone={(runId) => completed.push(runId)}
+      />,
+    );
+    expect(
+      view.container
+        .querySelector("[data-state-badge]")
+        ?.getAttribute("data-state-badge"),
+    ).toBe("done");
+    await rtl.act(async () => jest.advanceTimersByTime(2_875));
+    expect(
+      view.container
+        .querySelector("[data-state-badge]")
+        ?.getAttribute("data-state-badge"),
+    ).toBe("done");
+    await rtl.act(async () => jest.advanceTimersByTime(125));
+    expect(view.container.querySelector("[data-state-badge]")).toBeNull();
+    expect(completed).toEqual(["run_0000000000010"]);
+  });
+
+  test("under reduced motion completes immediately and clears", async () => {
+    const real = globalThis.matchMedia;
+    globalThis.matchMedia = ((query: string) => ({
+      matches: query.includes("reduce"),
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    })) as unknown as typeof matchMedia;
+    try {
+      const completed: string[] = [];
+      const view = rtl.render(
+        <StateBadge
+          state="done"
+          doneRunId="run_0000000000011"
+          onDone={(runId) => completed.push(runId)}
+        />,
+      );
+      await rtl.act(async () => {});
+      expect(view.container.querySelector("[data-state-badge]")).toBeNull();
+      expect(completed).toEqual(["run_0000000000011"]);
+    } finally {
+      globalThis.matchMedia = real;
+    }
+  });
+
+  test("without doneRunId keeps showing done indefinitely", async () => {
+    jest.useFakeTimers();
+    const view = rtl.render(<StateBadge state="done" />);
+    await rtl.act(async () => jest.advanceTimersByTime(4_000));
+    expect(
+      view.container
+        .querySelector("[data-state-badge]")
+        ?.getAttribute("data-state-badge"),
+    ).toBe("done");
   });
 });

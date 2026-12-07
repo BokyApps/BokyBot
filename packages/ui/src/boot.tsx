@@ -16,6 +16,7 @@ import {
 } from "./android/android-bridge.ts";
 import { BotsSection } from "./bots/BotsPanel";
 import { BrainsPanel } from "./brains/BrainsPanel";
+import { clearAllDrafts } from "./chat/drafts.ts";
 import { CapabilitiesPanel } from "./connectors/CapabilitiesPanel";
 import { ConnectorsSection } from "./connectors/ConnectorsPanel";
 import { EmailAddressesPanel } from "./connectors/EmailAddressesPanel.tsx";
@@ -261,7 +262,10 @@ function Root() {
     leave: setPhase,
     exit: { kind: "signin" },
     failed: (retry) => setSignOutWarning({ retry }),
-    cleared: () => setSignOutWarning(undefined),
+    cleared: () => {
+      clearAllDrafts();
+      setSignOutWarning(undefined);
+    },
   });
 
   // Signing back in is a deliberate choice: the unfinished-sign-out warning is moot.

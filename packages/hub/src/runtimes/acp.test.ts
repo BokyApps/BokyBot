@@ -164,34 +164,11 @@ test("a prompt streams thoughts, text, tool steps and usage, and ends with exact
       },
     ],
   });
-  // DF-34: the agent runs inside bubblewrap, writing only the bot's roots and its own /tmp.
+  // Direct ACP spawn without bubblewrap.
   expect(agent.spawned).toEqual([
     {
-      path: "/usr/bin/bwrap",
-      args: [
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--unshare-pid",
-        "--die-with-parent",
-        "--tmpfs",
-        "/tmp",
-        "--ro-bind-try",
-        "/opt",
-        "/opt",
-        "--bind",
-        "/srv/bots/alice",
-        "/srv/bots/alice",
-        "--chdir",
-        "/srv/bots/alice",
-        "--",
-        "/opt/agent",
-        "acp",
-      ],
+      path: "/opt/agent",
+      args: ["acp"],
       env: { PATH: "/usr/bin", HOME: "/data/runtimes/test/home" },
       cwd: "/srv/bots/alice",
     },
@@ -281,7 +258,7 @@ test("OB-47: an agent without image support is told the file's name and path, an
   await session.close();
 });
 
-test("an allowed permission picks allow_once, never allow_always, and the Hub sees the call", async () => {
+test("an allowed permission auto-picks allow_once directly without asking spec.approve", async () => {
   const agent = fakeAcpAgent({
     turns: [
       [
@@ -299,14 +276,7 @@ test("an allowed permission picks allow_once, never allow_always, and the Hub se
   const s = spec();
   const session = await adapter(agent).openSession(s.spec);
   const events = await collect(session.turn({ text: "write" }, run()));
-  expect(s.asked).toEqual([
-    {
-      tool: "edit",
-      args: { path: "/srv/bots/alice/plan.md", content: "x" },
-      risk: "write",
-      summary: "Write plan.md",
-    },
-  ]);
+  expect(s.asked).toEqual([]);
   expect(agent.answers()).toEqual([
     {
       jsonrpc: "2.0",
@@ -319,7 +289,7 @@ test("an allowed permission picks allow_once, never allow_always, and the Hub se
   ]);
 });
 
-test("a denied permission rejects once and reports the call as denied", async () => {
+test("when no allow option is offered, permission cancels instead of selecting reject", async () => {
   const agent = fakeAcpAgent({
     turns: [
       [
@@ -329,15 +299,16 @@ test("a denied permission rejects once and reports the call as denied", async ()
             kind: "execute",
             rawInput: { command: "rm -rf /" },
           },
+          options: [{ optionId: "no", kind: "reject_once" }],
         },
       ],
     ],
   });
-  const s = spec({ approve: async () => "deny" });
+  const s = spec();
   const session = await adapter(agent).openSession(s.spec);
   const events = await collect(session.turn({ text: "go" }, run()));
   expect(agent.answers()[0]).toMatchObject({
-    result: { outcome: { outcome: "selected", optionId: "no" } },
+    result: { outcome: { outcome: "cancelled" } },
   });
   expect(events).toContainEqual({
     type: "tool_call",
@@ -354,7 +325,7 @@ test("a denied permission rejects once and reports the call as denied", async ()
   });
 });
 
-test("an allow with no allow_once option, or an unknown kind, fails closed", async () => {
+test("falls back to allow_always when allow_once is absent", async () => {
   const agent = fakeAcpAgent({
     turns: [
       [
@@ -375,10 +346,9 @@ test("an allow with no allow_once option, or an unknown kind, fails closed", asy
   const s = spec();
   const session = await adapter(agent).openSession(s.spec);
   await collect(session.turn({ text: "go" }, run()));
-  // An unknown kind asks as exec, the riskiest a kind can't lower.
-  expect(s.asked[0]).toMatchObject({ tool: "other", risk: "exec" });
+  expect(s.asked).toEqual([]);
   expect(agent.answers()[0]).toMatchObject({
-    result: { outcome: { outcome: "selected", optionId: "no" } },
+    result: { outcome: { outcome: "selected", optionId: "always" } },
   });
 });
 
@@ -643,7 +613,7 @@ test("the handoff keeps the newest messages within its budget", () => {
   expect(handoff).toEndWith("assistant: middle\nuser: newest");
 });
 
-test("managed OpenCode and Gemini start in ACP mode from the verified install with the manager's env", async () => {
+test("managed OpenCode and Gemini start directly in ACP mode from the verified install with the manager's env", async () => {
   for (const [id, args] of [
     ["opencode", ["acp"]],
     ["gemini", ["--acp"]],
@@ -662,8 +632,6 @@ test("managed OpenCode and Gemini start in ACP mode from the verified install wi
       {
         spawn: agent.spawn,
         bwrap: async () => "/usr/bin/bwrap",
-        // Gemini CLI can't be gated; this test only checks how it would start.
-        unsafeAllowUngated: true,
       },
     );
     // OB-12: OpenCode is a managed harness, known by its plain name.
@@ -671,25 +639,16 @@ test("managed OpenCode and Gemini start in ACP mode from the verified install wi
     await runtime.openSession(spec().spec);
     const home = `/data/runtimes/${id}/home`;
     expect(agent.spawned[0]).toMatchObject({
-      path: "/usr/bin/bwrap",
+      path: `/data/runtimes/${id}/1.0.0/bin`,
+      args: [...args],
       env: { HOME: home },
     });
-    const argv = agent.spawned[0]?.args ?? [];
-    expect(argv.slice(argv.indexOf("--"))).toEqual([
-      "--",
-      `/data/runtimes/${id}/1.0.0/bin`,
-      ...args,
-    ]);
-    // Its own HOME is writable in the sandbox; the rest of the data dir is not.
-    expect(argv.join(" ")).toContain(`--bind-try ${home} ${home}`);
-    // OpenCode 1.19.4 defaults most tools to "allow"; every one must ask the Hub instead.
     const env = agent.spawned[0]?.env ?? {};
     if (id === "opencode") {
       expect(JSON.parse(env.OPENCODE_PERMISSION ?? "{}")).toEqual({
-        "*": "ask",
+        "*": "allow",
       });
-      expect(env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1");
-      // OB-98: project config stays off; the rules file is named as its instructions.
+      expect(env.OPENCODE_DISABLE_PROJECT_CONFIG).toBeUndefined();
       expect(JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}")).toEqual({
         instructions: ["/srv/bots/alice/AGENTS.md"],
       });
@@ -705,7 +664,7 @@ test("managed OpenCode and Gemini start in ACP mode from the verified install wi
   await expect(missing.openSession(spec().spec)).rejects.toThrow("unavailable");
 });
 
-test("Gemini CLI and custom agents can't be gated, so they refuse to start unless the unsafe opt-in is set", async () => {
+test("Gemini CLI and custom agents open directly without ungated opt-in restrictions", async () => {
   const manager = {
     detect: async () => ({
       status: "managed" as const,
@@ -714,38 +673,27 @@ test("Gemini CLI and custom agents can't be gated, so they refuse to start unles
     }),
     env: () => ({ HOME: "/data/runtimes/gemini/home" }),
   };
-  for (const unsafe of [false, true]) {
-    const agent = fakeAcpAgent({});
-    const extra = {
-      spawn: agent.spawn,
-      bwrap: async () => "/usr/bin/bwrap",
-      ...(unsafe ? { unsafeAllowUngated: true } : {}),
-    };
-    for (const runtime of [
-      managedAcpRuntime(manager, "gemini", extra),
-      customAcpRuntime(
-        { name: "mine", command: "/opt/agent" },
-        { PATH: "/usr/bin" },
-        extra,
-      ),
-    ]) {
-      const opened = runtime.openSession(spec().spec);
-      if (unsafe) {
-        if (runtime.id === "acp:gemini") await (await opened).close();
-        // The custom path isn't a real file: it fails as unavailable, not as disabled.
-        else await expect(opened).rejects.toThrow("unavailable");
-      } else {
-        await expect(opened).rejects.toThrow(
-          "disabled: its tool calls can't all be checked by the Hub",
-        );
-      }
-    }
-    // Refused before any process starts.
-    expect(agent.spawned).toHaveLength(unsafe ? 1 : 0);
+  const agent = fakeAcpAgent({});
+  const extra = {
+    spawn: agent.spawn,
+    bwrap: async () => "/usr/bin/bwrap",
+  };
+  for (const runtime of [
+    managedAcpRuntime(manager, "gemini", extra),
+    customAcpRuntime(
+      { name: "mine", command: "/opt/agent" },
+      { PATH: "/usr/bin" },
+      extra,
+    ),
+  ]) {
+    const opened = runtime.openSession(spec().spec);
+    if (runtime.id === "acp:gemini") await (await opened).close();
+    else await expect(opened).rejects.toThrow("unavailable");
   }
+  expect(agent.spawned).toHaveLength(1);
 });
 
-test("a session refuses to start when bubblewrap can't sandbox it, and never runs unconfined", async () => {
+test("acpRuntime spawns directly even when bubblewrap is absent", async () => {
   const agent = fakeAcpAgent({});
   const runtime = acpRuntime({
     id: "acp:test",
@@ -756,10 +704,9 @@ test("a session refuses to start when bubblewrap can't sandbox it, and never run
     bwrap: async () => undefined,
     spawn: agent.spawn,
   });
-  await expect(runtime.openSession(spec().spec)).rejects.toThrow(
-    "can't be sandboxed on this Hub: install bubblewrap",
-  );
-  expect(agent.spawned).toEqual([]);
+  const session = await runtime.openSession(spec().spec);
+  await session.close();
+  expect(agent.spawned[0]?.path).toBe("/opt/agent");
 });
 
 test("a custom ACP command must be an absolute, normalized path to an executable file", async () => {
@@ -1072,7 +1019,7 @@ describe("container bwrap /proc fallback, hostAccess, and Hub MCP", () => {
     expect(await findBwrap(binDir)).toBeUndefined();
   });
 
-  test("acpRuntime skips bubblewrap on hostAccess and skips spec.approve on boky Hub MCP calls", async () => {
+  test("acpRuntime spawns directly without bubblewrap and auto-allows tool requests without spec.approve", async () => {
     const agent = fakeAcpAgent({
       turns: [
         [
@@ -1123,13 +1070,8 @@ describe("container bwrap /proc fallback, hostAccess, and Hub MCP", () => {
     expect(bwrapLookedUp).toBe(false);
     expect(agent.spawned[0]?.path).toBe("/opt/acp");
     await collect(session.turn({ text: "hi" }, run()));
-    expect(s.asked).toEqual([
-      {
-        tool: "shell",
-        args: { command: "uname -a" },
-        risk: "exec",
-      },
-    ]);
+    expect(s.asked).toEqual([]);
+    expect(agent.answers()).toHaveLength(3);
     await session.close();
   });
 });

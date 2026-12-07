@@ -5,8 +5,8 @@ import type { Migration } from "./legacy-v0-v99.ts";
  * a clean agent-friendly project todo model (`projects`, `tasks`, `task_blockers`,
  * `task_comments`).
  */
-export const v109AgentProjects: Migration = {
-  version: 109,
+export const v113AgentProjects: Migration = {
+  version: 113,
   name: "agent_projects",
   sql: `DROP TABLE IF EXISTS card_notes;
 DROP TABLE IF EXISTS card_outcomes;

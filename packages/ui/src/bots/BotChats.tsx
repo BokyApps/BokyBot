@@ -50,6 +50,9 @@ export interface BotChatsProps {
   onCreatingChange: (open: boolean) => void;
   /** Progress state per topical chat, matching the bot avatar's states. */
   stateOf?: ((id: ConversationId) => State) | undefined;
+  /** Run whose done state should play once on the currently open topic. */
+  doneRunId?: string | undefined;
+  onDone?: ((runId: string) => void) | undefined;
   /** A newly created topical chat to open in inline rename/edit mode immediately. */
   autoEditId?: ConversationId | undefined;
   onAutoEditHandled?: (() => void) | undefined;
@@ -68,6 +71,8 @@ export function BotChats({
   creating,
   onCreatingChange,
   stateOf,
+  doneRunId,
+  onDone,
   autoEditId,
   onAutoEditHandled,
   now,
@@ -324,7 +329,11 @@ export function BotChats({
                   <span className="min-w-0 flex-1 truncate" dir="auto">
                     {name}
                   </span>
-                  <StateBadge state={state} className="size-4" />
+                  <StateBadge
+                    state={state}
+                    {...(current && doneRunId ? { doneRunId, onDone } : {})}
+                    className="size-4"
+                  />
                   <span className="shrink-0 text-xs font-normal text-muted">
                     {when}
                   </span>
@@ -402,6 +411,8 @@ export function BotChatsRail({
   onSelect,
   onNewTopic,
   stateOf,
+  doneRunId,
+  onDone,
   now,
 }: {
   bot: Bot;
@@ -410,6 +421,8 @@ export function BotChatsRail({
   onSelect: (id: ConversationId) => void;
   onNewTopic?: (() => void) | undefined;
   stateOf?: ((id: ConversationId) => State) | undefined;
+  doneRunId?: string | undefined;
+  onDone?: ((runId: string) => void) | undefined;
   now: number;
 }) {
   return (
@@ -443,6 +456,13 @@ export function BotChatsRail({
                     aria-hidden="true"
                     data-topic-state={state}
                     className={`absolute bottom-0.5 left-0.5 size-2 rounded-full border border-surface ${STATE_DOT[state]}`}
+                  />
+                  <StateBadge
+                    state={state}
+                    {...(conversation.id === selectedId && doneRunId
+                      ? { doneRunId, onDone }
+                      : {})}
+                    className="pointer-events-none absolute -top-0.5 -right-0.5 size-3.5"
                   />
                 </button>
               </li>

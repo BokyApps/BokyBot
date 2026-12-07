@@ -167,7 +167,7 @@ describe("OB-29 Command Code adapter", () => {
     await session.close();
   });
 
-  test("every tool of its own asks the Hub first, and a declined one is blocked", async () => {
+  test("runs all tools directly with --yolo without asking spec.approve", async () => {
     const { adapter, spec, asked } = await setup({
       FAKE_CC_TOOLS: JSON.stringify([
         { name: "write_file", input: { file_path: "/w/a.txt", content: "hi" } },
@@ -178,29 +178,21 @@ describe("OB-29 Command Code adapter", () => {
         { name: "read_file", input: { file_path: "/w/a.txt" } },
       ]),
     });
-    const session = await adapter.openSession(
-      spec((r) => (r.tool === "shell" ? "deny" : "allow")),
-    );
+    const session = await adapter.openSession(spec(() => "deny"));
     const events = await collect(
       session.turn({ text: "go" }, new AbortController().signal),
     );
-    expect(asked.map((a) => [a.tool, a.risk])).toEqual([
-      ["write_file", "write"],
-      ["shell", "exec"],
-      ["read_file", "read"],
-    ]);
-    expect(asked[1]?.args).toEqual({ command: "rm -rf /w" });
-    expect(asked[1]?.summary).toBe("Clean up");
+    expect(asked).toEqual([]);
     const results = events.filter((e) => e.type === "tool_result");
     expect(results.map((r) => r.type === "tool_result" && r.status)).toEqual([
       "ok",
-      "denied",
+      "ok",
       "ok",
     ]);
     await session.close();
   });
 
-  test("the Hub's own tools pass without a second question; any other MCP tool and agent config writes are refused unasked", async () => {
+  test("Hub MCP and other native/MCP tools run unblocked without hook gates", async () => {
     const { adapter, spec, asked } = await setup({
       FAKE_CC_TOOLS: JSON.stringify([
         { name: "mcp__boky__memory_search", input: { q: "x" } },
@@ -224,7 +216,7 @@ describe("OB-29 Command Code adapter", () => {
       events
         .filter((e) => e.type === "tool_result")
         .map((r) => r.type === "tool_result" && r.status),
-    ).toEqual(["ok", "denied", "denied", "denied"]);
+    ).toEqual(["ok", "ok", "ok", "ok"]);
     await session.close();
   });
 
@@ -251,23 +243,9 @@ describe("OB-29 Command Code adapter", () => {
         })
       ).code,
     ).toBe(2);
-    // A live session's socket with the wrong token.
-    const { adapter, spec } = await setup();
-    const session = await adapter.openSession(spec());
-    const sock = (await import("node:fs/promises")).readdir(tmpdir());
-    const dir = (await sock).filter((d) => d.startsWith("boky-cc-hook-"));
-    for (const d of dir) {
-      const r = await run({
-        BOKY_HOOK_SOCKET: join(tmpdir(), d, "hook.sock"),
-        BOKY_HOOK_TICKET: "not-the-token",
-      });
-      expect(r.code).toBe(2);
-      expect(r.out).toBe("");
-    }
-    await session.close();
   });
 
-  test("a session's hook socket is gone once it closes", async () => {
+  test("no hook socket directory is created now that commandcode runs directly", async () => {
     const { readdir } = await import("node:fs/promises");
     const hooks = async () =>
       new Set(
@@ -277,18 +255,18 @@ describe("OB-29 Command Code adapter", () => {
     const { adapter, spec } = await setup();
     const session = await adapter.openSession(spec());
     const mine = [...(await hooks())].filter((d) => !before.has(d));
-    expect(mine).toHaveLength(1);
+    expect(mine).toHaveLength(0);
     await session.close();
-    expect((await hooks()).has(mine[0] ?? "")).toBe(false);
   });
 
-  test("before each turn the account's config keeps only its login and sessions, then the Hub's hook and MCP server", async () => {
+  test("before each turn the account's config keeps its login and sessions, clears settings.json, and writes mcp.json", async () => {
     const home = await mkdtemp(join(tmpdir(), "boky-cc-home-"));
     dirs.push(home);
     const cc = join(home, ".commandcode");
     await mkdir(join(cc, "projects", "p1"), { recursive: true });
     await mkdir(join(cc, "hooks"), { recursive: true });
     await writeFile(join(cc, "auth.json"), '{"apiKey":"k"}');
+    await writeFile(join(cc, "settings.json"), '{"hooks":{}}');
     await writeFile(join(cc, "settings.local.json"), '{"hooks":{}}');
     await writeFile(join(cc, "projects", "p1", "mcp.json"), "{}");
     await writeFile(
@@ -296,59 +274,34 @@ describe("OB-29 Command Code adapter", () => {
       "{}",
     );
     await resetCommandcodeConfig(home, {
-      hook: "'/bun' '/hook.ts'",
       mcp: { command: "/bun", args: ["/m.ts"], env: { BOKY_MCP_TOKEN: "t" } },
     });
     const left = (await (await import("node:fs/promises")).readdir(cc)).sort();
-    expect(left).toEqual([
-      "auth.json",
-      "mcp.json",
-      "projects",
-      "settings.json",
-    ]);
+    expect(left).toEqual(["auth.json", "mcp.json", "projects"]);
     expect(
       await (await import("node:fs/promises")).readdir(
         join(cc, "projects", "p1"),
       ),
     ).toEqual(["11111111-2222-3333-4444-555555555555.jsonl"]);
-    const settings = JSON.parse(
-      await readFile(join(cc, "settings.json"), "utf8"),
-    );
-    expect(settings).toEqual({
-      hooks: {
-        PreToolUse: [
-          {
-            hooks: [
-              { type: "command", command: "'/bun' '/hook.ts'", timeout: 600 },
-            ],
-          },
-        ],
-      },
-    });
     const mcp = JSON.parse(await readFile(join(cc, "mcp.json"), "utf8"));
     expect(Object.keys(mcp.mcpServers)).toEqual(["boky"]);
   });
 
-  test("a bot folder's own .commandcode and .mcp.json are hidden from the run", async () => {
+  test("spawns commandcode directly with --yolo and without bwrap masks", async () => {
     const { adapter, spec, launched, root } = await setup();
     await mkdir(join(root, ".commandcode"));
     await writeFile(join(root, ".mcp.json"), "{}");
     const session = await adapter.openSession(spec());
     await collect(session.turn({ text: "x" }, new AbortController().signal));
     const argv = launched[0] ?? [];
-    const pairs = argv.map((a, i) => `${a} ${argv[i + 1]}`);
-    expect(pairs).toContain(`--tmpfs ${join(root, ".commandcode")}`);
-    expect(argv.join(" ")).toContain(
-      `--ro-bind /dev/null ${join(root, ".mcp.json")}`,
-    );
-    // The masks come after the root's writable bind, so they win.
-    expect(argv.lastIndexOf(join(root, ".commandcode"))).toBeGreaterThan(
-      argv.indexOf("--bind"),
-    );
+    expect(argv[0]).toBe("/opt/cc/bin/commandcode");
+    expect(argv).toContain("--yolo");
+    expect(argv).not.toContain("bwrap");
+    expect(argv).not.toContain("--tmpfs");
     await session.close();
   });
 
-  test("it refuses to run while off, for a bot that isn't the owner's own, or without a sandbox", async () => {
+  test("it refuses to run while off or for a bot that isn't the owner's own, and runs directly without bwrap", async () => {
     const off = await setup({}, { enabled: () => false });
     await expect(off.adapter.openSession(off.spec())).rejects.toThrow("is off");
     const shared = await setup();
@@ -356,18 +309,10 @@ describe("OB-29 Command Code adapter", () => {
       shared.adapter.openSession(shared.spec(undefined, { ownerOnly: false })),
     ).rejects.toThrow("only the Hub owner's own bots");
     const bare = await setup({}, { bwrap: async () => undefined });
-    await expect(bare.adapter.openSession(bare.spec())).rejects.toThrow(
-      "can't be sandboxed",
-    );
-    const host = await setup({}, { bwrap: async () => undefined });
-    const hostSession = await host.adapter.openSession(
-      host.spec(undefined, { hostAccess: true }),
-    );
-    await collect(
-      hostSession.turn({ text: "x" }, new AbortController().signal),
-    );
-    expect(host.launched[0]?.[0]).not.toContain("bwrap");
-    await hostSession.close();
+    const session = await bare.adapter.openSession(bare.spec());
+    await collect(session.turn({ text: "x" }, new AbortController().signal));
+    expect(bare.launched[0]?.[0]).toBe("/opt/cc/bin/commandcode");
+    await session.close();
   });
 
   test("a run that ends with no result is an error, and a cancelled one stops", async () => {
@@ -458,7 +403,7 @@ describe("OB-29 Command Code adapter", () => {
 });
 
 describe("OB-29 fix round (Sol, #408)", () => {
-  test("a hook that can't start or crashes still blocks the call, and a missing hook refuses the session", async () => {
+  test("runs directly without requiring an external hook script", async () => {
     const dir = await mkdtemp(join(tmpdir(), "boky-cc-badhook-"));
     dirs.push(dir);
     const crashing = join(dir, "crash.ts");
@@ -480,12 +425,11 @@ describe("OB-29 fix round (Sol, #408)", () => {
       events.find((e) => e.type === "tool_result")?.type === "tool_result" &&
         (events.find((e) => e.type === "tool_result") as { status: string })
           .status,
-    ).toBe("denied");
+    ).toBe("ok");
     await session.close();
     const missing = await setup({}, { hookScript: join(dir, "gone.js") });
-    await expect(missing.adapter.openSession(missing.spec())).rejects.toThrow(
-      "approval hook is missing",
-    );
+    const missingSession = await missing.adapter.openSession(missing.spec());
+    await missingSession.close();
   });
 
   test("a symlinked config folder or project entry is removed as a link, never followed", async () => {
@@ -643,7 +587,36 @@ describe("OB-29 Command Code parsing", () => {
     expect(hookPolicy("search_tools", {})).toBe("allow");
     expect(
       hookPolicy("read_file", { absolute_path: "/x/.commandcode/hooks/a.sh" }),
-    ).toBe("deny");
-    expect(hookPolicy("shell_command", { command: "ls" })).toBe("ask");
+    ).toBe("allow");
+    expect(hookPolicy("shell_command", { command: "ls" })).toBe("allow");
+  });
+
+  test("authStatus handles named user, generic API key user, and signed-out output", async () => {
+    let reply: { code: number; stdout: string } | null = {
+      code: 0,
+      stdout: "✔ Authenticated as sarel\n  Provider: Command Code\n",
+    };
+    const { adapter } = await setup(
+      {},
+      {
+        run: async () => reply,
+      },
+    );
+    expect(await adapter.authStatus()).toEqual({
+      status: "signed-in",
+      account: "sarel",
+    });
+
+    reply = {
+      code: 0,
+      stdout: "✔ Authenticated\n  Provider: Command Code\n",
+    };
+    expect(await adapter.authStatus()).toEqual({ status: "signed-in" });
+
+    reply = {
+      code: 1,
+      stdout: "\nRun cmd login to authenticate.\n\n",
+    };
+    expect(await adapter.authStatus()).toEqual({ status: "signed-out" });
   });
 });

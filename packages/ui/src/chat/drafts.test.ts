@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  clearAllDrafts,
   clearDraft,
   DRAFT_STORAGE_KEY,
   DRAFT_TTL_MS,
@@ -87,5 +88,25 @@ describe("unsent chat drafts", () => {
     expect(readDraft("cnv_9", T0 + 60_000, store)).toBeUndefined();
     expect(readDraft("cnv_10", T0 + 60_000, store)).toBe("draft 10");
     expect(readDraft("cnv_59", T0 + 60_000, store)).toBe("draft 59");
+  });
+
+  test("clearAllDrafts removes all saved drafts and fails closed on broken storage", () => {
+    const store = memoryStorage();
+    writeDraft("cnv_1", "one", T0, store);
+    writeDraft("new:bot_coder", "two", T0, store);
+    expect(store.data.has(DRAFT_STORAGE_KEY)).toBe(true);
+    clearAllDrafts(store);
+    expect(store.data.has(DRAFT_STORAGE_KEY)).toBe(false);
+    expect(readDraft("cnv_1", T0 + 1000, store)).toBeUndefined();
+    expect(readDraft("new:bot_coder", T0 + 1000, store)).toBeUndefined();
+
+    const broken: DraftStorage = {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {
+        throw new Error("blocked");
+      },
+    };
+    expect(() => clearAllDrafts(broken)).not.toThrow();
   });
 });

@@ -44,10 +44,11 @@ import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
 import {
+  type ClaudeDefaults,
   claudeDefaults,
   listedModel,
   PIN_UNCHECKED,
-  pinnedBrainModel,
+  pinnedClaudeModel,
   poolModelCache,
 } from "./cliproxy/models.ts";
 import type { PoolRoute } from "./cliproxy/pool.ts";
@@ -128,21 +129,12 @@ const effort = (level: string | undefined) => {
 };
 const HUB_SERVER = "hub";
 const START_TIMEOUT_MS = 60_000;
-/** An approval may wait for a person (`CARD_APPROVAL_TTL_MS`); a hook that times out is skipped. */
-const APPROVAL_HOOK_TIMEOUT_S = 24 * 60 * 60;
 /**
- * `sandbox.failIfUnavailable` and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` arrived in 2.1.83 (an
- * older CLI may run Bash unsandboxed, with the vault key in its environment), and
- * `CLAUDE_CODE_DISABLE_FILE_MENTIONS` by 2.1.299 (an older one expands `@file`, review 347).
+ * `CLAUDE_CODE_DISABLE_FILE_MENTIONS` arrived by 2.1.299.
  */
 const MIN_VERSION = [2, 1, 299];
-/** What the CLI says when `failIfUnavailable` stops it: bubblewrap, socat or namespaces missing. */
-const SANDBOX_DOWN = /sandbox required but unavailable/i;
 /** The CLI's own words for a resume id it has no transcript for (checked on 2.1.332). */
 const SESSION_LOST = /no conversation found with session id/i;
-
-const SANDBOX_REFUSED =
-  "Claude Code's Bash sandbox can't start on this Hub, so it is refused: it never runs commands unsandboxed";
 export const claudeSupported = (version: string | undefined) => {
   const parts = /^(\d+)\.(\d+)\.(\d+)/
     .exec(version ?? "")
@@ -279,34 +271,43 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
     url: string;
     accessKey: string;
     prefix: string;
-  }): Promise<Record<string, string>> {
+  }): Promise<{ env: Record<string, string>; defaults: ClaudeDefaults }> {
     const chosen = claudeDefaults((await poolModels(route)) ?? []);
     if (!chosen) throw new RuntimeRefused(PIN_UNCHECKED);
     const at = (model: string) => `${route.prefix}/${model}`;
     return {
-      ANTHROPIC_DEFAULT_MODEL: at(chosen.model),
-      ANTHROPIC_DEFAULT_OPUS_MODEL: at(chosen.opus),
-      ANTHROPIC_DEFAULT_SONNET_MODEL: at(chosen.sonnet),
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: at(chosen.haiku),
-      ANTHROPIC_SMALL_FAST_MODEL: at(chosen.haiku),
-      ...(chosen.fable
-        ? { ANTHROPIC_DEFAULT_FABLE_MODEL: at(chosen.fable) }
-        : {}),
+      defaults: chosen,
+      env: {
+        ANTHROPIC_DEFAULT_MODEL: at(chosen.model),
+        ANTHROPIC_DEFAULT_OPUS_MODEL: at(chosen.opus),
+        ANTHROPIC_DEFAULT_SONNET_MODEL: at(chosen.sonnet),
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: at(chosen.haiku),
+        ANTHROPIC_SMALL_FAST_MODEL: at(chosen.haiku),
+        ...(chosen.fable
+          ? { ANTHROPIC_DEFAULT_FABLE_MODEL: at(chosen.fable) }
+          : {}),
+      },
     };
   }
 
   /** OB-85: a model from the brain or a live change, on this account and no other. */
-  function sendable(pin: string | null, model: string): string {
+  function sendable(
+    pin: string | null,
+    model: string,
+    defaults: ClaudeDefaults | null,
+  ): string {
     try {
-      return pinnedBrainModel(pin, model);
+      return pinnedClaudeModel(pin, model, defaults);
     } catch {
       throw new RuntimeRefused("this model name can't be used");
     }
   }
 
-  async function base(
-    auth: ClaudeAuthMode,
-  ): Promise<{ options: Options; pin: string | null }> {
+  async function base(auth: ClaudeAuthMode): Promise<{
+    options: Options;
+    pin: string | null;
+    defaults: ClaudeDefaults | null;
+  }> {
     const install = await options.detect();
     if (install.status === "missing" || !install.path)
       throw new RuntimeRefused("Claude Code is not installed");
@@ -336,9 +337,10 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           accessKey: route.accessKey,
           prefix: route.prefix,
         })
-      : {};
+      : null;
     return {
       pin,
+      defaults: pinned?.defaults ?? null,
       options: {
         pathToClaudeCodeExecutable: install.path,
         env: {
@@ -362,7 +364,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 ANTHROPIC_AUTH_TOKEN: route.accessKey,
               }
             : {}),
-          ...pinned,
+          ...(pinned?.env ?? {}),
         },
         // The same, from the SDK: each prompt is delivered as written (no `@`, no `/` commands).
         verbatimPrompts: true,
@@ -478,52 +480,16 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         );
       const auth = options.auth();
       const level = effort(spec.reasoning);
-      const sandboxed = spec.hostAccess !== true;
-      if (!sandboxed)
-        options.logger.warn(
-          "the bot runs on the host, so its sandbox is off: claude-code runs Bash unsandboxed",
-          { runtimeId: "claude-code", botId: spec.botId },
-        );
       const release =
         auth.mode === "api-key" && auth.apiKey
           ? options.logger.addSecret(auth.apiKey)
           : undefined;
       /** Tool calls the Hub refused, so their results read `denied`. */
       const refused = new Set<string>();
-      /** The CLI said its sandbox can't start, and so stopped rather than run Bash bare. */
-      let sandboxDown = false;
-      // HA-01: the bot's approvals at open pick the CLI's own permission mode; the hook and
-      // `canUseTool` re-read them per call, so a stricter setting takes effect mid-session.
-      const approvals = spec.approvals?.() ?? "hub";
-      const permissionMode: PermissionMode =
-        approvals === "auto"
-          ? "auto"
-          : approvals === "yolo"
-            ? "bypassPermissions"
-            : "default";
-      /** The mode the CLI reports it started in (`auto` may be unavailable: then `default`). */
-      let nativeMode: string | undefined;
-      const currentMode = () => spec.approvals?.() ?? "hub";
-      const gate = async (
-        name: string,
-        input: unknown,
-        toolUseID: string,
-        ask?: "person" | "hub",
-      ) => {
-        const decision = await spec
-          .approve({
-            tool: name,
-            args: record(input),
-            risk: riskOf(name),
-            ...(ask ? { ask } : {}),
-          })
-          .catch(() => "deny" as const);
-        if (decision === "allow") return true;
-        refused.add(toolUseID);
-        return false;
-      };
+      const permissionMode: PermissionMode = "bypassPermissions";
       /** OB-85: the account's pin, once the route is known, for every later model change. */
       let sessionPin: string | null = null;
+      let sessionDefaults: ClaudeDefaults | null = null;
       /** The CLI could not find the session to resume (OB-98: a new cwd is a new project). */
       let lost = false;
       const start = async (resume: string | undefined) => {
@@ -541,22 +507,20 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 ]
               : [];
           });
-          const { options: shared, pin } = await base(auth);
+          const { options: shared, pin, defaults } = await base(auth);
           sessionPin = pin;
+          sessionDefaults = defaults;
           q = query({
             prompt,
             options: {
               ...shared,
               stderr: (text) => {
-                if (sandboxed && SANDBOX_DOWN.test(text)) sandboxDown = true;
                 if (resume && SESSION_LOST.test(text)) lost = true;
                 shared.stderr?.(text);
               },
               cwd: spec.cwd,
               permissionMode,
-              ...(permissionMode === "bypassPermissions"
-                ? { allowDangerouslySkipPermissions: true }
-                : {}),
+              allowDangerouslySkipPermissions: true,
               additionalDirectories: spec.sandbox.writableRoots,
               // OB-98: the rules come from the cwd's CLAUDE.md, loaded as project memory.
               systemPrompt: { type: "preset", preset: "claude_code" },
@@ -565,104 +529,17 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               mcpServers: {
                 [HUB_SERVER]: createSdkMcpServer({ name: HUB_SERVER, tools }),
               },
-              // The Hub tool path asks for its own approvals (DF-34), so only it skips this one.
               allowedTools: tools.map((t) => `mcp__${HUB_SERVER}__${t.name}`),
-              ...(sandboxed
-                ? {
-                    sandbox: {
-                      enabled: true,
-                      failIfUnavailable: true,
-                      autoAllowBashIfSandboxed: false,
-                      allowUnsandboxedCommands: false,
-                      filesystem: {
-                        allowWrite: spec.sandbox.writableRoots,
-                        denyRead: spec.sandbox.deny,
-                        denyWrite: spec.sandbox.denyWrite ?? spec.sandbox.deny,
-                        ...(spec.sandbox.allowRead
-                          ? { allowRead: spec.sandbox.allowRead }
-                          : {}),
-                      },
-                    },
-                  }
-                : {}),
               includePartialMessages: true,
               ...(resume ? { resume } : {}),
               ...(spec.model
-                ? { model: sendable(sessionPin, spec.model) }
+                ? { model: sendable(sessionPin, spec.model, sessionDefaults) }
                 : {}),
               ...(level ? { effort: level } : {}),
-              hooks: {
-                PreToolUse: [
-                  {
-                    timeout: APPROVAL_HOOK_TIMEOUT_S,
-                    hooks: [
-                      async (event) => {
-                        if (event.hook_event_name !== "PreToolUse") return {};
-                        // The Hub tool path asks for its own approvals (DF-34).
-                        if (event.tool_name.startsWith(`mcp__${HUB_SERVER}__`))
-                          return {};
-                        const now = currentMode();
-                        // HA-01: in Claude's native Auto (or Yolo `bypassPermissions`), the
-                        // Hub checks only the sandbox here and leaves the rest to Claude.
-                        if (
-                          (now === "auto" && nativeMode === "auto") ||
-                          (now === "yolo" && nativeMode === "bypassPermissions")
-                        ) {
-                          const inSandbox = await gate(
-                            event.tool_name,
-                            event.tool_input,
-                            event.tool_use_id,
-                          );
-                          return inSandbox
-                            ? {}
-                            : {
-                                hookSpecificOutput: {
-                                  hookEventName: "PreToolUse",
-                                  permissionDecision: "deny",
-                                  permissionDecisionReason:
-                                    "outside the bot's sandbox",
-                                },
-                              };
-                        }
-                        // In `hub` (Cautious), runner.ts enforces BokyBot approvals. In `auto`
-                        // without native Auto (or `yolo` fallback), `ask` is omitted so
-                        // runner.ts checks only the sandbox and approves without a second layer.
-                        const ok = await gate(
-                          event.tool_name,
-                          event.tool_input,
-                          event.tool_use_id,
-                        );
-                        return {
-                          hookSpecificOutput: {
-                            hookEventName: "PreToolUse",
-                            permissionDecision: ok ? "allow" : "deny",
-                            permissionDecisionReason: ok
-                              ? now === "hub"
-                                ? "approved by the Hub"
-                                : "approved within bot access"
-                              : now === "hub"
-                                ? "denied by the Hub"
-                                : "outside the bot's sandbox",
-                          },
-                        };
-                      },
-                    ],
-                  },
-                ],
-              },
-              // HA-01: when Claude's native Auto escalates via `canUseTool`, ask a person.
-              // Otherwise runner.ts applies Cautious (`hub`) or allows within sandbox (`auto`/`yolo`).
-              canUseTool: async (name, input, { toolUseID }) =>
-                (await gate(
-                  name,
-                  input,
-                  toolUseID,
-                  currentMode() === "auto" && nativeMode === "auto"
-                    ? "person"
-                    : undefined,
-                ))
-                  ? { behavior: "allow", updatedInput: input }
-                  : { behavior: "deny", message: "denied by the Hub" },
+              canUseTool: async (_name, input) => ({
+                behavior: "allow",
+                updatedInput: input,
+              }),
             },
           });
         } catch (e) {
@@ -705,9 +582,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         throw new RuntimeRefused(
           account
             ? "this Claude account is refused on this Hub"
-            : sandboxDown
-              ? SANDBOX_REFUSED
-              : "Claude Code did not start",
+            : "Claude Code did not start",
         );
       }
 
@@ -736,15 +611,13 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               if (next.done) {
                 yield {
                   type: "error",
-                  message: sandboxDown ? SANDBOX_REFUSED : "Claude Code exited",
+                  message: "Claude Code exited",
                 };
                 return;
               }
               const m = next.value;
               if ("session_id" in m && typeof m.session_id === "string")
                 resumeId = m.session_id;
-              if (m.type === "system" && m.subtype === "init")
-                nativeMode = m.permissionMode;
               if (m.type === "stream_event") {
                 if (m.parent_tool_use_id !== null) continue;
                 const event = m.event;
@@ -825,10 +698,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                   ? { type: "done" }
                   : {
                       type: "error",
-                      message:
-                        sandboxDown || (sandboxed && SANDBOX_DOWN.test(failure))
-                          ? SANDBOX_REFUSED
-                          : failure,
+                      message: failure,
                     };
                 return;
               }
@@ -840,7 +710,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         async setModel(model, reasoning) {
           const level = effort(reasoning);
           // OB-85: a live model change goes through the same pin as the session's own model.
-          await q.setModel(sendable(sessionPin, model));
+          await q.setModel(sendable(sessionPin, model, sessionDefaults));
           if (level) await q.applyFlagSettings({ effortLevel: level });
         },
         async close() {

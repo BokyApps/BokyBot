@@ -11,7 +11,9 @@ import {
 import type { PathContext } from "./paths.ts";
 import {
   inside,
+  isCarvedOut,
   protectedError,
+  realAllowed,
   realProtected,
   realTarget,
   resolveToolPath,
@@ -42,7 +44,10 @@ export async function validateFolderRoot(
     input.split(/[\\/]/).some((p) => p === "." || p === "..")
   )
     throw denied();
-  const protectedPaths = await realProtected(ctx);
+  const [protectedPaths, allowedPaths] = await Promise.all([
+    realProtected(ctx),
+    realAllowed(ctx),
+  ]);
   const home = await realpath(ctx.home);
   const check = (path: string) => {
     const isHome = path === home || /^\/(home|Users)\/[^/]+$/.test(path);
@@ -61,7 +66,9 @@ export async function validateFolderRoot(
       (refusal &&
         !(isHome && refusal === "not a home folder or a folder above one")) ||
       protectedPaths.some(
-        (p) => inside(path, p, ctx) || (path !== home && inside(p, path, ctx)),
+        (p) =>
+          (inside(path, p, ctx) && !isCarvedOut(path, p, ctx, allowedPaths)) ||
+          (path !== home && inside(p, path, ctx)),
       )
     )
       throw denied();
@@ -89,14 +96,20 @@ export async function validateFolderRoot(
 
 /** DF-22: a human's folder picker, using the existing folder and credential rules. */
 export function createFolderBrowser(ctx: PathContext) {
-  const allowed = (path: string, home: string, protectedPaths: string[]) =>
-    !protectedError(path, ctx, protectedPaths) &&
+  const allowed = (
+    path: string,
+    home: string,
+    protectedPaths: string[],
+    allowedPaths: string[],
+  ) =>
+    !protectedError(path, ctx, protectedPaths, allowedPaths) &&
     (path === home || !sandboxPathRefusal(path, { home }));
 
   async function directory(input: string, selectedRoot?: string) {
-    const [home, protectedPaths] = await Promise.all([
+    const [home, protectedPaths, allowedPaths] = await Promise.all([
       realpath(ctx.home),
       realProtected(ctx),
+      realAllowed(ctx),
     ]);
     if (input.split(/[\\/]/).includes("..")) throw denied();
     const root = selectedRoot
@@ -121,8 +134,8 @@ export function createFolderBrowser(ctx: PathContext) {
     const boundary = root ?? (named ? home : path);
     const permitted = (real: string) =>
       inside(real, boundary, ctx) &&
-      !protectedError(real, ctx, protectedPaths) &&
-      (real === root || allowed(real, home, protectedPaths));
+      !protectedError(real, ctx, protectedPaths, allowedPaths) &&
+      (real === root || allowed(real, home, protectedPaths, allowedPaths));
     if (!(named || inside(resolved.path, boundary, ctx)) || !permitted(path))
       throw denied();
     const handle = await open(path, "r");
@@ -136,6 +149,7 @@ export function createFolderBrowser(ctx: PathContext) {
         home,
         root: boundary,
         protectedPaths,
+        allowedPaths,
         handle,
         access: ctx.platform === "linux" ? `/proc/self/fd/${handle.fd}` : path,
       };
@@ -165,7 +179,7 @@ export function createFolderBrowser(ctx: PathContext) {
             const path = await realpath(candidate);
             if (
               !inside(path, dir.root, ctx) ||
-              !allowed(path, dir.home, dir.protectedPaths) ||
+              !allowed(path, dir.home, dir.protectedPaths, dir.allowedPaths) ||
               !(await stat(candidate)).isDirectory()
             )
               continue;
@@ -188,7 +202,12 @@ export function createFolderBrowser(ctx: PathContext) {
           parent:
             dir.path === (root ? dir.root : dir.home) ||
             (!(root && dirname(dir.path) === dir.root) &&
-              !allowed(dirname(dir.path), dir.home, dir.protectedPaths))
+              !allowed(
+                dirname(dir.path),
+                dir.home,
+                dir.protectedPaths,
+                dir.allowedPaths,
+              ))
               ? null
               : dirname(dir.path),
           entries,
@@ -203,7 +222,8 @@ export function createFolderBrowser(ctx: PathContext) {
       const dir = await directory(parent, root);
       try {
         const path = join(dir.path, name);
-        if (!allowed(path, dir.home, dir.protectedPaths)) throw denied();
+        if (!allowed(path, dir.home, dir.protectedPaths, dir.allowedPaths))
+          throw denied();
         await mkdir(join(dir.access, name), { mode: 0o700 });
         return { path };
       } finally {

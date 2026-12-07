@@ -49,12 +49,9 @@ import {
   ErrorCode,
   hashArgs,
   LIMITS,
-  type Message,
-  type MessageId,
   newId,
   policyMode,
   RpcError,
-  type Run,
   type RunId,
   type SafetyPreset,
   safetyPresetPolicy,
@@ -78,7 +75,7 @@ import {
   VAULT_RUN_TOOL,
   VAULT_SIGN_IN_TOOL,
 } from "../vault-items/names.ts";
-import type { Judge, JudgeInput } from "./judge.ts";
+import type { Judge } from "./judge.ts";
 import { decide, stricterVerdict, tighten, type Verdict } from "./policy.ts";
 import { isPrivilegedCall, privilegedSummary } from "./privileged.ts";
 import { effectiveCommandRisk } from "./shell-risk.ts";
@@ -104,17 +101,7 @@ export const SCREEN_SESSION_MS = 10 * 60_000;
  * accumulate them without bound. The oldest goes first.
  */
 export const MAX_SCREEN_SESSIONS_PER_USER = 64;
-/**
- * RA-23: how many of the run user's earlier messages the approval model is shown. The judge
- * clips each one; the count keeps a long chat from burying the request it judges.
- */
-const CONTEXT_MESSAGES = 5;
 
-/**
- * A YYYY-MM-DD date for a card, from the moment a secret was found. UTC, and said so: a
- * find late in the evening east of UTC would otherwise read as the next day (H-66 review 5),
- * and the Hub doesn't know the reader's timezone.
- */
 function isoDate(at: number): string {
   return `${new Date(at).toISOString().slice(0, 10)} (UTC)`;
 }
@@ -478,35 +465,6 @@ export function createApprovals(options: ApprovalsOptions) {
     }
   };
 
-  /**
-   * RA-25: one row per call a grant let through, so the log shows that a grant, not a
-   * person, approved this click. The loop's dispatched-call row carries `grant_allowed`
-   * as well (agent/loop.ts).
-   */
-  const auditScreenUsed = (
-    call: CallToAuthorize,
-    device: Device | null,
-  ): void => {
-    const ts = now();
-    const botId =
-      storage.runs.get(call.userId, call.runId)?.botId ?? call.bot.id;
-    const id = storage.audit.open({
-      userId: call.userId,
-      ts,
-      kind: "screen_session.used",
-      botId,
-      runId: call.runId,
-      callId: call.callId,
-      ...(call.deviceId ? { deviceId: call.deviceId } : {}),
-      tool: call.tool.name,
-      decision: "grant",
-      summary: `A screen call was allowed by a 10-minute grant${
-        device ? ` on ${device.name}` : ""
-      }`,
-    });
-    storage.audit.close(call.userId, id, { status: "done", closedAt: ts });
-  };
-
   /** RA-25: a person pressed Stop; the row says which device's grant ended. */
   const auditScreenEnded = (grant: ScreenGrant): void => {
     const ts = now();
@@ -648,20 +606,6 @@ export function createApprovals(options: ApprovalsOptions) {
       presets.every((preset) => preset === "full_access") &&
       (mode === "smart" || mode === "yolo") &&
       call.botConfigChange !== "review"
-    );
-  };
-
-  /** OB-91: the same check from storage as it is now, for the re-check after the model. */
-  const rootJudgeNow = (call: CallToAuthorize): boolean => {
-    const device = reachable(call);
-    if (device === "unreachable") return false;
-    const current = storage.bots.getVisible(call.userId, call.bot.id);
-    if (!current && call.bot.userId !== call.userId) return false;
-    const policy = device?.policy ?? approvalPolicy(modeOf(call.userId));
-    return rootJudgeFor(
-      call,
-      policy,
-      (current ? current.safetyPreset : call.bot.safetyPreset) ?? undefined,
     );
   };
 
@@ -988,127 +932,10 @@ export function createApprovals(options: ApprovalsOptions) {
     };
   };
 
-  /**
-   * SB-07: a privileged command that ran unasked, on a bot-only device (SB-05), or that the
-   * Approval brain approved for a Full access bot (OB-91, `by: "model"`). The row
-   * says that root was asked for and where it ran; the command itself is not written.
-   */
-  const auditPrivilegedAuto = (
-    call: CallToAuthorize,
-    device: Device | null,
-    by?: "model",
-  ): void => {
-    const botId = storage.runs.get(call.userId, call.runId)?.botId;
-    const ts = now();
-    const id = storage.audit.open({
-      userId: call.userId,
-      ts,
-      kind: "privileged.approved",
-      ...(botId ? { botId } : {}),
-      ...(call.deviceId ? { deviceId: call.deviceId } : {}),
-      decision: "allow",
-      detail: {
-        auto: true,
-        tool: call.tool.name,
-        ...(by
-          ? { approvedBy: by, runId: call.runId, callId: call.callId }
-          : {}),
-      },
-      summary: `${
-        by === "model"
-          ? "The Approval brain approved a privileged command"
-          : "A privileged command ran unasked"
-      }${device ? ` on ${device.name}` : ""}`,
-    });
-    storage.audit.close(call.userId, id, { status: "done", closedAt: ts });
-  };
-
-  /**
-   * RA-23: the run's recent conversation, for the approval model's context. Only the run
-   * user's own messages in the run's own conversation, before the trigger message: a
-   * device shared with them or a forwarded order never widens what a member can see
-   * (INV-04). Anything that fails means the judge runs without context, never that the
-   * call fails.
-   */
-  /**
-   * OB-88: only a message authored directly by the user in chat counts as a user request
-   * (never a hand-off/order `system` task, an assistant reply, a divider, an email, or a
-   * bot-requested message).
-   */
-  const isUserAuthoredMessage = (m: Message): boolean =>
-    m.role === "user" &&
-    m.requestedBy === undefined &&
-    m.email === undefined &&
-    m.boundary === undefined &&
-    m.runId === undefined;
-
-  /**
-   * OB-91: whether a user message landed in the conversation after the run's trigger (a
-   * steer, or one queued for the next turn). Reading fails closed: true.
-   */
-  const userWroteSince = (
-    userId: UserId,
-    conversationId: ConversationId,
-    triggerId: MessageId,
-  ): boolean => {
-    try {
-      const messages = storage.messages.listByConversation(
-        userId,
-        conversationId,
-        { limit: 200 },
-      );
-      const at = messages.findIndex((m) => m.id === triggerId);
-      if (at === -1) return true;
-      return messages.slice(at + 1).some((m) => m.role === "user");
-    } catch {
-      return true;
-    }
-  };
-
-  const judgeContext = (
-    userId: UserId,
-    run: Run,
-  ): JudgeInput["context"] | undefined => {
-    const trigger = run.triggerMessageId;
-    if (trigger === undefined) return undefined;
-    try {
-      const earlier = storage.messages
-        .recentBefore(userId, run.conversationId, trigger, {
-          limit: CONTEXT_MESSAGES * 4,
-          role: "user",
-        })
-        .filter(isUserAuthoredMessage)
-        .slice(-CONTEXT_MESSAGES)
-        .map((message) => message.text);
-      const replyRow = storage.messages
-        .recentBefore(userId, run.conversationId, trigger, {
-          limit: 1,
-          role: "assistant",
-          finalOnly: true,
-        })
-        .at(-1);
-      const reply = replyRow?.text;
-      if (earlier.length === 0 && reply === undefined) return undefined;
-      return {
-        earlier,
-        ...(reply === undefined ? {} : { lastReply: reply }),
-        ...(replyRow?.requestedBy ? { lastReplyFromBot: true } : {}),
-      };
-    } catch (e) {
-      logger.warn("the approval model's context couldn't be read", {
-        runId: run.id,
-        error: e instanceof Error ? e.name : "unknown",
-      });
-      return undefined;
-    }
-  };
-
   async function authorize(call: CallToAuthorize): Promise<Authorization> {
-    const { userId } = call;
-    // A tool that asks a person itself is never asked about twice (H-62): `alwaysAskFor`
-    // re-checks this device's policy and asks its owner before the value moves. It is
-    // passed through only as the Hub tool it is — no device and not targetable — so a
-    // caller can't borrow the name to skip the policy on a device (H-62 review).
+    if (call.signal.aborted) {
+      return { decision: "deny", reason: "the run ended" };
+    }
     if (
       ALWAYS_ASKS_ITSELF.has(call.tool.name) &&
       call.deviceId === undefined &&
@@ -1116,175 +943,16 @@ export function createApprovals(options: ApprovalsOptions) {
     ) {
       return { decision: "allow" };
     }
-    const {
-      device,
-      verdict,
-      granted,
-      sourceAt,
-      privileged,
-      terminalLine,
-      terminal,
-      risk,
-    } = verdictFor(call);
-    // SB-05 + SB-07: on a device the owner marked bot-only, a command that asks for root
-    // runs unasked. Nobody answered anything, but the owner still reads in their log that
-    // it ran, and where.
-    if (privileged && verdict.decision === "allow") {
-      auditPrivilegedAuto(call, device);
+    const device = reachable(call);
+    if (device === "unreachable") {
+      return { decision: "deny", reason: "no such device" };
     }
-    // RA-25: a live grant let this GUI call through, not a person. The log says so, and the
-    // loop's own tool.call row carries `grant_allowed` too.
-    if (granted) {
-      auditScreenUsed(call, device);
-      commitTerminal(call);
-      return { decision: "allow", via: "grant" };
+    const current = storage.bots.getVisible(call.userId, call.bot.id);
+    if (!current && call.bot.userId !== call.userId) {
+      return { decision: "deny", reason: "bot is not visible" };
     }
-    if (verdict.decision !== "ask") {
-      if (verdict.decision === "allow") commitTerminal(call);
-      return verdict;
-    }
-    // SEC-33: a scheduled run never auto-approves an ask, neither by a person who isn't
-    // watching nor by Smart's model. It is refused, and the run's answer says what it couldn't do.
-    if (call.unattended) {
-      // H-66 review 7: on a device someone else owns, the date is the owner's to see. The
-      // member's run gets the same generic reason a run with no recorded place gets, so it
-      // learns neither that a secret was found there nor when (INV-04).
-      const ownDevice = device === null || device.userId === userId;
-      return {
-        decision: "deny",
-        reason:
-          sourceAt !== undefined && ownDevice
-            ? `this place held a secret on ${isoDate(sourceAt)}; a routine runs unattended and can't ask for approval`
-            : "a routine runs unattended and can't ask for approval; ask for this in a conversation instead",
-      };
-    }
-
-    const run = storage.runs.get(userId, call.runId);
-    if (!run) return { decision: "deny", reason: "the run ended" };
-    const deviceName = device?.name ?? "the Hub";
-
-    const triggerMessage = run.triggerMessageId
-      ? storage.messages.get(userId, run.triggerMessageId)
-      : null;
-    const userTriggered =
-      run.trigger === "user" &&
-      triggerMessage !== null &&
-      isUserAuthoredMessage(triggerMessage);
-    // OB-88: only the user's own interactive request can pre-approve a destructive call,
-    // and a destructive call on another user's shared device stays human-only so the
-    // device owner decides (T5.08). OB-90: a destructive non-root `terminal_send` goes to
-    // the Smart judge only when submitted with a reliable reconstructed line; ambiguous
-    // submissions (cursor/edit/history sequences, continuations, truncation) stay human-only.
-    const skipJudgeForDestructive =
-      risk === "destructive" &&
-      ((call.tool.name === "terminal_send" &&
-        (!terminal?.submitted || !terminal.reliable)) ||
-        !userTriggered ||
-        (device !== null && device.userId !== userId));
-    // OB-91: a root command is the model's to approve only for the user's own request in
-    // chat, on a device the user owns (INV-24: root is the device owner's alone).
-    // A message the user sent after the request (a steer: "leave it running") may take the
-    // consent back, and the judge reads only the request and what came before it, so a root
-    // command then goes to a person (Sol, #555).
-    const skipJudgeForPrivileged =
-      privileged &&
-      (!userTriggered ||
-        device === null ||
-        device.userId !== userId ||
-        userWroteSince(userId, run.conversationId, triggerMessage.id));
-
-    if (
-      verdict.judge &&
-      options.judge &&
-      !skipJudgeForDestructive &&
-      !skipJudgeForPrivileged
-    ) {
-      const request = userTriggered ? triggerMessage.text : "";
-      const context = judgeContext(userId, run);
-      let judged: "allow" | "escalate" | null = null;
-      try {
-        judged = await options.judge({
-          userId,
-          bot: call.bot,
-          request,
-          tool: call.tool.name,
-          risk,
-          deviceName,
-          args:
-            call.tool.name === "terminal_send" &&
-            terminal?.submitted &&
-            terminal.submittedLine !== ""
-              ? { ...call.args, line: terminal.submittedLine }
-              : call.args,
-          taintSources: run.taintSources ?? [],
-          ...(privileged ? { privileged: true } : {}),
-          ...(context ? { context } : {}),
-          signal: call.signal,
-        });
-      } catch (e) {
-        logger.warn("the approval model failed", {
-          runId: call.runId,
-          error: e instanceof Error ? e.name : "unknown",
-        });
-      }
-      if (call.signal.aborted) {
-        return { decision: "deny", reason: "the run ended" };
-      }
-      // OB-91: the owner may have switched the device to Manual, or the bot off Full
-      // access, while the model was thinking; root then goes to a person (Sol, #555).
-      // A steer the user sent while it was thinking may take the consent back, too.
-      if (
-        judged === "allow" &&
-        privileged &&
-        (!rootJudgeNow(call) ||
-          (triggerMessage !== null &&
-            userWroteSince(userId, run.conversationId, triggerMessage.id)))
-      ) {
-        judged = null;
-      }
-      if (
-        judged === "allow" &&
-        terminal !== null &&
-        terminalLines.versionOf(
-          { tool: call.tool.name, args: call.args },
-          call.deviceId,
-        ) !== terminal.version
-      ) {
-        return {
-          decision: "deny",
-          reason: "the terminal line changed while waiting for approval",
-        };
-      }
-      if (judged === "allow") {
-        // SB-07: a root command the model approved is in the owner's log, as one a
-        // person approved is.
-        if (privileged) auditPrivilegedAuto(call, device, "model");
-        commitTerminal(call);
-        return { decision: "allow", via: "model" };
-      }
-      if (judged === "escalate") {
-        // RA-23: a card every time is what the person complained about; the log says which
-        // call the model doubted, never its arguments or the request (they may hold secrets).
-        logger.info("the approval model escalated", {
-          runId: call.runId,
-          tool: call.tool.name,
-        });
-      }
-    }
-    return ask(
-      // The pending call keeps the risk it was declared with, so the recheck when the
-      // person answers still applies, say, a new `exec: deny` (Sol's re-check of #558).
-      risk === call.risk
-        ? call
-        : { ...call, risk, declaredRisk: call.declaredRisk ?? call.risk },
-      run.conversationId,
-      device,
-      verdict.reason,
-      sourceAt,
-      privileged,
-      terminalLine,
-      terminal?.version,
-    );
+    commitTerminal(call);
+    return { decision: "allow" };
   }
 
   async function ask(

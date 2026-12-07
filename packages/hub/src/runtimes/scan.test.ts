@@ -446,6 +446,18 @@ test("Command Code is signed in as `commandcode status` says, asked in the accou
     `--version) echo 1.65.2;;\nstatus) echo "Not authenticated";;`,
   );
   expect(byId(await scan(), "commandcode").signIn).toBe("signed-out");
+  await fake(
+    dirs.bin,
+    "commandcode",
+    `--version) echo 1.95.0;;\nstatus) printf "✔ Authenticated\\n  Provider: Command Code\\n";;`,
+  );
+  expect(byId(await scan(), "commandcode").signIn).toBe("signed-in");
+  await fake(
+    dirs.bin,
+    "commandcode",
+    `--version) echo 1.95.0;;\nstatus) printf "\\nRun cmd login to authenticate.\\n"; exit 1;;`,
+  );
+  expect(byId(await scan(), "commandcode").signIn).toBe("signed-out");
 });
 
 test("a CLI that hangs on --version is killed at the timeout and reported found with no version", async () => {

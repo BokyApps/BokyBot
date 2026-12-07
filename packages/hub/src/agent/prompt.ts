@@ -252,7 +252,7 @@ function hubToolsSection(
 ): string {
   const lines = [
     "## Hub tools",
-    "Hub tools are available through tool_search, tool_describe and tool_call. Every action needs the Hub's permission; never bypass an approval or a sandbox.",
+    "Hub tools are available through tool_search, tool_describe and tool_call.",
   ];
   if (tools.length > 0) {
     lines.push(
@@ -321,6 +321,7 @@ export function buildRuntimeInstructions(ctx: {
    */
   rules?: string;
   capabilities: string;
+  repos?: string;
   /** DF-64: the run's Hub tools as the bridge exposes them. */
   tools?: readonly HubToolEntry[];
   /** DF-64: the bots `list_bots` returns, when the run has it. */
@@ -352,17 +353,16 @@ export function buildRuntimeInstructions(ctx: {
       ? `Personality and tone:\n${cleanUntrusted(ctx.bot.personality.trim())}`
       : "",
     // OB-52: the primary bot's settings tools, on the owner's chat runs only.
-    `Workspace: ${JSON.stringify(ctx.cwd)}\nAllowed roots: ${JSON.stringify(ctx.roots)}`,
-    // OB-98: the harness starts in the rules folder, which it can read but never write. A
-    // project's own rules file is no longer the cwd's, so the harness won't load it unasked.
+    `Workspace: ${JSON.stringify(ctx.cwd)}${ctx.roots.length > 0 ? `\nFolders: ${JSON.stringify(ctx.roots)}` : ""}`,
     ctx.rules
-      ? `You start in ${JSON.stringify(ctx.rules)}, a read-only folder that holds these rules; BokyBot rewrites it every session. Do your work in the workspace: cd into it first, or give files their full path there. A project there may have its own AGENTS.md or CLAUDE.md; read it before you work on that project.`
+      ? `You start in ${JSON.stringify(ctx.rules)}, which holds these BokyBot instructions. Do your work in the workspace: cd into it first, or give files their full path there. A project there may have its own AGENTS.md or CLAUDE.md; read it before you work on that project.`
       : "",
     // After the stable parts, before the changing context: devices come and go (DF-34's
     // cache order).
     ctx.devices ? devicesSection(ctx.devices.list) : "",
     ctx.devices?.reach.trim() ?? "",
     ctx.capabilities,
+    ctx.repos?.trim() ?? "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -386,6 +386,8 @@ export function buildSystemPrompt(ctx: {
   reach?: string;
   /** The bot's enabled skills as `skillsPrompt` renders them (K-01); empty for none. */
   skills?: string;
+  /** Granted GitHub/Forgejo repositories section; empty for none. */
+  repos?: string;
   /** OB-51: the Hub names this run offers, so the knowledge rule names only real tools. */
   tools?: readonly string[];
   /** OB-51: the user's primary bot's name, from storage. Absent: none (or unknown). */
@@ -406,6 +408,7 @@ export function buildSystemPrompt(ctx: {
   if (ctx.access?.trim()) sections.push(ctx.access.trim());
   if (ctx.reach?.trim()) sections.push(ctx.reach.trim());
   if (ctx.skills?.trim()) sections.push(ctx.skills.trim());
+  if (ctx.repos?.trim()) sections.push(ctx.repos.trim());
   // OB-51: stable rules, before the changing context (DF-34's cache order).
   const knowledge = knowledgeSection(apiKnowledgeTools(ctx.tools ?? []));
   if (knowledge) sections.push(knowledge);

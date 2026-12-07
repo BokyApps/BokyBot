@@ -124,6 +124,45 @@ export function pinnedBrainModel(prefix: string | null, model: string): string {
   return prefix ? `${prefix}/${base}` : base;
 }
 
+const CLAUDE_ALIAS =
+  /^(default|opus|sonnet|haiku|fable|best|opusplan)(\[[0-9]+[kKmM]\])?$/i;
+
+/**
+ * Resolves a Claude Code model or alias for a pinned pooled account so CLIProxyAPI
+ * receives a concrete `<prefix>/<model-id>` rather than an unroutable `<prefix>/opus`.
+ */
+export function pinnedClaudeModel(
+  prefix: string | null,
+  model: string,
+  defaults?: ClaudeDefaults | null,
+): string {
+  const base = plainModel(model);
+  if (!base) throw new Error("model name");
+  if (!prefix) return base;
+  const match = CLAUDE_ALIAS.exec(base);
+  if (!match) return `${prefix}/${base}`;
+  const alias = (match[1] ?? "").toLowerCase();
+  const suffix = match[2] ?? "";
+  // `opusplan` switches between ANTHROPIC_DEFAULT_OPUS_MODEL and
+  // ANTHROPIC_DEFAULT_SONNET_MODEL, both already pinned to `prefix`.
+  if (alias === "opusplan") return `${alias}${suffix}`;
+  if (!defaults) throw new Error("model name");
+  const target =
+    alias === "default"
+      ? defaults.model
+      : alias === "opus"
+        ? defaults.opus
+        : alias === "sonnet"
+          ? defaults.sonnet
+          : alias === "haiku"
+            ? defaults.haiku
+            : alias === "fable"
+              ? defaults.fable
+              : (defaults.fable ?? defaults.opus);
+  if (!target) throw new Error("model name");
+  return `${prefix}/${target}${suffix}`;
+}
+
 /** A listed model as the picker shows it: this account's prefix, or any other, removed. */
 export function listedModel(model: string): string | null {
   const base = model.trim().replace(PREFIXED, "");

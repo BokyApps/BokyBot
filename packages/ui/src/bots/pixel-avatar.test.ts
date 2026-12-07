@@ -200,8 +200,26 @@ describe("the drawing", () => {
       const key = badgeFrameUrl(st.k, 0, true);
       expect(key).toBeDefined();
       expect(svgOf(key as string)).toContain("<svg");
-      // Reduced motion holds the same key frame regardless of tick.
-      expect(badgeFrameUrl(st.k, 7, true)).toBe(key);
+      // Every frame in a 24-frame cycle must stay non-empty and XSS-safe (`svg` + `path` only).
+      const animated = new Set<string>();
+      for (let f = 0; f < 24; f++) {
+        expect(badgeFrameUrl(st.k, f, true)).toBe(key);
+        const frame = badgeFrameUrl(st.k, f, false) as string;
+        animated.add(frame);
+        const svg = svgOf(frame);
+        const tags = new Set(
+          [...svg.matchAll(/<\/?([a-z]+)/g)].map((m) => m[1]),
+        );
+        expect([...tags].sort()).toEqual(["path", "svg"]);
+        expect(svg).toContain("<path ");
+        for (const [, v] of svg.matchAll(/fill="([^"]*)"/g))
+          expect(v).toMatch(/^#[0-9a-f]{6}$/);
+        for (const [, v] of svg.matchAll(/ d="([^"]*)"/g))
+          expect(v).toMatch(/^[Mhvz0-9 -]+$/);
+      }
+      if (st.k !== "error") {
+        expect(animated.size).toBeGreaterThan(1);
+      }
     }
     // Animated progress badges advance across frames.
     expect(badgeFrameUrl("thinking", 3, false)).not.toBe(

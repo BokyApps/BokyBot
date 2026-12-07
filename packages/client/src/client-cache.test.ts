@@ -396,4 +396,53 @@ describe("the cache and the client together", () => {
       "Files on the VM",
     );
   });
+
+  test("reconnect reconciles cached devices against authoritative subscribe deviceIds", async () => {
+    const initialEvents = [
+      { type: "device.updated", data: { device: fixtures.pc } },
+      { type: "device.updated", data: { device: fixtures.vm } },
+    ] as never;
+    const factory = new IDBFactory();
+    const hub1 = await startHub({ initialEvents });
+    const first = makeClient(hub1, factory);
+    await first.connect();
+    await live(first);
+    expect(
+      selectDevices(first.store.getState())
+        .map((d) => d.id)
+        .sort(),
+    ).toEqual([ids.pc, ids.vm].sort());
+    await first.close();
+    const port = hub1.port;
+    await hub1.stop();
+
+    // Hub restarts with the same seq head (no CursorExpired, no device.deleted event),
+    // but reports only ids.pc as an existing device.
+    const hub2 = await startHub({
+      port,
+      initialEvents,
+      subscribeDeviceIds: [ids.pc],
+    });
+    const second = makeClient(hub2, factory);
+    await second.hydrate();
+    expect(
+      selectDevices(second.store.getState())
+        .map((d) => d.id)
+        .sort(),
+    ).toEqual([ids.pc, ids.vm].sort());
+
+    await second.connect();
+    await live(second);
+    expect(
+      hub2.received.find((c) => c.method === "client.subscribe")?.params,
+    ).toEqual({ cursor: 2 });
+    expect(selectDevices(second.store.getState()).map((d) => d.id)).toEqual([
+      ids.pc,
+    ]);
+
+    await second.close();
+    const cache = createIdbCache({ hubUrl: second.url, indexedDB: factory });
+    const snapshot = await cache.load(ids.owner);
+    expect(snapshot?.devices.map((d) => d.id)).toEqual([ids.pc]);
+  });
 });

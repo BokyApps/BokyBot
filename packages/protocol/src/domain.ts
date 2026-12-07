@@ -15,6 +15,7 @@ import {
   Usage,
   untrustedText,
 } from "./common.ts";
+import { BotRepoAccess } from "./git.ts";
 import {
   ApprovalId,
   AttachmentId,
@@ -615,6 +616,8 @@ export const Bot = z.object({
     z.literal("all"),
     z.array(DeviceId).max(LIMITS.list),
   ]),
+  /** GitHub / Forgejo repositories accessible to this bot. */
+  repos: z.array(BotRepoAccess).max(LIMITS.list).optional(),
   visibility: z.enum(["personal", "shared"]).default("personal"),
   /** D-06: explicit grants; redacted for members. Visibility alone grants nothing. */
   sharedWith: z.array(UserId).max(LIMITS.list).optional(),

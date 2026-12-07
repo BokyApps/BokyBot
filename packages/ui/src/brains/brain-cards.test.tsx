@@ -140,7 +140,11 @@ function hub(start: Partial<HarnessView> = {}) {
     },
   };
   /** A `runtime.login` event from the Hub, as the client applies it. */
-  const login = (l: Omit<RuntimeLogin, "runtimeId">) =>
+  const login = (
+    l: Omit<RuntimeLogin, "runtimeId"> & {
+      runtimeId?: RuntimeLogin["runtimeId"];
+    },
+  ) =>
     rtl.act(async () =>
       store.applyEvents([
         {
@@ -551,6 +555,72 @@ describe("each card has exactly one state and at most one button", () => {
     ).toBeTruthy();
     expect(c.queryByRole("link")).toBeNull();
     expect(c.getByRole("button", { name: "Use for my bots" })).toBeTruthy();
+  });
+
+  test("Command Code sign-in relays the CLI auth URL, masks the key input, and displays Hub-authored errors", async () => {
+    const h = hub({
+      id: "commandcode",
+      found: "system",
+      path: "/usr/local/bin/commandcode",
+      version: "1.95.0",
+      signIn: "signed-out",
+      account: undefined,
+      mode: undefined,
+    });
+    const q = cards(h.client as unknown as BrainClient, { onChoose: () => {} });
+    await settle();
+    const c = card(q, "Command Code");
+    await click(c.getByRole("button", { name: "Sign in" }));
+
+    const cliAuthUrl =
+      "https://commandcode.ai/studio/auth/cli?callback=http%3A%2F%2F127.0.0.1%3A36355%2Fcallback&state=xyz";
+    await h.login({
+      runtimeId: "commandcode",
+      state: "waiting",
+      url: cliAuthUrl,
+      paste: true,
+    });
+    const link = c.getByRole("link", { name: "Open Command Code sign-in" });
+    expect(link.getAttribute("href")).toBe(cliAuthUrl);
+    expect(
+      c.getByText(
+        "Sign in and click Authorize. If your browser shows the Manual Authentication page, copy the key and paste it below (local browsers finish automatically).",
+      ),
+    ).toBeTruthy();
+
+    const input = c.getByLabelText(
+      "Paste your Command Code key",
+    ) as HTMLInputElement;
+    expect(input.type).toBe("password");
+    expect(input.placeholder).toBe("Paste the key shown after authorizing");
+
+    const submit = c.getByRole("button", {
+      name: "Submit key",
+    }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+
+    await h.login({
+      runtimeId: "commandcode",
+      state: "waiting",
+      url: cliAuthUrl,
+      paste: true,
+      error:
+        "That Command Code key was invalid. Authorize again and copy the key shown on the fallback page.",
+    });
+    expect(c.getByRole("alert").textContent).toBe(
+      "That Command Code key was invalid. Authorize again and copy the key shown on the fallback page.",
+    );
+
+    await rtl.act(async () =>
+      rtl.fireEvent.change(input, { target: { value: "  user_abc123  " } }),
+    );
+    await click(submit);
+    expect(h.called("runtime.login.submit")).toEqual([
+      [
+        "runtime.login.submit",
+        { runtimeId: "commandcode", code: "user_abc123" },
+      ],
+    ]);
   });
 
   test("a device-code sign-in shows the code; a timed-out one says so and offers Sign in again; Cancel stops it", async () => {

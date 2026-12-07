@@ -57,6 +57,11 @@ import {
 import { type Vault, VaultError } from "../vault/index.ts";
 import { deriveEnvName, detectService } from "./detect.ts";
 import { vaultItemsRepo } from "./repo.ts";
+import {
+  fingerprintOfPublicKey,
+  generateSshKeypair,
+  inspectSshPrivateKey,
+} from "./ssh.ts";
 import { totpAt } from "./totp.ts";
 
 /** What a use path tells `resolveForBot` about why it wants the item (SV-05). */
@@ -112,9 +117,9 @@ export const SEARCH_SERVICES: ReadonlySet<string> = new Set([
  */
 export type OwnsDevice = (userId: UserId, deviceId: DeviceId) => boolean;
 
-/** "an api_key" or "a login", for a refusal that names the type it wanted. */
+/** "an api_key" / "an ssh_key" or "a login", for a refusal that names the type it wanted. */
 function article(type: VaultItemType): "an" | "a" {
-  return type === "api_key" ? "an" : "a";
+  return type === "api_key" || type === "ssh_key" ? "an" : "a";
 }
 
 export interface VaultItemsOptions {
@@ -143,6 +148,7 @@ interface PlainFields {
   sites?: VaultSite[] | undefined;
   useFor?: VaultItemFields["useFor"];
   device?: DeviceId | undefined;
+  sshUsername?: string | undefined;
 }
 
 /** What the values say about an item, stored once so lists never decrypt. */
@@ -154,6 +160,10 @@ interface Derived {
   rpId?: string;
   brand?: string;
   last4?: string;
+  publicKey?: string;
+  fingerprint?: string;
+  keyType?: string;
+  hasPassphrase?: boolean;
 }
 
 const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
@@ -176,15 +186,43 @@ export function cardBrand(digits: string): string {
 
 const digitsOnly = (number: string): string => number.replace(/[ -]/g, "");
 
-/** The card number with the spaces and dashes people type removed, nothing else. */
-function normalizeValues(values: VaultValues): VaultValues {
-  return values.type === "card"
-    ? { ...values, number: digitsOnly(values.number) }
-    : values;
+/** Normalize stored values (card digits; OpenSSH/PEM private key & verified public key). */
+function normalizeValues(values: VaultValues, logger?: Logger): VaultValues {
+  if (values.type === "card") {
+    return { ...values, number: digitsOnly(values.number) };
+  }
+  if (values.type === "ssh_key") {
+    const inspected = inspectSshPrivateKey(
+      values.privateKey,
+      values.passphrase,
+      undefined,
+      logger,
+    );
+    return {
+      ...values,
+      privateKey: inspected.privateKey,
+      publicKey: inspected.publicKey,
+    };
+  }
+  return values;
 }
 
 function derive(values: VaultValues): Derived {
   const login = values.type === "login" ? values : undefined;
+  const ssh =
+    values.type === "ssh_key"
+      ? (() => {
+          const info = values.publicKey
+            ? fingerprintOfPublicKey(values.publicKey)
+            : inspectSshPrivateKey(values.privateKey, values.passphrase);
+          return {
+            publicKey: info.publicKey,
+            fingerprint: info.fingerprint,
+            keyType: info.keyType,
+            hasPassphrase: values.passphrase !== undefined,
+          };
+        })()
+      : undefined;
   return {
     hasUsername: login?.username !== undefined,
     hasPassword: login?.password !== undefined || values.type === "sudo",
@@ -197,6 +235,7 @@ function derive(values: VaultValues): Derived {
           last4: digitsOnly(values.number).slice(-4),
         }
       : {}),
+    ...(ssh ?? {}),
   };
 }
 
@@ -295,6 +334,17 @@ function resolveFields(
       }
       return { ...base, device: fields.device };
     }
+    case "ssh_key": {
+      return {
+        ...base,
+        ...(fields.sshUsername !== undefined
+          ? { sshUsername: fields.sshUsername }
+          : {}),
+        ...(fields.hosts !== undefined && fields.hosts.length > 0
+          ? { hosts: fields.hosts }
+          : {}),
+      };
+    }
   }
 }
 
@@ -384,7 +434,11 @@ function emitRemoved(
 }
 
 /** An add's values, validated and checked against the item's type. */
-function valuesForAdd(type: VaultItemType, raw: unknown): VaultValues {
+function valuesForAdd(
+  type: VaultItemType,
+  raw: unknown,
+  logger?: Logger,
+): VaultValues {
   const parsed = VaultValues.safeParse(raw);
   if (!parsed.success) {
     const where = [
@@ -395,7 +449,7 @@ function valuesForAdd(type: VaultItemType, raw: unknown): VaultValues {
   if (parsed.data.type !== type) {
     throw invalid("values.type", `must be ${type}`);
   }
-  return normalizeValues(parsed.data);
+  return normalizeValues(parsed.data, logger);
 }
 
 /** What a caller of {@link createVaultAdd} asks for, already in the protocol's shapes. */
@@ -416,6 +470,8 @@ export interface VaultAddOptions {
   vault: Pick<Vault, "put">;
   stream: Pick<EventStream, "commit">;
   audit: Pick<AuditRepo, "open" | "close">;
+  /** Safe enum-only warning logger (never receives secret values). */
+  logger?: Logger | undefined;
   /** SV-12: the devices a sudo item may name. */
   ownsDevice?: OwnsDevice | undefined;
   now?: () => number;
@@ -440,7 +496,7 @@ export function createVaultAdd(options: VaultAddOptions) {
     input: VaultAddInput,
   ): VaultItem => {
     const at = now();
-    const values = valuesForAdd(input.type, input.values);
+    const values = valuesForAdd(input.type, input.values, options.logger);
     /**
      * The env names the user's other active keys hold, so a derived one can be made
      * unique (SV-11). Two keys may share a known service's conventional name; only a
@@ -521,6 +577,7 @@ export function createVaultItems(options: VaultItemsOptions) {
     vault,
     stream,
     audit: options.audit,
+    logger: options.logger,
     ownsDevice: options.ownsDevice,
     now,
   });
@@ -793,18 +850,20 @@ export function createVaultItems(options: VaultItemsOptions) {
     description: [
       "List the Secret Vault items you may use for this user. Each one has a handle",
       "(vlt_…) that the secret tools take in place of a value: an API key, a website login,",
-      "a passkey or a card. A `sudo` item is a device's saved sudo password: you never use its",
-      'handle; secret_request with use: { kind: "sudo", device } picks it up by itself.',
-      "You only ever see names, types, services, sites, the handle and",
-      "whether each has a username, password or MFA, never a value. Filter by `type`, or",
-      "search with `query` over the name, the service and the sites. An item the user added",
-      "from a chat card (`secret_request` with `item`) is listed here too: after it is saved,",
-      "list it to find its handle, then use the handle with the secret tools.",
+      "a passkey, a card, or an SSH key (`ssh_key`, used with `vault_ssh`). A `sudo` item is a",
+      "device's saved sudo password: you never use its handle; secret_request with",
+      'use: { kind: "sudo", device } picks it up by itself.',
+      "You only ever see names, types, services, sites, hosts, SSH public keys/fingerprints,",
+      "the handle and whether each has a username, password, passphrase or MFA, never a value.",
+      "Filter by `type`, or search with `query` over the name, service, sites, hosts,",
+      "SSH username or fingerprint. An item the user added from a chat card",
+      "(`secret_request` with `item`) is listed here too: after it is saved, list it to find",
+      "its handle, then use the handle with the secret tools.",
     ].join(" "),
     params: z
       .object({
         type: z
-          .enum(["api_key", "login", "passkey", "card", "sudo"])
+          .enum(["api_key", "login", "passkey", "card", "sudo", "ssh_key"])
           .optional(),
         query: z.string().min(1).max(128).optional(),
       })
@@ -825,6 +884,11 @@ export function createVaultItems(options: VaultItemsOptions) {
       envName: item.envName,
       sites: item.sites,
       device: item.device,
+      sshUsername: item.sshUsername,
+      publicKey: item.publicKey,
+      fingerprint: item.fingerprint,
+      keyType: item.keyType,
+      hasPassphrase: item.hasPassphrase,
       hasUsername: item.hasUsername ?? false,
       hasPassword: item.hasPassword ?? false,
       hasTotp: item.hasTotp ?? false,
@@ -835,7 +899,15 @@ export function createVaultItems(options: VaultItemsOptions) {
     });
 
   const searchText = (item: VaultItem): string =>
-    [item.name, item.service ?? "", ...(item.sites ?? []).map((s) => s.host)]
+    [
+      item.name,
+      item.service ?? "",
+      ...(item.sites ?? []).map((s) => s.host),
+      ...(item.hosts ?? []),
+      item.sshUsername ?? "",
+      item.fingerprint ?? "",
+      item.keyType ?? "",
+    ]
       .join(" ")
       .toLowerCase();
 
@@ -909,7 +981,32 @@ export function createVaultItems(options: VaultItemsOptions) {
         }
         throw notFound();
       }
-      const patch = (p.fields ?? {}) as Partial<PlainFields>;
+      const rawPatch = p.fields ?? {};
+      const nextHosts =
+        rawPatch.hosts === null ? undefined : (rawPatch.hosts ?? current.hosts);
+      const nextSshUsername =
+        rawPatch.sshUsername === null
+          ? undefined
+          : (rawPatch.sshUsername ?? current.sshUsername);
+      const patch: Partial<PlainFields> = {
+        ...(rawPatch.name !== undefined ? { name: rawPatch.name } : {}),
+        ...(rawPatch.bots !== undefined ? { bots: rawPatch.bots } : {}),
+        ...(rawPatch.service !== undefined
+          ? { service: rawPatch.service }
+          : {}),
+        ...(rawPatch.hosts !== undefined && rawPatch.hosts !== null
+          ? { hosts: rawPatch.hosts }
+          : {}),
+        ...(rawPatch.envName !== undefined
+          ? { envName: rawPatch.envName }
+          : {}),
+        ...(rawPatch.sites !== undefined ? { sites: rawPatch.sites } : {}),
+        ...(rawPatch.useFor !== undefined ? { useFor: rawPatch.useFor } : {}),
+        ...(rawPatch.device !== undefined ? { device: rawPatch.device } : {}),
+        ...(rawPatch.sshUsername !== undefined && rawPatch.sshUsername !== null
+          ? { sshUsername: rawPatch.sshUsername }
+          : {}),
+      };
       // `fields.bots` has no default (SV-01, #452): absent leaves the item's bots alone,
       // `"all"` or a list replaces them.
       const merged: PlainFields = {
@@ -918,9 +1015,7 @@ export function createVaultItems(options: VaultItemsOptions) {
         ...((patch.service ?? current.service)
           ? { service: patch.service ?? current.service }
           : {}),
-        ...((patch.hosts ?? current.hosts)
-          ? { hosts: patch.hosts ?? current.hosts }
-          : {}),
+        ...(nextHosts !== undefined ? { hosts: nextHosts } : {}),
         ...((patch.envName ?? current.envName)
           ? { envName: patch.envName ?? current.envName }
           : {}),
@@ -933,12 +1028,15 @@ export function createVaultItems(options: VaultItemsOptions) {
         ...((patch.device ?? current.device)
           ? { device: patch.device ?? current.device }
           : {}),
+        ...(nextSshUsername !== undefined
+          ? { sshUsername: nextSshUsername }
+          : {}),
       };
 
       const values =
         p.values === undefined
           ? undefined
-          : valuesForAdd(current.type, p.values);
+          : valuesForAdd(current.type, p.values, options.logger);
       const stored =
         current.type === "api_key" && values !== undefined
           ? storedValuesOf(userId, current.id)
@@ -1013,6 +1111,18 @@ export function createVaultItems(options: VaultItemsOptions) {
             ...(current.rpId !== undefined ? { rpId: current.rpId } : {}),
             ...(current.brand !== undefined ? { brand: current.brand } : {}),
             ...(current.last4 !== undefined ? { last4: current.last4 } : {}),
+            ...(current.publicKey !== undefined
+              ? { publicKey: current.publicKey }
+              : {}),
+            ...(current.fingerprint !== undefined
+              ? { fingerprint: current.fingerprint }
+              : {}),
+            ...(current.keyType !== undefined
+              ? { keyType: current.keyType }
+              : {}),
+            ...(current.hasPassphrase !== undefined
+              ? { hasPassphrase: current.hasPassphrase }
+              : {}),
           }),
           id: current.id,
           type: current.type,
@@ -1145,6 +1255,31 @@ export function createVaultItems(options: VaultItemsOptions) {
       // Their own path, so each discard is a `secret.quarantineResolved` event as well.
       const quarantines = options.quarantine.discardAll(userId);
       return { deleted: items.length + legacy.length + quarantines };
+    },
+
+    "vault.ssh.generate": (conn, p) => {
+      const generated = generateSshKeypair(p.name);
+      return {
+        item: vaultAdd.add(conn.identity.userId, {
+          type: "ssh_key",
+          fields: {
+            name: p.name,
+            ...(p.sshUsername !== undefined
+              ? { sshUsername: p.sshUsername }
+              : {}),
+            ...(p.hosts !== undefined ? { hosts: p.hosts } : {}),
+            ...(p.bots !== undefined ? { bots: p.bots } : {}),
+          },
+          values: {
+            type: "ssh_key",
+            privateKey: generated.privateKey,
+            publicKey: generated.publicKey,
+            ...(p.note !== undefined ? { note: p.note } : {}),
+          },
+          source: "settings",
+          ...(p.expiresIn !== undefined ? { expiresIn: p.expiresIn } : {}),
+        }),
+      };
     },
   };
 

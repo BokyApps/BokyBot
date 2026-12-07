@@ -8,7 +8,40 @@ import { type ReactNode, useState } from "react";
 import { BotAvatar, STATE_DOT, stateLabel } from "../bots/BotAvatar.tsx";
 import { useHoldToReorder } from "../bots/bot-order.ts";
 import type { State } from "../bots/pixel-avatar.ts";
-import { type Activity, previewText } from "./activity.ts";
+import { type Activity, dominantState, previewText } from "./activity.ts";
+
+function botRowState(
+  b: Bot,
+  conversations: readonly Conversation[],
+  activeBotId: Bot["id"] | undefined,
+  unread: Readonly<Record<string, true>>,
+  activity: Readonly<Record<string, Activity>>,
+  stateOf: (
+    botId: Bot["id"] | undefined,
+    id: Conversation["id"] | undefined,
+  ) => State,
+  primaryId: Bot["id"] | undefined,
+) {
+  const botChats = conversations.filter((c) => c.botId === b.id);
+  const liveChats = botChats.filter((c) => c.archivedAt === undefined);
+  const mainChat = liveChats.find((c) => c.kind === "main") ?? botChats[0];
+  const id = mainChat?.id;
+  const open = b.id === activeBotId;
+  const unreadCount = botChats.filter((c) => unread[c.id]).length;
+  const state =
+    !open && liveChats.length > 0
+      ? dominantState(liveChats.map((c) => stateOf(b.id, c.id)))
+      : stateOf(b.id, id);
+  const star = b.id === primaryId;
+  const preview = previewText(
+    (botChats[0]?.id ? activity[botChats[0].id]?.preview : undefined) ??
+      (id ? activity[id]?.preview : undefined),
+  );
+  const ariaLabel = `${b.name}${star ? ", primary bot" : ""}, ${stateLabel(state)}${
+    unreadCount > 0 ? `, ${unreadCount} unread` : ""
+  }${preview ? `: ${preview}` : ""}`;
+  return { id, open, unreadCount, state, star, preview, ariaLabel };
+}
 
 /**
  * The bots (U-11, U-12): a search button, then a row per bot with its avatar, name, last
@@ -113,15 +146,15 @@ export function BotList({
           className="flex flex-col items-center gap-2 p-1"
         >
           {shown.map((b) => {
-            const botChats = conversations.filter((c) => c.botId === b.id);
-            const id = botChats[0]?.id;
-            const unreadCount = botChats.filter((c) => unread[c.id]).length;
-            const state = stateOf(b.id, id);
-            const star = b.id === primary?.id;
-            const preview = previewText(id ? activity[id]?.preview : undefined);
-            const name = `${b.name}${star ? ", primary bot" : ""}, ${stateLabel(state)}${
-              unreadCount > 0 ? `, ${unreadCount} unread` : ""
-            }${preview ? `: ${preview}` : ""}`;
+            const { id, unreadCount, state, star, ariaLabel } = botRowState(
+              b,
+              conversations,
+              activeBotId,
+              unread,
+              activity,
+              stateOf,
+              primary?.id,
+            );
             const row = drag.rowDrag(b.id);
             return (
               <li
@@ -134,7 +167,7 @@ export function BotList({
                 <button
                   type="button"
                   aria-current={b.id === activeBotId ? "true" : undefined}
-                  aria-label={name}
+                  aria-label={ariaLabel}
                   title={b.name}
                   onClick={() => onSelectBot(b.id)}
                   {...(star ? {} : row.handlers)}
@@ -143,6 +176,12 @@ export function BotList({
                   <BotAvatar
                     avatar={b.avatar}
                     state={state}
+                    {...(id === selectedId && doneAnimationRunId
+                      ? {
+                          doneRunId: doneAnimationRunId,
+                          onDone: onDoneAnimationComplete,
+                        }
+                      : {})}
                     className="size-10"
                   />
                   <span
@@ -205,15 +244,16 @@ export function BotList({
             className="flex flex-col gap-1"
           >
             {shown.map((b) => {
-              const botChats = conversations.filter((c) => c.botId === b.id);
-              const id = botChats[0]?.id;
-              const unreadCount = botChats.filter((c) => unread[c.id]).length;
-              const state = stateOf(b.id, id);
-              const star = b.id === primary?.id;
-              const open = b.id === activeBotId;
-              const preview = previewText(
-                id ? activity[id]?.preview : undefined,
-              );
+              const { id, open, unreadCount, state, star, preview, ariaLabel } =
+                botRowState(
+                  b,
+                  conversations,
+                  activeBotId,
+                  unread,
+                  activity,
+                  stateOf,
+                  primary?.id,
+                );
               const row = drag.rowDrag(b.id);
               return (
                 <li
@@ -230,7 +270,7 @@ export function BotList({
                     type="button"
                     aria-current={open ? "true" : undefined}
                     // The name, the state and the preview, in one sentence for a screen reader.
-                    aria-label={`${b.name}${star ? ", primary bot" : ""}, ${stateLabel(state)}${unreadCount > 0 ? `, ${unreadCount} unread` : ""}${preview ? `: ${preview}` : ""}`}
+                    aria-label={ariaLabel}
                     {...(open ? { "aria-expanded": true } : {})}
                     {...(!star && hint ? { title: hint } : {})}
                     {...(!star && onReorder

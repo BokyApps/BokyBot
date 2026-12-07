@@ -1046,6 +1046,7 @@ export function ConversationPane({
         </p>
       ) : (
         <Composer
+          key={draftKey ?? "none"}
           voice={voice}
           enabled={selected !== undefined || starting !== undefined}
           onSend={send}

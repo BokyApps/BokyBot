@@ -959,3 +959,86 @@ describe("vault_list", () => {
     expect(result.status).toBe("error");
   });
 });
+
+describe("vault ssh_key items", () => {
+  test("vault.ssh.generate, vault.add, vault.update (preserve derived & clear nullable fields), vault.reveal and vault_list", async () => {
+    const h = setup();
+    const { generateSshKeypair } = await import("./ssh.ts");
+
+    const generated = h.call(h.alice.user.id, "vault.ssh.generate", {
+      name: "Prod Server",
+      sshUsername: "deploy",
+      hosts: ["203.0.113.10"],
+      bots: [h.alice.bot.id],
+      note: "Main VPS key",
+    }).item as VaultItem;
+
+    expect(generated.type).toBe("ssh_key");
+    expect(generated.sshUsername).toBe("deploy");
+    expect(generated.hosts).toEqual(["203.0.113.10"]);
+    expect(generated.keyType).toBe("ed25519");
+    expect(generated.publicKey).toMatch(/^ssh-ed25519 AAAA/);
+    expect(generated.fingerprint).toMatch(/^SHA256:/);
+    expect(generated.hasPassphrase).toBe(false);
+    expect(generated.hasNote).toBe(true);
+
+    // Reveal returns private key & public key
+    const revealed = h.call(h.alice.user.id, "vault.reveal", {
+      id: generated.id,
+    });
+    expect(revealed.values.type).toBe("ssh_key");
+    expect(revealed.values.privateKey).toContain(
+      "-----BEGIN OPENSSH PRIVATE KEY-----",
+    );
+
+    // Metadata-only update preserves derived fields & clears nullable restrictions when null
+    const updated = h.call(h.alice.user.id, "vault.update", {
+      id: generated.id,
+      fields: { name: "Prod Any Host", sshUsername: null, hosts: null },
+    }).item as VaultItem;
+    expect(updated.name).toBe("Prod Any Host");
+    expect(updated.sshUsername).toBeUndefined();
+    expect(updated.hosts).toBeUndefined();
+    expect(updated.publicKey).toBe(generated.publicKey);
+    expect(updated.fingerprint).toBe(generated.fingerprint);
+    expect(updated.keyType).toBe("ed25519");
+
+    // Manual vault.add normalizes key and derives metadata
+    const pair = generateSshKeypair("uploaded-key");
+    const added = h.add(h.alice.user.id, {
+      type: "ssh_key",
+      fields: {
+        name: "Uploaded Key",
+        sshUsername: "deploy",
+        hosts: ["prod.example.com"],
+        bots: "all",
+      },
+      values: {
+        type: "ssh_key",
+        privateKey: pair.privateKey,
+      },
+    }) as VaultItem;
+    expect(added.publicKey).toBe(pair.publicKey);
+    expect(added.fingerprint).toBe(pair.fingerprint);
+
+    // vault_list filters ssh_key and exposes only non-secret metadata
+    const listed = await h.runTool(h.alice.user.id, h.alice.bot.id, {
+      type: "ssh_key",
+      query: "prod.example.com",
+    });
+    expect(listed.status).toBe("ok");
+    expect(listed.output).toContain(added.id);
+    expect(listed.output).not.toContain(generated.id);
+    expect(listed.output).not.toContain(pair.privateKey);
+    expect(JSON.parse(listed.output)).toEqual([
+      expect.objectContaining({
+        id: added.id,
+        type: "ssh_key",
+        sshUsername: "deploy",
+        publicKey: pair.publicKey,
+        fingerprint: pair.fingerprint,
+        keyType: "ed25519",
+      }),
+    ]);
+  });
+});

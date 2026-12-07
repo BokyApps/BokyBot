@@ -73,6 +73,7 @@ test("a stale session opens the existing sign-in confirmation instead of claimin
         home: "/home/hub",
         user: "hub-user",
         unreadable: [],
+        deviceId: "dev_hub",
       };
     },
   } as unknown as Pick<HubClient, "request">;
@@ -95,4 +96,20 @@ test("a stale session opens the existing sign-in confirmation instead of claimin
   expect(
     q.queryByRole("button", { name: "Remove root /home/alex/projects" }),
   ).toBeNull();
+});
+
+test("renders nothing when the Hub has no built-in deviceId (e.g. containerized Hub)", async () => {
+  const client = {
+    request: async () => ({
+      roots: ["/home/hub"],
+      home: "/home/hub",
+      user: "hub-user",
+      unreadable: [],
+    }),
+  } as unknown as Pick<HubClient, "request">;
+  const view = rtl.render(
+    <FolderRootsPanel client={client} api={{} as AuthApi} totp={false} />,
+  );
+  await rtl.act(async () => {});
+  expect(view.container.innerHTML).toBe("");
 });

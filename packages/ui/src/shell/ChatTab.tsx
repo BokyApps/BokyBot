@@ -34,6 +34,7 @@ import {
   type ProviderView,
   RunId,
   type SecretRequest,
+  TERMINAL_RUN_STATUSES,
 } from "@bokybot/protocol";
 import {
   type ReactNode,
@@ -64,6 +65,7 @@ import {
   useApprovalConfirm,
 } from "../chat/approval-confirm.ts";
 import { useChatVoice } from "../chat/ChatVoice.tsx";
+import { clearDraft } from "../chat/drafts.ts";
 import { ChatView, type ComposerSeed, failedSinceSuccess } from "../chat/index";
 import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { CONNECTION_NOTE } from "../devices/DevicesView";
@@ -654,9 +656,18 @@ export function ChatTab({
   useEffect(() => {
     const was = wasOpen.current;
     wasOpen.current = selected?.id;
-    const last = was && client.store.getState().runIds[was]?.at(-1);
-    if (was && was !== selected?.id && last)
-      setLeft((m) => ({ ...m, [was]: last }));
+    const state = client.store.getState();
+    const last = was ? state.runIds[was]?.at(-1) : undefined;
+    const lastRun = last ? state.runs[last] : undefined;
+    if (
+      was &&
+      was !== selected?.id &&
+      last &&
+      lastRun !== undefined &&
+      TERMINAL_RUN_STATUSES.includes(lastRun.status)
+    ) {
+      setLeft((m) => (m[was] === last ? m : { ...m, [was]: last }));
+    }
   }, [client, selected?.id]);
   const activity = useMemo(
     () =>
@@ -773,7 +784,11 @@ export function ChatTab({
         doneAnimationRunId={doneAnimationRunId}
         onDoneAnimationComplete={(runId) => {
           if (selected?.id)
-            setLeft((current) => ({ ...current, [selected.id]: runId }));
+            setLeft((current) =>
+              current[selected.id] === runId
+                ? current
+                : { ...current, [selected.id]: runId },
+            );
         }}
         unread={unread}
         userAvatar={currentUser?.avatar ?? (me ? userAvatar(me) : undefined)}
@@ -891,6 +906,7 @@ export function ChatTab({
         onDeleteTopic={async (conversationId) => {
           const gone = conversations.find((c) => c.id === conversationId);
           await client.conversationDelete(conversationId);
+          clearDraft(conversationId, (clock ?? Date.now)());
           if (openId !== conversationId) return;
           setTraceRunId(undefined);
           nav?.replace({

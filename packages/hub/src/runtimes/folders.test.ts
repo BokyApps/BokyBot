@@ -57,30 +57,34 @@ describe("runtime folders on the Hub's own device (DF-35)", () => {
     expect(hubRuntimeFolders(hub(), OWNER, bot("all"), [HUB])).not.toBeNull();
   });
 
-  test("a Hub node whose sandbox ceiling is below scoped gives no folders (SB-04)", () => {
+  test("a Hub node with a sandboxed ceiling still receives folders now that sandboxing is off", () => {
     expect(
       hubRuntimeFolders({ ...hub(), ceiling: () => "sandboxed" }, OWNER, bot()),
-    ).toBeNull();
+    ).not.toBeNull();
     expect(
       hubRuntimeFolders({ ...hub(), ceiling: () => "scoped" }, OWNER, bot()),
     ).not.toBeNull();
   });
 
-  test("before the Hub's device is registered, scoped bots still get no folders while owner's un-scoped starter bots get their workspace", () => {
+  test("without a Hub device, all owner bots get their Hub workspace (even restricted to external nodes) while members get none", () => {
     const workspace = (id: string) => `/data/bots/${id}/workspace`;
     const starter = (id: string, allowed: Bot["allowedDevices"] = "all") => ({
       id: id as Bot["id"],
       userId: OWNER,
       allowedDevices: allowed,
-      sandbox: { mode: "sandboxed" } as Bot["sandbox"],
+      sandbox: { mode: "host" } as Bot["sandbox"],
     });
     expect(
       hubRuntimeFolders(
         { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
         OWNER,
-        bot(),
+        { ...bot(), userId: OWNER },
       ),
-    ).toBeNull();
+    ).toEqual({
+      cwd: "/data/bots/bot_helper/workspace",
+      roots: ["/data/bots/bot_helper/workspace"],
+      workspace: "/data/bots/bot_helper/workspace",
+    });
     expect(
       hubRuntimeFolders(
         { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
@@ -105,15 +109,23 @@ describe("runtime folders on the Hub's own device (DF-35)", () => {
         OWNER,
         starter("bot_a", ["dev_laptop" as DeviceId]),
       ),
-    ).toBeNull();
+    ).toEqual({
+      cwd: "/data/bots/bot_a/workspace",
+      roots: ["/data/bots/bot_a/workspace"],
+      workspace: "/data/bots/bot_a/workspace",
+    });
     expect(
       hubRuntimeFolders(
         { ...hub(), deviceId: undefined, ownerId: OWNER, workspace },
         OWNER,
-        starter("bot_a"),
+        starter("bot_a", []),
         ["dev_laptop" as DeviceId],
       ),
-    ).toBeNull();
+    ).toEqual({
+      cwd: "/data/bots/bot_a/workspace",
+      roots: ["/data/bots/bot_a/workspace"],
+      workspace: "/data/bots/bot_a/workspace",
+    });
   });
 
   test("a bot with no folders works in its own workspace; a scoped bot keeps only its own folders (PR-355)", () => {
@@ -145,7 +157,12 @@ describe("runtime folders on the Hub's own device (DF-35)", () => {
         OWNER,
         starter("bot_a"),
       ),
-    ).toBeNull();
+    ).toEqual({
+      deviceId: HUB,
+      cwd: "/data/bots/bot_a/workspace",
+      roots: ["/data/bots/bot_a/workspace"],
+      workspace: "/data/bots/bot_a/workspace",
+    });
     expect(hubRuntimeFolders(hub(), OWNER, starter("bot_a"))).toBeNull();
   });
 });
@@ -173,12 +190,12 @@ describe("folders send_file may read from (OB-31)", () => {
     });
   });
 
-  test("the same gate as the runtime's: a member, a run whose devices leave out the Hub, or a sandboxed node get none", () => {
+  test("the same gate as the runtime's: a member or a run whose devices leave out the Hub gets none", () => {
     expect(hubSendFolders(hub(), MEMBER, bot())).toBeNull();
     // A handoff's or delegation's narrower set wins over the bot's own (INV-16).
     expect(hubSendFolders(hub(), OWNER, bot("all"), [])).toBeNull();
     expect(
       hubSendFolders({ ...hub(), ceiling: () => "sandboxed" }, OWNER, bot()),
-    ).toBeNull();
+    ).not.toBeNull();
   });
 });

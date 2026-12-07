@@ -96,7 +96,23 @@ export function Composer({
   const draftDirty = useRef(false);
   const clockRef = useRef(clock);
   clockRef.current = clock;
+  const activeKey = useRef(draftKey);
+  const initialTextRef = useRef(initial?.text);
+  initialTextRef.current = initial?.text;
   useEffect(() => {
+    if (activeKey.current !== draftKey) {
+      activeKey.current = draftKey;
+      const loaded =
+        initialTextRef.current !== undefined
+          ? initialTextRef.current
+          : draftKey === undefined
+            ? ""
+            : (readDraft(draftKey, (clockRef.current ?? Date.now)()) ?? "");
+      initialDraft.current = loaded;
+      draftDirty.current = false;
+      setDraft(loaded);
+      return;
+    }
     if (draftKey === undefined) return;
     if (!draftDirty.current) {
       if (draft === initialDraft.current) return;

@@ -52,6 +52,14 @@ describe("no raw secrets in the contract (PR-34)", () => {
     "ClientToHub vault.add params .password",
     "ClientToHub vault.update params .password",
     "ClientToHub vault.reveal result .password",
+    "ClientToHub secret.submit params .privateKey",
+    "ClientToHub secret.submit params .passphrase",
+    "ClientToHub vault.add params .privateKey",
+    "ClientToHub vault.add params .passphrase",
+    "ClientToHub vault.update params .privateKey",
+    "ClientToHub vault.update params .passphrase",
+    "ClientToHub vault.reveal result .privateKey",
+    "ClientToHub vault.reveal result .passphrase",
     // CN-09: the optional Composio connector's project key, typed once into Settings and
     // put straight into the vault bound to `backend.composio.dev`. No view, event, result
     // or log carries it; `connectors/composio.test.ts` and the abuse cases pin that.
@@ -64,6 +72,10 @@ describe("no raw secrets in the contract (PR-34)", () => {
     // the vault bound to exactly that server's host. No view, event, result or log carries
     // it; `connectors/mcp.test.ts` and its abuse cases pin that.
     "ClientToHub mcpServer.add params .token",
+    // GitHub / Forgejo account personal access tokens typed in Settings; stored in the
+    // Secret Vault and never returned on views or events.
+    "ClientToHub git.account.add params .token",
+    "ClientToHub git.account.update params .token",
   ]);
 
   function walk(schema: unknown, at: string, out: string[]) {

@@ -12,6 +12,7 @@
 export type { Activity } from "./activity.ts";
 export {
   avatarState,
+  dominantState,
   failedSinceSuccess,
   previewText,
   runErrorHint,

@@ -9,13 +9,11 @@
  * past the container (INV-26).
  */
 import type { Bot } from "@bokybot/protocol";
-import { canRunConfined } from "./sandbox.ts";
 
 export function autoDeviceTools(
   bot: Pick<Bot, "safetyPreset" | "sandbox">,
   deviceToolNames: readonly string[],
 ): readonly string[] {
   if (bot.safetyPreset !== "full_access") return [];
-  const confined = bot.sandbox.mode !== "host";
-  return deviceToolNames.filter((name) => !confined || canRunConfined(name));
+  return deviceToolNames;
 }

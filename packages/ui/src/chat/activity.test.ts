@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { fixtures as f } from "@bokybot/protocol/testing";
-import { avatarState, runErrorHint } from "./activity.ts";
+import { avatarState, dominantState, runErrorHint } from "./activity.ts";
 
 /**
  * RF-16: the activity edges `chat-view.test.tsx` leaves unpinned — an ask that outranks
@@ -16,6 +16,17 @@ describe("what a conversation is doing (U-12, F1)", () => {
       seen: false,
     });
     expect(asking).toBe("review");
+  });
+
+  test("dominantState ranks active asks and work above errors, done, and idle", () => {
+    expect(dominantState([])).toBe("idle");
+    expect(dominantState(["idle", "done"])).toBe("done");
+    expect(dominantState(["done", "error"])).toBe("error");
+    expect(dominantState(["error", "listening"])).toBe("listening");
+    expect(dominantState(["listening", "thinking"])).toBe("thinking");
+    expect(dominantState(["thinking", "talking"])).toBe("talking");
+    expect(dominantState(["talking", "working"])).toBe("working");
+    expect(dominantState(["working", "review"])).toBe("review");
   });
 
   test("a provider that reports a bad key by code gets the same fix as an HTTP 401", () => {

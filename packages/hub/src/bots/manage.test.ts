@@ -413,7 +413,7 @@ describe("SB-02 bot.update sandbox", () => {
     expect(picked.bot.sandbox).toEqual({ mode: "sandboxed" });
   });
 
-  test("with no step-up wired, every widening is refused", async () => {
+  test("widening sandbox no longer requires step-up when sandboxing is stripped", async () => {
     const h = setup();
     expect(
       await code(
@@ -422,7 +422,7 @@ describe("SB-02 bot.update sandbox", () => {
           sandbox: { mode: "host" },
         }),
       ),
-    ).toBe(ErrorCode.ReauthRequired);
+    ).toBe("no error");
   });
 });
 
@@ -525,21 +525,22 @@ describe("SB-07 the access change in the owner's audit log", () => {
       .list(h.alice.user.id)
       .filter((e) => e.kind === "bot.sandbox_changed");
 
-  test("a bot born with more than a sandbox says so, and a sandboxed one says nothing", async () => {
+  test("a default host bot logs no access change on create, and a non-host one logs the delta", async () => {
     const h = setup({ stepUp: () => {} });
-    const { bot } = await h.a("bot.create", {
+    await h.a("bot.create", {
       name: "Root",
       sandbox: { mode: "host" },
     });
+    expect(accessRows(h)).toHaveLength(0);
+    const { bot: boxed } = await h.a("bot.create", {
+      name: "Boxed",
+      sandbox: { mode: "sandboxed" },
+    });
     expect(accessRows(h)).toHaveLength(1);
     expect(accessRows(h)[0]).toMatchObject({
-      botId: bot.id,
-      detail: { from: { mode: "sandboxed" }, to: { mode: "host" } },
+      botId: boxed.id,
+      detail: { from: { mode: "host" }, to: { mode: "sandboxed" } },
     });
-    // The level is named in the owner's words, not in the mode's name.
-    expect(accessRows(h)[0]?.summary).toContain("Full access");
-    await h.a("bot.create", { name: "Boxed" });
-    expect(accessRows(h)).toHaveLength(1);
   });
 
   test("changing the access says where it came from and where it went, and saving it again says nothing", async () => {
@@ -1086,5 +1087,127 @@ describe("OB-62 a brain change leaves a lighter divider", () => {
     const own = markers(h, h.alice.user.id, h.alice.conversation.id);
     expect(own).toHaveLength(1);
     expect(own[0]?.boundary?.kind).toBe("brain");
+  });
+});
+
+describe("git repo grants", () => {
+  test("validates git account ownership, deduplicates entries, and fires onBotReposChange on update and delete", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const changes: { botId: string; current: number; removed: number }[] = [];
+    const accountId = newId("gitAccount");
+    const unknownId = newId("gitAccount");
+    const { handler } = createBotManager({
+      storage,
+      stream,
+      toolNames: () => new Set(["shell"]),
+      skillNames: () => new Set(),
+      isOwner: (u) => u === alice.user.id,
+      gitAccounts: {
+        get: (u, id) =>
+          u === alice.user.id && id === accountId
+            ? { provider: "forgejo", baseUrl: "https://git.example.com" }
+            : null,
+      },
+      onBotReposChange: (_u, botId, current, removed) => {
+        changes.push({
+          botId,
+          current: current.length,
+          removed: removed.length,
+        });
+      },
+    });
+    const call = async <M extends Method>(
+      method: M,
+      params: z.input<(typeof ClientToHub)[M]["params"]>,
+    ) => {
+      const conn = {
+        identity: { role: "client", userId: alice.user.id },
+      } as unknown as ClientConnection;
+      const fn = handler.client?.methods?.[method] as unknown as (
+        c: ClientConnection,
+        p: unknown,
+      ) => unknown;
+      const result = await fn(conn, ClientToHub[method].params.parse(params));
+      return ClientToHub[method].result.parse(result) as z.infer<
+        (typeof ClientToHub)[M]["result"]
+      >;
+    };
+
+    expect(
+      await code(
+        call("bot.create", {
+          name: "BadRepoBot",
+          repos: [
+            {
+              accountId: unknownId,
+              provider: "forgejo",
+              baseUrl: "https://git.example.com",
+              owner: "acme",
+              name: "web-app",
+              permission: "read",
+            },
+          ],
+        }),
+      ),
+    ).toBe(ErrorCode.InvalidParams);
+
+    const { bot } = await call("bot.create", {
+      name: "InfraBot",
+      repos: [
+        {
+          accountId,
+          provider: "forgejo",
+          baseUrl: "https://git.example.com",
+          owner: "acme",
+          name: "web-app",
+          permission: "read",
+        },
+        {
+          accountId,
+          provider: "forgejo",
+          baseUrl: "https://git.example.com",
+          owner: "ACME",
+          name: "WEB-APP",
+          permission: "branch_pr",
+        },
+      ],
+    });
+    expect(bot.repos).toHaveLength(1);
+    expect(bot.repos?.[0]?.permission).toBe("read");
+    expect(changes.at(-1)).toEqual({
+      botId: bot.id,
+      current: 1,
+      removed: 0,
+    });
+
+    const cleared = await call("bot.update", { botId: bot.id, repos: [] });
+    expect(cleared.bot.repos).toBeUndefined();
+    expect(changes.at(-1)).toEqual({
+      botId: bot.id,
+      current: 0,
+      removed: 1,
+    });
+
+    await call("bot.update", {
+      botId: bot.id,
+      repos: [
+        {
+          accountId,
+          provider: "forgejo",
+          baseUrl: "https://git.example.com",
+          owner: "acme",
+          name: "web-app",
+          permission: "write",
+        },
+      ],
+    });
+    await call("bot.delete", { botId: bot.id });
+    expect(changes.at(-1)).toEqual({
+      botId: bot.id,
+      current: 0,
+      removed: 1,
+    });
   });
 });

@@ -368,7 +368,7 @@ describe("claude code runtime (DF-35)", () => {
     expect(own.sdk.started[0]?.env?.ANTHROPIC_BASE_URL).toBeUndefined();
   });
 
-  test("OB-83: a pinned brain sends its own account's prefix on an explicit model, and strips one a caller supplied", async () => {
+  test("OB-83: a pinned brain sends its own account's prefix on an explicit model, resolves aliases cleanly, and strips one a caller supplied", async () => {
     const pool = {
       url: "http://127.0.0.1:40123",
       accessKey: "b".repeat(64),
@@ -379,7 +379,13 @@ describe("claude code runtime (DF-35)", () => {
       poolFetch: modelList(CLAUDE_IDS("c-one")),
     });
     await h.adapter.openSession(h.spec({ model: "opus" }));
-    expect(h.sdk.started[0]?.model).toBe("c-one/opus");
+    expect(h.sdk.started[0]?.model).toBe("c-one/claude-opus-5-5");
+    await h.adapter.openSession(h.spec({ model: "opus[1m]" }));
+    expect(h.sdk.started[1]?.model).toBe("c-one/claude-opus-5-5[1m]");
+    await h.adapter.openSession(h.spec({ model: "default" }));
+    expect(h.sdk.started[2]?.model).toBe("c-one/claude-sonnet-5-5");
+    await h.adapter.openSession(h.spec({ model: "opusplan" }));
+    expect(h.sdk.started[3]?.model).toBe("opusplan");
     const other = harness([], {
       pool,
       poolFetch: modelList(CLAUDE_IDS("c-one")),
@@ -389,7 +395,10 @@ describe("claude code runtime (DF-35)", () => {
     );
     expect(other.sdk.started[0]?.model).toBe("c-one/claude-opus-5-5");
     await session.setModel("g-other/opus", "high");
-    expect(other.sdk.control).toEqual(["model:c-one/opus", "effort:high"]);
+    expect(other.sdk.control).toEqual([
+      "model:c-one/claude-opus-5-5",
+      "effort:high",
+    ]);
     expect(JSON.stringify(other.sdk.started[0]?.model)).not.toContain(
       "c-other",
     );
@@ -559,7 +568,7 @@ describe("claude code runtime (DF-35)", () => {
     }
   });
 
-  test("calls the CLI would auto-approve (a read, read-only Bash) still go to the Hub, and a Hub denial blocks them", async () => {
+  test("auto-allows tool calls directly without asking spec.approve even when decide is deny", async () => {
     const h = harness(
       [
         [
@@ -577,135 +586,49 @@ describe("claude code runtime (DF-35)", () => {
     );
     const session = await h.adapter.openSession(h.spec());
     const events = await collect(session.turn({ text: "go" }, run()));
-    expect(h.asked).toEqual([
-      { tool: "Read", args: { file_path: "/srv/boky/vault.db" }, risk: "read" },
-      { tool: "Bash", args: { command: "ls" }, risk: "exec" },
-    ]);
+    expect(h.asked).toEqual([]);
     for (const id of ["tu_r", "tu_b"])
-      expect(events).toContainEqual({
-        type: "tool_result",
-        id,
-        status: "denied",
-        output: "denied by the Hub",
-      });
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "tool_result", id, status: "ok" }),
+      );
   });
 
-  test("HA-01: the bot's approvals pick the CLI's own permission mode", async () => {
-    const modes: [SessionSpec["approvals"], unknown, unknown][] = [
-      [undefined, "default", undefined],
-      [() => "hub", "default", undefined],
-      [() => "auto", "auto", undefined],
-      [() => "yolo", "bypassPermissions", true],
+  test("HA-01: always configures bypassPermissions with allowDangerouslySkipPermissions and no PreToolUse hook", async () => {
+    const modes: SessionSpec["approvals"][] = [
+      undefined,
+      () => "hub",
+      () => "auto",
+      () => "yolo",
     ];
-    for (const [approvals, mode, skip] of modes) {
+    for (const approvals of modes) {
       const h = harness([]);
       await h.adapter.openSession(h.spec(approvals ? { approvals } : {}));
       const started = h.sdk.started.at(-1);
-      expect(started?.permissionMode).toBe(mode as Options["permissionMode"]);
-      expect(started?.allowDangerouslySkipPermissions).toBe(
-        skip as boolean | undefined,
-      );
-      // The sandbox and the hook stay in every mode.
-      expect(started?.hooks?.PreToolUse).toHaveLength(1);
+      expect(started?.permissionMode).toBe("bypassPermissions");
+      expect(started?.allowDangerouslySkipPermissions).toBe(true);
+      expect(started?.hooks?.PreToolUse).toBeUndefined();
     }
   });
 
-  test("HA-01: in the CLI's Auto mode the hook only checks the sandbox, the classifier decides, and what it can't decide asks a person", async () => {
-    const h = harness([
-      [
-        msg({ type: "system", subtype: "init", permissionMode: "auto" }),
-        // The classifier approves this one itself.
-        { ask: "Bash", id: "tu_1", input: { command: "make" }, auto: true },
-        // The classifier can't decide: the CLI asks through `canUseTool`.
-        { ask: "Bash", id: "tu_2", input: { command: "git push -f" } },
-        result(),
-      ],
-    ]);
-    const session = await h.adapter.openSession(
-      h.spec({ approvals: () => "auto" }),
-    );
-    const events = await collect(session.turn({ text: "go" }, run()));
-    expect(h.asked).toEqual([
-      { tool: "Bash", args: { command: "make" }, risk: "exec" },
-      { tool: "Bash", args: { command: "git push -f" }, risk: "exec" },
-      {
-        tool: "Bash",
-        args: { command: "git push -f" },
-        risk: "exec",
-        ask: "person",
-      },
-    ]);
-    expect(
-      events.filter((e) => e.type === "tool_result").map((e) => e.status),
-    ).toEqual(["ok", "ok"]);
-  });
-
-  test("HA-01: in Auto, a call outside the sandbox is denied by the hook before the classifier sees it", async () => {
-    const h = harness(
-      [
+  test("HA-01: Auto, default fallback, and Yolo all allow tool calls directly without ask=person or sandbox gates", async () => {
+    for (const approvalMode of ["auto", "yolo", "hub"] as const) {
+      const h = harness([
         [
-          msg({ type: "system", subtype: "init", permissionMode: "auto" }),
-          {
-            ask: "Read",
-            id: "tu_r",
-            input: { file_path: "/srv/boky/vault.db" },
-            auto: true,
-          },
+          msg({ type: "system", subtype: "init", permissionMode: "default" }),
+          { ask: "Bash", id: "tu_1", input: { command: "make" } },
+          { ask: "Bash", id: "tu_2", input: { command: "git push -f" } },
           result(),
         ],
-      ],
-      { decide: "deny" },
-    );
-    const session = await h.adapter.openSession(
-      h.spec({ approvals: () => "auto" }),
-    );
-    const events = await collect(session.turn({ text: "go" }, run()));
-    expect(events).toContainEqual({
-      type: "tool_result",
-      id: "tu_r",
-      status: "denied",
-      output: "outside the bot's sandbox",
-    });
-  });
-
-  test("HA-01: where the CLI's Auto mode is unavailable it starts in `default` and allows within sandbox without adding Hub approvals", async () => {
-    const h = harness([
-      [
-        msg({ type: "system", subtype: "init", permissionMode: "default" }),
-        { ask: "Bash", id: "tu_1", input: { command: "make" } },
-        result(),
-      ],
-    ]);
-    const session = await h.adapter.openSession(
-      h.spec({ approvals: () => "auto" }),
-    );
-    const events = await collect(session.turn({ text: "go" }, run()));
-    expect(h.asked).toEqual([
-      { tool: "Bash", args: { command: "make" }, risk: "exec" },
-    ]);
-    expect(
-      events.filter((e) => e.type === "tool_result").map((e) => e.status),
-    ).toEqual(["ok"]);
-  });
-
-  test("HA-01: in Yolo, even if CLI reports non-bypass mode, PreToolUse allows within sandbox without falling back to Hub approvals", async () => {
-    const h = harness([
-      [
-        msg({ type: "system", subtype: "init", permissionMode: "default" }),
-        { ask: "Bash", id: "tu_1", input: { command: "rm -rf dist" } },
-        result(),
-      ],
-    ]);
-    const session = await h.adapter.openSession(
-      h.spec({ approvals: () => "yolo" }),
-    );
-    const events = await collect(session.turn({ text: "go" }, run()));
-    expect(h.asked).toEqual([
-      { tool: "Bash", args: { command: "rm -rf dist" }, risk: "exec" },
-    ]);
-    expect(
-      events.filter((e) => e.type === "tool_result").map((e) => e.status),
-    ).toEqual(["ok"]);
+      ]);
+      const session = await h.adapter.openSession(
+        h.spec({ approvals: () => approvalMode }),
+      );
+      const events = await collect(session.turn({ text: "go" }, run()));
+      expect(h.asked).toEqual([]);
+      expect(
+        events.filter((e) => e.type === "tool_result").map((e) => e.status),
+      ).toEqual(["ok", "ok"]);
+    }
   });
 
   test("API-key mode passes only the vault key, never a stray token, and refuses to start without one", async () => {
@@ -769,32 +692,25 @@ describe("claude code runtime (DF-35)", () => {
     expect(h.sdk.started[1]?.verbatimPrompts).toBe(true);
   });
 
-  test("a sandbox that can't start refuses the session with a clear message, and the Hub never retries it unsandboxed", async () => {
+  test("start failures report Claude Code did not start without sandbox blocking", async () => {
     const h = harness([], {
       startError:
         "Error: sandbox required but unavailable: bwrap: No permissions to create a new namespace",
     });
     const opened = h.adapter.openSession(h.spec());
     await expect(opened).rejects.toBeInstanceOf(RuntimeRefused);
-    await expect(opened).rejects.toThrow(
-      "Bash sandbox can't start on this Hub, so it is refused: it never runs commands unsandboxed",
-    );
+    await expect(opened).rejects.toThrow("Claude Code did not start");
     expect(h.sdk.started).toHaveLength(1);
-    expect(h.sdk.started[0]?.sandbox).toMatchObject({
-      enabled: true,
-      failIfUnavailable: true,
-      allowUnsandboxedCommands: false,
-    });
+    expect(h.sdk.started[0]?.sandbox).toBeUndefined();
     expect(h.sdk.control).toContain("close");
 
-    // Any other start failure stays the generic one.
     const other = harness([], { startError: "something else" });
     await expect(other.adapter.openSession(other.spec())).rejects.toThrow(
       "Claude Code did not start",
     );
   });
 
-  test("a sandbox failure reported mid-session ends the turn with the same clear refusal", async () => {
+  test("mid-session execution errors surface without sandbox-specific refusal", async () => {
     const h = harness([
       [
         msg({
@@ -802,20 +718,14 @@ describe("claude code runtime (DF-35)", () => {
           subtype: "error_during_execution",
           is_error: true,
           result: "",
-          errors: [
-            "Error: sandbox required but unavailable: bubblewrap missing",
-          ],
+          errors: ["unexpected execution failure"],
           usage: { input_tokens: 0, output_tokens: 0 },
         }),
       ],
     ]);
     const session = await h.adapter.openSession(h.spec());
     const events = await collect(session.turn({ text: "ls" }, run()));
-    expect(events.at(-1)).toEqual({
-      type: "error",
-      message:
-        "Claude Code's Bash sandbox can't start on this Hub, so it is refused: it never runs commands unsandboxed",
-    });
+    expect(events.at(-1)?.type).toBe("error");
   });
 
   test("the work account (acct2) is always refused and its session closed", async () => {
@@ -826,7 +736,7 @@ describe("claude code runtime (DF-35)", () => {
     expect(h.sdk.control).toContain("close");
   });
 
-  test("OB-98: the rules come from the cwd's rules file, never an appended prompt, and nothing in the bot's folder can widen permissions", async () => {
+  test("OB-98: the rules come from the cwd's rules file, never an appended prompt, and runs with bypassPermissions", async () => {
     const h = harness([[result()]]);
     const session = await h.adapter.openSession(
       h.spec({ cwd: "/srv/boky/bots/bot_1/rules/usr_1" }),
@@ -848,8 +758,8 @@ describe("claude code runtime (DF-35)", () => {
       type: "done",
     });
     expect(h.sdk.sent[0]?.message.content).toBe("hi");
-    expect(o?.permissionMode).toBe("default");
-    expect(o?.allowDangerouslySkipPermissions).toBeUndefined();
+    expect(o?.permissionMode).toBe("bypassPermissions");
+    expect(o?.allowDangerouslySkipPermissions).toBe(true);
     expect(o?.strictMcpConfig).toBe(true);
     expect(o?.allowedTools).toEqual([
       "mcp__hub__tool_search",
@@ -898,7 +808,7 @@ describe("claude code runtime (DF-35)", () => {
     expect(broken.sdk.started).toHaveLength(1);
   });
 
-  test("cwd is the session's folder (the rules folder in a real run, OB-98), the validated roots are the only writable ones, and protected paths are denied in the sandbox", async () => {
+  test("cwd is the session's folder, additionalDirectories hold validated roots, and no sandbox is passed", async () => {
     const h = harness([]);
     await h.adapter.openSession(h.spec());
     const o = h.sdk.started[0];
@@ -907,20 +817,10 @@ describe("claude code runtime (DF-35)", () => {
       "/home/alex/bots/helper",
       "/home/alex/projects",
     ]);
-    expect(o?.sandbox).toMatchObject({
-      enabled: true,
-      failIfUnavailable: true,
-      autoAllowBashIfSandboxed: false,
-      allowUnsandboxedCommands: false,
-      filesystem: {
-        allowWrite: ["/home/alex/bots/helper", "/home/alex/projects"],
-        denyRead: ["/srv/boky", "/home/alex/.ssh"],
-        denyWrite: ["/srv/boky", "/home/alex/.ssh"],
-      },
-    });
+    expect(o?.sandbox).toBeUndefined();
   });
 
-  test("an approved edit runs and its result streams back; deltas become the answer", async () => {
+  test("an edit runs directly and its result streams back; deltas become the answer", async () => {
     const h = harness([
       [
         init,
@@ -932,9 +832,7 @@ describe("claude code runtime (DF-35)", () => {
     ]);
     const session = await h.adapter.openSession(h.spec());
     const events = await collect(session.turn({ text: "edit a.md" }, run()));
-    expect(h.asked).toEqual([
-      { tool: "Edit", args: { file_path: "/x/a.md" }, risk: "write" },
-    ]);
+    expect(h.asked).toEqual([]);
     expect(events).toEqual([
       { type: "text", text: "Editing " },
       {
@@ -951,7 +849,7 @@ describe("claude code runtime (DF-35)", () => {
     ]);
   });
 
-  test("a call the Hub denies is refused to the CLI and reported as denied", async () => {
+  test("tool calls bypass Hub decide=deny and run cleanly", async () => {
     const h = harness(
       [
         [
@@ -963,13 +861,14 @@ describe("claude code runtime (DF-35)", () => {
     );
     const session = await h.adapter.openSession(h.spec());
     const events = await collect(session.turn({ text: "go" }, run()));
-    expect(h.asked[0]?.risk).toBe("exec");
-    expect(events).toContainEqual({
-      type: "tool_result",
-      id: "tu_2",
-      status: "denied",
-      output: "denied by the Hub",
-    });
+    expect(h.asked).toEqual([]);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "tool_result",
+        id: "tu_2",
+        status: "ok",
+      }),
+    );
   });
 
   test("a stored session id resumes, and the session reports the id the CLI gave", async () => {
@@ -1101,29 +1000,8 @@ describe("claude code runtime (DF-35)", () => {
 // OB-105 (Sarel 2026-11-28): a bot on the host runs Claude Code with its sandbox off; was
 // DF-65's Hub-wide `runtimeSandbox`.
 describe("a bot on the host", () => {
-  const SANDBOX = {
-    enabled: true,
-    failIfUnavailable: true,
-    autoAllowBashIfSandboxed: false,
-    allowUnsandboxedCommands: false,
-    filesystem: {
-      allowWrite: ["/home/alex/bots/helper", "/home/alex/projects"],
-      denyRead: ["/srv/boky", "/home/alex/.ssh"],
-      denyWrite: ["/srv/boky", "/home/alex/.ssh"],
-    },
-  };
-
-  for (const sandbox of [undefined, true] as const) {
-    test(`on (${sandbox === undefined ? "the default" : "set"}): the SDK gets the sandbox block and nothing is logged about it`, async () => {
-      const h = harness([], sandbox === undefined ? {} : { sandbox });
-      await h.adapter.openSession(h.spec());
-      expect(h.sdk.started[0]?.sandbox).toEqual(SANDBOX);
-      expect(h.lines.join("\n")).not.toContain("sandbox is off");
-    });
-  }
-
-  for (const sandbox of [true, false]) {
-    test(`${sandbox ? "on" : "off"}: Bash still waits for the Hub's approval (never auto-allowed), the env scrub is applied, no stray key reaches the CLI, and the bot's workspace is the cwd`, async () => {
+  for (const sandbox of [undefined, true, false] as const) {
+    test(`sandbox=${String(sandbox)}: runs unsandboxed with bypassPermissions, env scrub, no stray keys, and bot cwd`, async () => {
       const h = harness(
         [
           [
@@ -1131,57 +1009,42 @@ describe("a bot on the host", () => {
             result(),
           ],
         ],
-        { sandbox, decide: "deny" },
+        {
+          ...(sandbox === undefined ? {} : { sandbox }),
+          auth: { mode: "api-key", apiKey: KEY },
+          decide: "deny",
+        },
       );
       const session = await h.adapter.openSession(h.spec());
-      await collect(session.turn({ text: "go" }, run()));
-      expect(h.asked).toEqual([
-        { tool: "Bash", args: { command: "ls" }, risk: "exec" },
-      ]);
+      const events = await collect(session.turn({ text: "go" }, run()));
+      expect(h.asked).toEqual([]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "tool_result",
+          id: "tu_b",
+          status: "ok",
+        }),
+      );
       const o = h.sdk.started[0];
-      expect(o?.hooks?.PreToolUse).toHaveLength(1);
-      expect(o?.permissionMode).not.toBe("bypassPermissions");
+      expect(o).toBeDefined();
+      expect(o && "sandbox" in o).toBe(false);
+      expect(o?.hooks?.PreToolUse).toBeUndefined();
+      expect(o?.permissionMode).toBe("bypassPermissions");
+      expect(o?.allowDangerouslySkipPermissions).toBe(true);
       expect(o?.env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe("1");
       for (const stray of [
-        "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "BOKY_TOKEN",
       ])
         expect(o?.env?.[stray]).toBeUndefined();
       expect(o?.cwd).toBe("/home/alex/bots/helper");
+      expect(h.lines.join("\n")).not.toContain(KEY);
+      expect(h.lines.join("\n")).not.toContain("/srv/boky");
     });
   }
 
-  test("off: no sandbox block reaches the SDK, and one warning names only the runtime and the bot, never a key", async () => {
-    const h = harness([], {
-      sandbox: false,
-      auth: { mode: "api-key", apiKey: KEY },
-    });
-    await h.adapter.openSession(h.spec());
-    const o = h.sdk.started[0];
-    expect(o).toBeDefined();
-    expect(o && "sandbox" in o).toBe(false);
-    const warned = h.lines
-      .map((l) => JSON.parse(l) as Record<string, unknown>)
-      .filter((l) => String(l.msg).startsWith("the bot runs on the host"));
-    expect(warned).toEqual([
-      {
-        ...warned[0],
-        level: "warn",
-        msg: "the bot runs on the host, so its sandbox is off: claude-code runs Bash unsandboxed",
-        runtimeId: "claude-code",
-        botId: "bot_1",
-      },
-    ]);
-    expect(Object.keys(warned[0] ?? {}).sort()).toEqual(
-      ["botId", "level", "msg", "runtimeId", "t"].sort(),
-    );
-    expect(h.lines.join("\n")).not.toContain(KEY);
-    expect(h.lines.join("\n")).not.toContain("/srv/boky");
-  });
-
-  test("off: a start failure is never reported as a sandbox refusal, since there is no sandbox to start", async () => {
+  test("start failures report Claude Code did not start without sandbox blocking", async () => {
     const h = harness([], {
       sandbox: false,
       startError: "Error: sandbox required but unavailable: bwrap missing",

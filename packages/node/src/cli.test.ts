@@ -14,7 +14,13 @@ import { fileURLToPath } from "node:url";
 import type { DeviceId, ToolCallId, ToolDef } from "@bokybot/protocol";
 import { FakeHub } from "@bokybot/protocol/testing";
 import { AUDIT_FILE } from "./audit.ts";
-import { builtinToolOptions, HELP, main, parseCli } from "./cli.ts";
+import {
+  allowedSubpathsFor,
+  builtinToolOptions,
+  HELP,
+  main,
+  parseCli,
+} from "./cli.ts";
 import { registerFilesTools } from "./files/index.ts";
 import type { Node } from "./node.ts";
 import { POLICY_FILE } from "./policy.ts";
@@ -665,5 +671,50 @@ describe("the node's own home (H-45 review M2)", () => {
         BOKY_GUI_SOCKET: "/run/user/1000/bokybot/gui.sock",
       }).gui?.endpoint,
     ).toBe("/run/user/1000/bokybot/gui.sock");
+  });
+
+  test("allowedSubpathsFor accepts <dataDir>/hub-home and rejects dataDir itself, node home overlap, or external paths", () => {
+    const nodeHome = "/data/hub-node";
+    expect(
+      allowedSubpathsFor(nodeHome, {
+        BOKY_HUB_DATA_DIR: "/data",
+        BOKY_HUB_WORKSPACE_HOME: "/data/hub-home",
+      }),
+    ).toEqual(["/data/hub-home"]);
+    // Data dir itself must never be carved out.
+    expect(
+      allowedSubpathsFor(nodeHome, {
+        BOKY_HUB_DATA_DIR: "/data",
+        BOKY_HUB_WORKSPACE_HOME: "/data",
+      }),
+    ).toEqual([]);
+    // Overlap with BOKY_NODE_HOME must never be carved out.
+    expect(
+      allowedSubpathsFor(nodeHome, {
+        BOKY_HUB_DATA_DIR: "/data",
+        BOKY_HUB_WORKSPACE_HOME: "/data/hub-node",
+      }),
+    ).toEqual([]);
+    expect(
+      allowedSubpathsFor(nodeHome, {
+        BOKY_HUB_DATA_DIR: "/data",
+        BOKY_HUB_WORKSPACE_HOME: "/data/hub-node/sub",
+      }),
+    ).toEqual([]);
+    // External path outside protected data dir adds no carve-out.
+    expect(
+      allowedSubpathsFor(nodeHome, {
+        BOKY_HUB_DATA_DIR: "/data",
+        BOKY_HUB_WORKSPACE_HOME: "/tmp/other",
+      }),
+    ).toEqual([]);
+    // builtinToolOptions wires allowedSubpaths into files, codingCli, and sandbox only when valid.
+    const wired = builtinToolOptions(nodeHome, undefined, {
+      BOKY_HUB_DATA_DIR: "/data",
+      BOKY_HUB_WORKSPACE_HOME: "/data/hub-home",
+    });
+    expect(wired.files?.allowedSubpaths).toEqual(["/data/hub-home"]);
+    expect(wired.codingCli?.allowedSubpaths).toEqual(["/data/hub-home"]);
+    expect(wired.sandbox?.allowedSubpaths).toEqual(["/data/hub-home"]);
   });
 });

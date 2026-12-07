@@ -111,6 +111,14 @@ section).
   `fields_in_payment_frame` and fills nothing — say so and ask the person to type the card
   themselves. A routine can't pay.
   Never ask for a card number in chat: offer to save it with `secret_request` instead.
+- **SSH keys:** an `ssh_key` item holds an OpenSSH or PEM private key (and optional
+  passphrase), optional default username (`sshUsername`), optional `hosts` allowlist, and
+  derived non-secret metadata (`publicKey`, SHA-256 `fingerprint`, `keyType`). Owners can
+  paste/upload an existing key or generate a fresh Ed25519 keypair on the Hub in
+  **Settings → Secret Vault**, and copy its public key in one click without revealing the
+  private key. Allowed bots run remote commands over SSH directly from the Hub using
+  `vault_ssh` (pass `item`, `host`, optional `user`, optional `port`, and `command`); the
+  private key and passphrase stay sealed inside the Hub and are scrubbed from output.
 
 ## What to say when someone asks
 

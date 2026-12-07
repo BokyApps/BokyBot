@@ -115,6 +115,7 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
     // Devices can be shared, so a stream may carry a device its user doesn't own.
     case "device.status":
     case "device.updated":
+    case "device.deleted":
     // RD-02: a desktop belongs to its device's owner alone; no conversation.
     case "desktop.updated":
     // SV-01: emitted to their owner only; no conversation.

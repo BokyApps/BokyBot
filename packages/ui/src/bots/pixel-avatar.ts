@@ -884,40 +884,48 @@ const SWEAT = [[1, 0], [0, 1], [1, 1], [2, 1], [0, 2], [1, 2], [2, 2], [1, 3]] a
 const SPARKS = [[3, 6], [2, 17], [6, 27], [26, 28], [29, 18], [11, 1], [21, 1]] as const;
 type Pts = readonly (readonly [number, number])[];
 
+const setPx = (F: Grid, x: number, y: number, c: string) => {
+  if (x >= 0 && x < N && y >= 0 && y < N) F[y * N + x] = C(c);
+};
+
+const paintPts = (F: Grid, pts: Pts, c: string) => {
+  for (const [x, y] of pts) setPx(F, x, y, c);
+};
+
+/** Draws a rounded badge box in the top-right corner of grid `F`. */
+function paintBadgeBox(F: Grid, ink: string, fill: string) {
+  for (let y = 1; y <= 7; y++)
+    for (let x = 24; x <= 30; x++)
+      if (!((y === 1 || y === 7) && (x === 24 || x === 30)))
+        setPx(F, x, y, fill);
+  for (let x = 25; x <= 29; x++) {
+    setPx(F, x, 0, ink);
+    setPx(F, x, 8, ink);
+  }
+  for (let y = 2; y <= 6; y++) {
+    setPx(F, 23, y, ink);
+    setPx(F, 31, y, ink);
+  }
+  paintPts(
+    F,
+    [
+      [24, 1],
+      [30, 1],
+      [24, 7],
+      [30, 7],
+    ],
+    ink,
+  );
+}
+
 /**
  * Draws the state overlays onto a 32×32 grid `F`. Shared by `compose` (full avatar) and
  * `badgeFrameUrl` (standalone progress indicator beside topical chat names).
  */
 function paintOverlays(F: Grid, ov: Anim["ov"]) {
-  const put = (x: number, y: number, c: string) => {
-    if (x >= 0 && x < N && y >= 0 && y < N) F[y * N + x] = C(c);
-  };
-  const all = (pts: Pts, c: string) => {
-    for (const [x, y] of pts) put(x, y, c);
-  };
-  // a rounded badge in the top-right corner
-  const box = (ink: string, fill: string) => {
-    for (let y = 1; y <= 7; y++)
-      for (let x = 24; x <= 30; x++)
-        if (!((y === 1 || y === 7) && (x === 24 || x === 30))) put(x, y, fill);
-    for (let x = 25; x <= 29; x++) {
-      put(x, 0, ink);
-      put(x, 8, ink);
-    }
-    for (let y = 2; y <= 6; y++) {
-      put(23, y, ink);
-      put(31, y, ink);
-    }
-    all(
-      [
-        [24, 1],
-        [30, 1],
-        [24, 7],
-        [30, 7],
-      ],
-      ink,
-    );
-  };
+  const put = (x: number, y: number, c: string) => setPx(F, x, y, c);
+  const all = (pts: Pts, c: string) => paintPts(F, pts, c);
+  const box = (ink: string, fill: string) => paintBadgeBox(F, ink, fill);
   for (const [kind, v] of ov) {
     if (kind === "bubble") {
       box("#5a3b26", "#f4e4c4");
@@ -1116,41 +1124,144 @@ export function badgeFrameUrl(
   rm: boolean,
 ): string | undefined {
   if (st === "idle") return undefined;
-  let ov: Anim["ov"];
+  let phase: number;
   let box = "22 -1 11 11";
+  let ov: Anim["ov"] | undefined;
   switch (st) {
     case "thinking":
-      ov = [["bubble", rm ? 3 : Math.floor(f / 3) % 4]];
+      phase = rm ? 3 : Math.floor(f / 3) % 4;
+      ov = [["bubble", phase]];
       box = "21 0 11 11";
       break;
     case "working":
-      ov = [["gear", rm ? 0 : Math.floor(f / 2) % 2]];
+      phase = rm ? 0 : Math.floor(f / 2) % 2;
+      ov = [["gear", phase]];
       break;
-    case "done":
+    case "done": {
+      const c = f % 24;
+      phase = rm || c < 2 || c >= 12 ? 0 : (Math.floor((c - 2) / 2) % 2) + 1;
       ov = [["check", 1]];
       break;
+    }
     case "review":
-      ov = [["bang", rm ? 1 : f % 6 < 4 ? 1 : 0]];
+      phase = rm ? 1 : f % 6 < 4 ? 1 : 0;
+      ov = [["bang", phase]];
       break;
     case "error":
+      phase = 1;
       ov = [["xbadge", 1]];
       break;
     case "listening":
-      ov = [["waves", rm ? 2 : ([1, 2, 2, 0][f % 4] ?? 0)]];
-      box = "-3 16 11 11";
+      phase = rm ? 2 : ([1, 2, 2, 0][f % 4] ?? 0);
       break;
     case "talking": {
       const m = rm ? "open" : TALK[f % TALK.length];
-      ov = [["speech", m ? (m === "open" ? 2 : 1) : 0]];
-      box = "22 19 11 11";
+      phase = m === "open" ? 2 : m === "talk" ? 1 : 0;
+      box = "21 0 11 11";
       break;
     }
   }
-  const key = `${st}|${JSON.stringify(ov)}`;
+  const key = `${st}|${phase}`;
   let u = BADGE_FRAMES.get(key);
   if (u === undefined) {
     const F: Grid = new Array(N * N).fill(undefined);
-    paintOverlays(F, ov);
+    if (ov) paintOverlays(F, ov);
+    if (st === "done" && phase > 0) {
+      const bright: Pts =
+        phase === 1
+          ? [
+              [23, 0],
+              [31, 8],
+            ]
+          : [
+              [31, 0],
+              [23, 8],
+            ];
+      const warm: Pts =
+        phase === 1
+          ? [
+              [31, 0],
+              [23, 8],
+            ]
+          : [
+              [23, 0],
+              [31, 8],
+            ];
+      paintPts(F, bright, "#fff3c4");
+      paintPts(F, warm, "#f5b748");
+    } else if (st === "listening") {
+      paintBadgeBox(F, "#5a3200", "#fef3c7");
+      setPx(F, 25, 4, "#5a3200");
+      if (phase >= 1) {
+        paintPts(
+          F,
+          [
+            [27, 3],
+            [27, 4],
+            [27, 5],
+          ],
+          "#b45309",
+        );
+      }
+      if (phase >= 2) {
+        paintPts(
+          F,
+          [
+            [29, 2],
+            [29, 3],
+            [29, 4],
+            [29, 5],
+            [29, 6],
+          ],
+          "#d97706",
+        );
+      }
+    } else if (st === "talking") {
+      paintBadgeBox(F, "#5a3200", "#f5b748");
+      setPx(F, 21, 9, "#f5b748");
+      paintPts(
+        F,
+        [
+          [22, 9],
+          [21, 10],
+          [22, 10],
+        ],
+        "#5a3200",
+      );
+      paintPts(
+        F,
+        [
+          [25, 4],
+          [27, 4],
+          [29, 4],
+        ],
+        "#2a1a11",
+      );
+      if (phase >= 1) {
+        paintPts(
+          F,
+          [
+            [27, 3],
+            [27, 5],
+          ],
+          "#2a1a11",
+        );
+      }
+      if (phase >= 2) {
+        paintPts(
+          F,
+          [
+            [25, 3],
+            [25, 5],
+            [29, 3],
+            [29, 5],
+            [27, 2],
+            [27, 6],
+          ],
+          "#2a1a11",
+        );
+      }
+    }
     u = url(F, box);
     BADGE_FRAMES.set(key, u);
   }

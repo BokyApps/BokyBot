@@ -18,7 +18,9 @@ import {
   DeviceId as DeviceIdSchema,
   ErrorCode,
   MAX_TERMINAL_SECRET_CHARS,
+  SECRET_VALUE_MAX,
   SecretHost,
+  SshUsername as SshUsernameSchema,
   type VaultBots,
   type VaultItem,
   type VaultItemFields,
@@ -38,6 +40,7 @@ export const VAULT_TYPE_TEXT: Record<VaultItemType, string> = {
   passkey: "Passkey",
   card: "Card",
   sudo: "Sudo password",
+  ssh_key: "SSH key",
 };
 
 export const VAULT_TYPE_ICON: Record<VaultItemType, string> = {
@@ -46,6 +49,7 @@ export const VAULT_TYPE_ICON: Record<VaultItemType, string> = {
   passkey: "🪪",
   card: "💳",
   sudo: "💻",
+  ssh_key: "🗝️",
 };
 
 export const VAULT_POWER_LABELS: Record<CapabilitySlot, string> = {
@@ -97,6 +101,31 @@ export function vaultSubtitle(
       return device !== undefined
         ? `Sudo on ${device.name}`
         : "Sudo on a device that is no longer paired";
+    }
+    case "ssh_key": {
+      const parts: string[] = [];
+      if (item.keyType) parts.push(item.keyType.toUpperCase());
+      const hosts = item.hosts ?? [];
+      if (item.sshUsername && hosts.length > 0) {
+        parts.push(
+          `${item.sshUsername}@${hosts[0]}${hosts.length > 1 ? ` +${hosts.length - 1}` : ""}`,
+        );
+      } else if (hosts.length > 0) {
+        parts.push(
+          `${hosts[0]}${hosts.length > 1 ? ` +${hosts.length - 1}` : ""}`,
+        );
+      } else if (item.sshUsername) {
+        parts.push(`${item.sshUsername}@*`);
+      }
+      if (item.fingerprint) {
+        parts.push(
+          item.fingerprint.length > 22
+            ? `${item.fingerprint.slice(0, 22)}…`
+            : item.fingerprint,
+        );
+      }
+      if (item.hasPassphrase) parts.push("Passphrase");
+      return parts.length > 0 ? parts.join(" · ") : "SSH key";
     }
   }
 }
@@ -152,6 +181,9 @@ export function vaultMatchesQuery(item: VaultItem, query: string): boolean {
     item.name,
     service,
     item.rpId,
+    item.sshUsername,
+    item.fingerprint,
+    item.keyType,
     ...(item.sites ?? []).map((s) => s.host),
     ...(item.hosts ?? []),
   ].some((part) => part?.toLowerCase().includes(q) === true);
@@ -316,14 +348,23 @@ export interface VaultSudoDraft extends VaultFormBase {
   password: string;
 }
 
+export interface VaultSshKeyDraft extends VaultFormBase {
+  privateKey: string;
+  passphrase: string;
+  sshUsername: string;
+  hosts: string;
+  note: string;
+}
+
 export type VaultDraft =
   | VaultApiKeyDraft
   | VaultLoginDraft
   | VaultCardDraft
-  | VaultSudoDraft;
+  | VaultSudoDraft
+  | VaultSshKeyDraft;
 
-/** The types a person types into the Vault's own form: a chat card's, plus sudo (SV-12). */
-export type VaultFormType = VaultTypedItemType | "sudo";
+/** The types a person types into the Vault's own form: a chat card's, sudo, plus SSH keys. */
+export type VaultFormType = VaultTypedItemType | "sudo" | "ssh_key";
 
 export type VaultPayloadResult =
   | {
@@ -350,6 +391,32 @@ export const VAULT_CARD_EXPIRY_ERROR =
 export const VAULT_CARD_CODE_ERROR = "Enter a 3- or 4-digit CVC.";
 export const VAULT_SUDO_DEVICE_ERROR = "Choose the device.";
 export const VAULT_SUDO_PASSWORD_ERROR = "Enter the sudo password.";
+export const VAULT_SSH_KEY_ERROR =
+  "Private key: paste or load a complete OpenSSH or PEM private key (including -----BEGIN and -----END lines, up to 16 KB).";
+export const VAULT_SSH_PUTTY_ERROR =
+  "Private key: PuTTY (.ppk) files aren't supported directly. Convert to OpenSSH format first (puttygen key.ppk -O private-openssh) or use Generate Ed25519 key.";
+export const VAULT_SSH_PUBLIC_KEY_ERROR =
+  "Private key: that looks like a public key (.pub). Paste the private key (-----BEGIN ... PRIVATE KEY-----) instead.";
+export const VAULT_SSH_RFC4716_ERROR =
+  "Private key: SSH2 (RFC 4716) keys must be converted to OpenSSH or PEM format first.";
+export const VAULT_SSH_UNSUPPORTED_ERROR =
+  "Private key: this key type (such as legacy DSA) isn't supported by OpenSSH 10. Use an Ed25519, RSA, or ECDSA key, or generate a new Ed25519 key.";
+export const VAULT_SSH_BODY_ERROR =
+  "Private key: the key body contains invalid characters. Click Show to inspect what you pasted.";
+export const VAULT_SSH_PARSE_ERROR =
+  "Private key: OpenSSH couldn't parse this key. Click Show to verify the full key was copied cleanly without missing lines.";
+export const VAULT_SSH_PASSPHRASE_ERROR =
+  "Passphrase must be 1024 characters or fewer.";
+export const VAULT_SSH_PASSPHRASE_REQUIRED_ERROR =
+  "Passphrase: this private key is encrypted. Enter its passphrase and try again.";
+export const VAULT_SSH_PASSPHRASE_INCORRECT_ERROR =
+  "Passphrase: that passphrase did not unlock this private key. Check it and try again.";
+export const VAULT_SSH_KEY_TOO_LONG_ERROR =
+  "Private key: key is too large (maximum 16 KB).";
+export const VAULT_SSH_USERNAME_ERROR =
+  "Enter a valid SSH username (letters, digits, ., _, -; cannot start with -).";
+export const VAULT_SSH_HOSTS_ERROR =
+  "Enter up to 16 valid hosts (like 203.0.113.10 or prod.example.com:2222), or leave empty.";
 export const VAULT_NOTE_ERROR =
   "That note is too long: keep it under 16 000 characters.";
 
@@ -530,7 +597,147 @@ export function vaultPayload(
         expiresIn: expiry.value,
       };
     }
+    case "ssh_key": {
+      const d = draft as VaultSshKeyDraft;
+      const meta = sshMetaFields(d);
+      if (!meta.ok) return meta;
+      const rawKey = d.privateKey
+        .replace(/\uFEFF|[\u200B-\u200D]/g, "")
+        .replace(/\r\n?/g, "\n")
+        .trim();
+      if (rawKey === "") {
+        return { ok: false, error: VAULT_SSH_KEY_ERROR };
+      }
+      if (/^PuTTY-User-Key-File-/i.test(rawKey)) {
+        return { ok: false, error: VAULT_SSH_PUTTY_ERROR };
+      }
+      if (
+        /^(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-|sk-ssh-|sk-ecdsa-)\s/i.test(
+          rawKey,
+        ) ||
+        /-----BEGIN (?:[A-Z0-9-]+ )?PUBLIC KEY-----/.test(rawKey)
+      ) {
+        return { ok: false, error: VAULT_SSH_PUBLIC_KEY_ERROR };
+      }
+      if (/----\s*BEGIN SSH2/i.test(rawKey)) {
+        return { ok: false, error: VAULT_SSH_RFC4716_ERROR };
+      }
+      const beginMatch = /-----BEGIN ((?:[A-Z0-9-]+ )*)PRIVATE KEY-----/.exec(
+        rawKey,
+      );
+      if (!beginMatch) {
+        return { ok: false, error: VAULT_SSH_KEY_ERROR };
+      }
+      const footer = `-----END ${beginMatch[1] ?? ""}PRIVATE KEY-----`;
+      if (
+        rawKey.indexOf(footer, beginMatch.index + beginMatch[0].length) === -1
+      ) {
+        return { ok: false, error: VAULT_SSH_KEY_ERROR };
+      }
+      if (rawKey.length >= SECRET_VALUE_MAX) {
+        return { ok: false, error: VAULT_SSH_KEY_TOO_LONG_ERROR };
+      }
+      if (d.passphrase.length > 1024) {
+        return { ok: false, error: VAULT_SSH_PASSPHRASE_ERROR };
+      }
+      const values = VaultValuesSchema.safeParse({
+        type: "ssh_key",
+        privateKey: `${rawKey}\n`,
+        ...(d.passphrase !== "" ? { passphrase: d.passphrase } : {}),
+        ...(meta.note !== undefined ? { note: meta.note } : {}),
+      });
+      if (!values.success) return { ok: false, error: VAULT_SSH_KEY_ERROR };
+      return {
+        ok: true,
+        type,
+        fields: {
+          ...base.fields,
+          ...(meta.sshUsername !== undefined
+            ? { sshUsername: meta.sshUsername }
+            : {}),
+          ...(meta.hosts !== undefined ? { hosts: meta.hosts } : {}),
+        },
+        values: values.data,
+        expiresIn: expiry.value,
+      };
+    }
   }
+}
+
+function sshMetaFields(
+  d: Pick<VaultSshKeyDraft, "sshUsername" | "hosts" | "note">,
+):
+  | {
+      ok: true;
+      sshUsername?: string;
+      hosts?: string[];
+      note?: string;
+    }
+  | { ok: false; error: string } {
+  if (d.note.length > SECRET_VALUE_MAX) {
+    return { ok: false, error: VAULT_NOTE_ERROR };
+  }
+  let sshUsername: string | undefined;
+  if (d.sshUsername.trim() !== "") {
+    const u = SshUsernameSchema.safeParse(d.sshUsername);
+    if (!u.success) return { ok: false, error: VAULT_SSH_USERNAME_ERROR };
+    sshUsername = u.data;
+  }
+  const hosts = splitHosts(d.hosts);
+  if (
+    hosts.length > 16 ||
+    hosts.some((h) => !SecretHost.safeParse(h).success)
+  ) {
+    return { ok: false, error: VAULT_SSH_HOSTS_ERROR };
+  }
+  return {
+    ok: true,
+    ...(sshUsername !== undefined ? { sshUsername } : {}),
+    ...(hosts.length > 0 ? { hosts } : {}),
+    ...(d.note !== "" ? { note: d.note } : {}),
+  };
+}
+
+export type VaultSshGenerateResult =
+  | {
+      ok: true;
+      params: {
+        name: string;
+        sshUsername?: string;
+        hosts?: string[];
+        bots: VaultBots;
+        expiresIn?: number;
+        note?: string;
+      };
+    }
+  | { ok: false; error: string };
+
+/** Validates inputs for 1-click Ed25519 SSH key generation on the Hub. */
+export function vaultSshGeneratePayload(
+  draft: Omit<VaultSshKeyDraft, "privateKey" | "passphrase">,
+  now: number,
+): VaultSshGenerateResult {
+  const base = nameAndBots(draft);
+  if (!base.ok) return base;
+  const expiry = vaultExpiresIn(draft.expiry, now);
+  if (!expiry.ok) return expiry;
+  const meta = sshMetaFields(draft);
+  if (!meta.ok) return meta;
+  return {
+    ok: true,
+    params: {
+      name: base.fields.name,
+      bots: base.fields.bots ?? "all",
+      ...(meta.sshUsername !== undefined
+        ? { sshUsername: meta.sshUsername }
+        : {}),
+      ...(meta.hosts !== undefined ? { hosts: meta.hosts } : {}),
+      ...(expiry.value !== null && expiry.value !== undefined
+        ? { expiresIn: expiry.value }
+        : {}),
+      ...(meta.note !== undefined ? { note: meta.note } : {}),
+    },
+  };
 }
 
 /**
@@ -719,15 +926,91 @@ export function bitwardenPasskeys(text: string): BitwardenImport {
 
 // ── Errors, clipboard and step-up text ─────────────────────────────────────────
 
+function invalidParamsText(error: {
+  message?: unknown;
+  data?: unknown;
+}): string {
+  const msg =
+    typeof error.message === "string" ? error.message.toLowerCase() : "";
+  if (msg.startsWith("values.passphrase:")) {
+    if (msg.includes("requires")) return VAULT_SSH_PASSPHRASE_REQUIRED_ERROR;
+    if (msg.includes("incorrect")) return VAULT_SSH_PASSPHRASE_INCORRECT_ERROR;
+    return "Passphrase: check the passphrase for this private key and try again.";
+  }
+  if (msg.startsWith("values.privatekey:")) {
+    if (msg.includes("putty") || msg.includes(".ppk")) {
+      return VAULT_SSH_PUTTY_ERROR;
+    }
+    if (msg.includes("public key")) return VAULT_SSH_PUBLIC_KEY_ERROR;
+    if (msg.includes("rfc 4716") || msg.includes("ssh2")) {
+      return VAULT_SSH_RFC4716_ERROR;
+    }
+    if (msg.includes("unsupported")) return VAULT_SSH_UNSUPPORTED_ERROR;
+    if (msg.includes("invalid characters")) return VAULT_SSH_BODY_ERROR;
+    if (msg.includes("could not parse")) return VAULT_SSH_PARSE_ERROR;
+    return VAULT_SSH_KEY_ERROR;
+  }
+  if (msg.startsWith("fields.name:")) return VAULT_NAME_ERROR;
+  if (msg.startsWith("fields.bots:")) return VAULT_BOTS_ERROR;
+  if (msg.startsWith("fields.sshusername:")) return VAULT_SSH_USERNAME_ERROR;
+  if (msg.startsWith("fields.hosts:")) return VAULT_SSH_HOSTS_ERROR;
+  if (msg.startsWith("fields.sites:")) return VAULT_SITES_ERROR;
+  if (msg.startsWith("fields.device:")) {
+    return "Device: choose a device that belongs to you.";
+  }
+
+  if (Array.isArray(error.data)) {
+    for (const issue of error.data) {
+      const path =
+        issue !== null &&
+        typeof issue === "object" &&
+        typeof (issue as { path?: unknown }).path === "string"
+          ? (issue as { path: string }).path
+          : "";
+      switch (path) {
+        case "fields.name":
+        case "name":
+          return VAULT_NAME_ERROR;
+        case "fields.bots":
+        case "bots":
+          return VAULT_BOTS_ERROR;
+        case "fields.sshUsername":
+        case "sshUsername":
+          return VAULT_SSH_USERNAME_ERROR;
+        case "fields.hosts":
+        case "hosts":
+          return VAULT_SSH_HOSTS_ERROR;
+        case "fields.sites":
+        case "sites":
+          return VAULT_SITES_ERROR;
+        case "fields.device":
+        case "device":
+          return "Device: choose a device that belongs to you.";
+        case "values.privateKey":
+          return VAULT_SSH_KEY_ERROR;
+        case "values.passphrase":
+          return VAULT_SSH_PASSPHRASE_ERROR;
+        case "values.note":
+        case "note":
+          return VAULT_NOTE_ERROR;
+        case "expiresIn":
+          return "Expires: choose an expiry between 1 minute and 5 years, or Never.";
+      }
+    }
+  }
+  return "The Hub refused one of those fields. Check them and try again.";
+}
+
 /** Fixed sentences for a failed vault call (AGENTS.md §4: never the value). */
 export function vaultErrorText(error: unknown): string {
-  switch ((error as { code?: unknown }).code) {
+  const err = error as { code?: unknown; message?: unknown; data?: unknown };
+  switch (err.code) {
     case ErrorCode.NotFound:
       return "That item no longer exists.";
     case ErrorCode.Conflict:
       return "A saved secret from before the Vault can't be edited. Delete it instead.";
     case ErrorCode.InvalidParams:
-      return "The Hub refused one of those fields. Check them and try again.";
+      return invalidParamsText(err);
     case ErrorCode.ReauthRequired:
       return "Sign in with your account to see or change a value.";
     default:
@@ -748,6 +1031,9 @@ export const VAULT_SUDO_HELP =
 
 export const VAULT_PASSKEY_HELP =
   "Bots create passkeys when they sign up on a site. You can also import one from a Bitwarden JSON export.";
+
+export const VAULT_SSH_HELP =
+  "Stored encrypted on the Hub. Bots run SSH commands via vault_ssh without seeing your private key or passphrase.";
 
 export interface ClipboardLike {
   writeText(text: string): Promise<void>;

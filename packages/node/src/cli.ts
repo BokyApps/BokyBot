@@ -6,6 +6,7 @@ import { AuditError, type NodeAuditLog, openAuditLog } from "./audit.ts";
 import { type BuiltinToolsOptions, registerBuiltinTools } from "./builtins.ts";
 import type { CodingCliProxyAuth } from "./coding-cli/index.ts";
 import { collectDeviceInfo, NODE_VERSION } from "./device.ts";
+import { inside, type PathContext } from "./files/paths.ts";
 import { hardenProcess } from "./harden.ts";
 import {
   type DeviceIdentity,
@@ -283,6 +284,39 @@ function protectedPathsFor(home: string, env: Env = process.env): string[] {
 }
 
 /**
+ * A containerized Hub node sets `BOKY_HUB_WORKSPACE_HOME` to a persistent workspace
+ * directory strictly inside its protected data dir (e.g. `<dataDir>/hub-home`) that does
+ * not overlap the node's own home (`<dataDir>/hub-node`). Only that case returns an
+ * allowed subpath carve-out; the data dir itself, node home, or external paths never do.
+ */
+export function allowedSubpathsFor(
+  home: string,
+  env: Env = process.env,
+): string[] {
+  const raw = set(env.BOKY_HUB_WORKSPACE_HOME);
+  if (!raw) return [];
+  const ws = resolve(raw);
+  const nodeHomeDir = resolve(home);
+  const dataDirs = [set(env.BOKY_HUB_DATA_DIR), set(env.BOKY_DATA_DIR)]
+    .filter((dir): dir is string => dir !== undefined)
+    .map((dir) => resolve(dir));
+  const checkCtx: PathContext = {
+    home,
+    platform: process.platform,
+    pid: process.pid,
+    protectedPaths: [],
+  };
+  const insideData = dataDirs.some(
+    (d) => !inside(d, ws, checkCtx) && inside(ws, d, checkCtx),
+  );
+  if (!insideData) return [];
+  if (inside(ws, nodeHomeDir, checkCtx) || inside(nodeHomeDir, ws, checkCtx)) {
+    return [];
+  }
+  return [ws];
+}
+
+/**
  * The node's own home holds its private key (device.json) and its MCP servers' commands and
  * secrets (mcp.json): no file tool reads or writes there, whatever the run (H-45 review M2,
  * INV-08).
@@ -301,16 +335,19 @@ export function builtinToolOptions(
 ): BuiltinToolsOptions {
   const endpoint = set(env.BOKY_GUI_SOCKET);
   const protectedPaths = protectedPathsFor(home, env);
+  const allowedSubpaths = allowedSubpathsFor(home, env);
+  const allowOpt = allowedSubpaths.length > 0 ? { allowedSubpaths } : {};
   return {
-    files: { protectedPaths },
+    files: { protectedPaths, ...allowOpt },
     codingCli: {
       protectedPaths,
+      ...allowOpt,
       ...(proxyAuth ? { proxyAuth } : {}),
     },
     // The workdir is mounted read-write into the container, so the node's own home
     // is not a workdir either (INV-08, INV-24). `home` is nodeHome(env), so a
     // BOKY_NODE_HOME override is covered here too.
-    sandbox: { protectedPaths, maxSandboxMode },
+    sandbox: { protectedPaths, ...allowOpt, maxSandboxMode },
     gui: {
       enabled: /^(on|1|true|yes)$/i.test(set(env.BOKY_GUI) ?? ""),
       ...(endpoint ? { endpoint } : {}),
@@ -467,6 +504,7 @@ export async function main(
   // An untrusted one (a `docker` block) runs in its own container, through the node
   // sandbox's guardrails: the folders it may mount are checked here, against the node's
   // own home and the local ceiling (DA-04).
+  const allowedSubpaths = allowedSubpathsFor(command.home, env);
   let mcp: McpTools | undefined;
   try {
     const config = await loadMcpConfig(join(command.home, MCP_CONFIG_FILE));
@@ -476,6 +514,7 @@ export async function main(
         isolation: {
           home: homedir(),
           protectedPaths: protectedPathsFor(command.home, env),
+          ...(allowedSubpaths.length > 0 ? { allowedSubpaths } : {}),
           maxSandboxMode: policy.maxSandboxMode,
           platform: process.platform,
         },
@@ -533,6 +572,7 @@ export async function main(
         platform: process.platform,
         pid: process.pid,
         protectedPaths: protectedPathsFor(command.home, env),
+        ...(allowedSubpaths.length > 0 ? { allowedSubpaths } : {}),
       },
       ...(audit === undefined ? {} : { audit }),
       ...(mcp ? { mcp: mcp.listing, secrets: mcp.secrets } : {}),

@@ -1192,6 +1192,8 @@ const NO_TARGET: Record<string, string> = {
     "another user's ids are skipped; swept in vault-items.test (SV-02)",
   "vault.purge":
     "purges the caller's own items only; swept in vault-items.test (SV-02)",
+  "vault.ssh.generate":
+    "generates an SSH keypair under the caller's own user only; swept in vault-items/service.test.ts and vault-items/ssh.test.ts",
   // CN-04a: Settings → Connectors. One connection per kind per user, scoped by the
   // authenticated connection's identity; another user's list is empty and disconnect or
   // test on their id is false/NotFound. Swept in tests/security/connectors-email.test.
@@ -1203,6 +1205,20 @@ const NO_TARGET: Record<string, string> = {
     "another user's id is false and deletes nothing; swept in connectors-email.test (CN-04a)",
   "connector.test":
     "another user's id is NotFound; swept in connectors-email.test (CN-04a)",
+  "git.account.list":
+    "the caller's own Git accounts only; swept in git/service.test.ts",
+  "git.account.add":
+    "adds under the caller's own user only; swept in git/service.test.ts",
+  "git.account.update":
+    "another user's id is NotFound; swept in git/service.test.ts",
+  "git.account.remove":
+    "another user's id returns removed: false and deletes nothing; swept in git/service.test.ts",
+  "git.account.test":
+    "another user's id is NotFound; swept in git/service.test.ts",
+  "git.repos":
+    "another user's accountId is NotFound; swept in git/service.test.ts",
+  "git.bot.sync":
+    "only syncs bots owned by the caller; swept in git/service.test.ts",
   // CN-09: the optional Composio connector. Everything is scoped by the authenticated
   // connection's identity and the RPCs take no user or account id at all; another user's
   // status is empty and their unlink is false. Swept in tests/security/connectors-composio.test.

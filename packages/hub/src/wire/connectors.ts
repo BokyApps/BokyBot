@@ -16,6 +16,7 @@ import {
   createRemoteMcp,
   type WakeRun,
 } from "../connectors/index.ts";
+import { createGitService, type GitService } from "../git/index.ts";
 import type { VaultItems } from "../vault-items/index.ts";
 import type { WireContext } from "./common.ts";
 import type { WireStorage } from "./storage.ts";
@@ -32,6 +33,7 @@ export interface WireConnectors {
   composio: ReturnType<typeof createComposio>;
   remoteMcp: ReturnType<typeof createRemoteMcp>;
   agentMail: ReturnType<typeof createAgentMail>;
+  gitRepos: GitService;
   /**
    * BE-01: a received mail wakes its bot through the same loop a chat uses; the listener
    * was built before the loop, so it gets the send function once that loop exists.
@@ -90,6 +92,15 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     sessionUser: (token) => accounts.sessionUser(token),
     onChange: dropSessions,
   });
+  const gitRepos = createGitService({
+    storage,
+    stream,
+    items: vaultItems,
+    dataDir: config.dataDir,
+    logger,
+    now,
+    onChange: dropSessions,
+  });
   // BE-01/BE-02: bot email through AgentMail. The listener starts from `main.ts` once the
   // Hub is serving; `send_email` is a Hub tool an owner ticks for their own bot. `wake` is
   // bound by `assembleHub` after the agent loop exists, because a received mail starts a run.
@@ -112,6 +123,7 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     composio,
     remoteMcp,
     agentMail,
+    gitRepos,
     bindWake: (bound) => {
       wake = bound;
     },

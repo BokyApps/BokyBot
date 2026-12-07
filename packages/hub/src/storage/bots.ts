@@ -33,6 +33,7 @@ interface BotRow {
   tools: string;
   skills: string;
   allowed_devices: string;
+  repos: string | null;
   visibility: string;
   shared_with: string | null;
   created_at: number;
@@ -65,6 +66,7 @@ export type BotPatch = Patch<
   | "tools"
   | "skills"
   | "allowedDevices"
+  | "repos"
   | "visibility"
   | "sharedWith"
   | "updatedAt"
@@ -90,6 +92,7 @@ const MUTABLE = [
   "tools",
   "skills",
   "allowedDevices",
+  "repos",
   "visibility",
   "sharedWith",
   "updatedAt",
@@ -172,6 +175,7 @@ export function botsRepo(
           r.id,
           "allowed_devices",
         ),
+        repos: readJson(r.repos, "bot", r.id, "repos"),
         visibility: r.visibility,
         sharedWith: readJson(r.shared_with, "bot", r.id, "shared_with") ?? [],
         createdAt: r.created_at,
@@ -193,7 +197,7 @@ export function botsRepo(
   const get = (userId: UserId, id: BotId): Bot | null => {
     const row = db
       .query<BotRow, [string, string]>(
-        `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices,
+        `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                 visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
                 sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
          FROM bots WHERE id = ? AND user_id = ?`,
@@ -206,10 +210,10 @@ export function botsRepo(
     create(userId: UserId, input: NewBot): Bot {
       const b = parseInput(Bot, "bot", { ...input, userId });
       db.query(
-        `INSERT INTO bots (id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices,
+        `INSERT INTO bots (id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                            visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
                            sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         b.id,
         b.userId,
@@ -222,6 +226,7 @@ export function botsRepo(
         json(b.tools),
         json(b.skills),
         json(b.allowedDevices),
+        jsonOrNull(b.repos && b.repos.length > 0 ? b.repos : undefined),
         b.visibility,
         json(b.sharedWith ?? []),
         b.createdAt,
@@ -248,7 +253,7 @@ export function botsRepo(
     list(userId: UserId, opts: { includeArchived?: boolean } = {}): Bot[] {
       return db
         .query<BotRow, [string, number]>(
-          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices,
+          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                   visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
                   sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
            FROM bots WHERE user_id = ? AND (? = 1 OR archived_at IS NULL)
@@ -275,7 +280,7 @@ export function botsRepo(
         `UPDATE bots SET name = ?, avatar = ?,
            instructions = ?, personality = ?, model = ?, model_preset_id = ?,
            tools = ?, skills = ?,
-           allowed_devices = ?, visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
+           allowed_devices = ?, repos = ?, visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
            shared_memory = ?, safety_preset = ?, sandbox = ?, sandbox_migrated = ?,
            untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?, backup_brain = ?
          WHERE id = ? AND user_id = ?`,
@@ -289,6 +294,9 @@ export function botsRepo(
         json(next.tools),
         json(next.skills),
         json(next.allowedDevices),
+        jsonOrNull(
+          next.repos && next.repos.length > 0 ? next.repos : undefined,
+        ),
         next.visibility,
         json(next.sharedWith ?? []),
         next.updatedAt,
@@ -347,7 +355,7 @@ export function botsRepo(
     getVisible(userId: UserId, id: BotId): Bot | null {
       const row = db
         .query<BotRow, [string, string, number, string]>(
-          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices,
+          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                   visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
                   sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
            FROM bots
@@ -362,7 +370,7 @@ export function botsRepo(
     listVisible(userId: UserId): Bot[] {
       return db
         .query<BotRow, [string, number, string]>(
-          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices,
+          `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                   visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
                   sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
            FROM bots

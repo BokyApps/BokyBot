@@ -361,3 +361,40 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     ]);
   },
 );
+
+test("allowedSubpaths lets validateFolderRoot and folder browser browse hub-home/bokybot-projects while keeping dataDir and hub-node off limits", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "df22-allowed-")));
+  cleanups.push(root);
+  const nodeHome = join(root, "hub-node");
+  const hubHome = join(root, "hub-home");
+  const projects = join(hubHome, "bokybot-projects");
+  await Promise.all([
+    mkdir(nodeHome, { recursive: true }),
+    mkdir(projects, { recursive: true }),
+  ]);
+  await writeFile(join(root, "vault.key"), "secret");
+  await symlink(join(root, "vault.key"), join(projects, "key-link"));
+
+  const ctx = {
+    home: hubHome,
+    platform: process.platform,
+    pid: process.pid,
+    protectedPaths: [nodeHome, root],
+    allowedSubpaths: [hubHome],
+  };
+  expect(await validateFolderRoot(projects, ctx)).toEqual({
+    path: projects,
+    unreadable: false,
+  });
+  await expect(validateFolderRoot(root, ctx)).rejects.toThrow(/not allowed/);
+  await expect(validateFolderRoot(nodeHome, ctx)).rejects.toThrow(
+    /not allowed/,
+  );
+
+  const browser = createFolderBrowser(ctx);
+  expect((await browser.listDirs("~")).entries).toEqual([
+    { name: "bokybot-projects", path: projects },
+  ]);
+  await expect(browser.listDirs(root)).rejects.toThrow(/not allowed/);
+  await expect(browser.listDirs(nodeHome)).rejects.toThrow(/not allowed/);
+});

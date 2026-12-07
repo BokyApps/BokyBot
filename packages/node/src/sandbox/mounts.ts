@@ -37,7 +37,12 @@ import {
   sandboxMountTarget,
   sandboxPathRefusal,
 } from "@bokybot/protocol";
-import { inside, type PathContext, resolveToolPath } from "../files/paths.ts";
+import {
+  inside,
+  isCarvedOut,
+  type PathContext,
+  resolveToolPath,
+} from "../files/paths.ts";
 
 /** How many extra host folders one call may mount (SB-04). */
 export const MAX_SANDBOX_MOUNTS = 16;
@@ -70,6 +75,8 @@ export interface MountContext {
   platform: NodeJS.Platform;
   /** The node's own config and state dirs (its home): never mountable. */
   protectedPaths: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[] | undefined;
 }
 
 export type MountCheck =
@@ -146,6 +153,7 @@ export function mountDenyReason(
   ctx: {
     home: string;
     protectedPaths: readonly string[];
+    allowedSubpaths?: readonly string[] | undefined;
     platform?: NodeJS.Platform;
   },
 ): string | null {
@@ -159,6 +167,15 @@ export function mountDenyReason(
     return "not a protected system or credential folder";
   }
   const homes = withRealPath(ctx.home);
+  const pathCtx: PathContext = {
+    home: ctx.home,
+    platform: ctx.platform ?? process.platform,
+    pid: process.pid,
+    protectedPaths: ctx.protectedPaths,
+  };
+  const allowedReal = (ctx.allowedSubpaths ?? [])
+    .flatMap(withRealPath)
+    .map(canonicalMountPath);
   const deniedRoots = [
     "/etc",
     "/private/etc",
@@ -183,11 +200,13 @@ export function mountDenyReason(
     .flatMap(withRealPath)
     .map(canonicalMountPath);
   for (const spelling of firmLinkSpellings(real)) {
+    const comparable = canonicalMountPath(spelling);
     for (const home of homes) {
       const why = sandboxPathRefusal(spelling, { home });
       if (why !== null) return why;
       // The node's own home is denied too, when the node has one.
       for (const nodeHome of ctx.protectedPaths.map(canonicalMountPath)) {
+        if (isCarvedOut(comparable, nodeHome, pathCtx, allowedReal)) continue;
         const withNodeHome = sandboxPathRefusal(spelling, { home, nodeHome });
         if (withNodeHome !== null) return withNodeHome;
       }
@@ -195,18 +214,9 @@ export function mountDenyReason(
     if (
       deniedRoots.some(
         (root) =>
-          inside(canonicalMountPath(spelling), root, {
-            home: ctx.home,
-            platform: ctx.platform ?? process.platform,
-            pid: process.pid,
-            protectedPaths: ctx.protectedPaths,
-          }) ||
-          inside(root, canonicalMountPath(spelling), {
-            home: ctx.home,
-            platform: ctx.platform ?? process.platform,
-            pid: process.pid,
-            protectedPaths: ctx.protectedPaths,
-          }),
+          (inside(comparable, root, pathCtx) &&
+            !isCarvedOut(comparable, root, pathCtx, allowedReal)) ||
+          inside(root, comparable, pathCtx),
       )
     )
       return "not a protected system or credential folder";
@@ -228,10 +238,18 @@ export function checkMounts(
     platform: ctx.platform,
     pid: process.pid,
     protectedPaths: ctx.protectedPaths,
+    ...(ctx.allowedSubpaths ? { allowedSubpaths: ctx.allowedSubpaths } : {}),
   };
   // The protected paths are resolved first, once, so the check that follows is against
   // a fixed set (the same order as the sandbox tool's own workdir check).
   const protectedReal = ctx.protectedPaths.map((entry) => {
+    try {
+      return canonicalMountPath(realpathSync(entry));
+    } catch {
+      return canonicalMountPath(entry);
+    }
+  });
+  const allowedReal = (ctx.allowedSubpaths ?? []).map((entry) => {
     try {
       return canonicalMountPath(realpathSync(entry));
     } catch {
@@ -279,7 +297,8 @@ export function checkMounts(
     if (
       protectedReal.some(
         (entry) =>
-          inside(comparableReal, entry, pathCtx) ||
+          (inside(comparableReal, entry, pathCtx) &&
+            !isCarvedOut(comparableReal, entry, pathCtx, allowedReal)) ||
           inside(entry, comparableReal, pathCtx),
       )
     ) {
@@ -304,6 +323,7 @@ export function checkMounts(
     const why = mountDenyReason(real, {
       home: ctx.home,
       protectedPaths: ctx.protectedPaths,
+      allowedSubpaths: ctx.allowedSubpaths,
       platform: ctx.platform,
     });
     if (why !== null) {

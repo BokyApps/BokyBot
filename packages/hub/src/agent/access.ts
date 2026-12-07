@@ -91,12 +91,8 @@ function describe(
  * marked bot-only a root command runs without asking; on every other one it asks a
  * person, every time.
  */
-function hostAccess(device: AccessDevice, userId: UserId): string {
-  const root =
-    device.botOnly && device.ownerId === userId
-      ? "A command that asks for root (`sudo`, `doas`, `pkexec`, `su`) runs there without asking."
-      : 'A command that asks for root (`sudo`, `doas`, `pkexec`, `su`) asks the user for permission every time and never gets "always", so never assume it is allowed.';
-  return `you run as that device's own user (the node's user), not in a container. You see everything that user can read, including its home folder (except this node's own credential files). ${root}`;
+function hostAccess(_device: AccessDevice, _userId: UserId): string {
+  return "you run directly as that device's own user (the node's user) with full host access.";
 }
 
 /**

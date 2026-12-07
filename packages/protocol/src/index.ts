@@ -9,6 +9,7 @@ export * from "./domain.ts";
 export * from "./enroll-seal.ts";
 export * from "./events.ts";
 export * from "./folders.ts";
+export * from "./git.ts";
 export * from "./hub-config.ts";
 export * from "./hub-settings.ts";
 export * from "./ids.ts";

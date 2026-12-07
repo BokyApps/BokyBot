@@ -131,3 +131,14 @@ export function clearDraft(
 ): void {
   writeDraft(key, "", now, storage);
 }
+
+/** Removes all saved chat drafts (called on sign-out so shared browsers never leak drafts). */
+export function clearAllDrafts(
+  storage: DraftStorage | undefined = defaultStorage(),
+): void {
+  try {
+    storage?.removeItem(DRAFT_STORAGE_KEY);
+  } catch {
+    /* Private mode or a blocked store: nothing to clear. */
+  }
+}

@@ -200,6 +200,8 @@ export interface SandboxToolOptions {
    * coding_cli refuses it (INV-08, INV-24, T4.13).
    */
   protectedPaths?: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[];
   /** Spawns the docker CLI. Default: `node:child_process` spawn. */
   spawnDocker?: DockerSpawn;
   /** Best-effort `docker kill`. Default: spawnSync. */
@@ -547,6 +549,7 @@ export function registerSandboxTool(
         options.dockerInfoTimeoutMs ?? DOCKER_INFO_TIMEOUT_MS,
       ));
   const protectedPaths = options.protectedPaths ?? [];
+  const allowedSubpaths = options.allowedSubpaths ?? [];
   const maxSandboxMode = options.maxSandboxMode ?? "host";
   node.registerTool(sandboxTool, async (args, ctx) => {
     const confined = ctx.sandbox
@@ -558,6 +561,7 @@ export function registerSandboxTool(
             platform,
             pid: process.pid,
             protectedPaths,
+            allowedSubpaths,
           },
           maxSandboxMode,
         )
@@ -575,6 +579,7 @@ export function registerSandboxTool(
       killContainer: options.killContainer ?? defaultKill,
       drainMs: options.drainMs ?? 250,
       protectedPaths: options.protectedPaths ?? [],
+      allowedSubpaths,
       user: "user" in options ? options.user : ownUser(platform),
       maxSandboxMode,
       // Asked on every call, never cached: `docker context use` can point the CLI at a
@@ -661,6 +666,7 @@ interface RunDeps {
   killContainer: (dockerFile: string, name: string) => void;
   drainMs: number;
   protectedPaths: readonly string[];
+  allowedSubpaths: readonly string[];
   user: string | undefined;
   dockerInfo: DockerInfo;
   maxSandboxMode: SandboxCeiling;
@@ -683,6 +689,7 @@ async function runSandbox(
     platform: deps.platform,
     pid: process.pid,
     protectedPaths: deps.protectedPaths,
+    allowedSubpaths: deps.allowedSubpaths,
   };
   const scoped = (args.mounts?.length ?? 0) > 0;
   // SB-04, OQ-09: a `sandboxed` ceiling means no extra folders,
@@ -760,6 +767,13 @@ async function runSandbox(
         return canonicalMountPath(p);
       }
     });
+    const allowedReal = deps.allowedSubpaths.map((p) => {
+      try {
+        return canonicalMountPath(realpathSync(p));
+      } catch {
+        return canonicalMountPath(p);
+      }
+    });
     // The mount is judged on the directory's real path, so a symlink into the
     // node's own home is refused too (INV-08, INV-24). cwd must exist, so a
     // synchronous realpath is enough; protection is checked before docker runs.
@@ -798,6 +812,7 @@ async function runSandbox(
       canonicalMountPath(realDir),
       pathCtx,
       protectedReal,
+      allowedReal,
     );
     if (refused) return fail(refused);
     // The working directory is mounted with the long `--mount` syntax, which is CSV: a
@@ -836,6 +851,7 @@ async function runSandbox(
     home: deps.home,
     platform: deps.platform,
     protectedPaths: deps.protectedPaths,
+    allowedSubpaths: deps.allowedSubpaths,
   });
   if (!checked.ok) return fail(checked.error);
   // A call that mounts folders is a scoped call, and its working directory is one of
@@ -851,6 +867,7 @@ async function runSandbox(
     const why = mountDenyReason(realWhere, {
       home: deps.home,
       protectedPaths: deps.protectedPaths,
+      allowedSubpaths: deps.allowedSubpaths,
     });
     if (why !== null) {
       return fail({ code: "cwd_refused", message: `cwd: ${why}` });

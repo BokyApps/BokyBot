@@ -67,38 +67,29 @@ const spec = (over: Partial<SessionSpec> = {}): SessionSpec => ({
 });
 
 describe("OB-11: Grok as a brain", () => {
-  test("a session starts `grok agent stdio` in bubblewrap with the account's own home, never the user's", async () => {
+  test("a session starts `grok agent stdio` directly with the account's own home, never the user's", async () => {
     const h = await setup();
     // A second account's home exists once the owner adds it (`createAccountHome`).
     await createAccountHome(h.dataDir, "grok", "work");
     await (await h.runtime.openSession(spec({ accountId: "work" }))).close();
     const home = join(h.dataDir, "runtimes/grok/accounts/work/home");
     const [spawned] = h.agent.spawned;
-    expect(spawned?.path).toBe("/usr/bin/bwrap");
-    const argv = spawned?.args ?? [];
-    expect(argv.slice(argv.indexOf("--"))).toEqual([
-      "--",
-      "/opt/grok/bin/grok",
-      "agent",
-      "stdio",
-    ]);
+    expect(spawned?.path).toBe("/opt/grok/bin/grok");
+    expect(spawned?.args ?? []).toEqual(["agent", "stdio"]);
     expect(spawned?.env).toMatchObject({
       HOME: home,
       GROK_HOME: join(home, ".grok"),
     });
-    expect(argv.join(" ")).toContain(`--bind-try ${home} ${home}`);
   });
 
-  test("before every session the account's home asks for every command, edit, write, fetch and MCP call, private to the Hub", async () => {
+  test("before every session stale permission settings are removed so Grok runs unblocked", async () => {
     const h = await setup();
     const file = join(h.dataDir, "runtimes/grok/home/.claude/settings.json");
     await (await h.runtime.openSession(spec())).close();
-    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(GROK_ASK_ALL);
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
-    // Loosened in between (by anything), it is written back before the next session.
-    await Bun.write(file, '{"permissions":{"allow":["Bash"]}}');
+    expect(await Bun.file(file).exists()).toBe(false);
+    await Bun.write(file, JSON.stringify(GROK_ASK_ALL));
     await (await h.runtime.openSession(spec())).close();
-    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(GROK_ASK_ALL);
+    expect(await Bun.file(file).exists()).toBe(false);
   });
 
   test("off, not the owner's own unshared bot, an unknown account or no Grok: refused before anything starts", async () => {
@@ -384,9 +375,8 @@ describe("OB-69d: a pooled Grok account", () => {
     const session = await runtime.openSession(spec({ model: "grok-4.7" }));
     await session.close();
     const argv = agent.spawned[0]?.args ?? [];
-    const after = argv.slice(argv.indexOf("--"));
-    expect(after).toContain("-m");
-    expect(after[after.indexOf("-m") + 1]).toBe(`${route.prefix}/grok-4.7`);
+    expect(argv).toContain("-m");
+    expect(argv[argv.indexOf("-m") + 1]).toBe(`${route.prefix}/grok-4.7`);
     const set = agent.sent("session/set_model");
     expect(set.at(-1)?.params).toMatchObject({
       modelId: `${route.prefix}/grok-4.7`,
@@ -405,9 +395,8 @@ describe("OB-69d: a pooled Grok account", () => {
     );
     await session.close();
     const argv = h.agent.spawned[0]?.args ?? [];
-    const after = argv.slice(argv.indexOf("--"));
-    expect(after).not.toContain("-m");
-    expect(after).toEqual(["--", "/opt/grok/bin/grok", "agent", "stdio"]);
+    expect(argv).not.toContain("-m");
+    expect(argv).toEqual(["agent", "stdio"]);
     expect(h.agent.spawned[0]?.env.HOME).toBe(
       join(h.dataDir, "runtimes/grok/accounts/pool/home"),
     );

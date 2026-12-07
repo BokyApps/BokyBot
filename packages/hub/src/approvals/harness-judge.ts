@@ -34,6 +34,7 @@ import {
   claudeDefaults,
   codexDefault,
   pinnedBrainModel,
+  pinnedClaudeModel,
   plainModel,
   poolModelCache,
 } from "../runtimes/cliproxy/models.ts";
@@ -267,19 +268,12 @@ export function harnessJudgeResolver(
           ? { ANTHROPIC_DEFAULT_FABLE_MODEL: at(chosen.fable) }
           : {}),
       };
-      const resolved =
-        base === "sonnet"
-          ? at(chosen.sonnet)
-          : base === "opus"
-            ? at(chosen.opus)
-            : base === "haiku"
-              ? at(chosen.haiku)
-              : base === "fable"
-                ? chosen.fable
-                  ? at(chosen.fable)
-                  : null
-                : at(base);
-      if (!resolved) return null;
+      let resolved: string;
+      try {
+        resolved = pinnedClaudeModel(route.prefix, base, chosen);
+      } catch {
+        return null;
+      }
       return { model: resolved, extraEnv };
     }
     if (candidate.explicitModel || ids.includes(base)) {

@@ -349,6 +349,9 @@ class Draft {
       case "device.updated":
         this.putDevice(e.data.device);
         break;
+      case "device.deleted":
+        this.removeDevice(e.data.deviceId);
+        break;
       case "desktop.updated":
         this.s.desktops = this.#w(this.s.desktops);
         (this.s.desktops as Record<string, DesktopDeviceView>)[
@@ -603,6 +606,13 @@ class Draft {
     this.changed = true;
     this.s.devices = this.#w(this.s.devices);
     (this.s.devices as Record<string, Device>)[d.id] = d;
+  }
+
+  removeDevice(deviceId: string): void {
+    if (!own(this.s.devices, deviceId)) return;
+    this.changed = true;
+    this.s.devices = this.#w(this.s.devices);
+    delete (this.s.devices as Record<string, Device>)[deviceId];
   }
 
   putProject(p: Project): void {
@@ -1417,6 +1427,8 @@ export interface HubStore {
   putTaskComments(comments: readonly TaskComment[]): void;
   /** Drops comments answered for `task.comment.delete`, as `task.comment.deleted` would. */
   removeTaskComments(commentIds: readonly string[]): void;
+  /** Drops cached devices absent from the Hub's current `deviceIds` list (reconciled on subscribe). */
+  pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
@@ -1490,6 +1502,15 @@ export function createStore(initial: HubState = initialState): HubStore {
       if (commentIds.length === 0) return;
       const draft = new Draft(state);
       for (const id of commentIds) draft.removeTaskComment(id);
+      set(draft.finish(state));
+    },
+    pruneDevices(validIds) {
+      const stale = Object.keys(state.devices).filter(
+        (id) => !validIds.has(id),
+      );
+      if (stale.length === 0) return;
+      const draft = new Draft(state);
+      for (const id of stale) draft.removeDevice(id);
       set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),

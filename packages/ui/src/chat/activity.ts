@@ -47,6 +47,26 @@ export function avatarState(a: Activity | undefined, typing = false): State {
       : "idle";
 }
 
+const STATE_PRIORITY: Record<State, number> = {
+  idle: 0,
+  done: 1,
+  error: 2,
+  listening: 3,
+  thinking: 4,
+  talking: 5,
+  working: 6,
+  review: 7,
+};
+
+/** Picks the highest-priority state across a bot's live chats when collapsed. */
+export function dominantState(states: readonly State[]): State {
+  let best: State = "idle";
+  for (const state of states) {
+    if (STATE_PRIORITY[state] > STATE_PRIORITY[best]) best = state;
+  }
+  return best;
+}
+
 /**
  * F1: what to do about a failed run, from its error. The provider's HTTP status is in
  * the message ("the provider answered HTTP 401"); the code covers a provider that

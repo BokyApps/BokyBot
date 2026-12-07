@@ -37,6 +37,8 @@ export interface PathContext {
   pid: number;
   /** Paths no file tool may read or write, nor anything below them. */
   protectedPaths: readonly string[];
+  /** Strict descendants of a protected path carved out for workspaces (never the protected root). */
+  allowedSubpaths?: readonly string[] | undefined;
 }
 
 export type Resolved =
@@ -125,6 +127,25 @@ export function inside(
 }
 
 /**
+ * True only when `target` lies inside an allowed subpath that is a *strict descendant* of
+ * `protectedEntry` (e.g. `<dataDir>/hub-home` inside `<dataDir>`). Never carves out the
+ * protected root itself, an unrelated protected path, or `/proc`.
+ */
+export function isCarvedOut(
+  target: string,
+  protectedEntry: string,
+  ctx: PathContext,
+  allowedReal: readonly string[],
+): boolean {
+  return allowedReal.some(
+    (a) =>
+      !inside(protectedEntry, a, ctx) &&
+      inside(a, protectedEntry, ctx) &&
+      inside(target, a, ctx),
+  );
+}
+
+/**
  * Whether `real` (a resolved real path) belongs to this node process on Linux: `/proc/<pid>`,
  * or `/proc/<tid>` for one of its threads (a worker thread's tid also opens the process).
  */
@@ -141,8 +162,14 @@ export function protectedError(
   real: string,
   ctx: PathContext,
   protectedReal: readonly string[],
+  allowedReal: readonly string[] = [],
 ): ErrorInfo | null {
-  if (isOwnProc(real, ctx) || protectedReal.some((p) => inside(real, p, ctx))) {
+  if (
+    isOwnProc(real, ctx) ||
+    protectedReal.some(
+      (p) => inside(real, p, ctx) && !isCarvedOut(real, p, ctx, allowedReal),
+    )
+  ) {
     return {
       code: "path_protected",
       message:
@@ -157,16 +184,25 @@ export async function realProtected(ctx: PathContext): Promise<string[]> {
   return Promise.all(ctx.protectedPaths.map((p) => realTarget(p, ctx)));
 }
 
+/** Real paths of the carved-out workspace subpaths, resolved once. */
+export async function realAllowed(ctx: PathContext): Promise<string[]> {
+  return Promise.all(
+    (ctx.allowedSubpaths ?? []).map((p) => realTarget(p, ctx)),
+  );
+}
+
 /** Resolves `input` and checks it against the protected list, in one step. */
 export async function checkedPath(
   input: string,
   ctx: PathContext,
   protectedReal: readonly string[],
+  allowedReal?: readonly string[],
 ): Promise<Resolved> {
   const resolved = resolveToolPath(input, ctx);
   if (!resolved.ok) return resolved;
   const real = await realTarget(resolved.path, ctx);
-  const error = protectedError(real, ctx, protectedReal);
+  const allowed = allowedReal ?? (await realAllowed(ctx));
+  const error = protectedError(real, ctx, protectedReal, allowed);
   return error ? { ok: false, error } : resolved;
 }
 
@@ -215,8 +251,13 @@ export async function confinementFor(
       message: "this bot's scratch folder is missing, moved or a symlink",
     };
   }
+  const allowedReal = await realAllowed(ctx);
   const overlaps = (real: string) =>
-    protectedReal.some((x) => inside(x, real, ctx) || inside(real, x, ctx));
+    protectedReal.some(
+      (x) =>
+        inside(x, real, ctx) ||
+        (inside(real, x, ctx) && !isCarvedOut(real, x, ctx, allowedReal)),
+    );
   if (overlaps(scratch)) {
     return {
       code: "path_protected",

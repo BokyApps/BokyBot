@@ -224,7 +224,11 @@ export function ChatView({
   ) =>
     avatarState(
       id === undefined ? undefined : activity[id],
-      typing && botId !== undefined && botId === activeBotId,
+      typing &&
+        botId !== undefined &&
+        botId === activeBotId &&
+        (id === selected?.id ||
+          (selected === undefined && draft !== undefined)),
     );
   // Per-topic progress state: only the topic currently being typed in is "listening".
   const topicStateOf = (id: Conversation["id"]) =>
@@ -323,6 +327,8 @@ export function ChatView({
                     selectedId={selected?.id}
                     onSelect={onSelect}
                     stateOf={topicStateOf}
+                    doneRunId={doneAnimationRunId}
+                    onDone={onDoneAnimationComplete}
                     onNewTopic={
                       onCreateTopic
                         ? () => {
@@ -360,6 +366,8 @@ export function ChatView({
                     creating={creating}
                     onCreatingChange={setCreating}
                     stateOf={topicStateOf}
+                    doneRunId={doneAnimationRunId}
+                    onDone={onDoneAnimationComplete}
                     autoEditId={
                       desktop && pendingEditTopic?.botId === chatBot.id
                         ? pendingEditTopic.id

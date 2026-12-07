@@ -17,6 +17,7 @@ import {
   BotId,
   type Conversation,
   ConversationId,
+  RunId,
 } from "@bokybot/protocol";
 import {
   FakeHub,
@@ -24,6 +25,9 @@ import {
   type NewEvent,
 } from "@bokybot/protocol/testing";
 import { App } from "../App.tsx";
+import { BotChatsRail } from "../bots/BotChats.tsx";
+import { Composer } from "./Composer.tsx";
+import { readDraft, writeDraft } from "./drafts.ts";
 import { ChatView } from "./index.ts";
 
 withDom();
@@ -451,6 +455,83 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     expect(siblingRow.querySelector("[data-state-badge]")).toBeNull();
   });
 
+  test("typing in a topical chat does not mark the bot's idle main row as listening", () => {
+    const { q } = renderChat({ selected: TOPICS[0] });
+    const box = q.getByRole("textbox", { name: "Message" });
+    rtl.fireEvent.change(box, { target: { value: "typing in topic" } });
+    const bossRow = rtl
+      .within(q.getByRole("list", { name: "Bots" }))
+      .getByRole("button", { name: /^Boss,/ });
+    expect(bossRow.getAttribute("aria-label")).toContain("Idle");
+    expect(bossRow.getAttribute("aria-label")).not.toContain("Listening");
+  });
+
+  test("BotChatsRail renders StateBadge for non-idle topics while keeping single-initial text", () => {
+    const thinking = topic("cnv_topic0008", "Build check", T0 + 2 * DAY);
+    const done = topic("cnv_topic0009", "Deploy fix", T0 + DAY);
+    const idle = topic("cnv_topic0010", "Quiet chat", T0);
+    const view = rtl.render(
+      <BotChatsRail
+        bot={boss}
+        topics={[thinking, done, idle]}
+        selectedId={undefined}
+        onSelect={() => {}}
+        stateOf={(id) =>
+          id === thinking.id ? "thinking" : id === done.id ? "done" : "idle"
+        }
+        now={T0 + 3 * DAY}
+      />,
+    );
+    const q = rtl.within(view.container);
+    const thinkBtn = q.getByRole("button", { name: /^Build check, / });
+    expect(thinkBtn.textContent).toBe("B");
+    expect(
+      thinkBtn.querySelector('[data-topic-state="thinking"]'),
+    ).toBeTruthy();
+    expect(
+      thinkBtn.querySelector('[data-state-badge="thinking"]'),
+    ).toBeTruthy();
+
+    const doneBtn = q.getByRole("button", { name: /^Deploy fix, / });
+    expect(doneBtn.textContent).toBe("D");
+    expect(doneBtn.querySelector('[data-topic-state="done"]')).toBeTruthy();
+    expect(doneBtn.querySelector('[data-state-badge="done"]')).toBeTruthy();
+
+    const idleBtn = q.getByRole("button", { name: /^Quiet chat, / });
+    expect(idleBtn.textContent).toBe("Q");
+    expect(idleBtn.querySelector('[data-topic-state="idle"]')).toBeTruthy();
+    expect(idleBtn.querySelector("[data-state-badge]")).toBeNull();
+  });
+
+  test("Composer changing draftKey without unmounting reloads the new key without overwriting it", () => {
+    writeDraft("cnv_topic0002", "second chat draft", T0);
+    const baseProps = {
+      voice: undefined,
+      enabled: true,
+      onSend: async () => {},
+      clock: () => T0,
+      devices: [],
+      onTyping: () => {},
+      share: undefined,
+      onShareApplied: () => {},
+    };
+    const view = rtl.render(
+      <Composer {...baseProps} draftKey="cnv_topic0001" />,
+    );
+    const box = () =>
+      rtl.within(view.container).getByRole("textbox", {
+        name: "Message",
+      }) as HTMLTextAreaElement;
+
+    rtl.fireEvent.change(box(), { target: { value: "first chat draft" } });
+    expect(readDraft("cnv_topic0001", T0)).toBe("first chat draft");
+
+    view.rerender(<Composer {...baseProps} draftKey="cnv_topic0002" />);
+    expect(box().value).toBe("second chat draft");
+    expect(readDraft("cnv_topic0002", T0)).toBe("second chat draft");
+    expect(readDraft("cnv_topic0001", T0)).toBe("first chat draft");
+  });
+
   test("unsent drafts survive switching chats for 10 minutes, expire after 10 minutes, and clear on send", async () => {
     let now = T0 + 3 * DAY;
     const sent: string[] = [];
@@ -598,8 +679,13 @@ describe("OB-61 in the app against the fake Hub", () => {
     }
   }
 
-  async function chatApp(initialEvents: NewEvent[], waitForMain = true) {
-    const hub = await FakeHub.start({ bots: [boss], initialEvents });
+  async function chatApp(
+    initialEvents: NewEvent[],
+    waitForMain = true,
+    opts: { bots?: readonly Bot[]; clock?: () => number } = {},
+  ) {
+    const appBots = opts.bots ?? [boss];
+    const hub = await FakeHub.start({ bots: [...appBots], initialEvents });
     hubs.push(hub);
     const client = new HubClient({
       url: hub.clientUrl,
@@ -608,9 +694,14 @@ describe("OB-61 in the app against the fake Hub", () => {
       requestTimeoutMs: 2000,
     });
     clients.push(client);
-    client.botList = async () => ({ bots: [boss] });
+    client.botList = async () => ({ bots: [...appBots] });
     const view = rtl.render(
-      <App client={client} initialTab="chats" initialBotId={boss.id} />,
+      <App
+        client={client}
+        initialTab="chats"
+        initialBotId={boss.id}
+        {...(opts.clock ? { clock: opts.clock } : {})}
+      />,
     );
     const q = rtl.within(view.container);
     if (waitForMain) {
@@ -826,5 +917,235 @@ describe("OB-61 in the app against the fake Hub", () => {
     } finally {
       window.confirm = original;
     }
+  });
+
+  test("in-flight topical chat keeps progress when switched away, turns done when finished, rolls up to collapsed bot, and clears once seen", async () => {
+    const { q, hub } = await chatApp(events(), true, { bots: [boss, coder] });
+    await until(() => openChat(q) === main.title, "the main chat to open");
+
+    rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
+    await until(
+      () => openChat(q) === "Tax question",
+      "the topical chat to open",
+    );
+
+    const activeRunId = RunId.parse("run_topic0001");
+    const topicId = TOPICS[0]?.id as Conversation["id"];
+    const runningRun = {
+      ...f.run,
+      id: activeRunId,
+      conversationId: topicId,
+      botId: boss.id,
+      status: "running" as const,
+      startedAt: Date.now(),
+    };
+    const { finishedAt: _finishedAt, ...inFlightRun } = runningRun;
+    const callStep = {
+      ...f.traceSteps[1],
+      runId: activeRunId,
+      conversationId: topicId,
+    } as (typeof f.traceSteps)[number];
+
+    await rtl.act(async () => {
+      hub.emit({ type: "run.started", data: { run: inFlightRun } });
+      hub.emit({ type: "trace.step", data: { step: callStep } });
+    });
+
+    await until(
+      () =>
+        q
+          .getByRole("button", { name: /^Tax question, / })
+          .querySelector('[data-state-badge="working"]'),
+      "topic working badge while open",
+    );
+
+    // Switch back to Boss's main chat while the topical chat run is still working.
+    const botsList = () => q.getByRole("list", { name: "Bots" });
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(
+      () => openChat(q) === main.title,
+      "main chat open while topic runs",
+    );
+    expect(
+      q
+        .getByRole("button", { name: /^Tax question, / })
+        .querySelector('[data-state-badge="working"]'),
+    ).toBeTruthy();
+
+    // Switch to Coder so Boss collapses: Boss's row rolls up the working topical chat.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Coder,/ }),
+    );
+    await until(() => {
+      const bossBtn = rtl
+        .within(botsList())
+        .getByRole("button", { name: /^Boss,/ });
+      return (
+        bossBtn.getAttribute("aria-label")?.includes("Working") &&
+        bossBtn.querySelector('[data-state="working"]')
+      );
+    }, "collapsed Boss row showing working");
+
+    // Return to Boss and finish the topical chat run while on Boss's main chat.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === main.title, "back on Boss main chat");
+    await rtl.act(async () => {
+      hub.emit({
+        type: "run.finished",
+        data: {
+          run: {
+            ...inFlightRun,
+            status: "succeeded",
+            finishedAt: Date.now() + 1000,
+          },
+        },
+      });
+    });
+
+    await until(() => {
+      const topicBtn = q.getByRole("button", { name: /^Tax question, / });
+      return (
+        topicBtn.querySelector('[data-state-badge="done"]') &&
+        topicBtn.querySelector('[data-topic-state="done"]')
+      );
+    }, "topic transitioning to done while away");
+
+    // Collapse Boss again: Boss's row rolls up the finished topical chat as Task done.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Coder,/ }),
+    );
+    await until(() => {
+      const bossBtn = rtl
+        .within(botsList())
+        .getByRole("button", { name: /^Boss,/ });
+      return (
+        bossBtn.getAttribute("aria-label")?.includes("Task done") &&
+        bossBtn.querySelector('[data-state="done"]')
+      );
+    }, "collapsed Boss row showing Task done");
+
+    // Open the finished topical chat, then leave it: it clears cleanly to idle once seen.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === main.title, "Boss reopened");
+    rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
+    await until(() => openChat(q) === "Tax question", "finished topic opened");
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === main.title, "left finished topic");
+    await until(() => {
+      const topicBtn = q.getByRole("button", { name: /^Tax question, / });
+      return (
+        topicBtn.querySelector('[data-topic-state="idle"]') &&
+        topicBtn.querySelector("[data-state-badge]") === null
+      );
+    }, "topic cleared to idle after being seen");
+  });
+
+  test("unsent drafts survive switching bots and topical chats for 10 minutes, clear on send or delete, and expire at 10 minutes", async () => {
+    let now = Date.now();
+    const { q, hub } = await chatApp(events(), true, {
+      bots: [boss, coder],
+      clock: () => now,
+    });
+    const box = () =>
+      q.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    const botsList = () => q.getByRole("list", { name: "Bots" });
+
+    await until(() => openChat(q) === main.title, "Boss main chat open");
+    rtl.fireEvent.change(box(), { target: { value: "draft for boss main" } });
+
+    // Switch to Coder (fresh bot chat without a conversation yet) and type.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Coder,/ }),
+    );
+    await until(() => openChat(q) === "New chat", "Coder fresh chat open");
+    expect(box().value).toBe("");
+    rtl.fireEvent.change(box(), { target: { value: "draft for coder fresh" } });
+
+    // Switch back to Boss: Boss's main draft is restored.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === main.title, "Boss main chat restored");
+    expect(box().value).toBe("draft for boss main");
+
+    // Open a topical chat and type, switch to Coder, then return to the topic.
+    rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
+    await until(() => openChat(q) === "Tax question", "topic chat open");
+    expect(box().value).toBe("");
+    rtl.fireEvent.change(box(), { target: { value: "draft for tax topic" } });
+
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Coder,/ }),
+    );
+    await until(() => openChat(q) === "New chat", "back on Coder fresh chat");
+    expect(box().value).toBe("draft for coder fresh");
+
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === main.title, "back on Boss main");
+    rtl.fireEvent.click(q.getByRole("button", { name: /^Tax question, / }));
+    await until(() => openChat(q) === "Tax question", "topic chat restored");
+    expect(box().value).toBe("draft for tax topic");
+
+    // Sending on Boss's main chat clears its draft permanently.
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === main.title, "Boss main for send");
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(box().closest("form") as HTMLFormElement);
+    });
+    await until(
+      () => hub.received.some((c) => c.method === "chat.send"),
+      "boss chat.send",
+    );
+    await until(() => box().value === "", "composer cleared on send");
+
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Coder,/ }),
+    );
+    await until(() => openChat(q) === "New chat", "switch to Coder after send");
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Boss,/ }),
+    );
+    await until(() => openChat(q) === main.title, "return to Boss after send");
+    expect(box().value).toBe("");
+
+    // Deleting a topical chat clears its saved draft.
+    const topicId = TOPICS[0]?.id as Conversation["id"];
+    expect(readDraft(topicId, now)).toBe("draft for tax topic");
+    const originalConfirm = window.confirm;
+    window.confirm = () => true;
+    try {
+      const list = q.getByRole("list", { name: "Chats with Boss" });
+      await rtl.act(async () => {
+        rtl.fireEvent.click(
+          rtl.within(list).getByRole("button", { name: "Delete Tax question" }),
+        );
+      });
+      await until(
+        () => readDraft(topicId, now) === undefined,
+        "deleted topic draft cleared",
+      );
+    } finally {
+      window.confirm = originalConfirm;
+    }
+
+    // After 10 minutes pass, Coder's unsent draft expires.
+    now += 10 * 60 * 1000;
+    rtl.fireEvent.click(
+      rtl.within(botsList()).getByRole("button", { name: /^Coder,/ }),
+    );
+    await until(() => openChat(q) === "New chat", "Coder after 10 minutes");
+    expect(box().value).toBe("");
   });
 });

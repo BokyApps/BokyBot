@@ -31,6 +31,7 @@ export const VaultItemType = z.enum([
   "passkey",
   "card",
   "sudo",
+  "ssh_key",
 ]);
 export type VaultItemType = z.infer<typeof VaultItemType>;
 
@@ -321,12 +322,21 @@ export type VaultItemSource = z.infer<typeof VaultItemSource>;
 export const VaultItemName = modelTextLine(128);
 const ItemName = VaultItemName;
 
+/** Safe POSIX SSH username: never starts with `-` (prevents OpenSSH option injection). */
+export const SshUsername = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}$/);
+export type SshUsername = z.infer<typeof SshUsername>;
+
 /** What a person sets about an item, as against what the Hub derives from its values. */
 export const VaultItemFields = z.object({
   name: ItemName,
   /** `api_key`: a `VAULT_SERVICES` id. */
   service: VaultServiceId.optional(),
-  /** `api_key`: where the key may go. Required for `custom`; otherwise the service's. */
+  /** `api_key` / `ssh_key`: where the credential may go. Required for `custom` API keys; optional allowlist for `ssh_key`. */
   hosts: z.array(SecretHost).min(1).max(16).optional(),
   /** `api_key`: the env name for use as is. Defaults to the service's. */
   envName: VaultEnvName.optional(),
@@ -341,8 +351,19 @@ export const VaultItemFields = z.object({
   useFor: z.array(CapabilitySlot).max(8).optional(),
   /** `sudo`: the device whose sudo it unlocks. One of the user's own (SV-12). */
   device: DeviceId.optional(),
+  /** `ssh_key`: optional default SSH username for `vault_ssh`. */
+  sshUsername: SshUsername.optional(),
 });
 export type VaultItemFields = z.infer<typeof VaultItemFields>;
+
+/** Editable metadata fields for `vault.update`; `null` clears optional restrictions. */
+export const VaultItemUpdateFields = VaultItemFields.partial().extend({
+  /** `null` clears host restrictions on an edit (absent keeps existing hosts). */
+  hosts: z.array(SecretHost).min(1).max(16).nullable().optional(),
+  /** `null` clears the default SSH username on an edit (absent keeps existing). */
+  sshUsername: SshUsername.nullable().optional(),
+});
+export type VaultItemUpdateFields = z.infer<typeof VaultItemUpdateFields>;
 
 /** One item as lists, events and `vault_list` show it. Never a value. */
 export const VaultItem = VaultItemFields.extend({
@@ -366,6 +387,11 @@ export const VaultItem = VaultItemFields.extend({
     .string()
     .regex(/^[0-9]{4}$/)
     .optional(),
+  /** `ssh_key`: public key, SHA-256 fingerprint, algorithm, and passphrase presence. Not secret. */
+  publicKey: z.string().max(2048).optional(),
+  fingerprint: z.string().max(128).optional(),
+  keyType: z.string().max(32).optional(),
+  hasPassphrase: z.boolean().optional(),
   expiresAt: Timestamp.optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
@@ -429,6 +455,14 @@ export const VaultValues = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("sudo"),
     password: Value(MAX_TERMINAL_SECRET_CHARS),
+    note: Note,
+  }),
+  /** SSH private key (OpenSSH / PEM) and optional passphrase, used by `vault_ssh`. */
+  z.object({
+    type: z.literal("ssh_key"),
+    privateKey: Value(SECRET_VALUE_MAX),
+    passphrase: Value(1024).optional(),
+    publicKey: Value(2048).optional(),
     note: Note,
   }),
   /** Bitwarden's `fido2Credential`: ES256 (ECDSA P-256) only, the key as PKCS#8. */
