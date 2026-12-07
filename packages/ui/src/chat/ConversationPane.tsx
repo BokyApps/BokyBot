@@ -42,7 +42,6 @@ import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { ExpirySelect } from "../bots/BotChats.tsx";
 import type { State } from "../bots/pixel-avatar.ts";
 import { BrainPicker, brainOfBot, sameBrain } from "../brains/BrainPicker";
-import type { ProjectOfferView } from "../projects/StartProjectCard.tsx";
 import { isPending } from "../quarantine/quarantine.ts";
 import { useNav } from "../shell/nav-history.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
@@ -116,14 +115,6 @@ export function ConversationPane({
   onQuarantineDiscard,
   busyQuarantineId,
   quarantineError,
-  projectOffers,
-  onStartProject,
-  onCancelProject,
-  busyProjectOfferId,
-  projectOfferError,
-  onOpenProject,
-  projectDevices,
-  onPickProjectDevice,
   devices,
   stepsByRun,
   trace,
@@ -232,16 +223,6 @@ export function ConversationPane({
     | undefined;
   busyQuarantineId: string | undefined;
   quarantineError: { id: string; message: string } | undefined;
-  projectOffers: readonly ProjectOfferView[];
-  onStartProject: ((offer: ProjectOfferView) => Promise<void>) | undefined;
-  onCancelProject: ((offer: ProjectOfferView) => Promise<void>) | undefined;
-  busyProjectOfferId: string | undefined;
-  projectOfferError: { id: string; message: string } | undefined;
-  projectDevices: readonly Device[] | undefined;
-  onPickProjectDevice:
-    | ((offer: ProjectOfferView, deviceId: DeviceId | undefined) => void)
-    | undefined;
-  onOpenProject: ((projectId: string) => void) | undefined;
   devices: readonly Device[];
   stepsByRun: Readonly<Record<string, readonly TraceStep[]>>;
   trace: TraceView | undefined;
@@ -583,8 +564,7 @@ export function ConversationPane({
     secretRequests.filter((r) => r.status === "pending").length +
     // U-34 review #2: an expired hold is not an open ask any more, even before the Hub
     // sends its resolve event.
-    quarantines.filter((q) => isPending(q, now)).length +
-    projectOffers.filter((o) => o.status === "pending").length;
+    quarantines.filter((q) => isPending(q, now)).length;
 
   // Start at the newest message, and follow new ones when the count grows or the bubble appears.
   const counted = useRef(0);
@@ -1005,14 +985,6 @@ export function ConversationPane({
               onQuarantineDiscard={onQuarantineDiscard}
               busyQuarantineId={busyQuarantineId}
               quarantineError={quarantineError}
-              projectOffers={projectOffers}
-              onStartProject={onStartProject}
-              onCancelProject={onCancelProject}
-              busyProjectOfferId={busyProjectOfferId}
-              projectOfferError={projectOfferError}
-              onOpenProject={onOpenProject}
-              projectDevices={projectDevices}
-              onPickProjectDevice={onPickProjectDevice}
             />
           </ul>
         )}

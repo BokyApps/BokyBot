@@ -29,6 +29,7 @@ import { v105WikiDeleteTool } from "./v105_wiki_delete_tool.ts";
 import { v106RuntimeAntigravity } from "./v106_runtime_antigravity.ts";
 import { v107VaultSudo } from "./v107_vault_sudo.ts";
 import { v108BotKanbanProjects } from "./v108_bot_kanban_projects.ts";
+import { v109AgentProjects } from "./v109_agent_projects.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -47,6 +48,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v106RuntimeAntigravity,
   v107VaultSudo,
   v108BotKanbanProjects,
+  v109AgentProjects,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

@@ -78,12 +78,6 @@ function wakeFor(
   answered: (run: Run) => boolean,
   parentSucceeded: (run: Run) => boolean,
 ): { urgency: "high" | "normal"; topic: string } | null {
-  if (event.type === "project.updated" && event.data.note) {
-    return {
-      urgency: event.data.note.kind === "urgent" ? "high" : "normal",
-      topic: "project",
-    };
-  }
   if (event.type === "approval.requested") {
     return { urgency: "high", topic: "approval" };
   }
@@ -166,15 +160,6 @@ export function createPush(options: PushServiceOptions): PushService {
    */
   function previewFor(userId: UserId, event: Event): Uint8Array | null {
     switch (event.type) {
-      case "project.updated": {
-        const note = event.data.note;
-        // H-82: a project note is its owner's; never preview another user's board.
-        if (!note || event.data.project.userId !== userId) return null;
-        return buildPreview(
-          { kind: "note", body: note.text, at: event.ts },
-          logger.scrub,
-        );
-      }
       case "approval.requested": {
         const approval = event.data.approval;
         // OQ-01: a device owner deciding someone else's call gets the event but not that

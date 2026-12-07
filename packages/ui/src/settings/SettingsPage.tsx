@@ -83,8 +83,7 @@ export const SETTINGS_SECTIONS: readonly {
     id: "advanced",
     label: "Advanced",
     icon: "🧩",
-    blurb:
-      "Features you can switch on, skills your bots drafted, and Project Mode.",
+    blurb: "Features you can switch on and skills your bots drafted.",
   },
 ];
 

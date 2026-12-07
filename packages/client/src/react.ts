@@ -19,18 +19,17 @@
 import type {
   Approval,
   BrowserHelp,
-  Card,
-  CardNote,
   Conversation,
   DesktopDeviceView,
   DesktopHelp,
   Device,
   Message,
   Project,
-  ProjectProposal,
   Run,
   SecretQuarantine,
   SecretRequest,
+  Task,
+  TaskComment,
   TraceStep,
   VaultItem,
 } from "@bokybot/protocol";
@@ -48,20 +47,19 @@ import {
   type HubState,
   NO_APPROVALS,
   NO_BROWSER_HELPS,
-  NO_CARD_NOTES,
-  NO_CARDS,
   NO_DESKTOP_HELPS,
   NO_MESSAGES,
-  NO_PROJECT_PROPOSALS,
+  NO_PROJECTS,
   NO_QUARANTINES,
   NO_SCREEN_SESSIONS,
   NO_SECRET_REQUESTS,
   NO_STEPS,
+  NO_TASK_COMMENTS,
+  NO_TASKS,
   type ScreenSessionGrant,
   selectActiveRun,
   selectConversation,
   selectConversationApprovals,
-  selectConversationProjectProposals,
   selectConversationQuarantines,
   selectConversationScreenSessions,
   selectConversationSecretRequests,
@@ -71,12 +69,14 @@ import {
   selectMessages,
   selectPendingApprovals,
   selectProject,
-  selectProjectCards,
-  selectProjectNotes,
   selectProjects,
+  selectProjectTasks,
   selectQuarantines,
   selectRun,
   selectRunApprovals,
+  selectTask,
+  selectTaskComments,
+  selectTaskSubtasks,
   selectTrace,
   selectVaultItems,
   selectWaitingApprovals,
@@ -212,7 +212,7 @@ export function useDesktop(
   );
 }
 
-/** The owner's projects, newest first (P-11/U-39). */
+/** Projects, newest first. */
 export function useProjects(): readonly Project[] {
   return useHubSelector(selectProjects);
 }
@@ -225,21 +225,34 @@ export function useProject(
   );
 }
 
-/** A project's cards, oldest first: the board, which is also its plan. */
-export function useProjectCards(
+/** A project's tasks, ordered by position then creation time. */
+export function useProjectTasks(
   projectId: string | null | undefined,
-): readonly Card[] {
+): readonly Task[] {
   return useHubSelector((s) =>
-    projectId ? selectProjectCards(s, projectId) : NO_CARDS,
+    projectId ? selectProjectTasks(s, projectId) : NO_TASKS,
   );
 }
 
-/** A project's orchestrator and reviewer notes, oldest first. */
-export function useProjectNotes(
-  projectId: string | null | undefined,
-): readonly CardNote[] {
+export function useTask(taskId: string | null | undefined): Task | undefined {
+  return useHubSelector((s) => (taskId ? selectTask(s, taskId) : undefined));
+}
+
+/** A task's direct subtasks, ordered by position then creation time. */
+export function useTaskSubtasks(
+  taskId: string | null | undefined,
+): readonly Task[] {
   return useHubSelector((s) =>
-    projectId ? selectProjectNotes(s, projectId) : NO_CARD_NOTES,
+    taskId ? selectTaskSubtasks(s, taskId) : NO_TASKS,
+  );
+}
+
+/** Comments on a task, oldest first. */
+export function useTaskComments(
+  taskId: string | null | undefined,
+): readonly TaskComment[] {
+  return useHubSelector((s) =>
+    taskId ? selectTaskComments(s, taskId) : NO_TASK_COMMENTS,
   );
 }
 
@@ -359,18 +372,4 @@ export function useQuarantines(): readonly SecretQuarantine[] {
  */
 export function useVaultItems(): readonly VaultItem[] {
   return useHubSelector(selectVaultItems);
-}
-
-/**
- * The projects the chat bot proposed in this conversation, oldest first (U-36: the Start
- * project card). A proposal is not a project: nothing exists until the owner taps Start.
- */
-export function useConversationProjectProposals(
-  conversationId: string | null | undefined,
-): readonly ProjectProposal[] {
-  return useHubSelector((s) =>
-    conversationId
-      ? selectConversationProjectProposals(s, conversationId)
-      : NO_PROJECT_PROPOSALS,
-  );
 }

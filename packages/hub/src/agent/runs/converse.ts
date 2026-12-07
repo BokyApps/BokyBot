@@ -40,7 +40,7 @@ import type {
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { clip, errorName } from "../dispatch/util.ts";
-import { fallbackReason, withFallback } from "../fallback.ts";
+import { withFallback } from "../fallback.ts";
 import { ORDER_PROMPT } from "../order.ts";
 import { buildModelIdentity, buildSystemPrompt } from "../prompt.ts";
 import {
@@ -50,11 +50,6 @@ import {
   type Specialist,
 } from "../specialists.ts";
 import { SUBAGENT_TOOL } from "../subagent.ts";
-import {
-  cardRemainingTurns,
-  checkpointCardRun,
-  resumePendingCardToolCalls,
-} from "./card.ts";
 import type { ConverseFn, DelegationHandlers } from "./delegation.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
 import {
@@ -65,7 +60,6 @@ import {
 } from "./shared.ts";
 import {
   type AgentLoopOptions,
-  type CardContext,
   type Delegation,
   type FinishRunFn,
   HandoffInitiated,
@@ -87,7 +81,6 @@ export interface ExecuteApiConversationParams {
   unattended: boolean;
   stepBudget: number;
   delegation: Delegation | undefined;
-  card: CardContext | undefined;
   helperTurns: { used: number };
   state: TurnState;
   costTracker: RunCostTracker;
@@ -136,7 +129,6 @@ export async function executeApiConversation(
     timedOut,
     stepBudget,
     delegation,
-    card,
     helperTurns,
     state,
     costTracker,
@@ -166,7 +158,6 @@ export async function executeApiConversation(
   const { storage, stream, logger } = options;
   const { scrub, held } = sanitizers;
   const {
-    maxSteps,
     maxCallsPerTurn,
     maxSubagentsPerTurn,
     subagentSteps,
@@ -205,8 +196,7 @@ export async function executeApiConversation(
     });
   };
 
-  // H-67: a card run talks to its tier's model, never to the placeholder bot's.
-  const found = card ? card.spec.model : options.provider(bot, userId);
+  const found = options.provider(bot, userId);
   if (!found) {
     // BUG-02: a misconfigured bot must not fail silently. The run's error carries the
     // code; this line puts the same fact in the Hub log.
@@ -216,12 +206,9 @@ export async function executeApiConversation(
     });
     return finish(userId, runId, "failed", {
       code: "no_model",
-      // H-67: a card run's model is its tier's, so the bot's provider is not the answer.
       // OB-89: with no Hub default, a brainless bot (often reached by a routine or a
       // hand-off) needs its own brain picked, even when a usable one is connected.
-      message: card
-        ? "this card's tier has no model; give the project a team with one"
-        : "this bot has no brain; pick one for it in Settings → Bots",
+      message: "this bot has no brain; pick one for it in Settings → Bots",
     });
   }
   const resolved: ResolvedModel = found;
@@ -229,16 +216,12 @@ export async function executeApiConversation(
   // A bot deleted mid-run moves to no fallback (OB-96 removed SB-11's model trust: any model
   // the owner added is trusted, so this is the only check left).
   const mayUse = (_m: ResolvedModel): Promise<boolean> =>
-    Promise.resolve(
-      card !== undefined || !!storage.bots.getVisible(userId, bot.id),
-    );
+    Promise.resolve(!!storage.bots.getVisible(userId, bot.id));
   const primaryAllowed = await mayUse(resolved).catch((e: unknown) => {
     if (signal.aborted) return false;
     throw e;
   });
   if (signal.aborted) {
-    // H-67: a shutdown while the run waited parks a card run; it does not cancel it.
-    if (card?.parked()) return storage.runs.get(userId, runId) ?? run;
     return timedOut()
       ? finish(userId, runId, "failed", {
           code: "timeout",
@@ -287,32 +270,28 @@ export async function executeApiConversation(
 
   // SB-09: the prompt names what this bot may really reach, per device, so the model
   // stops guessing. The mode is the effective one (SB-03), the same the dispatch uses.
-  const access = card
-    ? ""
-    : accessSection({
-        bot,
-        userId,
-        devices: ownOnline.map((h) => ({
-          handle: h.handle,
-          id: h.device.id,
-          ownerId: h.device.userId,
-          botOnly: h.device.botOnly === true,
-        })),
-        ceiling: options.sandboxCeiling,
-      });
+  const access = accessSection({
+    bot,
+    userId,
+    devices: ownOnline.map((h) => ({
+      handle: h.handle,
+      id: h.device.id,
+      ownerId: h.device.userId,
+      botOnly: h.device.botOnly === true,
+    })),
+    ceiling: options.sandboxCeiling,
+  });
   // OB-51: the primary bot's name for a non-primary bot's settings rule.
   const primaryBotName = options.primaryBotName?.(userId)?.trim() ?? "";
-  const system = card
-    ? card.spec.system
-    : (options.systemPrompt ?? buildSystemPrompt)({
-        bot,
-        devices: devicePrompt,
-        access,
-        reach,
-        skills: skillsSection,
-        tools: enabled.map((s) => s.name),
-        ...(primaryBotName ? { primaryBotName } : {}),
-      });
+  const system = (options.systemPrompt ?? buildSystemPrompt)({
+    bot,
+    devices: devicePrompt,
+    access,
+    reach,
+    skills: skillsSection,
+    tools: enabled.map((s) => s.name),
+    ...(primaryBotName ? { primaryBotName } : {}),
+  });
   const messages: LlmMessage[] = [
     {
       role: "system",
@@ -351,42 +330,30 @@ export async function executeApiConversation(
   };
 
   const stopped = (): Run =>
-    // H-67: a parked card run ends unfinished, for a restart to resume.
-    card?.parked()
-      ? (storage.runs.get(userId, runId) ?? run)
-      : timedOut()
-        ? finish(
-            userId,
-            runId,
-            "failed",
-            {
-              code: "timeout",
-              message: `the run took longer than ${maxRunMs} ms`,
-            },
-            costTracker.usage,
-            undefined,
-            costTracker.sessionTokens(),
-            priced(),
-          )
-        : finish(
-            userId,
-            runId,
-            "cancelled",
-            undefined,
-            costTracker.usage,
-            undefined,
-            costTracker.sessionTokens(),
-            priced(),
-          );
-
-  const checkpoint = (msgs: LlmMessage[]): void =>
-    checkpointCardRun({
-      card,
-      messages: msgs,
-      turnsUsed: state.turnsUsed,
-      runId,
-      logger,
-    });
+    timedOut()
+      ? finish(
+          userId,
+          runId,
+          "failed",
+          {
+            code: "timeout",
+            message: `the run took longer than ${maxRunMs} ms`,
+          },
+          costTracker.usage,
+          undefined,
+          costTracker.sessionTokens(),
+          priced(),
+        )
+      : finish(
+          userId,
+          runId,
+          "cancelled",
+          undefined,
+          costTracker.usage,
+          undefined,
+          costTracker.sessionTokens(),
+          priced(),
+        );
 
   /**
    * Model turns and tool calls until an answer: the run's own conversation (`depth` 0), or a
@@ -413,8 +380,6 @@ export async function executeApiConversation(
       // `depth` is the subagent depth, not the handoff hop: every hop converses at 0, and
       // a subagent's turns are capped by `helperTurns` instead.
       if (o.depth === 0) state.countTurn();
-      // H-67: the card run's scheduler counts the turns it took.
-      card?.onTurn(state.turnsUsed);
       // DA-06: a conversation past its token budget stops here, before it asks the model
       // for anything else. It covers a subagent's turns too, which spend the same budget.
       const budgetError = costTracker.checkBudget();
@@ -488,7 +453,7 @@ export async function executeApiConversation(
           `to fit the context: ${fitted.dropped} earlier messages left out, ${fitted.elided} tool outputs elided`,
         );
       }
-      if (!card && !storage.bots.getVisible(userId, bot.id)) throw notFound();
+      if (!storage.bots.getVisible(userId, bot.id)) throw notFound();
       const iterator = llm
         .stream({
           model: llm.model,
@@ -532,13 +497,9 @@ export async function executeApiConversation(
         } else if (event.type === "text") {
           text += event.text;
         } else if (event.type === "tool_call") {
-          // H-67: a card run's call gets the Hub's id as it arrives, so its checkpoint
-          // carries it and a resumed run makes the same call: an approval it raised is met,
-          // not asked again (H-77). Providers treat the id as opaque.
-          const call = card ? { ...event, callId: newId("toolCall") } : event;
           const model = llm.modelOf(event);
-          if (model !== undefined) emittedBy.set(call, model);
-          calls.push(call);
+          if (model !== undefined) emittedBy.set(event, model);
+          calls.push(event);
         } else if (event.type === "usage") {
           costTracker.addUsage(event.inputTokens, event.outputTokens);
           reportedEffort = event.reasoningEffort;
@@ -553,7 +514,6 @@ export async function executeApiConversation(
       if (signal.aborted) return { kind: "stopped" };
       if (!terminal || broken) {
         // Ended without `done` or `error`, or threw: a provider failure, not a cancel (L2).
-        card?.onModelCall(true);
         note("error", "the model's stream ended without finishing");
         return {
           kind: "failed",
@@ -564,17 +524,11 @@ export async function executeApiConversation(
         };
       }
       if (terminal.type === "error") {
-        card?.onModelCall(true);
         note("error", `the model failed: ${terminal.message}`);
         return {
           kind: "failed",
           error: {
-            // H-80: keep hard errors distinct so a new card run cannot hide a bad key
-            // or invalid request by switching models (H-83).
-            code:
-              card && terminal.code && !fallbackReason(terminal)
-                ? terminal.code
-                : "provider_error",
+            code: "provider_error",
             message: clip(terminal.message, 500),
           },
         };
@@ -582,7 +536,6 @@ export async function executeApiConversation(
       if (terminal.type === "done" && terminal.reason === "cancelled") {
         return { kind: "stopped" };
       }
-      card?.onModelCall(false);
       if (o.depth === 0) {
         recordEffort(reportedEffort ?? llm.reasoningEffort);
         // OB-57: and the model that answered (a fallback's, after one), so the chat
@@ -615,7 +568,6 @@ export async function executeApiConversation(
       // sees the history and not a dangling tool call of its own.
       const beforeTurn = msgs.slice();
       msgs.push({ role: "assistant", content: text, toolCalls: calls });
-      if (o.depth === 0) checkpoint(msgs);
 
       // Calls run one after another, in order, except subagents (H-40): those start at
       // once and run side by side, and every result goes back in the order asked.
@@ -735,7 +687,6 @@ export async function executeApiConversation(
         scrub,
         missing: (call) => tooMany(call.name),
       });
-      if (o.depth === 0) checkpoint(msgs);
       // DA-03: the specialist's answer is the run's answer; the parent doesn't continue.
       if (handoffAnswer !== undefined) {
         return { kind: "answer", text: handoffAnswer };
@@ -754,33 +705,11 @@ export async function executeApiConversation(
 
   bindApiContext({ system, converse });
 
-  // H-67: a card run parked mid-turn first finishes that turn's calls, under the same call
-  // ids, so an approval one of them raised is met rather than asked again (H-77).
-  const resumedOk = await resumePendingCardToolCalls({
-    card,
-    messages,
-    enabled,
-    maxCallsPerTurn,
-    signal,
-    pipeline,
-    tooMany,
-    scrub,
-  });
-  if (!resumedOk) return stopped();
-  // A card run is resumable from its very start.
-  checkpoint(messages);
-
   // A delegated run is a helper of its parent: depth 1, like a subagent.
   let outcome: Outcome;
   try {
     outcome = await converse(messages, llmTools, enabled, {
-      // H-67: a card run's own budget: the turns its project gave it, less any it took
-      // before it was parked.
-      maxTurns: card
-        ? cardRemainingTurns(card, state, maxSteps)
-        : delegation
-          ? subagentSteps
-          : stepBudget,
+      maxTurns: delegation ? subagentSteps : stepBudget,
       runStart,
       depth: delegation ? 1 : 0,
     });
@@ -821,10 +750,6 @@ export async function executeApiConversation(
     foundIn({ kind: "message" }, { exposed: true }),
   );
   const finalText = clip(heldText, MESSAGE_TEXT);
-  // H-80: a card run's outcome is read out of this text, so it is handed over as it
-  // reaches the chat: the same held text, never the raw answer. It is handed over
-  // unclipped, so a long answer cannot lose its outcome line.
-  card?.onAnswer(heldText);
   if (delegation) {
     // The report goes to the parent run, never into the chat as a reply (INV-06).
     delegation.report = finalText;
@@ -857,9 +782,7 @@ export async function executeApiConversation(
     costTracker.sessionTokens(),
     priced(),
   );
-  if (ended.status === "succeeded" && options.afterRun && !card) {
-    // A card run (H-67) keeps nothing in memory: what it read stays in its own
-    // conversation, and a project is not the owner's chat.
+  if (ended.status === "succeeded" && options.afterRun) {
     try {
       options.afterRun(userId, bot, ended, finalText);
     } catch (e) {

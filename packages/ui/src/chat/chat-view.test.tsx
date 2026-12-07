@@ -891,65 +891,6 @@ describe("BUG-02 a bot with no model is not silent", () => {
   });
 });
 
-describe("U-36 the Start project card renders in the conversation", () => {
-  const pending = {
-    id: "pfo_abc12345",
-    goal: "let's make a Todoist clone",
-    status: "pending" as const,
-  };
-
-  test("a pending offer shows the goal and Start, and is not 'no messages yet'", () => {
-    const html = view({ messages: [], projectOffers: [pending] });
-    expect(html).toContain("Start a project?");
-    expect(html).toContain("let&#x27;s make a Todoist clone");
-    expect(html).not.toContain("No messages yet");
-  });
-
-  test("the buttons are disabled until the container supplies callbacks", () => {
-    const plain = view({ projectOffers: [pending] });
-    expect(plain).toContain(">Start</button>");
-    expect(plain).toContain('disabled=""');
-    const wired = view({
-      projectOffers: [pending],
-      onStartProject: async () => {},
-    });
-    expect(wired).toContain(">Start</button>");
-  });
-
-  test("a started offer renders a button, not an anchor, when a handler is wired", () => {
-    // The conversation must not hand the browser a `#project/<id>` to
-    // follow, because that is not a URL the router serves.
-    const started = {
-      id: "pfo_abc12345",
-      goal: "make it",
-      status: "started" as const,
-      projectId: "prj_1",
-    };
-    const wired = view({
-      projectOffers: [started],
-      onOpenProject: () => {},
-    });
-    expect(wired).toContain("Project started.");
-    expect(wired).toContain('<button type="button"');
-    expect(wired).not.toContain('href="#project/prj_1"');
-  });
-
-  test("without a handler the same offer falls back to a real link", () => {
-    const html = view({
-      projectOffers: [
-        {
-          id: "pfo_abc12345",
-          goal: "make it",
-          status: "started",
-          projectId: "prj_1",
-        },
-      ],
-    });
-    expect(html).toContain("Project started.");
-    expect(html).toContain('href="#project/prj_1"');
-  });
-});
-
 describe("F1: a failed run says why in the conversation", () => {
   const failed = (message: string, code = "provider_error") => ({
     ...f.run,

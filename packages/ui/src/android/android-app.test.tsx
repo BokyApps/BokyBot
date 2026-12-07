@@ -91,7 +91,7 @@ function clientWith() {
         runId: f.run.id,
       });
     },
-    devTeamGet: () => Promise.resolve({ team: null }),
+    projectList: () => Promise.resolve({ projects: [] }),
   } as unknown as HubClient;
   return { client, sent };
 }

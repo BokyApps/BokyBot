@@ -24,12 +24,10 @@ import type { HubConfig } from "./config.ts";
 import { desktopSockets } from "./desktop/index.ts";
 import { createHubStatus } from "./hub-status.ts";
 import type { Logger } from "./log.ts";
-import type { HostSample } from "./projects/admission.ts";
-import type { ProjectService } from "./projects/index.ts";
 import type { ProviderService } from "./providers/index.ts";
 import type { PushSender } from "./push/index.ts";
 import { createHubUpdates } from "./updates/index.ts";
-import { type WireAgent, wireAgent } from "./wire/agent.ts";
+import { wireAgent } from "./wire/agent.ts";
 import { wireCapabilities, wireProviders } from "./wire/capabilities.ts";
 import { type ConfigStepUpCall, type ModelFor, wired } from "./wire/common.ts";
 import { wireConnectors } from "./wire/connectors.ts";
@@ -73,11 +71,6 @@ export interface AssembleOptions {
    */
   syncLogLevel?: boolean;
   /**
-   * Test hook (I-05's e2e): the host sample H-88's worker admission reads. Default: this
-   * machine's own, which would make a test's card runs depend on the host's swap.
-   */
-  hostProbe?: () => HostSample;
-  /**
    * Test hook (RD-05's fix round, PR #524): the router's ordinary call deadline
    * (`defaultTimeoutMs`, default 60 s). A hand-over call carries its own longer deadline,
    * so a test can shrink this one to prove the hand-off outlives it.
@@ -93,8 +86,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   let accounts: Accounts | undefined;
   let providers: ProviderService | undefined;
   let runtimes: WireRuntimes | undefined;
-  let agentLoop: WireAgent["agent"] | undefined;
-  let projectUpdates: ProjectService["updates"] | undefined;
+  let agentLoop: ReturnType<typeof wireAgent>["agent"] | undefined;
   let configStepUpCall: ConfigStepUpCall | undefined;
   let invalidateHarnesses: (() => void) | undefined;
   let clearRunSudo:
@@ -121,11 +113,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       : {}),
     ...(options.syncLogLevel ? { syncLogLevel: true } : {}),
     ...(options.pushSend !== undefined ? { pushSend: options.pushSend } : {}),
-    // H-84/H-82: a card run's wake-ups wait out its project's quiet hours, and project
-    // summaries observe committed facts. Projects wire at step 9.
-    heldPush: (event) => projectUpdates?.holdsPush(event) ?? false,
     observe: (userId, events) => {
-      projectUpdates?.observe(userId, events);
       for (const e of events) {
         if (e.type === "run.finished") {
           clearRunSudo?.(userId, e.data.run.id);
@@ -241,9 +229,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   runtimes = rt;
   invalidateHarnesses = rt.harnesses.invalidate;
 
-  // 9. The agent: routines (H-30), projects and their tick (H-60…H-89), the settings
-  //    tools and the tool catalogue (OB-52/H-20), the loop itself, the LLM proxy (DA-05)
-  //    and the bot manager.
+  // 9. The agent: routines (H-30), projects, the settings tools and the tool catalogue
+  //    (OB-52/H-20), the loop itself, the LLM proxy (DA-05) and the bot manager.
   const agentW = wireAgent({
     ...ctx,
     boot,
@@ -269,16 +256,13 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     },
   });
   agentLoop = agentW.agent;
-  projectUpdates = agentW.projects.updates;
   // BE-01: a received mail wakes its bot through the same loop a chat uses; the listener
   // was built before the loop, so it gets the send function now.
   connW.bindWake((userId, params, origin) =>
     agentW.agent.send(userId, params, origin),
   );
-  if (boot.feature("projects")) agentW.projectTicks.start();
 
-  // 10. The Hub's own liveness (H-85). The first beat of a boot records the downtime gap,
-  //     and the boot then adopts interrupted runs and catches every project up once.
+  // 10. The Hub's own liveness (H-85).
   const hubStatus = createHubStatus({
     heartbeats: boot.storage.heartbeats,
     now,
@@ -291,7 +275,6 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     logger,
     now,
   });
-  if (boot.feature("projects")) void agentW.projectTicks.recover();
 
   // 11. The composed client handler, the DF-65 feature wrapper and the T1.02 recent-auth
   //     wrapper around it, then the OB-52 dispatch the settings tools borrow.
@@ -311,7 +294,6 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     providers: prov.providers,
     runtimes: rt,
     capabilities: caps,
-    devTeams: prov.devTeams,
     hubStatus,
     hubUpdates,
     approvals: sec.approvals,
@@ -392,14 +374,13 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     routines: agentW.routines,
     projects: agentW.projects,
     push: boot.push,
-    janitor: agentW.janitor,
     hubUpdates,
     hubNode: nodeW.hubNode,
     // BE-01: the mail listener; `main.ts` starts it once the Hub is serving.
     agentMail: connW.agentMail,
     // Shutdown, in the one order the flat assembly had: the node and the mail listener
-    // first, every timer next, the tick and the heartbeat before the database, and the
-    // database last. Nothing started later than the database closes before it.
+    // first, every timer next, the heartbeat before the database, and the database last.
+    // Nothing started later than the database closes before it.
     async close() {
       nodeW.hubNode.stop();
       connW.agentMail.close();
@@ -409,12 +390,9 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       clearInterval(sweeps.topicSweep);
       clearInterval(secretsW.vaultSweep);
       if (prov.refreshTimer) clearInterval(prov.refreshTimer);
-      // H-78/H-85: the tick and the heartbeat stop before the database closes.
-      agentW.projectTicks.close();
       hubUpdates.close();
       hubStatus.close();
       const routinesClosed = agentW.routines.close();
-      await agentW.janitor.close();
       nodeW.nodes.close();
       nodeW.browserHelp?.close();
       nodeW.desktopHelp?.close();

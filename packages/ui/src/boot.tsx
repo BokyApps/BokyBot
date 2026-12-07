@@ -27,7 +27,6 @@ import {
   resolveInitialDeviceLink,
 } from "./devices/device-link";
 import { FolderRootsPanel } from "./devices/FolderRootsPanel.tsx";
-import { DevTeamPanel } from "./projects/DevTeamPanel";
 import { QuarantineSection } from "./quarantine/QuarantinePanel";
 import { AccountPanel } from "./settings/AccountPanel";
 import { AuthScreen } from "./settings/AuthScreen";
@@ -502,16 +501,6 @@ function Root() {
                           api={api}
                           totp={phase.totp}
                         />
-                      ) : null}
-                      {/* U-35: the Project Mode dev team, owner only in V1 (H-60). */}
-                      {phase.client ? (
-                        <WhenFeature feature="projects">
-                          <DevTeamPanel
-                            client={phase.client}
-                            api={api}
-                            totp={phase.totp}
-                          />
-                        </WhenFeature>
                       ) : null}
                     </>
                   ) : null,

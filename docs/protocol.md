@@ -672,8 +672,8 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `bot.setModel` | request | `{ botId, model: { providerId, model }, acceptUntrustedModel? }` → `{ bot }`. Bot owner only. Clears any named model, since an inline model replaces it. A model change stores a `brain` divider in the caller's conversations with the bot (OB-62). `acceptUntrustedModel` is deprecated and ignored (OB-96: any model the owner adds is trusted) |
 | `bot.list` | request | `{}` → `{ bots: Bot[], primaryBotId? }`: the caller's own bots, then bots other users share; never archived ones (H-20). Then sorted by the caller's `bot.reorder` order, when they set one (OB-86). `primaryBotId` is the caller's own Boss: the bot flagged `primary` (D-03), never matched by name |
 | `bot.starters.create` | request | `{ bots: [{ preset, model?, brain?, avatar? }] }` → `{ bots, primaryBotId }` (W-03): owner only, first-run setup in one transaction. Boss is required and becomes primary; preset ids must be known and unique (1–16 picks). Each pick carries its own brain (OB-89: there is no Hub default brain): `brain` is checked exactly as `bot.create`'s (a ready harness account, `invalid_params` otherwise; a harness that is off is turned on, which needs a recent sign-in; an `api` brain names a provider and one of its models), and `model` must be usable by the caller. A pick with neither is `invalid_params` (`brain: choose a brain for each bot`). `avatar` (D-05) is a preset key as in `bot.create`; absent, the preset's own avatar. All bots start personal and sandboxed; suggested skills grant nothing. A durable receipt makes retries return the original result, including after reconnect/restart; existing bots without a receipt give Conflict. |
-| `bot.create` | request | `{ name, avatar? ("preset:<slug>": "preset:boss", or the pixel builder's "preset:px1-<base36>"), instructions?, personality?, model?, modelPresetId?, brain?, backupBrain?, tools?, skills?, allowedDevices? ("all" or device ids), visibility?, sharedWith? (user ids), ownerCanRead?, sharedMemory?, safetyPreset? ("cautious" \| "balanced" \| "full_access"), description?, specialties?, projectRole? }` → `{ bot, warnings? }`: a new bot owned by the caller, who must be the Hub owner (Forbidden for a member: one admin manages bots). Omitted lists start empty (no tools, no devices). `personality` is the bot's voice and tone (≤4000 characters, appended after its instructions), and may hold tab and newlines only. `backupBrain` is the brain a run moves to when the main brain is unavailable (failover lands in OB-43): validated exactly like `brain`, and refused when it equals the main brain. `sharedWith` names the chosen enabled users; each gets a separate conversation if they have none (`conversation.created`). Empty revokes all grants; `visibility` alone never grants access. InvalidParams names the field for an unknown tool or skill or a device the caller can't reach, or a named model they can't use; NotFound for a provider they can't use; Conflict past 64 bots |
-| `bot.update` | request | `{ botId, …any bot.create field }` → `{ bot, warnings? }`: changes the caller's own bot; Hub owner only (Forbidden for a member, before any lookup). Omitted fields stay. Only names the change adds are checked, so a bot keeps a tool, skill or device it already lists. `personality` follows the same rule as `instructions`; `backupBrain: null` clears the backup brain. Turning it `shared` opens a conversation for each member who has none with it. `safetyPreset: null` clears the preset, leaving each device's own policy alone. `description: null`, `specialties: null` and `projectRole: null` clear the Bot Kanban hints (below); they are owner-only, and a bot's own authoring tools (`update_bot`) cannot set them. A change to the bot's brain (runtime/harness, account, provider, `model`, `modelPresetId` or `reasoningEffort`) stores a `brain` divider in each of the caller's non-archived conversations with it that has a message, sent as a `message.created` (OB-62). NotFound for an unknown or archived bot |
+| `bot.create` | request | `{ name, avatar? ("preset:<slug>": "preset:boss", or the pixel builder's "preset:px1-<base36>"), instructions?, personality?, model?, modelPresetId?, brain?, backupBrain?, tools?, skills?, allowedDevices? ("all" or device ids), visibility?, sharedWith? (user ids), ownerCanRead?, sharedMemory?, safetyPreset? ("cautious" \| "balanced" \| "full_access") }` → `{ bot, warnings? }`: a new bot owned by the caller, who must be the Hub owner (Forbidden for a member: one admin manages bots). Omitted lists start empty (no tools, no devices). `personality` is the bot's voice and tone (≤4000 characters, appended after its instructions), and may hold tab and newlines only. `backupBrain` is the brain a run moves to when the main brain is unavailable (failover lands in OB-43): validated exactly like `brain`, and refused when it equals the main brain. `sharedWith` names the chosen enabled users; each gets a separate conversation if they have none (`conversation.created`). Empty revokes all grants; `visibility` alone never grants access. InvalidParams names the field for an unknown tool or skill or a device the caller can't reach, or a named model they can't use; NotFound for a provider they can't use; Conflict past 64 bots |
+| `bot.update` | request | `{ botId, …any bot.create field }` → `{ bot, warnings? }`: changes the caller's own bot; Hub owner only (Forbidden for a member, before any lookup). Omitted fields stay. Only names the change adds are checked, so a bot keeps a tool, skill or device it already lists. `personality` follows the same rule as `instructions`; `backupBrain: null` clears the backup brain. Turning it `shared` opens a conversation for each member who has none with it. `safetyPreset: null` clears the preset, leaving each device's own policy alone. A change to the bot's brain (runtime/harness, account, provider, `model`, `modelPresetId` or `reasoningEffort`) stores a `brain` divider in each of the caller's non-archived conversations with it that has a message, sent as a `message.created` (OB-62). NotFound for an unknown or archived bot |
 | `bot.delete` | request | `{ botId }` → `{ deleted }`: Hub owner only (Forbidden for a member). Deletes the bot and every chat led by it, for every user, in one operation (OB-66): each chat gets `conversation.deleted` on its own owner's stream, a group where the bot was only a participant keeps its chat and loses the bot from its participants (`conversation.updated`), its routines, memory rows and runs go with it, and every user whose list held it gets `bot.deleted` so `bot.list` is read again. A user left with no conversation gets one with the oldest bot they can still see. Audit rows stay (INV-20). False for an unknown or archived bot; Conflict for the caller's `primary` bot (Boss is required, D-03; it can still be renamed and re-avatared) |
 | `bot.reorder` | request | `{ botIds }` → `{ botIds }`: the caller's own order for their bot list, top first (OB-86). Any signed-in user, for the bots `bot.list` shows them; an id they can't see, or a repeat, is dropped rather than refused, and the result is the order as stored. Per user: a shared bot sits wherever each person put it. `bot.list` then lists in that order, and a bot it doesn't name keeps its default place after the named ones. A deleted bot leaves the order with it |
 | `bot.memberConversations` | request | `{ botId }` → `{ conversations: Conversation[] }` (≤200): other users' live conversations with the caller's **shared** bot, active since its `ownerReadSince`, newest first. NotFound when the bot isn't the caller's, isn't shared or hasn't *owner can read* on (alike) |
@@ -723,36 +723,19 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `usage.get` | request | `{ targetUserId?, days? (1..31, default 7) }` → `{ days: { day, requests, inputTokens, outputTokens }[], dailyTokens \| null }`: the caller's LLM proxy use per UTC day with any use, newest first, and their budget. Another user's only for the owner (NotFound otherwise) |
 | `usage.setBudget` | request | `{ targetUserId, dailyTokens \| null }` → `{ dailyTokens }`: a user's daily proxy token budget; null removes it. Owner only (Forbidden otherwise). Step-up |
 | `audit.list` | request | `{ botId?, kind?, runId?, deviceId?, tool?, since?, until?, beforeId?, limit? (1..500, default 100) }` → `{ entries: AuditEntry[] }`: the caller's own audit rows, newest first (≤500). `botId` and `kind` narrow it to one bot's activity and one kind (SB-07); they only ever narrow the caller's own rows. A row carries an optional `summary`: one readable line about what happened, written by the Hub, never an argument or a secret. No arguments, no `detail` |
-| `project.create` | request | `{ goal, workspace?: { deviceId?, kind?: "sandbox" \| "device-folder" \| "board" }, mode?: "devteam" \| "bots", botTeam?: ProjectBotTeam }` → `{ project }`: starts a project (P-11, H-68's Start card or the Project Mode screen), with the owner's dev team and H-76's default limits. Starts planning; card runs start only after `project.approvePlan`. No `deviceId`: the Hub's own host's sandbox (H-72). InvalidParams with the reason when there is no team yet or no sandbox to run on. Bot Kanban: `mode: "bots"` works the project with the owner's bots (`botTeam`, below) instead of a `DevTeam`, and needs no dev team; `workspace.kind: "board"` is a workspace-free Bot Board (no Docker, no git repo) whose cards produce written deliverables. There is no auto-approve: the plan always waits for `project.approvePlan` (INV-14) |
-| `project.list` | request | `{}` → `{ projects: Project[] }` (≤256), newest first |
-| `project.get` | request | `{ projectId }` → `{ project, cards: Card[] }` (≤200): one project and its board |
-| `project.approvePlan` | request | `{ projectId }` → `{ project }`: the owner approves the plan (H-74); nothing else can. Every `held` card goes to Ready, or Blocked while a dependency is not Complete, and the project to `running`. Conflict unless `awaiting_approval`, or `running` with held cards (H-84's quiet-hours top-up, which does not pause the project) |
-| `project.pause` / `project.resume` | request | `{ projectId }` → `{ project }`: no new card run starts while paused (H-76) |
-| `project.stop` | request | `{ projectId }` → `{ project }`: cancels every run in the project at once; nothing starts after it |
-| `project.export` | request | `{ projectId }` → `{ path, sha }`: the only way the code leaves (H-72). The Hub writes a `git bundle` of `main` at the recorded `sha`, and nothing else, to `export/` in the project's folder; `git clone` of it is a clean copy. `path` is `export/main-<sha>.bundle`, relative to the project's folder (H-72), and it names `sha`. V1 serves no download: U-41 shows `path`, relative to the project's folder, and the owner copies the bundle out of that folder on the Hub host. Card folders are untrusted and must not be copied or opened |
-| `project.addCard` | request | `{ projectId, title, description, doneWhen, deps, tier, tags }` → `{ card }`: the owner adds a card |
-| `project.setUpdates` | request | `{ projectId, updates: { intervalMs (0–604800000), digestTime (HH:mm), timezone (IANA), quietHours?: { start, end } (HH:mm, different) } }` → `{ project }` (H-82): owner-only, replaces this project's update settings. Unknown timezones are InvalidParams; another user's project is NotFound. Defaults: an update every 2 h of activity and an 08:00 digest in UTC until the owner selects their local timezone. `intervalMs: 0` turns periodic updates off; new needs-you and limit items still arrive immediately, and the daily digest still arrives. Settings and reporting state survive a restart |
-| `project.setLimits` | request | `{ projectId, limits }` → `{ project }`: replaces the limits; leaving out `tokenCap` removes the cap |
-| `project.setTeam` | request | `{ projectId, team: DevTeam }` → `{ project }`: overrides one project's team (P-12); the owner's own team (`devTeam.set`) and every other project keep theirs. Checked like `devTeam.set` (InvalidParams names the rule, never the model), and a model name with a control, bidi or zero-width character is refused. NotFound for an unknown or another user's project, Conflict for a `stopped` or `complete` one. Emits `project.updated` |
-| `card.setTier` | request | `{ cardId, tier }` → `{ card }`: the owner moves a card's tier |
-| `project.setBotTeam` | request | `{ projectId, botTeam: ProjectBotTeam }` → `{ project }`: sets a project's Planning Bot, Project Lead Bot, Worker Bot roster and auto-match. Emits `project.updated` |
-| `project.replan` | request | `{ projectId, instruction? (≤1000, one line) }` → `{ project }`: runs the Planning Bot again. New or revised cards are added `held` until `project.approvePlan`; started work is never clobbered |
-| `project.leadAct` | request | `{ projectId, instruction (≤1000, one line) }` → `{ runId }`: one owner-initiated Project Lead Bot turn. Answers at once; the turn streams as ordinary `run.*` and `trace.step` events. The Lead's tools are project-scoped (`project_board_read`, `project_assign_card`, `project_create_card`, `project_split_card`, `project_ask_owner`); cards it creates or splits are always `held`, and it never rewrites an approved card's prompt. There is no unattended Lead tick |
-| `project.exportBoard` | request | `{ projectId }` → `{ export: ProjectBoardExport }`: a Bot Board's deliverables as one structured export |
-| `card.get` | request | `{ cardId }` → `{ card }`: one card in full, with the `output` and `diff` that `project.get` and `card.updated` leave out to stay under the frame limit |
-| `card.notes` | request | `{ projectId, cardId?, limit? (1–50) }` → `{ notes: CardNote[] }` (≤50): persisted card notes for a project or one card, newest first |
-| `card.assignBot` | request | `{ cardId, botId: BotId \| null, pin?, reason? (≤1000) }` → `{ card }`: assigns (or with `pin`, pins) a Worker Bot; `botId: null` clears the pin and re-runs auto-matching. Conflict while the card has a live run or is complete |
-| `card.move` | request | `{ cardId, column: "blocked" \| "ready" }` → `{ card }`: the owner parks (`blocked`, sets `parked`) or unparks (`ready`, clears it) a card. Never skips a run, a review or a merge; nothing else moves through this call. Conflict for a held or running card |
-| `card.accept` | request | `{ cardId, notes? (≤1000) }` → `{ card }`: accepts a `for_review` card: a board deliverable bound to its `outputDigest`, or a git card's reviewed commit merged. Conflict unless `for_review` with no live run |
-| `card.update` | request | `{ cardId, title?, description?, doneWhen?, tags?, deps? }` → `{ card }`: edits a `blocked`, `ready` or held card. The whole prospective dependency graph is checked (no cycles, same project); `blocked`/`ready` are recomputed |
-| `card.delete` | request | `{ cardId }` → `{ ok: true, projectId, cardId }`: deletes a never-started card (`attempts === 0`, no live run, no card depending on it). Emits `card.deleted` |
-| `card.answer` | request | `{ cardId, answer (≤1000) }` → `{ card }`: a short, non-secret decision for a "needs you" card (H-77), fenced as the owner's words. Never approves a call (`approval.respond`) and never carries a key (`secret.submit`): a credential typed here is quarantined (H-64), so the run and the trace get only its placeholder. Conflict unless the card's run is waiting for a decision. The card goes Blocked while it waits and back to In Progress once answered |
-| `lesson.list` | request | `{ projectId? }` → `{ lessons: Lesson[] }` (≤200), newest first: the owner's incident lessons (H-90), owner-wide and with the imported L1-L9 seed; `projectId` narrows it to one project |
-| `lesson.add` | request | `{ projectId?, whatHappened, rootCause, structuralFix, guardRule?, guardCardId? }` → `{ lesson }`: records an open lesson (H-90); the guard may be filled in later, but the lesson cannot close without one |
-| `lesson.close` | request | `{ lessonId }` → `{ lesson }`: closes a lesson. Conflict when it has neither a `guardRule` nor a `guardCardId` (H-90) |
+| `project.list` | request | `{ status?: "active" \| "archived" }` → `{ projects: Project[] }` (`PROJECTS_MAX = 100`), updated newest first. Owner only; returns `Forbidden` if the caller is a member or the `projects` feature switch is off |
+| `project.get` | request | `{ projectId }` → `{ project: Project, tasks: Task[] }` (`PROJECT_TASKS_MAX = 200`): one project and its tasks in deterministic order. Owner only (`NotFound` for unknown IDs) |
+| `project.create` | request | `{ name (≤200, plain text), description? (≤4000) }` → `{ project }`: creates a project authored by `{ kind: "user" }`. Emits `project.updated` |
+| `project.update` | request | `{ projectId, name?, description? \| null, status?: "active" \| "archived" }` → `{ project }`: updates metadata or archives/unarchives the project (`description: null` clears it). Emits `project.updated` |
+| `project.delete` | request | `{ projectId }` → `{ ok: true, projectId }`: permanently deletes a project and cascades its tasks, blockers, and comments. Emits `project.deleted` |
+| `task.list` | request | `{ projectId, status?: "todo" \| "in_progress" \| "blocked" \| "done", assigneeBotId?, parentTaskId? \| null }` → `{ tasks: Task[] }`: lists tasks in a project with optional status, assignee, or parent filters (`parentTaskId: null` lists root tasks only) |
+| `task.get` | request | `{ taskId }` → `{ task: Task, comments: TaskComment[], blockers: Task[], subtasks: Task[] }`: fetches one task along with its resolved prerequisite tasks, direct subtasks, and persisted comments |
+| `task.create` | request | `{ projectId, parentTaskId?, title (≤200, plain text), description? (≤8000), status?, priority?: "low" \| "medium" \| "high" \| "urgent", assigneeBotId?, blockedBy? (≤20), position? }` → `{ task }`: creates a task or subtask (`TASK_SUBTASK_MAX_DEPTH = 3`, acyclic parent and prerequisite DAG within the same project). When `assigneeBotId` is set, attributes `assignedBy: { kind: "user" }`. Emits `task.updated` |
+| `task.update` | request | `{ taskId, parentTaskId? \| null, title?, description? \| null, status?, priority?, assigneeBotId? \| null, blockedBy?, position? }` → `{ task }`: edits task fields, moves subtasks (`parentTaskId: null` promotes to root), assigns/unassigns bots (`assignedBy` updated when `assigneeBotId` changes), or replaces `blockedBy` with cycle checking. Emits `task.updated` |
+| `task.delete` | request | `{ taskId }` → `{ ok: true, projectId, taskId }`: cascades deletion across the task's entire subtask subtree and their comments, strips deleted IDs from any remaining task's `blockedBy` list (emitting `task.updated` for affected dependents), and emits `task.deleted` for each removed task |
+| `task.comment.add` | request | `{ taskId, body (≤4000) }` → `{ comment: TaskComment }` (`TASK_COMMENTS_MAX = 500` per task): adds a comment authored by `{ kind: "user" }`. Emits `task.comment.created` |
+| `task.comment.delete` | request | `{ commentId }` → `{ ok: true, projectId, taskId, commentId }`: removes one comment from a task. Emits `task.comment.deleted` |
 | `hub.status` | request | `{}` → `{ startedAt, lastBeatAt, intervalMs, downtime }`: the Hub's own liveness (H-85). `lastBeatAt` moves every minute; `startedAt` is this boot's first beat. `downtime` is `{ from, to, ms }` for the gap before this boot, or null when there was none or it was shorter than two intervals. The screen shows the gap, never a guess |
-| `devTeam.get` | request | `{}` → `{ team: DevTeam \| null }`: the owner's dev team (null until saved) |
-| `devTeam.set` | request | `{ team }` → `{ team }`: InvalidParams names the rule (worker tiers with fewer than two distinct models, a provider or model the owner can't use — the tier's and, since H-83, each fallback list entry's — and a model name with a control, bidi or invisible character) |
 | `event` | notification (Hub → client) | one `Event` |
 | `ping` | request (both ways) | `{ t? }` → `{ t }` |
 
@@ -780,12 +763,13 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 - `approval.respond` must echo the approval's `argsHash`. The Hub rejects a decision whose hash doesn't
   match the pending call, so an approval only ever covers the exact arguments the user saw. Decisions are
   single use and expire to deny.
-- **Project Mode (P-11).** Every `project.*`, `card.*`, `lesson.*` and `devTeam.*` method is client-role only
-  (INV-03): from a node it is `MethodNotFound`. None is a bot tool (INV-08); a tool name is snake_case, so
-  none can be. In V1 they are the Hub owner's: a member gets Forbidden before any lookup (H-60, H-69).
-  `devTeam.get` / `devTeam.set` carry only the team; the concurrency cap and run budget are per project and
-  go through `project.setLimits` (H-76). A key a card needs goes through `secret.submit`, a call it needs
-  approved through `approval.respond`.
+- **Projects (agent-friendly todo lists).** Every `project.*` and `task.*` RPC is client-role only
+  (INV-03: from a node it returns `MethodNotFound`) and owner-only (`Forbidden` before any lookup for
+  members, or when the `projects` feature switch is off). The Hub also exposes six snake_case project tools
+  (`project_list`, `project_manage`, `task_list`, `task_get`, `task_manage`, `task_comment`) exclusively to
+  the owner's own bots when `projects` is enabled (`bot.userId === ownerId` and caller is the owner), letting
+  bots create projects, manage subtasks/blockers, assign tasks to each other (`assignedBy: { kind: "bot",
+  botId }`), and exchange comments against the exact same Hub service and validation rules.
 - **Image attachments (U-23).** Not a method: `GET /api/attachments/<id>`, over the Hub's same-origin HTTP
   API, carrying the bytes of one attachment a `Message` or a `TraceStep` references. It answers only for the
   session that owns it (401 without a signed-in session, 404 for an unknown id or another user's, alike), with
@@ -1098,11 +1082,12 @@ notification. Each event is `{ seq, ts, type, data }`:
 | `screen_session.changed` | `{ deviceId, botId, conversationId, expiresAt \| null }`: a 10-minute screen-control grant was made (`expiresAt`) or ended (`null`). Sent only to the grant's user (RA-25) |
 | `browser.help` | `{ help }`: a `BrowserHelp` (RD-01) — `{ id (bhp_…), userId, runId, conversationId, botId, deviceId, host, reason, status: waiting\|watching\|done\|cancelled\|expired, createdAt, expiresAt }`. The bot's browser needs its owner; sent only to the bot's owner, and only while the run that asked is going. An upsert: `waiting` shows the Take over card, `watching` says someone is driving, a terminal status makes it go. Never carries what was typed |
 | `desktop.help` | `{ help }`: a `DesktopHelp` (RD-05) — `{ id (dhf_…), userId, runId, conversationId, botId, deviceId, boxId, reason, status: waiting\|done\|cancelled\|expired, createdAt, expiresAt }`. A bot's desktop box needs its owner; sent only to the run's user, and only while the run that asked is going. An upsert: `waiting` shows the Open desktop card (the box opens through the same `/desktop/session` cookie flow Settings → Devices uses), and a terminal status makes it go. Carries only the bot's one-line reason; nothing the person did inside the box ever reaches an event |
-| `project.proposed` | `{ proposal }`: a `ProjectProposal` (H-68), the Start project card. Nothing exists until `project.create` |
-| `project.updated` | `{ project, note? }`: created, or its status, limits, team or update settings changed. H-82's optional `note` is a deterministic progress, urgent or digest report (below); ordinary upserts have no note. A note also triggers H-31's push wake-up (urgent for new needs-you or limit items) |
-| `card.updated` | `{ card }`: added, moved, re-tiered or marked "needs you". Its run streams as ordinary `run.*` and `trace.step` events |
-| `card.note` | `{ note }`: an orchestrator's, a planner's, a lead's, a reviewer's or the owner's `CardNote`, with its reason. The owner's own answer has no model |
-| `card.deleted` | `{ projectId, cardId, userId }`: a never-started card left the board (`card.delete`, or replaced during a replan). A client drops the card and its notes |
+| `project.updated` | `{ project }`: a `Project` was created, updated, or archived/unarchived |
+| `project.deleted` | `{ projectId, userId }`: a project and its subtree (tasks, blockers, comments) were deleted. Clients drop the project and all its tasks and comments |
+| `task.updated` | `{ task }`: a `Task` was created, edited, re-parented, assigned, blocked/unblocked, or moved between statuses |
+| `task.deleted` | `{ projectId, taskId, userId }`: a task was deleted (one event emitted per removed task in the deleted subtask subtree). Clients drop the task and its comments and strip it from remaining tasks' `blockedBy` arrays |
+| `task.comment.created` | `{ comment }`: a `TaskComment` was added to a task |
+| `task.comment.deleted` | `{ projectId, taskId, commentId, userId }`: a comment was removed from a task |
 | `bot.changed` | `{ bot }`: one of the user's own bots was created, changed or archived (`archivedAt` set), by a client's `bot.*` call or a bot's `create_bot`/`update_bot` (OB-01). An upsert keyed by bot id; sent only to the bot's owner |
 | `bot.deleted` | `{ botId }`: the bot was deleted outright (OB-66). A tombstone with no owner in it, sent to the bot's owner, every user it was shared with and every user whose chat it was in; an open client reads `bot.list` again and drops it |
 
@@ -1168,7 +1153,7 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
   shape without a quote of its own. `EmbedXPostResult` is `{ status: "ok", post }` or
   `{ status: "unavailable" }`. Everything from X is untrusted text and typed attachments, never markup or HTML.
 - **Ids are prefixed and branded** (`usr_`, `dev_`, `bot_`, `cnv_`, `msg_`, `run_`, `stp_`, `call_`, `prv_`,
-  `apr_`, `skp_`, `rtn_`, `srq_`, `q_`, `src_`, `att_`, `prj_`, `ppr_`, `crd_`, `cnt_`, `con_`). A device id is never accepted where a user id is expected. `newId(kind)` makes new ones.
+  `apr_`, `skp_`, `rtn_`, `srq_`, `q_`, `src_`, `att_`, `prj_`, `tsk_`, `tcm_`, `con_`). A device id is never accepted where a user id is expected. `newId(kind)` makes new ones.
 - **Secrets never appear.** A `Provider` holds a `secretRef` into the Hub's vault, never a key. The only fields
   that carry one are the auth handshakes' tokens, `provider.add`/`provider.update`'s `apiKey`,
   `secret.submit`'s `secret` and `values`, `vault.add`/`vault.update`'s `values`, `connector.connect`'s
@@ -1320,106 +1305,38 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
 - An `Approval` carries `argsHash = hashArgs(args)`: sha256 over canonical JSON (RFC 8785 style: sorted
   keys, no whitespace). For `reason: "tainted"` it also carries `taintSources`, so the card can say what
   tainted the run. `userId` is the run's user; `deciderId`, when set, is the other user who decides it
-  (the owner of a shared device) and the one whose stream carries it. `cardId`, when set, marks a card
-  run's approval (H-77): 24 hours and kept across a restart, as above.
+  (the owner of a shared device) and the one whose stream carries it.
 - A paired `Device` carries its `publicKey` and the `certSerial` of its certificate.
-- **Project Mode (P-11)**, in `projects.ts`. A `Project` is `{ id (prj_…), userId, goal, status:
-  planning | awaiting_approval | running | paused | stopped | complete, team, limits, workspace: {
-  deviceId? }, createdAt, updatedAt }`. `DevTeam` is `{ tiers: { high, medium, low, trivial? },
-  orchestrator, fallbacks? }`, each tier a `ModelRef` and `fallbacks` (H-83) the owner's per-tier
-  ordered fallback lists `{ high?, medium?, low?, trivial? }` (at most three `ModelRef`s each), tried
-  after the tier's own model; with no list for a tier the default fallback is the next tier down, an
-  empty list means the tier has no fallback at all, and a 🛡 card never uses its tier's list. `ProjectLimits` is `{ concurrency (1–16), maxTurns, maxAttempts,
-  tokenCap? (≤10¹²) }`: the run budget in model turns and attempts, and no token cap unless `tokenCap` is set. A
-  deviceId? }, turnsByTier?, orchestratorTurns?, watchdog?, quietHours?, createdAt, updatedAt }`.
-  `quietHours` (H-84, U-43) is `{ start (HH:mm), end (HH:mm) }`: the owner's local quiet
-  window, absent when there is none. `watchdog` (H-79) is
-  `{ noProgressMs?, idleMs?, stuckMs? }`, a project's own thresholds in milliseconds; a missing one keeps the
-  default (no-progress 60 min, idle 10 min, stuck 15 min). `turnsByTier` (H-91)
-  holds model turns per worker tier: `{ trivial, low, medium, high }`. `orchestratorTurns` counts
-  routing calls separately, including calls whose answers fall back to the rubric. Both fields
-  are optional for old peers. Once accounting is tracked, every worker tier is present, with
-  zero for a tier that ran nothing. Worker counts plus the orchestrator count add up to the
-  project's tracked turn total; historical usage without tier counts is never guessed. Counts
-  are non-negative whole numbers, and unknown tier names are refused. Usage is persisted in
-  SQLite and restored after a Hub restart. A run's tier is captured at dispatch, so re-tiering a
-  card affects its next run. `DevTeam` is
-  `{ tiers: { high, medium, low, trivial? }, orchestrator }`, each a `ModelRef`. `ProjectLimits` is
-  `{ concurrency (1–16), maxTurns, maxAttempts, tokenCap? (≤10¹²) }`: the run budget in model turns
-  and attempts, and no token cap unless `tokenCap` is set. A
-  `Card` is `{ id (crd_…), projectId, userId, title, description, doneWhen, deps (≤32), tier, tags
-  (lowercase slugs, ≤16), column: blocked | ready | in_progress | for_review | complete, assignee?
-  (ModelRef), runId?, attempts, reviewNotes?, review?, diff?, needsYou?, held?: true, createdAt,
-  updatedAt }`; `review` is `{ sha, ref, doneWhen? }` (H-75): what a passed review recorded — the
-  commit the reviewer saw (the Hub's own value, a 40- or 64-hex id), the card's ref in `main.git`
-  (`refs/cards/<card id>`) and the reviewer's one line on how the done-when now holds; only that
-  commit merges (H-72). `diff` is the
-  card's work as a unified diff (≤16000), absent until a run's work is reviewed; a diff is source
-  code, so it keeps its newlines, tabs and carriage returns, and a reader shows its hidden
-  characters as escapes. `held` marks a card a planner or model wrote that waits for
-  `project.approvePlan` (H-74): it reads `blocked` but nothing moves or runs it until the approval
-  places it in Blocked or Ready; `needsYou` is `{ kind:
-  "decision", question }`, `{ kind: "secret", requestId }`, `{ kind: "approval", approvalId }` or a
-  planning pass's clarifying question `{ kind: "question", question, recommended?, batchId (nyb_…) }`
-  (H-81), answered with `card.answer` like a decision; `recommended` is the model's suggestion, shown
-  as untrusted text, and one pass's questions share a `batchId`. A client lists them with
-  `needsYouQueue`: secret, then approval, then decision, then question. A
-  `CardNote` is `{ id (cnt_…), projectId, cardId, userId, author: orchestrator | reviewer | owner |
-  planner | lead, botId?, model?, text, reason, createdAt }`; a `ProjectProposal` is `{ id (ppr_…),
-  userId, conversationId, runId?, goal, createdAt }`.
-- **Bot-collaborative Kanban.** A `Bot` carries owner-managed hints: `description?` (one line, ≤500),
-  `specialties?` (lowercase slugs `^[a-z0-9][a-z0-9-]{0,31}$`, ≤16) and `projectRole?` (`lead |
-  planner | worker | reviewer`). `Project.mode?` is `"devteam"` (absent means the same) or `"bots"`;
-  `Project.team?` (the `DevTeam`) is optional and absent on a `"bots"` project, so a reader must not
-  assume it. `Project.botTeam?` is a `ProjectBotTeam`: `{ leadBotId?, plannerBotId?, workerBotIds
-  (≤32, default [] = every eligible bot), autoMatch (default true) }`. `workspace.kind` adds
-  `"board"`. A `Card` adds `assigneeBotId?` (the bot working it now), `pinnedBotId?` (the owner's
-  pin, kept apart from the assignee), `preferredBotId?` (the planner's hint), `authorBotId?` (who
-  produced the latest submitted work; immutable for non-self-review), `reviewerBotId?`, `parked?:
-  true` (owner-parked: the tick and dependency release leave it in Blocked), `outputPreview?` (≤280,
-  carried on the board), `output?` (`CardOutput`: the full deliverable, ≤16000, newlines and tabs
-  allowed, every other control, bidi or invisible character refused; only `card.get` returns it),
-  `outputDigest?` (SHA-256 hex of `output`), `boardReview?` (`{ digest, doneWhen? }`: a board review
-  bound to that digest) and `parentCardId?` (a split card's parent). Non-self-review compares the
-  resolved model (`providerId` + `model`), not the bot id; with no other model the card waits for
-  the owner's `card.accept`. A `ProjectBoardExport` is `{ kind: "board", projectId, goal, exportedAt,
-  completedCount, totalCount, cards: [{ id, title, column, assigneeBotId?, doneWhen, output?,
-  outputDigest? }] }`. Subagent activity inside a card run is not a field: a client derives it from the
-  run's `subagent` `tool_call`/`tool_result` trace steps. Bot descriptions, deliverables and notes are
-  untrusted text and render as text.
-- **Project updates (H-82).** `Project.updates?` carries `{ intervalMs, digestTime, timezone }` as
-  set by `project.setUpdates`. A `project.updated` note is `{ kind: "progress" | "urgent" | "digest",
-  createdAt, text (≤4000), counts: { blocked, ready, in_progress, for_review, complete }, moved,
-  merged, waitingOnYou, limits, stuck: [{ cardId, reason }] }`. All counts are nonnegative
-  integers. `moved` counts column transitions and `merged` counts successful tick merges since
-  the last periodic report or digest; urgent reports preserve that window. `limits` counts new
-  provider/watchdog limit episodes and exhausted project budgets in that window. `stuck` carries
-  the latest watchdog condition per card (`no-progress`, `idle`, `stuck`, `zero-result`, `limit`),
-  cleared when that card next moves. Counts and waits come from the current board, and text uses
-  fixed templates; card titles, questions, provider names and model prose are never copied.
-  Periodic reports run only while running and only after facts changed. Digests run for unfinished
-  projects, including paused projects, once at the next scheduled local time (one catch-up after
-  downtime, with DST handled like routines). Notes are stored in the owner's replayable event log;
-  render `text` as text. U-43's digest view keeps these notes from the owner's replayable
-  stream and lists them newest first, beside H-79's `watchdog: …` card notes and H-90's
-  lessons.
-  render `text` as text. The digest history view belongs to U-43.
-- **Quiet hours (H-84).** `updates.quietHours` is a daily window in `timezone`, `start` inclusive,
-  `end` exclusive, crossing midnight when `end` is earlier. Inside it runs continue, but no
-  `project.updated` note is sent (progress, urgent or digest) and a card run's `run.finished` and
-  `approval.requested` wake no push; the approval waits on its card as a needs-you item. The facts
-  stay counted, so the first report after the window (a due digest first) carries them. In the
-  hour before the window, if the cards that can start without the owner (Ready, or Blocked on
-  dependencies only) fill less than the window at the concurrency cap, counting an hour a card,
-  the tick asks the planner once per window for backlog cards. They are added `held`, beside the
-  board, while the project keeps running, until the owner's `project.approvePlan`. The window is
-  per project; a Hub-wide window and unattended auto-answers are V2.
-- **Model-written Project Mode text** (the goal, titles, descriptions, done-when lines, review notes,
-  a review's done-when result, questions, note text and reasons) is untrusted (INV-15), and the owner's
-  `card.answer` reaches a run's prompt, so it follows the same rules: rendered as text, capped
-  (goal 2000, title 200, the rest 4000, an answer 1000), and refused with control characters, every
-  Unicode format (`Cf`) character and variation selectors (`U+FE00–FE0D`, `U+E0100–E01EF`, or a run of
-  two or more `U+FE0E`/`U+FE0F`) (newlines included: a writer flattens them).
+- **Projects (agent-friendly todo lists, `projects.ts`).** A `Project` is `{ id (prj_…), userId, name
+  (≤200), description? (≤4000), status: "active" | "archived", createdBy: ProjectAuthor, createdAt,
+  updatedAt }`. `ProjectAuthor` is `{ kind: "user" } | { kind: "bot", botId }`.
+- **Tasks (`Task`).** `{ id (tsk_…), projectId, userId, parentTaskId?, title (≤200), description? (≤8000),
+  status: "todo" | "in_progress" | "blocked" | "done", priority: "low" | "medium" | "high" | "urgent",
+  assigneeBotId?, assignedBy?: ProjectAuthor, blockedBy: TaskId[] (≤20), position (≥0 integer),
+  createdBy: ProjectAuthor, createdAt, updatedAt }`:
+  - **Hierarchy (`parentTaskId`):** subtasks live within the same project, form a strict acyclic tree,
+    and are capped at depth `TASK_SUBTASK_MAX_DEPTH` (`3`: root depth 0 → child 1 → grandchild 2 →
+    great-grandchild 3). Deleting a task cascades across its entire subtask subtree and removes every
+    comment inside it.
+  - **Prerequisites (`blockedBy`):** prerequisite tasks live within the same project and form an acyclic
+    DAG (self-links and direct/transitive cycles are rejected). Deleting a task strips it from every
+    remaining task's `blockedBy` list.
+  - **Bot assignment (`assigneeBotId`, `assignedBy`):** bots may assign or hand off tasks to any active
+    bot owned by the Hub owner (or clear assignment). `assignedBy` attributes who made the assignment
+    (`{ kind: "user" }` or `{ kind: "bot", botId }`).
+- **Task comments (`TaskComment`).** `{ id (tcm_…), projectId, taskId, userId, author: ProjectAuthor,
+  body (≤4000), createdAt }`, capped at `TASK_COMMENTS_MAX` (`500`) comments per task.
+- **Caps & untrusted text.** Each user holds at most `PROJECTS_MAX` (`100`) projects and each project holds
+  at most `PROJECT_TASKS_MAX` (`200`) tasks. Single-line strings (`Project.name`, `Task.title`) reject
+  control characters (including newlines), Unicode format (`Cf`) characters, and variation selectors;
+  multi-line prose (`Project.description`, `Task.description`, `TaskComment.body`) permits newlines and
+  tabs while rejecting other control, bidi override, and invisible characters. All user- and bot-written
+  project text is treated as untrusted text in clients and prompts (INV-15).
+- **Hub tools.** Six owner-bot Hub tools (`project_list`, `project_manage`, `task_list`, `task_get`,
+  `task_manage`, `task_comment`) expose the same repository and validation rules to active bots owned by
+  the Hub owner (`bot.userId === userId`) when the `projects` feature switch is on (`project_manage`,
+  `task_manage`, and `task_comment` mark `source: "hub"`, `taints: false`, `ownProjects: true`; reads
+  `project_list`, `task_list`, and `task_get` mark `source: "memory"` and taint runs).
 
 ## Tools
 
@@ -2208,8 +2125,9 @@ an owner needing step-up). Changes are audited and emit `hub.settings.changed
 {settings}` to each active user's stream; clients also read once on connection.
 
 A switched-off feature returns `Forbidden` with a message naming the feature and
-containing "turned off for now". This covers `routine.*`, `project.*`, `card.*`,
-`lesson.*`, `devTeam.*`, device management and external folder browsing, pairing,
+containing "turned off for now". This covers `routine.*`, `project.*`, `task.*`,
+and the project Hub tools (`project_list`, `project_manage`, `task_list`, `task_get`,
+`task_manage`, `task_comment`), device management and external folder browsing, pairing,
 and bot-sharing changes or owner reads of member conversations. The built-in Hub
 node remains connected for chat tools; external node authentication is refused and
 logged while devices are off. Stored grants and feature data are preserved.

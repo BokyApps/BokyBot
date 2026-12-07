@@ -20,8 +20,6 @@
  * and restoring Hub default across real page reloads, in both themes at both viewports.
  */
 import { join, normalize, sep } from "node:path";
-import { fixtures } from "@bokybot/protocol/testing";
-import { SLOT_LABEL, TEAM_SLOTS } from "../src/projects/projects.ts";
 
 const DIST = join(import.meta.dir, "..", "dist");
 const PAGE = join(import.meta.dir, "inline-editor-page.tsx");
@@ -127,19 +125,6 @@ const LISTS: readonly List[] = [
     editor: 'div[tabindex="-1"]',
     closer: "Done",
   },
-  {
-    // The owner has no dev team in the stub, so every slot is the project's own: "Change".
-    name: "project team",
-    tab: "projects",
-    rows: TEAM_SLOTS.length,
-    label: (i) => {
-      const slot = TEAM_SLOTS[i] ?? "orchestrator";
-      return `${SLOT_LABEL[slot]}${slot === "orchestrator" ? " (plans and reviews)" : " tier"}`;
-    },
-    opener: "Change",
-    editor: 'div[tabindex="-1"]',
-    closer: "Change",
-  },
 ];
 
 // In-page helpers, shared by every measurement: a button is found by its text, and the row is
@@ -188,7 +173,6 @@ async function main(): Promise<void> {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="stylesheet" href="/${css}"></head>
 <body><div id="root"></div>
-<script>window.DF18_PROJECT = ${JSON.stringify(fixtures.project).replaceAll("<", "\\u003c")}</script>
 <script type="module" src="/page.js"></script></body></html>`;
 
   const server = Bun.serve({

@@ -216,6 +216,11 @@ describe("IndexedDB cache", () => {
         quarantines: [{ ...fixtures.quarantine, placeholder: "sk-live-x" }],
       }),
     ).toBeUndefined();
+    expect(parseSnapshot({ ...snapshot, projects: undefined })).toBeUndefined();
+    expect(parseSnapshot({ ...snapshot, tasks: undefined })).toBeUndefined();
+    expect(
+      parseSnapshot({ ...snapshot, taskComments: undefined }),
+    ).toBeUndefined();
     expect(parseSnapshot({ ...snapshot, lastSeq: 1.5 })).toBeUndefined();
     expect(parseSnapshot({ ...snapshot, deleted: [3] })).toBeUndefined();
   });

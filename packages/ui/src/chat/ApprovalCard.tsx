@@ -138,7 +138,6 @@ export function selfEntryHint(): string {
 export function canScreenSession(approval: Approval): boolean {
   return (
     approval.deviceId !== undefined &&
-    approval.cardId === undefined &&
     approval.privileged !== true &&
     SCREEN_CONTROL_TOOLS.has(approval.tool)
   );

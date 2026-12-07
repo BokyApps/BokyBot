@@ -9,7 +9,6 @@ import {
   useConversation,
   useConversationApprovals,
   useConversationBrowserHelps,
-  useConversationProjectProposals,
   useConversationQuarantines,
   useConversationScreenSessions,
   useConversationSecretRequests,
@@ -30,7 +29,6 @@ import {
   type BrowserHelp,
   type Conversation,
   type ConversationId,
-  type DeviceId,
   type EmbedXPostResult,
   ErrorCode,
   type ProviderView,
@@ -71,11 +69,6 @@ import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { CONNECTION_NOTE } from "../devices/DevicesView";
 import { screenSessionKey } from "../devices/ScreenSessionNotice.tsx";
 import {
-  type ProjectOfferStatus,
-  type ProjectOfferView,
-  startProjectErrorText,
-} from "../projects/StartProjectCard.tsx";
-import {
   KEEP_REAUTH_REASON,
   useQuarantineActions,
 } from "../quarantine/QuarantinePanel.tsx";
@@ -96,8 +89,6 @@ import type { OpenRequest, ShellAuth } from "./types.ts";
 
 /** What a failed stop says (U-30): the Hub's own error text may quote the run. */
 const STOP_FAILED = "Could not stop the run. It may have already finished.";
-
-const NO_PROPOSALS: ReturnType<typeof useConversationProjectProposals> = [];
 
 /**
  * The chat container: reads conversations, messages and the connection from the client SDK, and
@@ -126,7 +117,6 @@ export function ChatTab({
   onOpenRoutines,
   onOpenProjects,
   onOpenWiki,
-  onOpenProject,
 }: {
   initialTraceRunId: string | undefined;
   initialBots: readonly Bot[] | undefined;
@@ -156,8 +146,6 @@ export function ChatTab({
   onOpenProjects: () => void;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
-  /** Opens a project's screen (U-34) once the Start project card made one (U-36). */
-  onOpenProject: (projectId: string) => void;
 }) {
   const client = useHubClient();
   const nav = useNav();
@@ -425,96 +413,6 @@ export function ChatTab({
   // events (P-09); Keep's step-up parks the call below, as "always" does for approvals.
   const quarantines = useConversationQuarantines(selected?.id);
   const quarantine = useQuarantineActions(client, auth !== undefined, clock);
-
-  // U-36: the projects the chat bot proposed in this conversation. A proposal is not a
-  // project: nothing exists and nothing is spent until the owner taps Start (P-11).
-  const offered = useConversationProjectProposals(selected?.id);
-  // DF-65: no Start project card while projects are off.
-  const proposals = useFeature("projects") ? offered : NO_PROPOSALS;
-  // What this session did with each offer: started or cancelled, the project it made and
-  // the device it runs on. The proposal on the wire carries none of it.
-  const [offers, setOffers] = useState<
-    Record<
-      string,
-      {
-        status: ProjectOfferStatus;
-        projectId?: string | undefined;
-        deviceId?: DeviceId | undefined;
-      }
-    >
-  >({});
-  const [busyOfferId, setBusyOfferId] = useState<string>();
-  const [offerError, setOfferError] = useState<
-    { id: string; message: string } | undefined
-  >();
-  const projectOffers = useMemo(
-    () =>
-      proposals.map((p) => {
-        const state = offers[p.id];
-        return {
-          id: p.id,
-          goal: p.goal,
-          status: state?.status ?? "pending",
-          projectId: state?.projectId,
-          deviceId: state?.deviceId,
-        };
-      }),
-    [proposals, offers],
-  );
-  // H-72: the project may run on the Hub's own host, or on one of the owner's own
-  // devices. A device shared with the owner is not theirs to run a project on (INV-12).
-  const projectDevices = useMemo(
-    () => devices.filter((d) => d.userId === me && d.revokedAt === undefined),
-    [devices, me],
-  );
-
-  /**
-   * Starts the project behind an offer: the goal the bot understood, and the device the
-   * owner picked, if any. This is the only call that spends (P-11).
-   */
-  const startProject = async (offer: ProjectOfferView) => {
-    setBusyOfferId(offer.id);
-    setOfferError(undefined);
-    try {
-      const { project } = await client.projectCreate({
-        goal: offer.goal,
-        ...(offer.deviceId ? { workspace: { deviceId: offer.deviceId } } : {}),
-      });
-      setOffers((m) => ({
-        ...m,
-        [offer.id]: {
-          status: "started",
-          projectId: project.id,
-          deviceId: offer.deviceId,
-        },
-      }));
-    } catch (e) {
-      // A fixed sentence: the Hub's own message can quote the goal (AGENTS.md §4).
-      setOfferError({ id: offer.id, message: startProjectErrorText(e) });
-    } finally {
-      // Only this offer's own wait ends here: another offer started meanwhile keeps its.
-      setBusyOfferId((busy) => (busy === offer.id ? undefined : busy));
-    }
-  };
-
-  /** Cancels an offer. Nothing was created, so nothing is sent: it stops asking. */
-  const cancelProject = async (offer: ProjectOfferView) => {
-    setOffers((m) => ({
-      ...m,
-      [offer.id]: { status: "cancelled", deviceId: offer.deviceId },
-    }));
-  };
-
-  /** Picks where the project's sandbox runs (H-72): the Hub's host unless a device. */
-  const pickProjectDevice = (
-    offer: ProjectOfferView,
-    deviceId: DeviceId | undefined,
-  ) => {
-    setOffers((m) => ({
-      ...m,
-      [offer.id]: { status: m[offer.id]?.status ?? "pending", deviceId },
-    }));
-  };
 
   // The bots, for the switcher (U-11). Asked again whenever the set of bots this user
   // has conversations with changes (sharing a bot gives each member one, deleting a bot
@@ -950,14 +848,6 @@ export function ChatTab({
         onQuarantineDiscard={quarantine.discard}
         busyQuarantineId={quarantine.busyId}
         quarantineError={quarantine.error}
-        projectOffers={projectOffers}
-        onStartProject={startProject}
-        onCancelProject={cancelProject}
-        busyProjectOfferId={busyOfferId}
-        projectOfferError={offerError}
-        onOpenProject={onOpenProject}
-        projectDevices={projectDevices}
-        onPickProjectDevice={pickProjectDevice}
         devices={devices}
         stepsByRun={stepsByRun}
         trace={

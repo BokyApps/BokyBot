@@ -818,33 +818,6 @@ describe("runs: owner chats, routines, and delegations reach agy; served proxy, 
     expect(h.specs.map((s) => s.ownerOnly)).toEqual([false, false, false]);
     expect(h.spawned()).toBe(0);
   });
-
-  test("an owner's unshared Antigravity bot can run a Project Mode card via agy with servedProxy false", async () => {
-    const h = setup();
-    const { projectBot } = await import(
-      "../../packages/hub/src/projects/card-session.ts"
-    );
-    const { thinkTool } = await import("../../packages/hub/src/tools/index.ts");
-    const carrier = projectBot(h.storage.bots, h.owner.user.id, T0);
-    const started = h.agent.runCard(h.owner.user.id, {
-      runId: newId("run"),
-      cardId: newId("card"),
-      bot: carrier,
-      workerBot: h.gemini,
-      model: null,
-      tools: [thinkTool],
-      title: "Project card on Antigravity",
-      system: "Complete the task.",
-      task: "Draft project outline.",
-    });
-    await started.done;
-    expect(h.specs).toHaveLength(1);
-    expect(h.specs[0]?.ownerOnly).toBe(true);
-    expect(h.specs[0]?.servedProxy).toBe(false);
-    expect(h.specs[0]?.roots).toEqual([]);
-    expect(h.specs[0]?.sandbox.writableRoots).toEqual([]);
-    expect(h.spawned()).toBe(1);
-  });
 });
 
 describe("symlinked native files are never followed", () => {

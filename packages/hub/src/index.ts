@@ -38,7 +38,6 @@ export type {
 } from "./connection.ts";
 export * from "./connectors/index.ts";
 export * from "./desktop/index.ts";
-export * from "./devteam/service.ts";
 export * from "./features.ts";
 export * from "./handler.ts";
 export type { AccessPolicy, HubApp, HubEnv } from "./http.ts";

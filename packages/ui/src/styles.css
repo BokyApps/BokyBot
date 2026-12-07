@@ -450,18 +450,12 @@ body {
       0 0 14px 2px color-mix(in srgb, var(--ok) 25%, transparent);
   }
 }
-.kanban-card-live {
-  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
-  animation: kanban-card-ring 2.4s ease-in-out infinite;
+dialog:modal {
+  overscroll-behavior: contain;
 }
-@keyframes kanban-card-ring {
-  0%,
-  100% {
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
-  }
-  50% {
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
-  }
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 .bot-speaking-bars {
   display: inline-flex;
@@ -500,7 +494,6 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
   .bot-tile-live,
-  .kanban-card-live,
   .bot-speaking-bars > span {
     animation: none;
   }

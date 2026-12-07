@@ -1293,34 +1293,47 @@ describe("scripted run", () => {
 
 // ── Routines (P-10, H-30) ───────────────────────────────────────────────────────
 
-describe("project.create (H-68, U-36)", () => {
-  test("makes a project in planning from the goal, and emits project.updated", async () => {
+describe("projects and tasks", () => {
+  test("creates an active project and emits project.updated", async () => {
     const hub = await startHub();
     const peer = await connectClient(hub);
     const reply = await peer.request("project.create", {
-      goal: "A Todoist clone",
+      name: "Todoist clone",
+      description: "Track subtasks and blockers.",
     });
     expect(reply.ok).toBe(true);
     if (!reply.ok) throw new Error("project.create failed");
     const { project } = reply.result as { project: Project };
-    expect(project.goal).toBe("A Todoist clone");
-    expect(project.status).toBe("planning");
-    // No device was picked, so the project runs on the Hub's own host.
-    expect(project.workspace).toEqual({});
+    expect(project.name).toBe("Todoist clone");
+    expect(project.description).toBe("Track subtasks and blockers.");
+    expect(project.status).toBe("active");
     expect(hub.log.some((e) => e.type === "project.updated")).toBe(true);
   });
 
-  test("the device the owner picked is the workspace the project records", async () => {
+  test("creates subtasks with blockers, comments, and emits events", async () => {
     const hub = await startHub();
     const peer = await connectClient(hub);
-    const reply = await peer.request("project.create", {
-      goal: "A Todoist clone",
-      workspace: { deviceId: fixtures.ids.pc },
+    const created = await peer.request("task.create", {
+      projectId: fixtures.ids.project,
+      parentTaskId: fixtures.ids.task1,
+      title: "Verify blockers",
+      assigneeBotId: fixtures.ids.boss,
+      blockedBy: [fixtures.ids.task1],
     });
-    expect(reply.ok).toBe(true);
-    if (!reply.ok) throw new Error("project.create failed");
-    const { project } = reply.result as { project: Project };
-    expect(project.workspace).toEqual({ deviceId: fixtures.ids.pc });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error("task.create failed");
+    const { task } = created.result as {
+      task: { id: string; parentTaskId?: string };
+    };
+    expect(task.parentTaskId).toBe(fixtures.ids.task1);
+
+    const commented = await peer.request("task.comment.add", {
+      taskId: task.id as typeof fixtures.ids.task1,
+      body: "Ready once auth middleware lands.",
+    });
+    expect(commented.ok).toBe(true);
+    expect(hub.log.some((e) => e.type === "task.updated")).toBe(true);
+    expect(hub.log.some((e) => e.type === "task.comment.created")).toBe(true);
   });
 });
 

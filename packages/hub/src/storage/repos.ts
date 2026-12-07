@@ -9,7 +9,6 @@ import { auditRepo } from "./audit.ts";
 import { botsRepo } from "./bots.ts";
 import { conversationsRepo } from "./conversations.ts";
 import { type OpenDbOptions, openDb } from "./db.ts";
-import { devTeamsRepo } from "./dev-team.ts";
 import { devicesRepo } from "./devices.ts";
 import { eventsRepo } from "./events.ts";
 import { folderRootsRepo } from "./folder-roots.ts";
@@ -39,8 +38,6 @@ export interface Repos {
   modelPresets: ReturnType<typeof modelPresetsRepo>;
   /** OB-78c: the capability recipes Boss built, with their version history. */
   recipes: ReturnType<typeof recipesRepo>;
-  /** H-69: the owner's Project Mode dev team (owner-only). */
-  devTeams: ReturnType<typeof devTeamsRepo>;
   bots: ReturnType<typeof botsRepo>;
   conversations: ReturnType<typeof conversationsRepo>;
   messages: ReturnType<typeof messagesRepo>;
@@ -92,7 +89,6 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     providers: providersRepo(db),
     modelPresets: modelPresetsRepo(db),
     recipes: recipesRepo(db, now),
-    devTeams: devTeamsRepo(db),
     bots: botsRepo(db, now, opts.sharing ?? (() => true)),
     conversations: conversationsRepo(db, now, opts.sharing ?? (() => true)),
     messages: messagesRepo(db),

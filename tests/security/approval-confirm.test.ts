@@ -113,15 +113,15 @@ describe("every way the app answers an approval", () => {
     return found;
   }
 
-  test("there are exactly two: the chat and the project board", () => {
-    // A third way to answer an approval is a third way around the question.
-    // RF-17 moved the chat's container out of App.tsx into src/shell/ChatTab.tsx; the
-    // guard walks the whole tree, so the move changes only where the decision lives.
+  test("there is exactly one: the chat", () => {
+    // A second way to answer an approval would be a second way around the confirmation
+    // prompt. Legacy ProjectControls.tsx was removed when Project Mode was scrapped, so
+    // only shell/ChatTab.tsx sends approval decisions.
     expect(
       senders()
         .map((s) => s.file)
         .sort(),
-    ).toEqual(["projects/ProjectControls.tsx", "shell/ChatTab.tsx"]);
+    ).toEqual(["shell/ChatTab.tsx"]);
   });
 
   test("each of them asks the question", () => {

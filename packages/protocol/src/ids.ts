@@ -29,11 +29,8 @@ export const ID_PREFIXES = {
   pushSubscription: "psh",
   attachment: "att",
   project: "prj",
-  projectProposal: "ppr",
-  card: "crd",
-  cardNote: "cnt",
-  needsYouBatch: "nyb",
-  lesson: "lsn",
+  task: "tsk",
+  taskComment: "tcm",
   // CN-04a: one connected email account or calendar feed.
   connector: "con",
   // OB-78c: a recipe Boss built and saved, as distinct from a built-in file's id.
@@ -104,16 +101,10 @@ export const AttachmentId = idSchema("attachment");
 export type AttachmentId = z.infer<typeof AttachmentId>;
 export const ProjectId = idSchema("project");
 export type ProjectId = z.infer<typeof ProjectId>;
-export const ProjectProposalId = idSchema("projectProposal");
-export type ProjectProposalId = z.infer<typeof ProjectProposalId>;
-export const CardId = idSchema("card");
-export type CardId = z.infer<typeof CardId>;
-export const CardNoteId = idSchema("cardNote");
-export type CardNoteId = z.infer<typeof CardNoteId>;
-export const NeedsYouBatchId = idSchema("needsYouBatch");
-export type NeedsYouBatchId = z.infer<typeof NeedsYouBatchId>;
-export const LessonId = idSchema("lesson");
-export type LessonId = z.infer<typeof LessonId>;
+export const TaskId = idSchema("task");
+export type TaskId = z.infer<typeof TaskId>;
+export const TaskCommentId = idSchema("taskComment");
+export type TaskCommentId = z.infer<typeof TaskCommentId>;
 export const ConnectorId = idSchema("connector");
 export type ConnectorId = z.infer<typeof ConnectorId>;
 export const RecipeId = idSchema("recipe");

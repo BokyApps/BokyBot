@@ -26,8 +26,6 @@ export interface TurnProvenance {
   readonly delegated: boolean;
   /** H-51: a run born from a handoff. */
   readonly fromHandoff: boolean;
-  /** H-67: a card run, whose own tools decide for themselves. */
-  readonly cardRun: boolean;
   /**
    * OB-99: a chat turn a person typed into this conversation (not a routine, delegation,
    * hand-off, order, mail, card or served run). Absent means false.

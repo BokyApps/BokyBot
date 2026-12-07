@@ -238,7 +238,7 @@ export function FeaturesPanel({
   );
 }
 
-/** Its children only while an area is on (Settings' Project Mode team, say). */
+/** Its children only while an area is on (Projects or Routines navigation, say). */
 export function WhenFeature({
   feature,
   children,

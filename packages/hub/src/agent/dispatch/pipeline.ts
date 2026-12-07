@@ -16,7 +16,6 @@
 import {
   type Bot,
   BROWSER_HELP_CALL_TIMEOUT_MS,
-  type CardId,
   DESKTOP_HELP_CALL_TIMEOUT_MS,
   DEVICE_ARG,
   type DeviceId,
@@ -30,7 +29,7 @@ import {
   type Run,
   type SafetyPreset,
   splitDeviceArg,
-  ToolCallId,
+  type ToolCallId,
   type ToolSpec,
   type TraceStep,
   type UserId,
@@ -96,6 +95,9 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   memory_update: ["text"],
   wiki_write: ["title", "summary", "content"],
   wiki_ingest: ["title", "content", "url"],
+  project_manage: ["name", "description"],
+  task_manage: ["title", "description"],
+  task_comment: ["body"],
 };
 
 /** A route refusal's wording is the Hub's own, but it is bounded and cleaned all the same. */
@@ -131,8 +133,6 @@ export interface ToolPipelineContext {
   sandboxCeiling: AgentLoopOptions["sandboxCeiling"] | undefined;
   /** The model actually in use: a fallback (F2) may have changed it mid-run. */
   modelInUse: () => string;
-  /** H-67: the card a card run works. */
-  cardId: CardId | undefined;
   /** DA-08: the preset inherited from the run that delegated down to this one. */
   ceiling: SafetyPreset | undefined;
   /** INV-16: a handoff's or delegation's devices, never the bot's wider own. */
@@ -208,7 +208,6 @@ export function createToolExecutionPipeline(
   const { userId, bot, run, state, signal, storage, logger, now } = ctx;
   const runId = run.id;
   const { provenance } = state;
-  const card = provenance.cardRun;
 
   function refusedRow(code: string, tool?: string): void {
     const at = now();
@@ -297,8 +296,6 @@ export function createToolExecutionPipeline(
           },
           ...(provenance.unattended ? { unattended: true } : {}),
           ...(provenance.emailRun ? { emailRun: true } : {}),
-          // H-67: the card a card run works: "needs you" asks against it (H-77).
-          ...(ctx.cardId !== undefined ? { cardId: ctx.cardId } : {}),
           // OB-92: what a device call of this run would be held to (DA-08, SB-11).
           ...(ctx.ceiling ? { ceiling: ctx.ceiling } : {}),
           model,
@@ -450,7 +447,7 @@ export function createToolExecutionPipeline(
       return refusal(code, why);
     };
 
-    if (!card && !storage.bots.getVisible(userId, bot.id)) {
+    if (!storage.bots.getVisible(userId, bot.id)) {
       return deny("not_found", "bot is not visible");
     }
     if (!spec)
@@ -460,7 +457,6 @@ export function createToolExecutionPipeline(
     // offered only while it is still full access (and the run is not a routine's child),
     // re-read here per call the way the approvals service re-reads the preset.
     if (
-      !card &&
       ctx.deviceToolNames.includes(spec.name) &&
       !bot.tools.includes(spec.name)
     ) {
@@ -563,9 +559,7 @@ export function createToolExecutionPipeline(
         summary = undefined;
       }
     }
-    // H-67: a card run's call keeps the id it was given on arrival, across a restart.
-    const kept = card ? ToolCallId.safeParse(call.callId) : undefined;
-    const callId = kept?.success ? kept.data : newId("toolCall");
+    const callId = newId("toolCall");
     /**
      * RD-01/RD-05: `ask_person` is the one browser and desktop action that asks no
      * approval of its own. The person is already being asked on the hand-over card, and
@@ -600,14 +594,13 @@ export function createToolExecutionPipeline(
           : undefined;
     // OB-68: a bot-profile change is exempt from taint only when the owner asked for it
     // directly, in their own primary bot's chat run, and every read before it was the
-    // owner's own configuration. A routine, a card run, a delegated child, a subagent, a
+    // owner's own configuration. A routine, a delegated child, a subagent, a
     // handoff or an ordered run never gets this, and the tool decides whether the
     // arguments really change one of the owner's own bots (never a model's claim).
     let botConfigChange: "trusted" | "review" | undefined;
     const configTool = ctx.runTools.get(spec.name);
     if (
       configTool?.config?.change &&
-      !card &&
       !provenance.unattended &&
       !provenance.delegated &&
       !provenance.fromHandoff &&
@@ -625,19 +618,14 @@ export function createToolExecutionPipeline(
         botConfigChange = undefined;
       }
     }
-    // OB-97: a bot keeps its user's wiki without asking (decisions.md, 2026-11-27). Only a
-    // Hub tool can say so; a node tool of the same name never reaches `runTools`.
-    const ownWiki =
-      !spec.targetable && ctx.runTools.get(spec.name)?.ownWiki === true;
+    // OB-97: a bot keeps its user's wiki and agent project todo lists without asking.
+    // Only a Hub tool can say so; a node tool of the same name never reaches `runTools`.
+    const ownHubStore =
+      !spec.targetable &&
+      (ctx.runTools.get(spec.name)?.ownWiki === true ||
+        ctx.runTools.get(spec.name)?.ownProjects === true);
     let decision: Authorization;
-    if (ownWiki) {
-      decision = { decision: "allow" };
-    } else if (card) {
-      // H-67: a card run's own tools decide for themselves. The card's rule is about the
-      // *dispatched* call (the pinned sandbox call), which only the wrapper sees; the
-      // loop's general policy would ask about the model's own arguments, a second time
-      // and about the wrong thing (decisions.md, 2026-10-13: "checked on the dispatched
-      // call"). The wrapper's own audit row carries the real decision.
+    if (ownHubStore) {
       decision = { decision: "allow" };
     } else {
       try {
@@ -727,15 +715,8 @@ export function createToolExecutionPipeline(
       runId,
       tool: spec.name,
       argsHash,
-      // INV-20: who let it through, when the policy asked. A card run's own tool decides
-      // for itself and writes the row with the real decision (the card's rule is about
-      // the dispatched call), so this row is about the model's call and carries the card
-      // instead.
-      ...(ctx.cardId !== undefined
-        ? { detail: { cardId: ctx.cardId } }
-        : {
-            decision: allowedAs === "allowed" ? "allow" : allowedAs,
-          }),
+      // INV-20: who let it through, when the policy asked.
+      decision: allowedAs === "allowed" ? "allow" : allowedAs,
       // The device the policy allowed: a route refusal before dispatch (offline, no
       // access) is then audited with it, fallback included (INV-20); a dispatched call's
       // row takes the router's device in `beforeDispatch`.
@@ -914,9 +895,7 @@ export function createToolExecutionPipeline(
             signal,
             callId,
             beforeDispatch: (info) => {
-              const liveBot = card
-                ? bot
-                : storage.bots.getVisible(userId, bot.id);
+              const liveBot = storage.bots.getVisible(userId, bot.id);
               if (!liveBot) throw ctx.notFound();
               deviceOwner = info.ownerId;
               // SB-03 (INV-26): the effective mode, resolved right beside the router's own

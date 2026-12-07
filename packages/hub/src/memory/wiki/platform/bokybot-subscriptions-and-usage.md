@@ -24,7 +24,7 @@ bots do not use your subscriptions.
 
 **Antigravity** (Google Gemini on your personal Antigravity subscription) is restricted to
 the owner's single account and unshared bots running through the unmodified official `agy`
-client (chats, routines, delegations, and Project Mode) — never served over the
+client (chats, routines, delegations, and project work) — never served over the
 OpenAI-compatible model proxy, never as the Approval brain or a backup brain, and it never
 joins the account pool. See [[bokybot-bots-and-brains]].
 

@@ -30,7 +30,6 @@ interface ApprovalRow {
   conversation_id: string;
   call_id: string;
   device_id: string | null;
-  card_id: string | null;
   tool: string;
   risk: string;
   summary: string;
@@ -83,7 +82,6 @@ export function approvalsRepo(db: Database) {
         conversationId: r.conversation_id,
         callId: r.call_id,
         deviceId: r.device_id,
-        cardId: r.card_id,
         tool: r.tool,
         risk: r.risk,
         summary: r.summary,
@@ -109,7 +107,7 @@ export function approvalsRepo(db: Database) {
   const get = (userId: UserId, id: ApprovalId): Approval | null => {
     const row = db
       .query<ApprovalRow, [string, string]>(
-        `SELECT id, user_id, run_id, conversation_id, call_id, device_id, card_id, tool, risk, summary, args,
+        `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args,
                 args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified,
                 taint_sources, created_at, expires_at, decider_id
          FROM approvals WHERE id = ? AND user_id = ?`,
@@ -126,7 +124,7 @@ export function approvalsRepo(db: Database) {
            (id, user_id, run_id, conversation_id, call_id, device_id, card_id, tool, risk, summary, args,
             args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources,
             created_at, expires_at, decider_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         a.id,
         a.userId,
@@ -134,7 +132,6 @@ export function approvalsRepo(db: Database) {
         a.conversationId,
         a.callId,
         a.deviceId ?? null,
-        a.cardId ?? null,
         a.tool,
         a.risk,
         a.summary,
@@ -193,7 +190,7 @@ export function approvalsRepo(db: Database) {
             number,
           ]
         >(
-          `SELECT id, user_id, run_id, conversation_id, call_id, device_id, card_id, tool, risk, summary, args,
+          `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args,
                   args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified,
                   taint_sources, created_at, expires_at, decider_id
            FROM approvals
@@ -243,21 +240,17 @@ export function approvalsRepo(db: Database) {
 
     /**
      * At startup: every approval still pending belongs to a run that died with the last
-     * process, so none can be acted on. Cancels them and returns them, for events. A card
-     * run's approval is the exception (H-77): it survives the restart for the run to resume,
-     * and only expires here once its own window has passed.
+     * process, so none can be acted on. Cancels them and returns them, for events.
      */
     cancelAllPending(at: number): Approval[] {
       const ids = db
-        .query<{ id: string; user_id: string }, [number]>(
-          "SELECT id, user_id FROM approvals WHERE status = 'pending' AND (card_id IS NULL OR expires_at <= ?)",
+        .query<{ id: string; user_id: string }, []>(
+          "SELECT id, user_id FROM approvals WHERE status = 'pending'",
         )
-        .all(at);
+        .all();
       db.query(
-        `UPDATE approvals
-         SET status = CASE WHEN card_id IS NULL THEN 'cancelled' ELSE 'expired' END, decided_at = ?
-         WHERE status = 'pending' AND (card_id IS NULL OR expires_at <= ?)`,
-      ).run(at, at);
+        "UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE status = 'pending'",
+      ).run(at);
       return ids
         .map((r) => get(r.user_id as UserId, r.id as ApprovalId))
         .filter((a): a is Approval => a !== null);

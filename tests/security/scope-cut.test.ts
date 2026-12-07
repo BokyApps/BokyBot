@@ -17,9 +17,9 @@ import {
   BOOTSTRAP_USER_ID,
   createLogger,
   ensureDefaultBot,
-  PROJECT_PROPOSE_TOOL,
   startHub,
 } from "@bokybot/hub";
+
 import { testConfig } from "@bokybot/hub/testing";
 import {
   type BotId,
@@ -39,6 +39,15 @@ import {
 } from "@bokybot/protocol";
 import { fixtures, mockLlm } from "@bokybot/protocol/testing";
 import { RawPeer } from "./harness/index.ts";
+
+const PROJECT_TOOL_NAMES = [
+  "project_list",
+  "project_manage",
+  "task_list",
+  "task_get",
+  "task_manage",
+  "task_comment",
+] as const;
 
 // The Hub's own node is a real process.
 setDefaultTimeout(30_000);
@@ -151,10 +160,11 @@ test("each area off refuses its methods with one 'turned off for now' error nami
   const h = await hub();
   for (const feature of ["routines", "projects", "devices"] as const)
     await h.set(feature, false);
+  const sampleProjectId = newId("project");
   const cases: [HubFeature, Method, () => unknown][] = [
     ["routines", "routine.list", () => ({})],
     ["projects", "project.list", () => ({})],
-    ["projects", "devTeam.get", () => ({})],
+    ["projects", "task.list", () => ({ projectId: sampleProjectId })],
     ["devices", "device.revoke", () => ({ deviceId: newId("device") })],
     [
       "sharing",
@@ -174,7 +184,11 @@ test("each area off refuses its methods with one 'turned off for now' error nami
   expect(await h.call(h.owner, "project.list", {})).toMatchObject({
     projects: [],
   });
-  expect(await h.call(h.owner, "devTeam.get", {})).toEqual({ team: null });
+  expect(
+    await h.refusal(
+      h.call(h.owner, "task.list", { projectId: sampleProjectId }),
+    ),
+  ).toMatchObject({ code: ErrorCode.NotFound });
   expect(
     await h.call(h.owner, "device.revoke", { deviceId: newId("device") }),
   ).toEqual({ revoked: false });
@@ -276,7 +290,7 @@ test("routines off: a due routine never fires and its row is kept; turned on, it
   expect(stored()).not.toEqual(before);
 });
 
-test("routines and projects off: the routines and project_propose tools are not offered, and /project starts no card", async () => {
+test("routines and projects off: the routines and project tools are not offered; on, all are offered", async () => {
   const h = await hub([
     mockLlm.reply({ text: "one" }),
     mockLlm.reply({ text: "two" }),
@@ -286,46 +300,36 @@ test("routines and projects off: the routines and project_propose tools are not 
   const [bot] = h.assembled.storage.bots.list(h.owner);
   if (!bot) throw new Error("no bot");
   h.assembled.storage.bots.update(h.owner, bot.id, {
-    tools: [...bot.tools, "routines", PROJECT_PROPOSE_TOOL],
+    tools: [...bot.tools, "routines", ...PROJECT_TOOL_NAMES],
   });
   const offered = (i: number) =>
     (h.llm.requests[i]?.tools ?? []).map((t) => t.name);
   await (await h.assembled.agent.send(h.owner, { botId: bot.id, text: "hi" }))
     .done;
   expect(offered(0)).not.toContain("routines");
-  expect(offered(0)).not.toContain(PROJECT_PROPOSE_TOOL);
-  // `/project` reaches the bot as plain text instead of raising a Start project card.
-  await (
-    await h.assembled.agent.send(h.owner, {
-      botId: bot.id,
-      text: "/project a family calendar",
-    })
-  ).done;
-  expect(h.llm.requests).toHaveLength(2);
+  for (const name of PROJECT_TOOL_NAMES) {
+    expect(offered(0)).not.toContain(name);
+  }
 
   await h.set("routines", true);
   await h.set("projects", true);
   await (await h.assembled.agent.send(h.owner, { botId: bot.id, text: "hi" }))
     .done;
-  expect(offered(2)).toContain("routines");
-  expect(offered(2)).toContain(PROJECT_PROPOSE_TOOL);
-  // On, `/project` is the Hub's own answer: the model is not asked.
-  await h.assembled.agent.send(h.owner, {
-    botId: bot.id,
-    text: "/project a family calendar",
-  });
-  expect(h.llm.requests).toHaveLength(3);
+  expect(offered(1)).toContain("routines");
+  for (const name of PROJECT_TOOL_NAMES) {
+    expect(offered(1)).toContain(name);
+  }
 });
 
 test("projects off: a project's rows stay, its methods are refused, and it is listed again once projects are on", async () => {
   const h = await hub();
+  h.assembled.storage.hubSettings.set("projects", true);
+  const project = h.assembled.projects.createProject(
+    h.owner,
+    { kind: "user" },
+    { name: "A family calendar" },
+  );
   h.assembled.storage.hubSettings.set("projects", false);
-  const project = h.assembled.projects.create(h.owner, {
-    goal: "A family calendar",
-    team: fixtures.devTeam,
-    limits: { concurrency: 1, maxTurns: 100, maxAttempts: 3 },
-    workspace: {},
-  });
   const rows = () =>
     h.assembled.storage.db.query("SELECT * FROM projects").all();
   const before = rows();
@@ -334,7 +338,10 @@ test("projects off: a project's rows stay, its methods are refused, and it is li
   ).toMatchObject({ code: ErrorCode.Forbidden, message: OFF.projects });
   expect(
     await h.refusal(
-      h.call(h.owner, "project.pause", { projectId: project.id }),
+      h.call(h.owner, "project.update", {
+        projectId: project.id,
+        status: "archived",
+      }),
     ),
   ).toMatchObject({ message: OFF.projects });
   expect(rows()).toEqual(before);

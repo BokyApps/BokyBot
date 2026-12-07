@@ -75,7 +75,7 @@ function clientWith(
       sent.push(params);
       return respond(params);
     },
-    devTeamGet: () => Promise.resolve({ team: null }),
+    projectList: () => Promise.resolve({ projects: [] }),
   } as unknown as HubClient;
 }
 

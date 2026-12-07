@@ -153,9 +153,6 @@ if (
       }),
   );
 }
-// H-89: the janitor's clock (a daily clean, an hourly disk check) runs only in a Hub
-// that is serving; tests drive `tick` themselves.
-assembled.janitor.start();
 // Hourly background software update check (prompt/apply handled out-of-band on host).
 assembled.hubUpdates.start();
 // W-01: no claim code. Say where to set the Hub up, and that whoever gets there first owns it.

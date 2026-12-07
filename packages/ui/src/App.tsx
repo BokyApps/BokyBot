@@ -273,15 +273,8 @@ export function App({
       // the routine the Hub saved.
       <RoutinesPanel client={client} initialRoutines={initialRoutines} />
     ) : client && screen === "projects" ? (
-      // U-39: the panel is a view over the client store; owner gating is read from the
-      // connection inside the tab. The session's sign-in actions go with it: a
-      // destructive approval on the board asks the person to confirm it's them
-      // (SEC-30, T3.09).
-      <ProjectsTab
-        auth={auth}
-        selectedId={openProjectId}
-        onSelect={setOpenProjectId}
-      />
+      // Projects (agent-friendly todo lists): owner-only view over the client store.
+      <ProjectsTab selectedId={openProjectId} onSelect={setOpenProjectId} />
     ) : client && screen === "wiki" ? (
       // OB-55: Sarel's vault. The screen asks the Hub for its pages itself (wiki.list has
       // no event), so the tab only decides when it is on.
@@ -320,10 +313,6 @@ export function App({
       onOpenRoutines={() => show("routines")}
       onOpenProjects={() => show("projects")}
       onOpenWiki={() => show("wiki")}
-      onOpenProject={(projectId) => {
-        setOpenProjectId(projectId);
-        show("projects");
-      }}
     />
   ) : (
     hubNoticeFor(reason, tab)

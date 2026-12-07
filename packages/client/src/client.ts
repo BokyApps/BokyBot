@@ -25,7 +25,6 @@ import type {
   BotId,
   BrowserHelp,
   BrowserHelpId,
-  Card,
   ConnectorId,
   ConversationId,
   DesktopBoxId,
@@ -1477,180 +1476,115 @@ export class HubClient {
     return this.#request("vault.purge", { confirm });
   }
 
-  // Project Mode's controls (P-11, U-41). The owner's alone; the Hub refuses anyone else.
+  // Projects (agent-friendly todo lists). The owner's alone; the Hub refuses anyone else.
 
-  /**
-   * Starts a project from the Start project card (H-68/U-36): the goal the bot understood,
-   * and the device its sandbox runs on when the owner picked one. The only call that
-   * spends anything (P-11).
-   */
-  projectCreate(
+  /** Lists the owner's projects (`status` optional), newest updated first. */
+  async projectList(
+    input: ParamsIn<typeof ClientToHub, "project.list"> = {},
+  ): Promise<ResultOf<typeof ClientToHub, "project.list">> {
+    const r = await this.#request("project.list", input);
+    this.store.putProjects(r.projects);
+    return r;
+  }
+
+  /** Fetches one project and all of its tasks, hydrating the store. */
+  async projectGet(
+    projectId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "project.get">> {
+    const r = await this.#request("project.get", { projectId });
+    this.store.putProjects([r.project]);
+    this.store.putTasks(r.tasks);
+    return r;
+  }
+
+  /** Creates a new project. */
+  async projectCreate(
     input: ParamsIn<typeof ClientToHub, "project.create">,
   ): Promise<ResultOf<typeof ClientToHub, "project.create">> {
-    return this.#request("project.create", input);
-  }
-
-  /** Lets the plan's cards run (H-74). Conflict unless it is `awaiting_approval`. */
-  projectApprovePlan(
-    input: ParamsIn<typeof ClientToHub, "project.approvePlan">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.approvePlan">> {
-    return this.#request("project.approvePlan", input);
-  }
-
-  projectPause(
-    input: ParamsIn<typeof ClientToHub, "project.pause">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.pause">> {
-    return this.#request("project.pause", input);
-  }
-
-  projectResume(
-    input: ParamsIn<typeof ClientToHub, "project.resume">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.resume">> {
-    return this.#request("project.resume", input);
-  }
-
-  /** Cancels every run in the project at once (H-76). */
-  projectStop(
-    input: ParamsIn<typeof ClientToHub, "project.stop">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.stop">> {
-    return this.#request("project.stop", input);
-  }
-
-  /** Writes a git bundle of `main` and answers its path in the project's folder (H-72). */
-  projectExport(
-    input: ParamsIn<typeof ClientToHub, "project.export">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.export">> {
-    return this.#request("project.export", input);
-  }
-
-  projectAddCard(
-    input: ParamsIn<typeof ClientToHub, "project.addCard">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.addCard">> {
-    return this.#request("project.addCard", input);
-  }
-
-  /** Replaces the limits; leaving out `tokenCap` removes the cap. */
-  projectSetLimits(
-    input: ParamsIn<typeof ClientToHub, "project.setLimits">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.setLimits">> {
-    return this.#request("project.setLimits", input);
-  }
-
-  cardSetTier(
-    input: ParamsIn<typeof ClientToHub, "card.setTier">,
-  ): Promise<ResultOf<typeof ClientToHub, "card.setTier">> {
-    return this.#request("card.setTier", input);
-  }
-
-  /** A short, non-secret decision: a key goes through `secretSubmit`, a call through `approvalRespond`. */
-  cardAnswer(
-    input: ParamsIn<typeof ClientToHub, "card.answer">,
-  ): Promise<ResultOf<typeof ClientToHub, "card.answer">> {
-    return this.#request("card.answer", input);
-  }
-
-  // Bot-collaborative Kanban (Bot Board mode): the owner's alone, like the rest of Project Mode.
-
-  /** Sets a project's Bot Team: Planning Bot, Project Lead Bot, Worker Bots, auto-match. */
-  projectSetBotTeam(
-    projectId: string,
-    botTeam: ParamsIn<typeof ClientToHub, "project.setBotTeam">["botTeam"],
-  ): Promise<ResultOf<typeof ClientToHub, "project.setBotTeam">> {
-    return this.#request("project.setBotTeam", { projectId, botTeam });
-  }
-
-  /** Runs the Planning Bot again: new or revised cards arrive held until the owner approves. */
-  projectReplan(
-    projectId: string,
-    instruction?: string,
-  ): Promise<ResultOf<typeof ClientToHub, "project.replan">> {
-    return this.#request(
-      "project.replan",
-      instruction === undefined ? { projectId } : { projectId, instruction },
-    );
-  }
-
-  /** One owner-initiated Project Lead Bot turn; its progress streams as run and trace events. */
-  projectLeadAct(
-    projectId: string,
-    instruction: string,
-  ): Promise<ResultOf<typeof ClientToHub, "project.leadAct">> {
-    return this.#request("project.leadAct", { projectId, instruction });
-  }
-
-  /** A Bot Board's deliverables as one structured export. */
-  projectExportBoard(
-    projectId: string,
-  ): Promise<ResultOf<typeof ClientToHub, "project.exportBoard">> {
-    return this.#request("project.exportBoard", { projectId });
-  }
-
-  /** One card in full, with the `output` and `diff` that `project.get` leaves out. */
-  async cardGet(
-    cardId: string,
-  ): Promise<ResultOf<typeof ClientToHub, "card.get">> {
-    const r = await this.#request("card.get", { cardId });
-    this.store.putCards([r.card]);
+    const r = await this.#request("project.create", input);
+    this.store.putProjects([r.project]);
     return r;
   }
 
-  /** A project's (or one card's) persisted notes, newest first. */
-  async cardNotes(
-    params: ParamsIn<typeof ClientToHub, "card.notes">,
-  ): Promise<ResultOf<typeof ClientToHub, "card.notes">> {
-    const r = await this.#request("card.notes", params);
-    this.store.putCardNotes(r.notes);
+  /** Updates a project's name, description, or status. */
+  async projectUpdate(
+    input: ParamsIn<typeof ClientToHub, "project.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "project.update">> {
+    const r = await this.#request("project.update", input);
+    this.store.putProjects([r.project]);
     return r;
   }
 
-  /** Assigns or pins a Worker Bot; `botId: null` clears the pin and re-runs auto-matching. */
-  cardAssignBot(
-    params: ParamsIn<typeof ClientToHub, "card.assignBot">,
-  ): Promise<ResultOf<typeof ClientToHub, "card.assignBot">> {
-    return this.#putCard(this.#request("card.assignBot", params));
-  }
-
-  /** Parks (`blocked`) or unparks (`ready`) a card. Never skips work, review or merge. */
-  cardMove(
-    cardId: string,
-    column: "blocked" | "ready",
-  ): Promise<ResultOf<typeof ClientToHub, "card.move">> {
-    return this.#putCard(this.#request("card.move", { cardId, column }));
-  }
-
-  /** Accepts a `for_review` card's deliverable (board) or reviewed commit (git). */
-  cardAccept(
-    cardId: string,
-    notes?: string,
-  ): Promise<ResultOf<typeof ClientToHub, "card.accept">> {
-    return this.#putCard(
-      this.#request(
-        "card.accept",
-        notes === undefined ? { cardId } : { cardId, notes },
-      ),
-    );
-  }
-
-  /** Edits a card that has not started; the Hub checks the whole dependency graph. */
-  cardUpdate(
-    params: ParamsIn<typeof ClientToHub, "card.update">,
-  ): Promise<ResultOf<typeof ClientToHub, "card.update">> {
-    return this.#putCard(this.#request("card.update", params));
-  }
-
-  /** Deletes a never-started card with no dependents; `card.deleted` drops it from stores. */
-  async cardDelete(
-    cardId: string,
-  ): Promise<ResultOf<typeof ClientToHub, "card.delete">> {
-    const r = await this.#request("card.delete", { cardId });
-    this.store.removeCards([r.cardId]);
+  /** Deletes a project and drops it (plus its tasks and comments) from the store. */
+  async projectDelete(
+    projectId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "project.delete">> {
+    const r = await this.#request("project.delete", { projectId });
+    this.store.removeProjects([r.projectId]);
     return r;
   }
 
-  /** A mutation's answered card lands in the store before its `card.updated` event. */
-  async #putCard<R extends { card: Card }>(pending: Promise<R>): Promise<R> {
-    const r = await pending;
-    this.store.putCards([r.card]);
+  /** Lists tasks in a project (optional status/assigneeBotId/parentTaskId filters). */
+  async taskList(
+    input: ParamsIn<typeof ClientToHub, "task.list">,
+  ): Promise<ResultOf<typeof ClientToHub, "task.list">> {
+    const r = await this.#request("task.list", input);
+    this.store.putTasks(r.tasks);
+    return r;
+  }
+
+  /** Fetches one task with its comments, blockers, and subtasks. */
+  async taskGet(
+    taskId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "task.get">> {
+    const r = await this.#request("task.get", { taskId });
+    this.store.putTasks([r.task, ...r.blockers, ...r.subtasks]);
+    this.store.putTaskComments(r.comments);
+    return r;
+  }
+
+  /** Creates a task or subtask under a project. */
+  async taskCreate(
+    input: ParamsIn<typeof ClientToHub, "task.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "task.create">> {
+    const r = await this.#request("task.create", input);
+    this.store.putTasks([r.task]);
+    return r;
+  }
+
+  /** Updates a task's fields, assignee, parent, blockers, or position. */
+  async taskUpdate(
+    input: ParamsIn<typeof ClientToHub, "task.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "task.update">> {
+    const r = await this.#request("task.update", input);
+    this.store.putTasks([r.task]);
+    return r;
+  }
+
+  /** Deletes a task (and its subtask subtree and comments) from the Hub and store. */
+  async taskDelete(
+    taskId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "task.delete">> {
+    const r = await this.#request("task.delete", { taskId });
+    this.store.removeTasks([r.taskId]);
+    return r;
+  }
+
+  /** Adds an owner comment on a task. */
+  async taskCommentAdd(
+    input: ParamsIn<typeof ClientToHub, "task.comment.add">,
+  ): Promise<ResultOf<typeof ClientToHub, "task.comment.add">> {
+    const r = await this.#request("task.comment.add", input);
+    this.store.putTaskComments([r.comment]);
+    return r;
+  }
+
+  /** Deletes a comment from a task and drops it from the store. */
+  async taskCommentDelete(
+    commentId: string,
+  ): Promise<ResultOf<typeof ClientToHub, "task.comment.delete">> {
+    const r = await this.#request("task.comment.delete", { commentId });
+    this.store.removeTaskComments([r.commentId]);
     return r;
   }
 
@@ -2039,37 +1973,6 @@ export class HubClient {
   }
 
   /**
-   * Overrides one project's dev team (P-12, U-42's `ProjectTeamPanel`); the owner's own team
-   * and every other project keep theirs. Checked like `devTeamSet`.
-   */
-  projectSetTeam(
-    params: ParamsIn<typeof ClientToHub, "project.setTeam">,
-  ): Promise<ResultOf<typeof ClientToHub, "project.setTeam">> {
-    return this.#request("project.setTeam", params);
-  }
-
-  /** H-90: the owner's incident lessons, newest first; `projectId` narrows the list. */
-  lessonList(
-    params: ParamsIn<typeof ClientToHub, "lesson.list"> = {},
-  ): Promise<ResultOf<typeof ClientToHub, "lesson.list">> {
-    return this.#request("lesson.list", params);
-  }
-
-  /** H-90: records an incident lesson; it may be open without a guard. */
-  lessonAdd(
-    params: ParamsIn<typeof ClientToHub, "lesson.add">,
-  ): Promise<ResultOf<typeof ClientToHub, "lesson.add">> {
-    return this.#request("lesson.add", params);
-  }
-
-  /** H-90: closes a lesson; the Hub refuses one with no linked rule or card. */
-  lessonClose(
-    params: ParamsIn<typeof ClientToHub, "lesson.close">,
-  ): Promise<ResultOf<typeof ClientToHub, "lesson.close">> {
-    return this.#request("lesson.close", params);
-  }
-
-  /**
    * H-85: the Hub's liveness and the downtime gap before this boot. U-43's status strip
    * shows the gap; a failed call leaves the strip without a downtime line rather than a
    * guess.
@@ -2102,21 +2005,6 @@ export class HubClient {
     params: ParamsIn<typeof ClientToHub, "hub.update.dismiss"> = {},
   ): Promise<ResultOf<typeof ClientToHub, "hub.update.dismiss">> {
     return this.#request("hub.update.dismiss", params);
-  }
-
-  /** The owner's Project Mode dev team (P-11, H-69), `null` until one is saved. */
-  devTeamGet(): Promise<ResultOf<typeof ClientToHub, "devTeam.get">> {
-    return this.#request("devTeam.get", {});
-  }
-
-  /**
-   * Saves the owner's Project Mode dev team (P-11, H-69): every model must be one the owner
-   * can use, and the worker tiers must use at least two distinct models.
-   */
-  devTeamSet(
-    params: ParamsIn<typeof ClientToHub, "devTeam.set">,
-  ): Promise<ResultOf<typeof ClientToHub, "devTeam.set">> {
-    return this.#request("devTeam.set", params);
   }
 
   ping(): Promise<ResultOf<typeof ClientToHub, "ping">> {

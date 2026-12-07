@@ -4,7 +4,6 @@ import {
   ErrorInfo,
   hasControlChars,
   LIMITS,
-  modelTextLine,
   Name,
   Platform,
   PolicyMode,
@@ -20,7 +19,6 @@ import {
   ApprovalId,
   AttachmentId,
   BotId,
-  CardId,
   ConversationId,
   DeviceId,
   MemoryWriteId,
@@ -585,13 +583,6 @@ export function sandboxProtectedFolders(ctx: ProtectedContext = {}): string[] {
   ];
 }
 
-export const BOT_DESCRIPTION_MAX = 500;
-export const BOT_SPECIALTIES_MAX = 16;
-export const BotSpecialtyTag = z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/);
-export type BotSpecialtyTag = z.infer<typeof BotSpecialtyTag>;
-export const BotProjectRole = z.enum(["lead", "planner", "worker", "reviewer"]);
-export type BotProjectRole = z.infer<typeof BotProjectRole>;
-
 export const Bot = z.object({
   id: BotId,
   /** Creator. Personal bots are only visible to them. */
@@ -599,12 +590,6 @@ export const Bot = z.object({
   name: Name,
   /** A preset avatar key, as `BotFields.avatar` accepted it, including the pixel builder's `preset:px1-<base36>`. V1 has no uploads; never a URL. */
   avatar: z.string().max(LIMITS.name),
-  /** Short owner-readable summary of what this bot is best at (shown in Kanban & roster). */
-  description: modelTextLine(BOT_DESCRIPTION_MAX).optional(),
-  /** Owner-managed lowercase specialty tags used to match bots to project Kanban cards. */
-  specialties: z.array(BotSpecialtyTag).max(BOT_SPECIALTIES_MAX).optional(),
-  /** Owner-managed default role hint in collaborative projects (`lead | planner | worker | reviewer`). */
-  projectRole: BotProjectRole.optional(),
   instructions: z.string().max(LIMITS.instructions),
   /** OB-41: the bot's voice and tone, appended after its instructions. */
   personality: z.string().max(LIMITS.personality).optional(),
@@ -1063,11 +1048,6 @@ export const Approval = z.object({
   conversationId: ConversationId,
   callId: ToolCallId,
   deviceId: DeviceId.optional(),
-  /**
-   * Set when a card run asked (H-77): the approval waits 24 hours rather than chat's five
-   * minutes, is kept across a Hub restart, and is single use for the run that resumes.
-   */
-  cardId: CardId.optional(),
   tool: ToolName,
   risk: Risk,
   /** Hub-written, human-readable summary of the action, e.g. "Run `rm -rf build/` on VM". */

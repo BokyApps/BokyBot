@@ -187,7 +187,6 @@ describe("harness/runner: buildHarnessCallBridge", () => {
         fromRoutine: false,
         delegated: false,
         fromHandoff: false,
-        cardRun: false,
       },
     });
     const dispatched: string[] = [];
@@ -394,7 +393,6 @@ describe("harness/runner: executeRuntime", () => {
         fromRoutine: false,
         delegated: false,
         fromHandoff: false,
-        cardRun: false,
       },
     });
 

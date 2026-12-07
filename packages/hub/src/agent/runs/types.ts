@@ -13,7 +13,6 @@ import type {
   Bot,
   BotId,
   BrowserHelpCall,
-  CardId,
   ClientToHub,
   ConversationId,
   DesktopHelpCall,
@@ -65,13 +64,6 @@ export const DEFAULT_REASONING_FLUSH_MS = 250;
 export const DEFAULT_HISTORY_MESSAGES = 50;
 export const DEFAULT_MAX_ACTIVE_PER_USER = 4;
 
-/**
- * OB-90: Hub-internal, non-serializable marker attached solely by `projects/card-tools.ts`
- * to Hub-generated card wrappers (`card_read`, `card_write`, `card_git`). Never set on
- * `card_exec` or any external/model-authored call.
- */
-export const HUB_CARD_WRAPPER: unique symbol = Symbol("bokybot.hubCardWrapper");
-
 /** What `authorize` sees: one call, fully resolved, before anything is sent. */
 export interface CallToAuthorize {
   userId: UserId;
@@ -87,16 +79,10 @@ export interface CallToAuthorize {
    * the stricter verdict so promotion can never weaken an owner's device policy.
    */
   declaredRisk?: Risk;
-  /** OB-90: Hub-internal card wrapper identity (never set for `card_exec`). */
-  [HUB_CARD_WRAPPER]?: "card_read" | "card_write" | "card_git";
   /**
    * The risk of the call the node is actually told to make, when the tool is a Hub tool
-   * that dispatches another one (H-67's card tools: a `card_read` is a `sandbox` exec).
-   *
-   * The card run's rule reads it (projects/card-run.ts): a policy that denied that risk
-   * denies the call, whatever the tool's own risk says (INV-12) — the owner denied a
-   * command on that device, and a command is what runs. No other path reads it, so the
-   * field is absent for every other tool and nothing else changes.
+   * that dispatches another one. A policy that denied that risk denies the call,
+   * whatever the tool's own risk says (INV-12).
    */
   dispatchedRisk?: Risk;
   /** DF-34: a native runtime call, with a Hub-validated read scope. */
@@ -111,11 +97,6 @@ export interface CallToAuthorize {
   tainted: boolean;
   /** Made by a subagent (H-40), not the run's own conversation. */
   delegated?: boolean;
-  /**
-   * The card a card run is working (H-77, H-67): its approval waits 24 hours rather than
-   * chat's five minutes, is stored, and survives a Hub restart for the run to resume.
-   */
-  cardId?: CardId;
   /**
    * The tool-safety preset of the run that delegated down to this one (DA-08): a ceiling on
    * top of this bot's own preset, so a `cautious` parent bounds what a child with no preset
@@ -471,11 +452,6 @@ export interface AgentLoop {
     delivery?: "run" | "steer";
     done: Promise<Run>;
   }>;
-  /**
-   * H-67: starts a card run. The Hub's own call, never the wire's: the projects service
-   * decides the card, the model, the tools and the policy.
-   */
-  runCard(userId: UserId, spec: CardRunSpec): CardRunStarted;
   /** Cancels a running run of this user. False if there is none (finished, unknown, or not theirs). */
   cancel(userId: UserId, runId: RunId): boolean;
   /** Cancels every run of a user, e.g. one just disabled (H-11). Returns how many. */
@@ -494,7 +470,7 @@ export interface AgentLoop {
   stopBot(botId: BotId): number;
   /** Runs still going, for shutdown and tests. */
   readonly active: number;
-  /** Cancels every run, parks every card run (H-67), and waits for them to end. */
+  /** Cancels every run and waits for them to end. */
   close(): Promise<void>;
 }
 
@@ -610,92 +586,6 @@ export type RunOrigin =
       email: EmailRunContext;
     };
 
-/**
- * H-67: a card run's conversation with its model, as it stood after a model turn or after
- * that turn's tool results. Saved after each, so a Hub restart resumes the run from it.
- */
-export interface CardRunCheckpoint {
-  /** Everything after the system prompt, exactly as the model was sent it. */
-  messages: LlmMessage[];
-  /** The model turns the run had taken. */
-  turns: number;
-}
-
-/**
- * H-67: one card run, as the projects service builds it (`projects/card-session.ts`). Not a
- * bot's run: the model is the card's tier's, the tools are the fixed card set and nothing
- * else (no bot tool, no MCP tool, no `web_*`, no browser, no memory, no `subagent` or
- * `delegate` — decisions.md, 2026-10-13), the run starts tainted (INV-10), and every call
- * is decided by the card's own rule, which the card's tools apply themselves: only they
- * see the *dispatched* call.
- */
-export interface CardRunSpec {
-  allowSubagent?: boolean;
-  /** Minted by the caller: the run's workspace folder is named after it (H-72). */
-  runId: RunId;
-  /** The card this run works: its calls and its approvals are bound to it (H-77). */
-  cardId: CardId;
-  /** The bot the run wears: the owner's Project Mode bot, archived and never listed. */
-  bot: Bot;
-  /**
-   * The actual worker or lead bot driving this card/lead run, when running in bot mode.
-   * When its brain is a managed harness (`harnessOf(workerBot)`), the loop executes the run
-   * through that runtime harness using strictly the Hub MCP tools in `tools`.
-   */
-  workerBot?: Bot;
-  /**
-   * The card's tier's model, resolved for the owner (P-12). Null when the tier has no
-   * model: the run fails with `no_model` rather than talking to the placeholder bot's.
-   */
-  model: ResolvedModel | null;
-  /** The fixed set, and nothing else. */
-  tools: readonly HubTool[];
-  /** The Hub's own system prompt for a card run. */
-  system: string;
-  /** The card's text: a model wrote it, so it reaches the model fenced (INV-15). */
-  task: string;
-  /** The conversation's title: the card's title. */
-  title: string;
-  /** How many model turns the run may take. */
-  maxTurns?: number;
-  /** The run's wall-clock limit; none when unset (OB-103), like a chat run's. */
-  maxRunMs?: number;
-  /** Called with the run's conversation after every model turn and its tool results. */
-  checkpoint?: (state: CardRunCheckpoint) => void;
-  /**
-   * A parked run's last checkpoint: the run keeps its run row, its conversation and its
-   * call ids, so an approval it raised is met rather than asked again (H-77).
-   */
-  resume?: CardRunCheckpoint;
-}
-
-/** A card run that has started. */
-export interface CardRunStarted {
-  runId: RunId;
-  conversationId: ConversationId;
-  /** Ends the run (the owner's stop, H-76): it finishes `cancelled`. */
-  cancel(): void;
-  /**
-   * Settles when the run ends; never rejects. `turns` counts the model turns it took in this
-   * process. A run a shutdown parked settles still `running`. `answer` is the run's final
-   * text (H-80): the card run's outcome is read out of it.
-   */
-  done: Promise<{
-    run: Run;
-    turns: number;
-    answer?: string;
-    /** H-79: the model calls the run made, and how many of them errored. */
-    modelCalls?: number;
-    modelErrors?: number;
-  }>;
-}
-
-/** A run that never finished: what a parked or crashed card run is left as (H-67). */
-export const UNFINISHED: readonly Run["status"][] = [
-  "running",
-  "awaiting_approval",
-];
-
 // ── Internal shared types across loop.ts, runs/*, harness/* ──
 
 export interface ActiveRun {
@@ -705,13 +595,6 @@ export interface ActiveRun {
   botId: BotId;
   controller: AbortController;
   done: Promise<Run>;
-  /**
-   * A card run (H-67). It is bounded by its project's own cap (H-76), not the chat cap, so
-   * it doesn't count against the per-user limit on chat runs.
-   */
-  card?: true;
-  /** H-67: ends a card run without finishing it, so a restart resumes it (`close`). */
-  park?: () => void;
 }
 
 /**
@@ -736,24 +619,6 @@ export interface WaitingMessage {
   originDeviceId?: DeviceId;
   /** OB-99: sent by a program (DA-05's served bot), so its follow-up is not person-typed. */
   automated?: true;
-}
-
-/** What `loop` needs of a card run beyond its spec. */
-export interface CardContext {
-  spec: CardRunSpec;
-  /** The card's text after H-64's hold: what the model reads. */
-  task: string;
-  /** Told how many model turns the run has taken, so the scheduler can count them. */
-  onTurn: (turns: number) => void;
-  /** True once a shutdown parked the run: it ends unfinished, for a restart to resume. */
-  parked: () => boolean;
-  /**
-   * H-80: the run's final text, once it has one. The outcome contract reads the outcome
-   * out of it (the run itself never parses anything).
-   */
-  onAnswer: (text: string) => void;
-  /** H-79: one finished model call, and whether it errored, for zero-result detection. */
-  onModelCall: (errored: boolean) => void;
 }
 
 export type Outcome =
@@ -827,7 +692,6 @@ export type RunLoopFn = (
   delegation?: Delegation,
   handoffDepth?: number,
   fromHandoff?: HandoffContext,
-  card?: CardContext,
 ) => Promise<Run>;
 
 /** Resolved numeric limits and operator configuration shared across run strategies. */
@@ -839,7 +703,7 @@ export interface LoopLimits {
   maxSubagentsPerRun: number;
   subagentTurnsPerRun: number;
   maxHandoffs: number;
-  /** OB-102/OB-103: undefined for no wall-clock limit (the default for chat and card runs). */
+  /** OB-102/OB-103: undefined for no wall-clock limit (the default for chat runs). */
   maxRunMs: number | undefined;
   flushMs: number;
   historyLimit: number;

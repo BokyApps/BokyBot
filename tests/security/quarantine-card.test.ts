@@ -167,8 +167,8 @@ function emptySnapshot() {
     quarantines: [],
     devices: [],
     projects: [],
-    cards: [],
-    cardNotes: [],
+    tasks: [],
+    taskComments: [],
     deleted: [],
   };
 }

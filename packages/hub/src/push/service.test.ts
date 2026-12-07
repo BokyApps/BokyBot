@@ -309,51 +309,6 @@ describe("preview subscriptions (AA-03)", () => {
     expect(JSON.stringify(payload)).not.toContain("hello.txt");
   });
 
-  test("a project note is its own kind with the note text and no bot", async () => {
-    const { call, owner, push, sends } = setup();
-    call(owner.user.id, "s1", {
-      endpoint: ENDPOINT,
-      keys: KEYS,
-      content: "preview",
-    });
-    const project = { ...fixtures.project, userId: owner.user.id };
-    push.notify(owner.user.id, [
-      {
-        seq: 1,
-        ts: T0,
-        type: "project.updated",
-        data: {
-          project,
-          note: {
-            kind: "progress",
-            createdAt: T0,
-            text: "2 cards moved to Review",
-            counts: {
-              blocked: 0,
-              ready: 1,
-              in_progress: 0,
-              for_review: 2,
-              complete: 0,
-            },
-            moved: 2,
-            merged: 0,
-            waitingOnYou: 0,
-            limits: 0,
-            stuck: [],
-          },
-        },
-      } as unknown as Event,
-    ]);
-    await push.close();
-    expect(payloadOf(sends[0])).toEqual({
-      v: 1,
-      kind: "note",
-      title: "BokyBot",
-      body: "2 cards moved to Review",
-      at: T0,
-    });
-  });
-
   test("a content-free subscription's request is unchanged: no payload", async () => {
     const { call, owner, push, sends, runEvent } = setup();
     call(owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });
@@ -1031,8 +986,8 @@ describe("the event-stream hook (H-31 wiring)", () => {
   });
 });
 
-test("project notes wake only the owner with urgency for immediate items, while ordinary board upserts stay quiet", async () => {
-  const { call, owner, other, push, sends } = setup();
+test("project and task upserts stay quiet without triggering push notifications", async () => {
+  const { call, owner, push, sends } = setup();
   call(owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });
   const project = { ...fixtures.project, userId: owner.user.id };
   const event: Event = {
@@ -1042,40 +997,6 @@ test("project notes wake only the owner with urgency for immediate items, while 
     data: { project },
   };
   push.notify(owner.user.id, [event]);
+  await push.close();
   expect(sends).toHaveLength(0);
-  for (const kind of ["progress", "digest", "urgent"] as const) {
-    const news: Event = {
-      ...event,
-      data: {
-        project,
-        note: {
-          kind,
-          createdAt: T0,
-          text: "Project update",
-          counts: {
-            blocked: 0,
-            ready: 1,
-            in_progress: 0,
-            for_review: 0,
-            complete: 0,
-          },
-          moved: 1,
-          merged: 0,
-          waitingOnYou: 0,
-          limits: 0,
-          stuck: [],
-        },
-      },
-    };
-    push.notify(other.user.id, [news]);
-    expect(sends).toHaveLength(
-      kind === "progress" ? 0 : kind === "digest" ? 1 : 2,
-    );
-    push.notify(owner.user.id, [news]);
-    await push.close();
-    expect(sends.at(-1)?.urgency).toBe(kind === "urgent" ? "high" : "normal");
-    expect(sends.at(-1)?.topic).toBe("project");
-    expect(JSON.stringify(sends)).not.toContain("Project update");
-  }
-  expect(sends).toHaveLength(3);
 });

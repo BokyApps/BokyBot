@@ -3,8 +3,8 @@
  *
  * Centralizes bot roster construction, device reachability checks, preset auto-tools
  * (RA-24), primary-bot config/authoring/recipe tools (OB-01, OB-52, OB-78c), always-offered
- * vault tools (SV-04..SV-07), MCP tools (H-45), dynamic Hub tools (CN-09), group handoff
- * peers (H-51), and card run fixed tool sets (H-67).
+ * vault tools (SV-04..SV-07), MCP tools (H-45), dynamic Hub tools (CN-09), and group
+ * handoff peers (H-51).
  */
 
 import {
@@ -40,14 +40,8 @@ import { reaches, reachSection } from "../reach.ts";
 import { autoDeviceTools } from "../safety.ts";
 import { HANDOFF_TOOL, handoffDef, type Specialist } from "../specialists.ts";
 import { SUBAGENT_TOOL, subagentDef } from "../subagent.ts";
-import { cardEnabledTools } from "./card.ts";
 import { ALWAYS_OFFERED_TOOLS } from "./shared.ts";
-import type {
-  AgentLoopOptions,
-  CardContext,
-  Delegation,
-  HandoffContext,
-} from "./types.ts";
+import type { AgentLoopOptions, Delegation, HandoffContext } from "./types.ts";
 
 export interface ToolCatalogue {
   hubTools: ReadonlyMap<string, HubTool>;
@@ -199,7 +193,6 @@ export function prepareRunTools(params: {
   fromHandoff: HandoffContext | undefined;
   handoffDepth: number;
   maxHandoffs: number;
-  card: CardContext | undefined;
   runtimeBrain: HarnessBrain | undefined;
 }): PreparedRunTools {
   const {
@@ -215,18 +208,14 @@ export function prepareRunTools(params: {
     fromHandoff,
     handoffDepth,
     maxHandoffs,
-    card,
     runtimeBrain,
   } = params;
   const { storage } = options;
   const { hubTools, catalogue, presetTools, actsOn } = tools;
 
   const directory = options.devices(userId);
-  // CN-09: a run's own dynamic Hub tools (Composio's linked apps). Built once for the
-  // run; a card's fixed set never sees them.
-  const dynamicHubTools = card
-    ? []
-    : (options.hubToolsFor?.(userId, bot) ?? []);
+  // CN-09: a run's own dynamic Hub tools (Composio's linked apps).
+  const dynamicHubTools = options.hubToolsFor?.(userId, bot) ?? [];
   const runHubTools = new Map(hubTools);
   for (const tool of dynamicHubTools) {
     runHubTools.set(tool.def.spec.name, tool);
@@ -255,7 +244,6 @@ export function prepareRunTools(params: {
     if (BOSS_RECIPE_TOOLS.has(name)) {
       return (
         !delegation &&
-        !card &&
         !unattended &&
         !fromRoutine &&
         bot.primary === true &&
@@ -282,43 +270,32 @@ export function prepareRunTools(params: {
     return true;
   };
 
-  // H-67: a card run is offered its fixed set and nothing else: no bot tool, no MCP
-  // tool, so `web_*`, browser, memory, routines, `subagent` and `delegate` are unknown
-  // to it (decisions.md, 2026-10-13). OB-52: the Hub's settings tools are never in a
-  // card's fixed set, and a spec that somehow named one still gets nothing.
-  const enabled = card
-    ? [
-        ...cardEnabledTools(card.spec.tools),
-        ...(card.spec.allowSubagent && !runtimeBrain
-          ? [subagentDef().spec]
-          : []),
-      ]
-    : [
-        ...new Set([
-          ...bot.tools,
-          // RA-24: a full-access bot is offered every device tool. A routine's tools
-          // are frozen at creation (SEC-33), and a preset must not widen them behind
-          // the owner's back, so such a run keeps exactly what it froze — and so does
-          // every run it starts (review).
-          ...(fromRoutine ? [] : presetTools(bot)),
-          ...(options.capabilityTools?.(userId, bot) ?? []).filter(
-            (name) => !unattended || bot.tools.includes(name),
-          ),
-        ]),
-      ]
-        .map((name) => catalogue.get(name))
-        .filter(
-          (s): s is ToolSpec =>
-            s !== undefined &&
-            permitted(s.name) &&
-            (runHubTools.get(s.name)?.offeredTo?.(userId, bot) ?? true),
-        );
+  const enabled = [
+    ...new Set([
+      ...bot.tools,
+      // RA-24: a full-access bot is offered every device tool. A routine's tools
+      // are frozen at creation (SEC-33), and a preset must not widen them behind
+      // the owner's back, so such a run keeps exactly what it froze — and so does
+      // every run it starts (review).
+      ...(fromRoutine ? [] : presetTools(bot)),
+      ...(options.capabilityTools?.(userId, bot) ?? []).filter(
+        (name) => !unattended || bot.tools.includes(name),
+      ),
+    ]),
+  ]
+    .map((name) => catalogue.get(name))
+    .filter(
+      (s): s is ToolSpec =>
+        s !== undefined &&
+        permitted(s.name) &&
+        (runHubTools.get(s.name)?.offeredTo?.(userId, bot) ?? true),
+    );
 
   // SV-04: the vault tools are the user's, so every bot of theirs is offered them in a
   // conversation. Not in a routine or anything it started (SEC-33): those offer at most
   // the tools frozen at the routine's creation, and `vault_list` runs unattended, so
   // adding it here would hand a job a capability its snapshot never had (Sol, #463).
-  if (!card && !unattended && !fromRoutine) {
+  if (!unattended && !fromRoutine) {
     for (const name of ALWAYS_OFFERED_TOOLS) {
       if (enabled.some((s) => s.name === name)) continue;
       const spec = catalogue.get(name);
@@ -335,7 +312,6 @@ export function prepareRunTools(params: {
   // DF-15: Boss can always order another bot. Other bots get it by enabling `order`,
   // and an existing Boss (created before this tool existed) gets it without a migration.
   if (
-    !card &&
     // OB-01 review: the primary flag, never the name, so a bot renamed (or created as)
     // "Boss" gains nothing; a name is profile, not power (INV-08).
     bot.primary === true &&
@@ -346,9 +322,9 @@ export function prepareRunTools(params: {
   }
 
   // OB-01 (Sarel 2026-10-31): the primary bot can always set up and change the user's
-  // bots, on any brain; another bot gets these by enabling them. A card run, a routine
-  // (whose tools are frozen, SEC-33) and a delegated child get none of them this way.
-  if (!card && !unattended && !delegation && bot.primary === true) {
+  // bots, on any brain; another bot gets these by enabling them. A routine (whose tools
+  // are frozen, SEC-33) and a delegated child get none of them this way.
+  if (!unattended && !delegation && bot.primary === true) {
     for (const name of BOT_AUTHORING_TOOLS) {
       const spec = catalogue.get(name);
       if (
@@ -364,8 +340,8 @@ export function prepareRunTools(params: {
 
   // OB-52 (Sarel 2026-11-11): the owner's primary bot can read and change BokyBot's
   // settings. There is no enable-on-another-bot path: `permitted` and `offeredTo` both
-  // require the primary flag, and the same three run types are excluded here.
-  if (!card && !unattended && !delegation && bot.primary === true) {
+  // require the primary flag, and the same two run types are excluded here.
+  if (!unattended && !delegation && bot.primary === true) {
     for (const name of BOSS_CONFIG_TOOLS) {
       const spec = catalogue.get(name);
       if (
@@ -380,10 +356,10 @@ export function prepareRunTools(params: {
   }
 
   // OB-78c: Boss builds capability recipes. The owner's primary bot gets the five on an
-  // attended run of theirs, like the settings tools; a routine, a card run and a
-  // delegated child are excluded by `permitted`. `recipe_save` still stages for an
-  // unattended caller, which is the rule if such a caller ever reaches it (OB-64).
-  if (!card && !unattended && !delegation && bot.primary === true) {
+  // attended run of theirs, like the settings tools; a routine and a delegated child are
+  // excluded by `permitted`. `recipe_save` still stages for an unattended caller, which
+  // is the rule if such a caller ever reaches it (OB-64).
+  if (!unattended && !delegation && bot.primary === true) {
     for (const name of BOSS_RECIPE_TOOLS) {
       const spec = catalogue.get(name);
       if (
@@ -399,7 +375,6 @@ export function prepareRunTools(params: {
 
   // DF-64: a bot that can hand work to another bot can list the ones it may reach.
   if (
-    !card &&
     enabled.some((s) => s.name === DELEGATE_TOOL || s.name === ORDER_TOOL) &&
     !enabled.some((s) => s.name === LIST_BOTS_TOOL)
   ) {
@@ -407,9 +382,7 @@ export function prepareRunTools(params: {
   }
 
   let mcpOffered = false;
-  for (const spec of card
-    ? []
-    : (options.mcpTools?.(userId, directory, bot) ?? [])) {
+  for (const spec of options.mcpTools?.(userId, directory, bot) ?? []) {
     if (mcpEnabled(bot.tools, spec.name) && !catalogue.has(spec.name)) {
       enabled.push(spec);
       mcpOffered = true;
@@ -437,19 +410,15 @@ export function prepareRunTools(params: {
   const ownOnline = directory.online.filter((h) =>
     reaches(allowedDevices, h.device.id),
   );
-  const reach = card
-    ? ""
-    : reachSection({
-        handles: directory.handles,
-        online: (id) => directory.online.some((h) => h.device.id === id),
-        allowed: allowedDevices,
-        self: bot.id,
-        others: storage.bots
-          .listVisible(userId)
-          .filter((b) => b.userId === userId),
-        canAct: (b, h) => actsOn(userId, directory, b as Bot, h),
-        canOrder: enabled.some((s) => s.name === ORDER_TOOL),
-      });
+  const reach = reachSection({
+    handles: directory.handles,
+    online: (id) => directory.online.some((h) => h.device.id === id),
+    allowed: allowedDevices,
+    self: bot.id,
+    others: storage.bots.listVisible(userId).filter((b) => b.userId === userId),
+    canAct: (b, h) => actsOn(userId, directory, b as Bot, h),
+    canOrder: enabled.some((s) => s.name === ORDER_TOOL),
+  });
   // RA-21: the guidance names only the device tools this run is really offered (`enabled`
   // is what the API loop sends and the harness bridge exposes), and offers forwarding
   // with `order` only when the reach section names bots to forward to.
@@ -502,23 +471,17 @@ export function prepareRunTools(params: {
     parameters: llmParamsSchema(spec, handles),
   }));
 
-  // H-67: a card run's tools are its own: the four wrappers and "needs you", and no other.
-  const runTools = card
-    ? new Map(card.spec.tools.map((t) => [t.def.spec.name, t]))
-    : new Map(runHubTools);
+  const runTools = new Map(runHubTools);
 
   // A delegated run shares its parent's conversation id but sees only its task (H-41).
-  if (runtimeBrain && !delegation && !card) {
+  if (runtimeBrain && !delegation) {
     for (const tool of runtimeHistoryTools(storage)) {
       runTools.set(tool.def.spec.name, tool);
       enabled.push(tool.def.spec);
     }
   }
 
-  // H-67: a card run gets no skills and no memory, and its prompt is the Hub's own.
-  const skillsSection = card
-    ? ""
-    : skillsPrompt(options.skills?.() ?? [], bot.skills);
+  const skillsSection = skillsPrompt(options.skills?.() ?? [], bot.skills);
 
   return {
     directory,

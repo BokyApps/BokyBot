@@ -29,7 +29,6 @@ import type { ReactNode } from "react";
 import type { PendingChatShare } from "../android/android-share.ts";
 import type { TopicInput } from "../bots/BotChats.tsx";
 import type { BrainPickerClient } from "../brains/BrainPicker";
-import type { ProjectOfferView } from "../projects/StartProjectCard.tsx";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
 import type { Activity } from "./activity.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
@@ -213,26 +212,6 @@ export interface ChatViewProps {
   busyQuarantineId?: string | undefined;
   /** Why a held secret's last action failed, already safe to show. */
   quarantineError?: { id: string; message: string } | undefined;
-  /** The conversation's project offers, oldest first (U-36). */
-  projectOffers?: readonly ProjectOfferView[];
-  /** Starts a project from an offer. The only call that spends (P-11). */
-  onStartProject?: ((offer: ProjectOfferView) => Promise<void>) | undefined;
-  onCancelProject?: ((offer: ProjectOfferView) => Promise<void>) | undefined;
-  /** The offer whose Start or Cancel is in flight. */
-  busyProjectOfferId?: string | undefined;
-  /** Why a card's last action failed, already safe to show. */
-  projectOfferError?: { id: string; message: string } | undefined;
-  /** Opens the project's screen (U-34) once it exists. */
-  onOpenProject?: ((projectId: string) => void) | undefined;
-  /**
-   * The devices a project could run on (H-72): the owner's own. The card offers them
-   * so the owner can pick where the sandbox runs.
-   */
-  projectDevices?: readonly Device[];
-  /** Picks the device a project's sandbox runs on. */
-  onPickProjectDevice?:
-    | ((offer: ProjectOfferView, deviceId: DeviceId | undefined) => void)
-    | undefined;
   /** The devices, for the device chips in the trace panel. */
   devices?: readonly Device[];
   /** Trace steps by run id, for the "which device answered" chips on replies. */

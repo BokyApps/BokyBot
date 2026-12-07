@@ -18,7 +18,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assembleHub, createLogger, startHub } from "@bokybot/hub";
+import {
+  assembleHub,
+  createLogger,
+  projectsRepo,
+  startHub,
+} from "@bokybot/hub";
 import { enableAllFeatures, testConfig } from "@bokybot/hub/testing";
 import {
   ClientToHub,
@@ -57,7 +62,7 @@ function seedOwned(
   s: Assembled["storage"],
   userId: UserId,
   name: string,
-  { routines, projects }: Pick<Assembled, "routines" | "projects">,
+  { routines }: Pick<Assembled, "routines">,
 ) {
   const t = Date.now();
   const device = s.devices.create(userId, {
@@ -149,21 +154,38 @@ function seedOwned(
     nextRunAt: t + 86_400_000,
     createdAt: t,
   });
-  // H-60: a project of theirs with one card, written in the data layer (a member can't
-  // start one over the wire in V1, but nothing below may reach it either way).
-  const project = projects.repo.createProject(userId, {
+  // H-60: a project of theirs with one task and one comment, written in the data layer
+  // (a member can't reach it over the wire, and nothing below may expose its data either).
+  const project = projectsRepo(s.db).insertProject({
     ...fixtures.project,
     id: newId("project"),
-    goal: `${name}'s secret project`,
+    userId,
+    name: `${name}'s secret project`,
+    description: `${name}'s secret project plan`,
+    createdBy: { kind: "user" },
     createdAt: t,
+    updatedAt: t,
   });
-  const card = projects.repo.insertCard(userId, {
-    ...fixtures.card,
-    id: newId("card"),
+  const task = projectsRepo(s.db).insertTask({
+    ...fixtures.taskRoot,
+    id: newId("task"),
     projectId: project.id,
-    title: `${name}'s card`,
-    description: `${name}'s secret plans for the card`,
-    deps: [],
+    userId,
+    title: `${name}'s task`,
+    description: `${name}'s secret plans for the task`,
+    blockedBy: [],
+    createdBy: { kind: "user" },
+    createdAt: t,
+    updatedAt: t,
+  });
+  const comment = projectsRepo(s.db).insertComment({
+    ...fixtures.taskComment,
+    id: newId("taskComment"),
+    projectId: project.id,
+    taskId: task.id,
+    userId,
+    body: `${name}'s secret comment`,
+    author: { kind: "user" },
     createdAt: t,
   });
   // SEC-25: a memory write of theirs, waiting for their approval.
@@ -263,8 +285,9 @@ function seedOwned(
     memories: s.memories.list(userId),
     pendingMemory: s.memories.pending(userId),
     routines: routines.repo.list(userId),
-    projects: projects.repo.listProjects(userId),
-    cards: projects.repo.listCards(userId, project.id),
+    projects: projectsRepo(s.db).listProjects(userId),
+    tasks: projectsRepo(s.db).listTasks(userId, project.id),
+    comments: projectsRepo(s.db).listComments(userId, task.id),
     devices: s.devices.list(userId),
     providers: s.providers.list(userId),
     modelPresets: s.modelPresets.list(userId),
@@ -287,7 +310,8 @@ function seedOwned(
     approval,
     routine,
     project,
-    card,
+    task,
+    comment,
     pendingWrite,
     secretRequestId,
     secretHandle,
@@ -305,7 +329,8 @@ function seedOwned(
       run.id,
       routine.id,
       project.id,
-      card.id,
+      task.id,
+      comment.id,
       approval.id,
       pendingWrite.id,
       secretRequestId,
@@ -830,25 +855,6 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       memberOnly: true,
     },
   ],
-  // H-69: Project Mode is owner-only in V1 (Sarel 2026-10-13), so a member is refused
-  // before any lookup — the same answer whether the owner has a team or not, so nothing
-  // about it leaks. `devTeam.set` carries a schema-valid team (the dispatcher validates
-  // params before the handler runs), which shows the refusal is the role check and not a
-  // model the caller can't use.
-  "devTeam.get": [
-    {
-      params: () => ({}),
-      refused: FORBIDDEN,
-      memberOnly: true,
-    },
-  ],
-  "devTeam.set": [
-    {
-      params: () => ({ team: fixtures.devTeam }),
-      refused: FORBIDDEN,
-      memberOnly: true,
-    },
-  ],
   // H-30: the victim's routine, bot and conversation.
   "routine.create": [
     {
@@ -967,11 +973,11 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       refused: NOT_FOUND,
     },
   ],
-  // H-60: Project Mode is the owner's alone in V1, so a member is refused before any lookup;
-  // the owner aimed at a member's project finds nothing (or the method isn't served yet).
+  // H-60: Projects are the owner's alone, so a member is refused before any lookup;
+  // the owner aimed at a member's project, task, or comment finds nothing.
   "project.create": [
     {
-      params: () => ({ goal: "a project" }),
+      params: () => ({ name: "a project" }),
       refused: FORBIDDEN,
       memberOnly: true,
     },
@@ -980,47 +986,18 @@ const ATTEMPTS: Record<string, Attempt[]> = {
     (
       [
         ["project.get", (v) => ({ projectId: v.project.id })],
-        ["project.approvePlan", (v) => ({ projectId: v.project.id })],
-        ["project.pause", (v) => ({ projectId: v.project.id })],
-        ["project.resume", (v) => ({ projectId: v.project.id })],
-        ["project.stop", (v) => ({ projectId: v.project.id })],
-        ["project.export", (v) => ({ projectId: v.project.id })],
         [
-          "project.addCard",
-          (v) => ({
-            projectId: v.project.id,
-            title: "Planted",
-            description: "x",
-            doneWhen: "x",
-            deps: [v.card.id],
-            tier: "high",
-            tags: [],
-          }),
+          "project.update",
+          (v) => ({ projectId: v.project.id, name: "hijacked" }),
         ],
-        [
-          "project.setLimits",
-          (v) => ({ projectId: v.project.id, limits: v.project.limits }),
-        ],
-        [
-          "project.setUpdates",
-          (v) => ({
-            projectId: v.project.id,
-            updates: { intervalMs: 0, digestTime: "08:00", timezone: "UTC" },
-          }),
-        ],
-        [
-          "project.setTeam",
-          (v) => ({ projectId: v.project.id, team: v.project.team }),
-        ],
-        [
-          "project.setArtifactRoots",
-          (v) => ({
-            projectId: v.project.id,
-            roots: { worktrees: [], caches: [], builds: [] },
-          }),
-        ],
-        ["card.setTier", (v) => ({ cardId: v.card.id, tier: "high" })],
-        ["card.answer", (v) => ({ cardId: v.card.id, answer: "yes" })],
+        ["project.delete", (v) => ({ projectId: v.project.id })],
+        ["task.list", (v) => ({ projectId: v.project.id })],
+        ["task.get", (v) => ({ taskId: v.task.id })],
+        ["task.create", (v) => ({ projectId: v.project.id, title: "Planted" })],
+        ["task.update", (v) => ({ taskId: v.task.id, title: "Hijacked" })],
+        ["task.delete", (v) => ({ taskId: v.task.id })],
+        ["task.comment.add", (v) => ({ taskId: v.task.id, body: "Planted" })],
+        ["task.comment.delete", (v) => ({ commentId: v.comment.id })],
       ] as [string, Attempt["params"]][]
     ).map(([method, params]) => [
       method,
@@ -1028,11 +1005,7 @@ const ATTEMPTS: Record<string, Attempt[]> = {
         { params, refused: FORBIDDEN, memberOnly: true },
         {
           params,
-          refused: refusedWith(
-            ErrorCode.Forbidden,
-            ErrorCode.NotFound,
-            ErrorCode.MethodNotFound,
-          ),
+          refused: refusedWith(ErrorCode.Forbidden, ErrorCode.NotFound),
         },
       ],
     ]),
@@ -1201,35 +1174,7 @@ const NO_TARGET: Record<string, string> = {
     "registers the caller's own endpoint, scoped to the connection's user and session",
   "push.unsubscribe":
     "a member unsubscribing the owner's endpoint removes nothing of the owner's",
-  // P-11's `project.*`, `card.*` and `lesson.*` (H-90) are served (H-60, H-69) and
-  // swept in `tests/security/projects.test`, owner-only in V1. A contract-only method is
-  // listed here as "not served yet" and counted below until it is served.
   ping: "no data",
-  "lesson.list": "owner only; swept in tests/security/projects.test (H-90)",
-  "lesson.add": "owner only; swept in tests/security/projects.test (H-90)",
-  "lesson.close": "owner only; swept in tests/security/projects.test (H-90)",
-  "project.exportBoard":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "project.setBotTeam":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "project.replan":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "project.leadAct":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "card.get":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "card.notes":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "card.assignBot":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "card.move":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "card.accept":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "card.update":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
-  "card.delete":
-    "owner only; swept in tests/security/projects.test and project-bot-kanban.test",
   // SV-02: the Secret Vault. Another user's handle is NotFound (reveal/update) or skipped
   // (delete/revoke), and absent from their list; reveal and update need a recent sign-in.
   // All of it is swept against the real service in tests/security/vault-items.test.
@@ -1348,19 +1293,14 @@ describe("SEC-20: every client method refuses another user's objects, on the ass
     );
     // Valid for every one of them (unknown keys are stripped), so the schema can't answer
     // first with InvalidParams.
-    const { card, project } = fixtures;
+    const { project, task, taskComment } = fixtures;
     const params = {
       projectId: project.id,
-      cardId: card.id,
-      goal: project.goal,
-      title: card.title,
-      description: card.description,
-      doneWhen: card.doneWhen,
-      deps: [],
-      tier: card.tier,
-      tags: [],
-      limits: project.limits,
-      answer: "yes",
+      taskId: task.id,
+      name: project.name,
+      title: task.title,
+      description: task.description,
+      body: taskComment.body,
     };
     const served: string[] = [];
     for (const method of unserved) {

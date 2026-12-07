@@ -51,8 +51,7 @@ function clientWith(
     subscribeConnection: () => () => {},
     connect: () => Promise.resolve(),
     close: () => Promise.resolve(),
-    // U-42: the Projects tab reads the owner's dev team; the hand-rolled client has none.
-    devTeamGet: () => Promise.resolve({ team: null }),
+    projectList: () => Promise.resolve({ projects: [] }),
   } as unknown as HubClient;
 }
 
@@ -338,8 +337,8 @@ describe("the projects tab", () => {
     // No Projects tab was drawn, even though the fragment asked for that screen, so no tab is
     // marked current.
     expect(html).not.toContain('aria-current="page"');
-    // And reaching it anyway shows the owner-only notice, never a board.
-    expect(html).toContain("Project Mode is the Hub owner&#x27;s");
+    // And reaching it anyway shows the owner-only notice, never a list.
+    expect(html).toContain("Projects are available to the Hub owner.");
     expect(html).not.toContain("No projects yet.");
   });
 });

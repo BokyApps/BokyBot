@@ -9,7 +9,6 @@ const PROVENANCE: TurnProvenance = {
   fromRoutine: false,
   delegated: false,
   fromHandoff: false,
-  cardRun: false,
 };
 
 function fresh(init: Partial<ConstructorParameters<typeof TurnState>[0]> = {}) {

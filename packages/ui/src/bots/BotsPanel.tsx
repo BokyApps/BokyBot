@@ -58,7 +58,6 @@ import {
   type BotSection,
   type ToolCatalogEntry,
 } from "./BotConfig.tsx";
-import { projectHints } from "./BotProjectFields.tsx";
 import { BOT_EDIT_REQUESTED, takeBotEditRequest } from "./bot-edit-request.ts";
 
 const primary =
@@ -341,9 +340,6 @@ export function BotsPanel({
           instructions: patch.instructions,
           // OB-41: the personality sits beside the instructions; "" clears it.
           personality: patch.personality,
-          // Bot-collaborative Kanban hints: a new bot sends only what was set; an edit sends
-          // null to clear what the owner emptied.
-          ...projectHints(patch, editing === "new"),
           // OB-40: `{}` replaces any per-bot image/x-search override an older bot carried;
           // the Hub-wide selection under Brains applies.
           capabilities: patch.capabilities,

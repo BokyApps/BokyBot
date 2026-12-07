@@ -14,7 +14,6 @@ import {
   type ConversationId,
   type Device,
   type DeviceId,
-  type Project,
   type ProviderView,
   type Routine,
   type RoutineId,
@@ -28,7 +27,6 @@ import { authApi } from "../src/settings/auth-api.ts";
 import { SettingsPage } from "../src/settings/SettingsPage.tsx";
 import type { Tab } from "../src/shell/tabs.ts";
 
-const project = (globalThis as { DF18_PROJECT?: Project }).DF18_PROJECT;
 const T0 = 1_791_000_000_000;
 const owner: User = {
   id: "usr_owner00001" as UserId,
@@ -136,7 +134,6 @@ const base = {
   store: createStore({
     ...initialState,
     devices: Object.fromEntries(devices.map((d) => [d.id as string, d])),
-    projects: project ? { [project.id]: project } : {},
   }),
   connection: {
     state: "live",

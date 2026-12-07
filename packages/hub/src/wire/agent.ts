@@ -1,9 +1,8 @@
-import { createBoardRunners } from "../projects/board-runner.ts";
 /**
- * RF-12: the Hub's agent wiring, extracted verbatim from `assemble.ts`: routines (H-30),
- * Project Mode's board and its runners (H-60…H-89), the owner's settings tools (OB-52) and
- * the tool catalogue every bot's checklist reads (H-20), the agent loop itself (I-01), the
- * LLM proxy that serves bots as models (DA-05), and the bot manager (H-20).
+ * RF-12: the Hub's agent wiring: routines (H-30), agent-friendly projects & tasks,
+ * the owner's settings tools (OB-52) and the tool catalogue every bot's checklist reads
+ * (H-20), the agent loop itself (I-01), the LLM proxy that serves bots as models (DA-05),
+ * and the bot manager (H-20).
  */
 
 import { DEVICE_TOOLS } from "@bokybot/node/tools";
@@ -14,7 +13,6 @@ import {
   ErrorCode,
   LIMITS,
   ManagedRuntimeId,
-  type ModelRef,
   RpcError,
   type RunId,
   type UserId,
@@ -47,32 +45,14 @@ import { botTools } from "../bots/tools.ts";
 import { BOSS_RECIPE_TOOLS } from "../capabilities/recipes/boss.ts";
 import { featureTool } from "../features.ts";
 import { sendFileTool } from "../files/send.ts";
-import { createJanitor } from "../janitor/index.ts";
 import { deviceFactsHubTool } from "../memory/index.ts";
 import { wikiTools } from "../memory/wiki/tools.ts";
 import { mcpToolsFor, type NodeService } from "../nodes/index.ts";
 import {
-  createHostProbe,
-  createWorkerAdmission,
-  type HostSample,
-} from "../projects/admission.ts";
-import { projectDeviceSource } from "../projects/device.ts";
-import {
-  resolveWorkspaceDevice,
-  workspaceKind,
-} from "../projects/device-folder.ts";
-import { createDeviceFolderExec } from "../projects/device-folder-exec.ts";
-import { ModelLimits } from "../projects/fallback.ts";
-import {
-  createProjectProposals,
-  createProjects,
+  createProjectService,
+  createProjectTools,
   type ProjectService,
-  resolveHarnessProjectBot,
 } from "../projects/index.ts";
-import { createProjectRunners } from "../projects/runners.ts";
-import { createProjectTicks } from "../projects/tick.ts";
-import type { ProjectRef, SandboxExec } from "../projects/workspace.ts";
-import { createRouterSandboxExec } from "../projects/workspace-exec.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { servedBotRunner } from "../proxy/served.ts";
 import { createLlmProxy } from "../proxy/service.ts";
@@ -99,11 +79,6 @@ export interface WireAgentDeps extends WireContext {
   options: {
     /** Every bot runs on this instead of its stored provider: the scripted model in tests. */
     model?: ResolvedModel;
-    /**
-     * Test hook (I-05's e2e): the host sample H-88's worker admission reads. Default: this
-     * machine's own, which would make a test's card runs depend on the host's swap.
-     */
-    hostProbe?: () => HostSample;
   };
   accounts: Accounts;
   modelFor: ModelFor;
@@ -132,9 +107,7 @@ export interface WireAgent {
   agent: ReturnType<typeof createAgentLoop>;
   routines: ReturnType<typeof createRoutines>;
   projects: ProjectService;
-  janitor: ReturnType<typeof createJanitor>;
   proxy: ReturnType<typeof createLlmProxy>;
-  projectTicks: ReturnType<typeof createProjectTicks>;
   bots: ReturnType<typeof createBotManager>;
   /** OB-52: the owner's settings tools, for the loop and the assembled-Hub tests. */
   configTools: ReturnType<typeof configTools>;
@@ -199,26 +172,6 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     logger,
     now,
   });
-  /**
-   * H-72: one of a project's workspace calls, the Hub's own: a pinned `sandbox` call, or a
-   * plain command in a device folder (H-73). Each goes through the router as the owner, on
-   * the project's one device, with one audit row (INV-20).
-   */
-  const workspaceExec = (project: ProjectRef): SandboxExec => {
-    if (project.kind === "board")
-      throw new Error("Board projects do not have a workspace");
-    const options = {
-      router: nodes.router,
-      audit: storage.audit,
-      project,
-      now,
-    };
-    return project.kind === "device-folder"
-      ? createDeviceFolderExec(options)
-      : createRouterSandboxExec(options);
-  };
-  // H-60: Project Mode's board, the Hub owner's alone in V1 (Sarel 2026-10-13).
-  const modelLimits = new ModelLimits({ now });
   const runtimeRegistry = runtimeManager.registry([
     deps.runtimes.claudeCode,
     deps.runtimes.codex,
@@ -227,64 +180,18 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     deps.runtimes.opencode,
     deps.runtimes.commandcode,
   ]);
-  const resolveOwnerBot = (bot: Bot) => providers.resolveModel(bot.userId, bot);
-  const resolveHarnessBot = (bot: Bot) =>
-    resolveHarnessProjectBot(bot, {
-      dataDir: config.dataDir,
-      registry: runtimeRegistry,
-      isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
-      isEnabled: (id) => {
-        const parsed = ManagedRuntimeId.safeParse(id);
-        return parsed.success && storage.runtimeSettings.enabled(parsed.data);
-      },
-      logger,
-      now,
-    });
-  const projects = createProjects({
-    modelLimits,
-    resolveOwnerBot,
-    resolveHarnessBot,
-    leadLoop: () => agent,
-    storage,
+  const projects = createProjectService({
+    db: storage.db,
     stream,
+    bots: storage.bots,
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
-    now,
-    // H-71: the orchestrator is the owner's model on a provider they may use, or none.
-    // I-05's e2e scripts the whole team with `options.model`, as bot runs are.
-    resolveModel: (userId, model) =>
-      options.model ?? providers.resolveRef(userId, model),
-    logger,
-    // H-72: the sandbox runs on the Hub host's node by default, the one the operator named
-    // once D-14's rootless Docker was set up, or on a device the owner owns.
-    workspace: {
-      devices: projectDeviceSource({
-        devices: () => storage.devices.list(BOOTSTRAP_USER_ID),
-        hasSandbox: (id) =>
-          nodes.registry
-            .list()
-            .some((n) => n.deviceId === id && n.tools.has("sandbox")),
-        // DF-16: unset, the Hub's own device is the host once it has started.
-        hostDeviceId: () => config.projectHostDevice ?? hubNode.deviceId(),
-      }),
-      exec: workspaceExec,
-    },
-  });
-  // H-68: the chat bot proposes a project (a Start card) and `/project <goal>` does the
-  // same; only the owner's `project.create` makes one.
-  const proposals = createProjectProposals({
-    stream,
-    isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
+    isFeatureEnabled: () => feature("projects"),
     now,
   });
-  // H-89: the workspace janitor. Project Mode is owner-only in V1, so the janitor cleans
-  // the owner's projects' artifact roots and nothing else.
-  const janitor = createJanitor({
-    ownerId: BOOTSTRAP_USER_ID,
-    projects: projects.repo,
-    dataDir: config.dataDir,
-    stream,
-    logger,
-    now,
+  const projectTools = createProjectTools({
+    service: projects,
+    isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
+    isFeatureEnabled: () => feature("projects"),
   });
 
   // DF-35: a bot's folders on the Hub's own device, for its runtime and for `send_file`.
@@ -427,7 +334,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     // SV-07: fill a saved payment card into a checkout page, after a person approves.
     ...vaultCards.tools,
     ...(secrets.storeTool ? [secrets.storeTool] : []),
-    featureTool(proposals.tool, "projects", feature),
+    ...projectTools,
     // OB-01: bots manage bots. Read lazily: the brain list and the bot manager are built
     // below, once the harness scan they need exists.
     ...botTools({
@@ -540,11 +447,6 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     subagents: {},
     specialists: DEFAULT_SPECIALISTS,
     handoffs: {},
-    // DF-65: no Start project card while projects are off; the text goes to the bot.
-    command: (userId, conversationId, text) =>
-      feature("projects")
-        ? proposals.command(userId, conversationId, text)
-        : null,
     onRunEnd: (userId, run) => {
       deps.secrets.secrets.clearRun(userId, run.id);
       void learner.consider(userId, run);
@@ -598,123 +500,6 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     now,
   });
 
-  // H-78: the project tick — the loop that owns "what happens next". It runs every
-  // 60 s and again on every card, run or answer event, and it is the only thing that
-  // moves a card (with H-76's scheduler, which starts the runs).
-  // H-83: one limit tracker for the Hub, so a 429 in one project rests the model in every
-  // project that shares it.
-
-  // H-88: one host-wide worker admission, shared by every project's scheduler.
-  const admission = createWorkerAdmission({
-    probe: options.hostProbe ?? createHostProbe(),
-    maxWorkers: config.projectMaxWorkers,
-    now,
-    onEvent: (event) => logger.info("admission", { ...event }),
-  });
-  const projectTicks = createProjectTicks({
-    projects,
-    owner: BOOTSTRAP_USER_ID,
-    admit: (active) => admission.admit(active),
-    setup: (project) => {
-      const runModel = (runId: RunId) =>
-        storage.runs.get(project.userId, runId)?.model;
-      const resolveModel = (ref: ModelRef) =>
-        options.model ?? providers.resolveRef(project.userId, ref);
-      if (workspaceKind(project.workspace) === "board") {
-        if (project.mode !== "bots") return null;
-        return createBoardRunners(project, {
-          projects,
-          loop: agent,
-          bots: storage.bots,
-          tools: hubTools,
-          resolveOwnerBot,
-          resolveHarnessBot,
-          resolveModel,
-          limits: modelLimits,
-          runModel,
-          now,
-        });
-      }
-      // The project's workspace device (H-72). Without one its cards cannot run.
-      const deviceId = project.workspace.deviceId;
-      if (!deviceId) {
-        logger.warn(
-          "project: it has no workspace device, so its cards do not run",
-          {
-            projectId: project.id,
-          },
-        );
-        return null;
-      }
-      const device = storage.devices.get(BOOTSTRAP_USER_ID, deviceId);
-      // Fail closed (H-13, INV-12): the workspace runs exec on the owner's own device,
-      // so the device's policy has to allow it without asking anyone.
-      if (device?.policy.exec !== "auto") {
-        logger.warn(
-          "project: its device does not allow the workspace to run, so its cards do not run",
-          { projectId: project.id, deviceId },
-        );
-        return null;
-      }
-      // H-73: a workspace in a folder on a device runs its git calls on the device
-      // itself, as plain `shell`; the sandbox (H-72) keeps the pinned `sandbox` call.
-      const kind = workspaceKind(project.workspace);
-      if (kind === "device-folder") {
-        const usable = resolveWorkspaceDevice(
-          storage.devices.list(BOOTSTRAP_USER_ID),
-          BOOTSTRAP_USER_ID,
-          deviceId,
-        );
-        if (!usable.ok) {
-          logger.warn(
-            "project: its device cannot hold the workspace folder, so its cards do not run",
-            { projectId: project.id, deviceId },
-          );
-          return null;
-        }
-      }
-      const exec = workspaceExec({
-        id: project.id,
-        ownerId: BOOTSTRAP_USER_ID,
-        deviceId,
-        kind,
-      });
-      return createProjectRunners(project, {
-        projects,
-        owner: BOOTSTRAP_USER_ID,
-        ownerTeam: () => storage.devTeams.get(BOOTSTRAP_USER_ID),
-        resolveModel,
-        runModel,
-        resolveOwnerBot,
-        resolveHarnessBot,
-        loop: agent,
-        exec,
-        deviceId,
-        deviceReachable: () =>
-          nodes.registry
-            .list()
-            .some(
-              (node) =>
-                node.deviceId === deviceId &&
-                node.tools.has(kind === "device-folder" ? "shell" : "sandbox"),
-            ),
-        bots: storage.bots,
-        router: nodes.router,
-        audit: storage.audit,
-        authorize: (call, ref, onAsk) => approvals.cardRun(call, ref, onAsk),
-        logger,
-        now,
-        limits: modelLimits,
-        active: () => feature("projects"),
-      });
-    },
-    // DF-65: with projects off no tick runs, so no card moves and no runner starts.
-    active: () => feature("projects"),
-    logger,
-  });
-  // A card, a run or an answer moves the project on, without waiting for the next tick.
-  projects.onChange((projectId) => projectTicks.notify(projectId));
-
   const bots = createBotManager({
     storage,
     stream,
@@ -757,9 +542,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     agent,
     routines,
     projects,
-    janitor,
     proxy,
-    projectTicks,
     bots,
     configTools: configToolObjects,
     toolNames,

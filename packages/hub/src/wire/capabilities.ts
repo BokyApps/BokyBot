@@ -1,9 +1,9 @@
 /**
  * RF-12: the Hub's capability wiring, extracted verbatim from `assemble.ts`, in two steps:
- * `wireProviders` opens the provider service (with its OB-58 harness invalidation hook) and
- * the owner's dev teams; `wireCapabilities` builds memory and the wiki (M-04/M-05, OB-59,
- * OB-64), the skill learner and curator and the signed registry (H-42, K-03, H-52), Boss's
- * recipes (OB-78), the capability service and its tools (OB-69).
+ * `wireProviders` opens the provider service (with its OB-58 harness invalidation hook);
+ * `wireCapabilities` builds memory and the wiki (M-04/M-05, OB-59, OB-64), the skill
+ * learner and curator and the signed registry (H-42, K-03, H-52), Boss's recipes (OB-78),
+ * the capability service and its tools (OB-69).
  */
 
 import type { Bot, UserId } from "@bokybot/protocol";
@@ -20,7 +20,6 @@ import {
 } from "../capabilities/registry.ts";
 import { createCapabilities } from "../capabilities/service.ts";
 import { xaiAdapters } from "../capabilities/xai.ts";
-import { createDevTeamService } from "../devteam/service.ts";
 import {
   createProfileMemory,
   createRecall,
@@ -55,7 +54,6 @@ export interface WireProvidersDeps extends WireContext {
 
 export interface WireProviders {
   providers: ProviderService;
-  devTeams: ReturnType<typeof createDevTeamService>;
   /** Providers pointing at OpenBao are kept fresh (H-19); cleared on close. */
   refreshTimer: ReturnType<typeof setInterval> | undefined;
 }
@@ -63,7 +61,7 @@ export interface WireProviders {
 export async function wireProviders(
   deps: WireProvidersDeps,
 ): Promise<WireProviders> {
-  const { config, logger, now } = deps;
+  const { config, logger } = deps;
   const { storage, stream, vault, external } = deps.boot;
   // OB-58: the provider service is built before the harness scanner, so its change
   // callbacks reach it through this, wired by `assembleHub` once the runtimes exist.
@@ -78,12 +76,6 @@ export async function wireProviders(
     ...(external ? { external } : {}),
     // OB-58: API-key harness readiness comes from these providers (`claudeAuth`).
     onChange: deps.onHarnessChange,
-  });
-  // H-69: the owner's Project Mode dev team, every model checked against the providers (H-16).
-  const devTeams = createDevTeamService({
-    storage,
-    isOwner: (userId: UserId) => userId === BOOTSTRAP_USER_ID,
-    now,
   });
   // Providers already pointing at OpenBao: fetch their keys now, then keep them fresh.
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -103,7 +95,7 @@ export async function wireProviders(
     );
     refreshTimer.unref?.();
   }
-  return { providers, devTeams, refreshTimer };
+  return { providers, refreshTimer };
 }
 
 export interface WireCapabilitiesDeps extends WireContext {

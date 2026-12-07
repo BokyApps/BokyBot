@@ -2257,30 +2257,6 @@ describe("OB-90: destructive shell commands reach the Approval Brain", () => {
     expect(h.storage.approvals.list(h.alice.user.id)).toHaveLength(0);
     cleanup(h);
   });
-
-  test("an unmarked cardRun shell call cannot forge risk: write to bypass command classification", async () => {
-    const { h } = smartShell("allow");
-    h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
-      policy: approvalPolicy("yolo"),
-    });
-    const waiting = h.approvals.cardRun(
-      shellCall(h, "rm -rf /tmp/forged", {
-        risk: "write",
-        dispatchedRisk: "exec",
-      }),
-      {
-        projectId: newId("project"),
-        cardId: newId("card"),
-        runId: h.alice.run.id,
-        workspace: "device-folder",
-      },
-    );
-    const card = await h.pending(h.alice.user.id);
-    expect(card.risk).toBe("destructive");
-    await h.respond(h.alice.user.id, card, "deny");
-    expect(await waiting).toMatchObject({ decision: "deny" });
-    cleanup(h);
-  });
 });
 
 describe("OB-96 the owner's own Yolo bot acts as the owner on the owner's devices", () => {

@@ -46,11 +46,6 @@ import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
 import { routineDescended } from "./provenance.ts";
-import {
-  cardInitialMessages,
-  cardRemainingTurns,
-  startCardRun,
-} from "./runs/card.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
 import {
@@ -73,7 +68,6 @@ import {
   type ActiveRun,
   type AgentLoop,
   type AgentLoopOptions,
-  type CardContext,
   DEFAULT_HISTORY_MESSAGES,
   DEFAULT_MAX_ACTIVE_PER_USER,
   DEFAULT_MAX_CALLS_PER_TURN,
@@ -101,9 +95,6 @@ export {
   type AgentLoopOptions,
   type Authorization,
   type CallToAuthorize,
-  type CardRunCheckpoint,
-  type CardRunSpec,
-  type CardRunStarted,
   DEFAULT_HISTORY_MESSAGES,
   DEFAULT_MAX_ACTIVE_PER_USER,
   DEFAULT_MAX_CALLS_PER_TURN,
@@ -115,7 +106,6 @@ export {
   type ResolvedModel,
   type RunOrigin,
   type SendParams,
-  UNFINISHED,
 } from "./runs/types.ts";
 
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
@@ -270,7 +260,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     delegation?: Delegation,
     handoffDepth = 0,
     fromHandoff?: HandoffContext,
-    card?: CardContext,
   ): Promise<Run> {
     const { id: runId, conversationId } = run;
     /** Where a find in this run came from (H-64): the run's user owns it unless a device's owner does. */
@@ -291,11 +280,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const helperTurns = delegation?.turns ?? { used: 0 };
     // Only the run a person started can ask them; its delegations and handoffs ask the
     // same person (SEC-33). A handoff carries the root's `unattended` (review 90 #6).
-    // H-67: a card run is unattended too — nobody watches it, and its ask is the owner's
-    // "needs you" card (H-77), never a chat approval.
-    const unattended = card
-      ? true
-      : run.trigger === "order"
+    const unattended =
+      run.trigger === "order"
         ? // DF-15: the target answers in the user's own chat, so an ask still reaches them.
           false
         : (delegation?.unattended ??
@@ -307,7 +293,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // route, and neither may a screen-control grant (provenance.ts).
     const fromRoutine = routineDescended(storage.runs, userId, run);
     // OB-99: only a turn a person typed here counts; anything another bot, a schedule, mail,
-    // a card or a program started does not. From the run's own record, never the wire.
+    // or a program started does not. From the run's own record, never the wire.
     const personTyped =
       run.trigger === "user" &&
       !unattended &&
@@ -315,12 +301,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       !fromRoutine &&
       delegation === undefined &&
       fromHandoff === undefined &&
-      card === undefined &&
       !automatedRuns.has(runId);
 
     const state = new TurnState({
       taintSources: run.taintSources,
-      turnsUsed: card?.spec.resume?.turns ?? 0,
+      turnsUsed: 0,
       provenance: {
         trigger: run.trigger,
         unattended,
@@ -328,7 +313,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         fromRoutine,
         delegated: delegation !== undefined,
         fromHandoff: fromHandoff !== undefined,
-        cardRun: card !== undefined,
         personTyped,
         servedProxy:
           automatedRuns.has(runId) || delegation?.servedProxy === true,
@@ -362,8 +346,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       conversationId,
       delegation?.spend,
     );
-    const effectiveBot = card?.spec.workerBot ?? bot;
-    const runtimeBrain = harnessOf(effectiveBot);
+    const runtimeBrain = harnessOf(bot);
 
     const prepared = prepareRunTools({
       options,
@@ -378,32 +361,25 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       fromHandoff,
       handoffDepth,
       maxHandoffs: limits.maxHandoffs,
-      card,
       runtimeBrain,
     });
 
-    // A delegated bot sees its task, never the conversation it was delegated from. A card
-    // run sees its card, fenced as the model text it is (INV-15); a resumed one, its own
-    // conversation as the model was last sent it.
-    const past = card
-      ? cardInitialMessages(card)
-      : delegation
-        ? {
-            messages: [
-              { role: "user", content: delegation.task } as LlmMessage,
-            ],
-            taint: delegation.taint,
-          }
-        : await historyLoader.loadHistory(
-            userId,
-            conversationId,
-            run.triggerMessageId,
-          );
+    // A delegated bot sees its task, never the conversation it was delegated from.
+    const past = delegation
+      ? {
+          messages: [{ role: "user", content: delegation.task } as LlmMessage],
+          taint: delegation.taint,
+        }
+      : await historyLoader.loadHistory(
+          userId,
+          conversationId,
+          run.triggerMessageId,
+        );
     // OB-47: the trigger message is the one this run is answering. Its attachments are
     // rendered in full (text fenced after the credential hold, a note for other files, image
     // bytes); history above named the older ones. A runtime gets the same render later for
     // its own turn, so doing it here too would hold one credential twice.
-    if (!card && !delegation && !runtimeBrain && run.triggerMessageId) {
+    if (!delegation && !runtimeBrain && run.triggerMessageId) {
       const trigger = storage.messages.get(userId, run.triggerMessageId);
       if (trigger?.role === "user" && (trigger.attachments?.length ?? 0) > 0) {
         const rendered = await historyLoader.renderModelUserTurn(
@@ -512,7 +488,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         ? (deviceId) => options.sandboxCeiling?.(deviceId)
         : undefined,
       modelInUse: () => modelInUse(),
-      cardId: card?.spec.cardId,
       ceiling,
       allowedDevices,
       directory: prepared.directory,
@@ -565,8 +540,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         auditBase,
       });
 
-    // OB-102: a run's progress check. Only the top run is checked (a chat, a schedule or, since
-    // OB-103, a project card): its subagents and delegations share its trace.
+    // OB-102: a run's progress check. Only the top run is checked (a chat or a schedule):
+    // its subagents and delegations share its trace.
     let stuckNudge = false;
     const watchdog =
       options.progressJudge && !delegation
@@ -585,16 +560,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         : undefined;
     try {
       if (runtimeBrain) {
-        if (card && cardRemainingTurns(card, state, limits.maxSteps) <= 0) {
-          return finish(userId, runId, "failed", {
-            code: "max_steps",
-            message: "no answer after 0 steps",
-          });
-        }
-        const bots =
-          !card && prepared.enabled.some((s) => s.name === LIST_BOTS_TOOL)
-            ? toolCatalogue.roster(userId, effectiveBot)
-            : [];
+        const bots = prepared.enabled.some((s) => s.name === LIST_BOTS_TOOL)
+          ? toolCatalogue.roster(userId, bot)
+          : [];
         // DF-64 review: a shared bot's name, written by another user, reaches the harness in
         // its instructions before any call, so the run is tainted from the start (INV-10).
         if (bots.some((b) => b.shared)) state.markTainted(["other_user"]);
@@ -607,7 +575,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           state.markTainted(["other_user"]);
         // T4.09: one harness turn is one Hub turn of the handoff chain's budget.
         state.countTurn();
-        card?.onTurn(state.turnsUsed);
         return await executeRuntime(
           {
             options,
@@ -621,7 +588,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             finish,
           },
           userId,
-          effectiveBot,
+          bot,
           runtimeBrain,
           run,
           signal,
@@ -630,7 +597,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             unattended,
             state,
             ...(delegation ? { delegation } : {}),
-            ...(card ? { card } : {}),
             specs: prepared.enabled,
             devices: prepared.handles,
             allowedDevices,
@@ -641,7 +607,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             },
             call: buildHarnessCallBridge({
               userId,
-              bot: effectiveBot,
+              bot,
               runId,
               enabled: prepared.enabled,
               state,
@@ -670,7 +636,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         unattended,
         stepBudget,
         delegation,
-        card,
         helperTurns,
         state,
         costTracker,
@@ -689,12 +654,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         takeSteering: (msgs) => {
           if (delegation) return Promise.resolve();
           // OB-102: a stuck verdict reaches the model once, as fixed text, before the
-          // user's own follow-ups. A card run (OB-103) gets the nudge but has no chat to steer.
+          // user's own follow-ups.
           if (stuckNudge) {
             stuckNudge = false;
             msgs.push({ role: "user", content: STUCK_NUDGE });
           }
-          if (card) return Promise.resolve();
           return chat.takeSteering({
             userId,
             conversationId,
@@ -775,27 +739,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     });
   }
 
-  const runCard: AgentLoop["runCard"] = (userId, spec) =>
-    startCardRun(
-      {
-        storage,
-        stream,
-        logger,
-        now,
-        maxRunMs: limits.maxRunMs,
-        active,
-        held: sanitizers.held,
-        finish,
-        executeLoop: executeTurnLoop,
-      },
-      userId,
-      spec,
-    );
-
   return {
     handler: chat.handler,
     send: chat.send,
-    runCard,
     cancel: chat.cancel,
     cancelAllFor: chat.cancelAllFor,
     stopConversation: chat.stopConversation,
@@ -807,8 +753,6 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       closing = true;
       const pending = [...active.values()];
       for (const run of pending) {
-        // H-67: a shutdown parks a card run rather than cancelling it: a restart resumes it.
-        run.park?.();
         run.controller.abort();
       }
       await Promise.allSettled(pending.map((r) => r.done));

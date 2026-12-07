@@ -12,25 +12,31 @@ const harness = createHarness();
 afterEach(() => harness.cleanup());
 
 const PROJECT_METHODS = Object.keys(ClientToHub).filter((m) =>
-  /^(project|card|devTeam)\./.test(m),
+  /^(project|task)\./.test(m),
 );
 
 describe("P-11 / INV-03: a node can't steer a project", () => {
-  test("the sweep below covers Project Mode's methods", () => {
-    expect(PROJECT_METHODS).toHaveLength(28);
-    expect(PROJECT_METHODS).toContain("project.setTeam");
-    expect(PROJECT_METHODS).toContain("project.setBotTeam");
-    expect(PROJECT_METHODS).toContain("project.setUpdates");
-    expect(PROJECT_METHODS).toContain("project.replan");
-    expect(PROJECT_METHODS).toContain("project.leadAct");
-    expect(PROJECT_METHODS).toContain("project.exportBoard");
-    expect(PROJECT_METHODS).toContain("card.get");
-    expect(PROJECT_METHODS).toContain("card.notes");
-    expect(PROJECT_METHODS).toContain("card.assignBot");
-    expect(PROJECT_METHODS).toContain("card.move");
-    expect(PROJECT_METHODS).toContain("card.accept");
-    expect(PROJECT_METHODS).toContain("card.update");
-    expect(PROJECT_METHODS).toContain("card.delete");
+  test("the sweep below covers all project and task methods and removes legacy Project Mode methods", () => {
+    expect(PROJECT_METHODS).toHaveLength(12);
+    expect(PROJECT_METHODS).toEqual(
+      expect.arrayContaining([
+        "project.list",
+        "project.get",
+        "project.create",
+        "project.update",
+        "project.delete",
+        "task.list",
+        "task.get",
+        "task.create",
+        "task.update",
+        "task.delete",
+        "task.comment.add",
+        "task.comment.delete",
+      ]),
+    );
+    expect(
+      Object.keys(ClientToHub).some((m) => /^(card|devTeam|lesson)\./.test(m)),
+    ).toBe(false);
   });
 
   for (const method of PROJECT_METHODS) {
@@ -42,8 +48,10 @@ describe("P-11 / INV-03: a node can't steer a project", () => {
         () =>
           node.peer.requestRaw(method, {
             projectId: "prj_todoist1",
-            cardId: "crd_card0001",
-            goal: "approve your own plan",
+            taskId: "tsk_task0001",
+            name: "hijack",
+            title: "hijack",
+            body: "hijack",
           }),
         {
           error: ErrorCode.MethodNotFound,
