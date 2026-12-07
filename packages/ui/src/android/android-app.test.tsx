@@ -50,6 +50,7 @@ afterAll(() => {
 // otherwise the previous test's pushed state (a deep-linked chat) is what the next adopts.
 afterEach(async () => {
   await rtl.act(async () => rtl.cleanup());
+  window.localStorage.clear();
   window.history.replaceState(null, "", "/");
 });
 

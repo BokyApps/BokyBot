@@ -879,6 +879,7 @@ export function ChatTab({
             overlay: undefined,
             page: undefined,
           });
+          return created.conversation.id;
         }}
         // OB-61: the title and expiry are the user's; the Hub refuses a main chat here.
         onUpdateTopic={async (conversationId, input) => {

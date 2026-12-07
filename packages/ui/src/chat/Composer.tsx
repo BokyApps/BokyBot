@@ -40,6 +40,7 @@ import {
   keyVerdict,
   textToSend,
 } from "./composer-helpers.ts";
+import { clearDraft, readDraft, writeDraft } from "./drafts.ts";
 import { useHistoryLightbox } from "./history-lightbox.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
 import {
@@ -57,6 +58,8 @@ export function Composer({
   onSend,
   upload = uploadFile,
   initial,
+  draftKey,
+  clock,
   devices,
   onTyping,
   share,
@@ -69,6 +72,10 @@ export function Composer({
   onSend: ChatViewProps["onSend"];
   upload?: Upload | undefined;
   initial?: ComposerSeed | undefined;
+  /** Storage key for unsent text (conversation id or `new:<botId>`). */
+  draftKey?: string | undefined;
+  /** Injected clock for the 10-minute draft TTL; defaults to `Date.now`. */
+  clock?: (() => number) | undefined;
   devices: readonly Device[];
   onTyping: (typing: boolean) => void;
   share: ChatViewProps["share"];
@@ -78,7 +85,25 @@ export function Composer({
   /** OB-63: whose name the placeholder and tooltip use while steering. */
   steerTo?: string | undefined;
 }) {
-  const [draft, setDraft] = useState(initial?.text ?? "");
+  const getNow = clock ?? Date.now;
+  const [draft, setDraft] = useState(() => {
+    if (initial?.text !== undefined) return initial.text;
+    if (draftKey === undefined) return "";
+    return readDraft(draftKey, getNow()) ?? "";
+  });
+  // Persist edits for 10 minutes without bumping `updatedAt` on a plain view/mount.
+  const initialDraft = useRef(draft);
+  const draftDirty = useRef(false);
+  const clockRef = useRef(clock);
+  clockRef.current = clock;
+  useEffect(() => {
+    if (draftKey === undefined) return;
+    if (!draftDirty.current) {
+      if (draft === initialDraft.current) return;
+      draftDirty.current = true;
+    }
+    writeDraft(draftKey, draft, (clockRef.current ?? Date.now)());
+  }, [draft, draftKey]);
   // AA-06: an Android share's own refusal (too many files), shown until the next share.
   const [fileError, setFileError] = useState<string>();
   const appliedShare = useRef<number | undefined>(undefined);
@@ -362,6 +387,11 @@ export function Composer({
       // Only what was sent goes: text typed during the send stays, and so do files added
       // after it (Sol, #461).
       const settled = draftAfterSend(draftNow.current, sentDraft);
+      if (draftKey !== undefined) {
+        const nowMs = (clockRef.current ?? Date.now)();
+        if (settled === "") clearDraft(draftKey, nowMs);
+        else writeDraft(draftKey, settled, nowMs);
+      }
       setDraft((current) => draftAfterSend(current, sentDraft));
       if (settled === "") {
         setCursor(0);

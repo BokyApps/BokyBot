@@ -129,11 +129,15 @@ export function ConversationPane({
   live,
   userAvatar,
   now,
+  clock,
+  draftKey,
   onTyping,
   providers,
   onNewTopic,
   onOpenChats,
   initialMoreOpen,
+  autoEditTopic,
+  onAutoEditHandled,
   onUpdateTopic,
   onDeleteTopic,
   onRestart,
@@ -151,6 +155,13 @@ export function ConversationPane({
   onOpenChats: (() => void) | undefined;
   /** OB-70: opens the header's "…" menu on the first paint (the visual proof). */
   initialMoreOpen: boolean | undefined;
+  /** Opens the header's topic editor right away (mobile after creating a new topical chat). */
+  autoEditTopic?: boolean | undefined;
+  onAutoEditHandled?: (() => void) | undefined;
+  /** Injected clock for the composer's 10-minute draft TTL. */
+  clock?: (() => number) | undefined;
+  /** Storage key for the composer's unsent draft. */
+  draftKey?: string | undefined;
   onUpdateTopic: ChatViewProps["onUpdateTopic"];
   onDeleteTopic: ChatViewProps["onDeleteTopic"];
   onRestart: ChatViewProps["onRestart"];
@@ -377,6 +388,7 @@ export function ConversationPane({
   );
   const [topicBusy, setTopicBusy] = useState(false);
   const [topicError, setTopicError] = useState(false);
+  const topicEditInput = useRef<HTMLInputElement>(null);
   const openTopicEdit = () => {
     if (!selected) return;
     setTopicTitleDraft(topicTitle(selected));
@@ -384,6 +396,21 @@ export function ConversationPane({
     setTopicError(false);
     setTopicEdit(true);
   };
+  useEffect(() => {
+    if (!autoEditTopic || !selected) return;
+    setTopicTitleDraft(topicTitle(selected));
+    setTopicDaysDraft(topicExpiryDays(selected));
+    setTopicError(false);
+    setTopicEdit(true);
+    onAutoEditHandled?.();
+  }, [autoEditTopic, onAutoEditHandled, selected]);
+  useEffect(() => {
+    if (!topicEdit) return;
+    const input = topicEditInput.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, [topicEdit]);
   const saveTopic = async (event: FormEvent) => {
     event.preventDefault();
     if (!selected || !onUpdateTopic || topicBusy) return;
@@ -783,11 +810,18 @@ export function ConversationPane({
         <form
           aria-label={`Edit ${topicTitle(selected)}`}
           onSubmit={saveTopic}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setTopicEdit(false);
+            }
+          }}
           className="flex flex-col gap-2 border-b border-border bg-surface p-3"
         >
           <label className="flex flex-col gap-1 text-xs text-muted">
             Title
             <input
+              ref={topicEditInput}
               value={topicTitleDraft}
               maxLength={200}
               onChange={(e) => setTopicTitleDraft(e.target.value)}
@@ -1017,6 +1051,8 @@ export function ConversationPane({
           onSend={send}
           upload={upload}
           initial={initialComposer}
+          draftKey={draftKey}
+          clock={clock}
           devices={devices}
           onTyping={onTyping}
           share={share}

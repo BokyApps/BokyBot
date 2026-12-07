@@ -37,6 +37,7 @@ const clients: HubClient[] = [];
 
 afterEach(async () => {
   rtl.cleanup();
+  window.localStorage.clear();
   await Promise.all(clients.splice(0).map((c) => c.close()));
   await Promise.all(hubs.splice(0).map((h) => h.stop()));
 });

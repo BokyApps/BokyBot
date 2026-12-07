@@ -354,6 +354,223 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     rtl.fireEvent.click(back);
     expect(q.queryByRole("button", { name: "Back to chat" })).toBeNull();
   });
+
+  test("topical chats display progress indicators next to their names matching avatar states", () => {
+    const thinking = topic("cnv_topic0003", "Build check", T0 + 2 * DAY + 1000);
+    const done = topic("cnv_topic0004", "Deploy fix", T0 + 2 * DAY + 2000);
+    const failed = topic("cnv_topic0005", "Broken run", T0 + 2 * DAY + 3000);
+    const review = topic("cnv_topic0006", "Needs ok", T0 + 2 * DAY + 4000);
+    const idle = topic("cnv_topic0007", "Quiet chat", T0 + DAY);
+    const { q } = renderChat({
+      conversations: [main, thinking, done, failed, review, idle],
+      selected: main,
+      activity: {
+        [thinking.id]: {
+          run: { ...f.run, status: "running" },
+          steps: [],
+          streaming: false,
+          asking: false,
+          seen: false,
+        },
+        [done.id]: {
+          run: { ...f.run, status: "succeeded" },
+          steps: [],
+          streaming: false,
+          asking: false,
+          seen: false,
+        },
+        [failed.id]: {
+          run: { ...f.run, status: "failed" },
+          steps: [],
+          streaming: false,
+          asking: false,
+          seen: false,
+        },
+        [review.id]: {
+          run: { ...f.run, status: "awaiting_approval" },
+          steps: [],
+          streaming: false,
+          asking: false,
+          seen: false,
+        },
+      },
+    });
+
+    const row = (prefix: string) =>
+      q.getByRole("button", { name: new RegExp(`^${prefix}, `) });
+
+    const thinkBtn = row("Build check");
+    expect(thinkBtn.getAttribute("aria-label")).toContain("Thinking");
+    expect(
+      thinkBtn.querySelector('[data-topic-state="thinking"]')?.className,
+    ).toContain("bg-ok");
+    expect(
+      thinkBtn.querySelector('[data-state-badge="thinking"]'),
+    ).toBeTruthy();
+
+    const doneBtn = row("Deploy fix");
+    expect(doneBtn.getAttribute("aria-label")).toContain("Task done");
+    expect(
+      doneBtn.querySelector('[data-topic-state="done"]')?.className,
+    ).toContain("bg-accent");
+    expect(doneBtn.querySelector('[data-state-badge="done"]')).toBeTruthy();
+
+    const errorBtn = row("Broken run");
+    expect(errorBtn.getAttribute("aria-label")).toContain("Blocked");
+    expect(
+      errorBtn.querySelector('[data-topic-state="error"]')?.className,
+    ).toContain("bg-danger");
+    expect(errorBtn.querySelector('[data-state-badge="error"]')).toBeTruthy();
+
+    const reviewBtn = row("Needs ok");
+    expect(reviewBtn.getAttribute("aria-label")).toContain("Needs review");
+    expect(
+      reviewBtn.querySelector('[data-topic-state="review"]')?.className,
+    ).toContain("bg-amber-500");
+    expect(reviewBtn.querySelector('[data-state-badge="review"]')).toBeTruthy();
+
+    const idleBtn = row("Quiet chat");
+    expect(idleBtn.getAttribute("aria-label")).not.toContain("Idle");
+    expect(
+      idleBtn.querySelector('[data-topic-state="idle"]')?.className,
+    ).toContain("bg-muted");
+    expect(idleBtn.querySelector("[data-state-badge]")).toBeNull();
+  });
+
+  test("typing in one topical chat marks only that topic as listening, not its siblings", () => {
+    const { q } = renderChat({ selected: TOPICS[0] });
+    const box = q.getByRole("textbox", { name: "Message" });
+    rtl.fireEvent.change(box, { target: { value: "typing here" } });
+    const activeRow = q.getByRole("button", { name: /^Tax question, / });
+    const siblingRow = q.getByRole("button", { name: /^Trip plan, / });
+    expect(activeRow.getAttribute("aria-label")).toContain("Listening");
+    expect(
+      activeRow.querySelector('[data-state-badge="listening"]'),
+    ).toBeTruthy();
+    expect(siblingRow.getAttribute("aria-label")).not.toContain("Listening");
+    expect(siblingRow.querySelector("[data-state-badge]")).toBeNull();
+  });
+
+  test("unsent drafts survive switching chats for 10 minutes, expire after 10 minutes, and clear on send", async () => {
+    let now = T0 + 3 * DAY;
+    const sent: string[] = [];
+    const view = rtl.render(
+      <ChatView
+        conversations={[main, ...TOPICS]}
+        selected={TOPICS[0]}
+        messages={[]}
+        bots={[boss]}
+        activeBotId={boss.id}
+        clock={() => now}
+        onSelect={() => {}}
+        onSelectBot={() => {}}
+        onSend={async (text) => {
+          sent.push(text);
+        }}
+      />,
+    );
+    const q = rtl.within(view.container);
+    const box = () =>
+      q.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+
+    // Type into Topic 1, switch to Topic 2, then return within 10 minutes.
+    rtl.fireEvent.change(box(), { target: { value: "draft for topic one" } });
+    view.rerender(
+      <ChatView
+        conversations={[main, ...TOPICS]}
+        selected={TOPICS[1]}
+        messages={[]}
+        bots={[boss]}
+        activeBotId={boss.id}
+        clock={() => now}
+        onSelect={() => {}}
+        onSelectBot={() => {}}
+        onSend={async (text) => {
+          sent.push(text);
+        }}
+      />,
+    );
+    expect(box().value).toBe("");
+    rtl.fireEvent.change(box(), { target: { value: "draft for topic two" } });
+
+    now += 5 * 60 * 1000;
+    view.rerender(
+      <ChatView
+        conversations={[main, ...TOPICS]}
+        selected={TOPICS[0]}
+        messages={[]}
+        bots={[boss]}
+        activeBotId={boss.id}
+        clock={() => now}
+        onSelect={() => {}}
+        onSelectBot={() => {}}
+        onSend={async (text) => {
+          sent.push(text);
+        }}
+      />,
+    );
+    expect(box().value).toBe("draft for topic one");
+
+    // Sending clears the saved draft immediately.
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(box().closest("form") as HTMLFormElement);
+    });
+    expect(sent).toEqual(["draft for topic one"]);
+    expect(box().value).toBe("");
+
+    // Switching away and back to Topic 1 does not bring back the sent draft.
+    view.rerender(
+      <ChatView
+        conversations={[main, ...TOPICS]}
+        selected={TOPICS[1]}
+        messages={[]}
+        bots={[boss]}
+        activeBotId={boss.id}
+        clock={() => now}
+        onSelect={() => {}}
+        onSelectBot={() => {}}
+        onSend={async (text) => {
+          sent.push(text);
+        }}
+      />,
+    );
+    expect(box().value).toBe("draft for topic two");
+
+    // After 10 minutes pass, Topic 2's unsent draft expires.
+    now += 10 * 60 * 1000;
+    view.rerender(
+      <ChatView
+        conversations={[main, ...TOPICS]}
+        selected={TOPICS[0]}
+        messages={[]}
+        bots={[boss]}
+        activeBotId={boss.id}
+        clock={() => now}
+        onSelect={() => {}}
+        onSelectBot={() => {}}
+        onSend={async (text) => {
+          sent.push(text);
+        }}
+      />,
+    );
+    expect(box().value).toBe("");
+    view.rerender(
+      <ChatView
+        conversations={[main, ...TOPICS]}
+        selected={TOPICS[1]}
+        messages={[]}
+        bots={[boss]}
+        activeBotId={boss.id}
+        clock={() => now}
+        onSelect={() => {}}
+        onSelectBot={() => {}}
+        onSend={async (text) => {
+          sent.push(text);
+        }}
+      />,
+    );
+    expect(box().value).toBe("");
+  });
 });
 
 describe("OB-61 in the app against the fake Hub", () => {
@@ -449,7 +666,7 @@ describe("OB-61 in the app against the fake Hub", () => {
     ).toBe(true);
   });
 
-  test("New chat creates a topic in one click and opens it", async () => {
+  test("New chat creates a topic in one click, opens it, and immediately enters edit/rename mode", async () => {
     const { q, hub } = await chatApp(events());
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "New chat" }));
@@ -463,6 +680,69 @@ describe("OB-61 in the app against the fake Hub", () => {
       expiryDays: 7,
     });
     await until(() => openChat(q) === "New topic", "the new topic to open");
+    const editForm = await until(
+      () => q.queryByRole("form", { name: "Edit New topic" }),
+      "the immediate rename form",
+    );
+    const titleInput = rtl
+      .within(editForm)
+      .getByRole("textbox", { name: "Title" }) as HTMLInputElement;
+    expect(titleInput.value).toBe("New topic");
+    expect(document.activeElement).toBe(titleInput);
+
+    // Renaming and saving updates the newly created topic.
+    rtl.fireEvent.change(titleInput, { target: { value: "Server upgrade" } });
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(editForm);
+    });
+    const updateCall = await until(
+      () => hub.received.find((c) => c.method === "conversation.update"),
+      "the rename update call",
+    );
+    expect(updateCall.params).toMatchObject({
+      title: "Server upgrade",
+      expiryDays: 7,
+    });
+  });
+
+  test("creating a new topical chat on desktop enters inline row edit mode and Escape keeps the default", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(min-width: 768px)",
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const { q, hub } = await chatApp(events());
+      await until(() => openChat(q) === main.title, "the main chat to open");
+      await rtl.act(async () => {
+        rtl.fireEvent.click(q.getByRole("button", { name: "+ New chat" }));
+      });
+      await until(() => openChat(q) === "New topic", "the new topic to open");
+      const list = q.getByRole("list", { name: "Chats with Boss" });
+      const editForm = await until(
+        () => rtl.within(list).queryByRole("form", { name: "Edit New topic" }),
+        "the inline row rename form on desktop",
+      );
+      const titleInput = rtl
+        .within(editForm)
+        .getByRole("textbox", { name: "Title" }) as HTMLInputElement;
+      expect(document.activeElement).toBe(titleInput);
+      // Dismissing with Escape leaves the default "New topic" and 1-week expiry untouched.
+      rtl.fireEvent.keyDown(editForm, { key: "Escape" });
+      expect(q.queryByRole("form", { name: "Edit New topic" })).toBeNull();
+      expect(
+        hub.received.find((c) => c.method === "conversation.update"),
+      ).toBeUndefined();
+      expect(openChat(q)).toBe("New topic");
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 
   test("a first message with no main chat makes one, named after the bot, and the next goes there", async () => {

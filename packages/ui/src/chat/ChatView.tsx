@@ -5,8 +5,8 @@
  */
 
 import type { Bot, Conversation } from "@bokybot/protocol";
-import { useEffect, useId, useState } from "react";
-import { BotChats, BotChatsRail } from "../bots/BotChats.tsx";
+import { useCallback, useEffect, useId, useState } from "react";
+import { BotChats, BotChatsRail, type TopicInput } from "../bots/BotChats.tsx";
 import {
   BOTS_WIDTH_KEY,
   ColumnResizeHandle,
@@ -19,6 +19,7 @@ import { useNav } from "../shell/nav-history.ts";
 import { avatarState } from "./activity.ts";
 import { BotList } from "./BotList.tsx";
 import { ConversationPane } from "./ConversationPane.tsx";
+import { DEFAULT_TOPIC_DAYS } from "./topics.ts";
 import type { ChatViewProps } from "./types.ts";
 
 /** OB-71: the two desktop columns' widths. `min` is the rail's threshold and `rail` its width. */
@@ -171,6 +172,37 @@ export function ChatView({
     if (!nav) setDrawerOpen(false);
   };
   const [creating, setCreating] = useState(initialTopicForm ?? false);
+  // Newly created topical chats immediately enter edit/rename mode; if dismissed, they
+  // keep the Hub's default "New topic" title and 1-week expiry. Tracked with its botId so
+  // a brief `activeBotId === undefined` frame while the created event lands never drops it.
+  const [pendingEditTopic, setPendingEditTopic] = useState<
+    { botId: Bot["id"]; id: Conversation["id"] } | undefined
+  >(undefined);
+  const clearPendingEdit = useCallback(
+    () => setPendingEditTopic(undefined),
+    [],
+  );
+  useEffect(() => {
+    if (
+      activeBotId !== undefined &&
+      pendingEditTopic !== undefined &&
+      activeBotId !== pendingEditTopic.botId
+    ) {
+      setPendingEditTopic(undefined);
+    }
+  }, [activeBotId, pendingEditTopic]);
+  const createTopicAndEdit = async (
+    botId: Bot["id"],
+    input: TopicInput,
+  ): Promise<Conversation["id"] | undefined> => {
+    if (!onCreateTopic) return undefined;
+    const createdId = await onCreateTopic(botId, input);
+    if (createdId) {
+      setPendingEditTopic({ botId, id: createdId });
+      return createdId;
+    }
+    return undefined;
+  };
   const chatBot = bots?.find((b) => b.id === activeBotId);
   const botChats = chatBot
     ? conversations.filter((c) => c.botId === chatBot.id)
@@ -194,6 +226,10 @@ export function ChatView({
       id === undefined ? undefined : activity[id],
       typing && botId !== undefined && botId === activeBotId,
     );
+  // Per-topic progress state: only the topic currently being typed in is "listening".
+  const topicStateOf = (id: Conversation["id"]) =>
+    avatarState(activity[id], typing && selected?.id === id);
+  const draftKey = selected?.id ?? (draft ? `new:${draft.id}` : undefined);
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* On mobile the list is its own screen; on md+ it is a fixed side column. OB-44: it is
@@ -286,10 +322,14 @@ export function ChatView({
                     topics={topics}
                     selectedId={selected?.id}
                     onSelect={onSelect}
+                    stateOf={topicStateOf}
                     onNewTopic={
                       onCreateTopic
                         ? () => {
-                            void onCreateTopic(chatBot.id, { expiryDays: 7 });
+                            botsColumn.reset();
+                            void createTopicAndEdit(chatBot.id, {
+                              expiryDays: DEFAULT_TOPIC_DAYS,
+                            });
                           }
                         : undefined
                     }
@@ -305,9 +345,12 @@ export function ChatView({
                       onSelect(id);
                     }}
                     onCreate={async (input) => {
-                      if (!onCreateTopic) return;
-                      await onCreateTopic(chatBot.id, input);
+                      const createdId = await createTopicAndEdit(
+                        chatBot.id,
+                        input,
+                      );
                       settleDrawer();
+                      return createdId;
                     }}
                     onUpdate={async (id, input) => {
                       if (!onUpdateTopic) return;
@@ -316,6 +359,13 @@ export function ChatView({
                     {...(onDeleteTopic ? { onDelete: onDeleteTopic } : {})}
                     creating={creating}
                     onCreatingChange={setCreating}
+                    stateOf={topicStateOf}
+                    autoEditId={
+                      desktop && pendingEditTopic?.botId === chatBot.id
+                        ? pendingEditTopic.id
+                        : undefined
+                    }
+                    onAutoEditHandled={clearPendingEdit}
                     now={now}
                   />
                 )
@@ -417,15 +467,25 @@ export function ChatView({
             live={stateOf(activeBotId, selected?.id)}
             userAvatar={userAvatar}
             now={now}
+            clock={clock}
+            draftKey={draftKey}
             onTyping={setTyping}
             providers={sourceProviders}
             onNewTopic={
               onCreateTopic && chatBot
                 ? () => {
-                    void onCreateTopic(chatBot.id, { expiryDays: 7 });
+                    void createTopicAndEdit(chatBot.id, {
+                      expiryDays: DEFAULT_TOPIC_DAYS,
+                    });
                   }
                 : undefined
             }
+            autoEditTopic={
+              !desktop &&
+              pendingEditTopic !== undefined &&
+              selected?.id === pendingEditTopic.id
+            }
+            onAutoEditHandled={clearPendingEdit}
             onOpenChats={chatBot ? openChats : undefined}
             initialMoreOpen={initialMoreOpen}
             onUpdateTopic={onUpdateTopic}

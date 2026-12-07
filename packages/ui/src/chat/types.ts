@@ -239,7 +239,10 @@ export interface ChatViewProps {
    * chat"). The result is opened by the container; a rejection is shown in the form.
    */
   onCreateTopic?:
-    | ((botId: Bot["id"], input: TopicInput) => Promise<void>)
+    | ((
+        botId: Bot["id"],
+        input: TopicInput,
+      ) => Promise<Conversation["id"] | undefined> | Promise<void>)
     | undefined;
   /** OB-61: renames a topical chat or changes when it expires. */
   onUpdateTopic?:
