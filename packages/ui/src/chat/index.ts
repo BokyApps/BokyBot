@@ -46,6 +46,14 @@ export {
   isVisibleMessage,
   visibleMessages,
 } from "./messages.ts";
+export type { DayDivider, TimestampFormatOptions } from "./timestamp.ts";
+export {
+  formatMessageDayLabel,
+  formatMessageFullTimestamp,
+  formatMessageTime,
+  localDayKey,
+  messageDayLabels,
+} from "./timestamp.ts";
 export type {
   ChatViewProps,
   ComposerSeed,
