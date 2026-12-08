@@ -33,7 +33,7 @@ import {
   type SkillCuratorEntry,
   type UserId,
 } from "@bokybot/protocol";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
 import {
   apiModelOf,
@@ -234,6 +234,7 @@ export function BotConfig({
   deleting = false,
 }: BotConfigProps) {
   const sharing = useFeature("sharing");
+  const skillDescIdBase = useId();
   const [open, setOpen] = useState<ReadonlySet<BotSection>>(
     () => new Set(initialOpenSections),
   );
@@ -858,6 +859,10 @@ export function BotConfig({
                       className="flex flex-col gap-2"
                     >
                       <legend className="text-sm font-medium">Skills</legend>
+                      <p className="text-xs text-muted">
+                        Installed on this Hub — enable the ones this bot should
+                        use.
+                      </p>
                       {skills === undefined ? (
                         <p className="text-sm text-muted">Reading skills…</p>
                       ) : skills.length === 0 ? (
@@ -865,33 +870,46 @@ export function BotConfig({
                           No skills are installed on this Hub yet.
                         </p>
                       ) : (
-                        skills.map((s) => (
-                          <label
-                            key={s.name}
-                            className="flex min-h-11 items-center gap-2 text-sm"
-                          >
-                            <input
-                              type="checkbox"
-                              className="size-4"
-                              checked={chosenSkills.includes(s.name)}
-                              disabled={busy}
-                              onChange={(e) => {
-                                const on = e.currentTarget.checked;
-                                setChosenSkills((prev) =>
-                                  on
-                                    ? [...new Set([...prev, s.name])]
-                                    : prev.filter((n) => n !== s.name),
-                                );
-                              }}
-                            />
-                            <span className={wraps}>{s.name}</span>
-                            {s.disabled ? (
-                              <span className="text-xs text-muted">
-                                turned off by the curator
-                              </span>
-                            ) : null}
-                          </label>
-                        ))
+                        skills.map((s, i) => {
+                          const descId = s.description
+                            ? `${skillDescIdBase}-skill-${i}`
+                            : undefined;
+                          return (
+                            <div key={s.name} className="flex flex-col">
+                              <label className="flex min-h-11 items-center gap-2 text-sm">
+                                <input
+                                  type="checkbox"
+                                  className="size-4 shrink-0"
+                                  aria-describedby={descId}
+                                  checked={chosenSkills.includes(s.name)}
+                                  disabled={busy}
+                                  onChange={(e) => {
+                                    const on = e.currentTarget.checked;
+                                    setChosenSkills((prev) =>
+                                      on
+                                        ? [...new Set([...prev, s.name])]
+                                        : prev.filter((n) => n !== s.name),
+                                    );
+                                  }}
+                                />
+                                <span className={wraps}>{s.name}</span>
+                                {s.disabled ? (
+                                  <span className="text-xs text-muted">
+                                    turned off by the curator
+                                  </span>
+                                ) : null}
+                              </label>
+                              {s.description ? (
+                                <p
+                                  id={descId}
+                                  className={`-mt-2 pb-1 pl-6 text-xs text-muted ${wraps}`}
+                                >
+                                  {s.description}
+                                </p>
+                              ) : null}
+                            </div>
+                          );
+                        })
                       )}
                     </fieldset>
                     <fieldset

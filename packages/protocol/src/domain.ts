@@ -1243,6 +1243,8 @@ export type SkillSourceKind = z.infer<typeof SkillSourceKind>;
 /** What the curator knows about one installed skill (K-03). */
 export const SkillCuratorEntry = z.object({
   name: SkillName,
+  /** Short one-line summary from SKILL.md frontmatter, for bot skill pickers. */
+  description: z.string().max(1024).optional(),
   source: SkillSourceKind,
   /** Reads of this skill, Hub-wide, since the Hub has existed. */
   useCount: z.number().int().min(0),

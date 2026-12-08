@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,8 +18,9 @@ import {
   seedBundledSkills,
   stageSkillFromGit,
 } from "./install.ts";
-import { loadSkills as scan } from "./loader.ts";
+import { readSkillBody, readSkillFile, loadSkills as scan } from "./loader.ts";
 import { readLock } from "./lock.ts";
+import { reviewSkillDraft } from "./review.ts";
 
 let root: string;
 let src: string;
@@ -191,17 +199,26 @@ describe("K-02 install from a git URL", () => {
 });
 
 describe("K-02 bundled starter skills", () => {
-  test("the five starters exist, validate, and seed into an empty root", async () => {
+  test("all bundled skills exist, validate, seed into an empty root with bundledVerified, and pass SEC-42 review", async () => {
     const { skills, errors } = await listBundled();
     expect(errors).toEqual([]);
     expect(skills).toEqual([
+      "better-interface",
+      "create-verification-skill",
+      "deslop",
       "disk-backup-checks",
       "docker-compose-ops",
+      "emil-design-eng",
       "git-workflows",
+      "grill-me",
+      "impeccable",
+      "improve-codebase-architecture",
       "linux-app-install",
       "linux-game-troubleshooting",
+      "migrate-oxlint-config",
       "research-report-writing",
       "systemd-service-debugging",
+      "thermo-nuclear-code-quality-review",
     ]);
     const seeded = await seedBundledSkills(root);
     expect(seeded.errors).toEqual([]);
@@ -209,6 +226,29 @@ describe("K-02 bundled starter skills", () => {
     const scanned = await scan(root);
     expect(scanned.errors).toEqual([]);
     expect(scanned.skills.map((s) => s.name)).toEqual(skills);
+    for (const skill of scanned.skills) {
+      expect(skill.bundledVerified).toBe(true);
+      const body = await readSkillBody(skill);
+      expect(body.length).toBeLessThan(15_000);
+      expect(
+        reviewSkillDraft(readFileSync(join(skill.dir, "SKILL.md"), "utf8")),
+      ).toEqual([]);
+      const refsDir = join(skill.dir, "references");
+      let refs: string[] = [];
+      try {
+        refs = readdirSync(refsDir);
+      } catch {
+        refs = [];
+      }
+      for (const ref of refs) {
+        const fileRes = await readSkillFile(skill, `references/${ref}`);
+        expect(fileRes.ok).toBe(true);
+        if (fileRes.ok) {
+          expect(fileRes.text.length).toBeLessThan(15_000);
+          expect(reviewSkillDraft(fileRes.text)).toEqual([]);
+        }
+      }
+    }
   });
 
   test("seeding never overwrites an operator's edits", async () => {

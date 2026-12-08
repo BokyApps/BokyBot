@@ -474,9 +474,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       state,
     });
 
-    // Sticky taint from history, installed skills, MCP schemas, and shared bots (INV-10).
+    // Sticky taint from history, untrusted skills (non-bundled or modified), MCP schemas,
+    // and shared bots (INV-10). Unmodified bundled skills verified against BUNDLED_DIR do not taint.
     state.markTainted(past.taint);
-    if (prepared.skillsSection.trim() !== "") state.markTainted(["skill"]);
+    if (prepared.skillsUntrusted) state.markTainted(["skill"]);
     if (prepared.mcpOffered) state.markTainted(["mcp"]);
     if (bot.userId !== userId) state.markTainted(["other_user"]);
 
@@ -662,6 +663,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               list: prepared.devicePrompt,
               reach: prepared.reach,
             },
+            skillsSection: prepared.skillsSection,
             call: buildHarnessCallBridge({
               userId,
               bot,

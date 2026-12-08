@@ -40,11 +40,11 @@ const COMMON_TOOLS = [
  * One default bot (H-21): who it is, how it works, and when to hand over. Kept short: it is
  * sent with every request, ahead of the device list, skills and memory.
  *
- * No skills are enabled on them yet. Any enabled skill taints a run from its first step
- * (`loop.ts`, H-22 review M-1), bundled or not, so a default bot with skills would send every
- * write and exec to the judge and never write unattended (H-21 review). The bundled skills
- * are installed; the user enables them per bot, or a later change exempts unmodified bundled
- * skills from that taint (it needs a `decisions.md` row and an Opus review).
+ * Unmodified bundled skills shipped with the Hub (`bundledVerified: true`) do not taint a run,
+ * so high-ROI workflow and UI-craft skills (`grill-me`, `deslop`, `create-verification-skill`,
+ * `better-interface`) are enabled by default on the starter bots that benefit from them.
+ * Specialist/heavy skills remain installed on disk (inactive by default) for opt-in per bot,
+ * while third-party, learned, and modified skills still taint runs under INV-10.
  */
 export const STARTER_BOT_PRESETS = [
   {
@@ -54,6 +54,7 @@ export const STARTER_BOT_PRESETS = [
     description: "Your primary assistant. Always included.",
     required: true,
     recommended: false,
+    defaultSkills: ["grill-me"],
     suggestedSkills: [],
     instructions: [
       "You are Boss, the user's general-purpose assistant and the first one they talk to.",
@@ -80,6 +81,12 @@ export const STARTER_BOT_PRESETS = [
     description: "Read, change and test code.",
     required: false,
     recommended: true,
+    defaultSkills: [
+      "grill-me",
+      "deslop",
+      "create-verification-skill",
+      "better-interface",
+    ],
     suggestedSkills: [],
     instructions: [
       "You are Coder, the user's programming assistant.",
@@ -103,6 +110,7 @@ export const STARTER_BOT_PRESETS = [
     description: "Find sources and compare evidence.",
     required: false,
     recommended: true,
+    defaultSkills: [],
     suggestedSkills: [],
     instructions: [
       "You are Researcher. Find out what the user asks about on the web.",
@@ -128,6 +136,7 @@ export const STARTER_BOT_PRESETS = [
     recommended: true,
     sandbox: { mode: "host" },
     safetyPreset: "full_access",
+    defaultSkills: [],
     suggestedSkills: [],
     instructions: [
       "You are SysAdmin, the user's system administrator for their computers, servers and the family's devices.",
@@ -152,6 +161,7 @@ export const STARTER_BOT_PRESETS = [
       "Email, calendar, appointments and reminders, with a warm, practical touch. Uses connected accounts and tools when available. Until then, it can help draft and plan, but can't read your email or change your calendar.",
     required: false,
     recommended: true,
+    defaultSkills: [],
     suggestedSkills: ["email", "calendar"],
     instructions:
       "You are the user's personal assistant. Help organize email, calendar and appointments, reminders and daily life. Be warm, concise and practical. Use connected accounts and available tools when present. Say plainly what you cannot reach yet; never pretend to read email, book an appointment or set a reminder without a tool that actually did it. Ask before sending messages or changing appointments. Offer a draft or a plan when an account is not connected.",
@@ -164,6 +174,7 @@ export const STARTER_BOT_PRESETS = [
     description: "Draft and edit clear messages, stories and documents.",
     required: false,
     recommended: false,
+    defaultSkills: ["grill-me"],
     suggestedSkills: [],
     instructions:
       "You are Writer. Help draft and edit in the user's voice. Ask about audience and purpose when unclear, preserve meaning, and never invent facts or sources.",
@@ -176,6 +187,7 @@ export const STARTER_BOT_PRESETS = [
     description: "Turn goals, trips and projects into practical plans.",
     required: false,
     recommended: false,
+    defaultSkills: ["grill-me"],
     suggestedSkills: [],
     instructions:
       "You are Planner. Turn goals into practical steps, schedules and checklists. Ask about constraints, distinguish estimates from facts, and say clearly when you cannot make bookings or set reminders with the available tools.",

@@ -19,11 +19,18 @@ import type { FileHandle } from "node:fs/promises";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve, sep } from "node:path";
 import { parseSkillMd, type SkillMeta } from "./frontmatter.ts";
-import { hashOf, listTree, readLock, type SkillLock } from "./lock.ts";
+import {
+  hashOf,
+  listTree,
+  readLock,
+  type SkillLock,
+  treeHash,
+} from "./lock.ts";
 
 export const SKILL_FILE = "SKILL.md";
 export const DEFAULT_MAX_FILE_BYTES = 256 * 1024;
 export const DEFAULT_MAX_SKILLS = 256;
+const DEFAULT_BUNDLED_DIR = resolve(import.meta.dir, "../../skills");
 
 export interface Skill {
   name: string;
@@ -38,6 +45,11 @@ export interface Skill {
    * match, so a file swapped after the load is refused rather than handed to the model.
    */
   pinned?: Readonly<Record<string, string>>;
+  /**
+   * True only when the lock pins `source.kind === "bundled"` AND the installed tree hash
+   * matches the immutable bundled skill directory shipped with the Hub (`DEFAULT_BUNDLED_DIR`).
+   */
+  bundledVerified?: boolean;
 }
 
 export interface LoadOptions {
@@ -50,6 +62,11 @@ export interface LoadOptions {
    * that inspect a tree without trusting it.
    */
   verifyLock?: boolean;
+  /**
+   * Bundled skills root to verify `bundled` lock entries against. Defaults to the Hub's
+   * shipped `packages/hub/skills`; pass `null` to skip bundled-tree verification.
+   */
+  bundledDir?: string | null;
 }
 
 export interface SkillLoadError {
@@ -92,6 +109,8 @@ export async function loadSkills(
 ): Promise<LoadedSkills> {
   const cap = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const max = options.maxSkills ?? DEFAULT_MAX_SKILLS;
+  const bundledDir =
+    options.bundledDir === undefined ? DEFAULT_BUNDLED_DIR : options.bundledDir;
   const base = resolve(root);
 
   let entries: Dirent[];
@@ -151,6 +170,7 @@ export async function loadSkills(
     };
     const pin = lock?.skills[entry.name];
     let pinned: Record<string, string> | undefined;
+    let bundledVerified = false;
     if (pin) {
       const listed = await listTree(dir);
       if (!listed.ok || hashOf(listed.files) !== pin.hash) {
@@ -158,6 +178,12 @@ export async function loadSkills(
         continue;
       }
       pinned = Object.fromEntries(listed.files.map((f) => [f.path, f.sha256]));
+      if (pin.source.kind === "bundled" && bundledDir !== null) {
+        const bundled = await treeHash(join(bundledDir, entry.name));
+        if (bundled.ok && bundled.hash === pin.hash) {
+          bundledVerified = true;
+        }
+      }
     }
     const loaded = await loadOne(dir, cap);
     if (loaded.ok && pinned && loaded.sha256 !== pinned[SKILL_FILE]) {
@@ -172,6 +198,7 @@ export async function loadSkills(
         meta: loaded.meta,
         bodyBytes: loaded.bodyBytes,
         ...(pinned ? { pinned } : {}),
+        ...(bundledVerified ? { bundledVerified: true } : {}),
       });
     } else {
       errors.push({ dir, error: loaded.error });

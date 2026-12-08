@@ -428,6 +428,7 @@ export function createCurator(options: CuratorOptions): Curator {
     const lastUsedAt = row ? row.last_used_at : null;
     return {
       name: skill.name,
+      description: skill.description,
       source: kind,
       useCount: row ? row.use_count : 0,
       lastUsedAt,

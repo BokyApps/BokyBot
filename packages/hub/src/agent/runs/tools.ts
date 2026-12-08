@@ -23,7 +23,7 @@ import { mcpEnabled } from "../../nodes/mcp.ts";
 import { type DeviceHandle, renderDevicePrompt } from "../../nodes/prompt.ts";
 import type { LlmToolDef } from "../../providers/index.ts";
 import { runtimeHistoryTools } from "../../runtimes/history.ts";
-import { skillsPrompt } from "../../skills/index.ts";
+import { enabledSkills, skillsPrompt } from "../../skills/index.ts";
 import type { HubTool } from "../../tools/types.ts";
 import { DELEGATE_TOOL, delegateDef, delegateDefFor } from "../delegate.ts";
 import { groupHandoffDef } from "../handoff.ts";
@@ -183,6 +183,7 @@ export interface PreparedRunTools {
   groupHandoff: boolean;
   mcpOffered: boolean;
   skillsSection: string;
+  skillsUntrusted: boolean;
 }
 
 export function prepareRunTools(params: {
@@ -499,7 +500,10 @@ export function prepareRunTools(params: {
     }
   }
 
-  const skillsSection = skillsPrompt(options.skills?.() ?? [], bot.skills);
+  const allSkills = options.skills?.() ?? [];
+  const activeSkills = enabledSkills(allSkills, bot.skills);
+  const skillsSection = skillsPrompt(allSkills, bot.skills);
+  const skillsUntrusted = activeSkills.some((s) => s.bundledVerified !== true);
 
   return {
     directory,
@@ -514,5 +518,6 @@ export function prepareRunTools(params: {
     groupHandoff,
     mcpOffered,
     skillsSection,
+    skillsUntrusted,
   };
 }

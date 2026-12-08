@@ -328,6 +328,19 @@ function hubToolsSection(
   return lines.join("\n");
 }
 
+/** Harness runs: map `skillsPrompt`'s `skill_read` to the bridge's exposed tool name (`mcp_hub_skill_read`). */
+function runtimeSkillsSection(
+  skills: string | undefined,
+  tools: readonly HubToolEntry[],
+): string {
+  const trimmed = skills?.trim() ?? "";
+  if (!trimmed) return "";
+  const exposed = runtimeKnowledgeTools(tools).name("skill_read");
+  return exposed === "skill_read"
+    ? trimmed
+    : trimmed.replace("`skill_read`", `\`${exposed}\``);
+}
+
 /** DF-34: keep rules stable for runtime caches, with changing context after them. */
 export function buildRuntimeInstructions(ctx: {
   bot: Bot;
@@ -343,6 +356,8 @@ export function buildRuntimeInstructions(ctx: {
   rules?: string;
   capabilities: string;
   repos?: string;
+  /** The bot's enabled skills as `skillsPrompt` renders them (K-01); empty for none. */
+  skills?: string;
   /** DF-64: the run's Hub tools as the bridge exposes them. */
   tools?: readonly HubToolEntry[];
   /** DF-64: the bots `list_bots` returns, when the run has it. */
@@ -375,6 +390,7 @@ export function buildRuntimeInstructions(ctx: {
     ctx.bot.personality?.trim()
       ? `Personality and tone:\n${cleanUntrusted(ctx.bot.personality.trim())}`
       : "",
+    runtimeSkillsSection(ctx.skills, ctx.tools ?? []),
     // OB-52: the primary bot's settings tools, on the owner's chat runs only.
     `Workspace: ${JSON.stringify(ctx.cwd)}${ctx.roots.length > 0 ? `\nFolders: ${JSON.stringify(ctx.roots)}` : ""}`,
     ctx.rules
@@ -480,6 +496,7 @@ export function defaultBotInputs(now: number): NewBot[] {
     avatar: `preset:${d.name.toLowerCase()}`,
     instructions: d.instructions,
     tools: [...d.tools],
+    skills: [...d.defaultSkills],
     allowedDevices: "all",
     visibility: "personal",
     createdAt: now + i,

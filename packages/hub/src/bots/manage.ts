@@ -1254,6 +1254,7 @@ export function createBotManager(options: BotManagerOptions): {
               if (c?.enable) storage.runtimeSettings.setEnabled(c.enable, true);
             const at = now();
             const tools = options.toolNames(userId);
+            const knownSkills = options.skillNames();
             const bots = selected.map((pick, i) => {
               const sandbox: BotSandbox =
                 "sandbox" in pick.preset ? pick.preset.sandbox : HOST_SANDBOX;
@@ -1277,7 +1278,9 @@ export function createBotManager(options: BotManagerOptions): {
                         : {}),
                     }),
                 tools: pick.preset.tools.filter((t) => tools.has(t)),
-                skills: [],
+                skills: pick.preset.defaultSkills.filter((s) =>
+                  knownSkills.has(s),
+                ),
                 allowedDevices: "all",
                 sandbox,
                 ...(safetyPreset ? { safetyPreset } : {}),

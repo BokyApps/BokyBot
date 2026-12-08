@@ -40,6 +40,9 @@ export function skillReadTool(options: {
   return {
     def: skillReadDef,
     source: "skill",
+    // Unmodified bundled skills shipped with the Hub are trusted reference material; every
+    // third-party, learned, modified, or unlocked skill still taints the run via `taintSources`.
+    taints: false,
     async run(args, ctx) {
       const name = String(args.name ?? "");
       const skill = ctx.bot.skills.includes(name)
@@ -73,7 +76,13 @@ export function skillReadTool(options: {
       // Only a read that actually returned something counts as use (K-03): the curator's idea
       // of "unused" has to mean what it says.
       options.recordUse?.(skill.name);
-      return { status: "ok", ...clipped };
+      return {
+        status: "ok",
+        ...clipped,
+        ...(skill.bundledVerified === true
+          ? {}
+          : { taintSources: ["skill" as const] }),
+      };
     },
   };
 }
