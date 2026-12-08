@@ -573,13 +573,20 @@ export function TasksPanel({
             <span aria-hidden="true">{settledOpen ? "▾" : "▸"}</span>
           </button>
           {settledOpen ? (
-            settledTasks.length === 0 ? (
-              <p className="px-1 py-1 text-xs text-muted">No settled tasks.</p>
-            ) : (
-              <ul aria-label="Settled tasks" className="flex flex-col gap-1">
-                {settledTasks.map(renderTaskRow)}
-              </ul>
-            )
+            <>
+              <p className="px-1 text-[11px] text-muted">
+                Settled tasks are removed after 7 days unless reopened.
+              </p>
+              {settledTasks.length === 0 ? (
+                <p className="px-1 py-1 text-xs text-muted">
+                  No settled tasks.
+                </p>
+              ) : (
+                <ul aria-label="Settled tasks" className="flex flex-col gap-1">
+                  {settledTasks.map(renderTaskRow)}
+                </ul>
+              )}
+            </>
           ) : null}
         </div>
 

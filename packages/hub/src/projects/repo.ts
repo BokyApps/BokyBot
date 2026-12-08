@@ -263,6 +263,41 @@ export function tasksRepo(db: Database) {
         .all(at, pageSize(limit, 50, 500))
         .map(rowToTask);
     },
+
+    /**
+     * Settled tasks whose `settled_at` is at or before `cutoff`, excluding any
+     * whose conversation still has an active run or a pending approval.
+     */
+    expiredSettled(cutoff: number, limit = 50): Task[] {
+      return db
+        .query<TaskRow, [number, number]>(
+          `SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id,
+                  t.title, t.prompt, t.state, t.scheduled_at, t.last_run_id, t.last_run_status,
+                  t.checkin_at, t.checkin_prompt, t.checkin_count,
+                  t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id,
+                  t.created_at, t.updated_at, t.settled_at
+           FROM tasks t
+           WHERE t.state = 'settled'
+             AND t.settled_at IS NOT NULL
+             AND t.settled_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM runs r
+               WHERE r.conversation_id = t.conversation_id
+                 AND r.user_id = t.user_id
+                 AND r.status IN ('queued', 'running', 'awaiting_approval')
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM approvals a
+               WHERE a.conversation_id = t.conversation_id
+                 AND a.user_id = t.user_id
+                 AND a.status = 'pending'
+             )
+           ORDER BY t.settled_at ASC, t.created_at ASC, t.id ASC
+           LIMIT ?`,
+        )
+        .all(cutoff, pageSize(limit, 50, 500))
+        .map(rowToTask);
+    },
   };
 }
 

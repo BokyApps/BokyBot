@@ -12,6 +12,8 @@ export {
   type RuntimeTimerCapture,
   resolveBrainSwarm,
   type ScheduleCheckinInput,
+  SETTLED_TASK_SWEEP_MS,
+  SETTLED_TASK_TTL_MS,
   STALL_RECOVERY_DELAY_MS,
   STALL_RECOVERY_PROMPT,
   type SwarmBrainStorage,
