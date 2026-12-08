@@ -8,6 +8,7 @@ import {
   Approval,
   Bot,
   Conversation,
+  ConversationContext,
   Device,
   DeviceStatus,
   Message,
@@ -54,6 +55,13 @@ export const ConversationUpdated = event(
 export const ConversationDeleted = event(
   "conversation.deleted",
   z.object({ conversationId: ConversationId }),
+);
+export const ConversationContextUpdated = event(
+  "conversation.context.updated",
+  z.object({
+    conversationId: ConversationId,
+    context: ConversationContext,
+  }),
 );
 export const MessageCreated = event(
   "message.created",
@@ -281,6 +289,7 @@ export const Event = z.discriminatedUnion("type", [
   ConversationCreated,
   ConversationUpdated,
   ConversationDeleted,
+  ConversationContextUpdated,
   MessageCreated,
   MessageUpdated,
   RunStarted,

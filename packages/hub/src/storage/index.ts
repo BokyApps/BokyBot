@@ -16,6 +16,14 @@ export type {
 } from "./audit.ts";
 export type { BotPatch, BotsRepo, NewBot } from "./bots.ts";
 export type {
+  ConversationContextRepo,
+  IdleCompactionCandidate,
+  NewConversationHandoff,
+  StoredConversationContextState,
+  StoredConversationHandoff,
+  UpsertConversationContextState,
+} from "./conversation-context.ts";
+export type {
   ConversationPatch,
   ConversationsRepo,
   NewConversation,

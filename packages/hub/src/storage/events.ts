@@ -31,6 +31,7 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
         conversationId: e.data.conversation.id,
       };
     case "conversation.deleted":
+    case "conversation.context.updated":
       return { conversationId: e.data.conversationId };
     case "message.created":
     case "message.updated":

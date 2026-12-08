@@ -81,6 +81,7 @@ import {
   BrainAccountId,
   BrainRef,
   Conversation,
+  ConversationContext,
   Device,
   DeviceFact,
   DeviceInfo,
@@ -154,6 +155,7 @@ import {
   DeviceId,
   EmailAddressId,
   GitAccountId,
+  HandoffId,
   MemoryWriteId,
   MessageId,
   ModelPresetId,
@@ -1577,6 +1579,21 @@ export const ClientToHub = {
     z.object({
       stopped: z.number().int().min(0),
       cleared: z.number().int().min(0),
+    }),
+  ),
+  "conversation.context.get": request(
+    z.object({ conversationId: ConversationId }),
+    z.object({ context: ConversationContext }),
+  ),
+  "conversation.compact": request(
+    z.object({
+      conversationId: ConversationId,
+      reason: z.literal("manual").optional(),
+    }),
+    z.object({
+      compacted: z.boolean(),
+      context: ConversationContext,
+      handoffId: HandoffId.optional(),
     }),
   ),
   /**

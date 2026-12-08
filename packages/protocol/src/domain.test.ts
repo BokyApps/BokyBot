@@ -11,6 +11,7 @@ import {
   BotBrain,
   brainId,
   Conversation,
+  ConversationContext,
   Device,
   DeviceId,
   DevicePolicy,
@@ -334,6 +335,17 @@ describe("limits", () => {
     expect(Message.parse(JSON.parse(JSON.stringify(divider))).boundary).toEqual(
       { kind: "restart", label: "Boss restarted" },
     );
+    expect(
+      Message.safeParse({
+        ...divider,
+        boundary: { kind: "handoff", label: "Context refreshed via handoff" },
+      }).success,
+    ).toBe(true);
+    expect(
+      ConversationContext.parse(
+        JSON.parse(JSON.stringify(f.conversationContext)),
+      ),
+    ).toEqual(f.conversationContext);
     expect(
       Message.safeParse({
         ...divider,

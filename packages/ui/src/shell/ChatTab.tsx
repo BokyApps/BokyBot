@@ -14,6 +14,7 @@ import {
   useConnection,
   useConnectionState,
   useConversation,
+  useConversationContext,
   useConversations,
   useDevices,
   useHubClient,
@@ -207,9 +208,26 @@ export function ChatTab({
   const devices = useFeature("devices") ? allDevices : [];
   const traceRun = useRun(traceRunId);
   const traceSteps = useTrace(traceRunId);
+  const conversationContext = useConversationContext(selected?.id);
   // Every run's steps, so each reply can show the devices it touched (U-15).
   const stepsByRun = useHubSelector((s) => s.steps);
   const connection = useConnectionState();
+  useEffect(() => {
+    const convId = selected?.id;
+    if (!convId || connection !== "live") return;
+    if (typeof client.conversationContextGet !== "function") return;
+    let cancelled = false;
+    void client
+      .conversationContextGet(convId)
+      .then((res) => {
+        if (!cancelled)
+          client.store.setConversationContext(convId, res.context);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [client, connection, selected?.id]);
   const fetchedTasksFor = useRef<HubClient | undefined>(undefined);
   useEffect(() => {
     if (connection !== "live" || !isOwner || !projectsOn) return;
@@ -1132,6 +1150,14 @@ export function ChatTab({
         onRestart={(conversationId) =>
           client.conversationRestart(conversationId)
         }
+        conversationContext={conversationContext}
+        onCompact={async (conversationId) => {
+          const res = await client.conversationCompact(
+            conversationId,
+            "manual",
+          );
+          client.store.setConversationContext(conversationId, res.context);
+        }}
         // OB-50: the header's Brain button saves through `bot.update`; the picker reads the
         // Hub's brain list from the same client. Only the caller's own bots show it.
         me={me}
@@ -1141,6 +1167,18 @@ export function ChatTab({
           setBots((current) =>
             current.map((b) => (b.id === r.bot.id ? r.bot : b)),
           );
+          if (
+            selected &&
+            connection === "live" &&
+            typeof client.conversationContextGet === "function"
+          ) {
+            void client
+              .conversationContextGet(selected.id)
+              .then((res) =>
+                client.store.setConversationContext(selected.id, res.context),
+              )
+              .catch(() => {});
+          }
         }}
         onSend={async (text, attachmentIds, clientMessageId) => {
           // A conversation that is already open gets the message; otherwise the bot the

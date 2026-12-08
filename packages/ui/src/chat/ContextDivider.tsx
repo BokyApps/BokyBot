@@ -20,7 +20,11 @@ export function ContextDivider({
 }) {
   const label =
     boundary.label ??
-    (boundary.kind === "restart" ? "Fresh context" : "Brain changed");
+    (boundary.kind === "restart"
+      ? "Fresh context"
+      : boundary.kind === "handoff"
+        ? "Context refreshed via handoff"
+        : "Brain changed");
   const text = boundary.kind === "restart" ? `Fresh context · ${label}` : label;
   // The card's own shape, "14:02": 24-hour, whatever the device's locale.
   const time = new Date(at).toLocaleTimeString(undefined, {
@@ -28,6 +32,28 @@ export function ContextDivider({
     minute: "2-digit",
     hour12: false,
   });
+  if (boundary.kind === "handoff") {
+    return (
+      <li className="min-w-0 py-1" data-testid="context-divider-handoff">
+        <div className="flex min-w-0 items-center gap-2 text-xs text-muted">
+          <hr
+            aria-label={`${text} · ${time}`}
+            className="my-0 min-w-2 flex-1 border-0 border-t border-dotted border-accent/40"
+          />
+          <span className="inline-flex max-w-[85%] items-center gap-1.5 rounded-full border border-border bg-surface-2 px-2.5 py-0.5 text-center wrap-anywhere">
+            <span aria-hidden="true">↻</span>
+            <span>
+              {text} · {time}
+            </span>
+          </span>
+          <span
+            aria-hidden="true"
+            className="min-w-2 flex-1 border-t border-dotted border-accent/40"
+          />
+        </div>
+      </li>
+    );
+  }
   const rule =
     boundary.kind === "restart"
       ? "border-border"

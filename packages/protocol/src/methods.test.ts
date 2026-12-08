@@ -770,6 +770,26 @@ const samples: Record<
       params: { conversationId: f.ids.conversation },
       result: { stopped: 1, cleared: 2 },
     },
+    "conversation.context.get": {
+      params: { conversationId: f.ids.conversation },
+      result: { context: f.conversationContext },
+    },
+    "conversation.compact": {
+      params: { conversationId: f.ids.conversation, reason: "manual" },
+      result: {
+        compacted: true,
+        context: {
+          ...f.conversationContext,
+          usedTokens: 0,
+          percent: 0,
+          lastCompactedAt: 1_791_000_050_000,
+          lastCompactionKind: "manual",
+          hasActiveHandoff: true,
+          canCompact: false,
+        },
+        handoffId: f.ids.handoff,
+      },
+    },
     "conversation.createTopic": {
       params: { botId: f.ids.boss, title: "Tax question", expiryDays: 3 },
       result: { conversation: f.conversation },

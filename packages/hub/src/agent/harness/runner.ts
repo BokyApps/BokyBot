@@ -33,6 +33,7 @@ import type { RuntimeEvent } from "../../runtimes/index.ts";
 import { createHubMcp } from "../../runtimes/mcp.ts";
 import { rulesFolderPath, writeRulesFolder } from "../../runtimes/rules.ts";
 import { type HarnessApprovals, RuntimeRefused } from "../../runtimes/types.ts";
+import { formatFencedHandoff } from "../compaction.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
@@ -207,6 +208,11 @@ export interface ExecuteRuntimeDeps {
   /** OB-102: undefined when the run has no wall-clock limit. */
   maxRunMs: number | undefined;
   flushMs?: number;
+  onContextUsage?: (usage: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+  }) => void;
   now: () => number;
   finish: FinishRunFn;
 }
@@ -352,12 +358,6 @@ export async function executeRuntime(
   const baseInput = delegation
     ? delegation.task
     : (turn?.content ?? past?.messages[lastUser]?.content ?? "");
-  // DF-39: a runtime that can't resume (or a switched one) starts from this, not from nothing.
-  const handoff =
-    past && lastUser > 0
-      ? scrub(cleanUntrusted(runtimeHandoff(past.messages.slice(0, lastUser))))
-      : "";
-
   // PR-355: a session belongs to one bot, so a group's other runtime bot never resumes it.
   const sessionKey =
     `${runtimeId}:${brain.accountId}:${bot.id}` as typeof runtimeId;
@@ -374,7 +374,44 @@ export async function executeRuntime(
         )
       : null) ??
     undefined;
-  let input = baseInput;
+
+  const activeHandoff = !delegation ? past?.handoff : undefined;
+  const recentTail =
+    past && lastUser > 0
+      ? scrub(
+          cleanUntrusted(
+            runtimeHandoff(
+              past.messages.slice(Math.max(0, lastUser - 4), lastUser),
+            ),
+          ),
+        )
+      : "";
+  const shouldSeedHandoff =
+    !delegation &&
+    !resumeId &&
+    activeHandoff !== undefined &&
+    activeHandoff.consumedAt === undefined;
+  const structuredSeed = activeHandoff
+    ? [formatFencedHandoff(activeHandoff.summaryText), recentTail]
+        .filter((s) => s !== "")
+        .join("\n\n")
+    : "";
+
+  // DF-39: when rotating via structured handoff on a fresh session, seed the fenced handoff
+  // directly on the first turn's input (and keep `spec.handoff` empty so adapters never
+  // duplicate it). Otherwise provide `spec.handoff` for fallback if resume fails.
+  const handoff = shouldSeedHandoff
+    ? ""
+    : activeHandoff
+      ? structuredSeed
+      : past && lastUser > 0
+        ? scrub(
+            cleanUntrusted(runtimeHandoff(past.messages.slice(0, lastUser))),
+          )
+        : "";
+  let input = shouldSeedHandoff
+    ? [structuredSeed, baseInput].filter((s) => s !== "").join("\n\n")
+    : baseInput;
   if (!delegation && resumeId && trigger) {
     const rawHistory = storage.messages.historySince(userId, conversationId, {
       limit: options.historyMessages ?? DEFAULT_HISTORY_MESSAGES,
@@ -399,7 +436,7 @@ export async function executeRuntime(
       }
       if (missedReports.length > 0) {
         missedReports.reverse();
-        input = `[Background task report(s) delivered in this chat since your last turn — already shown to the user:]\n${missedReports.join("\n\n")}\n\n${baseInput}`;
+        input = `[Background task report(s) delivered in this chat since your last turn — already shown to the user:]\n${missedReports.join("\n\n")}\n\n${input}`;
       }
     }
   }
@@ -408,12 +445,27 @@ export async function executeRuntime(
   // that started on the old brain finishes on it, but must not write its session back,
   // or switching back would resume one that missed the turns in between.
   const brainGenerationSeen = storage.runtimeSessions.brainGeneration(bot.id);
+  const convGenerationSeen =
+    storage.runtimeSessions.conversationGeneration(conversationId);
   const keep = (id: string | undefined) => {
     if ((restarts.get(conversationId) ?? 0) !== restartsSeen) return;
     if (storage.runtimeSessions.brainGeneration(bot.id) !== brainGenerationSeen)
       return;
+    if (
+      storage.runtimeSessions.conversationGeneration(conversationId) !==
+      convGenerationSeen
+    )
+      return;
     if (id && id !== resumeId) {
       storage.runtimeSessions.put(userId, conversationId, sessionKey, id);
+    }
+    if (id && shouldSeedHandoff && activeHandoff) {
+      storage.conversationContext?.markHandoffConsumed(
+        userId,
+        activeHandoff.id,
+        id,
+        now(),
+      );
     }
   };
   // OB-51: the user's primary bot, read once for this run's prompt.
@@ -744,6 +796,13 @@ export async function executeRuntime(
         if (event.cachedInputTokens) {
           usage.cachedInputTokens =
             (usage.cachedInputTokens ?? 0) + event.cachedInputTokens;
+        }
+        if (!delegation) {
+          deps.onContextUsage?.({
+            inputTokens: event.inputTokens,
+            cachedInputTokens: event.cachedInputTokens ?? 0,
+            outputTokens: event.outputTokens,
+          });
         }
       } else if (event.type === "image") {
         // OB-14: an image the runtime made goes into the answer, stored and type-checked

@@ -36,6 +36,7 @@ import { resolveBrainSwarm } from "../projects/service.ts";
 import { DEFAULT_MAX_IMAGES } from "../providers/images.ts";
 import type { LlmMessage } from "../providers/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
+import { createCompactionService, formatFencedHandoff } from "./compaction.ts";
 import { DEFAULT_TOOL_OUTPUT_CHARS } from "./context.ts";
 import { createCostAccounting } from "./cost/tracker.ts";
 import {
@@ -195,6 +196,18 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     maxHandoffs: limits.maxHandoffs,
   });
 
+  const compaction = createCompactionService({
+    options,
+    sanitizers,
+    active,
+    restarts,
+    isClosing: () => closing,
+    now,
+  });
+  if (options.compaction?.idleSweepMs && options.compaction.idleSweepMs > 0) {
+    compaction.startIdleSweep(options.compaction.idleSweepMs);
+  }
+
   async function executeChatRun(
     userId: UserId,
     bot: Bot,
@@ -257,6 +270,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     active,
     restarts,
     orderedBy,
+    compaction,
     isClosing: () => closing,
     maxActivePerUser: limits.maxActivePerUser,
     maxActiveTasksPerUser: limits.maxActiveTasksPerUser,
@@ -464,6 +478,27 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // H-44: one request carries at most `DEFAULT_MAX_IMAGES`, oldest dropped first.
     trimImages(past.messages, DEFAULT_MAX_IMAGES);
 
+    // Structured handoff for API brains: prepend as fenced untrusted data in the first
+    // user message (never in the system prompt).
+    if (!delegation && !runtimeBrain && "handoff" in past && past.handoff) {
+      const fencedHandoff = formatFencedHandoff(past.handoff.summaryText);
+      const firstUserIdx = past.messages.findIndex((m) => m.role === "user");
+      if (firstUserIdx >= 0) {
+        const firstUser = past.messages[firstUserIdx];
+        if (firstUser && firstUser.role === "user") {
+          past.messages[firstUserIdx] = {
+            ...firstUser,
+            content:
+              firstUser.content.trim() !== ""
+                ? `${fencedHandoff}\n\n${firstUser.content}`
+                : fencedHandoff,
+          };
+        }
+      } else {
+        past.messages.unshift({ role: "user", content: fencedHandoff });
+      }
+    }
+
     const { putStep, note } = createRunTraceWriters({
       storage,
       stream,
@@ -642,6 +677,16 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             hasQueuedHandoff: handoffs.hasQueued,
             maxRunMs: limits.maxRunMs,
             flushMs: limits.flushMs,
+            onContextUsage: (u) => {
+              compaction.recordTurnUsage({
+                userId,
+                bot,
+                conversationId,
+                inputTokens: u.inputTokens,
+                cachedInputTokens: u.cachedInputTokens,
+                outputTokens: u.outputTokens,
+              });
+            },
             now,
             finish,
           },
@@ -751,6 +796,16 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         skillsSection: prepared.skillsSection,
         groupHandoff: prepared.groupHandoff,
         pastMessages: past.messages,
+        onContextUsage: (u) => {
+          compaction.recordTurnUsage({
+            userId,
+            bot,
+            conversationId,
+            inputTokens: u.inputTokens,
+            cachedInputTokens: u.cachedInputTokens,
+            outputTokens: u.outputTokens,
+          });
+        },
         now,
       });
     } finally {
@@ -860,13 +915,18 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     get active() {
       return active.size;
     },
+    sweepIdleCompactions() {
+      return compaction.sweepIdle();
+    },
     async close() {
       closing = true;
+      compaction.stopIdleSweep();
       const pending = [...active.values()];
       for (const run of pending) {
         run.controller.abort();
       }
       await Promise.allSettled(pending.map((r) => r.done));
+      await compaction.close();
     },
   };
 }

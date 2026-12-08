@@ -8,6 +8,7 @@ import type {
   Bot,
   BrowserHelp,
   Conversation,
+  ConversationContext,
   DesktopBoxView,
   DesktopDeviceView,
   DesktopHelp,
@@ -43,6 +44,7 @@ import {
   DesktopHelpId,
   DeviceId as DeviceIdSchema,
   GitAccountId,
+  HandoffId,
   MessageId,
   ModelPresetId,
   ProviderId,
@@ -97,6 +99,7 @@ export const ids = {
   desktopBox: DesktopBoxId.parse("dsb_desk0000001"),
   desktopHelp: DesktopHelpId.parse("dhf_help0001"),
   gitAccount: GitAccountId.parse("git_forgejo01"),
+  handoff: HandoffId.parse("hnd_01j9a000000000000000000001"),
   step: (n: number) =>
     TraceStepId.parse(`stp_step${String(n).padStart(4, "0")}`),
 };
@@ -227,6 +230,21 @@ export const conversation: Conversation = {
   updatedAt: T0 + 20_000,
   // OB-61: Boss's fixture history is the main chat, so picking Boss opens it.
   kind: "main",
+};
+
+export const conversationContext: ConversationContext = {
+  usedTokens: 42_000,
+  windowTokens: 512_000,
+  thresholdTokens: 409_600,
+  percent: 8,
+  strategy: "handoff_rotate",
+  autoCompactEnabled: true,
+  idleEnabled: true,
+  idleMinutes: 50,
+  idleMinTokens: 200_000,
+  compacting: false,
+  hasActiveHandoff: false,
+  canCompact: true,
 };
 
 export const userMessage: Message = {
@@ -915,5 +933,11 @@ export const events: Event[] = [
     ts: T0 + 110_000,
     type: "device.deleted",
     data: { deviceId: ids.phone },
+  },
+  {
+    seq: 43,
+    ts: T0 + 111_000,
+    type: "conversation.context.updated",
+    data: { conversationId: ids.conversation, context: conversationContext },
   },
 ];

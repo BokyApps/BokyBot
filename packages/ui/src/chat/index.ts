@@ -25,6 +25,13 @@ export type {
 export { brainLabel, providerSource } from "./brain-label.ts";
 export { BOTS_COLUMN, ChatView } from "./ChatView.tsx";
 export { ContextDivider } from "./ContextDivider.tsx";
+export {
+  ContextMeter,
+  type ContextMeterTone,
+  contextMeterTone,
+  formatTokensCompact,
+  formatTokensExact,
+} from "./ContextMeter.tsx";
 export type { KeyVerdict } from "./composer-helpers.ts";
 export {
   composerHeight,

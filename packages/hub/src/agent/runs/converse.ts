@@ -111,6 +111,11 @@ export interface ExecuteApiConversationParams {
   skillsSection: string;
   groupHandoff: boolean;
   pastMessages: LlmMessage[];
+  onContextUsage?: (usage: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+  }) => void;
   now: () => number;
 }
 
@@ -441,6 +446,13 @@ export async function executeApiConversation(
 
       let terminal: LlmEvent | undefined;
       let broken = false;
+      let lastTurnUsage:
+        | {
+            inputTokens: number;
+            cachedInputTokens: number;
+            outputTokens: number;
+          }
+        | undefined;
       const fitted = await fitContext(msgs, {
         budgetTokens,
         runStart: o.runStart,
@@ -502,7 +514,18 @@ export async function executeApiConversation(
           if (model !== undefined) emittedBy.set(event, model);
           calls.push(event);
         } else if (event.type === "usage") {
-          costTracker.addUsage(event.inputTokens, event.outputTokens);
+          costTracker.addUsage(
+            event.inputTokens,
+            event.outputTokens,
+            event.cachedInputTokens,
+          );
+          if (o.depth === 0 && !delegation) {
+            lastTurnUsage = {
+              inputTokens: event.inputTokens,
+              cachedInputTokens: event.cachedInputTokens ?? 0,
+              outputTokens: event.outputTokens,
+            };
+          }
           reportedEffort = event.reasoningEffort;
         } else {
           terminal = event;
@@ -538,6 +561,9 @@ export async function executeApiConversation(
         return { kind: "stopped" };
       }
       if (o.depth === 0) {
+        if (!delegation && lastTurnUsage) {
+          params.onContextUsage?.(lastTurnUsage);
+        }
         recordEffort(reportedEffort ?? llm.reasoningEffort);
         // OB-57: and the model that answered (a fallback's, after one), so the chat
         // header names it beside the level it ran at.
