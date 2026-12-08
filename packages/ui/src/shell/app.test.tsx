@@ -465,4 +465,136 @@ describe("U-12 what each conversation is doing", () => {
       conversationActivity(state(), finished - 1, { [id]: runId })[id]?.seen,
     ).toBe(true);
   });
+
+  test("marks asking=true on target chats for routed task approvals, browser/desktop helps, secrets, and quarantines while ignoring OQ-01", () => {
+    const taskConvId = f.taskWorking.conversationId as string;
+    const taskRunId = "run_taskact01";
+    const baseTask = {
+      ...f.taskWorking,
+      sourceConversationId: f.conversation.id,
+    };
+    const baseState = state({
+      conversations: {
+        [id]: f.conversation,
+        [taskConvId]: {
+          ...f.conversation,
+          id: f.taskWorking.conversationId,
+          kind: "topic",
+          title: f.taskWorking.title,
+        },
+      },
+      tasks: { [baseTask.id]: baseTask },
+      runs: {
+        [runId]: f.run,
+        [taskRunId]: {
+          ...f.run,
+          id: taskRunId as typeof f.run.id,
+          conversationId: f.taskWorking.conversationId,
+          trigger: "task",
+          status: "running",
+        },
+      },
+    });
+    const NOW = f.quarantine.createdAt + 1_000;
+
+    // 1. Routed approval
+    expect(
+      conversationActivity(
+        {
+          ...baseState,
+          approvals: {
+            [f.approval.id]: {
+              ...f.approval,
+              conversationId: f.taskWorking.conversationId,
+              status: "pending",
+            },
+          },
+        },
+        finished + 1,
+        {},
+        NOW,
+      )[id]?.asking,
+    ).toBe(true);
+
+    // 2. OQ-01 cross-user approval does NOT mark target chat asking
+    expect(
+      conversationActivity(
+        {
+          ...baseState,
+          approvals: {
+            [f.approval.id]: {
+              ...f.approval,
+              userId: f.ids.member,
+              deciderId: f.ids.owner,
+              conversationId: f.taskWorking.conversationId,
+              status: "pending",
+            },
+          },
+        },
+        finished + 1,
+        {},
+        NOW,
+      )[id]?.asking,
+    ).toBe(false);
+
+    // 3. Routed browser help
+    expect(
+      conversationActivity(
+        {
+          ...baseState,
+          browserHelps: {
+            [f.browserHelp.id]: {
+              ...f.browserHelp,
+              conversationId: f.taskWorking.conversationId,
+              status: "waiting",
+              expiresAt: NOW + 60_000,
+            },
+          },
+        },
+        finished + 1,
+        {},
+        NOW,
+      )[id]?.asking,
+    ).toBe(true);
+
+    // 4. Routed desktop help
+    expect(
+      conversationActivity(
+        {
+          ...baseState,
+          desktopHelps: {
+            [f.desktopHelp.id]: {
+              ...f.desktopHelp,
+              conversationId: f.taskWorking.conversationId,
+              status: "waiting",
+              expiresAt: NOW + 60_000,
+            },
+          },
+        },
+        finished + 1,
+        {},
+        NOW,
+      )[id]?.asking,
+    ).toBe(true);
+
+    // 5. Routed quarantine
+    expect(
+      conversationActivity(
+        {
+          ...baseState,
+          quarantines: {
+            [f.quarantine.id]: {
+              ...f.quarantine,
+              runId: taskRunId as typeof f.run.id,
+              status: "pending",
+              expiresAt: NOW + 60_000,
+            },
+          },
+        },
+        finished + 1,
+        {},
+        NOW,
+      )[id]?.asking,
+    ).toBe(true);
+  });
 });

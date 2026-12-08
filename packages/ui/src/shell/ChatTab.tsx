@@ -1,14 +1,19 @@
-import type { HubClient, ScreenSessionGrant } from "@bokybot/client";
+import {
+  type HubClient,
+  initialState,
+  type ScreenSessionGrant,
+  selectTaskTargetConversationId,
+} from "@bokybot/client";
 import {
   useActiveRun,
+  useChatApprovals,
+  useChatBrowserHelps,
+  useChatQuarantines,
+  useChatScreenSessions,
+  useChatSecretRequests,
   useConnection,
   useConnectionState,
   useConversation,
-  useConversationApprovals,
-  useConversationBrowserHelps,
-  useConversationQuarantines,
-  useConversationScreenSessions,
-  useConversationSecretRequests,
   useConversations,
   useDevices,
   useHubClient,
@@ -28,6 +33,8 @@ import type {
   EmbedXPostResult,
   ProviderView,
   SecretRequest,
+  Task,
+  TaskId,
 } from "@bokybot/protocol";
 import { RunId, TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
 import {
@@ -105,6 +112,7 @@ export function ChatTab({
   onOpenSettings,
   onOpenRoutines,
   onOpenTasks,
+  onOpenTask,
   onOpenWiki,
 }: {
   initialTraceRunId: string | undefined;
@@ -133,6 +141,7 @@ export function ChatTab({
   onOpenSettings: () => void;
   onOpenRoutines: () => void;
   onOpenTasks: () => void;
+  onOpenTask?: ((taskId: TaskId) => void) | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
 }) {
@@ -223,20 +232,22 @@ export function ChatTab({
         : conversations.filter((c) => !taskConversationIds.has(c.id)),
     [conversations, taskConversationIds],
   );
-  // The conversation's approvals (U-14): pending cards ask in the chat, decided ones
-  // show their outcome in the trace (OB-24). An approval only reaches this connection if this user decides it
-  // (H-13), so nothing about the decider rule can be fixed up here.
-  const approvals = useConversationApprovals(selected?.id);
+  const starting = selected ? undefined : bots.find((b) => b.id === picked);
+  const fallbackBotId = selected === undefined ? starting?.id : undefined;
+
+  // The conversation's approvals (U-14) merged with pending approvals from background
+  // tasks routed to it (or unattached tasks in draft state). An approval only reaches
+  // this connection if this user decides it (H-13).
+  const approvals = useChatApprovals(selected?.id, fallbackBotId);
   // The approvals this user must decide that are in no conversation of theirs (U-14,
   // OQ-01): a call on a device shared with the run's user is decided by the device's
   // owner, whose chat never shows the sharee's conversation. Without a surface for them
   // the ask sits unseen and expires to deny.
   const waiting = useWaitingApprovals();
-  // RA-25: the open conversation's live screen-control grants, with the time left and Stop.
-  const screenSessions = useConversationScreenSessions(selected?.id);
-  // RD-01: the bot's browser pages waiting for this owner. Take over opens the live view;
-  // the help ends when the person presses Done or Cancel, or its ten minutes run out.
-  const browserHelps = useConversationBrowserHelps(selected?.id);
+  // RA-25: the open conversation's live screen-control grants (plus routed task grants).
+  const screenSessions = useChatScreenSessions(selected?.id, fallbackBotId);
+  // RD-01: the bot's browser pages waiting for this owner (plus routed task handovers).
+  const browserHelps = useChatBrowserHelps(selected?.id, fallbackBotId);
   const [takeover, setTakeover] = useState<BrowserHelp>();
   const closeTakeover = useCallback(() => setTakeover(undefined), []);
   // A help that ended elsewhere (another tab drove it, or its time ran out) closes here.
@@ -245,11 +256,11 @@ export function ChatTab({
     if (browserHelps.some((help) => help.id === takeover.id)) return;
     setTakeover(undefined);
   }, [browserHelps, takeover]);
-  // RD-05: the desktop boxes waiting for this owner. Open desktop opens the box in its
-  // own tab through the same cookie flow Devices uses; Done, or the person closing that
-  // tab, hands control back and the bot carries on. The watcher that notices the tab
-  // closing is deliberately not scoped to the open chat (see desktop-handoff.ts).
-  const desktopHandoffs = useDesktopHandoffs(client, selected?.id);
+  // RD-05: the desktop boxes waiting for this owner (plus routed task hand-offs).
+  const desktopHandoffs = useDesktopHandoffs(client, selected?.id, {
+    includeRoutedTasks: true,
+    fallbackBotId,
+  });
   const [busyScreenSessionKey, setBusyScreenSessionKey] = useState<string>();
   const [screenSessionError, setScreenSessionError] = useState<
     { key: string; message: string } | undefined
@@ -304,9 +315,9 @@ export function ChatTab({
     }
   };
 
-  // U-33: the conversation's secret requests. Only the run's own user gets the event
-  // (P-08), so a card here is this user's to answer.
-  const secretRequests = useConversationSecretRequests(selected?.id);
+  // U-33: the conversation's secret requests (plus pending routed task requests). Only
+  // the run's own user gets the event (P-08), so a card here is this user's to answer.
+  const secretRequests = useChatSecretRequests(selected?.id, fallbackBotId);
   const [busySecretId, setBusySecretId] = useState<SecretRequest["id"]>();
   const [secretError, setSecretError] = useState<
     { id: SecretRequest["id"]; message: string } | undefined
@@ -354,9 +365,9 @@ export function ChatTab({
     }
   };
 
-  // U-34: the held secrets a run of this conversation found. Only their owner gets the
-  // events (P-09); Keep's step-up parks the call below, as "always" does for approvals.
-  const quarantines = useConversationQuarantines(selected?.id);
+  // U-34: the held secrets a run of this conversation (or routed tasks) found. Only
+  // their owner gets the events (P-09); Keep's step-up parks the call below.
+  const quarantines = useChatQuarantines(selected?.id, fallbackBotId);
   const quarantine = useQuarantineActions(client, auth !== undefined, clock);
 
   // The bots, for the switcher (U-11). Asked again whenever the set of bots this user
@@ -538,7 +549,6 @@ export function ChatTab({
     if (fresh.current.has(id)) return;
     nav?.replace({ conversationId: undefined });
   }, [connection, conversations, nav]);
-  const starting = selected ? undefined : bots.find((b) => b.id === picked);
   const voice = useChatVoice(
     selected?.botId ?? starting?.id,
     connection === "live",
@@ -549,11 +559,36 @@ export function ChatTab({
   const allRunIds = useHubSelector((s) => s.runIds);
   const allMessages = useHubSelector((s) => s.messages);
   const allSteps = useHubSelector((s) => s.steps);
+  const allApprovals = useHubSelector((s) => s.approvals);
+  const allBrowserHelps = useHubSelector((s) => s.browserHelps);
+  const allDesktopHelps = useHubSelector((s) => s.desktopHelps);
   const allSecretRequests = useHubSelector((s) => s.secretRequests);
+  const allQuarantines = useHubSelector((s) => s.quarantines);
+  const allTasksMap = useHubSelector((s) => s.tasks);
+  const taskByConversation = useMemo(() => {
+    const map: Record<string, Task> = {};
+    for (const t of tasks) map[t.conversationId] = t;
+    return map;
+  }, [tasks]);
+  const activityNow = clock?.();
+
   // DF-15: a reply another bot asked for shows an unread dot until its chat is opened.
+  // Pending routed task interactive cards also show an unread dot when their target
+  // chat is not visible (different chat, or Wiki/Tasks/Settings pane open).
   const seenRequested = useRef<Set<string> | null>(null);
-  const [unread, setUnread] = useState<Readonly<Record<string, true>>>({});
+  const [unreadMessages, setUnreadMessages] = useState<
+    Readonly<Record<string, true>>
+  >({});
+  const viewedTaskCardKeys = useRef<Set<string>>(new Set());
+  const [unreadTaskCards, setUnreadTaskCards] = useState<
+    Readonly<Record<string, true>>
+  >({});
   const selectedId = selected?.id;
+  const visibleTargetId: string | undefined =
+    pane === undefined && activeTab === "chats"
+      ? (selectedId ?? starting?.id)
+      : undefined;
+
   useEffect(() => {
     const current = new Map<string, string>();
     for (const [conversationId, convMessages] of Object.entries(allMessages)) {
@@ -574,18 +609,140 @@ export function ChatTab({
     }
     seenRequested.current = new Set([...seenRequested.current, ...ids]);
     if (Object.keys(fresh).length > 0) {
-      setUnread((u) => ({ ...u, ...fresh }));
+      setUnreadMessages((u) => ({ ...u, ...fresh }));
     }
   }, [allMessages, selectedId]);
   useEffect(() => {
     if (!selectedId) return;
-    setUnread((u) => {
+    setUnreadMessages((u) => {
       if (!u[selectedId]) return u;
       const next = { ...u };
       delete next[selectedId];
       return next;
     });
   }, [selectedId]);
+
+  const { pendingKeysByTarget, taskReviewBotIds } = useMemo(() => {
+    const byTarget = new Map<string, Set<string>>();
+    const reviewBots = new Set<string>();
+    const routingState = {
+      ...initialState,
+      conversations: allConversations,
+      tasks: allTasksMap,
+    };
+
+    const addTaskCard = (
+      taskConvId: string | undefined,
+      cardKey: string,
+    ): void => {
+      if (!taskConvId || !Object.hasOwn(taskByConversation, taskConvId)) return;
+      const task = taskByConversation[taskConvId];
+      if (!task) return;
+      const targetId = selectTaskTargetConversationId(routingState, task.id);
+      const bucketKey = targetId ?? (task.botId as string);
+      if (!targetId) reviewBots.add(task.botId);
+      let keys = byTarget.get(bucketKey);
+      if (!keys) {
+        keys = new Set();
+        byTarget.set(bucketKey, keys);
+      }
+      keys.add(cardKey);
+    };
+
+    for (const a of Object.values(allApprovals)) {
+      if (
+        a.status === "pending" &&
+        !(a.deciderId !== undefined && a.deciderId !== a.userId)
+      ) {
+        addTaskCard(a.conversationId, `a:${a.id}`);
+      }
+    }
+    for (const r of Object.values(allSecretRequests)) {
+      if (r.status === "pending") {
+        addTaskCard(r.conversationId, `s:${r.id}`);
+      }
+    }
+    for (const h of Object.values(allBrowserHelps)) {
+      if (
+        (h.status === "waiting" || h.status === "watching") &&
+        (activityNow === undefined || h.expiresAt > activityNow)
+      ) {
+        addTaskCard(h.conversationId, `b:${h.id}`);
+      }
+    }
+    for (const h of Object.values(allDesktopHelps)) {
+      if (
+        h.status === "waiting" &&
+        (activityNow === undefined || h.expiresAt > activityNow)
+      ) {
+        addTaskCard(h.conversationId, `d:${h.id}`);
+      }
+    }
+    for (const q of Object.values(allQuarantines)) {
+      if (
+        q.status !== "pending" ||
+        (activityNow !== undefined && q.expiresAt <= activityNow)
+      ) {
+        continue;
+      }
+      const run =
+        q.runId && Object.hasOwn(runs, q.runId) ? runs[q.runId] : undefined;
+      if (run) addTaskCard(run.conversationId, `q:${q.id}`);
+    }
+
+    return { pendingKeysByTarget: byTarget, taskReviewBotIds: reviewBots };
+  }, [
+    allConversations,
+    allTasksMap,
+    taskByConversation,
+    allApprovals,
+    allSecretRequests,
+    allBrowserHelps,
+    allDesktopHelps,
+    allQuarantines,
+    runs,
+    activityNow,
+  ]);
+
+  useEffect(() => {
+    if (visibleTargetId) {
+      const openKeys = pendingKeysByTarget.get(visibleTargetId);
+      if (openKeys) {
+        for (const k of openKeys) viewedTaskCardKeys.current.add(k);
+      }
+    }
+    setUnreadTaskCards((prev) => {
+      const next: Record<string, true> = {};
+      for (const [targetId, keys] of pendingKeysByTarget) {
+        if (targetId === visibleTargetId) continue;
+        let hasUnviewed = false;
+        for (const k of keys) {
+          if (!viewedTaskCardKeys.current.has(k)) {
+            hasUnviewed = true;
+            break;
+          }
+        }
+        if (hasUnviewed) next[targetId] = true;
+      }
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(next);
+      if (
+        prevKeys.length === nextKeys.length &&
+        prevKeys.every((k) => next[k] === true)
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [pendingKeysByTarget, visibleTargetId]);
+
+  const unread = useMemo(
+    () =>
+      Object.keys(unreadTaskCards).length === 0
+        ? unreadMessages
+        : { ...unreadMessages, ...unreadTaskCards },
+    [unreadMessages, unreadTaskCards],
+  );
   // OB-U3: the injected clock, and the seen record kept across reloads (`seen-runs.ts`).
   const [initialSeen] = useState(() => readSeenRuns((clock ?? Date.now)()));
   const since = initialSeen.since;
@@ -622,9 +779,15 @@ export function ChatTab({
           messages: allMessages,
           steps: allSteps,
           secretRequests: allSecretRequests,
+          approvals: allApprovals,
+          browserHelps: allBrowserHelps,
+          desktopHelps: allDesktopHelps,
+          quarantines: allQuarantines,
+          tasks: allTasksMap,
         },
         since,
         left,
+        activityNow,
       ),
     [
       allConversations,
@@ -633,8 +796,14 @@ export function ChatTab({
       allMessages,
       allSteps,
       allSecretRequests,
+      allApprovals,
+      allBrowserHelps,
+      allDesktopHelps,
+      allQuarantines,
+      allTasksMap,
       since,
       left,
+      activityNow,
     ],
   );
   const doneAnimationRunId = selected
@@ -646,34 +815,97 @@ export function ChatTab({
   const { workingTaskCount, taskNeedsAttention } = useMemo(() => {
     let working = 0;
     let attention = false;
-    const workingConvs = new Set<string>();
     for (const t of tasks) {
       if (t.state !== "working") continue;
       working++;
       if (t.lastRunStatus === "awaiting_approval") {
         attention = true;
-        continue;
+      } else {
+        const latestRunId = allRunIds[t.conversationId]?.at(-1);
+        if (
+          latestRunId !== undefined &&
+          runs[latestRunId]?.status === "awaiting_approval"
+        ) {
+          attention = true;
+        }
       }
-      const latestRunId = allRunIds[t.conversationId]?.at(-1);
-      if (
-        latestRunId !== undefined &&
-        runs[latestRunId]?.status === "awaiting_approval"
-      ) {
-        attention = true;
-        continue;
-      }
-      workingConvs.add(t.conversationId);
     }
-    if (!attention && workingConvs.size > 0) {
+    if (!attention && taskConversationIds.size > 0) {
+      for (const a of Object.values(allApprovals)) {
+        if (
+          a.status === "pending" &&
+          !(a.deciderId !== undefined && a.deciderId !== a.userId) &&
+          taskConversationIds.has(a.conversationId)
+        ) {
+          attention = true;
+          break;
+        }
+      }
+    }
+    if (!attention && taskConversationIds.size > 0) {
       for (const req of Object.values(allSecretRequests)) {
-        if (req.status === "pending" && workingConvs.has(req.conversationId)) {
+        if (
+          req.status === "pending" &&
+          taskConversationIds.has(req.conversationId)
+        ) {
+          attention = true;
+          break;
+        }
+      }
+    }
+    if (!attention && taskConversationIds.size > 0) {
+      for (const help of Object.values(allBrowserHelps)) {
+        if (
+          (help.status === "waiting" || help.status === "watching") &&
+          (activityNow === undefined || help.expiresAt > activityNow) &&
+          taskConversationIds.has(help.conversationId)
+        ) {
+          attention = true;
+          break;
+        }
+      }
+    }
+    if (!attention && taskConversationIds.size > 0) {
+      for (const help of Object.values(allDesktopHelps)) {
+        if (
+          help.status === "waiting" &&
+          (activityNow === undefined || help.expiresAt > activityNow) &&
+          taskConversationIds.has(help.conversationId)
+        ) {
+          attention = true;
+          break;
+        }
+      }
+    }
+    if (!attention && taskConversationIds.size > 0) {
+      for (const q of Object.values(allQuarantines)) {
+        if (
+          q.status !== "pending" ||
+          (activityNow !== undefined && q.expiresAt <= activityNow)
+        ) {
+          continue;
+        }
+        const run =
+          q.runId && Object.hasOwn(runs, q.runId) ? runs[q.runId] : undefined;
+        if (run && taskConversationIds.has(run.conversationId)) {
           attention = true;
           break;
         }
       }
     }
     return { workingTaskCount: working, taskNeedsAttention: attention };
-  }, [tasks, allRunIds, runs, allSecretRequests]);
+  }, [
+    tasks,
+    taskConversationIds,
+    allRunIds,
+    runs,
+    allApprovals,
+    allSecretRequests,
+    allBrowserHelps,
+    allDesktopHelps,
+    allQuarantines,
+    activityNow,
+  ]);
 
   // Confirming identity for a policy change (H-13): the conversation comes back after,
   // with the approved decision retried exactly once. SEC-30 (T3.09): the same screen is
@@ -765,6 +997,10 @@ export function ChatTab({
             );
         }}
         unread={unread}
+        taskByConversation={taskByConversation}
+        runs={runs}
+        onOpenTask={onOpenTask}
+        taskReviewBotIds={taskReviewBotIds}
         userAvatar={currentUser?.avatar ?? (me ? userAvatar(me) : undefined)}
         clock={clock}
         // A trace belongs to the conversation it was opened from, so switching closes it.

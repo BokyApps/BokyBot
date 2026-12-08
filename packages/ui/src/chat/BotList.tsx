@@ -27,7 +27,9 @@ function botRowState(
   const mainChat = liveChats.find((c) => c.kind === "main") ?? botChats[0];
   const id = mainChat?.id;
   const open = b.id === activeBotId;
-  const unreadCount = botChats.filter((c) => unread[c.id]).length;
+  const unreadCount =
+    botChats.filter((c) => unread[c.id]).length +
+    (liveChats.length === 0 && unread[b.id] ? 1 : 0);
   const state =
     !open && liveChats.length > 0
       ? dominantState(liveChats.map((c) => stateOf(b.id, c.id)))

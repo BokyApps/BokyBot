@@ -15,13 +15,14 @@ import type {
   Conversation,
   DesktopHelp,
   Device,
-  DeviceId,
   Message,
   ProviderView,
   Run,
   SecretQuarantine,
   SecretRequest,
   SecretUse,
+  Task,
+  TaskId,
   TraceStep,
   UserId,
 } from "@bokybot/protocol";
@@ -285,6 +286,14 @@ export interface ChatViewProps {
   brainClient?: BrainPickerClient | undefined;
   /** OB-50: who is signed in; another user's bot (shared with me) is theirs to edit. */
   me?: UserId | undefined;
+  /** Background tasks indexed by their dedicated `conversationId`, for mirrored card banners. */
+  taskByConversation?: Readonly<Record<string, Task>> | undefined;
+  /** Runs by id, used to attribute mirrored held-secret cards to their task. */
+  runs?: Readonly<Record<string, Run>> | undefined;
+  /** Opens the Tasks screen focused on a specific task thread. */
+  onOpenTask?: ((taskId: TaskId) => void) | undefined;
+  /** Bots with unattached background tasks currently awaiting review (draft state). */
+  taskReviewBotIds?: ReadonlySet<string> | undefined;
   /**
    * OB-44: a screen shown in the pane where the conversation normally is (Settings, Routines,
    * Projects). The bot bar stays beside it on md+; on a phone it takes the whole screen and a

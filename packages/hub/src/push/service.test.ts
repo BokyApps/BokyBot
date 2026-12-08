@@ -309,6 +309,115 @@ describe("preview subscriptions (AA-03)", () => {
     expect(JSON.stringify(payload)).not.toContain("hello.txt");
   });
 
+  test("a background task approval preview routes conversationId, botId, and botName to the target bot chat", async () => {
+    const { call, owner, push, sends, storage } = setup();
+    const helperBot = storage.bots.create(owner.user.id, {
+      id: newId("bot"),
+      name: "Helper",
+      avatar: "preset:worker",
+      instructions: "",
+      allowedDevices: "all",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const helperMain = storage.conversations.create(owner.user.id, {
+      id: newId("conversation"),
+      botId: helperBot.id,
+      title: helperBot.name,
+      createdAt: T0,
+      updatedAt: T0,
+      kind: "main",
+    });
+    const taskConv = storage.conversations.create(owner.user.id, {
+      id: newId("conversation"),
+      botId: helperBot.id,
+      title: "Background audit",
+      createdAt: T0,
+      updatedAt: T0,
+      kind: "topic",
+      expiryDays: null,
+    });
+    const tasks = (await import("../projects/repo.ts")).tasksRepo(storage.db);
+    const taskWithSource = tasks.insert({
+      id: newId("task"),
+      userId: owner.user.id,
+      botId: helperBot.id,
+      conversationId: taskConv.id,
+      sourceConversationId: owner.conversation.id,
+      title: "Background audit",
+      prompt: "Run",
+      state: "working",
+      createdBy: { kind: "user" },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    call(owner.user.id, "s1", {
+      endpoint: ENDPOINT,
+      keys: KEYS,
+      content: "preview",
+    });
+    push.notify(owner.user.id, [
+      {
+        seq: 1,
+        ts: T0,
+        type: "approval.requested",
+        data: {
+          approval: {
+            ...owner.approval,
+            conversationId: taskWithSource.conversationId,
+          },
+        },
+      } as Event,
+    ]);
+    await push.close();
+    const routedToSource = payloadOf(sends[0]);
+    expect(routedToSource?.conversationId).toBe(owner.conversation.id);
+    expect(routedToSource?.botId).toBe(owner.bot.id);
+    expect(routedToSource?.botName).toBe(owner.bot.name);
+
+    // Without sourceConversationId (or after source is archived), routes to assigned bot's main chat.
+    const taskConv2 = storage.conversations.create(owner.user.id, {
+      id: newId("conversation"),
+      botId: helperBot.id,
+      title: "Helper task 2",
+      createdAt: T0,
+      updatedAt: T0,
+      kind: "topic",
+      expiryDays: null,
+    });
+    tasks.insert({
+      id: newId("task"),
+      userId: owner.user.id,
+      botId: helperBot.id,
+      conversationId: taskConv2.id,
+      title: "Helper task 2",
+      prompt: "Run",
+      state: "working",
+      createdBy: { kind: "user" },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    push.notify(owner.user.id, [
+      {
+        seq: 2,
+        ts: T0 + 1,
+        type: "approval.requested",
+        data: {
+          approval: {
+            ...owner.approval,
+            id: newId("approval"),
+            conversationId: taskConv2.id,
+          },
+        },
+      } as Event,
+    ]);
+    await push.close();
+    const routedToMain = payloadOf(sends[1]);
+    expect(routedToMain?.conversationId).toBe(helperMain.id);
+    expect(routedToMain?.botId).toBe(helperBot.id);
+    expect(routedToMain?.botName).toBe(helperBot.name);
+  });
+
   test("a content-free subscription's request is unchanged: no payload", async () => {
     const { call, owner, push, sends, runEvent } = setup();
     call(owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });

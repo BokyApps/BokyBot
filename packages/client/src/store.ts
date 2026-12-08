@@ -705,6 +705,49 @@ function memoByRef<K extends object, V>(compute: (k: K) => V): (k: K) => V {
   };
 }
 
+function memoByRefs2<A extends object, B extends object, V>(
+  compute: (a: A, b: B) => V,
+): (a: A, b: B) => V {
+  const byA = new WeakMap<A, WeakMap<B, V>>();
+  return (a, b) => {
+    let byB = byA.get(a);
+    if (!byB) {
+      byB = new WeakMap();
+      byA.set(a, byB);
+    }
+    let v = byB.get(b);
+    if (v === undefined) {
+      v = compute(a, b);
+      byB.set(b, v);
+    }
+    return v;
+  };
+}
+
+function memoByRefs3<A extends object, B extends object, C extends object, V>(
+  compute: (a: A, b: B, c: C) => V,
+): (a: A, b: B, c: C) => V {
+  const byA = new WeakMap<A, WeakMap<B, WeakMap<C, V>>>();
+  return (a, b, c) => {
+    let byB = byA.get(a);
+    if (!byB) {
+      byB = new WeakMap();
+      byA.set(a, byB);
+    }
+    let byC = byB.get(b);
+    if (!byC) {
+      byC = new WeakMap();
+      byB.set(b, byC);
+    }
+    let v = byC.get(c);
+    if (v === undefined) {
+      v = compute(a, b, c);
+      byC.set(c, v);
+    }
+    return v;
+  };
+}
+
 export function selectConversation(
   state: HubState,
   conversationId: string,
@@ -1258,6 +1301,463 @@ export function selectConversationQuarantines(
     byRuns.set(state.runs, byConversation);
   }
   return byConversation.get(conversationId) ?? NO_QUARANTINES;
+}
+
+// ── Background Task Target Routing & Merged Chat Selectors ─────────────────────
+
+interface TaskRoutingIndex {
+  readonly targetByTaskId: ReadonlyMap<string, ConversationId>;
+  readonly tasksByTargetConversation: ReadonlyMap<string, readonly Task[]>;
+  readonly unattachedTasksByBot: ReadonlyMap<string, readonly Task[]>;
+}
+
+const taskRoutingIndex = memoByRefs2(
+  (
+    convs: HubState["conversations"],
+    tasks: HubState["tasks"],
+  ): TaskRoutingIndex => {
+    const taskByConv = tasksByConversation(tasks);
+    const mainByBot = new Map<string, Conversation>();
+    for (const c of Object.values(convs)) {
+      if (
+        c.kind !== "main" ||
+        c.archivedAt !== undefined ||
+        taskByConv.has(c.id)
+      ) {
+        continue;
+      }
+      const prev = mainByBot.get(c.botId);
+      if (
+        prev === undefined ||
+        c.createdAt < prev.createdAt ||
+        (c.createdAt === prev.createdAt && c.id < prev.id)
+      ) {
+        mainByBot.set(c.botId, c);
+      }
+    }
+
+    const targetByTaskId = new Map<string, ConversationId>();
+    const tasksByTargetConversation = new Map<string, Task[]>();
+    const unattachedTasksByBot = new Map<string, Task[]>();
+
+    for (const task of tasksOrdered(tasks)) {
+      let targetId: ConversationId | undefined;
+      if (
+        task.sourceConversationId !== undefined &&
+        task.sourceConversationId !== task.conversationId &&
+        !taskByConv.has(task.sourceConversationId)
+      ) {
+        const src = own(convs, task.sourceConversationId);
+        if (src !== undefined && src.archivedAt === undefined) {
+          targetId = src.id;
+        }
+      }
+      if (targetId === undefined) {
+        const main = mainByBot.get(task.botId);
+        if (main !== undefined && main.id !== task.conversationId) {
+          targetId = main.id;
+        }
+      }
+
+      if (targetId !== undefined) {
+        targetByTaskId.set(task.id, targetId);
+        let list = tasksByTargetConversation.get(targetId);
+        if (!list) {
+          list = [];
+          tasksByTargetConversation.set(targetId, list);
+        }
+        list.push(task);
+      } else {
+        let list = unattachedTasksByBot.get(task.botId);
+        if (!list) {
+          list = [];
+          unattachedTasksByBot.set(task.botId, list);
+        }
+        list.push(task);
+      }
+    }
+
+    return {
+      targetByTaskId,
+      tasksByTargetConversation,
+      unattachedTasksByBot,
+    };
+  },
+);
+
+/**
+ * Resolves the target bot chat conversation id for a background task:
+ * 1. Live, unarchived, non-task `sourceConversationId` if present.
+ * 2. Otherwise the assigned bot's active `main` conversation.
+ */
+export function selectTaskTargetConversationId(
+  state: HubState,
+  taskId: string,
+): ConversationId | undefined {
+  return taskRoutingIndex(state.conversations, state.tasks).targetByTaskId.get(
+    taskId,
+  );
+}
+
+/** Background tasks currently routed to `conversationId`. */
+export function selectRoutedTasks(
+  state: HubState,
+  conversationId: string,
+): readonly Task[] {
+  return (
+    taskRoutingIndex(
+      state.conversations,
+      state.tasks,
+    ).tasksByTargetConversation.get(conversationId) ?? NO_TASKS
+  );
+}
+
+/** Background tasks of `botId` that have no live target conversation yet (e.g. draft state). */
+export function selectUnattachedBotTasks(
+  state: HubState,
+  botId: string,
+): readonly Task[] {
+  return (
+    taskRoutingIndex(state.conversations, state.tasks).unattachedTasksByBot.get(
+      botId,
+    ) ?? NO_TASKS
+  );
+}
+
+function isCrossUserApproval(a: Approval): boolean {
+  return a.deciderId !== undefined && a.deciderId !== a.userId;
+}
+
+function mergeOrdered<T>(
+  direct: readonly T[],
+  routed: readonly T[],
+  keyOf: (item: T) => string,
+  compare: (a: T, b: T) => number,
+): readonly T[] {
+  if (routed.length === 0) return direct;
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of direct) {
+    const k = keyOf(item);
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(item);
+    }
+  }
+  for (const item of routed) {
+    const k = keyOf(item);
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(item);
+    }
+  }
+  out.sort(compare);
+  return out;
+}
+
+function compareByCreatedAtId<T extends { id: string; createdAt: number }>(
+  a: T,
+  b: T,
+): number {
+  return a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function buildRoutedIndex<T>(
+  routing: TaskRoutingIndex,
+  directOf: (convId: string) => readonly T[],
+  routedItemsOf: (taskConvId: string) => readonly T[],
+  keyOf: (item: T) => string,
+  compare: (a: T, b: T) => number,
+): {
+  readonly byConv: ReadonlyMap<string, readonly T[]>;
+  readonly byBot: ReadonlyMap<string, readonly T[]>;
+} {
+  const byConv = new Map<string, readonly T[]>();
+  for (const [targetId, tasks] of routing.tasksByTargetConversation) {
+    const routed: T[] = [];
+    for (const task of tasks) {
+      for (const item of routedItemsOf(task.conversationId)) {
+        routed.push(item);
+      }
+    }
+    if (routed.length > 0) {
+      byConv.set(
+        targetId,
+        mergeOrdered(directOf(targetId), routed, keyOf, compare),
+      );
+    }
+  }
+
+  const byBot = new Map<string, readonly T[]>();
+  for (const [botId, tasks] of routing.unattachedTasksByBot) {
+    const routed: T[] = [];
+    for (const task of tasks) {
+      for (const item of routedItemsOf(task.conversationId)) {
+        routed.push(item);
+      }
+    }
+    if (routed.length > 0) {
+      byBot.set(botId, mergeOrdered([], routed, keyOf, compare));
+    }
+  }
+
+  return { byConv, byBot };
+}
+
+const chatApprovalsIndex = memoByRefs2(
+  (routing: TaskRoutingIndex, approvals: HubState["approvals"]) => {
+    const byConv = approvalsByConversation(approvals);
+    return buildRoutedIndex<Approval>(
+      routing,
+      (convId) => byConv.get(convId) ?? NO_APPROVALS,
+      (taskConvId) =>
+        (byConv.get(taskConvId) ?? NO_APPROVALS).filter(
+          (a) => a.status === "pending" && !isCrossUserApproval(a),
+        ),
+      (a) => a.id,
+      compareByCreatedAtId,
+    );
+  },
+);
+
+/**
+ * Direct approvals for `conversationId` merged with pending non-OQ-01 approvals from
+ * background tasks routed to it, oldest first. Falls back to unattached tasks for
+ * `fallbackBotId` when `conversationId` is absent (bot draft state).
+ */
+export function selectChatApprovals(
+  state: HubState,
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly Approval[] {
+  const routing = taskRoutingIndex(state.conversations, state.tasks);
+  const index = chatApprovalsIndex(routing, state.approvals);
+  if (conversationId) {
+    return (
+      index.byConv.get(conversationId) ??
+      selectConversationApprovals(state, conversationId)
+    );
+  }
+  if (fallbackBotId) {
+    return index.byBot.get(fallbackBotId) ?? NO_APPROVALS;
+  }
+  return NO_APPROVALS;
+}
+
+const chatSecretRequestsIndex = memoByRefs2(
+  (routing: TaskRoutingIndex, secretRequests: HubState["secretRequests"]) => {
+    const byConv = secretRequestsByConversation(secretRequests);
+    return buildRoutedIndex<SecretRequest>(
+      routing,
+      (convId) => byConv.get(convId) ?? NO_SECRET_REQUESTS,
+      (taskConvId) =>
+        (byConv.get(taskConvId) ?? NO_SECRET_REQUESTS).filter(
+          (r) => r.status === "pending",
+        ),
+      (r) => r.id,
+      compareByCreatedAtId,
+    );
+  },
+);
+
+/**
+ * Direct secret requests for `conversationId` merged with pending secret requests from
+ * background tasks routed to it, oldest first.
+ */
+export function selectChatSecretRequests(
+  state: HubState,
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly SecretRequest[] {
+  const routing = taskRoutingIndex(state.conversations, state.tasks);
+  const index = chatSecretRequestsIndex(routing, state.secretRequests);
+  if (conversationId) {
+    return (
+      index.byConv.get(conversationId) ??
+      selectConversationSecretRequests(state, conversationId)
+    );
+  }
+  if (fallbackBotId) {
+    return index.byBot.get(fallbackBotId) ?? NO_SECRET_REQUESTS;
+  }
+  return NO_SECRET_REQUESTS;
+}
+
+const chatBrowserHelpsIndex = memoByRefs2(
+  (routing: TaskRoutingIndex, browserHelps: HubState["browserHelps"]) => {
+    const waitingByConv = waitingBrowserHelpsByConversation(
+      browserHelpsByConversation(browserHelps),
+    );
+    return buildRoutedIndex<BrowserHelp>(
+      routing,
+      (convId) => waitingByConv.get(convId) ?? NO_BROWSER_HELPS,
+      (taskConvId) => waitingByConv.get(taskConvId) ?? NO_BROWSER_HELPS,
+      (h) => h.id,
+      compareByCreatedAtId,
+    );
+  },
+);
+
+/**
+ * Waiting/watching browser handovers for `conversationId` merged with routed background
+ * task browser handovers, oldest first.
+ */
+export function selectChatBrowserHelps(
+  state: HubState,
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly BrowserHelp[] {
+  const routing = taskRoutingIndex(state.conversations, state.tasks);
+  const index = chatBrowserHelpsIndex(routing, state.browserHelps);
+  if (conversationId) {
+    return (
+      index.byConv.get(conversationId) ??
+      selectWaitingBrowserHelps(state, conversationId)
+    );
+  }
+  if (fallbackBotId) {
+    return index.byBot.get(fallbackBotId) ?? NO_BROWSER_HELPS;
+  }
+  return NO_BROWSER_HELPS;
+}
+
+const chatDesktopHelpsIndex = memoByRefs2(
+  (routing: TaskRoutingIndex, desktopHelps: HubState["desktopHelps"]) => {
+    const waitingByConv = waitingDesktopHelpsByConversation(
+      desktopHelpsByConversation(desktopHelps),
+    );
+    return buildRoutedIndex<DesktopHelp>(
+      routing,
+      (convId) => waitingByConv.get(convId) ?? NO_DESKTOP_HELPS,
+      (taskConvId) => waitingByConv.get(taskConvId) ?? NO_DESKTOP_HELPS,
+      (h) => h.id,
+      compareByCreatedAtId,
+    );
+  },
+);
+
+/**
+ * Waiting desktop hand-offs for `conversationId` merged with routed background task
+ * desktop hand-offs, oldest first.
+ */
+export function selectChatDesktopHelps(
+  state: HubState,
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly DesktopHelp[] {
+  const routing = taskRoutingIndex(state.conversations, state.tasks);
+  const index = chatDesktopHelpsIndex(routing, state.desktopHelps);
+  if (conversationId) {
+    return (
+      index.byConv.get(conversationId) ??
+      selectWaitingDesktopHelps(state, conversationId)
+    );
+  }
+  if (fallbackBotId) {
+    return index.byBot.get(fallbackBotId) ?? NO_DESKTOP_HELPS;
+  }
+  return NO_DESKTOP_HELPS;
+}
+
+const chatQuarantinesIndex = memoByRefs3(
+  (
+    routing: TaskRoutingIndex,
+    quarantines: HubState["quarantines"],
+    runs: HubState["runs"],
+  ) => {
+    const byConv = new Map<string, SecretQuarantine[]>();
+    const oldestFirst = [...quarantinesNewestFirst(quarantines)].reverse();
+    for (const q of oldestFirst) {
+      const run = q.runId ? own(runs, q.runId) : undefined;
+      if (!run) continue;
+      const list = byConv.get(run.conversationId);
+      if (list) list.push(q);
+      else byConv.set(run.conversationId, [q]);
+    }
+    return buildRoutedIndex<SecretQuarantine>(
+      routing,
+      (convId) => byConv.get(convId) ?? NO_QUARANTINES,
+      (taskConvId) =>
+        (byConv.get(taskConvId) ?? NO_QUARANTINES).filter(
+          (q) => q.status === "pending",
+        ),
+      (q) => q.id,
+      compareByCreatedAtId,
+    );
+  },
+);
+
+/**
+ * Direct held secrets for `conversationId` merged with pending held secrets from routed
+ * background tasks (joined through their runs), oldest first.
+ */
+export function selectChatQuarantines(
+  state: HubState,
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly SecretQuarantine[] {
+  const routing = taskRoutingIndex(state.conversations, state.tasks);
+  const index = chatQuarantinesIndex(routing, state.quarantines, state.runs);
+  if (conversationId) {
+    return (
+      index.byConv.get(conversationId) ??
+      selectConversationQuarantines(state, conversationId)
+    );
+  }
+  if (fallbackBotId) {
+    return index.byBot.get(fallbackBotId) ?? NO_QUARANTINES;
+  }
+  return NO_QUARANTINES;
+}
+
+function screenSessionCompositeKey(s: ScreenSessionGrant): string {
+  return `${s.deviceId}:${s.botId}:${s.conversationId}`;
+}
+
+function compareScreenSessions(
+  a: ScreenSessionGrant,
+  b: ScreenSessionGrant,
+): number {
+  if (a.expiresAt !== b.expiresAt) return a.expiresAt - b.expiresAt;
+  const ka = screenSessionCompositeKey(a);
+  const kb = screenSessionCompositeKey(b);
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
+const chatScreenSessionsIndex = memoByRefs2(
+  (routing: TaskRoutingIndex, screenSessions: HubState["screenSessions"]) => {
+    const byConv = screenSessionsByConversation(screenSessions);
+    return buildRoutedIndex<ScreenSessionGrant>(
+      routing,
+      (convId) => byConv.get(convId) ?? NO_SCREEN_SESSIONS,
+      (taskConvId) => byConv.get(taskConvId) ?? NO_SCREEN_SESSIONS,
+      screenSessionCompositeKey,
+      compareScreenSessions,
+    );
+  },
+);
+
+/**
+ * Live screen-control grants for `conversationId` merged with routed background task
+ * screen-control grants, soonest to expire first.
+ */
+export function selectChatScreenSessions(
+  state: HubState,
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly ScreenSessionGrant[] {
+  const routing = taskRoutingIndex(state.conversations, state.tasks);
+  const index = chatScreenSessionsIndex(routing, state.screenSessions);
+  if (conversationId) {
+    return (
+      index.byConv.get(conversationId) ??
+      selectConversationScreenSessions(state, conversationId)
+    );
+  }
+  if (fallbackBotId) {
+    return index.byBot.get(fallbackBotId) ?? NO_SCREEN_SESSIONS;
+  }
+  return NO_SCREEN_SESSIONS;
 }
 
 // ── The store ───────────────────────────────────────────────────────────────────

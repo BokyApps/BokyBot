@@ -2,9 +2,11 @@ import type { Database } from "bun:sqlite";
 import {
   type Bot,
   type BotId,
+  type Conversation,
   type ConversationId,
   type DeviceId,
   ErrorCode,
+  type Event,
   LIMITS,
   ManagedRuntimeId,
   newId,
@@ -35,8 +37,12 @@ import type { Storage } from "../storage/repos.ts";
 import type { RuntimeSessionsRepo } from "../storage/runtime-sessions.ts";
 import type { UsersRepo } from "../storage/users.ts";
 import type { Clock } from "../storage/util.ts";
-import type { EventStream } from "../stream/event-stream.ts";
+import type { EventInput, EventStream } from "../stream/event-stream.ts";
 import { tasksRepo } from "./repo.ts";
+import {
+  ensureTaskTargetConversation,
+  type TaskTargetEnsurer,
+} from "./target-chat.ts";
 
 /** How often the scheduler checks for due scheduled tasks. */
 export const TASK_TICK_MS = 15_000;
@@ -90,6 +96,7 @@ export interface TaskServiceOptions {
     "create" | "get" | "update" | "reassignLead" | "main" | "getOrCreateMain"
   >;
   messages: Pick<MessagesRepo, "create" | "finalForRun">;
+  runs?: Pick<Storage["runs"], "get">;
   runtimeSessions: Pick<RuntimeSessionsRepo, "clear">;
   users: Pick<UsersRepo, "get">;
   runtimeSettings?: Pick<
@@ -262,6 +269,14 @@ export function createProjectService(options: TaskServiceOptions) {
   const repo = tasksRepo(options.db);
   const now = options.now ?? Date.now;
   const isFeatureEnabled = options.isFeatureEnabled ?? (() => true);
+  const targetEnsurer: TaskTargetEnsurer = {
+    getConversation: (u, id) => options.conversations.get(u, id),
+    mainConversation: (u, botId) => options.conversations.main(u, botId),
+    getTaskByConversation: (u, id) => repo.getByConversation(u, id),
+    getBot: (u, botId) => options.bots.get(u, botId),
+    getOrCreateMain: (u, input) =>
+      options.conversations.getOrCreateMain(u, input),
+  };
 
   const firing = new Set<TaskId>();
   const pending = new Set<Promise<void>>();
@@ -900,38 +915,14 @@ export function createProjectService(options: TaskServiceOptions) {
       ) {
         const at = saved.updatedAt;
         const assignedBot = options.bots.get(run.userId, saved.botId);
-        let targetConv =
-          saved.sourceConversationId &&
-          saved.sourceConversationId !== saved.conversationId
-            ? options.conversations.get(run.userId, saved.sourceConversationId)
-            : null;
-        if (targetConv?.archivedAt !== undefined) {
-          targetConv = null;
-        }
-        if (
-          !targetConv &&
-          assignedBot &&
-          assignedBot.archivedAt === undefined
-        ) {
-          const existingMain = options.conversations.main(
-            run.userId,
-            assignedBot.id,
-          );
-          targetConv =
-            existingMain ??
-            options.conversations.getOrCreateMain(run.userId, {
-              id: newId("conversation"),
-              botId: assignedBot.id,
-              title: assignedBot.name,
-              at,
-            });
-          if (!existingMain) {
-            emit(run.userId, {
-              type: "conversation.created",
-              data: { conversation: targetConv },
-            });
-          }
-        }
+        const resolved = ensureTaskTargetConversation(
+          targetEnsurer,
+          emit,
+          run.userId,
+          saved,
+          at,
+        );
+        const targetConv = resolved?.conversation ?? null;
         if (targetConv && targetConv.id !== saved.conversationId) {
           const finalMsg = options.messages.finalForRun(
             run.userId,
@@ -985,6 +976,111 @@ export function createProjectService(options: TaskServiceOptions) {
         if (oldest !== undefined) reportedRuns.delete(oldest);
       }
     }
+  };
+
+  const interactiveTaskConversation = (
+    userId: UserId,
+    event: Event | EventInput,
+  ): ConversationId | undefined => {
+    switch (event.type) {
+      case "approval.requested": {
+        const a = event.data.approval;
+        if (
+          a.status !== "pending" ||
+          a.userId !== userId ||
+          (a.deciderId !== undefined && a.deciderId !== a.userId)
+        ) {
+          return undefined;
+        }
+        return a.conversationId;
+      }
+      case "secret.requested": {
+        const r = event.data.request;
+        if (r.status !== "pending" || r.userId !== userId) {
+          return undefined;
+        }
+        return r.conversationId;
+      }
+      case "browser.help": {
+        const h = event.data.help;
+        if (h.status !== "waiting" || h.userId !== userId) {
+          return undefined;
+        }
+        return h.conversationId;
+      }
+      case "desktop.help": {
+        const h = event.data.help;
+        if (h.status !== "waiting" || h.userId !== userId) {
+          return undefined;
+        }
+        return h.conversationId;
+      }
+      case "secret.quarantined": {
+        const q = event.data.quarantine;
+        if (q.status !== "pending" || q.userId !== userId) {
+          return undefined;
+        }
+        let runId: string | undefined = q.runId;
+        if (runId === undefined) {
+          runId =
+            options.db
+              .query<{ run_id: string | null }, [string, string]>(
+                "SELECT run_id FROM secret_quarantines WHERE id = ? AND user_id = ?",
+              )
+              .get(q.id, userId)?.run_id ?? undefined;
+        }
+        const run = runId
+          ? options.runs?.get(userId, runId as RunId)
+          : undefined;
+        return run?.conversationId;
+      }
+      default:
+        return undefined;
+    }
+  };
+
+  /**
+   * Ensures the target bot chat exists and touches its `updatedAt` when a background
+   * task emits a pending interactive card so it surfaces promptly in the client list.
+   */
+  const onInteractiveEvent = (
+    userId: UserId,
+    event: Event | EventInput,
+  ): Conversation | null => {
+    if (closed || !isFeatureEnabled()) return null;
+    const taskConvId = interactiveTaskConversation(userId, event);
+    if (!taskConvId) return null;
+    const task = repo.getByConversation(userId, taskConvId);
+    if (!task) return null;
+
+    return options.stream.commit((emit) => {
+      const latest = repo.get(userId, task.id);
+      if (!latest) return null;
+      const at = now();
+      const resolved = ensureTaskTargetConversation(
+        targetEnsurer,
+        emit,
+        userId,
+        latest,
+        at,
+      );
+      if (!resolved) return null;
+      if (!resolved.created) {
+        const touched = options.conversations.update(
+          userId,
+          resolved.conversation.id,
+          { updatedAt: Math.max(at, resolved.conversation.updatedAt) },
+        );
+        if (touched) {
+          emit(userId, {
+            type: "conversation.updated",
+            data: { conversation: touched },
+          });
+          return touched;
+        }
+      }
+      return resolved.conversation;
+    });
   };
 
   const tick = (): void => {
@@ -1072,6 +1168,7 @@ export function createProjectService(options: TaskServiceOptions) {
     runTaskNow,
     deleteTask,
     onRunEvent,
+    onInteractiveEvent,
     onRunSettled,
     tick,
     start,

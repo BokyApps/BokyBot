@@ -1,13 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  type Approval,
   type Bot,
   type BotId,
+  type BrowserHelp,
   type ConversationId,
+  type DesktopBoxId,
+  type DesktopHelp,
   ErrorCode,
   newId,
+  quarantinePlaceholder,
   RpcError,
   type Run,
   type RunId,
+  type SecretQuarantine,
+  type SecretRequest,
   TASKS_MAX,
   type Task,
   type TrustSource,
@@ -192,6 +199,7 @@ describe("createProjectService", () => {
       bots: storage.bots,
       conversations: storage.conversations,
       messages: storage.messages,
+      runs: storage.runs,
       runtimeSessions: storage.runtimeSessions,
       users: storage.users,
       runtimeSettings: storage.runtimeSettings,
@@ -1159,5 +1167,261 @@ describe("createProjectService", () => {
       taskId: created.task.id,
     }) as unknown as { ok: boolean };
     expect(deleted.ok).toBe(true);
+  });
+
+  test("onInteractiveEvent ensures target main chat or touches existing target chat for all pending task cards, ignoring OQ-01/non-task/terminal events", async () => {
+    const s = setup();
+    const sourceTopic = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Topic origin",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "topic",
+    });
+
+    // Task A has NO sourceConversationId and helperBot has NO main chat yet.
+    const taskHelper = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Helper work",
+        prompt: "Check server",
+        botId: s.helperBot.id,
+      },
+    );
+    expect(
+      s.storage.conversations.main(s.owner.user.id, s.helperBot.id),
+    ).toBeNull();
+
+    // 1. approval.requested on helper task creates helperBot's main conversation and emits conversation.created.
+    s.advance(1_000);
+    s.emitted.length = 0;
+    const taskApproval: Approval = {
+      id: newId("approval"),
+      userId: s.owner.user.id,
+      runId: must(taskHelper.lastRunId, "helper lastRunId"),
+      conversationId: taskHelper.conversationId,
+      callId: newId("toolCall"),
+      deviceId: s.owner.device.id,
+      tool: "exec",
+      risk: "write",
+      summary: "Run command",
+      args: { cmd: "ls" },
+      argsHash: "hash1",
+      reason: "policy",
+      status: "pending",
+      createdAt: T0 + 2_000,
+      expiresAt: T0 + 62_000,
+    };
+    const ensuredMain = s.service.onInteractiveEvent(s.owner.user.id, {
+      type: "approval.requested",
+      data: { approval: taskApproval },
+    });
+    expect(ensuredMain).not.toBeNull();
+    expect(ensuredMain?.kind).toBe("main");
+    expect(ensuredMain?.botId).toBe(s.helperBot.id);
+    expect(
+      s.emitted.some(
+        (e) =>
+          e.event.type === "conversation.created" &&
+          e.event.data.conversation.id === ensuredMain?.id,
+      ),
+    ).toBe(true);
+
+    // 2. OQ-01 cross-user approval (deciderId !== userId) must NOT ensure/touch any chat.
+    s.emitted.length = 0;
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "approval.requested",
+        data: {
+          approval: {
+            ...taskApproval,
+            userId: s.member.user.id,
+            deciderId: s.owner.user.id,
+          },
+        },
+      }),
+    ).toBeNull();
+    expect(s.emitted).toHaveLength(0);
+
+    // 3. Task B spawned from sourceTopic; secret.requested, browser.help, desktop.help, secret.quarantined all touch sourceTopic.
+    const parentTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      {
+        title: "Origin task",
+        prompt: "Step 1",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceTopic.id,
+      },
+    );
+    const parentRunId = must(parentTask.lastRunId, "parentTask.lastRunId");
+
+    // secret.requested -> touches sourceTopic
+    s.advance(1_000);
+    s.emitted.length = 0;
+    const secretReq: SecretRequest = {
+      id: newId("secretRequest"),
+      userId: s.owner.user.id,
+      botId: s.owner.bot.id,
+      runId: parentRunId,
+      conversationId: parentTask.conversationId,
+      callId: newId("toolCall"),
+      label: "Deploy key",
+      purpose: "Authenticate",
+      use: { kind: "http", host: "example.com" },
+      tainted: false,
+      status: "pending",
+      createdAt: T0 + 3_000,
+      expiresAt: T0 + 63_000,
+    };
+    const afterSecret = s.service.onInteractiveEvent(s.owner.user.id, {
+      type: "secret.requested",
+      data: { request: secretReq },
+    });
+    expect(afterSecret?.id).toBe(sourceTopic.id);
+    expect(
+      s.emitted.some(
+        (e) =>
+          e.event.type === "conversation.updated" &&
+          e.event.data.conversation.id === sourceTopic.id,
+      ),
+    ).toBe(true);
+
+    // browser.help waiting -> touches sourceTopic; done -> ignored.
+    s.advance(1_000);
+    s.emitted.length = 0;
+    const browserHelp: BrowserHelp = {
+      id: newId("browserHelp"),
+      userId: s.owner.user.id,
+      runId: parentRunId,
+      conversationId: parentTask.conversationId,
+      botId: s.owner.bot.id,
+      deviceId: s.owner.device.id,
+      host: "example.com",
+      reason: "CAPTCHA",
+      status: "waiting",
+      createdAt: T0 + 4_000,
+      expiresAt: T0 + 64_000,
+    };
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "browser.help",
+        data: { help: { ...browserHelp, status: "done" } },
+      }),
+    ).toBeNull();
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "browser.help",
+        data: { help: browserHelp },
+      })?.id,
+    ).toBe(sourceTopic.id);
+
+    // desktop.help waiting -> touches sourceTopic; cancelled -> ignored.
+    s.advance(1_000);
+    const desktopHelp: DesktopHelp = {
+      id: newId("desktopHelp"),
+      userId: s.owner.user.id,
+      runId: parentRunId,
+      conversationId: parentTask.conversationId,
+      botId: s.owner.bot.id,
+      deviceId: s.owner.device.id,
+      boxId: "dsb_box000001" as DesktopBoxId,
+      reason: "Sign in",
+      status: "waiting",
+      createdAt: T0 + 5_000,
+      expiresAt: T0 + 65_000,
+    };
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "desktop.help",
+        data: { help: { ...desktopHelp, status: "cancelled" } },
+      }),
+    ).toBeNull();
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "desktop.help",
+        data: { help: desktopHelp },
+      })?.id,
+    ).toBe(sourceTopic.id);
+
+    // secret.quarantined with run_id stored only in DB row -> touches sourceTopic; cross-user run -> ignored.
+    s.advance(1_000);
+    const qId = newId("quarantine");
+    s.storage.db
+      .query(
+        `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind, label, source, exposed, status, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, 'api_key', 'Key', '{"kind":"tool","tool":"exec"}', 0, 'pending', ?, ?)`,
+      )
+      .run(
+        qId,
+        s.owner.user.id,
+        parentRunId,
+        s.owner.bot.id,
+        "vlt_quarantine_test",
+        T0 + 6_000,
+        T0 + 66_000,
+      );
+    const quarantineEvent: SecretQuarantine = {
+      id: qId,
+      userId: s.owner.user.id,
+      botId: s.owner.bot.id,
+      kind: "api_key",
+      label: "Key",
+      source: { kind: "tool", tool: "exec" },
+      placeholder: quarantinePlaceholder("Key", qId),
+      status: "pending",
+      createdAt: T0 + 6_000,
+      expiresAt: T0 + 66_000,
+    };
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "secret.quarantined",
+        data: { quarantine: quarantineEvent },
+      })?.id,
+    ).toBe(sourceTopic.id);
+
+    // 4. Nested task spawned inside parentTask.conversationId falls back to assigned bot's main chat (never targeting parentTask's hidden thread).
+    const nestedTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      {
+        title: "Nested",
+        prompt: "Sub",
+        botId: s.helperBot.id,
+        sourceConversationId: parentTask.conversationId,
+      },
+    );
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "approval.requested",
+        data: {
+          approval: {
+            ...taskApproval,
+            id: newId("approval"),
+            conversationId: nestedTask.conversationId,
+            runId: must(nestedTask.lastRunId, "nestedTask.lastRunId"),
+          },
+        },
+      })?.id,
+    ).toBe(ensuredMain?.id);
+
+    // 5. Regular non-task conversation is ignored.
+    s.emitted.length = 0;
+    expect(
+      s.service.onInteractiveEvent(s.owner.user.id, {
+        type: "approval.requested",
+        data: {
+          approval: {
+            ...taskApproval,
+            id: newId("approval"),
+            conversationId: sourceTopic.id,
+            runId: s.owner.run.id,
+          },
+        },
+      }),
+    ).toBeNull();
+    expect(s.emitted).toHaveLength(0);
   });
 });

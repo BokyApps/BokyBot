@@ -17,7 +17,6 @@ import type {
   Conversation,
   DesktopHelp,
   Device,
-  DeviceId,
   Message,
   Run,
   SecretQuarantine,
@@ -42,6 +41,9 @@ import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { ExpirySelect } from "../bots/BotChats.tsx";
 import type { State } from "../bots/pixel-avatar.ts";
 import { BrainPicker, brainOfBot, sameBrain } from "../brains/BrainPicker";
+import { browserHelpMinutesLeft } from "../devices/BrowserHelpCard.tsx";
+import { desktopHelpMinutesLeft } from "../devices/DesktopHelpCard.tsx";
+import { screenSessionMinutesLeft } from "../devices/ScreenSessionNotice.tsx";
 import { isPending } from "../quarantine/quarantine.ts";
 import { useNav } from "../shell/nav-history.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
@@ -148,6 +150,9 @@ export function ConversationPane({
   brainClient,
   me,
   xPosts,
+  taskByConversation,
+  runs,
+  onOpenTask,
 }: {
   providers: ChatViewProps["providers"];
   /** OB-61: opens the "New topical chat" form for the bot in view. */
@@ -172,6 +177,9 @@ export function ConversationPane({
   brainClient: ChatViewProps["brainClient"];
   me: ChatViewProps["me"];
   xPosts: ChatViewProps["xPosts"];
+  taskByConversation?: ChatViewProps["taskByConversation"];
+  runs?: ChatViewProps["runs"];
+  onOpenTask?: ChatViewProps["onOpenTask"];
   voice: ChatVoice | undefined;
   selected: Conversation | undefined;
   starting: Bot | undefined;
@@ -259,12 +267,18 @@ export function ConversationPane({
   const shown = visibleMessages(messages);
   const dayDividers = messageDayLabels(shown, now);
   // OB-95: a resolved sudo card goes once the user writes again.
+  // Never hide a pending mirrored task secret card due to unrelated chat messages, and
+  // keep non-pending mirrored task secret cards out of the bot chat.
   const lastUserMessageAt = messages.findLast(
     (m) => m.role === "user",
   )?.createdAt;
-  const flowSecretRequests = secretRequests.filter(
-    (r) => !sudoCardCleared(r, lastUserMessageAt),
-  );
+  const flowSecretRequests = secretRequests.filter((r) => {
+    if (r.status === "pending") return true;
+    if (selected !== undefined && r.conversationId !== selected.id) {
+      return false;
+    }
+    return !sudoCardCleared(r, lastUserMessageAt);
+  });
   // OB-62: a divider at the end of the transcript is not the bot's latest reply.
   const lastReply = shown.findLastIndex((m) => m.role === "assistant");
   const scroller = useRef<HTMLDivElement>(null);
@@ -587,13 +601,66 @@ export function ConversationPane({
   const headerFor = bot ?? headerBot;
   const modelMeta =
     brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
+  const liveScreenSessions = screenSessions.filter(
+    (s) => screenSessionMinutesLeft(s.expiresAt, now) > 0,
+  );
   // A card that just started waiting is the thing the user must see (U-14).
   const asking =
     approvals.filter((a) => a.status === "pending").length +
+    browserHelps.filter(
+      (h) =>
+        (h.status === "waiting" || h.status === "watching") &&
+        browserHelpMinutesLeft(h.expiresAt, now) > 0,
+    ).length +
+    desktopHelps.filter(
+      (h) =>
+        h.status === "waiting" && desktopHelpMinutesLeft(h.expiresAt, now) > 0,
+    ).length +
     secretRequests.filter((r) => r.status === "pending").length +
     // U-34 review #2: an expired hold is not an open ask any more, even before the Hub
     // sends its resolve event.
     quarantines.filter((q) => isPending(q, now)).length;
+  const hasFlowCards = asking > 0 || liveScreenSessions.length > 0;
+  const flowCardsNode = (
+    <FlowCards
+      approvals={approvals}
+      onApproval={onApproval}
+      busyApprovalId={busyApprovalId}
+      approvalError={approvalError}
+      devices={devices}
+      browserHelps={browserHelps}
+      onTakeOver={onTakeOver}
+      busyBrowserHelpId={busyBrowserHelpId}
+      browserHelpError={browserHelpError}
+      desktopHelps={desktopHelps}
+      onDesktopOpen={onDesktopOpen}
+      onDesktopDone={onDesktopDone}
+      openedDesktopHelpId={openedDesktopHelpId}
+      busyDesktopHelpId={busyDesktopHelpId}
+      desktopHelpError={desktopHelpError}
+      bots={bots}
+      now={now}
+      screenSessions={screenSessions}
+      onEndScreenSession={onEndScreenSession}
+      busyScreenSessionKey={busyScreenSessionKey}
+      screenSessionError={screenSessionError}
+      secretRequests={flowSecretRequests}
+      onSecretSubmit={onSecretSubmit}
+      onSecretCancel={onSecretCancel}
+      busySecretId={busySecretId}
+      secretError={secretError}
+      quarantines={quarantines}
+      onQuarantineKeep={onQuarantineKeep}
+      onQuarantineDiscard={onQuarantineDiscard}
+      busyQuarantineId={busyQuarantineId}
+      quarantineError={quarantineError}
+      selectedConversationId={selected?.id}
+      currentBotId={selected?.botId ?? starting?.id}
+      taskByConversation={taskByConversation}
+      runs={runs}
+      onOpenTask={onOpenTask}
+    />
+  );
 
   // Start at the newest message, and follow new ones when the count grows or the bubble appears.
   const counted = useRef(0);
@@ -911,6 +978,11 @@ export function ConversationPane({
                 ))}
               </div>
             ) : null}
+            {hasFlowCards ? (
+              <ul aria-label="Messages" className="mt-2 flex flex-col gap-3">
+                {flowCardsNode}
+              </ul>
+            ) : null}
           </div>
         ) : !selected ? (
           <p className="m-auto max-w-sm text-center text-sm text-muted">
@@ -918,7 +990,7 @@ export function ConversationPane({
           </p>
         ) : shown.length === 0 &&
           !bubble &&
-          asking === 0 &&
+          !hasFlowCards &&
           failedRuns.length === 0 ? (
           <div className="flex flex-col gap-3">
             <p className="text-sm text-muted">
@@ -992,39 +1064,7 @@ export function ConversationPane({
             ) : null}
             {/* The cards that ask in the flow (U-14, RD-01, RA-25, U-33, U-34, U-36),
                 oldest first, after the messages and the thought bubble. */}
-            <FlowCards
-              approvals={approvals}
-              onApproval={onApproval}
-              busyApprovalId={busyApprovalId}
-              approvalError={approvalError}
-              devices={devices}
-              browserHelps={browserHelps}
-              onTakeOver={onTakeOver}
-              busyBrowserHelpId={busyBrowserHelpId}
-              browserHelpError={browserHelpError}
-              desktopHelps={desktopHelps}
-              onDesktopOpen={onDesktopOpen}
-              onDesktopDone={onDesktopDone}
-              openedDesktopHelpId={openedDesktopHelpId}
-              busyDesktopHelpId={busyDesktopHelpId}
-              desktopHelpError={desktopHelpError}
-              bots={bots}
-              now={now}
-              screenSessions={screenSessions}
-              onEndScreenSession={onEndScreenSession}
-              busyScreenSessionKey={busyScreenSessionKey}
-              screenSessionError={screenSessionError}
-              secretRequests={flowSecretRequests}
-              onSecretSubmit={onSecretSubmit}
-              onSecretCancel={onSecretCancel}
-              busySecretId={busySecretId}
-              secretError={secretError}
-              quarantines={quarantines}
-              onQuarantineKeep={onQuarantineKeep}
-              onQuarantineDiscard={onQuarantineDiscard}
-              busyQuarantineId={busyQuarantineId}
-              quarantineError={quarantineError}
-            />
+            {flowCardsNode}
           </ul>
         )}
       </div>

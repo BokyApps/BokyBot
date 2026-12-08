@@ -16,7 +16,7 @@ import {
   useIsDesktop,
 } from "../shared/ResizableColumn.tsx";
 import { useNav } from "../shell/nav-history.ts";
-import { avatarState } from "./activity.ts";
+import { avatarState, dominantState } from "./activity.ts";
 import { BotList } from "./BotList.tsx";
 import { ConversationPane } from "./ConversationPane.tsx";
 import { DEFAULT_TOPIC_DAYS } from "./topics.ts";
@@ -109,6 +109,10 @@ export function ChatView({
   share,
   onShareApplied,
   barFooter,
+  taskByConversation,
+  runs,
+  onOpenTask,
+  taskReviewBotIds,
 }: ChatViewProps) {
   // Read once per render, so a parent that doesn't re-render can't freeze the card's expiry.
   const now = clock?.() ?? Date.now();
@@ -221,8 +225,8 @@ export function ChatView({
   const stateOf = (
     botId: Bot["id"] | undefined,
     id: Conversation["id"] | undefined,
-  ) =>
-    avatarState(
+  ) => {
+    const base = avatarState(
       id === undefined ? undefined : activity[id],
       typing &&
         botId !== undefined &&
@@ -230,6 +234,15 @@ export function ChatView({
         (id === selected?.id ||
           (selected === undefined && draft !== undefined)),
     );
+    if (
+      id === undefined &&
+      botId !== undefined &&
+      taskReviewBotIds?.has(botId)
+    ) {
+      return dominantState([base, "review"]);
+    }
+    return base;
+  };
   // Per-topic progress state: only the topic currently being typed in is "listening".
   const topicStateOf = (id: Conversation["id"]) =>
     avatarState(activity[id], typing && selected?.id === id);
@@ -505,6 +518,9 @@ export function ChatView({
             brainClient={brainClient}
             me={me}
             xPosts={xPosts}
+            taskByConversation={taskByConversation}
+            runs={runs}
+            onOpenTask={onOpenTask}
           />
         )}
       </section>

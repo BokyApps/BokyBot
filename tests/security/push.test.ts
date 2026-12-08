@@ -423,6 +423,127 @@ describe("a preview never leaks what the subscription isn't allowed to see (AA-0
     }
   });
 
+  test("an approval from a background task routes preview to target chat while cross-user OQ-01 task approval stays content-free", async () => {
+    const {
+      storage,
+      owner,
+      member,
+      push,
+      plaintexts,
+      subscribe,
+      approvalEvent,
+    } = previewWorld();
+    const { tasksRepo } = await import("@bokybot/hub");
+    const tasks = tasksRepo(storage.db);
+    const mainChat = storage.conversations.create(owner.user.id, {
+      id: newId("conversation"),
+      botId: owner.bot.id,
+      title: owner.bot.name,
+      createdAt: T0,
+      updatedAt: T0,
+      kind: "main",
+    });
+    const taskConv = storage.conversations.create(owner.user.id, {
+      id: newId("conversation"),
+      botId: owner.bot.id,
+      title: "Secret task",
+      createdAt: T0,
+      updatedAt: T0,
+      kind: "topic",
+      expiryDays: null,
+    });
+    tasks.insert({
+      id: newId("task"),
+      userId: owner.user.id,
+      botId: owner.bot.id,
+      conversationId: taskConv.id,
+      title: "Secret task",
+      prompt: "Do work",
+      state: "working",
+      createdBy: { kind: "user" },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const ownTaskRun = storage.runs.create(owner.user.id, {
+      id: newId("run"),
+      botId: owner.bot.id,
+      conversationId: taskConv.id,
+      trigger: "task",
+      status: "running",
+      startedAt: T0,
+    });
+    const ownTaskApproval = storage.approvals.create(owner.user.id, {
+      id: newId("approval"),
+      runId: ownTaskRun.id,
+      conversationId: taskConv.id,
+      callId: owner.approval.callId,
+      deviceId: owner.device.id,
+      tool: owner.approval.tool,
+      risk: "write",
+      summary: "Write secret",
+      args: { path: "top-secret.txt" },
+      argsHash: owner.approval.argsHash,
+      reason: "policy",
+      status: "pending",
+      createdAt: T0,
+      expiresAt: T0 + 60_000,
+    });
+
+    // OQ-01: member task running against owner's shared device
+    const memberTaskConv = storage.conversations.create(member.user.id, {
+      id: newId("conversation"),
+      botId: member.bot.id,
+      title: "Member private task",
+      createdAt: T0,
+      updatedAt: T0,
+      kind: "topic",
+      expiryDays: null,
+    });
+    const memberTaskRun = storage.runs.create(member.user.id, {
+      id: newId("run"),
+      botId: member.bot.id,
+      conversationId: memberTaskConv.id,
+      trigger: "task",
+      status: "running",
+      startedAt: T0,
+    });
+    const oq01TaskApproval = storage.approvals.create(member.user.id, {
+      id: newId("approval"),
+      runId: memberTaskRun.id,
+      conversationId: memberTaskConv.id,
+      callId: member.approval.callId,
+      deviceId: owner.device.id,
+      tool: member.approval.tool,
+      risk: "write",
+      summary: "Member private task call",
+      args: { path: "member-secret.txt" },
+      argsHash: member.approval.argsHash,
+      reason: "policy",
+      status: "pending",
+      createdAt: T0,
+      expiresAt: T0 + 60_000,
+      deciderId: owner.user.id,
+    });
+
+    subscribe(owner.user.id, "s1", "preview");
+    push.notify(owner.user.id, [approvalEvent(ownTaskApproval, 1)]);
+    push.notify(owner.user.id, [approvalEvent(oq01TaskApproval, 2)]);
+    await push.close();
+
+    expect(plaintexts).toHaveLength(2);
+    const ownPayload = JSON.parse(
+      new TextDecoder().decode(plaintexts[0]),
+    ) as Record<string, unknown>;
+    expect(ownPayload.conversationId).toBe(mainChat.id);
+    expect(ownPayload.botId).toBe(owner.bot.id);
+    expect(JSON.stringify(ownPayload)).not.toContain("top-secret.txt");
+
+    const oq01Text = new TextDecoder().decode(plaintexts[1]);
+    expect(oq01Text).toBe('{"v":0,"t":"wake"}');
+    expect(oq01Text).not.toContain("member-secret.txt");
+    expect(oq01Text).not.toContain(memberTaskConv.id);
+  });
+
   test("bidi, zero-width and control characters in a bot's reply never reach the payload", async () => {
     const {
       storage,

@@ -196,6 +196,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     bots: storage.bots,
     conversations: storage.conversations,
     messages: storage.messages,
+    runs: storage.runs,
     runtimeSessions: storage.runtimeSessions,
     users: storage.users,
     runtimeSettings: storage.runtimeSettings,

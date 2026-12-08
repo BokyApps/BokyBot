@@ -13,13 +13,13 @@
 
 import {
   type HubClient,
+  NO_DESKTOP_HELPS,
   openDesktop,
+  selectChatDesktopHelps,
   selectWaitingDesktopHelpIds,
+  selectWaitingDesktopHelps,
 } from "@bokybot/client";
-import {
-  useConversationDesktopHelps,
-  useHubSelector,
-} from "@bokybot/client/react";
+import { useHubSelector } from "@bokybot/client/react";
 import type { DesktopHelp } from "@bokybot/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -44,10 +44,23 @@ export interface DesktopHandoffs {
 export function useDesktopHandoffs(
   client: HubClient,
   conversationId: string | null | undefined,
-  options: { pollMs?: number } = {},
+  options: {
+    pollMs?: number;
+    includeRoutedTasks?: boolean;
+    fallbackBotId?: string | null | undefined;
+  } = {},
 ): DesktopHandoffs {
-  // The chat's cards are the open conversation's; the watchers below are not.
-  const helps = useConversationDesktopHelps(conversationId);
+  // The chat's cards are the open conversation's (plus routed tasks when enabled in
+  // ChatTab); the watchers below are global across all waiting hand-offs.
+  const includeRouted = options.includeRoutedTasks === true;
+  const fallbackBotId = options.fallbackBotId;
+  const helps = useHubSelector((s) =>
+    includeRouted
+      ? selectChatDesktopHelps(s, conversationId, fallbackBotId)
+      : conversationId
+        ? selectWaitingDesktopHelps(s, conversationId)
+        : NO_DESKTOP_HELPS,
+  );
   const [openedId, setOpenedId] = useState<DesktopHelp["id"]>();
   const [busyId, setBusyId] = useState<DesktopHelp["id"] | undefined>();
   const [error, setError] = useState<
