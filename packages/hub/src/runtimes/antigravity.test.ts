@@ -207,6 +207,32 @@ describe("watchAntigravityTurnOutcome & parseAntigravityErrorStep", () => {
     );
     expect(broken?.kind).toBe("broken");
 
+    const unavailable = parseAntigravityErrorStep(
+      "end_turn",
+      "API error (attempt 3): UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server [retryDelay:45s]",
+      NOW,
+    );
+    expect(unavailable).toEqual({
+      kind: "transient",
+      reason: "provider_unavailable",
+      message:
+        "Antigravity is temporarily out of capacity for this model. Try again shortly.",
+      resetsAt: NOW + 45_000,
+    });
+
+    const retriesExhausted = parseAntigravityErrorStep(
+      "end_turn",
+      "agent executor error: generating and executing: A response attempt was discarded due to an unspecified provider stop reason\nOutput retries exhausted after 4 attempts\nINTERNAL_STACK_PATH=/secret/path",
+      NOW,
+    );
+    expect(retriesExhausted).toEqual({
+      kind: "transient",
+      reason: "output_retries_exhausted",
+      message:
+        "Antigravity hit a temporary model output error after retries. Try again shortly.",
+    });
+    expect(retriesExhausted?.message).not.toContain("INTERNAL_STACK_PATH");
+
     const generic = parseAntigravityErrorStep(
       "end_turn",
       "Error 500, Message: INTERNAL_SECRET_PATH=/etc/passwd, Status: INTERNAL",
