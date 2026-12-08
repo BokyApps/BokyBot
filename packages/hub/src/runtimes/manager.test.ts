@@ -6,6 +6,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
@@ -30,8 +31,11 @@ import {
   createRuntimeManager,
   detectLibc,
   type Libc,
+  lockTreeReadOnly,
   parseRuntimeVersion,
   type RuntimeCommand,
+  RuntimeVerificationError,
+  unlockTree,
 } from "./manager.ts";
 import realLock from "./runtimes.lock.json";
 
@@ -50,7 +54,11 @@ async function setup(
   libc: Libc | null = "glibc",
 ) {
   const realDir = await mkdtemp(join(tmpdir(), "df33-"));
-  cleanup.push(() => rm(realDir, { recursive: true, force: true }));
+  cleanup.push(() =>
+    unlockTree(realDir).then(() =>
+      rm(realDir, { recursive: true, force: true }),
+    ),
+  );
   const dataDir = linked ? `${realDir}-link` : realDir;
   if (linked) {
     await symlink(realDir, dataDir);
@@ -390,7 +398,7 @@ test("OB-B3: Codex's code-mode host is hash-checked and installed beside codex, 
     "host 1.0.0",
   );
   expect((await stat(join(base, "codex-code-mode-host"))).mode & 0o777).toBe(
-    0o700,
+    process.platform === "win32" ? 0o700 : 0o500,
   );
   const record = JSON.parse(await readFile(join(base, "install.json"), "utf8"));
   expect(Object.keys(record.files).sort()).toEqual([
@@ -407,6 +415,7 @@ test("OB-B3: a Codex install made without its code-mode host fails verification 
   // that match it.
   const dir = join(h.dataDir, "runtimes/codex");
   const base = join(dir, "1.0.0");
+  await unlockTree(base);
   await rm(join(base, "codex-code-mode-host"));
   const record = JSON.parse(await readFile(join(base, "install.json"), "utf8"));
   delete record.files["codex-code-mode-host"];
@@ -444,6 +453,7 @@ test("OB-B3: a repair that fails before its pointer swap puts the old copy back,
   await h.manager.install("codex");
   const dir = join(h.dataDir, "runtimes/codex");
   const base = join(dir, "1.0.0");
+  await unlockTree(base);
   await rm(join(base, "codex-code-mode-host"));
   const record = JSON.parse(await readFile(join(base, "install.json"), "utf8"));
   delete record.files["codex-code-mode-host"];
@@ -477,6 +487,7 @@ test("OB-B3: a repair whose version directory is already gone installs it again"
   const h = await setup();
   await h.manager.install("codex");
   const dir = join(h.dataDir, "runtimes/codex");
+  await unlockTree(join(dir, "1.0.0"));
   await rm(join(dir, "1.0.0"), { recursive: true });
   expect(await h.manager.install("codex")).toEqual({
     ok: true,
@@ -489,6 +500,7 @@ test("OB-B3: a repair whose version directory is already gone installs it again"
 async function stripHost(dataDir: string) {
   const dir = join(dataDir, "runtimes/codex");
   const base = join(dir, "1.0.0");
+  await unlockTree(base);
   await rm(join(base, "codex-code-mode-host"));
   const record = JSON.parse(await readFile(join(base, "install.json"), "utf8"));
   delete record.files["codex-code-mode-host"];
@@ -589,7 +601,7 @@ test("Claude Code installs on a Hub with no npm: both tarballs are hash-checked,
     "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-1.0.0.tgz",
     "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-1.0.0.tgz",
   ]);
-  // The link stays inside the install and points at the platform binary, the only 0700 file.
+  // The link stays inside the install and points at the platform binary, the only executable file (0500; non-exec 0400 on POSIX).
   const native = join(
     base,
     "node_modules/@anthropic-ai/claude-code-linux-x64/claude",
@@ -597,14 +609,16 @@ test("Claude Code installs on a Hub with no npm: both tarballs are hash-checked,
   expect(await realpath(join(base, "node_modules/.bin/claude"))).toBe(
     await realpath(native),
   );
-  expect((await stat(native)).mode & 0o777).toBe(0o700);
+  expect((await stat(native)).mode & 0o777).toBe(
+    process.platform === "win32" ? 0o700 : 0o500,
+  );
   expect(
     (
       await stat(
         join(base, "node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
       )
     ).mode & 0o777,
-  ).toBe(0o600);
+  ).toBe(process.platform === "win32" ? 0o600 : 0o400);
   expect(
     (await readdir(join(h.dataDir, "runtimes/claude-code"))).filter((n) =>
       n.startsWith(".install-"),
@@ -715,6 +729,7 @@ test("an upstream Claude Code offer carries its platform package's hash; without
 test("a later swap of the managed Claude Code binary is tampering, caught before it runs", async () => {
   const h = await setup();
   await h.manager.install("claude-code");
+  await unlockTree(join(h.dataDir, "runtimes/claude-code/1.0.0"));
   await writeFile(
     join(
       h.dataDir,
@@ -859,6 +874,7 @@ for (const tamper of ["file", "record", "extra", "symlink"] as const)
     const h = await setup();
     await h.manager.install("codex");
     const base = join(h.dataDir, "runtimes/codex/1.0.0");
+    await unlockTree(base);
     if (tamper === "file") await writeFile(join(base, "codex"), "malware");
     if (tamper === "record") await writeFile(join(base, "install.json"), "{}");
     if (tamper === "extra")
@@ -881,6 +897,7 @@ test("a symlinked data dir installs and verifies, but a file escaping the real i
   });
   const base = join(h.dataDir, "runtimes/codex/1.0.0");
   const outside = join(h.dataDir, "runtimes/codex/outside");
+  await unlockTree(base);
   await writeFile(outside, "1.0.0");
   await rm(join(base, "codex"));
   await symlink(outside, join(base, "codex"));
@@ -1239,6 +1256,7 @@ describe("M5 verified runtime cache & tamper checks", () => {
     const orig1 = await readFile(bin1, "utf8");
     const tamper1 = "x".repeat(orig1.length);
     expect(tamper1).not.toBe(orig1);
+    await unlockTree(join(h1.options.dataDir, "runtimes", "codex", "1.0.0"));
     await writeFile(bin1, tamper1);
     await expect(h1.manager.detect("codex")).rejects.toThrow();
 
@@ -1257,6 +1275,7 @@ describe("M5 verified runtime cache & tamper checks", () => {
       "codex",
     );
     const orig2 = await readFile(bin2, "utf8");
+    await unlockTree(join(h2.options.dataDir, "runtimes", "codex", "1.0.0"));
     await writeFile(bin2, "y".repeat(orig2.length));
     await expect(h2.manager.detect("codex")).rejects.toThrow();
   });
@@ -1268,6 +1287,7 @@ describe("M5 verified runtime cache & tamper checks", () => {
     expect(await h.manager.detect("codex")).toMatchObject({
       status: "managed",
     });
+    await unlockTree(join(h.options.dataDir, "runtimes", "codex", "1.0.0"));
     await writeFile(
       join(h.options.dataDir, "runtimes", "codex", "1.0.0", "extra.txt"),
       "unexpected",
@@ -1282,6 +1302,7 @@ describe("M5 verified runtime cache & tamper checks", () => {
     expect(await h.manager.detect("codex")).toMatchObject({
       status: "managed",
     });
+    await unlockTree(join(h.options.dataDir, "runtimes", "codex", "1.0.0"));
     await rm(join(h.options.dataDir, "runtimes", "codex", "1.0.0", "codex"));
     await expect(h.manager.detect("codex")).rejects.toThrow();
   });
@@ -1296,6 +1317,7 @@ describe("M5 verified runtime cache & tamper checks", () => {
     const bin = join(h.options.dataDir, "runtimes", "codex", "1.0.0", "codex");
     const outside = join(h.options.dataDir, "outside-bin");
     await writeFile(outside, "1.0.0");
+    await unlockTree(join(h.options.dataDir, "runtimes", "codex", "1.0.0"));
     await rm(bin);
     await symlink(outside, bin);
     await expect(h.manager.detect("codex")).rejects.toThrow();
@@ -1345,5 +1367,274 @@ describe("M5 verified runtime cache & tamper checks", () => {
       await mgr.close();
       await rm(sysDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("read-only runtime lockdown and structured verification errors", () => {
+  test.skipIf(process.platform === "win32")(
+    "installed antigravity, codex, and claude-code version trees are locked read-only and block in-place replacement",
+    async () => {
+      const h = await setup();
+      expect(await h.manager.install("antigravity")).toEqual({
+        ok: true,
+        version: "1.5.0",
+      });
+      expect(await h.manager.install("codex")).toEqual({
+        ok: true,
+        version: "1.0.0",
+      });
+      expect(await h.manager.install("claude-code")).toEqual({
+        ok: true,
+        version: "1.0.0",
+      });
+
+      const agyDir = join(h.dataDir, "runtimes/antigravity/1.5.0");
+      const agyBin = join(agyDir, "antigravity");
+      expect((await stat(agyDir)).mode & 0o777).toBe(0o500);
+      expect((await stat(agyBin)).mode & 0o777).toBe(0o500);
+      expect((await stat(join(agyDir, "install.json"))).mode & 0o777).toBe(
+        0o400,
+      );
+
+      const codexDir = join(h.dataDir, "runtimes/codex/1.0.0");
+      expect((await stat(codexDir)).mode & 0o777).toBe(0o500);
+      expect((await stat(join(codexDir, "codex"))).mode & 0o777).toBe(0o500);
+      expect(
+        (await stat(join(codexDir, "codex-code-mode-host"))).mode & 0o777,
+      ).toBe(0o500);
+      expect((await stat(join(codexDir, "install.json"))).mode & 0o777).toBe(
+        0o400,
+      );
+
+      const claudeDir = join(h.dataDir, "runtimes/claude-code/1.0.0");
+      expect((await stat(claudeDir)).mode & 0o777).toBe(0o500);
+      expect(
+        (
+          await stat(
+            join(
+              claudeDir,
+              "node_modules/@anthropic-ai/claude-code-linux-x64/claude",
+            ),
+          )
+        ).mode & 0o777,
+      ).toBe(0o500);
+      expect(
+        (
+          await stat(
+            join(
+              claudeDir,
+              "node_modules/@anthropic-ai/claude-code/package.json",
+            ),
+          )
+        ).mode & 0o777,
+      ).toBe(0o400);
+      expect((await stat(join(claudeDir, "install.json"))).mode & 0o777).toBe(
+        0o400,
+      );
+
+      if (process.getuid?.() !== 0) {
+        await expect(writeFile(agyBin, "1.5.26")).rejects.toMatchObject({
+          code: "EACCES",
+        });
+        const staged = join(h.dataDir, "runtimes/antigravity/1.5.26-tmp");
+        await writeFile(staged, "1.5.26", { mode: 0o700 });
+        await expect(rename(staged, agyBin)).rejects.toMatchObject({
+          code: "EACCES",
+        });
+        await expect(
+          writeFile(join(agyDir, "extra"), "x"),
+        ).rejects.toMatchObject({ code: "EACCES" });
+      }
+      expect(await readFile(agyBin, "utf8")).toBe("1.5.0");
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "repair() locks an already-installed writable managed runtime directory on startup without reinstalling",
+    async () => {
+      const h = await setup();
+      expect(await h.manager.install("antigravity")).toEqual({
+        ok: true,
+        version: "1.5.0",
+      });
+      const agyDir = join(h.dataDir, "runtimes/antigravity/1.5.0");
+      const agyBin = join(agyDir, "antigravity");
+      await unlockTree(agyDir);
+      expect((await stat(agyDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(agyBin)).mode & 0o777).toBe(0o700);
+      expect((await stat(join(agyDir, "install.json"))).mode & 0o777).toBe(
+        0o600,
+      );
+
+      const beforeIno = (await stat(agyBin)).ino;
+      const beforeDownloads = h.downloads();
+      const restarted = createRuntimeManager(h.options);
+      cleanup.push(() => restarted.close());
+      await restarted.repair();
+
+      expect(h.downloads()).toBe(beforeDownloads);
+      expect((await stat(agyBin)).ino).toBe(beforeIno);
+      expect((await stat(agyDir)).mode & 0o777).toBe(0o500);
+      expect((await stat(agyBin)).mode & 0o777).toBe(0o500);
+      expect((await stat(join(agyDir, "install.json"))).mode & 0o777).toBe(
+        0o400,
+      );
+      expect(await restarted.detect("antigravity")).toEqual({
+        status: "managed",
+        path: agyBin,
+        version: "1.5.0",
+      });
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "upgrading and repairing read-only locked managed runtimes succeeds cleanly",
+    async () => {
+      const h = await setup();
+      expect(await h.manager.install("codex")).toEqual({
+        ok: true,
+        version: "1.0.0",
+      });
+      await h.manager.check();
+      expect(await h.manager.install("codex")).toEqual({
+        ok: true,
+        version: "1.1.0",
+      });
+      expect(await h.manager.detect("codex")).toMatchObject({
+        status: "managed",
+        version: "1.1.0",
+      });
+      expect(
+        (await stat(join(h.dataDir, "runtimes/codex/1.1.0"))).mode & 0o777,
+      ).toBe(0o500);
+      expect(
+        (await stat(join(h.dataDir, "runtimes/codex/1.1.0/codex"))).mode &
+          0o777,
+      ).toBe(0o500);
+      expect(
+        (await stat(join(h.dataDir, "runtimes/codex/1.0.0"))).mode & 0o777,
+      ).toBe(0o500);
+
+      expect(await h.manager.install("antigravity")).toEqual({
+        ok: true,
+        version: "1.5.0",
+      });
+      const agyDir = join(h.dataDir, "runtimes/antigravity/1.5.0");
+      const agyBin = join(agyDir, "antigravity");
+      await unlockTree(agyDir);
+      await writeFile(agyBin, "1.5.26");
+      await lockTreeReadOnly(agyDir);
+      expect(await h.manager.install("antigravity")).toEqual({
+        ok: true,
+        version: "1.5.0",
+      });
+      expect(
+        (await readdir(join(h.dataDir, "runtimes/antigravity"))).filter((n) =>
+          n.startsWith(".replaced-"),
+        ),
+      ).toEqual([]);
+      expect(await readFile(agyBin, "utf8")).toBe("1.5.0");
+      expect((await stat(agyDir)).mode & 0o777).toBe(0o500);
+      expect((await stat(agyBin)).mode & 0o777).toBe(0o500);
+      expect((await stat(join(agyDir, "install.json"))).mode & 0o777).toBe(
+        0o400,
+      );
+    },
+  );
+
+  test("acquire() throws RuntimeVerificationError with safe Hub-authored reason and logs structured warning", async () => {
+    const h1 = await setup();
+    await h1.manager.install("antigravity");
+    const agyDir = join(h1.dataDir, "runtimes/antigravity/1.5.0");
+    await unlockTree(agyDir);
+    await writeFile(join(agyDir, "antigravity"), "1.5.26");
+    await lockTreeReadOnly(agyDir);
+    let fileErr: unknown;
+    try {
+      await h1.manager.acquire("antigravity");
+    } catch (error) {
+      fileErr = error;
+    }
+    expect(fileErr).toBeInstanceOf(RuntimeVerificationError);
+    expect(fileErr).toMatchObject({
+      name: "RuntimeVerificationError",
+      message: "Runtime failed verification or is unavailable",
+      runtimeId: "antigravity",
+      reason: "Runtime files failed verification",
+    });
+    expect(h1.logs).toContainEqual({
+      msg: "managed runtime unavailable",
+      fields: {
+        runtimeId: "antigravity",
+        reason: "Runtime files failed verification",
+      },
+    });
+    expect(JSON.stringify(h1.logs)).not.toContain("CANARY");
+    expect(JSON.stringify(h1.logs)).not.toContain(h1.dataDir);
+
+    const h2 = await setup();
+    await h2.manager.install("antigravity");
+    const recDir = join(h2.dataDir, "runtimes/antigravity/1.5.0");
+    await unlockTree(recDir);
+    await writeFile(join(recDir, "install.json"), "{}");
+    await lockTreeReadOnly(recDir);
+    let recErr: unknown;
+    try {
+      await h2.manager.acquire("antigravity");
+    } catch (error) {
+      recErr = error;
+    }
+    expect(recErr).toBeInstanceOf(RuntimeVerificationError);
+    expect(recErr).toMatchObject({
+      runtimeId: "antigravity",
+      reason: "Runtime install record failed verification",
+    });
+
+    const h3 = await setup();
+    let missingErr: unknown;
+    try {
+      await h3.manager.acquire("codex");
+    } catch (error) {
+      missingErr = error;
+    }
+    expect(missingErr).toBeInstanceOf(RuntimeVerificationError);
+    expect(missingErr).toMatchObject({
+      runtimeId: "codex",
+      reason: "Runtime unavailable",
+    });
+
+    const h4 = await setup();
+    await h4.manager.install("codex");
+    const badVersionLogs: { msg: string; fields?: unknown }[] = [];
+    const badVersion = createRuntimeManager({
+      ...h4.options,
+      command: async () => {
+        throw new Error("CANARY-secret-command-error");
+      },
+      logger: {
+        warn: (msg, fields) => badVersionLogs.push({ msg, fields }),
+      },
+    });
+    cleanup.push(() => badVersion.close());
+    let verErr: unknown;
+    try {
+      await badVersion.acquire("codex");
+    } catch (error) {
+      verErr = error;
+    }
+    expect(verErr).toBeInstanceOf(RuntimeVerificationError);
+    expect(verErr).toMatchObject({
+      runtimeId: "codex",
+      reason: "Runtime version check failed",
+    });
+    expect(JSON.stringify([verErr, badVersionLogs])).not.toContain("CANARY");
+
+    const sanitized = new RuntimeVerificationError(
+      "antigravity",
+      "CANARY /secret/path",
+    );
+    expect(sanitized.reason).toBe(
+      "Runtime failed verification or is unavailable",
+    );
   });
 });

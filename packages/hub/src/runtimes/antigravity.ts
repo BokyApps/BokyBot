@@ -305,6 +305,9 @@ const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 const API_ERROR = /Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)/s;
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
+const NO_CAPACITY_AVAILABLE = /\bNo capacity available\b/i;
+const UNSPECIFIED_STOP_REASON = /\bunspecified provider stop reason\b/i;
+const OUTPUT_RETRIES_EXHAUSTED = /\bOutput retries exhausted\b/i;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s\]]+)/;
@@ -328,6 +331,12 @@ const CONVERSATION_SEGMENTS = ["antigravity-acp", "conversations"] as const;
 
 export type AntigravityTurnFailure =
   | { kind: "quota"; message: string; resetsAt?: number }
+  | {
+      kind: "transient";
+      reason: "provider_unavailable" | "output_retries_exhausted";
+      message: string;
+      resetsAt?: number;
+    }
   | { kind: "broken"; message: string }
   | { kind: "error"; message: string };
 
@@ -383,6 +392,31 @@ export function parseAntigravityErrorStep(
       kind: "quota",
       message: "Antigravity rate limit reached. Try again shortly.",
       ...(resetsAt !== undefined ? { resetsAt } : {}),
+    };
+  }
+  if (
+    httpStatus === "503" ||
+    statusName === "UNAVAILABLE" ||
+    NO_CAPACITY_AVAILABLE.test(text)
+  ) {
+    const resetsAt = resetAtMsFrom(text, nowMs);
+    return {
+      kind: "transient",
+      reason: "provider_unavailable",
+      message:
+        "Antigravity is temporarily out of capacity for this model. Try again shortly.",
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    };
+  }
+  if (
+    UNSPECIFIED_STOP_REASON.test(text) ||
+    OUTPUT_RETRIES_EXHAUSTED.test(text)
+  ) {
+    return {
+      kind: "transient",
+      reason: "output_retries_exhausted",
+      message:
+        "Antigravity hit a temporary model output error after retries. Try again shortly.",
     };
   }
   return {
@@ -1403,6 +1437,13 @@ export function antigravityRuntime(
             const reason = done.data.stopReason;
             const failure = await checkOutcome(reason);
             if (failure) {
+              options.logger.warn("antigravity turn failed", {
+                kind: failure.kind,
+                ...(failure.kind === "transient"
+                  ? { reason: failure.reason }
+                  : {}),
+                stopReason: reason,
+              });
               if (failure.kind === "quota") {
                 push({
                   type: "rate_limit",

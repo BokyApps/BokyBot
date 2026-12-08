@@ -14,7 +14,7 @@ import type { HarnessView } from "@bokybot/protocol";
 import type { ClaudeAuthMode } from "./claude-code.ts";
 import { codexHome } from "./codex.ts";
 import { fakeCodex } from "./fake-codex.ts";
-import { createRuntimeManager } from "./manager.ts";
+import { createRuntimeManager, unlockTree } from "./manager.ts";
 import {
   type HarnessScanOptions,
   harnessScanner,
@@ -24,8 +24,10 @@ import {
 
 const cleanup: string[] = [];
 afterEach(async () => {
-  for (const dir of cleanup.splice(0))
+  for (const dir of cleanup.splice(0)) {
+    await unlockTree(dir);
     await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function setup() {

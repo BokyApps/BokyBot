@@ -76,12 +76,18 @@ WORKDIR /app
 # only from inside its own container until someone says otherwise.
 ARG BOKY_VERSION=dev
 ARG BOKY_COMMIT=
+# Disable built-in CLI auto-updaters container-wide so even `podman exec` and manual
+# invocations inherit the flags and managed binaries cannot self-update in place and fail
+# Hub SHA-256 verification.
 ENV BOKY_UI_DIR=/app/ui \
     BOKY_NODE_DIR=/app/node \
     BOKY_DATA_DIR=/data \
     BOKY_PORT=8080 \
     BOKY_VERSION=${BOKY_VERSION} \
-    BOKY_COMMIT=${BOKY_COMMIT}
+    BOKY_COMMIT=${BOKY_COMMIT} \
+    AGY_CLI_DISABLE_AUTO_UPDATE=1 \
+    DISABLE_AUTOUPDATER=1 \
+    COMMANDCODE_SKIP_UPDATES=1
 
 COPY --from=build /app/hub.js /app/hub.js
 COPY --from=build /app/boky-mcp.js /app/boky-mcp.js

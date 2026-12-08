@@ -9,7 +9,11 @@ import type { ClientConnection } from "../connection.ts";
 import { createLogger } from "../log.ts";
 import { testConfig } from "../testing.ts";
 import { runtimeHandler } from "./handler.ts";
-import { createRuntimeManager, type InstallOutcome } from "./manager.ts";
+import {
+  createRuntimeManager,
+  type InstallOutcome,
+  unlockTree,
+} from "./manager.ts";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -18,7 +22,11 @@ afterEach(async () => {
 
 test("an install that fails closes its audit row as failed with the reason, and never as finished", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df54-audit-"));
-  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  cleanups.push(() =>
+    unlockTree(dataDir).then(() =>
+      rm(dataDir, { recursive: true, force: true }),
+    ),
+  );
   const assembled = await assembleHub(testConfig({ dataDir }), {
     logger: createLogger({ level: "silent", sink: () => {} }),
   });
