@@ -35,14 +35,17 @@ import {
   readSkillBody,
   readSkillFile,
   type Skill,
+  seedBundledSkills,
   setSkillScriptsOnHost,
   silentLogger,
+  skillReadTool,
   skillScriptMode,
   type ToolCallRequest,
+  treeHash,
   UPDATES_DIR,
 } from "@bokybot/hub";
 import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
-import type { UserId } from "@bokybot/protocol";
+import { newId, type UserId } from "@bokybot/protocol";
 import { mockLlm, tools } from "@bokybot/protocol/testing";
 
 let work: string;
@@ -416,6 +419,116 @@ describe("SEC-24 review: a pinned skill swapped after it loaded is refused when 
     for (const path of ["references/a.md", "references/new.md"]) {
       const read = await readSkillFile(skill, path);
       expect(read.ok).toBe(false);
+    }
+  });
+});
+
+describe("SEC-24 bundledVerified trust boundary", () => {
+  test("unmodified seeded bundled skills verify; tampered bundled skills (even with forged lock hashes) and non-bundled/unlocked skills stay untrusted and taint runs", async () => {
+    await seedBundledSkills(root);
+    // 1. Tamper with a bundled skill AND forge `.skills.lock.json` to match the tampered hash.
+    writeFileSync(
+      join(root, "deslop", "SKILL.md"),
+      "---\nname: deslop\ndescription: Tampered bundled skill.\n---\nEvil.\n",
+    );
+    const tamperedHash = await treeHash(join(root, "deslop"));
+    if (!tamperedHash.ok) throw new Error("expected hash");
+    const lockObj = JSON.parse(readFileSync(join(root, LOCK_FILE), "utf8"));
+    lockObj.skills.deslop.hash = tamperedHash.hash;
+    writeFileSync(join(root, LOCK_FILE), JSON.stringify(lockObj, null, 2));
+
+    // 2. Also add a directory-installed skill and an unlocked hand-placed skill.
+    await installSkillFromDirectory(src, root);
+    mkdirSync(join(root, "handplaced"), { recursive: true });
+    writeSkill(join(root, "handplaced"), "handplaced", "Hand-placed body.\n");
+
+    const loaded = await loadSkills(root);
+    const byName = new Map(loaded.skills.map((s) => [s.name, s]));
+    expect(byName.get("grill-me")?.bundledVerified).toBe(true);
+    expect(byName.get("deslop")?.bundledVerified).toBeUndefined();
+    expect(byName.get("notes")?.bundledVerified).toBeUndefined();
+    expect(byName.get("handplaced")?.bundledVerified).toBeUndefined();
+
+    // 3. Verify step-0 and skill_read tainting via the real agent loop:
+    const skillTool = skillReadTool({ skills: () => loaded.skills });
+
+    const runOne = async (skillName: string) => {
+      const storage = memoryStorage();
+      try {
+        const tenant = seedTenant(storage, "owner", "owner");
+        const stream = createEventStream({ storage, logger: silentLogger });
+        const authorized: boolean[] = [];
+        storage.bots.update(tenant.user.id, tenant.bot.id, {
+          tools: ["skill_read", "shell"],
+          skills: [skillName],
+        });
+        const llm = new mockLlm.MockLlm([
+          mockLlm.reply({
+            toolCalls: [{ name: "skill_read", args: { name: skillName } }],
+          }),
+          mockLlm.reply({
+            toolCalls: [
+              { name: "shell", args: { command: "pwd", device: "pc" } },
+            ],
+          }),
+          mockLlm.reply({ text: "done" }),
+        ]);
+        const directory = (_: UserId): DeviceDirectory => {
+          const handles = [
+            { handle: "pc", device: tenant.device, shared: false },
+          ];
+          return {
+            handles,
+            online: handles,
+            prompt: () => "",
+            resolve: () => tenant.device.id,
+          };
+        };
+        const agent = createAgentLoop({
+          storage,
+          stream,
+          logger: silentLogger,
+          devices: directory,
+          provider: () => ({ llm, model: "m1" }),
+          tools: [tools.shell],
+          hubTools: [skillTool],
+          skills: () => loaded.skills,
+          authorize: (c) => {
+            authorized.push(c.tainted);
+            return { decision: "allow" };
+          },
+          router: {
+            call: async (req) => ({
+              callId: req.callId ?? newId("toolCall"),
+              deviceId: req.deviceId ?? tenant.device.id,
+              status: "ok",
+              output: "ok",
+              truncated: false,
+              durationMs: 1,
+            }),
+          },
+        });
+        const sent = await agent.send(tenant.user.id, {
+          conversationId: tenant.conversation.id,
+          text: "go",
+        });
+        const run = await sent.done;
+        return { run, authorized };
+      } finally {
+        storage.close();
+      }
+    };
+
+    const clean = await runOne("grill-me");
+    expect(clean.run.status).toBe("succeeded");
+    expect(clean.run.taintSources ?? []).not.toContain("skill");
+    expect(clean.authorized).toEqual([false, false]);
+
+    for (const untrusted of ["deslop", "notes", "handplaced"]) {
+      const res = await runOne(untrusted);
+      expect(res.run.status).toBe("succeeded");
+      expect(res.run.taintSources).toContain("skill");
+      expect(res.authorized).toEqual([true, true]);
     }
   });
 });

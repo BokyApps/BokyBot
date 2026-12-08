@@ -430,3 +430,35 @@ test("renders Back button when onBack is provided and per-bot BrainPicker when f
     ).toBeGreaterThan(0),
   );
 });
+
+test("starters list their default skills, and one without any shows no empty line", async () => {
+  let view!: ReturnType<typeof rtl.render>;
+  await rtl.act(async () => {
+    view = rtl.render(
+      <StarterBotsStep
+        client={{
+          providerList: async () => ({ providers: [] }),
+          providerTest: async () => ({ ok: true, models: [] }),
+          botList: async () => ({ bots: [] }),
+          botStartersCreate: async () => ({
+            bots: [],
+            primaryBotId: f.boss.id,
+          }),
+        }}
+        brain={{ kind: "api", providerId: f.provider.id, model: "first" }}
+        onNext={() => {}}
+      />,
+    );
+  });
+  const card = (name: RegExp) => {
+    const box = rtl.within(view.container).getByRole("checkbox", { name });
+    const starter = box.closest("label")?.parentElement;
+    if (!starter) throw new Error("starter card not found");
+    return starter;
+  };
+  expect(card(/^Boss/).textContent).toContain("Default skills: grill-me");
+  expect(card(/^Coder/).textContent).toContain(
+    "Default skills: grill-me, deslop, create-verification-skill, better-interface",
+  );
+  expect(card(/^Researcher/).textContent).not.toContain("Default skills:");
+});

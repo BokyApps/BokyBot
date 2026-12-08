@@ -1318,6 +1318,30 @@ describe("a bot's skills (U-31)", () => {
     expect(q.getByText("turned off by the curator")).toBeTruthy();
   });
 
+  test("a skill's description shows under its name and describes the checkbox without renaming it", () => {
+    const b = bot({ skills: [] });
+    const { q } = panel({
+      bots: [b],
+      editing: b.id,
+      skills: [
+        skill({ description: "Checks free disk space on each device." }),
+        skill({ name: "weekly-report" }),
+      ],
+      open: ["tools"],
+    });
+    expect(
+      q.getByText(
+        "Installed on this Hub — enable the ones this bot should use.",
+      ),
+    ).toBeTruthy();
+    const box = q.getByRole("checkbox", { name: "disk-check" });
+    const description = q.getByText("Checks free disk space on each device.");
+    expect(description.id).not.toBe("");
+    expect(box.getAttribute("aria-describedby")).toBe(description.id);
+    const plain = q.getByRole("checkbox", { name: "weekly-report" });
+    expect(plain.hasAttribute("aria-describedby")).toBe(false);
+  });
+
   test("the skills are read again when the config opens, so one approved a moment ago is there", async () => {
     let reads = 0;
     const b = bot({ skills: [] });

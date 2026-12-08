@@ -185,6 +185,8 @@ export interface ExecuteRuntimeContext {
   roster: RosterEntry[];
   /** RA-16: the device list and reach section, as an API run's prompt has them. */
   devicePrompt: { list: string; reach: string };
+  /** Enabled skills prompt block (`skillsPrompt`), passed so harnesses see active skills. */
+  skillsSection?: string;
   allowedDevices: Bot["allowedDevices"];
   taskContext?: TaskExecutionContext | undefined;
 }
@@ -431,6 +433,7 @@ export async function executeRuntime(
         ...(brain.reasoning ? { reasoning: brain.reasoning } : {}),
         capabilities: options.capabilityContext?.(bot) ?? "",
         repos: options.gitRepoContext?.(userId, bot) ?? "",
+        ...(ctx.skillsSection ? { skills: ctx.skillsSection } : {}),
         tools: mcp.catalog(),
         bots: ctx.roster,
         devices: ctx.devicePrompt,

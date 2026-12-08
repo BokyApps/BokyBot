@@ -43,3 +43,26 @@ licences ship in their packages).
   EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
   IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
   USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## Bundled skills (adapted)
+
+Several bundled skills under `packages/hub/skills/` were adapted for BokyBot from the following open-source skill repositories:
+
+- **`deslop`, `thermo-nuclear-code-quality-review`, and `create-verification-skill`**
+  - Source: <https://github.com/cursor/plugins> (`cursor-team-kit` and `pstack` skills).
+  - Licence: MIT, Copyright (c) 2026 Cursor / Lauren Tan.
+- **`migrate-oxlint-config`**
+  - Source: <https://github.com/cloudflare/oxlint-config>.
+  - Licence: Apache-2.0.
+- **`grill-me` and `improve-codebase-architecture`**
+  - Source: <https://github.com/mattpocock/skills>.
+  - Licence: MIT, Copyright (c) 2026 Matt Pocock.
+- **`better-interface`**
+  - Source: <https://github.com/jakubkrehel/skills>.
+  - Licence: MIT, Copyright (c) 2026 Jakub Krehel.
+- **`impeccable`**
+  - Source: <https://github.com/pbakaus/impeccable> (<https://impeccable.style/>).
+  - Licence: Apache-2.0.
+- **`emil-design-eng`**
+  - Source: <https://github.com/emilkowalski/skills>.
+  - Licence: MIT, Copyright (c) 2026 Emil Kowalski.

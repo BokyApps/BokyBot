@@ -528,3 +528,77 @@ test("SysAdmin starter preset gets host access and full_access safety preset wit
   expect(audits).toHaveLength(1);
   expect(audits[0]?.botId).toBe(sysadmin?.id);
 });
+
+test("starter setup enables the 4 default skills on matching presets while leaving optional skills inactive", async () => {
+  const storage = memoryStorage();
+  close.push(() => storage.close());
+  const owner = storage.users.create({
+    id: newId("user"),
+    displayName: "Owner",
+    role: "owner",
+    createdAt: 1,
+  });
+  const provider = storage.providers.create(owner.id, {
+    ...f.provider,
+    id: newId("provider"),
+    models: ["first"],
+  });
+  const model = { providerId: provider.id, model: "first" };
+  const stream = createEventStream({ storage, logger: silentLogger });
+  const installed = new Set([
+    "grill-me",
+    "deslop",
+    "create-verification-skill",
+    "better-interface",
+    "thermo-nuclear-code-quality-review",
+    "migrate-oxlint-config",
+    "improve-codebase-architecture",
+    "impeccable",
+    "emil-design-eng",
+  ]);
+  const handler = botManager({
+    storage,
+    stream,
+    isOwner: (u) => u === owner.id,
+    toolNames: () => new Set(["todo", "skill_read"]),
+    skillNames: () => installed,
+  });
+  const fn = handler.client?.methods?.["bot.starters.create"];
+  if (!fn) throw new Error("missing handler");
+  const saved = ClientToHub["bot.starters.create"].result.parse(
+    await fn(
+      {
+        identity: { role: "client", userId: owner.id },
+      } as unknown as ClientConnection,
+      ClientToHub["bot.starters.create"].params.parse({
+        bots: [
+          { preset: "boss", model },
+          { preset: "coder", model },
+          { preset: "researcher", model },
+          { preset: "assistant", model },
+          { preset: "writer", model },
+          { preset: "planner", model },
+        ],
+      }),
+    ),
+  );
+  const byName = new Map(saved.bots.map((b) => [b.name, b.skills]));
+  expect(byName.get("Boss")).toEqual(["grill-me"]);
+  expect(byName.get("Coder")).toEqual([
+    "grill-me",
+    "deslop",
+    "create-verification-skill",
+    "better-interface",
+  ]);
+  expect(byName.get("Researcher")).toEqual([]);
+  expect(byName.get("Personal assistant")).toEqual([]);
+  expect(byName.get("Writer")).toEqual(["grill-me"]);
+  expect(byName.get("Planner")).toEqual(["grill-me"]);
+  for (const skills of byName.values()) {
+    expect(skills).not.toContain("thermo-nuclear-code-quality-review");
+    expect(skills).not.toContain("migrate-oxlint-config");
+    expect(skills).not.toContain("improve-codebase-architecture");
+    expect(skills).not.toContain("impeccable");
+    expect(skills).not.toContain("emil-design-eng");
+  }
+});

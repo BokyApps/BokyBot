@@ -204,6 +204,11 @@ export function StarterBotsStep({
                 </span>
               </label>
               <p className="mt-2 text-sm text-muted">{preset.description}</p>
+              {preset.defaultSkills.length > 0 ? (
+                <p className="mt-2 text-xs text-muted">
+                  Default skills: {preset.defaultSkills.join(", ")}
+                </p>
+              ) : null}
               {preset.suggestedSkills.length > 0 ? (
                 <p className="mt-2 text-xs text-muted">
                   Suggested skills: {preset.suggestedSkills.join(", ")}. Enable

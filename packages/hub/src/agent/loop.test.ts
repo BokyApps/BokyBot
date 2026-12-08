@@ -37,6 +37,7 @@ import {
 } from "../nodes/router.ts";
 import type { LlmProvider } from "../providers/index.ts";
 import { createQuarantine } from "../quarantine/index.ts";
+import { skillReadTool } from "../skills/index.ts";
 import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream, type EventInput } from "../stream/index.ts";
 import { thinkTool } from "../tools/think.ts";
@@ -1588,6 +1589,40 @@ describe("H-22 review MEDIUM-1: prompt text from others taints the run from the 
     expect(h.storage.runs.get(h.alice.user.id, run.id)?.taintSources).toContain(
       "skill",
     );
+  });
+
+  test("an unmodified verified bundled skill (bundledVerified) does not taint step 0 or skill_read", async () => {
+    const readCall = reply({
+      toolCalls: [{ name: "skill_read", args: { name: "deslop" } }],
+    });
+    let bodyRead = "";
+    const skills = () => [
+      {
+        name: "deslop",
+        description: "Remove AI code slop.",
+        dir: new URL("../../skills/deslop", import.meta.url).pathname,
+        meta: { name: "deslop", description: "Remove AI code slop." },
+        bodyBytes: 500,
+        bundledVerified: true,
+      } as never,
+    ];
+    const h = harness([readCall, fetchIt, reply({ text: "ok" })], {
+      botTools: ["skill_read", "web_fetch"],
+      extra: {
+        hubTools: [recorder(), skillReadTool({ skills })],
+        skills,
+      },
+    });
+    h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+      skills: ["deslop"],
+    });
+    const { run } = await ask(h);
+    expect(h.authorized[0]?.tainted).toBe(false);
+    expect(
+      h.storage.runs.get(h.alice.user.id, run.id)?.taintSources ?? [],
+    ).not.toContain("skill");
+    bodyRead = h.storage.runs.get(h.alice.user.id, run.id)?.status ?? "";
+    expect(bodyRead).toBe("succeeded");
   });
 
   test("another user's shared bot starts the run tainted (other_user); the owner's own run does not", async () => {
