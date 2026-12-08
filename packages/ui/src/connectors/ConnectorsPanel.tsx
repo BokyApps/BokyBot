@@ -613,7 +613,7 @@ function ComposioTile({
     const trimmed = key.trim();
     if (trimmed === "") {
       setError(
-        "Paste a Composio Project API key (ak_…) from Project Settings → API Keys.",
+        "Paste a Composio Consumer API key (ck_…) from dashboard.composio.dev or a Project API key (ak_…) from platform.composio.dev.",
       );
       return;
     }
@@ -839,20 +839,35 @@ function ComposioTile({
               />
             </label>
             <p className="text-xs text-muted">
-              In Composio: sign in at{" "}
+              Two key types work:
+              <br />• <span className="font-medium">Consumer API key</span> (
+              <code>ck_…</code>):{" "}
               <span className="font-medium">dashboard.composio.dev</span> →
-              Project Settings → API Keys and copy a{" "}
-              <span className="font-medium">Project API key</span> (
-              <code>ak_…</code>, not a User <code>uak_…</code> or Organization{" "}
-              <code>oak_…</code> key).{" "}
+              Sessions &amp; API Key.{" "}
               <a
                 href="https://dashboard.composio.dev/"
                 target="_blank"
                 rel="noreferrer"
                 className="underline"
               >
-                Open Composio
+                Open Dashboard
               </a>
+              <br />•{" "}
+              <span className="font-medium">Developer Project API key</span> (
+              <code>ak_…</code>):{" "}
+              <span className="font-medium">platform.composio.dev</span> →
+              Project Settings → API Keys.{" "}
+              <a
+                href="https://platform.composio.dev/"
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                Open Platform
+              </a>
+              <br />
+              User (<code>uak_…</code>) and Organization (<code>oak_…</code>)
+              keys are not supported.
             </p>
             <div className="flex flex-wrap gap-2">
               <button type="submit" disabled={busy} className={primaryClass}>
@@ -871,7 +886,7 @@ function ComposioTile({
                 Cancel
               </button>
             </div>
-            <Note text="The key is saved in your Secret Vault, bound to Composio's API host. Bots never see it." />
+            <Note text="The key is saved in your Secret Vault, bound to Composio's host. Bots never see it." />
           </form>
         ) : (
           <button
@@ -886,6 +901,7 @@ function ComposioTile({
     );
   }
 
+  const consumerMode = status.mode === "consumer";
   const connected = new Set(status.links.map((link) => link.toolkit));
   return (
     <article
@@ -900,12 +916,33 @@ function ComposioTile({
         <span className="rounded-card border border-border px-1 text-[10px] uppercase text-muted">
           Optional
         </span>
-        <span className="text-xs text-muted">Connected to Composio</span>
+        <span className="text-xs text-muted">
+          {consumerMode
+            ? "Connected to Composio (Consumer MCP)"
+            : "Connected to Composio"}
+        </span>
       </div>
       <p className="mt-1 text-xs text-muted">
-        Composio, a third party, holds these app sign-ins and sees what your
-        bots fetch. Each app's tools are off for every bot until you tick them
-        in that bot's Tools.
+        {consumerMode ? (
+          <>
+            Connected via Composio Connect MCP (
+            <code>connect.composio.dev/mcp</code>). Manage app sign-ins (Gmail,
+            Calendar, Drive, etc.) at{" "}
+            <a
+              href="https://dashboard.composio.dev/"
+              target="_blank"
+              rel="noreferrer"
+              className="underline"
+            >
+              dashboard.composio.dev
+            </a>{" "}
+            or let a bot start a sign-in link via Composio's tools. Every tool
+            is off for every bot until you tick it, and asks first unless you
+            mark it read.
+          </>
+        ) : (
+          "Composio, a third party, holds these app sign-ins and sees what your bots fetch. Each app's tools are off for every bot until you tick them in that bot's Tools."
+        )}
       </p>
       <ErrorLine text={error} />
       {status.status === "error" && status.lastError !== undefined ? (
@@ -920,7 +957,11 @@ function ComposioTile({
           onClick={() => void check()}
           className={quietClass}
         >
-          {busy ? "Checking…" : "Check for changes"}
+          {busy
+            ? "Checking…"
+            : consumerMode
+              ? "Refresh tools"
+              : "Check for changes"}
         </button>
         {confirming ? (
           <>
@@ -953,84 +994,94 @@ function ComposioTile({
         )}
       </div>
 
-      <form
-        className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void search();
-        }}
-      >
-        <label className={`${labelClass} min-w-0 flex-1`}>
-          <span className="text-xs text-muted">Link an app</span>
-          <input
-            type="search"
-            value={query}
-            placeholder="Gmail, Notion, Slack…"
-            onChange={(event) => setQuery(event.currentTarget.value)}
-            className={inputClass}
-          />
-        </label>
-        <button
-          type="submit"
-          disabled={busy}
-          className={`${primaryClass} self-start sm:self-auto`}
-        >
-          {busy ? "Searching…" : "Search apps"}
-        </button>
-      </form>
-      {pendingUrl !== undefined ? (
-        <p className="mt-2 rounded-card border border-border p-2 text-xs text-fg">
-          Finish signing in on the Composio page, then come back.{" "}
-          <a
-            href={pendingUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="underline"
+      {!consumerMode ? (
+        <>
+          <form
+            className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void search();
+            }}
           >
-            Open the Composio sign-in
-          </a>
-        </p>
-      ) : null}
-      {searched ? (
-        <div className="mt-2 flex flex-col gap-1">
-          {toolkits.length === 0 ? (
-            <p className="text-xs text-muted">No apps match that search.</p>
-          ) : (
-            toolkits.slice(0, 12).map((toolkit) => (
-              <div
-                key={toolkit.slug}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border p-2"
+            <label className={`${labelClass} min-w-0 flex-1`}>
+              <span className="text-xs text-muted">Link an app</span>
+              <input
+                type="search"
+                value={query}
+                placeholder="Gmail, Notion, Slack…"
+                onChange={(event) => setQuery(event.currentTarget.value)}
+                className={inputClass}
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={busy}
+              className={`${primaryClass} self-start sm:self-auto`}
+            >
+              {busy ? "Searching…" : "Search apps"}
+            </button>
+          </form>
+          {pendingUrl !== undefined ? (
+            <p className="mt-2 rounded-card border border-border p-2 text-xs text-fg">
+              Finish signing in on the Composio page, then come back.{" "}
+              <a
+                href={pendingUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
               >
-                <span className="min-w-0">
-                  <span className="block text-sm">{visible(toolkit.name)}</span>
-                  {toolkit.description !== undefined ? (
-                    <span className="block text-xs text-muted">
-                      {visible(toolkit.description)}
-                    </span>
-                  ) : null}
-                </span>
-                {connected.has(toolkit.slug) ? (
-                  <span className="text-xs text-muted">Linked</span>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void link(toolkit.slug)}
-                    className={quietClass}
+                Open the Composio sign-in
+              </a>
+            </p>
+          ) : null}
+          {searched ? (
+            <div className="mt-2 flex flex-col gap-1">
+              {toolkits.length === 0 ? (
+                <p className="text-xs text-muted">No apps match that search.</p>
+              ) : (
+                toolkits.slice(0, 12).map((toolkit) => (
+                  <div
+                    key={toolkit.slug}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border p-2"
                   >
-                    Link
-                  </button>
-                )}
-              </div>
-            ))
-          )}
-        </div>
+                    <span className="min-w-0">
+                      <span className="block text-sm">
+                        {visible(toolkit.name)}
+                      </span>
+                      {toolkit.description !== undefined ? (
+                        <span className="block text-xs text-muted">
+                          {visible(toolkit.description)}
+                        </span>
+                      ) : null}
+                    </span>
+                    {connected.has(toolkit.slug) ? (
+                      <span className="text-xs text-muted">Linked</span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void link(toolkit.slug)}
+                        className={quietClass}
+                      >
+                        Link
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          ) : null}
+        </>
       ) : null}
 
-      <h4 className="mt-4 text-sm font-semibold">Linked apps</h4>
+      <h4 className="mt-4 text-sm font-semibold">
+        {consumerMode ? "Composio MCP tools" : "Linked apps"}
+      </h4>
       {status.links.length === 0 ? (
         <p className="text-xs text-muted">
-          No apps linked yet. Search above and press Link.
+          {consumerMode
+            ? "No tools loaded yet. Press Refresh tools to fetch them from Composio."
+            : "No apps linked yet. Search above and press Link."}
         </p>
       ) : (
         <div className="mt-2 flex flex-col gap-2">
@@ -1050,7 +1101,7 @@ function ComposioTile({
                         : visible(link.lastError ?? "Not connected")}
                   </span>
                 </span>
-                {confirmingUnlink === link.toolkit ? (
+                {consumerMode ? null : confirmingUnlink === link.toolkit ? (
                   <span className="flex flex-wrap gap-2">
                     <button
                       type="button"

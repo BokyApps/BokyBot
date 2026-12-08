@@ -148,11 +148,21 @@ export const ComposioLinkView = z.object({
 export type ComposioLinkView = z.infer<typeof ComposioLinkView>;
 
 /**
+ * How the user's Composio account is connected:
+ * - `developer`: a Developer Platform Project API key (`ak_…` on `backend.composio.dev`)
+ * - `consumer`: a Consumer / Personal MCP API key (`ck_…` on `connect.composio.dev/mcp`)
+ */
+export const ComposioMode = z.enum(["developer", "consumer"]);
+export type ComposioMode = z.infer<typeof ComposioMode>;
+
+/**
  * The Composio tile's state. `connected` means a verified API key is saved; `links` names
- * only apps this user linked. No value, session id or connected-account id crosses the wire.
+ * only apps this user linked (or Composio Connect in consumer mode). No value, session id
+ * or connected-account id crosses the wire.
  */
 export const ComposioStatusView = z.object({
   connected: z.boolean(),
+  mode: ComposioMode.optional(),
   status: z.enum(["connected", "error"]).optional(),
   lastError: z.string().min(1).max(300).optional(),
   links: z.array(ComposioLinkView).max(100),

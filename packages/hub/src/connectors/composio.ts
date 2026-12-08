@@ -46,13 +46,29 @@ import {
 } from "../tools/types.ts";
 import type { VaultItems } from "../vault-items/index.ts";
 import {
+  COMPOSIO_CONSUMER_AUTH_HEADER,
+  COMPOSIO_CONSUMER_HOST,
+  COMPOSIO_CONSUMER_MCP_URL,
   COMPOSIO_HOST,
   type ComposioApi,
   ComposioApiError,
   type ComposioTool,
   createComposioApi,
+  isComposioConsumerKey,
 } from "./composio-api.ts";
 import readsFile from "./composio-reads.json" with { type: "json" };
+import {
+  createMcpClient,
+  type McpClient,
+  McpClientError,
+  type McpRemoteTool,
+} from "./mcp-client.ts";
+
+/** Synthetic toolkit slug for the Consumer MCP connection (`connect.composio.dev/mcp`). */
+export const COMPOSIO_CONSUMER_TOOLKIT = "composio_mcp";
+const COMPOSIO_CONSUMER_NAME = "Composio Connect";
+/** Sentinel `user_key` marking a Consumer (`ck_…`) MCP account without a DB migration. */
+const CONSUMER_USER_KEY = "consumer_mcp";
 
 /** The most tools one bot is offered, common ones first, to protect its context. */
 export const MAX_COMPOSIO_TOOLS_PER_BOT = 40;
@@ -135,6 +151,15 @@ const COMMON_TOOLS: Readonly<Record<string, readonly string[]>> = {
     "GITHUB_CREATE_A_PULL_REQUEST",
     "GITHUB_SEARCH_CODE",
   ],
+  [COMPOSIO_CONSUMER_TOOLKIT]: [
+    "COMPOSIO_SEARCH_TOOLS",
+    "COMPOSIO_MULTI_EXECUTE_TOOL",
+    "COMPOSIO_MANAGE_CONNECTIONS",
+    "COMPOSIO_GET_TOOL_SCHEMAS",
+    "COMPOSIO_WAIT_FOR_CONNECTIONS",
+    "COMPOSIO_REMOTE_WORKBENCH",
+    "COMPOSIO_REMOTE_BASH_TOOL",
+  ],
 };
 
 const ReadsFile = z.object({
@@ -195,6 +220,7 @@ export interface ComposioOptions {
   logger: Logger;
   now?: () => number;
   api?: ComposioApi;
+  consumerMcp?: McpClient;
   fetch?: PinnedFetch;
   lookup?: Lookup;
   onChange?: () => void;
@@ -243,6 +269,39 @@ const LINK_HOSTS = new Set([
   "backend.composio.dev",
 ]);
 
+const isConsumerAccount = (row: Pick<AccountRow, "user_key">): boolean =>
+  row.user_key === CONSUMER_USER_KEY;
+
+function mapMcpError(error: unknown): ComposioApiError {
+  if (error instanceof ComposioApiError) return error;
+  if (!(error instanceof McpClientError)) {
+    return new ComposioApiError("unreachable");
+  }
+  if (error.kind === "auth") {
+    return new ComposioApiError(
+      error.status === 403 ? "forbidden" : "auth",
+      error.status ?? 401,
+    );
+  }
+  if (error.kind === "rate_limited") {
+    return new ComposioApiError("quota", error.status ?? 429);
+  }
+  if (error.kind === "redirect") {
+    return new ComposioApiError("redirect", error.status);
+  }
+  if (error.kind === "server") {
+    return new ComposioApiError("server", error.status);
+  }
+  if (
+    error.kind === "protocol" ||
+    error.kind === "invalid" ||
+    error.kind === "http"
+  ) {
+    return new ComposioApiError("invalid", error.status);
+  }
+  return new ComposioApiError("unreachable", error.status);
+}
+
 function rpc(
   message: string,
   code: number = ErrorCode.InvalidParams,
@@ -250,7 +309,7 @@ function rpc(
   return new RpcError(code, message.slice(0, 300));
 }
 
-function failure(error: unknown): string {
+function failure(error: unknown, consumer = false): string {
   if (!(error instanceof ComposioApiError)) {
     return "Composio couldn't be reached.";
   }
@@ -258,6 +317,9 @@ function failure(error: unknown): string {
     return "Composio refused the API key. Check it in Settings → Connectors.";
   }
   if (error.kind === "forbidden") {
+    if (consumer) {
+      return "Composio refused access (HTTP 403). Check your Consumer API key at dashboard.composio.dev → Sessions & API Key.";
+    }
     return "Composio refused access (HTTP 403). Check that the Project API key has Tool Router / full project permissions and no IP allowlist is blocking this server.";
   }
   if (error.kind === "quota") {
@@ -279,22 +341,29 @@ function failure(error: unknown): string {
 }
 
 function connectFailure(error: unknown, key: string): string {
+  const consumer = isComposioConsumerKey(key);
   if (
     error instanceof ComposioApiError &&
     (error.kind === "auth" || error.kind === "forbidden")
   ) {
+    if (consumer) {
+      if (error.kind === "forbidden") {
+        return "Composio refused access for this Consumer API key (HTTP 403). Check your key at dashboard.composio.dev → Sessions & API Key.";
+      }
+      return "Composio refused the Consumer API key (HTTP 401). Check your active key at dashboard.composio.dev → Sessions & API Key.";
+    }
     if (key.startsWith("uak_")) {
-      return "That looks like a Composio User API key (uak_…). BokyBot needs a Project API key (ak_…) from Project Settings → API Keys.";
+      return "That looks like a Composio User API key (uak_…). Paste a Consumer API key (ck_…) from dashboard.composio.dev → Sessions & API Key, or a Project API key (ak_…) from platform.composio.dev → Project Settings → API Keys.";
     }
     if (key.startsWith("oak_") || key.startsWith("org_")) {
-      return "That looks like a Composio Organization API key. BokyBot needs a Project API key (ak_…) from Project Settings → API Keys.";
+      return "That looks like a Composio Organization API key. Paste a Consumer API key (ck_…) from dashboard.composio.dev → Sessions & API Key, or a Project API key (ak_…) from platform.composio.dev → Project Settings → API Keys.";
     }
     if (error.kind === "forbidden") {
       return "Composio refused access (HTTP 403). Check that the Project API key has Tool Router / full project permissions and no IP allowlist is blocking this server.";
     }
-    return "Composio refused the API key (HTTP 401). Make sure it is an active Project API key (ak_…) from Project Settings → API Keys (not a User or Organization key).";
+    return "Composio refused the API key (HTTP 401). Use a Project API key (ak_…) from platform.composio.dev → Project Settings → API Keys, or a Consumer API key (ck_…) from dashboard.composio.dev → Sessions & API Key.";
   }
-  return failure(error);
+  return failure(error, consumer);
 }
 
 /** A tool name in BokyBot's own space; too long for `ToolName` is dropped, not shortened. */
@@ -434,14 +503,16 @@ function toolSchema(
   }
   const record = input as Record<string, unknown>;
   const full =
-    typeof record.properties === "object" &&
-    record.properties !== null &&
-    !Array.isArray(record.properties);
+    (typeof record.properties === "object" &&
+      record.properties !== null &&
+      !Array.isArray(record.properties)) ||
+    record.type === "object";
   if (full) {
     const notes: string[] = [];
     const root = cleanSchema(record, 0, "", notes);
     if (root === null) return null;
     root.type = "object";
+    root.properties = root.properties ?? {};
     root.additionalProperties = false;
     return { schema: root, notes };
   }
@@ -496,12 +567,46 @@ function describeComposio(
 
 const StoredTool = z.object({
   slug: z.string().regex(/^[A-Z0-9_]{1,160}$/),
+  mcpName: z.string().min(1).max(128).optional(),
   name: z.string().min(1).max(300),
   description: z.string().max(20_000).optional(),
   toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
   input: z.unknown().optional(),
 });
 const StoredTools = z.array(StoredTool).max(500);
+
+function consumerToolsToStored(
+  remoteTools: readonly McpRemoteTool[],
+): z.infer<typeof StoredTool>[] {
+  const seen = new Set<string>();
+  const out: z.infer<typeof StoredTool>[] = [];
+  for (const tool of remoteTools) {
+    const slug = tool.name
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    if (!/^[A-Z0-9_]{1,120}$/.test(slug)) continue;
+    if (composioToolName(slug) === null) continue;
+    if (seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({
+      slug,
+      ...(tool.name !== slug ? { mcpName: tool.name } : {}),
+      name: (tool.title || tool.name).slice(0, 300),
+      description: tool.description.slice(0, 4000),
+      toolkit: COMPOSIO_CONSUMER_TOOLKIT,
+      input: tool.inputSchema,
+    });
+  }
+  return out
+    .sort((a, b) => {
+      const ra = commonRank(a.toolkit, a.slug);
+      const rb = commonRank(b.toolkit, b.slug);
+      if (ra !== rb) return ra - rb;
+      return a.slug.localeCompare(b.slug);
+    })
+    .slice(0, MAX_COMPOSIO_TOOLS_PER_APP);
+}
 
 function storedTools(json: string): z.infer<typeof StoredTool>[] {
   try {
@@ -518,7 +623,9 @@ function commonRank(toolkit: string, slug: string): number {
   return at === -1 ? Number.MAX_SAFE_INTEGER : at;
 }
 
-function ordered(tools: readonly ComposioTool[]): ComposioTool[] {
+function ordered<T extends Pick<ComposioTool, "toolkit" | "slug">>(
+  tools: readonly T[],
+): T[] {
   return [...tools].sort((a, b) => {
     const ra = commonRank(a.toolkit, a.slug);
     const rb = commonRank(b.toolkit, b.slug);
@@ -679,6 +786,13 @@ export function createComposio(options: ComposioOptions): Composio {
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.lookup ? { lookup: options.lookup } : {}),
     });
+  const consumerMcp =
+    options.consumerMcp ??
+    createMcpClient({
+      ...(options.fetch ? { fetch: options.fetch } : {}),
+      ...(options.lookup ? { lookup: options.lookup } : {}),
+      authHeader: COMPOSIO_CONSUMER_AUTH_HEADER,
+    });
   /** Names the catalogue search last showed, so a link can be labelled without a second call. */
   const toolkitNames = new Map<string, string>();
 
@@ -815,6 +929,7 @@ export function createComposio(options: ComposioOptions): Composio {
     const override = repo.risks(userId);
     return {
       connected: true,
+      mode: isConsumerAccount(account) ? "consumer" : "developer",
       status: account.status,
       ...(account.last_error !== null ? { lastError: account.last_error } : {}),
       links: repo.links(userId).map((row) => viewOfLink(row, override)),
@@ -898,6 +1013,40 @@ export function createComposio(options: ComposioOptions): Composio {
       return statusOf(userId);
     }
     const release = logger.addSecret(found);
+    if (isConsumerAccount(row)) {
+      try {
+        const session = await consumerMcp.connect(
+          COMPOSIO_CONSUMER_MCP_URL,
+          found,
+        );
+        const tools = consumerToolsToStored(session.tools);
+        const at = now();
+        const existingLink = repo.link(userId, COMPOSIO_CONSUMER_TOOLKIT);
+        const nextLink: LinkRow = {
+          id: existingLink?.id ?? newId("connector"),
+          user_id: userId,
+          toolkit_slug: COMPOSIO_CONSUMER_TOOLKIT,
+          toolkit_name: COMPOSIO_CONSUMER_NAME,
+          connected_account_id: null,
+          status: "connected",
+          tools: JSON.stringify(tools),
+          last_error: null,
+          created_at: existingLink?.created_at ?? at,
+          updated_at: at,
+        };
+        if (existingLink) repo.updateLink(nextLink);
+        else repo.insertLink(nextLink);
+        setAccountOk(row, at);
+        return statusOf(userId);
+      } catch (error) {
+        const mapped = mapMcpError(error);
+        logApiFailure("refresh", mapped);
+        setAccountError(userId, failure(mapped, true));
+        return statusOf(userId);
+      } finally {
+        release();
+      }
+    }
     try {
       const accounts = await api.accounts(found, row.user_key);
       const at = now();
@@ -977,6 +1126,9 @@ export function createComposio(options: ComposioOptions): Composio {
     userId: UserId,
     row: AccountRow,
   ): Promise<void> => {
+    // Consumer MCP accounts have no backend.composio.dev session or connected-account rows
+    // created by BokyBot, and their ck_ key must never be sent to backend.composio.dev.
+    if (isConsumerAccount(row)) return;
     const key = ownerKey(userId, row);
     if (typeof key !== "string") return;
     const release = logger.addSecret(key);
@@ -1007,35 +1159,53 @@ export function createComposio(options: ComposioOptions): Composio {
     try {
       if (trimmed.length < 8) {
         throw rpc(
-          "Paste a Composio Project API key (ak_…) from Project Settings → API Keys.",
+          "Paste a Composio Consumer API key (ck_…) from dashboard.composio.dev or a Project API key (ak_…) from platform.composio.dev.",
         );
       }
-      try {
-        await api.verify(trimmed);
-      } catch (error) {
-        logApiFailure("connect.verify", error);
-        throw rpc(connectFailure(error, trimmed));
-      }
-      // The opaque id Composio knows this user by: an HMAC of the BokyBot id under a fresh
-      // Hub secret. It reveals neither the id nor a name, and it is stored once so every
-      // later call for this account sends the same value.
-      const userKey = `bb_${createHmac("sha256", randomBytes(32))
-        .update(userId)
-        .digest("base64url")
-        .slice(0, 32)}`;
-      let session: string;
-      try {
-        session = await api.createSession(trimmed, userKey);
-      } catch (error) {
-        logApiFailure("connect.createSession", error);
-        throw rpc(connectFailure(error, trimmed));
+      const consumer = isComposioConsumerKey(trimmed);
+      let userKey: string;
+      let session: string | null = null;
+      let consumerTools: z.infer<typeof StoredTool>[] | null = null;
+      if (consumer) {
+        try {
+          const mcpSession = await consumerMcp.connect(
+            COMPOSIO_CONSUMER_MCP_URL,
+            trimmed,
+          );
+          consumerTools = consumerToolsToStored(mcpSession.tools);
+        } catch (error) {
+          const mapped = mapMcpError(error);
+          logApiFailure("connect.verify", mapped);
+          throw rpc(connectFailure(mapped, trimmed));
+        }
+        userKey = CONSUMER_USER_KEY;
+      } else {
+        try {
+          await api.verify(trimmed);
+        } catch (error) {
+          logApiFailure("connect.verify", error);
+          throw rpc(connectFailure(error, trimmed));
+        }
+        // The opaque id Composio knows this user by: an HMAC of the BokyBot id under a fresh
+        // Hub secret. It reveals neither the id nor a name, and it is stored once so every
+        // later call for this account sends the same value.
+        userKey = `bb_${createHmac("sha256", randomBytes(32))
+          .update(userId)
+          .digest("base64url")
+          .slice(0, 32)}`;
+        try {
+          session = await api.createSession(trimmed, userKey);
+        } catch (error) {
+          logApiFailure("connect.createSession", error);
+          throw rpc(connectFailure(error, trimmed));
+        }
       }
       const item = options.items.add(userId, {
         type: "api_key",
         fields: {
           name: "Composio",
           service: "composio",
-          hosts: [COMPOSIO_HOST],
+          hosts: [consumer ? COMPOSIO_CONSUMER_HOST : COMPOSIO_HOST],
           bots: "all",
         },
         values: { type: "api_key", key: trimmed },
@@ -1072,6 +1242,20 @@ export function createComposio(options: ComposioOptions): Composio {
         } else {
           repo.insertAccount(row);
         }
+        if (consumer) {
+          repo.insertLink({
+            id: newId("connector"),
+            user_id: userId,
+            toolkit_slug: COMPOSIO_CONSUMER_TOOLKIT,
+            toolkit_name: COMPOSIO_CONSUMER_NAME,
+            connected_account_id: null,
+            status: "connected",
+            tools: JSON.stringify(consumerTools ?? []),
+            last_error: null,
+            created_at: at,
+            updated_at: at,
+          });
+        }
       } catch (error) {
         if (error instanceof RpcError) throw error;
         options.items.removeOwned(userId, item.id);
@@ -1106,6 +1290,11 @@ export function createComposio(options: ComposioOptions): Composio {
   ): Promise<ComposioToolkitView[]> => {
     const row = repo.account(userId);
     if (!row) throw rpc("connect Composio first: Settings → Connectors");
+    if (isConsumerAccount(row)) {
+      throw rpc(
+        "With a Composio Consumer API key (ck_…), connect and manage apps at dashboard.composio.dev or via Composio's MCP tools.",
+      );
+    }
     try {
       const found = await withKey(userId, row, (key) =>
         api.toolkits(key, query),
@@ -1146,6 +1335,11 @@ export function createComposio(options: ComposioOptions): Composio {
   ): Promise<{ url: string; link: ComposioLinkView }> => {
     const row = repo.account(userId);
     if (!row) throw rpc("connect Composio first: Settings → Connectors");
+    if (isConsumerAccount(row)) {
+      throw rpc(
+        "With a Composio Consumer API key (ck_…), connect and manage apps at dashboard.composio.dev or via Composio's MCP tools.",
+      );
+    }
     try {
       const result = await withKey(userId, row, async (key) => {
         const session = await ensureSession(userId, row, key);
@@ -1207,6 +1401,7 @@ export function createComposio(options: ComposioOptions): Composio {
     const row = repo.link(userId, toolkit);
     if (!row) return false;
     const account = repo.account(userId);
+    if (account && isConsumerAccount(account)) return false;
     if (account) {
       const key = ownerKey(userId, account);
       if (typeof key === "string") {
@@ -1403,6 +1598,55 @@ export function createComposio(options: ComposioOptions): Composio {
           );
           if (typeof found !== "string") {
             return toolError("no_connector", `Composio: ${found.error}`);
+          }
+          if (isConsumerAccount(current)) {
+            const release = logger.addSecret(found);
+            try {
+              const result = await consumerMcp.callTool(
+                COMPOSIO_CONSUMER_MCP_URL,
+                found,
+                entry.tool.mcpName ?? entry.tool.slug,
+                args,
+              );
+              if (result.isError) {
+                const detail = cleanBlock(result.text, 2_000);
+                return scrubbed(
+                  logger,
+                  toolError(
+                    "composio_failed",
+                    `Composio: ${detail || "the app call failed inside Composio; check that the app is connected at dashboard.composio.dev."}`,
+                  ),
+                  found,
+                );
+              }
+              repo.touchAccount(ctx.userId, now());
+              const text = cleanBlock(result.text, MAX_RESULT);
+              return scrubbed(
+                logger,
+                {
+                  status: "ok",
+                  ...clipOutput(text, Math.min(MAX_RESULT, LIMITS.toolOutput)),
+                },
+                found,
+              );
+            } catch (error) {
+              const mapped = mapMcpError(error);
+              logApiFailure("execute", mapped);
+              if (mapped.kind === "auth" || mapped.kind === "forbidden") {
+                setAccountError(ctx.userId, failure(mapped, true));
+              }
+              const code =
+                mapped.kind === "auth" || mapped.kind === "forbidden"
+                  ? "auth_failed"
+                  : "unreachable";
+              return scrubbed(
+                logger,
+                toolError(code, `Composio: ${failure(mapped, true)}`),
+                found,
+              );
+            } finally {
+              release();
+            }
           }
           if (current.router_session === null) {
             return toolError(

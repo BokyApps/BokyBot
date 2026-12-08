@@ -74,7 +74,10 @@ const MESSAGES: Record<McpClientErrorKind, string> = {
 
 /** A remote failure as one fixed sentence. The kind, never a body, is the detail. */
 export class McpClientError extends Error {
-  constructor(readonly kind: McpClientErrorKind) {
+  constructor(
+    readonly kind: McpClientErrorKind,
+    readonly status?: number,
+  ) {
     super(MESSAGES[kind]);
     this.name = "McpClientError";
   }
@@ -114,6 +117,11 @@ export interface McpClientOptions {
   lookup?: Lookup;
   /** One request's budget. `connect` makes two, so its total is about double. */
   timeoutMs?: number;
+  /**
+   * HTTP header that carries the credential. Defaults to `authorization` (`Bearer <token>`);
+   * any other header name (for example `x-consumer-api-key`) sends the token verbatim.
+   */
+  authHeader?: string;
 }
 
 export interface McpClient {
@@ -447,6 +455,11 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
   const fetchFn = options.fetch ?? pinnedFetch;
   const lookup = options.lookup ?? defaultLookup;
   const timeoutMs = options.timeoutMs ?? 15_000;
+  const rawAuthHeader = options.authHeader?.trim().toLowerCase();
+  if (rawAuthHeader !== undefined && !/^[a-z0-9-]{1,64}$/.test(rawAuthHeader)) {
+    throw new Error("mcp-client: invalid authHeader");
+  }
+  const authHeader = rawAuthHeader ?? "authorization";
 
   /** The checked addresses to connect to, or the fixed sentence that refuses the call. */
   async function reachable(url: string, host: string): Promise<string[]> {
@@ -577,7 +590,9 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
         "content-type": "application/json",
         "user-agent": "BokyBot/0.1 (mcp)",
         ...(state.token !== undefined
-          ? { authorization: `Bearer ${state.token}` }
+          ? authHeader === "authorization"
+            ? { authorization: `Bearer ${state.token}` }
+            : { [authHeader]: state.token }
           : {}),
         ...(state.sessionId !== undefined
           ? { "mcp-session-id": state.sessionId }
@@ -610,24 +625,24 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       }
       if (response.status >= 300 && response.status < 400) {
         void response.body?.cancel().catch(() => {});
-        throw new McpClientError("redirect");
+        throw new McpClientError("redirect", response.status);
       }
       if (response.status === 401 || response.status === 403) {
         void response.body?.cancel().catch(() => {});
-        throw new McpClientError("auth");
+        throw new McpClientError("auth", response.status);
       }
       if (response.status === 429) {
         void response.body?.cancel().catch(() => {});
-        throw new McpClientError("rate_limited");
+        throw new McpClientError("rate_limited", response.status);
       }
       if (response.status >= 500) {
         void response.body?.cancel().catch(() => {});
-        throw new McpClientError("server");
+        throw new McpClientError("server", response.status);
       }
       if (response.status === 202 && !expectsAnswer) return parse(undefined);
       if (!response.ok) {
         void response.body?.cancel().catch(() => {});
-        throw new McpClientError("http");
+        throw new McpClientError("http", response.status);
       }
       const returnedSession = response.headers.get("mcp-session-id");
       if (returnedSession !== null && returnedSession !== "") {
