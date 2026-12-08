@@ -162,10 +162,10 @@ function PurelymailForm({
   const [testOk, setTestOk] = useState<string | undefined>();
 
   useEffect(() => {
-    const listVault = client.vaultList;
-    if (typeof listVault !== "function") return;
+    if (typeof client.vaultList !== "function") return;
     let cancelled = false;
-    void listVault()
+    void client
+      .vaultList()
       .then((res) => {
         if (cancelled) return;
         const eligible = res.items.filter(isPurelymailAdminVaultKey);
@@ -931,9 +931,10 @@ export function BotEmailPanel({
                 onClick={() => {
                   setSyncNote(undefined);
                   void run("sync", async () => {
-                    const sync = client.botEmailPurelymailSync;
-                    if (!sync) throw new Error("Sync is unavailable.");
-                    const res = await sync(botId);
+                    if (typeof client.botEmailPurelymailSync !== "function") {
+                      throw new Error("Sync is unavailable.");
+                    }
+                    const res = await client.botEmailPurelymailSync(botId);
                     setSyncNote(
                       res.ingested > 0
                         ? `Checked — ${res.ingested} new email${res.ingested === 1 ? "" : "s"}.`
