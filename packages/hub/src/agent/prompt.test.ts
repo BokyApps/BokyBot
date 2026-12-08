@@ -741,22 +741,64 @@ describe("DF-12 the identity section states the reasoning level", () => {
 });
 
 describe("tasksSection in system prompt and runtime instructions", () => {
-  test("explains background task tools and Swarm vs Single-subagent mode", () => {
+  test("requires immediate background offload without pre-investigation before Knowledge, and runs direct work inside taskContext", () => {
     const { bot, devices } = botWith("Be useful.");
     const taskId = newId("task");
 
     const chatPrompt = buildSystemPrompt({
       bot,
       devices,
-      tools: ["task_spawn", "task_list", "task_handoff", "task_settle"],
+      tools: [
+        "wiki_search",
+        "task_spawn",
+        "task_list",
+        "task_handoff",
+        "task_settle",
+      ],
     });
     expect(chatPrompt).toContain("## Background tasks");
+    expect(chatPrompt).toContain("MUST OFFLOAD");
+    expect(chatPrompt).toContain("read-only system or device audits");
+    expect(chatPrompt).toContain("ZERO PRE-INVESTIGATION IN MAIN CHAT");
+    expect(chatPrompt).toContain("BRIEF CONFIRMATION");
     expect(chatPrompt).toContain("task_spawn");
     expect(chatPrompt).toContain("task_list");
     expect(chatPrompt).toContain("task_handoff");
     expect(chatPrompt).toContain("task_settle");
     expect(chatPrompt).toContain("10 seconds");
     expect(chatPrompt).not.toContain("Swarm mode is enabled");
+    expect(chatPrompt.indexOf("## Background tasks")).toBeLessThan(
+      chatPrompt.indexOf("## Knowledge"),
+    );
+
+    const chatRuntime = buildRuntimeInstructions({
+      bot,
+      runtime: "antigravity",
+      cwd: "/srv/bot",
+      roots: ["/srv/bot"],
+      capabilities: "",
+      tools: [
+        {
+          name: "mcp_hub_task_spawn",
+          target: "task_spawn",
+          summary: "Spawn.",
+        },
+        {
+          name: "mcp_hub_wiki_search",
+          target: "wiki_search",
+          summary: "Search.",
+        },
+      ],
+    });
+    expect(chatRuntime.indexOf("## Background tasks")).toBeLessThan(
+      chatRuntime.indexOf("## Knowledge"),
+    );
+    expect(chatRuntime).toContain(
+      "immediately spawn a background task thread with mcp_hub_task_spawn",
+    );
+    expect(chatRuntime).toContain(
+      "exit planning immediately with a one-sentence plan to call mcp_hub_task_spawn",
+    );
 
     const swarmPrompt = buildSystemPrompt({
       bot,
@@ -765,6 +807,9 @@ describe("tasksSection in system prompt and runtime instructions", () => {
       taskContext: { taskId, allowSwarm: true },
     });
     expect(swarmPrompt).toContain(taskId);
+    expect(swarmPrompt).toContain(
+      "do NOT call task_spawn to re-wrap this same request",
+    );
     expect(swarmPrompt).toContain("Swarm mode is enabled");
 
     const singleRuntime = buildRuntimeInstructions({
@@ -788,6 +833,9 @@ describe("tasksSection in system prompt and runtime instructions", () => {
       taskContext: { taskId, allowSwarm: false },
     });
     expect(singleRuntime).toContain("## Background tasks");
+    expect(singleRuntime).toContain(
+      "Execute the full investigation and work directly here",
+    );
     expect(singleRuntime).toContain("mcp_hub_task_handoff");
     expect(singleRuntime).toContain("mcp_hub_task_settle");
     expect(singleRuntime).toContain("Single-subagent mode is active");

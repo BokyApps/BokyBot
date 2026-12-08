@@ -38,15 +38,27 @@ const STALE_TEMP_MS = 60_000;
 export const RULES_HEADER =
   "# BokyBot rules\n\nBokyBot writes this file at the start of every session, and any edit to it is replaced. Change the bot in BokyBot's settings instead.";
 
-/** `<dataDir>/bots/<botId>/rules/<userId>`, with both ids checked as `botWorkspace` does. */
+/**
+ * `<dataDir>/bots/<botId>/rules/<userId>` for normal chats, or
+ * `<dataDir>/bots/<botId>/task-rules/<userId>/<taskScope>` when running in a
+ * background task thread so concurrent main-chat and task sessions never
+ * overwrite each other's AGENTS.md.
+ */
 export function rulesFolderPath(
   dataDir: string,
   botId: string,
   userId: string,
+  taskScope?: string,
 ): string {
   if (!ID.test(botId)) throw new RuntimeRefused("invalid bot id");
   if (!ID.test(userId)) throw new RuntimeRefused("invalid user id");
-  return join(resolve(dataDir), "bots", botId, "rules", userId);
+  if (taskScope !== undefined && !ID.test(taskScope)) {
+    throw new RuntimeRefused("invalid task scope");
+  }
+  const base = resolve(dataDir);
+  return taskScope === undefined
+    ? join(base, "bots", botId, "rules", userId)
+    : join(base, "bots", botId, "task-rules", userId, taskScope);
 }
 
 /** The files' text: AGENTS.md whole, CLAUDE.md an import of it. */
@@ -106,22 +118,40 @@ export async function writeRulesFolder(
   userId: string,
   rules: string,
   now: () => number = Date.now,
+  taskScope?: string,
 ): Promise<string> {
-  const dir = rulesFolderPath(dataDir, botId, userId);
+  const dir = rulesFolderPath(dataDir, botId, userId, taskScope);
   const data = resolve(dataDir);
   const bots = join(data, "bots");
   const bot = join(bots, botId);
-  const parent = dirname(dir);
+  const rootFolder = join(
+    bot,
+    taskScope === undefined ? "rules" : "task-rules",
+  );
   try {
     await mkdir(data, { recursive: true, mode: 0o700 });
     await ensureDir(bots, false);
     await ensureDir(bot, false);
-    await ensureDir(parent, true);
+    await ensureDir(rootFolder, true);
+    if (taskScope !== undefined) {
+      await ensureDir(join(rootFolder, userId), true);
+    }
     await ensureDir(dir, true);
     // A link anywhere above (the data dir itself may be one, by the owner's choice) is
     // fine; one inside the bot's folder is not.
     const real = await realpath(dir);
-    if (real !== join(await realpath(data), "bots", botId, "rules", userId))
+    const expectedReal =
+      taskScope === undefined
+        ? join(await realpath(data), "bots", botId, "rules", userId)
+        : join(
+            await realpath(data),
+            "bots",
+            botId,
+            "task-rules",
+            userId,
+            taskScope,
+          );
+    if (real !== expectedReal)
       throw new RuntimeRefused("the bot's rules folder moved");
     await chmod(dir, 0o700);
     for (const name of await readdir(dir)) {

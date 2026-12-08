@@ -374,8 +374,16 @@ export async function executeRuntime(
     workspace: fallbackWorkspace,
   };
   let nativeSubagentsAllowed = 0;
+  const rulesScope = ctx.taskContext
+    ? (ctx.taskContext.taskId ?? conversationId)
+    : undefined;
   try {
-    rulesDir = rulesFolderPath(runtimeOptions.dataDir, bot.id, userId);
+    rulesDir = rulesFolderPath(
+      runtimeOptions.dataDir,
+      bot.id,
+      userId,
+      rulesScope,
+    );
     release = await options.runtimes?.registry.acquire?.(runtimeId, signal);
     signal.throwIfAborted();
     if (bot.userId === userId && (bot.repos?.length ?? 0) > 0) {
@@ -406,6 +414,8 @@ export async function executeRuntime(
       bot.id,
       userId,
       instructions,
+      now,
+      rulesScope,
     );
     const approvalsNow = (): HarnessApprovals => "yolo";
     session = await adapter.openSession({

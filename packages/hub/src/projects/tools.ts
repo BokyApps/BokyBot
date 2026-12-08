@@ -92,7 +92,7 @@ function okOutput(text: string) {
 export const taskSpawnDef = defineTool({
   name: "task_spawn",
   description:
-    "Spawn a background task thread for work taking longer than ~10 seconds so the main chat stays responsive. Runs immediately unless scheduledAt (ISO timestamp) is in the future.",
+    "REQUIRED for any work taking longer than ~10 seconds (system/device audits, diagnostics, troubleshooting, server setup, cleanups, deep research, multi-file edits, builds): immediately spawn a background task thread ({ title, prompt, bot?, scheduledAt? }) instead of doing the work inline in the main chat. Runs immediately unless scheduledAt (ISO timestamp) is in the future.",
   params: z.object({
     title: z.string().min(1).max(TASK_TITLE_MAX),
     prompt: z.string().min(1).max(TASK_PROMPT_MAX),

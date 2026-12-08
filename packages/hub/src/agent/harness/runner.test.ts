@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type Bot,
   defineTool,
@@ -298,6 +301,7 @@ describe("harness/runner: executeRuntime", () => {
     role?: "owner" | "member";
     /** The Hub node's own `maxSandboxMode` (SB-04). */
     ceiling?: "sandboxed" | "scoped" | "host";
+    dataDir?: string;
   }) {
     const storage = memoryStorage();
     const alice = seedTenant(storage, "alice", opts?.role ?? "owner");
@@ -378,7 +382,7 @@ describe("harness/runner: executeRuntime", () => {
                       cwd: "/tmp/ws",
                       roots: ["/tmp/ws"],
                     },
-              dataDir: "/tmp/boky-data",
+              dataDir: opts.dataDir ?? "/tmp/boky-data",
             },
           }
         : {}),
@@ -891,6 +895,138 @@ describe("harness/runner: executeRuntime", () => {
       expect(seenSwarm.isTaskRun).toBe(true);
       expect(seenSwarm.allowSwarm).toBe(true);
       expect(seenSwarm.decisions).toEqual(["allow", "allow", "allow", "allow"]);
+    });
+
+    test("task runs write AGENTS.md into task-rules/<userId>/<taskId> without clobbering main chat rules/<userId>", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-rules-"));
+      try {
+        const openedCwds: string[] = [];
+        const adapter = makeFakeAdapter(async (spec) => {
+          openedCwds.push(spec.cwd);
+          return makeFakeSession(
+            `sess_${openedCwds.length}`,
+            async function* () {
+              yield { type: "text", text: "ok" };
+              yield { type: "done" };
+            },
+          );
+        });
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        const taskId = newId("task");
+
+        const chatEnded = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          env.alice.run,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        expect(chatEnded.status).toBe("succeeded");
+
+        const taskConv = env.storage.conversations.create(env.alice.user.id, {
+          id: newId("conversation"),
+          botId: env.bot.id,
+          title: "Task thread",
+          createdAt: T0 + 10,
+          updatedAt: T0 + 10,
+          kind: "topic",
+          expiryDays: null,
+        });
+        const taskMsg = env.storage.messages.create(env.alice.user.id, {
+          id: newId("message"),
+          conversationId: taskConv.id,
+          role: "user",
+          text: "Audit Asus",
+          final: true,
+          createdAt: T0 + 11,
+        });
+        const taskRun = env.storage.runs.create(env.alice.user.id, {
+          id: newId("run"),
+          conversationId: taskConv.id,
+          botId: env.bot.id,
+          triggerMessageId: taskMsg.id,
+          status: "running",
+          startedAt: T0 + 12,
+        });
+        const taskState = new TurnState({
+          taintSources: [],
+          turnsUsed: 0,
+          provenance: {
+            trigger: "user",
+            unattended: false,
+            emailRun: false,
+            fromRoutine: false,
+            delegated: false,
+            fromHandoff: false,
+          },
+        });
+        const taskEnded = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          taskRun,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: taskState,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+            taskContext: { allowSwarm: true, taskId },
+          },
+        );
+        expect(taskEnded.status).toBe("succeeded");
+
+        const expectedChatDir = join(
+          dataDir,
+          "bots",
+          env.bot.id,
+          "rules",
+          env.alice.user.id,
+        );
+        const expectedTaskDir = join(
+          dataDir,
+          "bots",
+          env.bot.id,
+          "task-rules",
+          env.alice.user.id,
+          taskId,
+        );
+        expect(openedCwds).toEqual([expectedChatDir, expectedTaskDir]);
+
+        const chatAgents = readFileSync(
+          join(expectedChatDir, "AGENTS.md"),
+          "utf8",
+        );
+        const taskAgents = readFileSync(
+          join(expectedTaskDir, "AGENTS.md"),
+          "utf8",
+        );
+        expect(chatAgents).not.toContain(`background task ${taskId}`);
+        expect(taskAgents).toContain(
+          `You are running inside background task ${taskId}`,
+        );
+        expect(taskAgents).toContain("Swarm mode is enabled");
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
     });
   });
 });

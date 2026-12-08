@@ -215,4 +215,49 @@ describe("OB-98: the rules folder", () => {
     expect(out).not.toContain("/srv/boky/bots/bot_1/rules/usr_1/AGENTS.md");
     expect(out.every((p) => !p.startsWith("//"))).toBe(true);
   });
+
+  test("task-scoped rules folders live under task-rules/<user>/<taskScope>, stay isolated from main chat rules/<user>, and reject invalid scopes", async () => {
+    const dir = await data();
+    const mainDir = await writeRulesFolder(
+      dir,
+      "bot_1",
+      "usr_1",
+      "main chat rules",
+    );
+    const taskDir = await writeRulesFolder(
+      dir,
+      "bot_1",
+      "usr_1",
+      "task rules",
+      Date.now,
+      "tsk_abc123",
+    );
+
+    expect(mainDir).toBe(join(dir, "bots/bot_1/rules/usr_1"));
+    expect(taskDir).toBe(join(dir, "bots/bot_1/task-rules/usr_1/tsk_abc123"));
+    expect(await readFile(join(mainDir, "AGENTS.md"), "utf8")).toContain(
+      "main chat rules",
+    );
+    expect(await readFile(join(taskDir, "AGENTS.md"), "utf8")).toContain(
+      "task rules",
+    );
+
+    // Overwriting main chat rules never clobbers the task's AGENTS.md or vice versa.
+    await writeRulesFolder(dir, "bot_1", "usr_1", "main updated");
+    expect(await readFile(join(mainDir, "AGENTS.md"), "utf8")).toContain(
+      "main updated",
+    );
+    expect(await readFile(join(taskDir, "AGENTS.md"), "utf8")).toContain(
+      "task rules",
+    );
+
+    for (const badScope of ["../x", "a/b", "", "s".repeat(65), ".", ".."]) {
+      expect(() => rulesFolderPath(dir, "bot_1", "usr_1", badScope)).toThrow(
+        "invalid task scope",
+      );
+      await expect(
+        writeRulesFolder(dir, "bot_1", "usr_1", "x", Date.now, badScope),
+      ).rejects.toThrow("invalid task scope");
+    }
+  });
 });

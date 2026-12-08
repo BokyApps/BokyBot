@@ -184,9 +184,24 @@ function tasksSection(
     taskContext !== undefined;
   if (!hasAny) return "";
   const lines = ["## Background tasks"];
-  if (has("task_spawn")) {
+  if (taskContext) {
+    const scopeLabel = taskContext.taskId
+      ? `background task ${taskContext.taskId}`
+      : "a background task";
     lines.push(
-      `For work taking longer than ~10 seconds (deep research, multi-file edits, builds, long checks), spawn a background task thread with ${name("task_spawn")} so the main chat stays free and responsive.`,
+      `You are running inside ${scopeLabel} (a background task thread). Execute the full investigation and work directly here${has("task_spawn") ? ` — do NOT call ${name("task_spawn")} to re-wrap this same request (only use ${name("task_spawn")} for a genuinely separate follow-up task)` : ""}.`,
+      taskContext.allowSwarm
+        ? "Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work."
+        : "Single-subagent mode is active for this brain: swarms are disabled and you may use at most one subagent in this run; otherwise do the work directly.",
+    );
+  } else if (has("task_spawn")) {
+    const spawn = name("task_spawn");
+    lines.push(
+      "You are the fast conversational face in this chat — keep this main chat thread immediately free so the user never has to wait.",
+      `MUST OFFLOAD: For ANY request likely to take longer than ~10 seconds or more than 1–2 trivial checks — including read-only system or device audits, diagnostics, log/health inspections, troubleshooting, server or software setup and configuration, cleanups, deep research, multi-file edits, or builds — you MUST immediately spawn a background task thread with ${spawn} (params: { title, prompt, bot?, scheduledAt? }) instead of doing the work inline here.`,
+      `ZERO PRE-INVESTIGATION IN MAIN CHAT: Do NOT run audits, shell commands, file reads, or wiki lookups in this chat first just to prepare the task. If your runtime enters a planning phase on a request that should run in the background, do NOT investigate read-only inline — exit planning immediately with a one-sentence plan to call ${spawn} with the user's goal and any context already in this conversation, so the background thread runs the full investigation and work itself.`,
+      `BRIEF CONFIRMATION: As soon as ${spawn} succeeds, reply in 1–2 short sentences confirming the background task title and id (and assigned bot if handed off) so the user can keep chatting immediately and inspect or steer it in the Tasks tab.`,
+      "Only handle a request inline here when it is pure conversation, something you already know without running checks, or a single trivial lookup taking under ~10 seconds.",
     );
   }
   if (has("task_list")) {
@@ -196,22 +211,12 @@ function tasksSection(
   }
   if (has("task_handoff")) {
     lines.push(
-      `Hand off a background task thread to another bot suited for the next stage with ${name("task_handoff")}.`,
+      `Hand off a background task thread to another bot suited for the next stage with ${name("task_handoff")} (params: { taskId, bot, note? }).`,
     );
   }
   if (has("task_settle")) {
     lines.push(
-      `When a background task is complete, mark it settled with ${name("task_settle")}.`,
-    );
-  }
-  if (taskContext) {
-    const scopeLabel = taskContext.taskId
-      ? `background task ${taskContext.taskId}`
-      : "a background task";
-    lines.push(
-      taskContext.allowSwarm
-        ? `You are running inside ${scopeLabel}. Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work.`
-        : `You are running inside ${scopeLabel}. Single-subagent mode is active for this brain: swarms are disabled and you may use at most one subagent in this run; otherwise do the work directly.`,
+      `When a background task is complete, mark it settled with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }).`,
     );
   }
   return lines.join("\n");
@@ -354,8 +359,8 @@ export function buildRuntimeInstructions(ctx: {
   return [
     STYLE,
     SAFETY,
-    knowledgeSection(runtimeKnowledgeTools(ctx.tools ?? [])),
     tasksSection(runtimeKnowledgeTools(ctx.tools ?? []), ctx.taskContext),
+    knowledgeSection(runtimeKnowledgeTools(ctx.tools ?? [])),
     settingsSection(
       ctx.bot,
       ctx.primaryBotName,
@@ -421,6 +426,11 @@ export function buildSystemPrompt(ctx: {
   if (personality !== "") {
     sections.push(`Personality and tone:\n${personality}`);
   }
+  const tasks = tasksSection(
+    apiKnowledgeTools(ctx.tools ?? []),
+    ctx.taskContext,
+  );
+  if (tasks) sections.push(tasks);
   // OB-52: only the primary bot can read and change the Hub's settings.
 
   sections.push(devicesSection(ctx.devices));
@@ -431,11 +441,6 @@ export function buildSystemPrompt(ctx: {
   // OB-51: stable rules, before the changing context (DF-34's cache order).
   const knowledge = knowledgeSection(apiKnowledgeTools(ctx.tools ?? []));
   if (knowledge) sections.push(knowledge);
-  const tasks = tasksSection(
-    apiKnowledgeTools(ctx.tools ?? []),
-    ctx.taskContext,
-  );
-  if (tasks) sections.push(tasks);
   sections.push(
     settingsSection(
       ctx.bot,
