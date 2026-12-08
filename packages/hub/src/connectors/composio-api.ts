@@ -28,6 +28,7 @@ const MAX_BODY = 4 * 1024 * 1024;
 
 export type ComposioErrorKind =
   | "auth"
+  | "forbidden"
   | "quota"
   | "not_found"
   | "redirect"
@@ -37,7 +38,10 @@ export type ComposioErrorKind =
 
 /** A Composio failure as a fixed sentence. The detail is a kind, never a body. */
 export class ComposioApiError extends Error {
-  constructor(readonly kind: ComposioErrorKind) {
+  constructor(
+    readonly kind: ComposioErrorKind,
+    readonly status?: number,
+  ) {
     super(messages[kind]);
     this.name = "ComposioApiError";
   }
@@ -45,6 +49,7 @@ export class ComposioApiError extends Error {
 
 const messages: Record<ComposioErrorKind, string> = {
   auth: "Composio refused the API key.",
+  forbidden: "Composio refused access for this API key.",
   quota: "Composio is out of quota or rate-limited.",
   not_found: "Composio didn't find that item.",
   redirect:
@@ -103,6 +108,7 @@ const ToolItem = z.object({
   slug: ToolSlug,
   name: z.string().min(1).max(300),
   description: z.string().max(20_000).optional(),
+  human_description: z.string().max(20_000).optional(),
   toolkit: z.object({ slug: Slug }).passthrough(),
   input_parameters: z.unknown().optional(),
   is_deprecated: z.boolean().optional(),
@@ -206,11 +212,14 @@ async function readCapped(
 }
 
 function statusError(status: number): ComposioApiError {
-  if (status === 401 || status === 403) return new ComposioApiError("auth");
-  if (status === 402 || status === 429) return new ComposioApiError("quota");
-  if (status === 404) return new ComposioApiError("not_found");
-  if (status >= 500) return new ComposioApiError("server");
-  return new ComposioApiError("invalid");
+  if (status === 401) return new ComposioApiError("auth", status);
+  if (status === 403) return new ComposioApiError("forbidden", status);
+  if (status === 402 || status === 429) {
+    return new ComposioApiError("quota", status);
+  }
+  if (status === 404) return new ComposioApiError("not_found", status);
+  if (status >= 500) return new ComposioApiError("server", status);
+  return new ComposioApiError("invalid", status);
 }
 
 export function createComposioApi(
@@ -264,7 +273,7 @@ export function createComposioApi(
       );
       if (response.status >= 300 && response.status < 400) {
         void response.body?.cancel().catch(() => {});
-        throw new ComposioApiError("redirect");
+        throw new ComposioApiError("redirect", response.status);
       }
       if (!response.ok) {
         void response.body?.cancel().catch(() => {});
@@ -445,7 +454,11 @@ export function createComposioApi(
             name: parsed.data.name,
             // The model sees at most 1024 of it; storing 20k per tool would grow the
             // snapshot for nothing.
-            description: (parsed.data.description ?? "").slice(0, 4000),
+            description: (
+              parsed.data.description ||
+              parsed.data.human_description ||
+              ""
+            ).slice(0, 4000),
             toolkit: parsed.data.toolkit.slug,
             input: parsed.data.input_parameters,
           });

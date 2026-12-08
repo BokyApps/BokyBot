@@ -377,9 +377,20 @@ test("CN-09: connecting sends the key once and shows the connected state", async
       rtl.within(tile).getByRole("button", { name: "Connect" }),
     );
   });
+  const openComposio = rtl.within(tile).getByRole("link", {
+    name: "Open Composio",
+  });
+  expect(openComposio.getAttribute("href")).toBe(
+    "https://dashboard.composio.dev/",
+  );
+  expect(tile.textContent).toContain("dashboard.composio.dev");
+  expect(tile.textContent).toContain("Project API key");
+  expect(tile.textContent).toContain("ak_…");
+  expect(tile.textContent).toContain("uak_…");
+  expect(tile.textContent).toContain("oak_…");
   await rtl.act(async () => {
     rtl.fireEvent.change(rtl.within(tile).getByLabelText("Composio API key"), {
-      target: { value: "ck_test_0123456789abcdef" },
+      target: { value: "  ck_test_0123456789abcdef\n " },
     });
   });
   await rtl.act(async () => {
@@ -389,6 +400,47 @@ test("CN-09: connecting sends the key once and shows the connected state", async
     expect(tile.textContent).toContain("Connected to Composio");
   });
   expect(sent).toBe("ck_test_0123456789abcdef");
+});
+
+test("CN-09: whitespace-only API key shows an error without calling composioConnect", async () => {
+  let called = false;
+  const c = {
+    ...client(),
+    composioConnect: async () => {
+      called = true;
+      return {
+        status: { connected: true, status: "connected" as const, links: [] },
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={COMPOSIO_OFF}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Connect" }),
+    );
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Composio API key"), {
+      target: { value: "   \t  " },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  expect(called).toBe(false);
+  expect(tile.textContent).toContain("Project API key");
+  expect(rtl.within(tile).getByRole("alert").textContent).toContain(
+    "Project API key",
+  );
 });
 
 test("CN-09: searching Composio and pressing Link opens a Composio sign-in in a new tab", async () => {
@@ -448,6 +500,54 @@ test("CN-09: searching Composio and pressing Link opens a Composio sign-in in a 
     "https://app.composio.dev/link/lt_test",
   );
   expect(anchor.getAttribute("target")).toBe("_blank");
+});
+
+test("CN-09: linking with connect.composio.dev renders the sign-in link cleanly", async () => {
+  const c = {
+    ...client(),
+    composioToolkits: async () => ({ toolkits: [GMAIL_TOOLKIT] }),
+    composioLink: async () => ({
+      url: "https://connect.composio.dev/link/lt_test",
+      link: {
+        toolkit: "gmail",
+        name: "Gmail",
+        status: "pending" as const,
+      },
+    }),
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={{ ...COMPOSIO_ON, links: [] }}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Link an app"), {
+      target: { value: "gmail" },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("Google's email service.");
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(rtl.within(tile).getByRole("button", { name: "Link" }));
+  });
+  await rtl.waitFor(() => {
+    expect(tile.textContent).toContain("Open the Composio sign-in");
+  });
+  const anchor = rtl.within(tile).getByRole("link", {
+    name: "Open the Composio sign-in",
+  });
+  expect(anchor.getAttribute("href")).toBe(
+    "https://connect.composio.dev/link/lt_test",
+  );
 });
 
 test("CN-09: a linked app is listed with Unlink, and unlink asks once", async () => {

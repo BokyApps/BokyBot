@@ -65,6 +65,7 @@ export {
   type ComposioApi,
   ComposioApiError,
   type ComposioApiOptions,
+  type ComposioErrorKind,
   type ComposioExecuteResult,
   type ComposioLink,
   type ComposioTool,

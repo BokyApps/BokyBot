@@ -610,10 +610,17 @@ function ComposioTile({
   };
 
   const connect = async () => {
+    const trimmed = key.trim();
+    if (trimmed === "") {
+      setError(
+        "Paste a Composio Project API key (ak_…) from Project Settings → API Keys.",
+      );
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
-      const result = await client.composioConnect({ apiKey: key });
+      const result = await client.composioConnect({ apiKey: trimmed });
       apply(result.status);
       setKey("");
       setEditing(false);
@@ -832,10 +839,14 @@ function ComposioTile({
               />
             </label>
             <p className="text-xs text-muted">
-              In Composio: sign in at app.composio.dev → Settings → Project
-              Settings → API Keys.{" "}
+              In Composio: sign in at{" "}
+              <span className="font-medium">dashboard.composio.dev</span> →
+              Project Settings → API Keys and copy a{" "}
+              <span className="font-medium">Project API key</span> (
+              <code>ak_…</code>, not a User <code>uak_…</code> or Organization{" "}
+              <code>oak_…</code> key).{" "}
               <a
-                href="https://app.composio.dev/"
+                href="https://dashboard.composio.dev/"
                 target="_blank"
                 rel="noreferrer"
                 className="underline"
