@@ -133,7 +133,7 @@ function knowledgeSection(tools: KnowledgeTools): string {
   const first: string[] = [];
   if (search && read)
     first.push(
-      `search the user's wiki with ${searchName}, then read the page with ${readName}`,
+      `search the user's wiki with ${searchName} (which returns matching sections), then read only the sections you need with ${readName} (use sections: [...], mode: "outline", or batch pages: [...])`,
     );
   else if (search) first.push(`search the user's wiki with ${searchName}`);
   else if (read)
@@ -154,8 +154,8 @@ function knowledgeSection(tools: KnowledgeTools): string {
   if (write) {
     lines.push(
       read
-        ? `Keep the wiki current on your own initiative: when you learn something durable, add or update a page with ${writeName}, following the guide (${readName} "schema"; the Hub's standard copy is the read-only bokybot-wiki-guide page). Never store passwords, keys or other secrets.`
-        : `Keep the wiki current on your own initiative: when you learn something durable, add or update a page with ${writeName}, following the wiki guide (the read-only bokybot-wiki-guide page). Never store passwords, keys or other secrets.`,
+        ? `Keep the wiki current on your own initiative: when you learn something durable, add or update a page with ${writeName} (prefer targeted section patches with \`section\` + \`sectionAction\` on existing pages over full rewrites), following the guide (${readName} "schema" with mode: "compact" when unsure of conventions; the Hub's standard copy is the read-only bokybot-wiki-guide page). Never store passwords, keys or other secrets.`
+        : `Keep the wiki current on your own initiative: when you learn something durable, add or update a page with ${writeName} (prefer targeted section patches with \`section\` + \`sectionAction\` on existing pages over full rewrites), following the wiki guide (the read-only bokybot-wiki-guide page). Never store passwords, keys or other secrets.`,
     );
     // OB-97: the bot removes what is wrong or stale itself, as it adds and edits.
     if (has("wiki_delete"))

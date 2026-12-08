@@ -525,7 +525,17 @@ describe("OB-54: the index, links and tools", () => {
     const read = await w.read.run({ page: "home-server" }, ctx());
     expect(read.output).toContain("folder: Projects/Home server");
     const search = await w.search.run({ query: "server" }, ctx());
-    expect(search.output).toContain("folder: Projects/Home server");
+    expect(search.output).toContain("Projects/Home server");
+    const projectsIndex = await w.read.run(
+      { page: "index", folder: "Projects" },
+      ctx(),
+    );
+    expect(projectsIndex.output).toContain("[[home-server]]");
+    expect(projectsIndex.output).not.toContain("[[bokybot-overview]]");
+    const fullIndex = await w.read.run({ page: "index", mode: "full" }, ctx());
+    expect(fullIndex.output).toContain(
+      "- [[home-server]] Home server — the rack",
+    );
     await w.write.run(
       {
         page: "home-server",
