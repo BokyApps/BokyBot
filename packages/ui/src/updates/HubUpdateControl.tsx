@@ -116,14 +116,14 @@ export function useHubUpdate(
     getConnState,
   );
 
-  const [fetchedStatus, setFetchedStatus] = useState<HubUpdateStatus>();
+  const [status, setStatus] = useState<HubUpdateStatus | undefined>(
+    () => storeStatus,
+  );
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [reauthPending, setReauthPending] = useState(false);
   const [reloading, setReloading] = useState(false);
-
-  const status = storeStatus ?? fetchedStatus;
 
   const wasUpdatingRef = useRef(false);
   const sawDisconnectRef = useRef(false);
@@ -133,7 +133,7 @@ export function useHubUpdate(
   // When a live `hub.update.changed` event arrives, sync local mirror & clear stale errors.
   useEffect(() => {
     if (!storeStatus) return;
-    setFetchedStatus(storeStatus);
+    setStatus(storeStatus);
     if (
       storeStatus.state === "applying" ||
       storeStatus.state === "restarting"
@@ -149,7 +149,7 @@ export function useHubUpdate(
         client,
         "hub.update.status",
       );
-      if (next) setFetchedStatus(next);
+      if (next) setStatus(next);
     } catch {
       // Older Hub or transient network error: stay silent.
     }
@@ -200,12 +200,16 @@ export function useHubUpdate(
     if (finishedUpdated || reconnectedIdle || buildChanged) {
       reloadedRef.current = true;
       setReloading(true);
-      const timer = setTimeout(() => {
-        (onReload ?? defaultReload)();
-      }, 150);
-      return () => clearTimeout(timer);
     }
-  }, [status, connState, onReload]);
+  }, [status, connState]);
+
+  useEffect(() => {
+    if (!reloading) return;
+    const timer = setTimeout(() => {
+      (onReload ?? defaultReload)();
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [reloading, onReload]);
 
   const checkNow = useCallback(async () => {
     if (!isOwner || checking) return;
@@ -216,7 +220,7 @@ export function useHubUpdate(
         client,
         "hub.update.check",
       );
-      if (next) setFetchedStatus(next);
+      if (next) setStatus(next);
     } catch (e) {
       setActionError(
         e instanceof Error ? e.message : "Couldn't check for updates.",
@@ -237,7 +241,7 @@ export function useHubUpdate(
         "hub.update.apply",
         target ? { version: target } : {},
       );
-      if (next) setFetchedStatus(next);
+      if (next) setStatus(next);
     } catch (e) {
       if (needsReauth(e)) {
         if (auth) {
@@ -266,7 +270,7 @@ export function useHubUpdate(
         "hub.update.dismiss",
         target ? { version: target } : {},
       );
-      if (next) setFetchedStatus(next);
+      if (next) setStatus(next);
     } catch {
       // Non-fatal: still closes the prompt locally.
     }
@@ -367,7 +371,7 @@ export function HubUpdateButton({
   }, [status, target, dismissed, hiddenTarget]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || reauthPending) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setOpen(false);
@@ -390,7 +394,7 @@ export function HubUpdateButton({
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", onDown);
     };
-  }, [open]);
+  }, [open, reauthPending]);
 
   if (!isOwner || !status) return null;
   if (!reloading && (status.state === "idle" || status.state === "checking")) {
@@ -593,11 +597,9 @@ export function HubUpdatesPanel({
   } = useHubUpdate(client, true, auth, onReload);
 
   const target = updateTargetLabel(status);
-  const inProgress =
-    reloading ||
-    status?.state === "applying" ||
-    status?.state === "restarting" ||
-    status?.state === "updated";
+  const activeUpdate =
+    reloading || status?.state === "applying" || status?.state === "restarting";
+  const inProgress = activeUpdate || status?.state === "updated";
   const checkedText = status?.checkedAt
     ? new Date(status.checkedAt).toLocaleString()
     : "Not checked yet";
@@ -710,7 +712,7 @@ export function HubUpdatesPanel({
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          disabled={checking || inProgress}
+          disabled={checking || activeUpdate}
           onClick={() => void checkNow()}
           className="min-h-11 rounded-card border border-border px-3 py-2 text-sm text-fg hover:bg-surface-2 disabled:opacity-60"
         >

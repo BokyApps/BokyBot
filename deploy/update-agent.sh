@@ -18,6 +18,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 DEPLOY_DIR="$SCRIPT_DIR"
 REPO_DIR=$(dirname -- "$SCRIPT_DIR")
+REPO_URL=""
 MODE=""
 DATA_DIR=""
 VOLUME_NAME="bokybot-hub-data"
@@ -43,6 +44,10 @@ while [ $# -gt 0 ]; do
       ;;
     --repo-dir)
       REPO_DIR="${2:?--repo-dir needs a value}"
+      shift 2
+      ;;
+    --repo-url)
+      REPO_URL="${2:?--repo-url needs a value}"
       shift 2
       ;;
     --data-dir)
@@ -145,6 +150,36 @@ say() {
   printf '%s\n' "$*"
 }
 
+declare -a CLEANUP_PATHS=()
+
+register_cleanup() {
+  CLEANUP_PATHS+=("$1")
+}
+
+run_cleanup() {
+  if [ "${#CLEANUP_PATHS[@]}" -gt 0 ]; then
+    local p
+    for p in "${CLEANUP_PATHS[@]}"; do
+      [ -n "$p" ] && rm -rf "$p" 2>/dev/null || true
+    done
+    CLEANUP_PATHS=()
+  fi
+}
+
+trap 'run_cleanup' EXIT
+
+now_ms() {
+  local raw=""
+  raw=$(date +%s%3N 2>/dev/null || true)
+  case "$raw" in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*)
+      printf '%s' "$raw"
+      return
+      ;;
+  esac
+  printf '%s' "$(($(date +%s) * 1000))"
+}
+
 resolve_port() {
   if [ -n "$PORT" ]; then
     printf '%s' "$PORT"
@@ -214,7 +249,11 @@ run_vol_sh() {
 }
 
 json_escape() {
-  printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-480
+  printf '%s' "$1" \
+    | tr '\r\n\t' '   ' \
+    | tr -d '\000-\010\013\014\016-\037\177' \
+    | cut -c1-360 \
+    | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
 json_str_or_null() {
@@ -232,15 +271,15 @@ write_host_json() {
   local error_msg="${4:-}"
   local applied_ver="${5:-}"
   local applied_commit="${6:-}"
-  local now_ms
-  now_ms=$(($(date +%s) * 1000))
+  local ts_ms
+  ts_ms=$(now_ms)
 
   local payload
   payload=$(printf '{\n  "mode": "%s",\n  "channel": "%s",\n  "branch": "%s",\n  "canApply": true,\n  "updaterReady": true,\n  "updatedAt": %s,\n  "status": "%s",\n  "requestId": %s,\n  "progressMessage": %s,\n  "error": %s,\n  "appliedVersion": %s,\n  "appliedCommit": %s\n}\n' \
     "$MODE" \
     "$CHANNEL" \
     "$BRANCH" \
-    "$now_ms" \
+    "$ts_ms" \
     "$status" \
     "$(json_str_or_null "$req_id")" \
     "$(json_str_or_null "$progress")" \
@@ -333,7 +372,7 @@ wait_health() {
   while [ "$i" -le 45 ]; do
     if [ "$MODE" = "podman-quadlet" ]; then
       if [ -n "$HEALTH_URL" ]; then
-        if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
+        if curl -fsS --connect-timeout 5 --max-time 10 "$HEALTH_URL" >/dev/null 2>&1; then
           return 0
         fi
       else
@@ -342,7 +381,7 @@ wait_health() {
         fi
       fi
     else
-      if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      if curl -fsS --connect-timeout 5 --max-time 10 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
         return 0
       fi
     fi
@@ -350,6 +389,89 @@ wait_health() {
     sleep 2
   done
   return 1
+}
+
+resolve_repo_url() {
+  local url="$REPO_URL"
+  if [ -z "$url" ] && [ -d "$REPO_DIR" ]; then
+    url=$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)
+  fi
+  url="${url:-https://github.com/BokyApps/BokyBot.git}"
+  case "$url" in
+    "" | -*)
+      echo "bokybot-update-agent: invalid repository URL" >&2
+      return 1
+      ;;
+  esac
+  if printf '%s' "$url" | grep -q '[[:cntrl:]]'; then
+    echo "bokybot-update-agent: invalid repository URL" >&2
+    return 1
+  fi
+  printf '%s' "$url"
+}
+
+commits_match() {
+  local a="${1:-}"
+  local b="${2:-}"
+  a=$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')
+  b=$(printf '%s' "$b" | tr '[:upper:]' '[:lower:]')
+  if ! printf '%s' "$a" | grep -Eq '^[0-9a-f]{7,40}$'; then
+    return 1
+  fi
+  if ! printf '%s' "$b" | grep -Eq '^[0-9a-f]{7,40}$'; then
+    return 1
+  fi
+  case "$a" in
+    "$b"*) return 0 ;;
+  esac
+  case "$b" in
+    "$a"*) return 0 ;;
+  esac
+  return 1
+}
+
+extract_log_error() {
+  local file="$1"
+  [ -s "$file" ] || return 0
+  local line=""
+  line=$(grep -E 'error|Error|ERROR|FAIL|fatal|denied|not found|unable to|Could not' "$file" 2>/dev/null | tail -n 1 || true)
+  if [ -z "$line" ]; then
+    line=$(grep -v '^[[:space:]]*$' "$file" 2>/dev/null | tail -n 1 || true)
+  fi
+  printf '%s' "$line" | tr '\r\n\t' '   ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-200
+}
+
+get_running_podman_commit() {
+  local commit=""
+  commit=$(podman inspect "$CONTAINER_NAME" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  if [ -z "$commit" ]; then
+    commit=$(podman image inspect "$TARGET_IMAGE" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  fi
+  printf '%s' "$commit"
+}
+
+get_running_docker_commit() {
+  local hub_image="$1"
+  local cid=""
+  local commit=""
+  if [ -f "$DEPLOY_DIR/docker-compose.yml" ]; then
+    cid=$(docker compose -f "$DEPLOY_DIR/docker-compose.yml" ps -q hub 2>/dev/null | head -n 1 || true)
+  fi
+  if [ -n "$cid" ]; then
+    commit=$(docker inspect "$cid" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  fi
+  if [ -z "$commit" ] && [ -n "$hub_image" ]; then
+    commit=$(docker image inspect "$hub_image" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  fi
+  printf '%s' "$commit"
+}
+
+clone_latest_branch() {
+  local repo_url="$1"
+  local branch="$2"
+  local dest_dir="$3"
+  local err_file="$4"
+  GIT_TERMINAL_PROMPT=0 git clone --depth 1 --single-branch --no-tags --branch "$branch" -- "$repo_url" "$dest_dir" 2>"$err_file"
 }
 
 resolve_quadlet_targets() {
@@ -367,96 +489,328 @@ resolve_quadlet_targets() {
 apply_podman_quadlet() {
   local req_id="$1"
   resolve_quadlet_targets
-  write_host_json "applying" "$req_id" "Fetching latest BokyBot updates..."
 
-  local dirty
-  dirty=$(git -C "$REPO_DIR" status --porcelain 2>/dev/null || true)
-  if [ -n "$dirty" ]; then
-    write_host_json "failed" "$req_id" "" "Working tree has local changes; refusing automatic update."
+  local repo_url=""
+  if ! repo_url=$(resolve_repo_url); then
+    write_host_json "failed" "$req_id" "" "Invalid repository URL configuration."
     return 1
   fi
 
-  local old_commit
-  old_commit=$(git -C "$REPO_DIR" rev-parse HEAD)
-  local old_image_id=""
-  old_image_id=$(podman image inspect "$TARGET_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
+  write_host_json "applying" "$req_id" "Checking latest commit on ${BRANCH}..."
 
-  if ! git -C "$REPO_DIR" fetch --prune origin "$BRANCH" >/dev/null 2>&1; then
-    write_host_json "failed" "$req_id" "" "Failed to fetch updates from origin."
+  local ls_err
+  ls_err=$(mktemp)
+  register_cleanup "$ls_err"
+  local ls_out=""
+  local ls_rc=0
+  set +e
+  ls_out=$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads -- "$repo_url" "refs/heads/$BRANCH" 2>"$ls_err")
+  ls_rc=$?
+  set -e
+  if [ "$ls_rc" -ne 0 ]; then
+    cat "$ls_err" >&2 || true
+    local detail
+    detail=$(extract_log_error "$ls_err")
+    rm -f "$ls_err"
+    write_host_json "failed" "$req_id" "" "Failed to check updates from origin${detail:+: $detail}."
+    return 1
+  fi
+  rm -f "$ls_err"
+
+  local target_commit=""
+  target_commit=$(printf '%s\n' "$ls_out" | awk 'NR==1 {print $1}')
+  if ! printf '%s' "$target_commit" | grep -Eq '^[0-9a-f]{40}$'; then
+    echo "bokybot-update-agent: branch '$BRANCH' not found on $repo_url" >&2
+    write_host_json "failed" "$req_id" "" "Branch '${BRANCH}' was not found on remote."
     return 1
   fi
 
-  if ! git -C "$REPO_DIR" merge-base --is-ancestor HEAD FETCH_HEAD >/dev/null 2>&1; then
-    write_host_json "failed" "$req_id" "" "Current branch has unpushed local commits; cannot fast-forward automatically."
-    return 1
-  fi
-
-  local target_commit
-  target_commit=$(git -C "$REPO_DIR" rev-parse FETCH_HEAD)
-  if [ "$old_commit" = "$target_commit" ]; then
-    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${old_commit:0:7}" "$old_commit"
+  local running_commit=""
+  running_commit=$(get_running_podman_commit)
+  if commits_match "$running_commit" "$target_commit"; then
+    say "bokybot-update-agent: already running ${target_commit:0:7}"
+    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit"
     return 0
   fi
 
-  if ! git -C "$REPO_DIR" merge --ff-only FETCH_HEAD >/dev/null 2>&1; then
-    write_host_json "failed" "$req_id" "" "Could not fast-forward repository cleanly."
+  local build_src
+  build_src=$(mktemp -d "${TMPDIR:-/tmp}/bokybot-update-src.XXXXXX")
+  register_cleanup "$build_src"
+  local clone_err
+  clone_err=$(mktemp)
+  register_cleanup "$clone_err"
+
+  write_host_json "applying" "$req_id" "Downloading latest BokyBot (${target_commit:0:7})..."
+  local clone_rc=0
+  set +e
+  clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
+  clone_rc=$?
+  set -e
+  if [ "$clone_rc" -ne 0 ]; then
+    cat "$clone_err" >&2 || true
+    local cdetail
+    cdetail=$(extract_log_error "$clone_err")
+    rm -rf "$build_src" "$clone_err"
+    write_host_json "failed" "$req_id" "" "Failed to download updates from origin${cdetail:+: $cdetail}."
+    return 1
+  fi
+  rm -f "$clone_err"
+
+  if [ ! -f "$build_src/deploy/Dockerfile" ]; then
+    echo "bokybot-update-agent: missing deploy/Dockerfile in cloned $BRANCH" >&2
+    rm -rf "$build_src"
+    write_host_json "failed" "$req_id" "" "Downloaded repository is missing deploy/Dockerfile."
     return 1
   fi
 
   local new_commit
-  new_commit=$(git -C "$REPO_DIR" rev-parse HEAD)
+  new_commit=$(git -C "$build_src" rev-parse HEAD)
   local new_short="${new_commit:0:7}"
   local new_ver="dev-${new_short}"
-
-  if [ -n "$old_image_id" ]; then
-    podman tag "$TARGET_IMAGE" localhost/bokybot-hub:rollback-prev >/dev/null 2>&1 || true
-  fi
+  local old_image_id=""
+  old_image_id=$(podman image inspect "$TARGET_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
 
   write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
 
   local reg_conf
   reg_conf=$(mktemp)
-  cleanup_reg_conf() {
-    rm -f "$reg_conf"
-  }
+  register_cleanup "$reg_conf"
   cat >"$reg_conf" <<'EOF'
 unqualified-search-registries = ["docker.io"]
+short-name-mode = "permissive"
 
 [aliases]
 "oven/bun" = "docker.io/oven/bun"
 EOF
 
-  local build_ok=0
-  if CONTAINERS_REGISTRIES_CONF="$reg_conf" podman build \
-    -f "$REPO_DIR/deploy/Dockerfile" \
+  local build_log
+  build_log=$(mktemp)
+  register_cleanup "$build_log"
+  local build_rc=0
+  set +e
+  CONTAINERS_REGISTRIES_CONF="$reg_conf" podman build \
+    -f "$build_src/deploy/Dockerfile" \
     --build-arg "BOKY_VERSION=${new_ver}" \
     --build-arg "BOKY_COMMIT=${new_commit}" \
-    -t "$TARGET_IMAGE" \
     -t "localhost/bokybot-hub:${new_short}" \
-    "$REPO_DIR"; then
-    build_ok=1
-  fi
-  cleanup_reg_conf
+    "$build_src" 2>&1 | tee "$build_log"
+  build_rc=${PIPESTATUS[0]}
+  set -e
+  rm -f "$reg_conf"
+  rm -rf "$build_src"
 
-  if [ "$build_ok" -ne 1 ]; then
-    git -C "$REPO_DIR" reset --hard "$old_commit" >/dev/null 2>&1 || true
-    write_host_json "failed" "$req_id" "" "Container build failed; kept running version."
+  if [ "$build_rc" -ne 0 ]; then
+    local detail
+    detail=$(extract_log_error "$build_log")
+    rm -f "$build_log"
+    echo "bokybot-update-agent: podman build failed (${new_short}): ${detail}" >&2
+    write_host_json "failed" "$req_id" "" "Container build failed${detail:+: $detail}. Kept running version."
+    return 1
+  fi
+  rm -f "$build_log"
+
+  if [ -n "$old_image_id" ]; then
+    podman tag "$old_image_id" localhost/bokybot-hub:rollback-prev >/dev/null 2>&1 || true
+  fi
+  if ! podman tag "localhost/bokybot-hub:${new_short}" "$TARGET_IMAGE" >/dev/null 2>&1; then
+    echo "bokybot-update-agent: failed to tag localhost/bokybot-hub:${new_short} as ${TARGET_IMAGE}" >&2
+    write_host_json "failed" "$req_id" "" "Failed to tag updated image; kept running version."
     return 1
   fi
 
-  write_host_json "restarting" "$req_id" "Restarting BokyBot..."
-  if ! systemctl --user restart "$SERVICE_NAME" || ! wait_health; then
-    if podman image exists localhost/bokybot-hub:rollback-prev >/dev/null 2>&1; then
-      podman tag localhost/bokybot-hub:rollback-prev "$TARGET_IMAGE" >/dev/null 2>&1 || true
+  write_host_json "restarting" "$req_id" "Restarting BokyBot (${new_short})..."
+  local restart_err
+  restart_err=$(mktemp)
+  register_cleanup "$restart_err"
+  local restart_rc=0
+  set +e
+  systemctl --user restart "$SERVICE_NAME" 2>"$restart_err"
+  restart_rc=$?
+  set -e
+  if [ "$restart_rc" -ne 0 ] || ! wait_health; then
+    local rdetail=""
+    if [ -s "$restart_err" ]; then
+      cat "$restart_err" >&2 || true
+      rdetail=$(extract_log_error "$restart_err")
     fi
-    git -C "$REPO_DIR" reset --hard "$old_commit" >/dev/null 2>&1 || true
+    rm -f "$restart_err"
+    if [ -n "$old_image_id" ]; then
+      podman tag "$old_image_id" "$TARGET_IMAGE" >/dev/null 2>&1 || true
+    fi
     systemctl --user restart "$SERVICE_NAME" >/dev/null 2>&1 || true
     wait_health || true
-    write_host_json "failed" "$req_id" "" "Updated Hub failed healthcheck and rolled back cleanly."
+    write_host_json "failed" "$req_id" "" "Updated Hub failed healthcheck${rdetail:+ ($rdetail)} and rolled back cleanly."
+    return 1
+  fi
+  rm -f "$restart_err"
+
+  say "bokybot-update-agent: updated $SERVICE_NAME to $new_ver ($new_commit)"
+  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short}." "" "$new_ver" "$new_commit"
+  return 0
+}
+
+apply_docker_compose_branch() {
+  local req_id="$1"
+  local compose_file="$DEPLOY_DIR/docker-compose.yml"
+  if [ ! -f "$compose_file" ]; then
+    echo "bokybot-update-agent: missing $compose_file" >&2
+    write_host_json "failed" "$req_id" "" "Missing docker-compose.yml in deploy directory."
     return 1
   fi
 
-  write_host_json "updated" "$req_id" "" "" "$new_ver" "$new_commit"
+  local hub_image=""
+  hub_image=$(docker compose -f "$compose_file" config --images hub 2>/dev/null | head -n 1 || true)
+  if [ -z "$hub_image" ]; then
+    echo "bokybot-update-agent: could not resolve hub image from $compose_file" >&2
+    write_host_json "failed" "$req_id" "" "Could not determine Hub image name from compose config."
+    return 1
+  fi
+
+  local repo_url=""
+  if ! repo_url=$(resolve_repo_url); then
+    write_host_json "failed" "$req_id" "" "Invalid repository URL configuration."
+    return 1
+  fi
+
+  write_host_json "applying" "$req_id" "Checking latest commit on ${BRANCH}..."
+
+  local ls_err
+  ls_err=$(mktemp)
+  register_cleanup "$ls_err"
+  local ls_out=""
+  local ls_rc=0
+  set +e
+  ls_out=$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads -- "$repo_url" "refs/heads/$BRANCH" 2>"$ls_err")
+  ls_rc=$?
+  set -e
+  if [ "$ls_rc" -ne 0 ]; then
+    cat "$ls_err" >&2 || true
+    local detail
+    detail=$(extract_log_error "$ls_err")
+    rm -f "$ls_err"
+    write_host_json "failed" "$req_id" "" "Failed to check updates from origin${detail:+: $detail}."
+    return 1
+  fi
+  rm -f "$ls_err"
+
+  local target_commit=""
+  target_commit=$(printf '%s\n' "$ls_out" | awk 'NR==1 {print $1}')
+  if ! printf '%s' "$target_commit" | grep -Eq '^[0-9a-f]{40}$'; then
+    echo "bokybot-update-agent: branch '$BRANCH' not found on $repo_url" >&2
+    write_host_json "failed" "$req_id" "" "Branch '${BRANCH}' was not found on remote."
+    return 1
+  fi
+
+  local running_commit=""
+  running_commit=$(get_running_docker_commit "$hub_image")
+  if commits_match "$running_commit" "$target_commit"; then
+    say "bokybot-update-agent: already running ${target_commit:0:7}"
+    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit"
+    return 0
+  fi
+
+  local build_src
+  build_src=$(mktemp -d "${TMPDIR:-/tmp}/bokybot-update-src.XXXXXX")
+  register_cleanup "$build_src"
+  local clone_err
+  clone_err=$(mktemp)
+  register_cleanup "$clone_err"
+
+  write_host_json "applying" "$req_id" "Downloading latest BokyBot (${target_commit:0:7})..."
+  local clone_rc=0
+  set +e
+  clone_latest_branch "$repo_url" "$BRANCH" "$build_src" "$clone_err"
+  clone_rc=$?
+  set -e
+  if [ "$clone_rc" -ne 0 ]; then
+    cat "$clone_err" >&2 || true
+    local cdetail
+    cdetail=$(extract_log_error "$clone_err")
+    rm -rf "$build_src" "$clone_err"
+    write_host_json "failed" "$req_id" "" "Failed to download updates from origin${cdetail:+: $cdetail}."
+    return 1
+  fi
+  rm -f "$clone_err"
+
+  if [ ! -f "$build_src/deploy/Dockerfile" ]; then
+    echo "bokybot-update-agent: missing deploy/Dockerfile in cloned $BRANCH" >&2
+    rm -rf "$build_src"
+    write_host_json "failed" "$req_id" "" "Downloaded repository is missing deploy/Dockerfile."
+    return 1
+  fi
+
+  local new_commit
+  new_commit=$(git -C "$build_src" rev-parse HEAD)
+  local new_short="${new_commit:0:7}"
+  local new_ver="dev-${new_short}"
+  local old_image_id=""
+  old_image_id=$(docker image inspect "$hub_image" --format '{{.Id}}' 2>/dev/null || true)
+  local staging_tag="bokybot-hub-staging:${new_short}"
+
+  write_host_json "applying" "$req_id" "Building updated BokyBot image (${new_short})..."
+  local build_log
+  build_log=$(mktemp)
+  register_cleanup "$build_log"
+  local build_rc=0
+  set +e
+  docker build \
+    -f "$build_src/deploy/Dockerfile" \
+    --build-arg "BOKY_VERSION=${new_ver}" \
+    --build-arg "BOKY_COMMIT=${new_commit}" \
+    -t "$staging_tag" \
+    "$build_src" 2>&1 | tee "$build_log"
+  build_rc=${PIPESTATUS[0]}
+  set -e
+  rm -rf "$build_src"
+
+  if [ "$build_rc" -ne 0 ]; then
+    local detail
+    detail=$(extract_log_error "$build_log")
+    rm -f "$build_log"
+    echo "bokybot-update-agent: docker build failed (${new_short}): ${detail}" >&2
+    write_host_json "failed" "$req_id" "" "Container build failed${detail:+: $detail}. Kept running version."
+    return 1
+  fi
+  rm -f "$build_log"
+
+  local repo_part="${hub_image%:*}"
+  if [ -n "$old_image_id" ]; then
+    docker tag "$old_image_id" "${repo_part}:rollback-prev" >/dev/null 2>&1 || true
+  fi
+  if ! docker tag "$staging_tag" "$hub_image" >/dev/null 2>&1; then
+    echo "bokybot-update-agent: failed to tag $staging_tag as $hub_image" >&2
+    write_host_json "failed" "$req_id" "" "Failed to tag updated image; kept running version."
+    return 1
+  fi
+
+  write_host_json "restarting" "$req_id" "Restarting BokyBot (${new_short})..."
+  local up_err
+  up_err=$(mktemp)
+  register_cleanup "$up_err"
+  local up_rc=0
+  set +e
+  docker compose -f "$compose_file" up -d --no-build --pull never 2>"$up_err"
+  up_rc=$?
+  set -e
+  if [ "$up_rc" -ne 0 ] || ! wait_health; then
+    local udetail=""
+    if [ -s "$up_err" ]; then
+      cat "$up_err" >&2 || true
+      udetail=$(extract_log_error "$up_err")
+    fi
+    rm -f "$up_err"
+    if [ -n "$old_image_id" ]; then
+      docker tag "$old_image_id" "$hub_image" >/dev/null 2>&1 || true
+    fi
+    docker compose -f "$compose_file" up -d --no-build --pull never >/dev/null 2>&1 || true
+    wait_health || true
+    write_host_json "failed" "$req_id" "" "Updated Hub failed healthcheck${udetail:+ ($udetail)} and rolled back cleanly."
+    return 1
+  fi
+  rm -f "$up_err"
+
+  say "bokybot-update-agent: updated compose hub to $new_ver ($new_commit)"
+  write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short}." "" "$new_ver" "$new_commit"
   return 0
 }
 
@@ -464,12 +818,23 @@ apply_docker_compose() {
   local req_id="$1"
   write_host_json "applying" "$req_id" "Verifying and pulling signed update..."
 
+  local install_log
+  install_log=$(mktemp)
+  register_cleanup "$install_log"
   local rc=0
-  /bin/sh "$DEPLOY_DIR/install.sh" --unattended || rc=$?
+  set +e
+  /bin/sh "$DEPLOY_DIR/install.sh" --unattended 2>&1 | tee "$install_log"
+  rc=${PIPESTATUS[0]}
+  set -e
   if [ "$rc" -ne 0 ]; then
-    write_host_json "failed" "$req_id" "" "Update verification or restart failed; previous Hub kept running."
+    local detail
+    detail=$(extract_log_error "$install_log")
+    rm -f "$install_log"
+    echo "bokybot-update-agent: install.sh --unattended failed: ${detail}" >&2
+    write_host_json "failed" "$req_id" "" "Update verification or restart failed${detail:+ ($detail)}; previous Hub kept running."
     return 1
   fi
+  rm -f "$install_log"
 
   write_host_json "restarting" "$req_id" "Waiting for updated BokyBot..."
   if ! wait_health; then
@@ -485,6 +850,8 @@ apply_docker_compose() {
   return 0
 }
 
+LAST_UPDATE_OUTCOME=""
+
 process_one() {
   local req_id=""
   local rc=0
@@ -493,15 +860,30 @@ process_one() {
     return 0
   fi
   if [ "$rc" -ne 0 ]; then
+    LAST_UPDATE_OUTCOME="failed"
     write_host_json "failed" "" "" "Ignored invalid or symlinked update request."
     return 0
   fi
 
   say "bokybot-update-agent: processing request $req_id ($MODE / $CHANNEL)"
   if [ "$MODE" = "podman-quadlet" ]; then
-    apply_podman_quadlet "$req_id" || true
+    if apply_podman_quadlet "$req_id"; then
+      LAST_UPDATE_OUTCOME="updated"
+    else
+      LAST_UPDATE_OUTCOME="failed"
+    fi
+  elif [ "$CHANNEL" = "branch" ]; then
+    if apply_docker_compose_branch "$req_id"; then
+      LAST_UPDATE_OUTCOME="updated"
+    else
+      LAST_UPDATE_OUTCOME="failed"
+    fi
   else
-    apply_docker_compose "$req_id" || true
+    if apply_docker_compose "$req_id"; then
+      LAST_UPDATE_OUTCOME="updated"
+    else
+      LAST_UPDATE_OUTCOME="failed"
+    fi
   fi
   return 0
 }
@@ -537,9 +919,19 @@ EOF
     acquire_lock
     write_host_json "idle"
     STOP=0
+    PENDING_IDLE_AT=""
     trap 'STOP=1' INT TERM
     while [ "$STOP" -eq 0 ]; do
+      LAST_UPDATE_OUTCOME=""
       process_one || true
+      if [ "$LAST_UPDATE_OUTCOME" = "updated" ]; then
+        PENDING_IDLE_AT=$(($(date +%s) + 20))
+      elif [ "$LAST_UPDATE_OUTCOME" = "failed" ]; then
+        PENDING_IDLE_AT=""
+      elif [ -n "$PENDING_IDLE_AT" ] && [ "$(date +%s)" -ge "$PENDING_IDLE_AT" ]; then
+        write_host_json "idle"
+        PENDING_IDLE_AT=""
+      fi
       sleep 3 &
       wait $! 2>/dev/null || true
     done

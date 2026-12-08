@@ -42,6 +42,7 @@ function makeMockClient(initial: HubUpdateStatus) {
   const calls: string[] = [];
   let applyAttempts = 0;
   let requireReauthFirst = false;
+  let checkResultOverride: HubUpdateStatus | null = null;
 
   const pushEvent = (next: HubUpdateStatus) => {
     current = next;
@@ -76,6 +77,9 @@ function makeMockClient(initial: HubUpdateStatus) {
     },
     hubUpdateCheck: async () => {
       calls.push("hub.update.check");
+      if (checkResultOverride) {
+        return structuredClone(checkResultOverride);
+      }
       pushEvent({ ...current, checkedAt: Date.now() });
       return structuredClone(current);
     },
@@ -115,6 +119,9 @@ function makeMockClient(initial: HubUpdateStatus) {
     setConnState,
     setRequireReauth: (v: boolean) => {
       requireReauthFirst = v;
+    },
+    setCheckResultOverride: (next: HubUpdateStatus | null) => {
+      checkResultOverride = next;
     },
   };
 }
@@ -255,5 +262,58 @@ describe("HubUpdateControl UI", () => {
       rtl.fireEvent.click(checkBtn);
     });
     expect(m.calls).toContain("hub.update.check");
+  });
+
+  test("HubUpdatesPanel lets RPC check result override stale store error and keeps Check enabled when updated", async () => {
+    const m = makeMockClient(
+      baseStatus({
+        state: "idle",
+        currentVersion: "dev-5484b64",
+        currentCommit: "5484b64",
+      }),
+    );
+    const view = rtl.render(<HubUpdatesPanel client={m.client} totp={false} />);
+    const q = rtl.within(view.container);
+
+    await q.findByText("Software updates");
+
+    // Store receives a failed update status event.
+    await rtl.act(async () => {
+      m.pushEvent(
+        baseStatus({
+          state: "failed",
+          error: "Working tree has local changes; refusing automatic update.",
+        }),
+      );
+    });
+    await q.findByText("Attention needed");
+
+    // Explicit check returns a newer status without updating store.hubUpdate first.
+    m.setCheckResultOverride(
+      baseStatus({
+        state: "available",
+        latestVersion: "main@df8f2db",
+        latestCommit: "df8f2db04602",
+        error: null,
+      }),
+    );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Check for updates" }));
+    });
+    await q.findByText("New version ready: main@df8f2db");
+    expect(q.queryByText("Attention needed")).toBeNull();
+
+    // Check for updates stays enabled even while status.state is "updated".
+    await rtl.act(async () => {
+      m.pushEvent(
+        baseStatus({
+          state: "updated",
+          currentVersion: "dev-df8f2db",
+          currentCommit: "df8f2db04602",
+        }),
+      );
+    });
+    const checkBtn = q.getByRole("button", { name: "Check for updates" });
+    expect(checkBtn.hasAttribute("disabled")).toBe(false);
   });
 });

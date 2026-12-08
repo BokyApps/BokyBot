@@ -469,4 +469,133 @@ describe("HubUpdatesService", () => {
       code: ErrorCode.Conflict,
     });
   });
+
+  test("check() clears a recent host.json failure without re-latching it in syncLocalState()", async () => {
+    const remoteSha = "2222222abcdef1234567890abcdef12345678901";
+    const f = setup({
+      currentVersion: "dev-1111111",
+      currentCommit: "1111111",
+      env: {
+        BOKY_UPDATE_CHANNEL: "branch",
+        BOKY_UPDATE_BRANCH: "main",
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            sha: remoteSha,
+            html_url: `https://github.com/BokyApps/BokyBot/commit/${remoteSha}`,
+            commit: {
+              message: "fix: updater",
+              committer: { date: "2026-12-08T05:00:00Z" },
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: 1_791_000_000_000,
+      status: "failed",
+      requestId: "req-failed-1",
+      error: "Working tree has local changes; refusing automatic update.",
+    });
+
+    const initial = await f.svc.status();
+    expect(initial.state).toBe("failed");
+    expect(initial.error).toContain("local changes");
+
+    const checked = await f.svc.check();
+    expect(checked.state).toBe("available");
+    expect(checked.error).toBeNull();
+    expect(checked.latestCommit).toBe(remoteSha.slice(0, 12));
+
+    // Subsequent status() call must not re-latch the cleared host.json failure.
+    const followUp = await f.svc.status();
+    expect(followUp.state).toBe("available");
+    expect(followUp.error).toBeNull();
+  });
+
+  test("updated state expires to idle after TTL and clears on check() so newer updates show as available", async () => {
+    let remoteSha = "2222222abcdef1234567890abcdef12345678901";
+    const f = setup({
+      currentVersion: "dev-1111111",
+      currentCommit: "1111111",
+      hostPollIntervalMs: 15,
+      env: {
+        BOKY_UPDATE_CHANNEL: "branch",
+        BOKY_UPDATE_BRANCH: "main",
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            sha: remoteSha,
+            html_url: `https://github.com/BokyApps/BokyBot/commit/${remoteSha}`,
+            commit: {
+              message: "feat: next release",
+              committer: { date: "2026-12-08T05:00:00Z" },
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: 1_791_000_000_000,
+      status: "idle",
+    });
+
+    await f.svc.check();
+    const started = await f.svc.apply(f.owner);
+    f.advance(1_000);
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: 1_791_000_001_000,
+      status: "updated",
+      requestId: started.requestId,
+      appliedVersion: "dev-2222222",
+      appliedCommit: remoteSha,
+    });
+    await Bun.sleep(35);
+    expect((await f.svc.status()).state).toBe("updated");
+
+    // Explicit check when remote moved ahead clears the completed banner -> available.
+    remoteSha = "3333333abcdef1234567890abcdef12345678901";
+    const checked = await f.svc.check();
+    expect(checked.state).toBe("available");
+    expect(checked.latestCommit).toBe(remoteSha.slice(0, 12));
+    expect((await f.svc.status()).state).toBe("available");
+
+    // Apply again, finish with matching current version -> updated banner expires to idle after 60s TTL.
+    remoteSha = "1111111abcdef1234567890abcdef12345678901";
+    await f.svc.check();
+    const second = await f.svc.apply(f.owner);
+    f.advance(1_000);
+    f.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      canApply: true,
+      updaterReady: true,
+      updatedAt: 1_791_000_002_000,
+      status: "updated",
+      requestId: second.requestId,
+      appliedVersion: "dev-1111111",
+      appliedCommit: "1111111",
+    });
+    await Bun.sleep(35);
+    expect((await f.svc.status()).state).toBe("updated");
+
+    f.advance(61_000);
+    const expired = await f.svc.status();
+    expect(expired.state).toBe("idle");
+    expect(expired.requestId).toBeNull();
+  });
 });

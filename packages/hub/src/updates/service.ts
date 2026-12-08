@@ -37,6 +37,8 @@ export const MAX_HOST_POLL_MS = 10 * 60 * 1000;
 const ACTIVE_APPLY_TTL_MS = 15 * 60 * 1000;
 /** Maximum age of an already-applied/failed host status without active local request. */
 const RECENT_HOST_RESULT_TTL_MS = 10 * 60 * 1000;
+/** Maximum duration to keep showing the active "updated" banner before returning to idle. */
+const UPDATED_RESULT_TTL_MS = 60_000;
 /** Maximum JSON file size read from `<dataDir>/updates`. */
 const MAX_LOCAL_JSON_BYTES = 64 * 1024;
 /** Maximum HTTP payload size accepted from GitHub / release endpoints. */
@@ -278,6 +280,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     | null = null;
   let hostProgress: string | null = null;
   let hostError: string | null = null;
+  let clearedHostUpdatedAt: number | null = null;
 
   let inflightCheck: Promise<HubUpdateStatus> | null = null;
   let initialTimer: ReturnType<typeof setTimeout> | undefined;
@@ -409,6 +412,16 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     }
 
     if (host.status === "failed") {
+      if (
+        clearedHostUpdatedAt !== null &&
+        updatedAt <= clearedHostUpdatedAt &&
+        !matchesActive
+      ) {
+        hostState = null;
+        hostProgress = null;
+        hostError = null;
+        return;
+      }
       if (matchesActive || ts - updatedAt <= RECENT_HOST_RESULT_TTL_MS) {
         hostState = "failed";
         hostProgress = null;
@@ -428,14 +441,42 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       const sameBuild =
         (appliedSha !== null && commitsMatch(appliedSha, currentCommit)) ||
         (appliedVer !== null && versionsMatch(appliedVer, currentVersion));
-      if (matchesActive) {
-        hostState = "updated";
-        hostProgress =
-          sanitizeUpdateText(host.progressMessage, 200) ?? "Update applied.";
+      const matchesLatestRemote =
+        (appliedSha !== null &&
+          latestCommit !== null &&
+          commitsMatch(appliedSha, latestCommit)) ||
+        (appliedVer !== null &&
+          latestVersion !== null &&
+          versionsMatch(appliedVer, latestVersion)) ||
+        (latestCommit === null && latestVersion === null);
+      if (
+        clearedHostUpdatedAt !== null &&
+        updatedAt <= clearedHostUpdatedAt &&
+        !matchesActive
+      ) {
+        hostState = null;
+        hostProgress = null;
         hostError = null;
-        stopPolling();
-        if (sameBuild) {
-          remoteAvailable = false;
+        if (sameBuild && matchesLatestRemote) remoteAvailable = false;
+        return;
+      }
+      if (matchesActive) {
+        if (updatedAt > 0 && ts - updatedAt > UPDATED_RESULT_TTL_MS) {
+          activeRequestId = null;
+          hostState = null;
+          hostProgress = null;
+          hostError = null;
+          stopPolling();
+          if (sameBuild && matchesLatestRemote) remoteAvailable = false;
+        } else {
+          hostState = "updated";
+          hostProgress =
+            sanitizeUpdateText(host.progressMessage, 200) ?? "Update applied.";
+          hostError = null;
+          stopPolling();
+          if (sameBuild && matchesLatestRemote) {
+            remoteAvailable = false;
+          }
         }
       } else if (!sameBuild && ts - updatedAt <= RECENT_HOST_RESULT_TTL_MS) {
         // Container restarted onto a newer build or same-commit update finished while client paused.
@@ -447,7 +488,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
         hostState = null;
         hostProgress = null;
         hostError = null;
-        if (sameBuild) remoteAvailable = false;
+        if (sameBuild && matchesLatestRemote) remoteAvailable = false;
       }
       return;
     }
@@ -558,12 +599,19 @@ export function createHubUpdates(options: HubUpdatesOptions) {
     const rawReleaseUrl = resolvedReleaseUrlRaw();
     const ts = now();
 
-    // Clear stale host/remote errors on an explicit check so owners can retry cleanly.
+    // Clear stale host errors or completed-update banners on an explicit check so owners can retry cleanly.
     remoteError = null;
-    if (hostState === "failed") {
+    if (host && (host.status === "failed" || host.status === "updated")) {
+      clearedHostUpdatedAt = Math.max(
+        clearedHostUpdatedAt ?? 0,
+        host.updatedAt ?? 0,
+      );
+    }
+    if (hostState === "failed" || hostState === "updated") {
       hostState = null;
       hostError = null;
       hostProgress = null;
+      activeRequestId = null;
     }
 
     try {
@@ -674,10 +722,20 @@ export function createHubUpdates(options: HubUpdatesOptions) {
         releaseUrl = sanitizeHttpsUrl(payload.html_url);
         publishedAt = Number.isFinite(pubMs) && pubMs >= 0 ? pubMs : null;
 
-        if (currentCommit && !commitsMatch(currentCommit, sha)) {
-          remoteAvailable = true;
+        const effectiveCommit =
+          currentCommit ??
+          /^dev-([0-9a-f]{7,40})$/i.exec(currentVersion ?? "")?.[1] ??
+          null;
+        if (effectiveCommit) {
+          remoteAvailable = !commitsMatch(effectiveCommit, sha);
         } else {
-          remoteAvailable = false;
+          const appliedSha =
+            host?.status === "updated"
+              ? sanitizeUpdateText(host.appliedCommit, 64)
+              : null;
+          remoteAvailable = !(
+            appliedSha !== null && commitsMatch(appliedSha, sha)
+          );
         }
         return;
       }
@@ -841,6 +899,7 @@ export function createHubUpdates(options: HubUpdatesOptions) {
 
     activeRequestId = requestId;
     applyStartedAt = ts;
+    clearedHostUpdatedAt = null;
     hostState = "applying";
     hostProgress = "Starting update...";
     hostError = null;

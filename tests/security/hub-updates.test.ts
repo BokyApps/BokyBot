@@ -171,10 +171,13 @@ function makeAgentFixture() {
   git(repo, "init", "-b", "main");
   mkdirSync(deployDir, { recursive: true });
   writeFileSync(join(repo, "README.md"), "v1\n");
-  git(repo, "add", "README.md");
+  writeFileSync(join(deployDir, "Dockerfile"), "FROM scratch\n");
+  git(repo, "add", "README.md", "deploy/Dockerfile");
   git(repo, "commit", "-m", "init");
   git(repo, "remote", "add", "origin", remote);
   git(repo, "push", "-u", "origin", "main");
+
+  const podmanLog = join(root, "podman.log");
 
   // Stub podman (unshare runs natively in tmp) and systemctl (fail if unexpectedly called).
   const podmanStub = join(binDir, "podman");
@@ -185,8 +188,24 @@ if [ "$1" = "unshare" ]; then
   shift
   exec "$@"
 fi
+printf '%s\\n' "$*" >> "${podmanLog}"
+if [ "$1" = "inspect" ]; then
+  if [ -n "\${STUB_RUNNING_COMMIT:-}" ]; then
+    echo "BOKY_COMMIT=\${STUB_RUNNING_COMMIT}"
+  fi
+  exit 0
+fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
-  echo "sha256:0000"
+  case "$*" in
+    *"--format {{.Id}}"*|*"'{{.Id}}'"*)
+      echo "sha256:0000"
+      ;;
+    *)
+      if [ -n "\${STUB_RUNNING_COMMIT:-}" ]; then
+        echo "BOKY_COMMIT=\${STUB_RUNNING_COMMIT}"
+      fi
+      ;;
+  esac
   exit 0
 fi
 exit 0
@@ -200,17 +219,18 @@ exit 0
 
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 
-  const runAgent = (args: string[]) =>
+  const runAgent = (args: string[], extraEnv: Record<string, string> = {}) =>
     Bun.spawnSync(["/bin/bash", UPDATE_AGENT, ...args], {
       cwd: root,
       env: {
         ...process.env,
         PATH: `${binDir}:${process.env.PATH ?? ""}`,
         XDG_RUNTIME_DIR: root,
+        ...extraEnv,
       },
     });
 
-  return { root, remote, repo, deployDir, dataDir, runAgent };
+  return { root, remote, repo, deployDir, dataDir, podmanLog, runAgent };
 }
 
 test("access control: member callers are refused with Forbidden on all hub.update.* methods", async () => {
@@ -387,43 +407,32 @@ test("update-agent.sh rejects symlinked request.json and shell-metacharacter ids
   expect(git(f.repo, "rev-parse", "HEAD")).toBe(headBefore);
 });
 
-test("update-agent.sh refuses dirty trees and unpushed local branches without altering HEAD", () => {
+test("update-agent.sh builds latest origin/main in isolation without mutating dirty or diverged local checkouts", () => {
   const f = makeAgentFixture();
   const reqPath = join(f.dataDir, "updates", "request.json");
-
-  // Make working tree dirty -> must refuse cleanly.
   mkdirSync(join(f.dataDir, "updates"), { recursive: true });
-  writeFileSync(join(f.repo, "dirty.txt"), "local wip\n");
-  writeFileSync(reqPath, JSON.stringify({ id: "req-dirty-0001" }));
-  const dirtyRes = f.runAgent([
-    "--mode",
-    "podman-quadlet",
-    "--repo-dir",
-    f.repo,
-    "--deploy-dir",
-    f.deployDir,
-    "--data-dir",
-    f.dataDir,
-    "--port",
-    "18080",
-    "--once",
-  ]);
-  expect(dirtyRes.exitCode).toBe(0);
-  const hostDirty = JSON.parse(
-    readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
-  ) as { status: string; error: string | null };
-  expect(hostDirty.status).toBe("failed");
-  expect(hostDirty.error).toContain("local changes");
-  rmSync(join(f.repo, "dirty.txt"));
 
-  // Create unpushed commit on local checkout -> fast-forward guard refuses without data loss.
-  writeFileSync(join(f.repo, "README.md"), "unpushed local commit\n");
-  git(f.repo, "add", "README.md");
+  // Advance origin/main from a separate clone so remote is ahead of the local checkout.
+  const upstream = join(f.root, "upstream");
+  git(f.root, "clone", f.remote, upstream);
+  writeFileSync(join(upstream, "README.md"), "v2 from github\n");
+  git(upstream, "add", "README.md");
+  git(upstream, "commit", "-m", "upstream v2");
+  git(upstream, "push", "origin", "main");
+  const originSha = git(upstream, "rev-parse", "HEAD");
+
+  // Make the local checkout both diverged (unpushed commit) and dirty (modified + untracked).
+  writeFileSync(join(f.repo, "local.txt"), "unpushed local commit\n");
+  git(f.repo, "add", "local.txt");
   git(f.repo, "commit", "-m", "local unpushed feature");
-  const unpushedHead = git(f.repo, "rev-parse", "HEAD");
+  const localHead = git(f.repo, "rev-parse", "HEAD");
+  expect(localHead).not.toBe(originSha);
+  writeFileSync(join(f.repo, "README.md"), "local uncommitted edit\n");
+  writeFileSync(join(f.repo, "dirty.txt"), "local wip\n");
 
-  writeFileSync(reqPath, JSON.stringify({ id: "req-ff-guard-0001" }));
-  const ffRes = f.runAgent([
+  // Trigger update: must build latest origin/main from isolated temp dir without touching f.repo.
+  writeFileSync(reqPath, JSON.stringify({ id: "req-isolated-0001" }));
+  const res = f.runAgent([
     "--mode",
     "podman-quadlet",
     "--repo-dir",
@@ -436,11 +445,71 @@ test("update-agent.sh refuses dirty trees and unpushed local branches without al
     "18080",
     "--once",
   ]);
-  expect(ffRes.exitCode).toBe(0);
-  expect(git(f.repo, "rev-parse", "HEAD")).toBe(unpushedHead);
-  const hostFf = JSON.parse(
+  expect(res.exitCode).toBe(0);
+
+  expect(git(f.repo, "rev-parse", "HEAD")).toBe(localHead);
+  expect(readFileSync(join(f.repo, "README.md"), "utf8")).toBe(
+    "local uncommitted edit\n",
+  );
+  expect(readFileSync(join(f.repo, "dirty.txt"), "utf8")).toBe("local wip\n");
+
+  const hostAfter = JSON.parse(
     readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
-  ) as { status: string; error: string | null };
-  expect(hostFf.status).toBe("failed");
-  expect(hostFf.error).toContain("unpushed");
+  ) as {
+    status: string;
+    appliedVersion: string | null;
+    appliedCommit: string | null;
+    error: string | null;
+  };
+  expect(hostAfter.status).toBe("updated");
+  expect(hostAfter.error).toBeNull();
+  expect(hostAfter.appliedCommit).toBe(originSha);
+  expect(hostAfter.appliedVersion).toBe(`dev-${originSha.slice(0, 7)}`);
+
+  const podmanCalls = readFileSync(f.podmanLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  const buildCall = podmanCalls.find((line) => line.startsWith("build "));
+  expect(buildCall).toBeDefined();
+  expect(buildCall).toContain(`--build-arg BOKY_COMMIT=${originSha}`);
+  expect(buildCall).not.toContain(` ${f.repo}`);
+
+  // When running container already matches origin/main, short-circuit without building.
+  writeFileSync(f.podmanLog, "");
+  writeFileSync(reqPath, JSON.stringify({ id: "req-uptodate-0002" }));
+  const upToDateRes = f.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      f.repo,
+      "--deploy-dir",
+      f.deployDir,
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    { STUB_RUNNING_COMMIT: originSha },
+  );
+  expect(upToDateRes.exitCode).toBe(0);
+  const callsWhenCurrent = readFileSync(f.podmanLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  expect(callsWhenCurrent.some((line) => line.startsWith("build "))).toBe(
+    false,
+  );
+  const hostCurrent = JSON.parse(
+    readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
+  ) as {
+    status: string;
+    progressMessage: string | null;
+    appliedCommit: string | null;
+  };
+  expect(hostCurrent.status).toBe("updated");
+  expect(hostCurrent.progressMessage).toBe("Already up to date.");
+  expect(hostCurrent.appliedCommit).toBe(originSha);
 });
