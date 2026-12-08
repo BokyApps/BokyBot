@@ -316,6 +316,10 @@ export function App({
       onOpenSettings={openSettings}
       onOpenRoutines={() => show("routines")}
       onOpenTasks={() => show("tasks")}
+      onOpenTask={(taskId) => {
+        setOpenTaskId(taskId);
+        show("tasks");
+      }}
       onOpenWiki={() => show("wiki")}
     />
   ) : (

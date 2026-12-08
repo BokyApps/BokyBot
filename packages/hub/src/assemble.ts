@@ -87,6 +87,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   let providers: ProviderService | undefined;
   let runtimes: WireRuntimes | undefined;
   let agentLoop: ReturnType<typeof wireAgent>["agent"] | undefined;
+  let projects: ReturnType<typeof wireAgent>["projects"] | undefined;
   let configStepUpCall: ConfigStepUpCall | undefined;
   let invalidateHarnesses: (() => void) | undefined;
   let clearRunSudo:
@@ -113,6 +114,11 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       : {}),
     ...(options.syncLogLevel ? { syncLogLevel: true } : {}),
     ...(options.pushSend !== undefined ? { pushSend: options.pushSend } : {}),
+    beforePush: (userId, events) => {
+      for (const e of events) {
+        projects?.onInteractiveEvent(userId, e);
+      }
+    },
     observe: (userId, events) => {
       for (const e of events) {
         if (e.type === "run.finished") {
@@ -256,6 +262,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     },
   });
   agentLoop = agentW.agent;
+  projects = agentW.projects;
   // BE-01: a received mail wakes its bot through the same loop a chat uses; the listener
   // was built before the loop, so it gets the send function now.
   connW.bindWake((userId, params, origin) =>

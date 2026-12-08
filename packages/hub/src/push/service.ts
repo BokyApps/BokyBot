@@ -19,7 +19,9 @@
  */
 import type { Database } from "bun:sqlite";
 import {
+  type BotId,
   type ClientToHub,
+  type ConversationId,
   ErrorCode,
   type Event,
   type PushSubscriptionId,
@@ -30,6 +32,11 @@ import {
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
+import {
+  resolveTaskTargetConversation,
+  type TaskTargetLookup,
+  tasksRepo,
+} from "../projects/index.ts";
 import { botsRepo } from "../storage/bots.ts";
 import { conversationsRepo } from "../storage/conversations.ts";
 import { devicesRepo } from "../storage/devices.ts";
@@ -138,6 +145,15 @@ export function createPush(options: PushServiceOptions): PushService {
   const bots = botsRepo(db, now);
   const conversations = conversationsRepo(db, now);
   const devices = devicesRepo(db);
+  const tasks = tasksRepo(db);
+  const targetLookup: TaskTargetLookup = {
+    getConversation: (u: UserId, id: ConversationId) =>
+      conversations.get(u, id),
+    mainConversation: (u: UserId, botId: BotId) => conversations.main(u, botId),
+    getTaskByConversation: (u: UserId, id: ConversationId) =>
+      tasks.getByConversation(u, id),
+    getBot: (u: UserId, botId: BotId) => bots.get(u, botId),
+  };
   // H-51: a run's own answer is a final assistant message carrying its `runId`; a handed-off
   // run (or a delegated helper) has none. Read straight from storage so the wake decision
   // does not depend on the run's in-memory state, and the SQL stays in `storage/`
@@ -166,7 +182,12 @@ export function createPush(options: PushServiceOptions): PushService {
         // conversation (event-stream's `conversationOf` says so). A preview would leak
         // the other user's chat, so this falls back to content-free.
         if (approval.userId !== userId) return null;
-        const conversation = conversations.get(userId, approval.conversationId);
+        const task = tasks.getByConversation(userId, approval.conversationId);
+        const target = task
+          ? resolveTaskTargetConversation(targetLookup, userId, task)
+          : null;
+        const conversation =
+          target ?? conversations.get(userId, approval.conversationId);
         const bot = conversation
           ? bots.getVisible(userId, conversation.botId)
           : null;
@@ -183,7 +204,7 @@ export function createPush(options: PushServiceOptions): PushService {
             kind: "approval",
             body,
             at: event.ts,
-            conversationId: approval.conversationId,
+            conversationId: conversation?.id ?? approval.conversationId,
             ...(conversation ? { botId: conversation.botId } : {}),
             ...(bot ? { botName: bot.name } : {}),
           },

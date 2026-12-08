@@ -51,8 +51,15 @@ import {
   NO_SCREEN_SESSIONS,
   NO_SECRET_REQUESTS,
   NO_STEPS,
+  NO_TASKS,
   type ScreenSessionGrant,
   selectActiveRun,
+  selectChatApprovals,
+  selectChatBrowserHelps,
+  selectChatDesktopHelps,
+  selectChatQuarantines,
+  selectChatScreenSessions,
+  selectChatSecretRequests,
   selectConversation,
   selectConversationApprovals,
   selectConversationQuarantines,
@@ -64,6 +71,7 @@ import {
   selectMessages,
   selectPendingApprovals,
   selectQuarantines,
+  selectRoutedTasks,
   selectRun,
   selectRunApprovals,
   selectTask,
@@ -343,4 +351,91 @@ export function useQuarantines(): readonly SecretQuarantine[] {
  */
 export function useVaultItems(): readonly VaultItem[] {
   return useHubSelector(selectVaultItems);
+}
+
+/** Background tasks currently routed to `conversationId`. */
+export function useRoutedTasks(
+  conversationId: string | null | undefined,
+): readonly Task[] {
+  return useHubSelector((s) =>
+    conversationId ? selectRoutedTasks(s, conversationId) : NO_TASKS,
+  );
+}
+
+/**
+ * Direct approvals for `conversationId` merged with pending approvals from background
+ * tasks routed to it, oldest first. Falls back to `fallbackBotId` when in draft state.
+ */
+export function useChatApprovals(
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly Approval[] {
+  return useHubSelector((s) =>
+    selectChatApprovals(s, conversationId, fallbackBotId),
+  );
+}
+
+/**
+ * Direct secret requests for `conversationId` merged with pending secret requests from
+ * background tasks routed to it, oldest first.
+ */
+export function useChatSecretRequests(
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly SecretRequest[] {
+  return useHubSelector((s) =>
+    selectChatSecretRequests(s, conversationId, fallbackBotId),
+  );
+}
+
+/**
+ * Waiting/watching browser handovers for `conversationId` merged with routed task
+ * browser handovers, oldest first.
+ */
+export function useChatBrowserHelps(
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly BrowserHelp[] {
+  return useHubSelector((s) =>
+    selectChatBrowserHelps(s, conversationId, fallbackBotId),
+  );
+}
+
+/**
+ * Waiting desktop hand-offs for `conversationId` merged with routed task desktop
+ * hand-offs, oldest first.
+ */
+export function useChatDesktopHelps(
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly DesktopHelp[] {
+  return useHubSelector((s) =>
+    selectChatDesktopHelps(s, conversationId, fallbackBotId),
+  );
+}
+
+/**
+ * Direct held secrets for `conversationId` merged with pending held secrets from routed
+ * background tasks, oldest first.
+ */
+export function useChatQuarantines(
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly SecretQuarantine[] {
+  return useHubSelector((s) =>
+    selectChatQuarantines(s, conversationId, fallbackBotId),
+  );
+}
+
+/**
+ * Live screen-control grants for `conversationId` merged with routed background task
+ * screen-control grants, soonest to expire first.
+ */
+export function useChatScreenSessions(
+  conversationId: string | null | undefined,
+  fallbackBotId?: string | null,
+): readonly ScreenSessionGrant[] {
+  return useHubSelector((s) =>
+    selectChatScreenSessions(s, conversationId, fallbackBotId),
+  );
 }

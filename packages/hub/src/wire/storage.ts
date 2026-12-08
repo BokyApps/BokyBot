@@ -64,6 +64,10 @@ export interface WireStorageDeps extends WireContext {
    */
   heldPush?: (event: Event) => boolean;
   /**
+   * Best-effort observer that runs before `push.notify` so target chats exist before previews are built.
+   */
+  beforePush?: (userId: UserId, events: readonly Event[]) => void;
+  /**
    * Best-effort observer for committed events, never able to roll back the original event.
    */
   observe?: (userId: UserId, events: readonly Event[]) => void;
@@ -248,6 +252,13 @@ export async function wireStorage(deps: WireStorageDeps): Promise<WireStorage> {
     // project summaries observe committed facts.
     // Best effort, after the commit; neither can roll back the original event.
     onEvents: (userId, events) => {
+      if (deps.beforePush) {
+        try {
+          deps.beforePush(userId, events);
+        } catch (err) {
+          logger.error("a pre-push event observer threw", { userId, err });
+        }
+      }
       push.notify(userId, events);
       deps.observe?.(userId, events);
     },

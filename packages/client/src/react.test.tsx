@@ -12,6 +12,12 @@ import { HubClient, type HubClientOptions } from "./client.ts";
 import {
   HubProvider,
   useActiveRun,
+  useChatApprovals,
+  useChatBrowserHelps,
+  useChatDesktopHelps,
+  useChatQuarantines,
+  useChatScreenSessions,
+  useChatSecretRequests,
   useConnection,
   useConnectionState,
   useConversationApprovals,
@@ -20,6 +26,7 @@ import {
   useHubClient,
   useMessages,
   usePendingApprovals,
+  useRoutedTasks,
   useRun,
   useTask,
   useTaskByConversation,
@@ -444,6 +451,164 @@ describe("hooks", () => {
       expect(text(view, "t-titles")).toBe(`${fixtures.task.id}:settled`);
       expect(text(view, "t-state")).toBe("none");
       expect(text(view, "t-working")).toBe("0");
+    });
+  });
+
+  test("useChat* hooks surface routed task interactive cards live and clear on resolution", async () => {
+    const hub = await startHub();
+    const client = makeClient(hub);
+    const mainConv = {
+      ...fixtures.conversation,
+      kind: "main" as const,
+      title: "Boss",
+    };
+    const taskConv = {
+      ...fixtures.conversation,
+      id: fixtures.taskWorking.conversationId,
+      kind: "topic" as const,
+      title: fixtures.taskWorking.title,
+    };
+    const routedTask = {
+      ...fixtures.taskWorking,
+      sourceConversationId: mainConv.id,
+    };
+
+    function ChatCardsProbe() {
+      const routed = useRoutedTasks(mainConv.id);
+      const approvals = useChatApprovals(mainConv.id);
+      const secrets = useChatSecretRequests(mainConv.id);
+      const browserHelps = useChatBrowserHelps(mainConv.id);
+      const desktopHelps = useChatDesktopHelps(mainConv.id);
+      const quarantines = useChatQuarantines(mainConv.id);
+      const screenSessions = useChatScreenSessions(mainConv.id);
+      return (
+        <div>
+          <span data-testid="c-routed">
+            {routed.map((t) => t.id).join(",")}
+          </span>
+          <span data-testid="c-approvals">
+            {approvals.map((a) => `${a.id}:${a.status}`).join(",")}
+          </span>
+          <span data-testid="c-secrets">
+            {secrets.map((r) => r.id).join(",")}
+          </span>
+          <span data-testid="c-browser">
+            {browserHelps.map((h) => h.id).join(",")}
+          </span>
+          <span data-testid="c-desktop">
+            {desktopHelps.map((h) => h.id).join(",")}
+          </span>
+          <span data-testid="c-quarantines">
+            {quarantines.map((q) => q.id).join(",")}
+          </span>
+          <span data-testid="c-screen">
+            {screenSessions.map((g) => g.conversationId).join(",")}
+          </span>
+        </div>
+      );
+    }
+
+    const view = rtl.render(
+      <HubProvider client={client}>
+        <ChatCardsProbe />
+      </HubProvider>,
+    );
+    await waitFor(() => client.state === "live");
+
+    const taskRun = {
+      ...fixtures.run,
+      id: "run_taskhk001" as typeof fixtures.run.id,
+      conversationId: taskConv.id,
+      trigger: "task" as const,
+      status: "running" as const,
+    };
+    const taskApproval = {
+      ...fixtures.approval,
+      conversationId: taskConv.id,
+      runId: taskRun.id,
+      status: "pending" as const,
+    };
+    const taskSecret = {
+      ...fixtures.secretRequest,
+      conversationId: taskConv.id,
+      runId: taskRun.id,
+      status: "pending" as const,
+    };
+    const future = Date.now() + 600_000;
+    const taskBrowser = {
+      ...fixtures.browserHelp,
+      conversationId: taskConv.id,
+      runId: taskRun.id,
+      status: "waiting" as const,
+      expiresAt: future,
+    };
+    const taskDesktop = {
+      ...fixtures.desktopHelp,
+      conversationId: taskConv.id,
+      runId: taskRun.id,
+      status: "waiting" as const,
+      expiresAt: future,
+    };
+    const taskQuarantine = {
+      ...fixtures.quarantine,
+      runId: taskRun.id,
+      status: "pending" as const,
+      expiresAt: future,
+    };
+
+    hub.emit({
+      type: "conversation.created",
+      data: { conversation: mainConv },
+    });
+    hub.emit({
+      type: "conversation.created",
+      data: { conversation: taskConv },
+    });
+    hub.emit({ type: "task.updated", data: { task: routedTask } });
+    hub.emit({ type: "run.started", data: { run: taskRun } });
+    hub.emit({
+      type: "approval.requested",
+      data: { approval: taskApproval },
+    });
+    hub.emit({ type: "secret.requested", data: { request: taskSecret } });
+    hub.emit({ type: "browser.help", data: { help: taskBrowser } });
+    hub.emit({ type: "desktop.help", data: { help: taskDesktop } });
+    hub.emit({
+      type: "secret.quarantined",
+      data: { quarantine: taskQuarantine },
+    });
+    hub.emit({
+      type: "screen_session.changed",
+      data: {
+        deviceId: ids.pc,
+        botId: ids.boss,
+        conversationId: taskConv.id,
+        expiresAt: Date.now() + 60_000,
+      },
+    });
+
+    await rtl.waitFor(() => {
+      expect(text(view, "c-routed")).toBe(routedTask.id);
+      expect(text(view, "c-approvals")).toBe(`${taskApproval.id}:pending`);
+      expect(text(view, "c-secrets")).toBe(taskSecret.id);
+      expect(text(view, "c-browser")).toBe(taskBrowser.id);
+      expect(text(view, "c-desktop")).toBe(taskDesktop.id);
+      expect(text(view, "c-quarantines")).toBe(taskQuarantine.id);
+      expect(text(view, "c-screen")).toBe(taskConv.id);
+    });
+
+    hub.emit({
+      type: "approval.resolved",
+      data: {
+        approval: {
+          ...taskApproval,
+          status: "approved",
+          decidedAt: Date.now(),
+        },
+      },
+    });
+    await rtl.waitFor(() => {
+      expect(text(view, "c-approvals")).toBe("");
     });
   });
 });

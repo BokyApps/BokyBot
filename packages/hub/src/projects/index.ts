@@ -25,6 +25,12 @@ export {
   type UpdateTaskInput,
 } from "./service.ts";
 export {
+  ensureTaskTargetConversation,
+  resolveTaskTargetConversation,
+  type TaskTargetEnsurer,
+  type TaskTargetLookup,
+} from "./target-chat.ts";
+export {
   createProjectTools,
   createTaskTools,
   type ProjectToolsOptions,
