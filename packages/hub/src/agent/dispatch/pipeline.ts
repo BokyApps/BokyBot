@@ -93,7 +93,7 @@ export type AuditBase = Omit<NewAuditEntry, "ts" | "kind">;
  */
 const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   memory_update: ["text"],
-  wiki_write: ["title", "summary", "content"],
+  wiki_write: ["title", "summary", "content", "section"],
   wiki_ingest: ["title", "content", "url"],
   task_spawn: ["title", "prompt"],
   task_handoff: ["note"],

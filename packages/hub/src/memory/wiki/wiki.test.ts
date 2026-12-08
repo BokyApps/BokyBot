@@ -53,7 +53,14 @@ describe("OB-21: the knowledge wiki", () => {
     const page = await w.read.run({ page: "home-network" }, ctx());
     expect(page.output).toContain("homelab is the server. See [[router]].");
     expect(page.output).toContain("updated 2026-11-04");
-    expect((await w.read.run({ page: "index" }, ctx())).output).toContain(
+    const compactIndex = (await w.read.run({ page: "index" }, ctx())).output;
+    expect(compactIndex).toContain("- [[home-network]] Home network");
+    expect(compactIndex).not.toContain(
+      "homelab, the router and who has which address",
+    );
+    expect(
+      (await w.read.run({ page: "index", mode: "full" }, ctx())).output,
+    ).toContain(
       "- [[home-network]] Home network — homelab, the router and who has which address",
     );
     await w.write.run(

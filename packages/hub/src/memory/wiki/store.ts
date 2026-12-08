@@ -41,6 +41,12 @@ import {
   WikiFolder,
 } from "@bokybot/protocol";
 import { stripInvisible } from "../../tools/types.ts";
+import {
+  createWikiIndex,
+  type WikiBacklink,
+  type WikiSearchOptions,
+} from "./index-db.ts";
+import { patchMarkdownSection, type SectionAction } from "./sections.ts";
 
 export const WIKI_LIMITS = {
   /** Characters in one page's body. */
@@ -235,8 +241,43 @@ export interface WikiPage extends WikiPageMeta {
 }
 
 export interface WikiHit extends WikiPageMeta {
+  matchedSections: string[];
   snippet: string;
 }
+
+export type { SectionAction, WikiBacklink, WikiSearchOptions };
+
+export interface WikiPatchSectionInput {
+  slug: string;
+  section: string;
+  action?: SectionAction | undefined;
+  content?: string | undefined;
+  summary?: string | undefined;
+  folder?: string | undefined;
+  sources?: readonly string[] | undefined;
+}
+
+export interface WikiPatchSectionResult {
+  slug: string;
+  section: string;
+  action: SectionAction;
+  createdSection: boolean;
+  page: WikiPage;
+}
+
+export interface WikiCompactIndexOptions {
+  scope?: "all" | "user" | "platform" | undefined;
+  folder?: string | undefined;
+  includeSummaries?: boolean | undefined;
+}
+
+export const COMPACT_SCHEMA = `# Wiki quick reference
+
+- Slugs: \`a-z0-9-\` (max 80), one page per subject. \`index\`, \`log\`, \`schema\`, \`bokybot-*\` are reserved.
+- Folders: \`People\`, \`Projects\`, \`Places\`, \`Systems\`, \`How-to\`, \`Reference\`, \`Journal\` (Title Case, max 4 deep; \`BokyBot\` reserved).
+- Sections by kind: person (Summary, Relationship, Notes); place (Summary, Where, Notes); device (Summary, Access, Notes); system (Summary, Reach it, Services, Go there for); project (Summary, State, Decisions); topic (Summary, Facts, Open questions); how-to (When, Steps, Verify); decision (Decision, Why, Date); incident (What happened, Cause, Fix, Date).
+- Updates: prefer \`wiki_write\` section patches (\`section\`, \`sectionAction\`: replace|append|delete) over full rewrites. Use \`[[slug]]\` links, \`YYYY-MM-DD\` dates, \`sources: ["raw/<id>"]\`, and NEVER write passwords/keys/secrets (use Secret Vault).
+`;
 
 export type WikiDoc =
   | { kind: "page"; page: WikiPage }
@@ -807,7 +848,25 @@ export interface WikiStore {
     source: { title: string; content: string; url?: string },
     by: string,
   ): Promise<{ id: string }>;
-  search(userId: string, query: string): Promise<WikiHit[]>;
+  patchSection(
+    userId: string,
+    input: WikiPatchSectionInput,
+    by: string,
+  ): Promise<WikiPatchSectionResult>;
+  search(
+    userId: string,
+    query: string,
+    opts?: WikiSearchOptions,
+  ): Promise<WikiHit[]>;
+  backlinks(
+    userId: string,
+    slug: string,
+    opts?: { includeUser?: boolean },
+  ): Promise<WikiBacklink[]>;
+  renderCompactIndex(
+    userId: string,
+    opts?: WikiCompactIndexOptions,
+  ): Promise<string>;
   list(userId: string): Promise<WikiPageMeta[]>;
 }
 
@@ -893,6 +952,32 @@ export function createWikiStore(options: {
     }
     return out;
   }
+
+  async function fingerprint(dir: string): Promise<string> {
+    const out: string[] = [];
+    for (const slug of await slugs(dir)) {
+      try {
+        const st = await lstat(join(dir, "pages", `${slug}.md`));
+        if (!st.isFile()) continue;
+        out.push(`${slug}:${st.size}:${st.mtimeMs}:${st.ino}`);
+      } catch {
+        // Ignore vanished or unreadable entries.
+      }
+    }
+    return out.join("\n");
+  }
+
+  const idx = createWikiIndex({
+    platformPages: [...platform.values()],
+    platformPrefix: PLATFORM_PREFIX,
+    maxHits: WIKI_LIMITS.hits,
+    getFingerprint: async (userId) => fingerprint(await home(userId)),
+    loadUserPages: async (userId) => {
+      const dir = await home(userId);
+      const [fp, loaded] = await Promise.all([fingerprint(dir), pages(dir)]);
+      return { fingerprint: fp, pages: loaded };
+    },
+  });
 
   /**
    * OB-54: the index is grouped like the vault the UI shows: top-level pages first, then a
@@ -1040,6 +1125,7 @@ export function createWikiStore(options: {
           }) + (text.endsWith("\n") ? text : `${text}\n`),
         );
         await reindex(dir);
+        idx.invalidate(userId);
         await log(
           dir,
           created ? "create" : moved ? "move" : "update",
@@ -1075,6 +1161,7 @@ export function createWikiStore(options: {
           );
         await unlink(file);
         await reindex(dir);
+        idx.invalidate(userId);
         await log(dir, "delete", `${page.title} (${slug})`, by);
         return { slug };
       });
@@ -1124,9 +1211,11 @@ export function createWikiStore(options: {
               move.text,
             ).catch(() => {});
           await reindex(dir).catch(() => {});
+          idx.invalidate(userId);
           throw e;
         }
         await reindex(dir);
+        idx.invalidate(userId);
         await log(
           dir,
           "move",
@@ -1171,52 +1260,179 @@ export function createWikiStore(options: {
       });
     },
 
-    async search(userId, query) {
-      const dir = await home(userId);
-      const terms = [
-        ...new Set(
-          wikiLine(query, 300)
-            .toLowerCase()
-            .split(/[^\p{L}\p{N}]+/u)
-            .filter((t) => t.length >= 2),
-        ),
-      ].slice(0, 12);
-      if (!terms.length) return [];
-      const scored: { hit: WikiHit; score: number }[] = [];
-      for (const p of [...(await pages(dir)), ...platform.values()]) {
-        const title = p.title.toLowerCase();
-        const summary = p.summary.toLowerCase();
-        const text = p.body.toLowerCase();
-        let score = 0;
-        let first = -1;
-        for (const t of terms) {
-          if (title.includes(t) || p.slug.includes(t)) score += 5;
-          if (summary.includes(t)) score += 3;
-          let at = text.indexOf(t);
-          if (at >= 0 && (first < 0 || at < first)) first = at;
-          for (let n = 0; at >= 0 && n < 10; n++) {
-            score += 1;
-            at = text.indexOf(t, at + t.length);
-          }
+    patchSection(userId, input, by) {
+      return serial(userId, async () => {
+        const dir = await home(userId);
+        const nameProblem = pageNameProblem(input.slug);
+        if (nameProblem) throw nameProblem;
+        const sectionName = wikiLine(input.section, WIKI_LIMITS.title)
+          .replace(/^#+\s*/, "")
+          .trim();
+        if (!sectionName)
+          throw new WikiError("bad_name", "wiki: section heading is required");
+        if (input.folder !== undefined) {
+          const problem = wikiFolderProblem(input.folder);
+          if (problem) throw problem;
         }
-        if (score === 0) continue;
-        const from = Math.max(0, first - 60);
-        const { body: _, ...meta } = p;
-        scored.push({
-          score,
-          hit: {
-            ...meta,
-            snippet:
-              first < 0 ? "" : wikiLine(p.body.slice(from, from + 200), 200),
-          },
+        const file = join(dir, "pages", `${input.slug}.md`);
+        const beforeText = await readPlain(file);
+        if (beforeText === null)
+          throw new WikiError("not_found", "wiki: no such page");
+        const before = toPage(input.slug, beforeText);
+        const action: SectionAction = input.action ?? "replace";
+        if (action !== "delete" && input.content === undefined) {
+          throw new WikiError(
+            "bad_name",
+            "wiki: content is required when replacing or appending a section",
+          );
+        }
+        const patched = patchMarkdownSection(before.body, {
+          section: sectionName,
+          action,
+          ...(input.content !== undefined
+            ? { content: wikiBody(input.content) }
+            : {}),
         });
+        if (action === "delete" && !patched.found) {
+          throw new WikiError("not_found", "wiki: no such section");
+        }
+        const nextBody = wikiBody(patched.body);
+        if (nextBody.length > WIKI_LIMITS.page) {
+          throw new WikiError("too_large", "wiki: the page is too long");
+        }
+        const title = before.title;
+        const summary =
+          input.summary !== undefined
+            ? wikiLine(input.summary, WIKI_LIMITS.summary)
+            : before.summary;
+        const folder =
+          input.folder !== undefined ? input.folder : (before.folder ?? "");
+        const sources =
+          input.sources !== undefined
+            ? [
+                ...new Set(
+                  [...before.sources, ...input.sources].filter(isWikiSource),
+                ),
+              ].slice(0, WIKI_LIMITS.sources)
+            : before.sources;
+
+        await atomicWrite(
+          file,
+          frontmatter({
+            title,
+            summary,
+            ...(folder ? { folder } : {}),
+            updated: day(),
+            sources: [...sources],
+          }) +
+            (nextBody === "" || nextBody.endsWith("\n")
+              ? nextBody
+              : `${nextBody}\n`),
+        );
+        await reindex(dir);
+        idx.invalidate(userId);
+        await log(
+          dir,
+          "patch",
+          `${title} (${input.slug}) [${action} ## ${patched.heading}]`,
+          by,
+        );
+        const saved = await readPlain(file);
+        return {
+          slug: input.slug,
+          section: patched.heading,
+          action,
+          createdSection: patched.createdSection,
+          page: toPage(input.slug, saved ?? ""),
+        };
+      });
+    },
+
+    async search(userId, query, opts) {
+      await home(userId);
+      return idx.search(userId, query, opts);
+    },
+
+    async backlinks(userId, slug, opts) {
+      await home(userId);
+      return idx.backlinks(userId, slug, opts);
+    },
+
+    async renderCompactIndex(userId, opts) {
+      const dir = await home(userId);
+      const scope = opts?.scope ?? "all";
+      const folderFilter = (opts?.folder ?? "").trim().replace(/\/+$/, "");
+      const folderFilterLower = folderFilter.toLowerCase();
+      const includeSummaries = opts?.includeSummaries === true;
+      const matchesFolder = (f: string) => {
+        if (!folderFilterLower) return true;
+        const fl = f.toLowerCase();
+        return (
+          fl === folderFilterLower || fl.startsWith(`${folderFilterLower}/`)
+        );
+      };
+      const row = (p: WikiPageMeta) =>
+        `- [[${p.slug}]] ${p.title}${includeSummaries && p.summary ? ` — ${p.summary}` : ""}`;
+      const byTitle = (a: WikiPageMeta, b: WikiPageMeta) =>
+        a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug);
+
+      const lines: string[] = [];
+      if (scope !== "platform") {
+        const groups = new Map<string, WikiPageMeta[]>();
+        for (const page of await pages(dir)) {
+          const folder = page.folder ?? "";
+          if (!matchesFolder(folder)) continue;
+          const group = groups.get(folder) ?? [];
+          group.push(page);
+          groups.set(folder, group);
+        }
+        const root = (groups.get("") ?? []).sort(byTitle);
+        if (root.length) lines.push(...root.map(row));
+        else if (groups.size === 0 && scope === "user") {
+          lines.push("(No matching user pages.)");
+        }
+        for (const folder of [...groups.keys()]
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b))) {
+          const group = (groups.get(folder) ?? []).sort(byTitle);
+          lines.push("", `## ${folder}`, "", ...group.map(row));
+        }
       }
-      return scored
-        .sort(
-          (a, b) => b.score - a.score || a.hit.slug.localeCompare(b.hit.slug),
-        )
-        .slice(0, WIKI_LIMITS.hits)
-        .map((s) => s.hit);
+
+      if (
+        scope !== "user" &&
+        (!folderFilterLower || matchesFolder(WIKI_PLATFORM_FOLDER))
+      ) {
+        const own = [...platform.values()].sort(byTitle);
+        if (own.length) {
+          lines.push(
+            "",
+            `## ${WIKI_PLATFORM_FOLDER} (read-only)`,
+            "",
+            ...own.map(row),
+          );
+        }
+      }
+
+      if (lines.length === 0) lines.push("(No pages match.)");
+      while (lines[0] === "") lines.shift();
+
+      const filterParts: string[] = [];
+      if (scope !== "all") filterParts.push(`scope: ${scope}`);
+      if (folderFilter) filterParts.push(`folder: ${folderFilter}`);
+      const heading = filterParts.length
+        ? `# Index (${filterParts.join(", ")})`
+        : "# Index";
+
+      const out = [heading, "", ...lines];
+      if (!includeSummaries) {
+        out.push(
+          "",
+          'Use wiki_search for keywords, or wiki_read({ page: "index", mode: "full" }) for summaries.',
+        );
+      }
+      out.push("");
+      return out.join("\n");
     },
 
     async list(userId) {

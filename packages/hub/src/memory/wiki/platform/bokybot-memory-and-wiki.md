@@ -1,7 +1,7 @@
 ---
 title: "Memory and the wiki"
 summary: "What your bots remember, the knowledge wiki, and the guide they follow"
-updated: "2026-11-13"
+updated: "2026-12-08"
 sources: []
 ---
 # Memory and the wiki
@@ -90,12 +90,9 @@ wiki/<your-user-id>/
 
 ### The bot tools
 
-- `wiki_search` — find pages by words; returns names, titles, folders, summaries and a snippet.
-- `wiki_read` — read a page (it names its folder), or `index`, `schema` (the guide), `log`, or
-  `raw/<id>`.
-- `wiki_write` — create or replace a page, optionally filing it in a folder. It replaces the
-  whole page and updates the index and log; read first and keep what is still true. Leaving
-  `folder` out keeps an existing page where it is; `""` moves it to the top level.
+- `wiki_search` — full-text BM25 + Porter-stemmed search across user pages and `bokybot-*` docs (supports optional `scope`, `folder`, and `limit`, default 5); returns matching `##` section names and a tight snippet so bots can read only the sections they need.
+- `wiki_read` — progressive-disclosure reader for one page (`page`), up to 8 pages in one batch (`pages`), or `index`, `schema`, `log`, or `raw/<id>`. Supports `sections` (selective `##` sections), `fields` (`meta`, `outline`, `links`, `backlinks`, `body`), and `mode` (`auto`, `compact`, `outline`, `full`): short pages return whole, large multi-section pages (>3,500 chars) auto-outline by default, `index` defaults to a compact folder-grouped list (with optional `scope`/`folder`), `schema` supports `mode: "compact"`, and `log` tails the last 25 entries by default.
+- `wiki_write` — create or replace a page (`title`, `summary`, `content`), or patch a single `##` section in place (`page`, `section`, `sectionAction`: `replace`, `append`, or `delete`) so unchanged sections do not have to be rewritten. Leaving `folder` out keeps an existing page where it is; `""` moves it to the top level. The index and log update themselves.
 - `wiki_ingest` — keep a source as it was, once, then fold it into the pages it touches.
 
 The guide suggests top-level folders `People`, `Projects`, `Places`, `Systems`, `How-to`,
