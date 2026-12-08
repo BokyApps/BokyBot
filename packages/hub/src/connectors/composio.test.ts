@@ -31,7 +31,8 @@ import { type Bot, ErrorCode, RpcError } from "@bokybot/protocol";
 import type { PinnedFetch } from "../net/egress.ts";
 import type { HubToolContext } from "../tools/types.ts";
 
-const KEY = "ck_test_0123456789abcdef";
+const KEY = "ak_test_0123456789abcdef";
+const CONSUMER_KEY = "ck_test_0123456789abcdef";
 const publicLookup = async (): Promise<string[]> => ["93.184.216.34"];
 
 function setup(
@@ -118,6 +119,7 @@ describe("CN-09: a Composio key connects before anything is saved", () => {
     const h = setup();
     const status = await h.composio.connect(h.alice.user.id, KEY);
     expect(status.connected).toBe(true);
+    expect(status.mode).toBe("developer");
     expect(status.status).toBe("connected");
     expect(status.links).toEqual([]);
     const vaultItems = h.items.list(h.alice.user.id);
@@ -130,7 +132,7 @@ describe("CN-09: a Composio key connects before anything is saved", () => {
   test("a wrong key is refused and stores nothing", async () => {
     const h = setup();
     await expect(
-      h.composio.connect(h.alice.user.id, "ck_wrong_key_1234567890"),
+      h.composio.connect(h.alice.user.id, "ak_wrong_key_1234567890"),
     ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
     expect(h.items.list(h.alice.user.id)).toEqual([]);
     expect(h.composio.has(h.alice.user.id)).toBe(false);
@@ -172,13 +174,13 @@ describe("CN-09: a Composio key connects before anything is saved", () => {
     expect(h.items.list(h.alice.user.id)).toEqual([]);
   });
 
-  test("connect explains User and Organization keys after Composio returns 401 and logs safely", async () => {
+  test("connect explains User, Organization, Developer, and Consumer keys after Composio returns 401 and logs safely", async () => {
     for (const [badKey, expectedFragment] of [
       ["uak_user_key_0123456789", "User API key (uak_…)"],
       ["oak_org_key_0123456789", "Organization API key"],
       ["org_org_key_0123456789", "Organization API key"],
-      ["ak_bad_project_0123456789", "HTTP 401"],
-      ["ck_wrong_key_1234567890", "HTTP 401"],
+      ["ak_bad_project_0123456789", "platform.composio.dev"],
+      ["ck_wrong_key_1234567890", "dashboard.composio.dev"],
     ] as const) {
       const h = setup();
       let caught: unknown;
@@ -660,6 +662,205 @@ describe("CN-09: storage and defaults", () => {
     await h.composio.connect(h.alice.user.id, KEY);
     expect(h.composio.toolNames(h.alice.user.id)).toEqual([]);
     expect(h.composio.toolsFor(h.alice.user.id, h.alice.bot)).toEqual([]);
+  });
+});
+
+describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
+  test("connects via connect.composio.dev/mcp with x-consumer-api-key, binds vault to connect.composio.dev, and lists tools as write by default", async () => {
+    const h = setup();
+    const status = await h.composio.connect(
+      h.alice.user.id,
+      `  ${CONSUMER_KEY}\n`,
+    );
+    expect(status.connected).toBe(true);
+    expect(status.mode).toBe("consumer");
+    expect(status.status).toBe("connected");
+    expect(status.links).toHaveLength(1);
+    expect(status.links[0]?.toolkit).toBe("composio_mcp");
+    expect(status.links[0]?.name).toBe("Composio Connect");
+    expect(status.links[0]?.status).toBe("connected");
+    expect(status.links[0]?.tools?.map((t) => t.slug)).toEqual([
+      "COMPOSIO_SEARCH_TOOLS",
+      "COMPOSIO_MULTI_EXECUTE_TOOL",
+      "COMPOSIO_MANAGE_CONNECTIONS",
+    ]);
+    // Every Consumer MCP tool defaults to write (asks first), ignoring MCP readOnlyHint.
+    for (const tool of status.links[0]?.tools ?? []) {
+      expect(tool.risk).toBe("write");
+    }
+    expect(JSON.stringify(status)).not.toContain(CONSUMER_KEY);
+
+    // Every request hit connect.composio.dev/mcp with x-consumer-api-key only.
+    expect(h.fake.requests.length).toBeGreaterThanOrEqual(3);
+    for (const req of h.fake.requests) {
+      expect(req.url).toBe("https://connect.composio.dev/mcp");
+      expect(req.headers["x-consumer-api-key"]).toBe(CONSUMER_KEY);
+      expect(req.headers["x-api-key"]).toBeUndefined();
+      expect(req.headers.authorization).toBeUndefined();
+    }
+
+    // Vault item is bound strictly to connect.composio.dev.
+    const vaultItems = h.items.list(h.alice.user.id);
+    expect(vaultItems).toHaveLength(1);
+    expect(vaultItems[0]?.service).toBe("composio");
+    expect(vaultItems[0]?.hosts).toEqual(["connect.composio.dev"]);
+    expect(h.logs.join("\n")).not.toContain(CONSUMER_KEY);
+  });
+
+  test("Consumer tools execute over MCP (JSON and SSE), clean/taint output, and respect risk overrides", async () => {
+    const h = setup({
+      consumerSse: true,
+      consumerTools: [
+        {
+          name: "COMPOSIO_SEARCH_TOOLS",
+          title: "Search tools",
+          description: "Find tools across apps.",
+          annotations: { readOnlyHint: true },
+          inputSchema: { type: "object" },
+        },
+        {
+          name: "custom-lower-tool",
+          title: "Custom tool",
+          description: "Tests raw mcpName preservation.",
+          inputSchema: {
+            type: "object",
+            properties: { query: { type: "string" } },
+          },
+        },
+      ],
+    });
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    expect(h.composio.toolNames(h.alice.user.id)).toEqual([
+      "composio_composio_search_tools",
+      "composio_custom_lower_tool",
+    ]);
+
+    // Default risk is write; owner can mark one read.
+    const updated = await h.composio.setRisk(
+      h.alice.user.id,
+      "COMPOSIO_SEARCH_TOOLS",
+      "read",
+    );
+    expect(updated.risk).toBe("read");
+
+    const bot = botWithTools(h.alice.bot, [
+      "composio_composio_search_tools",
+      "composio_custom_lower_tool",
+    ]);
+    const offered = h.composio.toolsFor(h.alice.user.id, bot);
+    expect(offered).toHaveLength(2);
+    const searchTool = offered.find(
+      (t) => t.def.spec.name === "composio_composio_search_tools",
+    );
+    const customTool = offered.find(
+      (t) => t.def.spec.name === "composio_custom_lower_tool",
+    );
+    expect(searchTool?.def.spec.risk).toBe("read");
+    expect(searchTool?.source).toBe("web");
+    expect(searchTool?.def.spec.params).toEqual({
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    });
+    expect(customTool?.def.spec.risk).toBe("write");
+
+    const res = await customTool?.run({ query: "gmail" }, h.context(bot));
+    expect(res?.status).toBe("ok");
+    // Raw mcpName was sent in tools/call, and bidi controls were stripped.
+    expect(res?.output).toContain("custom-lower-tool");
+    expect(res?.output).not.toContain("\u202e");
+    expect(h.logs.join("\n")).not.toContain(CONSUMER_KEY);
+  });
+
+  test("Consumer refresh updates tools, and disconnect never calls backend.composio.dev", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    h.fake.setConsumerTools([
+      {
+        name: "COMPOSIO_SEARCH_TOOLS",
+        title: "Search tools",
+        inputSchema: { type: "object" },
+      },
+      {
+        name: "COMPOSIO_GET_TOOL_SCHEMAS",
+        title: "Get tool schemas",
+        inputSchema: { type: "object" },
+      },
+    ]);
+    const refreshed = await h.composio.status(h.alice.user.id, {
+      refresh: true,
+    });
+    expect(refreshed.mode).toBe("consumer");
+    expect(refreshed.links[0]?.tools?.map((t) => t.slug)).toEqual([
+      "COMPOSIO_SEARCH_TOOLS",
+      "COMPOSIO_GET_TOOL_SCHEMAS",
+    ]);
+
+    const reqCountBeforeDisconnect = h.fake.requests.length;
+    expect(await h.composio.disconnect(h.alice.user.id)).toBe(true);
+    expect(h.fake.requests.length).toBe(reqCountBeforeDisconnect);
+    expect(h.items.list(h.alice.user.id)).toEqual([]);
+    expect(await h.composio.status(h.alice.user.id)).toEqual({
+      connected: false,
+      links: [],
+    });
+  });
+
+  test("Consumer toolkits/link explain dashboard management, unlink returns false, and 403/call errors report safely", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    await expect(
+      h.composio.toolkits(h.alice.user.id, "gmail"),
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidParams,
+      message: expect.stringContaining("dashboard.composio.dev"),
+    });
+    await expect(
+      h.composio.link(h.alice.user.id, "gmail"),
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidParams,
+      message: expect.stringContaining("dashboard.composio.dev"),
+    });
+    expect(await h.composio.unlink(h.alice.user.id, "composio_mcp")).toBe(
+      false,
+    );
+
+    const h403 = setup({ consumerStatus: 403 });
+    await expect(
+      h403.composio.connect(h403.alice.user.id, CONSUMER_KEY),
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidParams,
+      message: expect.stringContaining("HTTP 403"),
+    });
+    expect(h403.items.list(h403.alice.user.id)).toEqual([]);
+
+    const hErr = setup({ consumerCallError: true });
+    await hErr.composio.connect(hErr.alice.user.id, CONSUMER_KEY);
+    const bot = botWithTools(hErr.alice.bot, [
+      "composio_composio_search_tools",
+    ]);
+    const tool = hErr.composio.toolsFor(hErr.alice.user.id, bot)[0];
+    const failed = await tool?.run(
+      { queries: [{ use_case: `check ${CONSUMER_KEY}` }] },
+      hErr.context(bot),
+    );
+    expect(failed?.status).toBe("error");
+    expect(failed?.error?.code).toBe("composio_failed");
+    expect(failed?.output).not.toContain(CONSUMER_KEY);
+  });
+
+  test("switching from Developer key to Consumer key tears down old REST session and rebinds vault host", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, KEY);
+    expect(h.fake.sessions).toHaveLength(1);
+    const devSession = h.fake.sessions[0] as string;
+
+    const status = await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    expect(status.mode).toBe("consumer");
+    expect(h.fake.deletedSessions).toContain(devSession);
+    const vaultItems = h.items.list(h.alice.user.id);
+    expect(vaultItems).toHaveLength(1);
+    expect(vaultItems[0]?.hosts).toEqual(["connect.composio.dev"]);
   });
 });
 

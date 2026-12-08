@@ -50,6 +50,7 @@ export {
   parseIcs,
 } from "./calendar.ts";
 export {
+  COMPOSIO_CONSUMER_TOOLKIT,
   COMPOSIO_READ_SLUGS,
   type Composio,
   type ComposioOptions,
@@ -60,6 +61,9 @@ export {
   MAX_COMPOSIO_TOOLS_PER_BOT,
 } from "./composio.ts";
 export {
+  COMPOSIO_CONSUMER_AUTH_HEADER,
+  COMPOSIO_CONSUMER_HOST,
+  COMPOSIO_CONSUMER_MCP_URL,
   COMPOSIO_HOST,
   type ComposioAccount,
   type ComposioApi,
@@ -71,6 +75,7 @@ export {
   type ComposioTool,
   type ComposioToolkit,
   createComposioApi,
+  isComposioConsumerKey,
 } from "./composio-api.ts";
 export {
   type AdvancedHint,

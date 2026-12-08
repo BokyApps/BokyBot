@@ -2727,6 +2727,53 @@ describe("contract details", () => {
     expect(params.safeParse({ apiKey: "            " }).success).toBe(false);
   });
 
+  test("composio.status accepts optional developer and consumer modes", () => {
+    const result = ClientToHub["composio.status"].result;
+    expect(
+      result.safeParse({
+        status: {
+          connected: true,
+          mode: "consumer",
+          status: "connected",
+          links: [
+            {
+              toolkit: "composio_mcp",
+              name: "Composio Connect",
+              status: "connected",
+              tools: [
+                {
+                  slug: "COMPOSIO_SEARCH_TOOLS",
+                  name: "Search tools",
+                  risk: "write",
+                },
+              ],
+            },
+          ],
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      result.safeParse({
+        status: {
+          connected: true,
+          mode: "developer",
+          status: "connected",
+          links: [],
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      result.safeParse({
+        status: {
+          connected: true,
+          mode: "unknown",
+          status: "connected",
+          links: [],
+        },
+      }).success,
+    ).toBe(false);
+  });
+
   test("composio.link and composio.unlink accept toolkit slugs with underscores", () => {
     expect(
       ClientToHub["composio.link"].params.safeParse({

@@ -284,4 +284,71 @@ describe("Sol's review of #504: an SSE answer on a stream that stays open", () =
     expect(Date.now() - started).toBeLessThan(1_500);
     expect(cancelled).toBe(true);
   });
+
+  test("custom authHeader sends the credential verbatim instead of Bearer and preserves HTTP status on auth errors", async () => {
+    const seenHeaders: Record<string, string>[] = [];
+    const client = createMcpClient({
+      lookup: publicLookup,
+      authHeader: "x-consumer-api-key",
+      fetch: async (_url, init) => {
+        seenHeaders.push({ ...init.headers });
+        const body = JSON.parse(String(init.body)) as {
+          id?: number;
+          method: string;
+        };
+        if (init.headers["x-consumer-api-key"] !== "ck_valid_12345678") {
+          return Response.json({ error: "forbidden" }, { status: 403 });
+        }
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "composio-connect", version: "1.0" },
+            },
+          });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: "COMPOSIO_SEARCH_TOOLS",
+                inputSchema: { type: "object" },
+              },
+            ],
+          },
+        });
+      },
+    });
+
+    const session = await client.connect(URL, "ck_valid_12345678");
+    expect(session.tools.map((t) => t.name)).toEqual(["COMPOSIO_SEARCH_TOOLS"]);
+    for (const headers of seenHeaders) {
+      expect(headers["x-consumer-api-key"]).toBe("ck_valid_12345678");
+      expect(headers.authorization).toBeUndefined();
+    }
+
+    let caught: unknown;
+    try {
+      await client.connect(URL, "ck_denied_12345678");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(McpClientError);
+    expect((caught as McpClientError).kind).toBe("auth");
+    expect((caught as McpClientError).status).toBe(403);
+  });
+
+  test("rejects malformed authHeader values", () => {
+    expect(() =>
+      createMcpClient({ authHeader: "x-bad: injected\r\n" }),
+    ).toThrow(/invalid authHeader/);
+  });
 });

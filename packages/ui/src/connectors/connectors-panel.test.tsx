@@ -377,13 +377,22 @@ test("CN-09: connecting sends the key once and shows the connected state", async
       rtl.within(tile).getByRole("button", { name: "Connect" }),
     );
   });
-  const openComposio = rtl.within(tile).getByRole("link", {
-    name: "Open Composio",
+  const openDashboard = rtl.within(tile).getByRole("link", {
+    name: "Open Dashboard",
   });
-  expect(openComposio.getAttribute("href")).toBe(
+  expect(openDashboard.getAttribute("href")).toBe(
     "https://dashboard.composio.dev/",
   );
+  const openPlatform = rtl.within(tile).getByRole("link", {
+    name: "Open Platform",
+  });
+  expect(openPlatform.getAttribute("href")).toBe(
+    "https://platform.composio.dev/",
+  );
   expect(tile.textContent).toContain("dashboard.composio.dev");
+  expect(tile.textContent).toContain("Sessions & API Key");
+  expect(tile.textContent).toContain("ck_…");
+  expect(tile.textContent).toContain("platform.composio.dev");
   expect(tile.textContent).toContain("Project API key");
   expect(tile.textContent).toContain("ak_…");
   expect(tile.textContent).toContain("uak_…");
@@ -400,6 +409,84 @@ test("CN-09: connecting sends the key once and shows the connected state", async
     expect(tile.textContent).toContain("Connected to Composio");
   });
   expect(sent).toBe("ck_test_0123456789abcdef");
+});
+
+test("CN-09: consumer mode shows Composio MCP tools, Refresh tools, dashboard link, and hides Developer app search", async () => {
+  let refreshed = false;
+  let toggledRisk: { tool: string; risk: "read" | "write" } | undefined;
+  const consumerStatus: ComposioStatusView = {
+    connected: true,
+    mode: "consumer",
+    status: "connected",
+    links: [
+      {
+        toolkit: "composio_mcp",
+        name: "Composio Connect",
+        status: "connected",
+        connectedAt: 1_791_000_000_000,
+        tools: [
+          {
+            slug: "COMPOSIO_SEARCH_TOOLS",
+            name: "Search Composio tools",
+            risk: "write",
+          },
+        ],
+      },
+    ],
+  };
+  const c = {
+    ...client(),
+    composioStatus: async (refresh?: boolean) => {
+      if (refresh) refreshed = true;
+      return { status: consumerStatus };
+    },
+    composioRisk: async (input: { tool: string; risk: "read" | "write" }) => {
+      toggledRisk = input;
+      return {
+        tool: {
+          slug: input.tool,
+          name: "Search Composio tools",
+          risk: input.risk,
+        },
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={consumerStatus}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  expect(tile.textContent).toContain("Connected to Composio (Consumer MCP)");
+  expect(tile.textContent).toContain("connect.composio.dev/mcp");
+  expect(tile.textContent).toContain("Composio MCP tools");
+  expect(tile.textContent).toContain("Composio Connect");
+  expect(rtl.within(tile).queryByLabelText("Link an app")).toBeNull();
+  expect(rtl.within(tile).queryByRole("button", { name: "Unlink" })).toBeNull();
+  const dashLink = rtl.within(tile).getByRole("link", {
+    name: "dashboard.composio.dev",
+  });
+  expect(dashLink.getAttribute("href")).toBe("https://dashboard.composio.dev/");
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Refresh tools" }),
+    );
+  });
+  expect(refreshed).toBe(true);
+
+  const checkbox = rtl.within(tile).getByRole("checkbox");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(checkbox);
+  });
+  expect(toggledRisk).toEqual({
+    tool: "COMPOSIO_SEARCH_TOOLS",
+    risk: "read",
+  });
 });
 
 test("CN-09: whitespace-only API key shows an error without calling composioConnect", async () => {

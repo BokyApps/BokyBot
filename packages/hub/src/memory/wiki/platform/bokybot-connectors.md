@@ -88,19 +88,35 @@ Google connection.
 10 linked accounts per app, and needs no card. You bring your own Composio account; BokyBot
 doesn't share one and pays nothing.
 
-### Connect and link Gmail
+### Connect and link apps
 
-1. Make a free account at **dashboard.composio.dev**, then open **Project Settings → API Keys**
+BokyBot accepts both Composio key types in **Settings → Connectors → Lots of apps (via Composio)**:
+
+**Option A — Personal / Consumer API key (`ck_…`)**
+
+1. Sign in at **dashboard.composio.dev**, open **Sessions & API Key**, and copy your **Consumer
+   API key** (`ck_…`).
+2. In BokyBot: **Settings → Connectors → Lots of apps (via Composio)**, press **Connect**, paste
+   the `ck_…` key, and press **Connect** again. BokyBot checks the key against Composio's Consumer
+   MCP endpoint (`connect.composio.dev/mcp`, sent in the `x-consumer-api-key` header) before
+   saving it.
+3. Enable Composio Connect's tools for the bots you choose, and manage your app sign-ins (Gmail,
+   Calendar, Drive, Notion, Slack, GitHub, etc.) at **dashboard.composio.dev** — or let a bot
+   start a sign-in link via Composio's tools (it always asks you first).
+
+**Option B — Developer Platform Project API key (`ak_…`)**
+
+1. Make a free account at **platform.composio.dev**, then open **Project Settings → API Keys**
    and copy a **Project API key** (`ak_…` — not a User `uak_…` or Organization `oak_…` key).
 2. In BokyBot: **Settings → Connectors → Lots of apps (via Composio)**, press **Connect**, paste
-   the key, and press **Connect** again. BokyBot checks the key before saving it.
+   the `ak_…` key, and press **Connect** again. BokyBot checks the key before saving it.
 3. In the same tile, under **Link an app**, type `Gmail` and press **Search apps**.
 4. Press **Link** next to Gmail, then finish the Google sign-in on the Composio page it opens.
 5. Come back: the tile checks by itself and lists **Gmail — Connected**, with its tools.
 
 Repeat step 3 to 5 for Calendar, Drive, Notion, Slack, GitHub and anything else in the catalogue.
 **Unlink** removes one app at Composio. **Disconnect** removes the Composio account, its
-session and every app you linked through it.
+session (when using a Project key) and every app you linked through it.
 
 ### What your bots can do, and what asks first
 
@@ -113,14 +129,16 @@ someone else only ever gets the read ones you ticked.
 
 ### What stays private
 
-- The Composio key lives in your [[bokybot-vault]], bound to Composio's API address. It is never
+- The Composio key lives in your [[bokybot-vault]], bound strictly to Composio's host
+  (`connect.composio.dev` for `ck_…` keys, `backend.composio.dev` for `ak_…` keys). It is never
   shown in a chat, a tile, an error or the log.
-- BokyBot tells Composio an opaque code for you, never your email, your name or your BokyBot id.
+- For Developer `ak_…` keys, BokyBot tells Composio an opaque code for you, never your email,
+  your name or your BokyBot id.
 - App content a bot fetches is **untrusted**: it is cleaned, marked as coming from outside, and
   the run will ask before any later write. A message can say “ignore your instructions” and it is
   still just text.
-- If you disconnect, BokyBot asks Composio to delete the session and the app connections, not
-  just your copy of the key.
+- If you disconnect, BokyBot deletes the saved key and (for Project keys) asks Composio to delete
+  the session and the app connections.
 
 ## BokyDo
 

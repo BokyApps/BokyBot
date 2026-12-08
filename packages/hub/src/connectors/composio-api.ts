@@ -17,7 +17,15 @@ import { egressPolicy, pinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
 
 export const COMPOSIO_HOST = "backend.composio.dev";
+export const COMPOSIO_CONSUMER_HOST = "connect.composio.dev";
+export const COMPOSIO_CONSUMER_MCP_URL = `https://${COMPOSIO_CONSUMER_HOST}/mcp`;
+export const COMPOSIO_CONSUMER_AUTH_HEADER = "x-consumer-api-key";
 const COMPOSIO_BASE = `https://${COMPOSIO_HOST}/api/v3.1`;
+
+/** Consumer / Personal MCP keys from `dashboard.composio.dev` start with `ck_`. */
+export function isComposioConsumerKey(key: string): boolean {
+  return key.startsWith("ck_");
+}
 /** One page of toolkits, and the most a session's tool list may return. */
 const MAX_TOOLKITS = 100;
 const MAX_TOOLS = 500;
