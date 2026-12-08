@@ -1904,6 +1904,19 @@ const samples: Record<
           slug: "GMAIL_FETCH_EMAILS",
           name: "Fetch emails",
           risk: "read",
+          recommended: true,
+        },
+      },
+    },
+    "composio.preset": {
+      params: { preset: "ask_all" },
+      result: {
+        status: {
+          connected: true,
+          mode: "consumer",
+          approvalPreset: "ask_all",
+          status: "connected",
+          links: [],
         },
       },
     },
@@ -2884,6 +2897,52 @@ describe("contract details", () => {
     expect(
       ClientToHub["composio.unlink"].params.safeParse({
         toolkit: "hacker_news",
+      }).success,
+    ).toBe(true);
+  });
+
+  test("composio.preset validates preset enum strictly and allows approvalPreset/recommended on views", () => {
+    const presetReq = ClientToHub["composio.preset"];
+    expect(presetReq.params.safeParse({ preset: "reads_auto" }).success).toBe(
+      true,
+    );
+    expect(presetReq.params.safeParse({ preset: "ask_all" }).success).toBe(
+      true,
+    );
+    expect(presetReq.params.safeParse({ preset: "allow_all" }).success).toBe(
+      false,
+    );
+    expect(
+      presetReq.params.safeParse({ preset: "reads_auto", extra: true }).success,
+    ).toBe(false);
+    expect(
+      presetReq.result.safeParse({
+        status: {
+          connected: true,
+          mode: "consumer",
+          approvalPreset: "reads_auto",
+          links: [
+            {
+              toolkit: "composio_mcp",
+              name: "Composio Connect",
+              status: "connected",
+              tools: [
+                {
+                  slug: "COMPOSIO_SEARCH_TOOLS",
+                  name: "Search Composio Tools",
+                  risk: "read",
+                  recommended: true,
+                },
+                {
+                  slug: "COMPOSIO_REMOTE_BASH_TOOL",
+                  name: "Run bash commands",
+                  risk: "write",
+                  recommended: false,
+                },
+              ],
+            },
+          ],
+        },
       }).success,
     ).toBe(true);
   });

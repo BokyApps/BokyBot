@@ -406,17 +406,19 @@ test("CN-09: connecting sends the key once and shows the connected state", async
     rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
   });
   await rtl.waitFor(() => {
-    expect(tile.textContent).toContain("Connected to Composio");
+    expect(tile.textContent).toContain("Connected · Developer API");
   });
   expect(sent).toBe("ck_test_0123456789abcdef");
 });
 
-test("CN-09: consumer mode shows Composio MCP tools, Refresh tools, dashboard link, and hides Developer app search", async () => {
+test("CN-09: consumer mode shows approval preset, active non-popular apps, popular apps grid, and collapsed Advanced tools", async () => {
   let refreshed = false;
   let toggledRisk: { tool: string; risk: "read" | "write" } | undefined;
+  let changedPreset: string | undefined;
   const consumerStatus: ComposioStatusView = {
     connected: true,
     mode: "consumer",
+    approvalPreset: "reads_auto",
     status: "connected",
     links: [
       {
@@ -427,10 +429,42 @@ test("CN-09: consumer mode shows Composio MCP tools, Refresh tools, dashboard li
         tools: [
           {
             slug: "COMPOSIO_SEARCH_TOOLS",
-            name: "Search Composio tools",
+            name: "Search Composio Tools",
+            risk: "read",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_GET_TOOL_SCHEMAS",
+            name: "Get Tool Schemas",
+            risk: "read",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_MULTI_EXECUTE_TOOL",
+            name: "Multi Execute Composio Tools",
             risk: "write",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_MANAGE_CONNECTIONS",
+            name: "Manage Connections",
+            risk: "write",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_REMOTE_BASH_TOOL",
+            name: "Run bash commands",
+            risk: "write",
+            recommended: false,
           },
         ],
+      },
+      {
+        toolkit: "googlephotos",
+        name: "Google Photos",
+        status: "connected",
+        connectedAt: 1_791_000_000_000,
+        tools: [],
       },
     ],
   };
@@ -440,13 +474,18 @@ test("CN-09: consumer mode shows Composio MCP tools, Refresh tools, dashboard li
       if (refresh) refreshed = true;
       return { status: consumerStatus };
     },
+    composioPreset: async (preset: "reads_auto" | "ask_all") => {
+      changedPreset = preset;
+      return { status: { ...consumerStatus, approvalPreset: preset } };
+    },
     composioRisk: async (input: { tool: string; risk: "read" | "write" }) => {
       toggledRisk = input;
       return {
         tool: {
           slug: input.tool,
-          name: "Search Composio tools",
+          name: "Search Composio Tools",
           risk: input.risk,
+          recommended: true,
         },
       };
     },
@@ -461,31 +500,193 @@ test("CN-09: consumer mode shows Composio MCP tools, Refresh tools, dashboard li
   const tile = q.getByRole("article", {
     name: "Lots of apps (via Composio)",
   });
-  expect(tile.textContent).toContain("Connected to Composio (Consumer MCP)");
-  expect(tile.textContent).toContain("connect.composio.dev/mcp");
-  expect(tile.textContent).toContain("Composio MCP tools");
-  expect(tile.textContent).toContain("Composio Connect");
-  expect(rtl.within(tile).queryByLabelText("Link an app")).toBeNull();
-  expect(rtl.within(tile).queryByRole("button", { name: "Unlink" })).toBeNull();
-  const dashLink = rtl.within(tile).getByRole("link", {
-    name: "dashboard.composio.dev",
-  });
-  expect(dashLink.getAttribute("href")).toBe("https://dashboard.composio.dev/");
+  expect(tile.textContent).toContain("Connected · Consumer MCP");
+  expect(tile.textContent).toContain("Google Photos");
+  expect(tile.textContent).toContain("Active");
+  expect(tile.textContent).toContain("Gmail");
+  expect(
+    rtl.within(tile).getByRole("button", { name: "Connect Gmail" }),
+  ).toBeTruthy();
+  expect(
+    rtl.within(tile).getByRole("button", { name: "Unlink Google Photos" }),
+  ).toBeTruthy();
+
+  // Advanced tools disclosure is collapsed by default.
+  const details = tile.querySelector("details") as HTMLDetailsElement;
+  expect(details).toBeTruthy();
+  expect(details.open).toBe(false);
+  expect(details.textContent).toContain(
+    "Advanced tools & permissions · 4 of 5 core tools enabled by default",
+  );
 
   await rtl.act(async () => {
     rtl.fireEvent.click(
-      rtl.within(tile).getByRole("button", { name: "Refresh tools" }),
+      rtl.within(tile).getByRole("button", { name: "Refresh" }),
     );
   });
   expect(refreshed).toBe(true);
 
-  const checkbox = rtl.within(tile).getByRole("checkbox");
   await rtl.act(async () => {
-    rtl.fireEvent.click(checkbox);
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", { name: "Ask before everything" }),
+    );
+  });
+  expect(changedPreset).toBe("ask_all");
+  expect(tile.textContent).toContain(
+    "Every Composio action asks for your approval first.",
+  );
+
+  // Switch back to reads_auto and toggle a tool checkbox inside Advanced.
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", {
+        name: "Reads automatic, writes ask first",
+      }),
+    );
+  });
+  const checkboxes = rtl.within(tile).getAllByRole("checkbox");
+  expect(checkboxes.length).toBeGreaterThanOrEqual(1);
+  await rtl.act(async () => {
+    rtl.fireEvent.click(checkboxes[0] as HTMLElement);
   });
   expect(toggledRisk).toEqual({
     tool: "COMPOSIO_SEARCH_TOOLS",
-    risk: "read",
+    risk: "write",
+  });
+});
+
+test("CN-09: Enable all and personal bot toggles enable only the 4 core tools in Consumer mode and disable cleans all composio_* tools", async () => {
+  const updated: { botId: string; tools: string[] }[] = [];
+  let personalA: Bot = {
+    ...f.boss,
+    id: "bot_persA001" as Bot["id"],
+    userId: "usr_owner001" as Bot["userId"],
+    name: "Alpha",
+    tools: ["web_search"],
+    skills: [],
+    visibility: "personal",
+  };
+  let personalB: Bot = {
+    ...f.boss,
+    id: "bot_persB001" as Bot["id"],
+    userId: "usr_owner001" as Bot["userId"],
+    name: "Beta",
+    tools: ["composio_composio_remote_bash_tool", "web_search"],
+    skills: [],
+    visibility: "personal",
+  };
+  const sharedBot: Bot = {
+    ...f.boss,
+    id: "bot_shared01" as Bot["id"],
+    userId: "usr_owner001" as Bot["userId"],
+    name: "SharedBot",
+    tools: [],
+    skills: [],
+    visibility: "shared",
+  };
+  const consumerStatus: ComposioStatusView = {
+    connected: true,
+    mode: "consumer",
+    approvalPreset: "reads_auto",
+    status: "connected",
+    links: [
+      {
+        toolkit: "composio_mcp",
+        name: "Composio Connect",
+        status: "connected",
+        tools: [
+          {
+            slug: "COMPOSIO_SEARCH_TOOLS",
+            name: "Search Composio Tools",
+            risk: "read",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_GET_TOOL_SCHEMAS",
+            name: "Get Tool Schemas",
+            risk: "read",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_MULTI_EXECUTE_TOOL",
+            name: "Multi Execute Composio Tools",
+            risk: "write",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_MANAGE_CONNECTIONS",
+            name: "Manage Connections",
+            risk: "write",
+            recommended: true,
+          },
+          {
+            slug: "COMPOSIO_REMOTE_BASH_TOOL",
+            name: "Run bash commands",
+            risk: "write",
+            recommended: false,
+          },
+        ],
+      },
+    ],
+  };
+  const c = {
+    ...client(),
+    botList: async () => ({ bots: [personalA, personalB, sharedBot] }),
+    botUpdate: async (params: { botId: string; tools?: string[] }) => {
+      const tools = params.tools ?? [];
+      updated.push({ botId: params.botId, tools });
+      if (params.botId === personalA.id) personalA = { ...personalA, tools };
+      if (params.botId === personalB.id) personalB = { ...personalB, tools };
+      return {
+        bot: params.botId === personalA.id ? personalA : personalB,
+      };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={consumerStatus}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  const alphaBtn = await rtl.within(tile).findByRole("button", {
+    name: "Alpha",
+  });
+  expect(
+    rtl.within(tile).queryByRole("button", { name: "SharedBot" }),
+  ).toBeNull();
+  expect(alphaBtn.getAttribute("aria-pressed")).toBe("false");
+
+  // Click Alpha -> adds only the 4 recommended core tools.
+  await rtl.act(async () => {
+    rtl.fireEvent.click(alphaBtn);
+  });
+  await rtl.waitFor(() => {
+    expect(updated[0]).toEqual({
+      botId: "bot_persA001",
+      tools: [
+        "web_search",
+        "composio_composio_search_tools",
+        "composio_composio_get_tool_schemas",
+        "composio_composio_multi_execute_tool",
+        "composio_composio_manage_connections",
+      ],
+    });
+  });
+
+  // Both personal bots now have composio_* tools -> button switches to Disable all.
+  const disableAll = rtl.within(tile).getByRole("button", {
+    name: "Disable all",
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(disableAll);
+  });
+  await rtl.waitFor(() => {
+    expect(personalA.tools).toEqual(["web_search"]);
+    expect(personalB.tools).toEqual(["web_search"]);
   });
 });
 
@@ -530,9 +731,10 @@ test("CN-09: whitespace-only API key shows an error without calling composioConn
   );
 });
 
-test("CN-09: searching Composio and pressing Link opens a Composio sign-in in a new tab", async () => {
+test("CN-09: searching Composio and pressing Connect opens Composio sign-in in a new tab and shows fallback link", async () => {
   let searched: string | undefined;
   let linked: string | undefined;
+  const capture = captureOpened();
   const c = {
     ...client(),
     composioToolkits: async (query: string) => {
@@ -551,45 +753,52 @@ test("CN-09: searching Composio and pressing Link opens a Composio sign-in in a 
       };
     },
   };
-  const q = rtl.render(
-    <ConnectorsSection
-      client={c}
-      initial={{ connectors: [], catalogue: CATALOGUE }}
-      initialComposio={{ ...COMPOSIO_ON, links: [] }}
-    />,
-  );
-  const tile = q.getByRole("article", {
-    name: "Lots of apps (via Composio)",
-  });
-  await rtl.act(async () => {
-    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Link an app"), {
-      target: { value: "gmail" },
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialComposio={{ ...COMPOSIO_ON, links: [] }}
+      />,
+    );
+    const tile = q.getByRole("article", {
+      name: "Lots of apps (via Composio)",
     });
-  });
-  await rtl.act(async () => {
-    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
-  });
-  await rtl.waitFor(() => {
-    expect(tile.textContent).toContain("Google's email service.");
-  });
-  expect(searched).toBe("gmail");
-  await rtl.act(async () => {
-    rtl.fireEvent.click(rtl.within(tile).getByRole("button", { name: "Link" }));
-  });
-  await rtl.waitFor(() => {
-    expect(tile.textContent).toContain("Open the Composio sign-in");
-  });
-  expect(linked).toBe("gmail");
-  const anchor = rtl.within(tile).getByRole("link", {
-    name: "Open the Composio sign-in",
-  });
-  expect(anchor.getAttribute("href")).toBe(
-    "https://app.composio.dev/link/lt_test",
-  );
-  expect(anchor.getAttribute("target")).toBe("_blank");
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("Search apps"), {
+        target: { value: "gmail" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(searched).toBe("gmail");
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "Connect Gmail" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(tile.textContent).toContain("Open sign-in link");
+    });
+    expect(linked).toBe("gmail");
+    expect(capture.opened).toEqual(["https://app.composio.dev/link/lt_test"]);
+    const anchor = rtl.within(tile).getByRole("link", {
+      name: "Open sign-in link",
+    });
+    expect(anchor.getAttribute("href")).toBe(
+      "https://app.composio.dev/link/lt_test",
+    );
+    expect(anchor.getAttribute("target")).toBe("_blank");
+  } finally {
+    capture.restore();
+  }
 });
 
-test("CN-09: linking with connect.composio.dev renders the sign-in link cleanly", async () => {
+test("CN-09: linking with connect.composio.dev opens tab and renders sign-in link cleanly", async () => {
+  const capture = captureOpened();
   const c = {
     ...client(),
     composioToolkits: async () => ({ toolkits: [GMAIL_TOOLKIT] }),
@@ -602,39 +811,37 @@ test("CN-09: linking with connect.composio.dev renders the sign-in link cleanly"
       },
     }),
   };
-  const q = rtl.render(
-    <ConnectorsSection
-      client={c}
-      initial={{ connectors: [], catalogue: CATALOGUE }}
-      initialComposio={{ ...COMPOSIO_ON, links: [] }}
-    />,
-  );
-  const tile = q.getByRole("article", {
-    name: "Lots of apps (via Composio)",
-  });
-  await rtl.act(async () => {
-    rtl.fireEvent.change(rtl.within(tile).getByLabelText("Link an app"), {
-      target: { value: "gmail" },
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialComposio={{ ...COMPOSIO_ON, links: [] }}
+      />,
+    );
+    const tile = q.getByRole("article", {
+      name: "Lots of apps (via Composio)",
     });
-  });
-  await rtl.act(async () => {
-    rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
-  });
-  await rtl.waitFor(() => {
-    expect(tile.textContent).toContain("Google's email service.");
-  });
-  await rtl.act(async () => {
-    rtl.fireEvent.click(rtl.within(tile).getByRole("button", { name: "Link" }));
-  });
-  await rtl.waitFor(() => {
-    expect(tile.textContent).toContain("Open the Composio sign-in");
-  });
-  const anchor = rtl.within(tile).getByRole("link", {
-    name: "Open the Composio sign-in",
-  });
-  expect(anchor.getAttribute("href")).toBe(
-    "https://connect.composio.dev/link/lt_test",
-  );
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "Connect Gmail" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(tile.textContent).toContain("Open sign-in link");
+    });
+    expect(capture.opened).toEqual([
+      "https://connect.composio.dev/link/lt_test",
+    ]);
+    const anchor = rtl.within(tile).getByRole("link", {
+      name: "Open sign-in link",
+    });
+    expect(anchor.getAttribute("href")).toBe(
+      "https://connect.composio.dev/link/lt_test",
+    );
+  } finally {
+    capture.restore();
+  }
 });
 
 test("CN-09: a linked app is listed with Unlink, and unlink asks once", async () => {
@@ -659,7 +866,7 @@ test("CN-09: a linked app is listed with Unlink, and unlink asks once", async ()
   expect(tile.textContent).toContain("Gmail");
   await rtl.act(async () => {
     rtl.fireEvent.click(
-      rtl.within(tile).getByRole("button", { name: "Unlink" }),
+      rtl.within(tile).getByRole("button", { name: "Unlink Gmail" }),
     );
   });
   await rtl.act(async () => {
@@ -668,12 +875,14 @@ test("CN-09: a linked app is listed with Unlink, and unlink asks once", async ()
     );
   });
   await rtl.waitFor(() => {
-    expect(tile.textContent).toContain("No apps linked yet");
+    expect(
+      rtl.within(tile).getByRole("button", { name: "Connect Gmail" }),
+    ).toBeTruthy();
   });
   expect(unlinked).toBe("gmail");
 });
 
-test("CN-09: the owner can mark one tool read, and the tile says so", async () => {
+test("CN-09: the owner can mark one tool read inside Advanced tools, and the tile says so", async () => {
   let asked: { tool: string; risk: string } | undefined;
   const c = {
     ...client(),
@@ -700,7 +909,7 @@ test("CN-09: the owner can mark one tool read, and the tile says so", async () =
     rtl.fireEvent.click(boxes[1] as HTMLElement);
   });
   await rtl.waitFor(() => {
-    expect(tile.textContent).toContain("you marked it read");
+    expect(tile.textContent).toContain("Reads without asking");
   });
   expect(asked).toEqual({ tool: "GMAIL_SEND_EMAIL", risk: "read" });
 });

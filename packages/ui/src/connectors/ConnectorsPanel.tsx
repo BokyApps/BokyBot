@@ -15,6 +15,8 @@
 import type { HubClient } from "@bokybot/client";
 import {
   type Bot,
+  COMPOSIO_POPULAR_APPS,
+  type ComposioApprovalPreset,
   type ComposioLinkView,
   type ComposioStatusView,
   type ComposioToolkitView,
@@ -56,7 +58,7 @@ export type ConnectorsPanelClient = Pick<
   | "mcpServerRemove"
   | "mcpServerRisk"
 > &
-  Partial<Pick<HubClient, "botList" | "botUpdate">> &
+  Partial<Pick<HubClient, "botList" | "botUpdate" | "composioPreset">> &
   Partial<GitAccountsClient> & {
     /**
      * CN-01b: a finished sign-in arrives as `mcpServer.changed`, so the open Settings tab
@@ -101,6 +103,33 @@ const EMAIL_CONNECTOR_TOOLS = [
 ] as const;
 
 const CALENDAR_CONNECTOR_TOOLS = ["calendar_events"] as const;
+
+const COMPOSIO_CORE_TOOL_SLUGS = [
+  "COMPOSIO_SEARCH_TOOLS",
+  "COMPOSIO_GET_TOOL_SCHEMAS",
+  "COMPOSIO_MULTI_EXECUTE_TOOL",
+  "COMPOSIO_MANAGE_CONNECTIONS",
+] as const;
+const COMPOSIO_CORE_SLUG_SET: ReadonlySet<string> = new Set(
+  COMPOSIO_CORE_TOOL_SLUGS,
+);
+const COMPOSIO_CORE_TOOL_NAMES = COMPOSIO_CORE_TOOL_SLUGS.map(
+  (slug) => `composio_${slug.toLowerCase()}`,
+);
+const COMPOSIO_LOCKED_SLUGS: ReadonlySet<string> = new Set([
+  "COMPOSIO_MULTI_EXECUTE_TOOL",
+  "COMPOSIO_MANAGE_CONNECTIONS",
+  "COMPOSIO_REMOTE_BASH_TOOL",
+  "COMPOSIO_REMOTE_WORKBENCH",
+  "COMPOSIO_PROXY_EXECUTE",
+]);
+const COMPOSIO_PER_ACTION_SLUGS: ReadonlySet<string> = new Set([
+  "COMPOSIO_MULTI_EXECUTE_TOOL",
+  "COMPOSIO_MANAGE_CONNECTIONS",
+]);
+const COMPOSIO_POPULAR_BY_SLUG = new Map(
+  COMPOSIO_POPULAR_APPS.map((app) => [app.slug, app]),
+);
 
 function mcpServerSlug(
   catalogueId: "bokydo" | "custom",
@@ -525,6 +554,7 @@ function ComposioTile({
   bots,
   togglingKey,
   onToggleBotTools,
+  onSetBotsTools,
 }: {
   client: ConnectorsPanelClient;
   initial?: ComposioStatusView;
@@ -535,6 +565,12 @@ function ComposioTile({
     bot: Bot,
     tools: readonly string[],
     enable: boolean,
+  ) => void;
+  onSetBotsTools?: (
+    targetBots: readonly Bot[],
+    tools: readonly string[],
+    enable: boolean,
+    removePrefix?: string,
   ) => void;
 }) {
   const [status, setStatus] = useState<ComposioStatusView | null>(
@@ -582,11 +618,15 @@ function ComposioTile({
     const timer = setInterval(() => {
       void client.composioStatus(true).then(
         (result) => {
-          if (live) setStatus(result.status);
+          if (!live) return;
+          setStatus(result.status);
+          if (!result.status.links.some((l) => l.status === "pending")) {
+            setPendingUrl(undefined);
+          }
         },
         () => {},
       );
-    }, 4000);
+    }, 3000);
     return () => {
       live = false;
       clearInterval(timer);
@@ -641,6 +681,9 @@ function ComposioTile({
     try {
       const result = await client.composioStatus(true);
       apply(result.status);
+      if (!result.status.links.some((l) => l.status === "pending")) {
+        setPendingUrl(undefined);
+      }
     } catch (reason) {
       setError(
         reason instanceof Error
@@ -697,10 +740,19 @@ function ComposioTile({
     try {
       const result = await client.composioLink(toolkit);
       replaceLink(result.link);
+      if (result.url === "") {
+        setPendingUrl(undefined);
+        return;
+      }
       const url = externalUrl(result.url);
       if (url === undefined) {
         setError("Composio returned a sign-in link the browser won't open.");
       } else {
+        try {
+          window.open(url, "_blank", "noopener,noreferrer");
+        } catch {
+          // A browser that blocks popups still gets the clickable fallback banner below.
+        }
         setPendingUrl(url);
       }
     } catch (reason) {
@@ -742,7 +794,7 @@ function ComposioTile({
     }
   };
 
-  const risk = async (link: ComposioLinkView, tool: ComposioToolView) => {
+  const risk = async (linkRow: ComposioLinkView, tool: ComposioToolView) => {
     setError(undefined);
     try {
       const result = await client.composioRisk({
@@ -750,8 +802,8 @@ function ComposioTile({
         risk: tool.risk === "read" ? "write" : "read",
       });
       replaceLink({
-        ...link,
-        tools: (link.tools ?? []).map((t) =>
+        ...linkRow,
+        tools: (linkRow.tools ?? []).map((t) =>
           t.slug === result.tool.slug ? result.tool : t,
         ),
       });
@@ -761,6 +813,24 @@ function ComposioTile({
           ? visible(reason.message)
           : "that tool's setting couldn't be saved",
       );
+    }
+  };
+
+  const changePreset = async (preset: ComposioApprovalPreset) => {
+    if (!client.composioPreset) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.composioPreset(preset);
+      apply(result.status);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "that approval preset couldn't be saved",
+      );
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -902,247 +972,478 @@ function ComposioTile({
   }
 
   const consumerMode = status.mode === "consumer";
-  const connected = new Set(status.links.map((link) => link.toolkit));
+  const activePreset: ComposioApprovalPreset =
+    status.approvalPreset ?? "reads_auto";
+  const mcpLink = status.links.find((l) => l.toolkit === "composio_mcp");
+  const appLinks = status.links.filter((l) => l.toolkit !== "composio_mcp");
+  const linkByToolkit = new Map(appLinks.map((l) => [l.toolkit, l]));
+
+  const consumerTools = mcpLink?.tools ?? [];
+  const isRecommendedTool = (tool: ComposioToolView) =>
+    tool.recommended !== undefined
+      ? tool.recommended
+      : COMPOSIO_CORE_SLUG_SET.has(tool.slug);
+  const coreConsumerTools = consumerTools.filter(isRecommendedTool);
+  const advancedConsumerTools = consumerTools.filter(
+    (t) => !isRecommendedTool(t),
+  );
+
+  const devToolsList = appLinks.flatMap((l) =>
+    (l.tools ?? []).map((t) => `composio_${t.slug.toLowerCase()}`),
+  );
+  const toolsToEnableOnBot = consumerMode
+    ? coreConsumerTools.length > 0
+      ? coreConsumerTools.map((t) => `composio_${t.slug.toLowerCase()}`)
+      : COMPOSIO_CORE_TOOL_NAMES
+    : devToolsList;
+
+  const personalBots = (bots ?? []).filter((b) => b.visibility !== "shared");
+  const hasAnyComposioTool = (bot: Bot) =>
+    bot.tools.some((t) => t.startsWith("composio_"));
+  const allPersonalEnabled =
+    personalBots.length > 0 && personalBots.every(hasAnyComposioTool);
+
+  const trimmedQuery = query.trim().toLowerCase();
+  const appCards: {
+    slug: string;
+    name: string;
+    description?: string;
+    link?: ComposioLinkView;
+  }[] = [];
+  const seenSlugs = new Set<string>();
+  const pushAppCard = (
+    slug: string,
+    name: string,
+    description: string | undefined,
+    linkedRow: ComposioLinkView | undefined,
+  ) => {
+    if (slug === "composio_mcp" || seenSlugs.has(slug)) return;
+    seenSlugs.add(slug);
+    appCards.push({
+      slug,
+      name,
+      ...(description !== undefined ? { description } : {}),
+      ...(linkedRow !== undefined ? { link: linkedRow } : {}),
+    });
+  };
+
+  if (trimmedQuery === "") {
+    for (const linkedRow of appLinks) {
+      const popular = COMPOSIO_POPULAR_BY_SLUG.get(linkedRow.toolkit);
+      pushAppCard(
+        linkedRow.toolkit,
+        popular?.name ?? linkedRow.name,
+        popular?.description,
+        linkedRow,
+      );
+    }
+    for (const app of COMPOSIO_POPULAR_APPS) {
+      if (!app.featured) continue;
+      pushAppCard(
+        app.slug,
+        app.name,
+        app.description,
+        linkByToolkit.get(app.slug),
+      );
+    }
+  } else {
+    for (const linkedRow of appLinks) {
+      const popular = COMPOSIO_POPULAR_BY_SLUG.get(linkedRow.toolkit);
+      const name = popular?.name ?? linkedRow.name;
+      const description = popular?.description;
+      if (
+        linkedRow.toolkit.includes(trimmedQuery) ||
+        name.toLowerCase().includes(trimmedQuery) ||
+        (description ?? "").toLowerCase().includes(trimmedQuery)
+      ) {
+        pushAppCard(linkedRow.toolkit, name, description, linkedRow);
+      }
+    }
+    for (const app of COMPOSIO_POPULAR_APPS) {
+      if (
+        app.slug.includes(trimmedQuery) ||
+        app.name.toLowerCase().includes(trimmedQuery) ||
+        app.description.toLowerCase().includes(trimmedQuery)
+      ) {
+        pushAppCard(
+          app.slug,
+          app.name,
+          app.description,
+          linkByToolkit.get(app.slug),
+        );
+      }
+    }
+    for (const found of toolkits) {
+      const popular = COMPOSIO_POPULAR_BY_SLUG.get(found.slug);
+      pushAppCard(
+        found.slug,
+        popular?.name ?? found.name,
+        found.description ?? popular?.description,
+        linkByToolkit.get(found.slug),
+      );
+    }
+  }
+
   return (
     <article
       aria-label="Lots of apps (via Composio)"
       className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4 sm:col-span-2"
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span aria-hidden="true" className="text-xl">
-          🔗
-        </span>
-        <h3 className="text-sm font-semibold">Lots of apps (via Composio)</h3>
-        <span className="rounded-card border border-border px-1 text-[10px] uppercase text-muted">
-          Optional
-        </span>
-        <span className="text-xs text-muted">
-          {consumerMode
-            ? "Connected to Composio (Consumer MCP)"
-            : "Connected to Composio"}
-        </span>
-      </div>
-      <p className="mt-1 text-xs text-muted">
-        {consumerMode ? (
-          <>
-            Connected via Composio Connect MCP (
-            <code>connect.composio.dev/mcp</code>). Manage app sign-ins (Gmail,
-            Calendar, Drive, etc.) at{" "}
-            <a
-              href="https://dashboard.composio.dev/"
-              target="_blank"
-              rel="noreferrer"
-              className="underline"
-            >
-              dashboard.composio.dev
-            </a>{" "}
-            or let a bot start a sign-in link via Composio's tools. Every tool
-            is off for every bot until you tick it, and asks first unless you
-            mark it read.
-          </>
-        ) : (
-          "Composio, a third party, holds these app sign-ins and sees what your bots fetch. Each app's tools are off for every bot until you tick them in that bot's Tools."
-        )}
-      </p>
-      <ErrorLine text={error} />
-      {status.status === "error" && status.lastError !== undefined ? (
-        <p role="alert" className="text-xs text-danger">
-          {visible(status.lastError)}
-        </p>
-      ) : null}
-      <div className="mt-2 flex flex-wrap gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void check()}
-          className={quietClass}
-        >
-          {busy
-            ? "Checking…"
-            : consumerMode
-              ? "Refresh tools"
-              : "Check for changes"}
-        </button>
-        {confirming ? (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void disconnect()}
-              className={primaryClass}
-            >
-              Yes, disconnect
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirming(false)}
-              className={quietClass}
-            >
-              Keep it
-            </button>
-          </>
-        ) : (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span aria-hidden="true" className="text-xl">
+            🔗
+          </span>
+          <h3 className="text-sm font-semibold">Lots of apps (via Composio)</h3>
+          <span className="rounded-card border border-border px-1 text-[10px] uppercase text-muted">
+            Optional
+          </span>
+          <span className="rounded-card border border-border bg-bg px-2 py-0.5 text-xs text-fg">
+            {consumerMode
+              ? "Connected · Consumer MCP"
+              : "Connected · Developer API"}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             disabled={busy}
-            onClick={() => setConfirming(true)}
+            onClick={() => void check()}
             className={quietClass}
           >
-            Disconnect
+            {busy ? "Checking…" : "Refresh"}
           </button>
-        )}
+          {confirming ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void disconnect()}
+                className={primaryClass}
+              >
+                Yes, disconnect
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirming(false)}
+                className={quietClass}
+              >
+                Keep it
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirming(true)}
+              className={quietClass}
+            >
+              Disconnect
+            </button>
+          )}
+        </div>
       </div>
 
-      {!consumerMode ? (
-        <>
-          <form
-            className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void search();
-            }}
-          >
-            <label className={`${labelClass} min-w-0 flex-1`}>
-              <span className="text-xs text-muted">Link an app</span>
-              <input
-                type="search"
-                value={query}
-                placeholder="Gmail, Notion, Slack…"
-                onChange={(event) => setQuery(event.currentTarget.value)}
-                className={inputClass}
-              />
-            </label>
+      <p className="mt-1 text-xs text-muted">
+        Composio holds your app sign-ins and sees what bots fetch. Connect your
+        apps below and choose which bots can use them.
+      </p>
+      <ErrorLine text={error} />
+      {status.status === "error" && status.lastError !== undefined ? (
+        <p role="alert" className="mt-1 text-xs text-danger">
+          {visible(status.lastError)}
+        </p>
+      ) : null}
+
+      <div className="mt-3 flex flex-col gap-2 rounded-card border border-border p-3">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-fg">
+            Approval permissions
+          </span>
+          <div className="flex flex-wrap gap-1.5">
             <button
-              type="submit"
-              disabled={busy}
-              className={`${primaryClass} self-start sm:self-auto`}
+              type="button"
+              aria-pressed={activePreset === "reads_auto"}
+              disabled={busy || !client.composioPreset}
+              onClick={() => void changePreset("reads_auto")}
+              className={`min-h-8 rounded-card border px-2.5 py-1 text-xs disabled:opacity-50 ${
+                activePreset === "reads_auto"
+                  ? "border-accent bg-accent/15 font-medium text-fg"
+                  : "border-border bg-bg text-muted hover:text-fg"
+              }`}
             >
-              {busy ? "Searching…" : "Search apps"}
+              Reads automatic, writes ask first
             </button>
-          </form>
-          {pendingUrl !== undefined ? (
-            <p className="mt-2 rounded-card border border-border p-2 text-xs text-fg">
-              Finish signing in on the Composio page, then come back.{" "}
-              <a
-                href={pendingUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
+            <button
+              type="button"
+              aria-pressed={activePreset === "ask_all"}
+              disabled={busy || !client.composioPreset}
+              onClick={() => void changePreset("ask_all")}
+              className={`min-h-8 rounded-card border px-2.5 py-1 text-xs disabled:opacity-50 ${
+                activePreset === "ask_all"
+                  ? "border-accent bg-accent/15 font-medium text-fg"
+                  : "border-border bg-bg text-muted hover:text-fg"
+              }`}
+            >
+              Ask before everything
+            </button>
+          </div>
+          <p className="text-xs text-muted">
+            {activePreset === "ask_all"
+              ? "Every Composio action asks for your approval first."
+              : "Bots can search and read connected apps automatically. Sending, creating, editing, or deleting always asks first."}
+          </p>
+        </div>
+
+        {personalBots.length > 0 && (onSetBotsTools || onToggleBotTools) ? (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
+            <span className="text-xs text-muted">Enabled on bots:</span>
+            {personalBots.map((bot) => {
+              const enabled = hasAnyComposioTool(bot);
+              const disabledForEmptyDev =
+                !consumerMode && !enabled && toolsToEnableOnBot.length === 0;
+              return (
+                <button
+                  key={bot.id}
+                  type="button"
+                  aria-pressed={enabled}
+                  disabled={
+                    busy || togglingKey !== undefined || disabledForEmptyDev
+                  }
+                  onClick={() => {
+                    if (onSetBotsTools) {
+                      onSetBotsTools(
+                        [bot],
+                        toolsToEnableOnBot,
+                        !enabled,
+                        "composio_",
+                      );
+                    } else if (onToggleBotTools) {
+                      onToggleBotTools(
+                        bot,
+                        enabled
+                          ? bot.tools.filter((t) => t.startsWith("composio_"))
+                          : toolsToEnableOnBot,
+                        !enabled,
+                      );
+                    }
+                  }}
+                  className={`min-h-8 rounded-card border px-2.5 py-1 text-xs disabled:opacity-50 ${
+                    enabled
+                      ? "border-accent bg-accent/15 font-medium text-fg"
+                      : "border-border bg-bg text-muted hover:text-fg"
+                  }`}
+                >
+                  {togglingKey === `${bot.id}:composio`
+                    ? `${bot.name}…`
+                    : bot.name}
+                </button>
+              );
+            })}
+            {onSetBotsTools ? (
+              <button
+                type="button"
+                disabled={
+                  busy ||
+                  togglingKey !== undefined ||
+                  (!allPersonalEnabled && toolsToEnableOnBot.length === 0)
+                }
+                onClick={() =>
+                  onSetBotsTools(
+                    personalBots,
+                    toolsToEnableOnBot,
+                    !allPersonalEnabled,
+                    "composio_",
+                  )
+                }
+                className="min-h-8 rounded-card border border-border px-2.5 py-1 text-xs text-fg disabled:opacity-50"
               >
-                Open the Composio sign-in
-              </a>
-            </p>
-          ) : null}
-          {searched ? (
-            <div className="mt-2 flex flex-col gap-1">
-              {toolkits.length === 0 ? (
-                <p className="text-xs text-muted">No apps match that search.</p>
-              ) : (
-                toolkits.slice(0, 12).map((toolkit) => (
-                  <div
-                    key={toolkit.slug}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border p-2"
-                  >
-                    <span className="min-w-0">
-                      <span className="block text-sm">
-                        {visible(toolkit.name)}
-                      </span>
-                      {toolkit.description !== undefined ? (
-                        <span className="block text-xs text-muted">
-                          {visible(toolkit.description)}
-                        </span>
-                      ) : null}
+                {allPersonalEnabled ? "Disable all" : "Enable all"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <form
+        className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-end"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void search();
+        }}
+      >
+        <label className={`${labelClass} min-w-0 flex-1`}>
+          <span className="text-xs text-muted">Search apps</span>
+          <input
+            type="search"
+            value={query}
+            placeholder="Search apps (Gmail, Slack, Jira, Linear…)"
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            className={inputClass}
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={busy}
+          className={`${primaryClass} self-start sm:self-auto`}
+        >
+          {busy ? "Searching…" : "Search"}
+        </button>
+      </form>
+
+      {pendingUrl !== undefined ? (
+        <p className="mt-2 rounded-card border border-border p-2 text-xs text-fg">
+          Finish signing in on Composio, then come back.{" "}
+          <a
+            href={pendingUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="underline"
+          >
+            Open sign-in link
+          </a>
+        </p>
+      ) : null}
+
+      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {appCards.map((app) => {
+          const linkState = app.link;
+          const isConnected = linkState?.status === "connected";
+          const isPending = linkState?.status === "pending";
+          const isError = linkState?.status === "error";
+          return (
+            <div
+              key={app.slug}
+              className="flex flex-col justify-between gap-2 rounded-card border border-border p-2.5"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="truncate text-sm font-medium">
+                    {visible(app.name)}
+                  </span>
+                  {isConnected ? (
+                    <span className="rounded-card border border-accent bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-fg">
+                      Active
                     </span>
-                    {connected.has(toolkit.slug) ? (
-                      <span className="text-xs text-muted">Linked</span>
-                    ) : (
+                  ) : isPending ? (
+                    <span className="rounded-card border border-border px-1.5 py-0.5 text-[11px] text-muted">
+                      Waiting for sign-in…
+                    </span>
+                  ) : isError ? (
+                    <span className="rounded-card border border-border px-1.5 py-0.5 text-[11px] text-danger">
+                      Needs attention
+                    </span>
+                  ) : null}
+                </div>
+                {app.description !== undefined ? (
+                  <p className="mt-1 text-xs text-muted">
+                    {visible(app.description)}
+                  </p>
+                ) : null}
+                {isError && linkState?.lastError !== undefined ? (
+                  <p role="alert" className="mt-1 text-xs text-danger">
+                    {visible(linkState.lastError)}
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {isConnected || isPending ? (
+                  confirmingUnlink === app.slug ? (
+                    <>
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void link(toolkit.slug)}
-                        className={quietClass}
+                        onClick={() => void unlink(app.slug)}
+                        className="min-h-8 rounded-card bg-accent px-2.5 text-xs font-semibold text-accent-fg disabled:opacity-50"
                       >
-                        Link
+                        Yes, unlink
                       </button>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-          ) : null}
-        </>
-      ) : null}
-
-      <h4 className="mt-4 text-sm font-semibold">
-        {consumerMode ? "Composio MCP tools" : "Linked apps"}
-      </h4>
-      {status.links.length === 0 ? (
-        <p className="text-xs text-muted">
-          {consumerMode
-            ? "No tools loaded yet. Press Refresh tools to fetch them from Composio."
-            : "No apps linked yet. Search above and press Link."}
-        </p>
-      ) : (
-        <div className="mt-2 flex flex-col gap-2">
-          {status.links.map((link) => (
-            <div
-              key={link.toolkit}
-              className="flex flex-col gap-1 rounded-card border border-border p-2"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="min-w-0">
-                  <span className="block text-sm">{visible(link.name)}</span>
-                  <span className="block text-xs text-muted">
-                    {link.status === "connected"
-                      ? "Connected"
-                      : link.status === "pending"
-                        ? "Waiting for the Composio sign-in…"
-                        : visible(link.lastError ?? "Not connected")}
-                  </span>
-                </span>
-                {consumerMode ? null : confirmingUnlink === link.toolkit ? (
-                  <span className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmingUnlink(undefined)}
+                        className="min-h-8 rounded-card border border-border px-2.5 text-xs text-fg disabled:opacity-50"
+                      >
+                        Keep it
+                      </button>
+                    </>
+                  ) : (
                     <button
                       type="button"
+                      aria-label={`Unlink ${app.name}`}
                       disabled={busy}
-                      onClick={() => void unlink(link.toolkit)}
-                      className={primaryClass}
+                      onClick={() => setConfirmingUnlink(app.slug)}
+                      className="min-h-8 rounded-card border border-border px-2.5 text-xs text-muted hover:text-fg disabled:opacity-50"
                     >
-                      Yes, unlink
+                      Unlink
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setConfirmingUnlink(undefined)}
-                      className={quietClass}
-                    >
-                      Keep it
-                    </button>
-                  </span>
+                  )
                 ) : (
                   <button
                     type="button"
+                    aria-label={`Connect ${app.name}`}
                     disabled={busy}
-                    onClick={() => setConfirmingUnlink(link.toolkit)}
-                    className={quietClass}
+                    onClick={() => void link(app.slug)}
+                    className="min-h-8 rounded-card border border-border px-2.5 text-xs font-medium text-fg disabled:opacity-50"
                   >
-                    Unlink
+                    Connect
                   </button>
                 )}
               </div>
-              {link.status === "error" && link.lastError !== undefined ? (
-                <p role="alert" className="text-xs text-danger">
-                  {visible(link.lastError)}
-                </p>
-              ) : null}
-              {link.tools !== undefined && link.tools.length > 0 ? (
-                <details className="mt-1">
-                  <summary className="cursor-pointer text-xs text-muted">
-                    {link.tools.length} tools · writes ask first
-                  </summary>
-                  <div className="mt-2 flex flex-col gap-1">
-                    {link.tools.slice(0, 40).map((tool) => (
+            </div>
+          );
+        })}
+      </div>
+
+      {appCards.length === 0 && trimmedQuery !== "" ? (
+        <p className="mt-2 text-xs text-muted">
+          {searched
+            ? "No apps match that search."
+            : "Press Search to check all 500+ Composio apps."}
+        </p>
+      ) : null}
+
+      <details className="mt-4 rounded-card border border-border p-2.5">
+        <summary className="cursor-pointer text-xs font-medium text-muted">
+          {consumerMode
+            ? `Advanced tools & permissions · ${coreConsumerTools.length} of ${consumerTools.length} core tools enabled by default`
+            : `Advanced tools & permissions · ${devToolsList.length} tools`}
+        </summary>
+
+        {consumerMode ? (
+          <div className="mt-3 flex flex-col gap-3">
+            {mcpLink === undefined || consumerTools.length === 0 ? (
+              <p className="text-xs text-muted">
+                No MCP tools loaded yet. Press Refresh to fetch them.
+              </p>
+            ) : (
+              <>
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-fg">
+                    Core tools (enabled by default)
+                  </span>
+                  {coreConsumerTools.map((tool) => {
+                    const locked = COMPOSIO_LOCKED_SLUGS.has(tool.slug);
+                    const perAction = COMPOSIO_PER_ACTION_SLUGS.has(tool.slug);
+                    return locked ? (
+                      <div
+                        key={tool.slug}
+                        className="flex flex-col gap-0.5 rounded-card border border-border p-2 text-xs"
+                      >
+                        <span className="font-medium">
+                          {visible(tool.name)}
+                        </span>
+                        <span className="text-muted">
+                          {perAction
+                            ? activePreset === "ask_all"
+                              ? "Asks before every call (Ask before everything preset)"
+                              : "Writes and account changes always ask first; verified reads follow your preset"
+                            : "High-risk tool: always asks first"}
+                        </span>
+                      </div>
+                    ) : (
                       <label
                         key={tool.slug}
                         className="flex min-h-9 items-start gap-2 text-xs"
@@ -1151,40 +1452,138 @@ function ComposioTile({
                           type="checkbox"
                           className="mt-1 size-3.5"
                           checked={tool.risk === "read"}
-                          disabled={busy}
-                          onChange={() => void risk(link, tool)}
+                          disabled={busy || activePreset === "ask_all"}
+                          onChange={() => void risk(mcpLink, tool)}
                         />
                         <span className="flex min-w-0 flex-col">
                           <span>{visible(tool.name)}</span>
                           <span className="text-muted">
                             {tool.risk === "read"
-                              ? "Reads without asking (you marked it read)"
-                              : "Asks first, like every write"}
+                              ? "Runs without asking"
+                              : "Asks first"}
                           </span>
                         </span>
                       </label>
-                    ))}
+                    );
+                  })}
+                </div>
+
+                {advancedConsumerTools.length > 0 ? (
+                  <div className="flex flex-col gap-1.5 border-t border-border pt-2">
+                    <span className="text-xs font-medium text-fg">
+                      Advanced / high-risk tools (off by default)
+                    </span>
+                    <p className="text-xs text-muted">
+                      Turn these on per bot in Bot settings → Tools only if you
+                      explicitly need remote bash, workbench code execution, or
+                      skills.
+                    </p>
+                    {advancedConsumerTools.map((tool) => {
+                      const locked = COMPOSIO_LOCKED_SLUGS.has(tool.slug);
+                      return locked ? (
+                        <div
+                          key={tool.slug}
+                          className="flex flex-col gap-0.5 rounded-card border border-border p-2 text-xs"
+                        >
+                          <span className="font-medium">
+                            {visible(tool.name)}
+                          </span>
+                          <span className="text-muted">
+                            High-risk tool: always asks first
+                          </span>
+                        </div>
+                      ) : (
+                        <label
+                          key={tool.slug}
+                          className="flex min-h-9 items-start gap-2 text-xs"
+                        >
+                          <input
+                            type="checkbox"
+                            className="mt-1 size-3.5"
+                            checked={tool.risk === "read"}
+                            disabled={busy || activePreset === "ask_all"}
+                            onChange={() => void risk(mcpLink, tool)}
+                          />
+                          <span className="flex min-w-0 flex-col">
+                            <span>{visible(tool.name)}</span>
+                            <span className="text-muted">
+                              {tool.risk === "read"
+                                ? "Runs without asking (you marked it read)"
+                                : "Asks first"}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
-                </details>
-              ) : null}
-              {link.status === "connected" &&
-              onToggleBotTools &&
-              link.tools !== undefined &&
-              link.tools.length > 0 ? (
-                <BotToolsRow
-                  bots={bots}
-                  tools={link.tools.map(
-                    (t) => `composio_${t.slug.toLowerCase()}`,
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="mt-3 flex flex-col gap-2">
+            {appLinks.length === 0 ? (
+              <p className="text-xs text-muted">
+                No apps connected yet. Connect an app above to inspect its
+                tools.
+              </p>
+            ) : (
+              appLinks.map((appLink) => (
+                <div
+                  key={appLink.toolkit}
+                  className="flex flex-col gap-1 rounded-card border border-border p-2"
+                >
+                  <span className="text-xs font-medium">
+                    {visible(appLink.name)}
+                  </span>
+                  {appLink.tools !== undefined && appLink.tools.length > 0 ? (
+                    <div className="mt-1 flex flex-col gap-1">
+                      {appLink.tools.slice(0, 40).map((tool) => (
+                        <label
+                          key={tool.slug}
+                          className="flex min-h-9 items-start gap-2 text-xs"
+                        >
+                          <input
+                            type="checkbox"
+                            className="mt-1 size-3.5"
+                            checked={tool.risk === "read"}
+                            disabled={busy || activePreset === "ask_all"}
+                            onChange={() => void risk(appLink, tool)}
+                          />
+                          <span className="flex min-w-0 flex-col">
+                            <span>{visible(tool.name)}</span>
+                            <span className="text-muted">
+                              {tool.risk === "read"
+                                ? "Reads without asking"
+                                : "Asks first, like every write"}
+                            </span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted">No tools synced yet.</p>
                   )}
-                  togglingKey={togglingKey}
-                  busy={busy}
-                  onToggle={onToggleBotTools}
-                />
-              ) : null}
-            </div>
-          ))}
-        </div>
-      )}
+                  {appLink.status === "connected" &&
+                  onToggleBotTools &&
+                  appLink.tools !== undefined &&
+                  appLink.tools.length > 0 ? (
+                    <BotToolsRow
+                      bots={bots}
+                      tools={appLink.tools.map(
+                        (t) => `composio_${t.slug.toLowerCase()}`,
+                      )}
+                      togglingKey={togglingKey}
+                      busy={busy}
+                      onToggle={onToggleBotTools}
+                    />
+                  ) : null}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </details>
     </article>
   );
 }
@@ -1938,6 +2337,37 @@ export function ConnectorsSection({
     };
   }, [client, initial]);
 
+  const setBotsTools = async (
+    targetBots: readonly Bot[],
+    tools: readonly string[],
+    enable: boolean,
+    removePrefix?: string,
+  ) => {
+    if (!client.botUpdate || targetBots.length === 0) return;
+    const key =
+      targetBots.length === 1
+        ? `${targetBots[0]?.id ?? ""}:composio`
+        : "all:composio";
+    setTogglingBot(key);
+    setActionError(undefined);
+    const removeSet = new Set(tools);
+    try {
+      for (const bot of targetBots) {
+        const nextTools = enable
+          ? [...new Set([...bot.tools, ...tools])]
+          : bot.tools.filter((t) =>
+              removePrefix ? !t.startsWith(removePrefix) : !removeSet.has(t),
+            );
+        const r = await client.botUpdate({ botId: bot.id, tools: nextTools });
+        setBots((prev) => prev?.map((b) => (b.id === r.bot.id ? r.bot : b)));
+      }
+    } catch {
+      setActionError("Couldn't update bot tools. Try again.");
+    } finally {
+      setTogglingBot(undefined);
+    }
+  };
+
   const toggleBotTools = async (
     bot: Bot,
     tools: readonly string[],
@@ -2260,6 +2690,12 @@ export function ConnectorsSection({
             ? {
                 onToggleBotTools: (b: Bot, t: readonly string[], en: boolean) =>
                   void toggleBotTools(b, t, en),
+                onSetBotsTools: (
+                  bs: readonly Bot[],
+                  t: readonly string[],
+                  en: boolean,
+                  prefix?: string,
+                ) => void setBotsTools(bs, t, en, prefix),
               }
             : {})}
         />

@@ -34,6 +34,7 @@ import {
   BotEmailPurelymailTestParams,
   BotEmailPurelymailUpdateParams,
   BotEmailView,
+  ComposioApprovalPreset,
   ComposioLinkResult,
   ComposioStatusView,
   ComposioToolkitView,
@@ -1966,6 +1967,13 @@ export const ClientToHub = {
       risk: z.enum(["read", "write"]),
     }),
     z.object({ tool: ComposioToolView }),
+  ),
+  /**
+   * CN-09: switches the caller's Composio approval preset (`reads_auto` or `ask_all`).
+   */
+  "composio.preset": request(
+    z.object({ preset: ComposioApprovalPreset }).strict(),
+    z.object({ status: ComposioStatusView }),
   ),
   /**
    * CN-01a: the caller's remote MCP servers (BokyDo and anything added by address) and

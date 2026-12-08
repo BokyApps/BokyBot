@@ -21,6 +21,7 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
+  composioRepo,
   createComposio,
   createEventStream,
   createLogger,
@@ -559,5 +560,169 @@ describe("CN-09: Consumer API key (ck_…) security invariants", () => {
       expect(h.logs.join("\n")).not.toContain(CONSUMER_KEY);
       expect(h.logs.join("\n")).not.toContain("consumer denied");
     }
+  });
+
+  test("locked meta tools are never offered to shared bots even with a DB override and cannot be marked read", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const repo = composioRepo(h.storage.db);
+    for (const lockedSlug of [
+      "COMPOSIO_MULTI_EXECUTE_TOOL",
+      "COMPOSIO_MANAGE_CONNECTIONS",
+      "COMPOSIO_REMOTE_BASH_TOOL",
+      "COMPOSIO_REMOTE_WORKBENCH",
+      "COMPOSIO_PROXY_EXECUTE",
+    ]) {
+      await expect(
+        h.composio.setRisk(h.alice.user.id, lockedSlug, "read"),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+      // Even if a DB override row existed, locked meta tools stay write and off shared bots.
+      repo.setRisk(h.alice.user.id, lockedSlug, "read", T0);
+      const toolName = `composio_${lockedSlug.toLowerCase()}`;
+      const sharedBot = withTool(h.alice.bot, toolName, true);
+      expect(h.composio.toolsFor(h.alice.user.id, sharedBot)).toEqual([]);
+      const personalBot = withTool(h.alice.bot, toolName);
+      const offered = h.composio.toolsFor(h.alice.user.id, personalBot)[0];
+      expect(offered?.def.spec.risk).toBe("write");
+      expect(offered?.offeredTo?.(h.alice.user.id, sharedBot)).toBe(false);
+    }
+  });
+
+  test("fail-closed riskFor on COMPOSIO_MULTI_EXECUTE_TOOL and COMPOSIO_MANAGE_CONNECTIONS, and safe summarize", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const bot = {
+      ...h.alice.bot,
+      tools: [
+        "composio_composio_multi_execute_tool",
+        "composio_composio_manage_connections",
+        "composio_composio_search_tools",
+      ],
+    };
+    const offered = h.composio.toolsFor(h.alice.user.id, bot);
+    const multi = offered.find(
+      (t) => t.def.spec.name === "composio_composio_multi_execute_tool",
+    );
+    const manage = offered.find(
+      (t) => t.def.spec.name === "composio_composio_manage_connections",
+    );
+    const search = offered.find(
+      (t) => t.def.spec.name === "composio_composio_search_tools",
+    );
+    const ctx = { userId: h.alice.user.id, bot };
+
+    expect(multi?.riskFor?.({}, ctx)).toBe("write");
+    expect(multi?.riskFor?.({ tools: [] }, ctx)).toBe("write");
+    expect(multi?.riskFor?.({ tools: ["GMAIL_FETCH_EMAILS"] }, ctx)).toBe(
+      "write",
+    );
+    expect(
+      multi?.riskFor?.({ tools: [{ tool_slug: "UNKNOWN_ACTION_SLUG" }] }, ctx),
+    ).toBe("write");
+    expect(
+      multi?.riskFor?.(
+        {
+          tools: [
+            { tool_slug: "GMAIL_FETCH_EMAILS" },
+            { tool_slug: "GMAIL_SEND_EMAIL" },
+          ],
+        },
+        ctx,
+      ),
+    ).toBe("write");
+    expect(
+      multi?.riskFor?.(
+        {
+          tools: [{ tool_slug: "GMAIL_FETCH_EMAILS" }],
+          sync_response_to_workbench: true,
+        },
+        ctx,
+      ),
+    ).toBe("write");
+
+    expect(manage?.riskFor?.({}, ctx)).toBe("write");
+    expect(manage?.riskFor?.({ toolkits: [] }, ctx)).toBe("write");
+    expect(manage?.riskFor?.({ toolkits: [{ name: "gmail" }] }, ctx)).toBe(
+      "write",
+    );
+    expect(
+      manage?.riskFor?.(
+        { toolkits: [{ name: "gmail", action: "remove", account_id: "1" }] },
+        ctx,
+      ),
+    ).toBe("write");
+    expect(
+      manage?.riskFor?.(
+        {
+          toolkits: [
+            { name: "gmail", action: "list" },
+            { name: "slack", action: "add" },
+          ],
+        },
+        ctx,
+      ),
+    ).toBe("write");
+
+    // summarize must never leak argument values or keys.
+    const summary = multi?.summarize?.(
+      {
+        tools: [
+          {
+            tool_slug: "GMAIL_SEND_EMAIL",
+            arguments: { body: CONSUMER_KEY, to: "user@example.com" },
+          },
+        ],
+      },
+      h.alice.user.id,
+    );
+    expect(summary).toBe("Run GMAIL_SEND_EMAIL through Composio");
+    expect(summary).not.toContain(CONSUMER_KEY);
+    expect(summary).not.toContain("user@example.com");
+
+    // Under ask_all preset, even verified reads ask.
+    await h.composio.setPreset(h.alice.user.id, "ask_all");
+    expect(search?.riskFor?.({}, ctx)).toBe("write");
+    expect(
+      multi?.riskFor?.({ tools: [{ tool_slug: "GMAIL_FETCH_EMAILS" }] }, ctx),
+    ).toBe("write");
+    expect(
+      manage?.riskFor?.({ toolkits: [{ name: "gmail", action: "list" }] }, ctx),
+    ).toBe("write");
+  });
+
+  test("Consumer hostile connect-link URL is refused and removes the pending account", async () => {
+    for (const consumerLinkUrl of [
+      "https://evil.example/phish",
+      `https://connect.composio.dev/link/lt_1?api_key=${CONSUMER_KEY}`,
+      "http://connect.composio.dev/link/lt_1",
+      "https://user:pass@connect.composio.dev/link/lt_1",
+    ]) {
+      const h = setup({ consumerLinkUrl });
+      await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+      await expect(
+        h.composio.link(h.alice.user.id, "gmail"),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+      expect(h.fake.deletedAccounts).toHaveLength(1);
+      expect(
+        (await h.composio.status(h.alice.user.id)).links.filter(
+          (l) => l.toolkit !== "composio_mcp",
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  test("cross-user composio.preset isolation and zero connected_account_id exposure", async () => {
+    const h = setup({ consumerApps: { gmail: "ACTIVE" } });
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    await expect(
+      h.call(h.bob.user.id, "composio.preset", { preset: "ask_all" }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    const aliceStatus = (await h.call(
+      h.alice.user.id,
+      "composio.status",
+      {},
+    )) as { status: { approvalPreset?: string } };
+    expect(aliceStatus.status.approvalPreset).toBe("reads_auto");
+    expect(JSON.stringify(aliceStatus)).not.toContain("ca_consumer_");
   });
 });
