@@ -16,6 +16,7 @@ import type { HubClient } from "@bokybot/client";
 import {
   type Bot,
   COMPOSIO_POPULAR_APPS,
+  type ComposioAccountView,
   type ComposioApprovalPreset,
   type ComposioLinkView,
   type ComposioStatusView,
@@ -58,7 +59,12 @@ export type ConnectorsPanelClient = Pick<
   | "mcpServerRemove"
   | "mcpServerRisk"
 > &
-  Partial<Pick<HubClient, "botList" | "botUpdate" | "composioPreset">> &
+  Partial<
+    Pick<
+      HubClient,
+      "botList" | "botUpdate" | "composioPreset" | "composioRenameAccount"
+    >
+  > &
   Partial<GitAccountsClient> & {
     /**
      * CN-01b: a finished sign-in arrives as `mcpServer.changed`, so the open Settings tab
@@ -547,6 +553,22 @@ function CalendarForm({
  * straight to the vault. A pending link shows the hosted sign-in as a link (never a
  * `javascript:` URL) and polls the Hub for the active account.
  */
+function hasPendingComposio(links: readonly ComposioLinkView[]): boolean {
+  return links.some(
+    (link) =>
+      link.status === "pending" ||
+      (link.accounts?.some((account) => account.status === "pending") ?? false),
+  );
+}
+
+function summarizeComposioAccountStatus(
+  accounts: readonly ComposioAccountView[],
+): "connected" | "pending" | "error" {
+  if (accounts.some((a) => a.status === "connected")) return "connected";
+  if (accounts.some((a) => a.status === "pending")) return "pending";
+  return "error";
+}
+
 function ComposioTile({
   client,
   initial,
@@ -588,7 +610,10 @@ function ComposioTile({
   );
   const [searched, setSearched] = useState(initialToolkits !== undefined);
   const [pendingUrl, setPendingUrl] = useState<string>();
+  const [pendingUrls, setPendingUrls] = useState<Record<string, string>>({});
   const [confirmingUnlink, setConfirmingUnlink] = useState<string>();
+  const [renamingKey, setRenamingKey] = useState<string>();
+  const [renameDraft, setRenameDraft] = useState("");
 
   useEffect(() => {
     if (initial) return;
@@ -612,16 +637,18 @@ function ComposioTile({
   }, [client, initial]);
 
   // A sign-in happens in another tab, so the only way to see it finish is to ask again.
+  const hasPending = status ? hasPendingComposio(status.links) : false;
   useEffect(() => {
-    if (!status?.links.some((link) => link.status === "pending")) return;
+    if (!hasPending) return;
     let live = true;
     const timer = setInterval(() => {
       void client.composioStatus(true).then(
         (result) => {
           if (!live) return;
           setStatus(result.status);
-          if (!result.status.links.some((l) => l.status === "pending")) {
+          if (!hasPendingComposio(result.status.links)) {
             setPendingUrl(undefined);
+            setPendingUrls({});
           }
         },
         () => {},
@@ -631,7 +658,7 @@ function ComposioTile({
       live = false;
       clearInterval(timer);
     };
-  }, [client, status?.links]);
+  }, [client, hasPending]);
 
   const apply = (next: ComposioStatusView) => setStatus(next);
   const replaceLink = (link: ComposioLinkView) => {
@@ -681,8 +708,9 @@ function ComposioTile({
     try {
       const result = await client.composioStatus(true);
       apply(result.status);
-      if (!result.status.links.some((l) => l.status === "pending")) {
+      if (!hasPendingComposio(result.status.links)) {
         setPendingUrl(undefined);
+        setPendingUrls({});
       }
     } catch (reason) {
       setError(
@@ -705,6 +733,9 @@ function ComposioTile({
       setToolkits([]);
       setSearched(false);
       setPendingUrl(undefined);
+      setPendingUrls({});
+      setRenamingKey(undefined);
+      setRenameDraft("");
     } catch (reason) {
       setError(
         reason instanceof Error
@@ -734,7 +765,27 @@ function ComposioTile({
     }
   };
 
-  const link = async (toolkit: string) => {
+  const openValidatedUrl = (rawUrl: string): string | undefined => {
+    const url = externalUrl(rawUrl);
+    if (url === undefined) {
+      setError("Composio returned a sign-in link the browser won't open.");
+      return undefined;
+    }
+    try {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch {
+      // A browser that refuses the tab still gets the clickable fallback banner below.
+    }
+    setPendingUrl(url);
+    return url;
+  };
+
+  const link = async (toolkit: string, cachedUrlKey?: string) => {
+    if (cachedUrlKey && pendingUrls[cachedUrlKey] !== undefined) {
+      setError(undefined);
+      openValidatedUrl(pendingUrls[cachedUrlKey] as string);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -744,16 +795,18 @@ function ComposioTile({
         setPendingUrl(undefined);
         return;
       }
-      const url = externalUrl(result.url);
-      if (url === undefined) {
-        setError("Composio returned a sign-in link the browser won't open.");
-      } else {
-        try {
-          window.open(url, "_blank", "noopener,noreferrer");
-        } catch {
-          // A browser that blocks popups still gets the clickable fallback banner below.
+      const url = openValidatedUrl(result.url);
+      if (url !== undefined) {
+        const slotId =
+          result.accountId ??
+          result.link.accounts?.findLast((a) => a.status === "pending")
+            ?.accountId;
+        if (slotId) {
+          setPendingUrls((prev) => ({
+            ...prev,
+            [`${toolkit}:${slotId}`]: url,
+          }));
         }
-        setPendingUrl(url);
       }
     } catch (reason) {
       setError(
@@ -766,28 +819,87 @@ function ComposioTile({
     }
   };
 
-  const unlink = async (toolkit: string) => {
+  const unlink = async (toolkit: string, accountId?: string) => {
     setBusy(true);
     setError(undefined);
     try {
-      const result = await client.composioUnlink(toolkit);
+      const result = await client.composioUnlink(toolkit, accountId);
       if (result.removed) {
-        setStatus((current) =>
-          current
-            ? {
-                ...current,
-                links: current.links.filter((l) => l.toolkit !== toolkit),
-              }
-            : current,
-        );
+        let stillHasPending = false;
+        setStatus((current) => {
+          if (!current) return current;
+          const nextLinks =
+            accountId === undefined
+              ? current.links.filter((l) => l.toolkit !== toolkit)
+              : current.links.flatMap((l) => {
+                  if (l.toolkit !== toolkit) return [l];
+                  const nextAccounts = (l.accounts ?? []).filter(
+                    (a) => a.accountId !== accountId,
+                  );
+                  if (nextAccounts.length === 0) return [];
+                  return [
+                    {
+                      ...l,
+                      status: summarizeComposioAccountStatus(nextAccounts),
+                      accounts: nextAccounts,
+                    },
+                  ];
+                });
+          stillHasPending = hasPendingComposio(nextLinks);
+          return { ...current, links: nextLinks };
+        });
+        if (accountId !== undefined) {
+          setPendingUrls((prev) => {
+            const next = { ...prev };
+            delete next[`${toolkit}:${accountId}`];
+            return next;
+          });
+        } else {
+          setPendingUrls((prev) => {
+            const next: Record<string, string> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (!k.startsWith(`${toolkit}:`)) next[k] = v;
+            }
+            return next;
+          });
+        }
+        if (!stillHasPending) setPendingUrl(undefined);
       }
       setConfirmingUnlink(undefined);
-      setPendingUrl(undefined);
     } catch (reason) {
       setError(
         reason instanceof Error
           ? visible(reason.message)
           : "that app couldn't be unlinked",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renameAccount = async (toolkit: string, accountId: string) => {
+    if (!client.composioRenameAccount) return;
+    const trimmed = renameDraft.trim();
+    if (trimmed === "") {
+      setError("Enter a label for this account.");
+      return;
+    }
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.composioRenameAccount({
+        toolkit,
+        accountId,
+        alias: trimmed,
+      });
+      replaceLink(result.link);
+      setRenamingKey(undefined);
+      setRenameDraft("");
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? visible(reason.message)
+          : "that account's label couldn't be updated",
       );
     } finally {
       setBusy(false);
@@ -874,13 +986,16 @@ function ComposioTile({
         </div>
         <p className="mt-1 text-xs text-muted">
           Sign in to Gmail, Calendar, Drive, Notion, Slack and about a thousand
-          more apps with one key.
+          more apps with one key — including multiple accounts per app, managed
+          directly inside BokyBot.
         </p>
         <p className="mt-2 rounded-card border border-border p-2 text-xs text-muted">
           Uses Composio, a third-party service: it holds the sign-ins for the
           apps you link and sees what your bots fetch. Google's sign-in screen
           says “Composio”. Free for personal use: 10,000 tool calls a month and
-          10 linked accounts per app.
+          10 linked accounts per app. Once you enter your key, you can connect,
+          label, and remove accounts here without visiting
+          dashboard.composio.dev.
         </p>
         <ErrorLine text={error} />
         {editing ? (
@@ -1146,8 +1261,9 @@ function ComposioTile({
       </div>
 
       <p className="mt-1 text-xs text-muted">
-        Composio holds your app sign-ins and sees what bots fetch. Connect your
-        apps below and choose which bots can use them.
+        Composio holds your app sign-ins and sees what bots fetch. Connect apps,
+        add multiple accounts per app, label them (e.g. Personal or School), and
+        remove accounts right here without visiting dashboard.composio.dev.
       </p>
       <ErrorLine text={error} />
       {status.status === "error" && status.lastError !== undefined ? (
@@ -1312,6 +1428,10 @@ function ComposioTile({
           const isConnected = linkState?.status === "connected";
           const isPending = linkState?.status === "pending";
           const isError = linkState?.status === "error";
+          const accounts = linkState?.accounts ?? [];
+          const connectedAccountsCount = accounts.filter(
+            (a) => a.status === "connected",
+          ).length;
           return (
             <div
               key={app.slug}
@@ -1346,47 +1466,255 @@ function ComposioTile({
                     {visible(linkState.lastError)}
                   </p>
                 ) : null}
+
+                {isConnected && accounts.length > 0 ? (
+                  <ul className="mt-2 flex flex-col gap-1.5">
+                    {accounts.map((acc, idx) => {
+                      const accKey = `${app.slug}:${acc.accountId}`;
+                      const confirmKey = `acc:${accKey}`;
+                      const isRenaming = renamingKey === accKey;
+                      const isSynthetic = acc.accountId.startsWith("pending_");
+                      const secondaryText = acc.label ?? acc.email ?? undefined;
+                      const displayIdentifier =
+                        acc.alias ??
+                        secondaryText ??
+                        (accounts.length > 1
+                          ? `Account ${idx + 1}`
+                          : "Connected account");
+
+                      if (acc.status === "pending") {
+                        return (
+                          <li
+                            key={acc.accountId}
+                            className="flex flex-col gap-1.5 rounded-card border border-border bg-bg/60 p-1.5 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <span className="font-medium text-fg">
+                                {acc.alias ? visible(acc.alias) : "New account"}
+                              </span>
+                              <span className="text-[11px] text-muted">
+                                Waiting for sign-in…
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                aria-label={`Sign in to ${app.name} account`}
+                                disabled={busy}
+                                onClick={() => void link(app.slug, accKey)}
+                                className="min-h-7 rounded-card border border-accent bg-accent/15 px-2 text-xs font-medium text-fg disabled:opacity-50"
+                              >
+                                Sign in
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Cancel pending ${app.name} account`}
+                                disabled={busy}
+                                onClick={() =>
+                                  void unlink(app.slug, acc.accountId)
+                                }
+                                className="min-h-7 rounded-card border border-border px-2 text-xs text-muted hover:text-fg disabled:opacity-50"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      }
+
+                      return (
+                        <li
+                          key={acc.accountId}
+                          className="flex flex-col gap-1.5 rounded-card border border-border bg-bg/60 p-1.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="truncate font-medium text-fg">
+                                  {visible(displayIdentifier)}
+                                </span>
+                                {connectedAccountsCount > 1 &&
+                                acc.isDefault === true ? (
+                                  <span className="rounded-card border border-accent bg-accent/15 px-1 py-0.5 text-[10px] font-medium text-fg">
+                                    Default
+                                  </span>
+                                ) : null}
+                                {acc.status === "error" ? (
+                                  <span className="rounded-card border border-border px-1 py-0.5 text-[10px] text-danger">
+                                    Needs attention
+                                  </span>
+                                ) : null}
+                              </div>
+                              {acc.alias !== undefined &&
+                              secondaryText !== undefined &&
+                              secondaryText !== acc.alias ? (
+                                <p className="truncate text-[11px] text-muted">
+                                  {visible(secondaryText)}
+                                </p>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          {isRenaming ? (
+                            <form
+                              className="flex flex-wrap items-center gap-1"
+                              onSubmit={(event) => {
+                                event.preventDefault();
+                                void renameAccount(app.slug, acc.accountId);
+                              }}
+                            >
+                              <input
+                                type="text"
+                                aria-label={`Label for ${displayIdentifier} (${app.name})`}
+                                value={renameDraft}
+                                maxLength={100}
+                                placeholder="e.g. Personal, School"
+                                onChange={(event) =>
+                                  setRenameDraft(event.currentTarget.value)
+                                }
+                                className="min-h-7 min-w-0 flex-1 rounded-card border border-border bg-bg px-2 text-xs text-fg"
+                              />
+                              <button
+                                type="submit"
+                                disabled={busy}
+                                className="min-h-7 rounded-card bg-accent px-2 text-xs font-semibold text-accent-fg disabled:opacity-50"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setRenamingKey(undefined);
+                                  setRenameDraft("");
+                                }}
+                                className="min-h-7 rounded-card border border-border px-2 text-xs text-muted hover:text-fg disabled:opacity-50"
+                              >
+                                Cancel
+                              </button>
+                            </form>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {client.composioRenameAccount && !isSynthetic ? (
+                                <button
+                                  type="button"
+                                  aria-label={`Rename ${displayIdentifier} (${app.name})`}
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setRenamingKey(accKey);
+                                    setRenameDraft(acc.alias ?? "");
+                                    setConfirmingUnlink(undefined);
+                                  }}
+                                  className="min-h-7 rounded-card border border-border px-2 text-[11px] text-muted hover:text-fg disabled:opacity-50"
+                                >
+                                  Rename
+                                </button>
+                              ) : null}
+                              {confirmingUnlink === confirmKey ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void unlink(app.slug, acc.accountId)
+                                    }
+                                    className="min-h-7 rounded-card bg-accent px-2 text-[11px] font-semibold text-accent-fg disabled:opacity-50"
+                                  >
+                                    Yes, unlink
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      setConfirmingUnlink(undefined)
+                                    }
+                                    className="min-h-7 rounded-card border border-border px-2 text-[11px] text-fg disabled:opacity-50"
+                                  >
+                                    Keep it
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  aria-label={`Unlink ${displayIdentifier} (${app.name})`}
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setConfirmingUnlink(confirmKey);
+                                    setRenamingKey(undefined);
+                                  }}
+                                  className="min-h-7 rounded-card border border-border px-2 text-[11px] text-muted hover:text-fg disabled:opacity-50"
+                                >
+                                  Unlink
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
                 {isConnected ? (
-                  confirmingUnlink === app.slug ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void unlink(app.slug)}
-                        className="min-h-8 rounded-card bg-accent px-2.5 text-xs font-semibold text-accent-fg disabled:opacity-50"
-                      >
-                        Yes, unlink
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => setConfirmingUnlink(undefined)}
-                        className="min-h-8 rounded-card border border-border px-2.5 text-xs text-fg disabled:opacity-50"
-                      >
-                        Keep it
-                      </button>
-                    </>
-                  ) : (
+                  <>
                     <button
                       type="button"
-                      aria-label={`Unlink ${app.name}`}
+                      aria-label={`+ Add account (${app.name})`}
                       disabled={busy}
-                      onClick={() => setConfirmingUnlink(app.slug)}
-                      className="min-h-8 rounded-card border border-border px-2.5 text-xs text-muted hover:text-fg disabled:opacity-50"
+                      onClick={() => void link(app.slug)}
+                      className="min-h-8 rounded-card border border-border px-2.5 text-xs font-medium text-fg disabled:opacity-50"
                     >
-                      Unlink
+                      + Add account
                     </button>
-                  )
+                    {accounts.length === 0 ? (
+                      confirmingUnlink === app.slug ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void unlink(app.slug)}
+                            className="min-h-8 rounded-card bg-accent px-2.5 text-xs font-semibold text-accent-fg disabled:opacity-50"
+                          >
+                            Yes, unlink
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmingUnlink(undefined)}
+                            className="min-h-8 rounded-card border border-border px-2.5 text-xs text-fg disabled:opacity-50"
+                          >
+                            Keep it
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          aria-label={`Unlink ${app.name}`}
+                          disabled={busy}
+                          onClick={() => setConfirmingUnlink(app.slug)}
+                          className="min-h-8 rounded-card border border-border px-2.5 text-xs text-muted hover:text-fg disabled:opacity-50"
+                        >
+                          Unlink
+                        </button>
+                      )
+                    ) : null}
+                  </>
                 ) : isPending ? (
                   <>
                     <button
                       type="button"
                       aria-label={`Sign in to ${app.name}`}
                       disabled={busy}
-                      onClick={() => void link(app.slug)}
+                      onClick={() =>
+                        void link(
+                          app.slug,
+                          accounts[0]
+                            ? `${app.slug}:${accounts[0].accountId}`
+                            : undefined,
+                        )
+                      }
                       className="min-h-8 rounded-card border border-accent bg-accent/15 px-2.5 text-xs font-medium text-fg disabled:opacity-50"
                     >
                       Sign in
@@ -1395,7 +1723,14 @@ function ComposioTile({
                       type="button"
                       aria-label={`Cancel ${app.name} sign-in`}
                       disabled={busy}
-                      onClick={() => void unlink(app.slug)}
+                      onClick={() =>
+                        void unlink(
+                          app.slug,
+                          accounts.length === 1
+                            ? accounts[0]?.accountId
+                            : undefined,
+                        )
+                      }
                       className="min-h-8 rounded-card border border-border px-2.5 text-xs text-muted hover:text-fg disabled:opacity-50"
                     >
                       Cancel

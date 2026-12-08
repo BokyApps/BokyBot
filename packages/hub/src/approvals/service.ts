@@ -951,8 +951,50 @@ export function createApprovals(options: ApprovalsOptions) {
     if (!current && call.bot.userId !== call.userId) {
       return { decision: "deny", reason: "bot is not visible" };
     }
+    if (call.alwaysAsk === true) {
+      return alwaysAskFor(call);
+    }
     commitTerminal(call);
     return { decision: "allow" };
+  }
+
+  /**
+   * Asks a person about a call whatever the mode says, YOLO included, and never Smart's
+   * model (H-62's device-file write: a vault value leaving the Hub for a node,
+   * decisions.md 2026-10-11; SV-11's first use of a key on a site, which has no device;
+   * Hub tools declaring `askOnWrite: true` when called with non-read risk).
+   * It never makes a denied call ask: the device's policy and the bot's devices still
+   * refuse first. The card shows `call.args`, so they must never hold a vault value.
+   */
+  async function alwaysAskFor(call: CallToAuthorize): Promise<Authorization> {
+    if (call.signal.aborted) {
+      return { decision: "deny", reason: "the run ended" };
+    }
+    const { device, verdict } = verdictFor(call);
+    if (verdict.decision === "deny") return verdict;
+    // A Hub tool that carries a credential to a host has no device (SV-11). Its card is
+    // still a person's to answer; with a device, `verdictFor` already refused one the run
+    // can't reach, so a `null` here means "no device", not "unreachable".
+    if (call.deviceId !== undefined && device === null) {
+      return { decision: "deny", reason: "no such device" };
+    }
+    if (call.unattended) {
+      return {
+        decision: "deny",
+        reason:
+          "a routine runs unattended and can't ask for approval; ask for this in a conversation instead",
+      };
+    }
+    const run = storage.runs.get(call.userId, call.runId);
+    if (!run) return { decision: "deny", reason: "the run ended" };
+    // A tainted run's card says so (PR-24): the secret leaves the Hub on a run that read
+    // something untrusted, and the person approving must see which.
+    return ask(
+      call,
+      run.conversationId,
+      device,
+      call.tainted ? "tainted" : "policy",
+    );
   }
 
   async function ask(
@@ -1634,40 +1676,7 @@ export function createApprovals(options: ApprovalsOptions) {
       stepUpProofs.delete(callId);
       return now() - proof.at <= STEP_UP_PROOF_MS ? proof.digest : undefined;
     },
-    /**
-     * Asks a person about a call whatever the mode says, YOLO included, and never Smart's
-     * model (H-62's device-file write: a vault value leaving the Hub for a node,
-     * decisions.md 2026-10-11; SV-11's first use of a key on a site, which has no device).
-     * It never makes a denied call ask: the device's policy and the bot's devices still
-     * refuse first. The card shows `call.args`, so they must never hold the value.
-     */
-    async alwaysAskFor(call: CallToAuthorize): Promise<Authorization> {
-      const { device, verdict } = verdictFor(call);
-      if (verdict.decision === "deny") return verdict;
-      // A Hub tool that carries a credential to a host has no device (SV-11). Its card is
-      // still a person's to answer; with a device, `verdictFor` already refused one the run
-      // can't reach, so a `null` here means "no device", not "unreachable".
-      if (call.deviceId !== undefined && device === null) {
-        return { decision: "deny", reason: "no such device" };
-      }
-      if (call.unattended) {
-        return {
-          decision: "deny",
-          reason:
-            "a routine runs unattended and can't ask for approval; ask for this in a conversation instead",
-        };
-      }
-      const run = storage.runs.get(call.userId, call.runId);
-      if (!run) return { decision: "deny", reason: "the run ended" };
-      // A tainted run's card says so (PR-24): the secret leaves the Hub on a run that read
-      // something untrusted, and the person approving must see which.
-      return ask(
-        call,
-        run.conversationId,
-        device,
-        call.tainted ? "tainted" : "policy",
-      );
-    },
+    alwaysAskFor,
     handler,
     policyForNewDevice,
     modeOf,

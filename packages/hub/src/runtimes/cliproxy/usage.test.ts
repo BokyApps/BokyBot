@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SubscriptionId } from "@bokybot/protocol";
 import type { ClientConnection } from "../../connection.ts";
+import { ANTIGRAVITY_USAGE_TIMEOUT_MS } from "../antigravity-usage.ts";
 import { GROK_USAGE_TIMEOUT_MS } from "../grok-usage.ts";
 import type { CliProxyCredential, CliProxyManagement } from "./management.ts";
 import {
@@ -280,10 +281,11 @@ describe("OB-28 subscription usage", () => {
     expect(asked).toHaveLength(1);
   });
 
-  test("other brains' usage joins in only when that brain is on", async () => {
+  test("other brains' usage joins in only when that brain is on and stays in sidebar order", async () => {
+    const on = new Set<SubscriptionId>(["commandcode", "antigravity"]);
     const usage = subscriptionUsage({
       management: () => null,
-      enabled: (id) => id === "commandcode",
+      enabled: (id) => on.has(id),
       now: () => NOW,
       extra: async () => [
         {
@@ -292,12 +294,27 @@ describe("OB-28 subscription usage", () => {
           accounts: [{ label: "sarel", windows: [] }],
         },
         {
+          id: "antigravity",
+          checkedAt: NOW,
+          accounts: [
+            {
+              label: "Antigravity",
+              windows: [{ name: "Gemini 5-hour", usedPercent: 10 }],
+            },
+          ],
+        },
+        {
           id: "grok",
           checkedAt: NOW,
           accounts: [{ label: "g", windows: [] }],
         },
       ],
     });
+    expect((await usage.list()).map((s) => s.id)).toEqual([
+      "antigravity",
+      "commandcode",
+    ]);
+    on.delete("antigravity");
     expect((await usage.list()).map((s) => s.id)).toEqual(["commandcode"]);
   });
 
@@ -328,8 +345,10 @@ describe("OB-28 subscription usage", () => {
   test("a source that hangs is left out at the deadline, through the client's request, and the healthy ones still answer (Sol, #507)", async () => {
     // The client gives up after 15 s (`requestTimeoutMs`); the read must answer before it.
     expect(USAGE_READ_DEADLINE_MS).toBeLessThan(15_000);
-    // Grok gives up on its own first, so a hung Grok reads as unavailable, not as missing.
+    // Grok and Antigravity give up on their own first, so a hung read reads as unavailable,
+    // not as missing.
     expect(GROK_USAGE_TIMEOUT_MS).toBeLessThan(USAGE_READ_DEADLINE_MS);
+    expect(ANTIGRAVITY_USAGE_TIMEOUT_MS).toBeLessThan(USAGE_READ_DEADLINE_MS);
     const { m } = proxy([cred({})]);
     const usage = subscriptionUsage({
       management: () => m,

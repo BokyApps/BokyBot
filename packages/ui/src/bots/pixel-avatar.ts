@@ -24,6 +24,7 @@ export interface Opt {
 
 /* ---------- grid + pixel helpers ---------- */
 const N = 32;
+export const GRID_SIZE = N;
 const DY = 3; // design rows are shifted down 3 so hats and antennas fit
 const CC = new Map<string, RGB>();
 function C(c: string | RGB): RGB {
@@ -1066,7 +1067,7 @@ function compose(s: Parts, a: Anim): Grid {
 }
 
 /** A pixel's colour as `#rrggbb`, or "" for a clear one. */
-const at = (g: Grid, i: number) => {
+const at = (g: readonly (RGB | undefined)[], i: number) => {
   const c = g[i];
   return c
     ? `#${((1 << 24) | (c[0] << 16) | (c[1] << 8) | c[2]).toString(16).slice(1)}`
@@ -1079,7 +1080,7 @@ const at = (g: Grid, i: number) => {
  * the chat's DOM stays free of anything the XSS corpus refuses, and the Hub's CSP already
  * allows `img-src data:`.
  */
-function url(g: Grid, box = `0 0 ${N} ${N}`) {
+function url(g: readonly (RGB | undefined)[], box = `0 0 ${N} ${N}`) {
   const d = new Map<string, string>();
   for (let y = 0; y < N; y++)
     for (let x = 0; x < N; ) {
@@ -1268,6 +1269,52 @@ export function badgeFrameUrl(
   return u;
 }
 
+/** Returns the 32×32 idle key-frame grid for a set of avatar parts. */
+export function idleGrid(
+  s: Parts,
+): readonly (readonly [number, number, number] | undefined)[] {
+  return compose(s, stateFrame("idle", s, 0, true));
+}
+
+/**
+ * Computes a tight, balanced square bounding box around the occupied pixels in a 32×32 grid,
+ * with `pad` pixels of breathing room on each side.
+ */
+export function cropBounds(
+  grid: readonly (readonly [number, number, number] | undefined)[],
+  pad = 1,
+): { x: number; y: number; size: number } {
+  let minX = N;
+  let maxX = -1;
+  let minY = N;
+  let maxY = -1;
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      if (grid[y * N + x] !== undefined) {
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) {
+    return { x: 0, y: 0, size: N };
+  }
+  const width = maxX - minX + 1;
+  const height = maxY - minY + 1;
+  const size = Math.min(N, Math.max(width, height) + pad * 2);
+  const x = Math.max(
+    0,
+    Math.min(N - size, Math.round((minX + maxX + 1 - size) / 2)),
+  );
+  const y = Math.max(
+    0,
+    Math.min(N - size, Math.round((minY + maxY + 1 - size) / 2)),
+  );
+  return { x, y, size };
+}
+
 /** One still frame, optionally cropped to an SVG viewBox (the builder's eye and face chips). */
 const STILLS = new Map<string, string>();
 export function still(s: Parts, box?: string): string {
@@ -1275,7 +1322,7 @@ export function still(s: Parts, box?: string): string {
   let u = STILLS.get(key);
   if (u === undefined) {
     if (STILLS.size >= 2000) STILLS.clear();
-    u = url(compose(s, stateFrame("idle", s, 0, true)), box);
+    u = url(idleGrid(s), box);
     STILLS.set(key, u);
   }
   return u;

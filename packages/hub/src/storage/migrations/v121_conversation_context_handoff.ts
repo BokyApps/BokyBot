@@ -8,10 +8,10 @@ import type { Migration } from "./legacy-v0-v99.ts";
  * 2. Adds `conversation_context_state` for persistent per-conversation token usage and compaction state.
  * 3. Adds `conversation_handoffs` for structured handoff summaries, taint metadata, and consumption tracking.
  */
-export const v120ConversationContextHandoff: Migration = {
-  version: 120,
+export const v121ConversationContextHandoff: Migration = {
+  version: 121,
   name: "conversation_context_handoff",
-  sql: `CREATE TABLE messages_v120 (
+  sql: `CREATE TABLE messages_v121 (
     id              TEXT PRIMARY KEY,
     user_id         TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     conversation_id TEXT NOT NULL,
@@ -29,7 +29,7 @@ export const v120ConversationContextHandoff: Migration = {
     FOREIGN KEY (conversation_id, user_id) REFERENCES conversations (id, user_id) ON DELETE CASCADE
   ) STRICT;
 
-  INSERT INTO messages_v120 (
+  INSERT INTO messages_v121 (
     rowid, id, user_id, conversation_id, role, text, is_final,
     run_id, device_id, created_at, attachments, requested_by,
     boundary, boundary_kind, email
@@ -42,7 +42,7 @@ export const v120ConversationContextHandoff: Migration = {
   ORDER BY rowid;
 
   DROP TABLE messages;
-  ALTER TABLE messages_v120 RENAME TO messages;
+  ALTER TABLE messages_v121 RENAME TO messages;
 
   CREATE INDEX idx_messages_user_conversation ON messages (user_id, conversation_id, created_at);
   CREATE INDEX idx_messages_boundary ON messages (user_id, conversation_id, boundary_kind, created_at)

@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "What a bot is, what a brain is, and how to change either"
-updated: "2026-12-05"
+updated: "2026-12-08"
 sources: []
 ---
 # Bots and brains
@@ -75,10 +75,10 @@ owner's single account and keeps it out of third-party proxy serving or account 
   endpoint, the **Approval brain**, and **backup brains** refuse it before `agy` starts.
 - **Your own, unshared bots.** An Antigravity bot can't be shared, and family members' bots
   can't use it.
-- **No usage bars and no back-channel.** The Hub never reads Antigravity's sign-in token or asks
-  Google anything itself; `agy` does all the talking to Google. It tells `agy` it is
-  "BokyBot", not another app, and sends it no hidden system prompt. When your Antigravity
-  quota runs out, the chat says so in a plain sentence.
+- **No back-channel.** The Hub never reads Antigravity's sign-in token or asks Google anything
+  itself; official `agy` does all the talking to Google (including quota bars via `agy usage`).
+  It tells `agy` it is "BokyBot", not another app, and sends it no hidden system prompt. When your
+  Antigravity quota runs out, the chat says so in a plain sentence.
 
 Every tool call `agy` wants to make is asked of BokyBot's approvals, once each, and it runs in
 the bot's sandbox.
@@ -87,7 +87,8 @@ What a bot should say if asked: "Antigravity is Google's Gemini through your own
 subscription. The Hub has one Antigravity account, yours, and runs your own unshared bots
 through the official agy client for chats, routines, and delegations — never
 shared, never served as an OpenAI-compatible proxy, never in the account pool, and never as
-approvals or a backup. It shows no usage bars, because the Hub never asks Google for them."
+approvals or a backup. Its usage bars are read through the official agy CLI, never by the Hub
+reading tokens or calling Google directly."
 
 ### Grok in the account pool
 

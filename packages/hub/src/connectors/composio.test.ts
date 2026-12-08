@@ -758,10 +758,14 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
     // Real app rows store no duplicate tools; catalogue emits only the 12 MCP tools.
     for (const app of appLinks) {
       expect(app.tools).toEqual([]);
+      expect(app.accounts).toHaveLength(1);
     }
     expect(h.composio.toolNames(h.alice.user.id)).toHaveLength(12);
-    // connected_account_id must never leak across status views.
-    expect(JSON.stringify(status)).not.toContain("ca_consumer_");
+    // API keys, vault refs, user_key, and router_session must never leak across status views.
+    const serialized = JSON.stringify(status);
+    expect(serialized).not.toContain(CONSUMER_KEY);
+    expect(serialized).not.toContain("consumer_mcp");
+    expect(serialized).not.toContain("vlt_");
   });
 
   test("app discovery falls back to Source 1 when list fails, and preserves pending links on refresh", async () => {
@@ -826,10 +830,23 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
     const discovered = await h.composio.toolkits(h.alice.user.id, "airtable");
     expect(discovered.some((t) => t.slug === "airtable")).toBe(true);
 
-    // Linking an already active app returns empty URL and connected status.
-    const already = await h.composio.link(h.alice.user.id, "gmail");
-    expect(already.url).toBe("");
-    expect(already.link.status).toBe("connected");
+    // Linking an already-active app starts a new sign-in for an additional account
+    // while keeping the existing connected account active.
+    const second = await h.composio.link(h.alice.user.id, "gmail", {
+      alias: "School",
+    });
+    expect(second.url).toMatch(
+      /^https:\/\/connect\.composio\.dev\/link\/lt_consumer_gmail/,
+    );
+    expect(second.accountId).toBeDefined();
+    expect(second.link.status).toBe("connected");
+    expect(second.link.accounts).toHaveLength(2);
+    expect(second.link.accounts?.[0]?.status).toBe("connected");
+    expect(second.link.accounts?.[1]).toMatchObject({
+      accountId: second.accountId,
+      alias: "School",
+      status: "pending",
+    });
 
     // Unlink calls COMPOSIO_MANAGE_CONNECTIONS remove and deletes the row.
     expect(await h.composio.unlink(h.alice.user.id, "composio_mcp")).toBe(
@@ -1354,6 +1371,528 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
       "googledrive",
       "googlephotos",
       "youtube",
+    ]);
+  });
+});
+
+describe("CN-09: multi-account management", () => {
+  test("Consumer mode syncs multiple accounts with user_info email/label, alias, and isDefault, ignoring DELETED/INACTIVE", async () => {
+    const h = setup({
+      consumerApps: { gmail: "ACTIVE" },
+      consumerListResults: {
+        gmail: {
+          status: "ACTIVE",
+          accounts: [
+            {
+              id: "ca_gmail_personal",
+              status: "ACTIVE",
+              alias: "Personal",
+              is_default: true,
+              user_info: { email: "jmsarel@gmail.com", name: "Sarel" },
+              connected_at: T0,
+            },
+            {
+              id: "ca_gmail_school",
+              status: "ACTIVE",
+              user_info: '{"email":"sarel@school.edu"}',
+              connected_at: T0 + 1000,
+            },
+            {
+              id: "ca_gmail_old",
+              status: "DELETED",
+              user_info: { email: "deleted@example.com" },
+            },
+            {
+              id: "ca_gmail_inactive",
+              status: "INACTIVE",
+              user_info: { email: "inactive@example.com" },
+            },
+          ],
+        },
+      },
+    });
+
+    const status = await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const gmail = status.links.find((l) => l.toolkit === "gmail");
+    expect(gmail?.status).toBe("connected");
+    expect(gmail?.accounts).toEqual([
+      {
+        accountId: "ca_gmail_personal",
+        email: "jmsarel@gmail.com",
+        label: "Sarel (jmsarel@gmail.com)",
+        alias: "Personal",
+        isDefault: true,
+        status: "connected",
+        connectedAt: T0,
+      },
+      {
+        accountId: "ca_gmail_school",
+        email: "sarel@school.edu",
+        label: "sarel@school.edu",
+        status: "connected",
+        connectedAt: T0 + 1000,
+      },
+    ]);
+    const repo = composioRepo(h.storage.db);
+    expect(repo.link(h.alice.user.id, "gmail")?.connected_account_id).toBe(
+      "ca_gmail_personal",
+    );
+  });
+
+  test("Developer mode syncs multiple accounts with user_info, alias, and isDefault, preserving tools across extra account sign-in", async () => {
+    const h = setup({
+      devAccounts: {
+        gmail: [
+          {
+            id: "ca_dev_personal",
+            status: "ACTIVE",
+            alias: "Personal",
+            isDefault: true,
+            userInfo: { email: "jmsarel@gmail.com" },
+            connectedAt: T0,
+          },
+          {
+            id: "ca_dev_school",
+            status: "ACTIVE",
+            alias: "School",
+            userInfo: { email: "sarel@school.edu", name: "Sarel School" },
+            connectedAt: T0 + 500,
+          },
+          {
+            id: "ca_dev_deleted",
+            status: "DELETED",
+            userInfo: { email: "gone@example.com" },
+          },
+        ],
+      },
+    });
+    await h.composio.connect(h.alice.user.id, KEY);
+    const repo = composioRepo(h.storage.db);
+    repo.insertLink({
+      id: newId("connector"),
+      user_id: h.alice.user.id,
+      toolkit_slug: "gmail",
+      toolkit_name: "Gmail",
+      connected_account_id: "ca_dev_personal",
+      status: "connected",
+      tools: "[]",
+      last_error: null,
+      created_at: T0,
+      updated_at: T0,
+    });
+
+    const status = await h.composio.status(h.alice.user.id, { refresh: true });
+    const gmail = status.links.find((l) => l.toolkit === "gmail");
+    expect(gmail?.status).toBe("connected");
+    expect(gmail?.tools?.length).toBeGreaterThan(0);
+    expect(gmail?.accounts).toEqual([
+      {
+        accountId: "ca_dev_personal",
+        email: "jmsarel@gmail.com",
+        label: "jmsarel@gmail.com",
+        alias: "Personal",
+        isDefault: true,
+        status: "connected",
+        connectedAt: T0,
+      },
+      {
+        accountId: "ca_dev_school",
+        email: "sarel@school.edu",
+        label: "Sarel School (sarel@school.edu)",
+        alias: "School",
+        status: "connected",
+        connectedAt: T0 + 500,
+      },
+    ]);
+
+    // Adding a 3rd account keeps the 2 active accounts AND existing tools intact.
+    const third = await h.composio.link(h.alice.user.id, "gmail", {
+      alias: "Work",
+    });
+    expect(third.url).toContain("https://app.composio.dev/link/");
+    expect(third.accountId).toBeDefined();
+    expect(third.link.status).toBe("connected");
+    expect(third.link.tools?.length).toBeGreaterThan(0);
+    expect(third.link.accounts).toHaveLength(3);
+    expect(third.link.accounts?.[2]).toMatchObject({
+      accountId: third.accountId,
+      alias: "Work",
+      status: "pending",
+    });
+
+    // Refresh while pending keeps active accounts active and 3rd pending.
+    const mid = await h.composio.status(h.alice.user.id, { refresh: true });
+    const midGmail = mid.links.find((l) => l.toolkit === "gmail");
+    expect(midGmail?.status).toBe("connected");
+    expect(midGmail?.accounts?.map((a) => a.status)).toEqual([
+      "connected",
+      "connected",
+      "pending",
+    ]);
+
+    // Completing the 3rd sign-in upgrades it to connected with its alias preserved.
+    h.fake.complete("gmail", {
+      ...(third.accountId !== undefined ? { accountId: third.accountId } : {}),
+      email: "sarel@work.com",
+    });
+    const done = await h.composio.status(h.alice.user.id, { refresh: true });
+    const doneGmail = done.links.find((l) => l.toolkit === "gmail");
+    expect(
+      doneGmail?.accounts?.map((a) => [a.status, a.email, a.alias]),
+    ).toEqual([
+      ["connected", "jmsarel@gmail.com", "Personal"],
+      ["connected", "sarel@school.edu", "School"],
+      ["connected", "sarel@work.com", "Work"],
+    ]);
+  });
+
+  test("legacy rows with accounts = '[]' and non-null connected_account_id synthesize a single account view", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, KEY);
+    const repo = composioRepo(h.storage.db);
+    repo.insertLink({
+      id: newId("connector"),
+      user_id: h.alice.user.id,
+      toolkit_slug: "gmail",
+      toolkit_name: "Gmail",
+      connected_account_id: "ca_legacy_single",
+      status: "connected",
+      tools: "[]",
+      accounts: "[]",
+      last_error: null,
+      created_at: T0 - 5_000,
+      updated_at: T0,
+    });
+
+    const status = await h.composio.status(h.alice.user.id);
+    const gmail = status.links.find((l) => l.toolkit === "gmail");
+    expect(gmail?.accounts).toEqual([
+      {
+        accountId: "ca_legacy_single",
+        status: "connected",
+        connectedAt: T0,
+      },
+    ]);
+  });
+
+  test("adding a 2nd Consumer account preserves active 1st account, auto-cleans stale >= 10 min pending slot on statusOf & refresh, and supports cancelling", async () => {
+    let clock = T0;
+    const h = setup(
+      {
+        consumerAccounts: {
+          gmail: [
+            {
+              id: "ca_consumer_gmail_1",
+              status: "ACTIVE",
+              alias: "Personal",
+              isDefault: true,
+              userInfo: { email: "personal@gmail.com" },
+            },
+          ],
+        },
+      },
+      publicLookup,
+      () => clock,
+    );
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+
+    // Start adding 2nd account at T0.
+    const started = await h.composio.link(h.alice.user.id, "gmail", {
+      alias: "School",
+    });
+    expect(started.link.status).toBe("connected");
+    expect(started.link.accounts).toHaveLength(2);
+
+    // At T0 + 4 min, refresh preserves active 1st and pending 2nd.
+    clock = T0 + 4 * 60 * 1000;
+    let st = await h.composio.status(h.alice.user.id, { refresh: true });
+    let gmail = st.links.find((l) => l.toolkit === "gmail");
+    expect(gmail?.status).toBe("connected");
+    expect(gmail?.accounts?.map((a) => a.status)).toEqual([
+      "connected",
+      "pending",
+    ]);
+
+    // At T0 + 10 min, even a non-refresh statusOf() prunes the stale pending slot while keeping the active 1st account.
+    clock = T0 + 10 * 60 * 1000;
+    st = await h.composio.status(h.alice.user.id);
+    gmail = st.links.find((l) => l.toolkit === "gmail");
+    expect(gmail?.status).toBe("connected");
+    expect(gmail?.accounts).toHaveLength(1);
+    expect(gmail?.accounts?.[0]?.accountId).toBe("ca_consumer_gmail_1");
+
+    // Also test refresh pruning when upstream still lists pending slot after >= 10 min.
+    clock = T0 + 20 * 60 * 1000;
+    const started2 = await h.composio.link(h.alice.user.id, "gmail");
+    clock = T0 + 30 * 60 * 1000;
+    st = await h.composio.status(h.alice.user.id, { refresh: true });
+    expect(
+      st.links
+        .find((l) => l.toolkit === "gmail")
+        ?.accounts?.some((a) => a.accountId === started2.accountId),
+    ).toBe(false);
+    expect(st.links.find((l) => l.toolkit === "gmail")?.accounts).toHaveLength(
+      1,
+    );
+
+    // Cancelling a pending 2nd account keeps the 1st active account intact.
+    clock = T0 + 31 * 60 * 1000;
+    const started3 = await h.composio.link(h.alice.user.id, "gmail", {
+      alias: "Temp",
+    });
+    expect(
+      await h.composio.unlink(h.alice.user.id, "gmail", started3.accountId),
+    ).toBe(true);
+    st = await h.composio.status(h.alice.user.id);
+    gmail = st.links.find((l) => l.toolkit === "gmail");
+    expect(gmail?.status).toBe("connected");
+    expect(gmail?.accounts).toHaveLength(1);
+    expect(gmail?.accounts?.[0]?.accountId).toBe("ca_consumer_gmail_1");
+
+    // Synthetic local pending slot cancels cleanly without upstream calls.
+    const repo = composioRepo(h.storage.db);
+    const existingRow = repo.link(h.alice.user.id, "gmail");
+    expect(existingRow).not.toBeNull();
+    if (existingRow) {
+      const current = JSON.parse(existingRow.accounts) as unknown[];
+      repo.updateLink({
+        ...existingRow,
+        accounts: JSON.stringify([
+          ...current,
+          {
+            accountId: "pending_con_localonly",
+            status: "pending",
+            createdAt: clock,
+            synthetic: true,
+          },
+        ]),
+      });
+    }
+    const reqCountBefore = h.fake.requests.length;
+    expect(
+      await h.composio.unlink(
+        h.alice.user.id,
+        "gmail",
+        "pending_con_localonly",
+      ),
+    ).toBe(true);
+    expect(h.fake.requests.length).toBe(reqCountBefore);
+  });
+
+  test("unlinking a specific accountId keeps other accounts intact and updates connected_account_id; unlinking last removes toolkit", async () => {
+    // Consumer mode
+    const hCons = setup({
+      consumerAccounts: {
+        gmail: [
+          {
+            id: "ca_c1",
+            status: "ACTIVE",
+            isDefault: true,
+            userInfo: { email: "one@gmail.com" },
+          },
+          {
+            id: "ca_c2",
+            status: "ACTIVE",
+            userInfo: { email: "two@gmail.com" },
+          },
+        ],
+      },
+    });
+    await hCons.composio.connect(hCons.alice.user.id, CONSUMER_KEY);
+    expect(
+      await hCons.composio.unlink(hCons.alice.user.id, "gmail", "ca_c1"),
+    ).toBe(true);
+    expect(hCons.fake.deletedAccounts).toEqual(["ca_c1"]);
+    const repoCons = composioRepo(hCons.storage.db);
+    expect(
+      repoCons.link(hCons.alice.user.id, "gmail")?.connected_account_id,
+    ).toBe("ca_c2");
+    let consStatus = await hCons.composio.status(hCons.alice.user.id);
+    expect(
+      consStatus.links
+        .find((l) => l.toolkit === "gmail")
+        ?.accounts?.map((a) => a.accountId),
+    ).toEqual(["ca_c2"]);
+
+    // Unlink last account removes toolkit row completely.
+    expect(
+      await hCons.composio.unlink(hCons.alice.user.id, "gmail", "ca_c2"),
+    ).toBe(true);
+    consStatus = await hCons.composio.status(hCons.alice.user.id);
+    expect(consStatus.links.find((l) => l.toolkit === "gmail")).toBeUndefined();
+
+    // Developer mode
+    const hDev = setup({
+      devAccounts: {
+        gmail: [
+          { id: "ca_d1", status: "ACTIVE", isDefault: true },
+          { id: "ca_d2", status: "ACTIVE" },
+        ],
+      },
+    });
+    await hDev.composio.connect(hDev.alice.user.id, KEY);
+    const repoDev = composioRepo(hDev.storage.db);
+    repoDev.insertLink({
+      id: newId("connector"),
+      user_id: hDev.alice.user.id,
+      toolkit_slug: "gmail",
+      toolkit_name: "Gmail",
+      connected_account_id: "ca_d1",
+      status: "connected",
+      tools: "[]",
+      last_error: null,
+      created_at: T0,
+      updated_at: T0,
+    });
+    await hDev.composio.status(hDev.alice.user.id, { refresh: true });
+
+    expect(
+      await hDev.composio.unlink(hDev.alice.user.id, "gmail", "ca_d1"),
+    ).toBe(true);
+    expect(hDev.fake.deletedAccounts).toEqual(["ca_d1"]);
+    expect(
+      repoDev.link(hDev.alice.user.id, "gmail")?.connected_account_id,
+    ).toBe("ca_d2");
+    expect(
+      await hDev.composio.unlink(hDev.alice.user.id, "gmail", "ca_d2"),
+    ).toBe(true);
+    expect((await hDev.composio.status(hDev.alice.user.id)).links).toEqual([]);
+  });
+
+  test("composio.renameAccount updates account alias in both Consumer and Developer modes and persists across refreshes", async () => {
+    const hCons = setup({
+      consumerAccounts: {
+        gmail: [
+          {
+            id: "ca_cons_1",
+            status: "ACTIVE",
+            userInfo: { email: "me@gmail.com" },
+          },
+        ],
+      },
+    });
+    await hCons.composio.connect(hCons.alice.user.id, CONSUMER_KEY);
+    const updatedCons = await hCons.composio.renameAccount(
+      hCons.alice.user.id,
+      "gmail",
+      "ca_cons_1",
+      "Personal",
+    );
+    expect(updatedCons.accounts?.[0]?.alias).toBe("Personal");
+    expect(hCons.fake.renamedAccounts).toEqual([
+      { toolkit: "gmail", accountId: "ca_cons_1", alias: "Personal" },
+    ]);
+    const afterConsRefresh = await hCons.composio.status(hCons.alice.user.id, {
+      refresh: true,
+    });
+    expect(
+      afterConsRefresh.links.find((l) => l.toolkit === "gmail")?.accounts?.[0]
+        ?.alias,
+    ).toBe("Personal");
+
+    // Developer mode persists alias locally across refreshes even when upstream omits alias.
+    const hDev = setup({
+      devAccounts: {
+        gmail: [
+          {
+            id: "ca_dev_1",
+            status: "ACTIVE",
+            userInfo: { email: "sarel@school.edu" },
+          },
+        ],
+      },
+    });
+    await hDev.composio.connect(hDev.alice.user.id, KEY);
+    const repoDev = composioRepo(hDev.storage.db);
+    repoDev.insertLink({
+      id: newId("connector"),
+      user_id: hDev.alice.user.id,
+      toolkit_slug: "gmail",
+      toolkit_name: "Gmail",
+      connected_account_id: "ca_dev_1",
+      status: "connected",
+      tools: "[]",
+      last_error: null,
+      created_at: T0,
+      updated_at: T0,
+    });
+    await hDev.composio.status(hDev.alice.user.id, { refresh: true });
+
+    const updatedDev = await hDev.composio.renameAccount(
+      hDev.alice.user.id,
+      "gmail",
+      "ca_dev_1",
+      "School",
+    );
+    expect(updatedDev.accounts?.[0]?.alias).toBe("School");
+    const afterDevRefresh = await hDev.composio.status(hDev.alice.user.id, {
+      refresh: true,
+    });
+    expect(
+      afterDevRefresh.links.find((l) => l.toolkit === "gmail")?.accounts?.[0]
+        ?.alias,
+    ).toBe("School");
+
+    await expect(
+      hDev.composio.renameAccount(
+        hDev.alice.user.id,
+        "gmail",
+        "ca_dev_1",
+        "   ",
+      ),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+  });
+
+  test("gracefully handles Consumer add returning ACTIVE without redirect_url", async () => {
+    const h = setup({
+      consumerApps: { gmail: "ACTIVE" },
+    });
+    const fakeMcp = {
+      connect: async () => ({
+        tools: [],
+        call: async () => ({ isError: false, text: "{}" }),
+      }),
+      callTool: async (_url: string, _key: string, name: string) => {
+        if (name === "COMPOSIO_MANAGE_CONNECTIONS") {
+          return {
+            isError: false,
+            text: JSON.stringify({
+              data: {
+                results: {
+                  gmail: {
+                    status: "ACTIVE",
+                    connected_account_id: "ca_instant_1",
+                    user_info: { email: "instant@gmail.com" },
+                  },
+                },
+              },
+            }),
+          };
+        }
+        return { isError: false, text: "{}" };
+      },
+    };
+    const composio = createComposio({
+      db: h.storage.db,
+      items: h.items,
+      logger: createLogger({ level: "error", sink: () => {} }),
+      now: () => T0,
+      consumerMcp: fakeMcp as never,
+      lookup: publicLookup,
+    });
+    await composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const res = await composio.link(h.alice.user.id, "gmail");
+    expect(res.url).toBe("");
+    expect(res.accountId).toBe("ca_instant_1");
+    expect(res.link.status).toBe("connected");
+    expect(res.link.accounts).toEqual([
+      {
+        accountId: "ca_instant_1",
+        email: "instant@gmail.com",
+        label: "instant@gmail.com",
+        status: "connected",
+        connectedAt: T0,
+      },
     ]);
   });
 });
