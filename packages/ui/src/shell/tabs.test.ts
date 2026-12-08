@@ -5,7 +5,13 @@
  * file pins only how a fragment is read.
  */
 import { describe, expect, test } from "bun:test";
-import { fragmentDeepLink, fragmentTab, isBrainRoute, tabUrl } from "./tabs.ts";
+import {
+  fragmentDeepLink,
+  fragmentTab,
+  isBrainRoute,
+  notificationOpenTarget,
+  tabUrl,
+} from "./tabs.ts";
 
 describe("fragmentTab", () => {
   test("names a screen, with or without the hash and either spelling", () => {
@@ -91,6 +97,54 @@ describe("fragmentDeepLink (AA-02)", () => {
   test("the chats screen still wins for a deep link", () => {
     expect(fragmentTab("#chats&conversation=cnv_conv0001")).toBe("chats");
     expect(fragmentTab("#chats&bot=bot_boss0001")).toBe("chats");
+  });
+
+  test("a tasks fragment names a task id and rejects malformed task ids", () => {
+    expect(fragmentDeepLink("#tasks&task=tsk_task0001")).toEqual({
+      taskId: "tsk_task0001",
+    });
+    expect(fragmentDeepLink("#tab=tasks&task=tsk_task0001")).toEqual({
+      taskId: "tsk_task0001",
+    });
+    expect(fragmentDeepLink("#projects&task=tsk_task0001")).toEqual({
+      taskId: "tsk_task0001",
+    });
+    expect(fragmentTab("#tasks&task=tsk_task0001")).toBe("tasks");
+    expect(fragmentDeepLink("#tasks&task=tsk_")).toBeUndefined();
+    expect(fragmentDeepLink("#chats&task=tsk_task0001")).toBeUndefined();
+  });
+
+  test("notificationOpenTarget validates service worker click payloads", () => {
+    expect(
+      notificationOpenTarget({
+        type: "bokybot.notification.open",
+        taskId: "tsk_task0001",
+      }),
+    ).toEqual({ taskId: "tsk_task0001" });
+    expect(
+      notificationOpenTarget({
+        type: "bokybot.notification.open",
+        conversationId: "cnv_conv0001",
+      }),
+    ).toEqual({ conversationId: "cnv_conv0001" });
+    expect(
+      notificationOpenTarget({
+        type: "other",
+        taskId: "tsk_task0001",
+      }),
+    ).toBeUndefined();
+    expect(
+      notificationOpenTarget({
+        type: "bokybot.notification.open",
+        taskId: "cnv_wrongprefix",
+      }),
+    ).toBeUndefined();
+    expect(
+      notificationOpenTarget({
+        type: "bokybot.notification.open",
+        conversationId: "javascript:alert(1)",
+      }),
+    ).toBeUndefined();
   });
 });
 

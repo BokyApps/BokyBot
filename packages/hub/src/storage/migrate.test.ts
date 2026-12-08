@@ -3470,7 +3470,12 @@ describe("v116_task_checkins", () => {
       "INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at) VALUES (?, ?, 'Bare', 'preset:boss', '', '[\"think\"]', '[]', '\"all\"', 'personal', 1, 1)",
     ).run(bareBotId, userId);
 
-    expect(migrate(db).applied).toEqual([116]);
+    expect(
+      migrate(
+        db,
+        MIGRATIONS.filter((m) => m.version <= 116),
+      ).applied,
+    ).toEqual([116]);
     expect(schemaVersion(db)).toBe(116);
 
     const taskCols = (
@@ -3508,5 +3513,80 @@ describe("v116_task_checkins", () => {
     ]);
     expect(toolsOf(archivedBotId)).toEqual(["task_spawn"]);
     expect(toolsOf(bareBotId)).toEqual(["think"]);
+  });
+});
+
+describe("v117_push_subscription_summary", () => {
+  test("upgrades cleanly from v116, preserves existing rows and indexes, accepts summary, and rejects unknown modes", () => {
+    const db = new Database(":memory:", { strict: true });
+    db.exec("PRAGMA foreign_keys = ON");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 116),
+    );
+    expect(schemaVersion(db)).toBe(116);
+
+    db.exec(`INSERT INTO users (id, display_name, role, created_at, disabled)
+      VALUES ('usr_owner', 'Owner', 'owner', 1, 0);
+      INSERT INTO push_subscriptions
+        (id, user_id, session, endpoint, p256dh, auth, content, failures, created_at)
+      VALUES
+        ('psh_none', 'usr_owner', 's1', 'https://push.example/none', 'B', 'A', 'none', 0, 1),
+        ('psh_prev', 'usr_owner', 's1', 'https://push.example/prev', 'B', 'A', 'preview', 2, 2);`);
+
+    expect(() =>
+      db.exec(
+        "UPDATE push_subscriptions SET content = 'summary' WHERE id = 'psh_none'",
+      ),
+    ).toThrow(/CHECK/);
+
+    expect(
+      migrate(
+        db,
+        MIGRATIONS.filter((m) => m.version <= 117),
+      ).applied,
+    ).toEqual([117]);
+    expect(schemaVersion(db)).toBe(117);
+    expect(
+      migrate(
+        db,
+        MIGRATIONS.filter((m) => m.version <= 117),
+      ).applied,
+    ).toEqual([]);
+
+    expect(
+      db
+        .query(
+          "SELECT id, content, failures FROM push_subscriptions ORDER BY id",
+        )
+        .all(),
+    ).toEqual([
+      { id: "psh_none", content: "none", failures: 0 },
+      { id: "psh_prev", content: "preview", failures: 2 },
+    ]);
+
+    expect(() =>
+      db.exec(
+        "UPDATE push_subscriptions SET content = 'summary' WHERE id = 'psh_none'",
+      ),
+    ).not.toThrow();
+    expect(() =>
+      db.exec(
+        "UPDATE push_subscriptions SET content = 'everything' WHERE id = 'psh_none'",
+      ),
+    ).toThrow(/CHECK/);
+
+    expect(
+      db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'push_subscriptions' AND name LIKE 'idx_%' ORDER BY name",
+        )
+        .all()
+        .map((r) => r.name),
+    ).toEqual([
+      "idx_push_subscriptions_session",
+      "idx_push_subscriptions_user",
+    ]);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 });

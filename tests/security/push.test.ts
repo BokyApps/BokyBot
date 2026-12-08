@@ -220,11 +220,14 @@ describe("the wire shape keeps the SSRF guard meaningful", () => {
     ).toBe(true);
   });
 
-  test("push.subscribe accepts previews and refuses an unknown content mode", () => {
+  test("push.subscribe accepts summary and preview and refuses an unknown content mode", () => {
     const base = {
       endpoint: "https://push.example/sub/abc",
       keys: KEYS,
     };
+    expect(
+      PushSubscribeParams.safeParse({ ...base, content: "summary" }).success,
+    ).toBe(true);
     expect(
       PushSubscribeParams.safeParse({ ...base, content: "preview" }).success,
     ).toBe(true);
@@ -303,7 +306,7 @@ function previewWorld(logger: Logger = silentLogger) {
   const subscribe = (
     userId: UserId,
     sessionDigest: string,
-    content?: "none" | "preview",
+    content?: "none" | "summary" | "preview",
   ): void => {
     push.handler.client.methods?.["push.subscribe"]?.(
       {
@@ -629,5 +632,282 @@ describe("a preview never leaks what the subscription isn't allowed to see (AA-0
     expect(plaintexts[0]?.length ?? 0).toBeLessThanOrEqual(2048);
     const body = String(parse(plaintexts[0] as Uint8Array).body);
     expect(Array.from(body).length).toBeLessThanOrEqual(160);
+  });
+});
+
+describe("summary mode privacy and OQ-01 tenant isolation", () => {
+  test("summary never leaks raw message text, tool args, approval summary, raw run error, secret label/purpose/command, or help reason/host", async () => {
+    const {
+      storage,
+      owner,
+      push,
+      plaintexts,
+      ownerAnswerId,
+      subscribe,
+      runEvent,
+      approvalEvent,
+      parse,
+    } = previewWorld();
+    subscribe(owner.user.id, "s1", "summary");
+
+    const msgLeak = "LEAK-raw-message-body-991";
+    const argLeak = "LEAK-tool-arg-path-992";
+    const summaryLeak = "LEAK-approval-summary-993";
+    const errLeak = "LEAK-raw-provider-error-994";
+    const secretLabelLeak = "LEAK-secret-label-995";
+    const secretPurposeLeak = "LEAK-secret-purpose-996";
+    const secretCmdLeak = "LEAK-sudo-cmd-997";
+    const helpReasonLeak = "LEAK-help-reason-998";
+    const helpHostLeak = "LEAK-help-host-999";
+
+    storage.messages.update(owner.user.id, ownerAnswerId, { text: msgLeak });
+
+    const failedRun = storage.runs.create(owner.user.id, {
+      id: newId("run"),
+      conversationId: owner.conversation.id,
+      botId: owner.bot.id,
+      status: "running",
+      startedAt: T0 + 10,
+    });
+    storage.runs.update(owner.user.id, failedRun.id, {
+      status: "failed",
+      error: { code: "provider_error", message: errLeak },
+      finishedAt: T0 + 11,
+    });
+    const endedFailed = storage.runs.get(owner.user.id, failedRun.id);
+    if (!endedFailed) throw new Error("failed run missing");
+
+    const approval = storage.approvals.create(owner.user.id, {
+      id: newId("approval"),
+      runId: owner.run.id,
+      conversationId: owner.conversation.id,
+      callId: owner.approval.callId,
+      deviceId: owner.device.id,
+      tool: "files_write",
+      risk: "write",
+      summary: summaryLeak,
+      args: { path: argLeak },
+      argsHash: owner.approval.argsHash,
+      reason: "policy",
+      status: "pending",
+      createdAt: T0,
+      expiresAt: T0 + 60_000,
+    });
+
+    const secretEvent: Event = {
+      seq: 10,
+      ts: T0,
+      type: "secret.requested",
+      data: {
+        request: {
+          id: newId("secretRequest"),
+          userId: owner.user.id,
+          botId: owner.bot.id,
+          runId: owner.run.id,
+          conversationId: owner.conversation.id,
+          callId: newId("toolCall"),
+          label: secretLabelLeak,
+          purpose: secretPurposeLeak,
+          use: {
+            kind: "terminal",
+            sessionId: "term_abc1234",
+            deviceId: owner.device.id,
+            command: secretCmdLeak,
+          },
+          tainted: false,
+          status: "pending",
+          createdAt: T0,
+          expiresAt: T0 + 60_000,
+        },
+      },
+    };
+    const browserHelpEvent: Event = {
+      seq: 11,
+      ts: T0,
+      type: "browser.help",
+      data: {
+        help: {
+          id: newId("browserHelp"),
+          userId: owner.user.id,
+          runId: owner.run.id,
+          conversationId: owner.conversation.id,
+          botId: owner.bot.id,
+          deviceId: owner.device.id,
+          host: helpHostLeak,
+          reason: helpReasonLeak,
+          status: "waiting",
+          createdAt: T0,
+          expiresAt: T0 + 60_000,
+        },
+      },
+    };
+
+    push.notify(owner.user.id, [runEvent(owner.run, 1)]);
+    push.notify(owner.user.id, [runEvent(endedFailed, 2)]);
+    push.notify(owner.user.id, [approvalEvent(approval, 3)]);
+    push.notify(owner.user.id, [secretEvent]);
+    push.notify(owner.user.id, [browserHelpEvent]);
+    await push.close();
+
+    expect(plaintexts).toHaveLength(5);
+    for (const raw of plaintexts) {
+      const text = new TextDecoder().decode(raw);
+      for (const forbidden of [
+        msgLeak,
+        argLeak,
+        summaryLeak,
+        errLeak,
+        secretLabelLeak,
+        secretPurposeLeak,
+        secretCmdLeak,
+        helpReasonLeak,
+        helpHostLeak,
+      ]) {
+        expect(text).not.toContain(forbidden);
+      }
+      expect(raw.length).toBeLessThanOrEqual(2048);
+    }
+    expect(parse(plaintexts[0] as Uint8Array).body).toBe("New message");
+    expect(parse(plaintexts[1] as Uint8Array).kind).toBe("error");
+    expect(parse(plaintexts[2] as Uint8Array).body).toContain("files_write");
+    expect(parse(plaintexts[3] as Uint8Array).body).toContain(
+      "Secret requested",
+    );
+    expect(parse(plaintexts[4] as Uint8Array).body).toContain("Help needed");
+  });
+
+  test("a registered secret split by zero-width/bidi characters inside bot or chat metadata is scrubbed in summary", async () => {
+    const logger = createLogger({ level: "silent" });
+    const canary = "sk-canary-0123456789abcdefSUMMARY";
+    logger.addSecret(canary);
+    const { storage, owner, push, plaintexts, subscribe, runEvent } =
+      previewWorld(logger);
+    const split = [...canary].join("\u200B\u202E");
+    storage.conversations.update(owner.user.id, owner.conversation.id, {
+      title: `Topic ${split} chat`,
+    });
+    subscribe(owner.user.id, "s1", "summary");
+    push.notify(owner.user.id, [runEvent(owner.run)]);
+    await push.close();
+
+    expect(plaintexts).toHaveLength(1);
+    const text = new TextDecoder().decode(plaintexts[0]);
+    expect(text).not.toContain(canary);
+    expect(text).not.toContain("0123456789abcdef");
+    expect(text).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+  });
+
+  test("OQ-01: cross-user events sent to summary subscription fall back to content-free wake-up", async () => {
+    const {
+      storage,
+      owner,
+      member,
+      push,
+      plaintexts,
+      subscribe,
+      runEvent,
+      approvalEvent,
+    } = previewWorld();
+    const memberRun = storage.runs.get(member.user.id, member.run.id);
+    if (!memberRun) throw new Error("member run vanished");
+    const decided = storage.approvals.create(member.user.id, {
+      id: newId("approval"),
+      runId: member.run.id,
+      conversationId: member.conversation.id,
+      callId: member.approval.callId,
+      deviceId: owner.device.id,
+      tool: member.approval.tool,
+      risk: "write",
+      summary: "Write file",
+      args: { path: "secret.txt" },
+      argsHash: member.approval.argsHash,
+      reason: "policy",
+      status: "pending",
+      createdAt: T0,
+      expiresAt: T0 + 60_000,
+      deciderId: owner.user.id,
+    });
+    const memberSecret: Event = {
+      seq: 3,
+      ts: T0,
+      type: "secret.requested",
+      data: {
+        request: {
+          id: newId("secretRequest"),
+          userId: member.user.id,
+          botId: member.bot.id,
+          runId: member.run.id,
+          conversationId: member.conversation.id,
+          callId: newId("toolCall"),
+          label: "Member Key",
+          purpose: "Member purpose",
+          use: { kind: "http", host: "member.example" },
+          tainted: false,
+          status: "pending",
+          createdAt: T0,
+          expiresAt: T0 + 60_000,
+        },
+      },
+    };
+    const memberHelp: Event = {
+      seq: 4,
+      ts: T0,
+      type: "browser.help",
+      data: {
+        help: {
+          id: newId("browserHelp"),
+          userId: member.user.id,
+          runId: member.run.id,
+          conversationId: member.conversation.id,
+          botId: member.bot.id,
+          deviceId: member.device.id,
+          host: "member.example",
+          reason: "Member help",
+          status: "waiting",
+          createdAt: T0,
+          expiresAt: T0 + 60_000,
+        },
+      },
+    };
+    const memberRecipe: Event = {
+      seq: 5,
+      ts: T0,
+      type: "recipe.changed",
+      data: {
+        recipe: {
+          id: newId("recipe"),
+          userId: member.user.id,
+          name: "Member Private Recipe",
+          service: "custom",
+          slot: "search" as never,
+          hosts: ["member.example"],
+          version: 1,
+          status: "broken",
+          draft: false,
+          createdAt: T0,
+          updatedAt: T0,
+        },
+      },
+    };
+
+    subscribe(owner.user.id, "s1", "summary");
+    for (const ev of [
+      runEvent(memberRun, 1),
+      approvalEvent(decided, 2),
+      memberSecret,
+      memberHelp,
+      memberRecipe,
+    ]) {
+      push.notify(owner.user.id, [ev]);
+    }
+    await push.close();
+
+    expect(plaintexts).toHaveLength(5);
+    for (const plaintext of plaintexts) {
+      const text = new TextDecoder().decode(plaintext);
+      expect(text).toBe('{"v":0,"t":"wake"}');
+      expect(text).not.toContain(member.bot.name);
+      expect(text).not.toContain("Member Private Recipe");
+    }
   });
 });

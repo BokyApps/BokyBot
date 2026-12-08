@@ -9,9 +9,11 @@
  * presentation selector stays, as it does in a model's own text. Whitespace runs collapse
  * to one space, and the whole payload is capped at 2 KiB so a push stays one small frame.
  */
-import type { BotId, ConversationId } from "@bokybot/protocol";
+import type { BotId, ConversationId, TaskId } from "@bokybot/protocol";
 
 export type PreviewKind = "message" | "approval" | "routine" | "note";
+export type SummaryKind = "message" | "approval" | "routine" | "error" | "task";
+export type PushPayloadKind = PreviewKind | SummaryKind;
 
 /** The design doc's limits: a body of 160, names of 80, and 2 KiB of JSON. */
 export const PREVIEW_BODY_MAX = 160;
@@ -53,21 +55,89 @@ export function clipPreviewText(text: string, max: number): string {
   return `${chars.slice(0, max - 1).join("")}…`;
 }
 
+/**
+ * Caps `text` at `max` code points, trimming trailing whitespace before `…` so a cut never
+ * leaves a dangling space (matching Android's `PushPayload.cut`).
+ */
+export function clipWithTrim(text: string, max: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  if (max <= 0) return "";
+  if (max === 1) return "…";
+  const prefix = chars
+    .slice(0, max - 1)
+    .join("")
+    .trimEnd();
+  return prefix.length > 0
+    ? `${prefix}…`
+    : `${chars.slice(0, max - 1).join("")}…`;
+}
+
+/**
+ * Joins `primary` and `secondary` with `sep` inside `max` code points, keeping `primary`
+ * whole and cleanly truncating `secondary` with `…` when needed.
+ */
+export function joinTruncated(
+  primary: string,
+  secondary: string,
+  sep: string,
+  max: number,
+): string {
+  const pLen = Array.from(primary).length;
+  const sLen = Array.from(secondary).length;
+  const sepLen = Array.from(sep).length;
+  if (pLen === 0) return clipWithTrim(secondary, max);
+  if (sLen === 0) return clipWithTrim(primary, max);
+  if (pLen + sepLen + sLen <= max) return `${primary}${sep}${secondary}`;
+  const remaining = max - pLen - sepLen;
+  if (remaining >= 4) {
+    return `${primary}${sep}${clipWithTrim(secondary, remaining)}`;
+  }
+  return clipWithTrim(primary, max);
+}
+
+/**
+ * Joins leading `context` and trailing `detail` with `sep` inside `max` code points,
+ * preserving `detail` (e.g. a tool/device action) while cleanly truncating `context`.
+ */
+export function joinWithContext(
+  context: string,
+  detail: string,
+  sep: string,
+  max: number,
+): string {
+  const cLen = Array.from(context).length;
+  const dLen = Array.from(detail).length;
+  const sepLen = Array.from(sep).length;
+  if (cLen === 0) return clipWithTrim(detail, max);
+  if (dLen === 0) return clipWithTrim(context, max);
+  if (cLen + sepLen + dLen <= max) return `${context}${sep}${detail}`;
+  const remaining = max - sepLen - dLen;
+  if (remaining >= 4) {
+    return `${clipWithTrim(context, remaining)}${sep}${detail}`;
+  }
+  return clipWithTrim(detail, max);
+}
+
 export interface PreviewInput {
-  kind: PreviewKind;
-  /** The text the person sees: an answer, a note, or an approval's tool and device. */
+  kind: PushPayloadKind;
+  /** Optional notification title override; falls back to `botName` or `"BokyBot"`. */
+  title?: string;
+  /** The text the person sees: a summary label, answer, note, or approval's tool and device. */
   body: string;
   /** The committed event's timestamp. */
   at: number;
   conversationId?: ConversationId;
   botId?: BotId;
   botName?: string;
+  taskId?: TaskId;
 }
 
 interface PreviewPayload {
   v: 1;
-  kind: PreviewKind;
+  kind: PushPayloadKind;
   conversationId?: string;
+  taskId?: string;
   botId?: string;
   botName?: string;
   title: string;
@@ -76,10 +146,11 @@ interface PreviewPayload {
 }
 
 /**
- * The payload for one preview subscription. `scrub` is the Hub logger's secret scrubber. `title` is the bot's name, or "BokyBot" when
- * the event has no bot; `body` is cleaned and cut, then shortened further only if the
- * encoded JSON would pass 2 KiB (a cap the 160-character body cannot reach in practice,
- * but one the wire contract promises).
+ * The payload for one preview/summary subscription. `scrub` is the Hub logger's secret
+ * scrubber. `title` defaults to the bot's name, or "BokyBot" when the event has no bot;
+ * `body` is cleaned and cut, then shortened further only if the encoded JSON would pass
+ * 2 KiB (a cap the 160-character body cannot reach in practice, but one the wire contract
+ * promises).
  */
 export function buildPreview(
   input: PreviewInput,
@@ -91,7 +162,11 @@ export function buildPreview(
   const clean = (text: string) =>
     cleanPreviewText(scrub(cleanPreviewText(text)));
   const botName = clipPreviewText(clean(input.botName ?? ""), PREVIEW_NAME_MAX);
-  const title = botName || "BokyBot";
+  const customTitle =
+    input.title !== undefined
+      ? clipPreviewText(clean(input.title), PREVIEW_NAME_MAX)
+      : "";
+  const title = customTitle || botName || "BokyBot";
   const cleanedBody = clean(input.body);
   const encoder = new TextEncoder();
 
@@ -102,6 +177,7 @@ export function buildPreview(
       ...(input.conversationId === undefined
         ? {}
         : { conversationId: input.conversationId }),
+      ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
       ...(input.botId === undefined ? {} : { botId: input.botId }),
       ...(botName === "" ? {} : { botName }),
       title,

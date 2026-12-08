@@ -46,6 +46,8 @@ export interface NavState {
   botId?: string;
   /** The open conversation. Either this or `botId`, never both, when the chat is open. */
   conversationId?: string;
+  /** The open background task when `screen === "tasks"` (`#tasks&task=…`). */
+  taskId?: string;
   /** What is open on top of the screen. */
   overlay?: NavOverlay;
   /** OB-08b: the Settings section, so a refresh lands on it. */
@@ -70,6 +72,7 @@ export interface NavPatch {
   screen?: NavScreen | undefined;
   botId?: string | undefined;
   conversationId?: string | undefined;
+  taskId?: string | undefined;
   overlay?: NavOverlay | undefined;
   section?: string | undefined;
   page?: string | undefined;
@@ -162,6 +165,7 @@ export function isNavState(value: unknown): value is NavState {
     (s.overlay === undefined || isOverlay(s.overlay)) &&
     (s.botId === undefined || typeof s.botId === "string") &&
     (s.conversationId === undefined || typeof s.conversationId === "string") &&
+    (s.taskId === undefined || typeof s.taskId === "string") &&
     (s.section === undefined || typeof s.section === "string") &&
     (s.page === undefined || typeof s.page === "string") &&
     (s.image === undefined ||
@@ -218,6 +222,10 @@ export function navUrl(state: NavState): string {
       return state.page
         ? `#wiki&page=${encodeURIComponent(state.page)}`
         : "#wiki";
+    case "tasks":
+      return state.taskId
+        ? `#tasks&task=${encodeURIComponent(state.taskId)}`
+        : "#tasks";
     default:
       return `#${state.screen}`;
   }
@@ -231,6 +239,7 @@ function withoutIndex(state: NavState): Omit<NavState, "index"> {
     ...(state.conversationId !== undefined
       ? { conversationId: state.conversationId }
       : {}),
+    ...(state.taskId !== undefined ? { taskId: state.taskId } : {}),
     ...(state.overlay !== undefined ? { overlay: state.overlay } : {}),
     ...(state.section !== undefined ? { section: state.section } : {}),
     ...(state.page !== undefined ? { page: state.page } : {}),
@@ -246,6 +255,7 @@ export function sameNav(a: NavState, b: NavState): boolean {
     x.screen === y.screen &&
     x.botId === y.botId &&
     x.conversationId === y.conversationId &&
+    x.taskId === y.taskId &&
     x.overlay === y.overlay &&
     x.section === y.section &&
     x.page === y.page &&
@@ -263,11 +273,13 @@ export function mergeNav(base: NavState, patch: NavPatch): NavState {
   const botId = "botId" in patch ? patch.botId : base.botId;
   const conversationId =
     "conversationId" in patch ? patch.conversationId : base.conversationId;
+  const taskId = "taskId" in patch ? patch.taskId : base.taskId;
   const overlay = "overlay" in patch ? patch.overlay : base.overlay;
   const section = "section" in patch ? patch.section : base.section;
   const page = "page" in patch ? patch.page : base.page;
   if (botId !== undefined) next.botId = botId;
   if (conversationId !== undefined) next.conversationId = conversationId;
+  if (next.screen === "tasks" && taskId !== undefined) next.taskId = taskId;
   if (overlay !== undefined) next.overlay = overlay;
   if (section !== undefined) next.section = section;
   if (page !== undefined) next.page = page;
@@ -322,8 +334,16 @@ export function navFromHash(hash: string): NavState | undefined {
       index: 0,
     };
   }
-  if (tab === "routines" || tab === "tasks")
-    return { v: 1, screen: tab, index: 0 };
+  if (tab === "tasks") {
+    const deep = fragmentDeepLink(hash);
+    return {
+      v: 1,
+      screen: "tasks",
+      ...(deep?.taskId !== undefined ? { taskId: deep.taskId } : {}),
+      index: 0,
+    };
+  }
+  if (tab === "routines") return { v: 1, screen: tab, index: 0 };
   return undefined;
 }
 
@@ -332,6 +352,7 @@ export function initialNavState(input: {
   initialTab?: Tab | undefined;
   initialConversationId?: string | undefined;
   initialBotId?: string | undefined;
+  initialTaskId?: string | undefined;
   /** OB-77/OB-70 proof seeds: an overlay open on first paint. */
   overlay?: NavOverlay | undefined;
   hash?: string | undefined;
@@ -343,11 +364,12 @@ export function initialNavState(input: {
   const section = settings ? settingsSectionInHash(hash) : undefined;
   const page = tab === "wiki" ? wikiPage(hash) : undefined;
   /**
-   * OB-81: a `#chats&conversation=…` link is the page's first state, not a push on top of an
-   * empty one — so Back on a link leaves BokyBot on the first press, and a refresh keeps the
-   * chat. Explicit props still win (the visual proof renders a chat with no fragment).
+   * OB-81: a `#chats&conversation=…` or `#tasks&task=…` link is the page's first state,
+   * not a push on top of an empty one — so Back on a link leaves BokyBot on the first
+   * press, and a refresh keeps the target. Explicit props still win.
    */
-  const deep = tab === "chats" ? fragmentDeepLink(hash) : undefined;
+  const deep =
+    tab === "chats" || tab === "tasks" ? fragmentDeepLink(hash) : undefined;
   const fromProps =
     input.initialConversationId !== undefined ||
     input.initialBotId !== undefined;
@@ -358,6 +380,8 @@ export function initialNavState(input: {
     input.initialConversationId !== undefined
       ? undefined
       : (input.initialBotId ?? (fromProps ? undefined : deep?.botId));
+  const taskId =
+    tab === "tasks" ? (input.initialTaskId ?? deep?.taskId) : undefined;
   const screen: NavScreen = settings ? "chats" : (tab ?? "chats");
   return {
     v: 1,
@@ -367,6 +391,7 @@ export function initialNavState(input: {
       : botId !== undefined
         ? { botId }
         : {}),
+    ...(taskId !== undefined ? { taskId } : {}),
     ...(settings
       ? { overlay: "settings" as const }
       : input.overlay !== undefined
