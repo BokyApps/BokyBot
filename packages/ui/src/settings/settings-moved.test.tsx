@@ -10,6 +10,7 @@ import { fixtures as f } from "@bokybot/protocol/testing";
 import { App, DevicesTab, RegistryTab } from "../App.tsx";
 import { AccountPanel } from "./AccountPanel.tsx";
 import { authApi } from "./auth-api.ts";
+import { ChatFontControl } from "./ChatFontControl.tsx";
 import { ProfileCard } from "./ProfileCard.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
 import { ThemeControl } from "./ThemeControl.tsx";
@@ -58,6 +59,7 @@ function settingsPage(urls: string[] = []) {
           <>
             <ProfileCard />
             <ThemeControl />
+            <ChatFontControl />
             <AccountPanel api={api} onSignedOut={() => {}} />
           </>
         ),
@@ -125,6 +127,9 @@ describe("what moved into Settings", () => {
     ).toBeTruthy();
     // The theme control the old shell's button used to be.
     for (const name of ["Light", "Dark", "System"])
+      expect(rtl.within(people).getByRole("button", { name })).toBeTruthy();
+    // Chat font size control sits below Theme in You & people.
+    for (const name of ["XS", "S", "M", "L", "XL"])
       expect(rtl.within(people).getByRole("button", { name })).toBeTruthy();
   });
 

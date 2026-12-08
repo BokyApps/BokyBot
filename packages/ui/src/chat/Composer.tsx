@@ -33,6 +33,7 @@ import {
   type Upload,
   uniqueName,
 } from "./ComposerAttachments.tsx";
+import { useChatFontSize } from "./chat-font.ts";
 import {
   composerHeight,
   composerSubmit,
@@ -86,6 +87,7 @@ export function Composer({
   steerTo?: string | undefined;
 }) {
   const getNow = clock ?? Date.now;
+  const { size: chatFontSize } = useChatFontSize();
   const [draft, setDraft] = useState(() => {
     if (initial?.text !== undefined) return initial.text;
     if (draftKey === undefined) return "";
@@ -194,7 +196,7 @@ export function Composer({
     );
     el.style.height = `${fit.height}px`;
     el.style.overflowY = fit.scroll ? "auto" : "hidden";
-  }, [draft]);
+  }, [draft, chatFontSize]);
 
   /**
    * OB-48: upload one draft file at once. The promise never rejects: a failure is the tile's
@@ -642,7 +644,7 @@ export function Composer({
                   : "Message (Enter sends, @device targets one)"
                 : "Choose a conversation first"
             }
-            className="min-h-11 min-w-0 w-full resize-none rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted disabled:opacity-60"
+            className="chat-composer-input min-h-11 min-w-0 w-full resize-none rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted disabled:opacity-60"
           />
           {candidates.length > 0 ? (
             <ul

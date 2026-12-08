@@ -54,3 +54,44 @@ describe("the pixel bubble's token overrides (live-testing fix 2)", () => {
     expect(bubble).toContain("--surface: #ffffff");
   });
 });
+
+describe("bot chat font size tokens and rules", () => {
+  test(":root defaults to a smaller 0.875rem chat font size and defines xs/sm/lg/xl scales", () => {
+    const rootStart = css.indexOf(":root {");
+    const rootBlock = css.slice(rootStart, css.indexOf("}", rootStart));
+    expect(rootBlock).toContain("--chat-font-size: 0.875rem;");
+    expect(rootBlock).toContain("--chat-line-height: 1.45;");
+
+    for (const [size, fontSize] of [
+      ["xs", "0.75rem"],
+      ["sm", "0.8125rem"],
+      ["lg", "1rem"],
+      ["xl", "1.125rem"],
+    ] as const) {
+      const selector = `:root[data-chat-font="${size}"]`;
+      const at = css.indexOf(selector);
+      expect(at).toBeGreaterThan(-1);
+      const block = css.slice(at, css.indexOf("}", at));
+      expect(block).toContain(`--chat-font-size: ${fontSize};`);
+      expect(block).toContain("--chat-line-height:");
+    }
+  });
+
+  test(".pixel-bubble, .chat-markdown, and .chat-composer-input scale from the chat font tokens", () => {
+    const open = css.indexOf(".pixel-bubble {");
+    const bubble = css.slice(open, css.indexOf("}", open));
+    expect(bubble).toContain("font-size: var(--chat-font-size);");
+    expect(bubble).toContain("line-height: var(--chat-line-height);");
+
+    expect(css).toContain(".chat-markdown h1");
+    expect(css).toContain(".chat-markdown :not(pre) > code");
+    expect(css).toContain(".chat-markdown pre");
+    expect(css).toContain(".chat-markdown table");
+
+    const composerAt = css.indexOf(".chat-composer-input {");
+    expect(composerAt).toBeGreaterThan(-1);
+    const composerBlock = css.slice(composerAt, css.indexOf("}", composerAt));
+    expect(composerBlock).toContain("font-size: var(--chat-font-size);");
+    expect(composerBlock).toContain("line-height: var(--chat-line-height);");
+  });
+});

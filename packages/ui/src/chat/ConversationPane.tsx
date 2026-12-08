@@ -892,7 +892,7 @@ export function ConversationPane({
       <div ref={scroller} className="flex-1 overflow-y-auto p-4">
         {!selected && starting ? (
           <div className="flex flex-col gap-3">
-            <p className="text-muted wrap-anywhere" dir="auto">
+            <p className="text-sm text-muted wrap-anywhere" dir="auto">
               No messages with {starting.name} yet. Send one below to start.
             </p>
             {!missingModel ? (
@@ -911,7 +911,7 @@ export function ConversationPane({
             ) : null}
           </div>
         ) : !selected ? (
-          <p className="m-auto max-w-sm text-center text-muted">
+          <p className="m-auto max-w-sm text-center text-sm text-muted">
             Choose a conversation to read it.
           </p>
         ) : shown.length === 0 &&
@@ -919,7 +919,9 @@ export function ConversationPane({
           asking === 0 &&
           failedRuns.length === 0 ? (
           <div className="flex flex-col gap-3">
-            <p className="text-muted">No messages yet. Send one below.</p>
+            <p className="text-sm text-muted">
+              No messages yet. Send one below.
+            </p>
             {!missingModel ? (
               <div className="flex flex-wrap gap-2">
                 {WELCOME_STARTERS.map((prompt) => (

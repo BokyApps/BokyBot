@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { App } from "../../src/App.tsx";
 import { BrainsPanel } from "../../src/brains/BrainsPanel.tsx";
 import { AccountPanel } from "../../src/settings/AccountPanel.tsx";
+import { ChatFontControl } from "../../src/settings/ChatFontControl.tsx";
 import { ProfileCard } from "../../src/settings/ProfileCard.tsx";
 import { SettingsPage } from "../../src/settings/SettingsPage.tsx";
 import { ThemeControl } from "../../src/settings/ThemeControl.tsx";
@@ -35,6 +36,7 @@ export const settingsSectionScreens: readonly Screen[] = [
                   <>
                     <ProfileCard />
                     <ThemeControl />
+                    <ChatFontControl />
                     <AccountPanel api={proofApi} onSignedOut={() => {}} />
                   </>
                 ),

@@ -902,7 +902,7 @@ export function Markdown({
   // The cap is per message, across paragraphs: a reply that pastes ten links gets four cards.
   let cardsLeft = MAX_X_POSTS_PER_MESSAGE;
   return (
-    <div className="space-y-2 break-words [overflow-wrap:anywhere] [&_a]:text-accent [&_a]:underline">
+    <div className="chat-markdown space-y-2 break-words [overflow-wrap:anywhere] [&_a]:text-accent [&_a]:underline">
       {parseBlocks(text).map((block) => {
         if (block.kind === "code") {
           return (

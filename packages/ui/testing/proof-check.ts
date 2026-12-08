@@ -783,6 +783,7 @@ const EXPECTED: readonly Expectation[] = [
       "Light",
       "Dark",
       "System",
+      "Chat font size",
       "Sign out",
       'data-theme="light"',
     ],

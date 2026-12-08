@@ -86,7 +86,7 @@ export function MessageRow({
       ) : null}
       {/* The avatar, its gap and the bubble's pixel edges take 4rem of the row. */}
       <div
-        className={`pixel-bubble min-w-0 max-w-[calc(100%-4rem)] px-4 py-3 md:max-w-[72%] ${
+        className={`pixel-bubble min-w-0 max-w-[calc(100%-4rem)] px-3.5 py-2.5 md:max-w-[72%] ${
           mine ? "pixel-bubble-mine" : "pixel-bubble-bot"
         }`}
       >

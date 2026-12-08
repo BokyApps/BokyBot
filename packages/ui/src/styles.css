@@ -18,6 +18,8 @@
   --ok: #2f9e5f;
   --radius: 14px;
   --bubble-shadow: #c6ccd6;
+  --chat-font-size: 0.875rem;
+  --chat-line-height: 1.45;
   color-scheme: light;
 }
 
@@ -51,6 +53,25 @@
   --ok: #4cc084;
   --bubble-shadow: #34363e;
   color-scheme: dark;
+}
+
+/* Adjustable bot chat font size (`chat/chat-font.ts`). Default ("md", no attribute) is
+   0.875rem / 1.45 — smaller than the old 1rem root size so chats take less space. */
+:root[data-chat-font="xs"] {
+  --chat-font-size: 0.75rem;
+  --chat-line-height: 1.4;
+}
+:root[data-chat-font="sm"] {
+  --chat-font-size: 0.8125rem;
+  --chat-line-height: 1.45;
+}
+:root[data-chat-font="lg"] {
+  --chat-font-size: 1rem;
+  --chat-line-height: 1.5;
+}
+:root[data-chat-font="xl"] {
+  --chat-font-size: 1.125rem;
+  --chat-line-height: 1.5;
 }
 
 @theme inline {
@@ -137,6 +158,8 @@ body {
   margin: 4px 4px 28px;
   background: #ffffff;
   color: var(--text);
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
   border-bottom: 8px solid var(--sky);
   box-shadow:
     0 -4px 0 var(--ink),
@@ -411,6 +434,42 @@ body {
 .wiki-wikilink-missing {
   color: var(--text-muted);
   text-decoration-style: dashed;
+}
+
+/* Chat message markdown scales proportionally with --chat-font-size while WikiMarkdown
+   (which shares HeadingBlock, CodeBlock and TableBlock) keeps its own typography. */
+.chat-markdown h1 {
+  font-size: 1.25em;
+  line-height: 1.3;
+}
+.chat-markdown h2 {
+  font-size: 1.125em;
+  line-height: 1.35;
+}
+.chat-markdown h3 {
+  font-size: 1.05em;
+  line-height: 1.4;
+}
+.chat-markdown h4,
+.chat-markdown h5,
+.chat-markdown h6 {
+  font-size: 1em;
+  line-height: 1.4;
+}
+.chat-markdown :not(pre) > code {
+  font-size: 0.92em;
+}
+.chat-markdown pre {
+  font-size: 0.9em;
+  line-height: 1.55;
+}
+.chat-markdown table {
+  font-size: 0.92em;
+  line-height: 1.4;
+}
+.chat-composer-input {
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
 }
 
 /* Live Room (`BotCallRoom.tsx`) and the live Kanban card: a soft glow on a tile whose bot is

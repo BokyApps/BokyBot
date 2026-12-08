@@ -16,6 +16,7 @@ import {
 } from "./android/android-bridge.ts";
 import { BotsSection } from "./bots/BotsPanel";
 import { BrainsPanel } from "./brains/BrainsPanel";
+import { applyStoredChatFontSize } from "./chat/chat-font.ts";
 import { clearAllDrafts } from "./chat/drafts.ts";
 import { CapabilitiesPanel } from "./connectors/CapabilitiesPanel";
 import { ConnectorsSection } from "./connectors/ConnectorsPanel";
@@ -37,6 +38,7 @@ import {
   browserWebAuthn,
   fragmentInviteToken,
 } from "./settings/auth-api";
+import { ChatFontControl } from "./settings/ChatFontControl.tsx";
 import { NotificationsPanel } from "./settings/NotificationsPanel.tsx";
 import { PeoplePanel } from "./settings/PeoplePanel";
 import { ProfileCard } from "./settings/ProfileCard.tsx";
@@ -64,6 +66,7 @@ import "./styles.css";
 // OB-44: Settings owns the theme control now, but a saved choice must still be in force on a
 // page that never opens it.
 applyStoredTheme();
+applyStoredChatFontSize();
 
 // Reading `sessionStorage` itself can throw (blocked cookies, an opaque origin, a sandboxed
 // iframe), not just calling it. `safeStorage` degrades to memory, so such a browser still gets
@@ -467,6 +470,7 @@ function Root() {
                           account menu and theme button. */}
                       <ProfileCard />
                       <ThemeControl />
+                      <ChatFontControl />
                       <AccountPanel api={api} onSignedOut={onSignedOut} />
                       {/* BE-01: the owner's own addresses, the only From that may instruct
                           a bot by mail. */}
