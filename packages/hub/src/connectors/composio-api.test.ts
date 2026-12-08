@@ -109,4 +109,148 @@ describe("CN-09: the Composio REST client", () => {
       ["GMAIL_SEND_EMAIL", "Fallback when description is empty."],
     ]);
   });
+
+  test("omits content-type on bodyless GET/DELETE and sets it on POST/PATCH", async () => {
+    const seen: { method: string; contentType: string | undefined }[] = [];
+    const fetchFn: PinnedFetch = async (url, init) => {
+      seen.push({
+        method: init.method,
+        contentType: init.headers["content-type"],
+      });
+      if (init.method === "GET") return Response.json({ items: [] });
+      if (init.method === "DELETE") return new Response(null, { status: 204 });
+      if (url.endsWith("/tool_router/session")) {
+        return Response.json({ session_id: "trs_1" }, { status: 201 });
+      }
+      return Response.json({ session_id: "trs_1" });
+    };
+    const api = createComposioApi({ fetch: fetchFn, lookup: publicLookup });
+    await api.verify("ak_test_0123456789");
+    await api.createSession("ak_test_0123456789", "bb_user");
+    await api.patchSession("ak_test_0123456789", "trs_1", ["google_sheets"]);
+    await api.deleteSession("ak_test_0123456789", "trs_1");
+    expect(seen).toEqual([
+      { method: "GET", contentType: undefined },
+      { method: "POST", contentType: "application/json" },
+      { method: "PATCH", contentType: "application/json" },
+      { method: "DELETE", contentType: undefined },
+    ]);
+  });
+
+  test("accepts underscore toolkit slugs and nullable or oversized descriptions", async () => {
+    const longDesc = "x".repeat(25_000);
+    const api = createComposioApi({
+      lookup: publicLookup,
+      fetch: async (url) => {
+        if (url.includes("/toolkits")) {
+          return Response.json({
+            items: [
+              {
+                slug: "google_sheets",
+                name: "Google Sheets",
+                meta: { description: longDesc },
+              },
+              {
+                slug: "hacker_news",
+                name: "Hacker News",
+                meta: { description: null },
+              },
+              {
+                slug: "aws_s3",
+                name: "AWS S3",
+                meta: null,
+              },
+            ],
+          });
+        }
+        return Response.json({
+          items: [
+            {
+              slug: "GOOGLE_SHEETS_GET_VALUES",
+              name: "Get values",
+              description: null,
+              human_description: longDesc,
+              toolkit: { slug: "google_sheets" },
+              is_deprecated: null,
+            },
+          ],
+          next_cursor: null,
+        });
+      },
+    });
+    const toolkits = await api.toolkits("ak_test_0123456789", "");
+    expect(toolkits.map((t) => t.slug)).toEqual([
+      "google_sheets",
+      "hacker_news",
+      "aws_s3",
+    ]);
+    expect(toolkits[0]?.description?.length).toBe(300);
+    expect(toolkits[1]?.description).toBeUndefined();
+    expect(toolkits[2]?.description).toBeUndefined();
+
+    const tools = await api.tools("ak_test_0123456789", "trs_1");
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.toolkit).toBe("google_sheets");
+    expect(tools[0]?.description.length).toBe(4000);
+  });
+
+  test("captures structured errorCode and errorSlug without leaking error message", async () => {
+    const api = createComposioApi({
+      lookup: publicLookup,
+      fetch: async () =>
+        Response.json(
+          {
+            error: {
+              message: "Invalid API key: ak_secret_leak",
+              code: 801,
+              slug: "APIKey_InvalidAPIKey",
+              status: 401,
+            },
+          },
+          { status: 401 },
+        ),
+    });
+    let caught: unknown;
+    try {
+      await api.verify("ak_test_0123456789");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ComposioApiError);
+    const err = caught as ComposioApiError;
+    expect(err.kind).toBe("auth");
+    expect(err.status).toBe(401);
+    expect(err.errorCode).toBe(801);
+    expect(err.errorSlug).toBe("APIKey_InvalidAPIKey");
+    expect(err.message).not.toContain("ak_secret_leak");
+  });
+
+  test("ignores malformed or free-text error slugs on non-2xx responses", async () => {
+    const api = createComposioApi({
+      lookup: publicLookup,
+      fetch: async () =>
+        Response.json(
+          {
+            error: {
+              code: "not-a-number",
+              slug: "unauthorized secret text",
+              message: "upstream verify denied",
+            },
+          },
+          { status: 403 },
+        ),
+    });
+    let caught: unknown;
+    try {
+      await api.verify("ak_test_0123456789");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ComposioApiError);
+    const err = caught as ComposioApiError;
+    expect(err.kind).toBe("forbidden");
+    expect(err.status).toBe(403);
+    expect(err.errorCode).toBeUndefined();
+    expect(err.errorSlug).toBeUndefined();
+  });
 });
