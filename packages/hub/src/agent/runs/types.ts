@@ -96,6 +96,13 @@ export interface CallToAuthorize {
    * is refused, SEC-33).
    */
   harnessAsked?: true;
+  /**
+   * Set by the Hub dispatch pipeline when a Hub tool declares `askOnWrite: true` and the
+   * call's resolved risk is not `"read"`. `authorize()` routes the call through
+   * `alwaysAskFor` so a person approves it directly (never bypassed by raw auto-allow,
+   * Smart auto-write/judge, or `full_access`/YOLO).
+   */
+  alwaysAsk?: boolean;
   /** True once the run has read untrusted content (INV-10, SEC-21). */
   tainted: boolean;
   /** Made by a subagent (H-40), not the run's own conversation. */

@@ -392,4 +392,47 @@ describe("ToolExecutionPipeline: Hub tools (MCP, vault and mail tools run this w
     expect(h.state.taintSources).toEqual(["user"]);
     expect(h.state.outsideTaint).toBe(false);
   });
+
+  test("askOnWrite sets alwaysAsk: true on authorize only when resolved risk is not read", async () => {
+    const ran: string[] = [];
+    const gated = hubTool(
+      "composio_like",
+      async (args) => {
+        ran.push(String(args.q));
+        return { status: "ok", output: "ran", truncated: false };
+      },
+      {
+        askOnWrite: true,
+        riskFor: (args) => (args.q === "read" ? "read" : "write"),
+      },
+    );
+    const plainWrite = {
+      ...hubTool("plain_hub_write", async () => ({
+        status: "ok",
+        output: "plain",
+        truncated: false,
+      })),
+      def: defineTool({
+        name: "plain_hub_write",
+        description: "write without askOnWrite",
+        params: z.object({ q: z.string() }),
+        targetable: false,
+        risk: "write",
+      }),
+    };
+    const h = harness({
+      hubTools: [gated, plainWrite],
+    });
+    await h.call("composio_like", { q: "read" });
+    await h.call("composio_like", { q: "write" });
+    await h.call("plain_hub_write", { q: "x" });
+    expect(h.authorized).toHaveLength(3);
+    expect(h.authorized[0]?.risk).toBe("read");
+    expect(h.authorized[0]?.alwaysAsk).toBeUndefined();
+    expect(h.authorized[1]?.risk).toBe("write");
+    expect(h.authorized[1]?.alwaysAsk).toBe(true);
+    expect(h.authorized[2]?.risk).toBe("write");
+    expect(h.authorized[2]?.alwaysAsk).toBeUndefined();
+    expect(ran).toEqual(["read", "write"]);
+  });
 });
