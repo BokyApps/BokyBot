@@ -624,6 +624,12 @@ export function createToolExecutionPipeline(
       !spec.targetable &&
       (ctx.runTools.get(spec.name)?.ownWiki === true ||
         ctx.runTools.get(spec.name)?.ownProjects === true);
+    const toolRequiresApproval =
+      !spec.targetable &&
+      !ownHubStore &&
+      ctx.runTools.get(spec.name)?.askOnWrite === true &&
+      !askPerson &&
+      (risk !== "read" || declaredRisk !== "read");
     let decision: Authorization;
     if (ownHubStore) {
       decision = { decision: "allow" };
@@ -644,6 +650,7 @@ export function createToolExecutionPipeline(
           tainted: state.tainted,
           ...(botConfigChange ? { botConfigChange } : {}),
           ...(summary !== undefined ? { summary } : {}),
+          ...(toolRequiresApproval ? { alwaysAsk: true } : {}),
           ...(depth > 0 ? { delegated: true } : {}),
           ...(ctx.ceiling ? { ceiling: ctx.ceiling } : {}),
           ...(provenance.unattended && !provenance.emailRun
