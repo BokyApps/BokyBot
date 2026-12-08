@@ -1228,8 +1228,9 @@ const NO_TARGET: Record<string, string> = {
   "git.bot.sync":
     "only syncs bots owned by the caller; swept in git/service.test.ts",
   // CN-09: the optional Composio connector. Everything is scoped by the authenticated
-  // connection's identity and the RPCs take no user or account id at all; another user's
-  // status is empty and their unlink is false. Swept in tests/security/connectors-composio.test.
+  // connection's identity and the RPCs take no user id; another user's status is empty
+  // and their unlink/renameAccount against Alice's accountId fails without calling upstream.
+  // Swept in tests/security/connectors-composio.test.
   "composio.status":
     "the caller's own account and linked apps only; swept in connectors-composio.test (CN-09)",
   "composio.connect":
@@ -1241,7 +1242,9 @@ const NO_TARGET: Record<string, string> = {
   "composio.link":
     "links under the caller's own session only; swept in connectors-composio.test (CN-09)",
   "composio.unlink":
-    "another user's toolkit is false and removes nothing; swept in connectors-composio.test (CN-09)",
+    "another user's toolkit or accountId is false and removes nothing; swept in connectors-composio.test (CN-09)",
+  "composio.renameAccount":
+    "another user's toolkit or accountId is NotFound and calls nothing upstream; swept in connectors-composio.test (CN-09)",
   "composio.risk":
     "only a tool the caller has linked; swept in connectors-composio.test (CN-09)",
   "composio.preset":

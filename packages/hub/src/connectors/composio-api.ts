@@ -91,6 +91,14 @@ export interface ComposioAccount {
   id: string;
   toolkit: string;
   status: string;
+  alias?: string;
+  isDefault?: boolean;
+  userInfo?: Record<string, unknown>;
+  state?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+  email?: string;
+  name?: string;
+  connectedAt?: number;
 }
 
 export interface ComposioLink {
@@ -131,11 +139,65 @@ const ToolPage = z.object({
   next_cursor: z.string().max(2000).nullish(),
 });
 
-const AccountItem = z.object({
-  id: z.string().min(1).max(200),
-  toolkit: z.object({ slug: Slug }).passthrough(),
-  status: z.string().min(1).max(64),
-});
+const AccountItem = z
+  .object({
+    id: z.string().min(1).max(200),
+    toolkit: z.object({ slug: Slug }).passthrough(),
+    status: z.string().min(1).max(64),
+  })
+  .passthrough();
+
+function parseOptionalRecord(
+  val: unknown,
+): Record<string, unknown> | undefined {
+  if (typeof val === "object" && val !== null && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (trimmed.startsWith("{") && trimmed.length <= 20_000) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed)
+        ) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function parseOptionalString(val: unknown, max: number): string | undefined {
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  if (trimmed === "") return undefined;
+  return trimmed.slice(0, max);
+}
+
+function parseOptionalBool(val: unknown): boolean | undefined {
+  return typeof val === "boolean" ? val : undefined;
+}
+
+function parseOptionalTimestamp(val: unknown): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+    return val > 0 && val < 10_000_000_000
+      ? Math.trunc(val * 1000)
+      : Math.trunc(val);
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (trimmed === "") return undefined;
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms) && ms >= 0) return Math.trunc(ms);
+  }
+  return undefined;
+}
 
 const AccountPage = z.object({
   items: z.array(z.unknown()).max(1000),
@@ -530,10 +592,49 @@ export function createComposioApi(
       for (const item of page.data.items) {
         const parsed = AccountItem.safeParse(item);
         if (!parsed.success) continue;
+        const raw = parsed.data as Record<string, unknown>;
+        const alias =
+          parseOptionalString(raw.alias, 100) ??
+          parseOptionalString(raw.connection_alias, 100) ??
+          parseOptionalString(raw.label, 100);
+        const isDefault =
+          parseOptionalBool(raw.is_default) ??
+          parseOptionalBool(raw.isDefault) ??
+          parseOptionalBool(raw.default);
+        const userInfo =
+          parseOptionalRecord(raw.user_info) ??
+          parseOptionalRecord(raw.userInfo) ??
+          parseOptionalRecord(raw.account_info) ??
+          parseOptionalRecord(raw.accountInfo);
+        const state = parseOptionalRecord(raw.state);
+        const metadata = parseOptionalRecord(raw.metadata);
+        const email =
+          parseOptionalString(raw.email, 320) ??
+          parseOptionalString(raw.email_address, 320) ??
+          parseOptionalString(raw.mail, 320);
+        const name =
+          parseOptionalString(raw.display_name, 160) ??
+          parseOptionalString(raw.full_name, 160) ??
+          parseOptionalString(raw.username, 160) ??
+          parseOptionalString(raw.login, 160) ??
+          parseOptionalString(raw.handle, 160);
+        const connectedAt =
+          parseOptionalTimestamp(raw.connected_at) ??
+          parseOptionalTimestamp(raw.connectedAt) ??
+          parseOptionalTimestamp(raw.created_at) ??
+          parseOptionalTimestamp(raw.createdAt);
         out.push({
           id: parsed.data.id,
           toolkit: parsed.data.toolkit.slug,
           status: parsed.data.status.toUpperCase(),
+          ...(alias !== undefined ? { alias } : {}),
+          ...(isDefault !== undefined ? { isDefault } : {}),
+          ...(userInfo !== undefined ? { userInfo } : {}),
+          ...(state !== undefined ? { state } : {}),
+          ...(metadata !== undefined ? { metadata } : {}),
+          ...(email !== undefined ? { email } : {}),
+          ...(name !== undefined ? { name } : {}),
+          ...(connectedAt !== undefined ? { connectedAt } : {}),
         });
       }
       return out;

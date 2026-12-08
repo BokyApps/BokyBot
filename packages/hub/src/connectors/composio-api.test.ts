@@ -253,4 +253,68 @@ describe("CN-09: the Composio REST client", () => {
     expect(err.errorCode).toBeUndefined();
     expect(err.errorSlug).toBeUndefined();
   });
+
+  test("accounts() extracts optional alias, isDefault, userInfo (object or JSON string), state, metadata, email, name, and connectedAt safely", async () => {
+    const api = createComposioApi({
+      lookup: publicLookup,
+      fetch: async () =>
+        Response.json({
+          items: [
+            {
+              id: "ca_1",
+              toolkit: { slug: "gmail", name: "Gmail" },
+              status: "active",
+              alias: "Personal",
+              is_default: true,
+              user_info: { email: "jmsarel@gmail.com", name: "Sarel" },
+              connected_at: "2026-12-01T10:00:00Z",
+              extra_unknown_field: { nested: [1, 2, 3] },
+            },
+            {
+              id: "ca_2",
+              toolkit: { slug: "gmail" },
+              status: "ACTIVE",
+              user_info: '{"email":"sarel@school.edu"}',
+              state: { val: { username: "school_user" } },
+              metadata: { department: "CS" },
+              connected_at: 1_791_000_000_000,
+            },
+            {
+              id: "ca_3",
+              toolkit: { slug: "slack" },
+              status: "INITIATED",
+              user_info: "not-valid-json",
+              is_default: "not-a-bool",
+            },
+          ],
+        }),
+    });
+
+    const accounts = await api.accounts("ak_test_0123456789", "bb_user");
+    expect(accounts).toEqual([
+      {
+        id: "ca_1",
+        toolkit: "gmail",
+        status: "ACTIVE",
+        alias: "Personal",
+        isDefault: true,
+        userInfo: { email: "jmsarel@gmail.com", name: "Sarel" },
+        connectedAt: Date.parse("2026-12-01T10:00:00Z"),
+      },
+      {
+        id: "ca_2",
+        toolkit: "gmail",
+        status: "ACTIVE",
+        userInfo: { email: "sarel@school.edu" },
+        state: { val: { username: "school_user" } },
+        metadata: { department: "CS" },
+        connectedAt: 1_791_000_000_000,
+      },
+      {
+        id: "ca_3",
+        toolkit: "slack",
+        status: "INITIATED",
+      },
+    ]);
+  });
 });

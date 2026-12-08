@@ -114,12 +114,27 @@ BokyBot accepts both Composio key types in **Settings → Connectors → Lots of
 3. Click **Connect** on any app in the grid (or search above), finish signing in on the Composio
    tab it opens, and come back — the tile updates to **Active** automatically.
 
+**Managing multiple accounts inside BokyBot**
+
+Once your Composio API key is saved, you do not need to visit `dashboard.composio.dev` again to
+manage your connected app accounts:
+
+- **Add another account**: click **+ Add account** on any connected app card (such as a second
+  Gmail, Google Drive, or Google Calendar account) and finish signing in on the tab that opens.
+  Existing active accounts remain usable while the new sign-in completes.
+- **Label / alias accounts**: click **Rename** next to an account to assign a label like
+  `"Personal"` or `"School"`. Each account displays its email or display label (when available)
+  and shows a **Default** badge on the primary account when multiple accounts are linked.
+- **Remove a single account**: click **Unlink** on a specific account row (and confirm) to remove
+  only that account while keeping other accounts on the same app intact, or click **Cancel** on a
+  pending sign-in.
+
 Under **Enabled on bots**, toggle individual bots (or **Enable all**) in one click. In Consumer
 mode this enables only the 4 recommended core tools (search, schemas, multi-execute, and connection
 management); remote bash, workbench, proxy execution, and skill tools stay off by default inside
-**Advanced tools & permissions**. **Unlink** removes one app at Composio in either mode.
-**Disconnect** removes the Composio account, its session (when using a Project key), and every
-linked app record.
+**Advanced tools & permissions**. **Unlink** removes an account (or the app when no accounts remain)
+at Composio in either mode. **Disconnect** removes the Composio account, its session (when using
+a Project key), and every linked app record.
 
 ### What your bots can do, and what asks first
 
