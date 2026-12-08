@@ -131,7 +131,7 @@ export const taskHandoffDef = defineTool({
 export const taskSettleDef = defineTool({
   name: "task_settle",
   description:
-    "Mark a background task as settled (done) or reopen it to working.",
+    "Mark a background task settled (default, state: 'settled') or reopen/keep it open (state: 'working'). Passing state: 'working' during a task turn keeps the task open after the turn ends — use only when genuinely waiting on user input.",
   params: z.object({
     taskId: TaskId,
     state: TaskState.optional(),
@@ -397,10 +397,17 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
       const args = parsed.data;
       const actor: TaskAuthor = { kind: "bot", botId: ctx.bot.id };
       try {
-        const updated = service.updateTask(ctx.userId, actor, {
-          taskId: args.taskId,
-          state: args.state ?? "settled",
-        });
+        const updated = service.updateTask(
+          ctx.userId,
+          actor,
+          {
+            taskId: args.taskId,
+            state: args.state ?? "settled",
+          },
+          ctx.runId && ctx.conversationId
+            ? { runId: ctx.runId, conversationId: ctx.conversationId }
+            : undefined,
+        );
         return okOutput(
           JSON.stringify({
             taskId: updated.id,

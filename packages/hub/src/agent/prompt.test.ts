@@ -773,6 +773,7 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(chatPrompt).toContain("task_list");
     expect(chatPrompt).toContain("task_handoff");
     expect(chatPrompt).toContain("task_settle");
+    expect(chatPrompt).toContain('defaults to "settled"');
     expect(chatPrompt).toContain("10 seconds");
     expect(chatPrompt).not.toContain("Swarm mode is enabled");
     expect(chatPrompt.indexOf("## Background tasks")).toBeLessThan(
@@ -825,6 +826,12 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(swarmPrompt).toContain(
       "do NOT call task_spawn to re-wrap this same request",
     );
+    expect(swarmPrompt).toContain(
+      "Finishing this turn with your final reply automatically settles the task",
+    );
+    expect(swarmPrompt).toContain(
+      'Only call task_settle with state: "working" when genuinely blocked waiting on the user',
+    );
     expect(swarmPrompt).toContain("Swarm mode is enabled");
 
     const singleRuntime = buildRuntimeInstructions({
@@ -853,6 +860,24 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     );
     expect(singleRuntime).toContain("mcp_hub_task_handoff");
     expect(singleRuntime).toContain("mcp_hub_task_settle");
+    expect(singleRuntime).toContain(
+      "Finishing this turn with your final reply automatically settles the task",
+    );
+    expect(singleRuntime).toContain(
+      'Only call mcp_hub_task_settle with state: "working" when genuinely blocked waiting on the user',
+    );
+    expect(singleRuntime).not.toMatch(/\btask_settle\b/);
     expect(singleRuntime).toContain("Single-subagent mode is active");
+
+    const noSettleTaskPrompt = buildSystemPrompt({
+      bot,
+      devices,
+      tools: [],
+      taskContext: { taskId, allowSwarm: false },
+    });
+    expect(noSettleTaskPrompt).toContain(
+      "Finishing this turn with your final reply automatically settles the task.",
+    );
+    expect(noSettleTaskPrompt).not.toContain("task_settle");
   });
 });

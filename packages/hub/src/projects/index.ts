@@ -15,6 +15,7 @@ export {
   type TaskRunMeta,
   type TaskService,
   type TaskServiceOptions,
+  type UpdateTaskCallerMeta,
   type UpdateTaskInput,
 } from "./service.ts";
 export {

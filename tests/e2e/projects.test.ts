@@ -88,11 +88,129 @@ async function eventually<T>(
 type PasskeyOptions = { ceremony: string; options: { challenge: string } };
 type WsInit = { headers: Record<string, string> };
 
-describe("Tasks end-to-end flow", () => {
-  test("bot spawns background task while main chat stays free, client steers, hands off, toggles brain swarm, settles, and deletes", async () => {
-    const dir = tempDir("e2e-tasks-");
-    const config = testConfig({ dataDir: dir });
+async function startE2eTaskHub(llm: InstanceType<typeof MockLlm>) {
+  const dir = tempDir("e2e-tasks-");
+  const config = testConfig({ dataDir: dir });
 
+  const model: ResolvedModel = { llm, model: "scripted" };
+  const assembled = await assembleHub(config, {
+    logger: silentLogger,
+    model,
+    judge: null,
+  });
+  enableAllFeatures(assembled.storage);
+
+  const ownerId = BOOTSTRAP_USER_ID;
+  const boss = ensureDefaultBot(assembled.storage, ownerId);
+  if (!boss) throw new Error("Expected default boss bot");
+  assembled.storage.bots.update(ownerId, boss.id, {
+    tools: [...boss.tools, ...TASK_TOOL_NAMES],
+  });
+
+  const provider = assembled.storage.providers.create(ownerId, {
+    id: newId("provider"),
+    scope: "user",
+    name: "Primary API",
+    kind: "openai-compatible",
+    auth: "api_key",
+    enabled: true,
+    createdAt: Date.now(),
+  });
+  const worker = assembled.storage.bots.create(ownerId, {
+    id: newId("bot"),
+    name: "Worker",
+    avatar: "preset:coder",
+    instructions: "",
+    tools: [...TASK_TOOL_NAMES],
+    skills: [],
+    allowedDevices: "all",
+    visibility: "personal",
+    sharedWith: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    sandbox: { mode: "sandboxed" },
+    model: { providerId: provider.id, model: "scripted" },
+    brain: { kind: "api", providerId: provider.id, model: "scripted" },
+  });
+
+  const server = await startHub(config, {
+    logger: silentLogger,
+    handler: assembled.handler,
+    authenticator: assembled.authenticator,
+    routes: assembled.routes,
+    pairing: assembled.pairing,
+  });
+  cleanups.push(async () => {
+    await server.stop();
+    await assembled.close();
+  });
+
+  const port = new URL(server.url).port;
+  const origin = `http://localhost:${port}`;
+  const post = (
+    path: string,
+    body: unknown,
+    headers: Record<string, string> = {},
+  ) =>
+    fetch(`${server.url}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        host: `localhost:${port}`,
+        origin,
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    });
+  const cookieOf = (r: Response) =>
+    (r.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+  const claimed = await post("/api/setup/admin", {
+    username: "sarel",
+    password: PASSWORD,
+  });
+  expect(claimed.status).toBe(201);
+  const signedIn = cookieOf(claimed);
+  const key = new SoftAuthenticator();
+  const regOpts = (await (
+    await post("/api/auth/passkey/register/options", {}, { cookie: signedIn })
+  ).json()) as PasskeyOptions;
+  const reg = await post(
+    "/api/auth/passkey/register/verify",
+    {
+      ceremony: regOpts.ceremony,
+      response: key.create(regOpts.options.challenge, "localhost", origin),
+    },
+    { cookie: signedIn },
+  );
+  expect(reg.status).toBe(201);
+  const loginOpts = (await (
+    await post("/api/auth/passkey/login/options", {})
+  ).json()) as PasskeyOptions;
+  const verified = await post("/api/auth/passkey/login/verify", {
+    ceremony: loginOpts.ceremony,
+    response: key.get(loginOpts.options.challenge, "localhost", origin),
+  });
+  const cookie = cookieOf(verified);
+  if (!cookie) throw new Error("Failed passkey login");
+
+  const client = new HubClient({
+    url: `ws://localhost:${port}/ws/client`,
+    session: true,
+    cache: false,
+    webSocket: (url: string) =>
+      new WebSocket(url, {
+        headers: { cookie, Origin: origin },
+      } satisfies WsInit as never),
+  });
+  cleanups.push(() => client.close());
+  await client.connect();
+
+  return { assembled, boss, provider, worker, client };
+}
+
+describe("Tasks end-to-end flow", () => {
+  test("bot spawns background task while main chat stays free, auto-settles on completion, re-settles after user steering/handoff, toggles brain swarm, updates, and deletes", async () => {
     let spawnedTaskStarted = false;
     const llm = new MockLlm([
       // Main chat turn 1: Boss calls task_spawn to offload slow work
@@ -148,121 +266,10 @@ describe("Tasks end-to-end flow", () => {
       }),
     ]);
 
-    const model: ResolvedModel = { llm, model: "scripted" };
-    const assembled = await assembleHub(config, {
-      logger: silentLogger,
-      model,
-      judge: null,
-    });
-    enableAllFeatures(assembled.storage);
+    const { assembled, boss, provider, worker, client } =
+      await startE2eTaskHub(llm);
 
-    const ownerId = BOOTSTRAP_USER_ID;
-    const boss = ensureDefaultBot(assembled.storage, ownerId);
-    if (!boss) throw new Error("Expected default boss bot");
-    assembled.storage.bots.update(ownerId, boss.id, {
-      tools: [...boss.tools, ...TASK_TOOL_NAMES],
-    });
-
-    const provider = assembled.storage.providers.create(ownerId, {
-      id: newId("provider"),
-      scope: "user",
-      name: "Primary API",
-      kind: "openai-compatible",
-      auth: "api_key",
-      enabled: true,
-      createdAt: Date.now(),
-    });
-    const worker = assembled.storage.bots.create(ownerId, {
-      id: newId("bot"),
-      name: "Worker",
-      avatar: "preset:coder",
-      instructions: "",
-      tools: [...TASK_TOOL_NAMES],
-      skills: [],
-      allowedDevices: "all",
-      visibility: "personal",
-      sharedWith: [],
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      sandbox: { mode: "sandboxed" },
-      model: { providerId: provider.id, model: "scripted" },
-      brain: { kind: "api", providerId: provider.id, model: "scripted" },
-    });
-
-    const server = await startHub(config, {
-      logger: silentLogger,
-      handler: assembled.handler,
-      authenticator: assembled.authenticator,
-      routes: assembled.routes,
-      pairing: assembled.pairing,
-    });
-    cleanups.push(async () => {
-      await server.stop();
-      await assembled.close();
-    });
-
-    const port = new URL(server.url).port;
-    const origin = `http://localhost:${port}`;
-    const post = (
-      path: string,
-      body: unknown,
-      headers: Record<string, string> = {},
-    ) =>
-      fetch(`${server.url}${path}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          host: `localhost:${port}`,
-          origin,
-          ...headers,
-        },
-        body: JSON.stringify(body),
-      });
-    const cookieOf = (r: Response) =>
-      (r.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
-
-    const claimed = await post("/api/setup/admin", {
-      username: "sarel",
-      password: PASSWORD,
-    });
-    expect(claimed.status).toBe(201);
-    const signedIn = cookieOf(claimed);
-    const key = new SoftAuthenticator();
-    const regOpts = (await (
-      await post("/api/auth/passkey/register/options", {}, { cookie: signedIn })
-    ).json()) as PasskeyOptions;
-    const reg = await post(
-      "/api/auth/passkey/register/verify",
-      {
-        ceremony: regOpts.ceremony,
-        response: key.create(regOpts.options.challenge, "localhost", origin),
-      },
-      { cookie: signedIn },
-    );
-    expect(reg.status).toBe(201);
-    const loginOpts = (await (
-      await post("/api/auth/passkey/login/options", {})
-    ).json()) as PasskeyOptions;
-    const verified = await post("/api/auth/passkey/login/verify", {
-      ceremony: loginOpts.ceremony,
-      response: key.get(loginOpts.options.challenge, "localhost", origin),
-    });
-    const cookie = cookieOf(verified);
-    if (!cookie) throw new Error("Failed passkey login");
-
-    const client = new HubClient({
-      url: `ws://localhost:${port}/ws/client`,
-      session: true,
-      cache: false,
-      webSocket: (url: string) =>
-        new WebSocket(url, {
-          headers: { cookie, Origin: origin },
-        } satisfies WsInit as never),
-    });
-    cleanups.push(() => client.close());
-    await client.connect();
-
-    // 1. Main chat Boss spawns a background task cleanly
+    // 1. Main chat Boss spawns a background task cleanly and it auto-settles on completion
     const mainChat = await client.chatSend({
       botId: boss.id,
       text: "Configure this staging server",
@@ -276,16 +283,18 @@ describe("Tasks end-to-end flow", () => {
     expect(spawnedTaskStarted).toBe(true);
     expect(spawned.title).toBe("Configure staging server");
     expect(spawned.botId).toBe(boss.id);
-    expect(spawned.state).toBe("working");
+    expect(spawned.state).toBe("settled");
+    expect(spawned.settledAt).toBeDefined();
     expect(spawned.createdBy).toEqual({ kind: "bot", botId: boss.id });
     expect(spawned.sourceConversationId).toBe(mainChat.conversationId);
     expect(
       selectTaskByConversation(client.store.getState(), spawned.conversationId)
         ?.id,
     ).toBe(spawned.id);
-    expect(selectWorkingTaskCount(client.store.getState())).toBe(1);
+    expect(selectWorkingTaskCount(client.store.getState())).toBe(0);
+    const initialSettledAt = spawned.settledAt ?? 0;
 
-    // Task thread AND main chat both receive the initial task report
+    // Task thread AND main chat both receive the initial completion report
     await eventually(() =>
       selectMessages(client.store.getState(), spawned.conversationId).some(
         (m) =>
@@ -299,7 +308,7 @@ describe("Tasks end-to-end flow", () => {
       selectMessages(client.store.getState(), mainChat.conversationId).some(
         (m) =>
           m.role === "assistant" &&
-          m.text.includes("**Task update:** Configure staging server") &&
+          m.text.includes("**Task completed:** Configure staging server") &&
           m.text.includes("Nginx installed and firewall configured."),
       )
         ? true
@@ -321,7 +330,7 @@ describe("Tasks end-to-end flow", () => {
         : undefined,
     );
 
-    // 3. User steers inside the background task's dedicated thread
+    // 3. User steers inside the settled background task's dedicated thread -> reopens and auto-settles again
     await client.chatSend({
       conversationId: spawned.conversationId,
       text: "Also enable HTTP/3 QUIC.",
@@ -334,8 +343,28 @@ describe("Tasks end-to-end flow", () => {
         ? true
         : undefined,
     );
+    await eventually(() =>
+      selectMessages(client.store.getState(), mainChat.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("**Task completed:** Configure staging server") &&
+          m.text.includes("HTTP/3 QUIC listener"),
+      )
+        ? true
+        : undefined,
+    );
+    const afterSteer = await eventually(() => {
+      const t = selectTask(client.store.getState(), spawned.id);
+      return t &&
+        t.state === "settled" &&
+        t.settledAt !== undefined &&
+        t.settledAt >= initialSettledAt
+        ? t
+        : undefined;
+    });
+    expect(afterSteer.state).toBe("settled");
 
-    // 4. Hand off the task to Worker via client.taskHandoff
+    // 4. Hand off the task to Worker via client.taskHandoff -> stays working until Worker finishes cleanly
     const handed = await client.taskHandoff({
       taskId: spawned.id,
       botId: worker.id,
@@ -359,13 +388,19 @@ describe("Tasks end-to-end flow", () => {
         (m) =>
           m.role === "assistant" &&
           m.text.includes(
-            "**Task update (Worker):** Configure staging server",
+            "**Task completed (Worker):** Configure staging server",
           ) &&
           m.text.includes("TLS certificates verified and Nginx reloaded"),
       )
         ? true
         : undefined,
     );
+    await eventually(() =>
+      selectTask(client.store.getState(), spawned.id)?.state === "settled"
+        ? true
+        : undefined,
+    );
+    expect(selectWorkingTaskCount(client.store.getState())).toBe(0);
     const threadMsgs = selectMessages(
       client.store.getState(),
       spawned.conversationId,
@@ -386,11 +421,21 @@ describe("Tasks end-to-end flow", () => {
       assembled.storage.runtimeSettings.allowSwarm(`api:${provider.id}`),
     ).toBe(false);
 
-    // 6. Fetch via taskGet & taskList, settle via taskUpdate, then delete via taskDelete
+    // 6. Fetch via taskGet & taskList, reopen/settle via taskUpdate, then delete via taskDelete
     const fetched = await client.taskGet(spawned.id);
     expect(fetched.task.id).toBe(spawned.id);
     const listed = await client.taskList();
     expect(listed.tasks.map((t) => t.id)).toEqual([spawned.id]);
+
+    const reopened = await client.taskUpdate({
+      taskId: spawned.id,
+      state: "working",
+    });
+    expect(reopened.task.state).toBe("working");
+    expect(reopened.task.settledAt).toBeUndefined();
+    await eventually(() =>
+      selectWorkingTaskCount(client.store.getState()) === 1 ? true : undefined,
+    );
 
     const settled = await client.taskUpdate({
       taskId: spawned.id,
@@ -398,7 +443,9 @@ describe("Tasks end-to-end flow", () => {
     });
     expect(settled.task.state).toBe("settled");
     expect(settled.task.settledAt).toBeDefined();
-    expect(selectWorkingTaskCount(client.store.getState())).toBe(0);
+    await eventually(() =>
+      selectWorkingTaskCount(client.store.getState()) === 0 ? true : undefined,
+    );
 
     const del = await client.taskDelete(spawned.id);
     expect(del).toEqual({ ok: true, taskId: spawned.id });
@@ -408,5 +455,133 @@ describe("Tasks end-to-end flow", () => {
         : undefined,
     );
     expect(selectTasks(client.store.getState())).toEqual([]);
+  });
+
+  test("bot keeps task open via task_settle(working) during turn, posts Task update, and auto-settles when user follow-up completes cleanly", async () => {
+    const flowLlm = new MockLlm([
+      {
+        when: (t, req) =>
+          t.includes("Restart Postgres service") &&
+          !req.messages.some((m) => m.role === "tool"),
+        turn: mockLlm.reply({
+          toolCalls: [
+            {
+              name: "task_spawn",
+              args: {
+                title: "Restart Postgres",
+                prompt: "TASK_KEEP_OPEN: Check whether Postgres needs restart.",
+              },
+            },
+          ],
+        }),
+      },
+      {
+        when: (t, req) =>
+          t.includes("Restart Postgres service") &&
+          req.messages.some((m) => m.role === "tool"),
+        turn: mockLlm.reply({
+          text: "On it, working in the background — checking Postgres.",
+        }),
+      },
+      {
+        when: (t) => t.includes("TASK_KEEP_OPEN:"),
+        repeat: true,
+        turn: (req) => {
+          if (!req.messages.some((m) => m.role === "tool")) {
+            const sys =
+              req.messages.find((m) => m.role === "system")?.content ?? "";
+            const match = sys.match(/\btsk_[A-Za-z0-9]+\b/);
+            if (!match) {
+              throw new Error(
+                `Expected taskId in system prompt, got: ${sys.slice(0, 200)}`,
+              );
+            }
+            return mockLlm.reply({
+              toolCalls: [
+                {
+                  name: "task_settle",
+                  args: { taskId: match[0], state: "working" },
+                },
+              ],
+            });
+          }
+          return mockLlm.reply({
+            text: "Need your confirmation: restart Postgres?",
+          });
+        },
+      },
+      {
+        when: (t) => t.includes("Yes, restart Postgres."),
+        turn: mockLlm.reply({
+          text: "Postgres restarted cleanly.",
+        }),
+      },
+    ]);
+
+    const { boss, client } = await startE2eTaskHub(flowLlm);
+
+    const mainChat = await client.chatSend({
+      botId: boss.id,
+      text: "Restart Postgres service",
+    });
+
+    const kept = await eventually(() => {
+      const first = selectTasks(client.store.getState())[0];
+      return first && first.lastRunStatus === "succeeded" ? first : undefined;
+    });
+    expect(kept.state).toBe("working");
+    expect(kept.settledAt).toBeUndefined();
+    expect(selectWorkingTaskCount(client.store.getState())).toBe(1);
+
+    await eventually(() =>
+      selectMessages(client.store.getState(), mainChat.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("**Task update:** Restart Postgres") &&
+          m.text.includes("Need your confirmation: restart Postgres?"),
+      )
+        ? true
+        : undefined,
+    );
+    expect(
+      selectMessages(client.store.getState(), mainChat.conversationId).some(
+        (m) => m.text.includes("**Task completed:** Restart Postgres"),
+      ),
+    ).toBe(false);
+
+    // User replies inside the kept-open task thread; clean completion without calling task_settle auto-settles it.
+    await client.chatSend({
+      conversationId: kept.conversationId,
+      text: "Yes, restart Postgres.",
+    });
+
+    await eventually(() =>
+      selectMessages(client.store.getState(), kept.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("Postgres restarted cleanly."),
+      )
+        ? true
+        : undefined,
+    );
+    await eventually(() =>
+      selectMessages(client.store.getState(), mainChat.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("**Task completed:** Restart Postgres") &&
+          m.text.includes("Postgres restarted cleanly."),
+      )
+        ? true
+        : undefined,
+    );
+    const settled = await eventually(() => {
+      const t = selectTask(client.store.getState(), kept.id);
+      return t && t.state === "settled" && t.settledAt !== undefined
+        ? t
+        : undefined;
+    });
+    expect(settled.state).toBe("settled");
+    expect(settled.settledAt).toBeDefined();
+    expect(selectWorkingTaskCount(client.store.getState())).toBe(0);
   });
 });
