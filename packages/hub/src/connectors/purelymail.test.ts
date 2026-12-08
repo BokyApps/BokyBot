@@ -9,6 +9,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { createLogger } from "../log.ts";
+import type { PinnedFetch } from "../net/egress.ts";
 import { createQuarantine } from "../quarantine/index.ts";
 import { memoryStorage, seedTenant } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
@@ -221,6 +222,7 @@ function setupBase(opts?: {
 
   return {
     storage,
+    stream,
     alice,
     bob,
     logs,
@@ -889,5 +891,276 @@ describe("Purelymail Bot Email service", () => {
   test("email-presets.json recognizes purelymail domain and MX suffix", () => {
     expect(presetForDomain("purelymail.com")?.id).toBe("purelymail");
     expect(presetForMx(["mailserver.purelymail.com"])?.id).toBe("purelymail");
+  });
+
+  test("server-side vault key mints app password via createAppPassword, seals into Vault, and rotates on update", async () => {
+    const ADMIN_KEY = "pm-admin-live-token-987654321";
+    const MINTED_1 = "aaaa-bbbb-cccc-dddd-eeee";
+    const MINTED_2 = "ffff-gggg-hhhh-iiii-jjjj";
+    let mintCount = 0;
+    const apiCalls: Array<{
+      url: string;
+      token: string | null;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const fakeFetch: PinnedFetch = async (url, init) => {
+      const headers = new Headers(init.headers);
+      const body = JSON.parse(String(init.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      apiCalls.push({
+        url,
+        token: headers.get("Purelymail-Api-Token"),
+        body,
+      });
+      if (url === "https://purelymail.com/api/v0/createAppPassword") {
+        mintCount += 1;
+        const appPassword = mintCount === 1 ? MINTED_1 : MINTED_2;
+        return new Response(
+          JSON.stringify({ type: "success", result: { appPassword } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://purelymail.com/api/v0/deleteAppPassword") {
+        return new Response(JSON.stringify({ type: "success", result: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    let activePass = MINTED_1;
+    const pop3Verified: string[] = [];
+    const smtpVerified: string[] = [];
+
+    const h = setupBase();
+    const pm = createPurelymail({
+      storage: h.storage,
+      stream: h.stream,
+      items: h.items,
+      logger: h.logger,
+      fetch: fakeFetch,
+      lookup: async () => ["203.0.113.10"],
+      allowPrivate: false,
+      allowTestPorts: false,
+      pop3Factory: (cfg) => ({
+        async connect() {
+          if (cfg.password !== activePass) {
+            throw new Error("auth failed");
+          }
+          pop3Verified.push(cfg.username);
+        },
+        async stat() {
+          return { count: 2, octets: 1024 };
+        },
+        async uidl() {
+          return [];
+        },
+        async retr() {
+          throw new Error("empty");
+        },
+        async dele() {},
+        async quit() {},
+        close() {},
+      }),
+      smtpFactory: (cfg) => ({
+        async verify() {
+          if (cfg.password !== activePass) {
+            throw new Error("smtp auth failed");
+          }
+          smtpVerified.push(cfg.username);
+        },
+        async send() {},
+      }),
+    });
+
+    try {
+      const adminVaultItem = h.items.add(h.alice.user.id, {
+        type: "api_key",
+        fields: {
+          name: "PurelyMail",
+          service: "custom",
+          hosts: ["purelymail.com"],
+        },
+        values: { type: "api_key", key: ADMIN_KEY },
+        source: "settings",
+      });
+
+      const view = await pm.connectInbox(h.alice.user.id, {
+        botId: h.alice.bot.id,
+        address: "alfred@myburgh.rocks",
+        apiKeyVaultItemId: adminVaultItem.id,
+      });
+
+      expect(view.address).toBe("alfred@myburgh.rocks");
+      expect(view.provider).toBe("purelymail");
+      expect(view.protocol).toBe("pop3");
+      expect(view.deleteAfterFetch).toBe(true);
+      expect(view.inboundHost).toBe("pop3.purelymail.com");
+      expect(view.inboundPort).toBe(995);
+      expect(view.smtpHost).toBe("smtp.purelymail.com");
+      expect(view.smtpPort).toBe(465);
+
+      // Verify Purelymail Admin API call used Purelymail-Api-Token and userHandle.
+      expect(apiCalls.length).toBe(1);
+      expect(apiCalls[0]?.url).toBe(
+        "https://purelymail.com/api/v0/createAppPassword",
+      );
+      expect(apiCalls[0]?.token).toBe(ADMIN_KEY);
+      expect(apiCalls[0]?.body.userHandle).toBe("alfred@myburgh.rocks");
+      expect(pop3Verified).toEqual(["alfred@myburgh.rocks"]);
+      expect(smtpVerified).toEqual(["alfred@myburgh.rocks"]);
+
+      // Minted password sealed straight into Vault bound strictly to [inboundHost, smtpHost] & [botId].
+      const vaultList = h.items.list(h.alice.user.id);
+      const sealed = vaultList.find(
+        (i) => i.service === "purelymail" && i.id !== adminVaultItem.id,
+      );
+      expect(sealed).toBeDefined();
+      expect([...(sealed?.hosts ?? [])].sort()).toEqual([
+        "pop3.purelymail.com",
+        "smtp.purelymail.com",
+      ]);
+      expect(sealed?.bots).toEqual([h.alice.bot.id]);
+
+      // Neither admin key nor minted app password ever appears in view or debug logs.
+      const serialized = JSON.stringify(view);
+      expect(serialized).not.toContain(ADMIN_KEY);
+      expect(serialized).not.toContain(MINTED_1);
+      const allLogs = h.logs.join("\n");
+      expect(allLogs).not.toContain(ADMIN_KEY);
+      expect(allLogs).not.toContain(MINTED_1);
+
+      // Rotate via updateInbox using apiKeyVaultItemId -> seals new password and removes old vault item.
+      activePass = MINTED_2;
+      const updated = await pm.updateInbox(h.alice.user.id, {
+        botId: h.alice.bot.id,
+        apiKeyVaultItemId: adminVaultItem.id,
+      });
+      expect(updated.status).toBe("connected");
+      const afterVault = h.items.list(h.alice.user.id);
+      const pmItems = afterVault.filter((i) => i.service === "purelymail");
+      expect(pmItems.length).toBe(1);
+      expect(pmItems[0]?.id).not.toBe(sealed?.id);
+      expect(JSON.stringify(updated)).not.toContain(MINTED_2);
+      expect(h.logs.join("\n")).not.toContain(MINTED_2);
+    } finally {
+      pm.close();
+      h.purelymail.close();
+      h.agentMail.close();
+      await h.fakeAgent.close();
+    }
+  });
+
+  test("server-side vault key rolls back minted app password via deleteAppPassword and leaves no orphan vault item on connection failure", async () => {
+    const ADMIN_KEY = "pm-admin-rollback-token-123456";
+    const MINTED_FAIL = "zzzz-yyyy-xxxx-wwww-vvvv";
+    const deletedCalls: Array<Record<string, unknown>> = [];
+
+    const fakeFetch: PinnedFetch = async (url, init) => {
+      const body = JSON.parse(String(init.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      if (url === "https://purelymail.com/api/v0/createAppPassword") {
+        return new Response(
+          JSON.stringify({
+            type: "success",
+            result: { appPassword: MINTED_FAIL },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://purelymail.com/api/v0/deleteAppPassword") {
+        deletedCalls.push(body);
+        return new Response(JSON.stringify({ type: "success", result: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const h = setupBase();
+    const pm = createPurelymail({
+      storage: h.storage,
+      stream: h.stream,
+      items: h.items,
+      logger: h.logger,
+      fetch: fakeFetch,
+      lookup: async () => ["203.0.113.10"],
+      allowPrivate: false,
+      allowTestPorts: false,
+      pop3Factory: () => ({
+        async connect() {
+          throw new Error(`boom ${MINTED_FAIL}`);
+        },
+        async stat() {
+          return { count: 0, octets: 0 };
+        },
+        async uidl() {
+          return [];
+        },
+        async retr() {
+          throw new Error("unused");
+        },
+        async dele() {},
+        async quit() {},
+        close() {},
+      }),
+      smtpFactory: () => ({
+        async verify() {},
+        async send() {},
+      }),
+    });
+
+    try {
+      const adminVaultItem = h.items.add(h.alice.user.id, {
+        type: "api_key",
+        fields: {
+          name: "PurelyMail",
+          service: "custom",
+          hosts: ["purelymail.com"],
+        },
+        values: { type: "api_key", key: ADMIN_KEY },
+        source: "settings",
+      });
+
+      let caught: Error | undefined;
+      try {
+        await pm.connectInbox(h.alice.user.id, {
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+          apiKeyVaultItemId: adminVaultItem.id,
+        });
+      } catch (e) {
+        caught = e as Error;
+      }
+
+      expect(caught).toBeDefined();
+      expect(caught?.message).not.toContain(MINTED_FAIL);
+      expect(caught?.message).not.toContain(ADMIN_KEY);
+
+      // Rollback called deleteAppPassword with userName + appPassword!
+      expect(deletedCalls).toEqual([
+        { userName: "alfred@myburgh.rocks", appPassword: MINTED_FAIL },
+      ]);
+
+      // No orphan vault item and no DB inbox row left behind!
+      expect(h.items.list(h.alice.user.id).map((i) => i.id)).toEqual([
+        adminVaultItem.id,
+      ]);
+      expect(pm.inboxFor(h.alice.user.id, h.alice.bot.id)).toBeNull();
+      expect(h.logs.join("\n")).not.toContain(MINTED_FAIL);
+      expect(h.logs.join("\n")).not.toContain(ADMIN_KEY);
+    } finally {
+      pm.close();
+      h.purelymail.close();
+      h.agentMail.close();
+      await h.fakeAgent.close();
+    }
   });
 });

@@ -16,8 +16,10 @@ import type {
   BotEmailPurelymailUpdateParams,
   BotEmailView,
   BotId,
+  SecretHandle,
+  VaultItem,
 } from "@bokybot/protocol";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { visible } from "../shared/text.ts";
 
 export type BotEmailPanelClient = Pick<
@@ -37,8 +39,17 @@ export type BotEmailPanelClient = Pick<
       | "botEmailPurelymailUpdate"
       | "botEmailPurelymailRemove"
       | "botEmailPurelymailSync"
+      | "vaultList"
     >
   >;
+
+function isPurelymailAdminVaultKey(item: VaultItem): boolean {
+  return (
+    item.type === "api_key" &&
+    item.status === "active" &&
+    (item.hosts ?? []).some((h) => h.toLowerCase() === "purelymail.com")
+  );
+}
 
 const input =
   "min-h-11 w-full min-w-0 rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
@@ -106,6 +117,15 @@ function PurelymailForm({
     initialInbox?.protocol ?? "pop3";
   const [address, setAddress] = useState(initialInbox?.address ?? "");
   const [password, setPassword] = useState("");
+  const [vaultKeys, setVaultKeys] = useState<VaultItem[]>([]);
+  const [credentialSource, setCredentialSource] = useState<"vault" | "manual">(
+    "manual",
+  );
+  const [selectedVaultKeyId, setSelectedVaultKeyId] = useState<
+    SecretHandle | ""
+  >("");
+  const sourceTouchedRef = useRef(false);
+  const passwordEnteredRef = useRef(false);
   const [protocol, setProtocol] =
     useState<BotEmailInboundProtocol>(startProtocol);
   const [deleteAfterFetch, setDeleteAfterFetch] = useState<boolean>(
@@ -141,6 +161,47 @@ function PurelymailForm({
   const [error, setError] = useState<string | undefined>();
   const [testOk, setTestOk] = useState<string | undefined>();
 
+  useEffect(() => {
+    const listVault = client.vaultList;
+    if (typeof listVault !== "function") return;
+    let cancelled = false;
+    void listVault()
+      .then((res) => {
+        if (cancelled) return;
+        const eligible = res.items.filter(isPurelymailAdminVaultKey);
+        setVaultKeys(eligible);
+        if (eligible.length > 0) {
+          setSelectedVaultKeyId((cur) => cur || (eligible[0]?.id ?? ""));
+          if (
+            mode === "connect" &&
+            !sourceTouchedRef.current &&
+            !passwordEnteredRef.current
+          ) {
+            setCredentialSource("vault");
+          }
+        }
+      })
+      .catch(() => {
+        // Vault list is optional here; manual app-password entry remains available.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, mode]);
+
+  const usingVaultKey = credentialSource === "vault" && vaultKeys.length > 0;
+  const effectiveSmtpHost = (
+    smtpHost.trim() || DEFAULT_SMTP_HOST
+  ).toLowerCase();
+  const expectedInboundHost =
+    protocol === "imap" ? DEFAULT_IMAP_HOST : DEFAULT_POP3_HOST;
+  const effectiveInboundHost = (
+    inboundHost.trim() || expectedInboundHost
+  ).toLowerCase();
+  const usingStandardPurelymailHosts =
+    effectiveSmtpHost === DEFAULT_SMTP_HOST &&
+    effectiveInboundHost === expectedInboundHost;
+
   const switchProtocol = (next: BotEmailInboundProtocol) => {
     setProtocol(next);
     setTestOk(undefined);
@@ -168,6 +229,7 @@ function PurelymailForm({
   };
 
   const canTest =
+    !usingVaultKey &&
     address.trim().length >= 3 &&
     (mode === "edit" || password.length > 0) &&
     busy === undefined &&
@@ -175,7 +237,9 @@ function PurelymailForm({
 
   const canSave =
     address.trim().length >= 3 &&
-    (mode === "edit" || password.length > 0) &&
+    (usingVaultKey
+      ? selectedVaultKeyId !== "" && usingStandardPurelymailHosts
+      : mode === "edit" || password.length > 0) &&
     busy === undefined &&
     (mode === "connect"
       ? typeof client.botEmailPurelymailConnect === "function"
@@ -230,7 +294,9 @@ function PurelymailForm({
         const payload: BotEmailPurelymailConnectParams = {
           botId,
           address: address.trim(),
-          password,
+          ...(usingVaultKey
+            ? { apiKeyVaultItemId: selectedVaultKeyId as SecretHandle }
+            : { password }),
           ...(username.trim() !== "" ? { username: username.trim() } : {}),
           ...(botName.trim() !== "" ? { displayName: botName.trim() } : {}),
           protocol,
@@ -254,7 +320,11 @@ function PurelymailForm({
         const payload: BotEmailPurelymailUpdateParams = {
           botId,
           address: address.trim(),
-          ...(password.length > 0 ? { password } : {}),
+          ...(usingVaultKey
+            ? { apiKeyVaultItemId: selectedVaultKeyId as SecretHandle }
+            : password.length > 0
+              ? { password }
+              : {}),
           username: username.trim() === "" ? null : username.trim(),
           protocol,
           deleteAfterFetch,
@@ -331,28 +401,122 @@ function PurelymailForm({
         />
       </label>
 
-      <label className="flex min-w-0 flex-col gap-1 text-sm text-fg">
-        Purelymail app password
-        <input
-          className={input}
-          type="password"
-          autoComplete="new-password"
-          autoCorrect="off"
-          autoCapitalize="off"
-          spellCheck={false}
-          data-1p-ignore=""
-          data-lpignore="true"
-          data-bwignore=""
-          value={password}
-          onChange={(e) => setPassword(e.currentTarget.value)}
-          placeholder={
-            mode === "edit"
-              ? "Leave blank to keep saved password"
-              : "Paste app password"
-          }
-          aria-label="Purelymail app password"
-        />
-      </label>
+      {vaultKeys.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-2">
+          <span className="text-sm text-fg">App password</span>
+          <div
+            role="radiogroup"
+            aria-label="App password source"
+            className="flex flex-wrap gap-2"
+          >
+            {/* biome-ignore lint/a11y/useSemanticElements: segmented credential source toggle uses radio semantics inside BotConfig's form */}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={usingVaultKey}
+              className={`min-h-11 rounded-card border px-3 py-2 text-sm ${
+                usingVaultKey
+                  ? "border-accent bg-accent font-medium text-accent-fg"
+                  : "border-border text-fg"
+              }`}
+              onClick={() => {
+                sourceTouchedRef.current = true;
+                setCredentialSource("vault");
+                setPassword("");
+                setError(undefined);
+                setTestOk(undefined);
+              }}
+            >
+              {mode === "connect"
+                ? "Generate with vault key"
+                : "Rotate with vault key"}
+            </button>
+            {/* biome-ignore lint/a11y/useSemanticElements: segmented credential source toggle uses radio semantics inside BotConfig's form */}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!usingVaultKey}
+              className={`min-h-11 rounded-card border px-3 py-2 text-sm ${
+                !usingVaultKey
+                  ? "border-accent bg-accent font-medium text-accent-fg"
+                  : "border-border text-fg"
+              }`}
+              onClick={() => {
+                sourceTouchedRef.current = true;
+                setCredentialSource("manual");
+                setError(undefined);
+                setTestOk(undefined);
+              }}
+            >
+              {mode === "connect" ? "Paste manually" : "Keep or paste manually"}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {usingVaultKey ? (
+        <div className="flex min-w-0 flex-col gap-1">
+          <label className="flex min-w-0 flex-col gap-1 text-sm text-fg">
+            Purelymail API key (Secret Vault)
+            <select
+              className={input}
+              value={selectedVaultKeyId}
+              onChange={(e) =>
+                setSelectedVaultKeyId(e.currentTarget.value as SecretHandle)
+              }
+              aria-label="Purelymail API key"
+            >
+              {vaultKeys.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {visible(item.name)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="text-xs text-muted">
+            The Hub mints a dedicated app password via Purelymail's API, tests
+            POP3/IMAP and SMTP, and seals it straight into your Secret Vault. If
+            the connection test fails, the temporary app password is deleted
+            automatically.
+          </p>
+          {!usingStandardPurelymailHosts ? (
+            <p role="alert" className="text-xs text-danger">
+              Automatic app password generation only works with Purelymail's
+              standard servers (smtp.purelymail.com and{" "}
+              {protocol === "imap"
+                ? "imap.purelymail.com"
+                : "pop3.purelymail.com"}
+              ).
+            </p>
+          ) : null}
+        </div>
+      ) : (
+        <label className="flex min-w-0 flex-col gap-1 text-sm text-fg">
+          Purelymail app password
+          <input
+            className={input}
+            type="password"
+            autoComplete="new-password"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            data-1p-ignore=""
+            data-lpignore="true"
+            data-bwignore=""
+            value={password}
+            onChange={(e) => {
+              passwordEnteredRef.current = e.currentTarget.value.length > 0;
+              setPassword(e.currentTarget.value);
+            }}
+            placeholder={
+              mode === "edit"
+                ? "Leave blank to keep saved password"
+                : "Paste app password"
+            }
+            aria-label="Purelymail app password"
+          />
+        </label>
+      )}
 
       <div className="flex min-w-0 flex-col gap-1">
         <span className="text-sm text-fg">Inbound protocol</span>
@@ -515,14 +679,16 @@ function PurelymailForm({
       ) : null}
 
       <div className="flex flex-wrap gap-2">
-        <button
-          type="button"
-          className={quiet}
-          disabled={!canTest}
-          onClick={() => void runTest()}
-        >
-          {busy === "test" ? "Testing…" : "Test connection"}
-        </button>
+        {!usingVaultKey ? (
+          <button
+            type="button"
+            className={quiet}
+            disabled={!canTest}
+            onClick={() => void runTest()}
+          >
+            {busy === "test" ? "Testing…" : "Test connection"}
+          </button>
+        ) : null}
         <button
           type="button"
           className={primary}
@@ -530,12 +696,20 @@ function PurelymailForm({
           onClick={() => void runSave()}
         >
           {busy === "save"
-            ? mode === "connect"
-              ? "Connecting…"
-              : "Saving…"
-            : mode === "connect"
-              ? "Save & Connect"
-              : "Save changes"}
+            ? usingVaultKey
+              ? mode === "connect"
+                ? "Generating & connecting…"
+                : "Generating & saving…"
+              : mode === "connect"
+                ? "Connecting…"
+                : "Saving…"
+            : usingVaultKey
+              ? mode === "connect"
+                ? "Generate & Connect"
+                : "Generate & Save"
+              : mode === "connect"
+                ? "Save & Connect"
+                : "Save changes"}
         </button>
         {mode === "edit" && onCancel ? (
           <button

@@ -168,6 +168,15 @@ export {
   type PurelymailSmtpTransport,
 } from "./purelymail.ts";
 export {
+  createPurelymailAdminApi,
+  PURELYMAIL_API_BASE,
+  PURELYMAIL_API_HOST,
+  type PurelymailAdminApi,
+  type PurelymailAdminApiOptions,
+  PurelymailApiError,
+  type PurelymailApiErrorKind,
+} from "./purelymail-api.ts";
+export {
   type Connectors,
   connectorsRepo,
   createConnectors,

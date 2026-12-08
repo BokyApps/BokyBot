@@ -39,6 +39,7 @@ import {
   type MessageEmail,
   newId,
   RpcError,
+  type SecretHandle,
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
@@ -50,6 +51,7 @@ import type { AttachmentStore } from "../attachments/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
+import type { PinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
 import { scrubValues } from "../secrets/redact.ts";
 import type { Storage } from "../storage/index.ts";
@@ -83,6 +85,12 @@ import {
   Pop3Error,
   verifyPop3,
 } from "./pop3.ts";
+import {
+  createPurelymailAdminApi,
+  PURELYMAIL_API_HOST,
+  type PurelymailAdminApi,
+  PurelymailApiError,
+} from "./purelymail-api.ts";
 import { EmailTransportError, pinnedMailAddress } from "./transport.ts";
 
 export const PURELYMAIL_SMTP_HOST = "smtp.purelymail.com";
@@ -250,6 +258,8 @@ export interface PurelymailOptions {
   maxRawMessageBytes?: number;
   /** Test-only overrides for DNS lookup, loopback fakes, custom ports, and self-signed TLS. */
   lookup?: Lookup;
+  fetch?: PinnedFetch;
+  adminApi?: PurelymailAdminApi;
   allowPrivate?: boolean;
   allowTestPorts?: boolean;
   rejectUnauthorized?: boolean;
@@ -350,6 +360,7 @@ function isTlsLikeError(error: unknown): boolean {
 }
 
 function safeErrorSentence(error: unknown): string {
+  if (error instanceof PurelymailApiError) return error.message;
   if (error instanceof Pop3Error) return error.message;
   if (error instanceof PurelymailSmtpError) return error.message;
   if (error instanceof EmailTransportError) return error.message;
@@ -765,6 +776,13 @@ export function createPurelymail(options: PurelymailOptions): Purelymail {
   const smtpFactory =
     options.smtpFactory ??
     createRealSmtpFactory({ lookup, allowPrivate, rejectUnauthorized });
+  const adminApi =
+    options.adminApi ??
+    createPurelymailAdminApi({
+      ...(options.fetch ? { fetch: options.fetch } : {}),
+      lookup,
+      allowPrivate,
+    });
 
   // ── SQL helpers ────────────────────────────────────────────────────────────
 
@@ -1895,6 +1913,98 @@ export function createPurelymail(options: PurelymailOptions): Purelymail {
     return { ok: true, ...res };
   };
 
+  interface MintedAppPassword {
+    appPassword: string;
+    scrub: (message: string) => string;
+    rollback: () => Promise<void>;
+    release: () => void;
+  }
+
+  const mintAppPasswordFromVault = async (
+    userId: UserId,
+    bot: Bot,
+    cfg: NormalizedMailConfig,
+    apiKeyVaultItemId: SecretHandle,
+    tool: string,
+  ): Promise<MintedAppPassword> => {
+    const expectedInbound =
+      cfg.protocol === "imap" ? PURELYMAIL_IMAP_HOST : PURELYMAIL_POP3_HOST;
+    if (
+      cfg.smtpHost.toLowerCase() !== PURELYMAIL_SMTP_HOST ||
+      cfg.inboundHost.toLowerCase() !== expectedInbound
+    ) {
+      throw rpc(
+        "Automatic app password generation only works with Purelymail's standard mail servers.",
+      );
+    }
+
+    const peek = items.resolveForOwner(userId, apiKeyVaultItemId, {
+      type: "api_key",
+      tool,
+      record: false,
+    });
+    if ("error" in peek) {
+      throw rpc(
+        "The selected Secret Vault item cannot be used. Choose an active Purelymail API key.",
+      );
+    }
+    const allowedHosts = (peek.item.hosts ?? []).map((h) => h.toLowerCase());
+    if (!allowedHosts.includes(PURELYMAIL_API_HOST)) {
+      throw rpc(
+        "The selected Secret Vault key is not bound to purelymail.com.",
+      );
+    }
+
+    const resolved = items.resolveForOwner(userId, apiKeyVaultItemId, {
+      type: "api_key",
+      tool,
+      record: true,
+    });
+    if ("error" in resolved) {
+      throw rpc(
+        "The selected Secret Vault item cannot be used. Choose an active Purelymail API key.",
+      );
+    }
+
+    const apiKey = resolved.values.key;
+    const releaseAdminKey = logger.addSecret(apiKey);
+    const label = clean(`BokyBot: ${bot.name}`, 64) || "BokyBot";
+
+    let appPassword: string;
+    try {
+      const created = await adminApi.createAppPassword(apiKey, {
+        userHandle: cfg.username,
+        name: label,
+      });
+      appPassword = created.appPassword;
+    } catch (error) {
+      releaseAdminKey();
+      if (error instanceof RpcError) throw error;
+      throw rpc(scrubValues(logger, safeErrorSentence(error), apiKey));
+    }
+
+    const releaseAppPw = logger.addSecret(appPassword);
+    return {
+      appPassword,
+      scrub: (message) =>
+        scrubValues(logger, scrubValues(logger, message, appPassword), apiKey),
+      rollback: async () => {
+        try {
+          await adminApi.deleteAppPassword(apiKey, {
+            userName: cfg.username,
+            appPassword,
+          });
+        } catch {
+          // Best-effort cleanup; never mask the original error or expose credentials.
+        }
+      },
+      release: () => {
+        releaseAppPw();
+        releaseAdminKey();
+      },
+    };
+  };
+
   const connectInbox = async (
     userId: UserId,
     params: BotEmailPurelymailConnectParams,
@@ -1905,6 +2015,22 @@ export function createPurelymail(options: PurelymailOptions): Purelymail {
     }
     if (inboxByBot(userId, params.botId)) {
       throw rpc("This bot already has a Purelymail address.");
+    }
+    if (
+      params.password !== undefined &&
+      params.apiKeyVaultItemId !== undefined
+    ) {
+      throw rpc(
+        "Provide either an app password or a Secret Vault API key, not both.",
+      );
+    }
+    if (
+      params.password === undefined &&
+      params.apiKeyVaultItemId === undefined
+    ) {
+      throw rpc(
+        "Provide an app password or select a Purelymail API key from the Secret Vault.",
+      );
     }
     const cfg = normalizeConfig(params);
     const dupAddress = db
@@ -1918,67 +2044,118 @@ export function createPurelymail(options: PurelymailOptions): Purelymail {
       );
     }
 
-    await verifyBothTransports(cfg, params.password);
-
-    const hosts = [...new Set([cfg.inboundHost, cfg.smtpHost])];
-    const item = items.add(userId, {
-      type: "api_key",
-      fields: {
-        name: `Purelymail: ${cfg.address}`.slice(0, 128),
-        service: "purelymail",
-        hosts,
-        bots: [params.botId],
-      },
-      values: { type: "api_key", key: params.password },
-      source: "settings",
-    });
-
-    const at = now();
-    const displayName = clean(params.displayName ?? bot.name, 200) || bot.name;
-    try {
-      db.query(
-        `INSERT INTO purelymail_inboxes
-           (bot_id, user_id, address, display_name, username, vault_ref, protocol,
-            delete_after_fetch, imap_folder, poll_interval_sec, smtp_host, smtp_port,
-            inbound_host, inbound_port, status, last_error, last_checked_at,
-            last_seen_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'connected', NULL, NULL, NULL, ?, ?)`,
-      ).run(
-        params.botId,
-        userId,
-        cfg.address,
-        displayName,
-        cfg.username,
-        item.id,
-        cfg.protocol,
-        cfg.deleteAfterFetch ? 1 : 0,
-        cfg.imapFolder,
-        cfg.pollIntervalSec,
-        cfg.smtpHost,
-        cfg.smtpPort,
-        cfg.inboundHost,
-        cfg.inboundPort,
-        at,
-        at,
+    const minted =
+      params.apiKeyVaultItemId !== undefined
+        ? await mintAppPasswordFromVault(
+            userId,
+            bot,
+            cfg,
+            params.apiKeyVaultItemId,
+            "botEmail.purelymail.connect",
+          )
+        : undefined;
+    const activePassword = minted?.appPassword ?? params.password;
+    if (activePassword === undefined) {
+      throw rpc(
+        "Provide an app password or select a Purelymail API key from the Secret Vault.",
       );
-    } catch {
-      items.removeOwned(userId, item.id);
-      throw rpc("That Purelymail inbox could not be saved.");
     }
 
-    scheduleAllGroups();
-    const saved = inboxByBot(userId, params.botId);
-    if (!saved) throw rpc("That Purelymail inbox could not be saved.");
-    return viewOfInbox(saved);
+    try {
+      try {
+        await verifyBothTransports(cfg, activePassword);
+      } catch (error) {
+        await minted?.rollback();
+        if (error instanceof RpcError) {
+          throw new RpcError(
+            error.code,
+            minted ? minted.scrub(error.message) : error.message,
+          );
+        }
+        const msg = safeErrorSentence(error);
+        throw rpc(
+          minted ? minted.scrub(msg) : scrubValues(logger, msg, activePassword),
+        );
+      }
+
+      const hosts = [...new Set([cfg.inboundHost, cfg.smtpHost])];
+      let item: ReturnType<typeof items.add>;
+      try {
+        item = items.add(userId, {
+          type: "api_key",
+          fields: {
+            name: `Purelymail: ${cfg.address}`.slice(0, 128),
+            service: "purelymail",
+            hosts,
+            bots: [params.botId],
+          },
+          values: { type: "api_key", key: activePassword },
+          source: "settings",
+        });
+      } catch {
+        await minted?.rollback();
+        throw rpc("That Purelymail inbox could not be saved.");
+      }
+
+      const at = now();
+      const displayName =
+        clean(params.displayName ?? bot.name, 200) || bot.name;
+      try {
+        db.query(
+          `INSERT INTO purelymail_inboxes
+             (bot_id, user_id, address, display_name, username, vault_ref, protocol,
+              delete_after_fetch, imap_folder, poll_interval_sec, smtp_host, smtp_port,
+              inbound_host, inbound_port, status, last_error, last_checked_at,
+              last_seen_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'connected', NULL, NULL, NULL, ?, ?)`,
+        ).run(
+          params.botId,
+          userId,
+          cfg.address,
+          displayName,
+          cfg.username,
+          item.id,
+          cfg.protocol,
+          cfg.deleteAfterFetch ? 1 : 0,
+          cfg.imapFolder,
+          cfg.pollIntervalSec,
+          cfg.smtpHost,
+          cfg.smtpPort,
+          cfg.inboundHost,
+          cfg.inboundPort,
+          at,
+          at,
+        );
+      } catch {
+        items.removeOwned(userId, item.id);
+        await minted?.rollback();
+        throw rpc("That Purelymail inbox could not be saved.");
+      }
+
+      scheduleAllGroups();
+      const saved = inboxByBot(userId, params.botId);
+      if (!saved) throw rpc("That Purelymail inbox could not be saved.");
+      return viewOfInbox(saved);
+    } finally {
+      minted?.release();
+    }
   };
 
   const updateInbox = async (
     userId: UserId,
     params: BotEmailPurelymailUpdateParams,
   ): Promise<BotEmailView> => {
-    requireOwnBot(userId, params.botId);
+    const bot = requireOwnBot(userId, params.botId);
     const existing = inboxByBot(userId, params.botId);
     if (!existing) throw rpc("This bot doesn't have a Purelymail address.");
+    if (
+      params.password !== undefined &&
+      params.apiKeyVaultItemId !== undefined
+    ) {
+      throw rpc(
+        "Provide either an app password or a Secret Vault API key, not both.",
+      );
+    }
 
     const nextAddress = params.address ?? existing.address;
     const nextProtocol = params.protocol ?? existing.protocol;
@@ -2047,94 +2224,134 @@ export function createPurelymail(options: PurelymailOptions): Purelymail {
       }
     }
 
-    const existingSecret = passwordForOwner(
-      userId,
-      existing,
-      "botEmail.purelymail.update",
-    );
-    const activePassword =
-      params.password ??
-      ("error" in existingSecret
-        ? (() => {
-            throw rpc(existingSecret.error);
-          })()
-        : existingSecret.password);
+    const minted =
+      params.apiKeyVaultItemId !== undefined
+        ? await mintAppPasswordFromVault(
+            userId,
+            bot,
+            cfg,
+            params.apiKeyVaultItemId,
+            "botEmail.purelymail.update",
+          )
+        : undefined;
 
-    await verifyBothTransports(cfg, activePassword);
-
-    const oldHosts = [
-      ...new Set([existing.inbound_host, existing.smtp_host]),
-    ].sort();
-    const newHosts = [...new Set([cfg.inboundHost, cfg.smtpHost])].sort();
-    const hostsChanged =
-      oldHosts.length !== newHosts.length ||
-      oldHosts.some((h, i) => h !== newHosts[i]);
-
-    let newVaultRef = existing.vault_ref;
-    if (
-      params.password !== undefined ||
-      hostsChanged ||
-      cfg.address !== existing.address
-    ) {
-      const added = items.add(userId, {
-        type: "api_key",
-        fields: {
-          name: `Purelymail: ${cfg.address}`.slice(0, 128),
-          service: "purelymail",
-          hosts: newHosts,
-          bots: [params.botId],
-        },
-        values: { type: "api_key", key: activePassword },
-        source: "settings",
-      });
-      newVaultRef = added.id;
-    }
-
-    const displayName =
-      params.displayName !== undefined
-        ? clean(params.displayName, 200) || existing.display_name
-        : existing.display_name;
-    const at = now();
-    try {
-      db.query(
-        `UPDATE purelymail_inboxes
-         SET address = ?, display_name = ?, username = ?, vault_ref = ?, protocol = ?,
-             delete_after_fetch = ?, imap_folder = ?, poll_interval_sec = ?,
-             smtp_host = ?, smtp_port = ?, inbound_host = ?, inbound_port = ?,
-             status = 'connected', last_error = NULL, updated_at = ?
-         WHERE bot_id = ? AND user_id = ?`,
-      ).run(
-        cfg.address,
-        displayName,
-        cfg.username,
-        newVaultRef,
-        cfg.protocol,
-        cfg.deleteAfterFetch ? 1 : 0,
-        cfg.imapFolder,
-        cfg.pollIntervalSec,
-        cfg.smtpHost,
-        cfg.smtpPort,
-        cfg.inboundHost,
-        cfg.inboundPort,
-        at,
-        params.botId,
+    let activePassword: string;
+    if (minted !== undefined) {
+      activePassword = minted.appPassword;
+    } else if (params.password !== undefined) {
+      activePassword = params.password;
+    } else {
+      const existingSecret = passwordForOwner(
         userId,
+        existing,
+        "botEmail.purelymail.update",
       );
-    } catch {
-      if (newVaultRef !== existing.vault_ref) {
-        items.removeOwned(userId, newVaultRef);
+      if ("error" in existingSecret) {
+        throw rpc(existingSecret.error);
       }
-      throw rpc("That Purelymail update could not be saved.");
+      activePassword = existingSecret.password;
     }
 
-    if (newVaultRef !== existing.vault_ref) {
-      items.removeOwned(userId, existing.vault_ref);
-    }
+    try {
+      try {
+        await verifyBothTransports(cfg, activePassword);
+      } catch (error) {
+        await minted?.rollback();
+        if (error instanceof RpcError) {
+          throw new RpcError(
+            error.code,
+            minted ? minted.scrub(error.message) : error.message,
+          );
+        }
+        const msg = safeErrorSentence(error);
+        throw rpc(
+          minted ? minted.scrub(msg) : scrubValues(logger, msg, activePassword),
+        );
+      }
 
-    scheduleAllGroups();
-    const updated = inboxByBot(userId, params.botId);
-    if (!updated) throw rpc("This bot doesn't have a Purelymail address.");
-    return viewOfInbox(updated);
+      const oldHosts = [
+        ...new Set([existing.inbound_host, existing.smtp_host]),
+      ].sort();
+      const newHosts = [...new Set([cfg.inboundHost, cfg.smtpHost])].sort();
+      const hostsChanged =
+        oldHosts.length !== newHosts.length ||
+        oldHosts.some((h, i) => h !== newHosts[i]);
+
+      let newVaultRef = existing.vault_ref;
+      if (
+        params.password !== undefined ||
+        params.apiKeyVaultItemId !== undefined ||
+        hostsChanged ||
+        cfg.address !== existing.address
+      ) {
+        try {
+          const added = items.add(userId, {
+            type: "api_key",
+            fields: {
+              name: `Purelymail: ${cfg.address}`.slice(0, 128),
+              service: "purelymail",
+              hosts: newHosts,
+              bots: [params.botId],
+            },
+            values: { type: "api_key", key: activePassword },
+            source: "settings",
+          });
+          newVaultRef = added.id;
+        } catch {
+          await minted?.rollback();
+          throw rpc("That Purelymail update could not be saved.");
+        }
+      }
+
+      const displayName =
+        params.displayName !== undefined
+          ? clean(params.displayName, 200) || existing.display_name
+          : existing.display_name;
+      const at = now();
+      try {
+        db.query(
+          `UPDATE purelymail_inboxes
+           SET address = ?, display_name = ?, username = ?, vault_ref = ?, protocol = ?,
+               delete_after_fetch = ?, imap_folder = ?, poll_interval_sec = ?,
+               smtp_host = ?, smtp_port = ?, inbound_host = ?, inbound_port = ?,
+               status = 'connected', last_error = NULL, updated_at = ?
+           WHERE bot_id = ? AND user_id = ?`,
+        ).run(
+          cfg.address,
+          displayName,
+          cfg.username,
+          newVaultRef,
+          cfg.protocol,
+          cfg.deleteAfterFetch ? 1 : 0,
+          cfg.imapFolder,
+          cfg.pollIntervalSec,
+          cfg.smtpHost,
+          cfg.smtpPort,
+          cfg.inboundHost,
+          cfg.inboundPort,
+          at,
+          params.botId,
+          userId,
+        );
+      } catch {
+        if (newVaultRef !== existing.vault_ref) {
+          items.removeOwned(userId, newVaultRef);
+        }
+        await minted?.rollback();
+        throw rpc("That Purelymail update could not be saved.");
+      }
+
+      if (newVaultRef !== existing.vault_ref) {
+        items.removeOwned(userId, existing.vault_ref);
+      }
+
+      scheduleAllGroups();
+      const updated = inboxByBot(userId, params.botId);
+      if (!updated) throw rpc("This bot doesn't have a Purelymail address.");
+      return viewOfInbox(updated);
+    } finally {
+      minted?.release();
+    }
   };
 
   const removeInbox = async (

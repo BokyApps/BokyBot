@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { Timestamp } from "./common.ts";
 import { BotId, ConnectorId, EmailAddressId } from "./ids.ts";
-import { SecretHost } from "./secret-primitives.ts";
+import { SecretHandle, SecretHost } from "./secret-primitives.ts";
 import { ToolName } from "./tools.ts";
 
 /*
@@ -355,43 +355,87 @@ export type BotEmailPurelymailTestParams = z.infer<
   typeof BotEmailPurelymailTestParams
 >;
 
-export const BotEmailPurelymailConnectParams = z.object({
-  botId: BotId,
-  address: z.string().trim().min(3).max(320),
-  /** Untrimmed: an app password may end in a space. */
-  password: z.string().min(1).max(4096),
-  username: z.string().trim().min(1).max(320).optional(),
-  displayName: z.string().trim().min(1).max(200).optional(),
-  protocol: BotEmailInboundProtocol.optional(),
-  deleteAfterFetch: z.boolean().optional(),
-  imapFolder: z.string().trim().min(1).max(128).optional(),
-  pollIntervalSec: z.number().int().min(30).max(3600).optional(),
-  smtpHost: SecretHost.optional(),
-  smtpPort: z.number().int().min(1).max(65_535).optional(),
-  inboundHost: SecretHost.optional(),
-  inboundPort: z.number().int().min(1).max(65_535).optional(),
-});
+export const BotEmailPurelymailConnectParams = z
+  .object({
+    botId: BotId,
+    address: z.string().trim().min(3).max(320),
+    /** Untrimmed: an app password may end in a space. Mutually exclusive with `apiKeyVaultItemId`. */
+    password: z.string().min(1).max(4096).optional(),
+    /**
+     * Secret Vault handle (`vlt_…`) for an active Purelymail Admin API key bound to
+     * `purelymail.com`. When set, the Hub calls Purelymail's `createAppPassword` API
+     * server-side, tests POP3/IMAP + SMTP, and seals the minted app password straight
+     * into the Secret Vault without ever returning it to the browser.
+     */
+    apiKeyVaultItemId: SecretHandle.optional(),
+    username: z.string().trim().min(1).max(320).optional(),
+    displayName: z.string().trim().min(1).max(200).optional(),
+    protocol: BotEmailInboundProtocol.optional(),
+    deleteAfterFetch: z.boolean().optional(),
+    imapFolder: z.string().trim().min(1).max(128).optional(),
+    pollIntervalSec: z.number().int().min(30).max(3600).optional(),
+    smtpHost: SecretHost.optional(),
+    smtpPort: z.number().int().min(1).max(65_535).optional(),
+    inboundHost: SecretHost.optional(),
+    inboundPort: z.number().int().min(1).max(65_535).optional(),
+  })
+  .superRefine((val, ctx) => {
+    const hasPassword = val.password !== undefined;
+    const hasVaultKey = val.apiKeyVaultItemId !== undefined;
+    if (!hasPassword && !hasVaultKey) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["password"],
+        message:
+          "Provide an app password or select a Purelymail API key from the Secret Vault.",
+      });
+    } else if (hasPassword && hasVaultKey) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["apiKeyVaultItemId"],
+        message:
+          "Provide either an app password or a Secret Vault API key, not both.",
+      });
+    }
+  });
 export type BotEmailPurelymailConnectParams = z.infer<
   typeof BotEmailPurelymailConnectParams
 >;
 
-export const BotEmailPurelymailUpdateParams = z.object({
-  botId: BotId,
-  address: z.string().trim().min(3).max(320).optional(),
-  /** Untrimmed: an app password may end in a space. */
-  password: z.string().min(1).max(4096).optional(),
-  /** `null` resets login username back to `address`. */
-  username: z.string().trim().min(1).max(320).nullable().optional(),
-  displayName: z.string().trim().min(1).max(200).optional(),
-  protocol: BotEmailInboundProtocol.optional(),
-  deleteAfterFetch: z.boolean().optional(),
-  imapFolder: z.string().trim().min(1).max(128).optional(),
-  pollIntervalSec: z.number().int().min(30).max(3600).optional(),
-  smtpHost: SecretHost.optional(),
-  smtpPort: z.number().int().min(1).max(65_535).optional(),
-  inboundHost: SecretHost.optional(),
-  inboundPort: z.number().int().min(1).max(65_535).optional(),
-});
+export const BotEmailPurelymailUpdateParams = z
+  .object({
+    botId: BotId,
+    address: z.string().trim().min(3).max(320).optional(),
+    /** Untrimmed: an app password may end in a space. Mutually exclusive with `apiKeyVaultItemId`. */
+    password: z.string().min(1).max(4096).optional(),
+    /**
+     * Secret Vault handle (`vlt_…`) for an active Purelymail Admin API key bound to
+     * `purelymail.com`. When set, the Hub mints and rotates to a fresh app password
+     * server-side without ever returning it to the browser.
+     */
+    apiKeyVaultItemId: SecretHandle.optional(),
+    /** `null` resets login username back to `address`. */
+    username: z.string().trim().min(1).max(320).nullable().optional(),
+    displayName: z.string().trim().min(1).max(200).optional(),
+    protocol: BotEmailInboundProtocol.optional(),
+    deleteAfterFetch: z.boolean().optional(),
+    imapFolder: z.string().trim().min(1).max(128).optional(),
+    pollIntervalSec: z.number().int().min(30).max(3600).optional(),
+    smtpHost: SecretHost.optional(),
+    smtpPort: z.number().int().min(1).max(65_535).optional(),
+    inboundHost: SecretHost.optional(),
+    inboundPort: z.number().int().min(1).max(65_535).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.password !== undefined && val.apiKeyVaultItemId !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["apiKeyVaultItemId"],
+        message:
+          "Provide either an app password or a Secret Vault API key, not both.",
+      });
+    }
+  });
 export type BotEmailPurelymailUpdateParams = z.infer<
   typeof BotEmailPurelymailUpdateParams
 >;

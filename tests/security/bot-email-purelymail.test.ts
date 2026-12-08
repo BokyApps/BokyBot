@@ -22,7 +22,13 @@ import {
   openVault,
 } from "@bokybot/hub";
 import { memoryStorage, seedTenant } from "@bokybot/hub/testing";
-import { newId, type UserId } from "@bokybot/protocol";
+import {
+  BotEmailPurelymailConnectParams,
+  BotEmailPurelymailUpdateParams,
+  newId,
+  type SecretHandle,
+  type UserId,
+} from "@bokybot/protocol";
 import type { CallToAuthorize } from "../../packages/hub/src/agent/loop.ts";
 import {
   authenticatedPurelymailSender,
@@ -622,6 +628,245 @@ describe("Purelymail Bot Email security invariants", () => {
       await h.purelymail.syncInbox(h.alice.user.id, h.alice.bot.id);
       expect(h.woken.length).toBe(0);
     } finally {
+      h.purelymail.close();
+      h.agentMail.close();
+    }
+  });
+
+  test("server-side Purelymail vault-key provisioning enforces Settings-only, host binding, tenant isolation, SSRF guards, and secret hygiene", async () => {
+    const ADMIN_KEY = "pm-sec-admin-key-99999999";
+    const MINTED_PW = "secp-mint-pass-word-1234";
+    const apiHits: string[] = [];
+
+    const h = setup();
+    const pm = createPurelymail({
+      storage: h.storage,
+      stream: h.stream,
+      items: h.items,
+      logger: h.logger,
+      lookup: async () => ["203.0.113.20"],
+      fetch: async (url) => {
+        apiHits.push(url);
+        if (url === "https://purelymail.com/api/v0/createAppPassword") {
+          return new Response(
+            JSON.stringify({
+              type: "success",
+              result: { appPassword: MINTED_PW },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ type: "success", result: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      pop3Factory: () => ({
+        async connect() {},
+        async stat() {
+          return { count: 0, octets: 0 };
+        },
+        async uidl() {
+          return [];
+        },
+        async retr() {
+          throw new Error("unused");
+        },
+        async dele() {},
+        async quit() {},
+        close() {},
+      }),
+      smtpFactory: () => ({
+        async verify() {},
+        async send() {},
+      }),
+    });
+
+    try {
+      // 1. Settings-only: bots have NO tool to mint app passwords or call botEmail.purelymail.*.
+      const botToolNames = h.agentMail.tools.map((t) => t.def.spec.name);
+      expect(botToolNames).toEqual(["send_email"]);
+
+      // 2. Protocol schema mutual exclusivity.
+      expect(
+        BotEmailPurelymailConnectParams.safeParse({
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+        }).success,
+      ).toBe(false);
+      expect(
+        BotEmailPurelymailConnectParams.safeParse({
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+          password: PASS,
+          apiKeyVaultItemId: "vlt_0123456789abcdefghjkmnpqrs",
+        }).success,
+      ).toBe(false);
+      expect(
+        BotEmailPurelymailUpdateParams.safeParse({
+          botId: h.alice.bot.id,
+          password: PASS,
+          apiKeyVaultItemId: "vlt_0123456789abcdefghjkmnpqrs",
+        }).success,
+      ).toBe(false);
+
+      const aliceAdminKey = h.items.add(h.alice.user.id, {
+        type: "api_key",
+        fields: {
+          name: "PurelyMail",
+          service: "custom",
+          hosts: ["purelymail.com"],
+        },
+        values: { type: "api_key", key: ADMIN_KEY },
+        source: "settings",
+      });
+      const wrongHostKey = h.items.add(h.alice.user.id, {
+        type: "api_key",
+        fields: {
+          name: "AgentMail",
+          service: "agentmail",
+          hosts: ["api.agentmail.to"],
+        },
+        values: { type: "api_key", key: "am_wrong_host_key_123456" },
+        source: "settings",
+      });
+      const mailServerOnlyKey = h.items.add(h.alice.user.id, {
+        type: "api_key",
+        fields: {
+          name: "Purelymail: other@myburgh.rocks",
+          service: "purelymail",
+          hosts: ["pop3.purelymail.com", "smtp.purelymail.com"],
+        },
+        values: { type: "api_key", key: "other_app_pw_123456" },
+        source: "settings",
+      });
+      const loginItem = h.items.add(h.alice.user.id, {
+        type: "login",
+        fields: {
+          name: "Purelymail login",
+          sites: [{ host: "purelymail.com", match: "domain" }],
+        },
+        values: {
+          type: "login",
+          username: "sarel",
+          password: "login-pw-123456",
+        },
+        source: "settings",
+      });
+
+      // 3. Host-binding & item-type enforcement: non-purelymail.com keys and logins refused without API call.
+      await expect(
+        pm.connectInbox(h.alice.user.id, {
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+          apiKeyVaultItemId: wrongHostKey.id,
+        }),
+      ).rejects.toThrow("purelymail.com");
+      await expect(
+        pm.connectInbox(h.alice.user.id, {
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+          apiKeyVaultItemId: mailServerOnlyKey.id,
+        }),
+      ).rejects.toThrow("purelymail.com");
+      await expect(
+        pm.connectInbox(h.alice.user.id, {
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+          apiKeyVaultItemId: loginItem.id,
+        }),
+      ).rejects.toThrow("cannot be used");
+
+      // 4. Cross-tenant isolation: Bob cannot use Alice's Purelymail vault key.
+      await expect(
+        pm.connectInbox(h.bob.user.id, {
+          botId: h.bob.bot.id,
+          address: "bob@myburgh.rocks",
+          apiKeyVaultItemId: aliceAdminKey.id,
+        }),
+      ).rejects.toThrow("cannot be used");
+
+      // 5. Credential-exfiltration guard: refuses minting if custom non-Purelymail mail host is supplied.
+      await expect(
+        pm.connectInbox(h.alice.user.id, {
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+          apiKeyVaultItemId: aliceAdminKey.id,
+          smtpHost: "evil.attacker.example",
+        }),
+      ).rejects.toThrow("standard mail servers");
+
+      // None of the refused attempts ever called Purelymail's API.
+      expect(apiHits).toEqual([]);
+
+      // 6. Redirect refusal & private IP SSRF refusal on Purelymail Admin API.
+      const redirectPm = createPurelymail({
+        storage: h.storage,
+        stream: h.stream,
+        items: h.items,
+        logger: h.logger,
+        lookup: async () => ["203.0.113.20"],
+        fetch: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://evil.example/steal" },
+          }),
+      });
+      const privateIpPm = createPurelymail({
+        storage: h.storage,
+        stream: h.stream,
+        items: h.items,
+        logger: h.logger,
+        lookup: async () => ["127.0.0.1"],
+        fetch: async () => {
+          throw new Error("should not reach fetch for private IP");
+        },
+      });
+      try {
+        await expect(
+          redirectPm.connectInbox(h.alice.user.id, {
+            botId: h.alice.bot.id,
+            address: "alfred@myburgh.rocks",
+            apiKeyVaultItemId: aliceAdminKey.id,
+          }),
+        ).rejects.toThrow("redirect");
+        await expect(
+          privateIpPm.connectInbox(h.alice.user.id, {
+            botId: h.alice.bot.id,
+            address: "alfred@myburgh.rocks",
+            apiKeyVaultItemId: aliceAdminKey.id,
+          }),
+        ).rejects.toThrow("Could not reach");
+      } finally {
+        redirectPm.close();
+        privateIpPm.close();
+      }
+
+      // 7. Revoked key refused.
+      const vaultMethods = h.items.handler.client.methods as unknown as Record<
+        string,
+        (conn: unknown, params: unknown) => unknown
+      >;
+      await Promise.resolve(
+        vaultMethods["vault.revoke"]?.(
+          { identity: { userId: h.alice.user.id } },
+          { ids: [aliceAdminKey.id], revoked: true },
+        ),
+      );
+      await expect(
+        pm.connectInbox(h.alice.user.id, {
+          botId: h.alice.bot.id,
+          address: "alfred@myburgh.rocks",
+          apiKeyVaultItemId: aliceAdminKey.id as SecretHandle,
+        }),
+      ).rejects.toThrow("cannot be used");
+
+      // 8. Secret hygiene: neither key nor password ever appeared in debug logs.
+      const joinedLogs = h.logs.join("\n");
+      expect(joinedLogs).not.toContain(ADMIN_KEY);
+      expect(joinedLogs).not.toContain(MINTED_PW);
+    } finally {
+      pm.close();
       h.purelymail.close();
       h.agentMail.close();
     }

@@ -17,8 +17,12 @@ Purelymail lets your bots use your own custom domain or `@purelymail.com` addres
 shared third-party domains.
 
 1. Open **Settings → Bots**, tap a bot, and open its **Email** section.
-2. Select **Purelymail** and enter the bot's email address and an app password created at
-   `purelymail.com/manage/login` (Account Admin → Users → App Passwords).
+2. Select **Purelymail** and enter the bot's email address. Either pick an active
+   Purelymail Admin API key already saved in your [[bokybot-vault]] (bound to
+   `purelymail.com`) so the Hub generates, tests, and seals a dedicated app password
+   server-side without showing it in the browser, or choose **Paste manually** and enter
+   an app password created at `purelymail.com/manage/login` (Account Admin → Users → App
+   Passwords).
 3. Choose an inbound protocol:
    - **POP3** (default, `pop3.purelymail.com:995` over TLS): recommended to keep
      Purelymail mailbox storage lean — **Delete emails from server after fetching** is on
