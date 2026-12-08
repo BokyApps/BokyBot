@@ -1361,3 +1361,189 @@ test("1-click inline per-bot toggles update bot tools on connected connectors", 
     },
   ]);
 });
+
+test("CN-09: pending app renders Sign in and Cancel, and Cancel dismisses in one click", async () => {
+  let linked: string | undefined;
+  let unlinked: string | undefined;
+  const capture = captureOpened();
+  const pendingStatus: ComposioStatusView = {
+    connected: true,
+    mode: "consumer",
+    approvalPreset: "reads_auto",
+    status: "connected",
+    links: [
+      {
+        toolkit: "composio_mcp",
+        name: "Composio Connect",
+        status: "connected",
+        tools: [],
+      },
+      {
+        toolkit: "gmail",
+        name: "Gmail",
+        status: "pending",
+        tools: [],
+      },
+    ],
+  };
+  const c = {
+    ...client(),
+    composioLink: async (toolkit: string) => {
+      linked = toolkit;
+      return {
+        url: "https://connect.composio.dev/link/lt_test",
+        link: { toolkit, name: "Gmail", status: "pending" as const, tools: [] },
+      };
+    },
+    composioUnlink: async (toolkit: string) => {
+      unlinked = toolkit;
+      return { removed: true };
+    },
+  };
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialComposio={pendingStatus}
+      />,
+    );
+    const tile = q.getByRole("article", {
+      name: "Lots of apps (via Composio)",
+    });
+    expect(tile.textContent).toContain("Waiting for sign-in…");
+    expect(
+      rtl.within(tile).queryByRole("button", { name: "Unlink Gmail" }),
+    ).toBeNull();
+
+    const signInBtn = rtl.within(tile).getByRole("button", {
+      name: "Sign in to Gmail",
+    });
+    const cancelBtn = rtl.within(tile).getByRole("button", {
+      name: "Cancel Gmail sign-in",
+    });
+    expect(signInBtn).toBeTruthy();
+    expect(cancelBtn).toBeTruthy();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(signInBtn);
+    });
+    await rtl.waitFor(() => {
+      expect(linked).toBe("gmail");
+      expect(tile.textContent).toContain("Open sign-in link");
+    });
+    expect(capture.opened).toEqual([
+      "https://connect.composio.dev/link/lt_test",
+    ]);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "Cancel Gmail sign-in" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(unlinked).toBe("gmail");
+      expect(
+        rtl.within(tile).getByRole("button", { name: "Connect Gmail" }),
+      ).toBeTruthy();
+    });
+  } finally {
+    capture.restore();
+  }
+});
+
+test("CN-09: error app renders Reconnect and Unlink", async () => {
+  let reconnected: string | undefined;
+  let unlinked: string | undefined;
+  const capture = captureOpened();
+  const errorStatus: ComposioStatusView = {
+    connected: true,
+    mode: "consumer",
+    approvalPreset: "reads_auto",
+    status: "connected",
+    links: [
+      {
+        toolkit: "composio_mcp",
+        name: "Composio Connect",
+        status: "connected",
+        tools: [],
+      },
+      {
+        toolkit: "slack",
+        name: "Slack",
+        status: "error",
+        lastError: "Token expired",
+        tools: [],
+      },
+    ],
+  };
+  const c = {
+    ...client(),
+    composioLink: async (toolkit: string) => {
+      reconnected = toolkit;
+      return {
+        url: "https://connect.composio.dev/link/lt_test",
+        link: { toolkit, name: "Slack", status: "pending" as const, tools: [] },
+      };
+    },
+    composioUnlink: async (toolkit: string) => {
+      unlinked = toolkit;
+      return { removed: true };
+    },
+  };
+  try {
+    const q1 = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialComposio={errorStatus}
+      />,
+    );
+    const tile1 = q1.getByRole("article", {
+      name: "Lots of apps (via Composio)",
+    });
+    expect(tile1.textContent).toContain("Needs attention");
+    expect(tile1.textContent).toContain("Token expired");
+    const reconnectBtn = rtl.within(tile1).getByRole("button", {
+      name: "Reconnect Slack",
+    });
+    expect(
+      rtl.within(tile1).getByRole("button", { name: "Unlink Slack" }),
+    ).toBeTruthy();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(reconnectBtn);
+    });
+    await rtl.waitFor(() => {
+      expect(reconnected).toBe("slack");
+    });
+    expect(capture.opened).toEqual([
+      "https://connect.composio.dev/link/lt_test",
+    ]);
+    q1.unmount();
+
+    const q2 = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialComposio={errorStatus}
+      />,
+    );
+    const tile2 = q2.getByRole("article", {
+      name: "Lots of apps (via Composio)",
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile2).getByRole("button", { name: "Unlink Slack" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(unlinked).toBe("slack");
+      expect(
+        rtl.within(tile2).getByRole("button", { name: "Connect Slack" }),
+      ).toBeTruthy();
+    });
+  } finally {
+    capture.restore();
+  }
+});

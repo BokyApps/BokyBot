@@ -68,6 +68,8 @@ export interface FakeComposioOptions {
   consumerListError?: boolean;
   /** Override `redirect_url` returned by Consumer `COMPOSIO_MANAGE_CONNECTIONS` `action: "add"`. */
   consumerLinkUrl?: string;
+  /** Custom per-toolkit entries returned by Consumer `COMPOSIO_MANAGE_CONNECTIONS` `action: "list"`. */
+  consumerListResults?: Record<string, unknown>;
 }
 
 export interface FakeComposio {
@@ -85,6 +87,8 @@ export interface FakeComposio {
   revoke(toolkit: string): void;
   /** Replace the Consumer MCP tool list dynamically (for refresh tests). */
   setConsumerTools(tools: FakeComposioConsumerTool[]): void;
+  /** Set or clear a custom `COMPOSIO_MANAGE_CONNECTIONS` `action: "list"` entry for a toolkit. */
+  setConsumerListResult(toolkit: string, entry: unknown): void;
   deletedAccounts: string[];
   deletedSessions: string[];
 }
@@ -330,6 +334,9 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
   const statuses = new Map<string, string>(Object.entries(options.links ?? {}));
   const accounts = new Map<string, { id: string; toolkit: string }>();
   const consumerApps = new Map<string, { id: string; status: string }>();
+  const consumerListResults = new Map<string, unknown>(
+    Object.entries(options.consumerListResults ?? {}),
+  );
   const requests: FakeComposioRequest[] = [];
   const sessions: string[] = [];
   const enabled = new Map<string, string[]>();
@@ -490,10 +497,17 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
                 ? rawItem
                 : String((rawItem as { name?: unknown }).name ?? "");
             if (!toolkit) continue;
+            if (consumerListResults.has(toolkit)) {
+              results[toolkit] = consumerListResults.get(toolkit);
+              continue;
+            }
             const found = consumerApps.get(toolkit);
             results[toolkit] = found
               ? { status: found.status, connected_account_id: found.id }
               : { status: "NOT_CONNECTED", accounts: [] };
+          }
+          for (const [toolkit, entry] of consumerListResults) {
+            if (!(toolkit in results)) results[toolkit] = entry;
           }
           return mcpText({ data: { results } });
         }
@@ -827,6 +841,10 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
     },
     setConsumerTools(nextTools) {
       consumerTools = nextTools;
+    },
+    setConsumerListResult(toolkit, entry) {
+      if (entry === undefined) consumerListResults.delete(toolkit);
+      else consumerListResults.set(toolkit, entry);
     },
     deletedAccounts,
     deletedSessions,
