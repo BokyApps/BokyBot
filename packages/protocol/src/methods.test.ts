@@ -4,7 +4,9 @@ import {
   AttachmentPutParams,
   ChatSendParams,
   ClientToHub,
+  DEFAULT_NOTIFICATION_PREFERENCES,
   decodeFrame,
+  ErrorCode,
   EVENT_TYPES,
   Event,
   encodeNotification,
@@ -16,6 +18,8 @@ import {
   MAX_GROUP_BOTS,
   type MethodTable,
   NodeToHub,
+  NotificationPreferences,
+  NotificationPreferencesPatch,
   PRE_AUTH_METHODS,
   PROTOCOL_VERSION,
   parseInbound,
@@ -2308,6 +2312,20 @@ const samples: Record<
       params: { endpoint: "https://push.example/sub/abc" },
       result: { removed: true },
     },
+    "push.preferences.get": {
+      params: {},
+      result: { preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES } },
+    },
+    "push.preferences.set": {
+      params: { tasks: true, routines: false },
+      result: {
+        preferences: {
+          ...DEFAULT_NOTIFICATION_PREFERENCES,
+          tasks: true,
+          routines: false,
+        },
+      },
+    },
     // Background tasks (mini T3 Code).
     "task.list": {
       params: {
@@ -3033,5 +3051,66 @@ describe("attachments (U-23)", () => {
         attachments: [{ ...f.attachment, id: f.ids.call1 }],
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("notification preferences schemas and strict validation", () => {
+  test("DEFAULT_NOTIFICATION_PREFERENCES keeps tasks off and all other categories on", () => {
+    expect(DEFAULT_NOTIFICATION_PREFERENCES).toEqual({
+      messages: true,
+      approvals: true,
+      errors: true,
+      routines: true,
+      tasks: false,
+    });
+  });
+
+  test("NotificationPreferences and NotificationPreferencesPatch round-trip valid inputs and reject unknown keys or non-booleans", () => {
+    expect(
+      NotificationPreferences.safeParse(DEFAULT_NOTIFICATION_PREFERENCES)
+        .success,
+    ).toBe(true);
+    expect(NotificationPreferencesPatch.safeParse({}).success).toBe(true);
+    expect(
+      NotificationPreferencesPatch.safeParse({ tasks: true }).success,
+    ).toBe(true);
+
+    for (const bad of [
+      { extra: true },
+      { userId: "usr_1", tasks: true },
+      { tasks: 1 },
+      { tasks: "true" },
+      { tasks: null },
+      { messages: "false" },
+    ]) {
+      expect(NotificationPreferencesPatch.safeParse(bad).success).toBe(false);
+    }
+    expect(
+      NotificationPreferences.safeParse({
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        extra: true,
+      }).success,
+    ).toBe(false);
+  });
+
+  test("parseInbound rejects unknown keys and non-boolean values on push.preferences.set with InvalidParams", () => {
+    for (const params of [
+      { extra: true },
+      { userId: "usr_other", tasks: true },
+      { tasks: 1 },
+      { tasks: "true" },
+      { approvals: null },
+    ]) {
+      const res = parseInbound(ClientToHub, {
+        kind: "request",
+        id: 1,
+        method: "push.preferences.set",
+        params,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe(ErrorCode.InvalidParams);
+      }
+    }
   });
 });

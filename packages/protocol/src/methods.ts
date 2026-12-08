@@ -177,6 +177,10 @@ import {
   McpToolsParams,
 } from "./mcp.ts";
 import { ModelFilter } from "./model-filter.ts";
+import {
+  NotificationPreferences,
+  NotificationPreferencesPatch,
+} from "./notifications.ts";
 import { DeviceCertificate, KeyCheckCode, UserCode } from "./pairing.ts";
 import {
   TASK_NOTE_MAX,
@@ -3228,6 +3232,16 @@ export const ClientToHub = {
   "push.unsubscribe": request(
     z.object({ endpoint: PushSubscribeParams.shape.endpoint }),
     z.object({ removed: z.boolean() }),
+  ),
+  /** Reads the signed-in user's per-category push notification preferences. */
+  "push.preferences.get": request(
+    z.object({}),
+    z.object({ preferences: NotificationPreferences }),
+  ),
+  /** Updates one or more of the signed-in user's push notification categories. */
+  "push.preferences.set": request(
+    NotificationPreferencesPatch,
+    z.object({ preferences: NotificationPreferences }),
   ),
   // Tasks: background task threads run asynchronously by bots using their
   // configured brain. Owner-only (INV-03/H-60); a member gets Forbidden before
