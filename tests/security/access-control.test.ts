@@ -638,6 +638,12 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       refused: resultIs({ revoked: false }),
     },
   ],
+  "device.delete": [
+    {
+      params: (v) => ({ deviceId: v.device.id }),
+      refused: resultIs({ deleted: false }),
+    },
+  ],
   "device.facts": [
     { params: (v) => ({ deviceId: v.device.id }), refused: NOT_FOUND },
   ],

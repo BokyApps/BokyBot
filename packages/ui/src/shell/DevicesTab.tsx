@@ -51,8 +51,8 @@ const NEEDS_ACCOUNT = "Sign in with your account to change this.";
  *
  * The container reads the client SDK and runs the step-up flow; `DevicesView`,
  * `ApprovalModePicker` and `DeviceSettings` stay presentational. There is one `pending` action
- * rather than one per button, so every action that needs a recent sign-in (revoke, set mode, set
- * policy, share, revoke proxy tokens) parks itself the same way.
+ * rather than one per button, so every action that needs a recent sign-in (revoke, delete,
+ * set mode, set policy, share, revoke proxy tokens) parks itself the same way.
  */
 export function DevicesTab({
   auth,
@@ -138,6 +138,13 @@ export function DevicesTab({
     void run(async () => {
       const r = await client.deviceRevoke(device.id);
       setMessage(r.revoked ? `${device.name} was revoked.` : ACTION_FAILED);
+    });
+
+  const remove = (device: Device) =>
+    void run(async () => {
+      const r = await client.deviceDelete(device.id);
+      if (r.deleted && editing === device.id) editor.close();
+      setMessage(r.deleted ? `${device.name} was deleted.` : ACTION_FAILED);
     });
 
   /**
@@ -356,6 +363,15 @@ export function DevicesTab({
                   )
                 ) {
                   void revoke(d);
+                }
+              },
+              onDelete: (d: Device) => {
+                const prompt =
+                  d.revokedAt !== undefined
+                    ? `Delete ${d.name} permanently? It will be removed from this Hub along with its saved device facts.`
+                    : `Delete ${d.name} permanently? It disconnects now, its key stops working, and it is removed from this Hub along with its saved device facts.`;
+                if (window.confirm(prompt)) {
+                  void remove(d);
                 }
               },
             }

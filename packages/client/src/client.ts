@@ -1636,6 +1636,17 @@ export class HubClient {
   }
 
   /**
+   * Permanently deletes one of this user's devices (active or revoked): closes any live
+   * connection, stops its key from working, and removes it from the Hub. Needs a trusted
+   * session (step-up).
+   */
+  deviceDelete(
+    deviceId: DeviceId,
+  ): Promise<ResultOf<typeof ClientToHub, "device.delete">> {
+    return this.#request("device.delete", { deviceId });
+  }
+
+  /**
    * Sets how calls on one of this user's devices are decided (H-13): a mode preset, or a
    * policy risk by risk. Needs a recent sign-in (`ReauthRequired` otherwise).
    */

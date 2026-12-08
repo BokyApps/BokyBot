@@ -20,6 +20,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { NodeToHub } from "@bokybot/protocol";
 import {
+  type Device,
   type DeviceId,
   type DeviceInfo,
   type DevicePolicy,
@@ -49,7 +50,11 @@ import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import { type Logger, silentLogger } from "../log.ts";
 import { addressGroup } from "../net/client-address.ts";
-import { type DeviceEventSink, kindFor } from "../nodes/registry.ts";
+import {
+  audienceOf,
+  type DeviceEventSink,
+  kindFor,
+} from "../nodes/registry.ts";
 import type { DevicesRepo } from "../storage/devices.ts";
 import type { HubKey } from "./hub-key.ts";
 
@@ -116,8 +121,10 @@ export interface PairingOptions {
   /** Where the approval page is: `<origin>/device`. */
   pageOrigin: () => string;
   events?: DeviceEventSink;
-  /** Ends a revoked device's live connection. */
+  /** Ends a revoked or deleted device's live connection. */
   disconnect: (deviceId: DeviceId) => void;
+  /** Runs after a device row is deleted from storage. */
+  onDelete?: (device: Device, ts: number) => void;
   logger?: Logger;
   now?: () => number;
   /** Pending requests Hub-wide. Default 500. */
@@ -551,6 +558,32 @@ export function createPairing(options: PairingOptions) {
           }
           log.info("a device was revoked", { deviceId: p.deviceId, userId });
           return { revoked: true };
+        },
+        "device.delete": (conn: ClientConnection, p) => {
+          const { userId } = conn.identity;
+          const device = devices.get(userId, p.deviceId);
+          if (!device) {
+            return { deleted: false };
+          }
+          const ts = now();
+          // Capture audience before `devices.delete` cascades `device_shares`.
+          const audience = audienceOf(device);
+          if (!devices.delete(userId, p.deviceId)) {
+            return { deleted: false };
+          }
+          // Disconnect after delete so `nodes.registry.close` sees the device is gone and
+          // emits no trailing `device.status`, and any immediate reconnect sees no authRecord.
+          options.disconnect(p.deviceId);
+          options.onDelete?.(device, ts);
+          for (const recipient of audience) {
+            options.events?.publish(recipient, {
+              ts,
+              type: "device.deleted",
+              data: { deviceId: p.deviceId },
+            });
+          }
+          log.info("a device was deleted", { deviceId: p.deviceId, userId });
+          return { deleted: true };
         },
       },
     },

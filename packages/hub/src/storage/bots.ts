@@ -3,6 +3,7 @@ import {
   Bot,
   type BotBrain,
   type BotId,
+  type DeviceId,
   normalizeBrain,
   type UserId,
 } from "@bokybot/protocol";
@@ -206,6 +207,55 @@ export function botsRepo(
     return row ? fromRow(row) : null;
   };
 
+  const update = (userId: UserId, id: BotId, patch: BotPatch): Bot | null => {
+    const current = get(userId, id);
+    if (!current) return null;
+    // D-03: Boss is required. `primary` itself isn't in MUTABLE, so nothing unsets it.
+    if (current.primary && patch.archivedAt != null) {
+      throw new StorageError("invalid_input", "bot.primary can't be archived");
+    }
+    const merged = applyPatch("bot", current, patch, MUTABLE);
+    if (!("updatedAt" in patch)) merged.updatedAt = now();
+    const next = parseInput(Bot, "bot", merged);
+    db.query(
+      `UPDATE bots SET name = ?, avatar = ?,
+         instructions = ?, personality = ?, model = ?, model_preset_id = ?,
+         tools = ?, skills = ?,
+         allowed_devices = ?, repos = ?, visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
+         shared_memory = ?, safety_preset = ?, sandbox = ?, sandbox_migrated = ?,
+         untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?, backup_brain = ?
+       WHERE id = ? AND user_id = ?`,
+    ).run(
+      next.name,
+      next.avatar,
+      next.instructions,
+      next.personality ?? "",
+      jsonOrNull(next.model),
+      next.modelPresetId ?? null,
+      json(next.tools),
+      json(next.skills),
+      json(next.allowedDevices),
+      jsonOrNull(next.repos && next.repos.length > 0 ? next.repos : undefined),
+      next.visibility,
+      json(next.sharedWith ?? []),
+      next.updatedAt,
+      next.archivedAt ?? null,
+      next.ownerReadSince ?? null,
+      next.sharedMemory ? 1 : null,
+      next.safetyPreset ?? null,
+      json(next.sandbox),
+      next.sandboxMigrated ? 1 : null,
+      next.untrustedModelAck ?? null,
+      next.reasoningEffort ?? null,
+      jsonOrNull(next.capabilities),
+      json(brainOf(next)),
+      jsonOrNull(next.backupBrain),
+      id,
+      userId,
+    );
+    return get(userId, id);
+  };
+
   return {
     create(userId: UserId, input: NewBot): Bot {
       const b = parseInput(Bot, "bot", { ...input, userId });
@@ -263,58 +313,54 @@ export function botsRepo(
         .map(fromRow);
     },
 
-    update(userId: UserId, id: BotId, patch: BotPatch): Bot | null {
-      const current = get(userId, id);
-      if (!current) return null;
-      // D-03: Boss is required. `primary` itself isn't in MUTABLE, so nothing unsets it.
-      if (current.primary && patch.archivedAt != null) {
-        throw new StorageError(
-          "invalid_input",
-          "bot.primary can't be archived",
-        );
-      }
-      const merged = applyPatch("bot", current, patch, MUTABLE);
-      if (!("updatedAt" in patch)) merged.updatedAt = now();
-      const next = parseInput(Bot, "bot", merged);
-      db.query(
-        `UPDATE bots SET name = ?, avatar = ?,
-           instructions = ?, personality = ?, model = ?, model_preset_id = ?,
-           tools = ?, skills = ?,
-           allowed_devices = ?, repos = ?, visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
-           shared_memory = ?, safety_preset = ?, sandbox = ?, sandbox_migrated = ?,
-           untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?, backup_brain = ?
-         WHERE id = ? AND user_id = ?`,
-      ).run(
-        next.name,
-        next.avatar,
-        next.instructions,
-        next.personality ?? "",
-        jsonOrNull(next.model),
-        next.modelPresetId ?? null,
-        json(next.tools),
-        json(next.skills),
-        json(next.allowedDevices),
-        jsonOrNull(
-          next.repos && next.repos.length > 0 ? next.repos : undefined,
-        ),
-        next.visibility,
-        json(next.sharedWith ?? []),
-        next.updatedAt,
-        next.archivedAt ?? null,
-        next.ownerReadSince ?? null,
-        next.sharedMemory ? 1 : null,
-        next.safetyPreset ?? null,
-        json(next.sandbox),
-        next.sandboxMigrated ? 1 : null,
-        next.untrustedModelAck ?? null,
-        next.reasoningEffort ?? null,
-        jsonOrNull(next.capabilities),
-        json(brainOf(next)),
-        jsonOrNull(next.backupBrain),
-        id,
-        userId,
-      );
-      return get(userId, id);
+    update,
+
+    /**
+     * Removes a deleted device id from every bot's explicit `allowedDevices` list and
+     * scoped `sandbox.paths`, returning the updated bots. Never widens `"all"` or `"host"`.
+     */
+    removeDevice(deviceId: DeviceId): Bot[] {
+      return atomically(db, () => {
+        const rows = db
+          .query<BotRow, [string, string]>(
+            `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
+                    visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
+                    sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
+             FROM bots
+             WHERE instr(allowed_devices, ?) > 0 OR instr(sandbox, ?) > 0`,
+          )
+          .all(deviceId, deviceId);
+        const updated: Bot[] = [];
+        for (const row of rows) {
+          const bot = fromRow(row);
+          const patch: BotPatch = {};
+          let changed = false;
+          if (
+            Array.isArray(bot.allowedDevices) &&
+            bot.allowedDevices.includes(deviceId)
+          ) {
+            patch.allowedDevices = bot.allowedDevices.filter(
+              (d) => d !== deviceId,
+            );
+            changed = true;
+          }
+          if (
+            bot.sandbox.mode === "scoped" &&
+            bot.sandbox.paths.some((p) => p.device === deviceId)
+          ) {
+            patch.sandbox = {
+              ...bot.sandbox,
+              paths: bot.sandbox.paths.filter((p) => p.device !== deviceId),
+            };
+            changed = true;
+          }
+          if (changed) {
+            const next = update(bot.userId, bot.id, patch);
+            if (next) updated.push(next);
+          }
+        }
+        return updated;
+      });
     },
 
     delete(userId: UserId, id: BotId): boolean {

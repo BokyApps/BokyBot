@@ -416,12 +416,29 @@ describe("reducer: every event type", () => {
     );
     expect(selectDevice(later, ids.vm)?.status).toBe("offline");
 
-    const removed = reduce(
+    const withDesktop = reduce(
       later,
-      ev(3, { type: "device.deleted", data: { deviceId: ids.vm } }),
+      ev(3, {
+        type: "desktop.updated",
+        data: {
+          desktop: {
+            deviceId: ids.vm,
+            online: true,
+            runtime: "podman",
+            boxes: [],
+          },
+        },
+      }),
+    );
+    expect(withDesktop.desktops[ids.vm]).toBeDefined();
+
+    const removed = reduce(
+      withDesktop,
+      ev(4, { type: "device.deleted", data: { deviceId: ids.vm } }),
     );
     expect(selectDevice(removed, ids.vm)).toBeUndefined();
     expect(selectDevices(removed)).toEqual([]);
+    expect(removed.desktops[ids.vm]).toBeUndefined();
   });
 
   test("store.pruneDevices drops cached devices missing from server deviceIds", () => {

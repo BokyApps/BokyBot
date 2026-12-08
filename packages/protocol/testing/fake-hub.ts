@@ -2070,6 +2070,11 @@ export class FakeHub {
         });
         return;
       }
+      case "device.delete": {
+        const deleted = this.deleteDevice(msg.params.deviceId);
+        this.respond(conn, ClientToHub, msg.method, msg.id, { deleted });
+        return;
+      }
       case "registry.list": {
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           entries: this.registry,
@@ -3249,6 +3254,19 @@ export class FakeHub {
     this.revoked.add(deviceId);
     const conn = this.nodeByDevice.get(deviceId);
     if (conn) this.close(conn, CLOSE_POLICY, "revoked");
+  }
+
+  /** Deletes a device: closes its live connection, forgets its key, removes it, and emits `device.deleted`. */
+  deleteDevice(deviceId: DeviceId): boolean {
+    const idx = this.devices.findIndex((d) => d.id === deviceId);
+    if (idx < 0) return false;
+    this.devices.splice(idx, 1);
+    this.deviceKeys.delete(deviceId);
+    this.revoked.add(deviceId);
+    const conn = this.nodeByDevice.get(deviceId);
+    if (conn) this.close(conn, CLOSE_POLICY, "deleted");
+    this.emit({ type: "device.deleted", data: { deviceId } });
+    return true;
   }
 
   private liveJoin(userCode: string): JoinRequest | undefined {

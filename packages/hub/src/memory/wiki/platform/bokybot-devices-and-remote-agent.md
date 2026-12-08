@@ -34,7 +34,7 @@ SHA-256, and the manual line `bokybot-node login --hub <your-hub>` for a node yo
 yourself. Run the one-line installer, open the link it prints, sign in, and tap **Add this
 device**. The device key is kept on the device in `BOKY_NODE_HOME`, readable only by its user.
 
-Revoking a device takes one click. A revoked device cannot reconnect until it joins again.
+Revoking a device takes one click. A revoked device cannot reconnect until it joins again, and you can delete a device permanently (whether active or revoked) to remove it and its saved device facts from the Hub.
 
 ## What bots can do on a device
 

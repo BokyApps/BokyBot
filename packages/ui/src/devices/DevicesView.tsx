@@ -105,6 +105,8 @@ export interface DevicesViewProps {
   now?: number;
   /** Revoke a device (H-12). Without it no button is shown. */
   onRevoke?: (device: Device) => void;
+  /** Permanently delete a device. Without it no button is shown. */
+  onDelete?: (device: Device) => void;
   /**
    * Opens a device's settings (U-13). Without it no button is shown, so a view that doesn't
    * manage devices stays a plain list.
@@ -129,6 +131,7 @@ export function DevicesView({
   connectionState,
   now,
   onRevoke,
+  onDelete,
   onManage,
   canManage,
   addHint,
@@ -187,6 +190,8 @@ export function DevicesView({
               seen = "time unknown";
             else seen = formatLastSeen(device.lastSeenAt, clock);
             const showSettings = onManage !== undefined && mayManage(device);
+            const showRevoke = onRevoke !== undefined && mayManage(device);
+            const showDelete = onDelete !== undefined && mayManage(device);
             return (
               <li
                 key={device.id}
@@ -250,12 +255,25 @@ export function DevicesView({
                   ) : null}
                 </dl>
                 {device.revokedAt !== undefined ? (
-                  <p className="mt-2 text-xs text-muted">
-                    Revoked: it can't connect any more.
-                  </p>
+                  <>
+                    <p className="mt-2 text-xs text-muted">
+                      Revoked: it can't connect any more.
+                    </p>
+                    {showDelete ? (
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          className="min-h-11 rounded-card border border-border px-3 py-1 text-sm text-danger"
+                          onClick={() => onDelete?.(device)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    ) : null}
+                  </>
                 ) : // The row's actions, and only when there is one to show: a wrapper with
                 // nothing in it leaves a gap under the row that looks like a missing button.
-                showSettings || onRevoke ? (
+                showSettings || showRevoke || showDelete ? (
                   <div className="mt-2 flex flex-wrap gap-2">
                     {showSettings ? (
                       <button
@@ -266,13 +284,22 @@ export function DevicesView({
                         Settings
                       </button>
                     ) : null}
-                    {onRevoke ? (
+                    {showRevoke ? (
                       <button
                         type="button"
                         className="min-h-11 rounded-card border border-border px-3 py-1 text-sm text-danger"
-                        onClick={() => onRevoke(device)}
+                        onClick={() => onRevoke?.(device)}
                       >
                         Revoke
+                      </button>
+                    ) : null}
+                    {showDelete ? (
+                      <button
+                        type="button"
+                        className="min-h-11 rounded-card border border-border px-3 py-1 text-sm text-danger"
+                        onClick={() => onDelete?.(device)}
+                      >
+                        Delete
                       </button>
                     ) : null}
                   </div>

@@ -1186,6 +1186,10 @@ const samples: Record<
       params: { deviceId: f.ids.pc },
       result: { revoked: true },
     },
+    "device.delete": {
+      params: { deviceId: f.ids.pc },
+      result: { deleted: true },
+    },
     "audit.list": {
       params: { runId: f.ids.run, tool: "files_read", limit: 50 },
       result: {

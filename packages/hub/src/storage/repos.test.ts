@@ -189,6 +189,65 @@ describe("devices", () => {
     expect(s.devices.get(owner.user.id, id)).toBeNull();
   });
 
+  test("deleting a device removes its device-scoped memories without touching others", () => {
+    const s = memoryStorage();
+    const alice = seedTenant(s, "alice", "owner");
+    const bob = seedTenant(s, "bob");
+    const otherId = newId("device");
+    s.devices.create(alice.user.id, {
+      id: otherId,
+      name: "Other",
+      kind: "desktop",
+      status: "offline",
+      createdAt: T0,
+    });
+    s.memories.write(alice.user.id, {
+      scope: "device",
+      deviceId: alice.device.id,
+      key: "learned:temp",
+      content: "temporary box",
+      source: "user",
+    });
+    s.memories.write(alice.user.id, {
+      scope: "device",
+      deviceId: otherId,
+      key: "learned:keep",
+      content: "main box",
+      source: "user",
+    });
+    s.memories.write(alice.user.id, {
+      scope: "user",
+      key: "user:pref",
+      content: "keep user memory",
+      source: "user",
+    });
+    s.memories.write(bob.user.id, {
+      scope: "device",
+      deviceId: bob.device.id,
+      key: "learned:bob",
+      content: "bob box",
+      source: "user",
+    });
+
+    expect(s.devices.delete(alice.user.id, alice.device.id)).toBe(true);
+    expect(
+      s.memories.list(alice.user.id, {
+        scope: "device",
+        deviceId: alice.device.id,
+      }),
+    ).toEqual([]);
+    expect(
+      s.memories.list(alice.user.id, { scope: "device", deviceId: otherId }),
+    ).toHaveLength(1);
+    expect(s.memories.list(alice.user.id, { scope: "user" })).toHaveLength(1);
+    expect(
+      s.memories.list(bob.user.id, {
+        scope: "device",
+        deviceId: bob.device.id,
+      }),
+    ).toHaveLength(1);
+  });
+
   test("a policy that isn't valid is refused and nothing is stored", () => {
     const { s, t, uid } = fresh();
     expect(
@@ -306,6 +365,72 @@ describe("bots", () => {
     expect(s.bots.get(uid, scoped.id)?.sandboxMigrated).toBe(true);
     s.bots.update(uid, scoped.id, { sandboxMigrated: null });
     expect(s.bots.get(uid, scoped.id)?.sandboxMigrated).toBeUndefined();
+  });
+
+  test("removeDevice prunes a deleted device from explicit lists and scoped sandbox paths without widening", () => {
+    const { s, t, uid } = fresh();
+    const otherDevice = newId("device");
+    s.devices.create(uid, {
+      id: otherDevice,
+      name: "Keep",
+      kind: "desktop",
+      status: "offline",
+      createdAt: T0,
+    });
+    const sole = s.bots.create(uid, {
+      id: newId("bot"),
+      name: "Sole",
+      avatar: "preset:boss",
+      instructions: "",
+      allowedDevices: [t.device.id],
+      sandbox: {
+        mode: "scoped",
+        paths: [{ device: t.device.id, path: "/tmp", ro: false }],
+      },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const multi = s.bots.create(uid, {
+      id: newId("bot"),
+      name: "Multi",
+      avatar: "preset:boss",
+      instructions: "",
+      allowedDevices: [t.device.id, otherDevice],
+      sandbox: {
+        mode: "scoped",
+        paths: [
+          { device: t.device.id, path: "/tmp", ro: false },
+          { device: otherDevice, path: "/work", ro: true },
+        ],
+      },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const allHost = s.bots.create(uid, {
+      id: newId("bot"),
+      name: "Wide",
+      avatar: "preset:boss",
+      instructions: "",
+      allowedDevices: "all",
+      sandbox: { mode: "host" },
+      createdAt: T0,
+      updatedAt: T0,
+    });
+
+    const changed = s.bots.removeDevice(t.device.id);
+    expect(changed.map((b) => b.id).sort()).toEqual([sole.id, multi.id].sort());
+    expect(s.bots.get(uid, sole.id)?.allowedDevices).toEqual([]);
+    expect(s.bots.get(uid, sole.id)?.sandbox).toEqual({
+      mode: "scoped",
+      paths: [],
+    });
+    expect(s.bots.get(uid, multi.id)?.allowedDevices).toEqual([otherDevice]);
+    expect(s.bots.get(uid, multi.id)?.sandbox).toEqual({
+      mode: "scoped",
+      paths: [{ device: otherDevice, path: "/work", ro: true }],
+    });
+    expect(s.bots.get(uid, allHost.id)?.allowedDevices).toBe("all");
+    expect(s.bots.get(uid, allHost.id)?.sandbox).toEqual({ mode: "host" });
   });
 
   test("update stamps updatedAt from the clock unless given; null clears; archive hides", () => {

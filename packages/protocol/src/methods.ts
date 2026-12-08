@@ -2588,6 +2588,17 @@ export const ClientToHub = {
     z.object({ revoked: z.boolean() }),
   ),
   /**
+   * Permanently delete one of the caller's own devices (whether active or already revoked):
+   * disconnects any live connection, stops its key and proxy tokens from working (INV-17),
+   * removes its shares, MCP pins and device facts, prunes it from bots' device lists and
+   * scoped sandbox paths, and emits `device.deleted` to the owner and any sharees. Audit and
+   * chat history stay. `deleted` is false for an unknown or foreign id.
+   */
+  "device.delete": request(
+    z.object({ deviceId: DeviceId }),
+    z.object({ deleted: z.boolean() }),
+  ),
+  /**
    * What the Hub knows about one of the caller's own devices (M-03): what it reported, and
    * facts learned about it. Error: NotFound for an unknown device or one the caller doesn't own
    * (alike; a device shared with the caller is someone else's).

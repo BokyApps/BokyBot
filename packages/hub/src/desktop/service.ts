@@ -180,6 +180,8 @@ export interface DesktopService {
   onClose(socket: DesktopSocket): void;
   /** The cookie's `Set-Cookie` line for a box. */
   cookieLine(value: string, boxId: string): string;
+  /** Drops cached desktop state and closes live tunnels for a deleted device. */
+  forgetDevice(deviceId: DeviceId): void;
   close(): void;
 }
 
@@ -297,6 +299,21 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
     boxes: boxes.map((box) => ({ ...box, deviceId })),
     ...(supported ? {} : { supported: false }),
   });
+
+  const forgetDevice = (deviceId: DeviceId): void => {
+    cached.delete(deviceId);
+    owners.delete(deviceId);
+    for (const tunnel of [...tunnels.values()]) {
+      if (tunnel.deviceId !== deviceId) continue;
+      if (tunnel.kind === "http") {
+        failTunnel(tunnel, ErrorCode.Internal, "the device was deleted");
+      } else {
+        tunnel.socket?.close(1008, "the device was deleted");
+        sockets.delete(tunnel.id);
+        forget(tunnel);
+      }
+    }
+  };
 
   const state = async (
     userId: UserId,
@@ -1090,6 +1107,7 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
     onMessage,
     onClose,
     cookieLine,
+    forgetDevice,
     close: () => {
       if (closed) return;
       closed = true;
