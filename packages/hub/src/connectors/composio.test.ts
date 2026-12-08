@@ -27,7 +27,7 @@ import {
   seedTenant,
   T0,
 } from "@bokybot/hub/testing";
-import { type Bot, ErrorCode, RpcError } from "@bokybot/protocol";
+import { type Bot, ErrorCode, newId, RpcError } from "@bokybot/protocol";
 import type { PinnedFetch } from "../net/egress.ts";
 import type { HubToolContext } from "../tools/types.ts";
 
@@ -38,6 +38,7 @@ const publicLookup = async (): Promise<string[]> => ["93.184.216.34"];
 function setup(
   options: Parameters<typeof fakeComposio>[0] = {},
   lookup = publicLookup,
+  now: () => number = () => T0,
 ) {
   const storage = memoryStorage();
   const alice = seedTenant(storage, "alice", "owner");
@@ -50,7 +51,7 @@ function setup(
   const stream = createEventStream({
     storage,
     logger,
-    now: () => T0,
+    now,
     onEvents: () => {},
   });
   const vault = openVault({
@@ -62,14 +63,14 @@ function setup(
       envSecret: randomBytes(32).toString("base64"),
     },
     logger,
-    now: () => T0,
+    now,
   });
   const quarantine = createQuarantine({
     db: storage.db,
     vault,
     stream,
     logger,
-    now: () => T0,
+    now,
   });
   const items = createVaultItems({
     db: storage.db,
@@ -78,14 +79,14 @@ function setup(
     audit: storage.audit,
     quarantine,
     logger,
-    now: () => T0,
+    now,
   });
   const fake = fakeComposio({ key: KEY, ...options });
   const composio = createComposio({
     db: storage.db,
     items,
     logger,
-    now: () => T0,
+    now,
     fetch: fake.fetch,
     lookup,
   });
@@ -96,6 +97,34 @@ function setup(
     signal: new AbortController().signal,
   });
   return { storage, alice, bob, logs, items, fake, composio, context };
+}
+
+function manageConnectionsListCalls(
+  requests: readonly { url: string; body: unknown }[],
+): string[][] {
+  const calls: string[][] = [];
+  for (const req of requests) {
+    if (req.url !== "https://connect.composio.dev/mcp") continue;
+    const rpcReq = req.body as {
+      method?: string;
+      params?: {
+        name?: string;
+        arguments?: { toolkits?: { name?: string; action?: string }[] };
+      };
+    } | null;
+    if (
+      rpcReq?.method !== "tools/call" ||
+      rpcReq.params?.name !== "COMPOSIO_MANAGE_CONNECTIONS"
+    ) {
+      continue;
+    }
+    const toolkits = rpcReq.params.arguments?.toolkits ?? [];
+    if (toolkits[0]?.action !== "list") continue;
+    calls.push(
+      toolkits.map((t) => String(t.name ?? "")).filter((name) => name !== ""),
+    );
+  }
+  return calls;
 }
 
 function botWithTools(bot: Bot, tools: string[], shared = false): Bot {
@@ -1046,6 +1075,286 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
     const vaultItems = h.items.list(h.alice.user.id);
     expect(vaultItems).toHaveLength(1);
     expect(vaultItems[0]?.hosts).toEqual(["connect.composio.dev"]);
+  });
+
+  test("does not probe unconnected popular slugs and skips list call when no candidates exist", async () => {
+    const hEmpty = setup();
+    const emptyStatus = await hEmpty.composio.connect(
+      hEmpty.alice.user.id,
+      CONSUMER_KEY,
+    );
+    expect(emptyStatus.links.map((l) => l.toolkit)).toEqual(["composio_mcp"]);
+    await hEmpty.composio.status(hEmpty.alice.user.id, { refresh: true });
+    expect(manageConnectionsListCalls(hEmpty.fake.requests)).toEqual([]);
+
+    const hActive = setup({
+      consumerApps: { googlecalendar: "ACTIVE", googlephotos: "ACTIVE" },
+    });
+    await hActive.composio.connect(hActive.alice.user.id, CONSUMER_KEY);
+    await hActive.composio.status(hActive.alice.user.id, { refresh: true });
+    const listCalls = manageConnectionsListCalls(hActive.fake.requests);
+    expect(listCalls).toEqual([
+      ["googlecalendar", "googlephotos"],
+      ["googlecalendar", "googlephotos"],
+    ]);
+    for (const queried of listCalls.flat()) {
+      expect([
+        "googlesheets",
+        "github",
+        "notion",
+        "slack",
+        "outlook",
+        "gmail",
+      ]).not.toContain(queried);
+    }
+  });
+
+  test("never creates phantom pending rows from realistic list payloads and picks active accountId", async () => {
+    const h = setup({
+      consumerApps: { gmail: "ACTIVE", googlecalendar: "ACTIVE" },
+      consumerListResults: {
+        slack: {
+          status: "INITIATED",
+          redirect_url: "https://connect.composio.dev/link/lt_phantom_slack",
+        },
+        notion: {
+          status: "NO_ACTIVE_CONNECTION",
+          url: "https://dashboard.composio.dev/apps/notion",
+        },
+        github: { status: "INACTIVE", accounts: [] },
+        outlook: {
+          accounts: [],
+          status: "INITIATED",
+          redirect_url: "https://connect.composio.dev/link/lt_phantom_outlook",
+        },
+        googlesheets: { status: "NO_ACCOUNTS", connectedAccounts: [] },
+        googlecalendar: {
+          connectedAccounts: [
+            { status: "EXPIRED", id: "ca_old_cal" },
+            { status: "ACTIVE", id: "ca_live_cal" },
+          ],
+        },
+      },
+    });
+    const connected = await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const refreshed = await h.composio.status(h.alice.user.id, {
+      refresh: true,
+    });
+    for (const view of [connected, refreshed]) {
+      const appLinks = view.links.filter((l) => l.toolkit !== "composio_mcp");
+      expect(appLinks.map((l) => [l.toolkit, l.status])).toEqual([
+        ["gmail", "connected"],
+        ["googlecalendar", "connected"],
+      ]);
+      expect(appLinks.some((l) => l.status === "pending")).toBe(false);
+    }
+    const repo = composioRepo(h.storage.db);
+    expect(
+      repo.link(h.alice.user.id, "googlecalendar")?.connected_account_id,
+    ).toBe("ca_live_cal");
+
+    // When a queried slug ceases to be active and list returns empty accounts + INITIATED + redirect_url,
+    // remove the app instead of flipping it into pending.
+    h.fake.revoke("gmail");
+    h.fake.setConsumerListResult("gmail", {
+      accounts: [],
+      status: "INITIATED",
+      redirect_url: "https://connect.composio.dev/link/lt_phantom_gmail",
+    });
+    const afterRevoke = await h.composio.status(h.alice.user.id, {
+      refresh: true,
+    });
+    expect(
+      afterRevoke.links
+        .filter((l) => l.toolkit !== "composio_mcp")
+        .map((l) => [l.toolkit, l.status]),
+    ).toEqual([["googlecalendar", "connected"]]);
+  });
+
+  test("user-initiated link stays pending without bumping updated_at, upgrades on ACTIVE, and cleans up after 10 min or explicit failure", async () => {
+    let clock = T0;
+    const h = setup({}, publicLookup, () => clock);
+    const repo = composioRepo(h.storage.db);
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+
+    const started = await h.composio.link(h.alice.user.id, "slack");
+    expect(started.link.status).toBe("pending");
+    expect(repo.link(h.alice.user.id, "slack")?.updated_at).toBe(T0);
+
+    // At T0 + 5 min (< 10 min), polls with INITIATED, NOT_CONNECTED, or INACTIVE preserve pending without touching updated_at.
+    clock = T0 + 5 * 60 * 1000;
+    h.fake.setConsumerListResult("slack", {
+      status: "INITIATED",
+      redirect_url: "https://connect.composio.dev/link/lt_consumer_slack",
+    });
+    let st = await h.composio.status(h.alice.user.id, { refresh: true });
+    expect(st.links.find((l) => l.toolkit === "slack")?.status).toBe("pending");
+    expect(repo.link(h.alice.user.id, "slack")?.updated_at).toBe(T0);
+
+    h.fake.setConsumerListResult("slack", {
+      status: "NOT_CONNECTED",
+      accounts: [],
+    });
+    st = await h.composio.status(h.alice.user.id, { refresh: true });
+    expect(st.links.find((l) => l.toolkit === "slack")?.status).toBe("pending");
+    expect(repo.link(h.alice.user.id, "slack")?.updated_at).toBe(T0);
+
+    h.fake.setConsumerListResult("slack", {
+      status: "INACTIVE",
+      accounts: [],
+    });
+    st = await h.composio.status(h.alice.user.id, { refresh: true });
+    expect(st.links.find((l) => l.toolkit === "slack")?.status).toBe("pending");
+    expect(repo.link(h.alice.user.id, "slack")?.updated_at).toBe(T0);
+
+    // At T0 + 10 min, stale pending link is cleaned up even if list still reports INITIATED.
+    clock = T0 + 10 * 60 * 1000;
+    h.fake.setConsumerListResult("slack", {
+      status: "INITIATED",
+      redirect_url: "https://connect.composio.dev/link/lt_consumer_slack",
+    });
+    st = await h.composio.status(h.alice.user.id, { refresh: true });
+    expect(st.links.find((l) => l.toolkit === "slack")).toBeUndefined();
+
+    // Explicit failure statuses (FAILED, EXPIRED, REVOKED) remove pending immediately (< 10 min).
+    h.fake.setConsumerListResult("slack", undefined);
+    for (const failureStatus of ["FAILED", "EXPIRED", "REVOKED"] as const) {
+      clock = T0;
+      await h.composio.link(h.alice.user.id, "slack");
+      clock = T0 + 1_000;
+      h.fake.setConsumerListResult("slack", { status: failureStatus });
+      st = await h.composio.status(h.alice.user.id, { refresh: true });
+      expect(st.links.find((l) => l.toolkit === "slack")).toBeUndefined();
+      h.fake.setConsumerListResult("slack", undefined);
+    }
+
+    // Complete flow upgrades pending -> connected before TTL expires.
+    clock = T0;
+    await h.composio.link(h.alice.user.id, "gmail");
+    clock = T0 + 60_000;
+    h.fake.complete("gmail");
+    st = await h.composio.status(h.alice.user.id, { refresh: true });
+    expect(st.links.find((l) => l.toolkit === "gmail")?.status).toBe(
+      "connected",
+    );
+
+    // TTL expiration also cleans up stale pending rows when the list call fails.
+    let errClock = T0;
+    const hListErr = setup(
+      { consumerListError: true },
+      publicLookup,
+      () => errClock,
+    );
+    const repoErr = composioRepo(hListErr.storage.db);
+    await hListErr.composio.connect(hListErr.alice.user.id, CONSUMER_KEY);
+    await hListErr.composio.link(hListErr.alice.user.id, "notion");
+    errClock = T0 + 5 * 60 * 1000;
+    let errStatus = await hListErr.composio.status(hListErr.alice.user.id, {
+      refresh: true,
+    });
+    expect(errStatus.links.find((l) => l.toolkit === "notion")?.status).toBe(
+      "pending",
+    );
+    expect(repoErr.link(hListErr.alice.user.id, "notion")?.updated_at).toBe(T0);
+    errClock = T0 + 10 * 60 * 1000;
+    errStatus = await hListErr.composio.status(hListErr.alice.user.id, {
+      refresh: true,
+    });
+    expect(errStatus.links.find((l) => l.toolkit === "notion")).toBeUndefined();
+  });
+
+  test("cleans up pre-existing stale and phantom pending rows from SQLite on refresh", async () => {
+    let clock = T0;
+    const h = setup(
+      {
+        consumerApps: {
+          googlecalendar: "ACTIVE",
+          googledrive: "ACTIVE",
+          googlephotos: "ACTIVE",
+          youtube: "ACTIVE",
+        },
+        consumerListResults: {
+          googlesheets: {
+            status: "INITIATED",
+            redirect_url: "https://connect.composio.dev/link/lt_phantom",
+          },
+          github: {
+            status: "NO_ACTIVE_CONNECTION",
+            url: "https://dashboard.composio.dev/apps/github",
+          },
+          gmail: {
+            status: "INITIATED",
+            redirect_url: "https://connect.composio.dev/link/lt_phantom",
+          },
+        },
+      },
+      publicLookup,
+      () => clock,
+    );
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const repo = composioRepo(h.storage.db);
+
+    const seedPhantom = (slug: string, name: string, updatedAt: number) =>
+      repo.insertLink({
+        id: newId("connector"),
+        user_id: h.alice.user.id,
+        toolkit_slug: slug,
+        toolkit_name: name,
+        connected_account_id: null,
+        status: "pending",
+        tools: "[]",
+        last_error: null,
+        created_at: updatedAt,
+        updated_at: updatedAt,
+      });
+
+    seedPhantom("googlesheets", "Google Sheets", T0 - 10 * 60 * 1000);
+    seedPhantom("github", "GitHub", T0 - 15 * 60 * 1000);
+    seedPhantom("gmail", "Gmail", T0);
+
+    // At T0 + 3s: stale googlesheets and github are purged immediately; recent gmail keeps updated_at === T0.
+    clock = T0 + 3_000;
+    const firstRefresh = await h.composio.status(h.alice.user.id, {
+      refresh: true,
+    });
+    expect(
+      firstRefresh.links
+        .filter((l) => l.toolkit !== "composio_mcp")
+        .map((l) => [l.toolkit, l.status]),
+    ).toEqual([
+      ["googlecalendar", "connected"],
+      ["googledrive", "connected"],
+      ["googlephotos", "connected"],
+      ["youtube", "connected"],
+      ["gmail", "pending"],
+    ]);
+    expect(repo.link(h.alice.user.id, "gmail")?.updated_at).toBe(T0);
+
+    // At T0 + 10 min: gmail expires too; subsequent refresh only queries the 4 truly connected apps.
+    clock = T0 + 10 * 60 * 1000;
+    const cleaned = await h.composio.status(h.alice.user.id, {
+      refresh: true,
+    });
+    expect(
+      cleaned.links
+        .filter((l) => l.toolkit !== "composio_mcp")
+        .map((l) => [l.toolkit, l.status]),
+    ).toEqual([
+      ["googlecalendar", "connected"],
+      ["googledrive", "connected"],
+      ["googlephotos", "connected"],
+      ["youtube", "connected"],
+    ]);
+
+    clock = T0 + 10 * 60 * 1000 + 3_000;
+    await h.composio.status(h.alice.user.id, { refresh: true });
+    const listCalls = manageConnectionsListCalls(h.fake.requests);
+    expect(listCalls.at(-1)).toEqual([
+      "googlecalendar",
+      "googledrive",
+      "googlephotos",
+      "youtube",
+    ]);
   });
 });
 

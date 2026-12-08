@@ -1349,7 +1349,7 @@ function ComposioTile({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {isConnected || isPending ? (
+                {isConnected ? (
                   confirmingUnlink === app.slug ? (
                     <>
                       <button
@@ -1380,6 +1380,48 @@ function ComposioTile({
                       Unlink
                     </button>
                   )
+                ) : isPending ? (
+                  <>
+                    <button
+                      type="button"
+                      aria-label={`Sign in to ${app.name}`}
+                      disabled={busy}
+                      onClick={() => void link(app.slug)}
+                      className="min-h-8 rounded-card border border-accent bg-accent/15 px-2.5 text-xs font-medium text-fg disabled:opacity-50"
+                    >
+                      Sign in
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Cancel ${app.name} sign-in`}
+                      disabled={busy}
+                      onClick={() => void unlink(app.slug)}
+                      className="min-h-8 rounded-card border border-border px-2.5 text-xs text-muted hover:text-fg disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : isError ? (
+                  <>
+                    <button
+                      type="button"
+                      aria-label={`Reconnect ${app.name}`}
+                      disabled={busy}
+                      onClick={() => void link(app.slug)}
+                      className="min-h-8 rounded-card border border-accent bg-accent/15 px-2.5 text-xs font-medium text-fg disabled:opacity-50"
+                    >
+                      Reconnect
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Unlink ${app.name}`}
+                      disabled={busy}
+                      onClick={() => void unlink(app.slug)}
+                      className="min-h-8 rounded-card border border-border px-2.5 text-xs text-muted hover:text-fg disabled:opacity-50"
+                    >
+                      Unlink
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"

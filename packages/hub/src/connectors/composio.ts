@@ -100,17 +100,6 @@ const LOCKED_META_SLUGS: ReadonlySet<string> = new Set([
   "COMPOSIO_PROXY_EXECUTE",
 ]);
 
-const CORE_CONSUMER_APP_SLUGS = [
-  "gmail",
-  "googlecalendar",
-  "googledrive",
-  "googlesheets",
-  "notion",
-  "slack",
-  "github",
-  "outlook",
-] as const;
-
 const TOOLKIT_SLUG_RE = /^[a-z0-9_][a-z0-9_-]{0,63}$/;
 const POPULAR_APPS_BY_SLUG = new Map(
   COMPOSIO_POPULAR_APPS.map((app) => [app.slug, app]),
@@ -695,8 +684,23 @@ interface ConsumerAppConnection {
   redirectUrl?: string;
 }
 
+/** Abandon uncompleted Consumer OAuth flows after 10 minutes without bumping `updated_at`. */
+const CONSUMER_PENDING_TTL_MS = 10 * 60 * 1000;
+
 const CONNECTED_STATUSES = new Set(["ACTIVE", "CONNECTED"]);
-const NONE_STATUSES = new Set(["NOT_CONNECTED", "NONE", "DISCONNECTED"]);
+const NONE_STATUSES = new Set([
+  "NOT_CONNECTED",
+  "NO_ACTIVE_CONNECTION",
+  "NO_CONNECTION",
+  "NO_ACCOUNTS",
+  "NONE",
+  "DISCONNECTED",
+  "UNCONNECTED",
+  "NOT_FOUND",
+  "UNLINKED",
+  "EMPTY",
+  "INACTIVE",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -843,36 +847,81 @@ function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
     }
   }
 
-  for (const listKey of [
+  let sawAccountsList = false;
+  let sawAnyListItem = false;
+  let activeAccountId: string | undefined;
+  let pendingAccountId: string | undefined;
+  let otherAccountId: string | undefined;
+  let listStatus: ConsumerAppConnection["status"] | undefined;
+
+  const listKeys = [
     "accounts",
     "connections",
     "items",
     "connected_accounts",
-  ]) {
-    const list = raw[listKey];
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      if (!isRecord(item)) continue;
-      const itemStatus =
-        classifyConnectionStatus(item.status) ??
-        classifyConnectionStatus(item.active) ??
-        classifyConnectionStatus(item.connected);
-      const itemAccountId = extractAccountId(item);
-      const itemRedirect = extractRedirectUrl(item);
-      if (!accountId && itemAccountId) accountId = itemAccountId;
-      if (!redirectUrl && itemRedirect) redirectUrl = itemRedirect;
-      if (itemStatus === "connected") {
-        status = "connected";
-        accountId = itemAccountId ?? accountId;
-        break;
+    "connectedAccounts",
+  ];
+  const containers = isRecord(raw.data) ? [raw, raw.data] : [raw];
+  for (const container of containers) {
+    if (listStatus === "connected") break;
+    for (const listKey of listKeys) {
+      const list = container[listKey];
+      if (!Array.isArray(list)) continue;
+      sawAccountsList = true;
+      for (const item of list) {
+        if (!isRecord(item)) continue;
+        sawAnyListItem = true;
+        const itemStatus =
+          classifyConnectionStatus(item.status) ??
+          classifyConnectionStatus(item.active) ??
+          classifyConnectionStatus(item.connected);
+        const itemAccountId = extractAccountId(item);
+        const itemRedirect = extractRedirectUrl(item);
+        if (!redirectUrl && itemRedirect) redirectUrl = itemRedirect;
+        if (itemStatus === "connected") {
+          listStatus = "connected";
+          if (itemAccountId) activeAccountId = itemAccountId;
+          break;
+        }
+        if (itemStatus === "pending") {
+          listStatus = "pending";
+          if (!pendingAccountId && itemAccountId) {
+            pendingAccountId = itemAccountId;
+          }
+        } else if (itemStatus === "error") {
+          if (listStatus === undefined || listStatus === "none") {
+            listStatus = "error";
+          }
+          if (!otherAccountId && itemAccountId) {
+            otherAccountId = itemAccountId;
+          }
+        } else if (itemStatus === "none") {
+          if (listStatus === undefined) listStatus = "none";
+          if (!otherAccountId && itemAccountId) {
+            otherAccountId = itemAccountId;
+          }
+        } else if (!otherAccountId && itemAccountId) {
+          otherAccountId = itemAccountId;
+        }
       }
-      if (itemStatus === "pending" && status !== "connected") {
-        status = "pending";
-      } else if (itemStatus === "error" && status === undefined) {
-        status = "error";
-      }
+      if (listStatus === "connected") break;
     }
-    if (list.length === 0 && status === undefined) status = "none";
+  }
+
+  if (listStatus === "connected") {
+    status = "connected";
+    accountId = activeAccountId ?? accountId;
+  } else if (sawAccountsList && !sawAnyListItem) {
+    if (status !== "connected") status = "none";
+  } else if (listStatus !== undefined) {
+    if (status !== "connected") status = listStatus;
+    if (listStatus === "pending") {
+      accountId = pendingAccountId ?? accountId;
+    } else if (!accountId && listStatus === "error") {
+      accountId = otherAccountId;
+    }
+  } else if (!accountId && otherAccountId) {
+    accountId = otherAccountId;
   }
 
   if (status === undefined && redirectUrl !== undefined) status = "pending";
@@ -1498,11 +1547,7 @@ export function createComposio(options: ComposioOptions): Composio {
     );
     const candidates: string[] = [];
     const seen = new Set<string>();
-    for (const slug of [
-      ...source1,
-      ...existingBySlug.keys(),
-      ...CORE_CONSUMER_APP_SLUGS,
-    ]) {
+    for (const slug of [...source1, ...existingBySlug.keys()]) {
       if (!TOOLKIT_SLUG_RE.test(slug) || slug === COMPOSIO_CONSUMER_TOOLKIT) {
         continue;
       }
@@ -1529,11 +1574,7 @@ export function createComposio(options: ComposioOptions): Composio {
       }
     }
 
-    const upsertAppRow = (
-      slug: string,
-      status: "connected" | "pending",
-      accountId: string | null,
-    ) => {
+    const upsertConnectedApp = (slug: string, accountId: string | null) => {
       const existing = existingBySlug.get(slug);
       const nextRow: LinkRow = {
         id: existing?.id ?? newId("connector"),
@@ -1542,7 +1583,7 @@ export function createComposio(options: ComposioOptions): Composio {
         toolkit_name: existing?.toolkit_name ?? toolkitName(slug),
         connected_account_id:
           accountId ?? existing?.connected_account_id ?? null,
-        status,
+        status: "connected",
         tools: "[]",
         last_error: null,
         created_at: existing?.created_at ?? at,
@@ -1552,38 +1593,58 @@ export function createComposio(options: ComposioOptions): Composio {
       else repo.insertLink(nextRow);
     };
 
+    const connectedSlugs = new Set<string>();
+
     if (liveMap !== null) {
       for (const [slug, info] of liveMap) {
         if (info.status === "connected") {
-          upsertAppRow(slug, "connected", info.accountId ?? null);
-        } else if (info.status === "pending") {
-          upsertAppRow(slug, "pending", info.accountId ?? null);
-        } else {
-          const existing = existingBySlug.get(slug);
-          // Preserve pending OAuth flows until sign-in completes or the user unlinks.
-          if (existing && existing.status !== "pending") {
-            repo.removeLink(userId, slug);
-          }
+          upsertConnectedApp(slug, info.accountId ?? null);
+          connectedSlugs.add(slug);
         }
       }
       for (const slug of source1) {
         if (!liveMap.has(slug)) {
-          upsertAppRow(
+          upsertConnectedApp(
             slug,
-            "connected",
             existingBySlug.get(slug)?.connected_account_id ?? null,
           );
+          connectedSlugs.add(slug);
+        }
+      }
+      for (const existing of existingRows) {
+        if (connectedSlugs.has(existing.toolkit_slug)) continue;
+        if (existing.status !== "pending") {
+          repo.removeLink(userId, existing.toolkit_slug);
+          continue;
+        }
+        const live = liveMap.get(existing.toolkit_slug);
+        // Preserve recent user-initiated pending links without bumping updated_at;
+        // remove explicitly errored or stale (>= 10 min) ones.
+        if (
+          live?.status === "error" ||
+          at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
+        ) {
+          repo.removeLink(userId, existing.toolkit_slug);
         }
       }
       return;
     }
 
     for (const slug of source1) {
-      upsertAppRow(
+      upsertConnectedApp(
         slug,
-        "connected",
         existingBySlug.get(slug)?.connected_account_id ?? null,
       );
+      connectedSlugs.add(slug);
+    }
+    for (const existing of existingRows) {
+      if (connectedSlugs.has(existing.toolkit_slug)) continue;
+      if (
+        existing.status === "pending" &&
+        at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
+      ) {
+        repo.removeLink(userId, existing.toolkit_slug);
+      }
     }
   };
 
