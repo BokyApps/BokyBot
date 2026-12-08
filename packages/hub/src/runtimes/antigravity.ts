@@ -10,7 +10,9 @@
  *   session (DF-39).
  * - **Never touches Google itself**: no Hub code reads the sign-in token, refreshes it or
  *   calls a Google endpoint (`antigravity-paths.ts` only checks the file exists and deletes
- *   it). No usage bars: quota is learned only from agy's own conversation log.
+ *   it). Quota usage bars are read solely via Google's official unmodified `agy usage --json`
+ *   CLI (`antigravity-usage.ts`), and turn quota errors are learned from agy's own
+ *   conversation log.
  * - **Guarded** (Google Dec 1, 2026 Clause 6 Terms): one account per Hub (`default`),
  *   only the owner's own unshared bots (`ownerOnly`), never served over the
  *   OpenAI-compatible model proxy (`servedProxy`) and never used as an Approval brain.
@@ -46,6 +48,10 @@ import {
   antigravityProfileRoot,
   antigravitySignedIn,
 } from "./antigravity-paths.ts";
+import {
+  type AntigravityUsageRun,
+  antigravityPlanUsage,
+} from "./antigravity-usage.ts";
 import {
   type RuntimeAdapter,
   type RuntimeEvent,
@@ -867,6 +873,8 @@ export interface AntigravityRuntimeOptions {
   spawn?: AcpSpawn;
   bwrap?: () => Promise<string | undefined>;
   setupMs?: number;
+  usageRun?: AntigravityUsageRun;
+  usageTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -875,7 +883,7 @@ export interface AntigravityRuntimeOptions {
  * pinned SHA-512 and whose version reads back as a supported release. A system `agy`, or one
  * whose version can't be read, is never run: it may not be Google's unmodified binary.
  */
-function verifiedInstall(
+export function verifiedAntigravityInstall(
   install: RuntimeInstall,
 ): install is RuntimeInstall & { path: string; version: string } {
   return (
@@ -927,7 +935,7 @@ export function antigravityRuntime(
 
   async function probeModels(accountId: string): Promise<RuntimeModel[]> {
     const install = await options.detect();
-    if (!verifiedInstall(install)) return [];
+    if (!verifiedAntigravityInstall(install)) return [];
     if (accountId !== ANTIGRAVITY_ACCOUNT) return [];
     const dirs = accountDirs(options.dataDir, "antigravity", accountId);
     if (!(await antigravitySignedIn(dirs.home))) return [];
@@ -1009,7 +1017,7 @@ export function antigravityRuntime(
         "Antigravity is not installed on this Hub: install it in Settings",
       );
     }
-    if (!verifiedInstall(install)) {
+    if (!verifiedAntigravityInstall(install)) {
       throw new RuntimeRefused(
         `Antigravity is too old: update it in Settings to ${ANTIGRAVITY_MIN_VERSION} or newer`,
       );
@@ -1484,9 +1492,27 @@ export function antigravityRuntime(
       if (cached?.length) return cached.map((m) => ({ ...m }));
       return probeModels(accountId);
     },
-    // OB-99: no usage bars. Reading them means calling Google's internal quota API with
-    // the owner's token, which is exactly what can get the account flagged.
-    usage: async () => null,
+    // OB-99: quota usage via Google's official unmodified `agy usage --json` CLI.
+    // Never reads tokens or calls Google endpoints from Hub code (`antigravity-usage.ts`).
+    usage: async () => {
+      const install = await options.detect();
+      if (!verifiedAntigravityInstall(install)) return null;
+      const dirs = accountDirs(
+        options.dataDir,
+        "antigravity",
+        ANTIGRAVITY_ACCOUNT,
+      );
+      const windows = await antigravityPlanUsage({
+        path: install.path,
+        home: dirs.home,
+        env: options.env,
+        ...(options.usageRun ? { run: options.usageRun } : {}),
+        ...(options.usageTimeoutMs !== undefined
+          ? { timeoutMs: options.usageTimeoutMs }
+          : {}),
+      });
+      return windows ? { windows } : null;
+    },
     openSession,
   };
 }

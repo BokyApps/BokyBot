@@ -118,6 +118,7 @@ const ORDER: readonly SubscriptionId[] = [
   "claude-code",
   "codex",
   "grok",
+  "antigravity",
   "opencode-go",
   "commandcode",
 ];
