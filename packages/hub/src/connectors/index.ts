@@ -50,6 +50,9 @@ export {
   parseIcs,
 } from "./calendar.ts";
 export {
+  COMPOSIO_CONSUMER_RECOMMENDED_SLUGS,
+  COMPOSIO_CONSUMER_TOOLKIT,
+  COMPOSIO_POPULAR_APPS,
   COMPOSIO_READ_SLUGS,
   type Composio,
   type ComposioOptions,
@@ -60,16 +63,21 @@ export {
   MAX_COMPOSIO_TOOLS_PER_BOT,
 } from "./composio.ts";
 export {
+  COMPOSIO_CONSUMER_AUTH_HEADER,
+  COMPOSIO_CONSUMER_HOST,
+  COMPOSIO_CONSUMER_MCP_URL,
   COMPOSIO_HOST,
   type ComposioAccount,
   type ComposioApi,
   ComposioApiError,
   type ComposioApiOptions,
+  type ComposioErrorKind,
   type ComposioExecuteResult,
   type ComposioLink,
   type ComposioTool,
   type ComposioToolkit,
   createComposioApi,
+  isComposioConsumerKey,
 } from "./composio-api.ts";
 export {
   authenticatedPurelymailSender,

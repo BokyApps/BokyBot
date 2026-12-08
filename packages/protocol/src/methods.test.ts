@@ -1904,6 +1904,19 @@ const samples: Record<
           slug: "GMAIL_FETCH_EMAILS",
           name: "Fetch emails",
           risk: "read",
+          recommended: true,
+        },
+      },
+    },
+    "composio.preset": {
+      params: { preset: "ask_all" },
+      result: {
+        status: {
+          connected: true,
+          mode: "consumer",
+          approvalPreset: "ask_all",
+          status: "connected",
+          links: [],
         },
       },
     },
@@ -2813,6 +2826,125 @@ describe("contract details", () => {
         deviceId: f.ids.owner,
       }).success,
     ).toBe(false);
+  });
+
+  test("composio.connect trims surrounding whitespace on apiKey and enforces min length after trim", () => {
+    const params = ClientToHub["composio.connect"].params;
+    const parsed = params.safeParse({
+      apiKey: " \n\tak_test_0123456789\r\n ",
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.apiKey).toBe("ak_test_0123456789");
+    }
+    expect(params.safeParse({ apiKey: "   ak_12   " }).success).toBe(false);
+    expect(params.safeParse({ apiKey: "            " }).success).toBe(false);
+  });
+
+  test("composio.status accepts optional developer and consumer modes", () => {
+    const result = ClientToHub["composio.status"].result;
+    expect(
+      result.safeParse({
+        status: {
+          connected: true,
+          mode: "consumer",
+          status: "connected",
+          links: [
+            {
+              toolkit: "composio_mcp",
+              name: "Composio Connect",
+              status: "connected",
+              tools: [
+                {
+                  slug: "COMPOSIO_SEARCH_TOOLS",
+                  name: "Search tools",
+                  risk: "write",
+                },
+              ],
+            },
+          ],
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      result.safeParse({
+        status: {
+          connected: true,
+          mode: "developer",
+          status: "connected",
+          links: [],
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      result.safeParse({
+        status: {
+          connected: true,
+          mode: "unknown",
+          status: "connected",
+          links: [],
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  test("composio.link and composio.unlink accept toolkit slugs with underscores", () => {
+    expect(
+      ClientToHub["composio.link"].params.safeParse({
+        toolkit: "google_sheets",
+      }).success,
+    ).toBe(true);
+    expect(
+      ClientToHub["composio.unlink"].params.safeParse({
+        toolkit: "hacker_news",
+      }).success,
+    ).toBe(true);
+  });
+
+  test("composio.preset validates preset enum strictly and allows approvalPreset/recommended on views", () => {
+    const presetReq = ClientToHub["composio.preset"];
+    expect(presetReq.params.safeParse({ preset: "reads_auto" }).success).toBe(
+      true,
+    );
+    expect(presetReq.params.safeParse({ preset: "ask_all" }).success).toBe(
+      true,
+    );
+    expect(presetReq.params.safeParse({ preset: "allow_all" }).success).toBe(
+      false,
+    );
+    expect(
+      presetReq.params.safeParse({ preset: "reads_auto", extra: true }).success,
+    ).toBe(false);
+    expect(
+      presetReq.result.safeParse({
+        status: {
+          connected: true,
+          mode: "consumer",
+          approvalPreset: "reads_auto",
+          links: [
+            {
+              toolkit: "composio_mcp",
+              name: "Composio Connect",
+              status: "connected",
+              tools: [
+                {
+                  slug: "COMPOSIO_SEARCH_TOOLS",
+                  name: "Search Composio Tools",
+                  risk: "read",
+                  recommended: true,
+                },
+                {
+                  slug: "COMPOSIO_REMOTE_BASH_TOOL",
+                  name: "Run bash commands",
+                  risk: "write",
+                  recommended: false,
+                },
+              ],
+            },
+          ],
+        },
+      }).success,
+    ).toBe(true);
   });
 
   test("auth rejects unknown methods", () => {

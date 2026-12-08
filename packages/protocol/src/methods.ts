@@ -34,6 +34,7 @@ import {
   BotEmailPurelymailTestParams,
   BotEmailPurelymailUpdateParams,
   BotEmailView,
+  ComposioApprovalPreset,
   ComposioLinkResult,
   ComposioStatusView,
   ComposioToolkitView,
@@ -1927,7 +1928,7 @@ export const ClientToHub = {
    * (with its old links) when one is already saved.
    */
   "composio.connect": request(
-    z.object({ apiKey: z.string().min(8).max(4096) }),
+    z.object({ apiKey: z.string().trim().min(8).max(4096) }),
     z.object({ status: ComposioStatusView }),
   ),
   /** CN-09: forgets the Composio account, its session, its links and its vault item. */
@@ -1945,7 +1946,7 @@ export const ClientToHub = {
    * a new tab. The link is pending until Composio reports the account active.
    */
   "composio.link": request(
-    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/) }),
+    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/) }),
     z.object({
       url: ComposioLinkResult.shape.url,
       link: ComposioLinkResult.shape.link,
@@ -1953,7 +1954,7 @@ export const ClientToHub = {
   ),
   /** CN-09: removes one linked app at Composio and forgets it here. */
   "composio.unlink": request(
-    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/) }),
+    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/) }),
     z.object({ removed: z.boolean() }),
   ),
   /**
@@ -1966,6 +1967,13 @@ export const ClientToHub = {
       risk: z.enum(["read", "write"]),
     }),
     z.object({ tool: ComposioToolView }),
+  ),
+  /**
+   * CN-09: switches the caller's Composio approval preset (`reads_auto` or `ask_all`).
+   */
+  "composio.preset": request(
+    z.object({ preset: ComposioApprovalPreset }).strict(),
+    z.object({ status: ComposioStatusView }),
   ),
   /**
    * CN-01a: the caller's remote MCP servers (BokyDo and anything added by address) and

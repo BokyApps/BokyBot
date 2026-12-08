@@ -17,7 +17,15 @@ import { egressPolicy, pinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
 
 export const COMPOSIO_HOST = "backend.composio.dev";
+export const COMPOSIO_CONSUMER_HOST = "connect.composio.dev";
+export const COMPOSIO_CONSUMER_MCP_URL = `https://${COMPOSIO_CONSUMER_HOST}/mcp`;
+export const COMPOSIO_CONSUMER_AUTH_HEADER = "x-consumer-api-key";
 const COMPOSIO_BASE = `https://${COMPOSIO_HOST}/api/v3.1`;
+
+/** Consumer / Personal MCP keys from `dashboard.composio.dev` start with `ck_`. */
+export function isComposioConsumerKey(key: string): boolean {
+  return key.startsWith("ck_");
+}
 /** One page of toolkits, and the most a session's tool list may return. */
 const MAX_TOOLKITS = 100;
 const MAX_TOOLS = 500;
@@ -28,6 +36,7 @@ const MAX_BODY = 4 * 1024 * 1024;
 
 export type ComposioErrorKind =
   | "auth"
+  | "forbidden"
   | "quota"
   | "not_found"
   | "redirect"
@@ -35,9 +44,14 @@ export type ComposioErrorKind =
   | "server"
   | "invalid";
 
-/** A Composio failure as a fixed sentence. The detail is a kind, never a body. */
+/** A Composio failure as a fixed sentence. The detail is a kind and structured code, never a body. */
 export class ComposioApiError extends Error {
-  constructor(readonly kind: ComposioErrorKind) {
+  constructor(
+    readonly kind: ComposioErrorKind,
+    readonly status?: number,
+    readonly errorCode?: number,
+    readonly errorSlug?: string,
+  ) {
     super(messages[kind]);
     this.name = "ComposioApiError";
   }
@@ -45,6 +59,7 @@ export class ComposioApiError extends Error {
 
 const messages: Record<ComposioErrorKind, string> = {
   auth: "Composio refused the API key.",
+  forbidden: "Composio refused access for this API key.",
   quota: "Composio is out of quota or rate-limited.",
   not_found: "Composio didn't find that item.",
   redirect:
@@ -83,16 +98,18 @@ export interface ComposioLink {
   connectedAccountId: string;
 }
 
-const Slug = z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/);
+const Slug = z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/);
 const ToolSlug = z.string().regex(/^[A-Z0-9_]{1,160}$/);
+const ErrorSlug = /^[A-Z][A-Za-z0-9_]{1,63}$/;
+const MAX_ERROR_BODY = 4096;
 
 const ToolkitItem = z.object({
   slug: Slug,
   name: z.string().min(1).max(200),
   meta: z
-    .object({ description: z.string().max(2000).optional() })
+    .object({ description: z.string().max(50_000).nullish() })
     .passthrough()
-    .optional(),
+    .nullish(),
 });
 
 const ToolkitPage = z.object({
@@ -102,10 +119,11 @@ const ToolkitPage = z.object({
 const ToolItem = z.object({
   slug: ToolSlug,
   name: z.string().min(1).max(300),
-  description: z.string().max(20_000).optional(),
+  description: z.string().max(100_000).nullish(),
+  human_description: z.string().max(100_000).nullish(),
   toolkit: z.object({ slug: Slug }).passthrough(),
   input_parameters: z.unknown().optional(),
-  is_deprecated: z.boolean().optional(),
+  is_deprecated: z.boolean().nullish(),
 });
 
 const ToolPage = z.object({
@@ -205,12 +223,109 @@ async function readCapped(
   return new TextDecoder().decode(bytes);
 }
 
-function statusError(status: number): ComposioApiError {
-  if (status === 401 || status === 403) return new ComposioApiError("auth");
-  if (status === 402 || status === 429) return new ComposioApiError("quota");
-  if (status === 404) return new ComposioApiError("not_found");
-  if (status >= 500) return new ComposioApiError("server");
-  return new ComposioApiError("invalid");
+async function readErrorMeta(
+  response: Response,
+  signal: AbortSignal,
+): Promise<{ errorCode?: number; errorSlug?: string }> {
+  if (!response.body) return {};
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        return {};
+      }
+      total += value.byteLength;
+      if (total > MAX_ERROR_BODY) {
+        await reader.cancel().catch(() => {});
+        return {};
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return {};
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return {};
+    const err = (parsed as { error?: unknown }).error;
+    if (typeof err !== "object" || err === null) return {};
+    const record = err as { code?: unknown; slug?: unknown };
+    const errorCode =
+      typeof record.code === "number" &&
+      Number.isInteger(record.code) &&
+      record.code >= 1 &&
+      record.code <= 999_999
+        ? record.code
+        : undefined;
+    const errorSlug =
+      typeof record.slug === "string" && ErrorSlug.test(record.slug)
+        ? record.slug
+        : undefined;
+    return {
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(errorSlug !== undefined ? { errorSlug } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function statusError(
+  status: number,
+  meta: { errorCode?: number; errorSlug?: string } = {},
+): ComposioApiError {
+  if (status === 401) {
+    return new ComposioApiError("auth", status, meta.errorCode, meta.errorSlug);
+  }
+  if (status === 403) {
+    return new ComposioApiError(
+      "forbidden",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  if (status === 402 || status === 429) {
+    return new ComposioApiError(
+      "quota",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  if (status === 404) {
+    return new ComposioApiError(
+      "not_found",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  if (status >= 500) {
+    return new ComposioApiError(
+      "server",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  return new ComposioApiError(
+    "invalid",
+    status,
+    meta.errorCode,
+    meta.errorSlug,
+  );
 }
 
 export function createComposioApi(
@@ -252,7 +367,9 @@ export function createComposioApi(
           method,
           headers: {
             accept: "application/json",
-            "content-type": "application/json",
+            ...(body !== undefined
+              ? { "content-type": "application/json" }
+              : {}),
             "user-agent": "BokyBot/0.1 (composio)",
             "x-api-key": key,
           },
@@ -264,11 +381,11 @@ export function createComposioApi(
       );
       if (response.status >= 300 && response.status < 400) {
         void response.body?.cancel().catch(() => {});
-        throw new ComposioApiError("redirect");
+        throw new ComposioApiError("redirect", response.status);
       }
       if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
-        throw statusError(response.status);
+        const meta = await readErrorMeta(response, controller.signal);
+        throw statusError(response.status, meta);
       }
       if (
         response.status === 204 ||
@@ -445,7 +562,11 @@ export function createComposioApi(
             name: parsed.data.name,
             // The model sees at most 1024 of it; storing 20k per tool would grow the
             // snapshot for nothing.
-            description: (parsed.data.description ?? "").slice(0, 4000),
+            description: (
+              parsed.data.description ||
+              parsed.data.human_description ||
+              ""
+            ).slice(0, 4000),
             toolkit: parsed.data.toolkit.slug,
             input: parsed.data.input_parameters,
           });

@@ -19,6 +19,8 @@ import { createHmac, randomBytes } from "node:crypto";
 import {
   type Bot,
   type ClientToHub,
+  COMPOSIO_POPULAR_APPS,
+  type ComposioApprovalPreset,
   type ComposioLinkView,
   type ComposioStatusView,
   type ComposioToolkitView,
@@ -46,13 +48,62 @@ import {
 } from "../tools/types.ts";
 import type { VaultItems } from "../vault-items/index.ts";
 import {
+  COMPOSIO_CONSUMER_AUTH_HEADER,
+  COMPOSIO_CONSUMER_HOST,
+  COMPOSIO_CONSUMER_MCP_URL,
   COMPOSIO_HOST,
   type ComposioApi,
   ComposioApiError,
   type ComposioTool,
   createComposioApi,
+  isComposioConsumerKey,
 } from "./composio-api.ts";
 import readsFile from "./composio-reads.json" with { type: "json" };
+import {
+  createMcpClient,
+  type McpClient,
+  McpClientError,
+  type McpRemoteTool,
+  type McpSession,
+} from "./mcp-client.ts";
+
+export { COMPOSIO_POPULAR_APPS };
+
+/** Synthetic toolkit slug for the Consumer MCP connection (`connect.composio.dev/mcp`). */
+export const COMPOSIO_CONSUMER_TOOLKIT = "composio_mcp";
+const COMPOSIO_CONSUMER_NAME = "Composio Connect";
+/** Sentinel `user_key` marking a Consumer (`ck_…`) MCP account without a DB migration. */
+const CONSUMER_USER_KEY = "consumer_mcp";
+/** Internal sentinel row in `composio_tool_risk` storing `ask_all` preset without a DB migration. */
+const PRESET_ASK_ALL_KEY = "__PRESET_ASK_ALL__";
+
+/** Core Consumer MCP tools enabled on bots by default (the other 8 stay off in Advanced). */
+export const COMPOSIO_CONSUMER_RECOMMENDED_SLUGS = [
+  "COMPOSIO_SEARCH_TOOLS",
+  "COMPOSIO_GET_TOOL_SCHEMAS",
+  "COMPOSIO_MULTI_EXECUTE_TOOL",
+  "COMPOSIO_MANAGE_CONNECTIONS",
+] as const;
+const CONSUMER_RECOMMENDED_SET: ReadonlySet<string> = new Set(
+  COMPOSIO_CONSUMER_RECOMMENDED_SLUGS,
+);
+
+/**
+ * High-risk / meta execution tools whose per-call risk is decided dynamically or always asks:
+ * never offered to shared bots and never globally markable as `read`.
+ */
+const LOCKED_META_SLUGS: ReadonlySet<string> = new Set([
+  "COMPOSIO_MULTI_EXECUTE_TOOL",
+  "COMPOSIO_MANAGE_CONNECTIONS",
+  "COMPOSIO_REMOTE_BASH_TOOL",
+  "COMPOSIO_REMOTE_WORKBENCH",
+  "COMPOSIO_PROXY_EXECUTE",
+]);
+
+const TOOLKIT_SLUG_RE = /^[a-z0-9_][a-z0-9_-]{0,63}$/;
+const POPULAR_APPS_BY_SLUG = new Map(
+  COMPOSIO_POPULAR_APPS.map((app) => [app.slug, app]),
+);
 
 /** The most tools one bot is offered, common ones first, to protect its context. */
 export const MAX_COMPOSIO_TOOLS_PER_BOT = 40;
@@ -135,12 +186,26 @@ const COMMON_TOOLS: Readonly<Record<string, readonly string[]>> = {
     "GITHUB_CREATE_A_PULL_REQUEST",
     "GITHUB_SEARCH_CODE",
   ],
+  [COMPOSIO_CONSUMER_TOOLKIT]: [
+    "COMPOSIO_SEARCH_TOOLS",
+    "COMPOSIO_GET_TOOL_SCHEMAS",
+    "COMPOSIO_MULTI_EXECUTE_TOOL",
+    "COMPOSIO_MANAGE_CONNECTIONS",
+    "COMPOSIO_WAIT_FOR_CONNECTIONS",
+    "COMPOSIO_REMOTE_WORKBENCH",
+    "COMPOSIO_REMOTE_BASH_TOOL",
+    "COMPOSIO_PROXY_EXECUTE",
+    "COMPOSIO_MANAGE_SKILL",
+    "COMPOSIO_SEARCH_SKILLS",
+    "COMPOSIO_USE_SKILL",
+    "COMPOSIO_SUBMIT_FEEDBACK",
+  ],
 };
 
 const ReadsFile = z.object({
   version: z.literal(1),
   reads: z.record(
-    z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+    z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
     z.array(z.string().regex(/^[A-Z0-9_]{1,160}$/)).max(500),
   ),
 });
@@ -195,6 +260,7 @@ export interface ComposioOptions {
   logger: Logger;
   now?: () => number;
   api?: ComposioApi;
+  consumerMcp?: McpClient;
   fetch?: PinnedFetch;
   lookup?: Lookup;
   onChange?: () => void;
@@ -218,6 +284,10 @@ export interface Composio {
     tool: string,
     risk: "read" | "write",
   ): Promise<ComposioToolView>;
+  setPreset(
+    userId: UserId,
+    preset: ComposioApprovalPreset,
+  ): Promise<ComposioStatusView>;
   has(userId: UserId): boolean;
   /** Names the Tools checklist offers, read synchronously from the stored snapshots. */
   toolNames(userId: UserId): string[];
@@ -235,7 +305,46 @@ const PENDING = new Set(["INITIALIZING", "INITIATED", "PENDING"]);
 const FAILED = new Set(["FAILED", "EXPIRED", "REVOKED", "DELETED", "INACTIVE"]);
 
 /** Composio's hosted sign-in URLs only; anything else is refused, never opened. */
-const LINK_HOSTS = new Set(["app.composio.dev", "backend.composio.dev"]);
+const LINK_HOSTS = new Set([
+  "connect.composio.dev",
+  "platform.composio.dev",
+  "dashboard.composio.dev",
+  "app.composio.dev",
+  "backend.composio.dev",
+]);
+
+const isConsumerAccount = (row: Pick<AccountRow, "user_key">): boolean =>
+  row.user_key === CONSUMER_USER_KEY;
+
+function mapMcpError(error: unknown): ComposioApiError {
+  if (error instanceof ComposioApiError) return error;
+  if (!(error instanceof McpClientError)) {
+    return new ComposioApiError("unreachable");
+  }
+  if (error.kind === "auth") {
+    return new ComposioApiError(
+      error.status === 403 ? "forbidden" : "auth",
+      error.status ?? 401,
+    );
+  }
+  if (error.kind === "rate_limited") {
+    return new ComposioApiError("quota", error.status ?? 429);
+  }
+  if (error.kind === "redirect") {
+    return new ComposioApiError("redirect", error.status);
+  }
+  if (error.kind === "server") {
+    return new ComposioApiError("server", error.status);
+  }
+  if (
+    error.kind === "protocol" ||
+    error.kind === "invalid" ||
+    error.kind === "http"
+  ) {
+    return new ComposioApiError("invalid", error.status);
+  }
+  return new ComposioApiError("unreachable", error.status);
+}
 
 function rpc(
   message: string,
@@ -244,12 +353,18 @@ function rpc(
   return new RpcError(code, message.slice(0, 300));
 }
 
-function failure(error: unknown): string {
+function failure(error: unknown, consumer = false): string {
   if (!(error instanceof ComposioApiError)) {
     return "Composio couldn't be reached.";
   }
   if (error.kind === "auth") {
     return "Composio refused the API key. Check it in Settings → Connectors.";
+  }
+  if (error.kind === "forbidden") {
+    if (consumer) {
+      return "Composio refused access (HTTP 403). Check your Consumer API key at dashboard.composio.dev → Sessions & API Key.";
+    }
+    return "Composio refused access (HTTP 403). Check that the Project API key has Tool Router / full project permissions and no IP allowlist is blocking this server.";
   }
   if (error.kind === "quota") {
     return "Composio is out of quota or rate-limited. Its free plan allows 10,000 tool calls a month.";
@@ -267,6 +382,32 @@ function failure(error: unknown): string {
     return "Composio rejected the request.";
   }
   return "Composio couldn't be reached; check the connection and try again.";
+}
+
+function connectFailure(error: unknown, key: string): string {
+  const consumer = isComposioConsumerKey(key);
+  if (
+    error instanceof ComposioApiError &&
+    (error.kind === "auth" || error.kind === "forbidden")
+  ) {
+    if (consumer) {
+      if (error.kind === "forbidden") {
+        return "Composio refused access for this Consumer API key (HTTP 403). Check your key at dashboard.composio.dev → Sessions & API Key.";
+      }
+      return "Composio refused the Consumer API key (HTTP 401). Check your active key at dashboard.composio.dev → Sessions & API Key.";
+    }
+    if (key.startsWith("uak_")) {
+      return "That looks like a Composio User API key (uak_…). Paste a Consumer API key (ck_…) from dashboard.composio.dev → Sessions & API Key, or a Project API key (ak_…) from platform.composio.dev → Project Settings → API Keys.";
+    }
+    if (key.startsWith("oak_") || key.startsWith("org_")) {
+      return "That looks like a Composio Organization API key. Paste a Consumer API key (ck_…) from dashboard.composio.dev → Sessions & API Key, or a Project API key (ak_…) from platform.composio.dev → Project Settings → API Keys.";
+    }
+    if (error.kind === "forbidden") {
+      return "Composio refused access (HTTP 403). Check that the Project API key has Tool Router / full project permissions and no IP allowlist is blocking this server.";
+    }
+    return "Composio refused the API key (HTTP 401). Use a Project API key (ak_…) from platform.composio.dev → Project Settings → API Keys, or a Consumer API key (ck_…) from dashboard.composio.dev → Sessions & API Key.";
+  }
+  return failure(error, consumer);
 }
 
 /** A tool name in BokyBot's own space; too long for `ToolName` is dropped, not shortened. */
@@ -406,14 +547,16 @@ function toolSchema(
   }
   const record = input as Record<string, unknown>;
   const full =
-    typeof record.properties === "object" &&
-    record.properties !== null &&
-    !Array.isArray(record.properties);
+    (typeof record.properties === "object" &&
+      record.properties !== null &&
+      !Array.isArray(record.properties)) ||
+    record.type === "object";
   if (full) {
     const notes: string[] = [];
     const root = cleanSchema(record, 0, "", notes);
     if (root === null) return null;
     root.type = "object";
+    root.properties = root.properties ?? {};
     root.additionalProperties = false;
     return { schema: root, notes };
   }
@@ -468,12 +611,46 @@ function describeComposio(
 
 const StoredTool = z.object({
   slug: z.string().regex(/^[A-Z0-9_]{1,160}$/),
+  mcpName: z.string().min(1).max(128).optional(),
   name: z.string().min(1).max(300),
   description: z.string().max(20_000).optional(),
-  toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+  toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
   input: z.unknown().optional(),
 });
 const StoredTools = z.array(StoredTool).max(500);
+
+function consumerToolsToStored(
+  remoteTools: readonly McpRemoteTool[],
+): z.infer<typeof StoredTool>[] {
+  const seen = new Set<string>();
+  const out: z.infer<typeof StoredTool>[] = [];
+  for (const tool of remoteTools) {
+    const slug = tool.name
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    if (!/^[A-Z0-9_]{1,120}$/.test(slug)) continue;
+    if (composioToolName(slug) === null) continue;
+    if (seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({
+      slug,
+      ...(tool.name !== slug ? { mcpName: tool.name } : {}),
+      name: (tool.title || tool.name).slice(0, 300),
+      description: tool.description.slice(0, 4000),
+      toolkit: COMPOSIO_CONSUMER_TOOLKIT,
+      input: tool.inputSchema,
+    });
+  }
+  return out
+    .sort((a, b) => {
+      const ra = commonRank(a.toolkit, a.slug);
+      const rb = commonRank(b.toolkit, b.slug);
+      if (ra !== rb) return ra - rb;
+      return a.slug.localeCompare(b.slug);
+    })
+    .slice(0, MAX_COMPOSIO_TOOLS_PER_APP);
+}
 
 function storedTools(json: string): z.infer<typeof StoredTool>[] {
   try {
@@ -490,13 +667,445 @@ function commonRank(toolkit: string, slug: string): number {
   return at === -1 ? Number.MAX_SAFE_INTEGER : at;
 }
 
-function ordered(tools: readonly ComposioTool[]): ComposioTool[] {
+function ordered<T extends Pick<ComposioTool, "toolkit" | "slug">>(
+  tools: readonly T[],
+): T[] {
   return [...tools].sort((a, b) => {
     const ra = commonRank(a.toolkit, a.slug);
     const rb = commonRank(b.toolkit, b.slug);
     if (ra !== rb) return ra - rb;
     return a.slug.localeCompare(b.slug);
   });
+}
+
+interface ConsumerAppConnection {
+  status: "connected" | "pending" | "none" | "error";
+  accountId?: string;
+  redirectUrl?: string;
+}
+
+/** Abandon uncompleted Consumer OAuth flows after 10 minutes without bumping `updated_at`. */
+const CONSUMER_PENDING_TTL_MS = 10 * 60 * 1000;
+
+const CONNECTED_STATUSES = new Set(["ACTIVE", "CONNECTED"]);
+const NONE_STATUSES = new Set([
+  "NOT_CONNECTED",
+  "NO_ACTIVE_CONNECTION",
+  "NO_CONNECTION",
+  "NO_ACCOUNTS",
+  "NONE",
+  "DISCONNECTED",
+  "UNCONNECTED",
+  "NOT_FOUND",
+  "UNLINKED",
+  "EMPTY",
+  "INACTIVE",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonLoose(text: string): unknown {
+  const trimmed = text.trim();
+  if (trimmed === "") return null;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    const first = trimmed.indexOf("{");
+    const last = trimmed.lastIndexOf("}");
+    if (first === -1 || last <= first) return null;
+    try {
+      return JSON.parse(trimmed.slice(first, last + 1)) as unknown;
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Source 1: parses connected toolkit slugs from `COMPOSIO_SEARCH_TOOLS.description`. */
+function parseConsumerConnectedAppsFromTools(
+  tools: readonly { slug: string; description?: string | undefined }[],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const tool of tools) {
+    if (tool.slug !== "COMPOSIO_SEARCH_TOOLS" && !tool.description) continue;
+    const desc = tool.description ?? "";
+    const match =
+      /(?:manually\s+)?connected(?:\s+the)?\s+apps:\s*([^\n.]+)/i.exec(desc);
+    if (!match?.[1]) continue;
+    for (const part of match[1].split(",")) {
+      const slug = part.trim().toLowerCase();
+      if (
+        slug === "" ||
+        slug === "none" ||
+        slug === COMPOSIO_CONSUMER_TOOLKIT ||
+        !TOOLKIT_SLUG_RE.test(slug) ||
+        seen.has(slug)
+      ) {
+        continue;
+      }
+      seen.add(slug);
+      out.push(slug);
+    }
+  }
+  return out;
+}
+
+function classifyConnectionStatus(
+  raw: unknown,
+): ConsumerAppConnection["status"] | undefined {
+  if (typeof raw === "boolean") return raw ? "connected" : "none";
+  if (typeof raw !== "string") return undefined;
+  const upper = raw.trim().toUpperCase();
+  if (CONNECTED_STATUSES.has(upper)) return "connected";
+  if (PENDING.has(upper)) return "pending";
+  if (NONE_STATUSES.has(upper)) return "none";
+  if (FAILED.has(upper)) return "error";
+  return undefined;
+}
+
+function firstStringField(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+  maxLen: number,
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim() !== "" && val.length <= maxLen) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractAccountId(obj: Record<string, unknown>): string | undefined {
+  const direct = firstStringField(
+    obj,
+    [
+      "connected_account_id",
+      "account_id",
+      "connectedAccountId",
+      "accountId",
+      "id",
+    ],
+    200,
+  );
+  if (direct) return direct;
+  for (const nestedKey of ["connection", "data"]) {
+    const nested = obj[nestedKey];
+    if (isRecord(nested)) {
+      const found = extractAccountId(nested);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function extractRedirectUrl(obj: Record<string, unknown>): string | undefined {
+  const direct = firstStringField(
+    obj,
+    [
+      "redirect_url",
+      "redirectUrl",
+      "connection_url",
+      "connectionUrl",
+      "auth_url",
+      "authUrl",
+      "url",
+    ],
+    2048,
+  );
+  if (direct) return direct;
+  for (const nestedKey of ["connection", "data"]) {
+    const nested = obj[nestedKey];
+    if (isRecord(nested)) {
+      const found = extractRedirectUrl(nested);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
+  if (!isRecord(raw)) return null;
+  let accountId = extractAccountId(raw);
+  let redirectUrl = extractRedirectUrl(raw);
+  let status =
+    classifyConnectionStatus(raw.status) ??
+    classifyConnectionStatus(raw.active) ??
+    classifyConnectionStatus(raw.connected);
+
+  for (const nestedKey of ["connection", "data"]) {
+    const nested = raw[nestedKey];
+    if (isRecord(nested) && status === undefined) {
+      status =
+        classifyConnectionStatus(nested.status) ??
+        classifyConnectionStatus(nested.active) ??
+        classifyConnectionStatus(nested.connected);
+    }
+  }
+
+  let sawAccountsList = false;
+  let sawAnyListItem = false;
+  let activeAccountId: string | undefined;
+  let pendingAccountId: string | undefined;
+  let otherAccountId: string | undefined;
+  let listStatus: ConsumerAppConnection["status"] | undefined;
+
+  const listKeys = [
+    "accounts",
+    "connections",
+    "items",
+    "connected_accounts",
+    "connectedAccounts",
+  ];
+  const containers = isRecord(raw.data) ? [raw, raw.data] : [raw];
+  for (const container of containers) {
+    if (listStatus === "connected") break;
+    for (const listKey of listKeys) {
+      const list = container[listKey];
+      if (!Array.isArray(list)) continue;
+      sawAccountsList = true;
+      for (const item of list) {
+        if (!isRecord(item)) continue;
+        sawAnyListItem = true;
+        const itemStatus =
+          classifyConnectionStatus(item.status) ??
+          classifyConnectionStatus(item.active) ??
+          classifyConnectionStatus(item.connected);
+        const itemAccountId = extractAccountId(item);
+        const itemRedirect = extractRedirectUrl(item);
+        if (!redirectUrl && itemRedirect) redirectUrl = itemRedirect;
+        if (itemStatus === "connected") {
+          listStatus = "connected";
+          if (itemAccountId) activeAccountId = itemAccountId;
+          break;
+        }
+        if (itemStatus === "pending") {
+          listStatus = "pending";
+          if (!pendingAccountId && itemAccountId) {
+            pendingAccountId = itemAccountId;
+          }
+        } else if (itemStatus === "error") {
+          if (listStatus === undefined || listStatus === "none") {
+            listStatus = "error";
+          }
+          if (!otherAccountId && itemAccountId) {
+            otherAccountId = itemAccountId;
+          }
+        } else if (itemStatus === "none") {
+          if (listStatus === undefined) listStatus = "none";
+          if (!otherAccountId && itemAccountId) {
+            otherAccountId = itemAccountId;
+          }
+        } else if (!otherAccountId && itemAccountId) {
+          otherAccountId = itemAccountId;
+        }
+      }
+      if (listStatus === "connected") break;
+    }
+  }
+
+  if (listStatus === "connected") {
+    status = "connected";
+    accountId = activeAccountId ?? accountId;
+  } else if (sawAccountsList && !sawAnyListItem) {
+    if (status !== "connected") status = "none";
+  } else if (listStatus !== undefined) {
+    if (status !== "connected") status = listStatus;
+    if (listStatus === "pending") {
+      accountId = pendingAccountId ?? accountId;
+    } else if (!accountId && listStatus === "error") {
+      accountId = otherAccountId;
+    }
+  } else if (!accountId && otherAccountId) {
+    accountId = otherAccountId;
+  }
+
+  if (status === undefined && redirectUrl !== undefined) status = "pending";
+  if (status === undefined && accountId !== undefined) status = "connected";
+  if (status === undefined) return null;
+
+  return {
+    status,
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(redirectUrl !== undefined ? { redirectUrl } : {}),
+  };
+}
+
+function slugFromEntry(entry: Record<string, unknown>): string | null {
+  const candidates: unknown[] = [
+    isRecord(entry.toolkit) ? entry.toolkit.slug : entry.toolkit,
+    entry.toolkit_slug,
+    entry.slug,
+    entry.appName,
+    entry.app,
+    entry.name,
+  ];
+  for (const c of candidates) {
+    if (typeof c !== "string") continue;
+    const slug = c.trim().toLowerCase();
+    if (TOOLKIT_SLUG_RE.test(slug) && slug !== COMPOSIO_CONSUMER_TOOLKIT) {
+      return slug;
+    }
+  }
+  return null;
+}
+
+function parseManageConnectionsMap(
+  text: string,
+): Map<string, ConsumerAppConnection> {
+  const out = new Map<string, ConsumerAppConnection>();
+  const root = parseJsonLoose(text);
+  if (!isRecord(root)) return out;
+
+  const containers: unknown[] = [];
+  if (isRecord(root.data) && root.data.results !== undefined) {
+    containers.push(root.data.results);
+  }
+  if (
+    isRecord(root.response_data) &&
+    root.response_data.results !== undefined
+  ) {
+    containers.push(root.response_data.results);
+  }
+  if (root.results !== undefined) containers.push(root.results);
+  if (root.data !== undefined) containers.push(root.data);
+  containers.push(root);
+
+  for (const container of containers) {
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        if (!isRecord(item)) continue;
+        const slug = slugFromEntry(item);
+        const info = inspectConnectionEntry(item);
+        if (slug && info && !out.has(slug)) out.set(slug, info);
+      }
+      if (out.size > 0) return out;
+    } else if (isRecord(container)) {
+      for (const [rawKey, value] of Object.entries(container)) {
+        const slug = rawKey.trim().toLowerCase();
+        if (!TOOLKIT_SLUG_RE.test(slug) || slug === COMPOSIO_CONSUMER_TOOLKIT) {
+          continue;
+        }
+        const info = inspectConnectionEntry(value);
+        if (info && !out.has(slug)) out.set(slug, info);
+      }
+      if (out.size > 0) return out;
+    }
+  }
+  return out;
+}
+
+function parseManageConnectionsForToolkit(
+  text: string,
+  toolkit: string,
+): ConsumerAppConnection | null {
+  const mapped = parseManageConnectionsMap(text).get(toolkit);
+  if (mapped) return mapped;
+  const root = parseJsonLoose(text);
+  if (!isRecord(root)) return null;
+  if (isRecord(root.data)) {
+    const inner = inspectConnectionEntry(root.data);
+    if (inner) return inner;
+  }
+  if (isRecord(root.response_data)) {
+    const inner = inspectConnectionEntry(root.response_data);
+    if (inner) return inner;
+  }
+  return inspectConnectionEntry(root);
+}
+
+function extractSearchToolkits(text: string): ComposioToolkitView[] {
+  const root = parseJsonLoose(text);
+  if (!isRecord(root)) return [];
+  const out = new Map<string, ComposioToolkitView>();
+  const add = (
+    rawSlug: unknown,
+    rawName?: unknown,
+    rawDescription?: unknown,
+  ) => {
+    if (typeof rawSlug !== "string") return;
+    const slug = rawSlug.trim().toLowerCase();
+    if (!TOOLKIT_SLUG_RE.test(slug) || slug === COMPOSIO_CONSUMER_TOOLKIT) {
+      return;
+    }
+    if (out.has(slug)) return;
+    const popular = POPULAR_APPS_BY_SLUG.get(slug);
+    const cleanedName = cleanText(rawName, 120);
+    const cleanedDesc = cleanText(rawDescription, 300);
+    out.set(slug, {
+      slug,
+      name:
+        popular?.name ??
+        (cleanedName ||
+          slug
+            .split(/[_-]/)
+            .filter((p) => p !== "")
+            .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+            .join(" ")),
+      ...(popular?.description
+        ? { description: popular.description }
+        : cleanedDesc
+          ? { description: cleanedDesc }
+          : {}),
+    });
+  };
+
+  const visitList = (value: unknown) => {
+    if (!Array.isArray(value)) return;
+    for (const item of value) {
+      if (typeof item === "string") {
+        add(item);
+        continue;
+      }
+      if (!isRecord(item)) continue;
+      if (typeof item.toolkit === "string") {
+        add(item.toolkit, item.toolkit_name, item.description);
+      } else if (isRecord(item.toolkit)) {
+        add(item.toolkit.slug, item.toolkit.name, item.toolkit.description);
+      }
+      add(
+        item.toolkit_slug ?? item.slug ?? item.appName ?? item.app,
+        item.name,
+        item.description,
+      );
+    }
+  };
+
+  const roots = [
+    root,
+    ...(isRecord(root.data) ? [root.data] : []),
+    ...(isRecord(root.response_data) ? [root.response_data] : []),
+  ];
+  for (const candidate of roots) {
+    visitList(candidate.toolkits);
+    visitList(candidate.results);
+    visitList(candidate.tools);
+    visitList(candidate.items);
+  }
+  return [...out.values()];
+}
+
+function summarizeMultiExecute(args: Record<string, unknown>): string {
+  if (!Array.isArray(args.tools)) return "Run Composio actions";
+  const slugs: string[] = [];
+  for (const item of args.tools) {
+    if (!isRecord(item)) continue;
+    const raw = item.tool_slug;
+    if (typeof raw !== "string") continue;
+    const normalized = raw.trim().toUpperCase();
+    if (/^[A-Z0-9_]{1,80}$/.test(normalized)) {
+      slugs.push(normalized);
+    }
+  }
+  if (slugs.length === 0) return "Run Composio actions";
+  if (slugs.length === 1) return `Run ${slugs[0]} through Composio`;
+  const preview = slugs.slice(0, 4).join(", ");
+  const extra = slugs.length > 4 ? `, +${slugs.length - 4} more` : "";
+  return `Run ${slugs.length} actions through Composio: ${preview}${extra}`;
 }
 
 export function composioRepo(db: Database) {
@@ -651,8 +1260,33 @@ export function createComposio(options: ComposioOptions): Composio {
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.lookup ? { lookup: options.lookup } : {}),
     });
+  const consumerMcp =
+    options.consumerMcp ??
+    createMcpClient({
+      ...(options.fetch ? { fetch: options.fetch } : {}),
+      ...(options.lookup ? { lookup: options.lookup } : {}),
+      authHeader: COMPOSIO_CONSUMER_AUTH_HEADER,
+    });
   /** Names the catalogue search last showed, so a link can be labelled without a second call. */
   const toolkitNames = new Map<string, string>();
+
+  const logApiFailure = (op: string, error: unknown): void => {
+    if (error instanceof ComposioApiError) {
+      logger.warn("composio request failed", {
+        op,
+        kind: error.kind,
+        ...(error.status !== undefined ? { status: error.status } : {}),
+        ...(error.errorCode !== undefined
+          ? { errorCode: error.errorCode }
+          : {}),
+        ...(error.errorSlug !== undefined
+          ? { errorSlug: error.errorSlug }
+          : {}),
+      });
+      return;
+    }
+    logger.warn("composio request failed", { op, kind: "unexpected" });
+  };
 
   const ownerKey = (
     userId: UserId,
@@ -702,6 +1336,7 @@ export function createComposio(options: ComposioOptions): Composio {
   };
 
   const toolkitName = (slug: string): string =>
+    POPULAR_APPS_BY_SLUG.get(slug)?.name ??
     toolkitNames.get(slug) ??
     slug
       .split(/[_-]/)
@@ -709,12 +1344,60 @@ export function createComposio(options: ComposioOptions): Composio {
       .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
       .join(" ");
 
+  const presetFrom = (
+    override: Map<string, "read" | "write">,
+  ): ComposioApprovalPreset =>
+    override.get(PRESET_ASK_ALL_KEY) === "write" ? "ask_all" : "reads_auto";
+
+  const isVerifiedReadSlug = (
+    slug: string,
+    override: Map<string, "read" | "write">,
+  ): boolean => {
+    if (LOCKED_META_SLUGS.has(slug)) return false;
+    if (override.has(slug)) return override.get(slug) === "read";
+    return COMPOSIO_READ_SLUGS.has(slug);
+  };
+
   const riskOf = (
     slug: string,
     override: Map<string, "read" | "write">,
   ): "read" | "write" => {
+    if (LOCKED_META_SLUGS.has(slug)) return "write";
+    if (presetFrom(override) === "ask_all") return "write";
     if (override.has(slug)) return override.get(slug) ?? "write";
     return COMPOSIO_READ_SLUGS.has(slug) ? "read" : "write";
+  };
+
+  const multiExecuteRisk = (
+    args: Record<string, unknown>,
+    override: Map<string, "read" | "write">,
+  ): "read" | "write" => {
+    if (presetFrom(override) === "ask_all") return "write";
+    if (args.sync_response_to_workbench) return "write";
+    if (!Array.isArray(args.tools) || args.tools.length === 0) return "write";
+    for (const item of args.tools) {
+      if (!isRecord(item)) return "write";
+      const raw = item.tool_slug;
+      if (typeof raw !== "string") return "write";
+      const normalized = raw.trim().toUpperCase();
+      if (!/^[A-Z0-9_]{1,160}$/.test(normalized)) return "write";
+      if (!isVerifiedReadSlug(normalized, override)) return "write";
+    }
+    return "read";
+  };
+
+  const manageConnectionsRisk = (
+    args: Record<string, unknown>,
+    override: Map<string, "read" | "write">,
+  ): "read" | "write" => {
+    if (presetFrom(override) === "ask_all") return "write";
+    if (!Array.isArray(args.toolkits) || args.toolkits.length === 0) {
+      return "write";
+    }
+    for (const item of args.toolkits) {
+      if (!isRecord(item) || item.action !== "list") return "write";
+    }
+    return "read";
   };
 
   const viewOfTool = (
@@ -732,6 +1415,10 @@ export function createComposio(options: ComposioOptions): Composio {
         ? { description }
         : {}),
       risk: riskOf(tool.slug, override),
+      recommended:
+        tool.toolkit === COMPOSIO_CONSUMER_TOOLKIT
+          ? CONSUMER_RECOMMENDED_SET.has(tool.slug)
+          : true,
     };
   };
 
@@ -769,6 +1456,8 @@ export function createComposio(options: ComposioOptions): Composio {
     const override = repo.risks(userId);
     return {
       connected: true,
+      mode: isConsumerAccount(account) ? "consumer" : "developer",
+      approvalPreset: presetFrom(override),
       status: account.status,
       ...(account.last_error !== null ? { lastError: account.last_error } : {}),
       links: repo.links(userId).map((row) => viewOfLink(row, override)),
@@ -843,6 +1532,122 @@ export function createComposio(options: ComposioOptions): Composio {
     return session;
   };
 
+  const syncConsumerApps = async (
+    userId: UserId,
+    mcpSession: McpSession,
+    storedConsumerTools: readonly z.infer<typeof StoredTool>[],
+    at: number,
+  ): Promise<void> => {
+    const source1 = parseConsumerConnectedAppsFromTools(storedConsumerTools);
+    const existingRows = repo
+      .links(userId)
+      .filter((l) => l.toolkit_slug !== COMPOSIO_CONSUMER_TOOLKIT);
+    const existingBySlug = new Map(
+      existingRows.map((row) => [row.toolkit_slug, row]),
+    );
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const slug of [...source1, ...existingBySlug.keys()]) {
+      if (!TOOLKIT_SLUG_RE.test(slug) || slug === COMPOSIO_CONSUMER_TOOLKIT) {
+        continue;
+      }
+      if (seen.has(slug)) continue;
+      seen.add(slug);
+      candidates.push(slug);
+    }
+
+    let liveMap: Map<string, ConsumerAppConnection> | null = null;
+    if (
+      candidates.length > 0 &&
+      mcpSession.tools.some((t) => t.name === "COMPOSIO_MANAGE_CONNECTIONS")
+    ) {
+      try {
+        const listed = await mcpSession.call("COMPOSIO_MANAGE_CONNECTIONS", {
+          toolkits: candidates.map((name) => ({ name, action: "list" })),
+        });
+        if (!listed.isError) {
+          const parsed = parseManageConnectionsMap(listed.text);
+          if (parsed.size > 0) liveMap = parsed;
+        }
+      } catch {
+        // Fall back to Source 1 slugs when live list is unavailable or fails.
+      }
+    }
+
+    const upsertConnectedApp = (slug: string, accountId: string | null) => {
+      const existing = existingBySlug.get(slug);
+      const nextRow: LinkRow = {
+        id: existing?.id ?? newId("connector"),
+        user_id: userId,
+        toolkit_slug: slug,
+        toolkit_name: existing?.toolkit_name ?? toolkitName(slug),
+        connected_account_id:
+          accountId ?? existing?.connected_account_id ?? null,
+        status: "connected",
+        tools: "[]",
+        last_error: null,
+        created_at: existing?.created_at ?? at,
+        updated_at: at,
+      };
+      if (existing) repo.updateLink(nextRow);
+      else repo.insertLink(nextRow);
+    };
+
+    const connectedSlugs = new Set<string>();
+
+    if (liveMap !== null) {
+      for (const [slug, info] of liveMap) {
+        if (info.status === "connected") {
+          upsertConnectedApp(slug, info.accountId ?? null);
+          connectedSlugs.add(slug);
+        }
+      }
+      for (const slug of source1) {
+        if (!liveMap.has(slug)) {
+          upsertConnectedApp(
+            slug,
+            existingBySlug.get(slug)?.connected_account_id ?? null,
+          );
+          connectedSlugs.add(slug);
+        }
+      }
+      for (const existing of existingRows) {
+        if (connectedSlugs.has(existing.toolkit_slug)) continue;
+        if (existing.status !== "pending") {
+          repo.removeLink(userId, existing.toolkit_slug);
+          continue;
+        }
+        const live = liveMap.get(existing.toolkit_slug);
+        // Preserve recent user-initiated pending links without bumping updated_at;
+        // remove explicitly errored or stale (>= 10 min) ones.
+        if (
+          live?.status === "error" ||
+          at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
+        ) {
+          repo.removeLink(userId, existing.toolkit_slug);
+        }
+      }
+      return;
+    }
+
+    for (const slug of source1) {
+      upsertConnectedApp(
+        slug,
+        existingBySlug.get(slug)?.connected_account_id ?? null,
+      );
+      connectedSlugs.add(slug);
+    }
+    for (const existing of existingRows) {
+      if (connectedSlugs.has(existing.toolkit_slug)) continue;
+      if (
+        existing.status === "pending" &&
+        at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
+      ) {
+        repo.removeLink(userId, existing.toolkit_slug);
+      }
+    }
+  };
+
   const refresh = async (userId: UserId): Promise<ComposioStatusView> => {
     const row = repo.account(userId);
     if (!row) return { connected: false, links: [] };
@@ -852,6 +1657,41 @@ export function createComposio(options: ComposioOptions): Composio {
       return statusOf(userId);
     }
     const release = logger.addSecret(found);
+    if (isConsumerAccount(row)) {
+      try {
+        const session = await consumerMcp.connect(
+          COMPOSIO_CONSUMER_MCP_URL,
+          found,
+        );
+        const tools = consumerToolsToStored(session.tools);
+        const at = now();
+        const existingLink = repo.link(userId, COMPOSIO_CONSUMER_TOOLKIT);
+        const nextLink: LinkRow = {
+          id: existingLink?.id ?? newId("connector"),
+          user_id: userId,
+          toolkit_slug: COMPOSIO_CONSUMER_TOOLKIT,
+          toolkit_name: COMPOSIO_CONSUMER_NAME,
+          connected_account_id: null,
+          status: "connected",
+          tools: JSON.stringify(tools),
+          last_error: null,
+          created_at: existingLink?.created_at ?? at,
+          updated_at: at,
+        };
+        if (existingLink) repo.updateLink(nextLink);
+        else repo.insertLink(nextLink);
+        await syncConsumerApps(userId, session, tools, at);
+        setAccountOk(row, at);
+        return statusOf(userId);
+      } catch (error) {
+        const mapped = mapMcpError(error);
+        logApiFailure("refresh", mapped);
+        setAccountError(userId, failure(mapped, true));
+        return statusOf(userId);
+      } finally {
+        release();
+      }
+    }
     try {
       const accounts = await api.accounts(found, row.user_key);
       const at = now();
@@ -914,6 +1754,7 @@ export function createComposio(options: ComposioOptions): Composio {
       setAccountOk(nextRow, now());
       return statusOf(userId);
     } catch (error) {
+      logApiFailure("refresh", error);
       setAccountError(userId, failure(error));
       return statusOf(userId);
     } finally {
@@ -930,6 +1771,9 @@ export function createComposio(options: ComposioOptions): Composio {
     userId: UserId,
     row: AccountRow,
   ): Promise<void> => {
+    // Consumer MCP accounts have no backend.composio.dev session or connected-account rows
+    // created by BokyBot, and their ck_ key must never be sent to backend.composio.dev.
+    if (isConsumerAccount(row)) return;
     const key = ownerKey(userId, row);
     if (typeof key !== "string") return;
     const release = logger.addSecret(key);
@@ -953,35 +1797,64 @@ export function createComposio(options: ComposioOptions): Composio {
     userId: UserId,
     apiKey: string,
   ): Promise<ComposioStatusView> => {
-    const release = logger.addSecret(apiKey);
+    const trimmed = apiKey.trim();
+    const releaseRaw = logger.addSecret(apiKey);
+    const releaseTrimmed =
+      trimmed !== apiKey ? logger.addSecret(trimmed) : () => {};
     try {
-      try {
-        await api.verify(apiKey);
-      } catch (error) {
-        throw rpc(failure(error));
+      if (trimmed.length < 8) {
+        throw rpc(
+          "Paste a Composio Consumer API key (ck_…) from dashboard.composio.dev or a Project API key (ak_…) from platform.composio.dev.",
+        );
       }
-      // The opaque id Composio knows this user by: an HMAC of the BokyBot id under a fresh
-      // Hub secret. It reveals neither the id nor a name, and it is stored once so every
-      // later call for this account sends the same value.
-      const userKey = `bb_${createHmac("sha256", randomBytes(32))
-        .update(userId)
-        .digest("base64url")
-        .slice(0, 32)}`;
-      let session: string;
-      try {
-        session = await api.createSession(apiKey, userKey);
-      } catch (error) {
-        throw rpc(failure(error));
+      const consumer = isComposioConsumerKey(trimmed);
+      let userKey: string;
+      let session: string | null = null;
+      let mcpSession: McpSession | null = null;
+      let consumerTools: z.infer<typeof StoredTool>[] | null = null;
+      if (consumer) {
+        try {
+          mcpSession = await consumerMcp.connect(
+            COMPOSIO_CONSUMER_MCP_URL,
+            trimmed,
+          );
+          consumerTools = consumerToolsToStored(mcpSession.tools);
+        } catch (error) {
+          const mapped = mapMcpError(error);
+          logApiFailure("connect.verify", mapped);
+          throw rpc(connectFailure(mapped, trimmed));
+        }
+        userKey = CONSUMER_USER_KEY;
+      } else {
+        try {
+          await api.verify(trimmed);
+        } catch (error) {
+          logApiFailure("connect.verify", error);
+          throw rpc(connectFailure(error, trimmed));
+        }
+        // The opaque id Composio knows this user by: an HMAC of the BokyBot id under a fresh
+        // Hub secret. It reveals neither the id nor a name, and it is stored once so every
+        // later call for this account sends the same value.
+        userKey = `bb_${createHmac("sha256", randomBytes(32))
+          .update(userId)
+          .digest("base64url")
+          .slice(0, 32)}`;
+        try {
+          session = await api.createSession(trimmed, userKey);
+        } catch (error) {
+          logApiFailure("connect.createSession", error);
+          throw rpc(connectFailure(error, trimmed));
+        }
       }
       const item = options.items.add(userId, {
         type: "api_key",
         fields: {
           name: "Composio",
           service: "composio",
-          hosts: [COMPOSIO_HOST],
+          hosts: [consumer ? COMPOSIO_CONSUMER_HOST : COMPOSIO_HOST],
           bots: "all",
         },
-        values: { type: "api_key", key: apiKey },
+        values: { type: "api_key", key: trimmed },
         source: "settings",
       });
       const existing = repo.account(userId);
@@ -1015,6 +1888,23 @@ export function createComposio(options: ComposioOptions): Composio {
         } else {
           repo.insertAccount(row);
         }
+        if (consumer) {
+          repo.insertLink({
+            id: newId("connector"),
+            user_id: userId,
+            toolkit_slug: COMPOSIO_CONSUMER_TOOLKIT,
+            toolkit_name: COMPOSIO_CONSUMER_NAME,
+            connected_account_id: null,
+            status: "connected",
+            tools: JSON.stringify(consumerTools ?? []),
+            last_error: null,
+            created_at: at,
+            updated_at: at,
+          });
+          if (mcpSession) {
+            await syncConsumerApps(userId, mcpSession, consumerTools ?? [], at);
+          }
+        }
       } catch (error) {
         if (error instanceof RpcError) throw error;
         options.items.removeOwned(userId, item.id);
@@ -1025,7 +1915,8 @@ export function createComposio(options: ComposioOptions): Composio {
       }
       return statusOf(userId);
     } finally {
-      release();
+      releaseTrimmed();
+      releaseRaw();
     }
   };
 
@@ -1048,6 +1939,89 @@ export function createComposio(options: ComposioOptions): Composio {
   ): Promise<ComposioToolkitView[]> => {
     const row = repo.account(userId);
     if (!row) throw rpc("connect Composio first: Settings → Connectors");
+    if (isConsumerAccount(row)) {
+      const search = query.trim().toLowerCase();
+      const merged = new Map<string, ComposioToolkitView>();
+      const addCandidate = (candidate: ComposioToolkitView) => {
+        if (candidate.slug === COMPOSIO_CONSUMER_TOOLKIT) return;
+        if (!merged.has(candidate.slug)) merged.set(candidate.slug, candidate);
+      };
+
+      for (const app of COMPOSIO_POPULAR_APPS) {
+        addCandidate({
+          slug: app.slug,
+          name: app.name,
+          description: app.description,
+        });
+      }
+      for (const linkRow of repo.links(userId)) {
+        if (linkRow.toolkit_slug === COMPOSIO_CONSUMER_TOOLKIT) continue;
+        addCandidate({
+          slug: linkRow.toolkit_slug,
+          name: cleanText(linkRow.toolkit_name, 120) || linkRow.toolkit_slug,
+        });
+      }
+
+      const out = new Map<string, ComposioToolkitView>();
+      for (const item of merged.values()) {
+        if (
+          search === "" ||
+          item.slug.includes(search) ||
+          item.name.toLowerCase().includes(search) ||
+          (item.description ?? "").toLowerCase().includes(search)
+        ) {
+          out.set(item.slug, item);
+        }
+      }
+
+      if (search !== "") {
+        const storedToolsForRow = storedTools(
+          repo.link(userId, COMPOSIO_CONSUMER_TOOLKIT)?.tools ?? "[]",
+        );
+        const hasSearchTool = storedToolsForRow.some(
+          (t) =>
+            t.slug === "COMPOSIO_SEARCH_TOOLS" ||
+            t.mcpName === "COMPOSIO_SEARCH_TOOLS",
+        );
+        if (hasSearchTool || storedToolsForRow.length === 0) {
+          try {
+            const found = await withKey(userId, row, (key) =>
+              consumerMcp.callTool(
+                COMPOSIO_CONSUMER_MCP_URL,
+                key,
+                "COMPOSIO_SEARCH_TOOLS",
+                {
+                  queries: [{ use_case: `use ${query.trim()}` }],
+                  session: { generate_id: true },
+                },
+              ),
+            );
+            if (!found.isError) {
+              for (const discovered of extractSearchToolkits(found.text)) {
+                if (!out.has(discovered.slug)) {
+                  out.set(discovered.slug, discovered);
+                }
+              }
+            }
+          } catch {
+            // Keep curated + direct-slug candidates if live search is unavailable.
+          }
+        }
+        if (
+          TOOLKIT_SLUG_RE.test(search) &&
+          search !== COMPOSIO_CONSUMER_TOOLKIT &&
+          !out.has(search)
+        ) {
+          out.set(search, {
+            slug: search,
+            name: toolkitName(search),
+            description: "Connect this app through Composio.",
+          });
+        }
+      }
+
+      return [...out.values()].slice(0, 100);
+    }
     try {
       const found = await withKey(userId, row, (key) =>
         api.toolkits(key, query),
@@ -1061,6 +2035,8 @@ export function createComposio(options: ComposioOptions): Composio {
           : {}),
       }));
     } catch (error) {
+      if (error instanceof RpcError) throw error;
+      logApiFailure("toolkits", error);
       throw rpc(failure(error));
     }
   };
@@ -1080,32 +2056,127 @@ export function createComposio(options: ComposioOptions): Composio {
     return false;
   };
 
+  const trustLinkUrl = (url: string, key: string): boolean => {
+    try {
+      const target = new URL(url);
+      return (
+        target.protocol === "https:" &&
+        LINK_HOSTS.has(target.hostname) &&
+        target.username === "" &&
+        target.password === "" &&
+        // Sol's review of #500: the link goes to the browser. If the key is anywhere in
+        // it (path, query or fragment, raw or encoded), it would leave the Hub, so the
+        // link is refused like any other untrusted one.
+        !carriesKey(url, key)
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const link = async (
     userId: UserId,
     toolkit: string,
   ): Promise<{ url: string; link: ComposioLinkView }> => {
     const row = repo.account(userId);
     if (!row) throw rpc("connect Composio first: Settings → Connectors");
+    if (toolkit === COMPOSIO_CONSUMER_TOOLKIT) {
+      throw rpc(
+        "Composio Connect is the main connection, not an individual app.",
+      );
+    }
+    if (isConsumerAccount(row)) {
+      try {
+        const result = await withKey(userId, row, async (key) => {
+          const called = await consumerMcp.callTool(
+            COMPOSIO_CONSUMER_MCP_URL,
+            key,
+            "COMPOSIO_MANAGE_CONNECTIONS",
+            { toolkits: [{ name: toolkit, action: "add" }] },
+          );
+          if (called.isError) {
+            throw rpc("that app's sign-in couldn't be started; try again");
+          }
+          const parsed = parseManageConnectionsForToolkit(called.text, toolkit);
+          if (!parsed) {
+            throw rpc(
+              "Composio didn't return a sign-in link for that app; try again.",
+            );
+          }
+          if (parsed.status === "connected" && !parsed.redirectUrl) {
+            return {
+              url: "",
+              status: "connected" as const,
+              accountId: parsed.accountId ?? null,
+            };
+          }
+          if (!parsed.redirectUrl) {
+            throw rpc(
+              "Composio didn't return a sign-in link for that app; try again.",
+            );
+          }
+          if (!trustLinkUrl(parsed.redirectUrl, key)) {
+            if (parsed.accountId) {
+              await consumerMcp
+                .callTool(
+                  COMPOSIO_CONSUMER_MCP_URL,
+                  key,
+                  "COMPOSIO_MANAGE_CONNECTIONS",
+                  {
+                    toolkits: [
+                      {
+                        name: toolkit,
+                        action: "remove",
+                        account_id: parsed.accountId,
+                      },
+                    ],
+                  },
+                )
+                .catch(() => {});
+            }
+            throw rpc(
+              "Composio returned a sign-in link the Hub doesn't trust; try again",
+            );
+          }
+          return {
+            url: parsed.redirectUrl,
+            status: "pending" as const,
+            accountId: parsed.accountId ?? null,
+          };
+        });
+        const existing = repo.link(userId, toolkit);
+        const at = now();
+        const next: LinkRow = {
+          id: existing?.id ?? newId("connector"),
+          user_id: userId,
+          toolkit_slug: toolkit,
+          toolkit_name: existing?.toolkit_name ?? toolkitName(toolkit),
+          connected_account_id:
+            result.accountId ?? existing?.connected_account_id ?? null,
+          status: result.status,
+          tools: "[]",
+          last_error: null,
+          created_at: existing?.created_at ?? at,
+          updated_at: at,
+        };
+        if (existing) repo.updateLink(next);
+        else repo.insertLink(next);
+        return {
+          url: result.url,
+          link: viewOfLink(next, repo.risks(userId)),
+        };
+      } catch (error) {
+        if (error instanceof RpcError) throw error;
+        const mapped = mapMcpError(error);
+        logApiFailure("link", mapped);
+        throw rpc(failure(mapped, true));
+      }
+    }
     try {
       const result = await withKey(userId, row, async (key) => {
         const session = await ensureSession(userId, row, key);
         const created = await api.link(key, session, toolkit);
-        let trusted = false;
-        try {
-          const target = new URL(created.url);
-          trusted =
-            target.protocol === "https:" &&
-            LINK_HOSTS.has(target.hostname) &&
-            target.username === "" &&
-            target.password === "" &&
-            // Sol's review of #500: the link goes to the browser. If the key is anywhere in
-            // it (path, query or fragment, raw or encoded), it would leave the Hub, so the
-            // link is refused like any other untrusted one.
-            !carriesKey(created.url, key);
-        } catch {
-          trusted = false;
-        }
-        if (!trusted) {
+        if (!trustLinkUrl(created.url, key)) {
           // Refuse to show a link anywhere else, and don't leave the account it made behind.
           await api
             .deleteAccount(key, created.connectedAccountId)
@@ -1138,14 +2209,57 @@ export function createComposio(options: ComposioOptions): Composio {
       };
     } catch (error) {
       if (error instanceof RpcError) throw error;
+      logApiFailure("link", error);
       throw rpc(failure(error));
     }
   };
 
   const unlink = async (userId: UserId, toolkit: string): Promise<boolean> => {
+    if (toolkit === COMPOSIO_CONSUMER_TOOLKIT) return false;
     const row = repo.link(userId, toolkit);
     if (!row) return false;
     const account = repo.account(userId);
+    if (account && isConsumerAccount(account)) {
+      const key = ownerKey(userId, account);
+      if (typeof key === "string") {
+        const release = logger.addSecret(key);
+        try {
+          let accountId = row.connected_account_id;
+          if (!accountId) {
+            const listed = await consumerMcp
+              .callTool(
+                COMPOSIO_CONSUMER_MCP_URL,
+                key,
+                "COMPOSIO_MANAGE_CONNECTIONS",
+                { toolkits: [{ name: toolkit, action: "list" }] },
+              )
+              .catch(() => null);
+            if (listed && !listed.isError) {
+              accountId =
+                parseManageConnectionsForToolkit(listed.text, toolkit)
+                  ?.accountId ?? null;
+            }
+          }
+          if (accountId) {
+            await consumerMcp
+              .callTool(
+                COMPOSIO_CONSUMER_MCP_URL,
+                key,
+                "COMPOSIO_MANAGE_CONNECTIONS",
+                {
+                  toolkits: [
+                    { name: toolkit, action: "remove", account_id: accountId },
+                  ],
+                },
+              )
+              .catch(() => {});
+          }
+        } finally {
+          release();
+        }
+      }
+      return repo.removeLink(userId, toolkit);
+    }
     if (account) {
       const key = ownerKey(userId, account);
       if (typeof key === "string") {
@@ -1182,6 +2296,14 @@ export function createComposio(options: ComposioOptions): Composio {
     tool: string,
     risk: "read" | "write",
   ): Promise<ComposioToolView> => {
+    if (tool === PRESET_ASK_ALL_KEY) {
+      throw rpc("no linked tool by that name");
+    }
+    if (LOCKED_META_SLUGS.has(tool) && risk === "read") {
+      throw rpc(
+        "that Composio tool checks each action individually and can't be marked read globally",
+      );
+    }
     const override = repo.risks(userId);
     for (const link of repo.links(userId)) {
       const found = storedTools(link.tools).find((t) => t.slug === tool);
@@ -1193,6 +2315,21 @@ export function createComposio(options: ComposioOptions): Composio {
       }
     }
     throw rpc("no linked tool by that name");
+  };
+
+  const setPreset = async (
+    userId: UserId,
+    preset: ComposioApprovalPreset,
+  ): Promise<ComposioStatusView> => {
+    const account = repo.account(userId);
+    if (!account) throw rpc("connect Composio first: Settings → Connectors");
+    repo.setRisk(
+      userId,
+      PRESET_ASK_ALL_KEY,
+      preset === "ask_all" ? "write" : "read",
+      now(),
+    );
+    return statusOf(userId);
   };
 
   const has = (userId: UserId): boolean => repo.account(userId) !== null;
@@ -1270,8 +2407,10 @@ export function createComposio(options: ComposioOptions): Composio {
       if (name === null || seen.has(name)) continue;
       if (bot && !bot.tools.includes(name)) continue;
       const risk = riskOf(entry.tool.slug, override);
-      // A shared bot never gets a write; the owner ticking a read tool is the explicit opt-in.
-      if (shared && risk === "write") continue;
+      const lockedMeta = LOCKED_META_SLUGS.has(entry.tool.slug);
+      // A shared bot never gets a write or a locked meta execution tool; the owner ticking
+      // a read tool is the explicit opt-in.
+      if (shared && (risk === "write" || lockedMeta)) continue;
       const schema = toolSchema(entry.tool.input);
       if (schema === null) continue;
       const def = defineTool({
@@ -1309,13 +2448,28 @@ export function createComposio(options: ComposioOptions): Composio {
           if (runUserId !== userId) return false;
           if (!repo.account(runUserId)) return false;
           if (runBot && runBot.userId !== runUserId) return false;
-          if (runBot?.visibility === "shared" && risk === "write") return false;
+          if (
+            runBot?.visibility === "shared" &&
+            (risk === "write" || lockedMeta)
+          ) {
+            return false;
+          }
           return true;
         },
-        summarize: () =>
-          `Use ${cleanText(entry.name, 60) || entry.toolkit}'s ${
-            cleanText(entry.tool.name, 80) || entry.tool.slug
-          } through Composio`,
+        riskFor:
+          entry.tool.slug === "COMPOSIO_MULTI_EXECUTE_TOOL"
+            ? (args, ctx) => multiExecuteRisk(args, repo.risks(ctx.userId))
+            : entry.tool.slug === "COMPOSIO_MANAGE_CONNECTIONS"
+              ? (args, ctx) =>
+                  manageConnectionsRisk(args, repo.risks(ctx.userId))
+              : (_args, ctx) => riskOf(entry.tool.slug, repo.risks(ctx.userId)),
+        summarize:
+          entry.tool.slug === "COMPOSIO_MULTI_EXECUTE_TOOL"
+            ? (args) => summarizeMultiExecute(args)
+            : () =>
+                `Use ${cleanText(entry.name, 60) || entry.toolkit}'s ${
+                  cleanText(entry.tool.name, 80) || entry.tool.slug
+                } through Composio`,
         async run(args, ctx): Promise<HubToolResult> {
           const current = repo.account(ctx.userId);
           if (!current) {
@@ -1342,6 +2496,55 @@ export function createComposio(options: ComposioOptions): Composio {
           );
           if (typeof found !== "string") {
             return toolError("no_connector", `Composio: ${found.error}`);
+          }
+          if (isConsumerAccount(current)) {
+            const release = logger.addSecret(found);
+            try {
+              const result = await consumerMcp.callTool(
+                COMPOSIO_CONSUMER_MCP_URL,
+                found,
+                entry.tool.mcpName ?? entry.tool.slug,
+                args,
+              );
+              if (result.isError) {
+                const detail = cleanBlock(result.text, 2_000);
+                return scrubbed(
+                  logger,
+                  toolError(
+                    "composio_failed",
+                    `Composio: ${detail || "the app call failed inside Composio; check that the app is connected at dashboard.composio.dev."}`,
+                  ),
+                  found,
+                );
+              }
+              repo.touchAccount(ctx.userId, now());
+              const text = cleanBlock(result.text, MAX_RESULT);
+              return scrubbed(
+                logger,
+                {
+                  status: "ok",
+                  ...clipOutput(text, Math.min(MAX_RESULT, LIMITS.toolOutput)),
+                },
+                found,
+              );
+            } catch (error) {
+              const mapped = mapMcpError(error);
+              logApiFailure("execute", mapped);
+              if (mapped.kind === "auth" || mapped.kind === "forbidden") {
+                setAccountError(ctx.userId, failure(mapped, true));
+              }
+              const code =
+                mapped.kind === "auth" || mapped.kind === "forbidden"
+                  ? "auth_failed"
+                  : "unreachable";
+              return scrubbed(
+                logger,
+                toolError(code, `Composio: ${failure(mapped, true)}`),
+                found,
+              );
+            } finally {
+              release();
+            }
           }
           if (current.router_session === null) {
             return toolError(
@@ -1384,11 +2587,16 @@ export function createComposio(options: ComposioOptions): Composio {
               found,
             );
           } catch (error) {
-            if (error instanceof ComposioApiError && error.kind === "auth") {
+            logApiFailure("execute", error);
+            if (
+              error instanceof ComposioApiError &&
+              (error.kind === "auth" || error.kind === "forbidden")
+            ) {
               setAccountError(ctx.userId, failure(error));
             }
             const code =
-              error instanceof ComposioApiError && error.kind === "auth"
+              error instanceof ComposioApiError &&
+              (error.kind === "auth" || error.kind === "forbidden")
                 ? "auth_failed"
                 : "unreachable";
             return scrubbed(
@@ -1441,6 +2649,11 @@ export function createComposio(options: ComposioOptions): Composio {
       options.onChange?.();
       return { tool };
     },
+    "composio.preset": async (conn, p) => {
+      const status = await setPreset(conn.identity.userId, p.preset);
+      options.onChange?.();
+      return { status };
+    },
   };
 
   return {
@@ -1452,6 +2665,7 @@ export function createComposio(options: ComposioOptions): Composio {
     link,
     unlink,
     setRisk,
+    setPreset,
     has,
     toolNames,
     toolCatalog,
