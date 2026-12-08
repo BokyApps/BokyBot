@@ -154,24 +154,36 @@ function RevealedField({
   label,
   value,
   onCopy,
+  multiline = false,
 }: {
   label: string;
   value: string;
   onCopy: (value: string) => void;
+  multiline?: boolean;
 }) {
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      <dt className="w-28 shrink-0 text-xs text-muted">{label}</dt>
-      <dd className="min-w-0 flex-1 break-all font-mono text-sm text-fg">
-        {value}
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <dt className="text-xs font-medium text-muted">{label}</dt>
+        <button
+          type="button"
+          onClick={() => onCopy(value)}
+          className="min-h-10 shrink-0 rounded-card border border-border px-3 text-xs font-medium text-fg"
+        >
+          Copy {label.toLowerCase()}
+        </button>
+      </div>
+      <dd className="w-full min-w-0">
+        {multiline ? (
+          <pre className="max-h-48 w-full min-w-0 overflow-x-auto overflow-y-auto whitespace-pre-wrap break-all rounded-card border border-border bg-surface p-2 font-mono text-xs text-fg">
+            {value}
+          </pre>
+        ) : (
+          <span className="block w-full min-w-0 overflow-x-auto break-all rounded-card border border-border bg-surface px-2.5 py-2 font-mono text-sm text-fg">
+            {value}
+          </span>
+        )}
       </dd>
-      <button
-        type="button"
-        onClick={() => onCopy(value)}
-        className="min-h-9 shrink-0 rounded-card border border-border px-2 text-xs text-fg"
-      >
-        Copy {label.toLowerCase()}
-      </button>
     </div>
   );
 }
@@ -193,7 +205,7 @@ function RevealedValues({
   return (
     <dl
       aria-label="Revealed values"
-      className="mt-2 flex min-w-0 flex-col gap-1 rounded-card border border-border bg-bg p-3"
+      className="mt-2 flex min-w-0 flex-col gap-3 rounded-card border border-border bg-bg p-3"
     >
       {values.type === "api_key" ? (
         <RevealedField label="Key" value={values.key} onCopy={onCopy} />
@@ -216,33 +228,41 @@ function RevealedValues({
           ) : null}
           {totp !== undefined ? (
             totp.validUntil <= now ? (
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <dt className="w-28 shrink-0 text-xs text-muted">Code</dt>
-                <dd className="text-sm text-muted">This code has expired.</dd>
-                <button
-                  type="button"
-                  onClick={onRenew}
-                  className="min-h-9 shrink-0 rounded-card border border-border px-2 text-xs text-fg"
-                >
-                  Show again for a new code
-                </button>
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <dt className="text-xs font-medium text-muted">Code</dt>
+                  <button
+                    type="button"
+                    onClick={onRenew}
+                    className="min-h-10 shrink-0 rounded-card border border-border px-3 text-xs font-medium text-fg"
+                  >
+                    Show again for a new code
+                  </button>
+                </div>
+                <dd className="w-full min-w-0 text-sm text-muted">
+                  This code has expired.
+                </dd>
               </div>
             ) : (
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <dt className="w-28 shrink-0 text-xs text-muted">Code</dt>
-                <dd className="font-mono text-base font-semibold tracking-widest text-fg">
-                  {totp.code}
-                </dd>
-                <span className="text-xs text-muted">
-                  valid for {totpSecondsLeft(totp.validUntil, now)} s
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onCopy(totp.code)}
-                  className="min-h-9 shrink-0 rounded-card border border-border px-2 text-xs text-fg"
-                >
-                  Copy code
-                </button>
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <dt className="text-xs font-medium text-muted">Code</dt>
+                  <button
+                    type="button"
+                    onClick={() => onCopy(totp.code)}
+                    className="min-h-10 shrink-0 rounded-card border border-border px-3 text-xs font-medium text-fg"
+                  >
+                    Copy code
+                  </button>
+                </div>
+                <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+                  <dd className="font-mono text-base font-semibold tracking-widest text-fg">
+                    {totp.code}
+                  </dd>
+                  <span className="text-xs text-muted">
+                    valid for {totpSecondsLeft(totp.validUntil, now)} s
+                  </span>
+                </div>
               </div>
             )
           ) : null}
@@ -264,23 +284,12 @@ function RevealedValues({
               onCopy={onCopy}
             />
           ) : null}
-          <div className="flex min-w-0 flex-wrap items-start gap-2">
-            <dt className="w-28 shrink-0 pt-1 text-xs text-muted">
-              Private key
-            </dt>
-            <dd className="min-w-0 flex-1">
-              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-fg">
-                {values.privateKey}
-              </pre>
-            </dd>
-            <button
-              type="button"
-              onClick={() => onCopy(values.privateKey)}
-              className="min-h-9 shrink-0 rounded-card border border-border px-2 text-xs text-fg"
-            >
-              Copy private key
-            </button>
-          </div>
+          <RevealedField
+            label="Private key"
+            value={values.privateKey}
+            onCopy={onCopy}
+            multiline
+          />
           {values.passphrase !== undefined ? (
             <RevealedField
               label="Passphrase"
@@ -748,51 +757,53 @@ export function VaultPanel({
       ) : null}
 
       <div className="flex min-w-0 flex-col gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
           <input
             type="search"
             aria-label="Search vault"
             placeholder="Search name, service or site"
             value={search}
             onChange={(e) => setSearch(e.currentTarget.value)}
-            className="min-h-11 min-w-0 flex-1 rounded-card border border-border bg-bg px-2 text-base text-fg"
+            className="min-h-11 w-full min-w-0 rounded-card border border-border bg-bg px-3 text-base text-fg sm:flex-1"
           />
-          <button
-            type="button"
-            onClick={() => setSelectMode((on) => !on)}
-            aria-pressed={selectMode}
-            className="min-h-11 shrink-0 rounded-card border border-border px-3 text-sm text-fg"
-          >
-            Select
-          </button>
-          <div className="relative shrink-0">
+          <div className="flex shrink-0 items-center justify-end gap-2">
             <button
               type="button"
-              aria-label="Add"
-              aria-expanded={addMenu}
-              onClick={() => setAddMenu((open) => !open)}
-              className="min-h-11 rounded-card bg-accent px-4 text-sm font-semibold text-accent-fg"
+              onClick={() => setSelectMode((on) => !on)}
+              aria-pressed={selectMode}
+              className="min-h-11 shrink-0 rounded-card border border-border px-3 text-sm text-fg"
             >
-              Add
+              Select
             </button>
-            {addMenu ? (
-              <div className="absolute right-0 z-20 mt-1 flex w-44 flex-col rounded-card border border-border bg-surface p-1 shadow-lg">
-                {ADD_TYPES.map((entry) => (
-                  <button
-                    key={entry.type}
-                    type="button"
-                    onClick={() => {
-                      setAddType(entry.type);
-                      setAddMenu(false);
-                      setEdit(undefined);
-                    }}
-                    className="min-h-11 rounded-card px-3 text-left text-sm text-fg hover:bg-surface-2"
-                  >
-                    {entry.label}
-                  </button>
-                ))}
-              </div>
-            ) : null}
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                aria-label="Add"
+                aria-expanded={addMenu}
+                onClick={() => setAddMenu((open) => !open)}
+                className="min-h-11 rounded-card bg-accent px-4 text-sm font-semibold text-accent-fg"
+              >
+                Add
+              </button>
+              {addMenu ? (
+                <div className="absolute right-0 z-20 mt-1 flex w-44 max-w-[calc(100vw-3rem)] flex-col rounded-card border border-border bg-surface p-1 shadow-lg">
+                  {ADD_TYPES.map((entry) => (
+                    <button
+                      key={entry.type}
+                      type="button"
+                      onClick={() => {
+                        setAddType(entry.type);
+                        setAddMenu(false);
+                        setEdit(undefined);
+                      }}
+                      className="min-h-11 rounded-card px-3 text-left text-sm text-fg hover:bg-surface-2"
+                    >
+                      {entry.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
           </div>
         </div>
 
@@ -803,7 +814,7 @@ export function VaultPanel({
               type="button"
               aria-pressed={type === chip.id}
               onClick={() => setType(chip.id)}
-              className={`min-h-9 rounded-card border px-3 text-sm ${type === chip.id ? "border-accent bg-accent text-accent-fg" : "border-border text-fg"}`}
+              className={`min-h-10 rounded-card border px-3 text-sm ${type === chip.id ? "border-accent bg-accent text-accent-fg" : "border-border text-fg"}`}
             >
               {chip.label}
             </button>
@@ -817,7 +828,7 @@ export function VaultPanel({
             onChange={(e) =>
               setStatus(e.currentTarget.value as VaultStatusFilter)
             }
-            className="min-h-11 min-w-0 rounded-card border border-border bg-bg px-2 text-sm text-fg"
+            className="min-h-11 min-w-0 max-w-full flex-1 rounded-card border border-border bg-bg px-2 text-sm text-fg sm:flex-none"
           >
             {STATUS_OPTIONS.map((option) => (
               <option key={option.id} value={option.id}>
@@ -831,7 +842,7 @@ export function VaultPanel({
             onChange={(e) =>
               setBotFilter(e.currentTarget.value as BotId | "all")
             }
-            className="min-h-11 min-w-0 rounded-card border border-border bg-bg px-2 text-sm text-fg"
+            className="min-h-11 min-w-0 max-w-full flex-1 rounded-card border border-border bg-bg px-2 text-sm text-fg sm:flex-none"
           >
             <option value="all">All bots</option>
             {bots.map((bot) => (
@@ -992,40 +1003,42 @@ export function VaultPanel({
                 key={item.id}
                 className="min-w-0 rounded-card border border-border bg-surface p-3"
               >
-                <div className="flex min-w-0 flex-wrap items-start gap-2">
-                  {selectMode ? (
-                    <input
-                      type="checkbox"
-                      aria-label={`Select ${item.name}`}
-                      checked={selected.has(item.id)}
-                      onChange={(e) =>
-                        toggleSelected(item.id, e.currentTarget.checked)
-                      }
-                      className="mt-1 shrink-0"
-                    />
-                  ) : null}
-                  <TypeIcon type={item.type} />
-                  <div className="min-w-0 flex-1">
-                    <p className="flex min-w-0 flex-wrap items-center gap-2">
-                      <span className="break-words font-medium text-fg">
-                        {visible(item.name)}
-                      </span>
-                      {item.status === "revoked" ? (
-                        <span className="rounded-card border border-border px-2 py-0.5 text-xs text-muted">
-                          Revoked
+                <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    {selectMode ? (
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${item.name}`}
+                        checked={selected.has(item.id)}
+                        onChange={(e) =>
+                          toggleSelected(item.id, e.currentTarget.checked)
+                        }
+                        className="mt-1 size-5 shrink-0"
+                      />
+                    ) : null}
+                    <TypeIcon type={item.type} />
+                    <div className="min-w-0 flex-1">
+                      <p className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="break-words [overflow-wrap:anywhere] font-medium text-fg">
+                          {visible(item.name)}
                         </span>
-                      ) : null}
-                    </p>
-                    <p className="break-words text-sm text-muted">
-                      {visible(vaultSubtitle(item, devices))}
-                    </p>
-                    <p className="break-words text-xs text-muted">
-                      {vaultBotsText(item, bots)}
-                      {expiry !== undefined ? ` · ${expiry}` : ""}
-                    </p>
-                    <p className="font-mono text-sm text-muted">••••••••</p>
+                        {item.status === "revoked" ? (
+                          <span className="rounded-card border border-border px-2 py-0.5 text-xs text-muted">
+                            Revoked
+                          </span>
+                        ) : null}
+                      </p>
+                      <p className="break-words [overflow-wrap:anywhere] text-sm text-muted">
+                        {visible(vaultSubtitle(item, devices))}
+                      </p>
+                      <p className="break-words [overflow-wrap:anywhere] text-xs text-muted">
+                        {vaultBotsText(item, bots)}
+                        {expiry !== undefined ? ` · ${expiry}` : ""}
+                      </p>
+                      <p className="font-mono text-sm text-muted">••••••••</p>
+                    </div>
                   </div>
-                  <div className="flex shrink-0 flex-wrap gap-1">
+                  <div className="flex w-full min-w-0 flex-wrap gap-2 sm:w-auto sm:justify-end">
                     {item.type === "ssh_key" && item.publicKey ? (
                       <button
                         type="button"
@@ -1035,7 +1048,7 @@ export function VaultPanel({
                             void copyPublicKey(item.publicKey);
                           }
                         }}
-                        className="min-h-9 rounded-card border border-border px-2 text-xs text-fg disabled:opacity-50"
+                        className="min-h-10 rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50"
                       >
                         Copy public key
                       </button>
@@ -1048,7 +1061,7 @@ export function VaultPanel({
                           ? setRevealed(undefined)
                           : void revealFor(item, "reveal")
                       }
-                      className="min-h-9 rounded-card border border-border px-2 text-xs text-fg disabled:opacity-50"
+                      className="min-h-10 rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50"
                     >
                       {isRevealed ? "Hide" : "Show"}
                     </button>
@@ -1057,7 +1070,7 @@ export function VaultPanel({
                         type="button"
                         disabled={busy}
                         onClick={() => void revealFor(item, "edit")}
-                        className="min-h-9 rounded-card border border-border px-2 text-xs text-fg disabled:opacity-50"
+                        className="min-h-10 rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50"
                       >
                         Edit
                       </button>
@@ -1068,7 +1081,7 @@ export function VaultPanel({
                       onClick={() =>
                         setConfirm({ kind: "delete", ids: [item.id] })
                       }
-                      className="min-h-9 rounded-card border border-danger px-2 text-xs text-danger disabled:opacity-50"
+                      className="min-h-10 rounded-card border border-danger px-3 py-1.5 text-xs font-medium text-danger disabled:opacity-50"
                     >
                       Delete
                     </button>

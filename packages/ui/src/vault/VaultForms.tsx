@@ -48,7 +48,7 @@ export type VaultFormClient = Pick<HubClient, "vaultAdd" | "vaultUpdate"> &
 
 const inputClass =
   "min-h-11 w-full min-w-0 rounded-card border border-border bg-bg px-2 text-base text-fg";
-const labelClass = "flex flex-col gap-1 text-sm text-fg";
+const labelClass = "flex min-w-0 flex-col gap-1 text-sm text-fg";
 
 function Field({ label, children }: { label: string; children: ReactElement }) {
   return (
@@ -80,11 +80,11 @@ export function SecretInput({
   const generated = useId();
   const fieldId = id ?? generated;
   return (
-    <div className="flex flex-col gap-1 text-sm text-fg">
+    <div className="flex min-w-0 flex-col gap-1 text-sm text-fg">
       <label htmlFor={fieldId} className="text-xs text-muted">
         {label}
       </label>
-      <div className="flex gap-2">
+      <div className="flex min-w-0 gap-2">
         <input
           id={fieldId}
           type={shown ? "text" : "password"}
@@ -336,9 +336,9 @@ function SiteListEditor({
           // shifts the values down with them.
           // biome-ignore lint/suspicious/noArrayIndexKey: rows are positional and edited in place
           key={index}
-          className="flex min-w-0 flex-wrap items-end gap-2"
+          className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end"
         >
-          <label className="flex min-w-0 flex-1 flex-col gap-1 text-sm text-fg">
+          <label className="flex w-full min-w-0 flex-col gap-1 text-sm text-fg sm:w-auto sm:flex-1">
             <span className="text-xs text-muted">Site {index + 1}</span>
             <input
               aria-label={`Site ${index + 1} host`}
@@ -350,7 +350,7 @@ function SiteListEditor({
               className={inputClass}
             />
           </label>
-          <label className="flex flex-col gap-1 text-sm text-fg">
+          <label className="flex w-full min-w-0 flex-col gap-1 text-sm text-fg sm:w-auto">
             <span className="text-xs text-muted">Match</span>
             <select
               aria-label={`Site ${index + 1} match`}
@@ -371,7 +371,7 @@ function SiteListEditor({
             type="button"
             disabled={disabled || sites.length === 1}
             onClick={() => onChange(sites.filter((_, i) => i !== index))}
-            className="min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
+            className="min-h-11 self-start rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50 sm:self-auto"
           >
             Remove
           </button>
@@ -514,7 +514,7 @@ function CardFields({
         onChange={(number) => set({ number })}
       />
       <div className="grid grid-cols-2 gap-3">
-        <div className="flex flex-col gap-1 text-sm text-fg">
+        <div className="flex min-w-0 flex-col gap-1 text-sm text-fg">
           <label htmlFor={monthId} className="text-xs text-muted">
             Expiry month
           </label>
@@ -669,26 +669,32 @@ function SshKeyFields({
         </p>
       ) : (
         <>
-          <div className="flex flex-col gap-1 text-sm text-fg">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-col gap-1.5 text-sm text-fg">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <label htmlFor={keyId} className="text-xs text-muted">
                 Private key
               </label>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <label
                   htmlFor={fileId}
-                  className="cursor-pointer rounded-card border border-border px-2 py-1 text-xs text-fg"
+                  className={`inline-flex min-h-10 items-center justify-center rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg ${
+                    disabled
+                      ? "pointer-events-none opacity-50"
+                      : "cursor-pointer"
+                  }`}
                 >
                   Load from file
                   <input
                     id={fileId}
                     type="file"
                     disabled={disabled}
+                    onClick={(e) => {
+                      e.currentTarget.value = "";
+                    }}
                     onChange={(e) => {
                       const file = e.currentTarget.files?.[0];
                       if (!file) return;
                       void file.text().then((text) => onPrivateKey(text));
-                      e.currentTarget.value = "";
                     }}
                     className="sr-only"
                   />
@@ -697,7 +703,7 @@ function SshKeyFields({
                   type="button"
                   disabled={disabled}
                   onClick={() => setShown((s) => !s)}
-                  className="rounded-card border border-border px-2 py-1 text-xs text-fg disabled:opacity-50"
+                  className="min-h-10 rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50"
                 >
                   {shown ? "Hide" : "Show"}
                 </button>
@@ -722,7 +728,7 @@ function SshKeyFields({
                   : ({ WebkitTextSecurity: "disc" } as CSSProperties)
               }
               onChange={(e) => onPrivateKey(e.currentTarget.value)}
-              className="w-full min-w-0 rounded-card border border-border bg-bg p-2 font-mono text-xs text-fg"
+              className="w-full min-w-0 rounded-card border border-border bg-bg p-2 font-mono text-base text-fg sm:text-xs"
             />
           </div>
           <SecretInput
@@ -957,7 +963,10 @@ export function VaultAddForm({
                 : "a card"}
       </h3>
       {type === "ssh_key" && canGenerateSsh ? (
-        <fieldset className="flex flex-wrap gap-2" aria-label="SSH key source">
+        <fieldset
+          className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2"
+          aria-label="SSH key source"
+        >
           <button
             type="button"
             disabled={busy}
@@ -966,9 +975,9 @@ export function VaultAddForm({
               setSshMode("import");
               setFieldError(undefined);
             }}
-            className={`min-h-10 rounded-card border px-3 text-xs ${
+            className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
               effectiveSshMode === "import"
-                ? "border-accent font-semibold text-fg"
+                ? "border-accent bg-accent/10 font-semibold text-fg"
                 : "border-border text-muted"
             }`}
           >
@@ -982,9 +991,9 @@ export function VaultAddForm({
               setSshMode("generate");
               setFieldError(undefined);
             }}
-            className={`min-h-10 rounded-card border px-3 text-xs ${
+            className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
               effectiveSshMode === "generate"
-                ? "border-accent font-semibold text-fg"
+                ? "border-accent bg-accent/10 font-semibold text-fg"
                 : "border-border text-muted"
             }`}
           >
@@ -1160,19 +1169,21 @@ export function VaultPasskeyImport({
     <section className="flex min-w-0 flex-col gap-3">
       <h3 className="text-sm font-semibold">Import passkeys</h3>
       <p className="text-sm text-muted">{VAULT_PASSKEY_HELP}</p>
-      <label htmlFor={id} className="flex flex-col gap-1 text-sm">
+      <label htmlFor={id} className="flex min-w-0 flex-col gap-1 text-sm">
         <span className="text-xs text-muted">Bitwarden JSON export</span>
         <input
           id={id}
           type="file"
           accept="application/json,.json"
           disabled={busy}
+          onClick={(e) => {
+            e.currentTarget.value = "";
+          }}
           onChange={(e) => {
             const file = e.currentTarget.files?.[0];
             if (file) void read(file);
-            e.currentTarget.value = "";
           }}
-          className="min-h-11 text-sm text-fg"
+          className="min-h-11 w-full min-w-0 text-sm text-fg"
         />
       </label>
       {message ? (
@@ -1376,7 +1387,7 @@ export function VaultEditForm({
   };
   return (
     <form onSubmit={submit} className="flex min-w-0 flex-col gap-3">
-      <h3 className="text-sm font-semibold">Edit {item.name}</h3>
+      <h3 className="break-words text-sm font-semibold">Edit {item.name}</h3>
       <Field label="Name">
         <input
           value={name}

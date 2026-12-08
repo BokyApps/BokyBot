@@ -152,3 +152,19 @@ test("SV-03: Safety is gone from the sections and the Vault is there in its plac
     icon: "🔐",
   });
 });
+
+test("SettingsPage outer container does not clip dropdown menus with overflow-hidden", () => {
+  const view = rtl.render(
+    <SettingsPage
+      sections={{
+        vault: <p>short vault</p>,
+      }}
+      replaceUrl={() => {}}
+    />,
+  );
+  const q = rtl.within(view.container);
+  const nav = q.getByRole("navigation", { name: "Settings sections" });
+  const outer = nav.parentElement as HTMLElement;
+  expect(outer.className).not.toContain("overflow-hidden");
+  expect(nav.className).toContain("rounded-t-card");
+});

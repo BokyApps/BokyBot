@@ -359,6 +359,7 @@ describe("SV-03: showing and editing need a step-up", () => {
       sites: [{ host: "b.example.com", match: "domain" }],
     };
     const s = await open({
+      revealMs: 5_000,
       entries: [
         {
           item: a,
@@ -1006,5 +1007,132 @@ describe("SSH keys in Vault panel", () => {
         VAULT_SSH_PASSPHRASE_REQUIRED_ERROR,
       "Hub passphrase-required alert",
     );
+  });
+
+  test("mobile layout renders responsive SSH rows, full-width revealed keys, and touch-friendly SSH forms", async () => {
+    const sshItem: VaultItem = {
+      ...f.vaultSshKey,
+      name: "VeryLongProductionBastionKeyNameForMobileWrappingCheck",
+      sshUsername: "very_long_deploy_username",
+      hosts: ["bastion-01.production.internal.example.com:2222", "10.20.30.40"],
+      fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+      hasPassphrase: true,
+    };
+    const s = await open({
+      revealMs: 5_000,
+      entries: [
+        {
+          item: sshItem,
+          values: {
+            type: "ssh_key",
+            privateKey:
+              "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----\n",
+            publicKey: sshItem.publicKey,
+            passphrase: "super-secret-passphrase",
+          },
+        },
+      ],
+    });
+    await until(() => s.hasRow(sshItem.name), "the SSH row");
+
+    const rowScope = s.row(sshItem.name);
+    const li = rowScope.getByRole("button", { name: "Show" }).closest("li");
+    expect(li).toBeTruthy();
+    const rowGrid = li?.firstElementChild as HTMLElement;
+    expect(rowGrid.className).toContain("flex-col");
+    expect(rowGrid.className).toContain("sm:flex-row");
+
+    // Action group must not use shrink-0 so buttons wrap cleanly without squeezing metadata.
+    const showBtn = rowScope.getByRole("button", { name: "Show" });
+    const actionsDiv = showBtn.parentElement as HTMLElement;
+    expect(actionsDiv.className).not.toContain("shrink-0");
+    expect(actionsDiv.className).toContain("flex-wrap");
+    for (const label of ["Copy public key", "Show", "Edit", "Delete"]) {
+      const btn = rowScope.getByRole("button", { name: label });
+      expect(btn.className).toContain("min-h-10");
+    }
+
+    // Reveal SSH values and check stacked full-width layout (no w-28 crushing keys).
+    await s.act(() => rtl.fireEvent.click(showBtn));
+    const revealed = await until(
+      () => rowScope.queryByLabelText("Revealed values"),
+      "revealed SSH values",
+    );
+    expect(revealed.innerHTML).not.toContain("w-28");
+    const pre = revealed.querySelector("pre");
+    expect(pre).toBeTruthy();
+    expect(pre?.className).toContain("w-full");
+    expect(pre?.className).toContain("overflow-x-auto");
+    expect(pre?.className).toContain("whitespace-pre-wrap");
+    expect(pre?.className).toContain("break-all");
+    for (const copyLabel of [
+      "Copy public key",
+      "Copy private key",
+      "Copy passphrase",
+    ]) {
+      const btn = rtl.within(revealed).getByRole("button", { name: copyLabel });
+      expect(btn.className).toContain("min-h-10");
+    }
+
+    // Add SSH form: responsive source selector, touch-sized file/show controls, text-base textarea.
+    await s.click("Add");
+    await s.click("SSH key");
+    const sourceFieldset = s.q.getByRole("group", { name: "SSH key source" });
+    expect(sourceFieldset.className).toContain("grid-cols-1");
+    expect(sourceFieldset.className).toContain("sm:grid-cols-2");
+    expect(
+      s.q.getByRole("button", { name: "Paste / upload key" }).className,
+    ).toContain("min-h-11");
+    expect(
+      s.q.getByRole("button", { name: "Generate Ed25519 key" }).className,
+    ).toContain("min-h-11");
+
+    const textarea = s.q.getByLabelText("Private key") as HTMLTextAreaElement;
+    expect(textarea.className).toContain("text-base");
+    expect(textarea.className).toContain("sm:text-xs");
+
+    const loadLabel = s.q.getByText("Load from file").closest("label");
+    expect(loadLabel?.className).toContain("min-h-10");
+    const formShowBtn = rtl
+      .within(loadLabel?.parentElement as HTMLElement)
+      .getByRole("button", { name: "Show" });
+    expect(formShowBtn.className).toContain("min-h-10");
+
+    // Loading a private key file populates the textarea cleanly.
+    const fileInput = loadLabel?.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    const keyFile = new File(
+      [
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nloaded-from-file\n-----END OPENSSH PRIVATE KEY-----\n",
+      ],
+      "id_ed25519",
+    );
+    Object.defineProperty(fileInput, "files", {
+      value: [keyFile],
+      configurable: true,
+    });
+    await s.act(() => rtl.fireEvent.change(fileInput));
+    await until(
+      () => textarea.value.includes("loaded-from-file"),
+      "private key populated from file",
+    );
+
+    // Edit SSH form also renders responsive SshKeyFields and break-words title.
+    await s.click("Cancel");
+    await s.act(() =>
+      rtl.fireEvent.click(rowScope.getByRole("button", { name: "Edit" })),
+    );
+    const editHeading = await until(
+      () => s.q.queryByText(`Edit ${sshItem.name}`),
+      "edit ssh form heading",
+    );
+    expect(editHeading.className).toContain("break-words");
+    const editForm = editHeading.closest("form") as HTMLFormElement;
+    const editTextarea = rtl
+      .within(editForm)
+      .getByLabelText("Private key") as HTMLTextAreaElement;
+    expect(editTextarea.className).toContain("text-base");
+    expect(editTextarea.className).toContain("sm:text-xs");
   });
 });

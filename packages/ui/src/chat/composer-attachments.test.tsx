@@ -8,10 +8,11 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { UploadFileOptions } from "@bokybot/client";
+import { UploadError, type UploadFileOptions } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import { type Attachment, AttachmentId } from "@bokybot/protocol";
+import { type Attachment, AttachmentId, LIMITS } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
+import { Composer } from "./Composer.tsx";
 import {
   insertTokensAt,
   nextPastedImageName,
@@ -616,5 +617,146 @@ describe("OB-48 the choices behind the composer", () => {
     expect(removeToken(text, "[image-1.png]", 18)).toBe("a [image-1.png] b");
     expect(removeToken(text, "[image-1.png]", 2)).toBe("a b [image-1.png]");
     expect(removeToken("only [image-1.png]", "[image-1.png]")).toBe("only");
+  });
+});
+
+describe("mobile screenshot picking, preparation and error states", () => {
+  test("file input uses sr-only without capture, and resets on attach click rather than in onChange", async () => {
+    const s = screen();
+    const input = s.view.container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    expect(input.className).toContain("sr-only");
+    expect(input.className).not.toContain("hidden");
+    expect(input.hasAttribute("capture")).toBe(false);
+
+    // Track value writes and click order: Android Chrome content:// handles can break if
+    // value is cleared synchronously in onChange before upload reads the File.
+    const events: string[] = [];
+    let currentValue = "C:\\fakepath\\shot.png";
+    Object.defineProperty(input, "value", {
+      configurable: true,
+      get: () => currentValue,
+      set: (next: string) => {
+        events.push(`set:${next}`);
+        currentValue = next;
+      },
+    });
+    input.click = () => {
+      events.push("click");
+    };
+
+    s.choose(png("shot.png"));
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(1));
+    expect(events).toEqual([]);
+    expect(currentValue).toBe("C:\\fakepath\\shot.png");
+
+    rtl.fireEvent.click(s.q.getByRole("button", { name: "Attach files" }));
+    expect(events).toEqual(["set:", "click"]);
+  });
+
+  test("oversized or HEIC screenshot passes through prepareImage and uploads converted JPEG", async () => {
+    const up = fakeUpload();
+    const preparedCalls: string[] = [];
+    const view = rtl.render(
+      <Composer
+        voice={undefined}
+        enabled={true}
+        onSend={async () => {}}
+        upload={up.upload}
+        prepareImage={async (file, name) => {
+          preparedCalls.push(`${name}:${file.type}:${file.size}`);
+          const out = new File(["compressed-jpeg"], "Screenshot_mobile.jpg", {
+            type: "image/jpeg",
+          });
+          return {
+            file: out,
+            name: "Screenshot_mobile.jpg",
+            mediaType: "image/jpeg",
+            converted: true,
+          };
+        }}
+        devices={[]}
+        onTyping={() => {}}
+        share={undefined}
+        onShareApplied={undefined}
+      />,
+    );
+    const input = view.container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    const bigScreenshot = new File(
+      [new Uint8Array(LIMITS.attachmentBytes + 1)],
+      "Screenshot_mobile.png",
+      { type: "image/png" },
+    );
+    Object.defineProperty(input, "files", {
+      value: [bigScreenshot],
+      configurable: true,
+    });
+    rtl.fireEvent.change(input);
+
+    await rtl.waitFor(() => expect(up.calls).toHaveLength(1));
+    expect(preparedCalls).toHaveLength(1);
+    expect(up.calls[0]?.name).toBe("Screenshot_mobile.jpg");
+    expect(up.calls[0]?.file.type).toBe("image/jpeg");
+    expect(up.calls[0]?.file.size).toBe(15);
+  });
+
+  test("upload failures show actionable error messages for too_large, signed_out and disconnected", async () => {
+    const s = screen();
+    s.choose(
+      png("huge-shot.png"),
+      png("notes.bin", "application/octet-stream"),
+      png("auth-shot.png"),
+      png("offline-shot.png"),
+    );
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(4));
+
+    await rtl.act(async () => {
+      s.upload.calls[0]?.reject(
+        new UploadError(413, "too_large", "the upload was refused (413)"),
+      );
+      s.upload.calls[1]?.reject(
+        new UploadError(413, "too_large", "the upload was refused (413)"),
+      );
+      s.upload.calls[2]?.reject(
+        new UploadError(401, "signed_out", "the upload was refused (401)"),
+      );
+      s.upload.calls[3]?.reject(
+        new UploadError(0, "disconnected", "the upload did not reach the Hub"),
+      );
+    });
+
+    await rtl.waitFor(() => {
+      expect(s.q.getByText("Image is too large (max 5 MB)")).toBeTruthy();
+      expect(s.q.getByText("File is too large")).toBeTruthy();
+      expect(s.q.getByText("Sign in again to upload")).toBeTruthy();
+      expect(s.q.getByText("Upload failed — check connection")).toBeTruthy();
+    });
+
+    expect(s.q.getAllByRole("button", { name: "Retry" })).toHaveLength(4);
+    expect(s.q.getAllByRole("button", { name: /^Remove / })).toHaveLength(4);
+
+    // Retry clears the error and succeeds once upload resolves.
+    const firstRetry = s.q.getAllByRole("button", { name: "Retry" })[0];
+    expect(firstRetry).toBeDefined();
+    if (!firstRetry) throw new Error("expected Retry button");
+    rtl.fireEvent.click(firstRetry);
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(5));
+    await settle(s.upload.calls[4], uploaded("huge-shot.png"));
+    await rtl.waitFor(() =>
+      expect(s.q.queryByText("Image is too large (max 5 MB)")).toBeNull(),
+    );
+
+    // Remove drops the remaining failed tiles cleanly.
+    for (const btn of s.q.getAllByRole("button", { name: /^Remove / })) {
+      rtl.fireEvent.click(btn);
+    }
+    await rtl.waitFor(() =>
+      expect(s.q.queryAllByRole("button", { name: /^Remove / })).toHaveLength(
+        0,
+      ),
+    );
   });
 });

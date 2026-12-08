@@ -8,7 +8,7 @@ import {
 import { type JoinPrompt, watchLocalJoinPrompt } from "@bokybot/desktop";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { App, DevicesTab, RegistryTab } from "./App";
+import { App, RegistryTab } from "./App";
 import { AndroidAppPanel } from "./android/AndroidAppPanel.tsx";
 import {
   AndroidBridgeProvider,
@@ -24,11 +24,11 @@ import { EmailAddressesPanel } from "./connectors/EmailAddressesPanel.tsx";
 import { MemorySection } from "./connectors/KnowledgePanel";
 import { SkillsPanel } from "./connectors/SkillsPanel";
 import { DeviceApprove } from "./devices/DeviceApprove";
+import { DevicesSettingsSection } from "./devices/DevicesSettingsSection.tsx";
 import {
   clearPendingDeviceLink,
   resolveInitialDeviceLink,
 } from "./devices/device-link";
-import { FolderRootsPanel } from "./devices/FolderRootsPanel.tsx";
 import { QuarantineSection } from "./quarantine/QuarantinePanel";
 import { AccountPanel } from "./settings/AccountPanel";
 import { AuthScreen } from "./settings/AuthScreen";
@@ -45,7 +45,7 @@ import { ProfileCard } from "./settings/ProfileCard.tsx";
 import { SettingsPage } from "./settings/SettingsPage";
 import { ThemeControl } from "./settings/ThemeControl.tsx";
 import { useSignOutCoordinator } from "./settings/use-sign-out.ts";
-import { FeaturesPanel, WhenFeature } from "./shared/features.tsx";
+import { FeaturesPanel } from "./shared/features.tsx";
 import {
   clientUrl,
   configFromPage,
@@ -453,23 +453,14 @@ function Root() {
                   devices: phase.client ? (
                     // OB-44: the whole Devices screen, at the top of its Settings section,
                     // gated by the same feature switch that used to hide the tab.
-                    // Folder roots stay outside it: a bot's Folders access mode needs them
-                    // whether or not the Devices screen is switched on.
-                    <>
-                      <WhenFeature feature="devices">
-                        <DevicesTab
-                          auth={{ api, totp: phase.totp }}
-                          initialManageDeviceId={undefined}
-                        />
-                      </WhenFeature>
-                      {phase.owner ? (
-                        <FolderRootsPanel
-                          client={phase.client}
-                          api={api}
-                          totp={phase.totp}
-                        />
-                      ) : null}
-                    </>
+                    // The Android client card and folder roots stay outside the switch so
+                    // mobile installs and a bot's Folders access mode stay reachable.
+                    <DevicesSettingsSection
+                      client={phase.client}
+                      api={api}
+                      totp={phase.totp}
+                      owner={phase.owner}
+                    />
                   ) : null,
                   // OB-44: the Registry was its own tab; it is a Settings section now, shown
                   // to the same people (everyone with a session).

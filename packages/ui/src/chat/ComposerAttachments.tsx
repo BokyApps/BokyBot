@@ -11,7 +11,7 @@
  * `image-2.png`, … and the composer writes `[image-1.png]` into the text at the cursor: the
  * message keeps saying which picture it means (Sarel 2026-11-11).
  */
-import type { UploadFileOptions } from "@bokybot/client";
+import { UploadError, type UploadFileOptions } from "@bokybot/client";
 import { type Attachment, MAX_ATTACHMENTS } from "@bokybot/protocol";
 import { useEffect, useState } from "react";
 import { fileSize } from "./AttachmentList.tsx";
@@ -35,6 +35,8 @@ export interface DraftAttachment {
   /** Bytes sent so far and the file's size, for the progress bar. */
   sent: number;
   total: number;
+  /** Human-readable reason when `status === "failed"`. */
+  error?: string | undefined;
   /** The Hub's id, once the upload succeeded. */
   attachmentId?: Attachment["id"] | undefined;
   /** A still page's thumbnail source (the visual proof); a real draft makes an object URL. */
@@ -204,6 +206,22 @@ export function removeToken(text: string, token: string, at?: number): string {
   return before + after;
 }
 
+/** Maps a failed upload error to a short, actionable sentence for the draft tile. */
+export function uploadErrorText(error: unknown, isImage: boolean): string {
+  if (error instanceof UploadError) {
+    if (error.code === "too_large" || error.status === 413) {
+      return isImage ? "Image is too large (max 5 MB)" : "File is too large";
+    }
+    if (error.code === "signed_out" || error.status === 401) {
+      return "Sign in again to upload";
+    }
+    if (error.code === "disconnected") {
+      return "Upload failed — check connection";
+    }
+  }
+  return "Couldn't upload";
+}
+
 /** The most files one draft holds, the Hub's own per-message limit (OB-47). */
 export const DRAFT_LIMIT = MAX_ATTACHMENTS;
 
@@ -269,48 +287,52 @@ function DraftTile({
   }, [item.file, item.previewUrl]);
   const image = item.mediaType.startsWith("image/");
   return (
-    <li className="relative flex max-w-full min-w-0 flex-col items-start gap-1">
-      {image ? (
-        <button
-          type="button"
-          onClick={() => {
-            if (url !== undefined) onPreview(item, url);
-          }}
-          aria-label={`Preview ${item.name}`}
-          className="size-14 shrink-0 overflow-hidden rounded-card border border-border bg-bg"
-        >
-          {url !== undefined ? (
-            <img src={url} alt={item.name} className="size-full object-cover" />
-          ) : (
+    <li className="flex max-w-full min-w-0 flex-col items-start gap-1">
+      <div className="relative inline-flex max-w-full min-w-0">
+        {image ? (
+          <button
+            type="button"
+            onClick={() => {
+              if (url !== undefined) onPreview(item, url);
+            }}
+            aria-label={`Preview ${item.name}`}
+            className="size-14 shrink-0 overflow-hidden rounded-card border border-border bg-bg"
+          >
+            {url !== undefined ? (
+              <img
+                src={url}
+                alt={item.name}
+                className="size-full object-cover"
+              />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="grid size-full place-items-center"
+              >
+                <span className="icon-mask icon-image size-6 text-muted" />
+              </span>
+            )}
+          </button>
+        ) : (
+          <span className="flex min-h-14 max-w-56 min-w-0 items-center gap-2 rounded-card border border-border bg-bg py-2 pr-6 pl-2">
             <span
               aria-hidden="true"
-              className="grid size-full place-items-center"
-            >
-              <span className="icon-mask icon-image size-6 text-muted" />
-            </span>
-          )}
-        </button>
-      ) : (
-        <span className="flex min-h-14 max-w-56 min-w-0 items-center gap-2 rounded-card border border-border bg-bg py-2 pr-6 pl-2">
-          <span
-            aria-hidden="true"
-            className="icon-mask icon-file size-5 shrink-0 text-muted"
-          />
-          <span className="min-w-0">
-            <span
-              className="block truncate text-xs font-medium"
-              title={item.name}
-              dir="auto"
-            >
-              {item.name}
-            </span>
-            <span className="block text-xs text-muted">
-              {fileSize(item.total)}
+              className="icon-mask icon-file size-5 shrink-0 text-muted"
+            />
+            <span className="min-w-0">
+              <span
+                className="block truncate text-xs font-medium"
+                title={item.name}
+                dir="auto"
+              >
+                {item.name}
+              </span>
+              <span className="block text-xs text-muted">
+                {fileSize(item.total)}
+              </span>
             </span>
           </span>
-        </span>
-      )}
-      <div className="flex min-w-0 flex-col">
+        )}
         <button
           type="button"
           onClick={() => onRemove(item)}
@@ -321,6 +343,8 @@ function DraftTile({
         >
           ✕
         </button>
+      </div>
+      <div className="flex min-w-0 flex-col">
         {item.status === "uploading" ? (
           <>
             <progress
@@ -332,16 +356,21 @@ function DraftTile({
             <span className="text-xs text-muted">Uploading…</span>
           </>
         ) : item.status === "failed" ? (
-          <span role="alert" className="text-xs text-danger">
-            Couldn't upload{" "}
+          <div
+            role="alert"
+            className="flex max-w-[16rem] min-w-0 flex-col items-start gap-1 text-xs text-danger"
+          >
+            <span className="break-words">
+              {item.error ?? "Couldn't upload"}
+            </span>
             <button
               type="button"
               onClick={() => onRetry(item)}
-              className="min-h-8 underline"
+              className="min-h-9 rounded-card border border-danger/40 px-2.5 text-xs font-medium text-danger underline"
             >
               Retry
             </button>
-          </span>
+          </div>
         ) : null}
       </div>
     </li>
