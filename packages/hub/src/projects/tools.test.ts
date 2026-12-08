@@ -3,6 +3,7 @@ import {
   type ConversationId,
   MAX_TASK_CHECKINS,
   newId,
+  type Run,
   type RunId,
   type TaskId,
   type TrustSource,
@@ -14,7 +15,7 @@ import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream, type EventStream } from "../stream/event-stream.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { createProjectService } from "./service.ts";
-import { createProjectTools } from "./tools.ts";
+import { createProjectTools, taskSettleDef } from "./tools.ts";
 
 function must<T>(value: T | null | undefined, label: string): T {
   if (value === undefined || value === null) {
@@ -500,5 +501,149 @@ describe("createProjectTools", () => {
       status: "error",
       error: { code: "conflict" },
     });
+  });
+
+  test("task_settle passes callerMeta for in-thread keep-open opt-out and clears keep-open on settle or cross-conversation calls", async () => {
+    const { storage, owner, byName, service, toolCtx } = setup();
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const settle = must(byName.get("task_settle"), "task_settle");
+
+    expect(taskSettleDef.spec.description).toContain("settled");
+    expect(taskSettleDef.spec.description).toContain("state: 'working'");
+
+    // 1. Calling task_settle({ state: "working" }) inside the task turn keeps the task open on run.finished.
+    const sp1 = await spawn.run(
+      { title: "Need confirmation", prompt: "Ask owner" },
+      toolCtx(),
+    );
+    if (sp1.status !== "ok") throw new Error("spawn 1 failed");
+    const t1Data = JSON.parse(sp1.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+    const t1 = service.getTask(owner.user.id, { kind: "user" }, t1Data.taskId);
+    const run1Id = must(t1.lastRunId, "t1.lastRunId");
+
+    const keepRes = await settle.run(
+      { taskId: t1.id, state: "working" },
+      toolCtx({ runId: run1Id, conversationId: t1.conversationId }),
+    );
+    expect(keepRes.status).toBe("ok");
+
+    storage.messages.create(owner.user.id, {
+      id: newId("message"),
+      conversationId: t1.conversationId,
+      role: "assistant",
+      text: "Should I restart the database?",
+      final: true,
+      runId: run1Id,
+      createdAt: T0 + 1_100,
+    });
+    const run1Done: Run = {
+      id: run1Id,
+      userId: owner.user.id,
+      botId: owner.bot.id,
+      conversationId: t1.conversationId,
+      trigger: "task",
+      status: "succeeded",
+      tainted: false,
+      taintSources: [],
+      startedAt: T0 + 1_000,
+      finishedAt: T0 + 1_200,
+    };
+    service.onRunEvent({ type: "run.finished", data: { run: run1Done } });
+
+    const t1After = service.getTask(owner.user.id, { kind: "user" }, t1.id);
+    expect(t1After.state).toBe("working");
+    expect(t1After.settledAt).toBeUndefined();
+    const convMsgsAfterKeep = storage.messages.listByConversation(
+      owner.user.id,
+      owner.conversation.id,
+    );
+    expect(convMsgsAfterKeep.at(-1)?.text).toBe(
+      "**Task update:** Need confirmation\n\nShould I restart the database?",
+    );
+
+    // 2. Calling task_settle({ state: "working" }) then task_settle() (default "settled") in the same run clears keep-open.
+    const sp2 = await spawn.run(
+      { title: "Changed mind", prompt: "Do work" },
+      toolCtx(),
+    );
+    if (sp2.status !== "ok") throw new Error("spawn 2 failed");
+    const t2Data = JSON.parse(sp2.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+    const t2 = service.getTask(owner.user.id, { kind: "user" }, t2Data.taskId);
+    const run2Id = must(t2.lastRunId, "t2.lastRunId");
+
+    await settle.run(
+      { taskId: t2.id, state: "working" },
+      toolCtx({ runId: run2Id, conversationId: t2.conversationId }),
+    );
+    const settledRes = await settle.run(
+      { taskId: t2.id },
+      toolCtx({ runId: run2Id, conversationId: t2.conversationId }),
+    );
+    expect(settledRes.status).toBe("ok");
+    const t2AfterSettle = service.getTask(
+      owner.user.id,
+      { kind: "user" },
+      t2.id,
+    );
+    expect(t2AfterSettle.state).toBe("settled");
+    expect(t2AfterSettle.settledAt).toBeDefined();
+
+    // 3. Calling task_settle({ state: "working" }) from another conversation does NOT suppress auto-settle.
+    const sp3 = await spawn.run(
+      { title: "External reopen", prompt: "Run cleanly" },
+      toolCtx(),
+    );
+    if (sp3.status !== "ok") throw new Error("spawn 3 failed");
+    const t3Data = JSON.parse(sp3.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+    const t3 = service.getTask(owner.user.id, { kind: "user" }, t3Data.taskId);
+    const run3Id = must(t3.lastRunId, "t3.lastRunId");
+
+    await settle.run(
+      { taskId: t3.id, state: "working" },
+      toolCtx({ runId: run3Id, conversationId: owner.conversation.id }),
+    );
+    storage.messages.create(owner.user.id, {
+      id: newId("message"),
+      conversationId: t3.conversationId,
+      role: "assistant",
+      text: "Completed cleanly.",
+      final: true,
+      runId: run3Id,
+      createdAt: T0 + 1_300,
+    });
+    service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: run3Id,
+          userId: owner.user.id,
+          botId: owner.bot.id,
+          conversationId: t3.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0 + 1_250,
+          finishedAt: T0 + 1_400,
+        },
+      },
+    });
+    const t3After = service.getTask(owner.user.id, { kind: "user" }, t3.id);
+    expect(t3After.state).toBe("settled");
+    expect(t3After.settledAt).toBeDefined();
+    expect(
+      storage.messages
+        .listByConversation(owner.user.id, owner.conversation.id)
+        .at(-1)?.text,
+    ).toBe("**Task completed:** External reopen\n\nCompleted cleanly.");
   });
 });

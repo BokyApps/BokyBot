@@ -197,11 +197,9 @@ function tasksSection(
             `WAITING ON LONG JOBS: Never use a runtime-local timer/schedule tool or shell sleep loop to wait for long detached installs, builds, or copies (runtime timers die when a turn ends). Instead, call ${name("task_checkin")} (params: { delaySeconds?, note? }, default 300s / 5 min) and end your turn — the Hub wakes you automatically with 0 tokens spent waiting.`,
           ]
         : []),
-      ...(has("task_settle")
-        ? [
-            `Call ${name("task_settle")} when finished; only leave a task unsettled without scheduling a check-in when you are waiting on the user to answer or confirm something.`,
-          ]
-        : []),
+      has("task_settle")
+        ? `Finishing this turn with your final reply automatically settles the task (or you may call ${name("task_settle")} explicitly when done). Only call ${name("task_settle")} with state: "working" when genuinely blocked waiting on the user to answer or confirm something.`
+        : "Finishing this turn with your final reply automatically settles the task.",
       taskContext.allowSwarm
         ? "Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work."
         : "Single-subagent mode is active for this brain: swarms are disabled and you may use at most one subagent in this run; otherwise do the work directly.",
@@ -228,7 +226,7 @@ function tasksSection(
   }
   if (has("task_settle")) {
     lines.push(
-      `When a background task is complete, mark it settled with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }).`,
+      `Settle, reopen, or keep a background task open with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }; defaults to "settled").`,
     );
   }
   if (!taskContext && has("task_checkin")) {

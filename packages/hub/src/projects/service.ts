@@ -186,6 +186,11 @@ export interface HandoffCallerMeta {
   originDeviceId?: DeviceId | undefined;
 }
 
+export interface UpdateTaskCallerMeta {
+  runId?: RunId | undefined;
+  conversationId?: ConversationId | undefined;
+}
+
 type RunLifecycleEvent = {
   type: "run.started" | "run.updated" | "run.finished";
   data: { run: Run };
@@ -312,6 +317,7 @@ export function createProjectService(options: TaskServiceOptions) {
   const firing = new Set<TaskId>();
   const pending = new Set<Promise<void>>();
   const pendingHandoffStarts = new Map<RunId, PendingHandoffStart>();
+  const keepOpenRuns = new Map<RunId, TaskId>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
   const conversationWaiters = new Map<ConversationId, Set<() => void>>();
   const reportedRuns = new Set<RunId>();
@@ -322,6 +328,14 @@ export function createProjectService(options: TaskServiceOptions) {
   const track = (promise: Promise<void>) => {
     pending.add(promise);
     void promise.finally(() => pending.delete(promise));
+  };
+
+  const clearKeepOpenForTask = (taskId: TaskId): void => {
+    for (const [runId, trackedTaskId] of keepOpenRuns) {
+      if (trackedTaskId === taskId) {
+        keepOpenRuns.delete(runId);
+      }
+    }
   };
 
   const assertAuthorizedActor = (userId: UserId, actor: TaskAuthor): void => {
@@ -587,6 +601,7 @@ export function createProjectService(options: TaskServiceOptions) {
     userId: UserId,
     actor: TaskAuthor,
     input: UpdateTaskInput,
+    callerMeta?: UpdateTaskCallerMeta,
   ): Task => {
     assertAuthorizedActor(userId, actor);
     const nextTitle =
@@ -602,7 +617,7 @@ export function createProjectService(options: TaskServiceOptions) {
         ? input.scheduledAt
         : parseField(Timestamp, input.scheduledAt, "scheduledAt");
 
-    return options.stream.commit((emit) => {
+    const saved = options.stream.commit((emit) => {
       const current = repo.get(userId, input.taskId);
       if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
       if (
@@ -652,11 +667,22 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       }
 
-      const saved = repo.update(userId, next);
-      if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
-      emit(userId, { type: "task.updated", data: { task: saved } });
-      return saved;
+      const persisted = repo.update(userId, next);
+      if (!persisted) throw new RpcError(ErrorCode.NotFound, "Task not found");
+      emit(userId, { type: "task.updated", data: { task: persisted } });
+      return persisted;
     });
+    if (saved.state === "working") {
+      if (
+        callerMeta?.runId !== undefined &&
+        callerMeta.conversationId === saved.conversationId
+      ) {
+        keepOpenRuns.set(callerMeta.runId, saved.id);
+      }
+    } else if (saved.state === "settled") {
+      clearKeepOpenForTask(saved.id);
+    }
+    return saved;
   };
 
   const handoffTask = async (
@@ -751,6 +777,7 @@ export function createProjectService(options: TaskServiceOptions) {
       emit(userId, { type: "task.updated", data: { task: saved } });
       return saved;
     });
+    clearKeepOpenForTask(updated.id);
 
     const handoffPrompt =
       noteText?.trim() ||
@@ -932,6 +959,7 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       }
     }
+    clearKeepOpenForTask(current.id);
     options.stopConversation(current.userId, current.conversationId);
     for (const notify of [
       ...(conversationWaiters.get(current.conversationId) ?? []),
@@ -994,7 +1022,7 @@ export function createProjectService(options: TaskServiceOptions) {
     track(p);
   };
 
-  const onRunEvent = (event: RunLifecycleEvent): void => {
+  const processRunEvent = (event: RunLifecycleEvent): void => {
     const run = event.data.run;
     if (event.type === "run.finished") {
       if (
@@ -1018,10 +1046,24 @@ export function createProjectService(options: TaskServiceOptions) {
       return;
     }
 
+    // Keep working while a handoff, future schedule, check-in (feat/task-anti-stall-checkins),
+    // or explicit keep-open opt-out is active.
+    const shouldAutoSettle = (task: Task): boolean =>
+      event.type === "run.finished" &&
+      run.status === "succeeded" &&
+      task.state === "working" &&
+      task.scheduledAt === undefined &&
+      task.checkinAt === undefined &&
+      !(task.lastRunId === run.id && task.lastRunStatus === run.status) &&
+      !pendingHandoffStarts.has(run.id) &&
+      !keepOpenRuns.has(run.id);
+
     const nextState: TaskState =
       event.type === "run.started" && current.state === "settled"
         ? "working"
-        : current.state;
+        : shouldAutoSettle(current)
+          ? "settled"
+          : current.state;
     const changed =
       current.lastRunId !== run.id ||
       current.lastRunStatus !== run.status ||
@@ -1041,14 +1083,20 @@ export function createProjectService(options: TaskServiceOptions) {
       }
       const reopened =
         event.type === "run.started" && latest.state === "settled";
+      const autoSettled = shouldAutoSettle(latest);
+      const settledAt = now();
       const next: Task = {
         ...latest,
         lastRunId: run.id,
         lastRunStatus: run.status,
-        state: reopened ? "working" : latest.state,
-        updatedAt: now(),
+        state: reopened ? "working" : autoSettled ? "settled" : latest.state,
+        updatedAt: settledAt,
       };
-      if (reopened) delete next.settledAt;
+      if (reopened) {
+        delete next.settledAt;
+      } else if (autoSettled) {
+        next.settledAt = settledAt;
+      }
       if (event.type === "run.started") {
         if (latest.scheduledAt !== undefined) {
           delete next.scheduledAt;
@@ -1058,7 +1106,7 @@ export function createProjectService(options: TaskServiceOptions) {
       let autoRecovering = false;
       if (event.type === "run.finished") {
         if (run.status === "succeeded") {
-          if (latest.state === "settled") {
+          if (next.state === "settled") {
             clearCheckinFields(next);
           } else if (latest.checkinAt === undefined) {
             delete next.stallRecoveries;
@@ -1180,6 +1228,16 @@ export function createProjectService(options: TaskServiceOptions) {
       if (reportedRuns.size > 1000) {
         const oldest = reportedRuns.values().next().value;
         if (oldest !== undefined) reportedRuns.delete(oldest);
+      }
+    }
+  };
+
+  const onRunEvent = (event: RunLifecycleEvent): void => {
+    try {
+      processRunEvent(event);
+    } finally {
+      if (event.type === "run.finished") {
+        keepOpenRuns.delete(event.data.run.id);
       }
     }
   };
@@ -1321,6 +1379,7 @@ export function createProjectService(options: TaskServiceOptions) {
     stop();
     for (const handle of pendingTimers.values()) clearTimeout(handle);
     pendingTimers.clear();
+    keepOpenRuns.clear();
     return Promise.allSettled([...pending]).then(() => undefined);
   };
 
