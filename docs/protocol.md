@@ -1909,7 +1909,7 @@ Every user's own, picked from the session; no parameter names another user (INV-
 ## Subscription usage (OB-28)
 
 `usage.subscriptions` (`{refresh?}` → `{subscriptions}`) is owner-only and read-only. Each
-entry has `id` (`claude-code`, `codex`, `grok`, `opencode-go`, `commandcode`), `checkedAt`,
+entry has `id` (`claude-code`, `codex`, `grok`, `antigravity`, `opencode-go`, `commandcode`), `checkedAt`,
 and `accounts`, one per signed-in account: `label` (its email or a name), `windows`
 (`name` such as `5-hour`, `Weekly` or `Monthly`, `usedPercent` 0–100, optional `resetsAt`)
 and `unavailable` when its usage couldn't be read just now. A subscription the owner hasn't
@@ -2109,7 +2109,7 @@ allowed via unmodified `agy acp`. Its sign-in link must
 be a `https://accounts.google.com` OAuth URL whose `redirect_uri` is
 `https://antigravity.google/oauth-callback`; `runtime.login.submit` takes the bare code or
 that callback URL with the same `state`, and refuses anything else (`invalid_params`).
-The Hub never reads its token or calls a Google endpoint (so it has no usage bars), names
+The Hub never reads its token or calls a Google endpoint (usage bars are read solely via the official `agy usage --json` CLI), names
 itself `bokybot` to `agy`, and sends no system prompt.
 
 `runtime.login.start`, `runtime.login.cancel` (`{runtimeId}` → `{ok}`) and

@@ -1,7 +1,7 @@
 ---
 title: "Subscriptions and usage"
 summary: "Which sign-ins exist, how the account pool works, and what the usage bars show"
-updated: "2026-12-05"
+updated: "2026-12-08"
 sources: []
 ---
 # Subscriptions and usage
@@ -69,9 +69,9 @@ What is read today:
 - **Grok** — the plan's credit usage for the current period (weekly on SuperGrok), asked of
   Grok itself for each Grok account that signs in on its own. A Grok account moved into the
   pool shows no bars yet.
-- **Antigravity** — no bars, on purpose. Reading them would mean the Hub using Antigravity's
-  token to call Google's internal services itself, which can get an account flagged. When its
-  quota runs out, the chat says so and when it resets, if Google said.
+- **Antigravity** — its Gemini and Claude/GPT 5-hour and weekly quota bars, read by running
+  Google's official unmodified `agy usage` CLI (the Hub never reads the sign-in token or calls
+  Google directly). When its quota runs out, the chat also says so and when it resets, if Google said.
 
 Usage is cached for five minutes, and the refresh button is throttled. A bar that looks stuck
 usually means the subscription is off, signed out or rate-limited; check Settings > Brains.

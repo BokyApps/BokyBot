@@ -463,20 +463,121 @@ describe("antigravityRuntime ACP lifecycle", () => {
         RuntimeRefused,
       );
       expect(await runtime(install).models?.()).toEqual([]);
+      expect(await runtime(install).usage?.()).toBeNull();
     }
     expect(spawned).toHaveLength(0);
   });
 
-  test("reports no usage windows: the Hub never asks Google for quota", async () => {
-    const rt = antigravityRuntime({
-      dataDir: await tempDir(),
+  test("reads usage via verified agy usage --json when signed in and returns null when missing, unverified, or failed", async () => {
+    const dataDir = await tempDir();
+    const livePayload = {
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  window: "weekly",
+                  remaining_fraction: 0.65,
+                  reset_time: "2026-12-13T00:37:03Z",
+                },
+                {
+                  window: "5h",
+                  remaining_fraction: 0.9,
+                  reset_time: "2026-12-08T16:26:19Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    let calls = 0;
+    const missing = antigravityRuntime({
+      dataDir,
       env: { PATH: "/usr/bin" },
       detect: async () => ({ status: "missing" as const }),
       enabled: () => true,
       ownerOnly: () => true,
       logger: silentLogger,
+      usageRun: async () => {
+        calls++;
+        return { code: 0, stdout: JSON.stringify(livePayload) };
+      },
     });
-    expect(await rt.usage?.()).toBeNull();
+    expect(await missing.usage?.()).toBeNull();
+    expect(calls).toBe(0);
+
+    // Managed + verified, but not signed in yet -> null without spawning.
+    const managedBase = {
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed" as const,
+        path: "/srv/hub/runtimes/antigravity/antigravity",
+        version: "1.5.14",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+    };
+    expect(
+      await antigravityRuntime({
+        ...managedBase,
+        usageRun: async () => {
+          calls++;
+          return { code: 0, stdout: JSON.stringify(livePayload) };
+        },
+      }).usage?.(),
+    ).toBeNull();
+    expect(calls).toBe(0);
+
+    // Signed in -> invokes usageRun and returns windows.
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    await mkdir(join(home, "antigravity-acp"), { recursive: true });
+    await Bun.write(
+      join(home, "antigravity-acp", "acp_token.json"),
+      '{"token":"x"}',
+    );
+    expect(
+      await antigravityRuntime({
+        ...managedBase,
+        usageRun: async (argv) => {
+          calls++;
+          expect(argv).toEqual([
+            "/srv/hub/runtimes/antigravity/antigravity",
+            "usage",
+            "--json",
+          ]);
+          return { code: 0, stdout: JSON.stringify(livePayload) };
+        },
+      }).usage?.(),
+    ).toEqual({
+      windows: [
+        {
+          name: "Gemini 5-hour",
+          usedPercent: 10,
+          resetsAt: Date.parse("2026-12-08T16:26:19Z"),
+        },
+        {
+          name: "Gemini Weekly",
+          usedPercent: 35,
+          resetsAt: Date.parse("2026-12-13T00:37:03Z"),
+        },
+      ],
+    });
+    expect(calls).toBe(1);
+
+    // Failed usage command -> null.
+    expect(
+      await antigravityRuntime({
+        ...managedBase,
+        usageRun: async () => ({ code: 1, stdout: "" }),
+      }).usage?.(),
+    ).toBeNull();
   });
 
   test("maps unauthenticated -32603 'No browser is available here' to RuntimeRefused", async () => {

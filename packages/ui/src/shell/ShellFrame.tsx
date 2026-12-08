@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { SettingsOverlay } from "../settings/SettingsOverlay.tsx";
+import { BokyLogo } from "../shared/BokyLogo.tsx";
 import { SettingsNeedsAccount } from "./hub-notice.tsx";
 import type { Tab } from "./tabs";
 
@@ -48,7 +49,8 @@ export function ShellFrame({
         className="flex min-h-0 min-w-0 flex-1 flex-col"
       >
         {/* A phone's brand line; the bar itself is the chat list under it. */}
-        <header className="flex items-center border-b border-border bg-surface px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] md:hidden">
+        <header className="flex items-center gap-2 border-b border-border bg-surface px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] md:hidden">
+          <BokyLogo className="size-7" />
           <span className="font-semibold">BokyBot</span>
         </header>
         <section

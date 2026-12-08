@@ -8,6 +8,7 @@ import {
   approvalPolicy,
   type Device,
   type DeviceId,
+  hashArgs,
   newId,
   RpcError,
   type ToolCallId,
@@ -360,6 +361,151 @@ describe('RD-06: "I\'ll type it myself" on a vault card approval', () => {
     );
     await selfEnter(h, card);
     expect(await waiting).toMatchObject({ decision: "self_entry" });
+    h.approvals.close();
+    h.storage.close();
+  });
+});
+
+describe("authorize with alwaysAsk: true", () => {
+  const hubWriteCall = (
+    h: ReturnType<typeof setup>,
+    over: Partial<CallToAuthorize> = {},
+  ): CallToAuthorize => {
+    const fullAccessBot =
+      h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+        safetyPreset: "full_access",
+        visibility: "personal",
+      }) ?? h.alice.bot;
+    return {
+      userId: h.alice.user.id,
+      bot: fullAccessBot,
+      runId: h.alice.run.id,
+      tool: {
+        name: "composio_composio_multi_execute_tool",
+        description: "Run one or more discovered app tools.",
+        params: { type: "object", properties: {} },
+        targetable: false,
+        risk: "write",
+        egress: true,
+      },
+      args: {
+        tools: [
+          {
+            tool_slug: "GMAIL_SEND_EMAIL",
+            arguments: { recipient_email: "bob@example.com" },
+          },
+        ],
+        sync_response_to_workbench: false,
+      },
+      deviceId: undefined,
+      risk: "write",
+      tainted: false,
+      summary: "Run GMAIL_SEND_EMAIL through Composio",
+      alwaysAsk: true,
+      callId: newId("toolCall") as ToolCallId,
+      signal: new AbortController().signal,
+      ...over,
+    };
+  };
+
+  test("raises an approval card even on a full_access bot with Smart judge, and allows with approvalId on approve", async () => {
+    let judged = 0;
+    const h = setup({
+      judge: async () => {
+        judged++;
+        return "allow";
+      },
+    });
+    h.storage.users.update(h.alice.user.id, { approvalMode: "yolo" });
+    const call = hubWriteCall(h);
+    const waiting = h.approvals.authorize(call);
+    const card = await h.pending(h.alice.user.id);
+    expect(judged).toBe(0);
+    expect(card.tool).toBe("composio_composio_multi_execute_tool");
+    expect(card.risk).toBe("write");
+    expect(card.summary).toBe("Run GMAIL_SEND_EMAIL through Composio");
+    expect(card.deviceId).toBeUndefined();
+    expect(card.args).toEqual(call.args);
+    expect(card.argsHash).toBe(await hashArgs(call.args));
+    expect(card.reason).toBe("policy");
+
+    const answered = await h.respond(h.alice.user.id, card, "approve");
+    expect(answered.status).toBe("approved");
+    expect(await waiting).toEqual({
+      decision: "allow",
+      via: "approval",
+      approvalId: card.id,
+    });
+    expect(judged).toBe(0);
+    h.approvals.close();
+    h.storage.close();
+  });
+
+  test("returns deny with approvalId when the user denies", async () => {
+    const h = setup();
+    const waiting = h.approvals.authorize(hubWriteCall(h));
+    const card = await h.pending(h.alice.user.id);
+    const answered = await h.respond(h.alice.user.id, card, "deny");
+    expect(answered.status).toBe("denied");
+    expect(await waiting).toEqual({
+      decision: "deny",
+      reason: "the user denied it",
+      approvalId: card.id,
+    });
+    h.approvals.close();
+    h.storage.close();
+  });
+
+  test("denies unattended runs immediately without raising an approval card", async () => {
+    const h = setup();
+    const res = await h.approvals.authorize(
+      hubWriteCall(h, { unattended: true }),
+    );
+    expect(res.decision).toBe("deny");
+    expect(h.approvals.pending).toBe(0);
+    expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
+    h.approvals.close();
+    h.storage.close();
+  });
+
+  test("rejects scope always_device while keeping the approval pending", async () => {
+    const h = setup();
+    const waiting = h.approvals.authorize(hubWriteCall(h));
+    const card = await h.pending(h.alice.user.id);
+    await expect(
+      h.call(h.alice.user.id, "approval.respond", {
+        approvalId: card.id,
+        decision: "approve",
+        argsHash: card.argsHash,
+        scope: "always_device",
+      }),
+    ).rejects.toThrow(RpcError);
+    expect(h.storage.approvals.get(h.alice.user.id, card.id)?.status).toBe(
+      "pending",
+    );
+    await h.respond(h.alice.user.id, card, "approve");
+    expect(await waiting).toEqual({
+      decision: "allow",
+      via: "approval",
+      approvalId: card.id,
+    });
+    h.approvals.close();
+    h.storage.close();
+  });
+
+  test("fails closed when the signal is already aborted for alwaysAsk and alwaysAskFor", async () => {
+    const h = setup();
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(
+      await h.approvals.authorize(hubWriteCall(h, { signal: aborted.signal })),
+    ).toEqual({ decision: "deny", reason: "the run ended" });
+    expect(
+      await h.approvals.alwaysAskFor(
+        hubWriteCall(h, { signal: aborted.signal }),
+      ),
+    ).toEqual({ decision: "deny", reason: "the run ended" });
+    expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
     h.approvals.close();
     h.storage.close();
   });

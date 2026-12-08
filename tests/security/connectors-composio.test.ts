@@ -639,6 +639,17 @@ describe("CN-09: Consumer API key (ck_…) security invariants", () => {
         ctx,
       ),
     ).toBe("write");
+    for (const badSync of [null, 0, "", "false", 1]) {
+      expect(
+        multi?.riskFor?.(
+          {
+            tools: [{ tool_slug: "GMAIL_FETCH_EMAILS" }],
+            sync_response_to_workbench: badSync,
+          },
+          ctx,
+        ),
+      ).toBe("write");
+    }
 
     expect(manage?.riskFor?.({}, ctx)).toBe("write");
     expect(manage?.riskFor?.({ toolkits: [] }, ctx)).toBe("write");
@@ -711,7 +722,7 @@ describe("CN-09: Consumer API key (ck_…) security invariants", () => {
     }
   });
 
-  test("cross-user composio.preset isolation and zero connected_account_id exposure", async () => {
+  test("cross-user composio.preset isolation and zero key/session/vault exposure", async () => {
     const h = setup({ consumerApps: { gmail: "ACTIVE" } });
     await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
     await expect(
@@ -721,8 +732,201 @@ describe("CN-09: Consumer API key (ck_…) security invariants", () => {
       h.alice.user.id,
       "composio.status",
       {},
-    )) as { status: { approvalPreset?: string } };
+    )) as {
+      status: {
+        approvalPreset?: string;
+        links: { accounts?: { accountId: string }[] }[];
+      };
+    };
     expect(aliceStatus.status.approvalPreset).toBe("reads_auto");
-    expect(JSON.stringify(aliceStatus)).not.toContain("ca_consumer_");
+    const serialized = JSON.stringify(aliceStatus);
+    expect(serialized).not.toContain(CONSUMER_KEY);
+    expect(serialized).not.toContain("consumer_mcp");
+    expect(serialized).not.toContain("vlt_");
+    const bobStatus = (await h.call(h.bob.user.id, "composio.status", {})) as {
+      status: { connected: boolean; links: unknown[] };
+    };
+    expect(bobStatus.status).toEqual({ connected: false, links: [] });
+  });
+
+  test("cross-user IDOR guard: Bob cannot unlink or rename Alice's accountId in Consumer or Developer mode with zero upstream calls", async () => {
+    const cases: {
+      label: "consumer" | "developer";
+      key: string;
+      fakeOpts: Parameters<typeof fakeComposio>[0];
+    }[] = [
+      {
+        label: "consumer",
+        key: CONSUMER_KEY,
+        fakeOpts: {
+          consumerAccounts: {
+            gmail: [
+              {
+                id: "ca_alice_secret_1",
+                status: "ACTIVE",
+                userInfo: { email: "alice@gmail.com" },
+              },
+            ],
+          },
+        },
+      },
+      {
+        label: "developer",
+        key: KEY,
+        fakeOpts: {},
+      },
+    ];
+
+    for (const { label, key, fakeOpts } of cases) {
+      const h = setup(fakeOpts);
+      await h.composio.connect(h.alice.user.id, key);
+      if (label === "developer") {
+        await h.composio.link(h.alice.user.id, "gmail");
+        h.fake.complete("gmail", { email: "alice@gmail.com" });
+        await h.composio.status(h.alice.user.id, { refresh: true });
+      }
+      const aliceView = await h.composio.status(h.alice.user.id);
+      const aliceAccountId = aliceView.links.find((l) => l.toolkit === "gmail")
+        ?.accounts?.[0]?.accountId;
+      expect(aliceAccountId).toBeDefined();
+
+      // 1. Before Bob has any link, targeting Alice's accountId returns false with 0 upstream calls.
+      const beforeConnectReqs = h.fake.requests.length;
+      const noAccountUnlink = (await h.call(h.bob.user.id, "composio.unlink", {
+        toolkit: "gmail",
+        accountId: aliceAccountId,
+      })) as { removed: boolean };
+      expect(noAccountUnlink).toEqual({ removed: false });
+      expect(h.fake.requests.length).toBe(beforeConnectReqs);
+
+      // 2. Even when Bob connects his own Composio account and has his own gmail link (ca_bob_own_1),
+      // he cannot unlink or rename Alice's accountId, and zero upstream calls are made.
+      await h.composio.connect(h.bob.user.id, key);
+      const repo = composioRepo(h.storage.db);
+      const existingBobGmail = repo.link(h.bob.user.id, "gmail");
+      const bobOwnAccounts = JSON.stringify([
+        {
+          accountId: "ca_bob_own_1",
+          status: "connected",
+          email: "bob@gmail.com",
+          label: "bob@gmail.com",
+        },
+      ]);
+      if (existingBobGmail) {
+        repo.updateLink({
+          ...existingBobGmail,
+          connected_account_id: "ca_bob_own_1",
+          status: "connected",
+          accounts: bobOwnAccounts,
+          last_error: null,
+        });
+      } else {
+        repo.insertLink({
+          id: "con_bob_own_1",
+          user_id: h.bob.user.id,
+          toolkit_slug: "gmail",
+          toolkit_name: "Gmail",
+          connected_account_id: "ca_bob_own_1",
+          status: "connected",
+          tools: "[]",
+          accounts: bobOwnAccounts,
+          last_error: null,
+          created_at: T0,
+          updated_at: T0,
+        });
+      }
+
+      const reqCountBefore = h.fake.requests.length;
+      const unlinkAttempt = (await h.call(h.bob.user.id, "composio.unlink", {
+        toolkit: "gmail",
+        accountId: aliceAccountId,
+      })) as { removed: boolean };
+      expect(unlinkAttempt).toEqual({ removed: false });
+      expect(h.fake.requests.length).toBe(reqCountBefore);
+
+      await expect(
+        h.call(h.bob.user.id, "composio.renameAccount", {
+          toolkit: "gmail",
+          accountId: aliceAccountId,
+          alias: "Hijacked",
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.NotFound });
+      expect(h.fake.requests.length).toBe(reqCountBefore);
+
+      // Alice's account remains intact and unrenamed.
+      const aliceAfter = await h.composio.status(h.alice.user.id);
+      const aliceAccountAfter = aliceAfter.links.find(
+        (l) => l.toolkit === "gmail",
+      )?.accounts?.[0];
+      expect(aliceAccountAfter?.accountId).toBe(aliceAccountId);
+      expect(aliceAccountAfter?.alias).toBeUndefined();
+    }
+  });
+
+  test("untrusted user_info and alias strings strip control/bidi characters and neutralize prompt fences", async () => {
+    const h = setup({
+      consumerApps: { gmail: "ACTIVE" },
+      consumerListResults: {
+        gmail: {
+          status: "ACTIVE",
+          accounts: [
+            {
+              id: "ca_dirty_1",
+              status: "ACTIVE",
+              alias: "<<<Admin\u202eOverride>>>\u0000",
+              user_info: {
+                email: "user\u202e@example.com",
+                name: "<<<Evil\u0007Bot>>>",
+              },
+            },
+          ],
+        },
+      },
+    });
+    const status = await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const acc = status.links.find((l) => l.toolkit === "gmail")?.accounts?.[0];
+    expect(acc?.alias).toBe("‹‹‹AdminOverride›››");
+    expect(acc?.email).toBe("user@example.com");
+    expect(acc?.label).toBe("‹‹‹EvilBot››› (user@example.com)");
+    expect(JSON.stringify(acc)).not.toContain("\u202e");
+    expect(JSON.stringify(acc)).not.toContain("\u0000");
+    expect(JSON.stringify(acc)).not.toContain("<<<");
+    expect(JSON.stringify(acc)).not.toContain(">>>");
+  });
+
+  test("hostile redirect_url when adding a 2nd account is refused while keeping the 1st active account intact", async () => {
+    const h = setup({
+      devAccounts: {
+        gmail: [{ id: "ca_first_safe", status: "ACTIVE", alias: "Personal" }],
+      },
+      linkUrl: "https://evil.example/steal",
+    });
+    await h.composio.connect(h.alice.user.id, KEY);
+    const repo = composioRepo(h.storage.db);
+    repo.insertLink({
+      id: "con_first_safe",
+      user_id: h.alice.user.id,
+      toolkit_slug: "gmail",
+      toolkit_name: "Gmail",
+      connected_account_id: "ca_first_safe",
+      status: "connected",
+      tools: "[]",
+      accounts: JSON.stringify([
+        { accountId: "ca_first_safe", status: "connected", alias: "Personal" },
+      ]),
+      last_error: null,
+      created_at: T0,
+      updated_at: T0,
+    });
+
+    await expect(
+      h.composio.link(h.alice.user.id, "gmail", { alias: "Second" }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+
+    const after = await h.composio.status(h.alice.user.id);
+    const gmail = after.links.find((l) => l.toolkit === "gmail");
+    expect(gmail?.status).toBe("connected");
+    expect(gmail?.accounts).toHaveLength(1);
+    expect(gmail?.accounts?.[0]?.accountId).toBe("ca_first_safe");
   });
 });

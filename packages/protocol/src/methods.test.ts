@@ -24,6 +24,7 @@ import {
   PROTOCOL_VERSION,
   parseInbound,
   parseResult,
+  SubscriptionId,
   TOOL_CALL_SIGNED_FIELDS,
   ToolCallParams,
   ToolResultParams,
@@ -1887,19 +1888,52 @@ const samples: Record<
       },
     },
     "composio.link": {
-      params: { toolkit: "gmail" },
+      params: { toolkit: "gmail", alias: "Personal" },
       result: {
         url: "https://app.composio.dev/link/lt_0123456789",
+        accountId: "ca_0123456789",
         link: {
           toolkit: "gmail",
           name: "Gmail",
           status: "pending",
+          accounts: [
+            {
+              accountId: "ca_0123456789",
+              alias: "Personal",
+              status: "pending",
+            },
+          ],
         },
       },
     },
     "composio.unlink": {
-      params: { toolkit: "gmail" },
+      params: { toolkit: "gmail", accountId: "ca_0123456789" },
       result: { removed: true },
+    },
+    "composio.renameAccount": {
+      params: {
+        toolkit: "gmail",
+        accountId: "ca_0123456789",
+        alias: "School",
+      },
+      result: {
+        link: {
+          toolkit: "gmail",
+          name: "Gmail",
+          status: "connected",
+          accounts: [
+            {
+              accountId: "ca_0123456789",
+              email: "me@school.edu",
+              label: "me@school.edu",
+              alias: "School",
+              isDefault: true,
+              status: "connected",
+              connectedAt: 1_791_000_000_000,
+            },
+          ],
+        },
+      },
     },
     "composio.risk": {
       params: { tool: "GMAIL_FETCH_EMAILS", risk: "read" },
@@ -2906,17 +2940,72 @@ describe("contract details", () => {
     ).toBe(false);
   });
 
-  test("composio.link and composio.unlink accept toolkit slugs with underscores", () => {
+  test("composio.link and composio.unlink accept toolkit slugs with underscores and multi-account fields", () => {
     expect(
       ClientToHub["composio.link"].params.safeParse({
         toolkit: "google_sheets",
       }).success,
     ).toBe(true);
+    const linkWithAlias = ClientToHub["composio.link"].params.safeParse({
+      toolkit: "google_sheets",
+      alias: "  Work  ",
+    });
+    expect(linkWithAlias.success).toBe(true);
+    if (linkWithAlias.success) {
+      expect(linkWithAlias.data.alias).toBe("Work");
+    }
+    expect(
+      ClientToHub["composio.link"].params.safeParse({
+        toolkit: "google_sheets",
+        alias: "   ",
+      }).success,
+    ).toBe(false);
     expect(
       ClientToHub["composio.unlink"].params.safeParse({
         toolkit: "hacker_news",
       }).success,
     ).toBe(true);
+    expect(
+      ClientToHub["composio.unlink"].params.safeParse({
+        toolkit: "hacker_news",
+        accountId: "ca_123",
+      }).success,
+    ).toBe(true);
+  });
+
+  test("composio.renameAccount validates toolkit, accountId, and trimmed non-empty alias", () => {
+    const rename = ClientToHub["composio.renameAccount"];
+    const ok = rename.params.safeParse({
+      toolkit: "gmail",
+      accountId: " ca_123 ",
+      alias: "  Personal  ",
+    });
+    expect(ok.success).toBe(true);
+    if (ok.success) {
+      expect(ok.data.accountId).toBe("ca_123");
+      expect(ok.data.alias).toBe("Personal");
+    }
+    expect(
+      rename.params.safeParse({
+        toolkit: "gmail",
+        accountId: "ca_123",
+        alias: "   ",
+      }).success,
+    ).toBe(false);
+    expect(
+      rename.params.safeParse({
+        toolkit: "gmail",
+        accountId: "ca_123",
+        alias: "x".repeat(101),
+      }).success,
+    ).toBe(false);
+    expect(
+      rename.params.safeParse({
+        toolkit: "gmail",
+        accountId: "x".repeat(201),
+        alias: "Personal",
+      }).success,
+    ).toBe(false);
   });
 
   test("composio.preset validates preset enum strictly and allows approvalPreset/recommended on views", () => {
@@ -3244,5 +3333,46 @@ describe("notification preferences schemas and strict validation", () => {
         expect(res.error.code).toBe(ErrorCode.InvalidParams);
       }
     }
+  });
+});
+
+describe("subscription usage schema", () => {
+  test("accepts antigravity subscription usage with multiple windows", () => {
+    expect(SubscriptionId.safeParse("antigravity").success).toBe(true);
+    const parsed = ClientToHub["usage.subscriptions"].result.safeParse({
+      subscriptions: [
+        {
+          id: "antigravity",
+          checkedAt: 1_791_000_000_000,
+          accounts: [
+            {
+              label: "Antigravity",
+              windows: [
+                {
+                  name: "Gemini 5-hour",
+                  usedPercent: 10,
+                  resetsAt: 1_791_018_000_000,
+                },
+                {
+                  name: "Gemini Weekly",
+                  usedPercent: 35,
+                  resetsAt: 1_791_600_000_000,
+                },
+                {
+                  name: "Claude and GPT 5-hour",
+                  usedPercent: 0,
+                },
+                {
+                  name: "Claude and GPT Weekly",
+                  usedPercent: 73,
+                  resetsAt: 1_791_600_000_000,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
   });
 });
