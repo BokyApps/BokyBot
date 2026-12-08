@@ -51,6 +51,7 @@ import {
   watchAntigravityTurnOutcome,
 } from "../../packages/hub/src/runtimes/antigravity.ts";
 import { antigravitySignedIn } from "../../packages/hub/src/runtimes/antigravity-paths.ts";
+import { antigravityPlanUsage } from "../../packages/hub/src/runtimes/antigravity-usage.ts";
 import { brainHandler } from "../../packages/hub/src/runtimes/brains.ts";
 import {
   type FakeStep,
@@ -166,19 +167,30 @@ describe("the Hub never reads the Antigravity token or talks to Google itself", 
     expect(guard).toMatch(/lstat/);
   });
 
-  test("no Antigravity source fetches anything or keeps a usage poller", () => {
+  test("no Antigravity source fetches anything, reads credential files directly, or masquerades as another client", () => {
     const agy = all.filter(
       ({ rel }) => rel.startsWith("runtimes") && /antigravity/.test(rel),
     );
     expect(agy.map((s) => s.rel).sort()).toEqual([
       join("runtimes", "antigravity-paths.ts"),
+      join("runtimes", "antigravity-usage.ts"),
       join("runtimes", "antigravity.ts"),
     ]);
-    for (const { text } of agy) {
+    for (const { rel, text } of agy) {
       expect(text).not.toMatch(/\bfetch\(/);
-      expect(text).not.toMatch(/antigravity-usage/);
       expect(text).not.toMatch(/name:\s*"zed"/);
       expect(text).not.toMatch(/systemPrompt/);
+      if (rel === join("runtimes", "antigravity-usage.ts")) {
+        for (const read of [
+          /readFile/,
+          /createReadStream/,
+          /\bopen\(/,
+          /openSync/,
+          /Bun\.file/,
+          /\bDatabase\b/,
+        ])
+          expect(text).not.toMatch(read);
+      }
     }
   });
 });
@@ -854,5 +866,25 @@ describe("symlinked native files are never followed", () => {
       .run(Buffer.from("reason:QUOTA_EXHAUSTED"));
     late.close();
     expect(await check("end_turn")).toBeUndefined();
+
+    const linkedHome = join(root, "linked-home");
+    mkdirSync(linkedHome);
+    symlinkSync(
+      join(home, "antigravity-acp"),
+      join(linkedHome, "antigravity-acp"),
+    );
+    let usageSpawned = 0;
+    expect(
+      await antigravityPlanUsage({
+        path: "/srv/hub/runtimes/antigravity/antigravity",
+        home: linkedHome,
+        env: {},
+        run: async () => {
+          usageSpawned++;
+          return null;
+        },
+      }),
+    ).toBeNull();
+    expect(usageSpawned).toBe(0);
   });
 });
