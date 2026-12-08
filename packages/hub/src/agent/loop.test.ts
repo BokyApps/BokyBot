@@ -77,7 +77,9 @@ interface Harness {
 function harness(
   script: mockLlm.Script,
   opts: {
-    routerResult?: (req: ToolCallRequest) => Partial<ToolResult> | Error;
+    routerResult?: (
+      req: ToolCallRequest,
+    ) => Partial<ToolResult> | Error | Promise<Partial<ToolResult> | Error>;
     authorize?: (c: CallToAuthorize) => Authorization;
     botTools?: string[];
     llm?: LlmProvider;
@@ -183,8 +185,8 @@ function harness(
   const router = {
     call: async (req: ToolCallRequest): Promise<ToolResult> => {
       routed.push(req);
-      const outcome = opts.routerResult?.(req) ?? {};
-      if (outcome instanceof Error) throw outcome;
+      const rawOutcome = opts.routerResult?.(req) ?? {};
+      if (rawOutcome instanceof Error) throw rawOutcome;
       const callId = newId("toolCall") as ToolCallId;
       const deviceId = (req.deviceId ?? pc.id) as DeviceId;
       await req.beforeDispatch?.({
@@ -197,6 +199,8 @@ function harness(
         expiresAt: 0,
         timeoutMs: 1000,
       });
+      const outcome = await rawOutcome;
+      if (outcome instanceof Error) throw outcome;
       return {
         callId,
         deviceId,
@@ -1236,6 +1240,82 @@ describe("H-05 review regressions", () => {
         r.messages.some((m) => m.content === STUCK_NUDGE),
       ),
     ).toBe(false);
+  });
+
+  test("OB-102: watchRun skips judge calls while waiting or when an in-flight tool call already got PROGRESS", async () => {
+    let judgeCalls = 0;
+    const llm = new MockLlm(
+      [
+        callShell({ command: "make build", device: "pc" }),
+        reply({ text: "Done." }),
+      ],
+      { delayMs: 45 },
+    );
+    const h = harness([], {
+      llm,
+      routerResult: () => ({ output: "ok" }),
+      extra: {
+        progressCheckMs: 12,
+        progressJudge: () => {
+          judgeCalls += 1;
+          return Promise.resolve({ kind: "progress" });
+        },
+      },
+    });
+    const sent = await h.agent.send(h.alice.user.id, {
+      conversationId: h.alice.conversation.id,
+      text: "run long build",
+    });
+    // Mark run waiting for a short window while watchdog ticks.
+    h.storage.runs.update(h.alice.user.id, sent.runId, {
+      waiting: { runtimeId: "claude", until: Date.now() + 60_000 },
+    });
+    await Bun.sleep(35);
+    const callsWhileWaiting = judgeCalls;
+    expect(callsWhileWaiting).toBe(0);
+
+    h.storage.runs.update(h.alice.user.id, sent.runId, { waiting: null });
+    const done = await sent.done;
+    expect(done.status).toBe("succeeded");
+  });
+
+  test("OB-102: watchRun deduplicates repeated PROGRESS checks on unchanged in-flight tool calls", async () => {
+    let judgeCalls = 0;
+    let releaseRouter: (() => void) | undefined;
+    let onFirstJudge!: () => void;
+    const firstJudgeDone = new Promise<void>((r) => {
+      onFirstJudge = r;
+    });
+    const llm = new MockLlm([
+      callShell({ command: "slow-job", device: "pc" }),
+      reply({ text: "Finished." }),
+    ]);
+    const h = harness([], {
+      llm,
+      routerResult: () =>
+        new Promise((resolve) => {
+          releaseRouter = () => resolve({ output: "ok" });
+        }),
+      extra: {
+        progressCheckMs: 15,
+        progressJudge: () => {
+          judgeCalls += 1;
+          onFirstJudge();
+          return Promise.resolve({ kind: "progress" });
+        },
+      },
+    });
+    const sent = await h.agent.send(h.alice.user.id, {
+      conversationId: h.alice.conversation.id,
+      text: "run slow job",
+    });
+    await firstJudgeDone;
+    await Bun.sleep(65);
+    const callsWhileInFlight = judgeCalls;
+    releaseRouter?.();
+    const run = await sent.done;
+    expect(run.status).toBe("succeeded");
+    expect(callsWhileInFlight).toBe(1);
   });
 
   test.each([

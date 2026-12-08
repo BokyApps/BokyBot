@@ -43,6 +43,7 @@ import { RawPeer } from "./harness/index.ts";
 const PROJECT_TOOL_NAMES = [
   "task_spawn",
   "task_list",
+  "task_checkin",
   "task_handoff",
   "task_settle",
 ] as const;

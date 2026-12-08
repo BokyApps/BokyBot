@@ -4,6 +4,8 @@ import {
   type BotId,
   type ConversationId,
   ErrorCode,
+  MAX_TASK_CHECKINS,
+  MAX_TASK_STALL_RECOVERIES,
   newId,
   RpcError,
   type Run,
@@ -25,6 +27,8 @@ import {
   createProjectService,
   type ProjectService,
   resolveBrainSwarm,
+  STALL_RECOVERY_DELAY_MS,
+  STALL_RECOVERY_PROMPT,
 } from "./service.ts";
 
 function must<T>(value: T | null | undefined, label: string): T {
@@ -1159,5 +1163,300 @@ describe("createProjectService", () => {
       taskId: created.task.id,
     }) as unknown as { ok: boolean };
     expect(deleted.ok).toBe(true);
+  });
+
+  test("scheduleCheckin, captureRuntimeTimer, and tick suppress intermediate spam, wake due tasks, and enforce caps", async () => {
+    const s = setup();
+    const sourceConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Main",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Install Parabolic",
+        prompt: "Install flatpak",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+    const run1Id = must(task.lastRunId, "task.lastRunId");
+
+    // Simulate Antigravity runtime timer captured before run1 finishes succeeded.
+    const captured = s.service.captureRuntimeTimer(s.owner.user.id, task.id, {
+      delaySeconds: 180,
+      note: "Verify flatpak installation completed.",
+    });
+    expect(captured?.checkinAt).toBe(T0 + 1_000 + 180_000);
+    expect(captured?.checkinPrompt).toBe(
+      "Verify flatpak installation completed.",
+    );
+    expect(s.service.hasPendingCheckin(s.owner.user.id, task.id)).toBe(true);
+
+    // Explicit checkinAt already set -> second captureRuntimeTimer is a no-op (respects explicit check-in).
+    expect(
+      s.service.captureRuntimeTimer(s.owner.user.id, task.id, {
+        delaySeconds: 60,
+        note: "Should not overwrite",
+      }),
+    ).toBeNull();
+
+    // Finish run1 while waiting for check-in -> main-chat **Task update:** must be suppressed.
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: task.conversationId,
+      role: "assistant",
+      text: "Waiting for flatpak download.",
+      final: true,
+      runId: run1Id,
+      createdAt: T0 + 1_050,
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: run1Id,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: task.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0 + 1_000,
+          finishedAt: T0 + 1_100,
+        },
+      },
+    });
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
+    ).toHaveLength(0);
+
+    // Tick before checkinAt -> does not fire early.
+    s.advance(60_000);
+    s.service.tick();
+    await Promise.resolve();
+    expect(s.sent).toHaveLength(1);
+
+    // Advance past checkinAt -> tick clears checkinAt, increments checkinCount, and dispatches check-in run.
+    s.advance(130_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(s.sent).toHaveLength(2);
+    expect(s.sent[1]?.params.text).toContain(
+      `[Check-in 1/${MAX_TASK_CHECKINS}]`,
+    );
+    expect(s.sent[1]?.params.text).toContain(
+      "Verify flatpak installation completed.",
+    );
+
+    const afterTick = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterTick.checkinAt).toBeUndefined();
+    expect(afterTick.checkinPrompt).toBeUndefined();
+    expect(afterTick.checkinCount).toBe(1);
+
+    // Finish check-in run cleanly after settling -> main-chat report posts now!
+    const run2Id = must(afterTick.lastRunId, "afterTick.lastRunId");
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task.id, state: "settled" },
+    );
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: task.conversationId,
+      role: "assistant",
+      text: "Parabolic installed cleanly.",
+      final: true,
+      runId: run2Id,
+      createdAt: T0 + 200_000,
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: run2Id,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: task.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0 + 191_000,
+          finishedAt: T0 + 200_000,
+        },
+      },
+    });
+    const sourceMsgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      sourceConv.id,
+    );
+    expect(sourceMsgs.map((m) => m.text)).toEqual([
+      "**Task completed:** Install Parabolic\n\nParabolic installed cleanly.",
+    ]);
+    // Settling also cleared checkinCount.
+    expect(
+      s.service.getTask(s.owner.user.id, { kind: "user" }, task.id)
+        .checkinCount,
+    ).toBeUndefined();
+  });
+
+  test("auto-recovers silent stall_timeout failures up to cap, then reports failure, and resets counters on user steering", async () => {
+    const s = setup();
+    const sourceConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Main",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Repair USB",
+        prompt: "Write ISO",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+
+    const failStall = (runId: RunId, at: number) => {
+      s.service.onRunEvent({
+        type: "run.started",
+        data: {
+          run: {
+            id: runId,
+            userId: s.owner.user.id,
+            botId: s.owner.bot.id,
+            conversationId: task.conversationId,
+            trigger: "task",
+            status: "running",
+            tainted: false,
+            taintSources: [],
+            startedAt: at,
+          },
+        },
+      });
+      s.service.onRunEvent({
+        type: "run.finished",
+        data: {
+          run: {
+            id: runId,
+            userId: s.owner.user.id,
+            botId: s.owner.bot.id,
+            conversationId: task.conversationId,
+            trigger: "task",
+            status: "failed",
+            error: {
+              code: "stall_timeout",
+              message: "no runtime activity for too long; restarting turn",
+            },
+            tainted: false,
+            taintSources: [],
+            startedAt: at,
+            finishedAt: at + 1_000,
+          },
+        },
+      });
+    };
+
+    // Recoveries 1..MAX_TASK_STALL_RECOVERIES schedule a silent recovery check-in without spamming main chat.
+    const run1Id = must(task.lastRunId, "task.lastRunId");
+    failStall(run1Id, T0 + 2_000);
+    const afterStall1 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterStall1.stallRecoveries).toBe(1);
+    expect(afterStall1.checkinAt).toBe(T0 + 1_000 + STALL_RECOVERY_DELAY_MS);
+    expect(afterStall1.checkinPrompt).toBe(STALL_RECOVERY_PROMPT);
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
+    ).toHaveLength(0);
+
+    // Simulate tick firing recovery 1 -> second stall_timeout still recovers (stallRecoveries = 2).
+    s.advance(STALL_RECOVERY_DELAY_MS + 1_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const afterTick1 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterTick1.checkinCount).toBe(1);
+    failStall(must(afterTick1.lastRunId, "run2"), T0 + 20_000);
+    const afterStall2 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterStall2.stallRecoveries).toBe(MAX_TASK_STALL_RECOVERIES);
+    expect(afterStall2.checkinAt).toBeDefined();
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
+    ).toHaveLength(0);
+
+    // Exhausted retries -> third stall_timeout does NOT schedule another check-in and DOES report failure to main chat.
+    s.advance(STALL_RECOVERY_DELAY_MS + 1_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const afterTick2 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    failStall(must(afterTick2.lastRunId, "run3"), T0 + 40_000);
+    const exhausted = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(exhausted.checkinAt).toBeUndefined();
+    const msgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      sourceConv.id,
+    );
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]?.text).toContain("**Task failed:** Repair USB");
+
+    // User steering run resets checkinCount and stallRecoveries back to 0 (omitted).
+    const steerRunId = newId("run");
+    s.service.onRunEvent({
+      type: "run.started",
+      data: {
+        run: {
+          id: steerRunId,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: task.conversationId,
+          trigger: "user",
+          status: "running",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0 + 50_000,
+        },
+      },
+    });
+    const steered = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(steered.checkinCount).toBeUndefined();
+    expect(steered.stallRecoveries).toBeUndefined();
   });
 });

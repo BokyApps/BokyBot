@@ -23,6 +23,11 @@ export const TASKS_MAX = 200;
 export const TASK_TITLE_MAX = 200;
 export const TASK_PROMPT_MAX = 8_000;
 export const TASK_NOTE_MAX = 4_000;
+export const TASK_CHECKIN_MIN_SECONDS = 30;
+export const TASK_CHECKIN_DEFAULT_SECONDS = 300;
+export const TASK_CHECKIN_MAX_SECONDS = 86_400;
+export const MAX_TASK_CHECKINS = 12;
+export const MAX_TASK_STALL_RECOVERIES = 2;
 
 /**
  * Multi-line prose for task prompts and handoff notes.
@@ -60,6 +65,10 @@ export const Task = z.object({
   prompt: taskProse(TASK_PROMPT_MAX),
   state: TaskState,
   scheduledAt: Timestamp.optional(),
+  checkinAt: Timestamp.optional(),
+  checkinPrompt: taskProse(TASK_NOTE_MAX).optional(),
+  checkinCount: z.number().int().nonnegative().optional(),
+  stallRecoveries: z.number().int().nonnegative().optional(),
   lastRunId: RunId.optional(),
   lastRunStatus: RunStatus.optional(),
   createdBy: TaskAuthor,

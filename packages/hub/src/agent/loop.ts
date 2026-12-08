@@ -29,6 +29,7 @@ import type {
   ConversationId,
   Run,
   RunId,
+  TraceStep,
   UserId,
 } from "@bokybot/protocol";
 import { resolveBrainSwarm } from "../projects/service.ts";
@@ -760,6 +761,25 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
    * the trace; stuck is a warning with the judge's reason (untrusted, shown to the person
    * only) and `onStuck`; anything else is a log line. It never ends the run.
    */
+  function hasInFlightToolCall(steps: readonly TraceStep[]): boolean {
+    const finished = new Set<string>();
+    for (const s of steps) {
+      if (s.kind === "tool_result") finished.add(s.callId);
+    }
+    return steps.some((s) => s.kind === "tool_call" && !finished.has(s.callId));
+  }
+
+  function workStepCount(steps: readonly TraceStep[]): number {
+    let count = 0;
+    for (const s of steps) {
+      if (s.kind === "note" && s.text.startsWith("Progress check after ")) {
+        continue;
+      }
+      count += 1;
+    }
+    return count;
+  }
+
   function watchRun(o: {
     judge: ProgressJudge;
     userId: UserId;
@@ -773,19 +793,40 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const request = o.run.triggerMessageId
       ? (storage.messages.get(o.userId, o.run.triggerMessageId)?.text ?? "")
       : "";
+    let lastProgressSteps = -1;
+    let skipped = false;
     return startRunWatchdog({
       everyMs: options.progressCheckMs ?? DEFAULT_PROGRESS_CHECK_MS,
-      check: (signal) =>
-        o.judge({
+      check: async (signal) => {
+        skipped = false;
+        if (storage.runs.get(o.userId, o.run.id)?.waiting !== undefined) {
+          skipped = true;
+          return { kind: "unknown" };
+        }
+        const steps = storage.traceSteps.listForRun(o.userId, o.run.id);
+        const workSteps = workStepCount(steps);
+        if (lastProgressSteps === workSteps && hasInFlightToolCall(steps)) {
+          skipped = true;
+          return { kind: "unknown" };
+        }
+        const verdict = await o.judge({
           userId: o.userId,
           bot: o.bot,
           request,
           elapsedMs: now() - startedAt,
-          steps: storage.traceSteps.listForRun(o.userId, o.run.id),
+          steps,
           now: now(),
           signal,
-        }),
+        });
+        if (verdict.kind === "progress") {
+          lastProgressSteps = workSteps;
+        } else if (verdict.kind === "stuck") {
+          lastProgressSteps = -1;
+        }
+        return verdict;
+      },
       onVerdict: (verdict) => {
+        if (skipped) return;
         const after = `Progress check after ${formatMinutes(now() - startedAt)}`;
         if (verdict.kind === "progress") {
           o.note("info", `${after}: still getting somewhere.`);

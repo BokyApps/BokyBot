@@ -337,6 +337,7 @@ export function TaskThreadPane({
   const botDisplay = bot ? visible(bot.name) : (activeBotId ?? "Bot");
   const isScheduledFuture =
     task?.scheduledAt !== undefined && task.scheduledAt > now;
+  const isCheckinFuture = task?.checkinAt !== undefined && task.checkinAt > now;
 
   const creatorBotId =
     task?.createdBy.kind === "bot" ? task.createdBy.botId : undefined;
@@ -472,6 +473,12 @@ export function TaskThreadPane({
               {isScheduledFuture && task?.scheduledAt !== undefined ? (
                 <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
                   Scheduled {formatScheduledTime(task.scheduledAt)}
+                </span>
+              ) : null}
+
+              {isCheckinFuture && task?.checkinAt !== undefined ? (
+                <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
+                  Next check-in {formatScheduledTime(task.checkinAt)}
                 </span>
               ) : null}
             </div>

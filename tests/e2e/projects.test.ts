@@ -54,6 +54,7 @@ const { MockLlm } = mockLlm;
 const TASK_TOOL_NAMES = [
   "task_spawn",
   "task_list",
+  "task_checkin",
   "task_handoff",
   "task_settle",
 ] as const;

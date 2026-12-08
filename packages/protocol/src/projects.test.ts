@@ -5,6 +5,11 @@ import { Bot } from "./domain.ts";
 import { EVENT_TYPES, Event } from "./events.ts";
 import { ClientToHub } from "./methods.ts";
 import {
+  MAX_TASK_CHECKINS,
+  MAX_TASK_STALL_RECOVERIES,
+  TASK_CHECKIN_DEFAULT_SECONDS,
+  TASK_CHECKIN_MAX_SECONDS,
+  TASK_CHECKIN_MIN_SECONDS,
   TASK_NOTE_MAX,
   TASK_PROMPT_MAX,
   TASK_TITLE_MAX,
@@ -21,6 +26,11 @@ describe("tasks protocol", () => {
     expect(TASK_TITLE_MAX).toBe(200);
     expect(TASK_PROMPT_MAX).toBe(8_000);
     expect(TASK_NOTE_MAX).toBe(4_000);
+    expect(TASK_CHECKIN_MIN_SECONDS).toBe(30);
+    expect(TASK_CHECKIN_DEFAULT_SECONDS).toBe(300);
+    expect(TASK_CHECKIN_MAX_SECONDS).toBe(86_400);
+    expect(MAX_TASK_CHECKINS).toBe(12);
+    expect(MAX_TASK_STALL_RECOVERIES).toBe(2);
   });
 
   test("taskProse allows multiline newlines/tabs and rejects control/spoofing chars", () => {
@@ -50,6 +60,15 @@ describe("tasks protocol", () => {
   test("Task schema validates valid records and rejects invalid ones", () => {
     expect(Task.parse(f.taskWorking)).toEqual(f.taskWorking);
     expect(Task.parse(f.task)).toEqual(f.task);
+    expect(
+      Task.parse({
+        ...f.taskWorking,
+        checkinAt: f.taskWorking.updatedAt + 300_000,
+        checkinPrompt: "Verify package install finished.",
+        checkinCount: 2,
+        stallRecoveries: 1,
+      }),
+    ).toMatchObject({ checkinCount: 2, stallRecoveries: 1 });
 
     expect(TaskState.options).toEqual(["working", "settled"]);
 
@@ -164,6 +183,7 @@ describe("tasks protocol", () => {
     for (const preset of STARTER_BOT_PRESETS) {
       expect(preset.tools).toContain("task_spawn");
       expect(preset.tools).toContain("task_list");
+      expect(preset.tools).toContain("task_checkin");
       expect(preset.tools).toContain("task_handoff");
       expect(preset.tools).toContain("task_settle");
       expect(preset.tools as readonly string[]).not.toContain("project_list");

@@ -96,6 +96,7 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   wiki_write: ["title", "summary", "content"],
   wiki_ingest: ["title", "content", "url"],
   task_spawn: ["title", "prompt"],
+  task_checkin: ["note"],
   task_handoff: ["note"],
 };
 

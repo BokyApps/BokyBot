@@ -36,6 +36,7 @@ import { v112GitAccountUnverified } from "./v112_git_account_unverified.ts";
 import { v113AgentProjects } from "./v113_agent_projects.ts";
 import { v114TasksAndBrainSwarm } from "./v114_tasks_and_brain_swarm.ts";
 import { v115PurgeLegacyProjectEvents } from "./v115_purge_legacy_project_events.ts";
+import { v116TaskCheckins } from "./v116_task_checkins.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -61,6 +62,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v113AgentProjects,
   v114TasksAndBrainSwarm,
   v115PurgeLegacyProjectEvents,
+  v116TaskCheckins,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

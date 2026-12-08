@@ -15,6 +15,8 @@ import {
   MAX_ATTACHMENTS,
   newId,
   type Run,
+  TASK_CHECKIN_MAX_SECONDS,
+  TASK_CHECKIN_MIN_SECONDS,
   type ToolCallId,
   type ToolSpec,
   type TraceStepId,
@@ -65,6 +67,45 @@ const NATIVE_SUBAGENT_TOOLS = new Set([
   "spawn_agent",
   "subagent",
 ]);
+
+/** How long a background task harness may emit zero events (without waiting on a tool or user) before restarting. */
+export const DEFAULT_TASK_SILENT_STALL_MS = 5 * 60_000;
+
+function extractNativeRuntimeTimer(
+  tool: string,
+  args: Record<string, unknown>,
+): { delaySeconds: number; note?: string } | null {
+  if (tool.startsWith("mcp_hub_")) return null;
+  if (typeof args.name === "string" && args.name.startsWith("mcp_hub_")) {
+    return null;
+  }
+  const nested = args.args;
+  const raw =
+    nested && typeof nested === "object" && !Array.isArray(nested)
+      ? (nested as Record<string, unknown>)
+      : args;
+  if (raw.CronExpression !== undefined || raw.cronExpression !== undefined) {
+    return null;
+  }
+  const rawDuration = raw.DurationSeconds ?? raw.durationSeconds;
+  if (
+    typeof rawDuration !== "number" ||
+    !Number.isFinite(rawDuration) ||
+    rawDuration <= 0
+  ) {
+    return null;
+  }
+  const delaySeconds = Math.min(
+    TASK_CHECKIN_MAX_SECONDS,
+    Math.max(TASK_CHECKIN_MIN_SECONDS, Math.round(rawDuration)),
+  );
+  const rawPrompt = raw.Prompt ?? raw.prompt;
+  const note =
+    typeof rawPrompt === "string" && rawPrompt.trim() !== ""
+      ? rawPrompt.trim()
+      : undefined;
+  return { delaySeconds, ...(note ? { note } : {}) };
+}
 
 export interface HarnessBridgeParams {
   userId: UserId;
@@ -557,20 +598,52 @@ export async function executeRuntime(
       ownFiles: boolean;
     }
   >();
+  const turnController = new AbortController();
+  const turnSignal = AbortSignal.any([signal, turnController.signal]);
+  let lastActivityAt = now();
+  const inFlightCalls = new Set<string>();
+  let stalledSilently = false;
+  let capturedRuntimeTimer: { delaySeconds: number; note?: string } | undefined;
+  const silentStallMs =
+    !delegation && ctx.taskContext !== undefined
+      ? (options.taskSilentStallMs ?? DEFAULT_TASK_SILENT_STALL_MS)
+      : 0;
+  let stallTimer: ReturnType<typeof setInterval> | undefined;
+  if (silentStallMs > 0) {
+    const tickMs = Math.min(
+      15_000,
+      Math.max(10, Math.floor(silentStallMs / 3)),
+    );
+    stallTimer = setInterval(() => {
+      if (turnSignal.aborted) return;
+      if (
+        inFlightCalls.size > 0 ||
+        storage.runs.get(userId, runId)?.waiting !== undefined
+      ) {
+        lastActivityAt = now();
+        return;
+      }
+      if (now() - lastActivityAt >= silentStallMs) {
+        stalledSilently = true;
+        turnController.abort();
+      }
+    }, tickMs);
+    stallTimer.unref?.();
+  }
   const iterator = session
     .turn(
       {
         text: input,
         ...(turn && turn.images.length > 0 ? { images: turn.images } : {}),
       },
-      signal,
+      turnSignal,
     )
     [Symbol.asyncIterator]();
   // Raced against the abort, as a provider stream is: a runtime that ignores `signal`
   // can't hold the run past a cancel or the wall-clock limit.
   const aborted = new Promise<"aborted">((resolve) => {
-    if (signal.aborted) resolve("aborted");
-    signal.addEventListener("abort", () => resolve("aborted"), {
+    if (turnSignal.aborted) resolve("aborted");
+    turnSignal.addEventListener("abort", () => resolve("aborted"), {
       once: true,
     });
   });
@@ -585,6 +658,7 @@ export async function executeRuntime(
       }
       if (next === "aborted" || next.done) break;
       const event = next.value;
+      lastActivityAt = now();
       if (event.type !== "reasoning") endReasoning();
       if (event.type === "text") {
         text += event.text;
@@ -604,6 +678,11 @@ export async function executeRuntime(
         reasoning.text += event.text;
         flushReasoning(false);
       } else if (event.type === "tool_call") {
+        inFlightCalls.add(event.id);
+        if (ctx.taskContext?.taskId) {
+          const timer = extractNativeRuntimeTimer(event.tool, event.args);
+          if (timer) capturedRuntimeTimer = timer;
+        }
         // Text before a tool call is narration: the trace's, never the answer.
         if (text.trim() !== "") note("info", text.trim());
         text = "";
@@ -628,6 +707,7 @@ export async function executeRuntime(
           startedAt: now(),
         });
       } else if (event.type === "tool_result") {
+        inFlightCalls.delete(event.id);
         const call = calls.get(event.id);
         if (!call) continue;
         const { callId, tool, source } = call;
@@ -702,6 +782,7 @@ export async function executeRuntime(
       }
     }
   } finally {
+    if (stallTimer) clearInterval(stallTimer);
     void Promise.resolve(iterator.return?.()).catch(() => {});
     endReasoning();
     // Kept even when the turn failed: the runtime's session still holds what was said.
@@ -718,6 +799,12 @@ export async function executeRuntime(
   }
 
   if (signal.aborted) return stopped();
+  if (stalledSilently) {
+    return fail(
+      "stall_timeout",
+      "no runtime activity for too long; restarting turn",
+    );
+  }
   if (!terminal || broken) {
     return fail("runtime_error", `${runtimeId} ended without finishing`);
   }
@@ -727,12 +814,28 @@ export async function executeRuntime(
       `${runtimeId} failed: ${clip(cleanUntrusted(terminal.message), 500)}`,
     );
   }
-  const answer = text.trim();
+  if (!delegation && ctx.taskContext?.taskId && capturedRuntimeTimer) {
+    options.onTaskRuntimeTimer?.(
+      userId,
+      ctx.taskContext.taskId,
+      capturedRuntimeTimer,
+    );
+  }
+  const rawAnswer = text.trim();
   // DF-64b: a turn that handed the conversation on needs no answer of its own; the
   // peer's run answers.
-  if (answer === "" && hasQueuedHandoff(runId)) {
+  if (rawAnswer === "" && hasQueuedHandoff(runId)) {
     return finish(userId, runId, "succeeded", undefined, usage);
   }
+  const hasScheduledCheckin =
+    !delegation &&
+    ctx.taskContext?.taskId !== undefined &&
+    (capturedRuntimeTimer !== undefined ||
+      options.hasPendingTaskCheckin?.(userId, ctx.taskContext.taskId) === true);
+  const answer =
+    rawAnswer === "" && hasScheduledCheckin
+      ? "Waiting for scheduled check-in."
+      : rawAnswer;
   if (answer === "") {
     return fail("empty_answer", `${runtimeId} ended without an answer`);
   }

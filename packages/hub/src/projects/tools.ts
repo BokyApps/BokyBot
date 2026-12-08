@@ -3,7 +3,11 @@ import {
   BotId,
   defineTool,
   ErrorCode,
+  MAX_TASK_CHECKINS,
   RpcError,
+  TASK_CHECKIN_DEFAULT_SECONDS,
+  TASK_CHECKIN_MAX_SECONDS,
+  TASK_CHECKIN_MIN_SECONDS,
   TASK_NOTE_MAX,
   TASK_PROMPT_MAX,
   TASK_TITLE_MAX,
@@ -140,7 +144,25 @@ export const taskSettleDef = defineTool({
   risk: "write",
 });
 
-/** Creates the 4 Hub tools for background task threads. */
+export const taskCheckinDef = defineTool({
+  name: "task_checkin",
+  description:
+    "Schedule a durable Hub check-in for a background task (default 300s / 5 min) when waiting on a long detached command, build, or install. Uses 0 tokens while waiting and survives turn end and Hub restarts. Omit taskId inside a task thread to check in on the current task.",
+  params: z.object({
+    taskId: TaskId.optional(),
+    delaySeconds: z
+      .number()
+      .int()
+      .min(TASK_CHECKIN_MIN_SECONDS)
+      .max(TASK_CHECKIN_MAX_SECONDS)
+      .optional(),
+    note: z.string().min(1).max(TASK_NOTE_MAX).optional(),
+  }),
+  targetable: false,
+  risk: "write",
+});
+
+/** Creates the 5 Hub tools for background task threads. */
 export function createProjectTools(options: TaskToolsOptions): HubTool[] {
   const { service, isOwner, isFeatureEnabled } = options;
 
@@ -281,11 +303,19 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
         }
         const lines = tasks.map((t) => {
           const botLabel = stripInvisible(botNames.get(t.botId) ?? t.botId);
-          const runInfo = t.lastRunStatus
+          const isActiveRun =
+            t.lastRunStatus === "queued" ||
+            t.lastRunStatus === "running" ||
+            t.lastRunStatus === "awaiting_approval";
+          const runInfo = isActiveRun
             ? `run:${t.lastRunStatus}`
-            : t.scheduledAt !== undefined
-              ? `scheduled:${new Date(t.scheduledAt).toISOString()}`
-              : "idle";
+            : t.checkinAt !== undefined
+              ? `checkin:${new Date(t.checkinAt).toISOString()}`
+              : t.lastRunStatus
+                ? `run:${t.lastRunStatus}`
+                : t.scheduledAt !== undefined
+                  ? `scheduled:${new Date(t.scheduledAt).toISOString()}`
+                  : "idle";
           const handoffInfo = t.handedOffFromBotId
             ? ` from:${stripInvisible(botNames.get(t.handedOffFromBotId) ?? t.handedOffFromBotId)}`
             : "";
@@ -416,9 +446,80 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
     },
   };
 
-  return [taskSpawnTool, taskListTool, taskHandoffTool, taskSettleTool].map(
-    (tool) => featureTool(tool, "projects", isFeatureEnabled),
-  );
+  const taskCheckinTool: HubTool = {
+    def: taskCheckinDef,
+    source: "hub",
+    taints: false,
+    ownProjects: true,
+    offeredTo: offered,
+    summarize(rawArgs) {
+      const sec =
+        typeof rawArgs.delaySeconds === "number" &&
+        Number.isFinite(rawArgs.delaySeconds)
+          ? `${Math.round(rawArgs.delaySeconds)}s`
+          : `${TASK_CHECKIN_DEFAULT_SECONDS}s`;
+      return `Schedule check-in (${sec})`;
+    },
+    async run(rawArgs, ctx) {
+      if (!offered(ctx.userId, ctx.bot)) {
+        return toolError("forbidden", "Tasks are owner-only");
+      }
+      if (ctx.unattended) {
+        return toolError(
+          "refused_unattended",
+          "task_checkin cannot run from an unattended run",
+        );
+      }
+      const parsed = taskCheckinDef.params.safeParse(rawArgs);
+      if (!parsed.success) {
+        return toolError("invalid_params", "Invalid task_checkin parameters");
+      }
+      const args = parsed.data;
+      const resolvedTaskId =
+        args.taskId ??
+        (ctx.conversationId
+          ? service.getByConversation(ctx.userId, ctx.conversationId)?.id
+          : undefined);
+      if (!resolvedTaskId) {
+        return toolError(
+          "invalid_params",
+          "taskId is required outside a background task thread",
+        );
+      }
+      const actor: TaskAuthor = { kind: "bot", botId: ctx.bot.id };
+      const delaySeconds = args.delaySeconds ?? TASK_CHECKIN_DEFAULT_SECONDS;
+      try {
+        const updated = service.scheduleCheckin(ctx.userId, actor, {
+          taskId: resolvedTaskId,
+          delayMs: delaySeconds * 1000,
+          ...(args.note !== undefined ? { note: args.note } : {}),
+        });
+        return okOutput(
+          JSON.stringify({
+            taskId: updated.id,
+            ...(updated.checkinAt !== undefined
+              ? { checkinAt: new Date(updated.checkinAt).toISOString() }
+              : {}),
+            delaySeconds,
+            remainingCheckins: Math.max(
+              0,
+              MAX_TASK_CHECKINS - (updated.checkinCount ?? 0),
+            ),
+          }),
+        );
+      } catch (err) {
+        return mapRpcError(err);
+      }
+    },
+  };
+
+  return [
+    taskSpawnTool,
+    taskListTool,
+    taskCheckinTool,
+    taskHandoffTool,
+    taskSettleTool,
+  ].map((tool) => featureTool(tool, "projects", isFeatureEnabled));
 }
 
 export { createProjectTools as createTaskTools };

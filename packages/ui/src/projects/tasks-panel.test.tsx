@@ -17,7 +17,7 @@ import { useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { App } from "../App.tsx";
 import { swarmEnabledForBot } from "../shell/TasksTab.tsx";
-import { TasksPanel } from "./TasksPanel.tsx";
+import { TasksPanel, taskStatusKind } from "./TasksPanel.tsx";
 
 withDom();
 
@@ -212,12 +212,21 @@ describe("TasksPanel", () => {
       lastRunStatus: undefined,
       scheduledAt: NOW + 3_600_000,
     };
+    const checkinTask: Task = {
+      ...working,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpqr6"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpqr6"),
+      title: "Waiting for flatpak",
+      lastRunStatus: "succeeded",
+      checkinAt: NOW + 300_000,
+    };
+    expect(taskStatusKind(checkinTask, { now: NOW })).toBe("scheduled");
 
     function Harness() {
       const [selected, setSelected] = useState<TaskId | undefined>(working.id);
       return (
         <TasksPanel
-          tasks={[working, scheduledTask, settled]}
+          tasks={[working, checkinTask, scheduledTask, settled]}
           selectedTaskId={selected}
           onSelectTask={setSelected}
           bots={[fixtures.boss, secondBot]}
@@ -340,6 +349,9 @@ describe("TasksPanel", () => {
         state: "settled",
       });
     });
+
+    rtl.fireEvent.click(q.getByText(checkinTask.title));
+    expect(q.getByText(/Next check-in /)).toBeTruthy();
 
     // Select scheduled task -> Run now & 2-step Delete
     rtl.fireEvent.click(q.getByText(scheduledTask.title));

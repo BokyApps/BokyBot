@@ -299,6 +299,16 @@ export interface AgentLoopOptions {
    */
   progressJudge?: ProgressJudge;
   progressCheckMs?: number;
+  /** Silent-stall timeout for background task harness runs; default `DEFAULT_TASK_SILENT_STALL_MS`. */
+  taskSilentStallMs?: number;
+  /** Bridges a native runtime timer call inside a background task thread to a Hub check-in. */
+  onTaskRuntimeTimer?: (
+    userId: UserId,
+    taskId: TaskId,
+    timer: { delaySeconds: number; note?: string },
+  ) => void;
+  /** Returns true when a background task already has a durable Hub check-in scheduled. */
+  hasPendingTaskCheckin?: (userId: UserId, taskId: TaskId) => boolean;
   reasoningFlushMs?: number;
   historyMessages?: number;
   /**

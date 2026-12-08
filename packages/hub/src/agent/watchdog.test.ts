@@ -11,6 +11,7 @@ import type {
 import { mockLlm } from "@bokybot/protocol/testing";
 import {
   createProgressJudge,
+  DEFAULT_PROGRESS_CHECK_MS,
   type ProgressInput,
   type ProgressVerdict,
   parseProgressReply,
@@ -163,9 +164,51 @@ describe("OB-102 the progress judge", () => {
     expect(await judge(input())).toEqual({ kind: "unknown" });
   });
 
+  test("defaults progress check interval to 5 minutes and tightly clips reasoning/args/request for low tokens", async () => {
+    expect(DEFAULT_PROGRESS_CHECK_MS).toBe(5 * 60_000);
+    const { llm, judge } = judgeWith([reply({ text: "PROGRESS" })]);
+    const reasoningStep: TraceStep = {
+      ...base(2),
+      kind: "reasoning",
+      text: "r".repeat(200),
+    };
+    await judge(
+      input({
+        request: "q".repeat(800),
+        steps: [call(0, "x".repeat(200)), reasoningStep],
+      }),
+    );
+    const prompt = promptOf(llm);
+    expect(prompt).toContain(`${"q".repeat(500)}…`);
+    expect(prompt).not.toContain("q".repeat(501));
+    expect(prompt).toContain(`thinking: ${"r".repeat(80)}…`);
+    expect(prompt).not.toContain("r".repeat(81));
+  });
+
   test("no Approval Brain means no verdict, and nothing is asked", async () => {
     const judge = createProgressJudge({ provider: () => null });
     expect(await judge(input())).toEqual({ kind: "unknown" });
+  });
+
+  test("defaults progress check interval to 5 minutes and tightly clips reasoning/args/request for low tokens", async () => {
+    expect(DEFAULT_PROGRESS_CHECK_MS).toBe(5 * 60_000);
+    const { llm, judge } = judgeWith([reply({ text: "PROGRESS" })]);
+    const reasoningStep: TraceStep = {
+      ...base(2),
+      kind: "reasoning",
+      text: "r".repeat(200),
+    };
+    await judge(
+      input({
+        request: "q".repeat(800),
+        steps: [call(0, "x".repeat(200)), reasoningStep],
+      }),
+    );
+    const prompt = promptOf(llm);
+    expect(prompt).toContain(`${"q".repeat(500)}…`);
+    expect(prompt).not.toContain("q".repeat(501));
+    expect(prompt).toContain(`thinking: ${"r".repeat(80)}…`);
+    expect(prompt).not.toContain("r".repeat(81));
   });
 
   test("a judge that never answers gives no verdict once its time is up", async () => {
