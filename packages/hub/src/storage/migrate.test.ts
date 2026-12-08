@@ -787,7 +787,7 @@ test("DF-25 preserves existing bots and attachments while adding unconfigured ca
     65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
     84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
     102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
-    117, 118, 119,
+    117, 118, 119, 120,
   ]);
   expect(history().slice(0, 64)).toEqual(beforeHistory);
   expect(db.query("SELECT * FROM users").all()).toEqual(beforeUsers);
@@ -864,7 +864,7 @@ test("DF-24 adds optional avatars without changing existing users and keeps them
     65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
     84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
     102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
-    117, 118, 119,
+    117, 118, 119, 120,
   ]);
   expect(migrate(db).applied).toEqual([]);
   expect(
@@ -964,6 +964,7 @@ test("DF-49 upgrades every Hub with Claude Code off, even one with Claude Code b
     69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87,
     88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
     105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+    120,
   ]);
   const settings = runtimeSettingsRepo(db);
   expect(settings.enabled("claude-code")).toBe(false);
@@ -997,7 +998,7 @@ test("OB-11 lets Grok have accounts and an owner switch, keeps every runtime row
   expect(migrate(db).applied).toEqual([
     76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94,
     95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
-    111, 112, 113, 114, 115, 116, 117, 118, 119,
+    111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
   ]);
   expect(
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1076,7 +1077,7 @@ test("OB-59 creates the profile-migration ledger and takes memory_update out of 
   expect(migrate(db).applied).toEqual([
     86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
     104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
-    119,
+    119, 120,
   ]);
   const tools = (id: string) =>
     JSON.parse(
@@ -1117,7 +1118,7 @@ test("OB-12 lets OpenCode have accounts and an owner switch and keeps every runt
   expect(migrate(db).applied).toEqual([
     77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
     96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
-    112, 113, 114, 115, 116, 117, 118, 119,
+    112, 113, 114, 115, 116, 117, 118, 119, 120,
   ]);
   expect([
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1155,7 +1156,7 @@ test("OB-29 lets Command Code have accounts and an owner switch and keeps every 
   expect(migrate(db).applied).toEqual([
     79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
     98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
-    113, 114, 115, 116, 117, 118, 119,
+    113, 114, 115, 116, 117, 118, 119, 120,
   ]);
   expect([
     db.query("SELECT * FROM runtime_settings ORDER BY runtime_id").all(),
@@ -1207,7 +1208,7 @@ test("OB-31 lets attachments be sent files up to 1 GiB, keeps every row, and giv
   expect(migrate(db).applied).toEqual([
     80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98,
     99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
-    114, 115, 116, 117, 118, 119,
+    114, 115, 116, 117, 118, 119, 120,
   ]);
   expect(
     db
@@ -1795,7 +1796,7 @@ test("DF-65 adds the owner's switches as a new table, with every feature off and
   expect(migrate(db).applied).toEqual([
     75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
     94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-    110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+    110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
   ]);
   for (const [name, rows] of Object.entries(before)) {
     // Version 102 (OB-89) drops the default brain's table, 104 (OB-96) drops the
@@ -1855,7 +1856,7 @@ test("AA-03 adds a subscription's content mode, existing rows read as content-fr
   expect(migrate(db).applied).toEqual([
     82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
     101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
-    116, 117, 118, 119,
+    116, 117, 118, 119, 120,
   ]);
   expect(
     db
@@ -1979,7 +1980,7 @@ test("OB-66 keeps a card run's record when the Project Mode bot it ran under is 
   db.exec("PRAGMA foreign_keys = ON");
   expect(migrate(db).applied).toEqual([
     90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
-    107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+    107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
   ]);
   expect(
     db.query("SELECT id, run_record FROM conversations ORDER BY id").all(),
@@ -2034,7 +2035,7 @@ test("OB-66 purges archived chats and archived bots once, and keeps a card run's
   );
   expect(migrate(db).applied).toEqual([
     90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
-    107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+    107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
   ]);
   // Archived chats are gone with their messages and events; live ones stay.
   expect(
@@ -2425,9 +2426,9 @@ describe("RF-14: v100_hub_config_settings", () => {
     expect(schemaVersion(db)).toBe(99);
     expect(migrate(db).applied).toEqual([
       100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114,
-      115, 116, 117, 118, 119,
+      115, 116, 117, 118, 119, 120,
     ]);
-    expect(schemaVersion(db)).toBe(119);
+    expect(schemaVersion(db)).toBe(120);
     expect(migrate(db).applied).toEqual([]);
 
     const repo = hubConfigSettingsRepo(db, () => 1_700_000_000_000);
@@ -2496,9 +2497,9 @@ describe("v101_approval_brain", () => {
     expect(schemaVersion(db)).toBe(100);
     expect(migrate(db).applied).toEqual([
       101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
-      116, 117, 118, 119,
+      116, 117, 118, 119, 120,
     ]);
-    expect(schemaVersion(db)).toBe(119);
+    expect(schemaVersion(db)).toBe(120);
     expect(migrate(db).applied).toEqual([]);
     const settings = runtimeSettingsRepo(db);
     expect(settings.approvalBrainRef()).toBeNull();
@@ -2614,7 +2615,7 @@ describe("v102_drop_default_brain (OB-89)", () => {
     const before = rows();
     expect(migrate(db).applied).toEqual([
       102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
-      117, 118, 119,
+      117, 118, 119, 120,
     ]);
     const after = rows();
     for (const id of ["b_bare", "b_null", "b_effort"])
@@ -2765,7 +2766,7 @@ describe("v104_drop_model_trust (OB-96)", () => {
         VALUES ('b', 'u', 'SysAdmin', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 1, 2, 'x:free');`);
     expect(migrate(db).applied).toEqual([
       104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
-      119,
+      119, 120,
     ]);
     expect(
       db
@@ -2804,6 +2805,7 @@ describe("v105_wiki_delete_tool (OB-97)", () => {
     insert.run("b_none", "None", '["wiki_read","shell"]');
     expect(migrate(db).applied).toEqual([
       105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+      120,
     ]);
     const tools = (id: string) =>
       JSON.parse(
@@ -2835,7 +2837,7 @@ describe("v106_runtime_antigravity (OB-99)", () => {
       ),
     ).toThrow();
     expect(migrate(db).applied).toEqual([
-      106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+      106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
     ]);
     db.exec(`INSERT INTO runtime_settings (runtime_id, enabled) VALUES ('antigravity', 1);
       INSERT INTO runtime_accounts (id, runtime_id, label, created_at) VALUES ('default', 'antigravity', '', 8);`);
@@ -2883,7 +2885,7 @@ describe("v107_vault_sudo (SV-12)", () => {
     ).toThrow();
     const before = db.query("SELECT * FROM vault_items").all();
     expect(migrate(db).applied).toEqual([
-      107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+      107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
     ]);
     expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
     db.exec(row("vlt_0000000000000000000000000b", "sudo"));
@@ -2994,9 +2996,9 @@ describe("v110_git_repos", () => {
       MIGRATIONS.filter((m) => m.version <= 109),
     );
     expect(migrate(db).applied).toEqual([
-      110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+      110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
     ]);
-    expect(schemaVersion(db)).toBe(119);
+    expect(schemaVersion(db)).toBe(120);
     expect(migrate(db).applied).toEqual([]);
     const tables = db
       .query<{ name: string }, []>(
@@ -3045,9 +3047,9 @@ describe("v111_vault_ssh_key", () => {
     ).toThrow();
     const before = db.query("SELECT * FROM vault_items").all();
     expect(migrate(db).applied).toEqual([
-      111, 112, 113, 114, 115, 116, 117, 118, 119,
+      111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
     ]);
-    expect(schemaVersion(db)).toBe(119);
+    expect(schemaVersion(db)).toBe(120);
     expect(migrate(db).applied).toEqual([]);
     expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
     db.exec(row("vlt_0000000000000000000000000b", "ssh_key"));
@@ -3084,9 +3086,9 @@ describe("v112_git_account_unverified", () => {
     ).toThrow();
     const before = db.query("SELECT * FROM git_accounts").all();
     expect(migrate(db).applied).toEqual([
-      112, 113, 114, 115, 116, 117, 118, 119,
+      112, 113, 114, 115, 116, 117, 118, 119, 120,
     ]);
-    expect(schemaVersion(db)).toBe(119);
+    expect(schemaVersion(db)).toBe(120);
     expect(migrate(db).applied).toEqual([]);
     expect(db.query("SELECT * FROM git_accounts").all()).toEqual(before);
     db.exec(insertAccount("git_0000000000000000000000000b", "unverified"));
@@ -3215,8 +3217,8 @@ describe("v114_tasks_and_brain_swarm", () => {
     insertBot.run("bot_plain", "Plain", '["shell"]', null, null);
     insertBot.run("bot_arch", "Archived", '["think","project_list"]', 5, null);
 
-    expect(migrate(db).applied).toEqual([114, 115, 116, 117, 118, 119]);
-    expect(schemaVersion(db)).toBe(119);
+    expect(migrate(db).applied).toEqual([114, 115, 116, 117, 118, 119, 120]);
+    expect(schemaVersion(db)).toBe(120);
     expect(migrate(db).applied).toEqual([]);
 
     expect(db.query("SELECT id, status FROM git_accounts").all()).toEqual([
@@ -3721,8 +3723,8 @@ describe("v119_notification_preferences", () => {
       "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES (?, 'Owner', 'owner', 1, 0)",
     ).run(userId);
 
-    expect(migrate(db).applied).toEqual([119]);
-    expect(schemaVersion(db)).toBe(119);
+    expect(migrate(db).applied).toEqual([119, 120]);
+    expect(schemaVersion(db)).toBe(120);
     expect(migrate(db).applied).toEqual([]);
 
     db.query(
@@ -3772,6 +3774,99 @@ describe("v119_notification_preferences", () => {
       db
         .query("SELECT * FROM user_notification_preferences WHERE user_id = ?")
         .get(userId),
+    ).toBeNull();
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+});
+
+describe("v120_conversation_context_handoff", () => {
+  test("widens messages.boundary_kind to permit handoff, preserves message rows & rowid order, and creates context/handoff tables with FKs", () => {
+    const db = new Database(":memory:", { strict: true });
+    db.exec("PRAGMA foreign_keys = ON");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 119),
+    );
+    expect(schemaVersion(db)).toBe(119);
+
+    const userId = newId("user");
+    const botId = newId("bot");
+    const convId = newId("conversation");
+    const msg1 = newId("message");
+    const msg2 = newId("message");
+    db.query(
+      "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES (?, 'Owner', 'owner', 1, 0)",
+    ).run(userId);
+    db.query(
+      "INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at) VALUES (?, ?, 'Boss', 'preset:boss', '', '[]', '[]', '\"all\"', 'personal', 1, 1)",
+    ).run(botId, userId);
+    db.query(
+      "INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at, kind) VALUES (?, ?, ?, 'Main', 1, 1, 'main')",
+    ).run(convId, userId, botId);
+    db.query(
+      "INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at) VALUES (?, ?, ?, 'user', 'first', 1, 10)",
+    ).run(msg1, userId, convId);
+    db.query(
+      "INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at) VALUES (?, ?, ?, 'assistant', 'second', 1, 10)",
+    ).run(msg2, userId, convId);
+
+    const beforeRowids = db
+      .query<{ id: string; rid: number }, [string]>(
+        "SELECT id, rowid AS rid FROM messages WHERE conversation_id = ? ORDER BY rowid",
+      )
+      .all(convId);
+
+    expect(migrate(db).applied).toEqual([120]);
+    expect(schemaVersion(db)).toBe(120);
+    expect(migrate(db).applied).toEqual([]);
+
+    const afterRowids = db
+      .query<{ id: string; rid: number }, [string]>(
+        "SELECT id, rowid AS rid FROM messages WHERE conversation_id = ? ORDER BY rowid",
+      )
+      .all(convId);
+    expect(afterRowids).toEqual(beforeRowids);
+
+    const handoffBoundaryId = newId("message");
+    db.query(
+      "INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, boundary, boundary_kind, created_at) VALUES (?, ?, ?, 'system', '', 1, ?, 'handoff', 20)",
+    ).run(
+      handoffBoundaryId,
+      userId,
+      convId,
+      JSON.stringify({
+        kind: "handoff",
+        label: "Context refreshed via handoff",
+      }),
+    );
+    expect(() =>
+      db
+        .query(
+          "INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, boundary_kind, created_at) VALUES (?, ?, ?, 'system', '', 1, 'bogus', 21)",
+        )
+        .run(newId("message"), userId, convId),
+    ).toThrow(/CHECK/);
+
+    const handoffId = newId("handoff");
+    db.query(
+      "INSERT INTO conversation_handoffs (id, user_id, conversation_id, bot_id, summary_text, source_tokens, tainted, taint_sources, trigger_kind, created_at, boundary_message_id) VALUES (?, ?, ?, ?, '## Active Goal\nShip', 410000, 1, '[\"web\"]', 'threshold', 20, ?)",
+    ).run(handoffId, userId, convId, botId, handoffBoundaryId);
+    db.query(
+      "INSERT INTO conversation_context_state (conversation_id, user_id, used_tokens, window_tokens, threshold_tokens, strategy, last_turn_input_tokens, last_turn_cached_tokens, last_turn_output_tokens, last_activity_at, last_compacted_at, last_compaction_kind, handoff_id, updated_at) VALUES (?, ?, 0, 512000, 409600, 'handoff_rotate', 0, 0, 0, 20, 20, 'threshold', ?, 20)",
+    ).run(convId, userId, handoffId);
+
+    db.query("DELETE FROM conversations WHERE id = ?").run(convId);
+    expect(
+      db
+        .query(
+          "SELECT * FROM conversation_context_state WHERE conversation_id = ?",
+        )
+        .get(convId),
+    ).toBeNull();
+    expect(
+      db
+        .query("SELECT * FROM conversation_handoffs WHERE conversation_id = ?")
+        .get(convId),
     ).toBeNull();
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   });

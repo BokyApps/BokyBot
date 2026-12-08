@@ -27,6 +27,8 @@ const OWN_TABLES = [
   "vault_entries",
   "vault_items",
   "tasks",
+  "conversation_context_state",
+  "conversation_handoffs",
 ];
 
 interface Col {
@@ -180,6 +182,12 @@ describe("child rows are tied to their parent's user by composite foreign keys (
     ["trace_steps", ["run_id", "conversation_id", "user_id"], "runs"],
     ["approvals", ["run_id", "conversation_id", "user_id"], "runs"],
     ["tasks", ["conversation_id", "user_id"], "conversations"],
+    [
+      "conversation_context_state",
+      ["conversation_id", "user_id"],
+      "conversations",
+    ],
+    ["conversation_handoffs", ["conversation_id", "user_id"], "conversations"],
   ];
   for (const [table, from, parent] of composite) {
     test(`${table} -> ${parent}`, () => {
@@ -240,6 +248,15 @@ describe("no secrets in the schema", () => {
     // discovery read and every request is checked against.
     "mcp_connectors.oauth_token_endpoint",
     "mcp_oauth_pending.token_endpoint",
+    // Context window / compaction token counters (STRICT INTEGER >= 0) and opaque runtime session id reference.
+    "conversation_context_state.used_tokens",
+    "conversation_context_state.window_tokens",
+    "conversation_context_state.threshold_tokens",
+    "conversation_context_state.last_turn_input_tokens",
+    "conversation_context_state.last_turn_cached_tokens",
+    "conversation_context_state.last_turn_output_tokens",
+    "conversation_handoffs.source_tokens",
+    "conversation_handoffs.consumed_session_id",
   ]);
 
   test("no column of any table can hold a raw secret", () => {

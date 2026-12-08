@@ -194,8 +194,17 @@ export interface AgentLoopOptions {
     | "users"
   > &
     Partial<
-      Pick<Storage, "modelPresets" | "runtimeSettings" | "runtimeAccounts">
-    >;
+      Pick<
+        Storage,
+        | "modelPresets"
+        | "runtimeSettings"
+        | "runtimeAccounts"
+        | "providers"
+        | "conversationContext"
+      >
+    > & {
+      approvals?: Pick<Storage["approvals"], "hasPendingForConversation">;
+    };
   /**
    * The event log. `deleteConversation` is the only way a `conversation.deleted` tombstone is
    * written (OB-66's chat deletion), so the same object carries it.
@@ -457,6 +466,11 @@ export interface AgentLoopOptions {
     /** OB-14: keeps an image a runtime made (the attachment store's `save`). */
     saveImage?: AttachmentStore["save"];
   };
+  /** Optional context-compaction and idle-sweep tuning. */
+  compaction?: {
+    idleSweepMs?: number;
+    handoffTimeoutMs?: number;
+  };
   now?: () => number;
 }
 
@@ -502,6 +516,8 @@ export interface AgentLoop {
   stopBot(botId: BotId): number;
   /** Runs still going, for shutdown and tests. */
   readonly active: number;
+  /** Runs one idle/downtime autocompact sweep immediately (exposed for Hub & deterministic tests). */
+  sweepIdleCompactions(): Promise<number>;
   /** Cancels every run and waits for them to end. */
   close(): Promise<void>;
 }

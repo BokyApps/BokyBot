@@ -24,6 +24,7 @@ import {
   reduce,
   selectActiveRun,
   selectConversationApprovals,
+  selectConversationContext,
   selectConversationQuarantines,
   selectConversationScreenSessions,
   selectConversationSecretRequests,
@@ -172,6 +173,63 @@ describe("reducer: every event type", () => {
         (m) => m.id === divider.id,
       )?.boundary,
     ).toEqual({ kind: "restart", label: "Boss restarted" });
+  });
+
+  test("tracks conversation.context.updated events, supports setConversationContext, and clears on conversation.deleted", () => {
+    const contextUpdated = (
+      seq: number,
+      conversationId: typeof ids.conversation,
+      context: typeof fixtures.conversationContext,
+    ): Event => ({
+      seq,
+      ts: T0 + seq * 1000,
+      type: "conversation.context.updated",
+      data: { conversationId, context },
+    });
+
+    const store = createStore();
+    store.applyEvents([
+      conversationCreated(1, conversation),
+      contextUpdated(2, ids.conversation, fixtures.conversationContext),
+    ]);
+    expect(
+      selectConversationContext(store.getState(), ids.conversation),
+    ).toEqual(fixtures.conversationContext);
+
+    const refreshed = {
+      ...fixtures.conversationContext,
+      usedTokens: 0,
+      percent: 0,
+      hasActiveHandoff: true,
+      canCompact: false,
+      lastCompactedAt: T0 + 50_000,
+      lastCompactionKind: "manual" as const,
+    };
+    store.setConversationContext(ids.conversation, refreshed);
+    expect(
+      selectConversationContext(store.getState(), ids.conversation),
+    ).toEqual(refreshed);
+
+    // Deleting the conversation clears context state and tombstones late updates.
+    store.applyEvents([
+      {
+        seq: 3,
+        ts: T0 + 60_000,
+        type: "conversation.deleted",
+        data: { conversationId: ids.conversation },
+      },
+      contextUpdated(4, ids.conversation, fixtures.conversationContext),
+    ]);
+    expect(
+      selectConversationContext(store.getState(), ids.conversation),
+    ).toBeUndefined();
+    store.setConversationContext(
+      ids.conversation,
+      fixtures.conversationContext,
+    );
+    expect(
+      selectConversationContext(store.getState(), ids.conversation),
+    ).toBeUndefined();
   });
 
   test("messages are ordered by createdAt, ties by arrival", () => {

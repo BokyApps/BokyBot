@@ -607,6 +607,7 @@ class Turn {
   #emittedCalls = 0;
   #inputTokens: number | undefined;
   #outputTokens: number | undefined;
+  #cachedInputTokens: number | undefined;
   sawStop = false;
   failed = false;
 
@@ -713,6 +714,9 @@ class Turn {
         type: "usage",
         inputTokens: this.#inputTokens,
         outputTokens: this.#outputTokens,
+        ...(this.#cachedInputTokens !== undefined
+          ? { cachedInputTokens: this.#cachedInputTokens }
+          : {}),
       };
     }
     yield { type: "done", reason: this.#doneReason() };
@@ -886,8 +890,10 @@ class Turn {
     if (!isObject(raw)) return;
     const input = num(raw.input_tokens);
     const output = num(raw.output_tokens);
+    const cached = num(raw.cache_read_input_tokens);
     if (input !== undefined) this.#inputTokens = input;
     if (output !== undefined) this.#outputTokens = output;
+    if (cached !== undefined && cached > 0) this.#cachedInputTokens = cached;
   }
 
   *#providerError(payload: Json): Generator<LlmEvent> {

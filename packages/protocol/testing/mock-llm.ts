@@ -100,6 +100,7 @@ export type LlmEvent =
       type: "usage";
       inputTokens: number;
       outputTokens: number;
+      cachedInputTokens?: number;
       /** DF-12: the effort the provider says it used, where its response reports one. */
       reasoningEffort?: ReasoningEffort;
     }

@@ -5,6 +5,7 @@ import {
   type ApprovalScope,
   type ApprovalStatus,
   type BotId,
+  type ConversationId,
   type DeviceId,
   type Risk,
   type RunId,
@@ -199,6 +200,21 @@ export function approvalsRepo(db: Database) {
         )
         .all(userId, status, status, runId, runId, pageSize(opts.limit))
         .map(fromRow);
+    },
+
+    hasPendingForConversation(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): boolean {
+      return (
+        db
+          .query<{ one: number }, [string, string]>(
+            `SELECT 1 AS one FROM approvals
+             WHERE user_id = ? AND conversation_id = ? AND status = 'pending'
+             LIMIT 1`,
+          )
+          .get(userId, conversationId) !== null
+      );
     },
 
     /**

@@ -95,6 +95,7 @@ import type {
   BotId,
   BrowserHelpId,
   Conversation,
+  ConversationContext,
   ConversationId,
   DesktopHelpId,
   Device,
@@ -341,6 +342,13 @@ export interface FakeHubOptions {
   gitAccounts?: GitAccountView[];
   /** Seeded Git repositories for `git.repos`. */
   gitRepos?: GitRepoSummary[];
+  /** Initial per-conversation context states for `conversation.context.*`. */
+  conversationContexts?: Readonly<Record<string, ConversationContext>>;
+  /** Optional custom handler for `conversation.compact`. */
+  onCompact?: (
+    conversationId: ConversationId,
+    current: ConversationContext,
+  ) => Partial<ConversationContext> | undefined;
   /** Events appended to the log at start (their `seq`, if any, must be increasing). */
   initialEvents?: NewEvent[];
   /** Send scripted tool calls to a connected node (default true). False simulates them all. */
@@ -846,6 +854,11 @@ export class FakeHub {
   private readonly conns = new Set<Conn>();
   private readonly nodeByDevice = new Map<DeviceId, Conn>();
   private readonly conversations = new Map<ConversationId, Conversation>();
+  private readonly conversationContexts = new Map<
+    ConversationId,
+    ConversationContext
+  >();
+  private readonly onCompactHook: FakeHubOptions["onCompact"];
   private readonly approvals = new Map<ApprovalId, Approval>();
   private readonly secretRequests = new Map<SecretRequestId, SecretRequest>();
   /**
@@ -871,6 +884,12 @@ export class FakeHub {
     options: FakeHubOptions,
     hubKey: { keys: CryptoKeyPair; publicKey: string; keyId: KeyFingerprint },
   ) {
+    this.onCompactHook = options.onCompact;
+    for (const [id, ctx] of Object.entries(
+      options.conversationContexts ?? {},
+    )) {
+      this.conversationContexts.set(id as ConversationId, structuredClone(ctx));
+    }
     this.hubSettings = structuredClone(
       options.hubSettings ?? {
         features: {
@@ -1074,8 +1093,15 @@ export class FakeHub {
           event.data.conversation,
         );
         break;
+      case "conversation.context.updated":
+        this.conversationContexts.set(
+          event.data.conversationId,
+          structuredClone(event.data.context),
+        );
+        break;
       case "conversation.deleted":
         this.conversations.delete(event.data.conversationId);
+        this.conversationContexts.delete(event.data.conversationId);
         break;
       case "approval.requested":
       case "approval.resolved":
@@ -1881,6 +1907,69 @@ export class FakeHub {
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           stopped: 0,
           cleared: 0,
+        });
+        return;
+      }
+      case "conversation.context.get": {
+        const convId = msg.params.conversationId;
+        if (!this.conversations.has(convId))
+          throw new RpcError(ErrorCode.NotFound, "conversation not found");
+        const context = this.conversationContexts.get(convId) ?? {
+          ...fixtures.conversationContext,
+          usedTokens: 0,
+          percent: 0,
+        };
+        this.respond(conn, ClientToHub, msg.method, msg.id, { context });
+        return;
+      }
+      case "conversation.compact": {
+        const convId = msg.params.conversationId;
+        if (!this.conversations.has(convId))
+          throw new RpcError(ErrorCode.NotFound, "conversation not found");
+        const current = this.conversationContexts.get(convId) ?? {
+          ...fixtures.conversationContext,
+        };
+        const patch = this.onCompactHook?.(convId, current) ?? {};
+        const handoffId = newId("handoff");
+        const at = this.now();
+        const next: ConversationContext = {
+          ...current,
+          usedTokens: 0,
+          percent: 0,
+          compacting: false,
+          lastCompactedAt: at,
+          lastCompactionKind: "manual",
+          hasActiveHandoff: true,
+          canCompact: false,
+          ...patch,
+        };
+        this.conversationContexts.set(convId, next);
+        this.emit({
+          type: "message.created",
+          data: {
+            message: {
+              id: newId("message"),
+              userId: this.user.id,
+              conversationId: convId,
+              role: "system",
+              text: "",
+              final: true,
+              boundary: {
+                kind: "handoff",
+                label: "Context refreshed via handoff",
+              },
+              createdAt: at,
+            },
+          },
+        });
+        this.emit({
+          type: "conversation.context.updated",
+          data: { conversationId: convId, context: next },
+        });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          compacted: true,
+          context: next,
+          handoffId,
         });
         return;
       }

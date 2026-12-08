@@ -7,6 +7,7 @@ import { approvalsRepo } from "./approvals.ts";
 import { attachmentsRepo } from "./attachments.ts";
 import { auditRepo } from "./audit.ts";
 import { botsRepo } from "./bots.ts";
+import { conversationContextRepo } from "./conversation-context.ts";
 import { conversationsRepo } from "./conversations.ts";
 import { type OpenDbOptions, openDb } from "./db.ts";
 import { devicesRepo } from "./devices.ts";
@@ -40,6 +41,7 @@ export interface Repos {
   recipes: ReturnType<typeof recipesRepo>;
   bots: ReturnType<typeof botsRepo>;
   conversations: ReturnType<typeof conversationsRepo>;
+  conversationContext: ReturnType<typeof conversationContextRepo>;
   messages: ReturnType<typeof messagesRepo>;
   runs: ReturnType<typeof runsRepo>;
   traceSteps: ReturnType<typeof traceStepsRepo>;
@@ -91,6 +93,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     recipes: recipesRepo(db, now),
     bots: botsRepo(db, now, opts.sharing ?? (() => true)),
     conversations: conversationsRepo(db, now, opts.sharing ?? (() => true)),
+    conversationContext: conversationContextRepo(db),
     messages: messagesRepo(db),
     runs: runsRepo(db),
     traceSteps: traceStepsRepo(db),

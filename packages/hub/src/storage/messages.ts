@@ -102,6 +102,24 @@ export function messagesRepo(db: Database) {
       )
       .get(userId, conversationId)?.rid ?? 0;
 
+  /**
+   * Returns the newest `restart` or `handoff` divider anchor for prompt history loading.
+   * Unlike `restartAnchor` (used by `history_search`/`history_read`), model prompt loading
+   * starts fresh from a `handoff` divider as well so pre-handoff messages stay out of active context.
+   */
+  const promptAnchor = (
+    userId: UserId,
+    conversationId: ConversationId,
+  ): { rid: number; kind: string; id: MessageId } | null =>
+    db
+      .query<{ rid: number; kind: string; id: MessageId }, [string, string]>(
+        `SELECT rowid AS rid, boundary_kind AS kind, id FROM messages
+         WHERE user_id = ? AND conversation_id = ?
+           AND boundary_kind IN ('restart', 'handoff')
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(userId, conversationId) ?? null;
+
   return {
     create(userId: UserId, input: NewMessage): Message {
       const m = parseInput(Message, "message", { ...input, userId });
@@ -257,6 +275,61 @@ export function messagesRepo(db: Database) {
         )
         .get(id, userId, conversationId, restartAnchor(userId, conversationId));
       return row ? fromRow(row) : null;
+    },
+
+    /**
+     * Model prompt history since the newest `restart` or `handoff` divider.
+     * When the newest divider is a `handoff`, returns its message id so callers can attach
+     * the corresponding structured handoff artifact while skipping pre-handoff raw messages.
+     */
+    promptHistorySince(
+      userId: UserId,
+      conversationId: ConversationId,
+      opts: { limit?: number } = {},
+    ): { messages: Message[]; handoffBoundaryId: MessageId | null } {
+      const anchor = promptAnchor(userId, conversationId);
+      const rows = db
+        .query<MessageRow, [string, string, number, number]>(
+          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+           FROM (
+             SELECT rowid AS rid, * FROM messages
+             WHERE user_id = ? AND conversation_id = ? AND rowid > ?
+               AND boundary_kind IS NULL
+             ORDER BY created_at DESC, rowid DESC LIMIT ?
+           ) ORDER BY created_at, rid`,
+        )
+        .all(
+          userId,
+          conversationId,
+          anchor?.rid ?? 0,
+          pageSize(opts.limit, 1000, 1000),
+        )
+        .map(fromRow);
+      return {
+        messages: rows,
+        handoffBoundaryId: anchor?.kind === "handoff" ? anchor.id : null,
+      };
+    },
+
+    /**
+     * True when at least one final assistant message was stored after the newest
+     * `restart` or `handoff` boundary (anti-thrash guard against empty/duplicate handoffs).
+     */
+    hasCompletedAssistantSinceBoundary(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): boolean {
+      const anchorRid = promptAnchor(userId, conversationId)?.rid ?? 0;
+      return (
+        db
+          .query<{ one: number }, [string, string, number]>(
+            `SELECT 1 AS one FROM messages
+             WHERE user_id = ? AND conversation_id = ? AND rowid > ?
+               AND boundary_kind IS NULL AND role = 'assistant' AND is_final = 1
+             LIMIT 1`,
+          )
+          .get(userId, conversationId, anchorRid) !== null
+      );
     },
 
     /**
