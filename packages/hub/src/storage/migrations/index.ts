@@ -40,6 +40,7 @@ import { v116TaskCheckins } from "./v116_task_checkins.ts";
 import { v117PushSubscriptionSummary } from "./v117_push_subscription_summary.ts";
 import { v118PurelymailBotEmail } from "./v118_purelymail_bot_email.ts";
 import { v119NotificationPreferences } from "./v119_notification_preferences.ts";
+import { v120ComposioLinkAccounts } from "./v120_composio_link_accounts.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -69,6 +70,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v117PushSubscriptionSummary,
   v118PurelymailBotEmail,
   v119NotificationPreferences,
+  v120ComposioLinkAccounts,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

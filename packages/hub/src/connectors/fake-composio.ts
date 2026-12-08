@@ -35,6 +35,25 @@ export interface FakeComposioConsumerTool {
   };
 }
 
+export interface FakeComposioAccountSeed {
+  id?: string;
+  status: string;
+  alias?: string;
+  isDefault?: boolean;
+  userInfo?: Record<string, unknown>;
+  connectedAt?: number | string;
+}
+
+export interface FakeComposioCompleteMeta {
+  accountId?: string;
+  email?: string;
+  name?: string;
+  alias?: string;
+  isDefault?: boolean;
+  userInfo?: Record<string, unknown>;
+  connectedAt?: number | string;
+}
+
 export interface FakeComposioOptions {
   key?: string;
   consumerKey?: string;
@@ -64,6 +83,10 @@ export interface FakeComposioOptions {
   consumerCallError?: boolean;
   /** Initial Consumer MCP connected/pending apps by toolkit slug (`ACTIVE`, `INITIATED`, etc.). */
   consumerApps?: Record<string, string>;
+  /** Initial multi-account Consumer MCP seeds per toolkit slug. */
+  consumerAccounts?: Record<string, FakeComposioAccountSeed[]>;
+  /** Initial multi-account Developer REST seeds per toolkit slug. */
+  devAccounts?: Record<string, FakeComposioAccountSeed[]>;
   /** Answer Consumer MCP `COMPOSIO_MANAGE_CONNECTIONS` `action: "list"` with `isError: true`. */
   consumerListError?: boolean;
   /** Override `redirect_url` returned by Consumer `COMPOSIO_MANAGE_CONNECTIONS` `action: "add"`. */
@@ -80,17 +103,18 @@ export interface FakeComposio {
   sessions: string[];
   enabled: Map<string, string[]>;
   /** Finish a hosted sign-in: the connected account becomes ACTIVE. */
-  complete(toolkit: string): void;
-  /** Mark a toolkit's connected account FAILED. */
-  fail(toolkit: string): void;
-  /** Remove a connected account as if the person revoked it at the app. */
-  revoke(toolkit: string): void;
+  complete(toolkit: string, meta?: FakeComposioCompleteMeta): void;
+  /** Mark a toolkit's (or specific account's) connected account FAILED. */
+  fail(toolkit: string, accountId?: string): void;
+  /** Remove connected account(s) as if the person revoked them at the app. */
+  revoke(toolkit: string, accountId?: string): void;
   /** Replace the Consumer MCP tool list dynamically (for refresh tests). */
   setConsumerTools(tools: FakeComposioConsumerTool[]): void;
   /** Set or clear a custom `COMPOSIO_MANAGE_CONNECTIONS` `action: "list"` entry for a toolkit. */
   setConsumerListResult(toolkit: string, entry: unknown): void;
   deletedAccounts: string[];
   deletedSessions: string[];
+  renamedAccounts: { toolkit: string; accountId: string; alias: string }[];
 }
 
 const DEFAULT_TOOLKITS = [
@@ -325,6 +349,16 @@ const DEFAULT_CONSUMER_TOOLS: FakeComposioConsumerTool[] = [
   },
 ];
 
+interface FakeAccountEntry {
+  id: string;
+  toolkit: string;
+  status: string;
+  alias?: string;
+  isDefault?: boolean;
+  userInfo?: Record<string, unknown>;
+  connectedAt?: number | string;
+}
+
 export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
   const key = options.key ?? "ak_test_0123456789abcdef";
   const consumerKey = options.consumerKey ?? "ck_test_0123456789abcdef";
@@ -332,8 +366,8 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
   const tools = options.tools ?? DEFAULT_TOOLS;
   let consumerTools = options.consumerTools ?? DEFAULT_CONSUMER_TOOLS;
   const statuses = new Map<string, string>(Object.entries(options.links ?? {}));
-  const accounts = new Map<string, { id: string; toolkit: string }>();
-  const consumerApps = new Map<string, { id: string; status: string }>();
+  const accounts = new Map<string, FakeAccountEntry>();
+  const consumerApps = new Map<string, FakeAccountEntry[]>();
   const consumerListResults = new Map<string, unknown>(
     Object.entries(options.consumerListResults ?? {}),
   );
@@ -342,28 +376,73 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
   const enabled = new Map<string, string[]>();
   const deletedAccounts: string[] = [];
   const deletedSessions: string[] = [];
+  const renamedAccounts: {
+    toolkit: string;
+    accountId: string;
+    alias: string;
+  }[] = [];
   let sessionNo = 0;
   let accountNo = 0;
+
+  for (const [slug, seeds] of Object.entries(options.devAccounts ?? {})) {
+    for (const seed of seeds) {
+      accountNo += 1;
+      const id = seed.id ?? `ca_${slug}_${accountNo}`;
+      accounts.set(id, {
+        id,
+        toolkit: slug,
+        status: seed.status,
+        ...(seed.alias !== undefined ? { alias: seed.alias } : {}),
+        ...(seed.isDefault !== undefined ? { isDefault: seed.isDefault } : {}),
+        ...(seed.userInfo !== undefined ? { userInfo: seed.userInfo } : {}),
+        ...(seed.connectedAt !== undefined
+          ? { connectedAt: seed.connectedAt }
+          : {}),
+      });
+    }
+  }
+
   for (const [slug, st] of Object.entries(options.consumerApps ?? {})) {
     accountNo += 1;
-    consumerApps.set(slug, {
+    const list = consumerApps.get(slug) ?? [];
+    list.push({
       id: `ca_consumer_${slug}_${accountNo}`,
+      toolkit: slug,
       status: st,
     });
+    consumerApps.set(slug, list);
+  }
+  for (const [slug, seeds] of Object.entries(options.consumerAccounts ?? {})) {
+    const list = consumerApps.get(slug) ?? [];
+    for (const seed of seeds) {
+      accountNo += 1;
+      list.push({
+        id: seed.id ?? `ca_consumer_${slug}_${accountNo}`,
+        toolkit: slug,
+        status: seed.status,
+        ...(seed.alias !== undefined ? { alias: seed.alias } : {}),
+        ...(seed.isDefault !== undefined ? { isDefault: seed.isDefault } : {}),
+        ...(seed.userInfo !== undefined ? { userInfo: seed.userInfo } : {}),
+        ...(seed.connectedAt !== undefined
+          ? { connectedAt: seed.connectedAt }
+          : {}),
+      });
+    }
+    consumerApps.set(slug, list);
   }
 
   const json = (body: unknown, status = 200): Response =>
     Response.json(body, { status });
 
-  const accountFor = (toolkit: string) => {
-    let found = [...accounts.values()].find((a) => a.toolkit === toolkit);
-    if (!found) {
-      accountNo += 1;
-      found = { id: `ca_${toolkit}_${accountNo}`, toolkit };
-      accounts.set(found.id, found);
-      if (!statuses.has(toolkit)) statuses.set(toolkit, "INITIATED");
-    }
-    return found;
+  const createDevAccount = (toolkit: string): FakeAccountEntry => {
+    accountNo += 1;
+    const entry: FakeAccountEntry = {
+      id: `ca_${toolkit}_${accountNo}`,
+      toolkit,
+      status: statuses.get(toolkit) ?? "INITIATED",
+    };
+    accounts.set(entry.id, entry);
+    return entry;
   };
 
   const handleConsumerMcp = (
@@ -422,7 +501,7 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
     }
     if (rpcReq?.method === "tools/list") {
       const activeConsumerSlugs = [...consumerApps.entries()]
-        .filter(([, entry]) => entry.status === "ACTIVE")
+        .filter(([, list]) => list.some((entry) => entry.status === "ACTIVE"))
         .map(([slug]) => slug);
       const listedTools =
         options.consumerTools === undefined && activeConsumerSlugs.length > 0
@@ -501,10 +580,44 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
               results[toolkit] = consumerListResults.get(toolkit);
               continue;
             }
-            const found = consumerApps.get(toolkit);
-            results[toolkit] = found
-              ? { status: found.status, connected_account_id: found.id }
-              : { status: "NOT_CONNECTED", accounts: [] };
+            const list = consumerApps.get(toolkit) ?? [];
+            if (list.length === 0) {
+              results[toolkit] = { status: "NOT_CONNECTED", accounts: [] };
+            } else {
+              const overall = list.some((a) => a.status === "ACTIVE")
+                ? "ACTIVE"
+                : list.some(
+                      (a) =>
+                        a.status === "INITIATED" ||
+                        a.status === "PENDING" ||
+                        a.status === "INITIALIZING",
+                    )
+                  ? "INITIATED"
+                  : (list[0]?.status ?? "NOT_CONNECTED");
+              const primary =
+                list.find((a) => a.status === "ACTIVE" && a.isDefault) ??
+                list.find((a) => a.status === "ACTIVE") ??
+                list[0];
+              results[toolkit] = {
+                status: overall,
+                ...(primary ? { connected_account_id: primary.id } : {}),
+                accounts: list.map((a) => ({
+                  id: a.id,
+                  connected_account_id: a.id,
+                  status: a.status,
+                  ...(a.alias !== undefined ? { alias: a.alias } : {}),
+                  ...(a.isDefault !== undefined
+                    ? { is_default: a.isDefault }
+                    : {}),
+                  ...(a.userInfo !== undefined
+                    ? { user_info: a.userInfo }
+                    : {}),
+                  ...(a.connectedAt !== undefined
+                    ? { connected_at: a.connectedAt }
+                    : {}),
+                })),
+              };
+            }
           }
           for (const [toolkit, entry] of consumerListResults) {
             if (!(toolkit in results)) results[toolkit] = entry;
@@ -516,38 +629,82 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
           for (const rawItem of requested) {
             const item = rawItem as { name?: string; account_id?: string };
             const toolkit = String(item.name ?? "");
-            if (toolkit) consumerApps.delete(toolkit);
-            if (item.account_id) deletedAccounts.push(item.account_id);
+            if (toolkit) {
+              if (item.account_id) {
+                const list = consumerApps.get(toolkit) ?? [];
+                const next = list.filter((a) => a.id !== item.account_id);
+                if (next.length > 0) consumerApps.set(toolkit, next);
+                else consumerApps.delete(toolkit);
+                deletedAccounts.push(item.account_id);
+              } else {
+                const list = consumerApps.get(toolkit) ?? [];
+                for (const acc of list) deletedAccounts.push(acc.id);
+                consumerApps.delete(toolkit);
+              }
+            } else if (item.account_id) {
+              deletedAccounts.push(item.account_id);
+            }
             results[toolkit] = { status: "DELETED" };
+          }
+          return mcpText({ data: { results } });
+        }
+        if (firstAction === "rename") {
+          const results: Record<string, unknown> = {};
+          for (const rawItem of requested) {
+            const item = rawItem as {
+              name?: string;
+              account_id?: string;
+              alias?: string;
+            };
+            const toolkit = String(item.name ?? "");
+            const accountId = String(item.account_id ?? "");
+            const alias = String(item.alias ?? "");
+            if (toolkit && accountId && alias) {
+              const list = consumerApps.get(toolkit) ?? [];
+              const targetEntry = list.find((a) => a.id === accountId);
+              if (targetEntry) targetEntry.alias = alias;
+              renamedAccounts.push({ toolkit, accountId, alias });
+              results[toolkit] = {
+                status: "UPDATED",
+                connected_account_id: accountId,
+                alias,
+              };
+            }
           }
           return mcpText({ data: { results } });
         }
         const results: Record<string, unknown> = {};
         for (const rawItem of requested) {
-          const toolkit =
+          const item =
             typeof rawItem === "string"
-              ? rawItem
-              : String((rawItem as { name?: unknown }).name ?? "");
+              ? { name: rawItem }
+              : (rawItem as { name?: unknown; alias?: unknown });
+          const toolkit = String(item.name ?? "");
           if (!toolkit) continue;
-          const existing = consumerApps.get(toolkit);
-          if (existing?.status === "ACTIVE") {
-            results[toolkit] = {
-              status: "ACTIVE",
-              connected_account_id: existing.id,
-            };
-          } else {
-            accountNo += 1;
-            const id = existing?.id ?? `ca_consumer_${toolkit}_${accountNo}`;
-            consumerApps.set(toolkit, { id, status: "INITIATED" });
-            results[toolkit] = {
-              status: "INITIATED",
-              connected_account_id: id,
-              redirect_url:
-                options.consumerLinkUrl ??
-                options.linkUrl ??
-                `https://connect.composio.dev/link/lt_consumer_${toolkit}`,
-            };
-          }
+          const alias =
+            typeof item.alias === "string" && item.alias.trim() !== ""
+              ? item.alias.trim()
+              : undefined;
+          const existingList = consumerApps.get(toolkit) ?? [];
+          accountNo += 1;
+          const id = `ca_consumer_${toolkit}_${accountNo}`;
+          existingList.push({
+            id,
+            toolkit,
+            status: "INITIATED",
+            ...(alias !== undefined ? { alias } : {}),
+          });
+          consumerApps.set(toolkit, existingList);
+          results[toolkit] = {
+            status: "INITIATED",
+            connected_account_id: id,
+            redirect_url:
+              options.consumerLinkUrl ??
+              options.linkUrl ??
+              (existingList.length === 1
+                ? `https://connect.composio.dev/link/lt_consumer_${toolkit}`
+                : `https://connect.composio.dev/link/lt_consumer_${toolkit}_${accountNo}`),
+          };
         }
         return mcpText({ data: { results } });
       }
@@ -707,13 +864,18 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
         if (typeof toolkit !== "string") {
           return json({ error: { message: "toolkit required" } }, 400);
         }
-        const account = accountFor(toolkit);
+        const existingCount = [...accounts.values()].filter(
+          (a) => a.toolkit === toolkit,
+        ).length;
+        const account = createDevAccount(toolkit);
         return json(
           {
             link_token: "lt_test",
             redirect_url:
               options.linkUrl ??
-              `https://app.composio.dev/link/lt_test_${toolkit}`,
+              (existingCount === 0
+                ? `https://app.composio.dev/link/lt_test_${toolkit}`
+                : `https://app.composio.dev/link/lt_test_${toolkit}_${accountNo}`),
             connected_account_id: account.id,
           },
           201,
@@ -789,8 +951,18 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
         items: [...accounts.values()].map((account) => ({
           id: account.id,
           toolkit: { slug: account.toolkit },
-          status: statuses.get(account.toolkit) ?? "INITIATED",
+          status: account.status,
           user_id: wanted,
+          ...(account.alias !== undefined ? { alias: account.alias } : {}),
+          ...(account.isDefault !== undefined
+            ? { is_default: account.isDefault }
+            : {}),
+          ...(account.userInfo !== undefined
+            ? { user_info: account.userInfo }
+            : {}),
+          ...(account.connectedAt !== undefined
+            ? { connected_at: account.connectedAt }
+            : {}),
         })),
       });
     }
@@ -815,29 +987,107 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
     consumerKey,
     sessions,
     enabled,
-    complete(toolkit) {
+    complete(toolkit, meta) {
       statuses.set(toolkit, "ACTIVE");
-      const existing = consumerApps.get(toolkit);
-      if (existing) existing.status = "ACTIVE";
-      else {
+      const userInfo =
+        meta?.userInfo ??
+        (meta?.email !== undefined || meta?.name !== undefined
+          ? {
+              ...(meta.email !== undefined ? { email: meta.email } : {}),
+              ...(meta.name !== undefined ? { name: meta.name } : {}),
+            }
+          : undefined);
+      const devList = [...accounts.values()].filter(
+        (a) => a.toolkit === toolkit,
+      );
+      const devTarget =
+        (meta?.accountId
+          ? devList.find((a) => a.id === meta.accountId)
+          : undefined) ??
+        [...devList].reverse().find((a) => a.status !== "ACTIVE") ??
+        devList[0];
+      if (devTarget) {
+        devTarget.status = "ACTIVE";
+        if (meta?.alias !== undefined) devTarget.alias = meta.alias;
+        if (meta?.isDefault !== undefined) devTarget.isDefault = meta.isDefault;
+        if (userInfo !== undefined) devTarget.userInfo = userInfo;
+        if (meta?.connectedAt !== undefined)
+          devTarget.connectedAt = meta.connectedAt;
+      }
+
+      const consumerList = consumerApps.get(toolkit) ?? [];
+      const consumerTarget =
+        (meta?.accountId
+          ? consumerList.find((a) => a.id === meta.accountId)
+          : undefined) ??
+        [...consumerList].reverse().find((a) => a.status !== "ACTIVE") ??
+        consumerList[0];
+      if (consumerTarget) {
+        consumerTarget.status = "ACTIVE";
+        if (meta?.alias !== undefined) consumerTarget.alias = meta.alias;
+        if (meta?.isDefault !== undefined)
+          consumerTarget.isDefault = meta.isDefault;
+        if (userInfo !== undefined) consumerTarget.userInfo = userInfo;
+        if (meta?.connectedAt !== undefined)
+          consumerTarget.connectedAt = meta.connectedAt;
+      } else {
         accountNo += 1;
-        consumerApps.set(toolkit, {
-          id: `ca_consumer_${toolkit}_${accountNo}`,
+        consumerList.push({
+          id: meta?.accountId ?? `ca_consumer_${toolkit}_${accountNo}`,
+          toolkit,
           status: "ACTIVE",
+          ...(meta?.alias !== undefined ? { alias: meta.alias } : {}),
+          ...(meta?.isDefault !== undefined
+            ? { isDefault: meta.isDefault }
+            : {}),
+          ...(userInfo !== undefined ? { userInfo } : {}),
+          ...(meta?.connectedAt !== undefined
+            ? { connectedAt: meta.connectedAt }
+            : {}),
         });
+        consumerApps.set(toolkit, consumerList);
       }
     },
-    fail(toolkit) {
+    fail(toolkit, accountId) {
       statuses.set(toolkit, "FAILED");
-      const existing = consumerApps.get(toolkit);
-      if (existing) existing.status = "FAILED";
+      const devList = [...accounts.values()].filter(
+        (a) => a.toolkit === toolkit,
+      );
+      const devTarget =
+        (accountId ? devList.find((a) => a.id === accountId) : undefined) ??
+        [...devList].reverse().find((a) => a.status !== "ACTIVE") ??
+        devList[0];
+      if (devTarget) devTarget.status = "FAILED";
+
+      const consumerList = consumerApps.get(toolkit) ?? [];
+      const consumerTarget =
+        (accountId
+          ? consumerList.find((a) => a.id === accountId)
+          : undefined) ??
+        [...consumerList].reverse().find((a) => a.status !== "ACTIVE") ??
+        consumerList[0];
+      if (consumerTarget) consumerTarget.status = "FAILED";
     },
-    revoke(toolkit) {
+    revoke(toolkit, accountId) {
       for (const [id, account] of accounts) {
-        if (account.toolkit === toolkit) accounts.delete(id);
+        if (
+          account.toolkit === toolkit &&
+          (accountId === undefined || account.id === accountId)
+        ) {
+          accounts.delete(id);
+        }
       }
-      statuses.delete(toolkit);
-      consumerApps.delete(toolkit);
+      if (accountId === undefined) {
+        statuses.delete(toolkit);
+        consumerApps.delete(toolkit);
+      } else {
+        const list = consumerApps.get(toolkit);
+        if (list) {
+          const next = list.filter((a) => a.id !== accountId);
+          if (next.length > 0) consumerApps.set(toolkit, next);
+          else consumerApps.delete(toolkit);
+        }
+      }
     },
     setConsumerTools(nextTools) {
       consumerTools = nextTools;
@@ -848,5 +1098,6 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
     },
     deletedAccounts,
     deletedSessions,
+    renamedAccounts,
   };
 }

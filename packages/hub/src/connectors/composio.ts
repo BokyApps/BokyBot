@@ -20,6 +20,7 @@ import {
   type Bot,
   type ClientToHub,
   COMPOSIO_POPULAR_APPS,
+  type ComposioAccountView,
   type ComposioApprovalPreset,
   type ComposioLinkView,
   type ComposioStatusView,
@@ -52,6 +53,7 @@ import {
   COMPOSIO_CONSUMER_HOST,
   COMPOSIO_CONSUMER_MCP_URL,
   COMPOSIO_HOST,
+  type ComposioAccount,
   type ComposioApi,
   ComposioApiError,
   type ComposioTool,
@@ -239,6 +241,7 @@ interface LinkRow {
   connected_account_id: string | null;
   status: "pending" | "connected" | "error";
   tools: string;
+  accounts: string;
   last_error: string | null;
   created_at: number;
   updated_at: number;
@@ -277,8 +280,15 @@ export interface Composio {
   link(
     userId: UserId,
     toolkit: string,
-  ): Promise<{ url: string; link: ComposioLinkView }>;
-  unlink(userId: UserId, toolkit: string): Promise<boolean>;
+    options?: { alias?: string },
+  ): Promise<{ url: string; link: ComposioLinkView; accountId?: string }>;
+  unlink(userId: UserId, toolkit: string, accountId?: string): Promise<boolean>;
+  renameAccount(
+    userId: UserId,
+    toolkit: string,
+    accountId: string,
+    alias: string,
+  ): Promise<ComposioLinkView>;
   setRisk(
     userId: UserId,
     tool: string,
@@ -678,13 +688,117 @@ function ordered<T extends Pick<ComposioTool, "toolkit" | "slug">>(
   });
 }
 
+const MAX_ACCOUNTS_PER_TOOLKIT = 20;
+const SYNTHETIC_PENDING_PREFIX = "pending_";
+
+const StoredAccount = z.object({
+  accountId: z.string().min(1).max(200),
+  status: z.enum(["connected", "pending", "error"]),
+  email: z.string().min(1).max(320).optional(),
+  label: z.string().min(1).max(160).optional(),
+  alias: z.string().min(1).max(100).optional(),
+  isDefault: z.boolean().optional(),
+  connectedAt: z.number().int().nonnegative().optional(),
+  createdAt: z.number().int().nonnegative().optional(),
+  synthetic: z.boolean().optional(),
+});
+type StoredAccount = z.infer<typeof StoredAccount>;
+const StoredAccounts = z.array(StoredAccount).max(MAX_ACCOUNTS_PER_TOOLKIT);
+
+function isSyntheticAccount(
+  account: Pick<StoredAccount, "accountId" | "synthetic">,
+): boolean {
+  return (
+    account.synthetic === true ||
+    account.accountId.startsWith(SYNTHETIC_PENDING_PREFIX)
+  );
+}
+
+function storedAccounts(
+  row: Pick<
+    LinkRow,
+    | "toolkit_slug"
+    | "connected_account_id"
+    | "status"
+    | "accounts"
+    | "created_at"
+    | "updated_at"
+  >,
+): StoredAccount[] {
+  try {
+    const parsed = StoredAccounts.safeParse(JSON.parse(row.accounts));
+    if (parsed.success && parsed.data.length > 0) {
+      return parsed.data;
+    }
+  } catch {
+    // Fall back to legacy single-account synthesis below.
+  }
+  if (
+    row.toolkit_slug !== COMPOSIO_CONSUMER_TOOLKIT &&
+    row.connected_account_id !== null &&
+    row.connected_account_id !== ""
+  ) {
+    return [
+      {
+        accountId: row.connected_account_id,
+        status: row.status,
+        ...(row.status === "connected" ? { connectedAt: row.updated_at } : {}),
+        createdAt: row.created_at,
+      },
+    ];
+  }
+  return [];
+}
+
+function summarizeAccounts(accounts: readonly StoredAccount[]): {
+  status: "connected" | "pending" | "error";
+  primaryAccountId: string | null;
+} {
+  const connected = accounts.filter((a) => a.status === "connected");
+  const pending = accounts.filter((a) => a.status === "pending");
+  const errored = accounts.filter((a) => a.status === "error");
+  const status: "connected" | "pending" | "error" =
+    connected.length > 0
+      ? "connected"
+      : pending.length > 0
+        ? "pending"
+        : "error";
+  const primary =
+    connected.find((a) => a.isDefault === true && !isSyntheticAccount(a)) ??
+    connected.find((a) => !isSyntheticAccount(a)) ??
+    pending.find((a) => !isSyntheticAccount(a)) ??
+    errored.find((a) => !isSyntheticAccount(a)) ??
+    null;
+  return {
+    status,
+    primaryAccountId: primary?.accountId ?? null,
+  };
+}
+
+interface ParsedUpstreamAccount {
+  accountId?: string;
+  status: "connected" | "pending" | "none" | "error";
+  redirectUrl?: string;
+  email?: string;
+  label?: string;
+  alias?: string;
+  isDefault?: boolean;
+  connectedAt?: number;
+}
+
 interface ConsumerAppConnection {
   status: "connected" | "pending" | "none" | "error";
   accountId?: string;
   redirectUrl?: string;
+  email?: string;
+  label?: string;
+  alias?: string;
+  isDefault?: boolean;
+  connectedAt?: number;
+  accounts: ParsedUpstreamAccount[];
 }
 
-/** Abandon uncompleted Consumer OAuth flows after 10 minutes without bumping `updated_at`. */
+/** Abandon uncompleted OAuth flows after 10 minutes without bumping `updated_at`. */
 const CONSUMER_PENDING_TTL_MS = 10 * 60 * 1000;
 
 const CONNECTED_STATUSES = new Set(["ACTIVE", "CONNECTED"]);
@@ -700,6 +814,7 @@ const NONE_STATUSES = new Set([
   "UNLINKED",
   "EMPTY",
   "INACTIVE",
+  "DELETED",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -803,6 +918,195 @@ function extractAccountId(obj: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function asRecordLoose(value: unknown): Record<string, unknown> | null {
+  if (isRecord(value)) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") && trimmed.length <= 20_000) {
+      const parsed = parseJsonLoose(trimmed);
+      if (isRecord(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+function parseTimestamp(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return value > 0 && value < 10_000_000_000
+      ? Math.trunc(value * 1000)
+      : Math.trunc(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "") return undefined;
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms) && ms >= 0) return Math.trunc(ms);
+  }
+  return undefined;
+}
+
+function firstCleanStringField(
+  sources: readonly Record<string, unknown>[],
+  keys: readonly string[],
+  maxLen: number,
+): string | undefined {
+  for (const obj of sources) {
+    for (const key of keys) {
+      const cleaned = cleanText(obj[key], maxLen);
+      if (cleaned !== "") return cleaned;
+    }
+  }
+  return undefined;
+}
+
+function extractAccountMetadata(
+  obj: Record<string, unknown>,
+  opts: { allowBareName: boolean; toolkitSlug?: string | undefined },
+): {
+  email?: string;
+  label?: string;
+  alias?: string;
+  isDefault?: boolean;
+  connectedAt?: number;
+} {
+  const userInfoSources: Record<string, unknown>[] = [];
+  const pushNestedUserSources = (container: Record<string, unknown>) => {
+    for (const key of [
+      "user_info",
+      "userInfo",
+      "account_info",
+      "accountInfo",
+      "metadata",
+      "profile",
+      "user",
+    ]) {
+      const rec = asRecordLoose(container[key]);
+      if (rec) userInfoSources.push(rec);
+    }
+    const state = asRecordLoose(container.state);
+    if (state) {
+      const stateVal = asRecordLoose(state.val);
+      if (stateVal) userInfoSources.push(stateVal);
+      userInfoSources.push(state);
+    }
+  };
+  pushNestedUserSources(obj);
+  const topContainers: Record<string, unknown>[] = [obj];
+  for (const nestedKey of ["connection", "data"]) {
+    const nested = asRecordLoose(obj[nestedKey]);
+    if (nested) {
+      pushNestedUserSources(nested);
+      topContainers.push(nested);
+    }
+  }
+
+  const allSources = [...userInfoSources, ...topContainers];
+  const email = firstCleanStringField(
+    allSources,
+    ["email", "email_address", "emailAddress", "mail"],
+    320,
+  );
+  const userInfoName = firstCleanStringField(
+    userInfoSources,
+    [
+      "name",
+      "display_name",
+      "displayName",
+      "full_name",
+      "fullName",
+      "username",
+      "login",
+      "handle",
+    ],
+    160,
+  );
+  const topDisplayName = firstCleanStringField(
+    topContainers,
+    [
+      "display_name",
+      "displayName",
+      "full_name",
+      "fullName",
+      "username",
+      "login",
+      "handle",
+    ],
+    160,
+  );
+  let bareName: string | undefined;
+  if (opts.allowBareName) {
+    const rawBare = firstCleanStringField(topContainers, ["name"], 160);
+    if (
+      rawBare &&
+      rawBare.toLowerCase() !== (opts.toolkitSlug ?? "").toLowerCase()
+    ) {
+      bareName = rawBare;
+    }
+  }
+  const displayName = userInfoName ?? topDisplayName ?? bareName;
+
+  let label: string | undefined;
+  if (email && displayName) {
+    const emailLower = email.toLowerCase();
+    const nameLower = displayName.toLowerCase();
+    if (nameLower === emailLower || nameLower.includes(emailLower)) {
+      label = cleanText(displayName, 160) || undefined;
+    } else {
+      const combined = `${displayName} (${email})`;
+      label =
+        cleanText(combined.length <= 160 ? combined : email, 160) || undefined;
+    }
+  } else {
+    label = email
+      ? cleanText(email, 160) || undefined
+      : displayName
+        ? cleanText(displayName, 160) || undefined
+        : undefined;
+  }
+
+  const alias = firstCleanStringField(
+    topContainers,
+    ["alias", "connection_alias", "connectionAlias", "label"],
+    100,
+  );
+
+  let isDefault: boolean | undefined;
+  for (const container of topContainers) {
+    for (const key of ["is_default", "isDefault", "default"]) {
+      if (typeof container[key] === "boolean") {
+        isDefault = container[key] as boolean;
+        break;
+      }
+    }
+    if (isDefault !== undefined) break;
+  }
+
+  let connectedAt: number | undefined;
+  for (const container of topContainers) {
+    for (const key of [
+      "connected_at",
+      "connectedAt",
+      "created_at",
+      "createdAt",
+    ]) {
+      const ts = parseTimestamp(container[key]);
+      if (ts !== undefined) {
+        connectedAt = ts;
+        break;
+      }
+    }
+    if (connectedAt !== undefined) break;
+  }
+
+  return {
+    ...(email !== undefined ? { email } : {}),
+    ...(label !== undefined ? { label } : {}),
+    ...(alias !== undefined ? { alias } : {}),
+    ...(isDefault !== undefined ? { isDefault } : {}),
+    ...(connectedAt !== undefined ? { connectedAt } : {}),
+  };
+}
+
 function extractRedirectUrl(obj: Record<string, unknown>): string | undefined {
   const direct = firstStringField(
     obj,
@@ -828,7 +1132,10 @@ function extractRedirectUrl(obj: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
+function inspectConnectionEntry(
+  raw: unknown,
+  toolkitSlug?: string,
+): ConsumerAppConnection | null {
   if (!isRecord(raw)) return null;
   let accountId = extractAccountId(raw);
   let redirectUrl = extractRedirectUrl(raw);
@@ -846,13 +1153,20 @@ function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
         classifyConnectionStatus(nested.connected);
     }
   }
+  const topMeta = extractAccountMetadata(raw, {
+    allowBareName: false,
+    toolkitSlug,
+  });
 
   let sawAccountsList = false;
   let sawAnyListItem = false;
   let activeAccountId: string | undefined;
+  let defaultAccountId: string | undefined;
   let pendingAccountId: string | undefined;
   let otherAccountId: string | undefined;
   let listStatus: ConsumerAppConnection["status"] | undefined;
+  const parsedAccounts: ParsedUpstreamAccount[] = [];
+  const seenAccountIds = new Set<string>();
 
   const listKeys = [
     "accounts",
@@ -863,7 +1177,6 @@ function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
   ];
   const containers = isRecord(raw.data) ? [raw, raw.data] : [raw];
   for (const container of containers) {
-    if (listStatus === "connected") break;
     for (const listKey of listKeys) {
       const list = container[listKey];
       if (!Array.isArray(list)) continue;
@@ -871,20 +1184,59 @@ function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
       for (const item of list) {
         if (!isRecord(item)) continue;
         sawAnyListItem = true;
-        const itemStatus =
+        let itemStatus =
           classifyConnectionStatus(item.status) ??
           classifyConnectionStatus(item.active) ??
           classifyConnectionStatus(item.connected);
+        if (itemStatus === undefined) {
+          for (const nestedKey of ["connection", "data"]) {
+            const nested = item[nestedKey];
+            if (isRecord(nested)) {
+              itemStatus =
+                classifyConnectionStatus(nested.status) ??
+                classifyConnectionStatus(nested.active) ??
+                classifyConnectionStatus(nested.connected);
+              if (itemStatus !== undefined) break;
+            }
+          }
+        }
         const itemAccountId = extractAccountId(item);
         const itemRedirect = extractRedirectUrl(item);
+        const itemMeta = extractAccountMetadata(item, {
+          allowBareName: true,
+          toolkitSlug,
+        });
         if (!redirectUrl && itemRedirect) redirectUrl = itemRedirect;
+
+        if (itemStatus === undefined) {
+          if (itemRedirect !== undefined) itemStatus = "pending";
+          else if (itemAccountId !== undefined) itemStatus = "connected";
+        }
+
+        if (itemStatus === "none") {
+          if (listStatus === undefined) listStatus = "none";
+          if (!otherAccountId && itemAccountId) {
+            otherAccountId = itemAccountId;
+          }
+          continue;
+        }
+        if (itemStatus === undefined) {
+          if (!otherAccountId && itemAccountId) {
+            otherAccountId = itemAccountId;
+          }
+          continue;
+        }
+
         if (itemStatus === "connected") {
           listStatus = "connected";
-          if (itemAccountId) activeAccountId = itemAccountId;
-          break;
-        }
-        if (itemStatus === "pending") {
-          listStatus = "pending";
+          if (itemAccountId) {
+            if (!activeAccountId) activeAccountId = itemAccountId;
+            if (itemMeta.isDefault === true && !defaultAccountId) {
+              defaultAccountId = itemAccountId;
+            }
+          }
+        } else if (itemStatus === "pending") {
+          if (listStatus !== "connected") listStatus = "pending";
           if (!pendingAccountId && itemAccountId) {
             pendingAccountId = itemAccountId;
           }
@@ -895,22 +1247,23 @@ function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
           if (!otherAccountId && itemAccountId) {
             otherAccountId = itemAccountId;
           }
-        } else if (itemStatus === "none") {
-          if (listStatus === undefined) listStatus = "none";
-          if (!otherAccountId && itemAccountId) {
-            otherAccountId = itemAccountId;
-          }
-        } else if (!otherAccountId && itemAccountId) {
-          otherAccountId = itemAccountId;
         }
+
+        if (itemAccountId && seenAccountIds.has(itemAccountId)) continue;
+        if (itemAccountId) seenAccountIds.add(itemAccountId);
+        parsedAccounts.push({
+          ...(itemAccountId !== undefined ? { accountId: itemAccountId } : {}),
+          status: itemStatus,
+          ...(itemRedirect !== undefined ? { redirectUrl: itemRedirect } : {}),
+          ...itemMeta,
+        });
       }
-      if (listStatus === "connected") break;
     }
   }
 
   if (listStatus === "connected") {
     status = "connected";
-    accountId = activeAccountId ?? accountId;
+    accountId = defaultAccountId ?? activeAccountId ?? accountId;
   } else if (sawAccountsList && !sawAnyListItem) {
     if (status !== "connected") status = "none";
   } else if (listStatus !== undefined) {
@@ -928,10 +1281,25 @@ function inspectConnectionEntry(raw: unknown): ConsumerAppConnection | null {
   if (status === undefined && accountId !== undefined) status = "connected";
   if (status === undefined) return null;
 
+  if (
+    parsedAccounts.length === 0 &&
+    status !== "none" &&
+    (!sawAccountsList || (status === "connected" && accountId !== undefined))
+  ) {
+    parsedAccounts.push({
+      ...(accountId !== undefined ? { accountId } : {}),
+      status,
+      ...(redirectUrl !== undefined ? { redirectUrl } : {}),
+      ...topMeta,
+    });
+  }
+
   return {
     status,
     ...(accountId !== undefined ? { accountId } : {}),
     ...(redirectUrl !== undefined ? { redirectUrl } : {}),
+    ...topMeta,
+    accounts: parsedAccounts,
   };
 }
 
@@ -980,7 +1348,7 @@ function parseManageConnectionsMap(
       for (const item of container) {
         if (!isRecord(item)) continue;
         const slug = slugFromEntry(item);
-        const info = inspectConnectionEntry(item);
+        const info = slug ? inspectConnectionEntry(item, slug) : null;
         if (slug && info && !out.has(slug)) out.set(slug, info);
       }
       if (out.size > 0) return out;
@@ -990,7 +1358,7 @@ function parseManageConnectionsMap(
         if (!TOOLKIT_SLUG_RE.test(slug) || slug === COMPOSIO_CONSUMER_TOOLKIT) {
           continue;
         }
-        const info = inspectConnectionEntry(value);
+        const info = inspectConnectionEntry(value, slug);
         if (info && !out.has(slug)) out.set(slug, info);
       }
       if (out.size > 0) return out;
@@ -1008,14 +1376,14 @@ function parseManageConnectionsForToolkit(
   const root = parseJsonLoose(text);
   if (!isRecord(root)) return null;
   if (isRecord(root.data)) {
-    const inner = inspectConnectionEntry(root.data);
+    const inner = inspectConnectionEntry(root.data, toolkit);
     if (inner) return inner;
   }
   if (isRecord(root.response_data)) {
-    const inner = inspectConnectionEntry(root.response_data);
+    const inner = inspectConnectionEntry(root.response_data, toolkit);
     if (inner) return inner;
   }
-  return inspectConnectionEntry(root);
+  return inspectConnectionEntry(root, toolkit);
 }
 
 function extractSearchToolkits(text: string): ComposioToolkitView[] {
@@ -1172,12 +1540,12 @@ export function composioRepo(db: Database) {
     link(userId: UserId, toolkit: string): LinkRow | null {
       return link.get(userId, toolkit) ?? null;
     },
-    insertLink(row: LinkRow): void {
+    insertLink(row: Omit<LinkRow, "accounts"> & { accounts?: string }): void {
       db.query(
         `INSERT INTO composio_links
           (id, user_id, toolkit_slug, toolkit_name, connected_account_id,
-           status, tools, last_error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, tools, accounts, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         row.id,
         row.user_id,
@@ -1186,6 +1554,7 @@ export function composioRepo(db: Database) {
         row.connected_account_id,
         row.status,
         row.tools,
+        row.accounts ?? "[]",
         row.last_error,
         row.created_at,
         row.updated_at,
@@ -1196,7 +1565,7 @@ export function composioRepo(db: Database) {
         .query(
           `UPDATE composio_links
            SET toolkit_name = ?, connected_account_id = ?, status = ?, tools = ?,
-               last_error = ?, updated_at = ?
+               accounts = ?, last_error = ?, updated_at = ?
            WHERE user_id = ? AND toolkit_slug = ?`,
         )
         .run(
@@ -1204,6 +1573,7 @@ export function composioRepo(db: Database) {
           row.connected_account_id,
           row.status,
           row.tools,
+          row.accounts,
           row.last_error,
           row.updated_at,
           row.user_id,
@@ -1437,6 +1807,58 @@ export function createComposio(options: ComposioOptions): Composio {
     return out;
   };
 
+  const pruneRow = (
+    userId: UserId,
+    row: LinkRow,
+    at: number,
+  ): LinkRow | null => {
+    if (row.toolkit_slug === COMPOSIO_CONSUMER_TOOLKIT) return row;
+    const accs = storedAccounts(row);
+    if (accs.length === 0) {
+      if (
+        row.status === "pending" &&
+        at - row.updated_at >= CONSUMER_PENDING_TTL_MS
+      ) {
+        repo.removeLink(userId, row.toolkit_slug);
+        return null;
+      }
+      return row;
+    }
+    const kept = accs.filter(
+      (acc) =>
+        !(
+          acc.status === "pending" &&
+          at - (acc.createdAt ?? row.updated_at) >= CONSUMER_PENDING_TTL_MS
+        ),
+    );
+    if (kept.length === accs.length) return row;
+    if (kept.length === 0) {
+      repo.removeLink(userId, row.toolkit_slug);
+      return null;
+    }
+    const summary = summarizeAccounts(kept);
+    const updated: LinkRow = {
+      ...row,
+      accounts: JSON.stringify(kept),
+      status: summary.status,
+      connected_account_id: summary.primaryAccountId,
+      last_error: summary.status === "error" ? row.last_error : null,
+    };
+    repo.updateLink(updated);
+    return updated;
+  };
+
+  const viewOfAccount = (acc: StoredAccount): ComposioAccountView =>
+    withoutUndefined({
+      accountId: acc.accountId,
+      email: acc.email ? cleanText(acc.email, 320) || undefined : undefined,
+      label: acc.label ? cleanText(acc.label, 160) || undefined : undefined,
+      alias: acc.alias ? cleanText(acc.alias, 100) || undefined : undefined,
+      isDefault: acc.isDefault,
+      status: acc.status,
+      connectedAt: acc.connectedAt,
+    }) as unknown as ComposioAccountView;
+
   const viewOfLink = (
     row: LinkRow,
     override: Map<string, "read" | "write">,
@@ -1445,12 +1867,17 @@ export function createComposio(options: ComposioOptions): Composio {
       .filter((tool) => tool.slug.length <= 120)
       .slice(0, MAX_COMPOSIO_TOOLS_PER_APP)
       .map((tool) => viewOfTool(tool, override));
+    const accounts =
+      row.toolkit_slug === COMPOSIO_CONSUMER_TOOLKIT
+        ? []
+        : storedAccounts(row).map(viewOfAccount);
     return withoutUndefined({
       toolkit: row.toolkit_slug,
       name: cleanText(row.toolkit_name, 120) || row.toolkit_slug,
       status: row.status,
       ...(row.status === "connected" ? { connectedAt: row.updated_at } : {}),
       ...(row.last_error !== null ? { lastError: row.last_error } : {}),
+      accounts,
       tools,
     }) as unknown as ComposioLinkView;
   };
@@ -1459,13 +1886,19 @@ export function createComposio(options: ComposioOptions): Composio {
     const account = repo.account(userId);
     if (!account) return { connected: false, links: [] };
     const override = repo.risks(userId);
+    const at = now();
+    const links: ComposioLinkView[] = [];
+    for (const row of repo.links(userId)) {
+      const pruned = pruneRow(userId, row, at);
+      if (pruned) links.push(viewOfLink(pruned, override));
+    }
     return {
       connected: true,
       mode: isConsumerAccount(account) ? "consumer" : "developer",
       approvalPreset: presetFrom(override),
       status: account.status,
       ...(account.last_error !== null ? { lastError: account.last_error } : {}),
-      links: repo.links(userId).map((row) => viewOfLink(row, override)),
+      links,
       updatedAt: account.updated_at,
     };
   };
@@ -1579,76 +2012,275 @@ export function createComposio(options: ComposioOptions): Composio {
       }
     }
 
-    const upsertConnectedApp = (slug: string, accountId: string | null) => {
+    const upsertConnectedApp = (
+      slug: string,
+      accounts: StoredAccount[],
+      fallbackAccountId: string | null,
+      fallbackStatus: "connected" | "pending" | "error" = "connected",
+      keepUpdatedAt?: number,
+    ) => {
       const existing = existingBySlug.get(slug);
+      const summary =
+        accounts.length > 0
+          ? summarizeAccounts(accounts)
+          : { status: fallbackStatus, primaryAccountId: fallbackAccountId };
       const nextRow: LinkRow = {
         id: existing?.id ?? newId("connector"),
         user_id: userId,
         toolkit_slug: slug,
         toolkit_name: existing?.toolkit_name ?? toolkitName(slug),
         connected_account_id:
-          accountId ?? existing?.connected_account_id ?? null,
-        status: "connected",
-        tools: "[]",
+          summary.primaryAccountId ??
+          (accounts.length === 0
+            ? (fallbackAccountId ?? existing?.connected_account_id ?? null)
+            : null),
+        status: summary.status,
+        tools: existing?.tools ?? "[]",
+        accounts: JSON.stringify(accounts.slice(0, MAX_ACCOUNTS_PER_TOOLKIT)),
         last_error: null,
         created_at: existing?.created_at ?? at,
-        updated_at: at,
+        updated_at: keepUpdatedAt ?? at,
       };
       if (existing) repo.updateLink(nextRow);
       else repo.insertLink(nextRow);
     };
 
-    const connectedSlugs = new Set<string>();
+    const mergeConsumerEntry = (
+      info: ConsumerAppConnection,
+      existing: LinkRow | undefined,
+    ): { accounts: StoredAccount[]; topConnectedOnly: boolean } => {
+      const prevAccounts = existing ? storedAccounts(existing) : [];
+      const prevById = new Map(prevAccounts.map((a) => [a.accountId, a]));
+
+      let upstreamConnected = info.accounts.filter(
+        (a) => a.status === "connected" && a.accountId !== undefined,
+      );
+      if (upstreamConnected.length === 0 && info.status === "connected") {
+        if (info.accountId !== undefined) {
+          upstreamConnected = [
+            {
+              accountId: info.accountId,
+              status: "connected",
+              ...(info.email !== undefined ? { email: info.email } : {}),
+              ...(info.label !== undefined ? { label: info.label } : {}),
+              ...(info.alias !== undefined ? { alias: info.alias } : {}),
+              ...(info.isDefault !== undefined
+                ? { isDefault: info.isDefault }
+                : {}),
+              ...(info.connectedAt !== undefined
+                ? { connectedAt: info.connectedAt }
+                : {}),
+            },
+          ];
+        } else {
+          const prevConnected = prevAccounts.filter(
+            (a) => a.status === "connected",
+          );
+          if (prevConnected.length === 0) {
+            return { accounts: [], topConnectedOnly: true };
+          }
+          upstreamConnected = prevConnected.map((a) => ({
+            accountId: a.accountId,
+            status: "connected",
+            ...(a.email !== undefined ? { email: a.email } : {}),
+            ...(a.label !== undefined ? { label: a.label } : {}),
+            ...(a.alias !== undefined ? { alias: a.alias } : {}),
+            ...(a.isDefault !== undefined ? { isDefault: a.isDefault } : {}),
+            ...(a.connectedAt !== undefined
+              ? { connectedAt: a.connectedAt }
+              : {}),
+          }));
+        }
+      }
+
+      const upstreamErrorIds = new Set(
+        info.accounts
+          .filter((a) => a.status === "error" && a.accountId !== undefined)
+          .map((a) => a.accountId as string),
+      );
+
+      const merged: StoredAccount[] = [];
+      const seenIds = new Set<string>();
+      for (const up of upstreamConnected) {
+        const accountId = up.accountId;
+        if (!accountId || seenIds.has(accountId)) continue;
+        seenIds.add(accountId);
+        const prev = prevById.get(accountId);
+        const alias = up.alias ?? prev?.alias;
+        const isDefault = up.isDefault ?? prev?.isDefault;
+        const email = up.email ?? prev?.email;
+        const label = up.label ?? prev?.label;
+        merged.push({
+          accountId,
+          status: "connected",
+          ...(email !== undefined ? { email } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(alias !== undefined ? { alias } : {}),
+          ...(isDefault !== undefined ? { isDefault } : {}),
+          connectedAt: up.connectedAt ?? prev?.connectedAt ?? at,
+          createdAt: prev?.createdAt ?? up.connectedAt ?? at,
+        });
+      }
+
+      for (const prev of prevAccounts) {
+        if (prev.status !== "pending" || seenIds.has(prev.accountId)) continue;
+        if (
+          upstreamErrorIds.has(prev.accountId) ||
+          (info.status === "error" && merged.length === 0)
+        ) {
+          continue;
+        }
+        if (isSyntheticAccount(prev)) {
+          const newlyAdded = merged.find((m) => !prevById.has(m.accountId));
+          if (newlyAdded) {
+            if (newlyAdded.alias === undefined && prev.alias !== undefined) {
+              newlyAdded.alias = prev.alias;
+            }
+            continue;
+          }
+        }
+        const createdAt = prev.createdAt ?? existing?.updated_at ?? at;
+        if (at - createdAt < CONSUMER_PENDING_TTL_MS) {
+          seenIds.add(prev.accountId);
+          merged.push({ ...prev, createdAt });
+        }
+      }
+
+      return {
+        accounts: merged.slice(0, MAX_ACCOUNTS_PER_TOOLKIT),
+        topConnectedOnly: false,
+      };
+    };
+
+    const mergeExistingWithPending = (
+      existing: LinkRow,
+      requireActive: boolean,
+    ): StoredAccount[] | null => {
+      const prevAccounts = storedAccounts(existing);
+      const kept = prevAccounts.filter(
+        (acc) =>
+          !(
+            acc.status === "pending" &&
+            at - (acc.createdAt ?? existing.updated_at) >=
+              CONSUMER_PENDING_TTL_MS
+          ),
+      );
+      if (prevAccounts.length === 0 && requireActive) return [];
+      if (kept.length === 0 && !requireActive) return null;
+      return kept;
+    };
+
+    const handledSlugs = new Set<string>();
 
     if (liveMap !== null) {
       for (const [slug, info] of liveMap) {
-        if (info.status === "connected") {
-          upsertConnectedApp(slug, info.accountId ?? null);
-          connectedSlugs.add(slug);
-        }
-      }
-      for (const slug of source1) {
-        if (!liveMap.has(slug)) {
+        const existing = existingBySlug.get(slug);
+        const { accounts, topConnectedOnly } = mergeConsumerEntry(
+          info,
+          existing,
+        );
+        if (topConnectedOnly) {
           upsertConnectedApp(
             slug,
-            existingBySlug.get(slug)?.connected_account_id ?? null,
+            [],
+            existing?.connected_account_id ?? null,
+            "connected",
           );
-          connectedSlugs.add(slug);
-        }
-      }
-      for (const existing of existingRows) {
-        if (connectedSlugs.has(existing.toolkit_slug)) continue;
-        if (existing.status !== "pending") {
-          repo.removeLink(userId, existing.toolkit_slug);
+          handledSlugs.add(slug);
           continue;
         }
-        const live = liveMap.get(existing.toolkit_slug);
-        // Preserve recent user-initiated pending links without bumping updated_at;
-        // remove explicitly errored or stale (>= 10 min) ones.
-        if (
-          live?.status === "error" ||
-          at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
-        ) {
-          repo.removeLink(userId, existing.toolkit_slug);
+        if (accounts.length > 0) {
+          const summary = summarizeAccounts(accounts);
+          const serialized = JSON.stringify(accounts);
+          const unchangedPending =
+            existing !== undefined &&
+            existing.status === "pending" &&
+            summary.status === "pending" &&
+            serialized === existing.accounts &&
+            summary.primaryAccountId === existing.connected_account_id;
+          upsertConnectedApp(
+            slug,
+            accounts,
+            summary.primaryAccountId,
+            summary.status,
+            unchangedPending ? existing.updated_at : at,
+          );
+          handledSlugs.add(slug);
         }
+      }
+
+      for (const slug of source1) {
+        if (handledSlugs.has(slug) || liveMap.has(slug)) continue;
+        const existing = existingBySlug.get(slug);
+        const accounts = existing
+          ? (mergeExistingWithPending(existing, true) ?? [])
+          : [];
+        upsertConnectedApp(
+          slug,
+          accounts,
+          existing?.connected_account_id ?? null,
+          "connected",
+        );
+        handledSlugs.add(slug);
+      }
+
+      for (const existing of existingRows) {
+        if (handledSlugs.has(existing.toolkit_slug)) continue;
+        const live = liveMap.get(existing.toolkit_slug);
+        const prevAccounts = storedAccounts(existing);
+        if (prevAccounts.length === 0 && existing.status === "pending") {
+          // Preserve recent user-initiated pending links without bumping updated_at;
+          // remove explicitly errored or stale (>= 10 min) ones.
+          if (
+            live?.status === "error" ||
+            at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
+          ) {
+            repo.removeLink(userId, existing.toolkit_slug);
+          }
+          continue;
+        }
+        repo.removeLink(userId, existing.toolkit_slug);
       }
       return;
     }
 
     for (const slug of source1) {
+      const existing = existingBySlug.get(slug);
+      const accounts = existing
+        ? (mergeExistingWithPending(existing, true) ?? [])
+        : [];
       upsertConnectedApp(
         slug,
-        existingBySlug.get(slug)?.connected_account_id ?? null,
+        accounts,
+        existing?.connected_account_id ?? null,
+        "connected",
       );
-      connectedSlugs.add(slug);
+      handledSlugs.add(slug);
     }
     for (const existing of existingRows) {
-      if (connectedSlugs.has(existing.toolkit_slug)) continue;
-      if (
-        existing.status === "pending" &&
-        at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
-      ) {
-        repo.removeLink(userId, existing.toolkit_slug);
+      if (handledSlugs.has(existing.toolkit_slug)) continue;
+      const kept = mergeExistingWithPending(existing, false);
+      if (kept === null) {
+        if (
+          existing.status === "pending" &&
+          at - existing.updated_at >= CONSUMER_PENDING_TTL_MS
+        ) {
+          repo.removeLink(userId, existing.toolkit_slug);
+        } else if (existing.status !== "pending") {
+          // Keep existing connected/error rows unchanged if list failed temporarily.
+        }
+        continue;
+      }
+      const prevAccounts = storedAccounts(existing);
+      if (kept.length !== prevAccounts.length) {
+        const summary = summarizeAccounts(kept);
+        upsertConnectedApp(
+          existing.toolkit_slug,
+          kept,
+          summary.primaryAccountId,
+          summary.status,
+          existing.updated_at,
+        );
       }
     }
   };
@@ -1679,6 +2311,7 @@ export function createComposio(options: ComposioOptions): Composio {
           connected_account_id: null,
           status: "connected",
           tools: JSON.stringify(tools),
+          accounts: "[]",
           last_error: null,
           created_at: existingLink?.created_at ?? at,
           updated_at: at,
@@ -1701,47 +2334,134 @@ export function createComposio(options: ComposioOptions): Composio {
       const accounts = await api.accounts(found, row.user_key);
       const at = now();
       let nextRow: AccountRow = row;
+      const accountsByToolkit = new Map<string, ComposioAccount[]>();
+      for (const acc of accounts) {
+        const list = accountsByToolkit.get(acc.toolkit) ?? [];
+        list.push(acc);
+        accountsByToolkit.set(acc.toolkit, list);
+      }
       const links = repo.links(userId);
       for (const link of links) {
-        const match =
-          accounts.find(
-            (a) =>
-              a.id === link.connected_account_id &&
-              a.toolkit === link.toolkit_slug,
-          ) ?? accounts.find((a) => a.toolkit === link.toolkit_slug);
-        if (match && LINKED.has(match.status)) {
+        if (link.toolkit_slug === COMPOSIO_CONSUMER_TOOLKIT) continue;
+        const prevAccounts = storedAccounts(link);
+        const prevById = new Map(prevAccounts.map((a) => [a.accountId, a]));
+        const upstream = accountsByToolkit.get(link.toolkit_slug) ?? [];
+        const merged: StoredAccount[] = [];
+        const seenIds = new Set<string>();
+
+        for (const acc of upstream) {
+          if (NONE_STATUSES.has(acc.status)) continue;
+          if (seenIds.has(acc.id)) continue;
+          const prev = prevById.get(acc.id);
+          const meta = extractAccountMetadata(
+            {
+              ...(acc.userInfo !== undefined
+                ? { user_info: acc.userInfo }
+                : {}),
+              ...(acc.state !== undefined ? { state: acc.state } : {}),
+              ...(acc.metadata !== undefined ? { metadata: acc.metadata } : {}),
+              ...(acc.email !== undefined ? { email: acc.email } : {}),
+              ...(acc.name !== undefined ? { display_name: acc.name } : {}),
+              ...(acc.alias !== undefined ? { alias: acc.alias } : {}),
+              ...(acc.isDefault !== undefined
+                ? { is_default: acc.isDefault }
+                : {}),
+              ...(acc.connectedAt !== undefined
+                ? { connected_at: acc.connectedAt }
+                : {}),
+            },
+            { allowBareName: false, toolkitSlug: link.toolkit_slug },
+          );
+          const alias = meta.alias ?? prev?.alias;
+          const isDefault = meta.isDefault ?? prev?.isDefault;
+          const email = meta.email ?? prev?.email;
+          const label = meta.label ?? prev?.label;
+
+          if (LINKED.has(acc.status)) {
+            seenIds.add(acc.id);
+            merged.push({
+              accountId: acc.id,
+              status: "connected",
+              ...(email !== undefined ? { email } : {}),
+              ...(label !== undefined ? { label } : {}),
+              ...(alias !== undefined ? { alias } : {}),
+              ...(isDefault !== undefined ? { isDefault } : {}),
+              connectedAt: meta.connectedAt ?? prev?.connectedAt ?? at,
+              createdAt: prev?.createdAt ?? meta.connectedAt ?? at,
+            });
+          } else if (PENDING.has(acc.status)) {
+            const createdAt = prev?.createdAt ?? link.updated_at;
+            if (at - createdAt < CONSUMER_PENDING_TTL_MS) {
+              seenIds.add(acc.id);
+              merged.push({
+                accountId: acc.id,
+                status: "pending",
+                ...(email !== undefined ? { email } : {}),
+                ...(label !== undefined ? { label } : {}),
+                ...(alias !== undefined ? { alias } : {}),
+                ...(isDefault !== undefined ? { isDefault } : {}),
+                createdAt,
+              });
+            }
+          } else if (FAILED.has(acc.status)) {
+            seenIds.add(acc.id);
+            merged.push({
+              accountId: acc.id,
+              status: "error",
+              ...(email !== undefined ? { email } : {}),
+              ...(label !== undefined ? { label } : {}),
+              ...(alias !== undefined ? { alias } : {}),
+              ...(isDefault !== undefined ? { isDefault } : {}),
+              ...(prev?.connectedAt !== undefined
+                ? { connectedAt: prev.connectedAt }
+                : {}),
+              createdAt: prev?.createdAt ?? at,
+            });
+          }
+        }
+
+        for (const prev of prevAccounts) {
+          if (seenIds.has(prev.accountId)) continue;
+          if (prev.status === "pending") {
+            const createdAt = prev.createdAt ?? link.updated_at;
+            if (at - createdAt < CONSUMER_PENDING_TTL_MS) {
+              seenIds.add(prev.accountId);
+              merged.push({ ...prev, createdAt });
+            }
+          }
+        }
+
+        const bounded = merged.slice(0, MAX_ACCOUNTS_PER_TOOLKIT);
+        if (bounded.length > 0) {
+          const summary = summarizeAccounts(bounded);
+          const serialized = JSON.stringify(bounded);
+          const unchangedPending =
+            link.status === "pending" &&
+            summary.status === "pending" &&
+            serialized === link.accounts &&
+            summary.primaryAccountId === link.connected_account_id;
           repo.updateLink({
             ...link,
-            status: "connected",
-            connected_account_id: match.id,
-            last_error: null,
-            updated_at: at,
-          });
-        } else if (match && PENDING.has(match.status)) {
-          repo.updateLink({
-            ...link,
-            status: "pending",
-            connected_account_id: match.id,
-            last_error: null,
-            updated_at: at,
-          });
-        } else if (match && FAILED.has(match.status)) {
-          repo.updateLink({
-            ...link,
-            status: "error",
-            connected_account_id: match.id,
+            status: summary.status,
+            connected_account_id: summary.primaryAccountId,
+            accounts: serialized,
             last_error:
-              "Composio says this app's sign-in failed or was removed; link it again",
-            updated_at: at,
+              summary.status === "error"
+                ? "Composio says this app's sign-in failed or was removed; link it again"
+                : null,
+            updated_at: unchangedPending ? link.updated_at : at,
           });
         } else if (link.status === "connected") {
           repo.updateLink({
             ...link,
             status: "error",
+            accounts: "[]",
             last_error:
               "this app is no longer linked in Composio; link it again",
             updated_at: at,
           });
+        } else if (link.status === "pending") {
+          repo.removeLink(userId, link.toolkit_slug);
         }
       }
       const nextLinks = repo.links(userId);
@@ -1784,10 +2504,18 @@ export function createComposio(options: ComposioOptions): Composio {
     const release = logger.addSecret(key);
     try {
       for (const link of repo.links(userId)) {
-        if (link.connected_account_id !== null) {
-          await api
-            .deleteAccount(key, link.connected_account_id)
-            .catch(() => {});
+        const ids = new Set<string>();
+        for (const acc of storedAccounts(link)) {
+          if (!isSyntheticAccount(acc)) ids.add(acc.accountId);
+        }
+        if (
+          link.connected_account_id !== null &&
+          !link.connected_account_id.startsWith(SYNTHETIC_PENDING_PREFIX)
+        ) {
+          ids.add(link.connected_account_id);
+        }
+        for (const id of ids) {
+          await api.deleteAccount(key, id).catch(() => {});
         }
       }
       if (row.router_session !== null) {
@@ -2082,7 +2810,8 @@ export function createComposio(options: ComposioOptions): Composio {
   const link = async (
     userId: UserId,
     toolkit: string,
-  ): Promise<{ url: string; link: ComposioLinkView }> => {
+    linkOptions?: { alias?: string },
+  ): Promise<{ url: string; link: ComposioLinkView; accountId?: string }> => {
     const row = repo.account(userId);
     if (!row) throw rpc("connect Composio first: Settings → Connectors");
     if (toolkit === COMPOSIO_CONSUMER_TOOLKIT) {
@@ -2090,6 +2819,22 @@ export function createComposio(options: ComposioOptions): Composio {
         "Composio Connect is the main connection, not an individual app.",
       );
     }
+    const cleanAlias =
+      linkOptions?.alias !== undefined
+        ? cleanText(linkOptions.alias, 100) || undefined
+        : undefined;
+    const at = now();
+    const existingRow = repo.link(userId, toolkit);
+    const existingPruned = existingRow
+      ? pruneRow(userId, existingRow, at)
+      : null;
+    const prevAccounts = existingPruned ? storedAccounts(existingPruned) : [];
+    if (prevAccounts.length >= MAX_ACCOUNTS_PER_TOOLKIT) {
+      throw rpc(
+        `at most ${MAX_ACCOUNTS_PER_TOOLKIT} accounts can be linked for one app`,
+      );
+    }
+
     if (isConsumerAccount(row)) {
       try {
         const result = await withKey(userId, row, async (key) => {
@@ -2097,7 +2842,15 @@ export function createComposio(options: ComposioOptions): Composio {
             COMPOSIO_CONSUMER_MCP_URL,
             key,
             "COMPOSIO_MANAGE_CONNECTIONS",
-            { toolkits: [{ name: toolkit, action: "add" }] },
+            {
+              toolkits: [
+                {
+                  name: toolkit,
+                  action: "add",
+                  ...(cleanAlias !== undefined ? { alias: cleanAlias } : {}),
+                },
+              ],
+            },
           );
           if (called.isError) {
             throw rpc("that app's sign-in couldn't be started; try again");
@@ -2112,7 +2865,7 @@ export function createComposio(options: ComposioOptions): Composio {
             return {
               url: "",
               status: "connected" as const,
-              accountId: parsed.accountId ?? null,
+              parsed,
             };
           }
           if (!parsed.redirectUrl) {
@@ -2120,8 +2873,12 @@ export function createComposio(options: ComposioOptions): Composio {
               "Composio didn't return a sign-in link for that app; try again.",
             );
           }
+          const pendingUpstreamId =
+            parsed.accounts.find(
+              (a) => a.status === "pending" && a.accountId !== undefined,
+            )?.accountId ?? parsed.accountId;
           if (!trustLinkUrl(parsed.redirectUrl, key)) {
-            if (parsed.accountId) {
+            if (pendingUpstreamId) {
               await consumerMcp
                 .callTool(
                   COMPOSIO_CONSUMER_MCP_URL,
@@ -2132,7 +2889,7 @@ export function createComposio(options: ComposioOptions): Composio {
                       {
                         name: toolkit,
                         action: "remove",
-                        account_id: parsed.accountId,
+                        account_id: pendingUpstreamId,
                       },
                     ],
                   },
@@ -2146,29 +2903,128 @@ export function createComposio(options: ComposioOptions): Composio {
           return {
             url: parsed.redirectUrl,
             status: "pending" as const,
-            accountId: parsed.accountId ?? null,
+            parsed,
+            pendingUpstreamId,
           };
         });
-        const existing = repo.link(userId, toolkit);
-        const at = now();
+
+        let nextAccounts: StoredAccount[];
+        let returnedAccountId: string | undefined;
+        if (result.status === "connected") {
+          const merged = [...prevAccounts];
+          const incoming = result.parsed.accounts.filter(
+            (a) => a.status === "connected" && a.accountId !== undefined,
+          );
+          const list =
+            incoming.length > 0
+              ? incoming
+              : result.parsed.accountId
+                ? [
+                    {
+                      accountId: result.parsed.accountId,
+                      status: "connected" as const,
+                      ...(result.parsed.email !== undefined
+                        ? { email: result.parsed.email }
+                        : {}),
+                      ...(result.parsed.label !== undefined
+                        ? { label: result.parsed.label }
+                        : {}),
+                      ...(result.parsed.alias !== undefined
+                        ? { alias: result.parsed.alias }
+                        : {}),
+                      ...(result.parsed.isDefault !== undefined
+                        ? { isDefault: result.parsed.isDefault }
+                        : {}),
+                      ...(result.parsed.connectedAt !== undefined
+                        ? { connectedAt: result.parsed.connectedAt }
+                        : {}),
+                    },
+                  ]
+                : [];
+          for (const item of list) {
+            const id = item.accountId;
+            if (!id) continue;
+            returnedAccountId ??= id;
+            const entry: StoredAccount = {
+              accountId: id,
+              status: "connected",
+              ...(item.email !== undefined ? { email: item.email } : {}),
+              ...(item.label !== undefined ? { label: item.label } : {}),
+              ...(cleanAlias !== undefined
+                ? { alias: cleanAlias }
+                : item.alias !== undefined
+                  ? { alias: item.alias }
+                  : {}),
+              ...(item.isDefault !== undefined
+                ? { isDefault: item.isDefault }
+                : {}),
+              connectedAt: item.connectedAt ?? at,
+              createdAt: at,
+            };
+            const idx = merged.findIndex((a) => a.accountId === id);
+            if (idx === -1) merged.push(entry);
+            else merged[idx] = { ...merged[idx], ...entry };
+          }
+          nextAccounts = merged.slice(0, MAX_ACCOUNTS_PER_TOOLKIT);
+        } else {
+          const candidateId = result.pendingUpstreamId;
+          const clashesActive =
+            candidateId !== undefined &&
+            prevAccounts.some(
+              (a) => a.accountId === candidateId && a.status === "connected",
+            );
+          const synthetic = candidateId === undefined || clashesActive;
+          const pendingId = synthetic
+            ? `${SYNTHETIC_PENDING_PREFIX}${newId("connector")}`
+            : candidateId;
+          returnedAccountId = pendingId;
+          const newSlot: StoredAccount = {
+            accountId: pendingId,
+            status: "pending",
+            ...(cleanAlias !== undefined ? { alias: cleanAlias } : {}),
+            createdAt: at,
+            ...(synthetic ? { synthetic: true } : {}),
+          };
+          const withoutDup = prevAccounts.filter(
+            (a) => a.accountId !== pendingId,
+          );
+          nextAccounts = [...withoutDup, newSlot].slice(
+            0,
+            MAX_ACCOUNTS_PER_TOOLKIT,
+          );
+        }
+
+        const summary =
+          nextAccounts.length > 0
+            ? summarizeAccounts(nextAccounts)
+            : {
+                status: result.status,
+                primaryAccountId:
+                  result.parsed.accountId ??
+                  existingPruned?.connected_account_id ??
+                  null,
+              };
         const next: LinkRow = {
-          id: existing?.id ?? newId("connector"),
+          id: existingPruned?.id ?? newId("connector"),
           user_id: userId,
           toolkit_slug: toolkit,
-          toolkit_name: existing?.toolkit_name ?? toolkitName(toolkit),
-          connected_account_id:
-            result.accountId ?? existing?.connected_account_id ?? null,
-          status: result.status,
-          tools: "[]",
+          toolkit_name: existingPruned?.toolkit_name ?? toolkitName(toolkit),
+          connected_account_id: summary.primaryAccountId,
+          status: summary.status,
+          tools: existingPruned?.tools ?? "[]",
+          accounts: JSON.stringify(nextAccounts),
           last_error: null,
-          created_at: existing?.created_at ?? at,
+          created_at: existingPruned?.created_at ?? at,
           updated_at: at,
         };
-        if (existing) repo.updateLink(next);
+        if (existingPruned) repo.updateLink(next);
         else repo.insertLink(next);
         return {
           url: result.url,
           link: viewOfLink(next, repo.risks(userId)),
+          ...(returnedAccountId !== undefined
+            ? { accountId: returnedAccountId }
+            : {}),
         };
       } catch (error) {
         if (error instanceof RpcError) throw error;
@@ -2192,25 +3048,38 @@ export function createComposio(options: ComposioOptions): Composio {
         }
         return { session, created };
       });
-      const existing = repo.link(userId, toolkit);
-      const at = now();
+      const newSlot: StoredAccount = {
+        accountId: result.created.connectedAccountId,
+        status: "pending",
+        ...(cleanAlias !== undefined ? { alias: cleanAlias } : {}),
+        createdAt: at,
+      };
+      const nextAccounts = [
+        ...prevAccounts.filter(
+          (a) => a.accountId !== result.created.connectedAccountId,
+        ),
+        newSlot,
+      ].slice(0, MAX_ACCOUNTS_PER_TOOLKIT);
+      const summary = summarizeAccounts(nextAccounts);
       const next: LinkRow = {
-        id: existing?.id ?? newId("connector"),
+        id: existingPruned?.id ?? newId("connector"),
         user_id: userId,
         toolkit_slug: toolkit,
-        toolkit_name: existing?.toolkit_name ?? toolkitName(toolkit),
-        connected_account_id: result.created.connectedAccountId,
-        status: "pending",
-        tools: "[]",
+        toolkit_name: existingPruned?.toolkit_name ?? toolkitName(toolkit),
+        connected_account_id: summary.primaryAccountId,
+        status: summary.status,
+        tools: existingPruned?.tools ?? "[]",
+        accounts: JSON.stringify(nextAccounts),
         last_error: null,
-        created_at: existing?.created_at ?? at,
+        created_at: existingPruned?.created_at ?? at,
         updated_at: at,
       };
-      if (existing) repo.updateLink(next);
+      if (existingPruned) repo.updateLink(next);
       else repo.insertLink(next);
       return {
         url: result.created.url,
         link: viewOfLink(next, repo.risks(userId)),
+        accountId: result.created.connectedAccountId,
       };
     } catch (error) {
       if (error instanceof RpcError) throw error;
@@ -2219,18 +3088,138 @@ export function createComposio(options: ComposioOptions): Composio {
     }
   };
 
-  const unlink = async (userId: UserId, toolkit: string): Promise<boolean> => {
+  const unlink = async (
+    userId: UserId,
+    toolkit: string,
+    accountId?: string,
+  ): Promise<boolean> => {
     if (toolkit === COMPOSIO_CONSUMER_TOOLKIT) return false;
     const row = repo.link(userId, toolkit);
     if (!row) return false;
     const account = repo.account(userId);
+    const currentAccounts = storedAccounts(row);
+
+    if (accountId !== undefined) {
+      const targetId = accountId.trim();
+      const target = currentAccounts.find((a) => a.accountId === targetId);
+      if (!target) return false;
+
+      if (account && !isSyntheticAccount(target)) {
+        const key = ownerKey(userId, account);
+        if (typeof key === "string") {
+          const release = logger.addSecret(key);
+          try {
+            if (isConsumerAccount(account)) {
+              await consumerMcp
+                .callTool(
+                  COMPOSIO_CONSUMER_MCP_URL,
+                  key,
+                  "COMPOSIO_MANAGE_CONNECTIONS",
+                  {
+                    toolkits: [
+                      {
+                        name: toolkit,
+                        action: "remove",
+                        account_id: target.accountId,
+                      },
+                    ],
+                  },
+                )
+                .catch(() => {});
+            } else {
+              await api.deleteAccount(key, target.accountId).catch(() => {});
+            }
+          } finally {
+            release();
+          }
+        }
+      }
+
+      const remaining = currentAccounts.filter((a) => a.accountId !== targetId);
+      if (remaining.length === 0) {
+        const removed = repo.removeLink(userId, toolkit);
+        if (
+          removed &&
+          account &&
+          !isConsumerAccount(account) &&
+          account.router_session !== null
+        ) {
+          const key = ownerKey(userId, account);
+          if (typeof key === "string") {
+            const release = logger.addSecret(key);
+            try {
+              const remainingToolkits = repo
+                .links(userId)
+                .filter((l) => l.status === "connected")
+                .map((l) => l.toolkit_slug);
+              if (remainingToolkits.length > 0) {
+                await api
+                  .patchSession(key, account.router_session, remainingToolkits)
+                  .catch(() => {});
+              }
+            } finally {
+              release();
+            }
+          }
+        }
+        return removed;
+      }
+
+      const summary = summarizeAccounts(remaining);
+      const updated: LinkRow = {
+        ...row,
+        accounts: JSON.stringify(remaining),
+        status: summary.status,
+        connected_account_id: summary.primaryAccountId,
+        last_error: summary.status === "error" ? row.last_error : null,
+        updated_at: now(),
+      };
+      repo.updateLink(updated);
+      if (
+        row.status === "connected" &&
+        summary.status !== "connected" &&
+        account &&
+        !isConsumerAccount(account) &&
+        account.router_session !== null
+      ) {
+        const key = ownerKey(userId, account);
+        if (typeof key === "string") {
+          const release = logger.addSecret(key);
+          try {
+            const remainingToolkits = repo
+              .links(userId)
+              .filter((l) => l.status === "connected")
+              .map((l) => l.toolkit_slug);
+            if (remainingToolkits.length > 0) {
+              await api
+                .patchSession(key, account.router_session, remainingToolkits)
+                .catch(() => {});
+            }
+          } finally {
+            release();
+          }
+        }
+      }
+      return true;
+    }
+
+    const idsToDelete = new Set<string>();
+    for (const acc of currentAccounts) {
+      if (!isSyntheticAccount(acc)) idsToDelete.add(acc.accountId);
+    }
+    if (
+      row.connected_account_id !== null &&
+      !row.connected_account_id.startsWith(SYNTHETIC_PENDING_PREFIX)
+    ) {
+      idsToDelete.add(row.connected_account_id);
+    }
+
     if (account && isConsumerAccount(account)) {
       const key = ownerKey(userId, account);
       if (typeof key === "string") {
         const release = logger.addSecret(key);
         try {
-          let accountId = row.connected_account_id;
-          if (!accountId) {
+          if (idsToDelete.size === 0) {
             const listed = await consumerMcp
               .callTool(
                 COMPOSIO_CONSUMER_MCP_URL,
@@ -2240,12 +3229,17 @@ export function createComposio(options: ComposioOptions): Composio {
               )
               .catch(() => null);
             if (listed && !listed.isError) {
-              accountId =
-                parseManageConnectionsForToolkit(listed.text, toolkit)
-                  ?.accountId ?? null;
+              const info = parseManageConnectionsForToolkit(
+                listed.text,
+                toolkit,
+              );
+              for (const acc of info?.accounts ?? []) {
+                if (acc.accountId) idsToDelete.add(acc.accountId);
+              }
+              if (info?.accountId) idsToDelete.add(info.accountId);
             }
           }
-          if (accountId) {
+          for (const id of idsToDelete) {
             await consumerMcp
               .callTool(
                 COMPOSIO_CONSUMER_MCP_URL,
@@ -2253,7 +3247,7 @@ export function createComposio(options: ComposioOptions): Composio {
                 "COMPOSIO_MANAGE_CONNECTIONS",
                 {
                   toolkits: [
-                    { name: toolkit, action: "remove", account_id: accountId },
+                    { name: toolkit, action: "remove", account_id: id },
                   ],
                 },
               )
@@ -2270,10 +3264,8 @@ export function createComposio(options: ComposioOptions): Composio {
       if (typeof key === "string") {
         const release = logger.addSecret(key);
         try {
-          if (row.connected_account_id !== null) {
-            await api
-              .deleteAccount(key, row.connected_account_id)
-              .catch(() => {});
+          for (const id of idsToDelete) {
+            await api.deleteAccount(key, id).catch(() => {});
           }
           if (account.router_session !== null) {
             const remaining = repo
@@ -2294,6 +3286,77 @@ export function createComposio(options: ComposioOptions): Composio {
       }
     }
     return repo.removeLink(userId, toolkit);
+  };
+
+  const renameAccount = async (
+    userId: UserId,
+    toolkit: string,
+    accountId: string,
+    alias: string,
+  ): Promise<ComposioLinkView> => {
+    if (toolkit === COMPOSIO_CONSUMER_TOOLKIT) {
+      throw rpc(
+        "Composio Connect is the main connection, not an individual app.",
+      );
+    }
+    const cleanAlias = cleanText(alias, 100);
+    if (cleanAlias === "") {
+      throw rpc("enter a valid label for this account");
+    }
+    const account = repo.account(userId);
+    if (!account) throw rpc("connect Composio first: Settings → Connectors");
+    const row = repo.link(userId, toolkit);
+    if (!row) {
+      throw rpc("that linked account wasn't found", ErrorCode.NotFound);
+    }
+    const targetId = accountId.trim();
+    const currentAccounts = storedAccounts(row);
+    const target = currentAccounts.find((a) => a.accountId === targetId);
+    if (!target) {
+      throw rpc("that linked account wasn't found", ErrorCode.NotFound);
+    }
+    if (isSyntheticAccount(target)) {
+      throw rpc("finish signing in before renaming this account");
+    }
+    if (isConsumerAccount(account)) {
+      try {
+        await withKey(userId, account, async (key) => {
+          const called = await consumerMcp.callTool(
+            COMPOSIO_CONSUMER_MCP_URL,
+            key,
+            "COMPOSIO_MANAGE_CONNECTIONS",
+            {
+              toolkits: [
+                {
+                  name: toolkit,
+                  action: "rename",
+                  account_id: targetId,
+                  alias: cleanAlias,
+                },
+              ],
+            },
+          );
+          if (called.isError) {
+            throw rpc("that account's label couldn't be updated; try again");
+          }
+        });
+      } catch (error) {
+        if (error instanceof RpcError) throw error;
+        const mapped = mapMcpError(error);
+        logApiFailure("renameAccount", mapped);
+        throw rpc(failure(mapped, true));
+      }
+    }
+    const updatedAccounts = currentAccounts.map((acc) =>
+      acc.accountId === targetId ? { ...acc, alias: cleanAlias } : acc,
+    );
+    const updated: LinkRow = {
+      ...row,
+      accounts: JSON.stringify(updatedAccounts),
+      updated_at: now(),
+    };
+    repo.updateLink(updated);
+    return viewOfLink(updated, repo.risks(userId));
   };
 
   const setRisk = async (
@@ -2644,12 +3707,28 @@ export function createComposio(options: ComposioOptions): Composio {
       toolkits: await toolkits(conn.identity.userId, p.query),
     }),
     "composio.link": async (conn, p) =>
-      await link(conn.identity.userId, p.toolkit),
+      await link(
+        conn.identity.userId,
+        p.toolkit,
+        p.alias !== undefined ? { alias: p.alias } : undefined,
+      ),
     "composio.unlink": async (conn, p) => {
-      const removed = await unlink(conn.identity.userId, p.toolkit);
+      const removed = await unlink(
+        conn.identity.userId,
+        p.toolkit,
+        p.accountId,
+      );
       if (removed) options.onChange?.();
       return { removed };
     },
+    "composio.renameAccount": async (conn, p) => ({
+      link: await renameAccount(
+        conn.identity.userId,
+        p.toolkit,
+        p.accountId,
+        p.alias,
+      ),
+    }),
     "composio.risk": async (conn, p) => {
       const tool = await setRisk(conn.identity.userId, p.tool, p.risk);
       options.onChange?.();
@@ -2670,6 +3749,7 @@ export function createComposio(options: ComposioOptions): Composio {
     toolkits,
     link,
     unlink,
+    renameAccount,
     setRisk,
     setPreset,
     has,
