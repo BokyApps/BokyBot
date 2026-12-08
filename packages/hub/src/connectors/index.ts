@@ -50,7 +50,9 @@ export {
   parseIcs,
 } from "./calendar.ts";
 export {
+  COMPOSIO_CONSUMER_RECOMMENDED_SLUGS,
   COMPOSIO_CONSUMER_TOOLKIT,
+  COMPOSIO_POPULAR_APPS,
   COMPOSIO_READ_SLUGS,
   type Composio,
   type ComposioOptions,

@@ -666,7 +666,7 @@ describe("CN-09: storage and defaults", () => {
 });
 
 describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
-  test("connects via connect.composio.dev/mcp with x-consumer-api-key, binds vault to connect.composio.dev, and lists tools as write by default", async () => {
+  test("connects via connect.composio.dev/mcp with x-consumer-api-key, binds vault to connect.composio.dev, marks 4 core tools recommended, and defaults reads/writes safely", async () => {
     const h = setup();
     const status = await h.composio.connect(
       h.alice.user.id,
@@ -674,20 +674,29 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
     );
     expect(status.connected).toBe(true);
     expect(status.mode).toBe("consumer");
+    expect(status.approvalPreset).toBe("reads_auto");
     expect(status.status).toBe("connected");
-    expect(status.links).toHaveLength(1);
-    expect(status.links[0]?.toolkit).toBe("composio_mcp");
-    expect(status.links[0]?.name).toBe("Composio Connect");
-    expect(status.links[0]?.status).toBe("connected");
-    expect(status.links[0]?.tools?.map((t) => t.slug)).toEqual([
+    const mcpLink = status.links.find((l) => l.toolkit === "composio_mcp");
+    expect(mcpLink?.name).toBe("Composio Connect");
+    expect(mcpLink?.status).toBe("connected");
+    expect(mcpLink?.tools).toHaveLength(12);
+    const recommendedSlugs = (mcpLink?.tools ?? [])
+      .filter((t) => t.recommended === true)
+      .map((t) => t.slug);
+    expect(recommendedSlugs).toEqual([
       "COMPOSIO_SEARCH_TOOLS",
+      "COMPOSIO_GET_TOOL_SCHEMAS",
       "COMPOSIO_MULTI_EXECUTE_TOOL",
       "COMPOSIO_MANAGE_CONNECTIONS",
     ]);
-    // Every Consumer MCP tool defaults to write (asks first), ignoring MCP readOnlyHint.
-    for (const tool of status.links[0]?.tools ?? []) {
-      expect(tool.risk).toBe("write");
-    }
+    const toolRiskBySlug = new Map(
+      (mcpLink?.tools ?? []).map((t) => [t.slug, t.risk]),
+    );
+    expect(toolRiskBySlug.get("COMPOSIO_SEARCH_TOOLS")).toBe("read");
+    expect(toolRiskBySlug.get("COMPOSIO_GET_TOOL_SCHEMAS")).toBe("read");
+    expect(toolRiskBySlug.get("COMPOSIO_MULTI_EXECUTE_TOOL")).toBe("write");
+    expect(toolRiskBySlug.get("COMPOSIO_MANAGE_CONNECTIONS")).toBe("write");
+    expect(toolRiskBySlug.get("COMPOSIO_REMOTE_BASH_TOOL")).toBe("write");
     expect(JSON.stringify(status)).not.toContain(CONSUMER_KEY);
 
     // Every request hit connect.composio.dev/mcp with x-consumer-api-key only.
@@ -705,6 +714,111 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
     expect(vaultItems[0]?.service).toBe("composio");
     expect(vaultItems[0]?.hosts).toEqual(["connect.composio.dev"]);
     expect(h.logs.join("\n")).not.toContain(CONSUMER_KEY);
+  });
+
+  test("discovers active apps from both tool descriptions and COMPOSIO_MANAGE_CONNECTIONS list without duplicating tools", async () => {
+    const h = setup({
+      consumerApps: { gmail: "ACTIVE", googlephotos: "ACTIVE" },
+    });
+    const status = await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const appLinks = status.links.filter((l) => l.toolkit !== "composio_mcp");
+    expect(appLinks.map((l) => [l.toolkit, l.status])).toEqual([
+      ["gmail", "connected"],
+      ["googlephotos", "connected"],
+    ]);
+    // Real app rows store no duplicate tools; catalogue emits only the 12 MCP tools.
+    for (const app of appLinks) {
+      expect(app.tools).toEqual([]);
+    }
+    expect(h.composio.toolNames(h.alice.user.id)).toHaveLength(12);
+    // connected_account_id must never leak across status views.
+    expect(JSON.stringify(status)).not.toContain("ca_consumer_");
+  });
+
+  test("app discovery falls back to Source 1 when list fails, and preserves pending links on refresh", async () => {
+    const hFallback = setup({
+      consumerApps: { gmail: "ACTIVE", youtube: "ACTIVE" },
+      consumerListError: true,
+    });
+    const connected = await hFallback.composio.connect(
+      hFallback.alice.user.id,
+      CONSUMER_KEY,
+    );
+    expect(
+      connected.links
+        .filter((l) => l.toolkit !== "composio_mcp")
+        .map((l) => [l.toolkit, l.status]),
+    ).toEqual([
+      ["gmail", "connected"],
+      ["youtube", "connected"],
+    ]);
+
+    const hPending = setup();
+    await hPending.composio.connect(hPending.alice.user.id, CONSUMER_KEY);
+    const started = await hPending.composio.link(
+      hPending.alice.user.id,
+      "slack",
+    );
+    expect(started.url).toBe(
+      "https://connect.composio.dev/link/lt_consumer_slack",
+    );
+    expect(started.link.status).toBe("pending");
+    // Simulate list returning NOT_CONNECTED for slack before user finishes sign-in.
+    hPending.fake.revoke("slack");
+    const refreshedPending = await hPending.composio.status(
+      hPending.alice.user.id,
+      { refresh: true },
+    );
+    expect(
+      refreshedPending.links.find((l) => l.toolkit === "slack")?.status,
+    ).toBe("pending");
+
+    hPending.fake.complete("slack");
+    const refreshedActive = await hPending.composio.status(
+      hPending.alice.user.id,
+      { refresh: true },
+    );
+    expect(
+      refreshedActive.links.find((l) => l.toolkit === "slack")?.status,
+    ).toBe("connected");
+  });
+
+  test("Consumer toolkits(), link(), and unlink() work cleanly and refuse composio_mcp", async () => {
+    const h = setup({ consumerApps: { gmail: "ACTIVE" } });
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+
+    const popular = await h.composio.toolkits(h.alice.user.id, "");
+    expect(popular.some((t) => t.slug === "gmail")).toBe(true);
+    expect(popular.some((t) => t.slug === "composio_mcp")).toBe(false);
+
+    const searched = await h.composio.toolkits(h.alice.user.id, "customapp");
+    expect(searched.some((t) => t.slug === "customapp")).toBe(true);
+
+    const discovered = await h.composio.toolkits(h.alice.user.id, "airtable");
+    expect(discovered.some((t) => t.slug === "airtable")).toBe(true);
+
+    // Linking an already active app returns empty URL and connected status.
+    const already = await h.composio.link(h.alice.user.id, "gmail");
+    expect(already.url).toBe("");
+    expect(already.link.status).toBe("connected");
+
+    // Unlink calls COMPOSIO_MANAGE_CONNECTIONS remove and deletes the row.
+    expect(await h.composio.unlink(h.alice.user.id, "composio_mcp")).toBe(
+      false,
+    );
+    expect(await h.composio.unlink(h.alice.user.id, "gmail")).toBe(true);
+    expect(h.fake.deletedAccounts.some((id) => id.includes("gmail"))).toBe(
+      true,
+    );
+    expect(
+      (await h.composio.status(h.alice.user.id)).links.some(
+        (l) => l.toolkit === "gmail",
+      ),
+    ).toBe(false);
+
+    await expect(
+      h.composio.link(h.alice.user.id, "composio_mcp"),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
   });
 
   test("Consumer tools execute over MCP (JSON and SSE), clean/taint output, and respect risk overrides", async () => {
@@ -735,13 +849,14 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
       "composio_custom_lower_tool",
     ]);
 
-    // Default risk is write; owner can mark one read.
+    // COMPOSIO_SEARCH_TOOLS defaults to read (composio_reads.json); owner can tighten/loosen.
     const updated = await h.composio.setRisk(
       h.alice.user.id,
       "COMPOSIO_SEARCH_TOOLS",
-      "read",
+      "write",
     );
-    expect(updated.risk).toBe("read");
+    expect(updated.risk).toBe("write");
+    await h.composio.setRisk(h.alice.user.id, "COMPOSIO_SEARCH_TOOLS", "read");
 
     const bot = botWithTools(h.alice.bot, [
       "composio_composio_search_tools",
@@ -770,6 +885,94 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
     expect(res?.output).toContain("custom-lower-tool");
     expect(res?.output).not.toContain("\u202e");
     expect(h.logs.join("\n")).not.toContain(CONSUMER_KEY);
+  });
+
+  test("approvalPreset ask_all forces all Composio tools to write and reads_auto enables per-action checks", async () => {
+    const h = setup();
+    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
+    const bot = botWithTools(h.alice.bot, [
+      "composio_composio_search_tools",
+      "composio_composio_multi_execute_tool",
+      "composio_composio_manage_connections",
+    ]);
+    const offered = h.composio.toolsFor(h.alice.user.id, bot);
+    const searchTool = offered.find(
+      (t) => t.def.spec.name === "composio_composio_search_tools",
+    );
+    const multiTool = offered.find(
+      (t) => t.def.spec.name === "composio_composio_multi_execute_tool",
+    );
+    const manageTool = offered.find(
+      (t) => t.def.spec.name === "composio_composio_manage_connections",
+    );
+    const ctx = { userId: h.alice.user.id, bot };
+
+    // Under reads_auto: verified reads run as read, writes/mixed ask.
+    expect(searchTool?.riskFor?.({}, ctx)).toBe("read");
+    expect(
+      multiTool?.riskFor?.(
+        {
+          tools: [
+            { tool_slug: "GMAIL_FETCH_EMAILS" },
+            { tool_slug: "YOUTUBE_SEARCH_VIDEOS" },
+          ],
+        },
+        ctx,
+      ),
+    ).toBe("read");
+    expect(
+      multiTool?.riskFor?.(
+        {
+          tools: [
+            { tool_slug: "GMAIL_FETCH_EMAILS" },
+            { tool_slug: "GMAIL_SEND_EMAIL" },
+          ],
+        },
+        ctx,
+      ),
+    ).toBe("write");
+    expect(
+      multiTool?.summarize?.(
+        {
+          tools: [
+            { tool_slug: "GMAIL_SEND_EMAIL", arguments: { body: "secret" } },
+            { tool_slug: "SLACK_CHAT_POST_MESSAGE", arguments: { text: "hi" } },
+          ],
+        },
+        h.alice.user.id,
+      ),
+    ).toBe(
+      "Run 2 actions through Composio: GMAIL_SEND_EMAIL, SLACK_CHAT_POST_MESSAGE",
+    );
+    expect(
+      manageTool?.riskFor?.(
+        { toolkits: [{ name: "gmail", action: "list" }] },
+        ctx,
+      ),
+    ).toBe("read");
+    expect(
+      manageTool?.riskFor?.(
+        { toolkits: [{ name: "gmail", action: "add" }] },
+        ctx,
+      ),
+    ).toBe("write");
+
+    // Switching to ask_all makes everything ask immediately.
+    const nextStatus = await h.composio.setPreset(h.alice.user.id, "ask_all");
+    expect(nextStatus.approvalPreset).toBe("ask_all");
+    expect(searchTool?.riskFor?.({}, ctx)).toBe("write");
+    expect(
+      multiTool?.riskFor?.(
+        { tools: [{ tool_slug: "GMAIL_FETCH_EMAILS" }] },
+        ctx,
+      ),
+    ).toBe("write");
+    expect(
+      manageTool?.riskFor?.(
+        { toolkits: [{ name: "gmail", action: "list" }] },
+        ctx,
+      ),
+    ).toBe("write");
   });
 
   test("Consumer refresh updates tools, and disconnect never calls backend.composio.dev", async () => {
@@ -806,25 +1009,7 @@ describe("CN-09: Consumer API keys (ck_…) over Composio Connect MCP", () => {
     });
   });
 
-  test("Consumer toolkits/link explain dashboard management, unlink returns false, and 403/call errors report safely", async () => {
-    const h = setup();
-    await h.composio.connect(h.alice.user.id, CONSUMER_KEY);
-    await expect(
-      h.composio.toolkits(h.alice.user.id, "gmail"),
-    ).rejects.toMatchObject({
-      code: ErrorCode.InvalidParams,
-      message: expect.stringContaining("dashboard.composio.dev"),
-    });
-    await expect(
-      h.composio.link(h.alice.user.id, "gmail"),
-    ).rejects.toMatchObject({
-      code: ErrorCode.InvalidParams,
-      message: expect.stringContaining("dashboard.composio.dev"),
-    });
-    expect(await h.composio.unlink(h.alice.user.id, "composio_mcp")).toBe(
-      false,
-    );
-
+  test("Consumer 403 and call errors report safely", async () => {
     const h403 = setup({ consumerStatus: 403 });
     await expect(
       h403.composio.connect(h403.alice.user.id, CONSUMER_KEY),

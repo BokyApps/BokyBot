@@ -130,8 +130,164 @@ export const ComposioToolView = z.object({
   description: z.string().max(300).optional(),
   /** BokyBot's classification: `write` asks, `read` does not. Never Composio's. */
   risk: z.enum(["read", "write"]),
+  /**
+   * True for core tools recommended by default when enabling a bot (the 4 core Consumer
+   * MCP tools and normal Developer mode app tools); false for advanced/noisy MCP tools.
+   */
+  recommended: z.boolean().optional(),
 });
 export type ComposioToolView = z.infer<typeof ComposioToolView>;
+
+/**
+ * Owner-level approval preset for Composio actions:
+ * - `reads_auto` (default): search and verified reads run without asking; writes/unknowns ask.
+ * - `ask_all`: every Composio tool call asks for owner approval first.
+ */
+export const ComposioApprovalPreset = z.enum(["reads_auto", "ask_all"]);
+export type ComposioApprovalPreset = z.infer<typeof ComposioApprovalPreset>;
+
+export interface ComposioPopularApp {
+  slug: string;
+  name: string;
+  description: string;
+  featured?: boolean;
+}
+
+/** Curated popular apps catalog shared between the Hub and Connectors UI. */
+export const COMPOSIO_POPULAR_APPS: readonly ComposioPopularApp[] = [
+  {
+    slug: "gmail",
+    name: "Gmail",
+    description: "Search, read, draft, and send emails.",
+    featured: true,
+  },
+  {
+    slug: "googlecalendar",
+    name: "Google Calendar",
+    description: "Check schedules, list events, and book meetings.",
+    featured: true,
+  },
+  {
+    slug: "googledrive",
+    name: "Google Drive",
+    description: "Find, read, and manage files and folders.",
+    featured: true,
+  },
+  {
+    slug: "googlesheets",
+    name: "Google Sheets",
+    description: "Read and update spreadsheet rows and ranges.",
+    featured: true,
+  },
+  {
+    slug: "notion",
+    name: "Notion",
+    description: "Search pages, query databases, and add notes.",
+    featured: true,
+  },
+  {
+    slug: "slack",
+    name: "Slack",
+    description: "Search messages, read channels, and post updates.",
+    featured: true,
+  },
+  {
+    slug: "github",
+    name: "GitHub",
+    description: "Read repos, issues, pull requests, and code.",
+    featured: true,
+  },
+  {
+    slug: "outlook",
+    name: "Outlook",
+    description: "Search and manage Microsoft mail and calendars.",
+    featured: true,
+  },
+  {
+    slug: "googledocs",
+    name: "Google Docs",
+    description: "Read, create, and edit documents.",
+    featured: true,
+  },
+  {
+    slug: "linear",
+    name: "Linear",
+    description: "Track issues, projects, and team workflows.",
+    featured: true,
+  },
+  {
+    slug: "jira",
+    name: "Jira",
+    description: "Search tickets, track sprints, and update issues.",
+    featured: true,
+  },
+  {
+    slug: "discord",
+    name: "Discord",
+    description: "Read channels and send messages in servers.",
+    featured: true,
+  },
+  {
+    slug: "googlephotos",
+    name: "Google Photos",
+    description: "Browse albums and search media items.",
+  },
+  {
+    slug: "youtube",
+    name: "YouTube",
+    description: "Search videos, channels, playlists, and captions.",
+  },
+  {
+    slug: "trello",
+    name: "Trello",
+    description: "View and organize boards, lists, and cards.",
+  },
+  {
+    slug: "hubspot",
+    name: "HubSpot",
+    description: "Look up CRM contacts, deals, and tickets.",
+  },
+  {
+    slug: "asana",
+    name: "Asana",
+    description: "Track tasks, projects, and assignments.",
+  },
+  {
+    slug: "dropbox",
+    name: "Dropbox",
+    description: "Search, download, and manage cloud files.",
+  },
+  {
+    slug: "airtable",
+    name: "Airtable",
+    description: "Query bases, tables, and records.",
+  },
+  {
+    slug: "figma",
+    name: "Figma",
+    description: "Inspect design files, comments, and components.",
+  },
+  {
+    slug: "spotify",
+    name: "Spotify",
+    description: "Search tracks, albums, and manage playlists.",
+  },
+  {
+    slug: "twitter",
+    name: "X / Twitter",
+    description: "Search posts, profiles, and timelines.",
+  },
+  {
+    slug: "reddit",
+    name: "Reddit",
+    description: "Browse subreddits, posts, and comments.",
+  },
+  {
+    slug: "whatsapp",
+    name: "WhatsApp",
+    description: "Read chats and send WhatsApp messages.",
+  },
+];
 
 /** One app linked through the user's Composio account. */
 export const ComposioLinkView = z.object({
@@ -163,6 +319,7 @@ export type ComposioMode = z.infer<typeof ComposioMode>;
 export const ComposioStatusView = z.object({
   connected: z.boolean(),
   mode: ComposioMode.optional(),
+  approvalPreset: ComposioApprovalPreset.optional(),
   status: z.enum(["connected", "error"]).optional(),
   lastError: z.string().min(1).max(300).optional(),
   links: z.array(ComposioLinkView).max(100),

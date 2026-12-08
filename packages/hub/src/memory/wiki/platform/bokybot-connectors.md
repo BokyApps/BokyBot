@@ -99,10 +99,10 @@ BokyBot accepts both Composio key types in **Settings → Connectors → Lots of
 2. In BokyBot: **Settings → Connectors → Lots of apps (via Composio)**, press **Connect**, paste
    the `ck_…` key, and press **Connect** again. BokyBot checks the key against Composio's Consumer
    MCP endpoint (`connect.composio.dev/mcp`, sent in the `x-consumer-api-key` header) before
-   saving it.
-3. Enable Composio Connect's tools for the bots you choose, and manage your app sign-ins (Gmail,
-   Calendar, Drive, Notion, Slack, GitHub, etc.) at **dashboard.composio.dev** — or let a bot
-   start a sign-in link via Composio's tools (it always asks you first).
+   saving it, and automatically discovers any apps you already connected.
+3. Click **Connect** on any app in the **Popular** grid (or search all 500+ Composio apps), finish
+   signing in on the Composio tab it opens, and come back — the tile updates to **Active**
+   automatically.
 
 **Option B — Developer Platform Project API key (`ak_…`)**
 
@@ -110,22 +110,28 @@ BokyBot accepts both Composio key types in **Settings → Connectors → Lots of
    and copy a **Project API key** (`ak_…` — not a User `uak_…` or Organization `oak_…` key).
 2. In BokyBot: **Settings → Connectors → Lots of apps (via Composio)**, press **Connect**, paste
    the `ak_…` key, and press **Connect** again. BokyBot checks the key before saving it.
-3. In the same tile, under **Link an app**, type `Gmail` and press **Search apps**.
-4. Press **Link** next to Gmail, then finish the Google sign-in on the Composio page it opens.
-5. Come back: the tile checks by itself and lists **Gmail — Connected**, with its tools.
+3. Click **Connect** on any app in the grid (or search above), finish signing in on the Composio
+   tab it opens, and come back — the tile updates to **Active** automatically.
 
-Repeat step 3 to 5 for Calendar, Drive, Notion, Slack, GitHub and anything else in the catalogue.
-**Unlink** removes one app at Composio. **Disconnect** removes the Composio account, its
-session (when using a Project key) and every app you linked through it.
+Under **Enabled on bots**, toggle individual bots (or **Enable all**) in one click. In Consumer
+mode this enables only the 4 recommended core tools (search, schemas, multi-execute, and connection
+management); remote bash, workbench, proxy execution, and skill tools stay off by default inside
+**Advanced tools & permissions**. **Unlink** removes one app at Composio in either mode.
+**Disconnect** removes the Composio account, its session (when using a Project key), and every
+linked app record.
 
 ### What your bots can do, and what asks first
 
-By default **everything a Composio tool does asks you first**, including searching and reading.
-That is deliberately cautious: Composio's own labels can't be trusted to decide what is safe.
-In the tile, open a linked app's tool list and tick a tool you trust as a read (for example
-“Fetch emails” or “List events”); from then on that one tool doesn't ask. A bot only gets the
-Composio tools you tick in its own **Tools** checklist, at most 40, and a bot you share with
-someone else only ever gets the read ones you ticked.
+- **Reads automatic, writes ask first** *(default)*: searching tools, reading schemas, checking
+  connection status, and running verified read-only actions (such as fetching emails, listing
+  calendar events, or reading files/sheets/docs) run without asking. Sending, creating, editing,
+  deleting, unknown actions, mixed read/write batches, and starting/removing app sign-ins **always
+  ask first**.
+- **Ask before everything**: switches every Composio call to ask for your approval first.
+
+Composio's own labels (`readOnlyHint`) are never trusted to skip approval, and high-risk tools
+(remote bash, workbench, proxy execute, and action runners) are never offered to shared bots. A
+bot only gets the Composio tools you enable for it (up to 40 per bot).
 
 ### What stays private
 

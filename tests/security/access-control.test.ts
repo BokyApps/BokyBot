@@ -1234,6 +1234,8 @@ const NO_TARGET: Record<string, string> = {
     "another user's toolkit is false and removes nothing; swept in connectors-composio.test (CN-09)",
   "composio.risk":
     "only a tool the caller has linked; swept in connectors-composio.test (CN-09)",
+  "composio.preset":
+    "changes only the caller's own Composio approval preset; swept in connectors-composio.test (CN-09)",
   // CN-01a: remote MCP servers (BokyDo and add-by-address). Every call is scoped by the
   // authenticated connection; the RPCs name no user, and another user's id is NotFound or
   // false. Swept in tests/security/connectors-mcp.test.

@@ -1328,6 +1328,13 @@ export class HubClient {
     return this.#request("composio.risk", input);
   }
 
+  /** Switches the caller's Composio approval preset (`reads_auto` or `ask_all`). */
+  composioPreset(
+    preset: ParamsIn<typeof ClientToHub, "composio.preset">["preset"],
+  ): Promise<ResultOf<typeof ClientToHub, "composio.preset">> {
+    return this.#request("composio.preset", { preset });
+  }
+
   // CN-01a: remote MCP servers added by address (BokyDo and the generic tile). A view
   // never carries a token; adding is the only call that sends one.
 
