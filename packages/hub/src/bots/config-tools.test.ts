@@ -340,6 +340,7 @@ describe("OB-52: the reviewed action table", () => {
       "runtime.login.signOut",
       "device.approve",
       "device.revoke",
+      "device.delete",
       "device.revokeProxyTokens",
       "audit.list",
     ]) {

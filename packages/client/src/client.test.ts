@@ -1409,4 +1409,28 @@ describe("M5 read cache and single-flight deduplication", () => {
     await client.request("brain.list", {});
     expect(mock.sent.filter((s) => s.method === "brain.list")).toHaveLength(2);
   });
+
+  test("deviceDelete sends device.delete and removes the device via device.deleted", async () => {
+    const hub = await startHub({
+      devices: [fixtures.vm, fixtures.pc],
+      initialEvents: [
+        { type: "device.updated", data: { device: fixtures.vm } },
+        { type: "device.updated", data: { device: fixtures.pc } },
+      ],
+    });
+    const client = makeClient(hub);
+    await client.connect();
+    await live(client);
+    expect(selectDevice(client.store.getState(), ids.vm)).toBeDefined();
+
+    expect(await client.deviceDelete(ids.vm)).toEqual({ deleted: true });
+    await waitFor(
+      () => selectDevice(client.store.getState(), ids.vm) === undefined,
+      { label: "device deleted from store" },
+    );
+    expect(selectDevices(client.store.getState()).map((d) => d.id)).toEqual([
+      ids.pc,
+    ]);
+    expect(await client.deviceDelete(ids.vm)).toEqual({ deleted: false });
+  });
 });

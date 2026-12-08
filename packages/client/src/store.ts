@@ -587,10 +587,18 @@ class Draft {
   }
 
   removeDevice(deviceId: string): void {
-    if (!own(this.s.devices, deviceId)) return;
+    const hasDevice = own(this.s.devices, deviceId);
+    const hasDesktop = own(this.s.desktops, deviceId);
+    if (!hasDevice && !hasDesktop) return;
     this.changed = true;
-    this.s.devices = this.#w(this.s.devices);
-    delete (this.s.devices as Record<string, Device>)[deviceId];
+    if (hasDevice) {
+      this.s.devices = this.#w(this.s.devices);
+      delete (this.s.devices as Record<string, Device>)[deviceId];
+    }
+    if (hasDesktop) {
+      this.s.desktops = this.#w(this.s.desktops);
+      delete (this.s.desktops as Record<string, DesktopDeviceView>)[deviceId];
+    }
   }
   putTask(t: Task): void {
     this.changed = true;

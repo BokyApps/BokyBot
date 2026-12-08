@@ -127,6 +127,39 @@ describe("DevicesView, managing a device", () => {
     expect(html).not.toContain("Settings");
     expect(html).toContain("Revoked");
   });
+
+  test("shows Delete on active and revoked devices when onDelete is given, and hides all actions when canManage is false", () => {
+    const active = f.pc;
+    const revoked: Device = { ...f.vm, revokedAt: 1_791_000_000_000 };
+    const shared: Device = f.phone;
+
+    expect(view([active, revoked])).not.toContain(">Delete<");
+
+    const html = renderToStaticMarkup(
+      <DevicesView
+        devices={[active, revoked, shared]}
+        onManage={() => {}}
+        onRevoke={() => {}}
+        onDelete={() => {}}
+        canManage={(d) => d.id !== shared.id}
+      />,
+    );
+    const rows = html.split("<li").slice(1);
+    expect(rows).toHaveLength(3);
+
+    expect(rows[0]).toContain(">Settings<");
+    expect(rows[0]).toContain(">Revoke<");
+    expect(rows[0]).toContain(">Delete<");
+
+    expect(rows[1]).toContain("Revoked");
+    expect(rows[1]).not.toContain(">Settings<");
+    expect(rows[1]).not.toContain(">Revoke<");
+    expect(rows[1]).toContain(">Delete<");
+
+    expect(rows[2]).not.toContain(">Settings<");
+    expect(rows[2]).not.toContain(">Revoke<");
+    expect(rows[2]).not.toContain(">Delete<");
+  });
 });
 
 describe("describeOs", () => {

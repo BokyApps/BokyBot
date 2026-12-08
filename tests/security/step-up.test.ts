@@ -953,8 +953,9 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
       stateDependent: true,
     },
 
-    // 8 everyday methods (live session enough).
+    // 9 everyday methods (live session enough).
     "device.revoke": { kind: "everyday" },
+    "device.delete": { kind: "everyday" },
     "provider.remove": { kind: "everyday" },
     "registry.install": { kind: "everyday" },
     "runtime.check": { kind: "everyday" },

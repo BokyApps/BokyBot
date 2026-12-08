@@ -36,6 +36,7 @@ export const STEP_UP_METHODS = [
   "provider.signIn",
   "device.approve",
   "device.revoke",
+  "device.delete",
   // A skill becomes instructions every run that enables it reads (H-42).
   "skill.approveProposal",
   // Merging or deleting installed skills is the same act, and pinning and the curator's

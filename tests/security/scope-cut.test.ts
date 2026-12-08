@@ -164,6 +164,7 @@ test("each area off refuses its methods with one 'turned off for now' error nami
     ["projects", "task.list", () => ({})],
     ["projects", "task.get", () => ({ taskId: sampleTaskId })],
     ["devices", "device.revoke", () => ({ deviceId: newId("device") })],
+    ["devices", "device.delete", () => ({ deviceId: newId("device") })],
     [
       "sharing",
       "bot.create",
@@ -188,6 +189,9 @@ test("each area off refuses its methods with one 'turned off for now' error nami
   expect(
     await h.call(h.owner, "device.revoke", { deviceId: newId("device") }),
   ).toEqual({ revoked: false });
+  expect(
+    await h.call(h.owner, "device.delete", { deviceId: newId("device") }),
+  ).toEqual({ deleted: false });
   const made = await h.call(h.owner, "bot.create", {
     name: "Family helper",
     sharedWith: [h.member],

@@ -37,11 +37,13 @@ import {
   exportPublicKey,
   generateSigningKeyPair,
   NodeToHub,
+  newId,
   newNonce,
   nodeAuthSigningInput,
   PROTOCOL_VERSION,
   parseVerificationLinkParts,
   sign,
+  type UserId,
 } from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
 import { RawPeer } from "./harness/index.ts";
@@ -672,4 +674,186 @@ test("OB-104 (d): the check code never appears in Hub server logs or in device.l
   expect(allLogs.length).toBeGreaterThan(0);
   expect(allLogs).not.toContain(check);
   expect(allLogs).not.toContain(compact);
+});
+
+test("device.delete disconnects an online device, refuses its key, cleans facts/bots, and notifies owner and sharees", async () => {
+  const h = await hub();
+  const { device, browser } = await joinedNode(h);
+  const node = await runNode(h, device);
+
+  const bobId = newId("user") as UserId;
+  h.assembled.storage.users.create({
+    id: bobId,
+    displayName: "Bob",
+    role: "member",
+    createdAt: Date.now(),
+    disabled: false,
+  });
+  const shared = await browser.call(ClientToHub, "device.share", {
+    deviceId: device.deviceId,
+    targetUserId: bobId,
+    shared: true,
+  });
+  expect(shared.kind).toBe("result");
+
+  const addedFact = await browser.call(ClientToHub, "device.addFact", {
+    deviceId: device.deviceId,
+    text: "temporary kubuntu box",
+  });
+  expect(addedFact.kind).toBe("result");
+
+  const scopedBot = h.assembled.storage.bots.create(h.ownerId, {
+    id: newId("bot"),
+    name: "Scoped",
+    avatar: "preset:boss",
+    instructions: "",
+    allowedDevices: [device.deviceId],
+    sandbox: {
+      mode: "scoped",
+      paths: [{ device: device.deviceId, path: "/tmp", ro: false }],
+    },
+    createdAt: h.clock.t,
+    updatedAt: h.clock.t,
+  });
+  const allBot = h.assembled.storage.bots.create(h.ownerId, {
+    id: newId("bot"),
+    name: "Wide",
+    avatar: "preset:boss",
+    instructions: "",
+    allowedDevices: "all",
+    sandbox: { mode: "host" },
+    createdAt: h.clock.t,
+    updatedAt: h.clock.t,
+  });
+
+  const deleted = await browser.call(ClientToHub, "device.delete", {
+    deviceId: device.deviceId,
+  });
+  expect(deleted.kind === "result" && deleted.result).toEqual({
+    deleted: true,
+  });
+
+  const exit = await Promise.race([
+    node.finished,
+    Bun.sleep(5000).then(() => "timeout" as const),
+  ]);
+  expect(exit).not.toBe("timeout");
+
+  const again = new Node({
+    hubUrl: h.nodeUrl,
+    device,
+    logger: silentLogger,
+    deviceInfo: () => fixtures.pcInfo,
+  });
+  cleanups.push(() => again.stop());
+  again.start();
+  expect(await again.finished).toMatchObject({
+    reason: "fatal",
+    error: { reason: "auth_rejected" },
+  });
+
+  expect(
+    h.assembled.storage.devices.get(h.ownerId, device.deviceId),
+  ).toBeNull();
+  expect(
+    h.assembled.storage.memories.list(h.ownerId, {
+      scope: "device",
+      deviceId: device.deviceId,
+    }),
+  ).toEqual([]);
+  expect(h.assembled.storage.bots.get(h.ownerId, scopedBot.id)).toMatchObject({
+    allowedDevices: [],
+    sandbox: { mode: "scoped", paths: [] },
+  });
+  expect(h.assembled.storage.bots.get(h.ownerId, allBot.id)).toMatchObject({
+    allowedDevices: "all",
+    sandbox: { mode: "host" },
+  });
+
+  const ownerEvents = h.assembled.storage.events.list(h.ownerId);
+  const bobEvents = h.assembled.storage.events.list(bobId);
+  expect(ownerEvents).toContainEqual(
+    expect.objectContaining({
+      type: "device.deleted",
+      data: { deviceId: device.deviceId },
+    }),
+  );
+  expect(ownerEvents).toContainEqual(
+    expect.objectContaining({
+      type: "bot.changed",
+      data: expect.objectContaining({
+        bot: expect.objectContaining({ id: scopedBot.id, allowedDevices: [] }),
+      }),
+    }),
+  );
+  expect(bobEvents).toContainEqual(
+    expect.objectContaining({
+      type: "device.deleted",
+      data: { deviceId: device.deviceId },
+    }),
+  );
+
+  const second = await browser.call(ClientToHub, "device.delete", {
+    deviceId: device.deviceId,
+  });
+  expect(second.kind === "result" && second.result).toEqual({
+    deleted: false,
+  });
+});
+
+test("device.delete deletes an already-revoked device while preserving audit history", async () => {
+  const h = await hub();
+  const { device, browser } = await joinedNode(h);
+  const auditId = h.assembled.storage.audit.open({
+    userId: h.ownerId,
+    ts: h.clock.t,
+    kind: "tool_call",
+    deviceId: device.deviceId,
+    tool: "shell",
+    argsHash: `sha256:${"01".repeat(32)}`,
+  });
+  h.assembled.storage.audit.close(h.ownerId, auditId, {
+    status: "ok",
+    closedAt: h.clock.t + 10,
+  });
+
+  const revoked = await browser.call(ClientToHub, "device.revoke", {
+    deviceId: device.deviceId,
+  });
+  expect(revoked.kind === "result" && revoked.result).toEqual({
+    revoked: true,
+  });
+  expect(
+    h.assembled.storage.devices.get(h.ownerId, device.deviceId)?.revokedAt,
+  ).toBeDefined();
+
+  const deleted = await browser.call(ClientToHub, "device.delete", {
+    deviceId: device.deviceId,
+  });
+  expect(deleted.kind === "result" && deleted.result).toEqual({
+    deleted: true,
+  });
+  expect(
+    h.assembled.storage.devices.get(h.ownerId, device.deviceId),
+  ).toBeNull();
+  expect(
+    h.assembled.storage.audit.list(h.ownerId, { deviceId: device.deviceId }),
+  ).toHaveLength(1);
+  expect(h.assembled.storage.events.list(h.ownerId)).toContainEqual(
+    expect.objectContaining({
+      type: "device.deleted",
+      data: { deviceId: device.deviceId },
+    }),
+  );
+});
+
+test("deleting a device needs only a trusted browser: it takes access away (OB-94)", async () => {
+  const h = await hub();
+  const browser = await h.client();
+  h.clock.t += REAUTH_MS + 1000;
+  const stale = await browser.call(ClientToHub, "device.delete", {
+    deviceId: "dev_00000000000000000000000000",
+  });
+  expect(stale.kind).toBe("result");
+  expect(stale.kind === "result" && stale.result).toEqual({ deleted: false });
 });

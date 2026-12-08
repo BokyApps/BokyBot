@@ -158,6 +158,19 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
       hubPageOrigin(config, config.port) ?? `http://localhost:${config.port}`,
     events: stream,
     disconnect: (deviceId) => nodes.registry.disconnect(deviceId, "revoked"),
+    onDelete: (device, ts) => {
+      desktop.forgetDevice(device.id);
+      if (device.id === hubNode.deviceId()) hubNode.stop();
+      for (const bot of storage.bots.removeDevice(device.id)) {
+        if (bot.archivedAt === undefined) {
+          stream.publish(bot.userId, {
+            ts,
+            type: "bot.changed",
+            data: { bot },
+          });
+        }
+      }
+    },
     newDevicePolicy: approvals.policyForNewDevice,
     // RA-02: `accounts` is made after this; the call only happens once a node is connected.
     verifyLogin: (input) => deps.accounts().verifyLogin(input),

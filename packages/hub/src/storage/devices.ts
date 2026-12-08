@@ -211,11 +211,18 @@ export function devicesRepo(db: Database) {
     },
 
     delete(userId: UserId, id: DeviceId): boolean {
-      return (
-        db
-          .query("DELETE FROM devices WHERE id = ? AND user_id = ?")
-          .run(id, userId).changes > 0
-      );
+      return atomically(db, () => {
+        const deleted =
+          db
+            .query("DELETE FROM devices WHERE id = ? AND user_id = ?")
+            .run(id, userId).changes > 0;
+        if (deleted) {
+          db.query(
+            "DELETE FROM memories WHERE user_id = ? AND scope = 'device' AND device_id = ?",
+          ).run(userId, id);
+        }
+        return deleted;
+      });
     },
 
     /**

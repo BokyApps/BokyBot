@@ -66,7 +66,7 @@ forget it. See [[bokybot-memory-and-wiki]].
 
 The devices that have joined this Hub, their online state, the install panel with this Hub's
 commands and downloads, the "pair a device" login form and each device's settings: name,
-approval mode, per-risk policy, bot access and revoke. The owner also manages folder roots
+approval mode, per-risk policy, bot access, revoke and delete. The owner also manages folder roots
 here. See [[bokybot-devices-and-remote-agent]].
 
 ## Registry
