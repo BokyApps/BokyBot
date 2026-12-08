@@ -15,8 +15,10 @@ import {
   type PushEnv,
   type PushKeyValue,
   type PushPermission,
+  type PushStorage,
   type PushSubscriptionLike,
   pushStatus,
+  syncBrowserPushSubscription,
 } from "./push.ts";
 
 /** The Hub's VAPID public key: 87 base64url characters, as the protocol says. */
@@ -146,7 +148,11 @@ describe("the browser's push half (H-31)", () => {
       { method: "config" },
       {
         method: "subscribe",
-        params: { endpoint: ENDPOINT, keys: { p256dh: P256DH, auth: AUTH } },
+        params: {
+          endpoint: ENDPOINT,
+          keys: { p256dh: P256DH, auth: AUTH },
+          content: "summary",
+        },
       },
     ]);
     // The subscription is visible to the person, or the browser drops it.
@@ -221,6 +227,7 @@ describe("the browser's push half (H-31)", () => {
           p256dh: Buffer.from(point).toString("base64url"),
           auth: Buffer.from(secret).toString("base64url"),
         },
+        content: "summary",
       },
     });
   });
@@ -265,6 +272,7 @@ describe("the browser's push half (H-31)", () => {
           p256dh: Buffer.from(point).toString("base64url"),
           auth: Buffer.from(secret).toString("base64url"),
         },
+        content: "summary",
       },
     });
   });
@@ -284,7 +292,11 @@ describe("the browser's push half (H-31)", () => {
     expect(outcome.ok).toBe(true);
     expect(h.calls.at(-1)).toEqual({
       method: "subscribe",
-      params: { endpoint: ENDPOINT, keys: { p256dh: P256DH, auth: AUTH } },
+      params: {
+        endpoint: ENDPOINT,
+        keys: { p256dh: P256DH, auth: AUTH },
+        content: "summary",
+      },
     });
   });
 
@@ -330,6 +342,7 @@ describe("the browser's push half (H-31)", () => {
         params: {
           endpoint: "https://push.example.com/subscriptions/fresh",
           keys: { p256dh: P256DH, auth: AUTH },
+          content: "summary",
         },
       },
     ]);
@@ -440,7 +453,11 @@ describe("the browser's push half (H-31)", () => {
     expect(outcome.ok).toBe(true);
     expect(h.calls.at(-1)).toEqual({
       method: "subscribe",
-      params: { endpoint: ENDPOINT, keys: { p256dh: P256DH, auth: AUTH } },
+      params: {
+        endpoint: ENDPOINT,
+        keys: { p256dh: P256DH, auth: AUTH },
+        content: "summary",
+      },
     });
   });
 
@@ -453,5 +470,125 @@ describe("the browser's push half (H-31)", () => {
 
     await expect(enablePush(h.client, b.env)).rejects.toThrow("hub rejected");
     expect(b.unsubscribed).toBe(true);
+  });
+
+  test("syncBrowserPushSubscription upgrades an existing granted subscription to summary once per session without prompting", async () => {
+    const map = new Map<string, string>();
+    const storage: PushStorage = {
+      getItem: (k) => map.get(k) ?? null,
+      setItem: (k, v) => {
+        map.set(k, v);
+      },
+      removeItem: (k) => {
+        map.delete(k);
+      },
+    };
+    let requests = 0;
+    let subscribes = 0;
+    const sub: PushSubscriptionLike = {
+      endpoint: ENDPOINT,
+      keys: { p256dh: P256DH, auth: AUTH },
+      unsubscribe: async () => true,
+    };
+    const env: PushEnv = {
+      permission: () => "granted",
+      request: async () => {
+        requests++;
+        return "granted";
+      },
+      registration: async () => ({
+        pushManager: {
+          subscribe: async () => {
+            subscribes++;
+            return sub;
+          },
+          getSubscription: async () => sub,
+        },
+      }),
+    };
+    const h = hub();
+
+    expect(
+      await syncBrowserPushSubscription(h.client, env, {
+        hubKey: "https://hub.example",
+        storage,
+      }),
+    ).toBe(true);
+    expect(requests).toBe(0);
+    expect(subscribes).toBe(0);
+    expect(h.calls).toEqual([
+      {
+        method: "subscribe",
+        params: {
+          endpoint: ENDPOINT,
+          keys: { p256dh: P256DH, auth: AUTH },
+          content: "summary",
+        },
+      },
+    ]);
+
+    // Subsequent boot in same session does not re-send for the same endpoint.
+    expect(
+      await syncBrowserPushSubscription(h.client, env, {
+        hubKey: "https://hub.example",
+        storage,
+      }),
+    ).toBe(false);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  test("syncBrowserPushSubscription skips when permission is not granted, no subscription exists, or Hub errors (allowing retry)", async () => {
+    const map = new Map<string, string>();
+    const storage: PushStorage = {
+      getItem: (k) => map.get(k) ?? null,
+      setItem: (k, v) => {
+        map.set(k, v);
+      },
+      removeItem: (k) => {
+        map.delete(k);
+      },
+    };
+    const sub: PushSubscriptionLike = {
+      endpoint: ENDPOINT,
+      keys: { p256dh: P256DH, auth: AUTH },
+      unsubscribe: async () => true,
+    };
+    const h = hub();
+
+    const defaultEnv: PushEnv = {
+      permission: () => "default",
+      request: async () => {
+        throw new Error("must not prompt");
+      },
+      registration: async () => {
+        throw new Error("must not register");
+      },
+    };
+    expect(
+      await syncBrowserPushSubscription(h.client, defaultEnv, {
+        hubKey: "https://hub.example",
+        storage,
+      }),
+    ).toBe(false);
+
+    const noSubEnv = browserWithSubscription(null).env;
+    expect(
+      await syncBrowserPushSubscription(h.client, noSubEnv, {
+        hubKey: "https://hub.example",
+        storage,
+      }),
+    ).toBe(false);
+
+    const failEnv = browserWithSubscription(sub).env;
+    h.client.pushSubscribe = async () => {
+      throw new Error("temporary offline");
+    };
+    expect(
+      await syncBrowserPushSubscription(h.client, failEnv, {
+        hubKey: "https://hub.example",
+        storage,
+      }),
+    ).toBe(false);
+    expect(map.size).toBe(0);
   });
 });

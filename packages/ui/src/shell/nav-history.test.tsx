@@ -151,6 +151,9 @@ describe("what a fragment names (OB-81)", () => {
     );
     expect(navFromHash("#routines")).toEqual(state({ screen: "routines" }));
     expect(navFromHash("#tasks")).toEqual(state({ screen: "tasks" }));
+    expect(navFromHash("#tasks&task=tsk_task0001")).toEqual(
+      state({ screen: "tasks", taskId: "tsk_task0001" }),
+    );
     expect(navFromHash("#projects")).toEqual(state({ screen: "tasks" }));
     // The old Brains routes are Settings, not a screen of their own.
     expect(navFromHash("#runtimes")).toEqual(
@@ -173,6 +176,7 @@ describe("what a fragment names (OB-81)", () => {
       state({ screen: "wiki", page: "notes/car" }),
       state({ screen: "routines" }),
       state({ screen: "tasks" }),
+      state({ screen: "tasks", taskId: "tsk_task0001" }),
       state({ overlay: "settings" }),
       state({ overlay: "settings", section: "devices" }),
     ]) {
@@ -227,6 +231,16 @@ describe("what a fragment names (OB-81)", () => {
     expect(initialNavState({ hash: "#chats&bot=bot_boss0001" })).toEqual(
       state({ botId: "bot_boss0001" }),
     );
+    expect(initialNavState({ hash: "#tasks&task=tsk_task0001" })).toEqual(
+      state({ screen: "tasks", taskId: "tsk_task0001" }),
+    );
+    expect(
+      initialNavState({
+        initialTab: "tasks",
+        initialTaskId: "tsk_prop0001",
+        hash: "#tasks&task=tsk_task0001",
+      }),
+    ).toEqual(state({ screen: "tasks", taskId: "tsk_prop0001" }));
     // An explicit prop (the visual proof) wins over the address.
     expect(
       initialNavState({

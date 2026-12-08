@@ -19,6 +19,7 @@ import {
 } from "../android/android-bridge.ts";
 import {
   androidPushStorageKey,
+  BROWSER_PUSH_COPY,
   type PushClient,
   type PushEnv,
   type PushPermission,
@@ -225,11 +226,13 @@ describe("the notifications panel (H-31)", () => {
           p256dh: Buffer.from(point).toString("base64url"),
           auth: Buffer.from(secret).toString("base64url"),
         },
+        content: "summary",
       },
     ]);
     expect(
       q.getByRole("button", { name: "Turn off notifications" }),
     ).toBeDefined();
+    expect(view.container.textContent).toContain(BROWSER_PUSH_COPY);
   });
 });
 
@@ -416,7 +419,7 @@ describe("notifications in the Android shell (AA-02)", () => {
       "Finding out how this app shows notifications",
     );
     expect(view.container.textContent).not.toContain(
-      "Off. The Hub wakes this browser",
+      "Off. The Hub notifies this browser",
     );
 
     await rtl.act(async () => {

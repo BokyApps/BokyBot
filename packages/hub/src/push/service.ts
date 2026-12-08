@@ -19,23 +19,36 @@
  */
 import type { Database } from "bun:sqlite";
 import {
+  type BotId,
   type ClientToHub,
+  type Conversation,
+  type ConversationId,
   ErrorCode,
   type Event,
   type PushSubscriptionId,
   RpcError,
   type Run,
+  type Task,
   type UserId,
 } from "@bokybot/protocol";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
+import { tasksRepo } from "../projects/repo.ts";
 import { botsRepo } from "../storage/bots.ts";
 import { conversationsRepo } from "../storage/conversations.ts";
 import { devicesRepo } from "../storage/devices.ts";
 import { messagesRepo } from "../storage/messages.ts";
 import { runsRepo } from "../storage/runs.ts";
-import { buildPreview } from "./preview.ts";
+import {
+  buildPreview,
+  cleanPreviewText,
+  clipPreviewText,
+  joinTruncated,
+  joinWithContext,
+  PREVIEW_BODY_MAX,
+  PREVIEW_NAME_MAX,
+} from "./preview.ts";
 import { pushRepo } from "./repo.ts";
 import type { PushRequest, PushSender } from "./sender.ts";
 
@@ -77,8 +90,21 @@ function wakeFor(
   event: Event,
   answered: (run: Run) => boolean,
   parentSucceeded: (run: Run) => boolean,
+  isTaskConversation: (run: Run) => boolean,
 ): { urgency: "high" | "normal"; topic: string } | null {
   if (event.type === "approval.requested") {
+    return { urgency: "high", topic: "approval" };
+  }
+  if (
+    event.type === "secret.requested" &&
+    event.data.request.status === "pending"
+  ) {
+    return { urgency: "high", topic: "approval" };
+  }
+  if (
+    (event.type === "browser.help" || event.type === "desktop.help") &&
+    event.data.help.status === "waiting"
+  ) {
     return { urgency: "high", topic: "approval" };
   }
   // OB-78c: only a recipe that stopped working is news; a draft or a save is not.
@@ -94,7 +120,7 @@ function wakeFor(
     // assistant message with no `runId` — a bot's own answer always carries one. When a
     // handoff hop can't start, that notice is the only news the user gets, so wake for it.
     if (message.role === "assistant" && message.final && !message.runId) {
-      return { urgency: "normal", topic: "run" };
+      return { urgency: "normal", topic: "error" };
     }
     return null;
   }
@@ -119,6 +145,12 @@ function wakeFor(
     ) {
       return null;
     }
+    if (run.status === "failed") {
+      return { urgency: "normal", topic: "error" };
+    }
+    if (run.status === "succeeded" && isTaskConversation(run)) {
+      return { urgency: "normal", topic: "task" };
+    }
     // A routine run is unattended, so its result is a routine wake-up.
     return {
       urgency: "normal",
@@ -138,6 +170,7 @@ export function createPush(options: PushServiceOptions): PushService {
   const bots = botsRepo(db, now);
   const conversations = conversationsRepo(db, now);
   const devices = devicesRepo(db);
+  const tasks = tasksRepo(db);
   // H-51: a run's own answer is a final assistant message carrying its `runId`; a handed-off
   // run (or a delegated helper) has none. Read straight from storage so the wake decision
   // does not depend on the run's in-memory state, and the SQL stays in `storage/`
@@ -153,6 +186,372 @@ export function createPush(options: PushServiceOptions): PushService {
       ? runs.get(run.userId, run.parentRunId)?.status === "succeeded"
       : false;
 
+  const sanitize = (text: string | undefined): string =>
+    text ? cleanPreviewText(logger.scrub(cleanPreviewText(text))) : "";
+
+  const topicalTitleOf = (
+    conversation: Conversation | null,
+    botName?: string,
+  ): string => {
+    if (!conversation || conversation.kind === "main") return "";
+    const title = sanitize(conversation.title);
+    if (!title) return "";
+    if (botName && title === botName) return "";
+    return title;
+  };
+
+  function resolveChatContext(
+    userId: UserId,
+    conversationId: ConversationId,
+    botIdOverride?: BotId,
+  ): {
+    conversation: Conversation | null;
+    task: Task | null;
+    botId: BotId | undefined;
+    botName: string;
+  } {
+    const conversation = conversations.get(userId, conversationId);
+    const task = tasks.getByConversation(userId, conversationId);
+    const botId = botIdOverride ?? conversation?.botId ?? task?.botId;
+    const bot = botId ? bots.getVisible(userId, botId) : null;
+    return {
+      conversation,
+      task,
+      botId,
+      botName: sanitize(bot?.name),
+    };
+  }
+
+  /**
+   * Privacy-safe v1 summary payload for `content: "summary"` subscriptions.
+   * NEVER includes raw message text, tool arguments, approval `summary`, raw
+   * `run.error.message`, or secret labels/purposes/commands/hosts/reasons.
+   * Re-checks `userId` ownership before any lookup so cross-user events stay content-free.
+   */
+  function summaryFor(userId: UserId, event: Event): Uint8Array | null {
+    switch (event.type) {
+      case "approval.requested": {
+        const approval = event.data.approval;
+        // OQ-01: cross-user device owner approval must stay content-free.
+        if (approval.userId !== userId) return null;
+        const { conversation, task, botId, botName } = resolveChatContext(
+          userId,
+          approval.conversationId,
+        );
+        const device = approval.deviceId
+          ? devices.get(userId, approval.deviceId)
+          : null;
+        const title = botName
+          ? joinTruncated("Approval needed", botName, " — ", PREVIEW_NAME_MAX)
+          : "Approval needed";
+        const tool = sanitize(approval.tool) || "Action requested";
+        const deviceName = sanitize(device?.name);
+        const action = deviceName ? `${tool} on ${deviceName}` : tool;
+        const taskTitle = sanitize(task?.title);
+        const chatTitle = task ? "" : topicalTitleOf(conversation, botName);
+        const context = taskTitle || chatTitle;
+        const body = context
+          ? joinWithContext(context, action, " · ", PREVIEW_BODY_MAX)
+          : clipPreviewText(action, PREVIEW_BODY_MAX);
+        return buildPreview(
+          {
+            kind: "approval",
+            title,
+            body,
+            at: event.ts,
+            conversationId: approval.conversationId,
+            ...(task ? { taskId: task.id } : {}),
+            ...(botId ? { botId } : {}),
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      case "secret.requested": {
+        const request = event.data.request;
+        if (request.userId !== userId || request.status !== "pending") {
+          return null;
+        }
+        const { conversation, task, botName } = resolveChatContext(
+          userId,
+          request.conversationId,
+          request.botId,
+        );
+        const title = botName
+          ? joinTruncated("Approval needed", botName, " — ", PREVIEW_NAME_MAX)
+          : "Approval needed";
+        const taskTitle = sanitize(task?.title);
+        const chatTitle = task ? "" : topicalTitleOf(conversation, botName);
+        const context = taskTitle || chatTitle;
+        const body = context
+          ? joinWithContext(
+              context,
+              "Secret requested",
+              " · ",
+              PREVIEW_BODY_MAX,
+            )
+          : "Secret requested";
+        return buildPreview(
+          {
+            kind: "approval",
+            title,
+            body,
+            at: event.ts,
+            conversationId: request.conversationId,
+            ...(task ? { taskId: task.id } : {}),
+            botId: request.botId,
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      case "browser.help":
+      case "desktop.help": {
+        const help = event.data.help;
+        if (help.userId !== userId || help.status !== "waiting") return null;
+        const { conversation, task, botName } = resolveChatContext(
+          userId,
+          help.conversationId,
+          help.botId,
+        );
+        const title = botName
+          ? joinTruncated("Approval needed", botName, " — ", PREVIEW_NAME_MAX)
+          : "Approval needed";
+        const taskTitle = sanitize(task?.title);
+        const chatTitle = task ? "" : topicalTitleOf(conversation, botName);
+        const context = taskTitle || chatTitle;
+        const body = context
+          ? joinWithContext(context, "Help needed", " · ", PREVIEW_BODY_MAX)
+          : "Help needed";
+        return buildPreview(
+          {
+            kind: "approval",
+            title,
+            body,
+            at: event.ts,
+            conversationId: help.conversationId,
+            ...(task ? { taskId: task.id } : {}),
+            botId: help.botId,
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      case "recipe.changed": {
+        const recipe = event.data.recipe;
+        if (recipe.userId !== userId || recipe.status !== "broken") {
+          return null;
+        }
+        const recipeName = sanitize(recipe.name);
+        const body = recipeName
+          ? joinTruncated("Recipe broken", recipeName, ": ", PREVIEW_BODY_MAX)
+          : "Recipe broken";
+        return buildPreview(
+          {
+            kind: "error",
+            title: "Error — BokyBot",
+            body,
+            at: event.ts,
+          },
+          logger.scrub,
+        );
+      }
+      case "message.created": {
+        const message = event.data.message;
+        if (message.userId !== userId) return null;
+        if (
+          !(message.role === "assistant" && message.final && !message.runId)
+        ) {
+          return null;
+        }
+        const { conversation, task, botId, botName } = resolveChatContext(
+          userId,
+          message.conversationId,
+        );
+        const title = botName
+          ? joinTruncated("Error", botName, " — ", PREVIEW_NAME_MAX)
+          : "Error — BokyBot";
+        const taskTitle = sanitize(task?.title);
+        const chatTitle = task ? "" : topicalTitleOf(conversation, botName);
+        const body = task
+          ? taskTitle
+            ? joinTruncated("Task failed", taskTitle, ": ", PREVIEW_BODY_MAX)
+            : "Task failed"
+          : chatTitle
+            ? joinTruncated("Error", chatTitle, " · ", PREVIEW_BODY_MAX)
+            : "Something went wrong";
+        return buildPreview(
+          {
+            kind: "error",
+            title,
+            body,
+            at: event.ts,
+            conversationId: message.conversationId,
+            ...(task ? { taskId: task.id } : {}),
+            ...(botId ? { botId } : {}),
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      case "run.finished": {
+        const run = event.data.run;
+        if (run.userId !== userId) return null;
+        const { conversation, task, botName } = resolveChatContext(
+          userId,
+          run.conversationId,
+          run.botId,
+        );
+        const taskTitle = sanitize(task?.title);
+        const sourceConv =
+          task?.sourceConversationId &&
+          task.sourceConversationId !== task.conversationId
+            ? conversations.get(userId, task.sourceConversationId)
+            : null;
+        const sourceChatTitle = topicalTitleOf(sourceConv);
+
+        if (run.status === "failed") {
+          const title = botName
+            ? joinTruncated("Error", botName, " — ", PREVIEW_NAME_MAX)
+            : "Error — BokyBot";
+          let body: string;
+          if (task) {
+            if (taskTitle && sourceChatTitle && sourceChatTitle !== taskTitle) {
+              const prefix = "Task failed: ";
+              const combined = joinTruncated(
+                taskTitle,
+                sourceChatTitle,
+                " · ",
+                PREVIEW_BODY_MAX - prefix.length,
+              );
+              body = `${prefix}${combined}`;
+            } else if (taskTitle) {
+              body = joinTruncated(
+                "Task failed",
+                taskTitle,
+                ": ",
+                PREVIEW_BODY_MAX,
+              );
+            } else if (sourceChatTitle) {
+              body = joinTruncated(
+                "Task failed",
+                sourceChatTitle,
+                " · ",
+                PREVIEW_BODY_MAX,
+              );
+            } else {
+              body = "Task failed";
+            }
+          } else {
+            const chatTitle = topicalTitleOf(conversation, botName);
+            body = chatTitle
+              ? joinTruncated("Run failed", chatTitle, " · ", PREVIEW_BODY_MAX)
+              : "Run failed";
+          }
+          return buildPreview(
+            {
+              kind: "error",
+              title,
+              body,
+              at: event.ts,
+              conversationId: run.conversationId,
+              ...(task ? { taskId: task.id } : {}),
+              botId: run.botId,
+              ...(botName ? { botName } : {}),
+            },
+            logger.scrub,
+          );
+        }
+
+        if (run.status === "succeeded" && task) {
+          const title = botName
+            ? joinTruncated("Task completed", botName, " — ", PREVIEW_NAME_MAX)
+            : "Task completed";
+          let body: string;
+          if (taskTitle && sourceChatTitle && sourceChatTitle !== taskTitle) {
+            body = joinTruncated(
+              taskTitle,
+              sourceChatTitle,
+              " · ",
+              PREVIEW_BODY_MAX,
+            );
+          } else if (taskTitle) {
+            body = clipPreviewText(taskTitle, PREVIEW_BODY_MAX);
+          } else if (sourceChatTitle) {
+            body = clipPreviewText(sourceChatTitle, PREVIEW_BODY_MAX);
+          } else {
+            body = "Task finished";
+          }
+          return buildPreview(
+            {
+              kind: "task",
+              title,
+              body,
+              at: event.ts,
+              conversationId: run.conversationId,
+              taskId: task.id,
+              botId: run.botId,
+              ...(botName ? { botName } : {}),
+            },
+            logger.scrub,
+          );
+        }
+
+        const chatTitle = task ? "" : topicalTitleOf(conversation, botName);
+        const title =
+          botName && chatTitle
+            ? joinTruncated(botName, chatTitle, " · ", PREVIEW_NAME_MAX)
+            : botName
+              ? clipPreviewText(botName, PREVIEW_NAME_MAX)
+              : chatTitle
+                ? clipPreviewText(chatTitle, PREVIEW_NAME_MAX)
+                : "BokyBot";
+
+        if (run.status === "cancelled") {
+          const body =
+            task && taskTitle
+              ? joinWithContext(
+                  taskTitle,
+                  "Run cancelled",
+                  " · ",
+                  PREVIEW_BODY_MAX,
+                )
+              : "Run cancelled";
+          return buildPreview(
+            {
+              kind: run.trigger === "routine" ? "routine" : "message",
+              title,
+              body,
+              at: event.ts,
+              conversationId: run.conversationId,
+              ...(task ? { taskId: task.id } : {}),
+              botId: run.botId,
+              ...(botName ? { botName } : {}),
+            },
+            logger.scrub,
+          );
+        }
+
+        const body =
+          run.trigger === "routine" ? "Routine finished" : "New message";
+        return buildPreview(
+          {
+            kind: run.trigger === "routine" ? "routine" : "message",
+            title,
+            body,
+            at: event.ts,
+            conversationId: run.conversationId,
+            botId: run.botId,
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      default:
+        return null;
+    }
+  }
+
   /**
    * The v1 preview for one committed event, or null when it must stay content-free
    * (AA-03). Every branch re-checks that the event belongs to `userId`: a preview is
@@ -166,10 +565,10 @@ export function createPush(options: PushServiceOptions): PushService {
         // conversation (event-stream's `conversationOf` says so). A preview would leak
         // the other user's chat, so this falls back to content-free.
         if (approval.userId !== userId) return null;
-        const conversation = conversations.get(userId, approval.conversationId);
-        const bot = conversation
-          ? bots.getVisible(userId, conversation.botId)
-          : null;
+        const { task, botId, botName } = resolveChatContext(
+          userId,
+          approval.conversationId,
+        );
         const device = approval.deviceId
           ? devices.get(userId, approval.deviceId)
           : null;
@@ -184,8 +583,72 @@ export function createPush(options: PushServiceOptions): PushService {
             body,
             at: event.ts,
             conversationId: approval.conversationId,
-            ...(conversation ? { botId: conversation.botId } : {}),
-            ...(bot ? { botName: bot.name } : {}),
+            ...(task ? { taskId: task.id } : {}),
+            ...(botId ? { botId } : {}),
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      case "secret.requested": {
+        const request = event.data.request;
+        if (request.userId !== userId || request.status !== "pending") {
+          return null;
+        }
+        const { task, botName } = resolveChatContext(
+          userId,
+          request.conversationId,
+          request.botId,
+        );
+        return buildPreview(
+          {
+            kind: "approval",
+            body: "Secret requested",
+            at: event.ts,
+            conversationId: request.conversationId,
+            ...(task ? { taskId: task.id } : {}),
+            botId: request.botId,
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      case "browser.help":
+      case "desktop.help": {
+        const help = event.data.help;
+        if (help.userId !== userId || help.status !== "waiting") return null;
+        const { task, botName } = resolveChatContext(
+          userId,
+          help.conversationId,
+          help.botId,
+        );
+        return buildPreview(
+          {
+            kind: "approval",
+            body: "Help needed",
+            at: event.ts,
+            conversationId: help.conversationId,
+            ...(task ? { taskId: task.id } : {}),
+            botId: help.botId,
+            ...(botName ? { botName } : {}),
+          },
+          logger.scrub,
+        );
+      }
+      case "recipe.changed": {
+        const recipe = event.data.recipe;
+        if (recipe.userId !== userId || recipe.status !== "broken") {
+          return null;
+        }
+        const recipeName = sanitize(recipe.name);
+        const body = recipeName
+          ? joinTruncated("Recipe broken", recipeName, ": ", PREVIEW_BODY_MAX)
+          : "Recipe broken";
+        return buildPreview(
+          {
+            kind: "note",
+            body,
+            at: event.ts,
           },
           logger.scrub,
         );
@@ -193,18 +656,19 @@ export function createPush(options: PushServiceOptions): PushService {
       case "message.created": {
         const message = event.data.message;
         if (message.userId !== userId) return null;
-        const conversation = conversations.get(userId, message.conversationId);
-        const bot = conversation
-          ? bots.getVisible(userId, conversation.botId)
-          : null;
+        const { task, botId, botName } = resolveChatContext(
+          userId,
+          message.conversationId,
+        );
         return buildPreview(
           {
             kind: "message",
             body: message.text.trim() === "" ? "Finished" : message.text,
             at: event.ts,
             conversationId: message.conversationId,
-            ...(conversation ? { botId: conversation.botId } : {}),
-            ...(bot ? { botName: bot.name } : {}),
+            ...(task ? { taskId: task.id } : {}),
+            ...(botId ? { botId } : {}),
+            ...(botName ? { botName } : {}),
           },
           logger.scrub,
         );
@@ -212,17 +676,81 @@ export function createPush(options: PushServiceOptions): PushService {
       case "run.finished": {
         const run = event.data.run;
         if (run.userId !== userId) return null;
-        const bot = bots.getVisible(userId, run.botId);
+        const { task, botName } = resolveChatContext(
+          userId,
+          run.conversationId,
+          run.botId,
+        );
         const answer = messages.finalForRun(userId, run.conversationId, run.id);
+        const answerText = sanitize(answer?.text);
+        const taskTitle = sanitize(task?.title);
+        if (run.status === "failed") {
+          const body = task
+            ? taskTitle
+              ? joinTruncated("Task failed", taskTitle, ": ", PREVIEW_BODY_MAX)
+              : "Task failed"
+            : answerText !== ""
+              ? answerText
+              : "Run failed";
+          return buildPreview(
+            {
+              kind: run.trigger === "routine" ? "routine" : "message",
+              body,
+              at: event.ts,
+              conversationId: run.conversationId,
+              ...(task ? { taskId: task.id } : {}),
+              botId: run.botId,
+              ...(botName ? { botName } : {}),
+            },
+            logger.scrub,
+          );
+        }
+        if (run.status === "succeeded" && task) {
+          const body =
+            answerText !== ""
+              ? taskTitle
+                ? joinTruncated(
+                    `Task completed: ${taskTitle}`,
+                    answerText,
+                    " — ",
+                    PREVIEW_BODY_MAX,
+                  )
+                : answerText
+              : taskTitle
+                ? joinTruncated(
+                    "Task completed",
+                    taskTitle,
+                    ": ",
+                    PREVIEW_BODY_MAX,
+                  )
+                : "Task finished";
+          return buildPreview(
+            {
+              kind: "note",
+              body,
+              at: event.ts,
+              conversationId: run.conversationId,
+              taskId: task.id,
+              botId: run.botId,
+              ...(botName ? { botName } : {}),
+            },
+            logger.scrub,
+          );
+        }
         return buildPreview(
           {
             kind: run.trigger === "routine" ? "routine" : "message",
             body:
-              answer && answer.text.trim() !== "" ? answer.text : "Finished",
+              answerText !== ""
+                ? answerText
+                : run.status === "cancelled"
+                  ? "Run cancelled"
+                  : "Finished",
             at: event.ts,
             conversationId: run.conversationId,
+            ...(task ? { taskId: task.id } : {}),
             botId: run.botId,
-            ...(bot ? { botName: bot.name } : {}),
+            ...(botName ? { botName } : {}),
           },
           logger.scrub,
         );
@@ -282,15 +810,23 @@ export function createPush(options: PushServiceOptions): PushService {
   };
 
   function notify(userId: UserId, events: readonly Event[]): void {
+    const isTaskConversation = (run: Run): boolean =>
+      run.userId === userId &&
+      tasks.getByConversation(userId, run.conversationId) !== null;
     const wakes: {
       urgency: "high" | "normal";
       topic: string;
-      /** The most recent event of this topic, for a preview subscription. */
+      /** The most recent event of this topic, for a preview or summary subscription. */
       event: Event;
     }[] = [];
     for (const event of events) {
       if (options.held?.(event)) continue;
-      const wake = wakeFor(event, answered, parentSucceeded);
+      const wake = wakeFor(
+        event,
+        answered,
+        parentSucceeded,
+        isTaskConversation,
+      );
       if (!wake) continue;
       // One push per kind of news in a commit: a burst collapses to one notification. The
       // first wake keeps its urgency (so a later, calmer note can't downgrade an urgent
@@ -308,14 +844,21 @@ export function createPush(options: PushServiceOptions): PushService {
     );
     const subscriptions = repo.list(userId, maxFailures);
     if (subscriptions.length === 0) return;
-    // Only a preview subscription pays for the storage reads that build the payload.
+    // Only subscriptions asking for content pay for the storage reads that build it.
     const wantsPreview = subscriptions.some((s) => s.content === "preview");
+    const wantsSummary = subscriptions.some((s) => s.content === "summary");
     for (const wake of wakes) {
       const preview = wantsPreview ? previewFor(userId, wake.event) : null;
+      const summary = wantsSummary ? summaryFor(userId, wake.event) : null;
       for (const sub of subscriptions) {
         // Content-free is the default and the fallback: a subscription only gets the v1
-        // JSON when it asked for it and this event's preview belongs to its user.
-        const payload = sub.content === "preview" ? preview : null;
+        // JSON when it asked for it and this event's payload belongs to its user.
+        const payload =
+          sub.content === "preview"
+            ? preview
+            : sub.content === "summary"
+              ? summary
+              : null;
         schedule(
           withSlot(() =>
             deliver(sub.id, {

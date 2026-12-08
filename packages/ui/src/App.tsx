@@ -46,7 +46,11 @@ import {
 import { ShellFrame } from "./shell/ShellFrame.tsx";
 import { NO_TABS, ShellOwner } from "./shell/ShellOwner.tsx";
 import { TasksTab } from "./shell/TasksTab.tsx";
-import type { FragmentDeepLink, Tab } from "./shell/tabs";
+import {
+  type FragmentDeepLink,
+  notificationOpenTarget,
+  type Tab,
+} from "./shell/tabs";
 import type { OpenRequest } from "./shell/types.ts";
 import { WikiScreen, type WikiSeed } from "./wiki/WikiScreen.tsx";
 
@@ -172,6 +176,9 @@ export function App({
       initialTab,
       initialConversationId: initialConversationId as string | undefined,
       initialBotId: initialBotId as string | undefined,
+      ...(initialDeepLink?.taskId !== undefined
+        ? { initialTaskId: initialDeepLink.taskId }
+        : {}),
       ...(initialChatsOpen
         ? { overlay: "chats" as const }
         : initialMoreOpen
@@ -186,32 +193,88 @@ export function App({
   const tab: Tab =
     nav.state.overlay === "settings" ? "settings" : screenTab(screen);
   const [openRequest, setOpenRequest] = useState<OpenRequest | undefined>(() =>
-    initialDeepLink === undefined
+    initialDeepLink === undefined ||
+    (initialDeepLink.conversationId === undefined &&
+      initialDeepLink.botId === undefined)
       ? undefined
-      : { ...initialDeepLink, nonce: 0 },
+      : {
+          ...(initialDeepLink.conversationId !== undefined
+            ? { conversationId: initialDeepLink.conversationId }
+            : {}),
+          ...(initialDeepLink.botId !== undefined
+            ? { botId: initialDeepLink.botId }
+            : {}),
+          nonce: 0,
+        },
   );
   const [share, setShare] = useState<PendingChatShare>();
   const shareNonce = useRef(0);
   const shareReadySent = useRef(false);
   const android = useAndroidBridge();
+  // The task the Tasks screen shows, so switching away and back preserves selection.
+  const [openTaskId, setOpenTaskId] = useState<string | undefined>(
+    () => initialDeepLink?.taskId ?? initialNav.taskId,
+  );
+  useEffect(() => {
+    if (nav.state.screen === "tasks" && nav.state.taskId !== undefined) {
+      setOpenTaskId(nav.state.taskId);
+    }
+  }, [nav.state.screen, nav.state.taskId]);
 
   /**
-   * AA-02: open a chat target without reloading. The nonce makes the same target
+   * AA-02: open a chat or task target without reloading. The nonce makes the same target
    * twice still a new request (a notification tapped again after going back). The chat
    * screen itself writes the matching history entry.
    */
-  const requestOpen = useCallback((target: FragmentDeepLink) => {
-    setOpenRequest((previous) => ({
-      ...target,
-      nonce: (previous?.nonce ?? 0) + 1,
-    }));
-  }, []);
+  const requestOpen = useCallback(
+    (target: FragmentDeepLink) => {
+      if (target.taskId !== undefined) {
+        setOpenTaskId(target.taskId);
+        nav.push({
+          screen: "tasks",
+          taskId: target.taskId,
+          overlay: undefined,
+          page: undefined,
+        });
+        return;
+      }
+      if (target.conversationId === undefined && target.botId === undefined) {
+        return;
+      }
+      setOpenRequest((previous) => ({
+        ...(target.conversationId !== undefined
+          ? { conversationId: target.conversationId }
+          : {}),
+        ...(target.botId !== undefined ? { botId: target.botId } : {}),
+        nonce: (previous?.nonce ?? 0) + 1,
+      }));
+    },
+    [nav],
+  );
 
   // AA-02: a notification or widget tap while the page is loaded.
   useEffect(() => {
     if (!android || !hasAndroidFeature(android, "open")) return;
     return android.bridge.onOpen((target) => requestOpen(target));
   }, [android, requestOpen]);
+
+  // Web Push notification click while an app window is already open.
+  useEffect(() => {
+    if (
+      typeof navigator === "undefined" ||
+      !("serviceWorker" in navigator) ||
+      typeof navigator.serviceWorker?.addEventListener !== "function"
+    ) {
+      return;
+    }
+    const onMessage = (event: MessageEvent) => {
+      const target = notificationOpenTarget(event.data);
+      if (target) requestOpen(target);
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () =>
+      navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, [requestOpen]);
 
   // AA-02: native holds a share until the page says the chat UI can take it. The
   // listener goes first, so a share delivered after `share.ready` is never missed.
@@ -238,8 +301,6 @@ export function App({
 
   // W-05: every owner session checks Hub facts, including after claim and sign-in.
   const [wizard, setWizard] = useState(firstRun === true && auth !== undefined);
-  // The task the Tasks screen shows, so switching away and back preserves selection.
-  const [openTaskId, setOpenTaskId] = useState<string>();
   const notNeeded = useCallback(() => setWizard(false), []);
 
   // OB-44/OB-81: the app's moves over the one address bar (RF-17: `shell/moves.ts`).
@@ -275,7 +336,10 @@ export function App({
       // Background tasks (Mini T3 Code): owner-only view over the client store.
       <TasksTab
         selectedId={openTaskId}
-        onSelect={setOpenTaskId}
+        onSelect={(id) => {
+          setOpenTaskId(id);
+          nav.replace({ taskId: id });
+        }}
         auth={auth}
         clock={clock}
       />

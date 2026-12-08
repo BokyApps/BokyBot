@@ -1,15 +1,13 @@
 /**
  * The web UI's half of the push path (H-31, S-07).
  *
- * The Hub sends content-free, encrypted wake-ups. This module is what turns a browser into
- * one of the wake-up targets: it registers the service worker, subscribes with the Push API
- * and hands the endpoint and its keys to the Hub.
+ * The Hub sends encrypted Web Push notifications. Browser subscriptions ask for
+ * `content: "summary"` (privacy-safe metadata: bot name, chat/task title, event type —
+ * never message contents). This module registers the service worker, subscribes with the
+ * Push API, and hands the endpoint and its keys to the Hub.
  *
  * Everything the browser provides is injected (`PushEnv`), so the logic can be driven
  * without a browser and the same code runs in the page and in a test.
- *
- * A wake-up says only "something happened". The text of a run, an approval or a routine
- * result is fetched over the signed-in connection, never carried in the push (INV-15).
  */
 import type { HubClient } from "@bokybot/client";
 import { PushSubscribeParams, toBase64Url } from "@bokybot/protocol";
@@ -211,13 +209,45 @@ async function subscribeFresh(
   }
 }
 
+/** The sentence Settings shows for browser notifications. */
+export const BROWSER_PUSH_COPY =
+  "Notifications show the bot name, chat or task title, and event type (messages, approvals, errors, completed tasks) — never message contents";
+
+export const BROWSER_PUSH_SYNC_PREFIX = "boky.push.summary.synced.";
+
+/** Per-Hub sessionStorage key tracking whether this session synced `content: "summary"`. */
+export function browserPushSyncStorageKey(hubKey: string): string {
+  return `${BROWSER_PUSH_SYNC_PREFIX}${encodeURIComponent(hubKey)}`;
+}
+
+function defaultSessionStorage(): PushStorage | undefined {
+  try {
+    return (
+      globalThis.sessionStorage ??
+      (typeof window === "undefined" ? undefined : window.sessionStorage)
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveHubKey(client: PushClient, hubKey?: string): string {
+  return (
+    hubKey ??
+    (client as PushClient & { url?: string }).url ??
+    globalThis.location?.origin ??
+    ""
+  );
+}
+
 /**
- * Subscribes this browser and registers the endpoint with the Hub, so a finished run, an
- * approval or a routine result can wake it.
+ * Subscribes this browser and registers the endpoint with the Hub using `content: "summary"`,
+ * so messages, topical chats, approvals, errors, and completed tasks show informative metadata.
  */
 export async function enablePush(
   client: PushClient,
   env: PushEnv,
+  opts?: { hubKey?: string; storage?: PushStorage },
 ): Promise<PushOutcome> {
   const permission = await env.request();
   if (permission === undefined) {
@@ -249,6 +279,7 @@ export async function enablePush(
   const parsed = PushSubscribeParams.safeParse({
     endpoint: subscription.endpoint,
     keys: { p256dh, auth },
+    content: "summary",
   });
   if (!parsed.success) {
     // The browser gave something the Hub would refuse anyway; drop the subscription so no
@@ -268,13 +299,65 @@ export async function enablePush(
     await subscription.unsubscribe().catch(() => false);
     throw error;
   }
+  try {
+    const storage = opts?.storage ?? defaultSessionStorage();
+    storage?.setItem(
+      browserPushSyncStorageKey(resolveHubKey(client, opts?.hubKey)),
+      parsed.data.endpoint,
+    );
+  } catch {
+    // Ignore sessionStorage failures; push registration already succeeded.
+  }
   return { ok: true, status: "on", message: "Notifications are on." };
+}
+
+/**
+ * Best-effort upgrade for existing browsers already subscribed with `"none"`: if
+ * notification permission is already granted and a browser subscription already exists,
+ * re-submits it with `content: "summary"` once per session without prompting.
+ */
+export async function syncBrowserPushSubscription(
+  client: PushClient,
+  env: PushEnv,
+  opts?: { hubKey?: string; storage?: PushStorage },
+): Promise<boolean> {
+  if (env.permission() !== "granted") return false;
+  try {
+    const registration = await env.registration();
+    const subscription = await registration.pushManager.getSubscription();
+    if (!subscription) return false;
+    const storage = opts?.storage ?? defaultSessionStorage();
+    const key = browserPushSyncStorageKey(resolveHubKey(client, opts?.hubKey));
+    try {
+      if (storage?.getItem(key) === subscription.endpoint) return false;
+    } catch {
+      // Proceed even if reading sessionStorage failed.
+    }
+    const p256dh = pushKeyToBase64Url(pushKey(subscription, "p256dh"));
+    const auth = pushKeyToBase64Url(pushKey(subscription, "auth"));
+    const parsed = PushSubscribeParams.safeParse({
+      endpoint: subscription.endpoint,
+      keys: { p256dh, auth },
+      content: "summary",
+    });
+    if (!parsed.success) return false;
+    await client.pushSubscribe(parsed.data);
+    try {
+      storage?.setItem(key, parsed.data.endpoint);
+    } catch {
+      // Non-fatal: subscription was still upgraded on the Hub.
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Stops waking this browser: the Hub forgets the endpoint and the browser drops it. */
 export async function disablePush(
   client: PushClient,
   env: PushEnv,
+  opts?: { hubKey?: string; storage?: PushStorage },
 ): Promise<PushOutcome> {
   const registration = await env.registration();
   const subscription = await registration.pushManager.getSubscription();
@@ -283,6 +366,14 @@ export async function disablePush(
   }
   await client.pushUnsubscribe(subscription.endpoint);
   await subscription.unsubscribe();
+  try {
+    const storage = opts?.storage ?? defaultSessionStorage();
+    storage?.removeItem(
+      browserPushSyncStorageKey(resolveHubKey(client, opts?.hubKey)),
+    );
+  } catch {
+    // Non-fatal.
+  }
   return { ok: true, status: "off", message: "Notifications are off." };
 }
 

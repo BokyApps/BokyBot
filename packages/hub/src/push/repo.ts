@@ -14,13 +14,13 @@ export interface PushSubscription {
   endpoint: string;
   p256dh: string;
   auth: string;
-  /** `"none"` (the default) sends today's content-free wake-up; `"preview"` sends v1. */
+  /** `"none"` (the default) sends today's content-free wake-up; `"summary"` sends metadata; `"preview"` sends v1 preview. */
   content: PushContent;
   failures: number;
 }
 
 /** How much a subscription's wake-up may say (AA-03). */
-export type PushContent = "none" | "preview";
+export type PushContent = "none" | "summary" | "preview";
 
 interface Row {
   id: string;
@@ -43,8 +43,13 @@ const fromRow = (r: Row): PushSubscription => ({
   endpoint: r.endpoint,
   p256dh: r.p256dh,
   auth: r.auth,
-  // Migration 82 backfilled every existing row with "none"; only the two modes are stored.
-  content: r.content === "preview" ? "preview" : "none",
+  // Migration 82 backfilled every existing row with "none"; migration 116 added "summary".
+  content:
+    r.content === "preview"
+      ? "preview"
+      : r.content === "summary"
+        ? "summary"
+        : "none",
   failures: r.failures,
 });
 

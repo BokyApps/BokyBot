@@ -64,36 +64,73 @@ export function tabUrl(tab: Tab): string {
 }
 
 /**
- * AA-02: a chat target native opens the page with when it isn't loaded yet:
- * `#chats&conversation=<id>` or `#chats&bot=<id>`. The ids are the design doc's
- * Hub id shape; anything else is ignored rather than handed to the store.
+ * AA-02: a chat or task target native or a web push notification opens the page with:
+ * `#chats&conversation=<id>`, `#chats&bot=<id>`, or `#tasks&task=<id>`. The ids are the
+ * design doc's Hub id shape; anything else is ignored rather than handed to the store.
  */
 export interface FragmentDeepLink {
   conversationId?: string;
   botId?: string;
+  taskId?: string;
 }
 
 const HUB_ID = /^[a-z]{3}_[A-Za-z0-9_-]{1,64}$/;
+const TASK_ID = /^tsk_[A-Za-z0-9_-]{1,64}$/;
+const CONVERSATION_ID = /^cnv_[A-Za-z0-9_-]{1,64}$/;
 
 function hubId(value: string | null): string | undefined {
   return value !== null && HUB_ID.test(value) ? value : undefined;
 }
 
 /**
- * The conversation or bot a deep link names, if the fragment is a `chats` screen
- * carrying a well-formed id. A token in the same fragment is untouched: `#token=…`
- * still configures the Hub (`hub-config.ts`).
+ * The conversation, bot, or task a deep link names, if the fragment is a `chats` or
+ * `tasks` screen carrying a well-formed id. A token in the same fragment is untouched:
+ * `#token=…` still configures the Hub (`hub-config.ts`).
  */
 export function fragmentDeepLink(hash: string): FragmentDeepLink | undefined {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
   if (raw === "") return undefined;
   const params = new URLSearchParams(raw);
-  const onChats = params.get("chats") === "" || params.get("tab") === "chats";
-  if (!onChats) return undefined;
-  const conversation = hubId(params.get("conversation"));
-  if (conversation !== undefined) return { conversationId: conversation };
-  const bot = hubId(params.get("bot"));
-  return bot === undefined ? undefined : { botId: bot };
+  const tabParam = params.get("tab");
+  const onChats = params.get("chats") === "" || tabParam === "chats";
+  if (onChats) {
+    const conversation = hubId(params.get("conversation"));
+    if (conversation !== undefined) return { conversationId: conversation };
+    const bot = hubId(params.get("bot"));
+    return bot === undefined ? undefined : { botId: bot };
+  }
+  const onTasks =
+    params.get("tasks") === "" ||
+    tabParam === "tasks" ||
+    params.get("projects") === "" ||
+    tabParam === "projects";
+  if (onTasks) {
+    const task = hubId(params.get("task"));
+    return task === undefined ? undefined : { taskId: task };
+  }
+  return undefined;
+}
+
+/**
+ * Extracts a validated deep-link target posted by `/sw.js` when a notification is clicked
+ * while a window is already open.
+ */
+export function notificationOpenTarget(
+  data: unknown,
+): FragmentDeepLink | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const msg = data as Record<string, unknown>;
+  if (msg.type !== "bokybot.notification.open") return undefined;
+  if (typeof msg.taskId === "string" && TASK_ID.test(msg.taskId)) {
+    return { taskId: msg.taskId };
+  }
+  if (
+    typeof msg.conversationId === "string" &&
+    CONVERSATION_ID.test(msg.conversationId)
+  ) {
+    return { conversationId: msg.conversationId };
+  }
+  return undefined;
 }
 
 /** DF-59: old bookmarks open the one Brains page. No credential is read or rewritten. */

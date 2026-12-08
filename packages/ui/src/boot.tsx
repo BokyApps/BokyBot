@@ -52,6 +52,7 @@ import {
   rememberToken,
   safeStorage,
 } from "./shared/hub-config";
+import { browserPushEnv, syncBrowserPushSubscription } from "./shared/push.ts";
 import {
   fragmentDeepLink,
   fragmentTab,
@@ -246,6 +247,45 @@ function Root() {
     });
     // `HubProvider` owns connect and close; this only watches.
     return off;
+  }, [client, session]);
+
+  // Upgrade existing browser push subscriptions from `"none"` to `"summary"` once per
+  // signed-in session without prompting (skipped inside the Android native push shell).
+  useEffect(() => {
+    if (!client || !session) return;
+    let cancelled = false;
+    let inFlight = false;
+    let done = false;
+    const maybeSync = async () => {
+      if (cancelled || inFlight || done || client.connection.state !== "live") {
+        return;
+      }
+      inFlight = true;
+      try {
+        if (androidBridge) {
+          const hello = await androidBridge.hello();
+          if (cancelled || hello?.features.includes("push")) {
+            done = true;
+            return;
+          }
+        }
+        if (cancelled || client.connection.state !== "live") return;
+        await syncBrowserPushSubscription(client, browserPushEnv(), {
+          hubKey: client.url || location.origin,
+        });
+        done = true;
+      } finally {
+        inFlight = false;
+      }
+    };
+    const off = client.subscribeConnection(() => {
+      void maybeSync();
+    });
+    void maybeSync();
+    return () => {
+      cancelled = true;
+      off();
+    };
   }, [client, session]);
 
   const again = () => setGeneration((g) => g + 1);

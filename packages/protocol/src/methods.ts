@@ -1308,14 +1308,16 @@ export type PushSubscriptionKeys = z.infer<typeof PushSubscriptionKeys>;
 
 /**
  * Where to wake one session, and how much the wake-up may say (AA-03). `content` is
- * `"none"` (the default: today's content-free `{"v":0,"t":"wake"}`) or `"preview"` (the
- * v1 JSON in `docs/design/android-app.md`: the bot's name and a cleaned 160-character
- * preview). A push service still sees only an RFC 8291 ciphertext either way.
+ * `"none"` (the default: today's content-free `{"v":0,"t":"wake"}`), `"summary"`
+ * (privacy-safe structured metadata: event type, bot name, chat/task title, and safe
+ * tool/device names — never raw message/error/arg bodies), or `"preview"` (the v1 JSON
+ * in `docs/design/android-app.md`: the bot's name and a cleaned 160-character preview). A
+ * push service still sees only an RFC 8291 ciphertext either way.
  */
 export const PushSubscribeParams = z.object({
   endpoint: z.url({ protocol: /^https$/ }).max(1024),
   keys: PushSubscriptionKeys,
-  content: z.enum(["none", "preview"]).optional(),
+  content: z.enum(["none", "summary", "preview"]).optional(),
 });
 export type PushSubscribeParams = z.infer<typeof PushSubscribeParams>;
 
@@ -3170,9 +3172,10 @@ export const ClientToHub = {
   ),
   /**
    * Registers this browser or distributor for wake-ups (H-31). Content-free by default;
-   * `content: "preview"` asks for the bot's name and a cleaned preview (AA-03). Bound to
-   * the authenticated user and session; a revoked session stops being woken. The same
-   * endpoint again (a re-subscribe) replaces its keys and content mode.
+   * `content: "summary"` asks for privacy-safe structured metadata; `content: "preview"`
+   * asks for the bot's name and a cleaned preview (AA-03). Bound to the authenticated
+   * user and session; a revoked session stops being woken. The same endpoint again (a
+   * re-subscribe) replaces its keys and content mode.
    */
   "push.subscribe": request(
     PushSubscribeParams,

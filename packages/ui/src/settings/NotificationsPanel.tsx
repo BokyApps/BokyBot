@@ -20,6 +20,7 @@ import {
 import { codeOf } from "../onboarding/onboarding.ts";
 import {
   ANDROID_PUSH_COPY,
+  BROWSER_PUSH_COPY,
   browserPushEnv,
   disableAndroidPush,
   disablePush,
@@ -46,8 +47,8 @@ const STATUS_TEXT: Record<PushStatus, string> = {
     "This browser can't take notifications here. A secure (https) address and a browser with the Push API are needed.",
   denied:
     "Notifications are blocked for this site. Allow them in the browser's site settings to turn them on.",
-  off: "Off. The Hub wakes this browser when a run finishes, an approval is needed or a routine result is in.",
-  on: "On. The Hub wakes this browser when a run finishes, an approval is needed or a routine result is in.",
+  off: "Off. The Hub notifies this browser for new messages, approvals, errors, and completed tasks.",
+  on: "On. The Hub notifies this browser for new messages, approvals, errors, and completed tasks.",
 };
 
 /** The Android shell does not have a browser Notification permission to explain. */
@@ -204,9 +205,7 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
       {message ? <p className="text-sm text-muted">{message}</p> : null}
       {helloInFlight ? null : (
         <p className="text-xs text-muted">
-          {androidPush
-            ? `${ANDROID_PUSH_COPY}.`
-            : "A wake-up says only that something happened; the details stay in the app."}
+          {androidPush ? `${ANDROID_PUSH_COPY}.` : `${BROWSER_PUSH_COPY}.`}
         </p>
       )}
     </section>
