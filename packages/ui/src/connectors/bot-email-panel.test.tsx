@@ -10,7 +10,7 @@ import type {
   SecretHandle,
   VaultItem,
 } from "@bokybot/protocol";
-import { BotEmailPanel } from "./BotEmailPanel.tsx";
+import { BotEmailPanel, type BotEmailPanelClient } from "./BotEmailPanel.tsx";
 import { EmailAddressesPanel } from "./EmailAddressesPanel.tsx";
 
 withDom();
@@ -769,4 +769,115 @@ test("Purelymail: vault API key picker filters strictly to active purelymail.com
   expect(connected?.password).toBeUndefined();
   expect(connected?.protocol).toBe("pop3");
   expect(connected?.deleteAfterFetch).toBe(true);
+});
+
+test("Purelymail: preserves HubClient prototype `this` binding for vaultList and botEmailPurelymailSync", async () => {
+  const VAULT_PM = "vlt_4ahwr0pt3cpf48av16vxj62w91" as SecretHandle;
+  const pmItem: VaultItem = {
+    id: VAULT_PM,
+    type: "api_key",
+    name: "PurelyMail",
+    service: "custom",
+    hosts: ["purelymail.com"],
+    bots: "all",
+    status: "active",
+    source: "settings",
+    hasUsername: false,
+    hasPassword: false,
+    hasTotp: false,
+    hasNote: false,
+    createdAt: 1_791_000_000_000,
+    updatedAt: 1_791_000_000_000,
+  };
+
+  let syncCalls = 0;
+  class ClassBasedClient {
+    #items: VaultItem[];
+    #status: AgentMailStatusView;
+
+    constructor(items: VaultItem[], status: AgentMailStatusView) {
+      this.#items = items;
+      this.#status = status;
+    }
+
+    async agentMailStatus() {
+      return { status: this.#status };
+    }
+    async agentMailConnect() {
+      return { status: this.#status };
+    }
+    async agentMailInboxCreate() {
+      return { inbox: PURELYMAIL_INBOX };
+    }
+    async agentMailInboxAttach() {
+      return { inbox: PURELYMAIL_INBOX };
+    }
+    async agentMailInboxAvailable() {
+      return { addresses: [] };
+    }
+    async agentMailInboxRemove() {
+      return { removed: true };
+    }
+    async vaultList() {
+      return { items: this.#items };
+    }
+    async botEmailPurelymailConnect() {
+      return { inbox: PURELYMAIL_INBOX };
+    }
+    async botEmailPurelymailSync() {
+      // Accessing private field fails with TypeError if method is detached.
+      if (!this.#status) throw new Error("missing this");
+      syncCalls += 1;
+      return {
+        inbox: PURELYMAIL_INBOX,
+        fetched: 0,
+        ingested: 0,
+        deleted: 0,
+      };
+    }
+  }
+
+  const connectClient = new ClassBasedClient([pmItem], {
+    connected: false,
+    inboxes: [],
+    addresses: [],
+  });
+  const q1 = rtl.render(
+    <BotEmailPanel
+      botId={BOT}
+      botName="Alfred"
+      client={connectClient as unknown as BotEmailPanelClient}
+      initial={{ connected: false, inboxes: [], addresses: [] }}
+    />,
+  );
+  const select = (await rtl.waitFor(() =>
+    q1.getByLabelText("Purelymail API key"),
+  )) as HTMLSelectElement;
+  expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+    "PurelyMail",
+  ]);
+  expect(
+    q1.getByRole("radio", { name: "Generate with vault key" }),
+  ).toBeDefined();
+  q1.unmount();
+
+  const connectedStatus: AgentMailStatusView = {
+    connected: false,
+    inboxes: [PURELYMAIL_INBOX],
+    addresses: [],
+  };
+  const syncClient = new ClassBasedClient([pmItem], connectedStatus);
+  const q2 = rtl.render(
+    <BotEmailPanel
+      botId={BOT}
+      botName="Alfred"
+      client={syncClient as unknown as BotEmailPanelClient}
+      initial={connectedStatus}
+    />,
+  );
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q2.getByRole("button", { name: "Check now" }));
+  });
+  await rtl.waitFor(() => expect(syncCalls).toBe(1));
+  expect(q2.container.textContent).toContain("Checked — no new mail.");
 });
