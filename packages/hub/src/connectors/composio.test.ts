@@ -136,6 +136,110 @@ describe("CN-09: a Composio key connects before anything is saved", () => {
     expect(h.composio.has(h.alice.user.id)).toBe(false);
   });
 
+  test("connect trims pasted spaces and newlines before calling Composio or storing", async () => {
+    const h = setup();
+    const raw = ` \n\t${KEY}\r\n `;
+    const status = await h.composio.connect(h.alice.user.id, raw);
+    expect(status.connected).toBe(true);
+    for (const req of h.fake.requests) {
+      expect(req.headers["x-api-key"]).toBe(KEY);
+    }
+    const vaultItems = h.items.list(h.alice.user.id);
+    expect(vaultItems).toHaveLength(1);
+    const firstItem = vaultItems[0];
+    expect(firstItem).toBeDefined();
+    if (firstItem) {
+      const resolved = h.items.resolveForOwner(h.alice.user.id, firstItem.id, {
+        type: "api_key",
+        tool: "composio",
+      });
+      expect("values" in resolved && resolved.values.key).toBe(KEY);
+    }
+    expect(h.logs.join("\n")).not.toContain(KEY);
+  });
+
+  test("connect rejects whitespace-only or too-short keys without calling Composio", async () => {
+    const h = setup();
+    for (const bad of ["   \n\t ", "  ak_12  "]) {
+      await expect(
+        h.composio.connect(h.alice.user.id, bad),
+      ).rejects.toMatchObject({
+        code: ErrorCode.InvalidParams,
+        message: expect.stringContaining("Project API key"),
+      });
+    }
+    expect(h.fake.requests).toEqual([]);
+    expect(h.items.list(h.alice.user.id)).toEqual([]);
+  });
+
+  test("connect explains User and Organization keys after Composio returns 401 and logs safely", async () => {
+    for (const [badKey, expectedFragment] of [
+      ["uak_user_key_0123456789", "User API key (uak_…)"],
+      ["oak_org_key_0123456789", "Organization API key"],
+      ["org_org_key_0123456789", "Organization API key"],
+      ["ak_bad_project_0123456789", "HTTP 401"],
+      ["ck_wrong_key_1234567890", "HTTP 401"],
+    ] as const) {
+      const h = setup();
+      let caught: unknown;
+      try {
+        await h.composio.connect(h.alice.user.id, ` ${badKey}\n`);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(RpcError);
+      const err = caught as RpcError;
+      expect(err.code).toBe(ErrorCode.InvalidParams);
+      expect(err.message).toContain(expectedFragment);
+      expect(err.message).not.toContain(badKey);
+      expect(err.message).not.toContain("unauthorized");
+      const warn = h.logs
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.msg === "composio request failed");
+      expect(warn).toMatchObject({
+        level: "warn",
+        op: "connect.verify",
+        kind: "auth",
+        status: 401,
+      });
+      expect(h.logs.join("\n")).not.toContain(badKey);
+      expect(h.logs.join("\n")).not.toContain("unauthorized");
+    }
+  });
+
+  test("connect distinguishes HTTP 403 on verify and createSession without storing anything", async () => {
+    for (const [opts, expectedOp] of [
+      [{ verifyStatus: 403 }, "connect.verify"],
+      [{ sessionStatus: 403 }, "connect.createSession"],
+    ] as const) {
+      const h = setup(opts);
+      let caught: unknown;
+      try {
+        await h.composio.connect(h.alice.user.id, KEY);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(RpcError);
+      const err = caught as RpcError;
+      expect(err.code).toBe(ErrorCode.InvalidParams);
+      expect(err.message).toContain("HTTP 403");
+      expect(err.message).toContain("Tool Router");
+      expect(err.message).not.toContain(KEY);
+      expect(err.message).not.toContain("upstream");
+      const warn = h.logs
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.msg === "composio request failed");
+      expect(warn).toMatchObject({
+        level: "warn",
+        op: expectedOp,
+        kind: "forbidden",
+        status: 403,
+      });
+      expect(h.items.list(h.alice.user.id)).toEqual([]);
+      expect(h.composio.has(h.alice.user.id)).toBe(false);
+    }
+  });
+
   test("the user id sent to Composio is an opaque HMAC, never an email or name", async () => {
     const h = setup();
     await h.composio.connect(h.alice.user.id, KEY);
@@ -205,6 +309,20 @@ describe("CN-09: linking an app through Composio", () => {
     expect(link?.status).toBe("connected");
     expect(link?.tools?.map((t) => t.slug)).toContain("GMAIL_FETCH_EMAILS");
     expect(link?.tools?.map((t) => t.slug)).toContain("GMAIL_SEND_EMAIL");
+  });
+
+  test("link accepts connect, platform, and dashboard Composio hosts", async () => {
+    for (const linkUrl of [
+      "https://connect.composio.dev/link/lt_test_gmail",
+      "https://platform.composio.dev/link/lt_test_gmail",
+      "https://dashboard.composio.dev/link/lt_test_gmail",
+    ]) {
+      const h = setup({ linkUrl });
+      await h.composio.connect(h.alice.user.id, KEY);
+      const started = await h.composio.link(h.alice.user.id, "gmail");
+      expect(started.url).toBe(linkUrl);
+      expect(started.link.status).toBe("pending");
+    }
   });
 
   test("a sign-in Composio reports as failed says so in plain words", async () => {
@@ -496,6 +614,34 @@ describe("CN-09: execution and untrusted output", () => {
       )
       .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
     await tool?.run({ query: "invoice" }, h.context());
+    expect(h.logs.join("\n")).not.toContain(KEY);
+  });
+
+  test("an HTTP 403 during execution sets auth_failed, updates account error, and logs safely", async () => {
+    const h = await linked({ executeStatus: 403 });
+    const tool = h.composio
+      .toolsFor(
+        h.alice.user.id,
+        botWithTools(h.alice.bot, ["composio_gmail_fetch_emails"]),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    const result = await tool?.run({ query: "invoice" }, h.context());
+    expect(result?.status).toBe("error");
+    expect(result?.error?.code).toBe("auth_failed");
+    expect(result?.output).toContain("HTTP 403");
+    expect(result?.output).not.toContain(KEY);
+    const status = await h.composio.status(h.alice.user.id);
+    expect(status.status).toBe("error");
+    expect(status.lastError).toContain("HTTP 403");
+    const warn = h.logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((entry) => entry.msg === "composio request failed");
+    expect(warn).toMatchObject({
+      level: "warn",
+      op: "execute",
+      kind: "forbidden",
+      status: 403,
+    });
     expect(h.logs.join("\n")).not.toContain(KEY);
   });
 });

@@ -1,7 +1,7 @@
 ---
 title: "Connectors"
 summary: "Connect your own email account, calendar, BokyDo, any MCP server and — optionally — a thousand apps through Composio, so your bots can search, read, send and reply without ever seeing your password"
-updated: "2026-11-18"
+updated: "2026-12-08"
 sources: []
 ---
 # Connectors
@@ -90,8 +90,8 @@ doesn't share one and pays nothing.
 
 ### Connect and link Gmail
 
-1. Make a free account at **app.composio.dev**, then open **Settings → Project Settings → API
-   Keys** and copy the project API key.
+1. Make a free account at **dashboard.composio.dev**, then open **Project Settings → API Keys**
+   and copy a **Project API key** (`ak_…` — not a User `uak_…` or Organization `oak_…` key).
 2. In BokyBot: **Settings → Connectors → Lots of apps (via Composio)**, press **Connect**, paste
    the key, and press **Connect** again. BokyBot checks the key before saving it.
 3. In the same tile, under **Link an app**, type `Gmail` and press **Search apps**.

@@ -1921,7 +1921,7 @@ export const ClientToHub = {
    * (with its old links) when one is already saved.
    */
   "composio.connect": request(
-    z.object({ apiKey: z.string().min(8).max(4096) }),
+    z.object({ apiKey: z.string().trim().min(8).max(4096) }),
     z.object({ status: ComposioStatusView }),
   ),
   /** CN-09: forgets the Composio account, its session, its links and its vault item. */

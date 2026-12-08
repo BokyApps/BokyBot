@@ -288,6 +288,51 @@ describe("CN-09: the key never leaves the vault", () => {
     expect(h.logs.join("\n")).not.toContain(KEY);
   });
 
+  test("a 403 forbidden failure never leaks the key or upstream body", async () => {
+    const h = await linked({ executeStatus: 403 });
+    const tool = h.composio
+      .toolsFor(
+        h.alice.user.id,
+        withTool(h.alice.bot, "composio_gmail_fetch_emails"),
+      )
+      .find((t) => t.def.spec.name === "composio_gmail_fetch_emails");
+    const result = await tool?.run({ query: "invoice" }, h.context());
+    expect(result?.status).toBe("error");
+    expect(result?.error?.code).toBe("auth_failed");
+    expect(result?.output).toContain("HTTP 403");
+    expect(result?.output).not.toContain(KEY);
+    expect(result?.output).not.toContain("unauthorized");
+    expect(h.logs.join("\n")).not.toContain(KEY);
+    expect(h.logs.join("\n")).not.toContain("unauthorized");
+  });
+
+  test("failed connect attempts with 401 or 403 never leak the raw/trimmed key or upstream body", async () => {
+    for (const [rawInput, trimmed, opts] of [
+      [" \nuak_secret_0123456789\n ", "uak_secret_0123456789", {}],
+      ["\toak_secret_0123456789 ", "oak_secret_0123456789", {}],
+      [` ${KEY}\n`, KEY, { verifyStatus: 403 }],
+    ] as const) {
+      const h = setup(opts);
+      let caught: unknown;
+      try {
+        await h.composio.connect(h.alice.user.id, rawInput);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeDefined();
+      const serializedError = JSON.stringify(caught);
+      expect(serializedError).not.toContain(rawInput);
+      expect(serializedError).not.toContain(trimmed);
+      expect(serializedError).not.toContain("upstream verify denied");
+      expect(serializedError).not.toContain("unauthorized");
+      const allLogs = h.logs.join("\n");
+      expect(allLogs).not.toContain(rawInput);
+      expect(allLogs).not.toContain(trimmed);
+      expect(allLogs).not.toContain("upstream verify denied");
+      expect(allLogs).not.toContain("unauthorized");
+    }
+  });
+
   test("the id Composio sees is opaque, not the user id, email or name", async () => {
     const { fake, alice } = await linked();
     const created = fake.requests.find(
@@ -373,14 +418,22 @@ describe("CN-09: untrusted output and hostile remote answers", () => {
   });
 
   test("a hostile connect-link URL is refused rather than shown as a link", async () => {
-    const h = setup({ linkUrl: "https://evil.example/phish" });
-    await h.composio.connect(h.alice.user.id, KEY);
-    await expect(
-      h.composio.link(h.alice.user.id, "gmail"),
-    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
-    // The account the hostile flow created at Composio is not left behind either.
-    expect(h.fake.deletedAccounts).toHaveLength(1);
-    expect((await h.composio.status(h.alice.user.id)).links).toEqual([]);
+    for (const linkUrl of [
+      "https://evil.example/phish",
+      `https://connect.composio.dev/link/lt_1?api_key=${KEY}`,
+      "http://connect.composio.dev/link/lt_1",
+      "https://user:pass@connect.composio.dev/link/lt_1",
+      "https://evil.composio.dev/link/lt_1",
+    ]) {
+      const h = setup({ linkUrl });
+      await h.composio.connect(h.alice.user.id, KEY);
+      await expect(
+        h.composio.link(h.alice.user.id, "gmail"),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+      // The account the hostile flow created at Composio is not left behind either.
+      expect(h.fake.deletedAccounts).toHaveLength(1);
+      expect((await h.composio.status(h.alice.user.id)).links).toEqual([]);
+    }
   });
 
   test("a private Composio address is refused before the key is used", async () => {

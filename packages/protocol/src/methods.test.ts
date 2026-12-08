@@ -2714,6 +2714,19 @@ describe("contract details", () => {
     ).toBe(false);
   });
 
+  test("composio.connect trims surrounding whitespace on apiKey and enforces min length after trim", () => {
+    const params = ClientToHub["composio.connect"].params;
+    const parsed = params.safeParse({
+      apiKey: " \n\tak_test_0123456789\r\n ",
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.apiKey).toBe("ak_test_0123456789");
+    }
+    expect(params.safeParse({ apiKey: "   ak_12   " }).success).toBe(false);
+    expect(params.safeParse({ apiKey: "            " }).success).toBe(false);
+  });
+
   test("auth rejects unknown methods", () => {
     expect(
       ClientToHub["client.auth"].params.safeParse({ method: "none" }).success,

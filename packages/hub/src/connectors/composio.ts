@@ -235,7 +235,13 @@ const PENDING = new Set(["INITIALIZING", "INITIATED", "PENDING"]);
 const FAILED = new Set(["FAILED", "EXPIRED", "REVOKED", "DELETED", "INACTIVE"]);
 
 /** Composio's hosted sign-in URLs only; anything else is refused, never opened. */
-const LINK_HOSTS = new Set(["app.composio.dev", "backend.composio.dev"]);
+const LINK_HOSTS = new Set([
+  "connect.composio.dev",
+  "platform.composio.dev",
+  "dashboard.composio.dev",
+  "app.composio.dev",
+  "backend.composio.dev",
+]);
 
 function rpc(
   message: string,
@@ -250,6 +256,9 @@ function failure(error: unknown): string {
   }
   if (error.kind === "auth") {
     return "Composio refused the API key. Check it in Settings → Connectors.";
+  }
+  if (error.kind === "forbidden") {
+    return "Composio refused access (HTTP 403). Check that the Project API key has Tool Router / full project permissions and no IP allowlist is blocking this server.";
   }
   if (error.kind === "quota") {
     return "Composio is out of quota or rate-limited. Its free plan allows 10,000 tool calls a month.";
@@ -267,6 +276,25 @@ function failure(error: unknown): string {
     return "Composio rejected the request.";
   }
   return "Composio couldn't be reached; check the connection and try again.";
+}
+
+function connectFailure(error: unknown, key: string): string {
+  if (
+    error instanceof ComposioApiError &&
+    (error.kind === "auth" || error.kind === "forbidden")
+  ) {
+    if (key.startsWith("uak_")) {
+      return "That looks like a Composio User API key (uak_…). BokyBot needs a Project API key (ak_…) from Project Settings → API Keys.";
+    }
+    if (key.startsWith("oak_") || key.startsWith("org_")) {
+      return "That looks like a Composio Organization API key. BokyBot needs a Project API key (ak_…) from Project Settings → API Keys.";
+    }
+    if (error.kind === "forbidden") {
+      return "Composio refused access (HTTP 403). Check that the Project API key has Tool Router / full project permissions and no IP allowlist is blocking this server.";
+    }
+    return "Composio refused the API key (HTTP 401). Make sure it is an active Project API key (ak_…) from Project Settings → API Keys (not a User or Organization key).";
+  }
+  return failure(error);
 }
 
 /** A tool name in BokyBot's own space; too long for `ToolName` is dropped, not shortened. */
@@ -654,6 +682,18 @@ export function createComposio(options: ComposioOptions): Composio {
   /** Names the catalogue search last showed, so a link can be labelled without a second call. */
   const toolkitNames = new Map<string, string>();
 
+  const logApiFailure = (op: string, error: unknown): void => {
+    if (error instanceof ComposioApiError) {
+      logger.warn("composio request failed", {
+        op,
+        kind: error.kind,
+        ...(error.status !== undefined ? { status: error.status } : {}),
+      });
+      return;
+    }
+    logger.warn("composio request failed", { op, kind: "unexpected" });
+  };
+
   const ownerKey = (
     userId: UserId,
     row: AccountRow,
@@ -914,6 +954,7 @@ export function createComposio(options: ComposioOptions): Composio {
       setAccountOk(nextRow, now());
       return statusOf(userId);
     } catch (error) {
+      logApiFailure("refresh", error);
       setAccountError(userId, failure(error));
       return statusOf(userId);
     } finally {
@@ -953,12 +994,21 @@ export function createComposio(options: ComposioOptions): Composio {
     userId: UserId,
     apiKey: string,
   ): Promise<ComposioStatusView> => {
-    const release = logger.addSecret(apiKey);
+    const trimmed = apiKey.trim();
+    const releaseRaw = logger.addSecret(apiKey);
+    const releaseTrimmed =
+      trimmed !== apiKey ? logger.addSecret(trimmed) : () => {};
     try {
+      if (trimmed.length < 8) {
+        throw rpc(
+          "Paste a Composio Project API key (ak_…) from Project Settings → API Keys.",
+        );
+      }
       try {
-        await api.verify(apiKey);
+        await api.verify(trimmed);
       } catch (error) {
-        throw rpc(failure(error));
+        logApiFailure("connect.verify", error);
+        throw rpc(connectFailure(error, trimmed));
       }
       // The opaque id Composio knows this user by: an HMAC of the BokyBot id under a fresh
       // Hub secret. It reveals neither the id nor a name, and it is stored once so every
@@ -969,9 +1019,10 @@ export function createComposio(options: ComposioOptions): Composio {
         .slice(0, 32)}`;
       let session: string;
       try {
-        session = await api.createSession(apiKey, userKey);
+        session = await api.createSession(trimmed, userKey);
       } catch (error) {
-        throw rpc(failure(error));
+        logApiFailure("connect.createSession", error);
+        throw rpc(connectFailure(error, trimmed));
       }
       const item = options.items.add(userId, {
         type: "api_key",
@@ -981,7 +1032,7 @@ export function createComposio(options: ComposioOptions): Composio {
           hosts: [COMPOSIO_HOST],
           bots: "all",
         },
-        values: { type: "api_key", key: apiKey },
+        values: { type: "api_key", key: trimmed },
         source: "settings",
       });
       const existing = repo.account(userId);
@@ -1025,7 +1076,8 @@ export function createComposio(options: ComposioOptions): Composio {
       }
       return statusOf(userId);
     } finally {
-      release();
+      releaseTrimmed();
+      releaseRaw();
     }
   };
 
@@ -1061,6 +1113,8 @@ export function createComposio(options: ComposioOptions): Composio {
           : {}),
       }));
     } catch (error) {
+      if (error instanceof RpcError) throw error;
+      logApiFailure("toolkits", error);
       throw rpc(failure(error));
     }
   };
@@ -1138,6 +1192,7 @@ export function createComposio(options: ComposioOptions): Composio {
       };
     } catch (error) {
       if (error instanceof RpcError) throw error;
+      logApiFailure("link", error);
       throw rpc(failure(error));
     }
   };
@@ -1384,11 +1439,16 @@ export function createComposio(options: ComposioOptions): Composio {
               found,
             );
           } catch (error) {
-            if (error instanceof ComposioApiError && error.kind === "auth") {
+            logApiFailure("execute", error);
+            if (
+              error instanceof ComposioApiError &&
+              (error.kind === "auth" || error.kind === "forbidden")
+            ) {
               setAccountError(ctx.userId, failure(error));
             }
             const code =
-              error instanceof ComposioApiError && error.kind === "auth"
+              error instanceof ComposioApiError &&
+              (error.kind === "auth" || error.kind === "forbidden")
                 ? "auth_failed"
                 : "unreachable";
             return scrubbed(

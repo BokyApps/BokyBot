@@ -35,6 +35,10 @@ export interface FakeComposioOptions {
   linkUrl?: string;
   /** Answer every execute with this status, for the auth/quota failure cases. */
   executeStatus?: number;
+  /** Answer verify (`GET /toolkits`) with this status, for auth/forbidden cases. */
+  verifyStatus?: number;
+  /** Answer `POST /tool_router/session` with this status, for auth/forbidden cases. */
+  sessionStatus?: number;
 }
 
 export interface FakeComposio {
@@ -195,10 +199,29 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
     if (target.hostname !== "backend.composio.dev") {
       return json({ error: { message: "wrong host" } }, 400);
     }
-    if (init.headers["x-api-key"] !== key) {
-      return json({ error: { message: "unauthorized" } }, 401);
-    }
     const path = target.pathname;
+    if (
+      init.method === "GET" &&
+      path === "/api/v3.1/toolkits" &&
+      options.verifyStatus !== undefined
+    ) {
+      return json(
+        {
+          error: {
+            message: `upstream verify denied ${init.headers["x-api-key"] ?? ""}`,
+          },
+        },
+        options.verifyStatus,
+      );
+    }
+    if (init.headers["x-api-key"] !== key) {
+      return json(
+        {
+          error: { message: `unauthorized ${init.headers["x-api-key"] ?? ""}` },
+        },
+        401,
+      );
+    }
 
     if (init.method === "GET" && path === "/api/v3.1/toolkits") {
       const search = (target.searchParams.get("search") ?? "").toLowerCase();
@@ -221,6 +244,16 @@ export function fakeComposio(options: FakeComposioOptions = {}): FakeComposio {
     }
 
     if (init.method === "POST" && path === "/api/v3.1/tool_router/session") {
+      if (options.sessionStatus !== undefined) {
+        return json(
+          {
+            error: {
+              message: `upstream session denied ${init.headers["x-api-key"] ?? ""}`,
+            },
+          },
+          options.sessionStatus,
+        );
+      }
       sessionNo += 1;
       const id = `trs_test_${sessionNo}`;
       sessions.push(id);
