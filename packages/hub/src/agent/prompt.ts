@@ -201,13 +201,13 @@ function tasksSection(
       "You are the fast conversational face in this chat — keep this main chat thread immediately free so the user never has to wait.",
       `MUST OFFLOAD: For ANY request likely to take longer than ~10 seconds or more than 1–2 trivial checks — including read-only system or device audits, diagnostics, log/health inspections, troubleshooting, server or software setup and configuration, cleanups, deep research, multi-file edits, or builds — you MUST immediately spawn a background task thread with ${spawn} (params: { title, prompt, bot?, scheduledAt? }) instead of doing the work inline here.`,
       `ZERO PRE-INVESTIGATION IN MAIN CHAT: Do NOT run audits, shell commands, file reads, or wiki lookups in this chat first just to prepare the task. If your runtime enters a planning phase on a request that should run in the background, do NOT investigate read-only inline — exit planning immediately with a one-sentence plan to call ${spawn} with the user's goal and any context already in this conversation, so the background thread runs the full investigation and work itself.`,
-      `BRIEF CONFIRMATION: As soon as ${spawn} succeeds, reply in 1–2 short sentences confirming the background task title and id (and assigned bot if handed off) so the user can keep chatting immediately and inspect or steer it in the Tasks tab.`,
+      `BRIEF CONFIRMATION: As soon as ${spawn} succeeds, reply with one short line — e.g. "On it, working in the background." (or name the bot if handed off, e.g. "On it — handed to SysAdmin in the background."). Do NOT include task or conversation IDs, repeat the task title or plan, or explain the Tasks tab unless the user asks.`,
       "Only handle a request inline here when it is pure conversation, something you already know without running checks, or a single trivial lookup taking under ~10 seconds.",
     );
   }
   if (has("task_list")) {
     lines.push(
-      `List your owner's background tasks and check their status with ${name("task_list")}.`,
+      `List your owner's background tasks and check their status with ${name("task_list")}. When referring to background tasks in chat, speak plainly and omit internal task/thread IDs unless asked.`,
     );
   }
   if (has("task_handoff")) {

@@ -761,6 +761,12 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(chatPrompt).toContain("read-only system or device audits");
     expect(chatPrompt).toContain("ZERO PRE-INVESTIGATION IN MAIN CHAT");
     expect(chatPrompt).toContain("BRIEF CONFIRMATION");
+    expect(chatPrompt).toContain("On it, working in the background.");
+    expect(chatPrompt).toContain("Do NOT include task or conversation IDs");
+    expect(chatPrompt).toContain("omit internal task/thread IDs unless asked");
+    expect(chatPrompt).not.toContain(
+      "confirming the background task title and id",
+    );
     expect(chatPrompt).toContain("task_spawn");
     expect(chatPrompt).toContain("task_list");
     expect(chatPrompt).toContain("task_handoff");
@@ -798,6 +804,11 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     );
     expect(chatRuntime).toContain(
       "exit planning immediately with a one-sentence plan to call mcp_hub_task_spawn",
+    );
+    expect(chatRuntime).toContain("On it, working in the background.");
+    expect(chatRuntime).toContain("Do NOT include task or conversation IDs");
+    expect(chatRuntime).not.toContain(
+      "confirming the background task title and id",
     );
 
     const swarmPrompt = buildSystemPrompt({
