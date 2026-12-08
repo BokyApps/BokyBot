@@ -786,7 +786,8 @@ test("DF-25 preserves existing bots and attachments while adding unconfigured ca
   expect(migrate(db).applied).toEqual([
     65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
     84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
-    102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+    102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+    117, 118,
   ]);
   expect(history().slice(0, 64)).toEqual(beforeHistory);
   expect(db.query("SELECT * FROM users").all()).toEqual(beforeUsers);
@@ -862,7 +863,8 @@ test("DF-24 adds optional avatars without changing existing users and keeps them
   expect(migrate(db).applied).toEqual([
     65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
     84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
-    102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+    102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+    117, 118,
   ]);
   expect(migrate(db).applied).toEqual([]);
   expect(
@@ -2610,7 +2612,8 @@ describe("v102_drop_default_brain (OB-89)", () => {
     seed(JSON.stringify(harness));
     const before = rows();
     expect(migrate(db).applied).toEqual([
-      102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+      102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+      117, 118,
     ]);
     const after = rows();
     for (const id of ["b_bare", "b_null", "b_effort"])
@@ -2988,7 +2991,9 @@ describe("v110_git_repos", () => {
       db,
       MIGRATIONS.filter((m) => m.version <= 109),
     );
-    expect(migrate(db).applied).toEqual([110, 111, 112, 113, 114, 115, 116, 117, 118]);
+    expect(migrate(db).applied).toEqual([
+      110, 111, 112, 113, 114, 115, 116, 117, 118,
+    ]);
     expect(schemaVersion(db)).toBe(118);
     expect(migrate(db).applied).toEqual([]);
     const tables = db
@@ -3037,7 +3042,9 @@ describe("v111_vault_ssh_key", () => {
       db.exec(row("vlt_0000000000000000000000000b", "ssh_key")),
     ).toThrow();
     const before = db.query("SELECT * FROM vault_items").all();
-    expect(migrate(db).applied).toEqual([111, 112, 113, 114, 115, 116, 117, 118]);
+    expect(migrate(db).applied).toEqual([
+      111, 112, 113, 114, 115, 116, 117, 118,
+    ]);
     expect(schemaVersion(db)).toBe(118);
     expect(migrate(db).applied).toEqual([]);
     expect(db.query("SELECT * FROM vault_items").all()).toEqual(before);
