@@ -280,6 +280,21 @@ export const VAULT_SERVICES: readonly VaultService[] = [
     powers: [],
     keywords: ["agentmail", "agent mail"],
   },
+  {
+    // Purelymail bot email app passwords. Default hosts cover Purelymail's SMTP, POP3 and
+    // IMAP servers; each connected bot inbox binds its vault item strictly to its own
+    // inbound and SMTP hosts.
+    id: "purelymail",
+    name: "Purelymail",
+    hosts: [
+      "smtp.purelymail.com",
+      "pop3.purelymail.com",
+      "imap.purelymail.com",
+    ],
+    env: "PURELYMAIL_PASSWORD",
+    powers: [],
+    keywords: ["purelymail"],
+  },
   { id: "custom", name: "Other", hosts: [], env: "CUSTOM_API_KEY", powers: [] },
 ];
 

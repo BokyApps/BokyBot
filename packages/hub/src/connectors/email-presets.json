@@ -47,6 +47,16 @@
       "smtp": { "host": "smtp.fastmail.com", "port": 465, "security": "ssl" }
     },
     {
+      "id": "purelymail",
+      "name": "Purelymail",
+      "domains": ["purelymail.com"],
+      "mxSuffixes": ["purelymail.com"],
+      "help": "Make an app password at purelymail.com/manage/login → Account Admin → Users → App Passwords.",
+      "helpUrl": "https://purelymail.com/manage/login",
+      "imap": { "host": "imap.purelymail.com", "port": 993, "security": "ssl" },
+      "smtp": { "host": "smtp.purelymail.com", "port": 465, "security": "ssl" }
+    },
+    {
       "id": "zoho",
       "name": "Zoho Mail",
       "domains": ["zoho.com", "zohomail.com"],

@@ -568,10 +568,10 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       "recipe_save",
       "recipe_list",
       "recipe_delete",
-      // BE-02: the bot sends and replies from its own AgentMail address. It can reach no
-      // device and changes no policy or ACL; a mail to a stranger is a write that asks,
-      // and every mail run's write asks in its topic. `tests/security/
-      // bot-email-agentmail.test.ts`.
+      // BE-02: the bot sends and replies from its own AgentMail or Purelymail address. It
+      // can reach no device and changes no policy or ACL; a mail to a stranger is a write
+      // that asks, and every mail run's write asks in its topic.
+      // `tests/security/bot-email-agentmail.test.ts` & `tests/security/bot-email-purelymail.test.ts`.
       "send_email",
     ]);
     for (const name of assembled.toolNames) expect(reviewed).toContain(name);

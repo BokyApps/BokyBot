@@ -1,7 +1,8 @@
 /**
  * BE-01: Settings → You & people → Your email addresses. Only an address the Hub has
  * verified may instruct a bot by mail, and only when its mail also passes DMARC. Adding one
- * mails it a 6-digit code through a bot's AgentMail inbox; typing the code proves it.
+ * mails it a 6-digit code through a bot's email inbox (Purelymail or AgentMail); typing
+ * the code proves it.
  *
  * Nothing here decides trust: the Hub checks the code and the mail's own authentication
  * results. This panel lists the addresses and shows which ones count.

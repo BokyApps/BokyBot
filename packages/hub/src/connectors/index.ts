@@ -72,6 +72,17 @@ export {
   createComposioApi,
 } from "./composio-api.ts";
 export {
+  authenticatedPurelymailSender,
+  extractRawHeaders,
+  extractRecipientAddresses,
+  normalizeRfcMessageId,
+  type ParsedAuthResults,
+  parseAuthoritativeAuthResults,
+  parseRfcMessageIds,
+  type RawHeader,
+  trustedAuthDomain,
+} from "./email-auth.ts";
+export {
   type AdvancedHint,
   advanceEmail,
   type InferOutcome,
@@ -122,6 +133,40 @@ export {
   newPkce,
   stateHash,
 } from "./mcp-oauth.ts";
+export {
+  createPop3Client,
+  DEFAULT_MAX_POP3_MESSAGE_BYTES,
+  type Pop3Client,
+  type Pop3ClientFactory,
+  type Pop3ClientOptions,
+  Pop3Error,
+  type Pop3ErrorKind,
+  type Pop3Stat,
+  type Pop3UidlEntry,
+  verifyPop3,
+} from "./pop3.ts";
+export {
+  createPurelymail,
+  DEFAULT_POLL_INTERVAL_SEC,
+  PURELYMAIL_IMAP_HOST,
+  PURELYMAIL_IMAP_PORT,
+  PURELYMAIL_POP3_HOST,
+  PURELYMAIL_POP3_PORT,
+  PURELYMAIL_SMTP_HOST,
+  PURELYMAIL_SMTP_PORT,
+  type Purelymail,
+  type PurelymailImapConfig,
+  type PurelymailImapFactory,
+  type PurelymailImapSession,
+  type PurelymailOptions,
+  type PurelymailSmtpAttachment,
+  type PurelymailSmtpConfig,
+  PurelymailSmtpError,
+  type PurelymailSmtpErrorKind,
+  type PurelymailSmtpFactory,
+  type PurelymailSmtpMail,
+  type PurelymailSmtpTransport,
+} from "./purelymail.ts";
 export {
   type Connectors,
   connectorsRepo,

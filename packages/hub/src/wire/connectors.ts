@@ -13,6 +13,7 @@ import {
   createCalendarReader,
   createComposio,
   createConnectors,
+  createPurelymail,
   createRemoteMcp,
   type WakeRun,
 } from "../connectors/index.ts";
@@ -32,6 +33,7 @@ export interface WireConnectors {
   connectorHubTools: ReturnType<typeof connectorTools>;
   composio: ReturnType<typeof createComposio>;
   remoteMcp: ReturnType<typeof createRemoteMcp>;
+  purelymail: ReturnType<typeof createPurelymail>;
   agentMail: ReturnType<typeof createAgentMail>;
   gitRepos: GitService;
   /**
@@ -101,10 +103,24 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     now,
     onChange: dropSessions,
   });
-  // BE-01/BE-02: bot email through AgentMail. The listener starts from `main.ts` once the
-  // Hub is serving; `send_email` is a Hub tool an owner ticks for their own bot. `wake` is
-  // bound by `assembleHub` after the agent loop exists, because a received mail starts a run.
+  // BE-01/BE-02: bot email through Purelymail and AgentMail. The listeners start from
+  // `main.ts` once the Hub is serving; `send_email` is a Hub tool an owner ticks for
+  // their own bot. `wake` is bound by `assembleHub` after the agent loop exists, because a
+  // received mail starts a run.
   let wake: WakeRun | undefined;
+  const sendWake: WakeRun = async (userId, params, origin) => {
+    if (!wake) throw new Error("the agent loop is not ready");
+    return wake(userId, params, origin);
+  };
+  const purelymail = createPurelymail({
+    storage,
+    stream,
+    items: vaultItems,
+    attachments,
+    logger,
+    now,
+    send: sendWake,
+  });
   const agentMail = createAgentMail({
     storage,
     stream,
@@ -112,16 +128,15 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     attachments,
     logger,
     now,
-    send: async (userId, params, origin) => {
-      if (!wake) throw new Error("the agent loop is not ready");
-      return wake(userId, params, origin);
-    },
+    purelymail,
+    send: sendWake,
   });
   return {
     connectors,
     connectorHubTools,
     composio,
     remoteMcp,
+    purelymail,
     agentMail,
     gitRepos,
     bindWake: (bound) => {

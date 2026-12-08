@@ -68,6 +68,11 @@ describe("no raw secrets in the contract (PR-34)", () => {
     // the vault bound to `api.agentmail.to`/`ws.agentmail.to`. No view, event, result or
     // log carries it; `connectors/agentmail.test.ts` and the abuse cases pin that.
     "ClientToHub agentmail.connect params .apiKey",
+    // Purelymail bot email app password typed in Bot settings → Email; stored in the Secret
+    // Vault bound to that inbox's inbound and SMTP hosts and never returned on views.
+    "ClientToHub botEmail.purelymail.test params .password",
+    "ClientToHub botEmail.purelymail.connect params .password",
+    "ClientToHub botEmail.purelymail.update params .password",
     // CN-01a: a remote MCP server's token, typed once into Settings and put straight into
     // the vault bound to exactly that server's host. No view, event, result or log carries
     // it; `connectors/mcp.test.ts` and its abuse cases pin that.

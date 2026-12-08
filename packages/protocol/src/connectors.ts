@@ -289,19 +289,25 @@ export const McpSignInResult = z.object({
 export type McpSignInResult = z.infer<typeof McpSignInResult>;
 
 /*
- * BE-01/BE-02: bot email through AgentMail. One key per user (in the Secret Vault, bound to
- * AgentMail's two hosts), one inbox per bot the owner gives an address, and the owner's own
- * addresses, which are the only senders whose mail counts as an instruction. No view, result
- * or event carries the key or the AgentMail inbox id.
+ * BE-01/BE-02: bot email through AgentMail or Purelymail (SMTP + configurable POP3/IMAP).
+ * Credentials live in the Secret Vault, never in a view, result or event.
  */
+
+export const BotEmailProvider = z.enum(["agentmail", "purelymail"]);
+export type BotEmailProvider = z.infer<typeof BotEmailProvider>;
+
+export const BotEmailInboundProtocol = z.enum(["pop3", "imap"]);
+export type BotEmailInboundProtocol = z.infer<typeof BotEmailInboundProtocol>;
 
 /** One bot's address, as Bot settings → Email shows it. */
 export const BotEmailView = z.object({
   botId: BotId,
-  /** The full address, e.g. `boss@agentmail.to`. */
+  /** Which bot-email provider powers this address (`agentmail` when absent on older rows). */
+  provider: BotEmailProvider.optional(),
+  /** The full address, e.g. `boss@agentmail.to` or `boss@yourdomain.com`. */
   address: z.string().min(3).max(320),
   status: z.enum(["connected", "error"]),
-  /** Why the last check failed, in plain words; never the key. */
+  /** Why the last check failed, in plain words; never the key or password. */
   lastError: z.string().min(1).max(300).optional(),
   /** The last mail the Hub saw for this inbox, for the topic's "waiting" line. */
   lastSeenAt: Timestamp.optional(),
@@ -310,10 +316,95 @@ export const BotEmailView = z.object({
    * removing it here never deletes it at AgentMail.
    */
   attached: z.boolean().optional(),
+  /** Purelymail inbound protocol (`pop3` or `imap`). */
+  protocol: BotEmailInboundProtocol.optional(),
+  /** Whether fetched emails are deleted from the Purelymail server after durable local ingestion. */
+  deleteAfterFetch: z.boolean().optional(),
+  /** IMAP folder polled when `protocol` is `imap`. */
+  imapFolder: z.string().min(1).max(128).optional(),
+  /** Poll interval in seconds for Purelymail inboxes. */
+  pollIntervalSec: z.number().int().min(30).max(3600).optional(),
+  smtpHost: SecretHost.optional(),
+  smtpPort: z.number().int().min(1).max(65_535).optional(),
+  inboundHost: SecretHost.optional(),
+  inboundPort: z.number().int().min(1).max(65_535).optional(),
+  /** Login username when distinct from or explicit alongside `address` (never a secret). */
+  username: z.string().min(1).max(320).optional(),
+  /** Last time Purelymail polling checked this inbox. */
+  lastCheckedAt: Timestamp.optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
 });
 export type BotEmailView = z.infer<typeof BotEmailView>;
+
+export const BotEmailPurelymailTestParams = z.object({
+  /** When set without `password`, tests the saved vault password for this bot's inbox. */
+  botId: BotId.optional(),
+  address: z.string().trim().min(3).max(320),
+  /** Untrimmed: an app password may end in a space. */
+  password: z.string().min(1).max(4096).optional(),
+  username: z.string().trim().min(1).max(320).optional(),
+  protocol: BotEmailInboundProtocol.optional(),
+  imapFolder: z.string().trim().min(1).max(128).optional(),
+  smtpHost: SecretHost.optional(),
+  smtpPort: z.number().int().min(1).max(65_535).optional(),
+  inboundHost: SecretHost.optional(),
+  inboundPort: z.number().int().min(1).max(65_535).optional(),
+});
+export type BotEmailPurelymailTestParams = z.infer<
+  typeof BotEmailPurelymailTestParams
+>;
+
+export const BotEmailPurelymailConnectParams = z.object({
+  botId: BotId,
+  address: z.string().trim().min(3).max(320),
+  /** Untrimmed: an app password may end in a space. */
+  password: z.string().min(1).max(4096),
+  username: z.string().trim().min(1).max(320).optional(),
+  displayName: z.string().trim().min(1).max(200).optional(),
+  protocol: BotEmailInboundProtocol.optional(),
+  deleteAfterFetch: z.boolean().optional(),
+  imapFolder: z.string().trim().min(1).max(128).optional(),
+  pollIntervalSec: z.number().int().min(30).max(3600).optional(),
+  smtpHost: SecretHost.optional(),
+  smtpPort: z.number().int().min(1).max(65_535).optional(),
+  inboundHost: SecretHost.optional(),
+  inboundPort: z.number().int().min(1).max(65_535).optional(),
+});
+export type BotEmailPurelymailConnectParams = z.infer<
+  typeof BotEmailPurelymailConnectParams
+>;
+
+export const BotEmailPurelymailUpdateParams = z.object({
+  botId: BotId,
+  address: z.string().trim().min(3).max(320).optional(),
+  /** Untrimmed: an app password may end in a space. */
+  password: z.string().min(1).max(4096).optional(),
+  /** `null` resets login username back to `address`. */
+  username: z.string().trim().min(1).max(320).nullable().optional(),
+  displayName: z.string().trim().min(1).max(200).optional(),
+  protocol: BotEmailInboundProtocol.optional(),
+  deleteAfterFetch: z.boolean().optional(),
+  imapFolder: z.string().trim().min(1).max(128).optional(),
+  pollIntervalSec: z.number().int().min(30).max(3600).optional(),
+  smtpHost: SecretHost.optional(),
+  smtpPort: z.number().int().min(1).max(65_535).optional(),
+  inboundHost: SecretHost.optional(),
+  inboundPort: z.number().int().min(1).max(65_535).optional(),
+});
+export type BotEmailPurelymailUpdateParams = z.infer<
+  typeof BotEmailPurelymailUpdateParams
+>;
+
+export const BotEmailPurelymailSyncResult = z.object({
+  inbox: BotEmailView,
+  fetched: z.number().int().min(0),
+  ingested: z.number().int().min(0),
+  deleted: z.number().int().min(0),
+});
+export type BotEmailPurelymailSyncResult = z.infer<
+  typeof BotEmailPurelymailSyncResult
+>;
 
 /** One of the owner's own addresses: only a verified one may instruct a bot by mail. */
 export const OwnerEmailAddressView = z.object({

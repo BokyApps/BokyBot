@@ -1456,6 +1456,41 @@ export class HubClient {
     return this.#request("agentmail.address.remove", { id });
   }
 
+  /** Tests Purelymail SMTP + POP3/IMAP credentials without saving. */
+  botEmailPurelymailTest(
+    input: ParamsIn<typeof ClientToHub, "botEmail.purelymail.test">,
+  ): Promise<ResultOf<typeof ClientToHub, "botEmail.purelymail.test">> {
+    return this.#request("botEmail.purelymail.test", input);
+  }
+
+  /** Connects a bot's email address to Purelymail (SMTP + POP3/IMAP). */
+  botEmailPurelymailConnect(
+    input: ParamsIn<typeof ClientToHub, "botEmail.purelymail.connect">,
+  ): Promise<ResultOf<typeof ClientToHub, "botEmail.purelymail.connect">> {
+    return this.#request("botEmail.purelymail.connect", input);
+  }
+
+  /** Updates a bot's Purelymail configuration and restarts polling. */
+  botEmailPurelymailUpdate(
+    input: ParamsIn<typeof ClientToHub, "botEmail.purelymail.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "botEmail.purelymail.update">> {
+    return this.#request("botEmail.purelymail.update", input);
+  }
+
+  /** Disconnects a bot's Purelymail inbox while keeping local chat topics. */
+  botEmailPurelymailRemove(
+    botId: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "botEmail.purelymail.remove">> {
+    return this.#request("botEmail.purelymail.remove", { botId });
+  }
+
+  /** Triggers an immediate poll for one Purelymail bot inbox. */
+  botEmailPurelymailSync(
+    botId: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "botEmail.purelymail.sync">> {
+    return this.#request("botEmail.purelymail.sync", { botId });
+  }
+
   /**
    * OB-80: one X post as a chat card, or `unavailable` when X has nothing for it. The Hub
    * fetches the post and stores its images; the browser never contacts X.

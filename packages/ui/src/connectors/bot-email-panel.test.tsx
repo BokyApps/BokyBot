@@ -1,6 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import type { AgentMailStatusView, BotId } from "@bokybot/protocol";
+import type {
+  AgentMailStatusView,
+  BotEmailPurelymailConnectParams,
+  BotEmailPurelymailTestParams,
+  BotEmailPurelymailUpdateParams,
+  BotEmailView,
+  BotId,
+} from "@bokybot/protocol";
 import { BotEmailPanel } from "./BotEmailPanel.tsx";
 import { EmailAddressesPanel } from "./EmailAddressesPanel.tsx";
 
@@ -27,6 +34,24 @@ const CONNECTED: AgentMailStatusView = {
   updatedAt: 1_791_000_000_000,
 };
 
+const PURELYMAIL_INBOX: BotEmailView = {
+  botId: BOT,
+  provider: "purelymail",
+  address: "boss@yourdomain.com",
+  status: "connected",
+  protocol: "pop3",
+  deleteAfterFetch: true,
+  pollIntervalSec: 60,
+  smtpHost: "smtp.purelymail.com",
+  smtpPort: 465,
+  inboundHost: "pop3.purelymail.com",
+  inboundPort: 995,
+  username: "boss@yourdomain.com",
+  lastCheckedAt: 1_791_000_060_000,
+  createdAt: 1_791_000_000_000,
+  updatedAt: 1_791_000_060_000,
+};
+
 function botClient(
   overrides: {
     status?: AgentMailStatusView;
@@ -35,20 +60,29 @@ function botClient(
     attach?: (address: string | undefined) => void;
     available?: string[];
     remove?: () => void;
+    purelymailTest?: (params: BotEmailPurelymailTestParams) => void;
+    purelymailConnect?: (params: BotEmailPurelymailConnectParams) => void;
+    purelymailUpdate?: (params: BotEmailPurelymailUpdateParams) => void;
+    purelymailRemove?: () => void;
+    purelymailSync?: () => {
+      ingested?: number;
+      fetched?: number;
+      deleted?: number;
+    };
   } = {},
 ) {
+  let currentStatus = overrides.status ?? CONNECTED;
   return {
-    agentMailStatus: async () => ({ status: overrides.status ?? CONNECTED }),
+    agentMailStatus: async () => ({ status: currentStatus }),
     agentMailConnect: async ({ apiKey }: { apiKey: string }) => {
       overrides.connect?.(apiKey);
-      return {
-        status: {
-          connected: true,
-          status: "connected" as const,
-          inboxes: [],
-          addresses: [],
-        },
+      currentStatus = {
+        connected: true,
+        status: "connected" as const,
+        inboxes: [],
+        addresses: [],
       };
+      return { status: currentStatus };
     },
     agentMailInboxCreate: async ({ name }: { botId: BotId; name?: string }) => {
       overrides.create?.(name ?? "");
@@ -73,10 +107,78 @@ function botClient(
       overrides.remove?.();
       return { removed: true };
     },
+    botEmailPurelymailTest: async (params: BotEmailPurelymailTestParams) => {
+      overrides.purelymailTest?.(params);
+      return { ok: true as const, messageCount: 3 };
+    },
+    botEmailPurelymailConnect: async (
+      params: BotEmailPurelymailConnectParams,
+    ) => {
+      overrides.purelymailConnect?.(params);
+      const nextInbox: BotEmailView = {
+        ...PURELYMAIL_INBOX,
+        address: params.address,
+        protocol: params.protocol ?? "pop3",
+        deleteAfterFetch:
+          params.deleteAfterFetch ?? (params.protocol ?? "pop3") === "pop3",
+        pollIntervalSec: params.pollIntervalSec ?? 60,
+        smtpHost: params.smtpHost ?? "smtp.purelymail.com",
+        smtpPort: params.smtpPort ?? 465,
+        inboundHost: params.inboundHost ?? "pop3.purelymail.com",
+        inboundPort: params.inboundPort ?? 995,
+        username: params.username ?? params.address,
+      };
+      currentStatus = {
+        connected: false,
+        inboxes: [nextInbox],
+        addresses: [],
+      };
+      return { inbox: nextInbox };
+    },
+    botEmailPurelymailUpdate: async (
+      params: BotEmailPurelymailUpdateParams,
+    ) => {
+      overrides.purelymailUpdate?.(params);
+      const nextInbox: BotEmailView = {
+        ...PURELYMAIL_INBOX,
+        ...(params.address ? { address: params.address } : {}),
+        ...(params.protocol ? { protocol: params.protocol } : {}),
+        ...(params.deleteAfterFetch !== undefined
+          ? { deleteAfterFetch: params.deleteAfterFetch }
+          : {}),
+        ...(params.pollIntervalSec !== undefined
+          ? { pollIntervalSec: params.pollIntervalSec }
+          : {}),
+      };
+      currentStatus = {
+        connected: false,
+        inboxes: [nextInbox],
+        addresses: [],
+      };
+      return { inbox: nextInbox };
+    },
+    botEmailPurelymailRemove: async () => {
+      overrides.purelymailRemove?.();
+      currentStatus = { connected: false, inboxes: [], addresses: [] };
+      return { removed: true };
+    },
+    botEmailPurelymailSync: async () => {
+      const counts = overrides.purelymailSync?.() ?? {
+        fetched: 1,
+        ingested: 1,
+        deleted: 1,
+      };
+      return {
+        inbox: PURELYMAIL_INBOX,
+        fetched: counts.fetched ?? 0,
+        ingested: counts.ingested ?? 0,
+        deleted: counts.deleted ?? 0,
+      };
+    },
   };
 }
 
-test("BE-01: without a key, the section explains AgentMail once and links to its console", () => {
+test("BE-01: without a key, the section explains AgentMail once and links to its console", async () => {
   const q = rtl.render(
     <BotEmailPanel
       botId={BOT}
@@ -87,6 +189,9 @@ test("BE-01: without a key, the section explains AgentMail once and links to its
       initial={{ connected: false, inboxes: [], addresses: [] }}
     />,
   );
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("radio", { name: "AgentMail" }));
+  });
   const text = q.container.textContent ?? "";
   expect(text).toContain("3,000 emails a month");
   expect(text).toContain("100 sends a day");
@@ -110,6 +215,9 @@ test("BE-01: a pasted key is checked, and the name part prefills from the bot's 
       initial={{ connected: false, inboxes: [], addresses: [] }}
     />,
   );
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("radio", { name: "AgentMail" }));
+  });
   const key = q.getByLabelText("AgentMail API key");
   await rtl.act(async () => {
     rtl.fireEvent.change(key, { target: { value: "am_test_0123456789" } });
@@ -339,4 +447,191 @@ test("BE-01: the addresses panel says to give a bot an address first", () => {
   expect(
     q.getByRole("button", { name: "Send a code" }).hasAttribute("disabled"),
   ).toBe(true);
+});
+
+test("Purelymail: default view shows Purelymail setup, POP3/IMAP toggles delete-after-fetch and defaults, test and connect work", async () => {
+  let tested: BotEmailPurelymailTestParams | undefined;
+  let connected: BotEmailPurelymailConnectParams | undefined;
+  const q = rtl.render(
+    <BotEmailPanel
+      botId={BOT}
+      botName="Boss"
+      client={botClient({
+        status: { connected: false, inboxes: [], addresses: [] },
+        purelymailTest: (p) => {
+          tested = p;
+        },
+        purelymailConnect: (p) => {
+          connected = p;
+        },
+      })}
+      initial={{ connected: false, inboxes: [], addresses: [] }}
+    />,
+  );
+
+  const link = q.getByRole("link", { name: "purelymail.com/manage/login" });
+  expect(link.getAttribute("href")).toBe("https://purelymail.com/manage/login");
+
+  const pop3Btn = q.getByRole("radio", { name: "POP3 (recommended)" });
+  const imapBtn = q.getByRole("radio", { name: "IMAP" });
+  expect(pop3Btn.getAttribute("aria-checked")).toBe("true");
+  const deleteCheckbox = q.getByRole("checkbox") as HTMLInputElement;
+  expect(deleteCheckbox.checked).toBe(true);
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Advanced server settings" }),
+    );
+  });
+  expect((q.getByLabelText("Inbound host") as HTMLInputElement).value).toBe(
+    "pop3.purelymail.com",
+  );
+  expect((q.getByLabelText("Inbound port") as HTMLInputElement).value).toBe(
+    "995",
+  );
+
+  // Switch to IMAP -> updates default deleteAfterFetch=false and host/port=imap.purelymail.com:993
+  await rtl.act(async () => {
+    rtl.fireEvent.click(imapBtn);
+  });
+  expect(deleteCheckbox.checked).toBe(false);
+  expect((q.getByLabelText("Inbound host") as HTMLInputElement).value).toBe(
+    "imap.purelymail.com",
+  );
+  expect((q.getByLabelText("Inbound port") as HTMLInputElement).value).toBe(
+    "993",
+  );
+
+  // Switch back to POP3 -> restores defaults.
+  await rtl.act(async () => {
+    rtl.fireEvent.click(pop3Btn);
+  });
+  expect(deleteCheckbox.checked).toBe(true);
+
+  await rtl.act(async () => {
+    rtl.fireEvent.change(q.getByLabelText("Bot email address"), {
+      target: { value: "boss@yourdomain.com" },
+    });
+    rtl.fireEvent.change(q.getByLabelText("Purelymail app password"), {
+      target: { value: "pm-app-pass-1" },
+    });
+  });
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Test connection" }));
+  });
+  await rtl.waitFor(() => expect(tested?.address).toBe("boss@yourdomain.com"));
+  expect(q.container.textContent).toContain(
+    "Connection succeeded — 3 messages",
+  );
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Save & Connect" }));
+  });
+  await rtl.waitFor(() =>
+    expect(connected?.address).toBe("boss@yourdomain.com"),
+  );
+  expect(connected?.protocol).toBe("pop3");
+  expect(connected?.deleteAfterFetch).toBe(true);
+  expect(q.container.textContent).toContain("Purelymail · POP3");
+  expect(q.container.textContent).toContain("Deletes after fetch");
+});
+
+test("Purelymail: connected card supports Check now, Settings edit without re-typing password, and Remove", async () => {
+  let synced = 0;
+  let tested: BotEmailPurelymailTestParams | undefined;
+  let updated: BotEmailPurelymailUpdateParams | undefined;
+  let removed = 0;
+  const q = rtl.render(
+    <BotEmailPanel
+      botId={BOT}
+      botName="Boss"
+      client={botClient({
+        status: {
+          connected: false,
+          inboxes: [PURELYMAIL_INBOX],
+          addresses: [],
+        },
+        purelymailSync: () => {
+          synced += 1;
+          return { fetched: 1, ingested: 1, deleted: 1 };
+        },
+        purelymailTest: (p) => {
+          tested = p;
+        },
+        purelymailUpdate: (p) => {
+          updated = p;
+        },
+        purelymailRemove: () => {
+          removed += 1;
+        },
+      })}
+      initial={{ connected: false, inboxes: [PURELYMAIL_INBOX], addresses: [] }}
+    />,
+  );
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Check now" }));
+  });
+  await rtl.waitFor(() => expect(synced).toBe(1));
+  expect(q.container.textContent).toContain("Checked — 1 new email.");
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Settings" }));
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.change(q.getByLabelText("Check interval"), {
+      target: { value: "120" },
+    });
+    rtl.fireEvent.click(q.getByRole("radio", { name: "IMAP" }));
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Test connection" }));
+  });
+  await rtl.waitFor(() => expect(tested?.botId).toBe(BOT));
+  expect(tested?.password).toBeUndefined();
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Save changes" }));
+  });
+  await rtl.waitFor(() => expect(updated?.pollIntervalSec).toBe(120));
+  expect(updated?.protocol).toBe("imap");
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Remove address" }));
+  });
+  expect(q.container.textContent).toContain("Your Purelymail mailbox");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Yes, remove it" }));
+  });
+  await rtl.waitFor(() => expect(removed).toBe(1));
+});
+
+test("Purelymail: EmailAddressesPanel enables owner verification when only a Purelymail bot inbox exists", () => {
+  const q = rtl.render(
+    <EmailAddressesPanel
+      initial={{ connected: false, inboxes: [PURELYMAIL_INBOX], addresses: [] }}
+      client={
+        {
+          agentMailStatus: async () => ({
+            status: {
+              connected: false,
+              inboxes: [PURELYMAIL_INBOX],
+              addresses: [],
+            },
+          }),
+          agentMailAddressAdd: async () => {
+            throw new Error("unused");
+          },
+          agentMailAddressVerify: async () => {
+            throw new Error("unused");
+          },
+          agentMailAddressRemove: async () => ({ removed: false }),
+        } as never
+      }
+    />,
+  );
+  expect(q.queryByText("Give a bot an address first")).toBeNull();
+  const inputEl = q.getByLabelText("Add your address") as HTMLInputElement;
+  expect(inputEl.disabled).toBe(false);
 });
