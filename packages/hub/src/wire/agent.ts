@@ -516,6 +516,11 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     },
     taskForConversation: (userId, conversationId) =>
       projects.getByConversation(userId, conversationId),
+    onTaskRuntimeTimer: (userId, taskId, timer) => {
+      projects.captureRuntimeTimer(userId, taskId, timer);
+    },
+    hasPendingTaskCheckin: (userId, taskId) =>
+      projects.hasPendingCheckin(userId, taskId),
     // RD-01: a `browser` `ask_person` registers its call so the node may ask its owner, and
     // ends it when the result arrives.
     browserHelp,

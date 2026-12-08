@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   type ConversationId,
+  MAX_TASK_CHECKINS,
   newId,
   type RunId,
   type TaskId,
@@ -143,25 +144,29 @@ describe("createProjectTools", () => {
     expect([...byName.keys()]).toEqual([
       "task_spawn",
       "task_list",
+      "task_checkin",
       "task_handoff",
       "task_settle",
     ]);
 
     const spawn = must(byName.get("task_spawn"), "task_spawn");
     const list = must(byName.get("task_list"), "task_list");
+    const checkin = must(byName.get("task_checkin"), "task_checkin");
     const handoff = must(byName.get("task_handoff"), "task_handoff");
     const settle = must(byName.get("task_settle"), "task_settle");
 
     expect(spawn.ownProjects).toBe(true);
+    expect(checkin.ownProjects).toBe(true);
     expect(handoff.ownProjects).toBe(true);
     expect(settle.ownProjects).toBe(true);
     expect(list.def.spec.risk).toBe("read");
     expect(list.source).toBe("memory");
     expect(spawn.taints).toBe(false);
+    expect(checkin.taints).toBe(false);
     expect(handoff.taints).toBe(false);
     expect(settle.taints).toBe(false);
 
-    for (const tool of [spawn, list, handoff, settle]) {
+    for (const tool of [spawn, list, checkin, handoff, settle]) {
       expect(tool.offeredTo?.(owner.user.id, owner.bot)).toBe(true);
       expect(tool.offeredTo?.(member.user.id, member.bot)).toBe(false);
       expect(tool.offeredTo?.(owner.user.id, member.bot)).toBe(false);
@@ -175,6 +180,7 @@ describe("createProjectTools", () => {
     for (const name of [
       "task_spawn",
       "task_list",
+      "task_checkin",
       "task_handoff",
       "task_settle",
     ]) {
@@ -187,7 +193,12 @@ describe("createProjectTools", () => {
 
     setFeatureEnabled(true);
     const unattendedCtx = toolCtx({ unattended: true });
-    for (const name of ["task_spawn", "task_handoff", "task_settle"]) {
+    for (const name of [
+      "task_spawn",
+      "task_checkin",
+      "task_handoff",
+      "task_settle",
+    ]) {
       const res = await must(byName.get(name), name).run({}, unattendedCtx);
       expect(res).toMatchObject({
         status: "error",
@@ -395,5 +406,99 @@ describe("createProjectTools", () => {
     expect(
       service.getTask(owner.user.id, { kind: "user" }, created.taskId).botId,
     ).toBe(owner.bot.id);
+  });
+
+  test("task_checkin auto-resolves current thread taskId, defaults to 300s, validates bounds, shows in task_list, and enforces cap", async () => {
+    const { owner, byName, service, toolCtx } = setup();
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const list = must(byName.get("task_list"), "task_list");
+    const checkin = must(byName.get("task_checkin"), "task_checkin");
+
+    const sp = await spawn.run(
+      { title: "Build ISO", prompt: "Run mmdebstrap and write USB" },
+      toolCtx(),
+    );
+    if (sp.status !== "ok") throw new Error("spawn failed");
+    const created = JSON.parse(sp.output) as {
+      taskId: TaskId;
+      conversationId: ConversationId;
+    };
+
+    // Outside task thread with no taskId fails cleanly.
+    const missingId = await checkin.run({}, toolCtx());
+    expect(missingId).toMatchObject({
+      status: "error",
+      error: { code: "invalid_params" },
+    });
+
+    // Out-of-bounds delay rejected.
+    const tooShort = await checkin.run(
+      { delaySeconds: 5 },
+      toolCtx({ conversationId: created.conversationId }),
+    );
+    expect(tooShort).toMatchObject({
+      status: "error",
+      error: { code: "invalid_params" },
+    });
+
+    // Inside task thread without taskId defaults to 300s.
+    const okRes = await checkin.run(
+      { note: "Verify apt finished in rootfs" },
+      toolCtx({ conversationId: created.conversationId }),
+    );
+    expect(okRes.status).toBe("ok");
+    if (okRes.status === "ok") {
+      expect(JSON.parse(okRes.output)).toMatchObject({
+        taskId: created.taskId,
+        delaySeconds: 300,
+        remainingCheckins: MAX_TASK_CHECKINS,
+      });
+    }
+
+    // Finish the initial run so task_list surfaces checkin timestamp cleanly.
+    const initialTask = service.getTask(
+      owner.user.id,
+      { kind: "user" },
+      created.taskId,
+    );
+    if (initialTask.lastRunId) {
+      service.onRunEvent({
+        type: "run.finished",
+        data: {
+          run: {
+            id: initialTask.lastRunId,
+            userId: owner.user.id,
+            botId: owner.bot.id,
+            conversationId: created.conversationId,
+            trigger: "task",
+            status: "succeeded",
+            tainted: false,
+            taintSources: [],
+            startedAt: T0 + 1_000,
+            finishedAt: T0 + 1_100,
+          },
+        },
+      });
+    }
+    const listed = await list.run({}, toolCtx());
+    expect(listed.status).toBe("ok");
+    if (listed.status === "ok") {
+      expect(listed.output).toContain("checkin:");
+    }
+
+    // Enforces MAX_TASK_CHECKINS cap.
+    const maxed = {
+      ...service.getTask(owner.user.id, { kind: "user" }, created.taskId),
+      checkinCount: MAX_TASK_CHECKINS,
+    };
+    service.repo.update(owner.user.id, maxed);
+    const capped = await checkin.run(
+      { taskId: created.taskId },
+      toolCtx({ conversationId: created.conversationId }),
+    );
+    expect(capped).toMatchObject({
+      status: "error",
+      error: { code: "conflict" },
+    });
   });
 });

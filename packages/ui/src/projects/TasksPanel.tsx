@@ -66,7 +66,10 @@ export function taskStatusKind(
   if (runStatus === "running" || runStatus === "queued") {
     return "running";
   }
-  if (task.scheduledAt !== undefined && task.scheduledAt > options.now) {
+  if (
+    (task.scheduledAt !== undefined && task.scheduledAt > options.now) ||
+    (task.checkinAt !== undefined && task.checkinAt > options.now)
+  ) {
     return "scheduled";
   }
   if (runStatus === "succeeded") return "succeeded";

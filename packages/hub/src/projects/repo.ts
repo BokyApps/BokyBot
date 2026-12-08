@@ -20,6 +20,10 @@ interface TaskRow {
   prompt: string;
   state: string;
   scheduled_at: number | null;
+  checkin_at: number | null;
+  checkin_prompt: string | null;
+  checkin_count: number;
+  stall_recoveries: number;
   last_run_id: string | null;
   last_run_status: string | null;
   created_by_kind: string;
@@ -29,6 +33,12 @@ interface TaskRow {
   updated_at: number;
   settled_at: number | null;
 }
+
+const TASK_COLUMNS = `id, user_id, bot_id, conversation_id, source_conversation_id,
+                title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                checkin_count, stall_recoveries, last_run_id, last_run_status,
+                created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                created_at, updated_at, settled_at`;
 
 function toAuthor(kind: string, botId: string | null): TaskAuthor {
   return kind === "bot"
@@ -54,6 +64,10 @@ function rowToTask(r: TaskRow): Task {
       prompt: r.prompt,
       state: r.state,
       scheduledAt: r.scheduled_at,
+      checkinAt: r.checkin_at,
+      checkinPrompt: r.checkin_prompt,
+      checkinCount: r.checkin_count > 0 ? r.checkin_count : undefined,
+      stallRecoveries: r.stall_recoveries > 0 ? r.stall_recoveries : undefined,
       lastRunId: r.last_run_id,
       lastRunStatus: r.last_run_status,
       createdBy: toAuthor(r.created_by_kind, r.created_by_bot_id),
@@ -73,10 +87,7 @@ export function tasksRepo(db: Database) {
   const get = (userId: UserId, taskId: TaskId): Task | null => {
     const row = db
       .query<TaskRow, [string, string]>(
-        `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
-                title, prompt, state, scheduled_at, last_run_id, last_run_status,
-                created_by_kind, created_by_bot_id, handed_off_from_bot_id,
-                created_at, updated_at, settled_at
+        `SELECT ${TASK_COLUMNS}
          FROM tasks
          WHERE id = ? AND user_id = ?`,
       )
@@ -93,10 +104,7 @@ export function tasksRepo(db: Database) {
       const botId = filter?.botId ?? null;
       return db
         .query<TaskRow, [string, string | null, string | null]>(
-          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
-                  title, prompt, state, scheduled_at, last_run_id, last_run_status,
-                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
-                  created_at, updated_at, settled_at
+          `SELECT ${TASK_COLUMNS}
            FROM tasks
            WHERE user_id = ?1
              AND (?2 IS NULL OR state = ?2)
@@ -125,10 +133,7 @@ export function tasksRepo(db: Database) {
     ): Task | null {
       const row = db
         .query<TaskRow, [string, string]>(
-          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
-                  title, prompt, state, scheduled_at, last_run_id, last_run_status,
-                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
-                  created_at, updated_at, settled_at
+          `SELECT ${TASK_COLUMNS}
            FROM tasks
            WHERE conversation_id = ? AND user_id = ?`,
         )
@@ -141,10 +146,11 @@ export function tasksRepo(db: Database) {
       db.query(
         `INSERT INTO tasks
            (id, user_id, bot_id, conversation_id, source_conversation_id,
-            title, prompt, state, scheduled_at, last_run_id, last_run_status,
+            title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+            checkin_count, stall_recoveries, last_run_id, last_run_status,
             created_by_kind, created_by_bot_id, handed_off_from_bot_id,
             created_at, updated_at, settled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         t.id,
         t.userId,
@@ -155,6 +161,10 @@ export function tasksRepo(db: Database) {
         t.prompt,
         t.state,
         t.scheduledAt ?? null,
+        t.checkinAt ?? null,
+        t.checkinPrompt ?? null,
+        t.checkinCount ?? 0,
+        t.stallRecoveries ?? 0,
         t.lastRunId ?? null,
         t.lastRunStatus ?? null,
         t.createdBy.kind,
@@ -173,6 +183,7 @@ export function tasksRepo(db: Database) {
         .query(
           `UPDATE tasks
            SET bot_id = ?, title = ?, prompt = ?, state = ?, scheduled_at = ?,
+               checkin_at = ?, checkin_prompt = ?, checkin_count = ?, stall_recoveries = ?,
                last_run_id = ?, last_run_status = ?, handed_off_from_bot_id = ?,
                updated_at = ?, settled_at = ?
            WHERE id = ? AND user_id = ?`,
@@ -183,6 +194,10 @@ export function tasksRepo(db: Database) {
           t.prompt,
           t.state,
           t.scheduledAt ?? null,
+          t.checkinAt ?? null,
+          t.checkinPrompt ?? null,
+          t.checkinCount ?? 0,
+          t.stallRecoveries ?? 0,
           t.lastRunId ?? null,
           t.lastRunStatus ?? null,
           t.handedOffFromBotId ?? null,
@@ -206,10 +221,7 @@ export function tasksRepo(db: Database) {
     listByBot(botId: BotId): Task[] {
       return db
         .query<TaskRow, [string]>(
-          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
-                  title, prompt, state, scheduled_at, last_run_id, last_run_status,
-                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
-                  created_at, updated_at, settled_at
+          `SELECT ${TASK_COLUMNS}
            FROM tasks
            WHERE bot_id = ?
            ORDER BY updated_at DESC, created_at DESC, id ASC`,
@@ -222,16 +234,30 @@ export function tasksRepo(db: Database) {
     dueScheduled(at: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(
-          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
-                  title, prompt, state, scheduled_at, last_run_id, last_run_status,
-                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
-                  created_at, updated_at, settled_at
+          `SELECT ${TASK_COLUMNS}
            FROM tasks
            WHERE scheduled_at IS NOT NULL
              AND last_run_id IS NULL
              AND state = 'working'
              AND scheduled_at <= ?
            ORDER BY scheduled_at ASC, created_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .all(at, pageSize(limit, 50, 500))
+        .map(rowToTask);
+    },
+
+    /** Working tasks with a due check-in timestamp and no active run currently in progress. */
+    dueCheckins(at: number, limit = 50): Task[] {
+      return db
+        .query<TaskRow, [number, number]>(
+          `SELECT ${TASK_COLUMNS}
+           FROM tasks
+           WHERE checkin_at IS NOT NULL
+             AND state = 'working'
+             AND checkin_at <= ?
+             AND (last_run_status IS NULL OR last_run_status NOT IN ('queued', 'running', 'awaiting_approval'))
+           ORDER BY checkin_at ASC, created_at ASC, id ASC
            LIMIT ?`,
         )
         .all(at, pageSize(limit, 50, 500))

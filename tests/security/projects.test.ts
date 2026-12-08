@@ -62,6 +62,7 @@ const TASK_METHODS = Object.keys(ClientToHub).filter((m) =>
 const TASK_TOOL_NAMES = [
   "task_spawn",
   "task_list",
+  "task_checkin",
   "task_handoff",
   "task_settle",
 ] as const;
@@ -391,7 +392,7 @@ describe("Background Tasks & Brain Swarm security invariants", () => {
     }
   });
 
-  test("unattended runs refuse mutating task tools (task_spawn, task_handoff, task_settle)", async () => {
+  test("unattended runs refuse mutating task tools (task_spawn, task_checkin, task_handoff, task_settle)", async () => {
     const h = setup(true);
     const task = await h.service.createTask(
       h.sarel.user.id,
@@ -406,6 +407,7 @@ describe("Background Tasks & Brain Swarm security invariants", () => {
 
     for (const [name, args] of [
       ["task_spawn", { title: "Job", prompt: "Do work" }],
+      ["task_checkin", { taskId: task.id, delaySeconds: 60 }],
       ["task_handoff", { taskId: task.id, bot: h.worker.id }],
       ["task_settle", { taskId: task.id, state: "settled" }],
     ] as const) {
@@ -499,7 +501,12 @@ describe("Background Tasks & Brain Swarm security invariants", () => {
   test("taint semantics, assembled Hub offering, and taint propagation into spawned task runs preserve INV-10 boundaries", async () => {
     const h = setup(true);
     expect(h.byName.get("task_list")?.source).toBe("memory");
-    for (const writeName of ["task_spawn", "task_handoff", "task_settle"]) {
+    for (const writeName of [
+      "task_spawn",
+      "task_checkin",
+      "task_handoff",
+      "task_settle",
+    ]) {
       const tool = h.byName.get(writeName);
       if (!tool) throw new Error(`Missing tool ${writeName}`);
       expect(tool.source).toBe("hub");

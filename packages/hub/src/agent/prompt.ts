@@ -179,6 +179,7 @@ function tasksSection(
   const hasAny =
     has("task_spawn") ||
     has("task_list") ||
+    has("task_checkin") ||
     has("task_handoff") ||
     has("task_settle") ||
     taskContext !== undefined;
@@ -191,6 +192,16 @@ function tasksSection(
     lines.push(
       `You are running inside ${scopeLabel} (a background task thread). Execute the full investigation and work directly here${has("task_spawn") ? ` — do NOT call ${name("task_spawn")} to re-wrap this same request (only use ${name("task_spawn")} for a genuinely separate follow-up task)` : ""}.`,
       "Your final reply in this task thread is automatically reported back to the user in the chat where the task started, so finish with a clear, concise summary of the result.",
+      ...(has("task_checkin")
+        ? [
+            `WAITING ON LONG JOBS: Never use a runtime-local timer/schedule tool or shell sleep loop to wait for long detached installs, builds, or copies (runtime timers die when a turn ends). Instead, call ${name("task_checkin")} (params: { delaySeconds?, note? }, default 300s / 5 min) and end your turn — the Hub wakes you automatically with 0 tokens spent waiting.`,
+          ]
+        : []),
+      ...(has("task_settle")
+        ? [
+            `Call ${name("task_settle")} when finished; only leave a task unsettled without scheduling a check-in when you are waiting on the user to answer or confirm something.`,
+          ]
+        : []),
       taskContext.allowSwarm
         ? "Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work."
         : "Single-subagent mode is active for this brain: swarms are disabled and you may use at most one subagent in this run; otherwise do the work directly.",
@@ -218,6 +229,11 @@ function tasksSection(
   if (has("task_settle")) {
     lines.push(
       `When a background task is complete, mark it settled with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }).`,
+    );
+  }
+  if (!taskContext && has("task_checkin")) {
+    lines.push(
+      `Schedule a durable follow-up check-in for a working background task with ${name("task_checkin")} (params: { taskId, delaySeconds?, note? }).`,
     );
   }
   return lines.join("\n");

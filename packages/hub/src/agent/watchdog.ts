@@ -16,7 +16,7 @@ import { stripInvisible } from "../tools/types.ts";
 import type { ResolvedModel } from "./runs/types.ts";
 
 /** How often a running chat run is checked. */
-export const DEFAULT_PROGRESS_CHECK_MS = 10 * 60_000;
+export const DEFAULT_PROGRESS_CHECK_MS = 5 * 60_000;
 
 export interface ProgressInput {
   userId: UserId;
@@ -43,9 +43,10 @@ export type ProgressJudge = (input: ProgressInput) => Promise<ProgressVerdict>;
 const TIMEOUT_MS = 60_000;
 /** The most recent steps shown: enough to see a loop, small enough for a weak model. */
 const MAX_STEPS = 40;
-const MAX_REQUEST = 1500;
-const MAX_ARGS = 240;
-const MAX_TEXT = 200;
+const MAX_REQUEST = 500;
+const MAX_ARGS = 120;
+const MAX_TEXT = 120;
+const MAX_REASONING = 80;
 const MAX_REPLY = 400;
 const MAX_REASON = 200;
 
@@ -91,7 +92,7 @@ function renderSteps(
     if (step.kind === "tool_result")
       return `${at} result ${step.status}${step.exitCode === undefined ? "" : ` exit ${step.exitCode}`}: ${clean(step.error?.message ?? step.output, MAX_TEXT)}`;
     if (step.kind === "reasoning")
-      return `${at} thinking: ${clean(step.text, MAX_TEXT)}`;
+      return `${at} thinking: ${clean(step.text, MAX_REASONING)}`;
     return `${at} note (${step.level}): ${clean(step.text, MAX_TEXT)}`;
   };
   const tail = steps.slice(-MAX_STEPS);

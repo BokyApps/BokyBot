@@ -1148,5 +1148,236 @@ describe("harness/runner: executeRuntime", () => {
         rmSync(dataDir, { recursive: true, force: true });
       }
     });
+
+    test("bridges native runtime timer calls inside taskContext to Hub check-ins and tolerates empty reply while pending", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-timer-"));
+      try {
+        const capturedTimers: Array<{
+          taskId: string;
+          delaySeconds: number;
+          note?: string;
+        }> = [];
+        let pendingCheckin = false;
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_timer",
+          turn: async function* () {
+            // Hub MCP tool call carrying DurationSeconds must NOT be misread as a native timer.
+            yield {
+              type: "tool_call",
+              id: "call_hub",
+              tool: "other",
+              args: {
+                name: "mcp_hub_shell",
+                args: { DurationSeconds: 45, Prompt: "ignored" },
+              },
+              risk: "exec",
+            };
+            yield {
+              type: "tool_result",
+              id: "call_hub",
+              status: "ok",
+              output: "ok",
+            };
+            // Antigravity native schedule tool call inside task thread.
+            yield {
+              type: "tool_call",
+              id: "call_native_sched",
+              tool: "other",
+              args: {
+                DurationSeconds: 180,
+                Prompt: "Verify flatpak install completed.",
+              },
+              risk: "exec",
+            };
+            // Empty final text while check-in is scheduled -> must succeed without empty_answer.
+            yield { type: "done" };
+          },
+          setModel: async () => {},
+          close: async () => {},
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        env.deps.options.onTaskRuntimeTimer = (_u, taskId, timer) => {
+          pendingCheckin = true;
+          capturedTimers.push({
+            taskId,
+            delaySeconds: timer.delaySeconds,
+            ...(timer.note ? { note: timer.note } : {}),
+          });
+        };
+        env.deps.options.hasPendingTaskCheckin = () => pendingCheckin;
+
+        const taskId = newId("task");
+        const taskRun = env.storage.runs.create(env.alice.user.id, {
+          id: newId("run"),
+          conversationId: env.alice.conversation.id,
+          botId: env.bot.id,
+          trigger: "task",
+          status: "running",
+          startedAt: T0 + 1,
+        });
+        const ended = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          taskRun,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+            taskContext: { allowSwarm: false, taskId },
+          },
+        );
+        expect(ended.status).toBe("succeeded");
+        expect(capturedTimers).toEqual([
+          {
+            taskId,
+            delaySeconds: 180,
+            note: "Verify flatpak install completed.",
+          },
+        ]);
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("aborts silent stalled task harness runs with stall_timeout while sparing waiting or in-flight tool turns", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-stall-"));
+      try {
+        let clock = T0;
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_stall",
+          turn: async function* () {
+            yield { type: "reasoning", text: "Started check..." };
+            // Hang silently forever with no in-flight tool call.
+            await new Promise<void>(() => {});
+          },
+          setModel: async () => {},
+          close: async () => {},
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        env.deps.now = () => clock;
+        env.deps.options.taskSilentStallMs = 25;
+        const advancer = setInterval(() => {
+          clock += 15;
+        }, 10);
+
+        try {
+          const taskRun = env.storage.runs.create(env.alice.user.id, {
+            id: newId("run"),
+            conversationId: env.alice.conversation.id,
+            botId: env.bot.id,
+            trigger: "task",
+            status: "running",
+            startedAt: T0,
+          });
+          const ended = await executeRuntime(
+            env.deps,
+            env.alice.user.id,
+            env.bot,
+            env.activeBrain,
+            taskRun,
+            new AbortController().signal,
+            () => false,
+            {
+              unattended: false,
+              state: env.state,
+              specs: [],
+              call: async () => hubAuthored("ok"),
+              devices: [],
+              roster: [],
+              devicePrompt: { list: "", reach: "" },
+              allowedDevices: "all",
+              taskContext: { allowSwarm: false, taskId: newId("task") },
+            },
+          );
+          expect(ended.status).toBe("failed");
+          expect(ended.error?.code).toBe("stall_timeout");
+        } finally {
+          clearInterval(advancer);
+        }
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("does not mark task harness stalled while an in-flight tool call is still executing", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-inflight-"));
+      try {
+        let clock = T0;
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_inflight",
+          turn: async function* () {
+            yield {
+              type: "tool_call",
+              id: "call_long",
+              tool: "shell",
+              args: { command: "apt-get install -y xfce4" },
+              risk: "exec",
+            };
+            await new Promise((r) => setTimeout(r, 45));
+            yield {
+              type: "tool_result",
+              id: "call_long",
+              status: "ok",
+              output: "installed",
+            };
+            yield { type: "text", text: "Install complete." };
+            yield { type: "done" };
+          },
+          setModel: async () => {},
+          close: async () => {},
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        env.deps.now = () => clock;
+        env.deps.options.taskSilentStallMs = 20;
+        const advancer = setInterval(() => {
+          clock += 15;
+        }, 10);
+
+        try {
+          const taskRun = env.storage.runs.create(env.alice.user.id, {
+            id: newId("run"),
+            conversationId: env.alice.conversation.id,
+            botId: env.bot.id,
+            trigger: "task",
+            status: "running",
+            startedAt: T0,
+          });
+          const ended = await executeRuntime(
+            env.deps,
+            env.alice.user.id,
+            env.bot,
+            env.activeBrain,
+            taskRun,
+            new AbortController().signal,
+            () => false,
+            {
+              unattended: false,
+              state: env.state,
+              specs: [],
+              call: async () => hubAuthored("ok"),
+              devices: [],
+              roster: [],
+              devicePrompt: { list: "", reach: "" },
+              allowedDevices: "all",
+              taskContext: { allowSwarm: false, taskId: newId("task") },
+            },
+          );
+          expect(ended.status).toBe("succeeded");
+        } finally {
+          clearInterval(advancer);
+        }
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 });

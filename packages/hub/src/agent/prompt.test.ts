@@ -23,6 +23,7 @@ import {
   wikiWriteDef,
 } from "../memory/wiki/tools.ts";
 import {
+  taskCheckinDef,
   taskHandoffDef,
   taskListDef,
   taskSettleDef,
@@ -364,6 +365,7 @@ const HUB_TOOLS = new Set([
     sendFileDef,
     taskSpawnDef,
     taskListDef,
+    taskCheckinDef,
     taskHandoffDef,
     taskSettleDef,
   ].map((d) => d.spec.name),
@@ -870,13 +872,16 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     const swarmPrompt = buildSystemPrompt({
       bot,
       devices,
-      tools: ["task_spawn", "task_settle"],
+      tools: ["task_spawn", "task_checkin", "task_settle"],
       taskContext: { taskId, allowSwarm: true },
     });
     expect(swarmPrompt).toContain(taskId);
     expect(swarmPrompt).toContain(
       "do NOT call task_spawn to re-wrap this same request",
     );
+    expect(swarmPrompt).toContain("WAITING ON LONG JOBS");
+    expect(swarmPrompt).toContain("call task_checkin");
+    expect(swarmPrompt).toContain("Call task_settle when finished");
     expect(swarmPrompt).toContain("Swarm mode is enabled");
 
     const singleRuntime = buildRuntimeInstructions({
@@ -886,6 +891,11 @@ describe("tasksSection in system prompt and runtime instructions", () => {
       roots: ["/srv/bot"],
       capabilities: "",
       tools: [
+        {
+          name: "mcp_hub_task_checkin",
+          target: "task_checkin",
+          summary: "Check in.",
+        },
         {
           name: "mcp_hub_task_handoff",
           target: "task_handoff",
@@ -903,6 +913,7 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(singleRuntime).toContain(
       "Execute the full investigation and work directly here",
     );
+    expect(singleRuntime).toContain("call mcp_hub_task_checkin");
     expect(singleRuntime).toContain("mcp_hub_task_handoff");
     expect(singleRuntime).toContain("mcp_hub_task_settle");
     expect(singleRuntime).toContain("Single-subagent mode is active");

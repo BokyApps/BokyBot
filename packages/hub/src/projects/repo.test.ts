@@ -306,4 +306,82 @@ describe("tasksRepo", () => {
       dueFirst.id,
     ]);
   });
+
+  test("dueCheckins returns due working tasks with inactive run status in checkinAt order", () => {
+    const { alice, repo, makeConv } = setup();
+    const first: Task = {
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "First check-in",
+      prompt: "P1",
+      state: "working",
+      lastRunId: alice.run.id,
+      lastRunStatus: "succeeded",
+      checkinAt: T0 + 100,
+      checkinPrompt: "Check build progress",
+      checkinCount: 1,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    };
+    const second: Task = {
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Second check-in",
+      prompt: "P2",
+      state: "working",
+      lastRunId: alice.run.id,
+      lastRunStatus: "failed",
+      checkinAt: T0 + 200,
+      stallRecoveries: 1,
+      createdBy: { kind: "user" },
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+    };
+    const activeRun: Task = {
+      ...first,
+      id: newId("task"),
+      conversationId: makeConv().id,
+      title: "Still running",
+      lastRunStatus: "running",
+      checkinAt: T0 + 50,
+    };
+    const settledTask: Task = {
+      ...first,
+      id: newId("task"),
+      conversationId: makeConv().id,
+      title: "Settled",
+      state: "settled",
+      settledAt: T0 + 15,
+      checkinAt: T0 + 50,
+    };
+    const futureCheckin: Task = {
+      ...first,
+      id: newId("task"),
+      conversationId: makeConv().id,
+      title: "Future",
+      checkinAt: T0 + 9_999,
+    };
+
+    repo.insert(second);
+    repo.insert(activeRun);
+    repo.insert(settledTask);
+    repo.insert(futureCheckin);
+    repo.insert(first);
+
+    expect(repo.dueCheckins(T0 + 500, 10).map((t) => t.id)).toEqual([
+      first.id,
+      second.id,
+    ]);
+    expect(repo.dueCheckins(T0 + 500, 1).map((t) => t.id)).toEqual([first.id]);
+    expect(repo.get(alice.user.id, first.id)).toMatchObject({
+      checkinPrompt: "Check build progress",
+      checkinCount: 1,
+    });
+    expect(repo.get(alice.user.id, second.id)?.stallRecoveries).toBe(1);
+  });
 });

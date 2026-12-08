@@ -6,11 +6,16 @@ import {
   type DeviceId,
   ErrorCode,
   LIMITS,
+  MAX_TASK_CHECKINS,
+  MAX_TASK_STALL_RECOVERIES,
   ManagedRuntimeId,
   newId,
   RpcError,
   type Run,
   type RunId,
+  TASK_CHECKIN_DEFAULT_SECONDS,
+  TASK_CHECKIN_MAX_SECONDS,
+  TASK_CHECKIN_MIN_SECONDS,
   TASK_NOTE_MAX,
   TASK_TITLE_MAX,
   TASKS_MAX,
@@ -40,6 +45,11 @@ import { tasksRepo } from "./repo.ts";
 
 /** How often the scheduler checks for due scheduled tasks. */
 export const TASK_TICK_MS = 15_000;
+/** Delay before auto-resuming a background task that stalled silently. */
+export const STALL_RECOVERY_DELAY_MS = 15_000;
+/** Fixed Hub-authored resume prompt after a silent harness stall. */
+export const STALL_RECOVERY_PROMPT =
+  "[BokyBot stall recovery] The previous turn stalled with no runtime activity. Check current state, continue with a different approach, call task_checkin if waiting on a background job, or call task_settle when done.";
 
 export interface SwarmBrainStorage {
   modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
@@ -143,6 +153,17 @@ export interface RunTaskNowInput {
   prompt?: string | undefined;
 }
 
+export interface ScheduleCheckinInput {
+  taskId: TaskId;
+  delayMs?: number | undefined;
+  note?: string | undefined;
+}
+
+export interface RuntimeTimerCapture {
+  delaySeconds: number;
+  note?: string | undefined;
+}
+
 export interface TaskRunMeta {
   sourceRunId?: RunId | undefined;
   tainted?: boolean | undefined;
@@ -238,6 +259,21 @@ function formatTaskReport(opts: {
   const combined = `${header}\n\n${body}`;
   if (combined.length <= LIMITS.messageText) return combined;
   return `${combined.slice(0, LIMITS.messageText - 1)}…`;
+}
+
+function formatCheckinPrompt(attempt: number, note?: string): string {
+  const header = `[Check-in ${attempt}/${MAX_TASK_CHECKINS}]`;
+  const body = note?.trim() || "Check progress on this task and continue.";
+  return `${header} ${body}\nVerify current state briefly: continue if ready, call task_checkin if still waiting on a background job, or call task_settle when complete.`;
+}
+
+function clearCheckinFields(task: Task, clearCounters = true): void {
+  delete task.checkinAt;
+  delete task.checkinPrompt;
+  if (clearCounters) {
+    delete task.checkinCount;
+    delete task.stallRecoveries;
+  }
 }
 
 function parseField<T>(
@@ -581,6 +617,7 @@ export function createProjectService(options: TaskServiceOptions) {
           current.state === "settled" && current.settledAt !== undefined
             ? current.settledAt
             : at;
+        clearCheckinFields(next);
       } else {
         delete next.settledAt;
       }
@@ -687,6 +724,7 @@ export function createProjectService(options: TaskServiceOptions) {
       };
       delete next.settledAt;
       delete next.scheduledAt;
+      clearCheckinFields(next);
 
       const saved = repo.update(userId, next);
       if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
@@ -757,6 +795,7 @@ export function createProjectService(options: TaskServiceOptions) {
       };
       delete next.scheduledAt;
       delete next.settledAt;
+      clearCheckinFields(next);
       const saved = repo.update(userId, next);
       if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
       emit(userId, { type: "task.updated", data: { task: saved } });
@@ -764,6 +803,111 @@ export function createProjectService(options: TaskServiceOptions) {
     });
 
     return startTaskRun(userId, updated, nextPrompt ?? updated.prompt);
+  };
+
+  const scheduleCheckin = (
+    userId: UserId,
+    actor: TaskAuthor,
+    input: ScheduleCheckinInput,
+  ): Task => {
+    assertAuthorizedActor(userId, actor);
+    const delayMs = input.delayMs ?? TASK_CHECKIN_DEFAULT_SECONDS * 1000;
+    const minMs = TASK_CHECKIN_MIN_SECONDS * 1000;
+    const maxMs = TASK_CHECKIN_MAX_SECONDS * 1000;
+    if (
+      !Number.isFinite(delayMs) ||
+      !Number.isInteger(delayMs) ||
+      delayMs < minMs ||
+      delayMs > maxMs
+    ) {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        `delaySeconds must be between ${TASK_CHECKIN_MIN_SECONDS} and ${TASK_CHECKIN_MAX_SECONDS}`,
+      );
+    }
+    const noteText =
+      input.note !== undefined && input.note.trim() !== ""
+        ? parseField(taskProse(TASK_NOTE_MAX), input.note, "check-in note")
+        : undefined;
+
+    return options.stream.commit((emit) => {
+      const current = repo.get(userId, input.taskId);
+      if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
+      if ((current.checkinCount ?? 0) >= MAX_TASK_CHECKINS) {
+        throw new RpcError(
+          ErrorCode.Conflict,
+          "Maximum automatic check-ins reached; report current status to the user instead.",
+        );
+      }
+      const at = now();
+      const next: Task = {
+        ...current,
+        state: "working",
+        checkinAt: at + delayMs,
+        updatedAt: at,
+      };
+      if (noteText !== undefined) {
+        next.checkinPrompt = noteText;
+      } else {
+        delete next.checkinPrompt;
+      }
+      delete next.settledAt;
+      const saved = repo.update(userId, next);
+      if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
+      emit(userId, { type: "task.updated", data: { task: saved } });
+      return saved;
+    });
+  };
+
+  const captureRuntimeTimer = (
+    userId: UserId,
+    taskId: TaskId,
+    timerInput: RuntimeTimerCapture,
+  ): Task | null => {
+    if (!isFeatureEnabled() || !options.isOwner(userId)) return null;
+    if (!Number.isFinite(timerInput.delaySeconds)) return null;
+    const delaySeconds = Math.min(
+      TASK_CHECKIN_MAX_SECONDS,
+      Math.max(TASK_CHECKIN_MIN_SECONDS, Math.round(timerInput.delaySeconds)),
+    );
+    const rawNote = timerInput.note?.trim().slice(0, TASK_NOTE_MAX);
+    const parsedNote = rawNote
+      ? taskProse(TASK_NOTE_MAX).safeParse(rawNote)
+      : null;
+    const noteText = parsedNote?.success ? parsedNote.data : undefined;
+
+    return options.stream.commit((emit) => {
+      const current = repo.get(userId, taskId);
+      if (!current) return null;
+      if (
+        current.state !== "working" ||
+        current.checkinAt !== undefined ||
+        (current.checkinCount ?? 0) >= MAX_TASK_CHECKINS
+      ) {
+        return null;
+      }
+      const at = now();
+      const next: Task = {
+        ...current,
+        checkinAt: at + delaySeconds * 1000,
+        updatedAt: at,
+      };
+      if (noteText !== undefined) {
+        next.checkinPrompt = noteText;
+      } else {
+        delete next.checkinPrompt;
+      }
+      const saved = repo.update(userId, next);
+      if (saved) {
+        emit(userId, { type: "task.updated", data: { task: saved } });
+      }
+      return saved;
+    });
+  };
+
+  const hasPendingCheckin = (userId: UserId, taskId: TaskId): boolean => {
+    const current = repo.get(userId, taskId);
+    return current?.state === "working" && current.checkinAt !== undefined;
   };
 
   const deleteTask = (
@@ -884,19 +1028,51 @@ export function createProjectService(options: TaskServiceOptions) {
         updatedAt: now(),
       };
       if (reopened) delete next.settledAt;
-      if (event.type === "run.started" && latest.scheduledAt !== undefined) {
-        delete next.scheduledAt;
+      if (event.type === "run.started") {
+        if (latest.scheduledAt !== undefined) {
+          delete next.scheduledAt;
+        }
+        clearCheckinFields(next, run.trigger === "user");
+      }
+      let autoRecovering = false;
+      if (event.type === "run.finished") {
+        if (run.status === "succeeded") {
+          if (latest.state === "settled") {
+            clearCheckinFields(next);
+          } else if (latest.checkinAt === undefined) {
+            delete next.stallRecoveries;
+          }
+        } else if (
+          run.status === "failed" &&
+          run.error?.code === "stall_timeout" &&
+          latest.state === "working" &&
+          latest.checkinAt === undefined &&
+          (latest.stallRecoveries ?? 0) < MAX_TASK_STALL_RECOVERIES &&
+          (latest.checkinCount ?? 0) < MAX_TASK_CHECKINS
+        ) {
+          const at = next.updatedAt;
+          next.stallRecoveries = (latest.stallRecoveries ?? 0) + 1;
+          next.checkinAt = at + STALL_RECOVERY_DELAY_MS;
+          next.checkinPrompt = STALL_RECOVERY_PROMPT;
+          autoRecovering = true;
+        }
       }
       const saved = repo.update(run.userId, next);
       if (!saved) return;
       emit(run.userId, { type: "task.updated", data: { task: saved } });
 
+      const waitingForCheckin =
+        run.status === "succeeded" &&
+        saved.state === "working" &&
+        saved.checkinAt !== undefined;
       if (
         event.type === "run.finished" &&
         (run.status === "succeeded" || run.status === "failed") &&
         latest.lastRunStatus !== run.status &&
         !pendingHandoffStarts.has(run.id) &&
-        !reportedRuns.has(run.id)
+        !reportedRuns.has(run.id) &&
+        !waitingForCheckin &&
+        !autoRecovering
       ) {
         const at = saved.updatedAt;
         const assignedBot = options.bots.get(run.userId, saved.botId);
@@ -1004,6 +1180,56 @@ export function createProjectService(options: TaskServiceOptions) {
         });
       track(p);
     }
+    for (const task of repo.dueCheckins(at)) {
+      if (firing.has(task.id)) continue;
+      const user = options.users.get(task.userId);
+      if (!user || user.disabled) continue;
+      const bot = options.bots.get(task.userId, task.botId);
+      if (!bot || bot.archivedAt !== undefined) continue;
+      let dispatchPrompt: string | undefined;
+      const updatedTask = options.stream.commit((emit) => {
+        const cur = repo.get(task.userId, task.id);
+        if (!cur) return null;
+        if (
+          cur.state !== "working" ||
+          cur.checkinAt === undefined ||
+          cur.checkinAt > at ||
+          cur.lastRunStatus === "queued" ||
+          cur.lastRunStatus === "running" ||
+          cur.lastRunStatus === "awaiting_approval"
+        ) {
+          return null;
+        }
+        const nextCount = (cur.checkinCount ?? 0) + 1;
+        dispatchPrompt = formatCheckinPrompt(nextCount, cur.checkinPrompt);
+        const next: Task = {
+          ...cur,
+          checkinCount: nextCount,
+          updatedAt: at,
+        };
+        delete next.checkinAt;
+        delete next.checkinPrompt;
+        const saved = repo.update(task.userId, next);
+        if (saved) {
+          emit(task.userId, { type: "task.updated", data: { task: saved } });
+        }
+        return saved;
+      });
+      if (!updatedTask || dispatchPrompt === undefined) continue;
+      firing.add(task.id);
+      const p = startTaskRun(
+        task.userId,
+        updatedTask,
+        dispatchPrompt,
+        undefined,
+        false,
+      )
+        .then(() => undefined)
+        .finally(() => {
+          firing.delete(task.id);
+        });
+      track(p);
+    }
   };
 
   const start = (): void => {
@@ -1070,6 +1296,9 @@ export function createProjectService(options: TaskServiceOptions) {
     updateTask,
     handoffTask,
     runTaskNow,
+    scheduleCheckin,
+    captureRuntimeTimer,
+    hasPendingCheckin,
     deleteTask,
     onRunEvent,
     onRunSettled,
