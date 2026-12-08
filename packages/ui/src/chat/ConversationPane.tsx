@@ -65,6 +65,7 @@ import { MessageRow } from "./MessageRow.tsx";
 import { visibleMessages } from "./messages.ts";
 import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
 import { TracePanel, type TraceView } from "./TracePanel.tsx";
+import { messageDayLabels } from "./timestamp.ts";
 import { DEFAULT_TOPIC_DAYS, topicExpiryDays, topicTitle } from "./topics.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
 
@@ -256,6 +257,7 @@ export function ConversationPane({
   // before it leaves the chat. Undefined outside the app (a bare `ChatView` in a test).
   const nav = useNav();
   const shown = visibleMessages(messages);
+  const dayDividers = messageDayLabels(shown, now);
   // OB-95: a resolved sudo card goes once the user writes again.
   const lastUserMessageAt = messages.findLast(
     (m) => m.role === "user",
@@ -964,6 +966,7 @@ export function ConversationPane({
                   onDone={onDoneAnimationComplete}
                   onOpenTrace={onOpenTrace}
                   showAttachment={showAttachment}
+                  dayDivider={dayDividers.get(message.id)}
                 />,
                 ...failuresAt(message.id),
               ];

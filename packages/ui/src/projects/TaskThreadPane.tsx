@@ -37,6 +37,7 @@ import {
   TraceStepList,
   type TraceView,
 } from "../chat/TracePanel.tsx";
+import { messageDayLabels } from "../chat/timestamp.ts";
 import type { ChatViewProps } from "../chat/types.ts";
 import { visible } from "../shared/text.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
@@ -259,6 +260,7 @@ export function TaskThreadPane({
   }, [editingTitle]);
 
   const shown = visibleMessages(messages);
+  const dayDividers = messageDayLabels(shown, now);
   const lastUserMessageAt = messages.findLast(
     (m) => m.role === "user",
   )?.createdAt;
@@ -787,6 +789,7 @@ export function TaskThreadPane({
                       onDone={undefined}
                       onOpenTrace={onOpenTrace}
                       showAttachment={showAttachment}
+                      dayDivider={dayDividers.get(message.id)}
                     />
                   )}
                   {failuresAt(message.id)}
