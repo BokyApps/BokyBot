@@ -32,6 +32,7 @@ import {
   removeToken,
   type Upload,
   uniqueName,
+  uploadErrorText,
 } from "./ComposerAttachments.tsx";
 import { useChatFontSize } from "./chat-font.ts";
 import {
@@ -51,6 +52,11 @@ import {
   mentionQuery,
   mentionSlug,
 } from "./mentions.ts";
+import {
+  isLikelyImage,
+  needsImagePreparation,
+  prepareImageUpload,
+} from "./prepare-image.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
 
 export function Composer({
@@ -58,6 +64,7 @@ export function Composer({
   enabled,
   onSend,
   upload = uploadFile,
+  prepareImage = prepareImageUpload,
   initial,
   draftKey,
   clock,
@@ -72,6 +79,8 @@ export function Composer({
   enabled: boolean;
   onSend: ChatViewProps["onSend"];
   upload?: Upload | undefined;
+  /** Injectable image downscale/transcode helper for tests; defaults to `prepareImageUpload`. */
+  prepareImage?: typeof prepareImageUpload | undefined;
   initial?: ComposerSeed | undefined;
   /** Storage key for unsent text (conversation id or `new:<botId>`). */
   draftKey?: string | undefined;
@@ -207,12 +216,41 @@ export function Composer({
     controllers.current.set(item.key, controller);
     setItems((prev) =>
       prev.map((one) =>
-        one.key === item.key ? { ...one, status: "uploading", sent: 0 } : one,
+        one.key === item.key
+          ? { ...one, status: "uploading", sent: 0, error: undefined }
+          : one,
       ),
     );
+    const needsPrep = needsImagePreparation(item.file, item.name);
     const promise = (async (): Promise<Attachment | undefined> => {
+      let uploadBlob = item.file;
+      let uploadName = item.name;
+      let uploadMediaType = item.mediaType;
       try {
-        const attachment = await upload(item.file, item.name, {
+        if (needsPrep) {
+          const prepared = await prepareImage(item.file, item.name, {
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) return undefined;
+          if (prepared.converted) {
+            uploadBlob = prepared.file;
+            uploadName = item.token === undefined ? prepared.name : item.name;
+            uploadMediaType = prepared.mediaType;
+            setItems((prev) =>
+              prev.map((one) =>
+                one.key === item.key
+                  ? {
+                      ...one,
+                      file: prepared.file,
+                      mediaType: prepared.mediaType,
+                      total: prepared.file.size,
+                    }
+                  : one,
+              ),
+            );
+          }
+        }
+        const attachment = await upload(uploadBlob, uploadName, {
           signal: controller.signal,
           onProgress: (sent, total) => {
             setItems((prev) =>
@@ -237,10 +275,18 @@ export function Composer({
           ),
         );
         return attachment;
-      } catch {
+      } catch (err) {
+        if (controller.signal.aborted) return undefined;
+        const message = uploadErrorText(
+          err,
+          uploadMediaType.startsWith("image/") ||
+            isLikelyImage(uploadBlob, uploadName),
+        );
         setItems((prev) =>
           prev.map((one) =>
-            one.key === item.key ? { ...one, status: "failed" } : one,
+            one.key === item.key
+              ? { ...one, status: "failed", error: message }
+              : one,
           ),
         );
         return undefined;
@@ -574,12 +620,12 @@ export function Composer({
         ref={fileInput}
         type="file"
         multiple
-        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        className="sr-only"
         onChange={(event) => {
           const input = event.currentTarget;
           addFiles(Array.from(input.files ?? []), false);
-          // Choosing the same file twice fires no change otherwise.
-          input.value = "";
         }}
       />
       <div className="flex items-end gap-2">
@@ -588,7 +634,14 @@ export function Composer({
           aria-label="Attach files"
           title="Attach files"
           disabled={!enabled || sending}
-          onClick={() => fileInput.current?.click()}
+          onClick={() => {
+            const input = fileInput.current;
+            if (!input) return;
+            // Reset before opening the picker rather than inside `onChange`: clearing it
+            // synchronously after `onChange` can invalidate Android Chrome `content://` handles.
+            input.value = "";
+            input.click();
+          }}
           className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card border border-border bg-bg text-lg text-muted hover:text-fg disabled:opacity-40"
         >
           {/* The house icons are inline SVG (HeaderButton), but the XSS corpus test rejects
