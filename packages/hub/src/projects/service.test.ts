@@ -672,6 +672,335 @@ describe("createProjectService", () => {
     expect(reopened.lastRunStatus).toBe("running");
   });
 
+  test("onRunEvent reports finished tasks back into sourceConversationId with runId, attachments, and deduplication", async () => {
+    const s = setup();
+    const sourceConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Boss main",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      {
+        title: "Audit Asus",
+        prompt: "Inspect Asus",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+    const runId = must(task.lastRunId, "task.lastRunId");
+    const attachmentId = newId("attachment");
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: task.id, state: "settled" },
+    );
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: task.conversationId,
+      role: "assistant",
+      text: "Audit found 0 blockers and fixed GRUB.",
+      final: true,
+      runId,
+      attachments: [
+        {
+          id: attachmentId,
+          mediaType: "image/png",
+          size: 42,
+          name: "audit.png",
+        },
+      ],
+      createdAt: T0 + 2_000,
+    });
+
+    const finishedRun: Run = {
+      id: runId,
+      userId: s.owner.user.id,
+      botId: s.owner.bot.id,
+      conversationId: task.conversationId,
+      trigger: "task",
+      status: "succeeded",
+      tainted: true,
+      taintSources: ["shell"],
+      startedAt: T0,
+      finishedAt: T0 + 3_000,
+    };
+
+    s.advance(3_000);
+    s.emitted.length = 0;
+    s.service.onRunEvent({ type: "run.finished", data: { run: finishedRun } });
+
+    const msgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      sourceConv.id,
+    );
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]?.role).toBe("assistant");
+    expect(msgs[0]?.final).toBe(true);
+    expect(msgs[0]?.runId).toBe(runId);
+    expect(msgs[0]?.attachments).toEqual([
+      {
+        id: attachmentId,
+        mediaType: "image/png",
+        size: 42,
+        name: "audit.png",
+      },
+    ]);
+    expect(msgs[0]?.text).toBe(
+      "**Task completed:** Audit Asus\n\nAudit found 0 blockers and fixed GRUB.",
+    );
+    expect(
+      s.storage.conversations.get(s.owner.user.id, sourceConv.id)?.updatedAt,
+    ).toBe(T0 + 4_000);
+    expect(
+      s.emitted.some(
+        (e) =>
+          e.event.type === "message.created" &&
+          e.event.data.message.conversationId === sourceConv.id,
+      ),
+    ).toBe(true);
+    expect(
+      s.emitted.some(
+        (e) =>
+          e.event.type === "conversation.updated" &&
+          e.event.data.conversation.id === sourceConv.id,
+      ),
+    ).toBe(true);
+
+    // Duplicate run.finished for the same runId must not post twice.
+    s.service.onRunEvent({ type: "run.finished", data: { run: finishedRun } });
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
+    ).toHaveLength(1);
+  });
+
+  test("onRunEvent reports non-settled update, failure, and fallback main chat with cross-bot attribution while skipping cancelled/handoff", async () => {
+    const s = setup();
+    const userSource = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Boss chat",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+
+    // 1. Succeeded but not settled -> **Task update:**
+    //    Plus cross-bot attribution when delegated to helperBot.
+    const helperTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Review kernel",
+        prompt: "Check kernel",
+        botId: s.helperBot.id,
+        sourceConversationId: userSource.id,
+      },
+    );
+    const run1Id = must(helperTask.lastRunId, "helperTask.lastRunId");
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: helperTask.conversationId,
+      role: "assistant",
+      text: "Kernel 7.0.0-48 is ready.",
+      final: true,
+      runId: run1Id,
+      createdAt: T0 + 1_000,
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: run1Id,
+          userId: s.owner.user.id,
+          botId: s.helperBot.id,
+          conversationId: helperTask.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: T0 + 1_100,
+        },
+      },
+    });
+
+    // 2. Failed task run -> **Task failed (<BotName>):**
+    const failRunId = newId("run");
+    const failRun: Run = {
+      id: failRunId,
+      userId: s.owner.user.id,
+      botId: s.helperBot.id,
+      conversationId: helperTask.conversationId,
+      trigger: "task",
+      status: "running",
+      tainted: false,
+      taintSources: [],
+      startedAt: T0 + 1_200,
+    };
+    s.service.onRunEvent({ type: "run.started", data: { run: failRun } });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          ...failRun,
+          status: "failed",
+          error: { code: "tool_failed", message: "ssh timed out" },
+          finishedAt: T0 + 1_300,
+        },
+      },
+    });
+
+    // 3. Cancelled run -> no report posted.
+    const cancelRunId = newId("run");
+    const cancelRun: Run = {
+      id: cancelRunId,
+      userId: s.owner.user.id,
+      botId: s.helperBot.id,
+      conversationId: helperTask.conversationId,
+      trigger: "task",
+      status: "running",
+      tainted: false,
+      taintSources: [],
+      startedAt: T0 + 1_400,
+    };
+    s.service.onRunEvent({ type: "run.started", data: { run: cancelRun } });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          ...cancelRun,
+          status: "cancelled",
+          finishedAt: T0 + 1_500,
+        },
+      },
+    });
+
+    const sourceMsgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      userSource.id,
+    );
+    expect(sourceMsgs.map((m) => m.text)).toEqual([
+      `**Task update (${s.helperBot.name}):** Review kernel\n\nKernel 7.0.0-48 is ready.`,
+      `**Task failed (${s.helperBot.name}):** Review kernel\n\nssh timed out`,
+    ]);
+
+    // 4. Intermediate handoff turn inside task thread -> no report for the handoff run itself.
+    const hopTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Deploy step",
+        prompt: "Start deploy",
+        botId: s.owner.bot.id,
+        sourceConversationId: userSource.id,
+      },
+    );
+    const hopRunId = must(hopTask.lastRunId, "hopTask.lastRunId");
+    await s.service.handoffTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: hopTask.id, botId: s.helperBot.id, note: "Finish deploy" },
+      { inTaskConversation: true, runId: hopRunId },
+    );
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: hopRunId,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: hopTask.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0 + 1_600,
+          finishedAt: T0 + 1_700,
+        },
+      },
+    });
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, userSource.id),
+    ).toHaveLength(2);
+
+    // 5. Fallback to assigned bot's main chat when sourceConversationId is deleted.
+    const orphanConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Temporary",
+      createdAt: T0 + 20,
+      updatedAt: T0 + 20,
+      kind: "topic",
+    });
+    const fallbackTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Fallback test",
+        prompt: "Run fallback",
+        botId: s.helperBot.id,
+        sourceConversationId: orphanConv.id,
+      },
+    );
+    const fallbackRunId = must(
+      fallbackTask.lastRunId,
+      "fallbackTask.lastRunId",
+    );
+    s.storage.conversations.delete(s.owner.user.id, orphanConv.id);
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: fallbackTask.conversationId,
+      role: "assistant",
+      text: "Fallback summary arrived.",
+      final: true,
+      runId: fallbackRunId,
+      createdAt: T0 + 2_000,
+    });
+    s.emitted.length = 0;
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: fallbackRunId,
+          userId: s.owner.user.id,
+          botId: s.helperBot.id,
+          conversationId: fallbackTask.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0 + 2_000,
+          finishedAt: T0 + 2_100,
+        },
+      },
+    });
+    const helperMain = must(
+      s.storage.conversations.main(s.owner.user.id, s.helperBot.id),
+      "helperBot main",
+    );
+    expect(
+      s.emitted.some(
+        (e) =>
+          e.event.type === "conversation.created" &&
+          e.event.data.conversation.id === helperMain.id,
+      ),
+    ).toBe(true);
+    const mainMsgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      helperMain.id,
+    );
+    expect(mainMsgs).toHaveLength(1);
+    expect(mainMsgs[0]?.text).toBe(
+      "**Task update:** Fallback test\n\nFallback summary arrived.",
+    );
+  });
+
   test("scheduler tick dispatches due tasks, clears failed schedules, skips archived/disabled, and deleteTask + beforeBotDelete clean up", async () => {
     const s = setup({
       sendBehavior: async (userId, params) => {

@@ -190,6 +190,7 @@ function tasksSection(
       : "a background task";
     lines.push(
       `You are running inside ${scopeLabel} (a background task thread). Execute the full investigation and work directly here${has("task_spawn") ? ` — do NOT call ${name("task_spawn")} to re-wrap this same request (only use ${name("task_spawn")} for a genuinely separate follow-up task)` : ""}.`,
+      "Your final reply in this task thread is automatically reported back to the user in the chat where the task started, so finish with a clear, concise summary of the result.",
       taskContext.allowSwarm
         ? "Swarm mode is enabled for this brain: you may spawn multiple parallel subagents when helpful to divide independent work."
         : "Single-subagent mode is active for this brain: swarms are disabled and you may use at most one subagent in this run; otherwise do the work directly.",

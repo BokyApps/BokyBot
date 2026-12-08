@@ -5,6 +5,7 @@ import {
   type ConversationId,
   type DeviceId,
   ErrorCode,
+  LIMITS,
   ManagedRuntimeId,
   newId,
   RpcError,
@@ -86,9 +87,9 @@ export interface TaskServiceOptions {
   bots: Pick<BotsRepo, "get" | "list">;
   conversations: Pick<
     ConversationsRepo,
-    "create" | "get" | "update" | "reassignLead"
+    "create" | "get" | "update" | "reassignLead" | "main" | "getOrCreateMain"
   >;
-  messages: Pick<MessagesRepo, "create">;
+  messages: Pick<MessagesRepo, "create" | "finalForRun">;
   runtimeSessions: Pick<RuntimeSessionsRepo, "clear">;
   users: Pick<UsersRepo, "get">;
   runtimeSettings?: Pick<
@@ -206,6 +207,39 @@ function titleFromPrompt(prompt: string): string {
   return "New task";
 }
 
+function formatTaskReport(opts: {
+  title: string;
+  state: TaskState;
+  status: "succeeded" | "failed";
+  botName?: string | undefined;
+  includeBotName: boolean;
+  answerText?: string | undefined;
+  errorMessage?: string | undefined;
+}): string {
+  const label =
+    opts.status === "failed"
+      ? "Task failed"
+      : opts.state === "settled"
+        ? "Task completed"
+        : "Task update";
+  const cleanBot =
+    opts.includeBotName && opts.botName
+      ? sanitizeSingleLine(opts.botName, 80)
+      : "";
+  const botSuffix = cleanBot ? ` (${cleanBot})` : "";
+  const cleanTitle = sanitizeSingleLine(opts.title, 200) || "Background task";
+  const header = `**${label}${botSuffix}:** ${cleanTitle}`;
+  const trimmedAnswer = opts.answerText?.trim();
+  const body = trimmedAnswer
+    ? trimmedAnswer
+    : opts.status === "failed"
+      ? opts.errorMessage?.trim() || "The background task failed."
+      : "Finished. Open the Tasks tab for full details.";
+  const combined = `${header}\n\n${body}`;
+  if (combined.length <= LIMITS.messageText) return combined;
+  return `${combined.slice(0, LIMITS.messageText - 1)}…`;
+}
+
 function parseField<T>(
   schema: {
     safeParse: (v: unknown) => { success: true; data: T } | { success: false };
@@ -234,6 +268,7 @@ export function createProjectService(options: TaskServiceOptions) {
   const pendingHandoffStarts = new Map<RunId, PendingHandoffStart>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
   const conversationWaiters = new Map<ConversationId, Set<() => void>>();
+  const reportedRuns = new Set<RunId>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
 
@@ -828,6 +863,7 @@ export function createProjectService(options: TaskServiceOptions) {
       current.state !== nextState;
     if (!changed) return;
 
+    let reportedRunId: RunId | undefined;
     options.stream.commit((emit) => {
       const latest = repo.get(run.userId, current.id);
       if (!latest) return;
@@ -852,10 +888,103 @@ export function createProjectService(options: TaskServiceOptions) {
         delete next.scheduledAt;
       }
       const saved = repo.update(run.userId, next);
-      if (saved) {
-        emit(run.userId, { type: "task.updated", data: { task: saved } });
+      if (!saved) return;
+      emit(run.userId, { type: "task.updated", data: { task: saved } });
+
+      if (
+        event.type === "run.finished" &&
+        (run.status === "succeeded" || run.status === "failed") &&
+        latest.lastRunStatus !== run.status &&
+        !pendingHandoffStarts.has(run.id) &&
+        !reportedRuns.has(run.id)
+      ) {
+        const at = saved.updatedAt;
+        const assignedBot = options.bots.get(run.userId, saved.botId);
+        let targetConv =
+          saved.sourceConversationId &&
+          saved.sourceConversationId !== saved.conversationId
+            ? options.conversations.get(run.userId, saved.sourceConversationId)
+            : null;
+        if (targetConv?.archivedAt !== undefined) {
+          targetConv = null;
+        }
+        if (
+          !targetConv &&
+          assignedBot &&
+          assignedBot.archivedAt === undefined
+        ) {
+          const existingMain = options.conversations.main(
+            run.userId,
+            assignedBot.id,
+          );
+          targetConv =
+            existingMain ??
+            options.conversations.getOrCreateMain(run.userId, {
+              id: newId("conversation"),
+              botId: assignedBot.id,
+              title: assignedBot.name,
+              at,
+            });
+          if (!existingMain) {
+            emit(run.userId, {
+              type: "conversation.created",
+              data: { conversation: targetConv },
+            });
+          }
+        }
+        if (targetConv && targetConv.id !== saved.conversationId) {
+          const finalMsg = options.messages.finalForRun(
+            run.userId,
+            saved.conversationId,
+            run.id,
+          );
+          const reportText = formatTaskReport({
+            title: saved.title,
+            state: saved.state,
+            status: run.status,
+            botName: assignedBot?.name,
+            includeBotName: saved.botId !== targetConv.botId,
+            answerText: finalMsg?.text,
+            errorMessage: run.error?.message,
+          });
+          const reportMsg = options.messages.create(run.userId, {
+            id: newId("message"),
+            conversationId: targetConv.id,
+            role: "assistant",
+            text: reportText,
+            final: true,
+            runId: run.id,
+            ...(finalMsg?.attachments && finalMsg.attachments.length > 0
+              ? { attachments: finalMsg.attachments }
+              : {}),
+            createdAt: at,
+          });
+          emit(run.userId, {
+            type: "message.created",
+            data: { message: reportMsg },
+          });
+          const touched = options.conversations.update(
+            run.userId,
+            targetConv.id,
+            { updatedAt: at },
+          );
+          if (touched) {
+            emit(run.userId, {
+              type: "conversation.updated",
+              data: { conversation: touched },
+            });
+          }
+          reportedRunId = run.id;
+        }
       }
     });
+    if (reportedRunId !== undefined) {
+      reportedRuns.add(reportedRunId);
+      if (reportedRuns.size > 1000) {
+        const oldest = reportedRuns.values().next().value;
+        if (oldest !== undefined) reportedRuns.delete(oldest);
+      }
+    }
   };
 
   const tick = (): void => {

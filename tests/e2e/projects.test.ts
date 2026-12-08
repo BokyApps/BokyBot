@@ -285,11 +285,21 @@ describe("Tasks end-to-end flow", () => {
     ).toBe(spawned.id);
     expect(selectWorkingTaskCount(client.store.getState())).toBe(1);
 
-    // Task thread has the bot's reply hydrated over the WebSocket stream
+    // Task thread AND main chat both receive the initial task report
     await eventually(() =>
       selectMessages(client.store.getState(), spawned.conversationId).some(
         (m) =>
           m.role === "assistant" &&
+          m.text.includes("Nginx installed and firewall configured."),
+      )
+        ? true
+        : undefined,
+    );
+    await eventually(() =>
+      selectMessages(client.store.getState(), mainChat.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes("**Task update:** Configure staging server") &&
           m.text.includes("Nginx installed and firewall configured."),
       )
         ? true
@@ -339,6 +349,18 @@ describe("Tasks end-to-end flow", () => {
       selectMessages(client.store.getState(), spawned.conversationId).some(
         (m) =>
           m.role === "assistant" &&
+          m.text.includes("TLS certificates verified and Nginx reloaded"),
+      )
+        ? true
+        : undefined,
+    );
+    await eventually(() =>
+      selectMessages(client.store.getState(), mainChat.conversationId).some(
+        (m) =>
+          m.role === "assistant" &&
+          m.text.includes(
+            "**Task update (Worker):** Configure staging server",
+          ) &&
           m.text.includes("TLS certificates verified and Nginx reloaded"),
       )
         ? true

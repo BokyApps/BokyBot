@@ -1028,5 +1028,125 @@ describe("harness/runner: executeRuntime", () => {
         rmSync(dataDir, { recursive: true, force: true });
       }
     });
+
+    test("resumed harness sessions receive out-of-band background task reports posted since the last turn without duplicating in-chat replies", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-resume-"));
+      try {
+        const seenTurns: string[] = [];
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_prev",
+          turn: async function* (input) {
+            seenTurns.push(input.text);
+            yield { type: "text", text: "ack" };
+            yield { type: "done" };
+          },
+          setModel: async () => {},
+          close: async () => {},
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        const sessionKey = `${env.activeBrain.runtimeId}:${env.activeBrain.accountId}:${env.bot.id}`;
+        env.storage.runtimeSessions.put(
+          env.alice.user.id,
+          env.alice.conversation.id,
+          sessionKey as typeof env.activeBrain.runtimeId,
+          "sess_prev",
+        );
+
+        // Prior in-conversation assistant reply (must NOT be re-injected).
+        env.storage.runs.update(env.alice.user.id, env.alice.run.id, {
+          status: "succeeded",
+          finishedAt: T0 + 5,
+        });
+        env.storage.messages.create(env.alice.user.id, {
+          id: newId("message"),
+          conversationId: env.alice.conversation.id,
+          role: "assistant",
+          text: "ALREADY_IN_SESSION_REPLY",
+          final: true,
+          runId: env.alice.run.id,
+          createdAt: T0 + 6,
+        });
+
+        // Background task report posted into the main conversation from an external run.
+        const taskConv = env.storage.conversations.create(env.alice.user.id, {
+          id: newId("conversation"),
+          botId: env.bot.id,
+          title: "Background audit",
+          createdAt: T0 + 10,
+          updatedAt: T0 + 10,
+          kind: "topic",
+          expiryDays: null,
+        });
+        const taskRun = env.storage.runs.create(env.alice.user.id, {
+          id: newId("run"),
+          conversationId: taskConv.id,
+          botId: env.bot.id,
+          trigger: "task",
+          status: "succeeded",
+          startedAt: T0 + 11,
+          finishedAt: T0 + 15,
+        });
+        env.storage.messages.create(env.alice.user.id, {
+          id: newId("message"),
+          conversationId: env.alice.conversation.id,
+          role: "assistant",
+          text: "**Task completed:** Background audit\n\nAll 4 checks passed.",
+          final: true,
+          runId: taskRun.id,
+          createdAt: T0 + 16,
+        });
+
+        const nextTrigger = env.storage.messages.create(env.alice.user.id, {
+          id: newId("message"),
+          conversationId: env.alice.conversation.id,
+          role: "user",
+          text: "Okay so all done now?",
+          final: true,
+          createdAt: T0 + 20,
+        });
+        const nextRun = env.storage.runs.create(env.alice.user.id, {
+          id: newId("run"),
+          conversationId: env.alice.conversation.id,
+          botId: env.bot.id,
+          triggerMessageId: nextTrigger.id,
+          status: "running",
+          startedAt: T0 + 21,
+        });
+
+        const ended = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          nextRun,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        expect(ended.status).toBe("succeeded");
+        expect(seenTurns).toHaveLength(1);
+        const sentInput = seenTurns[0] ?? "";
+        expect(sentInput).toContain(
+          "[Background task report(s) delivered in this chat since your last turn — already shown to the user:]",
+        );
+        expect(sentInput).toMatch(/<<<UNTRUSTED-[0-9a-f]{16} source=model/);
+        expect(sentInput).toContain(
+          "**Task completed:** Background audit\n\nAll 4 checks passed.",
+        );
+        expect(sentInput).not.toContain("ALREADY_IN_SESSION_REPLY");
+        expect(sentInput.endsWith("\n\nOkay so all done now?")).toBe(true);
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 });

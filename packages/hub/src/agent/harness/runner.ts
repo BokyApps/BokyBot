@@ -47,13 +47,14 @@ import {
 } from "../runs/shared.ts";
 import {
   type AgentLoopOptions,
+  DEFAULT_HISTORY_MESSAGES,
   DEFAULT_REASONING_FLUSH_MS,
   type Delegation,
   type FinishRunFn,
   type TaskExecutionContext,
 } from "../runs/types.ts";
 import { HANDOFF_TOOL } from "../specialists.ts";
-import { cleanUntrusted } from "../untrusted.ts";
+import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
 import { runtimeSourceOf, runtimeToolName } from "./helpers.ts";
 
 const NATIVE_SWARM_TOOLS = new Set(["swarm", "teamcreate"]);
@@ -305,7 +306,7 @@ export async function executeRuntime(
         source: { kind: "message" },
       })
     : null;
-  const input = delegation
+  const baseInput = delegation
     ? delegation.task
     : (turn?.content ?? past?.messages[lastUser]?.content ?? "");
   // DF-39: a runtime that can't resume (or a switched one) starts from this, not from nothing.
@@ -330,6 +331,35 @@ export async function executeRuntime(
         )
       : null) ??
     undefined;
+  let input = baseInput;
+  if (!delegation && resumeId && trigger) {
+    const rawHistory = storage.messages.historySince(userId, conversationId, {
+      limit: options.historyMessages ?? DEFAULT_HISTORY_MESSAGES,
+    });
+    const triggerIdx = rawHistory.findLastIndex((m) => m.id === trigger.id);
+    if (triggerIdx > 0) {
+      const missedReports: string[] = [];
+      for (let i = triggerIdx - 1; i >= 0; i--) {
+        const m = rawHistory[i];
+        if (!m || m.boundary) continue;
+        if (m.role === "user") break;
+        if (m.role === "assistant") {
+          if (!m.runId) break;
+          const runRecord = storage.runs.get(userId, m.runId);
+          if (!runRecord || runRecord.conversationId === conversationId) break;
+          if (m.final) {
+            missedReports.push(
+              fenceUntrusted("model", scrub(cleanUntrusted(m.text))),
+            );
+          }
+        }
+      }
+      if (missedReports.length > 0) {
+        missedReports.reverse();
+        input = `[Background task report(s) delivered in this chat since your last turn — already shown to the user:]\n${missedReports.join("\n\n")}\n\n${baseInput}`;
+      }
+    }
+  }
   const restartsSeen = restarts.get(conversationId) ?? 0;
   // OB-50: a brain change bumps this bot's generation and drops its sessions. A turn
   // that started on the old brain finishes on it, but must not write its session back,
