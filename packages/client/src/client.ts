@@ -1307,18 +1307,33 @@ export class HubClient {
     return this.#request("composio.toolkits", { query });
   }
 
-  /** Starts a hosted Composio sign-in for one app; `url` opens in a new tab. */
+  /** Starts a hosted Composio sign-in for one app (or an extra account); `url` opens in a new tab. */
   composioLink(
     toolkit: string,
+    options?: { alias?: string },
   ): Promise<ResultOf<typeof ClientToHub, "composio.link">> {
-    return this.#request("composio.link", { toolkit });
+    return this.#request("composio.link", {
+      toolkit,
+      ...(options?.alias !== undefined ? { alias: options.alias } : {}),
+    });
   }
 
-  /** Removes one linked app at Composio. */
+  /** Removes one linked app (or one specific account when `accountId` is passed) at Composio. */
   composioUnlink(
     toolkit: string,
+    accountId?: string,
   ): Promise<ResultOf<typeof ClientToHub, "composio.unlink">> {
-    return this.#request("composio.unlink", { toolkit });
+    return this.#request("composio.unlink", {
+      toolkit,
+      ...(accountId !== undefined ? { accountId } : {}),
+    });
+  }
+
+  /** Sets or updates a user-defined alias on a linked Composio account. */
+  composioRenameAccount(
+    input: ParamsIn<typeof ClientToHub, "composio.renameAccount">,
+  ): Promise<ResultOf<typeof ClientToHub, "composio.renameAccount">> {
+    return this.#request("composio.renameAccount", input);
   }
 
   /** The owner's read/write classification of one linked tool. */

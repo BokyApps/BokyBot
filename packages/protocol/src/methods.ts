@@ -36,6 +36,7 @@ import {
   BotEmailView,
   ComposioApprovalPreset,
   ComposioLinkResult,
+  ComposioLinkView,
   ComposioStatusView,
   ComposioToolkitView,
   ComposioToolView,
@@ -1919,8 +1920,8 @@ export const ClientToHub = {
   /**
    * CN-09: the caller's optional Composio account and the apps linked through it.
    * `refresh` asks the Hub to check pending or revoked links with Composio first; it is
-   * what the Connectors tile polls while a sign-in is open. Never a key, session id or
-   * connected-account id.
+   * what the Connectors tile polls while a sign-in is open. Never an API key, token, or
+   * `router_session`.
    */
   "composio.status": request(
     z.object({ refresh: z.boolean().optional() }),
@@ -1946,20 +1947,42 @@ export const ClientToHub = {
     z.object({ toolkits: z.array(ComposioToolkitView).max(100) }),
   ),
   /**
-   * CN-09: starts a Composio connect link for an app and returns the hosted URL to open in
-   * a new tab. The link is pending until Composio reports the account active.
+   * CN-09: starts a Composio connect link for an app (or an additional account on an
+   * already-connected app) and returns the hosted URL to open in a new tab.
    */
   "composio.link": request(
-    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/) }),
+    z.object({
+      toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
+      alias: z.string().trim().min(1).max(100).optional(),
+    }),
     z.object({
       url: ComposioLinkResult.shape.url,
       link: ComposioLinkResult.shape.link,
+      accountId: ComposioLinkResult.shape.accountId,
     }),
   ),
-  /** CN-09: removes one linked app at Composio and forgets it here. */
+  /**
+   * CN-09: removes one linked app (or one specific `accountId` when provided) at
+   * Composio and forgets it here.
+   */
   "composio.unlink": request(
-    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/) }),
+    z.object({
+      toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
+      accountId: z.string().trim().min(1).max(200).optional(),
+    }),
     z.object({ removed: z.boolean() }),
+  ),
+  /**
+   * CN-09: sets or updates a user-defined alias on one of the caller's linked Composio
+   * accounts (e.g., "Personal" vs "School").
+   */
+  "composio.renameAccount": request(
+    z.object({
+      toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
+      accountId: z.string().trim().min(1).max(200),
+      alias: z.string().trim().min(1).max(100),
+    }),
+    z.object({ link: ComposioLinkView }),
   ),
   /**
    * CN-09: the owner's classification of one tool. `read` is a deliberate loosening (it

@@ -289,6 +289,18 @@ export const COMPOSIO_POPULAR_APPS: readonly ComposioPopularApp[] = [
   },
 ];
 
+/** One connected or pending account for a linked Composio toolkit. */
+export const ComposioAccountView = z.object({
+  accountId: z.string().min(1).max(200),
+  email: z.string().min(1).max(320).optional(),
+  label: z.string().min(1).max(160).optional(),
+  alias: z.string().min(1).max(100).optional(),
+  isDefault: z.boolean().optional(),
+  status: z.enum(["connected", "pending", "error"]),
+  connectedAt: Timestamp.optional(),
+});
+export type ComposioAccountView = z.infer<typeof ComposioAccountView>;
+
 /** One app linked through the user's Composio account. */
 export const ComposioLinkView = z.object({
   toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
@@ -298,6 +310,8 @@ export const ComposioLinkView = z.object({
   connectedAt: Timestamp.optional(),
   /** Why the last check failed, in plain words; never a secret. */
   lastError: z.string().min(1).max(300).optional(),
+  /** The accounts connected or pending for this app (always populated by the Hub). */
+  accounts: z.array(ComposioAccountView).max(20).optional(),
   /** The tools this app offers, common ones first, at most 40. */
   tools: z.array(ComposioToolView).max(40).optional(),
 });
@@ -313,8 +327,9 @@ export type ComposioMode = z.infer<typeof ComposioMode>;
 
 /**
  * The Composio tile's state. `connected` means a verified API key is saved; `links` names
- * only apps this user linked (or Composio Connect in consumer mode). No value, session id
- * or connected-account id crosses the wire.
+ * only apps this user linked (or Composio Connect in consumer mode). Per-app `accounts`
+ * carries opaque caller-scoped Composio `accountId`s for multi-account management; API
+ * keys, tokens, and `router_session` never cross the wire.
  */
 export const ComposioStatusView = z.object({
   connected: z.boolean(),
@@ -332,6 +347,8 @@ export const ComposioLinkResult = z.object({
   /** `https:` only, on a Composio host (the Hub refuses anything else). */
   url: z.string().max(2048),
   link: ComposioLinkView,
+  /** Newly created pending (or active) account id when returned, for slot tracking. */
+  accountId: z.string().min(1).max(200).optional(),
 });
 export type ComposioLinkResult = z.infer<typeof ComposioLinkResult>;
 

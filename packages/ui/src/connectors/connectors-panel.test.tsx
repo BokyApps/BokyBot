@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import {
   type Bot,
@@ -1546,4 +1546,311 @@ test("CN-09: error app renders Reconnect and Unlink", async () => {
   } finally {
     capture.restore();
   }
+});
+
+test("CN-09: multi-account Gmail renders alias, email/label, Default badge, + Add account, polling, per-account Cancel, Rename, and Unlink", async () => {
+  const capture = captureOpened();
+  const unlinkedCalls: { toolkit: string; accountId?: string }[] = [];
+  const renamedCalls: { toolkit: string; accountId: string; alias: string }[] =
+    [];
+  let refreshCount = 0;
+
+  const initialMultiStatus: ComposioStatusView = {
+    connected: true,
+    mode: "consumer",
+    approvalPreset: "reads_auto",
+    status: "connected",
+    links: [
+      {
+        toolkit: "composio_mcp",
+        name: "Composio Connect",
+        status: "connected",
+        tools: [],
+      },
+      {
+        toolkit: "gmail",
+        name: "Gmail",
+        status: "connected",
+        accounts: [
+          {
+            accountId: "ca_personal",
+            email: "jmsarel@gmail.com",
+            label: "jmsarel@gmail.com",
+            alias: "Personal",
+            isDefault: true,
+            status: "connected",
+          },
+          {
+            accountId: "ca_school",
+            email: "sarel@school.edu",
+            label: "sarel@school.edu",
+            status: "connected",
+          },
+        ],
+        tools: [],
+      },
+    ],
+  };
+
+  let polledStatus: ComposioStatusView = initialMultiStatus;
+  const c = {
+    ...client(),
+    composioStatus: async (refresh?: boolean) => {
+      if (refresh) refreshCount += 1;
+      return { status: polledStatus };
+    },
+    composioLink: async (toolkit: string) => {
+      const pendingLink = {
+        toolkit,
+        name: "Gmail",
+        status: "connected" as const,
+        accounts: [
+          ...(initialMultiStatus.links[1]?.accounts ?? []),
+          {
+            accountId: "ca_work_pending",
+            status: "pending" as const,
+          },
+        ],
+        tools: [],
+      };
+      const mcpLink = initialMultiStatus.links[0];
+      if (!mcpLink) throw new Error("missing composio_mcp link");
+      polledStatus = {
+        ...initialMultiStatus,
+        links: [
+          mcpLink,
+          {
+            ...pendingLink,
+            accounts: [
+              ...(initialMultiStatus.links[1]?.accounts ?? []),
+              {
+                accountId: "ca_work_pending",
+                email: "sarel@work.com",
+                label: "sarel@work.com",
+                status: "connected",
+              },
+            ],
+          },
+        ],
+      };
+      return {
+        url: "https://connect.composio.dev/link/lt_work_2",
+        accountId: "ca_work_pending",
+        link: pendingLink,
+      };
+    },
+    composioUnlink: async (toolkit: string, accountId?: string) => {
+      unlinkedCalls.push({
+        toolkit,
+        ...(accountId !== undefined ? { accountId } : {}),
+      });
+      return { removed: true };
+    },
+    composioRenameAccount: async (input: {
+      toolkit: string;
+      accountId: string;
+      alias: string;
+    }) => {
+      renamedCalls.push(input);
+      return {
+        link: {
+          toolkit: input.toolkit,
+          name: "Gmail",
+          status: "connected" as const,
+          accounts: [
+            {
+              accountId: "ca_personal",
+              email: "jmsarel@gmail.com",
+              label: "jmsarel@gmail.com",
+              alias: "Personal",
+              isDefault: true,
+              status: "connected" as const,
+            },
+            {
+              accountId: "ca_school",
+              email: "sarel@school.edu",
+              label: "sarel@school.edu",
+              alias: input.alias,
+              status: "connected" as const,
+            },
+          ],
+          tools: [],
+        },
+      };
+    },
+  };
+
+  try {
+    jest.useFakeTimers();
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialComposio={initialMultiStatus}
+      />,
+    );
+    const tile = q.getByRole("article", {
+      name: "Lots of apps (via Composio)",
+    });
+
+    // Renders both accounts with alias, email/label, and Default badge.
+    expect(tile.textContent).toContain("Personal");
+    expect(tile.textContent).toContain("jmsarel@gmail.com");
+    expect(tile.textContent).toContain("Default");
+    expect(tile.textContent).toContain("sarel@school.edu");
+
+    // Rename ca_school inline -> School.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", {
+          name: "Rename sarel@school.edu (Gmail)",
+        }),
+      );
+    });
+    const input = rtl
+      .within(tile)
+      .getByLabelText("Label for sarel@school.edu (Gmail)");
+    await rtl.act(async () => {
+      rtl.fireEvent.change(input, { target: { value: "School" } });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "Save" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(renamedCalls).toEqual([
+        { toolkit: "gmail", accountId: "ca_school", alias: "School" },
+      ]);
+      expect(tile.textContent).toContain("School");
+    });
+
+    // Click + Add account -> opens sign-in URL, shows pending row alongside active accounts, polls to Active, and stops polling.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "+ Add account (Gmail)" }),
+      );
+    });
+    expect(capture.opened).toEqual([
+      "https://connect.composio.dev/link/lt_work_2",
+    ]);
+    expect(tile.textContent).toContain("Waiting for sign-in…");
+    expect(
+      rtl.within(tile).getByRole("button", {
+        name: "Sign in to Gmail account",
+      }),
+    ).toBeTruthy();
+    expect(
+      rtl.within(tile).getByRole("button", {
+        name: "Cancel pending Gmail account",
+      }),
+    ).toBeTruthy();
+
+    await rtl.act(async () => {
+      jest.advanceTimersByTime(3000);
+    });
+    await rtl.waitFor(() => {
+      expect(refreshCount).toBe(1);
+      expect(tile.textContent).toContain("sarel@work.com");
+    });
+    // Polling stops once no accounts are pending.
+    await rtl.act(async () => {
+      jest.advanceTimersByTime(6000);
+    });
+    expect(refreshCount).toBe(1);
+
+    // Per-account 2-step Unlink removes only that account while keeping the rest intact.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", {
+          name: "Unlink sarel@work.com (Gmail)",
+        }),
+      );
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "Yes, unlink" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(unlinkedCalls).toEqual([
+        { toolkit: "gmail", accountId: "ca_work_pending" },
+      ]);
+      expect(tile.textContent).not.toContain("sarel@work.com");
+      expect(tile.textContent).toContain("jmsarel@gmail.com");
+    });
+  } finally {
+    jest.useRealTimers();
+    capture.restore();
+  }
+});
+
+test("CN-09: Cancel on a pending extra account unlinks only that pending slot and keeps the active account", async () => {
+  const unlinked: { toolkit: string; accountId?: string }[] = [];
+  const mixedStatus: ComposioStatusView = {
+    connected: true,
+    mode: "consumer",
+    approvalPreset: "reads_auto",
+    status: "connected",
+    links: [
+      {
+        toolkit: "composio_mcp",
+        name: "Composio Connect",
+        status: "connected",
+        tools: [],
+      },
+      {
+        toolkit: "gmail",
+        name: "Gmail",
+        status: "connected",
+        accounts: [
+          {
+            accountId: "ca_1",
+            email: "personal@gmail.com",
+            label: "personal@gmail.com",
+            status: "connected",
+          },
+          {
+            accountId: "ca_2_pending",
+            status: "pending",
+          },
+        ],
+        tools: [],
+      },
+    ],
+  };
+  const c = {
+    ...client(),
+    composioUnlink: async (toolkit: string, accountId?: string) => {
+      unlinked.push({
+        toolkit,
+        ...(accountId !== undefined ? { accountId } : {}),
+      });
+      return { removed: true };
+    },
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={c}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialComposio={mixedStatus}
+    />,
+  );
+  const tile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  expect(tile.textContent).toContain("personal@gmail.com");
+  expect(tile.textContent).toContain("Waiting for sign-in…");
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(tile).getByRole("button", {
+        name: "Cancel pending Gmail account",
+      }),
+    );
+  });
+  await rtl.waitFor(() => {
+    expect(unlinked).toEqual([{ toolkit: "gmail", accountId: "ca_2_pending" }]);
+    expect(tile.textContent).not.toContain("Waiting for sign-in…");
+    expect(tile.textContent).toContain("personal@gmail.com");
+  });
 });

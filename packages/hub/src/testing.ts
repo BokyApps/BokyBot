@@ -38,6 +38,8 @@ import { startHub } from "./server.ts";
 
 export {
   type FakeComposio,
+  type FakeComposioAccountSeed,
+  type FakeComposioCompleteMeta,
   type FakeComposioOptions,
   type FakeComposioRequest,
   type FakeComposioTool,
