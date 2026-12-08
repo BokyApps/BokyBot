@@ -24,6 +24,7 @@ import {
   PROTOCOL_VERSION,
   parseInbound,
   parseResult,
+  SubscriptionId,
   TOOL_CALL_SIGNED_FIELDS,
   ToolCallParams,
   ToolResultParams,
@@ -3332,5 +3333,46 @@ describe("notification preferences schemas and strict validation", () => {
         expect(res.error.code).toBe(ErrorCode.InvalidParams);
       }
     }
+  });
+});
+
+describe("subscription usage schema", () => {
+  test("accepts antigravity subscription usage with multiple windows", () => {
+    expect(SubscriptionId.safeParse("antigravity").success).toBe(true);
+    const parsed = ClientToHub["usage.subscriptions"].result.safeParse({
+      subscriptions: [
+        {
+          id: "antigravity",
+          checkedAt: 1_791_000_000_000,
+          accounts: [
+            {
+              label: "Antigravity",
+              windows: [
+                {
+                  name: "Gemini 5-hour",
+                  usedPercent: 10,
+                  resetsAt: 1_791_018_000_000,
+                },
+                {
+                  name: "Gemini Weekly",
+                  usedPercent: 35,
+                  resetsAt: 1_791_600_000_000,
+                },
+                {
+                  name: "Claude and GPT 5-hour",
+                  usedPercent: 0,
+                },
+                {
+                  name: "Claude and GPT Weekly",
+                  usedPercent: 73,
+                  resetsAt: 1_791_600_000_000,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
   });
 });

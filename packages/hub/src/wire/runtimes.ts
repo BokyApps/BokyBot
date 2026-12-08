@@ -22,7 +22,13 @@ import {
   deleteAccountHome,
 } from "../runtimes/account-home.ts";
 import { findBwrap } from "../runtimes/acp.ts";
-import { antigravityRuntime } from "../runtimes/antigravity.ts";
+import {
+  ANTIGRAVITY_ACCOUNT,
+  antigravityRuntime,
+  verifiedAntigravityInstall,
+} from "../runtimes/antigravity.ts";
+import { antigravitySignedIn } from "../runtimes/antigravity-paths.ts";
+import { antigravityPlanUsage } from "../runtimes/antigravity-usage.ts";
 import { createBrains } from "../runtimes/brains.ts";
 import {
   type ClaudeAuthMode,
@@ -256,17 +262,61 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     );
     return accounts.length ? { id: "grok", checkedAt: now(), accounts } : null;
   };
+  const antigravityUsage = async (): Promise<SubscriptionUsage | null> => {
+    if (!storage.runtimeSettings.enabled("antigravity")) return null;
+    const install = await runtimeManager.detect("antigravity");
+    if (!verifiedAntigravityInstall(install)) return null;
+    const dirs = accountDirs(
+      config.dataDir,
+      "antigravity",
+      ANTIGRAVITY_ACCOUNT,
+    );
+    if (!(await antigravitySignedIn(dirs.home))) return null;
+    const account = storage.runtimeAccounts.get(
+      "antigravity",
+      ANTIGRAVITY_ACCOUNT,
+    );
+    const label = account?.label || account?.email || "Antigravity";
+    try {
+      const raw = await antigravityPlanUsage({
+        path: install.path,
+        home: dirs.home,
+        env: config.runtimeEnv ?? {},
+      });
+      const windows = raw
+        ? (usageView({ windows: raw }, now())?.windows ?? [])
+        : [];
+      if (windows.length)
+        return {
+          id: "antigravity",
+          checkedAt: now(),
+          accounts: [{ label, windows }],
+        };
+    } catch {
+      /* A failed usage read is shown as unavailable below. */
+    }
+    logger.warn("subscription usage unavailable", {
+      subscription: "antigravity",
+    });
+    return {
+      id: "antigravity",
+      checkedAt: now(),
+      accounts: [{ label, windows: [], unavailable: true }],
+    };
+  };
   // OB-28: the sidebar's usage bars; pooled accounts are read through the proxy.
   const subscriptions = subscriptionUsage({
     management: () => cliProxy?.management() ?? null,
     enabled: (id) =>
-      id === "claude-code" || id === "codex" || id === "commandcode"
+      id === "claude-code" ||
+      id === "codex" ||
+      id === "commandcode" ||
+      id === "grok" ||
+      id === "antigravity"
         ? storage.runtimeSettings.enabled(id)
         : id === "opencode-go"
           ? storage.runtimeSettings.enabled("opencode")
-          : id === "grok"
-            ? storage.runtimeSettings.enabled("grok")
-            : false,
+          : false,
     // Sol (#507): a pooled credential is shown under its account's brain name, label first
     // then email, as its Brains card is (scan.ts), so a renamed account reads as named.
     labels: async () => {
@@ -283,15 +333,17 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
         }
       return out;
     },
-    // Command Code (OB-29), OpenCode Go and Grok read their own plans' limits. A Grok account
-    // moved into the pool (OB-69d) has no login of its own left, so it has no bars yet.
+    // Command Code (OB-29), OpenCode Go, Grok and Antigravity read their own plans' limits.
+    // A Grok account moved into the pool (OB-69d) has no login of its own left, so it has no
+    // bars yet.
     extra: async () => {
-      const [cc, go, grokPlan] = await Promise.all([
+      const [cc, go, grokPlan, antigravityPlan] = await Promise.all([
         commandcodeUsage().catch(() => null),
         opencodeGo().catch(() => null),
         grokUsage().catch(() => null),
+        antigravityUsage().catch(() => null),
       ]);
-      return [cc, go, grokPlan].filter((s) => s !== null);
+      return [cc, go, grokPlan, antigravityPlan].filter((s) => s !== null);
     },
     logger,
     now,
@@ -655,8 +707,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
   });
 
   // OB-99: agy over ACP. One account, the owner's own unshared bots, never served as an
-  // OpenAI-compatible proxy; never pooled and no usage bars (no Hub code talks to Google
-  // with its token).
+  // OpenAI-compatible proxy; never pooled (usage bars are read solely via official `agy usage`).
   const antigravity = antigravityRuntime({
     dataDir: config.dataDir,
     env: config.runtimeEnv ?? {},

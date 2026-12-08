@@ -65,6 +65,7 @@ export const SubscriptionId = z.enum([
   "claude-code",
   "codex",
   "grok",
+  "antigravity",
   "opencode-go",
   "commandcode",
 ]);

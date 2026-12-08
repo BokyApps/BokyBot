@@ -11,6 +11,7 @@ import {
   segmentFill,
   UsageBars,
   UsageButton,
+  usageEntries,
 } from "./SubscriptionUsage.tsx";
 
 withDom();
@@ -155,6 +156,59 @@ describe("OB-28 usage bars", () => {
         .getByRole("progressbar", { name: "Grok Weekly" })
         .getAttribute("aria-valuenow"),
     ).toBe("99");
+  });
+
+  test("Antigravity displays Gemini and Claude and GPT bars and omits reset text when absent", () => {
+    const antigravity: SubscriptionUsage = {
+      id: "antigravity",
+      checkedAt: NOW,
+      accounts: [
+        {
+          label: "Antigravity",
+          windows: [
+            {
+              name: "Gemini 5-hour",
+              usedPercent: 10,
+              resetsAt: NOW + 2 * HOUR,
+            },
+            {
+              name: "Gemini Weekly",
+              usedPercent: 35,
+              resetsAt: NOW + 48 * HOUR,
+            },
+            { name: "Claude and GPT 5-hour", usedPercent: 0 },
+            {
+              name: "Claude and GPT Weekly",
+              usedPercent: 73,
+              resetsAt: NOW + 72 * HOUR,
+            },
+          ],
+        },
+      ],
+    };
+    const view = rtl.render(
+      <UsageBars subscriptions={[antigravity]} now={NOW} />,
+    );
+    expect(view.getByText("Antigravity")).toBeTruthy();
+    expect(view.getAllByRole("progressbar")).toHaveLength(4);
+    expect(view.getByText("Gemini 5-hour · resets in 2 h")).toBeTruthy();
+    expect(view.getByText("Claude and GPT 5-hour")).toBeTruthy();
+    expect(usageEntries([antigravity])[0]).toEqual({
+      name: "Antigravity · Gemini 5-hour",
+      left: 90,
+    });
+
+    rtl.cleanup();
+    const [firstAccount] = antigravity.accounts;
+    if (!firstAccount) throw new Error("missing account");
+    const renamed: SubscriptionUsage = {
+      ...antigravity,
+      accounts: [{ ...firstAccount, label: "Personal" }],
+    };
+    const renamedView = rtl.render(
+      <UsageBars subscriptions={[renamed]} now={NOW} />,
+    );
+    expect(renamedView.getByText("Antigravity – Personal")).toBeTruthy();
   });
 
   test("two slots on one login get a heading and bars each (Sol, #507)", () => {

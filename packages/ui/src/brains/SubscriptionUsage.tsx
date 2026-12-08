@@ -29,6 +29,7 @@ export const SUBSCRIPTION_LABEL: Record<SubscriptionId, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   grok: "Grok",
+  antigravity: "Antigravity",
   "opencode-go": "OpenCode Go",
   commandcode: "Command Code",
 };
