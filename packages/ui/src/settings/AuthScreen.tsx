@@ -12,6 +12,7 @@ import {
   hasAndroidFeature,
   useAndroidBridge,
 } from "../android/android-bridge.ts";
+import { BokyLogo } from "../shared/BokyLogo.tsx";
 import { type AuthApi, type AuthResult, authError } from "./auth-api";
 
 const input =
@@ -89,13 +90,16 @@ export function AuthScreen({
   return (
     <div className="flex min-h-full items-center justify-center bg-bg p-4 text-fg">
       <div className="w-full max-w-sm rounded-card border border-border bg-surface p-5">
-        <h1 className="text-xl font-semibold">
-          {mode === "setup"
-            ? "Create your admin account"
-            : mode === "invite"
-              ? "Join this Hub"
-              : "Sign in to BokyBot"}
-        </h1>
+        <div className="flex items-center gap-3">
+          <BokyLogo className="size-9" />
+          <h1 className="text-xl font-semibold">
+            {mode === "setup"
+              ? "Create your admin account"
+              : mode === "invite"
+                ? "Join this Hub"
+                : "Sign in to BokyBot"}
+          </h1>
+        </div>
         <p className="mt-1 text-sm text-muted">
           {mode === "setup"
             ? "This Hub has no admin yet, so you'll be its admin. Choose a username and a password; you can add a passkey next."

@@ -7,6 +7,7 @@
 import type { Bot, Conversation } from "@bokybot/protocol";
 import { useCallback, useEffect, useId, useState } from "react";
 import { BotChats, BotChatsRail, type TopicInput } from "../bots/BotChats.tsx";
+import { BokyLogo } from "../shared/BokyLogo.tsx";
 import {
   BOTS_WIDTH_KEY,
   ColumnResizeHandle,
@@ -265,6 +266,22 @@ export function ChatView({
           onResize={botsColumn.setWidth}
           onReset={botsColumn.reset}
         />
+        <div
+          data-testid="sidebar-brand"
+          className={`hidden shrink-0 items-center border-b border-border md:flex ${
+            botsRail ? "justify-center px-1 py-2.5" : "gap-2 px-3 py-2.5"
+          }`}
+        >
+          <BokyLogo
+            {...(botsRail ? { label: "BokyBot" } : {})}
+            className="size-7"
+          />
+          {botsRail ? null : (
+            <span className="truncate font-semibold tracking-tight">
+              BokyBot
+            </span>
+          )}
+        </div>
         {chatsOpen && open ? (
           // OB-86: the phone's Chats screen is this list with the open bot's chats under
           // it; the way back to the chat it came from.

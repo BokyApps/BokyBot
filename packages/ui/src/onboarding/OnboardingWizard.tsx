@@ -50,6 +50,7 @@ import { ModelPicker } from "../brains/ModelPicker";
 import { ProviderModels } from "../brains/ProviderModels";
 import { Reauth } from "../settings/AccountPanel";
 import { type AuthApi, authError } from "../settings/auth-api";
+import { BokyLogo } from "../shared/BokyLogo.tsx";
 import {
   addParams,
   addProblem,
@@ -223,7 +224,10 @@ export function WizardPage({
   // step 1 as if the account were still to do.
   return (
     <Frame wide={step === "bots"}>
-      <h1 className="text-xl font-semibold">Set up BokyBot</h1>
+      <div className="flex items-center gap-2.5">
+        <BokyLogo className="size-7" />
+        <h1 className="text-xl font-semibold">Set up BokyBot</h1>
+      </div>
       <p className="mt-1 text-xs text-muted">
         {step === "brain"
           ? "Step 2 of 3"
