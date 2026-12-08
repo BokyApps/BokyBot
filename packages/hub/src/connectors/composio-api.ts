@@ -36,11 +36,13 @@ export type ComposioErrorKind =
   | "server"
   | "invalid";
 
-/** A Composio failure as a fixed sentence. The detail is a kind, never a body. */
+/** A Composio failure as a fixed sentence. The detail is a kind and structured code, never a body. */
 export class ComposioApiError extends Error {
   constructor(
     readonly kind: ComposioErrorKind,
     readonly status?: number,
+    readonly errorCode?: number,
+    readonly errorSlug?: string,
   ) {
     super(messages[kind]);
     this.name = "ComposioApiError";
@@ -88,16 +90,18 @@ export interface ComposioLink {
   connectedAccountId: string;
 }
 
-const Slug = z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/);
+const Slug = z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/);
 const ToolSlug = z.string().regex(/^[A-Z0-9_]{1,160}$/);
+const ErrorSlug = /^[A-Z][A-Za-z0-9_]{1,63}$/;
+const MAX_ERROR_BODY = 4096;
 
 const ToolkitItem = z.object({
   slug: Slug,
   name: z.string().min(1).max(200),
   meta: z
-    .object({ description: z.string().max(2000).optional() })
+    .object({ description: z.string().max(50_000).nullish() })
     .passthrough()
-    .optional(),
+    .nullish(),
 });
 
 const ToolkitPage = z.object({
@@ -107,11 +111,11 @@ const ToolkitPage = z.object({
 const ToolItem = z.object({
   slug: ToolSlug,
   name: z.string().min(1).max(300),
-  description: z.string().max(20_000).optional(),
-  human_description: z.string().max(20_000).optional(),
+  description: z.string().max(100_000).nullish(),
+  human_description: z.string().max(100_000).nullish(),
   toolkit: z.object({ slug: Slug }).passthrough(),
   input_parameters: z.unknown().optional(),
-  is_deprecated: z.boolean().optional(),
+  is_deprecated: z.boolean().nullish(),
 });
 
 const ToolPage = z.object({
@@ -211,15 +215,109 @@ async function readCapped(
   return new TextDecoder().decode(bytes);
 }
 
-function statusError(status: number): ComposioApiError {
-  if (status === 401) return new ComposioApiError("auth", status);
-  if (status === 403) return new ComposioApiError("forbidden", status);
-  if (status === 402 || status === 429) {
-    return new ComposioApiError("quota", status);
+async function readErrorMeta(
+  response: Response,
+  signal: AbortSignal,
+): Promise<{ errorCode?: number; errorSlug?: string }> {
+  if (!response.body) return {};
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        return {};
+      }
+      total += value.byteLength;
+      if (total > MAX_ERROR_BODY) {
+        await reader.cancel().catch(() => {});
+        return {};
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return {};
   }
-  if (status === 404) return new ComposioApiError("not_found", status);
-  if (status >= 500) return new ComposioApiError("server", status);
-  return new ComposioApiError("invalid", status);
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return {};
+    const err = (parsed as { error?: unknown }).error;
+    if (typeof err !== "object" || err === null) return {};
+    const record = err as { code?: unknown; slug?: unknown };
+    const errorCode =
+      typeof record.code === "number" &&
+      Number.isInteger(record.code) &&
+      record.code >= 1 &&
+      record.code <= 999_999
+        ? record.code
+        : undefined;
+    const errorSlug =
+      typeof record.slug === "string" && ErrorSlug.test(record.slug)
+        ? record.slug
+        : undefined;
+    return {
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(errorSlug !== undefined ? { errorSlug } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function statusError(
+  status: number,
+  meta: { errorCode?: number; errorSlug?: string } = {},
+): ComposioApiError {
+  if (status === 401) {
+    return new ComposioApiError("auth", status, meta.errorCode, meta.errorSlug);
+  }
+  if (status === 403) {
+    return new ComposioApiError(
+      "forbidden",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  if (status === 402 || status === 429) {
+    return new ComposioApiError(
+      "quota",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  if (status === 404) {
+    return new ComposioApiError(
+      "not_found",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  if (status >= 500) {
+    return new ComposioApiError(
+      "server",
+      status,
+      meta.errorCode,
+      meta.errorSlug,
+    );
+  }
+  return new ComposioApiError(
+    "invalid",
+    status,
+    meta.errorCode,
+    meta.errorSlug,
+  );
 }
 
 export function createComposioApi(
@@ -261,7 +359,9 @@ export function createComposioApi(
           method,
           headers: {
             accept: "application/json",
-            "content-type": "application/json",
+            ...(body !== undefined
+              ? { "content-type": "application/json" }
+              : {}),
             "user-agent": "BokyBot/0.1 (composio)",
             "x-api-key": key,
           },
@@ -276,8 +376,8 @@ export function createComposioApi(
         throw new ComposioApiError("redirect", response.status);
       }
       if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
-        throw statusError(response.status);
+        const meta = await readErrorMeta(response, controller.signal);
+        throw statusError(response.status, meta);
       }
       if (
         response.status === 204 ||

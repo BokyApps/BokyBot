@@ -2727,6 +2727,19 @@ describe("contract details", () => {
     expect(params.safeParse({ apiKey: "            " }).success).toBe(false);
   });
 
+  test("composio.link and composio.unlink accept toolkit slugs with underscores", () => {
+    expect(
+      ClientToHub["composio.link"].params.safeParse({
+        toolkit: "google_sheets",
+      }).success,
+    ).toBe(true);
+    expect(
+      ClientToHub["composio.unlink"].params.safeParse({
+        toolkit: "hacker_news",
+      }).success,
+    ).toBe(true);
+  });
+
   test("auth rejects unknown methods", () => {
     expect(
       ClientToHub["client.auth"].params.safeParse({ method: "none" }).success,

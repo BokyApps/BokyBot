@@ -1939,7 +1939,7 @@ export const ClientToHub = {
    * a new tab. The link is pending until Composio reports the account active.
    */
   "composio.link": request(
-    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/) }),
+    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/) }),
     z.object({
       url: ComposioLinkResult.shape.url,
       link: ComposioLinkResult.shape.link,
@@ -1947,7 +1947,7 @@ export const ClientToHub = {
   ),
   /** CN-09: removes one linked app at Composio and forgets it here. */
   "composio.unlink": request(
-    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/) }),
+    z.object({ toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/) }),
     z.object({ removed: z.boolean() }),
   ),
   /**

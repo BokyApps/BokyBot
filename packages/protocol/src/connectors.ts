@@ -117,7 +117,7 @@ export type ConnectorConnectParams = z.infer<typeof ConnectorConnectParams>;
 
 /** A Composio toolkit (one third-party app, e.g. Gmail) from their catalogue search. */
 export const ComposioToolkitView = z.object({
-  slug: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+  slug: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
   name: z.string().min(1).max(120),
   description: z.string().max(300).optional(),
 });
@@ -135,7 +135,7 @@ export type ComposioToolView = z.infer<typeof ComposioToolView>;
 
 /** One app linked through the user's Composio account. */
 export const ComposioLinkView = z.object({
-  toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+  toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
   name: z.string().min(1).max(120),
   status: z.enum(["pending", "connected", "error"]),
   /** Present once Composio has an active connected account for this toolkit. */

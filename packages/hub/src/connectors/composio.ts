@@ -140,7 +140,7 @@ const COMMON_TOOLS: Readonly<Record<string, readonly string[]>> = {
 const ReadsFile = z.object({
   version: z.literal(1),
   reads: z.record(
-    z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+    z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
     z.array(z.string().regex(/^[A-Z0-9_]{1,160}$/)).max(500),
   ),
 });
@@ -498,7 +498,7 @@ const StoredTool = z.object({
   slug: z.string().regex(/^[A-Z0-9_]{1,160}$/),
   name: z.string().min(1).max(300),
   description: z.string().max(20_000).optional(),
-  toolkit: z.string().regex(/^[a-z0-9_][a-z0-9-]{0,63}$/),
+  toolkit: z.string().regex(/^[a-z0-9_][a-z0-9_-]{0,63}$/),
   input: z.unknown().optional(),
 });
 const StoredTools = z.array(StoredTool).max(500);
@@ -688,6 +688,12 @@ export function createComposio(options: ComposioOptions): Composio {
         op,
         kind: error.kind,
         ...(error.status !== undefined ? { status: error.status } : {}),
+        ...(error.errorCode !== undefined
+          ? { errorCode: error.errorCode }
+          : {}),
+        ...(error.errorSlug !== undefined
+          ? { errorSlug: error.errorSlug }
+          : {}),
       });
       return;
     }
