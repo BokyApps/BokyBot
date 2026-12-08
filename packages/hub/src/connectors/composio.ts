@@ -1373,7 +1373,12 @@ export function createComposio(options: ComposioOptions): Composio {
     override: Map<string, "read" | "write">,
   ): "read" | "write" => {
     if (presetFrom(override) === "ask_all") return "write";
-    if (args.sync_response_to_workbench) return "write";
+    if (
+      args.sync_response_to_workbench !== undefined &&
+      args.sync_response_to_workbench !== false
+    ) {
+      return "write";
+    }
     if (!Array.isArray(args.tools) || args.tools.length === 0) return "write";
     for (const item of args.tools) {
       if (!isRecord(item)) return "write";
@@ -2444,6 +2449,7 @@ export function createComposio(options: ComposioOptions): Composio {
       const tool: HubTool = {
         def: { spec, params: def.params },
         source: "web",
+        askOnWrite: true,
         offeredTo: (runUserId, runBot) => {
           if (runUserId !== userId) return false;
           if (!repo.account(runUserId)) return false;

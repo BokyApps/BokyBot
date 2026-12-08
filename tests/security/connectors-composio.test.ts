@@ -639,6 +639,17 @@ describe("CN-09: Consumer API key (ck_…) security invariants", () => {
         ctx,
       ),
     ).toBe("write");
+    for (const badSync of [null, 0, "", "false", 1]) {
+      expect(
+        multi?.riskFor?.(
+          {
+            tools: [{ tool_slug: "GMAIL_FETCH_EMAILS" }],
+            sync_response_to_workbench: badSync,
+          },
+          ctx,
+        ),
+      ).toBe("write");
+    }
 
     expect(manage?.riskFor?.({}, ctx)).toBe("write");
     expect(manage?.riskFor?.({ toolkits: [] }, ctx)).toBe("write");
