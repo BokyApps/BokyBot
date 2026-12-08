@@ -41,6 +41,14 @@ import { tasksRepo } from "./repo.ts";
 /** How often the scheduler checks for due scheduled tasks. */
 export const TASK_TICK_MS = 15_000;
 
+/** How long a settled task is kept before automatic removal if not reopened (7 days). */
+export const SETTLED_TASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** How often the Hub sweeps for expired settled tasks (1 hour). */
+export const SETTLED_TASK_SWEEP_MS = 60 * 60 * 1000;
+
+const PRUNE_BATCH_SIZE = 50;
+
 export interface SwarmBrainStorage {
   modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
   runtimeSettings?: Pick<
@@ -106,6 +114,7 @@ export interface TaskServiceOptions {
   stopConversation: (userId: UserId, conversationId: ConversationId) => number;
   isOwner: (userId: UserId) => boolean;
   isFeatureEnabled?: () => boolean;
+  settledSweepMs?: number | undefined;
   logger?: Pick<Logger, "info" | "warn" | "error">;
   now?: Clock;
 }
@@ -262,6 +271,7 @@ export function createProjectService(options: TaskServiceOptions) {
   const repo = tasksRepo(options.db);
   const now = options.now ?? Date.now;
   const isFeatureEnabled = options.isFeatureEnabled ?? (() => true);
+  const settledSweepMs = options.settledSweepMs ?? SETTLED_TASK_SWEEP_MS;
 
   const firing = new Set<TaskId>();
   const pending = new Set<Promise<void>>();
@@ -270,6 +280,7 @@ export function createProjectService(options: TaskServiceOptions) {
   const conversationWaiters = new Map<ConversationId, Set<() => void>>();
   const reportedRuns = new Set<RunId>();
   let timer: ReturnType<typeof setInterval> | undefined;
+  let pruneTimer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
 
   const track = (promise: Promise<void>) => {
@@ -766,14 +777,7 @@ export function createProjectService(options: TaskServiceOptions) {
     return startTaskRun(userId, updated, nextPrompt ?? updated.prompt);
   };
 
-  const deleteTask = (
-    userId: UserId,
-    actor: TaskAuthor,
-    taskId: TaskId,
-  ): { ok: true; taskId: TaskId } => {
-    assertAuthorizedActor(userId, actor);
-    const current = repo.get(userId, taskId);
-    if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
+  const removeTask = (current: Task): boolean => {
     for (const [runId, entry] of pendingHandoffStarts) {
       if (entry.taskId === current.id) {
         pendingHandoffStarts.delete(runId);
@@ -784,19 +788,36 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       }
     }
-    options.stopConversation(userId, current.conversationId);
+    options.stopConversation(current.userId, current.conversationId);
     for (const notify of [
       ...(conversationWaiters.get(current.conversationId) ?? []),
     ]) {
       notify();
     }
-    options.stream.deleteConversation(userId, current.conversationId);
+    conversationWaiters.delete(current.conversationId);
+    const deleted = options.stream.deleteConversation(
+      current.userId,
+      current.conversationId,
+    );
+    if (!deleted) return false;
     options.stream.commit((emit) => {
-      emit(userId, {
+      emit(current.userId, {
         type: "task.deleted",
-        data: { taskId: current.id, userId },
+        data: { taskId: current.id, userId: current.userId },
       });
     });
+    return true;
+  };
+
+  const deleteTask = (
+    userId: UserId,
+    actor: TaskAuthor,
+    taskId: TaskId,
+  ): { ok: true; taskId: TaskId } => {
+    assertAuthorizedActor(userId, actor);
+    const current = repo.get(userId, taskId);
+    if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
+    removeTask(current);
     return { ok: true, taskId: current.id };
   };
 
@@ -1006,16 +1027,67 @@ export function createProjectService(options: TaskServiceOptions) {
     }
   };
 
+  const pruneSettled = (): Task[] => {
+    if (closed || !isFeatureEnabled()) return [];
+    const cutoff = now() - SETTLED_TASK_TTL_MS;
+    const pruned: Task[] = [];
+    const attempted = new Set<TaskId>();
+    const pendingHandoffTasks = new Set<TaskId>();
+    for (const entry of pendingHandoffStarts.values()) {
+      pendingHandoffTasks.add(entry.taskId);
+    }
+    try {
+      while (!closed && isFeatureEnabled()) {
+        const batch = repo.expiredSettled(cutoff, PRUNE_BATCH_SIZE);
+        if (batch.length === 0) break;
+        let deletedInBatch = 0;
+        for (const task of batch) {
+          if (closed || !isFeatureEnabled()) break;
+          if (
+            attempted.has(task.id) ||
+            firing.has(task.id) ||
+            pendingHandoffTasks.has(task.id)
+          ) {
+            continue;
+          }
+          attempted.add(task.id);
+          try {
+            if (removeTask(task)) {
+              pruned.push(task);
+              deletedInBatch += 1;
+            }
+          } catch (err) {
+            options.logger?.warn("failed to prune settled task", {
+              taskId: task.id,
+              error: err instanceof Error ? err.name : "unknown",
+            });
+          }
+        }
+        if (deletedInBatch === 0 || batch.length < PRUNE_BATCH_SIZE) break;
+      }
+    } catch (err) {
+      options.logger?.warn("settled task prune sweep failed", {
+        error: err instanceof Error ? err.name : "unknown",
+      });
+    }
+    return pruned;
+  };
+
   const start = (): void => {
-    if (timer || closed || !isFeatureEnabled()) return;
+    if (timer || pruneTimer || closed || !isFeatureEnabled()) return;
     timer = setInterval(tick, TASK_TICK_MS);
     timer.unref?.();
+    pruneTimer = setInterval(pruneSettled, settledSweepMs);
+    pruneTimer.unref?.();
     tick();
+    pruneSettled();
   };
 
   const stop = (): void => {
     if (timer) clearInterval(timer);
     timer = undefined;
+    if (pruneTimer) clearInterval(pruneTimer);
+    pruneTimer = undefined;
   };
 
   const close = (): Promise<void> => {
@@ -1074,6 +1146,7 @@ export function createProjectService(options: TaskServiceOptions) {
     onRunEvent,
     onRunSettled,
     tick,
+    pruneSettled,
     start,
     stop,
     close,

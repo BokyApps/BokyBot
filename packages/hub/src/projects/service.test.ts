@@ -14,7 +14,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
-import { silentLogger } from "../log.ts";
+import { type Logger, silentLogger } from "../log.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import {
   createEventStream,
@@ -25,6 +25,8 @@ import {
   createProjectService,
   type ProjectService,
   resolveBrainSwarm,
+  SETTLED_TASK_SWEEP_MS,
+  SETTLED_TASK_TTL_MS,
 } from "./service.ts";
 
 function must<T>(value: T | null | undefined, label: string): T {
@@ -121,6 +123,13 @@ describe("createProjectService", () => {
 
   function setup(opts?: {
     featureEnabled?: boolean;
+    settledSweepMs?: number;
+    logger?: Pick<Logger, "info" | "warn" | "error">;
+    deleteConversationOverride?: (
+      userId: UserId,
+      conversationId: ConversationId,
+      realDelete: (userId: UserId, conversationId: ConversationId) => boolean,
+    ) => boolean;
     sendBehavior?: (
       userId: UserId,
       params: SendParams,
@@ -175,7 +184,11 @@ describe("createProjectService", () => {
         );
       },
       deleteConversation(userId, conversationId) {
-        const removed = realStream.deleteConversation(userId, conversationId);
+        const removed = opts?.deleteConversationOverride
+          ? opts.deleteConversationOverride(userId, conversationId, (u, c) =>
+              realStream.deleteConversation(u, c),
+            )
+          : realStream.deleteConversation(userId, conversationId);
         if (removed) {
           emitted.push({
             userId,
@@ -199,6 +212,10 @@ describe("createProjectService", () => {
       runtimeAccounts: storage.runtimeAccounts,
       isOwner: (userId) => storage.users.get(userId)?.role === "owner",
       isFeatureEnabled: () => featureEnabled,
+      ...(opts?.settledSweepMs !== undefined
+        ? { settledSweepMs: opts.settledSweepMs }
+        : {}),
+      ...(opts?.logger ? { logger: opts.logger } : {}),
       now: () => nowMs,
       stopConversation: (userId, conversationId) => {
         stopped.push({ userId, conversationId });
@@ -1159,5 +1176,712 @@ describe("createProjectService", () => {
       taskId: created.task.id,
     }) as unknown as { ok: boolean };
     expect(deleted.ok).toBe(true);
+  });
+
+  test("pruneSettled removes settled tasks at or past 7 days with cascade + event purge while keeping sourceConversationId intact", async () => {
+    expect(SETTLED_TASK_TTL_MS).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(SETTLED_TASK_SWEEP_MS).toBe(60 * 60 * 1000);
+
+    const s = setup();
+    const sourceConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Main thread",
+      createdAt: T0,
+      updatedAt: T0,
+      kind: "main",
+    });
+    const sourceUserMsg = s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: sourceConv.id,
+      role: "user",
+      text: "Please handle this task.",
+      final: true,
+      createdAt: T0 + 10,
+    });
+
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Old settled job",
+        prompt: "Clean logs",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+    const runId = must(task.lastRunId, "task.lastRunId");
+
+    // Populate task conversation data: message, trace step, runtime session, approval, and events.
+    const taskMsg = s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: task.conversationId,
+      role: "assistant",
+      text: "Cleaned all logs.",
+      final: true,
+      runId,
+      createdAt: T0 + 1_100,
+    });
+    s.storage.traceSteps.put(s.owner.user.id, {
+      id: newId("traceStep"),
+      runId,
+      conversationId: task.conversationId,
+      index: 0,
+      kind: "note",
+      level: "info",
+      text: "Step complete",
+      startedAt: T0 + 1_050,
+      endedAt: T0 + 1_100,
+    });
+    s.storage.runtimeSessions.put(
+      s.owner.user.id,
+      task.conversationId,
+      "claude-code",
+      "sess-old-1",
+    );
+    s.storage.runs.update(s.owner.user.id, runId, {
+      status: "succeeded",
+      finishedAt: T0 + 1_200,
+    });
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: must(
+          s.storage.runs.get(s.owner.user.id, runId),
+          "finished task run",
+        ),
+      },
+    });
+    const settled = s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task.id, state: "settled" },
+    );
+    expect(settled.settledAt).toBeDefined();
+
+    // Verify source conversation has the task report message.
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
+    ).toHaveLength(2);
+
+    // 1 ms before 7-day boundary -> kept.
+    s.advance(SETTLED_TASK_TTL_MS - 1);
+    expect(s.service.pruneSettled()).toEqual([]);
+    expect(s.service.repo.get(s.owner.user.id, task.id)).not.toBeNull();
+    expect(
+      s.storage.conversations.get(s.owner.user.id, task.conversationId),
+    ).not.toBeNull();
+
+    // Exact 7-day boundary -> removed cleanly.
+    s.advance(1);
+    s.emitted.length = 0;
+    const pruned = s.service.pruneSettled();
+    expect(pruned.map((t) => t.id)).toEqual([task.id]);
+
+    expect(s.service.repo.get(s.owner.user.id, task.id)).toBeNull();
+    expect(
+      s.storage.conversations.get(s.owner.user.id, task.conversationId),
+    ).toBeNull();
+    expect(s.storage.messages.get(s.owner.user.id, taskMsg.id)).toBeNull();
+    expect(s.storage.runs.get(s.owner.user.id, runId)).toBeNull();
+    expect(
+      s.storage.runtimeSessions.get(
+        s.owner.user.id,
+        task.conversationId,
+        "claude-code",
+      ),
+    ).toBeNull();
+    expect(
+      s.storage.db
+        .query<{ n: number }, [string]>(
+          "SELECT COUNT(*) AS n FROM trace_steps WHERE conversation_id = ?",
+        )
+        .get(task.conversationId)?.n,
+    ).toBe(0);
+    expect(s.storage.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+
+    // Events for the task conversation are purged except the tombstone.
+    expect(
+      s.storage.db
+        .query<{ type: string }, [string, string]>(
+          "SELECT type FROM events WHERE user_id = ? AND conversation_id = ?",
+        )
+        .all(s.owner.user.id, task.conversationId)
+        .map((r) => r.type),
+    ).toEqual(["conversation.deleted"]);
+    expect(s.emitted.map((e) => e.event.type)).toEqual([
+      "conversation.deleted",
+      "task.deleted",
+    ]);
+    expect(
+      s.emitted.some(
+        (e) =>
+          e.event.type === "task.deleted" && e.event.data.taskId === task.id,
+      ),
+    ).toBe(true);
+
+    // Source conversation and all of its messages (including task report) survive untouched.
+    expect(
+      s.storage.conversations.get(s.owner.user.id, sourceConv.id),
+    ).not.toBeNull();
+    const survivingSourceMsgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      sourceConv.id,
+    );
+    expect(survivingSourceMsgs).toHaveLength(2);
+    expect(survivingSourceMsgs[0]?.id).toBe(sourceUserMsg.id);
+  });
+
+  test("pruneSettled keeps working tasks regardless of age and skips active runs, pending approvals, and pending handoffs", async () => {
+    const s = setup();
+
+    // 1. Working tasks are never pruned even 30 days later.
+    const workingScheduled = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Long-lived working scheduled",
+        prompt: "Keep working",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 365 * 24 * 60 * 60 * 1000,
+      },
+    );
+    const workingRan = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Long-lived working finished",
+        prompt: "Still open",
+        botId: s.owner.bot.id,
+      },
+    );
+    s.storage.runs.update(
+      s.owner.user.id,
+      must(workingRan.lastRunId, "workingRan.lastRunId"),
+      { status: "succeeded", finishedAt: T0 + 1_100 },
+    );
+
+    // 2. Settled task with an active run is skipped until run finishes.
+    const activeRunTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Settled while running",
+        prompt: "Run in flight",
+        botId: s.owner.bot.id,
+      },
+    );
+    const activeRunId = must(
+      activeRunTask.lastRunId,
+      "activeRunTask.lastRunId",
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: activeRunTask.id, state: "settled" },
+    );
+
+    // 3. Settled task with a pending approval is skipped until approval resolves.
+    const approvalTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Settled with approval",
+        prompt: "Needs approval",
+        botId: s.owner.bot.id,
+      },
+    );
+    const approvalRunId = must(
+      approvalTask.lastRunId,
+      "approvalTask.lastRunId",
+    );
+    s.storage.runs.update(s.owner.user.id, approvalRunId, {
+      status: "succeeded",
+      finishedAt: T0 + 1_100,
+    });
+    const approval = s.storage.approvals.create(s.owner.user.id, {
+      id: newId("approval"),
+      runId: approvalRunId,
+      conversationId: approvalTask.conversationId,
+      callId: newId("toolCall"),
+      tool: "shell",
+      risk: "exec",
+      summary: "Run check",
+      args: { command: "ls" },
+      argsHash: `sha256:${"cd".repeat(32)}`,
+      reason: "policy",
+      status: "pending",
+      createdAt: T0 + 1_100,
+      expiresAt: T0 + 30 * 24 * 60 * 60 * 1000,
+    });
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: approvalTask.id, state: "settled" },
+    );
+
+    // 4. Settled task with a pending in-thread handoff start is skipped.
+    const handoffTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Settled with pending handoff",
+        prompt: "Hand off soon",
+        botId: s.owner.bot.id,
+      },
+    );
+    const handoffRunId = must(handoffTask.lastRunId, "handoffTask.lastRunId");
+    await s.service.handoffTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: handoffTask.id, botId: s.helperBot.id, note: "Take over" },
+      { inTaskConversation: true, runId: handoffRunId },
+    );
+    s.storage.runs.update(s.owner.user.id, handoffRunId, {
+      status: "succeeded",
+      finishedAt: T0 + 1_100,
+    });
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: handoffTask.id, state: "settled" },
+    );
+
+    // Advance 30 days: none of the above should be pruned.
+    s.advance(30 * 24 * 60 * 60 * 1000);
+    expect(s.service.pruneSettled()).toEqual([]);
+    expect(
+      s.service.repo.get(s.owner.user.id, workingScheduled.id),
+    ).not.toBeNull();
+    expect(s.service.repo.get(s.owner.user.id, workingRan.id)).not.toBeNull();
+    expect(
+      s.service.repo.get(s.owner.user.id, activeRunTask.id),
+    ).not.toBeNull();
+    expect(s.service.repo.get(s.owner.user.id, approvalTask.id)).not.toBeNull();
+    expect(s.service.repo.get(s.owner.user.id, handoffTask.id)).not.toBeNull();
+
+    // Finish active run and resolve approval -> only those two are now pruned.
+    s.storage.runs.update(s.owner.user.id, activeRunId, {
+      status: "succeeded",
+      finishedAt: T0 + 2_000,
+    });
+    s.storage.approvals.resolve(s.owner.user.id, approval.id, {
+      status: "denied",
+      decidedBy: s.owner.user.id,
+      decidedAt: T0 + 2_000,
+    });
+    const prunedIds = s.service
+      .pruneSettled()
+      .map((t) => t.id)
+      .sort();
+    expect(prunedIds).toEqual([activeRunTask.id, approvalTask.id].sort());
+    expect(
+      s.service.repo.get(s.owner.user.id, workingScheduled.id),
+    ).not.toBeNull();
+    expect(s.service.repo.get(s.owner.user.id, workingRan.id)).not.toBeNull();
+    expect(s.service.repo.get(s.owner.user.id, handoffTask.id)).not.toBeNull();
+  });
+
+  test("renaming preserves settledAt; reopening via updateTask, handoffTask, runTaskNow, and onRunEvent clears settledAt and resets clock", async () => {
+    const s = setup();
+    const DAY = 24 * 60 * 60 * 1000;
+
+    // 1. Metadata rename keeps original settledAt so task still prunes 7 days after settlement.
+    const renamedTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Original settled title",
+        prompt: "Check backups",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * DAY,
+      },
+    );
+    const settled1 = s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: renamedTask.id, state: "settled" },
+    );
+    const originalSettledAt = must(settled1.settledAt, "originalSettledAt");
+
+    s.advance(5 * DAY);
+    const afterRename = s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: renamedTask.id, title: "Updated settled title" },
+    );
+    expect(afterRename.state).toBe("settled");
+    expect(afterRename.settledAt).toBe(originalSettledAt);
+    expect(afterRename.updatedAt).toBe(originalSettledAt + 5 * DAY);
+
+    s.advance(2 * DAY);
+    expect(s.service.pruneSettled().map((t) => t.id)).toEqual([renamedTask.id]);
+
+    // 2. Reopen via updateTask clears settledAt, prevents prune, and re-settling starts a fresh 7-day clock.
+    const tUpdate = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Reopen via updateTask",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * DAY,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tUpdate.id, state: "settled" },
+    );
+    s.advance(6 * DAY);
+    const reopenedByUpdate = s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tUpdate.id, state: "working" },
+    );
+    expect(reopenedByUpdate.state).toBe("working");
+    expect(reopenedByUpdate.settledAt).toBeUndefined();
+    s.advance(10 * DAY);
+    expect(s.service.pruneSettled()).toEqual([]);
+
+    const reSettled = s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tUpdate.id, state: "settled" },
+    );
+    expect(reSettled.settledAt).toBeDefined();
+    s.advance(SETTLED_TASK_TTL_MS - 1);
+    expect(s.service.pruneSettled()).toEqual([]);
+    s.advance(1);
+    expect(s.service.pruneSettled().map((t) => t.id)).toEqual([tUpdate.id]);
+
+    // 3. Reopen via handoffTask clears settledAt and prevents prune.
+    const tHandoff = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Reopen via handoffTask",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * DAY,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tHandoff.id, state: "settled" },
+    );
+    s.advance(6 * DAY);
+    const reopenedByHandoff = await s.service.handoffTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tHandoff.id, botId: s.helperBot.id, note: "Revisit" },
+    );
+    expect(reopenedByHandoff.state).toBe("working");
+    expect(reopenedByHandoff.settledAt).toBeUndefined();
+
+    // 4. Reopen via runTaskNow clears settledAt and prevents prune.
+    const tRunNow = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Reopen via runTaskNow",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * DAY,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tRunNow.id, state: "settled" },
+    );
+    s.advance(6 * DAY);
+    const reopenedByRunNow = await s.service.runTaskNow(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tRunNow.id },
+    );
+    expect(reopenedByRunNow.state).toBe("working");
+    expect(reopenedByRunNow.settledAt).toBeUndefined();
+
+    // 5. Reopen via user reply (onRunEvent run.started trigger: "user") clears settledAt and prevents prune.
+    const tUserReply = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Reopen via user reply",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * DAY,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: tUserReply.id, state: "settled" },
+    );
+    s.advance(6 * DAY);
+    const replyRun: Run = {
+      id: newId("run"),
+      userId: s.owner.user.id,
+      botId: s.owner.bot.id,
+      conversationId: tUserReply.conversationId,
+      trigger: "user",
+      status: "running",
+      tainted: false,
+      taintSources: [],
+      startedAt: T0 + 1_000,
+    };
+    s.service.onRunEvent({ type: "run.started", data: { run: replyRun } });
+    const reopenedByReply = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      tUserReply.id,
+    );
+    expect(reopenedByReply.state).toBe("working");
+    expect(reopenedByReply.settledAt).toBeUndefined();
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          ...replyRun,
+          status: "succeeded",
+          finishedAt: T0 + 1_100,
+        },
+      },
+    });
+
+    // Even 10 more days later (>16 days since original settle), reopened tasks are never pruned.
+    s.advance(10 * DAY);
+    expect(s.service.pruneSettled()).toEqual([]);
+    for (const id of [tHandoff.id, tRunNow.id, tUserReply.id]) {
+      expect(s.service.repo.get(s.owner.user.id, id)?.state).toBe("working");
+    }
+  });
+
+  test("pruneSettled drains multiple batches, guards double-emit when deleteConversation returns false, respects feature toggle, and logs/continues on errors", async () => {
+    // 1. Drain 55 expired settled tasks across >1 batch of 50.
+    const batchSetup = setup();
+    const settledAtOld = T0 + 1_000;
+    const ids: Task["id"][] = [];
+    for (let i = 0; i < 55; i++) {
+      const conv = batchSetup.storage.conversations.create(
+        batchSetup.owner.user.id,
+        {
+          id: newId("conversation"),
+          botId: batchSetup.owner.bot.id,
+          kind: "topic",
+          expiryDays: null,
+          title: `Batch ${i}`,
+          createdAt: settledAtOld,
+          updatedAt: settledAtOld,
+        },
+      );
+      const t = batchSetup.service.repo.insert({
+        id: newId("task"),
+        userId: batchSetup.owner.user.id,
+        botId: batchSetup.owner.bot.id,
+        conversationId: conv.id,
+        title: `Batch ${i}`,
+        prompt: "Done",
+        state: "settled",
+        createdBy: { kind: "user" },
+        createdAt: settledAtOld,
+        updatedAt: settledAtOld,
+        settledAt: settledAtOld,
+      });
+      ids.push(t.id);
+    }
+    batchSetup.advance(SETTLED_TASK_TTL_MS);
+
+    // Feature disabled -> no-op.
+    batchSetup.setFeatureEnabled(false);
+    expect(batchSetup.service.pruneSettled()).toEqual([]);
+    expect(batchSetup.service.repo.count(batchSetup.owner.user.id)).toBe(55);
+
+    // Feature enabled -> all 55 drained in one sweep.
+    batchSetup.setFeatureEnabled(true);
+    const pruned = batchSetup.service.pruneSettled();
+    expect(pruned).toHaveLength(55);
+    expect(pruned.map((t) => t.id).sort()).toEqual(ids.sort());
+    expect(batchSetup.service.repo.count(batchSetup.owner.user.id)).toBe(0);
+
+    // 2. deleteConversation returning false avoids emitting task.deleted and stops cleanly.
+    const noDeleteSetup = setup({
+      deleteConversationOverride: () => false,
+    });
+    const ghost = await noDeleteSetup.service.createTask(
+      noDeleteSetup.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Already gone conv",
+        prompt: "Work",
+        botId: noDeleteSetup.owner.bot.id,
+        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+      },
+    );
+    noDeleteSetup.service.updateTask(
+      noDeleteSetup.owner.user.id,
+      { kind: "user" },
+      { taskId: ghost.id, state: "settled" },
+    );
+    noDeleteSetup.advance(SETTLED_TASK_TTL_MS);
+    noDeleteSetup.emitted.length = 0;
+    expect(noDeleteSetup.service.pruneSettled()).toEqual([]);
+    expect(
+      noDeleteSetup.emitted.some((e) => e.event.type === "task.deleted"),
+    ).toBe(false);
+
+    // 3. Throwing deleteConversation logs warning and continues pruning remaining tasks.
+    const warnings: Array<{ msg: string; meta?: Record<string, unknown> }> = [];
+    let failConvId: ConversationId | undefined;
+    const errSetup = setup({
+      logger: {
+        info: () => {},
+        warn: (msg, meta) => {
+          warnings.push({ msg, ...(meta ? { meta } : {}) });
+        },
+        error: () => {},
+      },
+      deleteConversationOverride: (userId, convId, realDelete) => {
+        if (convId === failConvId) {
+          throw new Error("secret failure detail should not appear");
+        }
+        return realDelete(userId, convId);
+      },
+    });
+    const failing = await errSetup.service.createTask(
+      errSetup.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Failing task",
+        prompt: "Work",
+        botId: errSetup.owner.bot.id,
+        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+      },
+    );
+    failConvId = failing.conversationId;
+    const succeeding = await errSetup.service.createTask(
+      errSetup.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Succeeding task",
+        prompt: "Work",
+        botId: errSetup.owner.bot.id,
+        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+      },
+    );
+    errSetup.service.updateTask(
+      errSetup.owner.user.id,
+      { kind: "user" },
+      { taskId: failing.id, state: "settled" },
+    );
+    errSetup.service.updateTask(
+      errSetup.owner.user.id,
+      { kind: "user" },
+      { taskId: succeeding.id, state: "settled" },
+    );
+    errSetup.advance(SETTLED_TASK_TTL_MS);
+
+    const partial = errSetup.service.pruneSettled();
+    expect(partial.map((t) => t.id)).toEqual([succeeding.id]);
+    expect(
+      errSetup.service.repo.get(errSetup.owner.user.id, failing.id),
+    ).not.toBeNull();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.meta).toEqual({ taskId: failing.id, error: "Error" });
+  });
+
+  test("start() runs prune sweep immediately and on interval until stop() / close()", async () => {
+    const s = setup({ settledSweepMs: 25 });
+
+    const task1 = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Expired before start",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task1.id, state: "settled" },
+    );
+    s.advance(SETTLED_TASK_TTL_MS);
+
+    // start() sweeps immediately on startup.
+    s.service.start();
+    expect(s.service.repo.get(s.owner.user.id, task1.id)).toBeNull();
+
+    // Settle a second task while running, advance clock, and let interval sweep it.
+    const task2 = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Expires on interval",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task2.id, state: "settled" },
+    );
+    s.advance(SETTLED_TASK_TTL_MS);
+    await Bun.sleep(80);
+    expect(s.service.repo.get(s.owner.user.id, task2.id)).toBeNull();
+
+    // stop() clears the interval so a newly-expired task is not swept automatically.
+    s.service.stop();
+    const task3 = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Paused during stop",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task3.id, state: "settled" },
+    );
+    s.advance(SETTLED_TASK_TTL_MS);
+    await Bun.sleep(80);
+    expect(s.service.repo.get(s.owner.user.id, task3.id)).not.toBeNull();
+
+    // Re-enabling via start() sweeps immediately again.
+    s.service.start();
+    expect(s.service.repo.get(s.owner.user.id, task3.id)).toBeNull();
+
+    // close() stops everything and prevents further sweeps/restarts.
+    await s.service.close();
+    const task4 = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "After close",
+        prompt: "Work",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 100 * 24 * 60 * 60 * 1000,
+      },
+    );
+    s.service.updateTask(
+      s.owner.user.id,
+      { kind: "user" },
+      { taskId: task4.id, state: "settled" },
+    );
+    s.advance(SETTLED_TASK_TTL_MS);
+    s.service.start();
+    expect(s.service.pruneSettled()).toEqual([]);
+    expect(s.service.repo.get(s.owner.user.id, task4.id)).not.toBeNull();
   });
 });

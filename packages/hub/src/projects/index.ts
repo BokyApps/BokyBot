@@ -10,6 +10,8 @@ export {
   type ProjectServiceOptions,
   type RunTaskNowInput,
   resolveBrainSwarm,
+  SETTLED_TASK_SWEEP_MS,
+  SETTLED_TASK_TTL_MS,
   type SwarmBrainStorage,
   TASK_TICK_MS,
   type TaskRunMeta,

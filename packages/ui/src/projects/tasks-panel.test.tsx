@@ -417,6 +417,54 @@ describe("TasksPanel", () => {
     rtl.fireEvent.click(q.getByRole("button", { name: "Open Routines" }));
     expect(openedRoutines).toBe(true);
   });
+
+  test("shows 7-day auto-removal helper note inside expanded Settled section", () => {
+    const { working, settled } = makeTasks();
+    const note = "Settled tasks are removed after 7 days unless reopened.";
+
+    // Collapsed initially when working tasks exist -> note hidden until expanded.
+    const withWorking = rtl.render(
+      <TasksPanel
+        tasks={[working, settled]}
+        selectedTaskId={working.id}
+        onSelectTask={() => {}}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    const wq = rtl.within(withWorking.container);
+    expect(withWorking.container.textContent).not.toContain(note);
+    rtl.fireEvent.click(wq.getByRole("button", { name: /Settled \(1\)/ }));
+    expect(withWorking.container.textContent).toContain(note);
+    rtl.cleanup();
+
+    // Auto-expanded when only settled tasks exist -> note visible right away.
+    const onlySettled = rtl.render(
+      <TasksPanel
+        tasks={[settled]}
+        onSelectTask={() => {}}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    expect(onlySettled.container.textContent).toContain(note);
+    rtl.cleanup();
+
+    // Expanded with 0 settled tasks -> shows both the note and empty copy.
+    const emptySettled = rtl.render(
+      <TasksPanel
+        tasks={[]}
+        onSelectTask={() => {}}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    const eq = rtl.within(emptySettled.container);
+    expect(emptySettled.container.textContent).not.toContain(note);
+    rtl.fireEvent.click(eq.getByRole("button", { name: /Settled \(0\)/ }));
+    expect(emptySettled.container.textContent).toContain(note);
+    expect(emptySettled.container.textContent).toContain("No settled tasks.");
+  });
 });
 
 describe("TasksTab & ChatTab task integration", () => {

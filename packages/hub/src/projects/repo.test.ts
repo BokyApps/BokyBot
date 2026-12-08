@@ -306,4 +306,170 @@ describe("tasksRepo", () => {
       dueFirst.id,
     ]);
   });
+
+  test("expiredSettled selects settled tasks at or before cutoff, ordered oldest-settled first, respecting limit and excluding working/active/pending-approval", () => {
+    const { storage, alice, bob, repo, makeConv } = setup();
+    const cutoff = T0 + 7 * 24 * 60 * 60 * 1000;
+
+    const expiredEarlier: Task = {
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Expired earlier",
+      prompt: "P1",
+      state: "settled",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: T0 + 5_000,
+      settledAt: cutoff - 100,
+    };
+    const expiredExact: Task = {
+      id: newId("task"),
+      userId: bob.user.id,
+      botId: bob.bot.id,
+      conversationId: makeConv(bob.user.id, bob.bot.id).id,
+      title: "Expired exact boundary",
+      prompt: "P2",
+      state: "settled",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 20,
+      updatedAt: cutoff,
+      settledAt: cutoff,
+    };
+    const notYetExpired: Task = {
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Not yet expired",
+      prompt: "P3",
+      state: "settled",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: cutoff + 1,
+      settledAt: cutoff + 1,
+    };
+    const oldWorking: Task = {
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: makeConv().id,
+      title: "Old working",
+      prompt: "P4",
+      state: "working",
+      createdBy: { kind: "user" },
+      createdAt: T0,
+      updatedAt: T0,
+    };
+
+    repo.insert(expiredExact);
+    repo.insert(notYetExpired);
+    repo.insert(oldWorking);
+    repo.insert(expiredEarlier);
+
+    expect(repo.expiredSettled(cutoff, 10).map((t) => t.id)).toEqual([
+      expiredEarlier.id,
+      expiredExact.id,
+    ]);
+    expect(repo.expiredSettled(cutoff, 1).map((t) => t.id)).toEqual([
+      expiredEarlier.id,
+    ]);
+
+    // Active run (queued, running, awaiting_approval) excludes settled task until terminal.
+    for (const activeStatus of [
+      "queued",
+      "running",
+      "awaiting_approval",
+    ] as const) {
+      const conv = makeConv();
+      const settledWithRun: Task = {
+        id: newId("task"),
+        userId: alice.user.id,
+        botId: alice.bot.id,
+        conversationId: conv.id,
+        title: `Active ${activeStatus}`,
+        prompt: "P5",
+        state: "settled",
+        createdBy: { kind: "user" },
+        createdAt: T0,
+        updatedAt: T0,
+        settledAt: cutoff - 1_000,
+      };
+      repo.insert(settledWithRun);
+      const run = storage.runs.create(alice.user.id, {
+        id: newId("run"),
+        conversationId: conv.id,
+        botId: alice.bot.id,
+        status: activeStatus,
+        trigger: "task",
+        startedAt: T0,
+      });
+      expect(repo.expiredSettled(cutoff).map((t) => t.id)).not.toContain(
+        settledWithRun.id,
+      );
+
+      storage.runs.update(alice.user.id, run.id, {
+        status: "succeeded",
+        finishedAt: T0 + 5,
+      });
+      expect(repo.expiredSettled(cutoff).map((t) => t.id)).toContain(
+        settledWithRun.id,
+      );
+      repo.delete(alice.user.id, settledWithRun.id);
+    }
+
+    // Pending approval excludes settled task even after run finishes, until resolved.
+    const approvalConv = makeConv();
+    const settledWithApproval: Task = {
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: approvalConv.id,
+      title: "Pending approval",
+      prompt: "P6",
+      state: "settled",
+      createdBy: { kind: "user" },
+      createdAt: T0,
+      updatedAt: T0,
+      settledAt: cutoff - 1_000,
+    };
+    repo.insert(settledWithApproval);
+    const finishedRun = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: approvalConv.id,
+      botId: alice.bot.id,
+      status: "succeeded",
+      trigger: "task",
+      startedAt: T0,
+      finishedAt: T0 + 1,
+    });
+    const approval = storage.approvals.create(alice.user.id, {
+      id: newId("approval"),
+      runId: finishedRun.id,
+      conversationId: approvalConv.id,
+      callId: newId("toolCall"),
+      tool: "shell",
+      risk: "exec",
+      summary: "Run ls",
+      args: { command: "ls" },
+      argsHash: `sha256:${"ab".repeat(32)}`,
+      reason: "policy",
+      status: "pending",
+      createdAt: T0,
+      expiresAt: cutoff + 60_000,
+    });
+    expect(repo.expiredSettled(cutoff).map((t) => t.id)).not.toContain(
+      settledWithApproval.id,
+    );
+
+    storage.approvals.resolve(alice.user.id, approval.id, {
+      status: "approved",
+      decidedBy: alice.user.id,
+      decidedAt: T0 + 10,
+    });
+    expect(repo.expiredSettled(cutoff).map((t) => t.id)).toContain(
+      settledWithApproval.id,
+    );
+  });
 });
