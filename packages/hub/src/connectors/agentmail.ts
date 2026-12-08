@@ -71,6 +71,7 @@ import {
   createAgentMailApi,
   defaultSocketFactory,
 } from "./agentmail-api.ts";
+import type { Purelymail } from "./purelymail.ts";
 
 /** BE-02: the per-bot daily cap, under AgentMail's free 100-a-day limit for the account. */
 export const DEFAULT_DAILY_SEND_CAP = 50;
@@ -201,6 +202,8 @@ export interface AgentMailOptions {
   dailyCap?: number;
   /** The largest mail body the Hub stores, for a test with less patience. */
   maxMailText?: number;
+  /** Purelymail bot email service (mutually exclusive per bot alongside AgentMail). */
+  purelymail?: Purelymail;
 }
 
 export interface AgentMail {
@@ -370,6 +373,7 @@ function topicTitle(subject: string): string {
 function viewOfInbox(row: InboxRow): BotEmailView {
   return {
     botId: row.bot_id as BotId,
+    provider: "agentmail",
     address: row.address,
     status: row.status,
     ...(row.last_error !== null ? { lastError: row.last_error } : {}),
@@ -634,6 +638,12 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
 
   const status = (userId: UserId): AgentMailStatusViewish => {
     const row = account(userId);
+    const mergedInboxes = [
+      ...inboxes(userId).map(viewOfInbox),
+      ...(options.purelymail?.inboxes(userId) ?? []),
+    ]
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, 100);
     return {
       connected: row !== null,
       ...(row !== null ? { status: row.status } : {}),
@@ -648,7 +658,7 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
             },
           }
         : {}),
-      inboxes: inboxes(userId).slice(0, 100).map(viewOfInbox),
+      inboxes: mergedInboxes,
       addresses: addresses(userId).slice(0, 50).map(viewOfAddress),
       ...(row !== null ? { updatedAt: row.updated_at } : {}),
     };
@@ -860,6 +870,9 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
     requested?: string,
   ): Promise<BotEmailView> => {
     const bot = requireOwnBot(userId, botId);
+    if (options.purelymail?.hasInbox(userId, botId)) {
+      throw rpc("This bot already has a Purelymail address. Remove it first.");
+    }
     const existing = inboxByBot(userId, botId);
     if (existing) return viewOfInbox(existing);
     const row = account(userId);
@@ -918,6 +931,9 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
     address?: string,
   ): Promise<BotEmailView> => {
     const bot = requireOwnBot(userId, botId);
+    if (options.purelymail?.hasInbox(userId, botId)) {
+      throw rpc("This bot already has a Purelymail address. Remove it first.");
+    }
     const existing = inboxByBot(userId, botId);
     if (existing) return viewOfInbox(existing);
     const row = account(userId);
@@ -1084,7 +1100,10 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
     const parsed = parseMailbox(input);
     if (!parsed) throw rpc("That doesn't look like an email address.");
     const address = parsed.address;
-    if (inboxes(userId).some((i) => i.address.toLowerCase() === address)) {
+    if (
+      inboxes(userId).some((i) => i.address.toLowerCase() === address) ||
+      options.purelymail?.hasAddress(userId, address)
+    ) {
       throw rpc("That's one of your bot's addresses, not yours.");
     }
     const existing = addresses(userId).find((a) => a.address === address);
@@ -1092,11 +1111,12 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
       return viewOfAddress(existing);
     }
     const inbox = firstInbox(userId);
-    if (!inbox) throw rpc("Give a bot an address first.");
     const accountRow = account(userId);
-    if (!accountRow) throw rpc("Connect AgentMail first.");
-    const key = keyForOwner(userId, accountRow, "agentmail");
-    if ("error" in key) throw rpc(key.error);
+    const purelymailInbox =
+      options.purelymail?.firstInboxForUser(userId) ?? null;
+    if ((!inbox || !accountRow) && !purelymailInbox) {
+      throw rpc("Give a bot an address first.");
+    }
     const at = now();
     const code = codeFor();
     const salt = randomBytes(16).toString("hex");
@@ -1111,25 +1131,31 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
       verified_at: null,
       created_at: existing?.created_at ?? at,
     };
-    const reserved = reserveSend(inbox, at);
-    if (reserved === null) {
-      throw rpc(
-        `That bot has reached today's ${cap}-email limit; try again tomorrow.`,
-      );
-    }
-    const release = logger.addSecret(key.key);
-    try {
-      await api.send(key.key, inbox.inbox_id, {
-        to: address,
-        subject: "Your BokyBot verification code",
-        text: `Your BokyBot verification code is ${code}. It expires in 15 minutes.\n\nIf you didn't ask for this, ignore this email.`,
-        headers: { "Auto-Submitted": "auto-generated" },
-      });
-    } catch (error) {
-      refundSend(inbox, reserved, error);
-      throw rpc(failure(error));
-    } finally {
-      release();
+    if (inbox && accountRow) {
+      const key = keyForOwner(userId, accountRow, "agentmail");
+      if ("error" in key) throw rpc(key.error);
+      const reserved = reserveSend(inbox, at);
+      if (reserved === null) {
+        throw rpc(
+          `That bot has reached today's ${cap}-email limit; try again tomorrow.`,
+        );
+      }
+      const release = logger.addSecret(key.key);
+      try {
+        await api.send(key.key, inbox.inbox_id, {
+          to: address,
+          subject: "Your BokyBot verification code",
+          text: `Your BokyBot verification code is ${code}. It expires in 15 minutes.\n\nIf you didn't ask for this, ignore this email.`,
+          headers: { "Auto-Submitted": "auto-generated" },
+        });
+      } catch (error) {
+        refundSend(inbox, reserved, error);
+        throw rpc(failure(error));
+      } finally {
+        release();
+      }
+    } else if (options.purelymail && purelymailInbox) {
+      await options.purelymail.sendVerificationCode(userId, address, code);
     }
     if (existing) {
       db.query(
@@ -1945,7 +1971,8 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
   const offered = (userId: UserId, bot?: Bot): boolean =>
     bot !== undefined &&
     bot.userId === userId &&
-    inboxByBot(userId, bot.id as BotId) !== null;
+    (inboxByBot(userId, bot.id as BotId) !== null ||
+      (options.purelymail?.hasInbox(userId, bot.id as BotId) ?? false));
 
   const recipientsOf = (
     userId: UserId,
@@ -1957,7 +1984,10 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
         ? args.reply_to_message_id
         : undefined;
     if (replyId !== undefined) {
-      const found = recipientForReply(userId, botId, replyId);
+      const found =
+        recipientForReply(userId, botId, replyId) ??
+        options.purelymail?.recipientForReply(userId, botId, replyId) ??
+        null;
       return found ? [found.address] : [];
     }
     const parsed = typeof args.to === "string" ? parseMailbox(args.to) : null;
@@ -1985,7 +2015,10 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
             String(args.subject),
             200,
           )}`,
-    run: (args, ctx) => sendEmail(ctx, args),
+    run: (args, ctx) =>
+      options.purelymail?.hasInbox(ctx.userId, ctx.bot.id as BotId)
+        ? options.purelymail.sendEmailTool(ctx, args)
+        : sendEmail(ctx, args),
   };
 
   const methods: NonNullable<
@@ -2006,7 +2039,11 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
     }),
     "agentmail.inbox.get": (conn, p) => {
       const row = inboxByBot(conn.identity.userId, p.botId);
-      return { inbox: row ? viewOfInbox(row) : null };
+      if (row) return { inbox: viewOfInbox(row) };
+      return {
+        inbox:
+          options.purelymail?.inboxFor(conn.identity.userId, p.botId) ?? null,
+      };
     },
     "agentmail.inbox.attach": async (conn, p) => ({
       inbox: await attachInbox(conn.identity.userId, p.botId, p.address),
@@ -2037,7 +2074,8 @@ export function createAgentMail(options: AgentMailOptions): AgentMail {
     removeInbox,
     inboxFor: (userId, botId) => {
       const row = inboxByBot(userId, botId);
-      return row ? viewOfInbox(row) : null;
+      if (row) return viewOfInbox(row);
+      return options.purelymail?.inboxFor(userId, botId) ?? null;
     },
     tools: [tool],
     handler: {

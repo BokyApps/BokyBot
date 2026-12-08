@@ -112,8 +112,9 @@ const hub = await startHub(effectiveConfig, {
 // H-30: routines run only in a Hub that is serving; tests drive `tick` themselves.
 if (assembled.storage.hubSettings.get("routines")) assembled.routines.start();
 if (assembled.storage.hubSettings.get("projects")) assembled.projects.start();
-// BE-01: the AgentMail listeners. They reconnect with backoff and catch up on what arrived
+// BE-01: the bot email listeners. They reconnect/poll and catch up on mail that arrived
 // while the Hub was down.
+assembled.purelymail.start();
 assembled.agentMail.start();
 assembled.runtimeManager.start();
 void assembled.warmBrains().catch(() => {});

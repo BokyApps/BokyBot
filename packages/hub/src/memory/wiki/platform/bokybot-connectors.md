@@ -36,6 +36,7 @@ mail apps. If you have Advanced Protection on, Google doesn't allow app password
   → Sign-In and Security → App-Specific Passwords.
 - **Yahoo**: account.yahoo.com → Security → Generate app password.
 - **Fastmail**: Settings → Privacy & Security → App passwords.
+- **Purelymail**: `purelymail.com/manage/login` → Account Admin → Users → App Passwords (custom domains hosted on Purelymail are also recognised automatically from MX records).
 - **Zoho, GMX, AOL**: the form shows the right page for your address once you type it.
 - **Outlook, Hotmail and Live** need Microsoft sign-in, which is coming later; they can't be
   connected with an app password today.
@@ -207,10 +208,10 @@ they ask it to. This keeps one household member's mail away from another's bots.
 
 ## Bot email
 
-A bot can also have an address of its own — `boss@agentmail.to` — so mail to it opens a chat
-and the bot can reply. That is **Bot settings → Email**, separate from the mailbox above:
-one AgentMail key covers all your bots, and only your verified addresses can instruct them.
-See [[bokybot-email]] for the free limits, who may instruct a bot, and why every write still
-asks.
+A bot can also have an address of its own — such as `boss@yourdomain.com` through **Purelymail**
+(SMTP + configurable POP3/IMAP) or `boss@agentmail.to` through **AgentMail** — so mail to it opens
+a chat and the bot can reply. That is **Bot settings → Email**, separate from the personal mailbox
+above: different bots can use Purelymail or AgentMail, and only your verified addresses can instruct
+them. See [[bokybot-email]] for setup, shared mailboxes, and why every write still asks.
 
 See also [[bokybot-settings]], [[bokybot-vault]] and [[bokybot-bots-and-brains]].

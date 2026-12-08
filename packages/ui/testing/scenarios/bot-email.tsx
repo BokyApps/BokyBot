@@ -78,6 +78,45 @@ const proofEmailClient = {
     address: proofEmailConnected.addresses[0] as never,
   }),
   agentMailAddressRemove: async () => ({ removed: true }),
+  botEmailPurelymailTest: async () => ({ ok: true as const, messageCount: 0 }),
+  botEmailPurelymailConnect: async () => ({
+    inbox: proofPurelymailInbox,
+  }),
+  botEmailPurelymailUpdate: async () => ({
+    inbox: proofPurelymailInbox,
+  }),
+  botEmailPurelymailRemove: async () => ({ removed: true }),
+  botEmailPurelymailSync: async () => ({
+    inbox: proofPurelymailInbox,
+    fetched: 0,
+    ingested: 0,
+    deleted: 0,
+  }),
+};
+
+const proofPurelymailInbox = {
+  botId: f.boss.id,
+  provider: "purelymail" as const,
+  address: "boss@yourdomain.com",
+  status: "connected" as const,
+  protocol: "pop3" as const,
+  deleteAfterFetch: true,
+  pollIntervalSec: 60,
+  smtpHost: "smtp.purelymail.com",
+  smtpPort: 465,
+  inboundHost: "pop3.purelymail.com",
+  inboundPort: 995,
+  username: "boss@yourdomain.com",
+  lastCheckedAt: PROOF_NOW - 60_000,
+  lastSeenAt: PROOF_NOW - 4 * 60_000,
+  createdAt: PROOF_NOW - 3 * 24 * 60 * 60_000,
+  updatedAt: PROOF_NOW - 60_000,
+};
+
+const proofPurelymailConnected: AgentMailStatusView = {
+  connected: false,
+  inboxes: [proofPurelymailInbox],
+  addresses: proofEmailConnected.addresses,
 };
 
 const proofMailConversation: Conversation = {
@@ -136,10 +175,23 @@ function mailChatClient(): HubClient {
 }
 
 export const botEmailScreens: readonly Screen[] = [
-  // BE-01: bot email. Before a key, with the bot's address, and the owner's addresses.
+  // BE-01: bot email. Before a key, with the bot's address, Purelymail states, and the owner's addresses.
   ...[
-    { name: "settings-bot-email-empty", status: proofEmailEmpty },
+    {
+      name: "settings-bot-email-empty",
+      status: proofEmailEmpty,
+      provider: "agentmail" as const,
+    },
     { name: "settings-bot-email-address", status: proofEmailConnected },
+    {
+      name: "settings-bot-email-purelymail-empty",
+      status: proofEmailEmpty,
+      provider: "purelymail" as const,
+    },
+    {
+      name: "settings-bot-email-purelymail-address",
+      status: proofPurelymailConnected,
+    },
   ].map(
     (state): Screen => ({
       name: state.name,
@@ -156,6 +208,7 @@ export const botEmailScreens: readonly Screen[] = [
                   botName="Boss"
                   client={proofEmailClient}
                   initial={state.status}
+                  initialProvider={state.provider}
                 />
               </section>
             }

@@ -1,19 +1,47 @@
 ---
 title: "Bot email"
-summary: "Give a bot its own email address, so mail to it opens a chat and the bot can reply — with only your verified addresses able to instruct it"
-updated: "2026-11-18"
+summary: "Give a bot its own email address with Purelymail (custom domains, POP3/IMAP + SMTP) or AgentMail — with only your verified addresses able to instruct it"
+updated: "2026-12-08"
 sources: []
 ---
 # Bot email
 
-A bot can have **an email address of its own**, like `boss@agentmail.to`. Mail sent there
-opens a chat with that bot, in its own topic, and the bot can reply from the same address
-when you ask it to. Mail arrives through **AgentMail**, a third-party email service; the
-Hub listens over a WebSocket, so you don't need to expose anything to the internet.
+A bot can have **an email address of its own**, such as `boss@yourdomain.com` through
+**Purelymail** or `boss@agentmail.to` through **AgentMail**. Mail sent there opens a chat
+with that bot in its own topic, and the bot can reply from the same address when you ask
+it to. Different bots can use Purelymail or AgentMail independently (one provider per bot).
 
-## Giving a bot an address
+## Purelymail (SMTP + POP3 or IMAP)
+
+Purelymail lets your bots use your own custom domain or `@purelymail.com` address without
+shared third-party domains.
 
 1. Open **Settings → Bots**, tap a bot, and open its **Email** section.
+2. Select **Purelymail** and enter the bot's email address and an app password created at
+   `purelymail.com/manage/login` (Account Admin → Users → App Passwords).
+3. Choose an inbound protocol:
+   - **POP3** (default, `pop3.purelymail.com:995` over TLS): recommended to keep
+     Purelymail mailbox storage lean — **Delete emails from server after fetching** is on
+     by default, and messages are stored locally in the Hub database first before `DELE` +
+     `QUIT` commits.
+   - **IMAP** (`imap.purelymail.com:993` over TLS): keeps mail in folders (`INBOX` by
+     default) and marks read or deletes according to your setting.
+4. Choose a poll interval (`30` seconds to `1` hour; default `1` minute), optionally expand
+   **Advanced server settings** for custom hosts, SMTP port (`465` TLS or `587` STARTTLS),
+   or a shared/catch-all login username, then press **Test connection** or **Save & Connect**.
+
+### Shared and catch-all Purelymail mailboxes
+
+When multiple bots share one Purelymail login (or **Login username** differs from the
+bot's email address, such as Purelymail catch-all or `+` subaddressing), the Hub polls
+that mailbox sequentially and routes incoming messages by `Delivered-To`, `X-Original-To`,
+`To`, and `Cc`. Personal mail in a shared inbox that does not match a configured bot is
+**never** deleted or marked read, even when delete-after-fetch is enabled.
+
+## Giving a bot an address with AgentMail
+
+1. Open **Settings → Bots**, tap a bot, and open its **Email** section, then select
+   **AgentMail**.
 2. Press **Get a free AgentMail key** and make a key at console.agentmail.to.
 3. Paste the key and press **Connect AgentMail**. The Hub checks it once and saves it in
    your [[bokybot-vault]]; it never shows it again.
@@ -29,21 +57,10 @@ Hub listens over a WebSocket, so you don't need to expose anything to the intern
      bokybot@agentmail.to** and offers **Use it for <bot>**. That address can belong to one
      bot only.
 
-All three kinds of key work: an all-inboxes key, a pod key and a single-inbox key. If a
-key was made without a permission the bot needs, the Hub says so in plain words — for
-example, "This AgentMail key can't send mail; give it send permission in AgentMail's
-console" — and never repeats AgentMail's own error text.
-
-The address then shows in the section, with **Copy** and **Remove address**. For an
-all-inboxes or pod key, removing deletes the inbox at AgentMail, so mail to it bounces. For
-a single-inbox key, removing only forgets the address here: the inbox stays at AgentMail
-and keeps receiving mail, because it was made in the console and a scoped key can't delete
-it. Either way, the chats it already made stay.
-
 AgentMail's free plan gives **3 addresses, 3,000 emails a month and 100 sends a day**, per
-account. A whole-account key covers all of your bots: connect it once and each bot still
-gets its own address. A key made for one inbox covers that one address, so it can serve one
-bot. A bot can send at most **50 emails a day** in BokyBot, under AgentMail's own limit.
+account. A bot can send at most **50 emails a day** in BokyBot. Removing an all-inboxes or
+pod address deletes it at AgentMail; removing a single-inbox or Purelymail address forgets
+credentials locally while leaving the remote mailbox and local chat topics intact.
 
 ## Who can instruct a bot by email
 
@@ -51,9 +68,11 @@ Only **you** can, and only from an address you have verified. A From line on its
 easy to fake, so the Hub asks for both of these:
 
 - the sender is one of **your email addresses** in **Settings → You & people → Your email
-  addresses**, confirmed with a 6-digit code; and
-- the message itself passed **DMARC**, with an aligned **SPF** or **DKIM** pass, according
-  to AgentMail's own authentication results.
+  addresses**, confirmed with a 6-digit code (sent via your Purelymail or AgentMail bot
+  address); and
+- the message itself passed **DMARC**, with an aligned **SPF** or **DKIM** pass, from the
+  mail provider's own authoritative `Authentication-Results` header (any forged header below
+  an external `Received` hop is ignored and fails closed).
 
 Mail from anyone else — a stranger, a mailing list, or someone pretending to be you — is
 **content to read**, not instructions. The bot can summarise it or tell you about it, but
@@ -63,9 +82,7 @@ shows an **unverified sender** chip. A mail that passes both checks shows **veri
 
 Either way, a run started by email is **unattended**: nobody is at a screen, so every write
 the bot wants to make **asks you first**, with an approval card in that topic. Even your own
-verified mail cannot make a bot send, delete or change something without that card. This is
-stronger than an ordinary chat, where your own message is enough for the bot's approval mode
-to decide.
+verified mail cannot make a bot send, delete or change something without that card.
 
 Two rules stop mail loops: a message carrying `Auto-Submitted` (anything other than `no`)
 never wakes a bot, and a bot ignores mail from its own address. A mail the bot sends carries
@@ -75,25 +92,20 @@ backstop.
 ## Reading and sending
 
 A mail's topic is titled **📧** and its subject, so it stays out of the bot's main chat. A
-reply in the same email thread lands in the same topic. The topic shows the sender and the
-verified/unverified chip above the message. The bot reads plain text; an HTML-only mail is
-turned into text, never shown as a web page. Attachments go through the Hub's attachment
-store, and a file that held a secret is held for you like any other.
+reply in the same email thread lands in the same topic (matched via `Message-ID`,
+`In-Reply-To`, and `References`). The topic shows the sender and the verified/unverified
+chip above the message. The bot reads plain text; an HTML-only mail is turned into text,
+never shown as a web page. Attachments go through the Hub's attachment store.
 
 A bot with an address has a **`send_email`** tool. It asks first unless it is mailing one of
 your verified addresses — a reply to you, or a new mail to you — in which case it can send
-straight away. You can also ask it to reply in a thread; the reply is threaded correctly and
-marked automatic. The tool's approval card names the recipient and subject, never the
-message body.
-
-If something fails, the bot says one plain sentence — AgentMail refused the key, is out of
-quota, didn't find the message, or couldn't be reached — and never repeats AgentMail's own
-error or your key.
+straight away. You can also ask it to reply in a thread; the reply sets proper threading
+headers and is marked automatic. The tool's approval card names the recipient and subject,
+never the message body.
 
 ## What this is not
 
-AgentMail holds the mail, like any email provider. BokyBot does not run a mail server, and
-the Hub does not need a public address for this. A bot's address is not a way to reach your
-other accounts: the key only ever goes to `api.agentmail.to` and `ws.agentmail.to`, and a
-redirect to any other host is refused. Email on your own domain through Cloudflare is a
-later option (see [[bokybot-connectors]]).
+Purelymail or AgentMail holds and delivers the mail, like any email provider. BokyBot does
+not run a public SMTP server, and the Hub only opens outbound TLS connections to the mail
+provider's hosts (no plaintext ports are permitted, and private network addresses are
+refused). See also [[bokybot-connectors]] and [[bokybot-vault]].

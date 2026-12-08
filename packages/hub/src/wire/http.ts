@@ -252,6 +252,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     quarantine.handler,
     secrets.vaultItems.handler,
     connectors.connectors.handler,
+    connectors.purelymail.handler,
     connectors.agentMail.handler,
     connectors.composio.handler,
     connectors.remoteMcp.handler,

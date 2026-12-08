@@ -1283,6 +1283,18 @@ const NO_TARGET: Record<string, string> = {
     "another user's address id is NotFound; swept in bot-email-agentmail.test (BE-01)",
   "agentmail.address.remove":
     "another user's id is false and removes nothing; swept in bot-email-agentmail.test (BE-01)",
+  // Purelymail bot email: scoped to the authenticated connection and only the caller's own
+  // botId; swept in tests/security/bot-email-purelymail.test.ts.
+  "botEmail.purelymail.test":
+    "tests only with caller's entered password or caller's own bot inbox; swept in bot-email-purelymail.test",
+  "botEmail.purelymail.connect":
+    "connects only for the caller's own bot; swept in bot-email-purelymail.test",
+  "botEmail.purelymail.update":
+    "updates only the caller's own bot inbox; swept in bot-email-purelymail.test",
+  "botEmail.purelymail.remove":
+    "another user's bot removes nothing; swept in bot-email-purelymail.test",
+  "botEmail.purelymail.sync":
+    "another user's bot is refused; swept in bot-email-purelymail.test",
   // RD-02: a device's desktop side. Every method takes a device the caller must own
   // (`devices.get`), so a shared user or a stranger gets NotFound, and the tunnel/cookie
   // are swept in tests/security/desktop-box.test.

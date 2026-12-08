@@ -383,13 +383,15 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     push: boot.push,
     hubUpdates,
     hubNode: nodeW.hubNode,
-    // BE-01: the mail listener; `main.ts` starts it once the Hub is serving.
+    // BE-01: the mail listeners; `main.ts` starts them once the Hub is serving.
+    purelymail: connW.purelymail,
     agentMail: connW.agentMail,
     // Shutdown, in the one order the flat assembly had: the node and the mail listener
     // first, every timer next, the heartbeat before the database, and the database last.
     // Nothing started later than the database closes before it.
     async close() {
       nodeW.hubNode.stop();
+      connW.purelymail.close();
       connW.agentMail.close();
       clearInterval(accountsW.sweep);
       clearInterval(sweeps.quarantineSweep);
