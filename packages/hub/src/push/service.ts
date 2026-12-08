@@ -25,6 +25,7 @@ import {
   type ConversationId,
   ErrorCode,
   type Event,
+  type NotificationCategory,
   type PushSubscriptionId,
   RpcError,
   type Run,
@@ -95,28 +96,32 @@ function wakeFor(
   answered: (run: Run) => boolean,
   parentSucceeded: (run: Run) => boolean,
   isTaskConversation: (run: Run) => boolean,
-): { urgency: "high" | "normal"; topic: string } | null {
+): {
+  urgency: "high" | "normal";
+  topic: string;
+  category: NotificationCategory;
+} | null {
   if (event.type === "approval.requested") {
-    return { urgency: "high", topic: "approval" };
+    return { urgency: "high", topic: "approval", category: "approvals" };
   }
   if (
     event.type === "secret.requested" &&
     event.data.request.status === "pending"
   ) {
-    return { urgency: "high", topic: "approval" };
+    return { urgency: "high", topic: "approval", category: "approvals" };
   }
   if (
     (event.type === "browser.help" || event.type === "desktop.help") &&
     event.data.help.status === "waiting"
   ) {
-    return { urgency: "high", topic: "approval" };
+    return { urgency: "high", topic: "approval", category: "approvals" };
   }
   // OB-78c: only a recipe that stopped working is news; a draft or a save is not.
   if (
     event.type === "recipe.changed" &&
     event.data.recipe.status === "broken"
   ) {
-    return { urgency: "normal", topic: "recipe" };
+    return { urgency: "normal", topic: "recipe", category: "errors" };
   }
   if (event.type === "message.created") {
     const message = event.data.message;
@@ -124,7 +129,7 @@ function wakeFor(
     // assistant message with no `runId` — a bot's own answer always carries one. When a
     // handoff hop can't start, that notice is the only news the user gets, so wake for it.
     if (message.role === "assistant" && message.final && !message.runId) {
-      return { urgency: "normal", topic: "error" };
+      return { urgency: "normal", topic: "error", category: "errors" };
     }
     return null;
   }
@@ -150,16 +155,16 @@ function wakeFor(
       return null;
     }
     if (run.status === "failed") {
-      return { urgency: "normal", topic: "error" };
+      return { urgency: "normal", topic: "error", category: "errors" };
     }
-    if (run.status === "succeeded" && isTaskConversation(run)) {
-      return { urgency: "normal", topic: "task" };
+    if (isTaskConversation(run)) {
+      return { urgency: "normal", topic: "task", category: "tasks" };
     }
     // A routine run is unattended, so its result is a routine wake-up.
-    return {
-      urgency: "normal",
-      topic: run.trigger === "routine" ? "routine" : "run",
-    };
+    if (run.trigger === "routine") {
+      return { urgency: "normal", topic: "routine", category: "routines" };
+    }
+    return { urgency: "normal", topic: "run", category: "messages" };
   }
   return null;
 }
@@ -833,6 +838,7 @@ export function createPush(options: PushServiceOptions): PushService {
     const wakes: {
       urgency: "high" | "normal";
       topic: string;
+      category: NotificationCategory;
       /** The most recent event of this topic, for a preview or summary subscription. */
       event: Event;
     }[] = [];
@@ -853,10 +859,13 @@ export function createPush(options: PushServiceOptions): PushService {
       else wakes.push({ ...wake, event });
     }
     if (wakes.length === 0) return;
+    const preferences = repo.getPreferences(userId);
+    const enabledWakes = wakes.filter((wake) => preferences[wake.category]);
+    if (enabledWakes.length === 0) return;
     // High-urgency news (an approval) queues ahead of routine wake-ups, so a run that
     // finished in the same commit can't take the send slots first (H-31 review). The queue
     // is still shared across users; a per-user send cap is noted for v2.
-    wakes.sort((a, b) =>
+    enabledWakes.sort((a, b) =>
       a.urgency === b.urgency ? 0 : a.urgency === "high" ? -1 : 1,
     );
     const subscriptions = repo.list(userId, maxFailures);
@@ -864,7 +873,7 @@ export function createPush(options: PushServiceOptions): PushService {
     // Only subscriptions asking for content pay for the storage reads that build it.
     const wantsPreview = subscriptions.some((s) => s.content === "preview");
     const wantsSummary = subscriptions.some((s) => s.content === "summary");
-    for (const wake of wakes) {
+    for (const wake of enabledWakes) {
       const preview = wantsPreview ? previewFor(userId, wake.event) : null;
       const summary = wantsSummary ? summaryFor(userId, wake.event) : null;
       for (const sub of subscriptions) {
@@ -932,6 +941,12 @@ export function createPush(options: PushServiceOptions): PushService {
               conn.identity.userId,
               params.endpoint,
             ),
+          }),
+          "push.preferences.get": (conn) => ({
+            preferences: repo.getPreferences(conn.identity.userId),
+          }),
+          "push.preferences.set": (conn, params) => ({
+            preferences: repo.setPreferences(conn.identity.userId, params),
           }),
         },
       },

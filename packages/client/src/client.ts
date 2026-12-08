@@ -2108,6 +2108,20 @@ export class HubClient {
     return this.#request("push.unsubscribe", { endpoint });
   }
 
+  /** Reads the signed-in user's per-category push notification preferences. */
+  pushPreferencesGet(): Promise<
+    ResultOf<typeof ClientToHub, "push.preferences.get">
+  > {
+    return this.#request("push.preferences.get", {});
+  }
+
+  /** Updates one or more of the signed-in user's push notification categories. */
+  pushPreferencesSet(
+    patch: ParamsIn<typeof ClientToHub, "push.preferences.set">,
+  ): Promise<ResultOf<typeof ClientToHub, "push.preferences.set">> {
+    return this.#request("push.preferences.set", patch);
+  }
+
   /** The caller's skill proposals waiting for a decision (H-42), newest first. */
   skillProposals(): Promise<ResultOf<typeof ClientToHub, "skill.proposals">> {
     return this.#request("skill.proposals", {});

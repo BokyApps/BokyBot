@@ -11,8 +11,20 @@
  * the browser's wording never shown — while the shell is still introducing itself.
  */
 
-import { ErrorCode } from "@bokybot/protocol";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  ErrorCode,
+  type NotificationCategory,
+  type NotificationPreferences,
+} from "@bokybot/protocol";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   hasAndroidFeature,
   useAndroidBridge,
@@ -47,9 +59,41 @@ const STATUS_TEXT: Record<PushStatus, string> = {
     "This browser can't take notifications here. A secure (https) address and a browser with the Push API are needed.",
   denied:
     "Notifications are blocked for this site. Allow them in the browser's site settings to turn them on.",
-  off: "Off. The Hub notifies this browser for new messages, approvals, errors, and completed tasks.",
-  on: "On. The Hub notifies this browser for new messages, approvals, errors, and completed tasks.",
+  off: "Off. The Hub notifies this browser for the categories you choose below.",
+  on: "On. The Hub notifies this browser for the categories you choose below.",
 };
+
+const NOTIFICATION_CATEGORIES: readonly {
+  key: NotificationCategory;
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: "messages",
+    label: "Bot messages",
+    description: "Replies from bots in chats",
+  },
+  {
+    key: "approvals",
+    label: "Approval requests",
+    description: "Tool approvals, secret requests, and help prompts",
+  },
+  {
+    key: "errors",
+    label: "Errors",
+    description: "Failed runs, broken recipes, and delivery errors",
+  },
+  {
+    key: "routines",
+    label: "Routines",
+    description: "Scheduled routine results",
+  },
+  {
+    key: "tasks",
+    label: "Completed tasks",
+    description: "Completed background tasks in the Tasks section",
+  },
+];
 
 /** The Android shell does not have a browser Notification permission to explain. */
 const ANDROID_STATUS_TEXT: Record<PushStatus, string> = {
@@ -76,7 +120,14 @@ function refusalText(error: unknown): string {
     : "Couldn't turn notifications on. Try again.";
 }
 
+function savePreferencesErrorText(error: unknown): string {
+  return codeOf(error) === ErrorCode.Forbidden
+    ? "Sign in to the Hub to change notification preferences."
+    : "Couldn't save notification preferences. Try again.";
+}
+
 export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
+  const baseId = useId();
   const browser = useMemo(() => env ?? browserPushEnv(), [env]);
   const android = useAndroidBridge();
   // Live-testing fix 4: while the shell's `hello` handshake is in flight, neither the
@@ -107,6 +158,67 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
   const [status, setStatus] = useState<PushStatus>();
   const [message, setMessage] = useState<string>();
   const [busy, setBusy] = useState(false);
+
+  const [prefs, setPrefs] = useState<NotificationPreferences>(() => ({
+    ...DEFAULT_NOTIFICATION_PREFERENCES,
+  }));
+  const [prefsLoading, setPrefsLoading] = useState(true);
+  const [savingKey, setSavingKey] = useState<NotificationCategory | null>(null);
+  const [prefsError, setPrefsError] = useState<string>();
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    setPrefsLoading(true);
+    setPrefsError(undefined);
+    void client
+      .pushPreferencesGet()
+      .then((res) => {
+        if (!live) return;
+        setPrefs(res.preferences);
+        setPrefsError(undefined);
+      })
+      .catch(() => {
+        if (!live) return;
+        setPrefsError("Couldn't load notification preferences. Try again.");
+      })
+      .finally(() => {
+        if (live) setPrefsLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [client]);
+
+  const toggleCategory = async (key: NotificationCategory) => {
+    if (prefsLoading || savingRef.current) return;
+    const prev = prefs;
+    const next = !prev[key];
+    savingRef.current = true;
+    setSavingKey(key);
+    setPrefsError(undefined);
+    setPrefs({ ...prev, [key]: next });
+    try {
+      const res = await client.pushPreferencesSet({ [key]: next });
+      if (mountedRef.current) setPrefs(res.preferences);
+    } catch (error) {
+      if (mountedRef.current) {
+        setPrefs(prev);
+        setPrefsError(savePreferencesErrorText(error));
+      }
+    } finally {
+      savingRef.current = false;
+      if (mountedRef.current) setSavingKey(null);
+    }
+  };
 
   const refresh = useCallback(async () => {
     // AA-02 + live-testing fix 4: hello decides which path this panel takes; until it
@@ -208,6 +320,69 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
           {androidPush ? `${ANDROID_PUSH_COPY}.` : `${BROWSER_PUSH_COPY}.`}
         </p>
       )}
+      <div className="mt-2 flex flex-col gap-2">
+        <div>
+          <h3 className="text-sm font-semibold text-fg">
+            What sends notifications
+          </h3>
+          <p className="mt-0.5 text-xs text-muted">
+            Applies across all your signed-in browsers and devices.
+          </p>
+        </div>
+        <div className="flex flex-col divide-y divide-border rounded-card border border-border bg-surface">
+          {NOTIFICATION_CATEGORIES.map((item) => {
+            const switchId = `${baseId}-${item.key}`;
+            const descId = `${baseId}-${item.key}-desc`;
+            const checked = prefs[item.key];
+            return (
+              <div
+                key={item.key}
+                className="flex items-center justify-between gap-4 px-3.5 py-3"
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <label
+                    htmlFor={switchId}
+                    className="cursor-pointer text-sm font-medium text-fg"
+                  >
+                    {item.label}
+                  </label>
+                  <span id={descId} className="text-xs text-muted">
+                    {item.description}
+                  </span>
+                </div>
+                <button
+                  id={switchId}
+                  type="button"
+                  role="switch"
+                  aria-checked={checked}
+                  aria-describedby={descId}
+                  disabled={prefsLoading || savingKey !== null}
+                  onClick={() => void toggleCategory(item.key)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 disabled:opacity-60 ${
+                    checked
+                      ? "border-accent bg-accent"
+                      : "border-border bg-surface-2"
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block size-4 rounded-full transition-transform ${
+                      checked
+                        ? "translate-x-[22px] bg-accent-fg"
+                        : "translate-x-1 bg-muted"
+                    }`}
+                  />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        {prefsError ? (
+          <p role="alert" className="text-sm text-danger">
+            {prefsError}
+          </p>
+        ) : null}
+      </div>
     </section>
   );
 }

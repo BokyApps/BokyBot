@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
   ErrorCode,
   type Event,
   newId,
@@ -53,6 +54,7 @@ function setup(maxFailures?: number) {
       )
       .run(digest, userId, T0, T0, T0 + 1_000_000);
   addSession("s1", owner.user.id);
+  addSession("s2", other.user.id);
   addSession("session-digest", owner.user.id);
   const { logger } = captureLogs();
   const sends: PushRequest[] = [];
@@ -1681,6 +1683,9 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
   test("5. task completion: standalone, main source, topical source, same-title dedup, and no duplicate from report message", async () => {
     const ctx = setup();
     subscribeSummary(ctx);
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      tasks: true,
+    });
     const main = makeMainChat(ctx);
     const topic = makeTopicChat(ctx, "Server rollout");
     const sameTopic = makeTopicChat(ctx, "Audit logs");
@@ -1761,6 +1766,9 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
 
   test("mixed none, summary, and preview subscriptions receive distinct payloads and Android preview keeps allowed kinds", async () => {
     const ctx = setup();
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      tasks: true,
+    });
     const quietEp = "https://push.example/sub/none";
     const summaryEp = "https://push.example/sub/summary";
     const previewEp = "https://push.example/sub/preview";
@@ -1806,5 +1814,316 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     expect(preview?.body).toBe(
       "Task completed: Check DNS — All DNS records look good.",
     );
+  });
+});
+
+describe("notification preferences", () => {
+  const makeTaskRun = (
+    ctx: ReturnType<typeof setup>,
+    title: string,
+    opts: { status?: "succeeded" | "failed" | "cancelled" } = {},
+  ) => {
+    const conv = ctx.storage.conversations.create(ctx.owner.user.id, {
+      id: newId("conversation"),
+      botId: ctx.owner.bot.id,
+      title,
+      kind: "topic",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    });
+    tasksRepo(ctx.storage.db).insert({
+      id: newId("task"),
+      userId: ctx.owner.user.id,
+      botId: ctx.owner.bot.id,
+      conversationId: conv.id,
+      title,
+      prompt: "Do the work",
+      state: "working",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+    });
+    const status = opts.status ?? "succeeded";
+    const run = ctx.storage.runs.create(ctx.owner.user.id, {
+      id: newId("run"),
+      conversationId: conv.id,
+      botId: ctx.owner.bot.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 20,
+    });
+    ctx.storage.messages.create(ctx.owner.user.id, {
+      id: newId("message"),
+      conversationId: conv.id,
+      role: "assistant",
+      text: status === "cancelled" ? "Partial work" : "Task result",
+      final: true,
+      runId: run.id,
+      createdAt: T0 + 21,
+    });
+    ctx.storage.runs.update(ctx.owner.user.id, run.id, {
+      status,
+      finishedAt: T0 + 22,
+      ...(status === "failed"
+        ? { error: { code: "provider_error", message: "boom" } }
+        : {}),
+    });
+    const updated = ctx.storage.runs.get(ctx.owner.user.id, run.id);
+    if (!updated) throw new Error("task run vanished");
+    return updated;
+  };
+
+  test("push.preferences.get defaults tasks to false and others to true, and push.preferences.set merges partial updates", () => {
+    const ctx = setup();
+    expect(
+      ctx.methods["push.preferences.get"]?.(
+        ctx.conn(ctx.owner.user.id, "s1"),
+        {},
+      ),
+    ).toEqual({ preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES } });
+
+    expect(
+      ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+        tasks: true,
+      }),
+    ).toEqual({
+      preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES, tasks: true },
+    });
+
+    expect(
+      ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+        routines: false,
+      }),
+    ).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        tasks: true,
+        routines: false,
+      },
+    });
+
+    expect(
+      ctx.methods["push.preferences.get"]?.(
+        ctx.conn(ctx.owner.user.id, undefined),
+        {},
+      ),
+    ).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        tasks: true,
+        routines: false,
+      },
+    });
+  });
+
+  test("default preferences suppress completed and cancelled tasks across none, summary, and preview while messages, approvals, errors, and routines notify", async () => {
+    const ctx = setup();
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/none",
+      keys: KEYS,
+    });
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/summary",
+      keys: KEYS,
+      content: "summary",
+    });
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/preview",
+      keys: KEYS,
+      content: "preview",
+    });
+
+    const completedTask = makeTaskRun(ctx, "Background cleanup");
+    const cancelledTask = makeTaskRun(ctx, "Cancelled job", {
+      status: "cancelled",
+    });
+    ctx.push.notify(ctx.owner.user.id, [
+      ctx.runEvent(completedTask, 1),
+      ctx.runEvent(cancelledTask, 2),
+    ]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(0);
+
+    // Messages, approvals, failed task runs (errors), and routines all notify by default.
+    const failedTask = makeTaskRun(ctx, "Broken deploy", { status: "failed" });
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(ctx.owner.run, 3)]);
+    ctx.push.notify(ctx.owner.user.id, [ctx.approvalEvent(4)]);
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(failedTask, 5)]);
+    ctx.push.notify(ctx.owner.user.id, [
+      ctx.runEvent({ ...ctx.owner.run, trigger: "routine" }, 6),
+    ]);
+    await ctx.push.close();
+    // 4 events * 3 subscription modes = 12 sends.
+    expect(ctx.sends).toHaveLength(12);
+    expect(new Set(ctx.sends.map((s) => s.topic))).toEqual(
+      new Set(["run", "approval", "error", "routine"]),
+    );
+  });
+
+  test("enabling tasks delivers task completion and cancellation across none, summary, and preview", async () => {
+    const ctx = setup();
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/none",
+      keys: KEYS,
+    });
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/summary",
+      keys: KEYS,
+      content: "summary",
+    });
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/preview",
+      keys: KEYS,
+      content: "preview",
+    });
+
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      tasks: true,
+    });
+    const completedTask = makeTaskRun(ctx, "Rotate certs");
+    const cancelledTask = makeTaskRun(ctx, "Sync mirrors", {
+      status: "cancelled",
+    });
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(completedTask, 1)]);
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(cancelledTask, 2)]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(6);
+    expect(ctx.sends.every((s) => s.topic === "task")).toBe(true);
+  });
+
+  test("toggling each category OFF suppresses it and toggling ON resumes delivery", async () => {
+    const ctx = setup();
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: ENDPOINT,
+      keys: KEYS,
+      content: "summary",
+    });
+
+    const failedRun = {
+      ...ctx.owner.run,
+      id: newId("run"),
+      status: "failed" as const,
+      error: { code: "provider_error", message: "boom" },
+    };
+    const routineRun = {
+      ...ctx.owner.run,
+      id: newId("run"),
+      trigger: "routine" as const,
+    };
+    const taskRun = makeTaskRun(ctx, "Audit logs");
+    const brokenRecipe: Event = {
+      seq: 9,
+      ts: T0,
+      type: "recipe.changed",
+      data: {
+        recipe: {
+          id: newId("recipe"),
+          userId: ctx.owner.user.id,
+          name: "Search",
+          service: "tavily",
+          slot: "search" as never,
+          hosts: ["api.tavily.com"],
+          version: 1,
+          status: "broken",
+          draft: false,
+          createdAt: T0,
+          updatedAt: T0,
+        },
+      },
+    };
+    const hubNotice: Event = {
+      seq: 10,
+      ts: T0,
+      type: "message.created",
+      data: {
+        message: {
+          ...ctx.owner.message,
+          id: newId("message"),
+          role: "assistant",
+          text: "Could not start next bot",
+          final: true,
+        },
+      },
+    };
+
+    // Disable messages, approvals, errors, routines; keep tasks false.
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      messages: false,
+      approvals: false,
+      errors: false,
+      routines: false,
+      tasks: false,
+    });
+    ctx.push.notify(ctx.owner.user.id, [
+      ctx.runEvent(ctx.owner.run, 1),
+      ctx.approvalEvent(2),
+      ctx.runEvent(failedRun, 3),
+      brokenRecipe,
+      hubNotice,
+      ctx.runEvent(routineRun, 4),
+      ctx.runEvent(taskRun, 5),
+    ]);
+    await ctx.push.close();
+    expect(ctx.sends).toHaveLength(0);
+
+    // Enable each category one by one and confirm delivery resumes.
+    const cases: [
+      keyof typeof DEFAULT_NOTIFICATION_PREFERENCES,
+      Event[],
+      string[],
+    ][] = [
+      ["messages", [ctx.runEvent(ctx.owner.run, 1)], ["run"]],
+      ["approvals", [ctx.approvalEvent(2)], ["approval"]],
+      [
+        "errors",
+        [ctx.runEvent(failedRun, 3), brokenRecipe, hubNotice],
+        ["error", "recipe"],
+      ],
+      ["routines", [ctx.runEvent(routineRun, 4)], ["routine"]],
+      ["tasks", [ctx.runEvent(taskRun, 5)], ["task"]],
+    ];
+    for (const [key, events, expectedTopics] of cases) {
+      const before = ctx.sends.length;
+      ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+        [key]: true,
+      });
+      ctx.push.notify(ctx.owner.user.id, events);
+      await ctx.push.close();
+      expect(ctx.sends.slice(before).map((s) => s.topic)).toEqual(
+        expectedTopics,
+      );
+    }
+  });
+
+  test("preferences are isolated per user", async () => {
+    const ctx = setup();
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/owner",
+      keys: KEYS,
+    });
+    ctx.call(ctx.other.user.id, "s2", {
+      endpoint: "https://push.example/sub/other",
+      keys: KEYS,
+    });
+
+    // Owner disables messages and enables tasks; other stays on defaults.
+    ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+      messages: false,
+      tasks: true,
+    });
+    expect(
+      ctx.methods["push.preferences.get"]?.(
+        ctx.conn(ctx.other.user.id, "s2"),
+        {},
+      ),
+    ).toEqual({ preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES } });
+
+    ctx.push.notify(ctx.owner.user.id, [ctx.runEvent(ctx.owner.run, 1)]);
+    ctx.push.notify(ctx.other.user.id, [ctx.runEvent(ctx.other.run, 2)]);
+    await ctx.push.close();
+
+    expect(ctx.sends.map((s) => s.endpoint)).toEqual([
+      "https://push.example/sub/other",
+    ]);
   });
 });

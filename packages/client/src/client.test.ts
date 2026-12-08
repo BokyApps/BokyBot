@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   ClientToHub,
+  DEFAULT_NOTIFICATION_PREFERENCES,
   decodeFrame,
   ErrorCode,
   type Event,
@@ -1224,6 +1225,50 @@ describe("the push calls the browser makes (H-31)", () => {
       ["push.config", {}],
       ["push.subscribe", { endpoint, keys }],
       ["push.unsubscribe", { endpoint }],
+    ]);
+  });
+
+  test("pushPreferencesGet and pushPreferencesSet read and persist per-user notification preferences", async () => {
+    const hub = await startHub();
+    const client = makeClient(hub);
+    await client.connect();
+    await live(client);
+
+    expect(await client.pushPreferencesGet()).toEqual({
+      preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+    });
+
+    expect(await client.pushPreferencesSet({ tasks: true })).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        tasks: true,
+      },
+    });
+
+    expect(await client.pushPreferencesSet({ routines: false })).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        tasks: true,
+        routines: false,
+      },
+    });
+
+    expect(await client.pushPreferencesGet()).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        tasks: true,
+        routines: false,
+      },
+    });
+
+    const sent = hub.received.filter((c) =>
+      c.method.startsWith("push.preferences."),
+    );
+    expect(sent.map((c) => [c.method, c.params])).toEqual([
+      ["push.preferences.get", {}],
+      ["push.preferences.set", { tasks: true }],
+      ["push.preferences.set", { routines: false }],
+      ["push.preferences.get", {}],
     ]);
   });
 });

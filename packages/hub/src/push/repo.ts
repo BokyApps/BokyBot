@@ -4,7 +4,14 @@
  * is revoked (INV-17), and `removeByUser` for a disabled user.
  */
 import type { Database } from "bun:sqlite";
-import { newId, type PushSubscriptionId, type UserId } from "@bokybot/protocol";
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  type NotificationPreferences,
+  type NotificationPreferencesPatch,
+  newId,
+  type PushSubscriptionId,
+  type UserId,
+} from "@bokybot/protocol";
 
 export interface PushSubscription {
   id: PushSubscriptionId;
@@ -31,6 +38,14 @@ interface Row {
   auth: string;
   content: string;
   failures: number;
+}
+
+interface PreferencesRow {
+  messages: number;
+  approvals: number;
+  errors: number;
+  routines: number;
+  tasks: number;
 }
 
 const COLUMNS =
@@ -180,6 +195,63 @@ export function pushRepo(db: Database, now: () => number) {
 
     removeByUser(userId: UserId): void {
       db.query("DELETE FROM push_subscriptions WHERE user_id = ?").run(userId);
+    },
+
+    /** Reads the user's notification category preferences, defaulting when no row exists. */
+    getPreferences(userId: UserId): NotificationPreferences {
+      const row = db
+        .query<PreferencesRow, [string]>(
+          `SELECT messages, approvals, errors, routines, tasks
+           FROM user_notification_preferences
+           WHERE user_id = ?`,
+        )
+        .get(userId);
+      if (!row) return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+      return {
+        messages: row.messages === 1,
+        approvals: row.approvals === 1,
+        errors: row.errors === 1,
+        routines: row.routines === 1,
+        tasks: row.tasks === 1,
+      };
+    },
+
+    /** Merges a preference patch into the user's current row and returns full preferences. */
+    setPreferences(
+      userId: UserId,
+      patch: NotificationPreferencesPatch,
+    ): NotificationPreferences {
+      return db.transaction(() => {
+        const current = this.getPreferences(userId);
+        const next: NotificationPreferences = {
+          messages: patch.messages ?? current.messages,
+          approvals: patch.approvals ?? current.approvals,
+          errors: patch.errors ?? current.errors,
+          routines: patch.routines ?? current.routines,
+          tasks: patch.tasks ?? current.tasks,
+        };
+        db.query(
+          `INSERT INTO user_notification_preferences
+             (user_id, messages, approvals, errors, routines, tasks, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (user_id) DO UPDATE SET
+             messages = excluded.messages,
+             approvals = excluded.approvals,
+             errors = excluded.errors,
+             routines = excluded.routines,
+             tasks = excluded.tasks,
+             updated_at = excluded.updated_at`,
+        ).run(
+          userId,
+          next.messages ? 1 : 0,
+          next.approvals ? 1 : 0,
+          next.errors ? 1 : 0,
+          next.routines ? 1 : 0,
+          next.tasks ? 1 : 0,
+          now(),
+        );
+        return next;
+      })();
     },
   };
 }

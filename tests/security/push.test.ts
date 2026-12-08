@@ -26,10 +26,15 @@ import {
   T0,
 } from "@bokybot/hub/testing";
 import {
+  ClientToHub,
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  ErrorCode,
   type Event,
   type MessageId,
+  NotificationPreferencesPatch,
   newId,
   PushSubscribeParams,
+  parseInbound,
   type UserId,
 } from "@bokybot/protocol";
 
@@ -908,6 +913,97 @@ describe("summary mode privacy and OQ-01 tenant isolation", () => {
       expect(text).toBe('{"v":0,"t":"wake"}');
       expect(text).not.toContain(member.bot.name);
       expect(text).not.toContain("Member Private Recipe");
+    }
+  });
+});
+
+describe("notification preferences isolation and strict validation", () => {
+  test("cross-user preference isolation prevents one user from reading or mutating another user's preferences or delivery", async () => {
+    const {
+      storage,
+      owner,
+      member,
+      push,
+      plaintexts,
+      subscribe,
+      runEvent,
+      parse,
+    } = previewWorld();
+    const methods = push.handler.client.methods;
+    const ownerConn = {
+      identity: { userId: owner.user.id, session: "s1" },
+    } as unknown as ClientConnection;
+    const memberConn = {
+      identity: { userId: member.user.id, session: "s2" },
+    } as unknown as ClientConnection;
+
+    // Owner updates preferences; member remains unaffected.
+    const ownerUpdated = methods?.["push.preferences.set"]?.(ownerConn, {
+      messages: false,
+      tasks: true,
+    });
+    expect(ownerUpdated).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        messages: false,
+        tasks: true,
+      },
+    });
+    expect(methods?.["push.preferences.get"]?.(memberConn, {})).toEqual({
+      preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+    });
+
+    // Member updates preferences; owner remains unaffected.
+    const memberUpdated = methods?.["push.preferences.set"]?.(memberConn, {
+      routines: false,
+    });
+    expect(memberUpdated).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        routines: false,
+      },
+    });
+    expect(methods?.["push.preferences.get"]?.(ownerConn, {})).toEqual({
+      preferences: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        messages: false,
+        tasks: true,
+      },
+    });
+
+    // Delivery follows each user's own preferences independently.
+    const memberRun = storage.runs.get(member.user.id, member.run.id);
+    if (!memberRun) throw new Error("member run vanished");
+    subscribe(owner.user.id, "s1", "summary");
+    subscribe(member.user.id, "s2", "summary");
+    push.notify(owner.user.id, [runEvent(owner.run, 1)]);
+    push.notify(member.user.id, [runEvent(memberRun, 2)]);
+    await push.close();
+    expect(plaintexts).toHaveLength(1);
+    expect(parse(plaintexts[0] as Uint8Array).kind).toBe("message");
+    expect(parse(plaintexts[0] as Uint8Array).botId).toBe(member.bot.id);
+  });
+
+  test("fail-closed validation rejects smuggled userId, unknown keys, and non-boolean values", () => {
+    for (const bad of [
+      { userId: "usr_victim", tasks: true },
+      { admin: true },
+      { unknown: false },
+      { tasks: "true" },
+      { tasks: 1 },
+      { messages: null },
+    ]) {
+      expect(NotificationPreferencesPatch.safeParse(bad).success).toBe(false);
+      const parsed = parseInbound(ClientToHub, {
+        kind: "request",
+        id: 42,
+        method: "push.preferences.set",
+        params: bad,
+      });
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error.code).toBe(ErrorCode.InvalidParams);
+      }
     }
   });
 });

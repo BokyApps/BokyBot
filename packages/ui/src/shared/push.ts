@@ -74,7 +74,11 @@ export interface PushEnv {
 /** The Hub calls this module makes. */
 export type PushClient = Pick<
   HubClient,
-  "pushConfig" | "pushSubscribe" | "pushUnsubscribe"
+  | "pushConfig"
+  | "pushSubscribe"
+  | "pushUnsubscribe"
+  | "pushPreferencesGet"
+  | "pushPreferencesSet"
 >;
 
 /**
@@ -211,7 +215,7 @@ async function subscribeFresh(
 
 /** The sentence Settings shows for browser notifications. */
 export const BROWSER_PUSH_COPY =
-  "Notifications show the bot name, chat or task title, and event type (messages, approvals, errors, completed tasks) — never message contents";
+  "Notifications show the bot name, chat or task title, and event type for the categories you turn on — never message contents";
 
 export const BROWSER_PUSH_SYNC_PREFIX = "boky.push.summary.synced.";
 
@@ -242,7 +246,7 @@ function resolveHubKey(client: PushClient, hubKey?: string): string {
 
 /**
  * Subscribes this browser and registers the endpoint with the Hub using `content: "summary"`,
- * so messages, topical chats, approvals, errors, and completed tasks show informative metadata.
+ * so enabled notification categories show informative metadata.
  */
 export async function enablePush(
   client: PushClient,

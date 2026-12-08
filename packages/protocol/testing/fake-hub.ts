@@ -112,6 +112,7 @@ import type {
   KeyFingerprint,
   Message,
   MethodTable,
+  NotificationPreferences,
   ParamsIn,
   ParamsOf,
   RegistryEntryView,
@@ -142,6 +143,7 @@ import type {
 import {
   brainId,
   ClientToHub,
+  DEFAULT_NOTIFICATION_PREFERENCES,
   DEFAULT_TOPIC_EXPIRY_DAYS,
   decodeFrame,
   defaultDevicePolicy,
@@ -318,6 +320,8 @@ export interface ScriptsConfig {
 export interface FakeHubOptions {
   /** DF-65: defaults match a fresh Hub; feature suites opt in explicitly. */
   hubSettings?: HubSettings;
+  /** Initial per-user notification preferences for the fake Hub's user. */
+  notificationPreferences?: Partial<NotificationPreferences>;
   /** Optional initial update status for Hub software update tests. */
   hubUpdate?: HubUpdateStatus;
   /** 0 (the default) picks a random free port. Always binds 127.0.0.1. */
@@ -799,6 +803,10 @@ export class FakeHub {
   private readonly gitAccounts = new Map<GitAccountId, GitAccountView>();
   private readonly gitRepos: GitRepoSummary[];
   private readonly brainSwarm = new Map<string, boolean>();
+  private readonly notificationPreferences = new Map<
+    UserId,
+    NotificationPreferences
+  >();
   /** SV-03: vault items and their values, by handle. Values stay out of events and logs. */
   private readonly vault = new Map<
     SecretHandle,
@@ -909,6 +917,12 @@ export class FakeHub {
     this.clientToken = options.clientToken ?? DEFAULT_CLIENT_TOKEN;
     this.nodeToken = options.nodeToken ?? DEFAULT_NODE_TOKEN;
     this.user = options.user ?? fixtures.owner;
+    if (options.notificationPreferences) {
+      this.notificationPreferences.set(this.user.id, {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        ...options.notificationPreferences,
+      });
+    }
     this.bots = options.bots ?? [fixtures.boss];
     this.devices = options.devices ?? [
       fixtures.vm,
@@ -1763,6 +1777,33 @@ export class FakeHub {
       case "hub.settings.get":
         this.respond(conn, ClientToHub, msg.method, msg.id, this.hubSettings);
         return;
+      case "push.preferences.get": {
+        const preferences = this.notificationPreferences.get(this.user.id) ?? {
+          ...DEFAULT_NOTIFICATION_PREFERENCES,
+        };
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          preferences: { ...preferences },
+        });
+        return;
+      }
+      case "push.preferences.set": {
+        const current = this.notificationPreferences.get(this.user.id) ?? {
+          ...DEFAULT_NOTIFICATION_PREFERENCES,
+        };
+        const p = msg.params;
+        const next: NotificationPreferences = {
+          messages: p.messages ?? current.messages,
+          approvals: p.approvals ?? current.approvals,
+          errors: p.errors ?? current.errors,
+          routines: p.routines ?? current.routines,
+          tasks: p.tasks ?? current.tasks,
+        };
+        this.notificationPreferences.set(this.user.id, next);
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          preferences: { ...next },
+        });
+        return;
+      }
       case "client.hello": {
         if (msg.params.protocolVersion !== PROTOCOL_VERSION) {
           this.refuse(conn, msg.id, versionError());

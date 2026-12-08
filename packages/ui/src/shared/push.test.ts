@@ -6,7 +6,11 @@
  * Hub would refuse, must never be registered.
  */
 import { describe, expect, test } from "bun:test";
-import type { PushSubscriptionId } from "@bokybot/protocol";
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  type NotificationPreferences,
+  type PushSubscriptionId,
+} from "@bokybot/protocol";
 import {
   base64UrlToBytes,
   disablePush,
@@ -85,6 +89,7 @@ function browser(
 
 function hub() {
   const calls: { method: string; params?: unknown }[] = [];
+  let prefs: NotificationPreferences = { ...DEFAULT_NOTIFICATION_PREFERENCES };
   const client: PushClient = {
     pushConfig: async () => {
       calls.push({ method: "config" });
@@ -97,6 +102,17 @@ function hub() {
     pushUnsubscribe: async (endpoint) => {
       calls.push({ method: "unsubscribe", params: endpoint });
       return { removed: true };
+    },
+    pushPreferencesGet: async () => ({ preferences: { ...prefs } }),
+    pushPreferencesSet: async (patch) => {
+      prefs = {
+        messages: patch.messages ?? prefs.messages,
+        approvals: patch.approvals ?? prefs.approvals,
+        errors: patch.errors ?? prefs.errors,
+        routines: patch.routines ?? prefs.routines,
+        tasks: patch.tasks ?? prefs.tasks,
+      };
+      return { preferences: { ...prefs } };
     },
   };
   return { calls, client };

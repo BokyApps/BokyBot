@@ -15,6 +15,7 @@ export * from "./hub-settings.ts";
 export * from "./ids.ts";
 export * from "./mcp.ts";
 export * from "./methods.ts";
+export * from "./notifications.ts";
 export * from "./pairing.ts";
 export * from "./projects.ts";
 export * from "./provider-catalog.ts";

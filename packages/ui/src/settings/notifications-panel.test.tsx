@@ -7,7 +7,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
   ErrorCode,
+  type NotificationPreferences,
+  type NotificationPreferencesPatch,
   type PushSubscriptionId,
   RpcError,
 } from "@bokybot/protocol";
@@ -59,9 +62,16 @@ function browser(permission: PushPermission | null = "granted") {
   return { asked, env };
 }
 
-function hub(url: string | undefined = HUB_URL) {
+function hub(
+  url: string | undefined = HUB_URL,
+  initialPrefs: NotificationPreferences = {
+    ...DEFAULT_NOTIFICATION_PREFERENCES,
+  },
+) {
   const calls: string[] = [];
+  const prefCalls: { method: string; params: unknown }[] = [];
   const subscribed: unknown[] = [];
+  let prefs: NotificationPreferences = { ...initialPrefs };
   const client: PushClient & { url?: string } = {
     url,
     pushConfig: async () => {
@@ -77,8 +87,23 @@ function hub(url: string | undefined = HUB_URL) {
       calls.push("unsubscribe");
       return { removed: true };
     },
+    pushPreferencesGet: async () => {
+      prefCalls.push({ method: "push.preferences.get", params: {} });
+      return { preferences: { ...prefs } };
+    },
+    pushPreferencesSet: async (patch: NotificationPreferencesPatch) => {
+      prefCalls.push({ method: "push.preferences.set", params: patch });
+      prefs = {
+        messages: patch.messages ?? prefs.messages,
+        approvals: patch.approvals ?? prefs.approvals,
+        errors: patch.errors ?? prefs.errors,
+        routines: patch.routines ?? prefs.routines,
+        tasks: patch.tasks ?? prefs.tasks,
+      };
+      return { preferences: { ...prefs } };
+    },
   };
-  return { calls, client, subscribed };
+  return { calls, client, prefCalls, subscribed };
 }
 
 /** A fake `BokyAndroid` whose hello is answered; requests wait for `reply`. */
@@ -475,5 +500,187 @@ describe("notifications in the Android shell (AA-02)", () => {
     expect(
       q.getByRole("button", { name: "Turn off notifications" }),
     ).toBeDefined();
+  });
+});
+
+describe("what sends notifications preferences", () => {
+  afterEach(() => {
+    rtl.cleanup();
+    window.localStorage.clear();
+  });
+
+  test("renders default switch states and reflects Hub-loaded preferences", async () => {
+    const b = browser();
+    const h = hub();
+    const view = rtl.render(
+      <NotificationsPanel client={h.client} env={b.env} />,
+    );
+    const q = rtl.within(view.container);
+    await settle();
+
+    expect(view.container.textContent).toContain("What sends notifications");
+    expect(
+      q
+        .getByRole("switch", { name: "Bot messages" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      q
+        .getByRole("switch", { name: "Approval requests" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      q.getByRole("switch", { name: "Errors" }).getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      q.getByRole("switch", { name: "Routines" }).getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      q
+        .getByRole("switch", { name: "Completed tasks" })
+        .getAttribute("aria-checked"),
+    ).toBe("false");
+    expect(h.prefCalls).toEqual([
+      { method: "push.preferences.get", params: {} },
+    ]);
+
+    view.unmount();
+
+    const customHub = hub(HUB_URL, {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      messages: false,
+      tasks: true,
+    });
+    const customView = rtl.render(
+      <NotificationsPanel client={customHub.client} env={b.env} />,
+    );
+    const cq = rtl.within(customView.container);
+    await settle();
+    expect(
+      cq
+        .getByRole("switch", { name: "Bot messages" })
+        .getAttribute("aria-checked"),
+    ).toBe("false");
+    expect(
+      cq
+        .getByRole("switch", { name: "Completed tasks" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+  });
+
+  test("toggling switches updates optimistically, disables while saving, and persists via pushPreferencesSet", async () => {
+    const b = browser();
+    const h = hub();
+    let resolveSet!: (val: { preferences: NotificationPreferences }) => void;
+    h.client.pushPreferencesSet = (patch) => {
+      h.prefCalls.push({ method: "push.preferences.set", params: patch });
+      return new Promise((resolve) => {
+        resolveSet = resolve;
+      });
+    };
+
+    const view = rtl.render(
+      <NotificationsPanel client={h.client} env={b.env} />,
+    );
+    const q = rtl.within(view.container);
+    await settle();
+
+    const tasksSwitch = q.getByRole("switch", {
+      name: "Completed tasks",
+    }) as HTMLButtonElement;
+    const routinesSwitch = q.getByRole("switch", {
+      name: "Routines",
+    }) as HTMLButtonElement;
+
+    rtl.fireEvent.click(tasksSwitch);
+
+    // Optimistically checked and disabled while in flight.
+    expect(tasksSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(tasksSwitch.disabled).toBe(true);
+    expect(routinesSwitch.disabled).toBe(true);
+
+    await rtl.act(async () => {
+      resolveSet({
+        preferences: { ...DEFAULT_NOTIFICATION_PREFERENCES, tasks: true },
+      });
+    });
+
+    expect(tasksSwitch.disabled).toBe(false);
+    expect(tasksSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(h.prefCalls).toEqual([
+      { method: "push.preferences.get", params: {} },
+      { method: "push.preferences.set", params: { tasks: true } },
+    ]);
+  });
+
+  test("failed save rolls back optimistically and shows friendly error without raw Hub text", async () => {
+    const b = browser();
+    const h = hub();
+    h.client.pushPreferencesSet = async () => {
+      throw new RpcError(
+        ErrorCode.Internal,
+        "sqlite constraint leaked internal raw details",
+      );
+    };
+    const view = rtl.render(
+      <NotificationsPanel client={h.client} env={b.env} />,
+    );
+    const q = rtl.within(view.container);
+    await settle();
+
+    const tasksSwitch = q.getByRole("switch", {
+      name: "Completed tasks",
+    }) as HTMLButtonElement;
+    await rtl.act(async () => {
+      rtl.fireEvent.click(tasksSwitch);
+    });
+
+    expect(tasksSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(q.getByRole("alert").textContent).toBe(
+      "Couldn't save notification preferences. Try again.",
+    );
+    expect(view.container.textContent).not.toContain("sqlite constraint");
+  });
+
+  test("category switches remain editable when browser push is unsupported and alongside Android push", async () => {
+    const unsupported = browser(null);
+    const h = hub();
+    const view = rtl.render(
+      <NotificationsPanel client={h.client} env={unsupported.env} />,
+    );
+    const q = rtl.within(view.container);
+    await settle();
+
+    const tasksSwitch = q.getByRole("switch", {
+      name: "Completed tasks",
+    }) as HTMLButtonElement;
+    expect(tasksSwitch.disabled).toBe(false);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(tasksSwitch);
+    });
+    expect(tasksSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(h.prefCalls.at(-1)).toEqual({
+      method: "push.preferences.set",
+      params: { tasks: true },
+    });
+    view.unmount();
+
+    const a = android();
+    const ah = hub();
+    const androidView = rtl.render(
+      <AndroidBridgeProvider value={a.bridge}>
+        <NotificationsPanel client={ah.client} env={browser().env} />
+      </AndroidBridgeProvider>,
+    );
+    const aq = rtl.within(androidView.container);
+    await settle();
+    const androidTasks = aq.getByRole("switch", {
+      name: "Completed tasks",
+    }) as HTMLButtonElement;
+    expect(androidTasks.disabled).toBe(false);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(androidTasks);
+    });
+    expect(androidTasks.getAttribute("aria-checked")).toBe("true");
   });
 });

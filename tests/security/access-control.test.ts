@@ -1178,6 +1178,10 @@ const NO_TARGET: Record<string, string> = {
     "registers the caller's own endpoint, scoped to the connection's user and session",
   "push.unsubscribe":
     "a member unsubscribing the owner's endpoint removes nothing of the owner's",
+  "push.preferences.get":
+    "reads only the caller's own notification preferences, scoped by conn.identity.userId; cross-user isolation tested in tests/security/push.test",
+  "push.preferences.set":
+    "updates only the caller's own notification preferences, scoped by conn.identity.userId; cross-user isolation tested in tests/security/push.test",
   ping: "no data",
   // SV-02: the Secret Vault. Another user's handle is NotFound (reveal/update) or skipped
   // (delete/revoke), and absent from their list; reveal and update need a recent sign-in.
