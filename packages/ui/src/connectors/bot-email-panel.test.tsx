@@ -7,6 +7,8 @@ import type {
   BotEmailPurelymailUpdateParams,
   BotEmailView,
   BotId,
+  SecretHandle,
+  VaultItem,
 } from "@bokybot/protocol";
 import { BotEmailPanel } from "./BotEmailPanel.tsx";
 import { EmailAddressesPanel } from "./EmailAddressesPanel.tsx";
@@ -69,6 +71,7 @@ function botClient(
       fetched?: number;
       deleted?: number;
     };
+    vaultItems?: VaultItem[];
   } = {},
 ) {
   let currentStatus = overrides.status ?? CONNECTED;
@@ -162,6 +165,11 @@ function botClient(
       currentStatus = { connected: false, inboxes: [], addresses: [] };
       return { removed: true };
     },
+    ...(overrides.vaultItems !== undefined
+      ? {
+          vaultList: async () => ({ items: overrides.vaultItems ?? [] }),
+        }
+      : {}),
     botEmailPurelymailSync: async () => {
       const counts = overrides.purelymailSync?.() ?? {
         fetched: 1,
@@ -634,4 +642,131 @@ test("Purelymail: EmailAddressesPanel enables owner verification when only a Pur
   expect(q.queryByText("Give a bot an address first")).toBeNull();
   const inputEl = q.getByLabelText("Add your address") as HTMLInputElement;
   expect(inputEl.disabled).toBe(false);
+});
+
+test("Purelymail: vault API key picker filters strictly to active purelymail.com keys and keeps manual entry intact", async () => {
+  const VAULT_PM = "vlt_4ahwr0pt3cpf48av16vxj62w91" as SecretHandle;
+  const VAULT_OTHER = "vlt_m3m5b55ef9ry9vqt6bw6f6g7ts" as SecretHandle;
+  const VAULT_REVOKED = "vlt_er8p3sx9sjcykxgh1m69rh79qm" as SecretHandle;
+  const VAULT_MAIL_ONLY = "vlt_dmt35zzdy8xahs7w5z6mxn730h" as SecretHandle;
+
+  const vaultItems: VaultItem[] = [
+    {
+      id: VAULT_PM,
+      type: "api_key",
+      name: "PurelyMail",
+      service: "custom",
+      hosts: ["purelymail.com"],
+      bots: "all",
+      status: "active",
+      source: "settings",
+      hasUsername: false,
+      hasPassword: false,
+      hasTotp: false,
+      hasNote: false,
+      createdAt: 1_791_000_000_000,
+      updatedAt: 1_791_000_000_000,
+    },
+    {
+      id: VAULT_OTHER,
+      type: "api_key",
+      name: "AgentMail",
+      service: "agentmail",
+      hosts: ["api.agentmail.to"],
+      bots: "all",
+      status: "active",
+      source: "settings",
+      hasUsername: false,
+      hasPassword: false,
+      hasTotp: false,
+      hasNote: false,
+      createdAt: 1_791_000_000_000,
+      updatedAt: 1_791_000_000_000,
+    },
+    {
+      id: VAULT_REVOKED,
+      type: "api_key",
+      name: "Revoked PurelyMail",
+      service: "custom",
+      hosts: ["purelymail.com"],
+      bots: "all",
+      status: "revoked",
+      source: "settings",
+      hasUsername: false,
+      hasPassword: false,
+      hasTotp: false,
+      hasNote: false,
+      createdAt: 1_791_000_000_000,
+      updatedAt: 1_791_000_000_000,
+    },
+    {
+      id: VAULT_MAIL_ONLY,
+      type: "api_key",
+      name: "Purelymail: other@myburgh.rocks",
+      service: "purelymail",
+      hosts: ["pop3.purelymail.com", "smtp.purelymail.com"],
+      bots: [BOT],
+      status: "active",
+      source: "settings",
+      hasUsername: false,
+      hasPassword: false,
+      hasTotp: false,
+      hasNote: false,
+      createdAt: 1_791_000_000_000,
+      updatedAt: 1_791_000_000_000,
+    },
+  ];
+
+  let connected: BotEmailPurelymailConnectParams | undefined;
+  const q = rtl.render(
+    <BotEmailPanel
+      botId={BOT}
+      botName="Alfred"
+      client={botClient({
+        status: { connected: false, inboxes: [], addresses: [] },
+        vaultItems,
+        purelymailConnect: (p) => {
+          connected = p;
+        },
+      })}
+      initial={{ connected: false, inboxes: [], addresses: [] }}
+    />,
+  );
+
+  // Vault picker loads and defaults to "Generate with vault key" with only PurelyMail eligible.
+  const select = (await rtl.waitFor(() =>
+    q.getByLabelText("Purelymail API key"),
+  )) as HTMLSelectElement;
+  expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+    "PurelyMail",
+  ]);
+  expect(q.queryByRole("button", { name: "Test connection" })).toBeNull();
+
+  // Switching to "Paste manually" shows the password field & Test connection button.
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("radio", { name: "Paste manually" }));
+  });
+  expect(q.getByLabelText("Purelymail app password")).toBeDefined();
+  expect(q.getByRole("button", { name: "Test connection" })).toBeDefined();
+
+  // Switch back to vault key, enter address, and click "Generate & Connect".
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      q.getByRole("radio", { name: "Generate with vault key" }),
+    );
+    rtl.fireEvent.change(q.getByLabelText("Bot email address"), {
+      target: { value: "alfred@myburgh.rocks" },
+    });
+  });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(q.getByRole("button", { name: "Generate & Connect" }));
+  });
+
+  await rtl.waitFor(() =>
+    expect(connected?.address).toBe("alfred@myburgh.rocks"),
+  );
+  expect(connected?.apiKeyVaultItemId).toBe(VAULT_PM);
+  expect(connected?.password).toBeUndefined();
+  expect(connected?.protocol).toBe("pop3");
+  expect(connected?.deleteAfterFetch).toBe(true);
 });
