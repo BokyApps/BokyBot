@@ -1,0 +1,536 @@
+package dev.bokybot.app.ui.navigation
+
+import android.content.Intent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import dev.bokybot.app.protocol.Approval
+import dev.bokybot.app.state.HubSelectors
+import dev.bokybot.app.ui.AppViewModel
+import dev.bokybot.app.ui.NavEvent
+import dev.bokybot.app.ui.chat.ChatScreen
+import dev.bokybot.app.ui.chats.ChatsScreen
+import dev.bokybot.app.ui.onboarding.OnboardingScreen
+import dev.bokybot.app.ui.settings.SettingsScreen
+import dev.bokybot.app.ui.tasks.TasksScreen
+import kotlinx.serialization.Serializable
+
+@Serializable data object OnboardingRoute
+
+@Serializable data object HomeRoute
+
+@Serializable data class ChatRoute(val conversationId: String? = null, val botId: String? = null)
+
+enum class HomeTab(val label: String) {
+  CHATS("Chats"),
+  TASKS("Tasks"),
+  SETTINGS("Settings"),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BokyNavHost(
+  viewModel: AppViewModel,
+  pendingOpenChat: NavEvent.OpenChat?,
+  onConsumedPendingOpenChat: () -> Unit,
+  onLaunchCustomTab: (String) -> Boolean,
+  onOpenExternalUrl: (String) -> Unit,
+  onStartShareIntent: (Intent) -> Unit,
+  onConfirmDestructiveApproval: (
+    approval: Approval,
+    decision: String,
+    scope: String,
+    onConfirmed: () -> Unit,
+  ) -> Unit,
+  onTogglePush: (enable: Boolean) -> Unit,
+  onActiveConversationChanged: (hubId: String?, conversationId: String?, composerKey: String?) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val navController = rememberNavController()
+  val hubs by viewModel.hubs.collectAsStateWithLifecycle()
+  val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
+  val hubState by viewModel.hubState.collectAsStateWithLifecycle()
+  val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+  val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+  val pendingShare by viewModel.pendingShareForPicker.collectAsStateWithLifecycle()
+  val pushEndpoint by viewModel.pushEndpoint.collectAsStateWithLifecycle()
+  val pushBusy by viewModel.pushBusy.collectAsStateWithLifecycle()
+  val composerTexts by viewModel.composerTexts.collectAsStateWithLifecycle()
+  val uploadsByComposer by viewModel.uploadsByComposer.collectAsStateWithLifecycle()
+
+  val snackbarHostState = remember { SnackbarHostState() }
+  var selectedTab by rememberSaveable { mutableStateOf(HomeTab.CHATS) }
+  var settingsRefreshNonce by remember { mutableIntStateOf(0) }
+
+  // Fixed for the initial composition so starting Custom Tab sign-in does not prematurely
+  // leave onboarding when a temporary Hub entry is created.
+  val startDestination: Any = remember { if (hubs.isEmpty()) OnboardingRoute else HomeRoute }
+
+  fun navigateToChat(conversationId: String?, botId: String?) {
+    if (hubs.isEmpty()) return
+    val isOnboarding = navController.currentBackStackEntry?.destination?.hasRoute<OnboardingRoute>() == true
+    if (isOnboarding) {
+      navController.navigate(HomeRoute) {
+        popUpTo<OnboardingRoute> { inclusive = true }
+        launchSingleTop = true
+      }
+    }
+    navController.navigate(ChatRoute(conversationId = conversationId, botId = botId)) {
+      popUpTo<HomeRoute> { inclusive = false }
+    }
+  }
+
+  LaunchedEffect(viewModel) {
+    viewModel.messages.collect { msg ->
+      snackbarHostState.showSnackbar(msg)
+    }
+  }
+
+  LaunchedEffect(viewModel) {
+    viewModel.navEvents.collect { event ->
+      when (event) {
+        NavEvent.SignedInFromOnboarding -> {
+          selectedTab = HomeTab.CHATS
+          settingsRefreshNonce++
+          navController.navigate(HomeRoute) {
+            popUpTo<OnboardingRoute> { inclusive = true }
+            launchSingleTop = true
+          }
+        }
+        NavEvent.AllHubsRemoved -> {
+          selectedTab = HomeTab.CHATS
+          settingsRefreshNonce++
+          navController.navigate(OnboardingRoute) {
+            popUpTo<HomeRoute> { inclusive = true }
+            launchSingleTop = true
+          }
+        }
+        is NavEvent.OpenChat -> {
+          navigateToChat(event.conversationId, event.botId)
+        }
+      }
+    }
+  }
+
+  LaunchedEffect(pendingShare) {
+    if (pendingShare != null) {
+      selectedTab = HomeTab.CHATS
+      if (navController.currentBackStackEntry?.destination?.hasRoute<ChatRoute>() == true &&
+        activeHub?.id != pendingShare?.hubId
+      ) {
+        navController.popBackStack<HomeRoute>(inclusive = false)
+      }
+    }
+  }
+
+  LaunchedEffect(pendingOpenChat, hubs) {
+    val target = pendingOpenChat ?: return@LaunchedEffect
+    if (hubs.isNotEmpty()) {
+      navigateToChat(target.conversationId, target.botId)
+      onConsumedPendingOpenChat()
+    }
+  }
+
+  // Track which Hub + conversation is actively displayed so ForegroundHub suppresses duplicate push notices
+  // and ShareActivity can prefill into an open chat composer when applicable.
+  val backStackEntry by navController.currentBackStackEntryAsState()
+  val isChatRoute = backStackEntry?.destination?.hasRoute<ChatRoute>() == true
+  val chatRouteArgs = if (isChatRoute) runCatching { backStackEntry?.toRoute<ChatRoute>() }.getOrNull() else null
+  val activeChatConversationId =
+    chatRouteArgs?.let { args ->
+      args.conversationId ?: args.botId?.let { HubSelectors.mainConversationForBot(hubState, it)?.id }
+    }
+  val activeChatComposerKey =
+    chatRouteArgs?.let { args ->
+      activeChatConversationId ?: "bot:${args.botId ?: "default"}"
+    }
+  LaunchedEffect(activeHub?.id, activeChatConversationId, activeChatComposerKey) {
+    onActiveConversationChanged(activeHub?.id, activeChatConversationId, activeChatComposerKey)
+  }
+
+  val workingTaskCount = remember(hubState.tasks) { HubSelectors.workingTaskCount(hubState) }
+  val activeHubId = activeHub?.id
+  val pinnedKeyFingerprint =
+    remember(activeHubId, connectionState, settingsRefreshNonce) {
+      activeHubId?.let { viewModel.container.secretStore.getPinnedHubKeyId(it) }
+    }
+  val hasSessionToken =
+    remember(activeHubId, connectionState, settingsRefreshNonce) {
+      activeHubId?.let { viewModel.container.secretStore.getSessionToken(it) != null } == true
+    }
+
+  Box(modifier = modifier.fillMaxSize()) {
+    NavHost(
+      navController = navController,
+      startDestination = startDestination,
+      modifier = Modifier.fillMaxSize(),
+    ) {
+      composable<OnboardingRoute> {
+        OnboardingScreen(
+          onConnectAndSignIn = { url, label, onError ->
+            viewModel.addHubAndSignIn(
+              rawUrl = url,
+              label = label,
+              isOnboarding = true,
+              launchCustomTab = onLaunchCustomTab,
+              onResult = onError,
+            )
+          },
+        )
+      }
+
+      composable<HomeRoute> {
+        var hubMenuExpanded by remember { mutableStateOf(false) }
+
+        Scaffold(
+          topBar = {
+            TopAppBar(
+              title = {
+                if (hubs.size > 1 && activeHub != null) {
+                  Box {
+                    Surface(
+                      shape = RoundedCornerShape(10.dp),
+                      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                      onClick = { hubMenuExpanded = true },
+                    ) {
+                      Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                      ) {
+                        Text(
+                          text = activeHub?.name ?: "BokyBot",
+                          style = MaterialTheme.typography.titleMedium,
+                          fontWeight = FontWeight.SemiBold,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                          imageVector = Icons.Outlined.KeyboardArrowDown,
+                          contentDescription = "Switch Hub",
+                          modifier = Modifier.size(18.dp),
+                        )
+                      }
+                    }
+                    DropdownMenu(
+                      expanded = hubMenuExpanded,
+                      onDismissRequest = { hubMenuExpanded = false },
+                    ) {
+                      hubs.forEach { hub ->
+                        DropdownMenuItem(
+                          text = {
+                            Text(
+                              text = hub.name,
+                              fontWeight = if (hub.id == activeHub?.id) FontWeight.Bold else FontWeight.Normal,
+                            )
+                          },
+                          leadingIcon = {
+                            if (hub.id == activeHub?.id) {
+                              Icon(Icons.Outlined.Check, contentDescription = null)
+                            }
+                          },
+                          onClick = {
+                            hubMenuExpanded = false
+                            viewModel.switchHub(hub.id)
+                          },
+                        )
+                      }
+                    }
+                  }
+                } else {
+                  Text(
+                    text = activeHub?.name ?: "BokyBot",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              },
+            )
+          },
+          bottomBar = {
+            NavigationBar {
+              NavigationBarItem(
+                selected = selectedTab == HomeTab.CHATS,
+                onClick = { selectedTab = HomeTab.CHATS },
+                icon = {
+                  Icon(
+                    imageVector =
+                      if (selectedTab == HomeTab.CHATS) Icons.Filled.ChatBubble
+                      else Icons.Outlined.ChatBubbleOutline,
+                    contentDescription = HomeTab.CHATS.label,
+                  )
+                },
+                label = { Text(HomeTab.CHATS.label) },
+              )
+              NavigationBarItem(
+                selected = selectedTab == HomeTab.TASKS,
+                onClick = { selectedTab = HomeTab.TASKS },
+                icon = {
+                  BadgedBox(
+                    badge = {
+                      if (workingTaskCount > 0) {
+                        Badge { Text(workingTaskCount.toString()) }
+                      }
+                    },
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (selectedTab == HomeTab.TASKS) Icons.Filled.Checklist
+                        else Icons.Outlined.Checklist,
+                      contentDescription = HomeTab.TASKS.label,
+                    )
+                  }
+                },
+                label = { Text(HomeTab.TASKS.label) },
+              )
+              NavigationBarItem(
+                selected = selectedTab == HomeTab.SETTINGS,
+                onClick = { selectedTab = HomeTab.SETTINGS },
+                icon = {
+                  Icon(
+                    imageVector =
+                      if (selectedTab == HomeTab.SETTINGS) Icons.Filled.Settings
+                      else Icons.Outlined.Settings,
+                    contentDescription = HomeTab.SETTINGS.label,
+                  )
+                },
+                label = { Text(HomeTab.SETTINGS.label) },
+              )
+            }
+          },
+        ) { innerPadding ->
+          Box(
+            modifier =
+              Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding),
+          ) {
+            when (selectedTab) {
+              HomeTab.CHATS -> {
+                ChatsScreen(
+                  hub = activeHub,
+                  hubState = hubState,
+                  connectionState = connectionState,
+                  imageLoader = viewModel.container.imageLoader,
+                  pendingShare = pendingShare,
+                  onOpenChat = { conversationId, botId ->
+                    navController.navigate(ChatRoute(conversationId = conversationId, botId = botId))
+                  },
+                  onCreateTopic = { botId, title, extraBotIds ->
+                    viewModel.createTopic(
+                      botId = botId,
+                      title = title,
+                      extraBotIds = extraBotIds,
+                    ) { createdConvId ->
+                      navController.navigate(ChatRoute(conversationId = createdConvId, botId = botId))
+                    }
+                  },
+                  onRenameTopic = { convId, title -> viewModel.renameTopic(convId, title) },
+                  onDeleteTopic = { convId -> viewModel.deleteTopic(convId) },
+                  onRestartConversation = { convId -> viewModel.restartConversation(convId) },
+                  onSetConversationBots = { convId, botIds ->
+                    viewModel.setConversationBots(convId, botIds)
+                  },
+                  onPinBotWidget = { botId -> viewModel.pinBotWidget(botId) },
+                  onSignIn = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
+                  onRetryConnection = { viewModel.reconnect() },
+                  onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
+                  onRouteShareToBot = { botId -> viewModel.routePendingShareToBot(botId) },
+                  onDismissShare = { viewModel.dismissPendingSharePicker() },
+                )
+              }
+              HomeTab.TASKS -> {
+                TasksScreen(
+                  hub = activeHub,
+                  hubState = hubState,
+                  connectionState = connectionState,
+                  imageLoader = viewModel.container.imageLoader,
+                  onOpenTaskConversation = { conversationId, botId ->
+                    navController.navigate(ChatRoute(conversationId = conversationId, botId = botId))
+                  },
+                  onSignIn = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
+                  onRetryConnection = { viewModel.reconnect() },
+                  onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
+                )
+              }
+              HomeTab.SETTINGS -> {
+                SettingsScreen(
+                  hubs = hubs,
+                  activeHub = activeHub,
+                  hubState = hubState,
+                  connectionState = connectionState,
+                  pinnedKeyFingerprint = pinnedKeyFingerprint,
+                  hasSessionToken = hasSessionToken,
+                  pushEndpoint = pushEndpoint,
+                  pushBusy = pushBusy,
+                  themeMode = themeMode,
+                  onSelectHub = { hubId -> viewModel.switchHub(hubId) },
+                  onAddHub = { url, name, onError ->
+                    viewModel.addHubAndSignIn(
+                      rawUrl = url,
+                      label = name,
+                      isOnboarding = false,
+                      launchCustomTab = onLaunchCustomTab,
+                      onResult = onError,
+                    )
+                  },
+                  onRenameHub = { hubId, name -> viewModel.renameHub(hubId, name) },
+                  onRemoveHub = { hub -> viewModel.removeHub(hub) },
+                  onSignIn = { hub -> viewModel.startSignIn(hub, onLaunchCustomTab) },
+                  onSignOut = { hub ->
+                    viewModel.signOutHub(hub.id)
+                    settingsRefreshNonce++
+                  },
+                  onReconnect = { viewModel.reconnect() },
+                  onResetKeyPin = { hubId ->
+                    viewModel.resetHubKeyPin(hubId)
+                    settingsRefreshNonce++
+                  },
+                  onTogglePush = onTogglePush,
+                  onSetThemeMode = { mode -> viewModel.setThemeMode(mode) },
+                  onShowToast = { msg -> viewModel.showMessage(msg) },
+                )
+              }
+            }
+          }
+        }
+      }
+
+      composable<ChatRoute> { backStackEntry ->
+        val route = backStackEntry.toRoute<ChatRoute>()
+        ChatScreen(
+          hub = activeHub,
+          hubState = hubState,
+          connectionState = connectionState,
+          imageLoader = viewModel.container.imageLoader,
+          initialConversationId = route.conversationId,
+          initialBotId = route.botId,
+          composerTextForKey = { key -> composerTexts[key].orEmpty() },
+          uploadsForKey = { key -> uploadsByComposer[key].orEmpty() },
+          onUpdateComposerText = { key, text -> viewModel.updateComposerText(key, text) },
+          onEnqueueUploads = { key, uris -> viewModel.enqueueUriUploads(key, uris) },
+          onCancelUpload = { key, localId -> viewModel.cancelUpload(key, localId) },
+          onRetryUpload = { key, localId -> viewModel.retryUpload(key, localId) },
+          onRemoveUpload = { key, localId -> viewModel.removeUpload(key, localId) },
+          onSendMessage = { key, convId, botId, text, onConversationCreated ->
+            viewModel.sendMessage(
+              composerKey = key,
+              conversationId = convId,
+              botId = botId,
+              text = text,
+            ) { res ->
+              if (res != null) onConversationCreated(res.conversationId)
+            }
+          },
+          onCancelRun = { runId -> viewModel.cancelRun(runId) },
+          onRestartConversation = { convId -> viewModel.restartConversation(convId) },
+          onRenameTopic = { convId, title -> viewModel.renameTopic(convId, title) },
+          onDeleteTopic = { convId ->
+            viewModel.deleteTopic(convId) {
+              navController.popBackStack()
+            }
+          },
+          onSetConversationBots = { convId, botIds ->
+            viewModel.setConversationBots(convId, botIds)
+          },
+          onRespondApproval = { approval, decision, scope ->
+            if (approval.risk == "destructive" && decision == "approve") {
+              onConfirmDestructiveApproval(approval, decision, scope) {
+                viewModel.respondApproval(approval, decision, scope)
+              }
+            } else {
+              viewModel.respondApproval(approval, decision, scope)
+            }
+          },
+          onSubmitPlainSecret = { requestId, secret ->
+            viewModel.submitPlainSecret(requestId, secret)
+          },
+          onSubmitVaultSecret = { requestId, values, name, expiresIn ->
+            viewModel.submitVaultSecret(requestId, values, name, expiresIn)
+          },
+          onCancelSecret = { requestId -> viewModel.cancelSecret(requestId) },
+          onFinishBrowserHelp = { helpId, outcome ->
+            viewModel.finishBrowserHelp(helpId, outcome)
+          },
+          onFinishDesktopHelp = { helpId, outcome ->
+            viewModel.finishDesktopHelp(helpId, outcome)
+          },
+          onDownloadAttachment = { attachment -> viewModel.downloadAttachment(attachment) },
+          onShareAttachment = { attachment ->
+            viewModel.shareAttachment(attachment, onStartShareIntent)
+          },
+          onOpenExternalUrl = onOpenExternalUrl,
+          onMarkRead = { convId -> viewModel.markConversationRead(convId) },
+          onSignIn = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
+          onRetryConnection = { viewModel.reconnect() },
+          onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
+          onBack = { navController.popBackStack() },
+        )
+      }
+    }
+
+    SnackbarHost(
+      hostState = snackbarHostState,
+      modifier =
+        Modifier
+          .align(Alignment.BottomCenter)
+          .navigationBarsPadding()
+          .imePadding()
+          .padding(horizontal = 16.dp, vertical = 16.dp),
+    )
+  }
+}

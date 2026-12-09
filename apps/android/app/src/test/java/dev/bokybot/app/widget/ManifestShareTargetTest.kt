@@ -100,7 +100,7 @@ class ManifestShareTargetTest {
     val manifest = document("src/main/AndroidManifest.xml")
     val hubs = manifest.getElementsByTagName("activity").let { nodes ->
       (0 until nodes.length).map { nodes.item(it) }
-    }.first { it.attributes.getNamedItem("android:name").nodeValue == ".HubListActivity" }
+    }.first { it.attributes.getNamedItem("android:name").nodeValue == ".MainActivity" }
     val metas =
       hubs.childNodes.let { c -> (0 until c.length).map { c.item(it) } }
         .filter { it.nodeName == "meta-data" }

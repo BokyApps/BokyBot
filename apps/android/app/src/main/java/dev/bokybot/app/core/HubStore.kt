@@ -10,20 +10,13 @@ interface KeyValue {
   fun put(key: String, value: String?)
 }
 
-/** One Hub: its origin is the key the WebView, cookies and the bridge all use. */
+/** One Hub: its normalized origin is the canonical identifier for API, WebSocket, and cache storage. */
 data class Hub(val id: String, val origin: String, val name: String)
 
 sealed interface AddResult {
   data class Added(val hub: Hub) : AddResult
 
   data object Duplicate : AddResult
-
-  /**
-   * Another Hub already uses this host name on another port or scheme. Cookies ignore ports
-   * (RFC 6265 §8.5) and the app has one cookie jar, so the two Hubs would send each other
-   * their `boky_session` and overwrite it (Sol, AA-00 review).
-   */
-  data object SameHost : AddResult
 
   data class InvalidUrl(val problem: HubUrl.Problem) : AddResult
 
@@ -85,7 +78,6 @@ class HubStore(
         is HubUrl.Result.Valid -> parsed.origin
       }
     if (hubs.any { it.origin == origin }) return AddResult.Duplicate
-    if (hubs.any { hostOf(it.origin) == hostOf(origin) }) return AddResult.SameHost
     if (hubs.size >= MAX_HUBS) return AddResult.Full
     val id = freshId(hubs)
     val display = cleanName(name) ?: defaultName(origin)
@@ -124,10 +116,6 @@ class HubStore(
     if (list().none { it.id == id }) return
     store.put(KEY_LAST, id)
   }
-
-  /** The host of a normalized origin: `https://host:8443` → `host`. */
-  private fun hostOf(origin: String): String =
-    origin.substringAfter("://").substringBefore(':')
 
   private fun freshId(hubs: List<Hub>): String {
     repeat(8) {

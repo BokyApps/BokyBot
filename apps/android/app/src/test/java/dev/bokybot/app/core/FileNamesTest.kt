@@ -37,4 +37,32 @@ class FileNamesTest {
   fun `a normal name is left alone`() {
     assertEquals("Server notes (1).pdf", FileNames.sanitize("Server notes (1).pdf"))
   }
+
+  @Test
+  fun `guessFromHttp extracts RFC5987 and plain filenames and falls back cleanly`() {
+    assertEquals(
+      "report final.pdf",
+      FileNames.guessFromHttp(
+        "https://hub.example.com/api/attachments/att_123",
+        "attachment; filename=\"report.pdf\"; filename*=UTF-8''report%20final.pdf",
+        "application/pdf",
+      ),
+    )
+    assertEquals(
+      "photo.png",
+      FileNames.guessFromHttp(
+        "https://hub.example.com/api/attachments/att_123",
+        "attachment; filename=\"../photo.png\"",
+        "image/png",
+      ),
+    )
+    assertEquals(
+      "att_123.jpg",
+      FileNames.guessFromHttp(
+        "https://hub.example.com/api/attachments/att_123",
+        null,
+        "image/jpeg",
+      ),
+    )
+  }
 }

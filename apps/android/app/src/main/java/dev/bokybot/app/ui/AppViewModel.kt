@@ -1,0 +1,944 @@
+package dev.bokybot.app.ui
+
+import android.app.Activity
+import android.app.Application
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import dev.bokybot.app.BokyApp
+import dev.bokybot.app.BuildConfig
+import dev.bokybot.app.PendingSignIn
+import dev.bokybot.app.R
+import dev.bokybot.app.core.AddResult
+import dev.bokybot.app.core.FileNames
+import dev.bokybot.app.core.Hub
+import dev.bokybot.app.core.HubStore
+import dev.bokybot.app.core.HubUrl
+import dev.bokybot.app.core.Login
+import dev.bokybot.app.core.SafeLinks
+import dev.bokybot.app.core.SharePolicy
+import dev.bokybot.app.network.AuthHttpClient
+import dev.bokybot.app.network.UploadResult
+import dev.bokybot.app.protocol.Approval
+import dev.bokybot.app.protocol.Attachment
+import dev.bokybot.app.protocol.ChatSendResult
+import dev.bokybot.app.protocol.ErrorCode
+import dev.bokybot.app.push.PushBridge
+import dev.bokybot.app.push.PushEndpointInfo
+import dev.bokybot.app.push.PushRegistrationResult
+import dev.bokybot.app.push.PushRegistry
+import dev.bokybot.app.rpc.ConnectionState
+import dev.bokybot.app.rpc.HubRpcClient
+import dev.bokybot.app.rpc.RpcCallException
+import dev.bokybot.app.share.PendingShares
+import dev.bokybot.app.share.StagedShare
+import dev.bokybot.app.state.HubState
+import dev.bokybot.app.ui.theme.ThemeMode
+import dev.bokybot.app.widget.FavouriteBotWidget
+import dev.bokybot.app.widget.WidgetPinReceiver
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import okhttp3.Call
+import okhttp3.Request
+
+data class PendingUpload(
+  val localId: String,
+  val composerKey: String,
+  val name: String,
+  val mime: String,
+  val sizeBytes: Long?,
+  val bytesSent: Long = 0L,
+  val status: Status = Status.UPLOADING,
+  val attachment: Attachment? = null,
+  val error: String? = null,
+  val uriString: String? = null,
+  val tempFilePath: String? = null,
+) {
+  enum class Status { UPLOADING, UPLOADED, FAILED, CANCELLED }
+
+  val progressFraction: Float?
+    get() =
+      if (sizeBytes != null && sizeBytes > 0L) {
+        (bytesSent.toFloat() / sizeBytes.toFloat()).coerceIn(0f, 1f)
+      } else {
+        null
+      }
+}
+
+sealed interface NavEvent {
+  data object SignedInFromOnboarding : NavEvent
+
+  data object AllHubsRemoved : NavEvent
+
+  data class OpenChat(val conversationId: String? = null, val botId: String? = null) : NavEvent
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AppViewModel(application: Application) : AndroidViewModel(application) {
+  val container = (application as BokyApp).container
+
+  val hubs: StateFlow<List<Hub>> = container.hubs
+  val activeHub: StateFlow<Hub?> = container.activeHub
+  val activeClient: StateFlow<HubRpcClient?> = container.activeClient
+  val themeMode: StateFlow<ThemeMode> = container.themeMode
+
+  val connectionState: StateFlow<ConnectionState> =
+    container.activeClient
+      .flatMapLatest { client -> client?.connectionState ?: flowOf(ConnectionState.Disconnected) }
+      .stateIn(viewModelScope, SharingStarted.Eagerly, ConnectionState.Disconnected)
+
+  val hubState: StateFlow<HubState> =
+    container.activeClient
+      .flatMapLatest { client -> client?.hubState ?: flowOf(HubState()) }
+      .stateIn(viewModelScope, SharingStarted.Eagerly, HubState())
+
+  private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
+  val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+  private val _navEvents = MutableSharedFlow<NavEvent>(extraBufferCapacity = 16)
+  val navEvents: SharedFlow<NavEvent> = _navEvents.asSharedFlow()
+
+  private val _pendingShareForPicker = MutableStateFlow<StagedShare?>(null)
+  val pendingShareForPicker: StateFlow<StagedShare?> = _pendingShareForPicker.asStateFlow()
+
+  private val _composerTexts = MutableStateFlow<Map<String, String>>(emptyMap())
+  val composerTexts: StateFlow<Map<String, String>> = _composerTexts.asStateFlow()
+
+  private val _uploadsByComposer = MutableStateFlow<Map<String, List<PendingUpload>>>(emptyMap())
+  val uploadsByComposer: StateFlow<Map<String, List<PendingUpload>>> = _uploadsByComposer.asStateFlow()
+
+  private val _pushEndpoint = MutableStateFlow<PushEndpointInfo?>(null)
+  val pushEndpoint: StateFlow<PushEndpointInfo?> = _pushEndpoint.asStateFlow()
+
+  private val _pushBusy = MutableStateFlow(false)
+  val pushBusy: StateFlow<Boolean> = _pushBusy.asStateFlow()
+
+  private val uploadCalls = ConcurrentHashMap<String, Call>()
+
+  private var onboardingAttemptInFlight = false
+
+  init {
+    viewModelScope.launch {
+      container.activeHub.collect { hub ->
+        _pushEndpoint.value = hub?.let { PushRegistry.endpoint(container.appContext, it.id) }
+      }
+    }
+  }
+
+  fun composerText(key: String): String = _composerTexts.value[key].orEmpty()
+
+  fun updateComposerText(key: String, text: String) {
+    _composerTexts.update { it + (key to text) }
+  }
+
+  fun clearComposerText(key: String) {
+    _composerTexts.update { it - key }
+  }
+
+  fun showMessage(text: String) {
+    _messages.tryEmit(text)
+  }
+
+  fun setThemeMode(mode: ThemeMode) {
+    container.setThemeMode(mode)
+  }
+
+  // ── Hub Management & Auth ─────────────────────────────────────────────────────
+
+  fun addHubAndSignIn(
+    rawUrl: String,
+    label: String,
+    isOnboarding: Boolean,
+    launchCustomTab: (String) -> Boolean,
+    onResult: (errorText: String?) -> Unit,
+  ) {
+    // If the user started onboarding, didn't finish signing in, and changed URLs, cleanly
+    // replace an unauthenticated onboarding stub hub so we don't accumulate orphaned entries.
+    if (isOnboarding) {
+      val currentHubs = container.hubStore.list()
+      if (currentHubs.size == 1 && container.secretStore.getSessionToken(currentHubs[0].id) == null) {
+        val normalizedNew =
+          (HubUrl.parseHubOrigin(rawUrl, BuildConfig.DEBUG) as? HubUrl.Result.Valid)?.origin
+        if (normalizedNew != null && normalizedNew != currentHubs[0].origin) {
+          container.removeHub(currentHubs[0])
+        } else if (normalizedNew == currentHubs[0].origin) {
+          if (label.isNotBlank()) container.renameHub(currentHubs[0].id, label)
+          onboardingAttemptInFlight = true
+          startSignIn(currentHubs[0], launchCustomTab)
+          onResult(null)
+          return
+        }
+      }
+    }
+
+    when (val added = container.hubStore.add(rawUrl, label)) {
+      is AddResult.Added -> {
+        container.onHubAdded(added.hub)
+        if (isOnboarding) onboardingAttemptInFlight = true
+        startSignIn(added.hub, launchCustomTab)
+        onResult(null)
+      }
+      AddResult.Duplicate -> {
+        val existing =
+          container.hubStore.list().firstOrNull {
+            val parsed = HubUrl.parseHubOrigin(rawUrl, BuildConfig.DEBUG)
+            parsed is HubUrl.Result.Valid && it.origin == parsed.origin
+          }
+        if (isOnboarding && existing != null) {
+          container.switchHub(existing.id)
+          onboardingAttemptInFlight = true
+          startSignIn(existing, launchCustomTab)
+          onResult(null)
+        } else {
+          onResult(container.appContext.getString(R.string.hub_duplicate_error))
+        }
+      }
+      is AddResult.InvalidUrl -> {
+        onResult(container.appContext.getString(R.string.hub_address_error))
+      }
+      AddResult.Full -> {
+        onResult(container.appContext.getString(R.string.hub_limit_error))
+      }
+    }
+  }
+
+  fun startSignIn(
+    hub: Hub,
+    launchCustomTab: (String) -> Boolean,
+  ) {
+    val pending = PendingSignIn(container.appContext)
+    val state = Login.newState()
+    val verifier = Login.newVerifier()
+    val challenge = Login.challenge(verifier)
+    val url = Login.loginUrl(hub.origin, state, challenge, BuildConfig.DEBUG)
+    if (url == null) {
+      showMessage(container.appContext.getString(R.string.hub_address_error))
+      return
+    }
+    pending.save(hub.id, state, verifier)
+    if (!launchCustomTab(url)) {
+      pending.clear()
+      showMessage(container.appContext.getString(R.string.signin_unavailable))
+    }
+  }
+
+  fun handleAuthCallback(hubId: String, callbackUri: String) {
+    val ctx = container.appContext
+    val pending = PendingSignIn(ctx)
+    val attempt = pending.read(hubId) ?: return
+    val hub = container.hubStore.list().firstOrNull { it.id == hubId } ?: run {
+      pending.clear()
+      return
+    }
+    when (val parsed = Login.parseCallback(callbackUri, attempt.state)) {
+      Login.CallbackResult.Ignored -> Unit
+      is Login.CallbackResult.HubError -> {
+        pending.clear()
+        showMessage(ctx.getString(R.string.signin_failed, parsed.code.ifEmpty { "refused" }))
+      }
+      is Login.CallbackResult.Code -> {
+        pending.clear()
+        viewModelScope.launch {
+          when (val exchanged = container.authHttpClient.exchangeCode(hub.origin, parsed.code, attempt.verifier)) {
+            is AuthHttpClient.ExchangeResult.Success -> {
+              if (container.secretStore.setSessionToken(hub.id, exchanged.token)) {
+                container.onTokenSaved(hub.id)
+                showMessage(ctx.getString(R.string.signed_in))
+                if (onboardingAttemptInFlight) {
+                  onboardingAttemptInFlight = false
+                  _navEvents.tryEmit(NavEvent.SignedInFromOnboarding)
+                }
+              } else {
+                showMessage("Could not store session token securely")
+              }
+            }
+            AuthHttpClient.ExchangeResult.Invalid -> {
+              showMessage(ctx.getString(R.string.signin_refused))
+            }
+            is AuthHttpClient.ExchangeResult.Network -> {
+              showMessage(ctx.getString(R.string.signin_failed, exchanged.message ?: "network"))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fun switchHub(hubId: String) {
+    container.switchHub(hubId)
+  }
+
+  fun renameHub(hubId: String, name: String): Boolean = container.renameHub(hubId, name)
+
+  fun signOutHub(hubId: String) {
+    container.signOutHub(hubId)
+  }
+
+  fun removeHub(hub: Hub) {
+    val wasLast = container.hubStore.list().size <= 1
+    container.removeHub(hub)
+    if (wasLast && container.hubStore.list().isEmpty()) {
+      onboardingAttemptInFlight = false
+      _navEvents.tryEmit(NavEvent.AllHubsRemoved)
+    }
+  }
+
+  fun reconnect() {
+    container.activeClient.value?.reconnectNow()
+  }
+
+  fun trustNewHubKey(offeredKeyId: String?) {
+    container.activeClient.value?.trustNewHubKey(offeredKeyId)
+  }
+
+  fun resetHubKeyPin(hubId: String) {
+    container.secretStore.clearPinnedHubKeyId(hubId)
+    if (container.activeHub.value?.id == hubId) {
+      container.activeClient.value?.reconnectNow()
+    }
+  }
+
+  // ── Deep Links & Share Handoff ────────────────────────────────────────────────
+
+  fun checkPendingShare(hubId: String) {
+    val staged = PendingShares.peek(hubId) ?: return
+    _pendingShareForPicker.value = staged
+  }
+
+  fun dismissPendingSharePicker() {
+    val staged = _pendingShareForPicker.value ?: return
+    _pendingShareForPicker.value = null
+    PendingShares.delivered(staged.hubId, staged)
+  }
+
+  fun routePendingShareToBot(botId: String) {
+    val staged = _pendingShareForPicker.value ?: return
+    _pendingShareForPicker.value = null
+    val state = hubState.value
+    val mainConv =
+      state.conversations.values.firstOrNull {
+        it.archivedAt == null && it.botId == botId && it.isMain
+      }
+    val composerKey = mainConv?.id ?: "bot:$botId"
+    stageShareIntoComposer(composerKey, staged)
+    _navEvents.tryEmit(NavEvent.OpenChat(conversationId = mainConv?.id, botId = botId))
+  }
+
+  fun stageShareIntoComposer(composerKey: String, staged: StagedShare) {
+    if (!staged.text.isNullOrBlank()) {
+      val existing = composerText(composerKey)
+      val next = if (existing.isBlank()) staged.text else "$existing\n${staged.text}"
+      updateComposerText(composerKey, next)
+    }
+    if (staged.files.isNotEmpty()) {
+      val tmpDir = File(container.appContext.cacheDir, "upload_tmp").apply { mkdirs() }
+      val copiedItems =
+        staged.files.mapNotNull { shared ->
+          val src = File(shared.path)
+          if (!src.isFile) return@mapNotNull null
+          val dst = File(tmpDir, "${UUID.randomUUID()}_${FileNames.sanitize(shared.name)}")
+          try {
+            src.copyTo(dst, overwrite = true)
+            Triple(dst, shared.name, shared.mime)
+          } catch (_: Exception) {
+            null
+          }
+        }
+      for ((file, name, mime) in copiedItems) {
+        enqueueFileUpload(
+          hubId = staged.hubId,
+          composerKey = composerKey,
+          file = file,
+          name = name,
+          mime = mime,
+        )
+      }
+    }
+    PendingShares.delivered(staged.hubId, staged)
+  }
+
+  // ── Attachments & Uploads ─────────────────────────────────────────────────────
+
+  fun enqueueUriUploads(composerKey: String, uris: List<Uri>) {
+    val hub = activeHub.value ?: return
+    val ctx = container.appContext
+    val cr = ctx.contentResolver
+    for (uri in uris) {
+      var name = "attachment"
+      var size: Long? = null
+      try {
+        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+          ?.use { cursor ->
+            if (cursor.moveToFirst()) {
+              val nIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+              if (nIdx >= 0 && !cursor.isNull(nIdx)) name = cursor.getString(nIdx)
+              val sIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+              if (sIdx >= 0 && !cursor.isNull(sIdx)) size = cursor.getLong(sIdx)
+            }
+          }
+      } catch (_: Exception) {
+        // Fallback name/size.
+      }
+      val safeName = FileNames.sanitize(name)
+      val mime = SharePolicy.mimeType(cr.getType(uri))
+      val localId = UUID.randomUUID().toString()
+      val item =
+        PendingUpload(
+          localId = localId,
+          composerKey = composerKey,
+          name = safeName,
+          mime = mime,
+          sizeBytes = size,
+          status = PendingUpload.Status.UPLOADING,
+          uriString = uri.toString(),
+        )
+      addOrUpdateUpload(composerKey, item)
+      startUploadJob(hub, item)
+    }
+  }
+
+  private fun enqueueFileUpload(
+    hubId: String,
+    composerKey: String,
+    file: File,
+    name: String,
+    mime: String,
+  ) {
+    val hub = container.hubStore.list().firstOrNull { it.id == hubId } ?: return
+    val item =
+      PendingUpload(
+        localId = UUID.randomUUID().toString(),
+        composerKey = composerKey,
+        name = FileNames.sanitize(name),
+        mime = mime,
+        sizeBytes = file.length().takeIf { it > 0L },
+        status = PendingUpload.Status.UPLOADING,
+        tempFilePath = file.absolutePath,
+      )
+    addOrUpdateUpload(composerKey, item)
+    startUploadJob(hub, item)
+  }
+
+  fun cancelUpload(composerKey: String, localId: String) {
+    uploadCalls.remove(localId)?.cancel()
+    updateUpload(composerKey, localId) {
+      it.copy(status = PendingUpload.Status.CANCELLED, error = "Cancelled")
+    }
+  }
+
+  fun retryUpload(composerKey: String, localId: String) {
+    val hub = activeHub.value ?: return
+    val current = _uploadsByComposer.value[composerKey]?.firstOrNull { it.localId == localId } ?: return
+    val reset = current.copy(status = PendingUpload.Status.UPLOADING, bytesSent = 0L, error = null)
+    updateUpload(composerKey, localId) { reset }
+    startUploadJob(hub, reset)
+  }
+
+  fun removeUpload(composerKey: String, localId: String) {
+    uploadCalls.remove(localId)?.cancel()
+    val current = _uploadsByComposer.value[composerKey]?.firstOrNull { it.localId == localId }
+    current?.tempFilePath?.let { path ->
+      try {
+        File(path).delete()
+      } catch (_: Exception) {
+        // Ignore cleanup failure.
+      }
+    }
+    _uploadsByComposer.update { map ->
+      val list = map[composerKey].orEmpty().filterNot { it.localId == localId }
+      if (list.isEmpty()) map - composerKey else map + (composerKey to list)
+    }
+  }
+
+  private fun startUploadJob(hub: Hub, item: PendingUpload) {
+    viewModelScope.launch {
+      val token = container.secretStore.getSessionToken(hub.id)
+      val cr = container.appContext.contentResolver
+      val opener: () -> InputStream? = {
+        when {
+          item.tempFilePath != null -> {
+            val f = File(item.tempFilePath)
+            if (f.isFile) FileInputStream(f) else null
+          }
+          item.uriString != null -> cr.openInputStream(Uri.parse(item.uriString))
+          else -> null
+        }
+      }
+      val result =
+        container.uploadClient.upload(
+          origin = hub.origin,
+          token = token,
+          fileName = item.name,
+          mimeType = item.mime,
+          knownSizeBytes = item.sizeBytes,
+          openStream = opener,
+          onCallCreated = { call -> uploadCalls[item.localId] = call },
+          onProgress = { sent, total ->
+            updateUpload(item.composerKey, item.localId) {
+              it.copy(bytesSent = sent, sizeBytes = total ?: it.sizeBytes)
+            }
+          },
+        )
+      uploadCalls.remove(item.localId)
+      when (result) {
+        is UploadResult.Success -> {
+          item.tempFilePath?.let { path ->
+            runCatching { File(path).delete() }
+          }
+          updateUpload(item.composerKey, item.localId) {
+            it.copy(
+              status = PendingUpload.Status.UPLOADED,
+              attachment = result.attachment,
+              bytesSent = result.attachment.size,
+              sizeBytes = result.attachment.size,
+              error = null,
+            )
+          }
+        }
+        UploadResult.Cancelled -> {
+          updateUpload(item.composerKey, item.localId) {
+            it.copy(status = PendingUpload.Status.CANCELLED, error = "Cancelled")
+          }
+        }
+        UploadResult.TooLarge -> {
+          updateUpload(item.composerKey, item.localId) {
+            it.copy(status = PendingUpload.Status.FAILED, error = "File exceeds Hub size limit")
+          }
+        }
+        UploadResult.SignedOut -> {
+          updateUpload(item.composerKey, item.localId) {
+            it.copy(status = PendingUpload.Status.FAILED, error = "Sign in required")
+          }
+        }
+        UploadResult.Invalid -> {
+          updateUpload(item.composerKey, item.localId) {
+            it.copy(status = PendingUpload.Status.FAILED, error = "File cannot be uploaded")
+          }
+        }
+        is UploadResult.Network -> {
+          updateUpload(item.composerKey, item.localId) {
+            it.copy(status = PendingUpload.Status.FAILED, error = result.message)
+          }
+        }
+      }
+    }
+  }
+
+  private fun addOrUpdateUpload(composerKey: String, item: PendingUpload) {
+    _uploadsByComposer.update { map ->
+      val prev = map[composerKey].orEmpty()
+      map + (composerKey to (prev + item))
+    }
+  }
+
+  private fun updateUpload(
+    composerKey: String,
+    localId: String,
+    transform: (PendingUpload) -> PendingUpload,
+  ) {
+    _uploadsByComposer.update { map ->
+      val list = map[composerKey] ?: return@update map
+      val updated = list.map { if (it.localId == localId) transform(it) else it }
+      map + (composerKey to updated)
+    }
+  }
+
+  // ── Chat, Approvals, Secrets, Helps ───────────────────────────────────────────
+
+  fun markConversationRead(conversationId: String) {
+    activeClient.value?.markConversationRead(conversationId)
+    val hub = activeHub.value ?: return
+    container.notifier.clearConversation(hub, conversationId)
+  }
+
+  fun sendMessage(
+    composerKey: String,
+    conversationId: String?,
+    botId: String?,
+    text: String,
+    onDone: (ChatSendResult?) -> Unit,
+  ) {
+    val client = activeClient.value ?: run {
+      showMessage("Not connected to Hub")
+      onDone(null)
+      return
+    }
+    val uploads = _uploadsByComposer.value[composerKey].orEmpty()
+    if (uploads.any { it.status == PendingUpload.Status.UPLOADING }) {
+      showMessage("Wait for uploads to finish before sending")
+      onDone(null)
+      return
+    }
+    val attachmentIds = uploads.mapNotNull { it.attachment?.id }
+    val trimmed = text.trim()
+    if (trimmed.isEmpty() && attachmentIds.isEmpty()) {
+      onDone(null)
+      return
+    }
+    viewModelScope.launch {
+      try {
+        val result =
+          client.sendChat(
+            conversationId = conversationId,
+            botId = if (conversationId == null) botId else null,
+            text = trimmed,
+            attachments = attachmentIds,
+          )
+        clearComposerText(composerKey)
+        _uploadsByComposer.update { it - composerKey }
+        onDone(result)
+      } catch (e: RpcCallException) {
+        showMessage(
+          when (e.code) {
+            ErrorCode.RATE_LIMITED -> "Too many waiting messages right now"
+            ErrorCode.NOT_FOUND -> "Chat or attachment not found"
+            else -> "Could not send message"
+          },
+        )
+        onDone(null)
+      } catch (_: Exception) {
+        showMessage("Failed to send message")
+        onDone(null)
+      }
+    }
+  }
+
+  fun cancelRun(runId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      runCatching { client.cancelRun(runId) }
+    }
+  }
+
+  fun createTopic(
+    botId: String,
+    title: String?,
+    extraBotIds: List<String>,
+    firstPrompt: String? = null,
+    onCreated: (String) -> Unit,
+  ) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        if (extraBotIds.isNotEmpty() && !firstPrompt.isNullOrBlank()) {
+          val sent =
+            client.sendChat(
+              botId = botId,
+              botIds = extraBotIds,
+              text = firstPrompt.trim(),
+            )
+          onCreated(sent.conversationId)
+        } else {
+          val created = client.createTopic(botId = botId, title = title)
+          if (extraBotIds.isNotEmpty()) {
+            client.setConversationBots(created.conversation.id, extraBotIds)
+          }
+          if (!firstPrompt.isNullOrBlank()) {
+            client.sendChat(conversationId = created.conversation.id, text = firstPrompt.trim())
+          }
+          onCreated(created.conversation.id)
+        }
+      } catch (_: Exception) {
+        showMessage("Could not create topic")
+      }
+    }
+  }
+
+  fun renameTopic(conversationId: String, title: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.updateConversation(conversationId, title)
+      } catch (_: Exception) {
+        showMessage("Could not rename topic")
+      }
+    }
+  }
+
+  fun deleteTopic(conversationId: String, onDeleted: () -> Unit = {}) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.deleteConversation(conversationId)
+        onDeleted()
+      } catch (_: Exception) {
+        showMessage("Could not delete topic")
+      }
+    }
+  }
+
+  fun restartConversation(conversationId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.restartConversation(conversationId)
+      } catch (_: Exception) {
+        showMessage("Could not restart conversation")
+      }
+    }
+  }
+
+  fun setConversationBots(conversationId: String, botIds: List<String>) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.setConversationBots(conversationId, botIds)
+      } catch (_: Exception) {
+        showMessage("Could not update group participants")
+      }
+    }
+  }
+
+  fun respondApproval(approval: Approval, decision: String, scope: String = "once") {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.respondApproval(approval.id, decision, approval.argsHash, scope)
+      } catch (e: RpcCallException) {
+        showMessage(
+          when (e.code) {
+            ErrorCode.REAUTH_REQUIRED -> "Recent sign-in required for Always on device"
+            ErrorCode.NOT_FOUND -> "This approval has expired or been answered"
+            else -> "Could not submit decision"
+          },
+        )
+      } catch (_: Exception) {
+        showMessage("Could not submit approval")
+      }
+    }
+  }
+
+  fun submitPlainSecret(requestId: String, secret: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.submitPlainSecret(requestId, secret)
+      } catch (e: RpcCallException) {
+        showMessage(
+          if (e.code == ErrorCode.NOT_FOUND) "Secret request expired or already answered"
+          else "Could not submit secret",
+        )
+      } catch (_: Exception) {
+        showMessage("Could not submit secret")
+      }
+    }
+  }
+
+  fun submitVaultSecret(
+    requestId: String,
+    values: JsonObject,
+    name: String?,
+    expiresInSeconds: Long?,
+  ) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.submitVaultSecret(requestId, values, name, expiresInSeconds)
+      } catch (_: Exception) {
+        showMessage("Could not save vault item")
+      }
+    }
+  }
+
+  fun cancelSecret(requestId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      runCatching { client.cancelSecret(requestId) }
+    }
+  }
+
+  fun finishBrowserHelp(helpId: String, outcome: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      runCatching { client.finishBrowserHelp(helpId, outcome) }
+    }
+  }
+
+  fun finishDesktopHelp(helpId: String, outcome: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      runCatching { client.finishDesktopHelp(helpId, outcome) }
+    }
+  }
+
+  // ── Attachment Download & Share ───────────────────────────────────────────────
+
+  fun downloadAttachment(attachment: Attachment) {
+    val hub = activeHub.value ?: return
+    val downloader = container.createDownloaderForActiveHub() ?: return
+    val url = "${hub.origin}/api/attachments/${attachment.id}?download=1"
+    downloader.start(
+      url = url,
+      mimeType = attachment.mediaType,
+      publicDownloads = true,
+      preferredName = attachment.name ?: attachment.id,
+    )
+    showMessage(container.appContext.getString(R.string.download_started, attachment.name ?: attachment.id))
+  }
+
+  fun shareAttachment(attachment: Attachment, onShareIntentReady: (Intent) -> Unit) {
+    val hub = activeHub.value ?: return
+    val url = "${hub.origin}/api/attachments/${attachment.id}"
+    viewModelScope.launch {
+      val uri =
+        withContext(Dispatchers.IO) {
+          val dir = File(container.appContext.cacheDir, "shared_images").apply { mkdirs() }
+          val safeName = FileNames.sanitize(attachment.name ?: "${attachment.id}.png")
+          val outFile = File(dir, safeName)
+          val request = Request.Builder().url(url).build()
+          try {
+            container.authenticatedHttpClient.newCall(request).execute().use { resp ->
+              if (!resp.isSuccessful) return@withContext null
+              val body = resp.body ?: return@withContext null
+              outFile.outputStream().use { sink ->
+                body.byteStream().copyTo(sink)
+              }
+            }
+            FileProvider.getUriForFile(
+              container.appContext,
+              "${container.appContext.packageName}.downloads",
+              outFile,
+            )
+          } catch (_: Exception) {
+            null
+          }
+        }
+      if (uri != null) {
+        val shareIntent =
+          Intent(Intent.ACTION_SEND).apply {
+            type = attachment.mediaType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+        onShareIntentReady(Intent.createChooser(shareIntent, attachment.name ?: "Share"))
+      } else {
+        showMessage("Could not prepare attachment to share")
+      }
+    }
+  }
+
+  // ── Pin Widget & Push Registration ────────────────────────────────────────────
+
+  fun pinBotWidget(botId: String) {
+    val hub = activeHub.value ?: return
+    val ctx = container.appContext
+    val manager = AppWidgetManager.getInstance(ctx)
+    if (!manager.isRequestPinAppWidgetSupported) {
+      showMessage("Home screen pinning is not supported by this launcher")
+      return
+    }
+    val provider = ComponentName(ctx, FavouriteBotWidget::class.java)
+    val callback = WidgetPinReceiver.callback(ctx, hub.id, botId, botId.hashCode())
+    manager.requestPinAppWidget(provider, null, callback)
+  }
+
+  fun registerPush(
+    activity: Activity,
+    permissionPrompt: PushRegistry.PermissionPrompt,
+  ) {
+    val hub = activeHub.value ?: return
+    val client = activeClient.value ?: return
+    _pushBusy.value = true
+    viewModelScope.launch {
+      try {
+        val vapid = client.pushConfig().publicKey
+        PushBridge.expect(hub.id) { result ->
+          when (result) {
+            is PushRegistrationResult.Endpoint -> {
+              viewModelScope.launch {
+                try {
+                  client.pushSubscribe(
+                    endpoint = result.info.url,
+                    p256dh = result.info.p256dh,
+                    auth = result.info.auth,
+                    content = "preview",
+                  )
+                  _pushEndpoint.value = result.info
+                  showMessage("Push notifications enabled")
+                } catch (_: Exception) {
+                  showMessage("Could not subscribe push endpoint on Hub")
+                } finally {
+                  _pushBusy.value = false
+                }
+              }
+            }
+            PushRegistrationResult.Failed -> {
+              _pushBusy.value = false
+              showMessage("Push registration failed")
+            }
+            PushRegistrationResult.Unregistered -> {
+              _pushEndpoint.value = null
+              _pushBusy.value = false
+            }
+          }
+        }
+        PushRegistry.register(
+          activity = activity,
+          hub = hub,
+          vapidKey = vapid,
+          prompt = permissionPrompt,
+          onRegistering = {},
+          onFailure = { failure ->
+            PushBridge.clear(hub.id)
+            _pushBusy.value = false
+            val msg =
+              when (failure) {
+                PushRegistry.Failure.NO_DISTRIBUTOR ->
+                  "No UnifiedPush distributor found (install ntfy or another distributor)"
+                PushRegistry.Failure.PERMISSION_DENIED ->
+                  "Notification permission denied"
+                PushRegistry.Failure.FAILED ->
+                  "Push registration failed"
+              }
+            showMessage(msg)
+          },
+        )
+      } catch (_: Exception) {
+        _pushBusy.value = false
+        showMessage("Could not load Hub push config")
+      }
+    }
+  }
+
+  fun unregisterPush() {
+    val hub = activeHub.value ?: return
+    val client = activeClient.value
+    val existing = PushRegistry.endpoint(container.appContext, hub.id)
+    _pushBusy.value = true
+    viewModelScope.launch {
+      if (existing != null && client != null) {
+        runCatching { client.pushUnsubscribe(existing.url) }
+      }
+      PushRegistry.unregister(container.appContext, hub)
+      _pushEndpoint.value = null
+      _pushBusy.value = false
+      showMessage("Push notifications disabled")
+    }
+  }
+
+  fun isSafeExternalUrl(url: String): Boolean = SafeLinks.isSafeExternalUrl(url)
+}

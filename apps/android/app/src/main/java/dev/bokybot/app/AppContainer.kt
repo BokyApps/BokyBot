@@ -1,0 +1,261 @@
+package dev.bokybot.app
+
+import android.content.Context
+import coil3.ImageLoader
+import dev.bokybot.app.cache.FileHubCache
+import dev.bokybot.app.core.BotInfo
+import dev.bokybot.app.core.Hub
+import dev.bokybot.app.core.HubStore
+import dev.bokybot.app.network.AuthHttpClient
+import dev.bokybot.app.network.HubHttpClients
+import dev.bokybot.app.network.HubImageLoader
+import dev.bokybot.app.network.NetworkMonitor
+import dev.bokybot.app.network.UploadClient
+import dev.bokybot.app.protocol.Bot
+import dev.bokybot.app.push.ForegroundHub
+import dev.bokybot.app.push.Notifier
+import dev.bokybot.app.push.PushRegistry
+import dev.bokybot.app.rpc.HubRpcClient
+import dev.bokybot.app.rpc.OkHttpWsTransport
+import dev.bokybot.app.security.EncryptedHubSecretStore
+import dev.bokybot.app.security.HubSecrets
+import dev.bokybot.app.share.PendingShares
+import dev.bokybot.app.share.ShareFiles
+import dev.bokybot.app.ui.components.PixelAvatarRenderer
+import dev.bokybot.app.ui.theme.ThemeMode
+import dev.bokybot.app.ui.theme.ThemePreferenceStore
+import dev.bokybot.app.widget.BotShortcuts
+import dev.bokybot.app.widget.FavouriteBotWidget
+import dev.bokybot.app.widget.WidgetStores
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class AppContainer(context: Context) {
+  val appContext: Context = context.applicationContext
+  private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  val prefs = PrefsKeyValue(appContext)
+  val hubStore = HubStore(prefs, BuildConfig.DEBUG)
+  val secretStore: EncryptedHubSecretStore = HubSecrets.get(appContext)
+  val themeStore = ThemePreferenceStore(prefs)
+
+  val baseHttpClient = HubHttpClients.baseClient()
+  val authHttpClient = AuthHttpClient(baseHttpClient, BuildConfig.DEBUG)
+  val uploadClient = UploadClient(baseHttpClient, BuildConfig.DEBUG)
+  val hubCache = FileHubCache(File(appContext.filesDir, "hub_cache"))
+
+  val botCache = WidgetStores.bots(appContext)
+  val widgetStore = WidgetStores.widgets(appContext)
+  val transcriptStore = WidgetStores.transcripts(appContext)
+  val botShortcuts = BotShortcuts(appContext)
+  val notifier = Notifier(appContext)
+
+  private val _themeMode = MutableStateFlow(themeStore.get())
+  val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+  private val _hubs = MutableStateFlow(hubStore.list())
+  val hubs: StateFlow<List<Hub>> = _hubs.asStateFlow()
+
+  private val _activeHub = MutableStateFlow<Hub?>(null)
+  val activeHub: StateFlow<Hub?> = _activeHub.asStateFlow()
+
+  private val _activeClient = MutableStateFlow<HubRpcClient?>(null)
+  val activeClient: StateFlow<HubRpcClient?> = _activeClient.asStateFlow()
+
+  val authenticatedHttpClient =
+    HubHttpClients.authenticatedClient(
+      base = baseHttpClient,
+      hubOriginProvider = { _activeHub.value?.origin },
+      tokenProvider = { _activeHub.value?.id?.let { secretStore.getSessionToken(it) } },
+    )
+
+  val imageLoader: ImageLoader = HubImageLoader.create(appContext, authenticatedHttpClient)
+
+  private val wsTransport = OkHttpWsTransport(baseHttpClient)
+
+  val networkMonitor =
+    NetworkMonitor(appContext) {
+      _activeClient.value?.reconnectNow()
+    }
+
+  init {
+    appScope.launch {
+      ShareFiles.clean(File(appContext.cacheDir, "share"), PendingShares.paths())
+    }
+    networkMonitor.start()
+    restoreInitialHub()
+  }
+
+  fun setThemeMode(mode: ThemeMode) {
+    themeStore.set(mode)
+    _themeMode.value = mode
+  }
+
+  fun reloadHubs() {
+    _hubs.value = hubStore.list()
+  }
+
+  fun switchHub(hubId: String): Hub? {
+    val list = hubStore.list()
+    _hubs.value = list
+    val target = list.firstOrNull { it.id == hubId } ?: return null
+    if (_activeHub.value?.id == target.id && _activeClient.value != null) {
+      hubStore.setLastOpened(target.id)
+      return target
+    }
+    connectHub(target)
+    return target
+  }
+
+  fun onHubAdded(hub: Hub) {
+    _hubs.value = hubStore.list()
+    connectHub(hub)
+  }
+
+  fun onTokenSaved(hubId: String) {
+    val current = _activeClient.value
+    if (current != null && current.hub.id == hubId) {
+      current.reconnectNow()
+    } else {
+      switchHub(hubId)
+    }
+    FavouriteBotWidget.updateHub(appContext, hubId)
+  }
+
+  fun renameHub(hubId: String, newName: String): Boolean {
+    if (!hubStore.rename(hubId, newName)) return false
+    val list = hubStore.list()
+    _hubs.value = list
+    val updated = list.firstOrNull { it.id == hubId }
+    if (updated != null && _activeHub.value?.id == hubId) {
+      _activeHub.value = updated
+    }
+    FavouriteBotWidget.updateAll(appContext)
+    return true
+  }
+
+  fun signOutHub(hubId: String) {
+    val hub = _hubs.value.firstOrNull { it.id == hubId } ?: return
+    val token = secretStore.getSessionToken(hubId)
+    secretStore.clearSessionToken(hubId)
+    if (token != null) {
+      appScope.launch { authHttpClient.logout(hub.origin, token) }
+    }
+    if (_activeClient.value?.hub?.id == hubId) {
+      _activeClient.value?.clearLocalStateOnSignOut()
+    } else {
+      hubCache.clear(hubId)
+    }
+    clearImageCache()
+    transcriptStore.markHubSignedOut(hubId)
+    notifier.cancelHub(hub)
+    FavouriteBotWidget.updateHub(appContext, hubId)
+  }
+
+  fun removeHub(hub: Hub) {
+    if (_activeClient.value?.hub?.id == hub.id) {
+      _activeClient.value?.close()
+      _activeClient.value = null
+      _activeHub.value = null
+    }
+    ForegroundHub.leave(hub.id)
+    PushRegistry.unregister(appContext, hub)
+    notifier.cancelHub(hub)
+    PendingShares.drop(hub.id)
+    PendingSignIn(appContext).clearIfHub(hub.id)
+    secretStore.clearHub(hub.id)
+    hubCache.clear(hub.id)
+    botCache.clear(hub.id)
+    transcriptStore.forgetHub(hub.id)
+    widgetStore.forgetHub(hub.id)
+    botShortcuts.clear(hub.id)
+    hubStore.remove(hub.id)
+    clearImageCache()
+    FavouriteBotWidget.updateAll(appContext)
+
+    val remaining = hubStore.list()
+    _hubs.value = remaining
+    val next = remaining.firstOrNull()
+    if (next != null) {
+      connectHub(next)
+    }
+  }
+
+  fun createDownloaderForActiveHub(): Downloader? {
+    val hub = _activeHub.value ?: return null
+    return Downloader(
+      context = appContext,
+      origin = hub.origin,
+      allowLoopbackHttp = BuildConfig.DEBUG,
+      tokenProvider = { secretStore.getSessionToken(hub.id) },
+    )
+  }
+
+  private fun restoreInitialHub() {
+    val list = _hubs.value
+    if (list.isEmpty()) return
+    val lastId = hubStore.lastOpenedId()
+    val target = list.firstOrNull { it.id == lastId } ?: list.first()
+    connectHub(target)
+  }
+
+  private fun connectHub(hub: Hub) {
+    _activeClient.value?.close()
+    hubStore.setLastOpened(hub.id)
+    _activeHub.value = hub
+
+    val client =
+      HubRpcClient(
+        hub = hub,
+        secretStore = secretStore,
+        cache = hubCache,
+        transport = wsTransport,
+        allowLoopbackHttp = BuildConfig.DEBUG,
+        clientVersion = BuildConfig.VERSION_NAME,
+        onBotsSynced = { bots -> syncBotsToAndroid(hub, bots) },
+        onAuthCleared = {
+          clearImageCache()
+          transcriptStore.markHubSignedOut(hub.id)
+          notifier.cancelHub(hub)
+          FavouriteBotWidget.updateHub(appContext, hub.id)
+        },
+      )
+    _activeClient.value = client
+    client.start()
+  }
+
+  private fun syncBotsToAndroid(hub: Hub, bots: List<Bot>) {
+    try {
+      val infos =
+        bots.map { bot ->
+          val png =
+            try {
+              PixelAvatarRenderer.renderPngBytes(bot.avatar)
+            } catch (_: Exception) {
+              null
+            }
+          BotInfo(bot.id, bot.name, png)
+        }
+      val cached = botCache.replace(hub.id, infos)
+      botShortcuts.publish(hub, cached)
+      FavouriteBotWidget.updateHub(appContext, hub.id)
+    } catch (_: Exception) {
+      // Widget/shortcut updates must never interrupt RPC sync.
+    }
+  }
+
+  private fun clearImageCache() {
+    try {
+      imageLoader.memoryCache?.clear()
+      imageLoader.diskCache?.clear()
+    } catch (_: Exception) {
+      // Ignore cache clear failure.
+    }
+  }
+}

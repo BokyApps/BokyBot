@@ -15,8 +15,6 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.webkit.CookieManager
-import android.webkit.URLUtil
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -25,6 +23,7 @@ import androidx.core.content.FileProvider
 import dev.bokybot.app.core.DownloadPolicy
 import dev.bokybot.app.core.FileNames
 import dev.bokybot.app.core.HubUrl
+import dev.bokybot.app.core.Login
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -40,20 +39,20 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Downloads an attachment from the Hub (AA-01).
  *
- * `DownloadManager` re-sends a request's custom headers on every redirect, the Hub's
- * session cookie included, so it is not used. This follows redirects itself, asks
- * [DownloadPolicy] for each hop, and attaches the cookie only after the hop is known to be
- * the Hub's own origin. The file lands in the public Downloads collection (API 29+ through
- * `MediaStore`, API 26–28 through `WRITE_EXTERNAL_STORAGE`) or, without that permission, in
- * the app's own Downloads directory. A notification shows progress and opens the result.
+ * `DownloadManager` re-sends custom headers on redirects, so this follows redirects itself,
+ * asks [DownloadPolicy] for each hop, and attaches `Authorization: Bearer <token>` only after
+ * the hop is verified as the Hub's own origin. The file lands in the public Downloads
+ * collection (API 29+ through `MediaStore`, API 26–28 through `WRITE_EXTERNAL_STORAGE`) or,
+ * without that permission, in the app's own Downloads directory.
  *
- * Nothing here logs: the request carries a session cookie and the URL can name a private
+ * Nothing here logs: the request carries a session token and the URL can name a private
  * attachment.
  */
 class Downloader(
   context: Context,
   private val origin: String,
   private val allowLoopbackHttp: Boolean,
+  private val tokenProvider: () -> String?,
 ) {
   companion object {
     /** A file larger than this is refused before the first byte, or deleted mid-stream. */
@@ -91,17 +90,18 @@ class Downloader(
    */
   fun start(
     url: String,
-    userAgent: String?,
-    contentDisposition: String?,
-    mimeType: String?,
-    publicDownloads: Boolean,
+    userAgent: String? = null,
+    contentDisposition: String? = null,
+    mimeType: String? = null,
+    publicDownloads: Boolean = true,
+    preferredName: String? = null,
   ) {
     if (!HubUrl.isSameOrigin(url, origin)) {
       notifyFailed(nextId.getAndIncrement())
       return
     }
     try {
-      io.execute { download(url, userAgent, contentDisposition, mimeType, publicDownloads) }
+      io.execute { download(url, userAgent, contentDisposition, mimeType, publicDownloads, preferredName) }
     } catch (_: RejectedExecutionException) {
       // The activity is going away; a download started into a dead executor would leak.
       notifyFailed(nextId.getAndIncrement())
@@ -114,6 +114,7 @@ class Downloader(
     contentDisposition: String?,
     mimeType: String?,
     publicDownloads: Boolean,
+    preferredName: String?,
   ) {
     val id = nextId.getAndIncrement()
     ensureChannel()
@@ -127,9 +128,11 @@ class Downloader(
       val headerType = connection.contentType
       val mime = normalizeMime(headerType) ?: normalizeMime(mimeType)
       val name =
-        FileNames.sanitize(
-          URLUtil.guessFileName(response.url, contentDisposition ?: headerDisposition, mime ?: mimeType),
-        )
+        if (!preferredName.isNullOrBlank()) {
+          FileNames.sanitize(preferredName)
+        } else {
+          FileNames.guessFromHttp(response.url, contentDisposition ?: headerDisposition, mime ?: mimeType)
+        }
       val target = openSink(name, mime, publicDownloads)
       sink = target
       notifyProgress(id, name, connection.contentLengthLong, 0)
@@ -177,8 +180,8 @@ class Downloader(
       if (!userAgent.isNullOrBlank() && headerSafe(userAgent)) {
         connection.setRequestProperty("User-Agent", userAgent)
       }
-      // Only now, with the hop checked against the Hub's origin, does the cookie go out.
-      cookieFor(hop)?.let { connection.setRequestProperty("Cookie", it) }
+      // Only now, with the hop checked against the Hub's origin, does the Bearer token go out.
+      bearerHeaderFor(hop)?.let { connection.setRequestProperty("Authorization", it) }
       val code =
         try {
           connection.responseCode
@@ -283,13 +286,10 @@ class Downloader(
   private fun headerSafe(value: String): Boolean =
     value.isNotEmpty() && value.length <= HEADER_MAX && value.none { it == '\r' || it == '\n' }
 
-  private fun cookieFor(url: String): String? =
-    try {
-      CookieManager.getInstance().getCookie(url)?.takeIf { headerSafe(it) }
-    } catch (_: Exception) {
-      // A broken cookie jar is not a reason to send something else instead.
-      null
-    }
+  private fun bearerHeaderFor(url: String): String? {
+    if (!HubUrl.isSameOrigin(url, origin)) return null
+    return Login.bearerHeader(tokenProvider())?.takeIf { headerSafe(it) }
+  }
 
   private fun ensureChannel() {
     val manager = context.getSystemService(NotificationManager::class.java) ?: return

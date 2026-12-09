@@ -54,14 +54,27 @@ class HubStoreTest {
   }
 
   @Test
-  fun `a second Hub on the same host name but another port is refused, because cookies ignore ports`() {
+  fun `multiple Hubs on the same host with different ports are allowed`() {
     val store = store()
-    assertTrue(store.add("https://hub.example.com:8443") is AddResult.Added)
-    assertTrue(store.add("https://hub.example.com:9443") is AddResult.SameHost)
-    assertTrue(store.add("https://hub.example.com") is AddResult.SameHost)
+    assertTrue(store.add("https://hub.example.com:8443", "Staging") is AddResult.Added)
+    assertTrue(store.add("https://hub.example.com:9443", "Dev") is AddResult.Added)
+    assertTrue(store.add("https://hub.example.com", "Prod") is AddResult.Added)
     assertTrue(store.add("https://other.example.com") is AddResult.Added)
     assertTrue(store.add("https://sub.hub.example.com") is AddResult.Added)
-    assertEquals(3, store.list().size)
+    assertEquals(5, store.list().size)
+    // Duplicate canonical origin on same host + port is still refused.
+    assertTrue(store.add("HTTPS://HUB.EXAMPLE.COM:8443/chat") is AddResult.Duplicate)
+    assertTrue(store.add("https://hub.example.com:443") is AddResult.Duplicate)
+    assertEquals(5, store.list().size)
+  }
+
+  @Test
+  fun `loopback Hubs on different ports are allowed in debug`() {
+    val debug = store(allowLoopbackHttp = true)
+    assertTrue(debug.add("http://localhost:8086") is AddResult.Added)
+    assertTrue(debug.add("http://localhost:8087") is AddResult.Added)
+    assertTrue(debug.add("http://localhost:8086/path") is AddResult.Duplicate)
+    assertEquals(2, debug.list().size)
   }
 
   @Test

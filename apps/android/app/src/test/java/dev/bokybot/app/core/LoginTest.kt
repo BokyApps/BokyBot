@@ -111,18 +111,17 @@ class LoginTest {
   }
 
   @Test
-  fun `the session cookie is written exactly as the Hub writes it`() {
-    assertEquals(
-      "boky_session=token_0123456789; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=2592000",
-      Login.sessionCookie("token_0123456789"),
-    )
-    assertNotNull(Login.sessionCookie("a".repeat(512)))
+  fun `valid tokens format a Bearer header and malformed tokens are refused`() {
+    assertEquals("Bearer token_0123456789", Login.bearerHeader("token_0123456789"))
+    assertNotNull(Login.bearerHeader("a".repeat(512)))
+    assertEquals(true, Login.isValidToken("token_0123456789"))
   }
 
   @Test
-  fun `a token that is not base64url-ish is refused before it reaches the cookie jar`() {
-    for (bad in listOf("", "short", "a".repeat(513), "token with space", "token;Path=/evil")) {
-      assertNull(bad, Login.sessionCookie(bad))
+  fun `a malformed or injected token is refused before touching the wire`() {
+    for (bad in listOf(null, "", "short", "a".repeat(513), "token with space", "token\r\nX: y", "token;Path=/evil")) {
+      assertEquals(false, Login.isValidToken(bad))
+      assertNull(bad, Login.bearerHeader(bad))
     }
   }
 
@@ -132,18 +131,5 @@ class LoginTest {
     assertNull(Login.loginUrl("http://localhost:8086", state, challenge, allowLoopbackHttp = false))
     assertNull(Login.loginUrl("http://127.0.0.1:8086", state, challenge, allowLoopbackHttp = false))
     assertNotNull(Login.loginUrl("https://hub.example.com", state, challenge, allowLoopbackHttp = false))
-  }
-
-  @Test
-  fun `hasSessionCookie requires a non-empty exact boky_session cookie`() {
-    assertEquals(false, Login.hasSessionCookie(null))
-    assertEquals(false, Login.hasSessionCookie(""))
-    assertEquals(false, Login.hasSessionCookie("   "))
-    assertEquals(false, Login.hasSessionCookie("boky_session="))
-    assertEquals(false, Login.hasSessionCookie("boky_session=   ; theme=dark"))
-    assertEquals(false, Login.hasSessionCookie("other_boky_session=secret1234567890"))
-    assertEquals(false, Login.hasSessionCookie("theme=dark; lang=en"))
-    assertEquals(true, Login.hasSessionCookie("boky_session=token_0123456789"))
-    assertEquals(true, Login.hasSessionCookie("theme=dark; boky_session=token_0123456789; x=1"))
   }
 }

@@ -81,7 +81,7 @@ class ShareActivity : AppCompatActivity() {
     val hubs = HubStore(PrefsKeyValue(this), BuildConfig.DEBUG).list()
     if (hubs.isEmpty()) {
       toast(getString(R.string.share_add_hub_first))
-      startActivity(Intent(this, HubListActivity::class.java))
+      startActivity(Intent(this, MainActivity::class.java))
       finish()
       return
     }
@@ -411,11 +411,12 @@ class ShareActivity : AppCompatActivity() {
     }
     PendingShares.put(share)
     // Only the Hub id and a flag: the payload stays in the holder, because an intent over
-    // Binder's 1 MiB limit would be refused before HubActivity ever ran.
+    // Binder's 1 MiB limit would be refused before MainActivity ever ran.
     startActivity(
-      Intent(this, HubActivity::class.java)
-        .putExtra(HubActivity.EXTRA_HUB_ID, hub.id)
-        .putExtra(HubActivity.EXTRA_SHARE, true),
+      Intent(this, MainActivity::class.java)
+        .putExtra(MainActivity.EXTRA_HUB_ID, hub.id)
+        .putExtra(MainActivity.EXTRA_SHARE, true)
+        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
     )
     finish()
   }

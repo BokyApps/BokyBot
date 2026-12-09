@@ -7,4 +7,7 @@
     <external-path
         name="public_downloads"
         path="Download/" />
+    <cache-path
+        name="shared_images"
+        path="shared_images/" />
 </paths>

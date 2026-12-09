@@ -4,23 +4,43 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * The Hubs whose page is in front (AA-04). A push for one of them is not shown: that Hub's
- * socket already shows the reply, and the design says the app shows nothing while its page is
- * in the foreground.
- *
- * Process-wide because the UnifiedPush service runs with no activity; the set is entered and
- * left in [HubActivity][dev.bokybot.app.HubActivity]'s `onResume`/`onPause`.
+ * Tracks which Hub (and optional active conversation) is currently foreground in
+ * [MainActivity][dev.bokybot.app.MainActivity] (AA-04). Push notifications for a foreground
+ * Hub stay suppressed because its live WebSocket already updates the screen.
  */
 object ForegroundHub {
   private val ids: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+  private val activeConversations = ConcurrentHashMap<String, String>()
 
-  fun enter(hubId: String) {
+  fun enter(hubId: String, conversationId: String? = null) {
     ids.add(hubId)
+    if (conversationId != null) {
+      activeConversations[hubId] = conversationId
+    } else {
+      activeConversations.remove(hubId)
+    }
+  }
+
+  fun setActiveConversation(hubId: String, conversationId: String?) {
+    if (!ids.contains(hubId) || conversationId == null) {
+      activeConversations.remove(hubId)
+    } else {
+      activeConversations[hubId] = conversationId
+    }
   }
 
   fun leave(hubId: String) {
     ids.remove(hubId)
+    activeConversations.remove(hubId)
+  }
+
+  fun clearAll() {
+    ids.clear()
+    activeConversations.clear()
   }
 
   fun isForeground(hubId: String): Boolean = ids.contains(hubId)
+
+  fun activeConversation(hubId: String): String? =
+    if (ids.contains(hubId)) activeConversations[hubId] else null
 }

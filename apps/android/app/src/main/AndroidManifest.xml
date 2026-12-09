@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- AA-04: the notification permission and the UnifiedPush registration; the WebView's
-         voice input needs the microphone. -->
+    <!-- AA-04: the notification permission and UnifiedPush registration; ACCESS_NETWORK_STATE
+         drives ConnectivityManager reconnects. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- AA-01: on API 26–28 a download into the public Downloads directory needs the
@@ -13,6 +14,7 @@
         android:maxSdkVersion="28" />
 
     <application
+        android:name=".BokyApp"
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
@@ -22,10 +24,14 @@
         android:theme="@style/Theme.BokyBot"
         android:usesCleartextTraffic="false">
 
+        <!-- Single-activity native Compose shell; singleTop keeps PKCE callbacks,
+             notifications, shortcuts, widgets, and share handoffs in one instance. -->
         <activity
-            android:name=".HubListActivity"
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -39,17 +45,8 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
-        <!-- singleTop plus the callback activity's CLEAR_TOP|SINGLE_TOP flag: the sign-in
-             callback lands in the instance that started it, with its WebView and state. -->
-        <activity
-            android:name=".HubActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:windowSoftInputMode="adjustResize" />
-
         <!-- The browser's way back from the passkey page. No UI: it forwards the callback
-             to the HubActivity that started the sign-in and finishes. -->
+             to MainActivity and finishes. -->
         <activity
             android:name=".AuthCallbackActivity"
             android:excludeFromRecents="true"
@@ -213,8 +210,8 @@
 
         <!-- AA-09: the widget's chat overlay. A home-screen RemoteViews layout cannot host
              an editable EditText, so the composer is this floating activity: it opens over
-             the home screen, never loading the WebView. Not exported: only this app's
-             widgets start it, and it keeps no state worth returning to. -->
+             the home screen. Not exported: only this app's widgets start it, and it keeps
+             no state worth returning to. -->
         <activity
             android:name=".widget.WidgetChatActivity"
             android:excludeFromRecents="true"

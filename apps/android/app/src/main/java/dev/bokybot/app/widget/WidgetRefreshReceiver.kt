@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
-import android.webkit.CookieManager
 import dev.bokybot.app.BuildConfig
 import dev.bokybot.app.PrefsKeyValue
 import dev.bokybot.app.core.CachedBot
@@ -14,6 +13,7 @@ import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
 import dev.bokybot.app.core.Login
 import dev.bokybot.app.core.WidgetTarget
+import dev.bokybot.app.security.HubSecrets
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -134,7 +134,7 @@ class WidgetRefreshReceiver : BroadcastReceiver() {
 
   /**
    * Fetches the transcript for one widget from its Hub and redraws it, off the main
-   * thread. The Hub's own session cookie is the credential; a signed-out widget caches
+   * thread. The Hub's encrypted session token is the credential; a signed-out widget caches
    * *that* and no messages (a 401 wipes the transcript: the words are private, and a
    * revoked session has no business showing them on a home screen).
    */
@@ -150,13 +150,9 @@ class WidgetRefreshReceiver : BroadcastReceiver() {
         null
       }
     if (target !is WidgetTarget.Bot) return
-    val cookie =
-      try {
-        CookieManager.getInstance().getCookie(target.hub.origin)
-      } catch (_: Exception) {
-        return
-      }
-    if (!Login.hasSessionCookie(cookie)) {
+    val secrets = HubSecrets.get(context)
+    val token = secrets.getSessionToken(target.hub.id)
+    if (!Login.isValidToken(token)) {
       transcripts.markHubSignedOut(target.hub.id, target.bot.id)
       main.post {
         try {
@@ -168,9 +164,10 @@ class WidgetRefreshReceiver : BroadcastReceiver() {
       return
     }
     val epoch = transcripts.epoch(target.hub.id)
-    val transcript = fetchTranscript(target.hub, target.bot, cookie)
+    val transcript = fetchTranscript(target.hub, target.bot, token)
     if (transcript?.signedOut == true) {
       if (!hubStillExists(context, target.hub.id)) return
+      secrets.clearSessionToken(target.hub.id)
       transcripts.markHubSignedOut(target.hub.id, target.bot.id)
       main.post {
         try {
@@ -183,13 +180,8 @@ class WidgetRefreshReceiver : BroadcastReceiver() {
     }
     if (transcript != null) {
       if (!hubStillExists(context, target.hub.id)) return
-      val currentCookie =
-        try {
-          CookieManager.getInstance().getCookie(target.hub.origin)
-        } catch (_: Exception) {
-          null
-        }
-      if (!Login.hasSessionCookie(currentCookie)) {
+      val currentToken = secrets.getSessionToken(target.hub.id)
+      if (!Login.isValidToken(currentToken)) {
         transcripts.markHubSignedOut(target.hub.id, target.bot.id)
         main.post {
           try {
@@ -223,11 +215,11 @@ class WidgetRefreshReceiver : BroadcastReceiver() {
     HubStore(PrefsKeyValue(context), BuildConfig.DEBUG).list().any { it.id == hubId }
 
   /** One Hub's answer for one bot, as the panel draws it; null leaves the cache alone. */
-  private fun fetchTranscript(hub: Hub, bot: CachedBot, cookie: String?): BotTranscript? {
+  private fun fetchTranscript(hub: Hub, bot: CachedBot, token: String?): BotTranscript? {
     val client =
       WidgetChatClient(
         hub.origin,
-        cookie,
+        token,
         WidgetHttpConnection(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, OVERALL_TIMEOUT_MS),
         BuildConfig.DEBUG,
         overallTimeoutMs = OVERALL_TIMEOUT_MS,

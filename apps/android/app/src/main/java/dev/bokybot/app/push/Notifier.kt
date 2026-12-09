@@ -9,7 +9,7 @@ import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
-import dev.bokybot.app.HubActivity
+import dev.bokybot.app.MainActivity
 import dev.bokybot.app.PrefsKeyValue
 import dev.bokybot.app.R
 import dev.bokybot.app.core.Hub
@@ -44,6 +44,14 @@ class Notifier(context: Context) {
   /** Forgets the stored lines of a conversation that is now open (a notification was tapped). */
   fun clearConversation(hub: Hub, conversationId: String?) {
     lines.clear(hub.id, conversationId)
+    if (conversationId != null) {
+      manager.cancel(hub.id, NotificationText.conversationNotificationId(hub.id, conversationId))
+    }
+  }
+
+  /** Cancels any activity notification currently shown for [hubId]. */
+  fun cancelActivity(hubId: String) {
+    manager.cancel(hubId, NotificationText.activityNotificationId(hubId))
   }
 
   /** Cancels every notification this Hub owns and forgets its lines (Hub removed or signed out). */
@@ -111,13 +119,12 @@ class Notifier(context: Context) {
 
   private fun tap(hub: Hub, conversationId: String?): PendingIntent {
     val intent =
-      Intent(context, HubActivity::class.java)
-        .putExtra(HubActivity.EXTRA_HUB_ID, hub.id)
-        // The HubActivity is singleTop: a tap for the Hub that is already open reaches
-        // onNewIntent, which hands `open` to the page instead of reloading it.
+      Intent(context, MainActivity::class.java)
+        .putExtra(MainActivity.EXTRA_HUB_ID, hub.id)
+        // MainActivity is singleTop: tapping a notification while already open routes via onNewIntent.
         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     val fragment = NotificationText.conversationFragment(conversationId)
-    if (fragment != null) intent.putExtra(HubActivity.EXTRA_FRAGMENT, fragment)
+    if (fragment != null) intent.putExtra(MainActivity.EXTRA_FRAGMENT, fragment)
     val request =
       if (conversationId == null) {
         NotificationText.activityNotificationId(hub.id)

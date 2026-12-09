@@ -7,7 +7,6 @@ import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
@@ -18,32 +17,31 @@ import androidx.core.widget.doAfterTextChanged
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import dev.bokybot.app.BuildConfig
-import dev.bokybot.app.HubActivity
+import dev.bokybot.app.MainActivity
 import dev.bokybot.app.PrefsKeyValue
 import dev.bokybot.app.R
 import dev.bokybot.app.core.DeepLink
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
-import dev.bokybot.app.core.HubUrl
 import dev.bokybot.app.core.Login
+import dev.bokybot.app.security.HubSecrets
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 
 /**
  * The widget's chat overlay (AA-09): a floating card over the home screen, with the bot's
  * newest messages and a composer. A home-screen `RemoteViews` layout cannot host an
- * editable `EditText`, so this activity is where typing happens — never the WebView.
+ * editable `EditText`, so this activity is where typing happens.
  *
- * The Hub's session cookie is the whole credential, read from the WebView's own cookie
- * jar, so nothing here stores or logs a token. The POST carries the Hub's own `Origin` and
- * the widget header (the Hub refuses anything else), and a reply arrives by polling the
- * GET until the Hub says no run is going. Every transcript change is cached in
- * [WidgetTranscriptStore] and pushed to the home-screen widget, so the bot's answer lands
- * on the home screen even while this card is open.
+ * The Hub's session Bearer token is read from the Keystore-backed [HubSecrets] store, so
+ * nothing here stores or logs credentials. The POST carries `Authorization: Bearer <token>`
+ * and `X-Boky-Widget: 1`, and a reply arrives by polling GET until the Hub says no run is
+ * going. Every transcript change is cached in [WidgetTranscriptStore] and pushed to the
+ * home-screen widget.
  */
 class WidgetChatActivity : AppCompatActivity() {
   companion object {
-    /** The Hub whose bot this is (a `HubActivity.EXTRA_HUB_ID` value). */
+    /** The Hub whose bot this is (`MainActivity.EXTRA_HUB_ID`). */
     const val EXTRA_HUB_ID = "dev.bokybot.app.extra.HUB_ID"
 
     /** The bot to chat with (a `dev.bokybot.app.widget.FavouriteBotWidget` target). */
@@ -134,13 +132,13 @@ class WidgetChatActivity : AppCompatActivity() {
     // The Hub's address is already canonical (it came from the Hub list), but the client
     // re-validates it: a release build refuses cleartext, and nothing here ever rebuilds a
     // URL from an intent's extras.
-    val sessionCookie = cookie()
-    client = WidgetChatClient(hub.origin, sessionCookie, WidgetHttpConnection(), BuildConfig.DEBUG)
+    val sessionToken = sessionToken()
+    client = WidgetChatClient(hub.origin, sessionToken, WidgetHttpConnection(), BuildConfig.DEBUG)
     if (client?.valid != true) {
       say(getString(R.string.widget_chat_refused))
       return
     }
-    if (!Login.hasSessionCookie(sessionCookie)) {
+    if (!Login.isValidToken(sessionToken)) {
       render(WidgetChatClient.ChatState.SignedOut)
       return
     }
@@ -153,13 +151,15 @@ class WidgetChatActivity : AppCompatActivity() {
     super.onDestroy()
   }
 
-  /** The Hub's session cookie from the WebView's jar, exactly as the browser sends it. */
-  private fun cookie(): String? =
-    try {
-      CookieManager.getInstance().getCookie(hub.origin)
-    } catch (_: Exception) {
-      null
-    }
+  /** The Hub's encrypted session token from [HubSecrets]. */
+  private fun sessionToken(): String? = HubSecrets.get(this).getSessionToken(hub.id)
+
+  private fun currentClient(): WidgetChatClient? {
+    val token = sessionToken() ?: return null
+    val created = WidgetChatClient(hub.origin, token, WidgetHttpConnection(), BuildConfig.DEBUG)
+    client = created
+    return created.takeIf { it.valid }
+  }
 
   private fun transcriptStore(): WidgetTranscriptStore =
     WidgetStores.transcripts(this)
@@ -169,13 +169,13 @@ class WidgetChatActivity : AppCompatActivity() {
 
   /** Reads the Hub's answer into the cache, the list and the home-screen widget. */
   private fun fetch() {
-    val client = client ?: return
     val botId = botId ?: return
     if (!hubStillExists()) {
       finish()
       return
     }
-    if (!Login.hasSessionCookie(cookie())) {
+    val client = currentClient()
+    if (client == null) {
       render(WidgetChatClient.ChatState.SignedOut)
       return
     }
@@ -197,7 +197,7 @@ class WidgetChatActivity : AppCompatActivity() {
           finish()
           return
         }
-        if (!Login.hasSessionCookie(cookie())) {
+        if (!Login.isValidToken(sessionToken())) {
           render(WidgetChatClient.ChatState.SignedOut)
           return
         }
@@ -219,7 +219,7 @@ class WidgetChatActivity : AppCompatActivity() {
             finish()
           } else if (
             transcriptStore().transcript(hub.id, botId)?.signedOut == true ||
-            !Login.hasSessionCookie(cookie())
+            !Login.isValidToken(sessionToken())
           ) {
             showSignedOutUi()
           }
@@ -244,9 +244,10 @@ class WidgetChatActivity : AppCompatActivity() {
           finish()
           return
         }
-        // Review round 1 + SEC-G5: a 401 or missing session cookie wipes every bot's cached
-        // transcript for this Hub — the session cookie is Hub-wide, so neither this card nor
+        // Review round 1 + SEC-G5: a 401 or missing token wipes every bot's cached
+        // transcript for this Hub — the session is Hub-wide, so neither this card nor
         // any other widget for this Hub may keep private words once the session is gone.
+        HubSecrets.get(this).clearSessionToken(hub.id)
         transcriptStore().markHubSignedOut(hub.id, botId)
         FavouriteBotWidget.updateHub(this, hub.id)
         showSignedOutUi()
@@ -258,7 +259,7 @@ class WidgetChatActivity : AppCompatActivity() {
           finish()
           return
         }
-        if (!Login.hasSessionCookie(cookie())) {
+        if (!Login.isValidToken(sessionToken())) {
           render(WidgetChatClient.ChatState.SignedOut)
           return
         }
@@ -283,10 +284,10 @@ class WidgetChatActivity : AppCompatActivity() {
     button.visibility = View.VISIBLE
     button.setOnClickListener {
       startActivity(
-        Intent(this, HubActivity::class.java)
-          .putExtra(HubActivity.EXTRA_HUB_ID, hub.id)
-          .putExtra(HubActivity.EXTRA_SIGN_IN, true)
-          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        Intent(this, MainActivity::class.java)
+          .putExtra(MainActivity.EXTRA_HUB_ID, hub.id)
+          .putExtra(MainActivity.EXTRA_SIGN_IN, true)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
       )
       finish()
     }
@@ -329,7 +330,6 @@ class WidgetChatActivity : AppCompatActivity() {
   }
 
   private fun send() {
-    val client = client ?: return
     val botId = botId ?: return
     val view = input ?: return
     val text = view.text?.toString() ?: return
@@ -338,7 +338,8 @@ class WidgetChatActivity : AppCompatActivity() {
       finish()
       return
     }
-    if (!Login.hasSessionCookie(cookie())) {
+    val client = currentClient()
+    if (client == null) {
       render(WidgetChatClient.ChatState.SignedOut)
       return
     }
@@ -377,7 +378,7 @@ class WidgetChatActivity : AppCompatActivity() {
               finish()
               return@post
             }
-            if (!Login.hasSessionCookie(cookie())) {
+            if (!Login.isValidToken(sessionToken())) {
               adapter?.remove(optimistic)
               render(WidgetChatClient.ChatState.SignedOut)
               return@post
@@ -466,10 +467,10 @@ class WidgetChatActivity : AppCompatActivity() {
   private fun openFullChat(botId: String) {
     val fragment = DeepLink.bot(botId) ?: return
     startActivity(
-      Intent(this, HubActivity::class.java)
-        .putExtra(HubActivity.EXTRA_HUB_ID, hub.id)
-        .putExtra(HubActivity.EXTRA_FRAGMENT, fragment)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+      Intent(this, MainActivity::class.java)
+        .putExtra(MainActivity.EXTRA_HUB_ID, hub.id)
+        .putExtra(MainActivity.EXTRA_FRAGMENT, fragment)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
     )
     finish()
   }

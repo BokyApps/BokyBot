@@ -34,7 +34,7 @@ object Insets {
     applyBarAppearance(activity, root)
   }
 
-  /** After a theme change, with no activity recreation (HubActivity keeps its WebView). */
+  /** Updates status/navigation bar icon contrast after a theme change. */
   fun applyBarAppearance(activity: Activity, root: View) {
     val night =
       activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==

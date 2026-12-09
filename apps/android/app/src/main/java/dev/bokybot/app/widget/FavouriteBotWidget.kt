@@ -10,20 +10,19 @@ import android.os.Build
 import android.os.Bundle
 import android.util.SizeF
 import android.view.View
-import android.webkit.CookieManager
 import android.widget.RemoteViews
 import androidx.annotation.RequiresApi
 import dev.bokybot.app.BuildConfig
-import dev.bokybot.app.HubActivity
+import dev.bokybot.app.MainActivity
 import dev.bokybot.app.PrefsKeyValue
 import dev.bokybot.app.R
 import dev.bokybot.app.core.BotCache
 import dev.bokybot.app.core.DeepLink
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
-import dev.bokybot.app.core.Login
 import dev.bokybot.app.core.WidgetStore
 import dev.bokybot.app.core.WidgetTarget
+import dev.bokybot.app.security.HubSecrets
 
 /**
  * The favourite-bot widget (AA-05, AA-09): a bot's avatar and name, resizable from 1×1 (the
@@ -212,13 +211,7 @@ class FavouriteBotWidget : AppWidgetProvider() {
       target: WidgetTarget.Bot,
     ) {
       val transcripts = WidgetStores.transcripts(context)
-      val hasSession =
-        try {
-          Login.hasSessionCookie(CookieManager.getInstance().getCookie(target.hub.origin))
-        } catch (_: Exception) {
-          // If WebView/CookieManager is unavailable during early boot, fall back to cached state.
-          true
-        }
+      val hasSession = HubSecrets.get(context).getSessionToken(target.hub.id) != null
       if (!hasSession) {
         transcripts.markHubSignedOut(target.hub.id, target.bot.id)
       }
@@ -326,10 +319,10 @@ class FavouriteBotWidget : AppWidgetProvider() {
     private fun botIntent(context: Context, widgetId: Int, hubId: String, botId: String): PendingIntent? {
       val fragment = DeepLink.bot(botId) ?: return null
       val intent =
-        Intent(context, HubActivity::class.java)
-          .putExtra(HubActivity.EXTRA_HUB_ID, hubId)
-          .putExtra(HubActivity.EXTRA_FRAGMENT, fragment)
-          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        Intent(context, MainActivity::class.java)
+          .putExtra(MainActivity.EXTRA_HUB_ID, hubId)
+          .putExtra(MainActivity.EXTRA_FRAGMENT, fragment)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
       return PendingIntent.getActivity(
         context,
         widgetId,

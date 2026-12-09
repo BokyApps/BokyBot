@@ -1,6 +1,7 @@
 package dev.bokybot.app.widget
 
 import dev.bokybot.app.core.HubUrl
+import dev.bokybot.app.core.Login
 import dev.bokybot.app.core.MiniJson
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -84,15 +85,15 @@ class WidgetHttpConnection(
 /**
  * The widget's client for the Hub's `/api/widget/chat` endpoints (AA-09).
  *
- * Pure Kotlin over an injectable [WidgetHttp], so the URL, the headers, the parsing and
- * the body cap are all JVM-testable. Nothing here logs: the requests carry the session
- * cookie and the words a person sends a bot.
+ * Pure Kotlin over an injectable [WidgetHttp], so the URL, the Bearer auth header, the parsing
+ * and the body cap are all JVM-testable. Nothing here logs: the requests carry the session
+ * Bearer token and the words a person sends a bot.
  */
 class WidgetChatClient(
   /** The Hub's canonical origin, exactly as `HubStore` keeps it. */
   val origin: String,
-  /** The session cookie header value from `CookieManager`, or null when signed out. */
-  private val cookie: String?,
+  /** The Hub's session token from [HubSecretStore], or null when signed out. */
+  private val bearerToken: String?,
   private val http: WidgetHttp,
   allowLoopbackHttp: Boolean = false,
   /**
@@ -106,7 +107,7 @@ class WidgetChatClient(
   private val nowNs: () -> Long = { System.nanoTime() },
 ) {
   companion object {
-    /** The CSRF header the Hub's POST requires; no hostile page can set it. */
+    /** The custom header the Hub's POST requires; no hostile browser request can set it. */
     const val WIDGET_HEADER = "X-Boky-Widget"
 
     /** A body larger than this is refused before it is parsed. */
@@ -125,9 +126,8 @@ class WidgetChatClient(
   /** Whether the origin is a Hub address at all; every call on an invalid one fails closed. */
   val valid: Boolean = canonicalOrigin != null
 
-  /** Drops header-injection attempts (CR/LF) or oversized values before touching the wire. */
-  private val safeCookie: String? =
-    cookie?.takeIf { it.length <= 8_192 && it.none { c -> c == '\r' || c == '\n' } }
+  /** Drops invalid or header-injection tokens before touching the wire. */
+  private val safeAuthHeader: String? = Login.bearerHeader(bearerToken)
 
   /** One drawn message line, `at` in epoch milliseconds. */
   data class Message(val id: String, val role: String, val text: String, val at: Long)
@@ -202,7 +202,7 @@ class WidgetChatClient(
     val body = MiniJson.encode(document).toByteArray(Charsets.UTF_8)
     val answer =
       call(
-        WidgetHttpRequest("POST", "$base/api/widget/chat", sendHeaders(base), body),
+        WidgetHttpRequest("POST", "$base/api/widget/chat", sendHeaders(), body),
       ) ?: return SendResult.Network
     return when (answer.status) {
       200 -> parseSent(answer.text) ?: SendResult.Network
@@ -216,22 +216,21 @@ class WidgetChatClient(
   }
 
   private fun baseHeaders(): Map<String, String> =
-    if (safeCookie == null) {
+    if (safeAuthHeader == null) {
       mapOf("Accept" to "application/json")
     } else {
-      mapOf("Accept" to "application/json", "Cookie" to safeCookie)
+      mapOf("Accept" to "application/json", "Authorization" to safeAuthHeader)
     }
 
-  /** The POST's own proofs: the cookie, the Hub's own Origin and the widget header. */
-  private fun sendHeaders(baseOrigin: String): Map<String, String> {
+  /** The POST's auth and widget header (Bearer auth requires no Cookie or Origin). */
+  private fun sendHeaders(): Map<String, String> {
     val headers =
       mutableMapOf(
         "Accept" to "application/json",
         "Content-Type" to "application/json",
-        "Origin" to baseOrigin,
         WIDGET_HEADER to "1",
       )
-    if (safeCookie != null) headers["Cookie"] = safeCookie
+    if (safeAuthHeader != null) headers["Authorization"] = safeAuthHeader
     return headers.toMap()
   }
 
