@@ -18,6 +18,9 @@ coil = "3.3.0"
 commonmark = "0.33.0"
 junit = "4.13.2"
 json = "20250517"
+bouncycastle = "1.79"
+documentfile = "1.0.0"
+shizuku = "13.1.5"
 # AA-04: UnifiedPush connector 3.x does the Web Push key generation and RFC 8291
 # decryption; the embedded FCM distributor is the play-only default distributor.
 unifiedpush = "3.3.5"
@@ -59,6 +62,10 @@ junit = { module = "junit:junit", version.ref = "junit" }
 org-json = { module = "org.json:json", version.ref = "json" }
 unifiedpush-connector = { module = "org.unifiedpush.android:connector", version.ref = "unifiedpush" }
 unifiedpush-embedded-fcm = { module = "org.unifiedpush.android:embedded-fcm-distributor", version.ref = "unifiedpushFcm" }
+bouncycastle-bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
+androidx-documentfile = { module = "androidx.documentfile:documentfile", version.ref = "documentfile" }
+shizuku-api = { module = "dev.rikka.shizuku:api", version.ref = "shizuku" }
+shizuku-provider = { module = "dev.rikka.shizuku:provider", version.ref = "shizuku" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

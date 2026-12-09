@@ -12,6 +12,7 @@ import { browserTool } from "./browser/def.ts";
 import { codingCliTool } from "./coding-cli/def.ts";
 import { appOpenTool } from "./desktop/def.ts";
 import { DESKTOP_TOOL_NAME, desktopTool } from "./desktop-box/def.ts";
+import { deviceDiagnosticsTool } from "./diagnostics/def.ts";
 import {
   filesEdit,
   filesGlob,
@@ -41,6 +42,14 @@ export { browserTool, MAX_SELECTOR_CHARS, PROFILE_RE } from "./browser/def.ts";
 export { codingCliTool } from "./coding-cli/def.ts";
 export { appOpenTool } from "./desktop/def.ts";
 export { DESKTOP_TOOL_NAME, desktopTool } from "./desktop-box/def.ts";
+export {
+  DIAGNOSTICS_SECTIONS,
+  type DiagnosticsSection,
+  DUMPSYS_SERVICE_RE,
+  deviceDiagnosticsTool,
+  MAX_DUMPSYS_SERVICES,
+  MAX_LOGCAT_LINES,
+} from "./diagnostics/def.ts";
 export {
   filesEdit,
   filesGlob,
@@ -93,6 +102,7 @@ const BY_NAME: Record<DeviceToolName, ToolDef> = {
   gui_windows: guiWindowsTool,
   app_open: appOpenTool,
   desktop: desktopTool,
+  device_diagnostics: deviceDiagnosticsTool,
 };
 
 export const DEVICE_TOOLS: readonly ToolDef[] = DEVICE_TOOL_NAMES.map(

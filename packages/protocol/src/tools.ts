@@ -165,6 +165,7 @@ export const DEVICE_TOOL_NAMES = [
   "gui_windows",
   "app_open",
   "desktop",
+  "device_diagnostics",
 ] as const;
 export type DeviceToolName = (typeof DEVICE_TOOL_NAMES)[number];
 

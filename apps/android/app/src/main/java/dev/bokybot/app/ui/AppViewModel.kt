@@ -24,6 +24,8 @@ import dev.bokybot.app.core.SafeLinks
 import dev.bokybot.app.core.SharePolicy
 import dev.bokybot.app.network.AuthHttpClient
 import dev.bokybot.app.network.UploadResult
+import dev.bokybot.app.node.DeviceAccessLevel
+import dev.bokybot.app.node.DeviceAccessSnapshot
 import dev.bokybot.app.protocol.Approval
 import dev.bokybot.app.protocol.Attachment
 import dev.bokybot.app.protocol.ChatSendResult
@@ -105,6 +107,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   val activeHub: StateFlow<Hub?> = container.activeHub
   val activeClient: StateFlow<HubRpcClient?> = container.activeClient
   val themeMode: StateFlow<ThemeMode> = container.themeMode
+  val deviceAccessState: StateFlow<DeviceAccessSnapshot> = container.deviceAccess.state
 
   val connectionState: StateFlow<ConnectionState> =
     container.activeClient
@@ -941,4 +944,77 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun isSafeExternalUrl(url: String): Boolean = SafeLinks.isSafeExternalUrl(url)
+
+  // ── Device Access Node ────────────────────────────────────────────────────────
+
+  fun refreshDeviceAccess() {
+    container.deviceAccess.refreshReadiness()
+  }
+
+  fun selectDeviceAccessLevel(level: DeviceAccessLevel) {
+    val err = container.deviceAccess.selectLevel(level)
+    if (err != null) {
+      showMessage(err)
+    }
+  }
+
+  fun pairDeviceNode() {
+    container.deviceAccess.pairNow()
+  }
+
+  fun reconnectDeviceNode() {
+    container.deviceAccess.reconnectNode()
+  }
+
+  fun stopDeviceNode() {
+    container.deviceAccess.stopNode()
+  }
+
+  fun unpairDeviceNode() {
+    container.deviceAccess.unpairDevice()
+  }
+
+  fun addSafFolder(uri: Uri) {
+    container.deviceAccess.addSafFolder(uri)
+  }
+
+  fun removeSafFolder(uriString: String) {
+    container.deviceAccess.removeSafFolder(uriString)
+  }
+
+  fun setAllFilesToggle(enabled: Boolean) {
+    container.deviceAccess.setAllFilesToggle(enabled)
+  }
+
+  fun requestShizukuPermission() {
+    container.deviceAccess.requestShizukuPermission()
+  }
+
+  fun reconnectShizuku() {
+    container.deviceAccess.reconnectShizuku()
+  }
+
+  fun openManageAllFilesSettings() {
+    container.deviceAccess.openManageAllFilesSettings()
+  }
+
+  fun openUsageAccessSettings() {
+    container.deviceAccess.openUsageAccessSettings()
+  }
+
+  fun openNotificationListenerSettings() {
+    container.deviceAccess.openNotificationListenerSettings()
+  }
+
+  fun openAccessibilitySettings() {
+    container.deviceAccess.openAccessibilitySettings()
+  }
+
+  fun openAppDetailsSettings() {
+    container.deviceAccess.openAppDetailsSettings()
+  }
+
+  fun clearDeviceAuditLog() {
+    container.deviceAccess.clearAuditLog()
+  }
 }

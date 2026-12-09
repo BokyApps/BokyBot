@@ -41,6 +41,7 @@ android {
   buildFeatures {
     buildConfig = true
     compose = true
+    aidl = true
   }
 
   compileOptions {
@@ -84,6 +85,7 @@ dependencies {
   implementation(libs.okhttp)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.serialization.json)
+  implementation(libs.bouncycastle.bcprov)
   implementation(libs.coil.compose)
   implementation(libs.coil.network.okhttp)
   implementation(libs.commonmark)
@@ -97,6 +99,11 @@ dependencies {
   implementation(libs.unifiedpush.connector)
   // Kotlin DSL cannot see the generated flavour configuration, so it goes through the name.
   "playImplementation"(libs.unifiedpush.embedded.fcm)
+
+  // Device Access node capabilities (FOSS-only): SAF DocumentFile + Shizuku UID 2000 SDK.
+  "fossImplementation"(libs.androidx.documentfile)
+  "fossImplementation"(libs.shizuku.api)
+  "fossImplementation"(libs.shizuku.provider)
 
   testImplementation(libs.junit)
   testImplementation(libs.org.json)

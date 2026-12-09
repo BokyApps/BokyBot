@@ -3,6 +3,7 @@
  * fail-closed abort/reachability checks, and RD-06 vault card self-entry flow.
  */
 import { describe, expect, test } from "bun:test";
+import { deviceDiagnosticsTool, SCREEN_TOOL_NAMES } from "@bokybot/node/tools";
 import {
   type Approval,
   approvalPolicy,
@@ -16,6 +17,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { tools } from "@bokybot/protocol/testing";
+import { sourceOf } from "../agent/dispatch/util.ts";
 import type { CallToAuthorize } from "../agent/loop.ts";
 import type { ClientConnection } from "../connection.ts";
 import { type Logger, silentLogger } from "../log.ts";
@@ -508,5 +510,65 @@ describe("authorize with alwaysAsk: true", () => {
     expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
     h.approvals.close();
     h.storage.close();
+  });
+});
+
+describe("device_diagnostics policyVerdict and screen tool trust/names", () => {
+  test("device_diagnostics asks on root requests even in YOLO mode on non-botOnly devices, and allows non-root", () => {
+    const h = setup();
+    h.setMode(h.alice.user.id, h.alice.device.id, "yolo");
+    const makeCall = (args: Record<string, unknown>): CallToAuthorize => ({
+      userId: h.alice.user.id,
+      bot: h.alice.bot,
+      runId: h.alice.run.id,
+      tool: deviceDiagnosticsTool.spec,
+      args,
+      deviceId: h.alice.device.id,
+      risk: deviceDiagnosticsTool.spec.risk,
+      tainted: false,
+      callId: newId("toolCall") as ToolCallId,
+      signal: new AbortController().signal,
+    });
+
+    expect(h.approvals.policyVerdict(makeCall({ includeRoot: true }))).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    expect(h.approvals.policyVerdict(makeCall({ sections: ["root"] }))).toEqual(
+      {
+        decision: "ask",
+        reason: "policy",
+        judge: false,
+      },
+    );
+    expect(
+      h.approvals.policyVerdict(makeCall({ sections: ["battery", "ROOT"] })),
+    ).toEqual({
+      decision: "ask",
+      reason: "policy",
+      judge: false,
+    });
+    expect(
+      h.approvals.policyVerdict(makeCall({ sections: ["battery", "thermal"] })),
+    ).toEqual({ decision: "allow" });
+    expect(h.approvals.policyVerdict(makeCall({}))).toEqual({
+      decision: "allow",
+    });
+
+    h.approvals.close();
+    h.storage.close();
+  });
+
+  test("SCREEN_TOOL_NAMES includes all four GUI tools and sourceOf classifies GUI tools as screen", () => {
+    expect(SCREEN_TOOL_NAMES).toContain("gui_screenshot");
+    expect(SCREEN_TOOL_NAMES).toContain("gui_mouse");
+    expect(SCREEN_TOOL_NAMES).toContain("gui_keyboard");
+    expect(SCREEN_TOOL_NAMES).toContain("gui_windows");
+    expect(sourceOf("gui_screenshot")).toBe("screen");
+    expect(sourceOf("gui_mouse")).toBe("screen");
+    expect(sourceOf("gui_keyboard")).toBe("screen");
+    expect(sourceOf("gui_windows")).toBe("screen");
+    expect(sourceOf("device_diagnostics")).toBe("node_info");
   });
 });

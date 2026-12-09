@@ -433,6 +433,9 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       // or configuration, and its run follows that bot's own tools and devices.
       "order",
       "device_facts",
+      // Read-only Android/device diagnostics; reaches no Hub management method, and root
+      // diagnostics (`includeRoot` / `"root"`) require explicit human approval (privileged.ts).
+      "device_diagnostics",
       "files_edit",
       "files_glob",
       "files_grep",

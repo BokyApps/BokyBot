@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   isPrivilegedCall,
+  isPrivilegedDiagnostics,
   privilegedHelper,
   privilegedSummary,
 } from "./privileged.ts";
@@ -151,5 +152,74 @@ describe("privilegedSummary", () => {
       "d".repeat(500),
     );
     expect(summary.length).toBeLessThan(1_500);
+  });
+});
+
+describe("device_diagnostics privileged checks", () => {
+  test("includeRoot: true or any root section marks device_diagnostics as privileged", () => {
+    for (const args of [
+      { includeRoot: true },
+      { sections: ["root"] },
+      { sections: ["battery", "ROOT"] },
+      { sections: [" root "] },
+    ]) {
+      const call = { tool: "device_diagnostics", args };
+      expect(isPrivilegedDiagnostics(call)).toBe(true);
+      expect(isPrivilegedCall(call)).toBe(true);
+    }
+  });
+
+  test("non-root device_diagnostics and non-diagnostics tools are not marked by isPrivilegedDiagnostics", () => {
+    for (const call of [
+      { tool: "device_diagnostics", args: {} },
+      {
+        tool: "device_diagnostics",
+        args: { sections: ["battery", "thermal"] },
+      },
+      {
+        tool: "device_diagnostics",
+        args: { sections: ["battery"], includeRoot: false },
+      },
+      { tool: "device_diagnostics", args: { sections: [123, null] } },
+      { tool: "files_read", args: { includeRoot: true, sections: ["root"] } },
+    ]) {
+      expect(isPrivilegedDiagnostics(call)).toBe(false);
+      expect(isPrivilegedCall(call)).toBe(false);
+    }
+  });
+
+  test("privilegedSummary formats device_diagnostics concisely and caps length", () => {
+    expect(
+      privilegedSummary({ includeRoot: true }, "Pixel 9", "device_diagnostics"),
+    ).toBe("This diagnostics call asks for root on Pixel 9: includeRoot=true");
+
+    expect(
+      privilegedSummary(
+        { sections: ["root"] },
+        "Pixel 9",
+        "device_diagnostics",
+      ),
+    ).toBe("This diagnostics call asks for root on Pixel 9: sections=root");
+
+    expect(
+      privilegedSummary(
+        { sections: ["battery", "ROOT"], includeRoot: true },
+        "Pixel 9",
+        "device_diagnostics",
+      ),
+    ).toBe(
+      "This diagnostics call asks for root on Pixel 9: sections=battery,ROOT, includeRoot=true",
+    );
+
+    const longSummary = privilegedSummary(
+      {
+        sections: Array.from({ length: 100 }, () => "a".repeat(100)),
+        includeRoot: true,
+      },
+      "d".repeat(500),
+      "device_diagnostics",
+    );
+    expect(longSummary.length).toBeLessThan(1_500);
+    expect(longSummary).toContain("This diagnostics call asks for root on ");
   });
 });

@@ -17,6 +17,7 @@ import {
   type DesktopBoxOptions,
   registerDesktopBox,
 } from "./desktop-box/index.ts";
+import { registerDiagnosticsTool } from "./diagnostics/index.ts";
 import { type FilesToolsOptions, registerFilesTools } from "./files/index.ts";
 import { type GuiToolOptions, registerGuiTools } from "./gui/index.ts";
 import type { Node } from "./node.ts";
@@ -96,6 +97,7 @@ export function registerBuiltinTools(
   registerCodingCliTool(node, options.codingCli);
   registerGuiTools(node, options.gui);
   registerDesktopTools(node, options.desktop);
+  registerDiagnosticsTool(node, { advertise: false });
   const terminal: TerminalTools = registerTerminalTools(node, options.terminal);
   desktopBox = registerDesktopBox(node, options.desktopBox ?? {});
   return {

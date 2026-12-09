@@ -105,6 +105,22 @@ export function hostCommandLine(
   }
 }
 
+/** Whether a `device_diagnostics` call asks for root-level diagnostics. */
+export function isPrivilegedDiagnostics(call: {
+  tool: string;
+  args: Record<string, unknown>;
+}): boolean {
+  if (call.tool !== "device_diagnostics") return false;
+  if (call.args.includeRoot === true) return true;
+  if (Array.isArray(call.args.sections)) {
+    return call.args.sections.some(
+      (section) =>
+        typeof section === "string" && section.trim().toLowerCase() === "root",
+    );
+  }
+  return false;
+}
+
 /** Whether a call asks for root on the host (SB-05). */
 export function isPrivilegedCall(
   call: {
@@ -113,6 +129,7 @@ export function isPrivilegedCall(
   },
   line?: string,
 ): boolean {
+  if (isPrivilegedDiagnostics(call)) return true;
   const command = hostCommandLine(call, line);
   return command !== null && privilegedHelper(command) !== null;
 }
@@ -133,6 +150,23 @@ export function privilegedSummary(
   tool = "shell",
   line?: string,
 ): string {
+  if (tool === "device_diagnostics") {
+    const parts: string[] = [];
+    if (Array.isArray(args.sections)) {
+      const sections = args.sections
+        .filter((s): s is string => typeof s === "string")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (sections.length > 0) {
+        parts.push(`sections=${clip(sections.join(","), 400)}`);
+      }
+    }
+    if (args.includeRoot === true) {
+      parts.push("includeRoot=true");
+    }
+    const detail = parts.length > 0 ? clip(parts.join(", "), 500) : "root";
+    return `This diagnostics call asks for root on ${clip(deviceName, 100)}: ${detail}`;
+  }
   const command = hostCommandLine({ tool, args }, line) ?? "";
   // The shell tool runs in the node user's home when no `cwd` is given (N-02).
   const cwd =

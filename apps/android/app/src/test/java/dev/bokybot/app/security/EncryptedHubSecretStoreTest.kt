@@ -129,4 +129,37 @@ class EncryptedHubSecretStoreTest {
     assertNull(store.getSessionToken(hubA))
     assertNull(store.getPinnedHubKeyId(hubA))
   }
+
+  @Test
+  fun `encrypts, validates, and tamper-protects StoredNodeIdentity`() {
+    val kv = MemoryKeyValue()
+    val store = EncryptedHubSecretStore(kv, softwareCipher())
+    val pair = dev.bokybot.app.node.Ed25519Crypto.generateKeyPair()
+    val hubKeys = dev.bokybot.app.node.Ed25519Crypto.generateKeyPair()
+    val hubFp = dev.bokybot.app.node.Ed25519Crypto.keyFingerprint(hubKeys.publicKey)!!
+    val identity =
+      StoredNodeIdentity(
+        deviceId = "dev_android01",
+        deviceName = "Pixel 9",
+        userId = "usr_owner0001",
+        privateKeySeed = pair.privateKeySeed,
+        publicKey = pair.publicKey,
+        hubPublicKey = hubKeys.publicKey,
+        hubKeyId = hubFp,
+        certSerial = "0123456789abcdef0123456789abcdef",
+      )
+
+    assertTrue(store.setNodeIdentity(hubA, identity))
+    assertEquals(identity, store.getNodeIdentity(hubA))
+    assertNull(store.getNodeIdentity(hubB))
+
+    val raw = kv.map["nodeid.$hubA"]!!
+    assertFalse(raw.contains(pair.privateKeySeed))
+    kv.put("nodeid.$hubB", raw)
+    assertNull(store.getNodeIdentity(hubB))
+
+    assertFalse(store.setNodeIdentity(hubA, identity.copy(deviceId = "bad_id")))
+    store.clearNodeIdentity(hubA)
+    assertNull(store.getNodeIdentity(hubA))
+  }
 }
