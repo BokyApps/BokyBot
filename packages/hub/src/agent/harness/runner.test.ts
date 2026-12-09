@@ -1379,5 +1379,70 @@ describe("harness/runner: executeRuntime", () => {
         rmSync(dataDir, { recursive: true, force: true });
       }
     });
+
+    test("discards buffered error text on reset_text before retry so it never leaks into trace or reply", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-reset-text-"));
+      try {
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_reset",
+          turn: async function* () {
+            yield {
+              type: "text",
+              text: "\nError: INVALID_ARGUMENT (code 400): Request contains an invalid argument\n",
+            };
+            yield { type: "reset_text" };
+            yield {
+              type: "tool_call",
+              id: "call_after_retry",
+              tool: "read",
+              args: { path: "notes.txt" },
+              risk: "read",
+            };
+            yield {
+              type: "tool_result",
+              id: "call_after_retry",
+              status: "ok",
+              output: "ok",
+            };
+            yield { type: "text", text: "Clean retried answer." };
+            yield { type: "done" };
+          },
+          setModel: async () => {},
+          close: async () => {},
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        const ended = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          env.alice.run,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        expect(ended.status).toBe("succeeded");
+        const messages = env.storage.messages.listByConversation(
+          env.alice.user.id,
+          env.alice.conversation.id,
+        );
+        const reply = messages.find((m) => m.role === "assistant");
+        expect(reply?.text).toBe("Clean retried answer.");
+        expect(reply?.text).not.toContain("INVALID_ARGUMENT");
+        const allEvents = env.storage.events.list(env.alice.user.id);
+        expect(JSON.stringify(allEvents)).not.toContain("INVALID_ARGUMENT");
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 });

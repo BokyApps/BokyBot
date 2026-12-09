@@ -302,11 +302,66 @@ export function antigravityLoginResponse(
 
 const ERROR_STEP_TYPE = 17;
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
+const KNOWN_STATUS_NAMES = [
+  "INVALID_ARGUMENT",
+  "FAILED_PRECONDITION",
+  "RESOURCE_EXHAUSTED",
+  "PERMISSION_DENIED",
+  "DEADLINE_EXCEEDED",
+  "INTERNAL_SERVER_ERROR",
+  "SERVICE_UNAVAILABLE",
+  "UNPROCESSABLE_ENTITY",
+  "TOO_MANY_REQUESTS",
+  "PAYLOAD_TOO_LARGE",
+  "ALREADY_EXISTS",
+  "UNAUTHENTICATED",
+  "GATEWAY_TIMEOUT",
+  "REQUEST_TIMEOUT",
+  "UNIMPLEMENTED",
+  "UNAUTHORIZED",
+  "OUT_OF_RANGE",
+  "BAD_REQUEST",
+  "BAD_GATEWAY",
+  "UNAVAILABLE",
+  "NOT_FOUND",
+  "CANCELLED",
+  "FORBIDDEN",
+  "DATA_LOSS",
+  "INTERNAL",
+  "CONFLICT",
+  "ABORTED",
+  "UNKNOWN",
+  "GONE",
+] as const;
 const API_ERROR = /Error (\d{3}), Message: (.+?), Status: ([A-Z_]{2,40})/s;
-const STATUS_ERROR = /(?<![A-Z_])([A-Z_]{2,40}) \(code (\d{3})\): (\P{Cc}+)/u;
+// Match explicit gRPC/HTTP status names first so a preceding protobuf length byte
+// (e.g. 0x42 `'B'` in `BINVALID_ARGUMENT`) never bleeds into the captured status name.
+const STATUS_ERROR = new RegExp(
+  `(${KNOWN_STATUS_NAMES.join("|")}) \\(code (\\d{3})\\): (\\P{Cc}+)`,
+  "u",
+);
+const STATUS_ERROR_FALLBACK =
+  /(?<![A-Z_])([A-Z_]{2,40}) \(code (\d{3})\): (\P{Cc}+)/u;
 const TRANSPORT_ERROR =
   /\btransport error \(([A-Za-z_]{2,40}),\s*HTTP (\d{3})\)/;
 const STATUS_NAME = /^[A-Z][A-Z_]{1,39}$/;
+const ANTIGRAVITY_ERROR_CHUNK =
+  /^\s*(?:Error:(?:\s|$)|Agent execution terminated due to error\b|Your AI credits balance is too low\b)/;
+const MAX_ATTEMPT_TEXT_BYTES = 4_096;
+
+/**
+ * Returns true when an `agent_message_chunk` matches an error string emitted by `agy`
+ * itself on a failing turn (rather than assistant prose), so it does not block retries.
+ */
+export function isAntigravityErrorChunk(text: string): boolean {
+  if (text.trim() === "") return false;
+  return (
+    ANTIGRAVITY_ERROR_CHUNK.test(text) ||
+    API_ERROR.test(text) ||
+    STATUS_ERROR.test(text) ||
+    TRANSPORT_ERROR.test(text)
+  );
+}
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const NO_CAPACITY_AVAILABLE = /\bNo capacity available\b/i;
 const UNSPECIFIED_STOP_REASON = /\bunspecified provider stop reason\b/i;
@@ -390,7 +445,9 @@ export function parseAntigravityErrorStep(
   if (errorStepText === undefined && stopReason !== "refusal") return undefined;
   const text = errorStepText ?? "";
   const apiMatch = API_ERROR.exec(text);
-  const statusMatch = apiMatch ? null : STATUS_ERROR.exec(text);
+  const statusMatch = apiMatch
+    ? null
+    : (STATUS_ERROR.exec(text) ?? STATUS_ERROR_FALLBACK.exec(text));
   const transportMatch =
     apiMatch || statusMatch ? null : TRANSPORT_ERROR.exec(text);
   const httpStatus = apiMatch?.[1] ?? statusMatch?.[2] ?? transportMatch?.[2];
@@ -1217,6 +1274,8 @@ export function antigravityRuntime(
           reported: Set<string>;
           denied: Set<string>;
           emittedText: boolean;
+          bufferedAttemptText: boolean;
+          attemptText: string;
           ranTools: boolean;
         }
       | undefined;
@@ -1237,6 +1296,10 @@ export function antigravityRuntime(
       const merged = { ...known, ...call };
       turn.calls.set(call.toolCallId, merged);
       if (!known) {
+        // Pre-tool text is narration (flushed to trace by the runner), not the final answer.
+        turn.emittedText = false;
+        turn.bufferedAttemptText = false;
+        turn.attemptText = "";
         const { tool, risk } = kindOf(merged);
         turn.push({
           type: "tool_call",
@@ -1310,15 +1373,29 @@ export function antigravityRuntime(
         ) {
           const chunk = Chunk.safeParse(u);
           if (chunk.success && chunk.data.content.text) {
+            const chunkText = chunk.data.content.text;
             if (u.sessionUpdate === "agent_message_chunk") {
-              turn.emittedText = true;
+              turn.bufferedAttemptText = true;
+              if (turn.attemptText.length < MAX_ATTEMPT_TEXT_BYTES) {
+                turn.attemptText += chunkText.slice(
+                  0,
+                  MAX_ATTEMPT_TEXT_BYTES - turn.attemptText.length,
+                );
+              }
+              if (
+                chunkText.trim() !== "" &&
+                !isAntigravityErrorChunk(chunkText) &&
+                !isAntigravityErrorChunk(turn.attemptText)
+              ) {
+                turn.emittedText = true;
+              }
             }
             turn.push({
               type:
                 u.sessionUpdate === "agent_message_chunk"
                   ? "text"
                   : "reasoning",
-              text: chunk.data.content.text,
+              text: chunkText,
             });
           }
         } else if (
@@ -1342,6 +1419,11 @@ export function antigravityRuntime(
         args: string[];
         env: { name: string; value: string }[];
       }[];
+      _meta: {
+        antigravity: {
+          eagerMcpServers: string[];
+        };
+      };
     };
     let where!: SessionParams;
     try {
@@ -1370,6 +1452,8 @@ export function antigravityRuntime(
       );
 
       // OB-99: no `_meta` system prompt, ever: `spec.instructions` is not sent at all.
+      // Register `boky` eagerly so `agy` exposes its 3 tools as direct declarations
+      // instead of wrapping them behind the lazy `call_mcp_tool` meta-tool.
       where = {
         cwd: spec.cwd,
         ...(init.agentCapabilities?.sessionCapabilities
@@ -1387,6 +1471,11 @@ export function antigravityRuntime(
             })),
           },
         ],
+        _meta: {
+          antigravity: {
+            eagerMcpServers: ["boky"],
+          },
+        },
       };
 
       if (spec.resumeId) {
@@ -1540,6 +1629,8 @@ export function antigravityRuntime(
           reported: new Set<string>(),
           denied: new Set<string>(),
           emittedText: false,
+          bufferedAttemptText: false,
+          attemptText: "",
           ranTools: false,
         };
         turn = activeTurn;
@@ -1664,6 +1755,11 @@ export function antigravityRuntime(
                   willRetry,
                 });
                 if (willRetry) {
+                  activeTurn.attemptText = "";
+                  if (activeTurn.bufferedAttemptText) {
+                    activeTurn.bufferedAttemptText = false;
+                    push({ type: "reset_text" });
+                  }
                   if (failure.kind === "transient") {
                     const baseDelay =
                       retryBackoffMs[retries] ?? retryBackoffMs.at(-1) ?? 3_000;
