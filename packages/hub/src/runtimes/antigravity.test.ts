@@ -1,13 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
 import { accountDirs } from "./account-home.ts";
 import type { AcpSpawn, AcpTransport } from "./acp.ts";
 import {
+  ANTIGRAVITY_AUTH_TRANSIENT,
   ANTIGRAVITY_CLIENT_INFO,
   ANTIGRAVITY_SIGN_IN_REQUIRED,
   antigravityEnv,
@@ -2645,5 +2646,251 @@ describe("antigravityRuntime bounded retry & recovery", () => {
       { type: "done" },
     ]);
     await session.close();
+  });
+
+  test("retries transient -32603 'No browser is available here' when already signed in and succeeds on fresh spawn", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const acpDir = join(home, "antigravity-acp");
+    await mkdir(acpDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(acpDir, "antigravity-oauth-token"), "signed-in\n", {
+      mode: 0o600,
+    });
+
+    let authAttempts = 0;
+    const warnings: { msg: string; fields?: Record<string, unknown> }[] = [];
+    const { spawn, spawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          authAttempts++;
+          if (authAttempts === 1) {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32603,
+                message:
+                  "No browser is available here (this is a remote (SSH) session).",
+              },
+            });
+          } else {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          }
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-recovered-auth" },
+          });
+        }
+      },
+    });
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: {
+        warn(msg, fields) {
+          warnings.push({ msg, ...(fields ? { fields } : {}) });
+        },
+      },
+      spawn,
+      retryBackoffMs: [0],
+      retrySleep: async () => true,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    expect(session.resumeId).toBe("agy-recovered-auth");
+    expect(authAttempts).toBe(2);
+    expect(spawned).toHaveLength(2);
+    expect(warnings).toContainEqual(
+      expect.objectContaining({
+        msg: "antigravity session setup failed; retrying",
+        fields: expect.objectContaining({
+          stage: "authenticate",
+          attempt: 1,
+          signedIn: true,
+          code: -32603,
+          noBrowserFallback: true,
+        }),
+      }),
+    );
+    await session.close();
+  });
+
+  test("does not falsely report sign-in required when signed-in account hits persistent -32603 'No browser is available here'", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const acpDir = join(home, "antigravity-acp");
+    await mkdir(acpDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(acpDir, "antigravity-oauth-token"), "signed-in\n", {
+      mode: 0o600,
+    });
+
+    const { spawn, spawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            error: {
+              code: -32603,
+              message:
+                "No browser is available here (this is a remote (SSH) session).",
+            },
+          });
+        }
+      },
+    });
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      retryBackoffMs: [0],
+      retrySleep: async () => true,
+    });
+
+    await expect(rt.openSession(makeSpec(cwd))).rejects.toThrow(
+      ANTIGRAVITY_AUTH_TRANSIENT,
+    );
+    expect(spawned).toHaveLength(2);
+  });
+
+  test("retries once when session/new times out during startup and succeeds on fresh spawn", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let newSessionAttempts = 0;
+    const { spawn, spawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          newSessionAttempts++;
+          if (newSessionAttempts === 1) {
+            // Simulate a stalled session/new until setupMs fires.
+            return;
+          }
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-recovered-new-session" },
+          });
+        }
+      },
+    });
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      setupMs: 40,
+      retryBackoffMs: [0],
+      retrySleep: async () => true,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    expect(session.resumeId).toBe("agy-recovered-new-session");
+    expect(newSessionAttempts).toBe(2);
+    expect(spawned).toHaveLength(2);
+    await session.close();
+  });
+
+  test("serializes concurrent authenticate RPC calls across simultaneous openSession calls", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let inFlightAuth = 0;
+    let maxConcurrentAuth = 0;
+    let sessionSeq = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          inFlightAuth++;
+          maxConcurrentAuth = Math.max(maxConcurrentAuth, inFlightAuth);
+          setTimeout(() => {
+            inFlightAuth--;
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          }, 25);
+        } else if (frame.method === "session/new") {
+          sessionSeq++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: `agy-concurrent-${sessionSeq}` },
+          });
+        }
+      },
+    });
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    const [s1, s2] = await Promise.all([
+      rt.openSession(makeSpec(cwd)),
+      rt.openSession(makeSpec(cwd)),
+    ]);
+    expect(maxConcurrentAuth).toBe(1);
+    expect([s1.resumeId, s2.resumeId].sort()).toEqual([
+      "agy-concurrent-1",
+      "agy-concurrent-2",
+    ]);
+    await Promise.all([s1.close(), s2.close()]);
   });
 });

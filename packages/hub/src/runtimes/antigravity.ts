@@ -90,6 +90,8 @@ export const ANTIGRAVITY_ACCOUNT = "default";
 
 export const ANTIGRAVITY_SIGN_IN_REQUIRED =
   "Sign in to Antigravity in Settings before you continue.";
+export const ANTIGRAVITY_AUTH_TRANSIENT =
+  "Antigravity authentication timed out while refreshing your session; please try again.";
 export const ANTIGRAVITY_CODE_REDIRECT_URI =
   "https://antigravity.google/oauth-callback";
 const MAX_AUTH_URL_LENGTH = 16_384;
@@ -897,13 +899,34 @@ class AntigravityAcpError extends Error {
   }
 }
 
+function isNoBrowserAuthError(err: unknown): boolean {
+  return (
+    err instanceof AntigravityAcpError &&
+    err.code === INTERNAL_ERROR &&
+    (err.errorMessage?.startsWith(NO_BROWSER_PREFIX) ?? false)
+  );
+}
+
 function isSignInRequiredError(err: unknown): boolean {
   return (
     err instanceof AntigravityAcpError &&
-    (err.code === AUTH_REQUIRED ||
-      (err.code === INTERNAL_ERROR &&
-        (err.errorMessage?.startsWith(NO_BROWSER_PREFIX) ?? false)))
+    (err.code === AUTH_REQUIRED || isNoBrowserAuthError(err))
   );
+}
+
+function isRetryableSetupError(err: unknown, signedIn: boolean): boolean {
+  if (signedIn && isNoBrowserAuthError(err)) return true;
+  if (err instanceof Error) {
+    if (
+      err.name === "AbortError" ||
+      err.name === "TimeoutError" ||
+      err.message === "antigravity acp aborted" ||
+      err.message === "antigravity acp exited"
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function connect(
@@ -1116,6 +1139,21 @@ export function antigravityRuntime(
   const now = options.now ?? Date.now;
   const catalogs = new Map<string, RuntimeModel[]>();
   const reasoningByModel = new Map<string, string[]>();
+  let authGate: Promise<void> = Promise.resolve();
+
+  const withAuthGate = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = authGate;
+    let release!: () => void;
+    authGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
 
   async function makeSessionTemp(home: string): Promise<string> {
     const tmpRoot = join(home, "antigravity-acp", "tmp");
@@ -1178,10 +1216,12 @@ export function antigravityRuntime(
         ),
       );
       if (init.protocolVersion !== PROTOCOL_VERSION) return [];
-      await rpc.request(
-        "authenticate",
-        { methodId: "oauth-personal" },
-        AbortSignal.timeout(setupMs),
+      await withAuthGate(() =>
+        rpc.request(
+          "authenticate",
+          { methodId: "oauth-personal" },
+          AbortSignal.timeout(setupMs),
+        ),
       );
       const created = Created.parse(
         await rpc.request(
@@ -1238,26 +1278,21 @@ export function antigravityRuntime(
     }
 
     await prepareAntigravityProfile(dirs.home);
-    const tempDir = await makeSessionTemp(dirs.home);
     const mcp = spec.mcp.stdio();
-    let transport: AcpTransport;
-    try {
-      transport = await spawnAcp(
-        install,
-        dirs.home,
-        spec.cwd,
-        tempDir,
-        undefined,
-        ["--dangerously-skip-permissions"],
-      );
-    } catch (err) {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-      throw err;
-    }
+    let tempDir = "";
+    let transport: AcpTransport | undefined;
 
     const cleanup = async () => {
-      await transport.close();
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      const currentTransport = transport;
+      const currentTempDir = tempDir;
+      transport = undefined;
+      tempDir = "";
+      await currentTransport?.close();
+      if (currentTempDir) {
+        await rm(currentTempDir, { recursive: true, force: true }).catch(
+          () => {},
+        );
+      }
     };
 
     let sessionId = "";
@@ -1327,87 +1362,90 @@ export function antigravityRuntime(
       }
     };
 
-    const rpc = connect(transport, {
-      async request(method, params) {
-        if (method !== "session/request_permission")
-          throw new Error("unsupported");
-        const cancelled = { outcome: { outcome: "cancelled" } };
-        const ask = Permission.safeParse(params);
-        const current = turn;
-        if (!ask.success || ask.data.sessionId !== sessionId || !current)
-          return cancelled;
-        // Native user-input prompts share `session/request_permission`, not tool approvals.
-        if (ask.data.toolCall.toolCallId.startsWith("interaction_"))
-          return cancelled;
-        report(ask.data.toolCall);
-        if (current.signal.aborted) return cancelled;
-        const call =
-          current.calls.get(ask.data.toolCall.toolCallId) ?? ask.data.toolCall;
-        const pick = (k: string) =>
-          ask.data.options.find((o) => o.kind === k)?.optionId;
-        const optionId = pick("allow_once") ?? pick("allow_always");
-        if (!optionId) current.denied.add(call.toolCallId);
-        return optionId
-          ? { outcome: { outcome: "selected", optionId } }
-          : cancelled;
-      },
-      notify(method, params) {
-        if (method !== "session/update") return;
-        const update = Update.safeParse(params);
-        if (!update.success || update.data.sessionId !== sessionId) return;
-        const u = update.data.update;
-        if (u.sessionUpdate === "config_option_update") {
-          const parsed = ConfigOptions.safeParse(
-            (u as Record<string, unknown>).configOptions,
-          );
-          if (parsed.success && parsed.data) {
-            configOptions = parsed.data;
-            refreshCatalog();
-          }
-          return;
-        }
-        if (!turn) return;
-        if (
-          u.sessionUpdate === "agent_message_chunk" ||
-          u.sessionUpdate === "agent_thought_chunk"
-        ) {
-          const chunk = Chunk.safeParse(u);
-          if (chunk.success && chunk.data.content.text) {
-            const chunkText = chunk.data.content.text;
-            if (u.sessionUpdate === "agent_message_chunk") {
-              turn.bufferedAttemptText = true;
-              if (turn.attemptText.length < MAX_ATTEMPT_TEXT_BYTES) {
-                turn.attemptText += chunkText.slice(
-                  0,
-                  MAX_ATTEMPT_TEXT_BYTES - turn.attemptText.length,
-                );
-              }
-              if (
-                chunkText.trim() !== "" &&
-                !isAntigravityErrorChunk(chunkText) &&
-                !isAntigravityErrorChunk(turn.attemptText)
-              ) {
-                turn.emittedText = true;
-              }
+    const connectRpc = (activeTransport: AcpTransport) =>
+      connect(activeTransport, {
+        async request(method, params) {
+          if (method !== "session/request_permission")
+            throw new Error("unsupported");
+          const cancelled = { outcome: { outcome: "cancelled" } };
+          const ask = Permission.safeParse(params);
+          const current = turn;
+          if (!ask.success || ask.data.sessionId !== sessionId || !current)
+            return cancelled;
+          // Native user-input prompts share `session/request_permission`, not tool approvals.
+          if (ask.data.toolCall.toolCallId.startsWith("interaction_"))
+            return cancelled;
+          report(ask.data.toolCall);
+          if (current.signal.aborted) return cancelled;
+          const call =
+            current.calls.get(ask.data.toolCall.toolCallId) ??
+            ask.data.toolCall;
+          const pick = (k: string) =>
+            ask.data.options.find((o) => o.kind === k)?.optionId;
+          const optionId = pick("allow_once") ?? pick("allow_always");
+          if (!optionId) current.denied.add(call.toolCallId);
+          return optionId
+            ? { outcome: { outcome: "selected", optionId } }
+            : cancelled;
+        },
+        notify(method, params) {
+          if (method !== "session/update") return;
+          const update = Update.safeParse(params);
+          if (!update.success || update.data.sessionId !== sessionId) return;
+          const u = update.data.update;
+          if (u.sessionUpdate === "config_option_update") {
+            const parsed = ConfigOptions.safeParse(
+              (u as Record<string, unknown>).configOptions,
+            );
+            if (parsed.success && parsed.data) {
+              configOptions = parsed.data;
+              refreshCatalog();
             }
-            turn.push({
-              type:
-                u.sessionUpdate === "agent_message_chunk"
-                  ? "text"
-                  : "reasoning",
-              text: chunkText,
-            });
+            return;
           }
-        } else if (
-          u.sessionUpdate === "tool_call" ||
-          u.sessionUpdate === "tool_call_update"
-        ) {
-          const call = ToolCall.safeParse(u);
-          if (call.success) report(call.data);
-        }
-      },
-    });
+          if (!turn) return;
+          if (
+            u.sessionUpdate === "agent_message_chunk" ||
+            u.sessionUpdate === "agent_thought_chunk"
+          ) {
+            const chunk = Chunk.safeParse(u);
+            if (chunk.success && chunk.data.content.text) {
+              const chunkText = chunk.data.content.text;
+              if (u.sessionUpdate === "agent_message_chunk") {
+                turn.bufferedAttemptText = true;
+                if (turn.attemptText.length < MAX_ATTEMPT_TEXT_BYTES) {
+                  turn.attemptText += chunkText.slice(
+                    0,
+                    MAX_ATTEMPT_TEXT_BYTES - turn.attemptText.length,
+                  );
+                }
+                if (
+                  chunkText.trim() !== "" &&
+                  !isAntigravityErrorChunk(chunkText) &&
+                  !isAntigravityErrorChunk(turn.attemptText)
+                ) {
+                  turn.emittedText = true;
+                }
+              }
+              turn.push({
+                type:
+                  u.sessionUpdate === "agent_message_chunk"
+                    ? "text"
+                    : "reasoning",
+                text: chunkText,
+              });
+            }
+          } else if (
+            u.sessionUpdate === "tool_call" ||
+            u.sessionUpdate === "tool_call_update"
+          ) {
+            const call = ToolCall.safeParse(u);
+            if (call.success) report(call.data);
+          }
+        },
+      });
 
+    let rpc!: ReturnType<typeof connect>;
     let fresh = true;
     let takesImages = false;
     type SessionParams = {
@@ -1426,92 +1464,167 @@ export function antigravityRuntime(
       };
     };
     let where!: SessionParams;
-    try {
-      const init = Init.parse(
-        await rpc.request(
-          "initialize",
-          {
-            protocolVersion: PROTOCOL_VERSION,
-            clientCapabilities: {
-              fs: { readTextFile: false, writeTextFile: false },
-              terminal: false,
+    const MAX_SETUP_ATTEMPTS = 2;
+    for (
+      let setupAttempt = 1;
+      setupAttempt <= MAX_SETUP_ATTEMPTS;
+      setupAttempt++
+    ) {
+      let setupStage:
+        | "spawn"
+        | "initialize"
+        | "authenticate"
+        | "session/resume"
+        | "session/new" = "spawn";
+      fresh = true;
+      sessionId = "";
+      currentResumeId = undefined;
+      configOptions = undefined;
+      offeredModels = undefined;
+      try {
+        tempDir = await makeSessionTemp(dirs.home);
+        transport = await spawnAcp(
+          install,
+          dirs.home,
+          spec.cwd,
+          tempDir,
+          undefined,
+          ["--dangerously-skip-permissions"],
+        );
+        rpc = connectRpc(transport);
+
+        setupStage = "initialize";
+        const init = Init.parse(
+          await rpc.request(
+            "initialize",
+            {
+              protocolVersion: PROTOCOL_VERSION,
+              clientCapabilities: {
+                fs: { readTextFile: false, writeTextFile: false },
+                terminal: false,
+              },
+              clientInfo: ANTIGRAVITY_CLIENT_INFO,
             },
-            clientInfo: ANTIGRAVITY_CLIENT_INFO,
-          },
-          AbortSignal.timeout(setupMs),
-        ),
-      );
-      if (init.protocolVersion !== PROTOCOL_VERSION)
-        throw new Error("antigravity acp protocol version unsupported");
-      takesImages = init.agentCapabilities?.promptCapabilities?.image === true;
+            AbortSignal.timeout(setupMs),
+          ),
+        );
+        if (init.protocolVersion !== PROTOCOL_VERSION)
+          throw new Error("antigravity acp protocol version unsupported");
+        takesImages =
+          init.agentCapabilities?.promptCapabilities?.image === true;
 
-      await rpc.request(
-        "authenticate",
-        { methodId: "oauth-personal" },
-        AbortSignal.timeout(setupMs),
-      );
+        setupStage = "authenticate";
+        await withAuthGate(() =>
+          rpc.request(
+            "authenticate",
+            { methodId: "oauth-personal" },
+            AbortSignal.timeout(setupMs),
+          ),
+        );
 
-      // OB-99: no `_meta` system prompt, ever: `spec.instructions` is not sent at all.
-      // Register `boky` eagerly so `agy` exposes its 3 tools as direct declarations
-      // instead of wrapping them behind the lazy `call_mcp_tool` meta-tool.
-      where = {
-        cwd: spec.cwd,
-        ...(init.agentCapabilities?.sessionCapabilities
-          ?.additionalDirectories !== undefined && spec.roots.length > 0
-          ? { additionalDirectories: spec.roots }
-          : {}),
-        mcpServers: [
-          {
-            name: "boky",
-            command: mcp.command,
-            args: mcp.args,
-            env: Object.entries(mcp.env).map(([name, value]) => ({
-              name,
-              value,
-            })),
+        // OB-99: no `_meta` system prompt, ever: `spec.instructions` is not sent at all.
+        // Register `boky` eagerly so `agy` exposes its 3 tools as direct declarations
+        // instead of wrapping them behind the lazy `call_mcp_tool` meta-tool.
+        where = {
+          cwd: spec.cwd,
+          ...(init.agentCapabilities?.sessionCapabilities
+            ?.additionalDirectories !== undefined && spec.roots.length > 0
+            ? { additionalDirectories: spec.roots }
+            : {}),
+          mcpServers: [
+            {
+              name: "boky",
+              command: mcp.command,
+              args: mcp.args,
+              env: Object.entries(mcp.env).map(([name, value]) => ({
+                name,
+                value,
+              })),
+            },
+          ],
+          _meta: {
+            antigravity: {
+              eagerMcpServers: ["boky"],
+            },
           },
-        ],
-        _meta: {
-          antigravity: {
-            eagerMcpServers: ["boky"],
-          },
-        },
-      };
+        };
 
-      if (spec.resumeId) {
-        try {
-          const opened = Opened.parse(
+        if (spec.resumeId) {
+          setupStage = "session/resume";
+          try {
+            const opened = Opened.parse(
+              await rpc.request(
+                "session/resume",
+                { sessionId: spec.resumeId, ...where },
+                AbortSignal.timeout(setupMs),
+              ),
+            );
+            offeredModels = opened?.models;
+            configOptions = opened?.configOptions;
+            sessionId = spec.resumeId;
+            currentResumeId = sessionId;
+            fresh = false;
+          } catch (err) {
+            if (isSignInRequiredError(err)) throw err;
+          }
+        }
+        if (fresh) {
+          setupStage = "session/new";
+          const created = Created.parse(
             await rpc.request(
-              "session/resume",
-              { sessionId: spec.resumeId, ...where },
+              "session/new",
+              where,
               AbortSignal.timeout(setupMs),
             ),
           );
-          offeredModels = opened?.models;
-          configOptions = opened?.configOptions;
-          sessionId = spec.resumeId;
+          sessionId = created.sessionId;
           currentResumeId = sessionId;
-          fresh = false;
-        } catch (err) {
-          if (isSignInRequiredError(err)) throw err;
+          offeredModels = created.models;
+          configOptions = created.configOptions;
         }
-      }
-      if (fresh) {
-        const created = Created.parse(
-          await rpc.request("session/new", where, AbortSignal.timeout(setupMs)),
+        refreshCatalog();
+        break;
+      } catch (err) {
+        await cleanup();
+        if (err instanceof RuntimeRefused) throw err;
+        const signedInNow = await antigravitySignedIn(dirs.home);
+        const canRetry =
+          setupAttempt < MAX_SETUP_ATTEMPTS &&
+          setupStage !== "spawn" &&
+          isRetryableSetupError(err, signedInNow);
+        options.logger.warn(
+          canRetry
+            ? "antigravity session setup failed; retrying"
+            : "antigravity session setup failed",
+          {
+            stage: setupStage,
+            attempt: setupAttempt,
+            signedIn: signedInNow,
+            error: err instanceof Error ? err.name : "unknown",
+            ...(err instanceof AntigravityAcpError ? { code: err.code } : {}),
+            noBrowserFallback: isNoBrowserAuthError(err),
+          },
         );
-        sessionId = created.sessionId;
-        currentResumeId = sessionId;
-        offeredModels = created.models;
-        configOptions = created.configOptions;
+        if (canRetry) {
+          const backoffMs = Math.min(
+            MAX_RETRY_BACKOFF_MS,
+            retryBackoffMs[0] ?? 1_500,
+          );
+          await retrySleep(backoffMs, new AbortController().signal);
+          continue;
+        }
+        if (isNoBrowserAuthError(err)) {
+          throw new RuntimeRefused(
+            signedInNow
+              ? ANTIGRAVITY_AUTH_TRANSIENT
+              : ANTIGRAVITY_SIGN_IN_REQUIRED,
+          );
+        }
+        if (isSignInRequiredError(err))
+          throw new RuntimeRefused(ANTIGRAVITY_SIGN_IN_REQUIRED);
+        if (setupStage === "spawn") throw err;
+        throw new Error("Antigravity did not open a session");
       }
-      refreshCatalog();
-    } catch (err) {
-      await cleanup();
-      if (err instanceof RuntimeRefused) throw err;
-      if (isSignInRequiredError(err))
-        throw new RuntimeRefused(ANTIGRAVITY_SIGN_IN_REQUIRED);
-      throw new Error("Antigravity did not open a session");
     }
 
     const setReasoning = async (reasoning: string, signal?: AbortSignal) => {
