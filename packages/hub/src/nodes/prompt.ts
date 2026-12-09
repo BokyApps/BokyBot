@@ -79,7 +79,7 @@ export function cleanLabel(text: string, max: number): string {
 
 /** The desktop label a device reports (RA-20), e.g. "GNOME on Wayland" or "x11". */
 export function desktopLabel(desktop: {
-  session: "wayland" | "x11" | "windows" | "none";
+  session: "wayland" | "x11" | "windows" | "android" | "none";
   name?: string | undefined;
 }): string {
   switch (desktop.session) {
@@ -89,6 +89,10 @@ export function desktopLabel(desktop: {
       return desktop.name ? `${desktop.name} on X11` : "x11";
     case "windows":
       return "windows";
+    case "android":
+      return desktop.name && desktop.name.toLowerCase() !== "android"
+        ? `${desktop.name} on Android`
+        : "Android";
     case "none":
       return "none";
   }
@@ -165,6 +169,7 @@ interface GuidanceLine {
   all?: readonly string[];
   any?: readonly string[];
   reach?: true;
+  androidOnly?: true;
   text: string;
 }
 
@@ -236,12 +241,26 @@ const DEVICE_GUIDANCE: readonly GuidanceLine[] = [
     reach: true,
     text: "If the user means a device that isn't in your list but another bot can reach it, forward the request to that bot with `order`.",
   },
+  {
+    all: ["device_diagnostics"],
+    text: 'To inspect a device\'s health and diagnostics (battery, thermal, network, storage, memory, packages, usage, notifications, logcat, dumpsys), use `device_diagnostics`. Requesting `includeRoot: true` or the `"root"` section asks the user for explicit approval.',
+  },
+  {
+    all: ["app_open"],
+    androidOnly: true,
+    text: 'On an Android mobile device ("desktop": "Android"), `app_open` launches installed apps by package or app name and opens URLs; if the phone is backgrounded, Android may deliver an actionable notification to open it.',
+  },
 ];
 
-function deviceGuidance(tools: ReadonlySet<string>, reach: boolean): string {
+function deviceGuidance(
+  tools: ReadonlySet<string>,
+  reach: boolean,
+  hasAndroid: boolean,
+): string {
   const shown = DEVICE_GUIDANCE.filter(
     (line) =>
       (line.reach !== true || reach) &&
+      (line.androidOnly !== true || hasAndroid) &&
       (line.all === undefined || line.all.every((t) => tools.has(t))) &&
       (line.any === undefined || line.any.some((t) => tools.has(t))),
   );
@@ -296,10 +315,16 @@ export function renderDevicePrompt(
   );
   const more = handles.length - shown.length;
   const hasDefault = shown.some((h) => h.device.id === options.defaultDeviceId);
+  const hasAndroid = shown.some(
+    (h) =>
+      h.device.kind === "mobile" ||
+      h.device.info?.os === "android" ||
+      h.device.info?.desktop?.session === "android",
+  );
   const guidance =
     options.tools === undefined
       ? ""
-      : deviceGuidance(options.tools, options.reach === true);
+      : deviceGuidance(options.tools, options.reach === true, hasAndroid);
   return [
     "## Devices",
     `These devices are online. To run a tool on one, pass its "device" value as the \`device\` argument, exactly as written${

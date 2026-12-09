@@ -952,6 +952,7 @@ const DEFAULT_FIXTURES: Record<string, ToolResponder> = {
     "Displays:\n- 0: Fake Display (primary) 1920×1080\nWindows:\n- Files — Home at (0, 0), 800×600\n",
   files_list: filesList,
   files_write: filesWrite,
+  device_diagnostics: JSON.stringify({ sections: {} }),
 };
 
 const GENERIC_FIXTURE: ToolOutput = "ok\n";
