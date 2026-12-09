@@ -215,8 +215,20 @@ export function uploadErrorText(error: unknown, isImage: boolean): string {
     if (error.code === "signed_out" || error.status === 401) {
       return "Sign in again to upload";
     }
+    if (error.code === "origin" || error.status === 403) {
+      return "Upload blocked — reload and try again";
+    }
+    if (error.code === "invalid" || error.status === 400) {
+      return "File was empty or unreadable";
+    }
+    if (error.code === "unreadable") {
+      return "Couldn't read file — try selecting it again";
+    }
     if (error.code === "disconnected") {
       return "Upload failed — check connection";
+    }
+    if (error.status >= 500) {
+      return "Server error while uploading — try again";
     }
   }
   return "Couldn't upload";

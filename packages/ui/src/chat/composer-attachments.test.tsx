@@ -20,6 +20,7 @@ import {
   removeToken,
   type Upload,
   uniqueName,
+  uploadErrorText,
 } from "./ComposerAttachments.tsx";
 import { ChatView, type ChatViewProps } from "./index.ts";
 
@@ -172,7 +173,9 @@ describe("OB-48 pasting a screenshot", () => {
     );
     // The cursor sits after the token, ready for "the app works fine".
     expect(s.box().selectionStart).toBe(32);
-    expect(s.upload.calls[0]?.name).toBe("image-1.png");
+    await rtl.waitFor(() =>
+      expect(s.upload.calls[0]?.name).toBe("image-1.png"),
+    );
     expect(
       s.q.getByRole("button", { name: "Preview image-1.png" }),
     ).toBeTruthy();
@@ -187,10 +190,12 @@ describe("OB-48 pasting a screenshot", () => {
     await rtl.waitFor(() =>
       expect(s.box().value).toBe("[image-1.png] [image-2.png]"),
     );
-    expect(s.upload.calls.map((c) => c.name)).toEqual([
-      "image-1.png",
-      "image-2.png",
-    ]);
+    await rtl.waitFor(() =>
+      expect(s.upload.calls.map((c) => c.name)).toEqual([
+        "image-1.png",
+        "image-2.png",
+      ]),
+    );
   });
 
   test("a pasted file with a real name keeps it, and plain-text paste is untouched", async () => {
@@ -201,7 +206,7 @@ describe("OB-48 pasting a screenshot", () => {
     const before = s.box().value;
     s.paste();
     expect(s.box().value).toBe(before);
-    expect(s.upload.calls).toHaveLength(1);
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(1));
   });
 });
 
@@ -226,6 +231,7 @@ describe("OB-48 the preview strip", () => {
         s.q.getByRole("button", { name: "Remove image-2.png" }),
       ).toBeTruthy(),
     );
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(2));
     rtl.fireEvent.click(
       s.q.getByRole("button", { name: "Remove image-1.png" }),
     );
@@ -398,6 +404,7 @@ describe("OB-48 uploads and Send", () => {
     // The send was asked for while the upload was still running: it waits.
     expect(s.sent).toHaveLength(0);
     expect(s.sendButton().textContent).toBe("Uploading…");
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(1));
     await settle(s.upload.calls[0], uploaded("image-1.png"));
     await rtl.waitFor(() => expect(s.sent).toHaveLength(1));
     expect(s.sent[0]).toEqual({
@@ -758,5 +765,211 @@ describe("mobile screenshot picking, preparation and error states", () => {
         0,
       ),
     );
+  });
+
+  test("composer form uses relative positioning and ignores empty file selections", async () => {
+    const s = screen();
+    const form = s.view.container.querySelector("form") as HTMLFormElement;
+    expect(form.className).toContain("relative");
+
+    const input = s.view.container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    Object.defineProperty(input, "files", {
+      value: [],
+      configurable: true,
+    });
+    rtl.fireEvent.change(input);
+    await rtl.act(async () => {});
+    expect(s.upload.calls).toHaveLength(0);
+    expect(s.q.queryAllByRole("button", { name: /^Remove / })).toHaveLength(0);
+  });
+
+  test("volatile picked file is materialized once before upload and Retry reuses the decoupled file", async () => {
+    const s = screen();
+    const volatile = png("camera.png");
+    let reads = 0;
+    Object.defineProperty(volatile, "arrayBuffer", {
+      configurable: true,
+      value: async () => {
+        reads += 1;
+        if (reads > 1) {
+          throw new DOMException("File changed", "NotReadableError");
+        }
+        return new Uint8Array([137, 80, 78, 71]).buffer;
+      },
+    });
+
+    s.choose(volatile);
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(1));
+    expect(reads).toBe(1);
+    const detachedFile = s.upload.calls[0]?.file;
+    expect(detachedFile).toBeDefined();
+    if (!detachedFile) throw new Error("expected detached file");
+    expect(detachedFile).not.toBe(volatile);
+    expect(new Uint8Array(await detachedFile.arrayBuffer())).toEqual(
+      new Uint8Array([137, 80, 78, 71]),
+    );
+
+    await rtl.act(async () => {
+      s.upload.calls[0]?.reject(
+        new UploadError(0, "disconnected", "the upload did not reach the Hub"),
+      );
+    });
+    await rtl.waitFor(() =>
+      expect(s.q.getByText("Upload failed — check connection")).toBeTruthy(),
+    );
+
+    rtl.fireEvent.click(s.q.getByRole("button", { name: "Retry" }));
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(2));
+    expect(reads).toBe(1);
+    expect(s.upload.calls[1]?.file).toBe(detachedFile);
+
+    await settle(s.upload.calls[1], uploaded("camera.png"));
+    await rtl.waitFor(() =>
+      expect(s.q.queryByText("Upload failed — check connection")).toBeNull(),
+    );
+  });
+
+  test("volatile oversized image is materialized before prepareImage receives it", async () => {
+    const up = fakeUpload();
+    const seenFiles: Blob[] = [];
+    const view = rtl.render(
+      <Composer
+        voice={undefined}
+        enabled={true}
+        onSend={async () => {}}
+        upload={up.upload}
+        prepareImage={async (file) => {
+          seenFiles.push(file);
+          return {
+            file: new File(["converted-jpeg"], "Screenshot_mobile.jpg", {
+              type: "image/jpeg",
+            }),
+            name: "Screenshot_mobile.jpg",
+            mediaType: "image/jpeg",
+            converted: true,
+          };
+        }}
+        devices={[]}
+        onTyping={() => {}}
+        share={undefined}
+        onShareApplied={undefined}
+      />,
+    );
+    const input = view.container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    const rawBytes = new Uint8Array(LIMITS.attachmentBytes + 1);
+    const bigVolatile = new File([rawBytes], "Screenshot_mobile.png", {
+      type: "image/png",
+    });
+    let reads = 0;
+    Object.defineProperty(bigVolatile, "arrayBuffer", {
+      configurable: true,
+      value: async () => {
+        reads += 1;
+        if (reads > 1) throw new Error("handle expired");
+        return rawBytes.buffer.slice(0);
+      },
+    });
+    Object.defineProperty(input, "files", {
+      value: [bigVolatile],
+      configurable: true,
+    });
+    rtl.fireEvent.change(input);
+
+    await rtl.waitFor(() => expect(up.calls).toHaveLength(1));
+    expect(reads).toBe(1);
+    expect(seenFiles).toHaveLength(1);
+    expect(seenFiles[0]).not.toBe(bigVolatile);
+    expect(up.calls[0]?.name).toBe("Screenshot_mobile.jpg");
+    expect(up.calls[0]?.file.type).toBe("image/jpeg");
+  });
+
+  test("unreadable picked file shows actionable error, blocks Send, and never starts upload", async () => {
+    const s = screen();
+    const broken = png("broken-shot.png");
+    Object.defineProperty(broken, "arrayBuffer", {
+      configurable: true,
+      value: async () => {
+        throw new DOMException("Permission denied", "NotReadableError");
+      },
+    });
+
+    s.choose(broken);
+    await rtl.waitFor(() =>
+      expect(
+        s.q.getByText("Couldn't read file — try selecting it again"),
+      ).toBeTruthy(),
+    );
+    expect(s.upload.calls).toHaveLength(0);
+    expect((s.sendButton() as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test("uploadErrorText and draft tiles map 403 origin, 400 invalid, unreadable, and 5xx errors", async () => {
+    expect(
+      uploadErrorText(new UploadError(0, "unreadable", "unreadable"), true),
+    ).toBe("Couldn't read file — try selecting it again");
+    expect(
+      uploadErrorText(new UploadError(403, "origin", "forbidden"), true),
+    ).toBe("Upload blocked — reload and try again");
+    expect(
+      uploadErrorText(
+        new UploadError(403, "upload_failed", "forbidden"),
+        false,
+      ),
+    ).toBe("Upload blocked — reload and try again");
+    expect(
+      uploadErrorText(new UploadError(400, "invalid", "bad request"), false),
+    ).toBe("File was empty or unreadable");
+    expect(
+      uploadErrorText(new UploadError(400, "upload_failed", "bad"), true),
+    ).toBe("File was empty or unreadable");
+    expect(
+      uploadErrorText(
+        new UploadError(502, "upload_failed", "bad gateway"),
+        true,
+      ),
+    ).toBe("Server error while uploading — try again");
+    expect(
+      uploadErrorText(new UploadError(413, "too_large", "too large"), true),
+    ).toBe("Image is too large (max 5 MB)");
+    expect(
+      uploadErrorText(new UploadError(413, "too_large", "too large"), false),
+    ).toBe("File is too large");
+    expect(
+      uploadErrorText(new UploadError(401, "signed_out", "unauth"), true),
+    ).toBe("Sign in again to upload");
+    expect(
+      uploadErrorText(new UploadError(0, "disconnected", "offline"), true),
+    ).toBe("Upload failed — check connection");
+    expect(uploadErrorText(new Error("boom"), true)).toBe("Couldn't upload");
+
+    const s = screen();
+    s.choose(
+      png("origin.png"),
+      png("empty.bin", "application/octet-stream"),
+      png("server.png"),
+    );
+    await rtl.waitFor(() => expect(s.upload.calls).toHaveLength(3));
+
+    await rtl.act(async () => {
+      s.upload.calls[0]?.reject(new UploadError(403, "origin", "refused"));
+      s.upload.calls[1]?.reject(new UploadError(400, "invalid", "refused"));
+      s.upload.calls[2]?.reject(
+        new UploadError(503, "upload_failed", "refused"),
+      );
+    });
+
+    await rtl.waitFor(() => {
+      expect(
+        s.q.getByText("Upload blocked — reload and try again"),
+      ).toBeTruthy();
+      expect(s.q.getByText("File was empty or unreadable")).toBeTruthy();
+      expect(
+        s.q.getByText("Server error while uploading — try again"),
+      ).toBeTruthy();
+    });
   });
 });
