@@ -111,6 +111,95 @@ function parseAttachment(body: unknown, status: number): Attachment {
   return parsed.data;
 }
 
+/** Upper bound for eager in-memory byte materialization before upload (covers 25 MiB cap + headroom). */
+const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
+
+/**
+ * Reads a `Blob` or `File` into a detached in-memory `ArrayBuffer`.
+ *
+ * Mobile Chromium/WebView file pickers can return `File` objects backed by transient
+ * `content://` URIs that fail `XMLHttpRequest.send(file)` with `ERR_UPLOAD_FILE_CHANGED`.
+ */
+export async function readBlobBytes(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === "function") {
+    return await blob.arrayBuffer();
+  }
+  if (typeof FileReader === "undefined") {
+    throw new Error("cannot read file bytes");
+  }
+  return await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (
+        reader.result instanceof ArrayBuffer ||
+        Object.prototype.toString.call(reader.result) === "[object ArrayBuffer]"
+      ) {
+        resolve(reader.result as ArrayBuffer);
+      } else {
+        reject(new Error("file read did not return an ArrayBuffer"));
+      }
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error("file read failed"));
+    };
+    reader.onabort = () => {
+      reject(new Error("file read aborted"));
+    };
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function uploadViaFetch(
+  fetchImpl: typeof fetch,
+  url: string,
+  body: Blob | ArrayBuffer,
+  signal: AbortSignal | undefined,
+): Promise<Attachment> {
+  let res: Response;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      body,
+      credentials: "same-origin",
+      ...(signal ? { signal } : {}),
+    });
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    throw new UploadError(
+      0,
+      "disconnected",
+      "the upload did not reach the Hub",
+    );
+  }
+  if (!res.ok) throw await responseError(res);
+  let bodyJson: unknown;
+  try {
+    bodyJson = await res.json();
+  } catch {
+    throw new UploadError(
+      res.status,
+      "bad_response",
+      "the Hub's answer is not JSON",
+    );
+  }
+  return parseAttachment(bodyJson, res.status);
+}
+
+async function materializeUploadPayload(
+  file: Blob,
+  signal: AbortSignal | undefined,
+): Promise<Blob | ArrayBuffer> {
+  if (file.size > MAX_MATERIALIZE_BYTES) return file;
+  try {
+    return await readBlobBytes(file);
+  } catch {
+    if (signal?.aborted) {
+      throw new UploadError(0, "aborted", "the upload was cancelled");
+    }
+    throw new UploadError(0, "unreadable", "couldn't read the selected file");
+  }
+}
+
 /**
  * OB-47: posts one file's raw bytes and resolves with the Hub's `Attachment`. The session
  * cookie goes with it (`same-origin`): a Hub page, the mobile WebView and the desktop app's
@@ -126,99 +215,111 @@ export async function uploadFile(
   const xhrAvailable =
     options.fetch === undefined && typeof XMLHttpRequest !== "undefined";
   if (options.onProgress && xhrAvailable) {
-    return new Promise<Attachment>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("POST", url);
-      xhr.withCredentials = true;
-      xhr.responseType = "text";
-      if (signal) {
-        if (signal.aborted) {
+    if (signal?.aborted) {
+      throw new UploadError(0, "aborted", "the upload was cancelled");
+    }
+    const payload = await materializeUploadPayload(file, signal);
+    if (signal?.aborted) {
+      throw new UploadError(0, "aborted", "the upload was cancelled");
+    }
+    let xhrErrored = false;
+    try {
+      return await new Promise<Attachment>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", url);
+        xhr.withCredentials = true;
+        xhr.responseType = "text";
+        const onAbort = () => {
+          cleanup();
+          xhr.abort();
           reject(new UploadError(0, "aborted", "the upload was cancelled"));
-          return;
-        }
-        signal.addEventListener(
-          "abort",
-          () => {
-            xhr.abort();
+        };
+        const cleanup = () => {
+          signal?.removeEventListener("abort", onAbort);
+        };
+        if (signal) {
+          if (signal.aborted) {
             reject(new UploadError(0, "aborted", "the upload was cancelled"));
-          },
-          { once: true },
-        );
-      }
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable)
-          options.onProgress?.(event.loaded, event.total);
-      };
-      xhr.onerror = () =>
-        reject(
-          new UploadError(
-            0,
-            "disconnected",
-            "the upload did not reach the Hub",
-          ),
-        );
-      xhr.onabort = () =>
-        reject(new UploadError(0, "aborted", "the upload was cancelled"));
-      xhr.onload = () => {
-        let body: unknown;
-        try {
-          body = JSON.parse(xhr.responseText);
-        } catch {
-          body = undefined;
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
         }
-        if (xhr.status < 200 || xhr.status >= 300) {
-          const code =
-            body &&
-            typeof body === "object" &&
-            typeof (body as { error?: unknown }).error === "string"
-              ? (body as { error: string }).error
-              : "upload_failed";
+        if (xhr.upload) {
+          xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable)
+              options.onProgress?.(event.loaded, event.total);
+          };
+        }
+        xhr.onerror = () => {
+          cleanup();
+          xhrErrored = true;
           reject(
             new UploadError(
-              xhr.status,
-              code,
-              `the upload was refused (${xhr.status})`,
+              0,
+              "disconnected",
+              "the upload did not reach the Hub",
             ),
           );
-          return;
-        }
+        };
+        xhr.onabort = () => {
+          cleanup();
+          reject(new UploadError(0, "aborted", "the upload was cancelled"));
+        };
+        xhr.onload = () => {
+          cleanup();
+          let body: unknown;
+          try {
+            body = JSON.parse(xhr.responseText);
+          } catch {
+            body = undefined;
+          }
+          if (xhr.status < 200 || xhr.status >= 300) {
+            const code =
+              body &&
+              typeof body === "object" &&
+              typeof (body as { error?: unknown }).error === "string"
+                ? (body as { error: string }).error
+                : "upload_failed";
+            reject(
+              new UploadError(
+                xhr.status,
+                code,
+                `the upload was refused (${xhr.status})`,
+              ),
+            );
+            return;
+          }
+          try {
+            resolve(parseAttachment(body, xhr.status));
+          } catch (e) {
+            reject(e);
+          }
+        };
         try {
-          resolve(parseAttachment(body, xhr.status));
-        } catch (e) {
-          reject(e);
+          xhr.send(payload);
+        } catch {
+          cleanup();
+          xhrErrored = true;
+          reject(
+            new UploadError(
+              0,
+              "disconnected",
+              "the upload did not reach the Hub",
+            ),
+          );
         }
-      };
-      xhr.send(file);
-    });
+      });
+    } catch (err) {
+      if (xhrErrored && !signal?.aborted && typeof fetch === "function") {
+        return await uploadViaFetch(fetch, url, payload, signal);
+      }
+      throw err;
+    }
   }
 
-  const fetchImpl = options.fetch ?? fetch;
-  let res: Response;
-  try {
-    res = await fetchImpl(url, {
-      method: "POST",
-      body: file,
-      credentials: "same-origin",
-      ...(signal ? { signal } : {}),
-    });
-  } catch (e) {
-    if (signal?.aborted) throw e;
-    throw new UploadError(
-      0,
-      "disconnected",
-      "the upload did not reach the Hub",
-    );
-  }
-  if (!res.ok) throw await responseError(res);
-  let body: unknown;
-  try {
-    body = await res.json();
-  } catch {
-    throw new UploadError(
-      res.status,
-      "bad_response",
-      "the Hub's answer is not JSON",
-    );
-  }
-  return parseAttachment(body, res.status);
+  const payload =
+    options.fetch === undefined && !signal?.aborted
+      ? await materializeUploadPayload(file, signal)
+      : file;
+  return await uploadViaFetch(options.fetch ?? fetch, url, payload, signal);
 }

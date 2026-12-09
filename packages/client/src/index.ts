@@ -10,6 +10,7 @@ export { needsUserConfirmation } from "./approval-confirm.ts";
 export {
   attachmentPath,
   attachmentUrl,
+  readBlobBytes,
   UploadError,
   type UploadFileOptions,
   uploadFile,
