@@ -1816,10 +1816,10 @@ export interface HubStore {
   pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
-  /** Updates one conversation's context window state from an RPC answer (`conversation.context.get` / `conversation.compact`). */
+  /** Updates or clears one conversation's context window state from an RPC answer (`conversation.context.get` / `conversation.compact`). */
   setConversationContext(
     conversationId: string,
-    context: ConversationContext,
+    context: ConversationContext | null,
   ): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
   reset(): void;
@@ -1877,6 +1877,13 @@ export function createStore(initial: HubState = initialState): HubStore {
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
     setConversationContext(conversationId, context) {
       if (Object.hasOwn(state.deleted, conversationId)) return;
+      if (context === null) {
+        if (!own(state.conversationContexts, conversationId)) return;
+        const next = { ...state.conversationContexts };
+        delete next[conversationId];
+        set({ ...state, conversationContexts: next });
+        return;
+      }
       set({
         ...state,
         conversationContexts: {

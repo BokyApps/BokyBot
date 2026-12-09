@@ -62,8 +62,8 @@ function makeHarnessEnv(
     status: "succeeded",
     finishedAt: T0 + 10,
   });
-  const runtimeId = opts.runtimeId ?? "antigravity";
-  const model = opts.model ?? "gemini-pro-orchestrator-neon";
+  const runtimeId = opts.runtimeId ?? "claude-code";
+  const model = opts.model ?? "claude-opus-4-6";
   const bot = storage.bots.update(alice.user.id, alice.bot.id, {
     tools: opts.tools ?? ["shell", "files_list"],
     brain: {
@@ -307,7 +307,7 @@ describe("context usage tracking & compaction", () => {
         conversationId: rt.alice.conversation.id,
       })) as { context: { usedTokens: number; windowTokens: number } };
       expect(res.context.usedTokens).toBe(65_000);
-      expect(res.context.windowTokens).toBe(512_000);
+      expect(res.context.windowTokens).toBe(1_000_000);
     } finally {
       await rt.agent.close();
     }
@@ -361,7 +361,7 @@ describe("context usage tracking & compaction", () => {
       });
       await first.done;
 
-      const sessionKey = `antigravity:default:${env.bot.id}` as "antigravity";
+      const sessionKey = `claude-code:default:${env.bot.id}` as "claude-code";
       const sessionBefore = env.storage.runtimeSessions.get(
         env.alice.user.id,
         env.alice.conversation.id,
@@ -748,6 +748,149 @@ describe("context usage tracking & compaction", () => {
         reason: "manual",
       })) as { compacted: boolean };
       expect(secondManual.compacted).toBe(false);
+    } finally {
+      await env.agent.close();
+    }
+  });
+
+  test("Antigravity runs natively without Hub compaction, context tracking, or stale handoff injection", async () => {
+    let clock = 1_792_000_000_000;
+    const env = makeHarnessEnv(
+      [
+        // Turn 1: huge cumulative usage reported by agy must NOT trigger Hub compaction or state writes.
+        [
+          {
+            type: "usage",
+            inputTokens: 1_500_000,
+            cachedInputTokens: 2_000_000,
+            outputTokens: 4_000,
+          },
+          { type: "text", text: "Antigravity turn 1 answer." },
+          { type: "done" },
+        ],
+        // Turn 2: continues on the exact same session with no handoff injection.
+        [
+          { type: "text", text: "Antigravity turn 2 answer." },
+          { type: "done" },
+        ],
+        // Turn 3 (fresh session after clearing session manually): falls back to raw history since restart,
+        // ignoring any pre-existing Hub handoff boundary or unconsumed conversation_handoffs row.
+        [
+          { type: "text", text: "Antigravity turn 3 fresh answer." },
+          { type: "done" },
+        ],
+      ],
+      {
+        runtimeId: "antigravity",
+        model: "gemini-4-neon",
+        now: () => clock,
+      },
+    );
+
+    try {
+      const userId = env.alice.user.id;
+      const convId = env.alice.conversation.id;
+      const getCtx =
+        env.agent.handler.client.methods?.["conversation.context.get"];
+      const compactFn =
+        env.agent.handler.client.methods?.["conversation.compact"];
+
+      const initialCtx = (await getCtx?.(connFor(userId), {
+        conversationId: convId,
+      })) as { context: unknown };
+      expect(initialCtx.context).toBeNull();
+
+      // Turn 1 with huge token counts.
+      const r1 = await env.agent.send(userId, {
+        conversationId: convId,
+        text: "Remember AGY-PRE-HANDOFF-FACT",
+      });
+      await r1.done;
+
+      // Wait briefly to be sure no async threshold compaction fires.
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(
+        env.storage.conversationContext.getState(userId, convId),
+      ).toBeNull();
+      expect(
+        env.storage.conversationContext.latestActiveHandoff(userId, convId),
+      ).toBeNull();
+      expect(
+        env.events.some((e) => e.type === "conversation.context.updated"),
+      ).toBe(false);
+
+      // Session ID remains intact (not cleared by compaction).
+      const sessionKey = `antigravity:default:${env.bot.id}` as "antigravity";
+      expect(env.storage.runtimeSessions.get(userId, convId, sessionKey)).toBe(
+        "fake-session-1",
+      );
+
+      // Idle sweep and manual compact are complete no-ops for Antigravity.
+      clock += 120 * 60_000;
+      expect(await env.agent.sweepIdleCompactions()).toBe(0);
+      const manualRes = (await compactFn?.(connFor(userId), {
+        conversationId: convId,
+        reason: "manual",
+      })) as { compacted: boolean; context: unknown };
+      expect(manualRes).toEqual({ compacted: false, context: null });
+
+      // Turn 2 resumes the exact same session cleanly.
+      const r2 = await env.agent.send(userId, {
+        conversationId: convId,
+        text: "Follow-up on same session",
+      });
+      await r2.done;
+      expect(env.fake.opened[1]?.resumeId).toBe("fake-session-1");
+      expect(env.fake.inputs[1]).toBe("Follow-up on same session");
+
+      // Simulate a pre-rollback live DB state: an unconsumed handoff + handoff divider exist.
+      const boundaryId = newId("message");
+      env.storage.messages.create(userId, {
+        id: boundaryId,
+        conversationId: convId,
+        role: "system",
+        text: "Context refreshed via handoff",
+        final: true,
+        boundary: { kind: "handoff", label: "Context refreshed via handoff" },
+        createdAt: clock + 1,
+      });
+      const staleHandoffId = newId("handoff");
+      env.storage.conversationContext.createHandoff(userId, {
+        id: staleHandoffId,
+        conversationId: convId,
+        botId: env.bot.id,
+        summaryText: "## Active Goal\nSTALE-HANDOFF-MUST-NOT-BE-INJECTED",
+        sourceTokens: 9_000_000,
+        tainted: false,
+        taintSources: [],
+        triggerKind: "threshold",
+        createdAt: clock + 1,
+        boundaryMessageId: boundaryId,
+      });
+      // Drop the stored session so Turn 3 opens a fresh Antigravity session.
+      env.storage.runtimeSessions.clear(userId, convId);
+
+      const r3 = await env.agent.send(userId, {
+        conversationId: convId,
+        text: "Fresh session turn after rollback",
+      });
+      await r3.done;
+
+      // Input must stay plain user text (no fenced structured handoff prepended).
+      expect(env.fake.inputs[2]).toBe("Fresh session turn after rollback");
+      expect(env.fake.inputs[2]).not.toContain(
+        "STALE-HANDOFF-MUST-NOT-BE-INJECTED",
+      );
+      // Fallback spec.handoff uses raw history since restart (ignoring the handoff divider).
+      expect(env.fake.opened[2]?.handoff).toContain("AGY-PRE-HANDOFF-FACT");
+      expect(env.fake.opened[2]?.handoff).not.toContain(
+        "STALE-HANDOFF-MUST-NOT-BE-INJECTED",
+      );
+      // Stale handoff was NOT marked consumed by Antigravity.
+      const stillUnconsumed =
+        env.storage.conversationContext.latestActiveHandoff(userId, convId);
+      expect(stillUnconsumed?.consumedAt).toBeUndefined();
     } finally {
       await env.agent.close();
     }

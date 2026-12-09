@@ -1560,7 +1560,7 @@ export const ClientToHub = {
   ),
   "conversation.context.get": request(
     z.object({ conversationId: ConversationId }),
-    z.object({ context: ConversationContext }),
+    z.object({ context: ConversationContext.nullable() }),
   ),
   "conversation.compact": request(
     z.object({
@@ -1569,7 +1569,7 @@ export const ClientToHub = {
     }),
     z.object({
       compacted: z.boolean(),
-      context: ConversationContext,
+      context: ConversationContext.nullable(),
       handoffId: HandoffId.optional(),
     }),
   ),

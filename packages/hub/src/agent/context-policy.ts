@@ -52,6 +52,16 @@ function positiveInt(value: number | undefined): number | undefined {
   return Math.round(value);
 }
 
+export function isAntigravityRuntime(runtimeId: string | undefined): boolean {
+  return (runtimeId ?? "").trim().toLowerCase() === "antigravity";
+}
+
+export function isAntigravityBot(bot: Bot | null | undefined): boolean {
+  if (!bot?.brain) return false;
+  const brain = normalizeBrain(bot.brain);
+  return brain.kind === "harness" && isAntigravityRuntime(brain.runtimeId);
+}
+
 /**
  * Resolves effective context window, autocompact trigger threshold, idle compaction defaults,
  * and compaction strategy for a bot's active runtime harness or API provider + model.
@@ -65,12 +75,33 @@ export function resolveContextPolicy(input: ContextPolicyInput): ContextPolicy {
   const overrideWindow = positiveInt(input.overrides?.windowTokens);
   const overrideThreshold = positiveInt(input.overrides?.thresholdTokens);
 
+  // Antigravity (`agy`) manages its own session and context compaction natively;
+  // Hub does not run threshold/idle autocompact or handoff session rotation on it.
+  if (isAntigravityRuntime(rt)) {
+    const windowTokens = Math.max(1, overrideWindow ?? 512_000);
+    const thresholdTokens = Math.max(
+      1,
+      Math.min(
+        windowTokens,
+        overrideThreshold ?? Math.round(0.8 * windowTokens),
+      ),
+    );
+    return {
+      windowTokens,
+      thresholdTokens,
+      strategy: "native_compact",
+      autoCompactEnabled: false,
+      idleEnabled: false,
+      idleMinutes: DEFAULT_IDLE_MINUTES,
+      idleMinTokens: DEFAULT_IDLE_MIN_TOKENS,
+    };
+  }
+
   let baseWindow = configured ?? DEFAULT_FALLBACK_WINDOW_TOKENS;
   let defaultThreshold = Math.round(0.8 * baseWindow);
   const strategy: CompactionStrategy = "handoff_rotate";
 
-  const isGeminiOrAntigravity =
-    rt === "antigravity" ||
+  const isGeminiApi =
     rt === "acp:gemini" ||
     pk === "gemini" ||
     /\b(?:gemini|neon|orchestrator)\b/i.test(m) ||
@@ -86,8 +117,8 @@ export function resolveContextPolicy(input: ContextPolicyInput): ContextPolicy {
 
   const isGrok = rt === "grok" || /\bgrok\b/i.test(m);
 
-  if (isGeminiOrAntigravity) {
-    baseWindow = overrideWindow ?? (rt === "antigravity" ? 512_000 : 1_000_000);
+  if (isGeminiApi) {
+    baseWindow = overrideWindow ?? 1_000_000;
     const isNeonOrOrchestrator = /neon|orchestrator/i.test(m);
     if (!isNeonOrOrchestrator && GEMINI_NON_NEON_PRO_FLASH.test(m)) {
       defaultThreshold = Math.min(300_000, Math.round(0.3 * baseWindow));

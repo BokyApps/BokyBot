@@ -1012,11 +1012,16 @@ export function createChatCoordinator(
           return { stopped, cleared };
         },
         "conversation.context.get": async (conn, params) => {
-          const context = compactionService.getContext(
-            conn.identity.userId,
+          const userId = conn.identity.userId;
+          const conversation = storage.conversations.get(
+            userId,
             params.conversationId,
           );
-          if (!context) throw notFound();
+          if (!conversation) throw notFound();
+          const context = compactionService.getContext(
+            userId,
+            params.conversationId,
+          );
           return { context };
         },
         "conversation.compact": async (conn, params) => {

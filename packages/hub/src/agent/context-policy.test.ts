@@ -4,22 +4,23 @@ import {
   DEFAULT_FALLBACK_WINDOW_TOKENS,
   DEFAULT_IDLE_MIN_TOKENS,
   DEFAULT_IDLE_MINUTES,
+  isAntigravityBot,
   MIN_IDLE_FLOOR_TOKENS,
   resolveContextPolicy,
   resolveContextPolicyForBot,
 } from "./context-policy.ts";
 
 describe("context-policy", () => {
-  test("Antigravity & Gemini 4 Neon / Orchestrator policy", () => {
+  test("Antigravity runs natively with Hub autocompact disabled; Gemini API keeps handoff_rotate", () => {
     const agy = resolveContextPolicy({
       runtimeId: "antigravity",
       model: "gemini-pro-orchestrator-neon",
     });
     expect(agy.windowTokens).toBe(512_000);
     expect(agy.thresholdTokens).toBe(409_600);
-    expect(agy.strategy).toBe("handoff_rotate");
-    expect(agy.autoCompactEnabled).toBe(true);
-    expect(agy.idleEnabled).toBe(true);
+    expect(agy.strategy).toBe("native_compact");
+    expect(agy.autoCompactEnabled).toBe(false);
+    expect(agy.idleEnabled).toBe(false);
     expect(agy.idleMinutes).toBe(DEFAULT_IDLE_MINUTES);
     expect(agy.idleMinTokens).toBe(DEFAULT_IDLE_MIN_TOKENS);
 
@@ -30,9 +31,11 @@ describe("context-policy", () => {
     expect(apiNeon.windowTokens).toBe(1_000_000);
     expect(apiNeon.thresholdTokens).toBe(500_000);
     expect(apiNeon.strategy).toBe("handoff_rotate");
+    expect(apiNeon.autoCompactEnabled).toBe(true);
+    expect(apiNeon.idleEnabled).toBe(true);
   });
 
-  test("Gemini 2.5 / 3 / 4 Pro and Flash non-Neon use 30% / 300k cap", () => {
+  test("Gemini 2.5 / 3 / 4 Pro and Flash API use 30% / 300k cap while Antigravity stays native", () => {
     for (const model of [
       "gemini-2.5-pro",
       "gemini-3-flash",
@@ -45,9 +48,9 @@ describe("context-policy", () => {
       expect(api.strategy).toBe("handoff_rotate");
 
       const agy = resolveContextPolicy({ runtimeId: "antigravity", model });
-      expect(agy.windowTokens).toBe(512_000);
-      expect(agy.thresholdTokens).toBe(Math.round(0.3 * 512_000));
-      expect(agy.strategy).toBe("handoff_rotate");
+      expect(agy.strategy).toBe("native_compact");
+      expect(agy.autoCompactEnabled).toBe(false);
+      expect(agy.idleEnabled).toBe(false);
     }
   });
 
@@ -156,8 +159,10 @@ describe("context-policy", () => {
     expect(harnessBot).not.toBeNull();
     if (!harnessBot) return;
     const p = resolveContextPolicyForBot(storage, user.id, harnessBot);
-    expect(p.windowTokens).toBe(512_000);
-    expect(p.thresholdTokens).toBe(409_600);
+    expect(isAntigravityBot(harnessBot)).toBe(true);
+    expect(p.strategy).toBe("native_compact");
+    expect(p.autoCompactEnabled).toBe(false);
+    expect(p.idleEnabled).toBe(false);
     storage.db.close();
   });
 });
