@@ -57,11 +57,7 @@ export async function createAccountHome(
   await checkedAccountHome(dataDir, runtimeId, accountId);
 }
 
-/**
- * OB-69d: the account's folders, made when missing. The "pool" account is the Hub's own
- * slot for "let the pool choose"; it has no `runtime.account.add` row, but a Grok brain on
- * the pool still needs a private home for its settings and sessions.
- */
+/** The account's folders, made when missing, then checked as `checkedAccountHome` does. */
 export async function ensureAccountHome(
   dataDir: string,
   runtimeId: string,

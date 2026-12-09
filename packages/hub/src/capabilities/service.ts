@@ -56,10 +56,8 @@ import {
   type CapabilitySourceAdapter,
   CLAUDE_DEFAULT_MODEL,
   type ClaudeRunInput,
-  CODEX_IMAGE_MODELS,
   capabilityHints,
   capabilityVaultKeys,
-  codexImageAdapter,
   GROK_DEFAULT_MODEL,
   type GrokMedia,
   type GrokMediaRunInput,
@@ -67,7 +65,6 @@ import {
   grokMediaAdapter,
   grokSearchAdapter,
   parseBrainId,
-  pinnedAccount,
   runtimeName,
   vaultKeyLabel,
   vaultModels,
@@ -93,15 +90,6 @@ export const CAPABILITY_TOOLS = {
 export interface CapabilitySourcesOptions {
   /** The owner's ready brains (`brain.list`), for offers and selection checks. */
   brains?: () => Promise<readonly BrainView[]>;
-  /** The running subscription proxy's loopback endpoint, or null when it is off. */
-  pool?: () => { url: string; accessKey: string } | null;
-  /** Whether a Codex account is pooled. Absent: the endpoint alone decides. */
-  poolCodexReady?: () => Promise<boolean>;
-  /**
-   * OB-69d: the model prefix of a pooled account, or null when it is not pooled. This is
-   * how a pinned selection names one credential; it is a prefix, never a token.
-   */
-  pin?(runtimeId: string, accountId: string): Promise<string | null>;
   /** Runs a Grok search headlessly in one account's home. Tests inject a fake. */
   grokRun?: (input: GrokRunInput) => Promise<string>;
   /** OB-69c: runs Grok's image or video tool headlessly in one account's home. */
@@ -299,23 +287,6 @@ export function createCapabilities(options: {
         };
       const label =
         brainLabels.get(source.brainId) ?? runtimeName(brain.runtimeId);
-      if (slot === "image" && brain.runtimeId === "codex") {
-        if (!sources?.pool)
-          return { error: "the subscription proxy is not available" };
-        return {
-          kind: "brain",
-          brainId: source.brainId,
-          runtimeId: brain.runtimeId,
-          accountId: brain.accountId,
-          adapter: codexImageAdapter({
-            pool: sources.pool,
-            pin: (accountId) =>
-              sources?.pin?.("codex", accountId) ?? Promise.resolve(null),
-          }),
-          selection,
-          label,
-        };
-      }
       if (
         (slot === "x_search" || slot === "web_search") &&
         brain.runtimeId === "grok"
@@ -480,22 +451,6 @@ export function createCapabilities(options: {
           ErrorCode.InvalidParams,
           "the selected brain is not signed in; sign in again",
         );
-      // OB-69d: a pin names one of the runtime's pooled accounts. Only a runtime the Hub
-      // pools per account can be pinned; a Claude Code search has no model to carry it.
-      const pin = pinnedAccount(resolved.selection);
-      if (pin) {
-        if (resolved.runtimeId !== "grok" && resolved.runtimeId !== "codex")
-          throw new RpcError(
-            ErrorCode.InvalidParams,
-            "this brain can't be pinned to one account",
-          );
-        const prefix = await sources?.pin?.(resolved.runtimeId, pin);
-        if (!prefix)
-          throw new RpcError(
-            ErrorCode.InvalidParams,
-            "that pooled account is not available",
-          );
-      }
     }
     let models: readonly string[];
     try {
@@ -848,12 +803,6 @@ export function createCapabilities(options: {
         brains = [];
       }
       for (const brain of brains) brainLabels.set(brain.id, brain.label);
-      const pool = sources?.pool?.() ?? null;
-      const poolReady =
-        pool !== null &&
-        (sources?.poolCodexReady
-          ? await sources.poolCodexReady().catch(() => false)
-          : true);
       const providers = providerOffers.flatMap((offer): CapabilityOffer[] => {
         if (!offer.providerId) return [];
         const source = {
@@ -872,10 +821,7 @@ export function createCapabilities(options: {
       // kinds travel in their own array. The UI merges the two.
       const vaultItems = sources?.vaultItems?.list(ownerId) ?? [];
       const sourceOffers = [
-        ...brainOffers(brains, {
-          poolReady,
-          grokReady: pool !== null,
-        }),
+        ...brainOffers(brains),
         ...vaultOffers(vaultItems),
         // OB-78a: one offer per (key × recipe) that fits the key's service; OB-78c adds
         // the owner's own saved recipes, and a broken one is shown but not runnable.
@@ -1034,16 +980,6 @@ export function createCapabilities(options: {
           };
         }
       }
-    } else if (
-      runtimeId === "codex" &&
-      !current.image &&
-      sources?.poolCodexReady &&
-      (await sources.poolCodexReady().catch(() => false))
-    ) {
-      updates.image = {
-        source: { kind: "brain", brainId },
-        model: CODEX_IMAGE_MODELS[0],
-      };
     }
     const slots = Object.keys(updates) as CapabilitySlot[];
     if (slots.length === 0) return [];

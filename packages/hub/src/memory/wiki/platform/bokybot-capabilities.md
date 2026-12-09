@@ -1,7 +1,7 @@
 ---
 title: "Capabilities"
 summary: "How to give each capability a brain, a subscription, a vault key or a recipe, and what a bot does when one is missing"
-updated: "2026-11-15"
+updated: "2026-12-09"
 sources: []
 ---
 # Capabilities
@@ -15,10 +15,9 @@ given its own choice in Edit bot.
 
 Each slot has one select. The choices are grouped:
 
-- **Your brains** — a signed-in harness. Codex adds **Image generation** through your ChatGPT
-  subscription, Grok adds **Image generation**, **X search** and **Web search** through your
-  SuperGrok / X Premium subscription, and Claude Code adds **Web search** through its own web
-  search tool and your Claude subscription. The label says which account and subscription it is.
+- **Your brains** — a signed-in harness. Grok adds **Image generation**, **X search** and **Web
+  search** through your SuperGrok / X Premium subscription, and Claude Code adds **Web search**
+  through its own web search tool and your Claude subscription. The label says which account and subscription it is.
   Grok cannot make video for you: its command-line tool has no text-to-video tool, only one that
   starts from a picture.
 - **Vault keys** — an API key from the Secret Vault, one group per key (for example
@@ -30,15 +29,6 @@ Each slot has one select. The choices are grouped:
 There is no endpoint, header, base URL or key field. Choose the source, choose a model only when
 that source has more than one sensible one (the best is already selected), and press **Save
 capabilities**.
-
-### Choose which account
-
-When your Grok or Codex accounts are in the Hub's account pool, a **source** row also has a small
-**Account** select: **Pool (any account)** (the default) or one of your pooled accounts by email.
-**Pool (any account)** lets the Hub spread the work and keep one conversation on one account;
-naming an account sends that source's calls to that account only. A Claude Code web search has no
-account select: its command-line tool picks the model itself, so the Hub cannot name one account
-for it. Choosing **Pool (any account)** or another account saves with the rest of your choices.
 
 ## Try it with Test
 
@@ -58,8 +48,8 @@ capabilities** to make the choice the Hub's default for your bots.
 
 When a slot has no source at all, the Hub says what would enable it: for example, "Sign in to
 Claude Code or Grok, or add a Tavily, Brave, Exa or xAI key to the vault, to search the web." If a
-source is shown but cannot work now, it is disabled and says why (for example, the subscription
-proxy is off).
+source is shown but cannot work now, it is disabled and says why (for example, the brain is
+signed out).
 
 ## Recipes: one key, one ready path
 
@@ -122,8 +112,7 @@ Built-in services are files and are always available, so they are not listed the
 ## What each source does
 
 - **A brain** spends your own signed-in subscription. A subscription brain serves only the Hub
-  owner's own bots that are not shared with anyone else. Codex image generation goes through the
-  same subscription proxy a Codex bot turn uses. Grok image generation runs the Grok CLI in that
+  owner's own bots that are not shared with anyone else. Grok image generation runs the Grok CLI in that
   account's own home with only its image tool allowed; the picture it saves is kept as an
   attachment in the chat. Grok search runs the same CLI with only a search tool allowed. Claude
   Code search runs the Claude Code CLI there with only its own web search tool; it answers in

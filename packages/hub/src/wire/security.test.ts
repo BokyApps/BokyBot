@@ -35,7 +35,6 @@ function setup(opts: {
         id: string;
         ready: boolean;
         refused: boolean;
-        pooled?: boolean;
       }>;
     }>
   >;
@@ -79,8 +78,6 @@ function setup(opts: {
     runtimes: () =>
       ({
         runtimeManager: { managed: async () => null },
-        poolable: () => false,
-        poolRoute: () => async () => null,
         ...(opts.harnessScan ? { harnesses: { scan: opts.harnessScan } } : {}),
       }) as never,
     stepUpCall: () => false,

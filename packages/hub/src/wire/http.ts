@@ -42,9 +42,8 @@ import { knowledgeHandler } from "../memory/knowledge.ts";
 import { folderHandler, mcpClientHandler } from "../nodes/index.ts";
 import type { ProviderService } from "../providers/index.ts";
 import { runtimeAccountHandler } from "../runtimes/accounts.ts";
-import { usageHandler } from "../runtimes/cliproxy/usage.ts";
 import { runtimeHandler } from "../runtimes/handler.ts";
-import { runtimePoolHandler } from "../runtimes/pool-handler.ts";
+import { usageHandler } from "../runtimes/usage.ts";
 import type { HubUpdatesService } from "../updates/index.ts";
 import { voiceRoutes } from "../voice/routes.ts";
 import type { WireAgent } from "./agent.ts";
@@ -198,15 +197,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
       scan: runtimes.harnesses.scan,
       invalidate: runtimes.harnesses.invalidate,
       login: runtimes.login,
-      unpool: runtimes.unpoolOne,
       now,
-    }),
-    // OB-69d: the pool's account list and "Move to the pool" (owner only).
-    runtimePoolHandler({
-      storage,
-      dataDir: config.dataDir,
-      management: () => runtimes.cliProxy?.management() ?? null,
-      move: runtimes.moveToPool,
     }),
     runtimes.brains.handler,
     capabilities.capabilities.handler,

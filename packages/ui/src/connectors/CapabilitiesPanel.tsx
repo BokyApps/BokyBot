@@ -12,9 +12,7 @@ import {
   capabilitySourceKey,
   enabledModels,
   LIMITS,
-  type ManagedRuntimeId,
   modelEnabled,
-  type PooledAccountView,
   type RecipeErrorClass,
   type RecipeView,
   vaultService,
@@ -37,9 +35,7 @@ export type CapabilitiesClient = Pick<
   | "recipeDelete"
   | "recipeApprove"
   | "subscribeEvents"
-> &
-  /** OB-69d: the Account select reads each runtime's pooled accounts; a proof omits it. */
-  Partial<Pick<HubClient, "request">>;
+>;
 
 /**
  * OB-75: one row's Test, shown under that row. The person asked "I clicked one and it
@@ -216,7 +212,6 @@ export function CapabilityFields({
   inherit = false,
   disabled = false,
   showOptions = false,
-  pooledAccounts,
 }: {
   offers: readonly CapabilityOffer[];
   /** OB-78d: each key names its own group and a "Set up…" entry for a missing recipe. */
@@ -235,10 +230,6 @@ export function CapabilityFields({
   disabled?: boolean;
   /** OB-78d proof: a listbox (`size`) so a still screenshot can show every option. */
   showOptions?: boolean;
-  /** OB-69d: each pooled runtime's accounts, for the Account select under a brain source. */
-  pooledAccounts?: Partial<
-    Record<ManagedRuntimeId, readonly PooledAccountView[]>
-  >;
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -256,7 +247,6 @@ export function CapabilityFields({
             disabled={disabled}
             ttsConfigured={ttsConfigured}
             showOptions={showOptions}
-            {...(pooledAccounts ? { pooledAccounts } : {})}
             {...(testResults ? { testResults } : {})}
             {...(onSetup
               ? { onSetup: (key: CapabilityVaultKey) => onSetup(slot, key) }
@@ -291,7 +281,6 @@ function CapabilityRow({
   inherit,
   disabled,
   showOptions,
-  pooledAccounts,
 }: {
   slot: CapabilitySlot;
   offers: readonly CapabilityOffer[];
@@ -308,9 +297,6 @@ function CapabilityRow({
   inherit: boolean;
   disabled: boolean;
   showOptions: boolean;
-  pooledAccounts?: Partial<
-    Record<ManagedRuntimeId, readonly PooledAccountView[]>
-  >;
 }) {
   const label = CAPABILITY_LABELS[slot];
   const [showText, setShowText] = useState(false);
@@ -334,24 +320,6 @@ function CapabilityRow({
   const showModel =
     selected !== undefined &&
     (models.length > 1 || modelDisabled || modelMissing);
-  // OB-69d: a pooled brain's source can name one account; only Grok and Codex can carry
-  // the pin through their own model names (a Claude Code search cannot, so it shows none).
-  const source = value ? capabilitySelectionSource(value) : undefined;
-  const runtimeId =
-    source?.kind === "brain"
-      ? (/^harness:([a-z][a-z0-9-]{0,31}):/.exec(source.brainId)?.[1] as
-          | ManagedRuntimeId
-          | undefined)
-      : undefined;
-  const accounts =
-    runtimeId === "grok" || runtimeId === "codex"
-      ? pooledAccounts?.[runtimeId]
-      : undefined;
-  const showAccount = value !== undefined && (accounts?.length ?? 0) > 0;
-  const accountValue = value?.accountId ?? "pool";
-  const accountMissing =
-    accountValue !== "pool" &&
-    !accounts?.some((a) => a.accountId === accountValue);
   const test = testResults?.[slot];
   const testing = test?.phase === "testing";
   // OB-75: a speech-to-text Test needs audio: the TTS sample when that slot is set, else
@@ -485,32 +453,6 @@ function CapabilityRow({
               </option>
             ))}
           </select>
-        ) : null}
-        {showAccount ? (
-          <>
-            <span className="self-center text-xs text-muted">Account</span>
-            <select
-              className="min-w-0 rounded border border-line bg-surface p-2"
-              aria-label={`${label} account`}
-              value={accountValue}
-              disabled={disabled}
-              onChange={(e) => {
-                if (value) onChange({ ...value, accountId: e.target.value });
-              }}
-            >
-              <option value="pool">Pool (any account)</option>
-              {accountMissing ? (
-                <option value={accountValue}>
-                  {accountValue} (unavailable)
-                </option>
-              ) : null}
-              {accounts?.map((a) => (
-                <option key={a.accountId} value={a.accountId}>
-                  {a.email ?? a.accountId}
-                </option>
-              ))}
-            </select>
-          </>
         ) : null}
         {onTest ? (
           <button
@@ -649,7 +591,6 @@ export function CapabilitiesPanel({
   initial,
   initialTests,
   initialRecipes,
-  initialPooledAccounts,
   upload = defaultUpload,
   askBoss = requestBossChat,
   showOptions = false,
@@ -660,10 +601,6 @@ export function CapabilitiesPanel({
   initialTests?: Partial<Record<CapabilitySlot, CapabilityTestState>>;
   /** OB-78d: proof and tests seed the saved recipes; a live panel reads them. */
   initialRecipes?: readonly RecipeView[];
-  /** OB-69d: proof seeds each pooled runtime's accounts for the Account select. */
-  initialPooledAccounts?: Partial<
-    Record<ManagedRuntimeId, readonly PooledAccountView[]>
-  >;
   /** OB-75: the speech-to-text file upload; the chat's route unless injected. */
   upload?: CapabilityTestUpload;
   /** OB-78d: opens Boss with a drafted message; injected in tests, real in the app. */
@@ -672,9 +609,6 @@ export function CapabilitiesPanel({
   showOptions?: boolean;
 }) {
   const [catalogue, setCatalogue] = useState(initial);
-  const [pooledAccounts, setPooledAccounts] = useState<
-    Partial<Record<ManagedRuntimeId, readonly PooledAccountView[]>>
-  >(initialPooledAccounts ?? {});
   const [value, setValue] = useState<CapabilitySelections>(
     initial?.allSelections ?? initial?.selections ?? {},
   );
@@ -689,35 +623,6 @@ export function CapabilitiesPanel({
   >(initialTests ?? {});
   /** OB-75: a Test that finishes after its row changed must not write under the new source. */
   const testRuns = useRef<Partial<Record<CapabilitySlot, number>>>({});
-  // OB-69d: the Account select names each pooled runtime's accounts. A Hub whose proxy is
-  // off answers with an empty list, so the select simply does not appear.
-  useEffect(() => {
-    if (!client.request) return;
-    let alive = true;
-    const read = () => {
-      const ids = ["grok", "codex"] as const;
-      void Promise.all(
-        ids.map(async (id) => {
-          try {
-            const r = await client.request?.("runtime.pool.list", {
-              runtimeId: id,
-            });
-            return [id, r?.accounts ?? []] as const;
-          } catch {
-            return [id, []] as const;
-          }
-        }),
-      ).then((rows) => {
-        if (alive) setPooledAccounts(Object.fromEntries(rows));
-      });
-    };
-    read();
-    window.addEventListener("provider-models-changed", read);
-    return () => {
-      alive = false;
-      window.removeEventListener("provider-models-changed", read);
-    };
-  }, [client]);
   useEffect(() => {
     let alive = true;
     // DF-40: a source's models changing refreshes what is offered only; the person's
@@ -964,7 +869,6 @@ export function CapabilitiesPanel({
             testResults={tests}
             ttsConfigured={value.tts !== undefined}
             showOptions={showOptions}
-            pooledAccounts={pooledAccounts}
             onSetup={(_slot, key) => {
               // OB-78d: plain words about the key and the capability; no endpoint, no
               // value. The person can edit it before sending.
@@ -1299,18 +1203,13 @@ export function BotCapabilityFields({
   value,
   onChange,
 }: {
-  client: Partial<Pick<HubClient, "capabilityList" | "request">> &
-    ProviderConnection;
+  client: Partial<Pick<HubClient, "capabilityList">> & ProviderConnection;
   value: CapabilitySelections;
   onChange: (next: CapabilitySelections) => void;
 }) {
   const [offers, setOffers] = useState<CapabilityOffer[]>([]);
   const [vaultKeys, setVaultKeys] = useState<CapabilityVaultKey[]>([]);
   const [hints, setHints] = useState<CapabilityHint[]>([]);
-  // OB-69d: the Account select for a pooled brain source.
-  const [pooledAccounts, setPooledAccounts] = useState<
-    Partial<Record<ManagedRuntimeId, readonly PooledAccountView[]>>
-  >({});
   const loadOffers = useCallback(() => client.capabilityList?.(), [client]);
   const acceptOffers = useCallback((r: Catalogue) => {
     setOffers([...(r.sourceOffers ?? []), ...r.offers]);
@@ -1318,27 +1217,6 @@ export function BotCapabilityFields({
     setHints(r.hints ?? []);
   }, []);
   const providerRead = useProviderRead(client, loadOffers, acceptOffers);
-  useEffect(() => {
-    if (!client.request) return;
-    let alive = true;
-    void Promise.all(
-      (["grok", "codex"] as const).map(async (id) => {
-        try {
-          const r = await client.request?.("runtime.pool.list", {
-            runtimeId: id,
-          });
-          return [id, r?.accounts ?? []] as const;
-        } catch {
-          return [id, []] as const;
-        }
-      }),
-    ).then((rows) => {
-      if (alive) setPooledAccounts(Object.fromEntries(rows));
-    });
-    return () => {
-      alive = false;
-    };
-  }, [client]);
   return (
     <fieldset className="flex min-w-0 flex-col gap-3">
       <legend className="text-sm font-semibold">Capabilities</legend>
@@ -1361,7 +1239,6 @@ export function BotCapabilityFields({
         value={value}
         onChange={onChange}
         inherit
-        pooledAccounts={pooledAccounts}
       />
     </fieldset>
   );

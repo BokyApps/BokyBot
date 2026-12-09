@@ -155,7 +155,6 @@ function setup(
     }),
     sources: {
       brains: async () => brains,
-      pool: () => null,
       grokRun: async () => "Grok answer",
       // OB-69c: the real runner, so its containment and magic-byte checks are the ones
       // under test; only the CLI itself is fake.

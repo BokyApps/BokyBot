@@ -141,16 +141,14 @@ export interface RuntimeLoginOptions {
   /** OB-58: a finished sign-in or sign-out changes what the cached scan would report. */
   invalidate?(): void;
   /**
-   * OB-26: a login just succeeded (not refused): the Hub moves it into the pool, so a
-   * second subscription joins it with no extra step. Errors are logged, never thrown.
+   * A login just succeeded (not refused), so capabilities can auto-wire. Errors are
+   * logged, never thrown.
    */
   onSignedIn?(
     id: ManagedRuntimeId,
     accountId: string,
     email: string | null,
   ): Promise<void>;
-  /** OB-26: a sign-out also takes the account's login out of the pool. */
-  onSignedOut?(id: ManagedRuntimeId, accountId: string): Promise<void>;
   /** The `runtime.login` event to the owner who started it. */
   publish(userId: UserId, login: RuntimeLogin): void;
   logger: Logger;
@@ -274,7 +272,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
         await options
           .onSignedIn?.(r.id, r.accountId, row.account ?? null)
           .catch((e: unknown) =>
-            options.logger.warn("pooling a new login failed", {
+            options.logger.warn("after-sign-in step failed", {
               runtimeId: r.id,
               error: e instanceof Error ? e.name : "unknown",
             }),
@@ -560,12 +558,9 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     const row = (await options.scan({ fresh: true })).find((h) => h.id === id);
     if (!row?.path || row.found === "none")
       throw new RpcError(ErrorCode.Conflict, "runtime is not installed");
-    // The pool first: a pooled account has nothing for the CLI to log out of, and must
-    // stop serving whatever the CLI says.
-    await options.onSignedOut?.(id, accountId);
     if (!(await logout(id, row.path, accountId)))
       throw new RpcError(ErrorCode.Internal, "sign-out failed");
-    // OB-58: signed out, and possibly unpooled: the next scan must ask the CLI again.
+    // OB-58: signed out: the next scan must ask the CLI again.
     options.invalidate?.();
   }
 

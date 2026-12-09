@@ -513,7 +513,6 @@ test("brain.swarm.set toggles per-brain allowSwarm with owner-only validation, a
           signIn: "signed-in",
           refused: false,
           ready: true,
-          pooled: true,
         },
       ],
     }),
@@ -591,7 +590,8 @@ test("brain.swarm.set toggles per-brain allowSwarm with owner-only validation, a
     ).code,
   ).toBe(ErrorCode.NotFound);
 
-  // Setting on default, added account, pool, and disabled/untested owner API provider succeeds.
+  // Setting on default, added account, and disabled/untested owner API provider succeeds;
+  // the old pool slot is no account (Sarel 2026-12-09: no subscription proxy).
   const defaultRef = {
     kind: "harness" as const,
     runtimeId: "claude-code" as const,
@@ -613,20 +613,24 @@ test("brain.swarm.set toggles per-brain allowSwarm with owner-only validation, a
     await h.call("brain.swarm.set", { brain: defaultRef, allowSwarm: true }),
   ).toEqual({ brain: defaultRef, allowSwarm: true });
   expect(
-    await h.call("brain.swarm.set", { brain: poolRef, allowSwarm: true }),
-  ).toEqual({ brain: poolRef, allowSwarm: true });
+    (
+      await h.failure(() =>
+        h.call("brain.swarm.set", { brain: poolRef, allowSwarm: true }),
+      )
+    ).code,
+  ).toBe(ErrorCode.NotFound);
   expect(
     await h.call("brain.swarm.set", { brain: workRef, allowSwarm: true }),
   ).toEqual({ brain: workRef, allowSwarm: true });
   expect(
     await h.call("brain.swarm.set", { brain: apiRef, allowSwarm: true }),
   ).toEqual({ brain: apiRef, allowSwarm: true });
-  expect(h.onChangeCalls()).toBe(4);
+  expect(h.onChangeCalls()).toBe(3);
   expect(
     h.storage.runtimeSettings.allowSwarm("harness:claude-code:default"),
   ).toBe(true);
   expect(h.storage.runtimeSettings.allowSwarm("harness:claude-code:pool")).toBe(
-    true,
+    false,
   );
   expect(
     h.storage.runtimeSettings.allowSwarm("harness:claude-code:a-work"),
@@ -640,22 +644,22 @@ test("brain.swarm.set toggles per-brain allowSwarm with owner-only validation, a
   const poolBrain = listed.brains.find(
     (b) => b.id === "harness:claude-code:pool",
   );
+  expect(poolBrain).toBeUndefined();
   const apiBrain = listed.brains.find((b) => b.id === `api:${h.provider.id}`);
   expect(defaultBrain?.allowSwarm).toBe(true);
-  expect(poolBrain?.allowSwarm).toBe(true);
   expect(apiBrain).not.toHaveProperty("allowSwarm");
 
   // Turning off removes allowSwarm from BrainView and writes an audit row.
   expect(
     await h.call("brain.swarm.set", { brain: defaultRef, allowSwarm: false }),
   ).toEqual({ brain: defaultRef, allowSwarm: false });
-  expect(h.onChangeCalls()).toBe(5);
+  expect(h.onChangeCalls()).toBe(4);
   const after = await h.call("brain.list", {});
   expect(
     after.brains.find((b) => b.id === "harness:claude-code:default"),
   ).not.toHaveProperty("allowSwarm");
   const audits = h.storage.audit.list(h.owner.user.id, { kind: "brain.swarm" });
-  expect(audits).toHaveLength(5);
+  expect(audits).toHaveLength(4);
   expect(audits[0]?.detail).toEqual({
     brain: "harness:claude-code:default",
     allowSwarm: false,

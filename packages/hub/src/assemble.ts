@@ -225,8 +225,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     runtimes: runtimesLater,
   });
 
-  // 8. Managed runtimes: the manager, the subscription pool (OB-25/OB-26), the harness
-  //    scanner (OB-58), the logins, the five adapters and the brains over them.
+  // 8. Managed runtimes: the manager, the harness scanner (OB-58), the logins, the
+  //    adapters and the brains over them, and the subscription usage bars (OB-28).
   const rt = wireRuntimes({
     ...ctx,
     boot,
@@ -338,16 +338,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     /** RF-14: effective HubConfig after merging Layer 2 DB runtime settings. */
     config: boot.config,
     runtimeManager: rt.runtimeManager,
-    cliProxy: rt.cliProxy,
     /** OB-28: the sidebar's subscription usage (main.ts reads it once at start). */
     subscriptions: rt.subscriptions,
-    /**
-     * OB-26: once the proxy is up, the accounts already signed in move into the pool
-     * (`main.ts` calls it after start); before it serves anything, refused logins leave
-     * it and stray Hub-made credentials are deleted (works with the proxy off, too).
-     */
-    reconcilePool: rt.reconcilePool,
-    poolAccounts: rt.poolAccounts,
     /** M5: warm runtime verification, harness scan, and brain model caches after startup without blocking boot. */
     warmBrains: async () => {
       await Promise.allSettled([
@@ -416,7 +408,6 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       await agentW.agent.close();
       rt.login.close();
       await rt.runtimeManager.close();
-      await rt.cliProxy?.stop();
       await routinesClosed;
       await boot.push.close();
       await caps.learner.close();

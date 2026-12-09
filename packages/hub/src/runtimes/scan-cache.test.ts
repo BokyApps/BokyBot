@@ -92,7 +92,6 @@ esac
     scan: scanner.scan,
     invalidate: scanner.invalidate,
     login,
-    unpool: async () => {},
     now: () => clock.t,
   });
   const runtime = runtimeHandler(

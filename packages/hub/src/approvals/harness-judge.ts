@@ -30,16 +30,6 @@ import {
 } from "@bokybot/protocol";
 import type { ResolvedModel } from "../agent/loop.ts";
 import type { LlmEvent, LlmRequest } from "../providers/types.ts";
-import {
-  claudeDefaults,
-  codexDefault,
-  pinnedBrainModel,
-  pinnedClaudeModel,
-  plainModel,
-  poolModelCache,
-} from "../runtimes/cliproxy/models.ts";
-import type { PoolRoute } from "../runtimes/cliproxy/pool.ts";
-import { codexPoolArgs, POOL_KEY_ENV } from "../runtimes/codex.ts";
 
 /** OB-87: a judgement this small is where the weak models fail; Sonnet did every case. */
 export const CLAUDE_JUDGE_MODEL = "sonnet";
@@ -63,14 +53,6 @@ export interface HarnessJudgeOptions {
   /** The account's environment, as its runs get it (`harnessEnv`). */
   env(id: ManagedRuntimeId, accountId: string): Record<string, string>;
   /**
-   * OB-26: where a pooled account's turns go. A pooled account has no login in its CLI home
-   * (the proxy holds it), so without this every judge run failed "Not logged in" and every
-   * tainted call went to a person (Sarel 2026-11-07: "why is this asking for approval?").
-   */
-  pool?(id: ManagedRuntimeId, accountId: string): Promise<PoolRoute>;
-  /** OB-85/OB-88: tests inject the proxy's `GET /v1/models`; the Hub uses global `fetch`. */
-  poolFetch?: (url: string, init: RequestInit) => Promise<Response>;
-  /**
    * OB-88: whether an explicitly selected harness account still exists. When false,
    * `forBrain` returns null (unavailable → escalate to human) instead of spawning.
    */
@@ -91,9 +73,11 @@ interface JudgeCandidate {
   id: ManagedRuntimeId;
   accountId: string;
   model: string;
-  explicitModel?: boolean;
   reasoning?: ReasoningEffort;
 }
+
+/** A model name as a CLI argument: no path, no whitespace, no shell syntax, no flag. */
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
 
 /**
  * Who may judge a bot's call, in order: Claude Code, then Codex, whichever the owner has
@@ -138,8 +122,8 @@ function candidateForBrain(
     brain.model ??
     (id === "claude-code" ? CLAUDE_JUDGE_MODEL : CODEX_JUDGE_MODEL);
   if (rawModel.startsWith("-")) return null;
-  const model = plainModel(rawModel);
-  if (!model) return null;
+  const model = rawModel.trim();
+  if (!MODEL_ID.test(model)) return null;
   const reasoning = brain.reasoning
     ? ReasoningEffort.safeParse(brain.reasoning)
     : null;
@@ -148,7 +132,6 @@ function candidateForBrain(
     id,
     accountId,
     model,
-    ...(brain.model ? { explicitModel: true } : {}),
     ...(reasoning?.success ? { reasoning: reasoning.data } : {}),
   };
 }
@@ -226,64 +209,6 @@ export function harnessJudgeResolver(
   options: HarnessJudgeOptions,
 ): HarnessJudgeResolver {
   const run = options.run ?? spawnTurn;
-  /** OB-85/OB-88: cached pool model list per route so pinned judge turns stay on their account. */
-  const poolModels = poolModelCache({
-    ...(options.poolFetch ? { fetch: options.poolFetch } : {}),
-  });
-
-  /**
-   * OB-88: honour a pooled account's pin using the same OB-85 rules as `claude-code.ts` and
-   * `codex.ts`. Returns null (unavailable → escalate to person) if the pin cannot be verified.
-   */
-  const resolvePinned = async (
-    candidate: JudgeCandidate,
-    route: Exclude<PoolRoute, "unavailable">,
-  ): Promise<{ model: string; extraEnv: Record<string, string> } | null> => {
-    if (!route?.prefix) {
-      try {
-        return { model: pinnedBrainModel(null, candidate.model), extraEnv: {} };
-      } catch {
-        return null;
-      }
-    }
-    const ids = await poolModels({
-      url: route.url,
-      accessKey: route.accessKey,
-      prefix: route.prefix,
-    });
-    if (!ids || ids.length === 0) return null;
-    const base = plainModel(candidate.model);
-    if (!base) return null;
-    if (candidate.id === "claude-code") {
-      const chosen = claudeDefaults(ids);
-      if (!chosen) return null;
-      const at = (m: string) => `${route.prefix}/${m}`;
-      const extraEnv: Record<string, string> = {
-        ANTHROPIC_DEFAULT_MODEL: at(chosen.model),
-        ANTHROPIC_DEFAULT_OPUS_MODEL: at(chosen.opus),
-        ANTHROPIC_DEFAULT_SONNET_MODEL: at(chosen.sonnet),
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: at(chosen.haiku),
-        ANTHROPIC_SMALL_FAST_MODEL: at(chosen.haiku),
-        ...(chosen.fable
-          ? { ANTHROPIC_DEFAULT_FABLE_MODEL: at(chosen.fable) }
-          : {}),
-      };
-      let resolved: string;
-      try {
-        resolved = pinnedClaudeModel(route.prefix, base, chosen);
-      } catch {
-        return null;
-      }
-      return { model: resolved, extraEnv };
-    }
-    if (candidate.explicitModel || ids.includes(base)) {
-      return { model: pinnedBrainModel(route.prefix, base), extraEnv: {} };
-    }
-    const fallback = codexDefault(ids);
-    if (!fallback) return null;
-    return { model: `${route.prefix}/${fallback}`, extraEnv: {} };
-  };
-
   /**
    * One candidate's turn (OB-87). `failed`: it never started an answer, so the next one may
    * try. `spoiled`: it started one (printed text, wrote the answer file) but exited abnormally,
@@ -305,13 +230,6 @@ export function harnessJudgeResolver(
     }
     const binary = await options.binary(candidate.id);
     if (!binary || signal.aborted) return "failed";
-    // As the account's own runs do (claude-code.ts, codex.ts): through the pool, or not at
-    // all while the pool that holds its login is down.
-    const route =
-      (await options.pool?.(candidate.id, candidate.accountId)) ?? null;
-    if (route === "unavailable" || signal.aborted) return "failed";
-    const pinned = await resolvePinned(candidate, route);
-    if (!pinned || signal.aborted) return "failed";
     // A fresh empty folder per candidate: no answer file left by the one that failed.
     const cwd = await mkdtemp(join(tmpdir(), "boky-judge-"));
     try {
@@ -322,7 +240,7 @@ export function harnessJudgeResolver(
               binary,
               "-p",
               "--model",
-              pinned.model,
+              candidate.model,
               "--tools",
               "",
               "--strict-mcp-config",
@@ -352,26 +270,14 @@ export function harnessJudgeResolver(
               "-c",
               `developer_instructions=${system}`,
               "-m",
-              pinned.model,
-              ...codexPoolArgs(route),
+              candidate.model,
               "-o",
               answer,
               "-",
             ];
       const out = await run({
         argv,
-        env: {
-          ...options.env(candidate.id, candidate.accountId),
-          ...(route
-            ? candidate.id === "claude-code"
-              ? {
-                  ANTHROPIC_BASE_URL: route.url,
-                  ANTHROPIC_AUTH_TOKEN: route.accessKey,
-                }
-              : { [POOL_KEY_ENV]: route.accessKey }
-            : {}),
-          ...pinned.extraEnv,
-        },
+        env: options.env(candidate.id, candidate.accountId),
         cwd,
         stdin: user,
         signal,
@@ -423,7 +329,7 @@ export function harnessJudgeResolver(
           const signal = request.signal ?? AbortSignal.timeout(20_000);
           for (const candidate of candidates) {
             if (signal.aborted) break;
-            // A candidate that throws (a binary or pool lookup that fails) is a failed
+            // A candidate that throws (a binary lookup that fails) is a failed
             // candidate, not a broken judge: the next one may still answer.
             const result = await answerFrom(
               candidate,

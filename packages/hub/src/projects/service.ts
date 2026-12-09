@@ -10,7 +10,6 @@ import {
   LIMITS,
   MAX_TASK_CHECKINS,
   MAX_TASK_STALL_RECOVERIES,
-  ManagedRuntimeId,
   newId,
   RpcError,
   type Run,
@@ -71,13 +70,10 @@ export interface SwarmBrainStorage {
     Storage["runtimeSettings"],
     "allowSwarm" | "listAllowSwarm"
   >;
-  runtimeAccounts?: Pick<Storage["runtimeAccounts"], "list">;
 }
 
 /**
  * Resolves whether Swarm mode is enabled for `bot`'s active brain.
- * Pool brains inherit `allowSwarm = true` from any pooled runtime account unless
- * explicitly overridden on `harness:<rt>:pool`.
  */
 export function resolveBrainSwarm(
   storage: SwarmBrainStorage,
@@ -85,23 +81,6 @@ export function resolveBrainSwarm(
 ): boolean {
   const id = effectiveBrainId(storage, bot.userId, bot);
   if (!id || !storage.runtimeSettings) return false;
-  if (id.startsWith("harness:") && id.endsWith(":pool")) {
-    const explicit = storage.runtimeSettings.listAllowSwarm().get(id);
-    if (explicit !== undefined) return explicit;
-    const parsedRt = ManagedRuntimeId.safeParse(
-      id.slice("harness:".length, -":pool".length),
-    );
-    if (!parsedRt.success) return false;
-    return (
-      storage.runtimeAccounts
-        ?.list(parsedRt.data)
-        .some((account) =>
-          storage.runtimeSettings?.allowSwarm(
-            `harness:${parsedRt.data}:${account.id}`,
-          ),
-        ) ?? false
-    );
-  }
   return storage.runtimeSettings.allowSwarm(id);
 }
 

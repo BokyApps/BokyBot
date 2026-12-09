@@ -82,7 +82,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
     expect(def.config.fileMaxBytes).toBe(256 * 1024 * 1024);
     expect(def.config.uploadMaxBytes).toBe(25 * 1024 * 1024);
     expect(def.config.memoryWriteApproval).toBeUndefined();
-    expect(def.config.cliProxy).toEqual({});
     expect(def.config.claudeCodeAuth).toBeUndefined();
     expect(def.config.codexAuth).toBeUndefined();
     expect(def.config.push.subject).toBe(DEFAULT_PUSH_SUBJECT);
@@ -99,7 +98,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
         fileMaxBytes: 1_048_576,
         uploadMaxBytes: 2_097_152,
         memoryWriteApproval: true,
-        cliProxy: false,
         claudeCodeAuth: "api-key",
         codexAuth: "api-key",
         pushSubject: "mailto:ops@example.com",
@@ -117,7 +115,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
     expect(fromDb.config.fileMaxBytes).toBe(1_048_576);
     expect(fromDb.config.uploadMaxBytes).toBe(2_097_152);
     expect(fromDb.config.memoryWriteApproval).toBe(true);
-    expect(fromDb.config.cliProxy).toBeUndefined();
     expect(fromDb.config.claudeCodeAuth).toBe("api-key");
     expect(fromDb.config.codexAuth).toBe("api-key");
     expect(fromDb.config.push.subject).toBe("mailto:ops@example.com");
@@ -145,11 +142,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
       source: "settings",
       value: 6,
     });
-    expect(fromDb.provenance.cliProxy).toMatchObject({
-      layer: "runtime",
-      source: "settings",
-      value: false,
-    });
 
     // 3. Env strictly overrides DB settings — even when env sets the default/falsy value!
     const fromEnv = resolveConfig({
@@ -157,7 +149,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
         BOKY_TOKEN: TOKEN,
         BOKY_LOG_LEVEL: "warn",
         BOKY_PROJECT_MAX_WORKERS: "3",
-        BOKY_CLIPROXY: "1",
         BOKY_MEMORY_WRITE_APPROVAL: "0",
         BOKY_CLAUDE_CODE_AUTH: "subscription",
         BOKY_WEB_SEARCH: "searxng",
@@ -167,7 +158,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
         logLevel: "debug",
         projectMaxWorkers: 8,
         fileMaxBytes: 1_048_576,
-        cliProxy: false,
         memoryWriteApproval: true,
         claudeCodeAuth: "api-key",
         webSearchUrl: "https://db-search.example.com",
@@ -177,8 +167,6 @@ describe("RF-14: two-layer precedence (env > settings > default)", () => {
     expect(fromEnv.provenance.logLevel.source).toBe("env");
     expect(fromEnv.config.projectMaxWorkers).toBe(3);
     expect(fromEnv.provenance.projectMaxWorkers.source).toBe("env");
-    expect(fromEnv.config.cliProxy).toEqual({});
-    expect(fromEnv.provenance.cliProxy.source).toBe("env");
     expect(fromEnv.config.memoryWriteApproval).toBeUndefined();
     expect(fromEnv.provenance.memoryWriteApproval.source).toBe("env");
     expect(fromEnv.config.claudeCodeAuth).toBeUndefined();
@@ -277,7 +265,6 @@ describe("RF-14: bootstrap boundary & validation fail-closed", () => {
       ["projectMaxWorkers", "4"],
       ["fileMaxBytes", -1],
       ["uploadMaxBytes", 999_999_999_999],
-      ["cliProxy", "yes"],
       ["memoryWriteApproval", 1],
       ["pushSubject", "http://not-https.example.com"],
       ["pushSubject", "https://user:pass@example.com/contact"],

@@ -21,7 +21,6 @@ import {
   grokOutOfCredits,
   grokRuntime,
   trustRulesFolders,
-  verifyPooledGrok,
 } from "./grok.ts";
 import { RuntimeRefused, type SessionSpec } from "./types.ts";
 
@@ -326,146 +325,22 @@ describe("OB-98: Grok trusts the rules folders, and only them", () => {
   });
 });
 
-describe("OB-69d: a pooled Grok account", () => {
-  const route = {
-    url: "http://127.0.0.1:40123",
-    accessKey: "a".repeat(64),
-    prefix: "g-abc123def456",
-  };
-  const setupPooled = (over: Partial<GrokRuntimeOptions> = {}) =>
-    setup({
-      pool: async () => route,
-      ...over,
-    });
-
-  test("runs with the proxy's key and base URL, not an OAuth token, and keeps its own home", async () => {
-    const h = await setupPooled();
+describe("Straight harness (Sarel 2026-12-09): Grok signs in for itself", () => {
+  test("a session carries no proxy key or base URL, only the account's own home", async () => {
+    const h = await setup();
     await (await h.runtime.openSession(spec())).close();
-    const spawned = h.agent.spawned[0];
-    expect(spawned?.env).toMatchObject({
-      HOME: join(h.dataDir, "runtimes/grok/home"),
-      GROK_HOME: join(h.dataDir, "runtimes/grok/home/.grok"),
-      XAI_API_KEY: route.accessKey,
-      GROK_XAI_API_BASE_URL: "http://127.0.0.1:40123/v1",
-    });
-    // No OAuth login is written into the home or the env: the proxy holds it.
-    expect(
-      await Bun.file(
-        join(h.dataDir, "runtimes/grok/home/.grok/auth.json"),
-      ).exists(),
-    ).toBe(false);
-    expect(JSON.stringify(spawned?.env)).not.toContain("refresh_token");
-    expect(JSON.stringify(spawned?.env)).not.toContain("access_token");
+    const env = h.agent.spawned[0]?.env ?? {};
+    expect(env.HOME).toBe(join(h.dataDir, "runtimes/grok/home"));
+    expect(env.XAI_API_KEY).toBeUndefined();
+    expect(env.GROK_XAI_API_BASE_URL).toBeUndefined();
+    expect(h.agent.spawned[0]?.args ?? []).toEqual(["agent", "stdio"]);
   });
 
-  test("a pinned account names its credential in the model, and a later model change keeps the pin", async () => {
-    const h = await setupPooled();
-    const agent = fakeAcpAgent({ models: ["grok-4.7", "grok-4.6"] });
-    const runtime = grokRuntime({
-      dataDir: h.dataDir,
-      env: { PATH: "/usr/bin" },
-      detect: async () => ({ status: "system", path: "/opt/grok/bin/grok" }),
-      accountExists: (id) => id === "default",
-      enabled: () => true,
-      ownerOnly: () => true,
-      pool: async () => route,
-      logger: { warn() {} },
-      acp: { spawn: agent.spawn, bwrap: async () => "/usr/bin/bwrap" },
-    });
-    const session = await runtime.openSession(spec({ model: "grok-4.7" }));
-    await session.close();
-    const argv = agent.spawned[0]?.args ?? [];
-    expect(argv).toContain("-m");
-    expect(argv[argv.indexOf("-m") + 1]).toBe(`${route.prefix}/grok-4.7`);
-    const set = agent.sent("session/set_model");
-    expect(set.at(-1)?.params).toMatchObject({
-      modelId: `${route.prefix}/grok-4.7`,
-    });
-  });
-
-  test("the pool's own account sends a plain model and uses the pool home", async () => {
-    const h = await setupPooled({
-      pool: async (id) =>
-        id === "pool"
-          ? { url: route.url, accessKey: route.accessKey, prefix: null }
-          : null,
-    });
-    const session = await h.runtime.openSession(
-      spec({ accountId: "pool", model: "grok-4.7" }),
-    );
-    await session.close();
-    const argv = h.agent.spawned[0]?.args ?? [];
-    expect(argv).not.toContain("-m");
-    expect(argv).toEqual(["agent", "stdio"]);
-    expect(h.agent.spawned[0]?.env.HOME).toBe(
-      join(h.dataDir, "runtimes/grok/accounts/pool/home"),
-    );
-  });
-
-  test("a move's verification only ever sends the access key to loopback", async () => {
-    const seen: string[] = [];
-    const out = await verifyPooledGrok({
-      url: "https://proxy.example.com",
-      accessKey: "a".repeat(64),
-      prefix: "g-abc123def456",
-      fetch: async (url) => {
-        seen.push(url);
-        return Response.json({ data: [] });
-      },
-    });
-    expect(out.ok).toBe(false);
-    expect(seen).toEqual([]);
-  });
-
-  test("with the pool off the account is refused, never run on a login it no longer holds", async () => {
-    const h = await setupPooled({ pool: async () => "unavailable" });
-    const opened = h.runtime.openSession(spec());
-    await expect(opened).rejects.toBeInstanceOf(RuntimeRefused);
-    await expect(opened).rejects.toThrow("pool");
-    expect(h.agent.spawned).toEqual([]);
-  });
-
-  test("OB-73: an out-of-credits answer through the pool is the same fixed sentence, never the far-end text", async () => {
-    const agent = fakeAcpAgent({
-      models: ["grok-4.7"],
-      turns: [
-        [
-          {
-            fail: {
-              code: -32000,
-              message:
-                'xai request failed: {"http_status":402,"detail":"personal-team-blocked:spending-limit"}',
-            },
-          },
-        ],
-      ],
-    });
-    const runtime = grokRuntime({
-      dataDir: await mkdtemp(join(tmpdir(), "ob69d-402-")).then((d) => {
-        dirs.push(d);
-        return d;
-      }),
-      env: { PATH: "/usr/bin" },
-      detect: async () => ({ status: "system", path: "/opt/grok/bin/grok" }),
-      accountExists: (id) => id === "default",
-      enabled: () => true,
-      ownerOnly: () => true,
-      pool: async () => route,
-      logger: { warn() {} },
-      acp: { spawn: agent.spawn, bwrap: async () => "/usr/bin/bwrap" },
-    });
-    const session = await runtime.openSession(spec({ model: "grok-4.7" }));
-    const events = [];
-    for await (const event of session.turn(
-      { text: "hi" },
-      new AbortController().signal,
-    ))
-      events.push(event);
-    await session.close();
-    const error = events.find((e) => e.type === "error");
-    expect(error && "message" in error ? error.message : "").toBe(
-      GROK_NO_CREDITS,
-    );
-    expect(JSON.stringify(events)).not.toContain("spending-limit");
+  test("the old pool slot is no account: a brain naming it is refused before Grok starts", async () => {
+    const h = await setup();
+    await expect(
+      h.runtime.openSession(spec({ accountId: "pool" })),
+    ).rejects.toBeInstanceOf(RuntimeRefused);
+    expect(h.agent.spawned).toHaveLength(0);
   });
 });
