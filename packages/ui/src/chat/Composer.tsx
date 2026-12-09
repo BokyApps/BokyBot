@@ -3,7 +3,12 @@
  * the draft, its files and their uploads, the mention completions, and the key and
  * submit decisions the pure helpers in `composer-helpers.ts` make.
  */
-import { newClientMessageId, uploadFile } from "@bokybot/client";
+import {
+  newClientMessageId,
+  readBlobBytes,
+  UploadError,
+  uploadFile,
+} from "@bokybot/client";
 import type { Attachment, Device } from "@bokybot/protocol";
 import {
   ErrorCode,
@@ -58,6 +63,9 @@ import {
   prepareImageUpload,
 } from "./prepare-image.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
+
+const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
+const materializedBlobs = new WeakSet<Blob>();
 
 export function Composer({
   voice,
@@ -221,18 +229,57 @@ export function Composer({
           : one,
       ),
     );
-    const needsPrep = needsImagePreparation(item.file, item.name);
     const promise = (async (): Promise<Attachment | undefined> => {
       let uploadBlob = item.file;
       let uploadName = item.name;
       let uploadMediaType = item.mediaType;
       try {
+        if (
+          !materializedBlobs.has(uploadBlob) &&
+          uploadBlob.size <= MAX_MATERIALIZE_BYTES
+        ) {
+          let bytes: ArrayBuffer;
+          try {
+            bytes = await readBlobBytes(uploadBlob);
+          } catch {
+            if (controller.signal.aborted) return undefined;
+            throw new UploadError(
+              0,
+              "unreadable",
+              "couldn't read the selected file",
+            );
+          }
+          if (controller.signal.aborted) return undefined;
+          const lastModified =
+            "lastModified" in uploadBlob &&
+            typeof uploadBlob.lastModified === "number"
+              ? uploadBlob.lastModified
+              : undefined;
+          const detached: Blob =
+            typeof File === "function"
+              ? new File([bytes], uploadName, {
+                  type: uploadBlob.type,
+                  ...(lastModified !== undefined ? { lastModified } : {}),
+                })
+              : new Blob([bytes], { type: uploadBlob.type });
+          materializedBlobs.add(detached);
+          uploadBlob = detached;
+          setItems((prev) =>
+            prev.map((one) =>
+              one.key === item.key
+                ? { ...one, file: detached, total: detached.size }
+                : one,
+            ),
+          );
+        }
+        const needsPrep = needsImagePreparation(uploadBlob, uploadName);
         if (needsPrep) {
-          const prepared = await prepareImage(item.file, item.name, {
+          const prepared = await prepareImage(uploadBlob, uploadName, {
             signal: controller.signal,
           });
           if (controller.signal.aborted) return undefined;
           if (prepared.converted) {
+            materializedBlobs.add(prepared.file);
             uploadBlob = prepared.file;
             uploadName = item.token === undefined ? prepared.name : item.name;
             uploadMediaType = prepared.mediaType;
@@ -591,7 +638,7 @@ export function Composer({
         event.preventDefault();
         addFiles(Array.from(event.dataTransfer.files), false);
       }}
-      className="border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="relative border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
     >
       {fileError !== undefined ? (
         <p role="alert" className="mb-2 text-sm text-danger">
@@ -624,8 +671,9 @@ export function Composer({
         aria-hidden="true"
         className="sr-only"
         onChange={(event) => {
-          const input = event.currentTarget;
-          addFiles(Array.from(input.files ?? []), false);
+          const picked = Array.from(event.currentTarget.files ?? []);
+          if (picked.length === 0) return;
+          addFiles(picked, false);
         }}
       />
       <div className="flex items-end gap-2">
