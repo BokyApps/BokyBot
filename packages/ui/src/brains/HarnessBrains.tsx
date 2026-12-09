@@ -405,8 +405,6 @@ export function HarnessBrainCard({
 }) {
   const [renaming, setRenaming] = useState(false);
   const [label, setLabel] = useState(account.label);
-  const [moving, setMoving] = useState(false);
-  const [moveNote, setMoveNote] = useState<string>();
   const [removal, setRemoval] = useState<{
     bots: { id: string; name: string }[];
   }>();
@@ -476,15 +474,6 @@ export function HarnessBrainCard({
           <BrainChip>
             {harness.mode === "api-key" ? "API" : "Subscription"}
           </BrainChip>
-          {account.pooled ? (
-            <BrainChip tone="quiet">
-              {runtimeId === "claude-code" || runtimeId === "codex"
-                ? // OB-85: a pooled brain is pinned to this account's credential, so say so
-                  // rather than leaving "in the pool" to imply any account may answer.
-                  `Uses ${(account.email ?? account.label) || "this account"} only`
-                : "In the pool"}
-            </BrainChip>
-          ) : null}
           <BrainChip tone={state.tone}>{state.label}</BrainChip>
           {isApproval ? <BrainChip tone="approval">Approvals</BrainChip> : null}
           {account.allowSwarm === true ? (
@@ -516,11 +505,6 @@ export function HarnessBrainCard({
           <p className="text-danger">
             This Approval brain is unavailable. Every call that needs judging
             will ask a person until it is ready or you pick another brain.
-          </p>
-        ) : null}
-        {moveNote ? (
-          <p role="status" className="text-sm">
-            {moveNote}
           </p>
         ) : null}
         <BrainUsage
@@ -612,40 +596,6 @@ export function HarnessBrainCard({
               )
             }
           />
-          {/* OB-69d: a direct Grok login is moved only when its owner clicks. */}
-          {runtimeId === "grok" &&
-          account.signIn === "signed-in" &&
-          account.pooled !== true &&
-          !account.refused ? (
-            <button
-              type="button"
-              className={button}
-              disabled={busy || moving}
-              onClick={() => {
-                setMoving(true);
-                setMoveNote(undefined);
-                void brains
-                  .call(async () => {
-                    const r = await client.request("runtime.pool.move", {
-                      runtimeId,
-                      accountId: account.id,
-                    });
-                    if (!r.ok) {
-                      setMoveNote(
-                        r.reason ??
-                          "The account could not be moved; it is unchanged.",
-                      );
-                      return;
-                    }
-                    setMoveNote("This account is in the pool now.");
-                    await refresh();
-                  }, "Couldn't move the account; it is unchanged.")
-                  .finally(() => setMoving(false));
-              }}
-            >
-              {moving ? "Moving…" : "Move to the pool"}
-            </button>
-          ) : null}
           {runtime ? (
             <button
               type="button"

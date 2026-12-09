@@ -1166,17 +1166,17 @@ describe("OB-57 the chat header names the bot and its brain as model:effort", ()
     expect(brainLabel(undefined, claude)).toBe("Claude Code · Claude sub");
   });
 
-  test("a pooled harness account still names the subscription it draws on", () => {
-    const pooled: Bot = {
+  test("a secondary direct harness account still names the subscription it draws on", () => {
+    const secondary: Bot = {
       ...f.boss,
       brain: {
         kind: "harness",
         runtimeId: "codex",
-        accountId: "pool",
+        accountId: "a-work",
         model: "gpt-6-luna",
-      } as Bot["brain"] & object,
+      },
     };
-    expect(brainLabel(undefined, pooled)).toBe("gpt-6-luna · ChatGPT sub");
+    expect(brainLabel(undefined, secondary)).toBe("gpt-6-luna · ChatGPT sub");
   });
 
   test("a source the client cannot know is left off rather than guessed", () => {

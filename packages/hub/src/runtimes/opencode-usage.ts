@@ -1,6 +1,6 @@
 /**
  * OpenCode Go's usage bars (OB-28 follow-up; Sarel 2026-11-06: "the usage thing is not seeing
- * Opencode Go"). Go isn't in the pool: OpenCode keeps its own Go key, in the Hub's OpenCode
+ * Opencode Go"). OpenCode keeps its own Go key, in the Hub's OpenCode
  * account home, and the plan's limits are read with it from `GET opencode.ai/zen/go/v1/usage`
  * (anomalyco/opencode#16513), the same numbers as the web console.
  *

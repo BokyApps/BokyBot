@@ -859,7 +859,6 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
     "runtime.account.remove": { kind: "strict" },
     "runtime.login.start": { kind: "strict" },
     "runtime.login.submit": { kind: "strict" },
-    "runtime.pool.move": { kind: "strict" },
     "runtime.install": { kind: "strict" },
     "runtime.enable": { kind: "strict" },
     "brain.approval.set": { kind: "strict" },

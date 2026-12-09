@@ -45,14 +45,6 @@ import { sanitizeUploadName } from "../attachments/store.ts";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
-import {
-  codexDefault,
-  listedModel,
-  PIN_UNCHECKED,
-  pinnedBrainModel,
-  poolModelCache,
-} from "./cliproxy/models.ts";
-import type { PoolRoute } from "./cliproxy/pool.ts";
 import { HANDOFF_LEAD } from "./history.ts";
 import {
   type RuntimeAdapter,
@@ -111,10 +103,6 @@ export interface CodexOptions {
   ownerOnly(botId: BotId): boolean;
   /** Account emails never used, whatever the mode (the work account). */
   denyAccounts?: readonly string[];
-  /** OB-26: as Claude Code's: the pool's address and key, "unavailable", or null. */
-  pool?(accountId: string): Promise<PoolRoute>;
-  /** OB-85: tests inject the proxy's `GET /v1/models`; the Hub uses the global `fetch`. */
-  poolFetch?: (url: string, init: RequestInit) => Promise<Response>;
   logger: Pick<Logger, "warn" | "addSecret" | "scrub">;
   spawn?: CodexSpawn;
 }
@@ -378,26 +366,8 @@ const toml = (value: unknown): string =>
         : `{${Object.entries(value as Record<string, unknown>)
             .map(([k, v]) => `${JSON.stringify(k)}=${toml(v)}`)
             .join(",")}}`;
-/** OB-26: the variable holding the pool's access key in a pooled Codex child. */
-export const POOL_KEY_ENV = "BOKY_POOL_API_KEY";
 const overrides = (config: Record<string, unknown>) =>
   Object.entries(config).flatMap(([k, v]) => ["-c", `${k}=${toml(v)}`]);
-
-/** OB-26: the provider a pooled account's turns go to, as `-c` overrides. */
-export const codexPoolConfig = (route: PoolRoute): Record<string, unknown> =>
-  route && route !== "unavailable"
-    ? {
-        model_provider: "cliproxy",
-        "model_providers.cliproxy.name": "BokyBot pool",
-        "model_providers.cliproxy.base_url": `${route.url}/v1`,
-        "model_providers.cliproxy.wire_api": "responses",
-        "model_providers.cliproxy.requires_openai_auth": false,
-        "model_providers.cliproxy.env_key": POOL_KEY_ENV,
-      }
-    : {};
-/** The same, as `codex` arguments (the approval judge's one-shot `exec`). */
-export const codexPoolArgs = (route: PoolRoute): string[] =>
-  overrides(codexPoolConfig(route));
 
 const Account = z.object({
   account: z
@@ -584,17 +554,12 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
   const windows = new Map<string, RuntimeUsage["windows"][number]>();
   /** Built fresh per child from the allow-list: an OpenAI credential the Hub was started
    * with never reaches Codex, and the vault key does only in API-key mode. */
-  const childEnv = (auth: CodexAuthMode, route: PoolRoute) => ({
+  const childEnv = (auth: CodexAuthMode) => ({
     ...hubChildEnv(options.env),
     HOME: home,
     CODEX_HOME: home,
     ...(auth.mode === "api-key" && auth.apiKey
       ? { OPENAI_API_KEY: auth.apiKey }
-      : {}),
-    // OB-26: the pool's key. The name matches Codex's default shell-env excludes (*KEY*),
-    // so commands Codex runs never see it.
-    ...(route && route !== "unavailable"
-      ? { [POOL_KEY_ENV]: route.accessKey }
       : {}),
   });
   async function install() {
@@ -607,55 +572,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       );
     return found.path;
   }
-  /** OB-85: the pool's model list per account, read once for this adapter's life. */
-  const poolModels = poolModelCache({
-    ...(options.poolFetch ? { fetch: options.poolFetch } : {}),
-  });
-  /** OB-85: the model Codex itself would use when a brain names none. */
-  async function codexDefaultModel(rpc: Rpc): Promise<string | undefined> {
-    try {
-      const list = Models.parse(await rpc.request("model/list", {}));
-      return list.data.find((m) => m.isDefault === true && !m.hidden)?.model;
-    } catch {
-      return undefined;
-    }
-  }
-  /** OB-85: a model from the brain or a live change, on this account and no other. */
-  function sendable(pin: string | null, model: string): string {
-    try {
-      return pinnedBrainModel(pin, model);
-    } catch {
-      throw new RuntimeRefused("this model name can't be used");
-    }
-  }
-  /**
-   * OB-85: the model a session names. A pinned brain sends its own prefix on whatever it uses,
-   * so the proxy can only pick that credential; with no model named, Codex's own default is
-   * taken from its list, or the newest chat model the account serves. When that list can't be
-   * read, only a pool with one account may fall back to a plain name, which can still reach
-   * no other login.
-   */
-  async function sessionModel(
-    route: PoolRoute,
-    rpc: Rpc,
-    requested: string | undefined,
-  ): Promise<string | undefined> {
-    const pin = route !== null && route !== "unavailable" ? route.prefix : null;
-    if (requested) return sendable(pin, requested);
-    if (route === null || route === "unavailable" || !pin) return undefined;
-    const ids = await poolModels({
-      url: route.url,
-      accessKey: route.accessKey,
-      prefix: pin,
-    });
-    // Sol's review of #510: never unpinned, even with one account left (see Claude Code's
-    // pinnedEnv): a list that can't be read or names nothing of this account refuses.
-    if (!ids) throw new RuntimeRefused(PIN_UNCHECKED);
-    const own = await codexDefaultModel(rpc);
-    const chosen = own && ids.includes(own) ? own : codexDefault(ids);
-    if (!chosen) throw new RuntimeRefused(PIN_UNCHECKED);
-    return `${pin}/${chosen}`;
-  }
   async function start(
     bin: string,
     auth: CodexAuthMode,
@@ -666,27 +582,17 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
   ) {
     await mkdir(home, { recursive: true, mode: 0o700 });
     const forced = auth.mode === "api-key" ? "api" : "chatgpt";
-    // API-key mode never goes through the pool: the key is billed on its own.
-    const route: PoolRoute =
-      auth.mode === "subscription"
-        ? ((await options.pool?.(options.accountId ?? "default")) ?? null)
-        : null;
-    if (route === "unavailable")
-      throw new RuntimeRefused(
-        "This account's subscription is in the Hub's pool, which isn't running yet; try again in a moment",
-      );
     const proc = spawn(
       [
         bin,
         ...overrides({
           forced_login_method: forced,
           ...config,
-          ...codexPoolConfig(route),
         }),
         "app-server",
       ],
       {
-        env: childEnv(auth, route),
+        env: childEnv(auth),
         cwd,
         stderr: (text) =>
           options.logger.warn("codex wrote to stderr", { text }),
@@ -701,7 +607,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         capabilities: { experimentalApi: true },
       });
       rpc.notify("initialized");
-      return { rpc, proc, pooled: route !== null, route };
+      return { rpc, proc };
     } catch (error) {
       proc.kill();
       throw error;
@@ -765,8 +671,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             await rpc.request("model/list", cursor ? { cursor } : {}),
           );
           for (const m of list.data) {
-            // OB-85: the picker shows the plain name; a pooled brain adds its own prefix.
-            const id = listedModel(m.model);
+            const id = m.model;
             if (m.hidden || !id || seen.has(id)) continue;
             seen.add(id);
             out.push({
@@ -847,8 +752,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
     /** DF-39: what a new thread's first turn carries, as data; sent once. */
     let handoff = "";
     let model = spec.model;
-    /** OB-85: the account's pin, once the route is known, for a live model change. */
-    let sessionPin: string | null = null;
     let reasoning = spec.reasoning;
     let listener: ((method: string, params: unknown) => void) | undefined;
     let wake: (() => void) | undefined;
@@ -899,12 +802,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       if (email && denied.has(email))
         refuse("this Codex account is refused on this Hub");
       // A key login left in CODEX_HOME would silently switch billing, and the other way.
-      // A pooled account has no login here at all: the proxy holds it (OB-26).
-      if (
-        auth.mode === "subscription" &&
-        !session.pooled &&
-        found?.type !== "chatgpt"
-      )
+      if (auth.mode === "subscription" && found?.type !== "chatgpt")
         refuse(
           "Codex is not signed in with ChatGPT; sign in from Settings > Runtimes, or switch Codex to API-key mode",
         );
@@ -912,9 +810,6 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         refuse(
           "Codex is signed in with ChatGPT but this Hub uses it in API-key mode; sign out in Settings > Runtimes",
         );
-      // OB-85: a brain for one pooled account names that account on every request.
-      sessionPin = session.route ? session.route.prefix : null;
-      model = await sessionModel(session.route, rpc, spec.model);
       const mcp = spec.mcp.stdio();
       const thread = {
         ...nativeApprovals,
@@ -1190,8 +1085,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
       },
       // Applied on the next `turn/start`, whose overrides Codex keeps for the thread.
       async setModel(next, level) {
-        // OB-85: a live model change goes through the same pin as the session's own model.
-        model = sendable(sessionPin, next);
+        model = next;
         reasoning = level;
       },
       async close() {

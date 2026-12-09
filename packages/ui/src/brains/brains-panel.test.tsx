@@ -344,18 +344,6 @@ function hub() {
           bots: [{ id: f.boss.id, name: "Bot that will move" }],
           removed: !!params.confirm,
         };
-      case "runtime.pool.move": {
-        // OB-69d: the owner's click moves a direct Grok login into the proxy.
-        if (state.moveFails)
-          return {
-            ok: false,
-            reason: "Grok did not answer through the Hub's proxy",
-          };
-        const harness = state.harnesses.find((h) => h.id === params.runtimeId);
-        const a = harness?.accounts?.find((a) => a.id === params.accountId);
-        if (a) a.pooled = true;
-        return { ok: true };
-      }
       case "runtime.login.signOut": {
         const a = accounts.find((a) => a.id === params.accountId);
         if (a) {
@@ -1118,65 +1106,12 @@ test("following an old Providers or Runtimes link while the app is open opens Se
   }
 });
 
-test("OB-69d: a direct Grok login offers Move to the pool, and a pooled one says so", async () => {
+test("straight harness (Sarel 2026-12-09): a signed-in Grok card offers no pool move and no pool chip", async () => {
   const h = hub();
   const q = await h.open();
   const card = await open(row(q, "Grok – default"));
-  await click(card, "Move to the pool");
-  expect(
-    h.state.calls.filter(([method]) => method === "runtime.pool.move"),
-  ).toEqual([
-    ["runtime.pool.move", { runtimeId: "grok", accountId: "default" }],
-  ]);
-  await rtl.act(async () => {});
-  const moved = await open(row(q, "Grok – default"));
-  expect(moved.queryByRole("button", { name: "Move to the pool" })).toBeNull();
-  expect(moved.getByText("In the pool")).toBeTruthy();
-});
-
-test("OB-83: a pooled Claude Code or Codex brain says which account it uses instead of implying the pool", async () => {
-  const h = hub();
-  const claude = h.state.harnesses.find((h) => h.id === "claude-code");
-  if (!claude?.accounts) throw new Error("missing Claude accounts");
-  claude.accounts[0] = account("default", "Personal", {
-    pooled: true,
-    email: "sarel@example.com",
-  });
-  const codex = h.state.harnesses.find((h) => h.id === "codex");
-  if (!codex) throw new Error("missing Codex harness");
-  codex.found = "system";
-  codex.version = "0.169.0";
-  codex.signIn = "signed-in";
-  codex.mode = "subscription";
-  codex.accounts = [
-    account("default", "Work", {
-      pooled: true,
-      email: "sarel@work.example",
-    }),
-  ];
-  const q = await h.open();
-  const personal = row(q, "Claude Code – Personal");
-  expect(personal.getByText("Uses sarel@example.com only")).toBeTruthy();
-  expect(personal.queryByText("In the pool")).toBeNull();
-  const work = row(q, "Codex – Work");
-  expect(work.getByText("Uses sarel@work.example only")).toBeTruthy();
-  expect(work.queryByText("In the pool")).toBeNull();
-});
-
-test("OB-69d: a move that fails says why and leaves the direct login where it was", async () => {
-  const h = hub();
-  h.state.moveFails = true;
-  const q = await h.open();
-  const card = await open(row(q, "Grok – default"));
-  await click(card, "Move to the pool");
-  await rtl.act(async () => {});
-  const after = await open(row(q, "Grok – default"));
-  expect(
-    after.getByText("Grok did not answer through the Hub's proxy"),
-  ).toBeTruthy();
-  // Still direct: the button stays, and no pooled chip appears.
-  expect(after.getByRole("button", { name: "Move to the pool" })).toBeTruthy();
-  expect(after.queryByText("In the pool")).toBeNull();
+  expect(card.queryByRole("button", { name: "Move to the pool" })).toBeNull();
+  expect(card.queryByText("In the pool")).toBeNull();
 });
 
 /** A sign-in the Hub accepts, so a card's step-up prompt can retry its click. */

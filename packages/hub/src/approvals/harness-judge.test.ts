@@ -201,58 +201,20 @@ describe("OB-07: Smart's judge on a harness brain", () => {
     }
   });
 
-  test("a pooled account is judged through the pool, as its bots run; with the pool down a person decides (Sarel 2026-11-07)", async () => {
-    const route = {
-      url: "http://127.0.0.1:8317",
-      accessKey: "pool-key-0123456789",
-      prefix: null,
-    };
-    const asked: string[] = [];
-    const pool = async (id: string, accountId: string) => {
-      asked.push(`${id}/${accountId}`);
-      return route;
-    };
+  test("an account is judged on its own login, with no proxy in its env or arguments (Sarel 2026-12-09)", async () => {
     const claudeOnly = setup("ALLOW", {
-      pool,
       enabled: (id) => id === "claude-code",
     });
     expect(await claudeOnly.judge(input(claudeBot))).toBe("allow");
-    expect(claudeOnly.runs[0]?.env).toMatchObject({
+    expect(claudeOnly.runs[0]?.env).toEqual({
       HOME: "/homes/claude-code/a-work",
-      ANTHROPIC_BASE_URL: route.url,
-      ANTHROPIC_AUTH_TOKEN: route.accessKey,
     });
     const codexOnly = setup("ALLOW", {
-      pool,
       enabled: (id) => id === "codex",
     });
     expect(await codexOnly.judge(input(codexBot))).toBe("allow");
-    const codex = codexOnly.runs[0];
-    expect(codex?.env.BOKY_POOL_API_KEY).toBe(route.accessKey);
-    expect(codex?.argv).toContain('model_provider="cliproxy"');
-    expect(codex?.argv).toContain(
-      'model_providers.cliproxy.base_url="http://127.0.0.1:8317/v1"',
-    );
-    // The key is never an argument a process listing would show.
-    expect(codex?.argv.join(" ")).not.toContain(route.accessKey);
-    expect(asked).toEqual(["claude-code/a-work", "codex/default"]);
-
-    // Its own login, not pooled: run as before, with no pool settings.
-    const own = setup("ALLOW", {
-      pool: async () => null,
-      enabled: (id) => id === "codex",
-    });
-    await own.judge(input(codexBot));
-    expect(own.runs[0]?.argv.join(" ")).not.toContain("cliproxy");
-    expect(own.runs[0]?.env.BOKY_POOL_API_KEY).toBeUndefined();
-
-    // Pooled, but the pool isn't running: no run, and a person decides.
-    const down = setup("ALLOW", {
-      pool: async () => "unavailable",
-      enabled: (id) => id === "claude-code",
-    });
-    expect(await down.judge(input(claudeBot))).toBe("escalate");
-    expect(down.runs).toEqual([]);
+    expect(codexOnly.runs[0]?.env).toEqual({ HOME: "/homes/codex/default" });
+    expect(codexOnly.runs[0]?.argv.join(" ")).not.toContain("model_provider");
   });
 });
 
@@ -311,16 +273,16 @@ describe("OB-87: a failed judge falls back, a refusal never does", () => {
     });
   }
 
-  test("a judge whose pool is down is a failure like any other, so the next harness gets its turn", async () => {
+  test("a judge whose account is not ready is a failure like any other, so the next harness gets its turn", async () => {
     const asked: string[] = [];
     const h = setup("ALLOW", {
-      pool: async (id, accountId) => {
+      accountReady: async (id, accountId) => {
         asked.push(`${id}/${accountId}`);
-        return "unavailable";
+        return id === "codex";
       },
     });
-    expect(await h.judge(input(codexBot))).toBe("escalate");
-    expect(h.runs).toHaveLength(0);
+    expect(await h.judge(input(codexBot))).toBe("allow");
+    expect(h.runs.map((r) => r.argv[0])).toEqual(["/managed/codex"]);
     expect(asked).toEqual(["claude-code/default", "codex/default"]);
   });
 
@@ -463,139 +425,7 @@ describe("Approval Brain: explicit harness resolution (forBrain)", () => {
   });
 });
 
-describe("OB-88: pooled harness judge honours account pinning", () => {
-  const modelList = (ids: readonly string[]) => async () =>
-    new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-
-  const CLAUDE_IDS = (p: string) => [
-    `${p}/claude-opus-5-5`,
-    `${p}/claude-sonnet-5-5`,
-    `${p}/claude-haiku-5-5`,
-  ];
-
-  test("pins Claude Code model and ANTHROPIC_DEFAULT_* env vars to the chosen pooled account prefix", async () => {
-    const runs: HarnessRun[] = [];
-    const resolver = harnessJudgeResolver({
-      binary: async (id) => `/managed/${id}`,
-      enabled: () => true,
-      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
-      pool: async () => ({
-        url: "http://127.0.0.1:8317",
-        accessKey: "pool-key-0123456789",
-        prefix: "c-work",
-      }),
-      poolFetch: modelList(CLAUDE_IDS("c-work")),
-      run: async (r) => {
-        runs.push(r);
-        return { code: 0, stdout: "ALLOW" };
-      },
-    });
-    const judge = createModelJudge({
-      provider: () =>
-        resolver.forBrain({
-          kind: "harness",
-          runtimeId: "claude-code",
-          accountId: "a-work",
-        }),
-    });
-    expect(await judge(input(codexBot))).toBe("allow");
-    const [run] = runs;
-    expect(run?.argv[run.argv.indexOf("--model") + 1]).toBe(
-      "c-work/claude-sonnet-5-5",
-    );
-    expect(run?.env).toMatchObject({
-      HOME: "/homes/claude-code/a-work",
-      ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
-      ANTHROPIC_AUTH_TOKEN: "pool-key-0123456789",
-      ANTHROPIC_DEFAULT_MODEL: "c-work/claude-sonnet-5-5",
-      ANTHROPIC_DEFAULT_OPUS_MODEL: "c-work/claude-opus-5-5",
-      ANTHROPIC_DEFAULT_SONNET_MODEL: "c-work/claude-sonnet-5-5",
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: "c-work/claude-haiku-5-5",
-      ANTHROPIC_SMALL_FAST_MODEL: "c-work/claude-haiku-5-5",
-    });
-  });
-
-  test("pins Codex -m to the chosen pooled account prefix and strips foreign prefixes", async () => {
-    const runs: HarnessRun[] = [];
-    const resolver = harnessJudgeResolver({
-      binary: async (id) => `/managed/${id}`,
-      enabled: () => true,
-      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
-      pool: async () => ({
-        url: "http://127.0.0.1:8317",
-        accessKey: "pool-key-0123456789",
-        prefix: "x-work",
-      }),
-      poolFetch: modelList(["x-work/gpt-6-sol", "x-work/gpt-5.5"]),
-      run: async (r) => {
-        runs.push(r);
-        const out = r.argv[r.argv.indexOf("-o") + 1];
-        if (out) await writeFile(out, "ALLOW");
-        return { code: 0, stdout: "" };
-      },
-    });
-    const judge = createModelJudge({
-      provider: () =>
-        resolver.forBrain({
-          kind: "harness",
-          runtimeId: "codex",
-          accountId: "a-work",
-          model: "x-other/gpt-5.5",
-        }),
-    });
-    expect(await judge(input(claudeBot))).toBe("allow");
-    const [run] = runs;
-    expect(run?.argv[run.argv.indexOf("-m") + 1]).toBe("x-work/gpt-5.5");
-  });
-
-  test("fails closed (unavailable → escalate) without launching the CLI when the pooled pin cannot be verified", async () => {
-    const cases: Array<
-      [
-        "claude-code" | "codex",
-        (url: string, init: RequestInit) => Promise<Response>,
-      ]
-    > = [
-      ["claude-code", async () => new Response("down", { status: 503 })],
-      [
-        "claude-code",
-        modelList(["c-other/claude-opus-5-5", "c-other/claude-sonnet-5-5"]),
-      ],
-      ["codex", async () => new Response("down", { status: 503 })],
-      ["codex", modelList(["x-other/gpt-6-sol"])],
-    ];
-    for (const [runtimeId, poolFetch] of cases) {
-      const runs: HarnessRun[] = [];
-      const resolver = harnessJudgeResolver({
-        binary: async (id) => `/managed/${id}`,
-        enabled: () => true,
-        env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
-        pool: async () => ({
-          url: "http://127.0.0.1:8317",
-          accessKey: "pool-key-0123456789",
-          prefix: runtimeId === "claude-code" ? "c-work" : "x-work",
-        }),
-        poolFetch,
-        run: async (r) => {
-          runs.push(r);
-          return { code: 0, stdout: "ALLOW" };
-        },
-      });
-      const judge = createModelJudge({
-        provider: () =>
-          resolver.forBrain({
-            kind: "harness",
-            runtimeId,
-            accountId: "a-work",
-          }),
-      });
-      expect(await judge(input(claudeBot))).toBe("escalate");
-      expect(runs).toHaveLength(0);
-    }
-  });
-
+describe("OB-88: an explicit harness account must exist and be ready", () => {
   test("OB-88: removed or unready explicit harness account returns unavailable and escalates without running CLI", async () => {
     const runs: HarnessRun[] = [];
     const removed = harnessJudgeResolver({

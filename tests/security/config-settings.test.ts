@@ -493,7 +493,6 @@ test("bootstrap / security-boundary keys fail closed via wire RPC, handler, SQLi
     "recoverOwner",
     "httpRequestAllow",
     "mnemosyneBin",
-    "cliProxyBin",
     "hindsightUrl",
     "BOKY_HINDSIGHT_URL",
     "hindsightApiKey",

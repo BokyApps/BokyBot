@@ -39,7 +39,6 @@ import type { BotId } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
 import { accountDirs, ensureAccountHome } from "./account-home.ts";
 import { type AcpRuntimeOptions, acpRuntime } from "./acp.ts";
-import type { PoolRoute } from "./cliproxy/pool.ts";
 import { harnessEnv, run } from "./scan.ts";
 import {
   type RuntimeAdapter,
@@ -125,30 +124,14 @@ export interface GrokRuntimeOptions {
   enabled(): boolean;
   /** The Hub owner's own bot, shared with nobody (DF-35). */
   ownerOnly(botId: BotId): boolean;
-  /**
-   * OB-69d: the proxy's route for this account. A route carries the pool's access key and
-   * the account's model prefix; "unavailable" refuses the account; null means the account
-   * still signs in on its own (the direct CLI path, exactly as before this card).
-   */
-  pool?(accountId: string): Promise<PoolRoute>;
   logger: Pick<Logger, "warn">;
   /** Runs `grok models`; tests inject it. */
   listModels?: typeof run;
-  /** OB-69d: one real pooled call, for "Move to the pool"; tests inject a fake. */
-  verify?(input: {
-    url: string;
-    accessKey: string;
-    prefix: string;
-  }): Promise<{ ok: true } | { ok: false; reason: string }>;
   /** Tests inject the agent and bubblewrap. */
   acp?: Pick<AcpRuntimeOptions, "spawn" | "bwrap" | "setupMs">;
 }
 
-/**
- * `grok models`' list: `  * grok-4.7 (default)` and `  - grok-4.6` lines, ids only.
- * OB-69d: the default (the `*`/`(default)` line) is also read, for a pinned run that has
- * no model of its own: the proxy needs a model name to carry the prefix.
- */
+/** `grok models`' list: `  * grok-4.7 (default)` and `  - grok-4.6` lines, ids only. */
 export function parseGrokModels(stdout: string): RuntimeModel[] {
   const models: RuntimeModel[] = [];
   for (const line of stdout.split("\n").slice(0, 200)) {
@@ -159,145 +142,6 @@ export function parseGrokModels(stdout: string): RuntimeModel[] {
     if (id) models.push({ id, reasoning: [] });
   }
   return models;
-}
-
-/** The model the CLI would pick on its own, or null when the catalog doesn't say. */
-export function parseGrokDefaultModel(stdout: string): string | null {
-  for (const line of stdout.split("\n").slice(0, 200)) {
-    if (!/\(default\)/.test(line)) continue;
-    const id = /^\s*[*-]\s+([a-z0-9][a-z0-9._-]{0,63})/.exec(line)?.[1] ?? null;
-    if (id) return id;
-  }
-  return null;
-}
-
-/** OB-69d: the model a pooled, pinned request sends: `<prefix>/<model>`. */
-export function pinnedModel(prefix: string | null, model: string): string {
-  return prefix ? `${prefix}/${model}` : model;
-}
-
-/**
- * OB-69d: at most `max` bytes of a proxy answer, for the two verification requests. The
- * proxy is the Hub's own, but a bounded read keeps a wedged or replaced local process from
- * growing the Hub's memory.
- */
-async function readCapped(response: Response, max: number): Promise<string> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  let read = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      read += value.byteLength;
-      text += decoder.decode(value, { stream: true });
-      if (read >= max) break;
-    }
-  } catch {
-    // A cut stream is still what arrived before it: the status is what decides.
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  return text.slice(0, max);
-}
-
-/**
- * OB-69d: one real call through the proxy with the moved account's credential, before its
- * direct login is deleted. It asks the proxy for its model list, picks the model that
- * carries this account's prefix, and sends one tiny completion. Only the status decides;
- * no far-end text is echoed, and the access key never leaves the loopback origin.
- */
-export async function verifyPooledGrok(options: {
-  url: string;
-  accessKey: string;
-  prefix: string;
-  fetch?: (url: string, init: RequestInit) => Promise<Response>;
-  timeoutMs?: number;
-}): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const http = options.fetch ?? fetch;
-  let origin: string;
-  try {
-    const parsed = new URL(options.url);
-    // The access key may only go to the Hub's own loopback proxy (OB-69d, INV-07).
-    if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "[::1]")
-      return {
-        ok: false,
-        reason: "the subscription proxy is not available",
-      };
-    origin = parsed.origin;
-  } catch {
-    return { ok: false, reason: "the subscription proxy is not available" };
-  }
-  const signal = AbortSignal.timeout(options.timeoutMs ?? 30_000);
-  const auth = { authorization: `Bearer ${options.accessKey}` };
-  try {
-    const models = await http(new URL("/v1/models", origin).href, {
-      headers: auth,
-      redirect: "error",
-      signal,
-    });
-    if (!models.ok) {
-      await models.body?.cancel();
-      return {
-        ok: false,
-        reason: "the subscription proxy did not accept the moved login",
-      };
-    }
-    const listed = await (async (): Promise<{
-      data?: { id?: unknown }[];
-    } | null> => {
-      try {
-        return JSON.parse(await readCapped(models, 256 * 1024)) as {
-          data?: { id?: unknown }[];
-        };
-      } catch {
-        return null;
-      }
-    })();
-    const pinned = listed?.data?.find(
-      (m) => typeof m.id === "string" && m.id.startsWith(`${options.prefix}/`),
-    )?.id;
-    if (typeof pinned !== "string")
-      return {
-        ok: false,
-        reason: "the proxy did not list this account's models",
-      };
-    const answer = await http(new URL("/v1/chat/completions", origin).href, {
-      method: "POST",
-      headers: { ...auth, "content-type": "application/json" },
-      body: JSON.stringify({
-        model: pinned,
-        messages: [{ role: "user", content: "Say OK." }],
-        max_tokens: 1,
-        stream: false,
-      }),
-      redirect: "error",
-      signal,
-    });
-    if (answer.ok) {
-      await answer.body?.cancel();
-      return { ok: true };
-    }
-    const text = await readCapped(answer, 64 * 1024);
-    if (answer.status === 402 || grokOutOfCredits(text))
-      return { ok: false, reason: GROK_NO_CREDITS };
-    if (answer.status === 429)
-      return {
-        ok: false,
-        reason: "Grok is busy right now; try moving it again in a moment.",
-      };
-    return {
-      ok: false,
-      reason: "Grok did not answer through the Hub's proxy",
-    };
-  } catch {
-    return {
-      ok: false,
-      reason: "Grok did not answer through the Hub's proxy",
-    };
-  }
 }
 
 /** The trust file's text, or "" for none, a link, a non-file or one past 1 MiB. */
@@ -401,62 +245,19 @@ export async function trustRulesFolders(
 }
 
 export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
-  /**
-   * OB-69d: a pooled child gets the proxy's address and access key instead of its own
-   * login, and a pinned one names its account by model prefix. The home keeps only
-   * settings and sessions; no OAuth token is written there or put in the env.
-   */
-  const envFor = async (accountId: string): Promise<Record<string, string>> => {
-    const base = harnessEnv(options.dataDir, options.env, "grok", accountId);
-    const route = (await options.pool?.(accountId)) ?? null;
-    if (route === "unavailable")
-      throw new RuntimeRefused(
-        "This account's sign-in is in the Hub's pool, which isn't running yet; try again in a moment",
-      );
-    return route
-      ? {
-          ...base,
-          XAI_API_KEY: route.accessKey,
-          GROK_XAI_API_BASE_URL: `${route.url}/v1`,
-        }
-      : base;
-  };
-  const routeFor = async (accountId: string): Promise<PoolRoute> =>
-    (await options.pool?.(accountId)) ?? null;
+  /** The account's own home and login: Grok signs in for itself (`$HOME/.grok`). */
+  const envFor = (accountId: string): Record<string, string> =>
+    harnessEnv(options.dataDir, options.env, "grok", accountId);
   const adapters = new Map<string, RuntimeAdapter>();
-  const forAccount = async (
-    accountId: string,
-    model: string | undefined,
-    pinDefault = false,
-  ): Promise<RuntimeAdapter> => {
+  const forAccount = (accountId: string): RuntimeAdapter => {
     const { home } = accountDirs(options.dataDir, "grok", accountId);
-    const route = await routeFor(accountId);
-    const env = await envFor(accountId);
-    // OB-69d: a pinned pool account sends `<prefix>/<model>`; a session with no model of
-    // its own is started on the CLI's default, so the pin still names the account.
-    const pin = route && route !== "unavailable" ? route.prefix : null;
-    const chosen =
-      model ??
-      (pinDefault && pin && accountId !== "pool"
-        ? await defaultModel(accountId)
-        : undefined);
-    const key = [
-      accountId,
-      pin ?? "",
-      chosen ?? "",
-      env.XAI_API_KEY ?? "",
-      env.GROK_XAI_API_BASE_URL ?? "",
-    ].join("\0");
-    let adapter = adapters.get(key);
+    let adapter = adapters.get(accountId);
     if (!adapter) {
       adapter = acpRuntime({
         id: "grok",
-        args:
-          pin && chosen
-            ? ["agent", "-m", pinnedModel(pin, chosen), "stdio"]
-            : ["agent", "stdio"],
+        args: ["agent", "stdio"],
         detect: options.detect,
-        env,
+        env: envFor(accountId),
         home,
         gated: true,
         // OB-98: Grok reads the rules folder's AGENTS.md once it is trusted (`prepare`).
@@ -465,27 +266,12 @@ export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
         // failure and never the CLI's own text (which carries URLs and the plan's name).
         errorText: (error) =>
           grokOutOfCredits(error) ? GROK_NO_CREDITS : undefined,
-        // OB-69d: a later model change goes through the same pin, so it stays on the account.
-        ...(pin ? { modelFor: (m: string) => pinnedModel(pin, m) } : {}),
         ...options.acp,
       });
-      adapters.set(key, adapter);
+      adapters.set(accountId, adapter);
     }
     return adapter;
   };
-  /** The model `grok models` marks as default, through this account's own route. */
-  async function defaultModel(accountId: string): Promise<string | undefined> {
-    const install = await options.detect();
-    if (!install.path) return undefined;
-    const out = await (options.listModels ?? run)(
-      [install.path, "models"],
-      await envFor(accountId),
-      10_000,
-    );
-    return out?.code === 0
-      ? (parseGrokDefaultModel(out.stdout) ?? undefined)
-      : undefined;
-  }
   /** Removes any stale Hub ask-everything override before Grok starts. */
   const prepare = async (accountId: string) => {
     const { home } = accountDirs(options.dataDir, "grok", accountId);
@@ -496,9 +282,8 @@ export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
     const accountId = spec.accountId ?? "default";
     accountDirs(options.dataDir, "grok", accountId);
     if (
-      accountId !== "pool" &&
-      ((options.accountExists && !options.accountExists(accountId)) ||
-        (accountId !== "default" && !options.accountExists))
+      (options.accountExists && !options.accountExists(accountId)) ||
+      (accountId !== "default" && !options.accountExists)
     )
       throw new RuntimeRefused("This account is not ready: account not found");
     if (accountId !== "default") {
@@ -530,43 +315,30 @@ export function grokRuntime(options: GrokRuntimeOptions): RuntimeAdapter {
     } catch {
       throw new RuntimeRefused("Grok could not be given this bot's rules");
     }
-    return (await forAccount(accountId, spec.model, true)).openSession(spec);
+    return forAccount(accountId).openSession(spec);
   }
 
   return {
     id: "grok",
     detect: options.detect,
-    authStatus: async () =>
-      (await forAccount("default", undefined)).authStatus(),
-    signIn: async function* (mode) {
-      const adapter = await forAccount("default", undefined);
-      yield* adapter.signIn(mode);
-    },
+    authStatus: () => forAccount("default").authStatus(),
+    signIn: (mode) => forAccount("default").signIn(mode),
     models: async (accountId = "default") => {
       await prepare(accountId);
       let known: RuntimeModel[] = [];
       try {
-        known = await (await forAccount(accountId, undefined)).models(
-          accountId,
-        );
+        known = await forAccount(accountId).models(accountId);
       } catch {
         known = [];
       }
       if (known.length) return known;
       // Sol (OB-11): ACP learns the catalog only once a session opens, so a fresh Hub's
-      // picker would be empty. `grok models` lists it without starting an agent. A pooled
-      // account asks through the proxy, which serves its catalog with the access key.
+      // picker would be empty. `grok models` lists it without starting an agent.
       const install = await options.detect();
       if (!install.path) return [];
-      let env: Record<string, string>;
-      try {
-        env = await envFor(accountId);
-      } catch {
-        return [];
-      }
       const out = await (options.listModels ?? run)(
         [install.path, "models"],
-        env,
+        envFor(accountId),
         10_000,
       );
       return out?.code === 0 ? parseGrokModels(out.stdout) : [];

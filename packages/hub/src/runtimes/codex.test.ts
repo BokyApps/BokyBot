@@ -13,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId } from "@bokybot/protocol";
-import type { PoolRoute } from "./cliproxy/pool.ts";
 import {
   type CodexAuthMode,
   type CodexOptions,
@@ -69,17 +68,9 @@ function setup(
     logger?: CodexOptions["logger"];
     /** OB-105: false puts every session's bot on the host (`SessionSpec.hostAccess`). */
     sandbox?: boolean;
-    pool?: PoolRoute;
-    /** OB-83: the proxy's `GET /v1/models`, injected; the key never leaves the loopback test. */
-    poolFetch?: (url: string, init: RequestInit) => Promise<Response>;
-    /** OB-83: how many credentials the pool holds, where a test exercises the fallback. */
   } = {},
 ) {
   const runtime = codexRuntime({
-    ...(opts.pool !== undefined
-      ? { pool: async () => opts.pool as PoolRoute }
-      : {}),
-    ...(opts.poolFetch ? { poolFetch: opts.poolFetch } : {}),
     dataDir: DATA,
     detect: async () => opts.install ?? installed,
     env: opts.env ?? { PATH: "/usr/bin" },
@@ -219,197 +210,19 @@ test("API-key mode: printenv in a native command cannot see the vault key (canar
   expect(config["features.shell_snapshot"]).toBe(false);
 });
 
-const POOL = {
-  url: "http://127.0.0.1:40123",
-  accessKey: "a".repeat(64),
-  prefix: null,
-};
-
-test("OB-26: a pooled account's Codex talks to the pool, its key only in an env name commands never see", async () => {
-  // No ChatGPT login in CODEX_HOME: the proxy holds it.
-  const fake = fakeCodex({ turns: [[]], account: null });
-  const cwd = await folder();
-  const adapter = setup(fake, { pool: POOL });
-  await adapter.openSession(spec(cwd));
+test("a subscription account runs on its own ChatGPT login: no proxy provider, and none is needed", async () => {
+  const fake = fakeCodex({ turns: [[]] });
+  await setup(fake).openSession(spec(await folder()));
   const child = fake.spawned[0];
-  expect(child?.config.model_provider).toBe("cliproxy");
-  expect(child?.config["model_providers.cliproxy.base_url"]).toBe(
-    "http://127.0.0.1:40123/v1",
-  );
-  expect(child?.config["model_providers.cliproxy.wire_api"]).toBe("responses");
-  expect(child?.config["model_providers.cliproxy.requires_openai_auth"]).toBe(
-    false,
-  );
-  const envKey = child?.config["model_providers.cliproxy.env_key"] as string;
-  expect(child?.env[envKey]).toBe(POOL.accessKey);
-  // Codex's shell policy drops *KEY* names, so a command it runs can't print the key.
-  expect(envKey).toMatch(/KEY/);
-  expect(JSON.stringify(child?.argv)).not.toContain(POOL.accessKey);
+  expect(child?.config.model_provider).toBeUndefined();
+  expect(JSON.stringify(child?.config)).not.toContain("model_providers");
 });
 
-test("OB-26: a pooled account whose pool isn't up starts nothing; API-key mode never uses the pool", async () => {
-  const down = fakeCodex();
-  await expect(
-    setup(down, { pool: "unavailable" }).openSession(spec(await folder())),
-  ).rejects.toThrow("pool");
-  expect(down.spawned).toHaveLength(0);
-  const keyed = fakeCodex({ account: { type: "apiKey" } });
-  await setup(keyed, {
-    pool: POOL,
-    auth: { mode: "api-key", apiKey: "sk-from-vault" },
-  }).openSession(spec(await folder()));
-  expect(keyed.spawned[0]?.config.model_provider).toBeUndefined();
-  expect(JSON.stringify(keyed.spawned[0]?.env)).not.toContain(POOL.accessKey);
-});
-
-test("OB-26: an account that isn't pooled and has no ChatGPT login is still refused", async () => {
+test("an account with no ChatGPT login is refused", async () => {
   const fake = fakeCodex({ account: null });
-  await expect(
-    setup(fake, { pool: null }).openSession(spec(await folder())),
-  ).rejects.toThrow("not signed in with ChatGPT");
-});
-
-/** OB-83: what the proxy lists for one Codex credential. */
-const CODEX_IDS = (prefix: string) =>
-  [
-    "gpt-5.6-terra",
-    "gpt-6-astra",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-    "gpt-image-2",
-  ].map((id) => `${prefix}/${id}`);
-
-function modelList(ids: string[]) {
-  return async () =>
-    new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), {
-      status: 200,
-    });
-}
-
-const codexModels = (isDefault = "gpt-6.1-sol") => [
-  {
-    data: [
-      {
-        model: "gpt-6.1-sol",
-        displayName: "GPT-6.1-Sol",
-        isDefault: isDefault === "gpt-6.1-sol",
-      },
-      {
-        model: "gpt-6.1-terra",
-        displayName: "GPT-6.1-Terra",
-        isDefault: isDefault === "gpt-6.1-terra",
-      },
-    ],
-    nextCursor: null,
-  },
-];
-
-test("OB-83: a pinned Codex brain sends its own account's prefix, and strips one a caller supplied", async () => {
-  const pool = { ...POOL, prefix: "x-one" };
-  const fake = fakeCodex({ account: null, models: codexModels(), turns: [[]] });
-  const cwd = await folder();
-  const adapter = setup(fake, {
-    pool,
-    poolFetch: modelList(CODEX_IDS("x-one")),
-  });
-  const session = await adapter.openSession(
-    spec(cwd, { model: "x-other/gpt-6-astra" }),
+  await expect(setup(fake).openSession(spec(await folder()))).rejects.toThrow(
+    "not signed in with ChatGPT",
   );
-  expect(fake.sent("thread/start")[0]).toMatchObject({
-    model: "x-one/gpt-6-astra",
-  });
-  await collect(session);
-  expect(fake.sent("turn/start")[0]).toMatchObject({
-    model: "x-one/gpt-6-astra",
-  });
-  await session.setModel("x-another/gpt-5.6-terra", "high");
-  const events = await collect(session);
-  expect(events.at(-1)).toEqual({ type: "done" });
-  expect(fake.sent("turn/start").at(-1)).toMatchObject({
-    model: "x-one/gpt-5.6-terra",
-    effort: "high",
-  });
-});
-
-test("OB-83: a pinned Codex brain with no model names Codex's own default, prefixed, from the account's list", async () => {
-  const fake = fakeCodex({ account: null, models: codexModels(), turns: [[]] });
-  const adapter = setup(fake, {
-    pool: { ...POOL, prefix: "x-one" },
-    poolFetch: modelList(CODEX_IDS("x-one")),
-  });
-  const session = await adapter.openSession(spec(await folder()));
-  expect(fake.sent("thread/start")[0]).toMatchObject({
-    model: "x-one/gpt-6.1-sol",
-  });
-  await session.setModel("gpt-6.1-terra", "low");
-  await collect(session);
-  expect(fake.sent("turn/start").at(-1)).toMatchObject({
-    model: "x-one/gpt-6.1-terra",
-  });
-});
-
-test("OB-83: when a pinned account's models can't be read, two pooled Codex accounts refuse rather than let the pool choose", async () => {
-  const fake = fakeCodex({ account: null });
-  const adapter = setup(fake, {
-    pool: { ...POOL, prefix: "x-one" },
-    poolFetch: async () => new Response("nope", { status: 503 }),
-  });
-  await expect(adapter.openSession(spec(await folder()))).rejects.toThrow(
-    "rather than risk another account answering",
-  );
-  expect(fake.sent("thread/start")).toHaveLength(0);
-});
-
-test("OB-85: a pinned Codex account the proxy no longer serves refuses, even with one other account left (Sol, #510)", async () => {
-  const fake = fakeCodex({ account: null, turns: [[]] });
-  const adapter = setup(fake, {
-    pool: { ...POOL, prefix: "x-one" },
-    poolFetch: async () =>
-      new Response(JSON.stringify({ data: [{ id: "x-two/gpt-6.1-sol" }] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  await expect(adapter.openSession(spec(await folder()))).rejects.toThrow(
-    "rather than risk another account answering",
-  );
-  expect(fake.sent("thread/start")).toHaveLength(0);
-  expect(fake.sent("turn/start")).toHaveLength(0);
-});
-
-test("OB-83: the Codex pool brain stays on plain names, and a caller's prefix is stripped there too", async () => {
-  const fake = fakeCodex({ account: null, turns: [[]] });
-  const adapter = setup(fake, { pool: POOL });
-  await adapter.openSession(
-    spec(await folder(), { model: "x-other/gpt-6-sol" }),
-  );
-  expect(fake.sent("thread/start")[0]).toMatchObject({
-    model: "gpt-6-sol",
-  });
-});
-
-test("OB-83: a pinned Codex model list shows plain names, once each", async () => {
-  const fake = fakeCodex({
-    account: null,
-    models: [
-      {
-        data: [
-          { model: "x-one/gpt-6.1-sol", displayName: "Sol" },
-          { model: "gpt-6.1-terra", displayName: "Terra" },
-          { model: "x-one/gpt-6.1-sol", displayName: "Sol again" },
-        ],
-        nextCursor: null,
-      },
-    ],
-  });
-  const adapter = setup(fake, {
-    pool: { ...POOL, prefix: "x-one" },
-    poolFetch: modelList(CODEX_IDS("x-one")),
-  });
-  expect(await adapter.models()).toEqual([
-    { id: "gpt-6.1-sol", label: "Sol", reasoning: [] },
-    { id: "gpt-6.1-terra", label: "Terra", reasoning: [] },
-  ]);
 });
 
 test("API-key mode with no key in the vault starts nothing", async () => {

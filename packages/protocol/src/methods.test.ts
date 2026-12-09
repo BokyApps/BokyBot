@@ -682,24 +682,6 @@ const samples: Record<
       params: { runtimeId: "claude-code" },
       result: { ok: true },
     },
-    "runtime.pool.list": {
-      params: { runtimeId: "grok" },
-      result: {
-        accounts: [
-          {
-            runtimeId: "grok",
-            accountId: "default",
-            email: "owner@example.com",
-            status: "active",
-            disabled: false,
-          },
-        ],
-      },
-    },
-    "runtime.pool.move": {
-      params: { runtimeId: "grok", accountId: "default" },
-      result: { ok: true },
-    },
     "folder.roots.get": {
       params: {},
       result: {

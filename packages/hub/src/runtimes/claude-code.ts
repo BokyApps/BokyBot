@@ -43,15 +43,6 @@ import type { BotId, Risk } from "@bokybot/protocol";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { accountDirs, checkedAccountHome } from "./account-home.ts";
-import {
-  type ClaudeDefaults,
-  claudeDefaults,
-  listedModel,
-  PIN_UNCHECKED,
-  pinnedClaudeModel,
-  poolModelCache,
-} from "./cliproxy/models.ts";
-import type { PoolRoute } from "./cliproxy/pool.ts";
 import { HANDOFF_LEAD } from "./history.ts";
 import { discoveryShapes } from "./mcp.ts";
 import { ancestorRulesFiles } from "./rules.ts";
@@ -102,14 +93,6 @@ export interface ClaudeCodeOptions {
   ownerOnly(botId: BotId): boolean;
   /** Account emails never used, whatever the mode (the work account). */
   denyAccounts?: readonly string[];
-  /**
-   * OB-26: where a subscription account's traffic goes. The proxy's address and key when
-   * the account's login was moved into the pool; "unavailable" when it was but the proxy
-   * isn't up; null (or absent) when the account still signs in on its own.
-   */
-  pool?(accountId: string): Promise<PoolRoute>;
-  /** OB-85: tests inject the proxy's `GET /v1/models`; the Hub uses the global `fetch`. */
-  poolFetch?: (url: string, init: RequestInit) => Promise<Response>;
   logger: Pick<Logger, "warn" | "addSecret">;
   query?: ClaudeQueryFn;
 }
@@ -254,60 +237,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
   );
   const denied = new Set(options.denyAccounts?.map((a) => a.toLowerCase()));
   const windows = new Map<string, RuntimeUsage["windows"][number]>();
-  /** OB-85: the pool's model list per account, read once for this adapter's life. */
-  const poolModels = poolModelCache({
-    ...(options.poolFetch ? { fetch: options.poolFetch } : {}),
-  });
-
-  /**
-   * OB-85: the environment that keeps a pinned brain on its own account. Claude Code picks
-   * its default and its background model itself, so every family alias it may reach for is
-   * set to the newest model this credential lists. When that list can't be read, or this
-   * credential lists nothing (disabled or gone from the proxy), the session is refused:
-   * never run unpinned, even with one account left, because the one left may be another
-   * account, and one added later would drift an unpinned session (Sol's review of #510).
-   */
-  async function pinnedEnv(route: {
-    url: string;
-    accessKey: string;
-    prefix: string;
-  }): Promise<{ env: Record<string, string>; defaults: ClaudeDefaults }> {
-    const chosen = claudeDefaults((await poolModels(route)) ?? []);
-    if (!chosen) throw new RuntimeRefused(PIN_UNCHECKED);
-    const at = (model: string) => `${route.prefix}/${model}`;
-    return {
-      defaults: chosen,
-      env: {
-        ANTHROPIC_DEFAULT_MODEL: at(chosen.model),
-        ANTHROPIC_DEFAULT_OPUS_MODEL: at(chosen.opus),
-        ANTHROPIC_DEFAULT_SONNET_MODEL: at(chosen.sonnet),
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: at(chosen.haiku),
-        ANTHROPIC_SMALL_FAST_MODEL: at(chosen.haiku),
-        ...(chosen.fable
-          ? { ANTHROPIC_DEFAULT_FABLE_MODEL: at(chosen.fable) }
-          : {}),
-      },
-    };
-  }
-
-  /** OB-85: a model from the brain or a live change, on this account and no other. */
-  function sendable(
-    pin: string | null,
-    model: string,
-    defaults: ClaudeDefaults | null,
-  ): string {
-    try {
-      return pinnedClaudeModel(pin, model, defaults);
-    } catch {
-      throw new RuntimeRefused("this model name can't be used");
-    }
-  }
-
-  async function base(auth: ClaudeAuthMode): Promise<{
-    options: Options;
-    pin: string | null;
-    defaults: ClaudeDefaults | null;
-  }> {
+  async function base(auth: ClaudeAuthMode): Promise<{ options: Options }> {
     const install = await options.detect();
     if (install.status === "missing" || !install.path)
       throw new RuntimeRefused("Claude Code is not installed");
@@ -319,28 +249,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       throw new RuntimeRefused(
         "API-key mode has no Anthropic key in the vault",
       );
-    // API-key mode never goes through the pool: the key is billed on its own.
-    const route =
-      auth.mode === "subscription"
-        ? ((await options.pool?.(options.accountId ?? "default")) ?? null)
-        : null;
-    if (route === "unavailable")
-      throw new RuntimeRefused(
-        "This account's subscription is in the Hub's pool, which isn't running yet; try again in a moment",
-      );
-    const pin = route ? route.prefix : null;
-    // OB-85: a brain whose account is pooled names that account for every model it uses,
-    // including the ones the CLI picks on its own.
-    const pinned = route?.prefix
-      ? await pinnedEnv({
-          url: route.url,
-          accessKey: route.accessKey,
-          prefix: route.prefix,
-        })
-      : null;
     return {
-      pin,
-      defaults: pinned?.defaults ?? null,
       options: {
         pathToClaudeCodeExecutable: install.path,
         env: {
@@ -356,15 +265,6 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           ...(auth.mode === "api-key" && auth.apiKey
             ? { ANTHROPIC_API_KEY: auth.apiKey }
             : {}),
-          // OB-26: the pool. CLAUDE_CODE_SUBPROCESS_ENV_SCRUB above keeps the key out of
-          // Bash and hook children.
-          ...(route
-            ? {
-                ANTHROPIC_BASE_URL: route.url,
-                ANTHROPIC_AUTH_TOKEN: route.accessKey,
-              }
-            : {}),
-          ...(pinned?.env ?? {}),
         },
         // The same, from the SDK: each prompt is delivered as written (no `@`, no `/` commands).
         verbatimPrompts: true,
@@ -425,11 +325,9 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
             auth: () => ({ mode: "subscription" }),
           }).models()
         : probe(async (q) => {
-            // OB-85: a pooled account's list may arrive prefixed; the picker shows the plain
-            // name a person knows, and the Hub adds the account's own prefix when it sends it.
             const seen = new Set<string>();
             return (await q.supportedModels()).flatMap((m) => {
-              const id = listedModel(m.value);
+              const id = m.value;
               if (!id || seen.has(id)) return [];
               seen.add(id);
               return [
@@ -487,9 +385,6 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       /** Tool calls the Hub refused, so their results read `denied`. */
       const refused = new Set<string>();
       const permissionMode: PermissionMode = "bypassPermissions";
-      /** OB-85: the account's pin, once the route is known, for every later model change. */
-      let sessionPin: string | null = null;
-      let sessionDefaults: ClaudeDefaults | null = null;
       /** The CLI could not find the session to resume (OB-98: a new cwd is a new project). */
       let lost = false;
       const start = async (resume: string | undefined) => {
@@ -507,9 +402,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 ]
               : [];
           });
-          const { options: shared, pin, defaults } = await base(auth);
-          sessionPin = pin;
-          sessionDefaults = defaults;
+          const { options: shared } = await base(auth);
           q = query({
             prompt,
             options: {
@@ -532,9 +425,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               allowedTools: tools.map((t) => `mcp__${HUB_SERVER}__${t.name}`),
               includePartialMessages: true,
               ...(resume ? { resume } : {}),
-              ...(spec.model
-                ? { model: sendable(sessionPin, spec.model, sessionDefaults) }
-                : {}),
+              ...(spec.model ? { model: spec.model } : {}),
               ...(level ? { effort: level } : {}),
               canUseTool: async (_name, input) => ({
                 behavior: "allow",
@@ -709,8 +600,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
         },
         async setModel(model, reasoning) {
           const level = effort(reasoning);
-          // OB-85: a live model change goes through the same pin as the session's own model.
-          await q.setModel(sendable(sessionPin, model, sessionDefaults));
+          await q.setModel(model);
           if (level) await q.applyFlagSettings({ effortLevel: level });
         },
         async close() {

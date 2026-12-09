@@ -635,13 +635,6 @@ export interface AcpRuntimeOptions {
    * and `data` only to match, and its text is never forwarded (INV-01).
    */
   errorText?(error: unknown): string | undefined;
-  /**
-   * OB-69d: the model id the agent is actually asked for, when it differs from the one the
-   * Hub validated against the agent's own catalog. A pooled Grok account sends
-   * `<prefix>/<model>` so the proxy picks that one credential; the catalog still lists the
-   * plain id, which is what the brain picker shows and what `setModel` checks first.
-   */
-  modelFor?(model: string): string;
 }
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -943,9 +936,7 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
         // An agent that offers no catalog runs its default; one that does must offer it.
         if (!models) return;
         if (!models.includes(model)) throw new Error("model not offered");
-        // OB-69d: what the agent is asked for may carry a pool prefix; the catalog and the
-        // brain picker keep the plain id.
-        const requested = options.modelFor?.(model) ?? model;
+        const requested = model;
         if (modelConfig) {
           const applied = modelOption(
             Configured.parse(

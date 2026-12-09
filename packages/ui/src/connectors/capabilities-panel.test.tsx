@@ -474,7 +474,7 @@ test("a source with one model hides the model picker, a source with two shows it
           {
             ...brainOffer,
             available: false,
-            note: "Turn on the subscription proxy.",
+            note: "Sign in to Codex first.",
           },
         ],
         selections: {},
@@ -487,7 +487,7 @@ test("a source with one model hides the model picker, a source with two shows it
   }) as HTMLOptionElement;
   expect(option.disabled).toBe(true);
   // OB-78d: the reason is text under the row, not only inside the option's name.
-  expect(scoped.getByText(/Turn on the subscription proxy/)).toBeTruthy();
+  expect(scoped.getByText(/Sign in to Codex first/)).toBeTruthy();
 });
 
 // ── OB-78d: Recipes Boss made ──────────────────────────────────────────────────
@@ -907,7 +907,7 @@ test("OB-75: a result that arrives after its source changed is dropped instead o
   ).toBeNull();
 });
 
-test("OB-69d: a pooled brain source gets an Account select naming Pool and each account, and no other source does", () => {
+test("straight harness (Sarel 2026-12-09): a brain source has no Account select", () => {
   const grok: CapabilityOffer = {
     slot: "x_search",
     source: { kind: "brain", brainId: "harness:grok:default" },
@@ -915,117 +915,18 @@ test("OB-69d: a pooled brain source gets an Account select naming Pool and each 
     models: ["default"],
     available: true,
   };
-  const claude: CapabilityOffer = {
-    slot: "web_search",
-    source: { kind: "brain", brainId: "harness:claude-code:default" },
-    label: "Claude – owner@example.com · Claude sub",
-    models: ["default"],
-  };
-  const pooledAccounts = {
-    grok: [
-      {
-        runtimeId: "grok" as const,
-        accountId: "default",
-        email: "owner@example.com",
-        status: "active",
-        disabled: false,
-      },
-      {
-        runtimeId: "grok" as const,
-        accountId: "a-second",
-        email: "second@example.com",
-        status: "active",
-        disabled: false,
-      },
-    ],
-  };
   const html = renderToStaticMarkup(
     <CapabilityFields
-      offers={[grok, claude]}
+      offers={[grok]}
       value={{
         x_search: {
           source: { kind: "brain", brainId: "harness:grok:default" },
           model: "default",
-          accountId: "a-second",
-        },
-        web_search: {
-          source: { kind: "brain", brainId: "harness:claude-code:default" },
-          model: "default",
         },
       }}
       onChange={() => {}}
-      pooledAccounts={pooledAccounts}
     />,
   );
-  expect(html).toContain('aria-label="X search account"');
-  expect(html).toContain(">Pool (any account)<");
-  expect(html).toContain(">owner@example.com<");
-  expect(html).toContain(">second@example.com<");
-  expect(html).toContain('value="a-second" selected=""');
-  // A Claude Code search has no model to carry a pin, so it shows no Account select.
-  expect(html).not.toContain('aria-label="Web search account"');
-});
-
-test("OB-69d: choosing Pool clears the pin, and choosing an account names it", async () => {
-  const grok: CapabilityOffer = {
-    slot: "x_search",
-    source: { kind: "brain", brainId: "harness:grok:default" },
-    label: "Grok · SuperGrok sub",
-    models: ["default"],
-    available: true,
-  };
-  let current: CapabilitySelections = {
-    x_search: {
-      source: { kind: "brain", brainId: "harness:grok:default" },
-      model: "default",
-      accountId: "default",
-    },
-  };
-  const seen: CapabilitySelections[] = [];
-  function Harness() {
-    const [value, setValue] = useState(current);
-    return (
-      <CapabilityFields
-        offers={[grok]}
-        value={value}
-        onChange={(next) => {
-          seen.push(next);
-          current = next;
-          setValue(next);
-        }}
-        pooledAccounts={{
-          grok: [
-            {
-              runtimeId: "grok",
-              accountId: "default",
-              email: "owner@example.com",
-              status: "active",
-              disabled: false,
-            },
-            {
-              runtimeId: "grok",
-              accountId: "a-second",
-              email: "second@example.com",
-              status: "active",
-              disabled: false,
-            },
-          ],
-        }}
-      />
-    );
-  }
-  const q = rtl.render(<Harness />);
-  await q.findByLabelText("X search account");
-  rtl.fireEvent.change(q.getByLabelText("X search account"), {
-    target: { value: "pool" },
-  });
-  expect(seen.at(-1)?.x_search?.accountId).toBe("pool");
-  rtl.fireEvent.change(q.getByLabelText("X search account"), {
-    target: { value: "a-second" },
-  });
-  expect(seen.at(-1)?.x_search?.accountId).toBe("a-second");
-  expect(seen.at(-1)?.x_search?.source).toEqual({
-    kind: "brain",
-    brainId: "harness:grok:default",
-  });
+  expect(html).not.toContain("X search account");
+  expect(html).not.toContain("Pool (any account)");
 });

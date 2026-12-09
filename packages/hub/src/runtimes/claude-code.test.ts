@@ -16,7 +16,6 @@ import {
   type ClaudeQueryFn,
   claudeCodeRuntime,
 } from "./claude-code.ts";
-import type { PoolRoute } from "./cliproxy/pool.ts";
 import { createHubMcp } from "./mcp.ts";
 import {
   type RuntimeApproval,
@@ -35,28 +34,6 @@ const HUB_ENV = {
   CLAUDE_CODE_OAUTH_TOKEN: "stray-oauth-token",
   BOKY_TOKEN: "hub-token",
 };
-
-/** OB-83: what the proxy's `GET /v1/models` answers, as a prefixed account lists it. */
-const CLAUDE_IDS = (prefix: string) =>
-  [
-    "claude-opus-4-8",
-    "claude-opus-5",
-    "claude-opus-5-5",
-    "claude-sonnet-4-6",
-    "claude-sonnet-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-4-5-20251001",
-    "claude-haiku-5-5",
-    "claude-fable-5-1",
-    "claude-fable-5-2",
-  ].map((id) => `${prefix}/${id}`);
-
-function modelList(ids: string[]) {
-  return async () =>
-    new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), {
-      status: 200,
-    });
-}
 
 /**
  * One scripted step: an SDK message as is, a tool call, or a wait for interrupt. `auto`: a
@@ -241,10 +218,6 @@ function harness(
     lost?: string[];
     /** OB-105: false puts the session's bot on the host (`SessionSpec.hostAccess`). */
     sandbox?: boolean;
-    pool?: PoolRoute;
-    /** OB-83: the proxy's `GET /v1/models`, injected; the key never leaves the loopback test. */
-    poolFetch?: (url: string, init: RequestInit) => Promise<Response>;
-    /** OB-83: how many credentials the pool holds, where a test exercises the fallback. */
   } = {},
 ) {
   const sdk = fakeSdk(turns, {
@@ -268,10 +241,6 @@ function harness(
     auth: () => opts.auth ?? { mode: "subscription" },
     ownerOnly: () => opts.ownerOnly ?? true,
     denyAccounts: ["Work@Example.com"],
-    ...(opts.pool !== undefined
-      ? { pool: async () => opts.pool as PoolRoute }
-      : {}),
-    ...(opts.poolFetch ? { poolFetch: opts.poolFetch } : {}),
     logger,
     query: sdk.query,
   });
@@ -320,6 +289,8 @@ describe("claude code runtime (DF-35)", () => {
     expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
     expect(env.BOKY_TOKEN).toBeUndefined();
+    // Straight harness (Sarel 2026-12-09): the account's own login, never a proxy.
+    expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
     expect(env.CLAUDE_CONFIG_DIR).toBe("/srv/boky/runtimes/claude-code/home");
     // Only the allow-list and the runtime's own home reach the CLI.
     for (const name of Object.keys(env))
@@ -330,213 +301,6 @@ describe("claude code runtime (DF-35)", () => {
         "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
         "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
       ]).toContain(name);
-  });
-
-  test("OB-26: a pooled account's Claude Code talks to the pool, and Bash children are scrubbed of its key", async () => {
-    const pool = {
-      url: "http://127.0.0.1:40123",
-      accessKey: "b".repeat(64),
-      prefix: null,
-    };
-    const h = harness([], { pool });
-    await h.adapter.openSession(h.spec());
-    const env = h.sdk.started[0]?.env ?? {};
-    expect(env.ANTHROPIC_BASE_URL).toBe(pool.url);
-    expect(env.ANTHROPIC_AUTH_TOKEN).toBe(pool.accessKey);
-    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
-    expect(env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe("1");
-  });
-
-  test("OB-26: a pooled account whose pool isn't up starts nothing; API-key mode and unpooled accounts never use it", async () => {
-    const down = harness([], { pool: "unavailable" });
-    await expect(down.adapter.openSession(down.spec())).rejects.toThrow("pool");
-    expect(down.sdk.started).toHaveLength(0);
-    const pool = {
-      url: "http://127.0.0.1:40123",
-      accessKey: "b".repeat(64),
-      prefix: null,
-    };
-    const keyed = harness([], {
-      pool,
-      auth: { mode: "api-key", apiKey: KEY },
-    });
-    await keyed.adapter.openSession(keyed.spec());
-    expect(keyed.sdk.started[0]?.env?.ANTHROPIC_BASE_URL).toBeUndefined();
-    expect(keyed.sdk.started[0]?.env?.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
-    const own = harness([], { pool: null });
-    await own.adapter.openSession(own.spec());
-    expect(own.sdk.started[0]?.env?.ANTHROPIC_BASE_URL).toBeUndefined();
-  });
-
-  test("OB-83: a pinned brain sends its own account's prefix on an explicit model, resolves aliases cleanly, and strips one a caller supplied", async () => {
-    const pool = {
-      url: "http://127.0.0.1:40123",
-      accessKey: "b".repeat(64),
-      prefix: "c-one",
-    };
-    const h = harness([], {
-      pool,
-      poolFetch: modelList(CLAUDE_IDS("c-one")),
-    });
-    await h.adapter.openSession(h.spec({ model: "opus" }));
-    expect(h.sdk.started[0]?.model).toBe("c-one/claude-opus-5-5");
-    await h.adapter.openSession(h.spec({ model: "opus[1m]" }));
-    expect(h.sdk.started[1]?.model).toBe("c-one/claude-opus-5-5[1m]");
-    await h.adapter.openSession(h.spec({ model: "default" }));
-    expect(h.sdk.started[2]?.model).toBe("c-one/claude-sonnet-5-5");
-    await h.adapter.openSession(h.spec({ model: "opusplan" }));
-    expect(h.sdk.started[3]?.model).toBe("opusplan");
-    const other = harness([], {
-      pool,
-      poolFetch: modelList(CLAUDE_IDS("c-one")),
-    });
-    const session = await other.adapter.openSession(
-      other.spec({ model: "c-other/claude-opus-5-5" }),
-    );
-    expect(other.sdk.started[0]?.model).toBe("c-one/claude-opus-5-5");
-    await session.setModel("g-other/opus", "high");
-    expect(other.sdk.control).toEqual([
-      "model:c-one/claude-opus-5-5",
-      "effort:high",
-    ]);
-    expect(JSON.stringify(other.sdk.started[0]?.model)).not.toContain(
-      "c-other",
-    );
-  });
-
-  test("OB-83: a pinned brain with no model of its own sets every default Claude Code may pick to the account's models", async () => {
-    let calls = 0;
-    const h = harness([], {
-      pool: {
-        url: "http://127.0.0.1:40123",
-        accessKey: "b".repeat(64),
-        prefix: "c-one",
-      },
-      poolFetch: async () => {
-        calls++;
-        return modelList(CLAUDE_IDS("c-one"))();
-      },
-    });
-    const spec = h.spec();
-    delete spec.model;
-    await h.adapter.openSession(spec);
-    const env = h.sdk.started[0]?.env ?? {};
-    expect(h.sdk.started[0]?.model).toBeUndefined();
-    expect(env.ANTHROPIC_DEFAULT_MODEL).toBe("c-one/claude-sonnet-5-5");
-    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("c-one/claude-opus-5-5");
-    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("c-one/claude-sonnet-5-5");
-    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("c-one/claude-haiku-5-5");
-    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe("c-one/claude-fable-5-2");
-    expect(env.ANTHROPIC_SMALL_FAST_MODEL).toBe("c-one/claude-haiku-5-5");
-    // Read once for this adapter's life, not on every session.
-    const again = h.spec();
-    delete again.model;
-    await h.adapter.openSession(again);
-    expect(calls).toBe(1);
-  });
-
-  test("OB-83: when a pinned account's models can't be read, two pooled accounts refuse rather than let the pool choose", async () => {
-    const down = harness([], {
-      pool: {
-        url: "http://127.0.0.1:40123",
-        accessKey: "b".repeat(64),
-        prefix: "c-one",
-      },
-      poolFetch: async () => new Response("nope", { status: 503 }),
-    });
-    const spec = down.spec();
-    delete spec.model;
-    await expect(down.adapter.openSession(spec)).rejects.toThrow(
-      "rather than risk another account answering",
-    );
-    // An explicit model does not help: the CLI's own background model would still be plain.
-    await expect(
-      down.adapter.openSession(down.spec({ model: "opus" })),
-    ).rejects.toThrow("rather than risk another account answering");
-    expect(down.sdk.started).toHaveLength(0);
-  });
-
-  test("OB-85: a pinned account the proxy no longer serves refuses, even with one other account left (Sol, #510)", async () => {
-    // Personal is disabled in the proxy (its marker remains); only work answers. The list
-    // reaches the proxy but names nothing of personal's: never run unpinned onto work.
-    const h = harness([], {
-      pool: {
-        url: "http://127.0.0.1:40123",
-        accessKey: "b".repeat(64),
-        prefix: "c-one",
-      },
-      poolFetch: async () =>
-        new Response(
-          JSON.stringify({
-            data: [
-              { id: "c-two/claude-opus-5-5" },
-              { id: "c-two/claude-haiku-5-5" },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
-    });
-    const spec = h.spec();
-    delete spec.model;
-    await expect(h.adapter.openSession(spec)).rejects.toThrow(
-      "rather than risk another account answering",
-    );
-    // A list that can't be read refuses the same way, whatever else is pooled.
-    const down = harness([], {
-      pool: {
-        url: "http://127.0.0.1:40123",
-        accessKey: "b".repeat(64),
-        prefix: "c-one",
-      },
-      poolFetch: async () => new Response("nope", { status: 503 }),
-    });
-    const again = down.spec();
-    delete again.model;
-    await expect(down.adapter.openSession(again)).rejects.toThrow(
-      "rather than risk another account answering",
-    );
-    expect(h.sdk.started).toHaveLength(0);
-    expect(down.sdk.started).toHaveLength(0);
-  });
-
-  test("OB-83: the pool brain stays on plain names, and a caller's prefix is stripped there too", async () => {
-    const pool = {
-      url: "http://127.0.0.1:40123",
-      accessKey: "b".repeat(64),
-      prefix: null,
-    };
-    const h = harness([], { pool });
-    await h.adapter.openSession(h.spec({ model: "c-other/claude-opus-5-5" }));
-    expect(h.sdk.started[0]?.model).toBe("claude-opus-5-5");
-    expect(h.sdk.started[0]?.env?.ANTHROPIC_DEFAULT_MODEL).toBeUndefined();
-  });
-
-  test("OB-83: a pinned account's model picker shows plain names, once each", async () => {
-    const h = harness([], {
-      pool: {
-        url: "http://127.0.0.1:40123",
-        accessKey: "b".repeat(64),
-        prefix: "c-one",
-      },
-      poolFetch: modelList(CLAUDE_IDS("c-one")),
-      models: [
-        {
-          value: "c-one/claude-sonnet-5-5",
-          displayName: "Sonnet",
-          description: "",
-        },
-        { value: "claude-opus-5-5", displayName: "Opus", description: "" },
-        {
-          value: "c-one/claude-sonnet-5-5",
-          displayName: "Sonnet (again)",
-          description: "",
-        },
-      ],
-    });
-    expect(await h.adapter.models()).toEqual([
-      { id: "claude-sonnet-5-5", label: "Sonnet", reasoning: [] },
-      { id: "claude-opus-5-5", label: "Opus", reasoning: [] },
-    ]);
   });
 
   test("the CLI is told to scrub credentials from Bash children, so an approved script cannot print the vault key", async () => {

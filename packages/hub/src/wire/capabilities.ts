@@ -261,42 +261,20 @@ export async function wireCapabilities(
     ],
     attachments,
     // OB-69: the other three sources. Each closure runs after this object is built; the
-    // pool, the harness scan and the Grok adapter are declared further down.
+    // harness scan and the Grok adapter are declared further down.
     sources: {
       brains: async () =>
         (await deps.runtimes().brains.summary(BOOTSTRAP_USER_ID)).brains,
-      pool: () => deps.runtimes().cliProxy?.endpoint() ?? null,
-      // OB-69d: the pooled account's model prefix, for a pinned source.
-      pin: (runtimeId, accountId) =>
-        deps.runtimes().poolable(runtimeId)
-          ? deps.runtimes().pinFor(runtimeId, accountId)
-          : Promise.resolve(null),
-      poolCodexReady: async () => {
-        const management = deps.runtimes().cliProxy?.management();
-        if (!management) return false;
-        try {
-          return (await management.credentials()).some(
-            (c) => c.provider === "codex" && !c.disabled && !c.unavailable,
-          );
-        } catch {
-          return false;
-        }
-      },
       grokRun: grokCapabilityRun({
         dataDir: config.dataDir,
         env: config.runtimeEnv ?? {},
         detect: () => deps.runtimes().grok.detect(),
-        // Deferred like `detect`: the pool and pin live in the runtimes' wiring.
-        pool: (accountId) => deps.runtimes().poolRoute("grok")(accountId),
-        pin: (accountId) => deps.runtimes().pinFor("grok", accountId),
       }),
       // OB-69c: Grok's own image tool, in the same account home.
       grokMediaRun: grokMediaRun({
         dataDir: config.dataDir,
         env: config.runtimeEnv ?? {},
         detect: () => deps.runtimes().grok.detect(),
-        pool: (accountId) => deps.runtimes().poolRoute("grok")(accountId),
-        pin: (accountId) => deps.runtimes().pinFor("grok", accountId),
       }),
       // OB-69b: Claude Code's own WebSearch, in the account's own home. `claudeCode` is
       // wired after this; this closure runs only after the whole assembly is built.
@@ -304,9 +282,6 @@ export async function wireCapabilities(
         dataDir: config.dataDir,
         env: config.runtimeEnv ?? {},
         detect: () => deps.runtimes().claudeCode.detect(),
-        // Deferred like `detect`: the pool lives in the runtimes' wiring.
-        pool: (accountId) =>
-          deps.runtimes().poolRoute("claude-code")(accountId),
       }),
       vaultItems,
       // OB-78c: the built-ins plus the owner's saved recipes; a function so a save is

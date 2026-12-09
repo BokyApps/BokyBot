@@ -83,14 +83,6 @@ export interface HarnessScanOptions {
   codexSpawn?: CodexSpawn;
   /** Account emails never used (the work account): reported as `refused`. */
   denyAccounts?: readonly string[];
-  /**
-   * OB-26: an account whose login was moved into the pool has none left in its CLI home;
-   * it is signed in as the pool says (its marker's email), not as the CLI would report.
-   */
-  pooled?(
-    id: ManagedRuntimeId,
-    accountId: string,
-  ): Promise<{ email: string | null } | null>;
   /** Searched after `PATH` and `~/.local/bin`. Tests pass their own. */
   systemDirs?: readonly string[];
   timeoutMs?: number;
@@ -408,25 +400,6 @@ export function harnessScanner(options: HarnessScanOptions) {
       adapter,
       ...mode,
     };
-    // OB-69d: a pooled account's login is in the proxy, not in its CLI home, and Grok's
-    // "signed in" line would otherwise be read from a CLI that has nothing to sign in with.
-    // The marker's email is the account; the proxy's own status is on the credential.
-    const pooled =
-      MANAGED.has(id) && (id === "grok" || auth?.mode === "subscription")
-        ? ((await options.pooled?.(id as ManagedRuntimeId, accountId)) ?? null)
-        : null;
-    if (pooled) {
-      const email = pooled.email?.toLowerCase();
-      const refused =
-        !!email &&
-        !!options.denyAccounts?.some((d) => d.toLowerCase() === email);
-      return {
-        ...view,
-        signIn: refused ? "refused" : "signed-in",
-        pooled: true,
-        ...(pooled.email ? { account: pooled.email } : {}),
-      };
-    }
     // OB-12: OpenCode's free models need no account, so a found OpenCode is ready.
     if (id === "opencode") return { ...view, signIn: "signed-in" };
     // OB-99: agy has no status command, so "signed in" is its sign-in file being there —
@@ -548,7 +521,6 @@ export function harnessScanner(options: HarnessScanOptions) {
               signIn: status.signIn,
               refused: status.signIn === "refused",
               ready: !reason,
-              ...(status.pooled ? { pooled: true } : {}),
               ...(reason ? { reason } : {}),
               ...(options.allowSwarm?.(id, a.id) ? { allowSwarm: true } : {}),
             };

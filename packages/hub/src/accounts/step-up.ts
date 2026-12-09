@@ -82,9 +82,6 @@ export const STEP_UP_METHODS = [
   "runtime.login.submit",
   "runtime.login.cancel",
   "runtime.login.signOut",
-  // OB-69d: moving a live subscription login into the proxy, and only that (listing the
-  // pool is a read, owner-only in the handler).
-  "runtime.pool.move",
   // RF-14: mutating Layer 2 runtime configuration (reading diagnostics is owner-only).
   "hub.config.set",
   // 1-click Hub update trigger: owner only + strict step-up.
@@ -106,7 +103,6 @@ export const STRICT_STEP_UP: readonly string[] = [
   "runtime.account.remove",
   "runtime.login.start",
   "runtime.login.submit",
-  "runtime.pool.move",
   "runtime.install",
   "runtime.enable",
   "brain.approval.set",

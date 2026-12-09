@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "What a bot is, what a brain is, and how to change either"
-updated: "2026-12-08"
+updated: "2026-12-09"
 sources: []
 ---
 # Bots and brains
@@ -86,30 +86,15 @@ the bot's sandbox.
 What a bot should say if asked: "Antigravity is Google's Gemini through your own Antigravity
 subscription. The Hub has one Antigravity account, yours, and runs your own unshared bots
 through the official agy client for chats, routines, and delegations — never
-shared, never served as an OpenAI-compatible proxy, never in the account pool, and never as
-approvals or a backup. Its usage bars are read through the official agy CLI, never by the Hub
+shared, never served as an OpenAI-compatible proxy, and never as approvals or a backup. Its usage bars are read through the official agy CLI, never by the Hub
 reading tokens or calling Google directly."
 
-### Grok in the account pool
+### Every harness on its own sign-in
 
-Claude Code and Codex accounts join the Hub's account pool as they sign in. Grok joins only
-when you ask it to: a Grok card with its own sign-in shows **Move to the pool**. The Hub imports
-that sign-in into the bundled proxy, checks it with one real pooled call, and only then removes
-the copy the Grok tool was using. If the check fails — no credits, the proxy is off, the account
-is refused — nothing changes, and the card says why in one sentence. Until you move it, Grok
-works exactly as it did before. **Add another Grok account** signs in through the proxy directly:
-it shows a link and a code, and the account is added to the pool with no token left in its
-folder. A pooled Grok account's card says **In the pool**; **Sign out** takes it back out.
-
-A pooled Claude Code or Codex account's card says **Uses you@example.com only**: its brain sends
-every turn to that account, and its CLI's own default and background models are pointed at the
-same account, so a conversation can never drift to another login. (Grok's card says **In the
-pool**, and its brain pins the account the same way.)
-
-With more than one pooled account you can choose one: the Brain picker has a **Pool (any
-account)** entry, and each pooled account keeps its own entry. Picking an account's entry runs
-that account's turns only; **Pool (any account)** lets the pool share the work and keep one
-conversation on one account.
+Each harness account signs in with its own tool's flow (Grok shows a link and a code) and
+runs on that sign-in only. There is no account pool and no **Pool (any account)** brain: a
+bot's Brain select names the one account it thinks with. (The Hub used to put Claude Code,
+Codex and Grok sign-ins behind a bundled proxy; that was removed on 2026-12-09.)
 
 ### How a harness brain gets its rules
 

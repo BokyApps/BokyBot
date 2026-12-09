@@ -1,7 +1,7 @@
 /**
- * OB-79/OB-69d/OB-89: Settings > Brains as the reference — one column of logo cards (two Claude
- * accounts, Codex, Grok, OpenCode, Command Code and an API brain), the same page
- * with one account open, and a Grok account moved into the pool (RF-17 scenario module).
+ * OB-79/OB-89: Settings > Brains as the reference — one column of logo cards (two Claude
+ * accounts, Codex, Grok, OpenCode, Command Code and an API brain), and the same page
+ * with one account open (RF-17 scenario module).
  */
 import { createStore, type HubClient } from "@bokybot/client";
 import {
@@ -232,28 +232,6 @@ const noBrains = {
   request: () => new Promise<never>(() => {}),
 } as unknown as HubClient;
 
-/** OB-69d: the same page with one Grok account direct and one already in the pool. */
-const proofGrokPoolHarnesses: HarnessView[] = proofBrainHarnesses.map((h) =>
-  h.id === "grok"
-    ? {
-        ...h,
-        accounts: [
-          ...(h.accounts ?? []),
-          {
-            id: "a-second",
-            label: "sarel@example.com",
-            email: "sarel@example.com",
-            createdAt: 1_791_000_000_000,
-            signIn: "signed-in",
-            refused: false,
-            ready: true,
-            pooled: true,
-          },
-        ],
-      }
-    : h,
-);
-
 /** OB-76: Settings > Brains, optionally with one account's actions open. */
 function brainsScreen(
   expanded?: string,
@@ -287,11 +265,5 @@ export const brainScreens: readonly Screen[] = [
     name: "settings-brains-expanded",
     tab: "settings",
     render: () => brainsScreen("harness:claude-code:a-work"),
-  },
-  // OB-69d: a direct Grok account with "Move to the pool" open, and one already in the pool.
-  {
-    name: "settings-brains-grok-pool",
-    tab: "settings",
-    render: () => brainsScreen("harness:grok:default", proofGrokPoolHarnesses),
   },
 ];

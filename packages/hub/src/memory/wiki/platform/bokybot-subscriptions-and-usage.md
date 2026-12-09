@@ -1,7 +1,7 @@
 ---
 title: "Subscriptions and usage"
-summary: "Which sign-ins exist, how the account pool works, and what the usage bars show"
-updated: "2026-12-08"
+summary: "Which sign-ins exist, why every harness runs on its own sign-in, and what the usage bars show"
+updated: "2026-12-09"
 sources: []
 ---
 # Subscriptions and usage
@@ -25,32 +25,17 @@ bots do not use your subscriptions.
 **Antigravity** (Google Gemini on your personal Antigravity subscription) is restricted to
 the owner's single account and unshared bots running through the unmodified official `agy`
 client (chats, routines, delegations, and project work) — never served over the
-OpenAI-compatible model proxy, never as the Approval brain or a backup brain, and it never
-joins the account pool. See [[bokybot-bots-and-brains]].
+OpenAI-compatible model proxy, and never as the Approval brain or a backup brain. See
+[[bokybot-bots-and-brains]].
 
-## The account pool
+## Straight harness, no account pool
 
-The Hub bundles **CLIProxyAPI** and supervises it on loopback, so several accounts of one
-harness can share the work with session affinity and token refresh handled in one place. The
-proxy is invisible in normal use: harness children are pointed at it, the keys are fresh for
-each Hub run and never shown, and it never listens on a public interface. Claude Code and
-Codex accounts move into the pool as they sign in.
-
-Grok is the exception: it moves only when you click **Move to the pool** on its card, after one
-real pooled call has succeeded, so a working direct sign-in is never taken unattended. **Add
-another Grok account** signs in through the proxy and goes straight into the pool. A pooled Grok
-account's card says **In the pool**, and **Sign out** takes it out.
-
-Each pooled account also gets its own name inside the proxy, so a capability or a brain can name
-one account instead of letting the pool choose (see [[bokybot-capabilities]]). The name is a
-short internal label; no token, key or folder path is ever part of it. A bot whose brain is one
-pooled account uses only that account: its card says **Uses you@example.com only**, and the
-CLI's own default and background models are pointed at the same account, so a turn can never
-drift to another login. A bot on the **Pool (any account)** entry shares the pool's accounts.
-
-The fuller account-pool page (Disable/Enable per account, a shared usage view) is planned. Where
-the pool is not set up, a harness still uses its own account directly. The pooled data path above
-is already in use.
+Every harness brain runs straight through its own official command-line tool, on that
+account's own sign-in. There is no subscription proxy or account pool: Sarel removed
+CLIProxyAPI on 2026-12-09 rather than risk a provider treating a proxied or shared login as a
+terms-of-service breach (Antigravity's terms in particular can get an account banned). Each
+account is its own brain: pick the account you want on the bot's Brain select. Several
+accounts of one harness never share work automatically.
 
 ## Usage bars
 
@@ -62,13 +47,14 @@ shows no bars.
 
 What is read today:
 
-- **Claude Code** and **Codex** — through the pool, with the account's own token. The Hub
-  never stores that token.
+- **Claude Code** — Anthropic's own usage endpoint, asked with the account's own sign-in. The
+  Hub only reads that sign-in; it never stores or refreshes it, so an account idle long enough
+  for its sign-in to expire shows as unavailable until its next chat.
+- **Codex** — asked of Codex itself for each signed-in account.
 - **OpenCode Go** — the Go key from the Hub's OpenCode home.
 - **Command Code** — its 5-hour, weekly and monthly windows.
 - **Grok** — the plan's credit usage for the current period (weekly on SuperGrok), asked of
-  Grok itself for each Grok account that signs in on its own. A Grok account moved into the
-  pool shows no bars yet.
+  Grok itself for each signed-in Grok account.
 - **Antigravity** — its Gemini and Claude/GPT 5-hour and weekly quota bars, read by running
   Google's official unmodified `agy usage` CLI (the Hub never reads the sign-in token or calls
   Google directly). When its quota runs out, the chat also says so and when it resets, if Google said.

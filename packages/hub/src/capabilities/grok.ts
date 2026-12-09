@@ -33,13 +33,7 @@ import { join, sep } from "node:path";
 import { type AttachmentMediaType, LIMITS } from "@bokybot/protocol";
 import { attachmentMediaType } from "../attachments/store.ts";
 import { accountDirs } from "../runtimes/account-home.ts";
-import type { PoolRoute } from "../runtimes/cliproxy/pool.ts";
-import {
-  GROK_NO_CREDITS,
-  grokOutOfCredits,
-  parseGrokDefaultModel,
-  pinnedModel,
-} from "../runtimes/grok.ts";
+import { GROK_NO_CREDITS, grokOutOfCredits } from "../runtimes/grok.ts";
 import { harnessEnv, run } from "../runtimes/scan.ts";
 import type { RuntimeInstall } from "../runtimes/types.ts";
 import {
@@ -157,13 +151,6 @@ export interface GrokCapabilityOptions {
   env: Readonly<Record<string, string | undefined>>;
   /** The Grok runtime's detect, so this uses the same installed binary. */
   detect(): Promise<RuntimeInstall>;
-  /**
-   * OB-69d: where a pooled account's run goes; null for a direct login. Same route the
-   * brain uses, so a source run and a turn reach the account the same way.
-   */
-  pool?(accountId: string): Promise<PoolRoute>;
-  /** OB-69d: the pooled account's model prefix, or null when it is not pooled. */
-  pin?(accountId: string): Promise<string | null>;
   /** Tests inject a fake CLI. */
   run?: typeof run;
   timeoutMs?: number;
@@ -174,57 +161,6 @@ export interface GrokMediaOptions extends GrokCapabilityOptions {
   /** Tests pin the session id; production uses a fresh UUID per call. */
   sessionId?: () => string;
   mediaTimeoutMs?: Partial<Record<GrokMediaSlot, number>>;
-}
-
-/**
- * OB-69d: the child env and, when the selection pins one, the model that carries the
- * account's prefix. A pinned run asks the CLI for its own default model id once, because
- * the prefix has to go on a real model name; the pool's own choice (`"pool"`) sends none
- * and the proxy picks an account.
- */
-async function poolSetup(
-  options: GrokCapabilityOptions,
-  installPath: string,
-  input: { accountId: string; pinAccountId?: string | undefined },
-): Promise<{
-  env: Record<string, string>;
-  model: string | null;
-  home: string;
-}> {
-  const home = input.pinAccountId ?? input.accountId;
-  const route = (await options.pool?.(home)) ?? null;
-  if (route === "unavailable")
-    throw new CapabilitySourceError(
-      "capability_unavailable",
-      "the subscription proxy that holds this Grok sign-in is off; turn it on in Settings",
-    );
-  let prefix: string | null = null;
-  if (input.pinAccountId) {
-    prefix = (await options.pin?.(input.pinAccountId)) ?? null;
-    if (!prefix)
-      throw new CapabilitySourceError(
-        "capability_unavailable",
-        "that pooled Grok account is not available",
-      );
-  }
-  const env: Record<string, string> = {
-    ...harnessEnv(options.dataDir, options.env, "grok", home),
-    ...(route
-      ? {
-          XAI_API_KEY: route.accessKey,
-          GROK_XAI_API_BASE_URL: `${route.url}/v1`,
-        }
-      : {}),
-  };
-  if (!prefix) return { env, model: null, home };
-  const out = await (options.run ?? run)([installPath, "models"], env, 10_000);
-  const id = out?.code === 0 ? parseGrokDefaultModel(out.stdout) : null;
-  if (!id)
-    throw new CapabilitySourceError(
-      "capability_unavailable",
-      "Grok's default model could not be read, so the account can't be pinned",
-    );
-  return { env, model: pinnedModel(prefix, id), home };
 }
 
 /** `grok -p --output-format json` prints one object; take the answer, never raw output. */
@@ -276,7 +212,12 @@ export function grokCapabilityRun(options: GrokCapabilityOptions) {
     const root = join(options.dataDir, "capability-runs");
     await mkdir(root, { recursive: true, mode: 0o700 });
     const cwd = await mkdtemp(join(root, "grok-"));
-    const setup = await poolSetup(options, install.path, input);
+    const env = harnessEnv(
+      options.dataDir,
+      options.env,
+      "grok",
+      input.accountId,
+    );
     const prompt =
       input.slot === "x_search"
         ? [
@@ -295,8 +236,6 @@ export function grokCapabilityRun(options: GrokCapabilityOptions) {
           ].join("\n");
     const args = [
       install.path,
-      // OB-69d: a pinned pooled account names its credential in the model.
-      ...(setup.model ? ["-m", setup.model] : []),
       "-p",
       prompt,
       "--output-format",
@@ -317,7 +256,7 @@ export function grokCapabilityRun(options: GrokCapabilityOptions) {
       join(cwd, "leader.sock"),
     ];
     try {
-      const out = await runCli(args, setup.env, timeoutMs, {
+      const out = await runCli(args, env, timeoutMs, {
         cwd,
         signal: input.signal,
       });
@@ -387,7 +326,12 @@ export function grokMediaRun(options: GrokMediaOptions) {
     const root = join(options.dataDir, "capability-runs");
     await mkdir(root, { recursive: true, mode: 0o700 });
     const cwd = await mkdtemp(join(root, `grok-${input.slot}-`));
-    const setup = await poolSetup(options, install.path, input);
+    const env = harnessEnv(
+      options.dataDir,
+      options.env,
+      "grok",
+      input.accountId,
+    );
     const id = sessionId();
     const tool = GROK_MEDIA_TOOLS[input.slot];
     const denied = DENIED.split(",")
@@ -402,8 +346,6 @@ export function grokMediaRun(options: GrokMediaOptions) {
     ].join("\n");
     const args = [
       install.path,
-      // OB-69d: a pinned pooled account names its credential in the model.
-      ...(setup.model ? ["-m", setup.model] : []),
       "-p",
       prompt,
       "--output-format",
@@ -431,7 +373,7 @@ export function grokMediaRun(options: GrokMediaOptions) {
     const timeoutMs =
       options.mediaTimeoutMs?.[input.slot] ?? MEDIA_TIMEOUT_MS[input.slot];
     try {
-      const out = await runCli(args, setup.env, timeoutMs, {
+      const out = await runCli(args, env, timeoutMs, {
         cwd,
         signal: input.signal,
       });
@@ -461,7 +403,7 @@ export function grokMediaRun(options: GrokMediaOptions) {
           `Grok could not make that ${input.slot}; sign in to Grok again`,
         );
       const answer = parseGrokAnswer(out.stdout) ?? "";
-      const session = await sessionDir(options.dataDir, setup.home, id);
+      const session = await sessionDir(options.dataDir, input.accountId, id);
       const roots = [cwd, ...(session ? [session] : [])];
       const found = await locateMedia(roots, answer);
       if (found === "too-large")

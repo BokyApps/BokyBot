@@ -50,12 +50,6 @@ export const CapabilitySource = z.discriminatedUnion("kind", [
 ]);
 export type CapabilitySource = z.infer<typeof CapabilitySource>;
 
-/**
- * OB-69d: a Hub account id (`BrainAccountId`) or `"pool"`. Kept local because
- * `domain.ts` imports this module; the shape is the same one `BrainAccountId` checks.
- */
-const AccountId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/, "account id");
-
 /** A source as a stable string: a select's `value`, and the UI's option key. */
 export function capabilitySourceKey(source: CapabilitySource): string {
   switch (source.kind) {
@@ -90,12 +84,6 @@ export const CapabilitySelection = z
     /** The provider source's id, kept for old clients. */
     providerId: ProviderId.optional(),
     model: label,
-    /**
-     * OB-69d: which pooled account serves a brain source. A `BrainAccountId` pins one of
-     * the runtime's pooled accounts; `"pool"` (or absent) lets the pool choose. It is
-     * never a credential, a proxy file name or an email, and it only applies to a brain.
-     */
-    accountId: AccountId.optional(),
     // Options are labels such as voice/language, never credentials or arbitrary JSON.
     options: z
       .record(label, label)
@@ -120,13 +108,6 @@ export const CapabilitySelection = z
         code: "custom",
         path: ["providerId"],
         message: "providerId disagrees with the source",
-      });
-    // OB-69d: only a brain goes through the subscription pool, so only a brain takes a pin.
-    if (selection.accountId !== undefined && selection.source?.kind !== "brain")
-      ctx.addIssue({
-        code: "custom",
-        path: ["accountId"],
-        message: "only a brain source names a pooled account",
       });
   });
 export type CapabilitySelection = z.infer<typeof CapabilitySelection>;

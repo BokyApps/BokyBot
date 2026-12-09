@@ -58,10 +58,6 @@ async function setup(
     grokOut?: Awaited<ReturnType<typeof run>>;
     /** OB-69c: the real media runner's CLI answer, for its own failure sentences. */
     grokMediaOut?: Awaited<ReturnType<typeof run>>;
-    /** OB-69d: the runtime reports two pooled accounts, one Grok and one Codex. */
-    pinned?: () => boolean;
-    /** OB-69d: a brain marked as pooled, for the grouped offer. */
-    pooledBrains?: boolean;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "boky-cap-sources-"));
@@ -144,7 +140,6 @@ async function setup(
       ref: { kind: "harness", runtimeId: "grok", accountId: "default" },
       label: "Grok",
       ready: true,
-      ...(options.pooledBrains ? { pooled: true } : {}),
       models: [],
     },
     {
@@ -159,19 +154,16 @@ async function setup(
   ];
   const grokCalls: {
     accountId: string;
-    pinAccountId?: string;
     query: string;
     slot: string;
   }[] = [];
   const grokMediaCalls: {
     accountId: string;
-    pinAccountId?: string;
     prompt: string;
     slot: string;
   }[] = [];
   const claudeCalls: {
     accountId: string;
-    pinAccountId?: string;
     query: string;
   }[] = [];
   const pinnedCalls: { url: string; headers: Record<string, string> }[] = [];
@@ -209,22 +201,6 @@ async function setup(
       });
     return new Response("unexpected host", { status: 404 });
   };
-  const poolRequests: { url: string; auth: string | null; body: unknown }[] =
-    [];
-  const pool = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(req) {
-      const body = req.method === "POST" ? await req.json() : null;
-      poolRequests.push({
-        url: new URL(req.url).pathname,
-        auth: req.headers.get("authorization"),
-        body,
-      });
-      return Response.json({ data: [{ b64_json: png.toString("base64") }] });
-    },
-  });
-  cleanups.push(() => pool.stop(true));
   const secretsSeen: string[] = [];
   const capabilities = createCapabilities({
     storage,
@@ -237,15 +213,6 @@ async function setup(
     }),
     sources: {
       brains: async () => brains,
-      pool: () => ({ url: pool.url.origin, accessKey: "pool-access-key" }),
-      // OB-69d: a pinned pooled account's model prefix; absent means "not pooled".
-      pin: async (runtimeId, accountId) =>
-        options.pinned?.() &&
-        ((runtimeId === "grok" && accountId === "a-grok") ||
-          (runtimeId === "codex" && accountId === "a-codex"))
-          ? `${runtimeId === "grok" ? "g-abc123def456" : "x-abc123def456"}`
-          : null,
-      poolCodexReady: async () => true,
       grokRun: options.grokOut
         ? grokCapabilityRun({
             dataDir: join(dir, "grok-capability"),
@@ -259,9 +226,6 @@ async function setup(
         : async (input) => {
             grokCalls.push({
               accountId: input.accountId,
-              ...(input.pinAccountId
-                ? { pinAccountId: input.pinAccountId }
-                : {}),
               query: input.query,
               slot: input.slot,
             });
@@ -283,9 +247,6 @@ async function setup(
           : async (input) => {
               grokMediaCalls.push({
                 accountId: input.accountId,
-                ...(input.pinAccountId
-                  ? { pinAccountId: input.pinAccountId }
-                  : {}),
                 prompt: input.prompt,
                 slot: input.slot,
               });
@@ -294,7 +255,6 @@ async function setup(
       claudeRun: async (input) => {
         claudeCalls.push({
           accountId: input.accountId,
-          ...(input.pinAccountId ? { pinAccountId: input.pinAccountId } : {}),
           query: input.query,
         });
         return '[{"title":"A hit","url":"https://example.com/hit","snippet":"A snippet"}]';
@@ -358,7 +318,6 @@ async function setup(
     grokMediaCalls,
     claudeCalls,
     pinnedCalls,
-    poolRequests,
     secretsSeen,
     logger,
   };
@@ -374,11 +333,14 @@ test("a slot offers its signed-in brains, matching vault keys and providers, wit
     true,
   );
   expect(listed?.offers.some((o) => o.source?.kind === "provider")).toBe(true);
+  // Straight harness (Sarel 2026-12-09): Codex has no image source of its own.
   expect(
-    listed?.sourceOffers?.find(
-      (o) => o.slot === "image" && o.source?.kind === "brain",
-    )?.label,
-  ).toContain("ChatGPT sub");
+    listed?.sourceOffers?.some(
+      (o) =>
+        o.source?.kind === "brain" &&
+        o.source.brainId === "harness:codex:default",
+    ),
+  ).toBe(false);
   const grokImage = listed?.sourceOffers?.find(
     (o) =>
       o.slot === "image" &&
@@ -420,7 +382,6 @@ test("a slot offers its signed-in brains, matching vault keys and providers, wit
   expect(text).not.toContain("tvly-secret");
   expect(text).not.toContain("xai-secret");
   expect(text).not.toContain("sk-openai-secret");
-  expect(text).not.toContain("pool-access-key");
   expect(
     new Set(
       [...(listed?.sourceOffers ?? []), ...(listed?.offers ?? [])].map(
@@ -438,46 +399,10 @@ test("a slot with no source says what would enable it, in plain words, and speec
     "Speech needs an xAI API key in the vault (your Grok subscription doesn't include speech in the CLI).",
   );
   expect(hints.get("tts")).toContain("doesn't include speech in the CLI");
-  // Image is served by the signed-in Grok and Codex brains, so it gets no hint.
+  // Image is served by the signed-in Grok brain, so it gets no hint.
   expect(hints.has("image")).toBe(false);
   // Video has no Grok source: 1.0.77 has no text-to-video tool.
   expect(hints.get("video")).toContain("text-to-video");
-});
-
-test("Codex image is chosen, saved and tested through the pool, and never becomes a provider", async () => {
-  const h = await setup();
-  const selection = h.brain("harness:codex:default", "gpt-image-2.5");
-  await h.set("image", selection);
-  expect(h.capabilities.selections().image).toEqual(selection);
-  const result = await h.runTest("image", selection, "a red fox");
-  expect(result?.ok).toBe(true);
-  expect(result?.output).toBe("Image generated.");
-  expect(result?.attachments?.[0]?.mediaType).toBe("image/png");
-  expect(h.poolRequests[0]).toEqual({
-    url: "/v1/images/generations",
-    auth: "Bearer pool-access-key",
-    body: {
-      model: "gpt-image-2.5",
-      prompt: "a red fox",
-      n: 1,
-      response_format: "b64_json",
-    },
-  });
-  const tool = h.capabilities.tools.find(
-    (t) => t.def.spec.name === "generate_image",
-  );
-  const generated = await tool?.run(
-    { text: "a blue heron" },
-    {
-      bot: h.owner.bot,
-      userId: h.owner.user.id,
-      callId: newId("toolCall"),
-      tainted: false,
-      signal: AbortSignal.timeout(5000),
-    },
-  );
-  expect(generated?.status).toBe("ok");
-  expect(generated?.attachments?.[0]?.mediaType).toBe("image/png");
 });
 
 test("Grok X and web search are chosen, saved and tested through the account's CLI", async () => {
@@ -788,86 +713,8 @@ test("a vault key's transport refuses another host before it sends the key", asy
   ).rejects.toThrow("destination was refused");
 });
 
-test("OB-69d: a pinned Codex image names that account's prefix in the proxy request; the pool's choice names none", async () => {
-  const h = await setup({ pinned: () => true });
-  const pinned = {
-    ...h.brain("harness:codex:default", "gpt-image-2.5"),
-    accountId: "a-codex",
-  };
-  await h.set("image", pinned);
-  await h.runTest("image", pinned, "a red fox");
-  expect(h.poolRequests[0]?.body).toMatchObject({
-    model: "x-abc123def456/gpt-image-2.5",
-  });
-  const pool = h.brain("harness:codex:default", "gpt-image-2.5");
-  await h.set("image", pool);
-  await h.runTest("image", pool, "a blue heron");
-  expect(h.poolRequests[1]?.body).toMatchObject({ model: "gpt-image-2.5" });
-});
-
-test("OB-69d: a pinned Grok search names the account the runner must use, and the pool's choice names none", async () => {
-  const h = await setup({ pinned: () => true });
-  const pinned = {
-    ...h.brain("harness:grok:default", "default"),
-    accountId: "a-grok",
-  };
-  await h.set("x_search", pinned);
-  await h.runTest("x_search", pinned, "the newest launch");
-  expect(h.grokCalls[0]).toEqual({
-    accountId: "default",
-    pinAccountId: "a-grok",
-    query: "the newest launch",
-    slot: "x_search",
-  });
-  const pool = h.brain("harness:grok:default", "default");
-  await h.set("web_search", pool);
-  await h.runTest("web_search", pool, "weather tomorrow");
-  expect(h.grokCalls[1]).not.toHaveProperty("pinAccountId");
-});
-
-test("OB-69d: a pin that is not a pooled account of that runtime is refused, and a Claude search cannot be pinned", async () => {
-  const h = await setup({ pinned: () => true });
-  await expect(
-    h.set("x_search", {
-      ...h.brain("harness:grok:default", "default"),
-      accountId: "a-other",
-    }),
-  ).rejects.toThrow("not available");
-  await expect(
-    h.set("web_search", {
-      ...h.brain("harness:claude-code:default", "default"),
-      accountId: "a-codex",
-    }),
-  ).rejects.toThrow("can't be pinned");
-  expect(h.capabilities.selections().x_search).toBeUndefined();
-});
-
-test("OB-69d: a pooled Grok runtime is offered once, so the Account select is what names an account", async () => {
-  const h = await setup({ pooledBrains: true, pinned: () => true });
-  const list = (await h.list()) as {
-    sourceOffers?: {
-      slot: string;
-      label?: string;
-      available?: boolean;
-      source?: { kind: string; brainId?: string };
-    }[];
-  };
-  const grok = (list.sourceOffers ?? []).filter(
-    (o) =>
-      o.source?.kind === "brain" &&
-      o.source.brainId?.startsWith("harness:grok:"),
-  );
-  expect(grok.map((o) => o.slot).sort()).toEqual([
-    "image",
-    "web_search",
-    "x_search",
-  ]);
-  expect(grok.every((o) => o.label === "Grok · SuperGrok sub")).toBe(true);
-  expect(grok.every((o) => o.available === true)).toBe(true);
-});
-
 test("autoWireForBrain fills unset slots for signed-in harnesses and never overwrites owner choices", async () => {
-  const h = await setup({ pooledBrains: true });
+  const h = await setup();
   await h.capabilities.autoWireForBrain("claude-code", "default");
   expect(h.capabilities.selections().web_search).toEqual({
     source: { kind: "brain", brainId: "harness:claude-code:default" },

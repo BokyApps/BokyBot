@@ -142,7 +142,7 @@ test("a query that looks like a flag stays one positional argument after --", as
   expect(seen.filter((value) => value === query)).toHaveLength(1);
 });
 
-test("a pooled Claude account reaches the subscription proxy, not a missing CLI login", async () => {
+test("a Claude search runs on the account's own login, with no proxy or key in its env", async () => {
   const dir = dataDir();
   let seen: Record<string, string> = {};
   const fake: typeof run = async (_argv, env) => {
@@ -153,11 +153,6 @@ test("a pooled Claude account reaches the subscription proxy, not a missing CLI 
     dataDir: dir,
     env: {},
     detect: async () => install,
-    pool: async () => ({
-      url: "http://127.0.0.1:8317",
-      accessKey: "proxy-access-key",
-      prefix: null,
-    }),
     run: fake,
   });
   await runner({
@@ -165,31 +160,9 @@ test("a pooled Claude account reaches the subscription proxy, not a missing CLI 
     query: "q",
     signal: AbortSignal.timeout(1000),
   });
-  expect(seen.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8317");
-  expect(seen.ANTHROPIC_AUTH_TOKEN).toBe("proxy-access-key");
+  expect(seen.ANTHROPIC_BASE_URL).toBeUndefined();
+  expect(seen.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
   expect(seen.ANTHROPIC_API_KEY).toBeUndefined();
-});
-
-test("a pooled account whose proxy is down is refused before a child starts", async () => {
-  let started = false;
-  const runner = claudeCapabilityRun({
-    dataDir: dataDir(),
-    env: {},
-    detect: async () => install,
-    pool: async () => "unavailable",
-    run: async () => {
-      started = true;
-      return null;
-    },
-  });
-  await expect(
-    runner({
-      accountId: "default",
-      query: "q",
-      signal: AbortSignal.timeout(1000),
-    }),
-  ).rejects.toThrow("subscription proxy");
-  expect(started).toBe(false);
 });
 
 test("a missing or too-old Claude reports it plainly and never starts a child", async () => {

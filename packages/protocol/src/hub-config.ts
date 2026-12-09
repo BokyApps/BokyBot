@@ -20,7 +20,6 @@ export const RUNTIME_CONFIG_KEYS = [
   "xaiClientId",
   "subscriptionsOff",
   "memoryProvider",
-  "cliProxy",
   "hindsightLlmProvider",
   "hindsightLlmModel",
   "memoryWriteApproval",

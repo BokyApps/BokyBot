@@ -13,10 +13,6 @@ import {
 } from "./memory/recall/mnemosyne-install.ts";
 import { recallProvider } from "./memory/recall/select.ts";
 import { hubNodeUrl } from "./nodes/hub-device.ts";
-import {
-  cliProxyCommand,
-  installCliProxy,
-} from "./runtimes/cliproxy/install.ts";
 import { startHub } from "./server.ts";
 
 let config: ReturnType<typeof loadConfig>;
@@ -37,63 +33,18 @@ const logger = createLogger({ level: config.logLevel });
 const assembled = await assembleHub(config, { logger, syncLogLevel: true });
 // RF-14: after storage opens and migrates, use the DB-merged effective runtime config.
 const effectiveConfig = assembled.config;
-// OB-25/OB-26: the subscription pool. Before the Hub serves anything, refused logins leave
-// the pool; with the proxy already installed it starts and the signed-in brains move into
-// it here, before any session can hold a CLI login the move would take away (Sol, #406).
-// A first install downloads in the background, and the move follows it.
-const pool = async () => {
-  const proxy = assembled.cliProxy;
-  if (!proxy) return;
-  await proxy.start();
-  for (let i = 0; i < 300 && proxy.state() === "starting"; i++)
-    await Bun.sleep(100);
-  const pooled = await assembled.poolAccounts();
-  if (pooled?.moved.length)
-    logger.info("accounts moved into the pool", { count: pooled.moved.length });
-  for (const f of pooled?.failed ?? []) logger.warn("account not pooled", f);
-  // OB-69d: with the proxy up, every pooled credential gets its slot's pin prefix (the
-  // first pass ran before the proxy existed, so it had no management client to set one).
-  const pinned = await assembled.reconcilePool();
-  if (pinned.removed)
-    logger.info("pool credentials removed", { count: pinned.removed });
-  // OB-28: warms the sidebar's usage cache, and the log shows the pool's usage can be read.
-  const usage = await assembled.subscriptions.list().catch(() => []);
-  const accounts = usage.flatMap((s) => s.accounts);
-  logger.info("subscription usage read", {
-    subscriptions: usage.length,
-    accounts: accounts.length,
-    unavailable: accounts.filter((a) => a.unavailable).length,
-  });
-};
-const reconciled = await assembled.reconcilePool();
-if (reconciled.removed)
-  logger.info("pool credentials removed", { count: reconciled.removed });
-if (effectiveConfig.cliProxy && assembled.cliProxy) {
-  const proxyOptions = {
-    dataDir: effectiveConfig.dataDir,
-    ...(effectiveConfig.cliProxy.bin
-      ? { bin: effectiveConfig.cliProxy.bin }
-      : {}),
-  };
-  if (await cliProxyCommand(proxyOptions)) await pool();
-  else
-    void installCliProxy(proxyOptions).then(
-      async (outcome) => {
-        if (!outcome.ok) {
-          logger.warn("cliproxy could not be installed", {
-            reason: outcome.reason,
-          });
-          return;
-        }
-        logger.info("cliproxy installed");
-        if (!stopping) await pool();
-      },
-      (e) =>
-        logger.warn("cliproxy install failed", {
-          error: e instanceof Error ? e.name : "unknown",
-        }),
-    );
-}
+// OB-28: warms the sidebar's usage cache, and the log shows each brain's usage can be read.
+void assembled.subscriptions.list().then(
+  (usage) => {
+    const accounts = usage.flatMap((s) => s.accounts);
+    logger.info("subscription usage read", {
+      subscriptions: usage.length,
+      accounts: accounts.length,
+      unavailable: accounts.filter((a) => a.unavailable).length,
+    });
+  },
+  () => {},
+);
 const hub = await startHub(effectiveConfig, {
   logger,
   handler: assembled.handler,

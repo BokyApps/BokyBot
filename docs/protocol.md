@@ -1233,7 +1233,7 @@ Defined in `domain.ts` (P-02): `User`, `Device` (+ `DeviceInfo`, `DevicePolicy`)
   that runtime is off it is turned on, which needs a recent sign-in (as `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
 directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
 disabling uses a live trusted session) persists a per-brain swarm toggle in
-`brain_settings` (`harness:<runtimeId>:<accountId>`, `harness:<runtimeId>:pool`, or
+`brain_settings` (`harness:<runtimeId>:<accountId>` or
 `api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
 task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
 task runs cap helper delegation at a single focused subagent (`allowSwarm` absent or
@@ -1658,14 +1658,12 @@ Owner-only client methods:
   the provider-only view; `allSelections` is the whole set. A null selection clears
   the Hub default. Model lists and the source are validated before saving; a vault
   handle is checked to be the owner's, active, an API key and a service that can serve
-  the slot, without reading its value. A Codex brain needs the subscription proxy;
-  a Grok search brain needs the Grok CLI. OB-69d adds an optional `accountId` to a
-  `brain` selection: `"pool"` (or absent) lets the pool choose, and a Hub account id
-  pins that pooled account (it must be a pooled account of the same runtime; a Claude
-  Code search has no model to carry a pin and is refused). The pin is a Hub account
-  id, never a credential file name, an email or a token.
+  the slot, without reading its value. A Grok brain needs the Grok CLI, a Claude Code
+  search brain the Claude Code CLI; each runs on its own account's login. (OB-69d's
+  `accountId` pin on a `brain` selection was removed with the subscription proxy on
+  2026-12-09; an old selection that still carries one parses, and the pin is dropped.)
 - `capability.test {slot, selection, input}` → `{ok, output, attachments?}`. It works
-  for every source kind: a provider, a brain (the pool or the Grok CLI), a vault key
+  for every source kind: a provider, a brain (the Grok or Claude Code CLI), a vault key
   (read on the Hub, sent only to its catalogue host) or a recipe. Input is
   `{text?, attachmentId?}` with at least one present. Text is capped at 16,000
   characters; an audio attachment must belong to the authenticated caller.
@@ -1712,9 +1710,10 @@ OB-69's source resolution is behind these fields:
 
 - A **brain** runs under the owner's own signed-in harness. A subscription brain is
   refused for a bot owned by or shared with another user, exactly as a harness turn is.
-  Codex image generation goes through the bundled subscription proxy's
-  `/v1/images/generations` route with its in-memory access key; Grok X and web search
-  run the Grok CLI in that brain account's home with only a search tool allowed.
+  Grok X and web search, and Grok images, run the Grok CLI in that brain account's home
+  with only the one tool allowed; Claude Code web search runs `claude -p` the same way.
+  Codex offers no capability source (its image route was the subscription proxy's,
+  removed 2026-12-09).
 - A **vault key** is read at call time through the Secret Vault's own path
   (`lastUsedAt` and a `vault.used` audit row). A bot run also applies the item's bot
   list, status and expiry; `capability.test` is the owner's own action. The key is sent
@@ -1914,9 +1913,10 @@ and `accounts`, one per signed-in account: `label` (its email or a name), `windo
 (`name` such as `5-hour`, `Weekly` or `Monthly`, `usedPercent` 0–100, optional `resetsAt`)
 and `unavailable` when its usage couldn't be read just now. A subscription the owner hasn't
 turned on, or one with no account, is left out. Answers are cached for 5 minutes;
-`refresh` asks the providers again, at most every 30 seconds. Claude Code and Codex are read
-through the account pool (the proxy makes the call with the account's own token, so the
-Hub never holds it).
+`refresh` asks the providers again, at most every 30 seconds. Each subscription is read
+through its own brain's login: Claude Code from Anthropic's `/api/oauth/usage` with the
+account's OAuth access token (read, never refreshed, sent only to that origin), Codex from
+its own app server's `account/rateLimits/read`, Grok from its agent's `_x.ai/billing`.
 
 ## Runtime management (DF-33)
 
@@ -1956,14 +1956,10 @@ reported and never updated. (OB-89 removed the result's `defaultBrain` and
 
 DF-58 adds `accounts` to each supported harness row: up to five entries with
 `id`, `label` (the owner's label, or the CLI-reported email), nullable `email`,
-`createdAt`, `signIn`, `refused`, `ready` and optional `reason`. OB-69d adds
-optional `pooled: true` on an account (and on the harness row it came from) when
-that account's login is in the subscription pool. The first
+`createdAt`, `signIn`, `refused`, `ready` and optional `reason`. The first
 account keeps id `default` and its existing `runtimes/<id>/home`; no files move.
 Each account is a separate `brain.list` entry, labelled "Claude Code – <label>"
-or "Codex – <label>". A runtime with pooled accounts also lists one
-`harness:<runtime>:pool` brain, "Pool (any account)", beside them; its
-`pooled` flag is true, and it is the only brain that is not a stored account.
+or "Codex – <label>".
 `bot.create`, `bot.update` and `bot.starters.create` reject a nonexistent
 or refused account on the server. Subscription accounts still serve only the
 owner's own unshared bots. There is no automatic account selection or rotation,
@@ -2001,34 +1997,14 @@ The `runtime.login.*` params and `runtime.login` events accept optional
 `accountId` (omitted means `default` for compatibility). Start, submit, cancel
 and sign-out operate only on that account. Login/status/model/turn processes
 get only its `CLAUDE_CONFIG_DIR` (Claude) or `CODEX_HOME` (Codex) and its own
-`HOME`. The Hub never copies or reads credential files. Status is only the
+`HOME`. The Hub never copies credential files; the one it reads is Claude Code's
+`.credentials.json`, for the usage bars only (see `usage.subscriptions`). Status is only the
 CLI-reported email, and deny-listed emails use the existing deny-list source.
 
-OB-69d adds two owner-only pool RPCs, and makes Grok's guided sign-in go through
-the proxy:
-
-- `runtime.pool.list {runtimeId}` → `{accounts: [{runtimeId, accountId, email,
-  status, disabled, lastError?}]}`. One row per pooled account of that runtime
-  (up to 16). Reads need no recent sign-in; a row never carries a credential, a
-  token, a proxy key, a file name or an endpoint. An off proxy answers empty.
-- `runtime.pool.move {runtimeId, accountId}` → `{ok, reason?}`. The owner's
-  "Move to the pool": imports that account's CLI login into the proxy (Grok's
-  `$GROK_HOME/auth.json`, Claude Code's `.credentials.json`, Codex's
-  `auth.json`), sets the slot's pin prefix, makes one real pooled call, and only
-  then deletes the CLI's copy. A failed call, a refused account or an off proxy
-  returns `ok: false` with one plain sentence and leaves the direct login
-  untouched. Needs recent sign-in. Grok is never moved automatically.
-- `runtime.login.start/submit/cancel` for `grok` with the proxy on run the
-  proxy's own device sign-in (`oauth/auth-url?provider=xai`) instead of the Grok
-  CLI: the event carries the `url` and `deviceCode`, no code is pasted back, and
-  a refused account is deleted from the proxy and its Hub slot. `runtime.
-  login.signOut` for a pooled Grok account takes its credential out of the pool.
-
-A pooled account's requests are pinned by a per-credential model prefix the Hub
-sets in the proxy (`<prefix>/<model>` reaches only that credential; a plain
-model lets the pool choose). The prefix is derived from the Hub account id and
-is never a token or an email. `runtime.scan`/`brain.list` report the pool's own
-state through `pooled`; no credential crosses the wire.
+Every harness runs straight on its own CLI login (Sarel 2026-12-09). OB-69d's
+subscription proxy (CLIProxyAPI), its `runtime.pool.list` / `runtime.pool.move`
+RPCs, the `pooled` flags and the "Pool (any account)" brain were removed; a
+client that still calls a pool RPC gets an unknown-method error.
 
 Migration 73 adds `runtime_accounts(id, runtime_id, label, email, created_at)`
 with primary key `(runtime_id, id)`. Opening storage discovers existing homes
@@ -2073,7 +2049,7 @@ and escalates to a human rather than falling back to the bot's own model.
 `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
 directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
 disabling uses a live trusted session) persists a per-brain swarm toggle in
-`brain_settings` (`harness:<runtimeId>:<accountId>`, `harness:<runtimeId>:pool`, or
+`brain_settings` (`harness:<runtimeId>:<accountId>` or
 `api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
 task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
 task runs cap helper delegation at a single focused subagent (`allowSwarm` absent or
@@ -2084,7 +2060,7 @@ task runs cap helper delegation at a single focused subagent (`allowSwarm` absen
 brain; each is off by default and each change writes a `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
 directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,
 disabling uses a live trusted session) persists a per-brain swarm toggle in
-`brain_settings` (`harness:<runtimeId>:<accountId>`, `harness:<runtimeId>:pool`, or
+`brain_settings` (`harness:<runtimeId>:<accountId>` or
 `api:<providerId>`) and records a `brain.swarm` audit entry. When enabled, background
 task runs on that brain allow parallel subagent/swarm spawning; when disabled, background
 task runs cap helper delegation at a single focused subagent (`allowSwarm` absent or

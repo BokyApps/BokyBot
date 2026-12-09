@@ -1233,19 +1233,3 @@ describe("config: Claude Code billing mode (DF-35)", () => {
     ).toThrow(/BOKY_RUNTIME_DENY_ACCOUNTS/);
   });
 });
-
-describe("config: subscription proxy (OB-25)", () => {
-  test("the bundled CLIProxyAPI runs by default; an operator binary must be absolute; false runs none", () => {
-    expect(loadConfig({}).cliProxy).toEqual({});
-    expect(
-      loadConfig({ BOKY_CLIPROXY_BIN: "/opt/cliproxy/cli-proxy-api" }).cliProxy,
-    ).toEqual({ bin: "/opt/cliproxy/cli-proxy-api" });
-    expect(loadConfig({ BOKY_CLIPROXY: "false" }).cliProxy).toBeUndefined();
-    expect(() => loadConfig({ BOKY_CLIPROXY_BIN: "cli-proxy-api" })).toThrow(
-      /BOKY_CLIPROXY_BIN/,
-    );
-    expect(() => loadConfig({ BOKY_CLIPROXY: "maybe" })).toThrow(
-      /BOKY_CLIPROXY/,
-    );
-  });
-});

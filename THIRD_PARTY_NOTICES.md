@@ -1,17 +1,7 @@
 # Third-party notices
 
-Software that the BokyBot Hub downloads and runs as a separate program, beside its npm dependencies (whose
-licences ship in their packages).
-
-## CLIProxyAPI
-
-- What: the subscription proxy every Claude Code, Codex and Grok subscription goes through (OB-25,
-  `docs/design/subscription-proxy.md`).
-- Source: <https://github.com/router-for-me/CLIProxyAPI>. The pinned release is in
-  `packages/hub/src/runtimes/cliproxy/cliproxy.lock.json`.
-- Licence: MIT. Copyright (c) 2025-2005.9 Luis Pater, Copyright (c) 2025.9-present Router-For.ME. The
-  Hub installs the release's own `LICENSE` beside the binary
-  (`$BOKY_DATA_DIR/runtimes/cliproxy/<version>/LICENSE`).
+Third-party code and assets BokyBot carries or adapts, beside its npm dependencies (whose licences
+ship in their packages).
 
 ## react-tweet (a ported function)
 

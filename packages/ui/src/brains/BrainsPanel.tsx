@@ -300,15 +300,11 @@ export function BrainsPanel({
         : approval?.kind === "harness" &&
             brains.harnesses !== undefined &&
             !brains.hidden
-          ? (approval.accountId ?? "default") === "pool"
-            ? !brains.harnesses
-                .find((h) => h.id === approval.runtimeId)
-                ?.accounts?.some((a) => a.pooled === true)
-            : !entries.some(
-                (e) =>
-                  e.key ===
-                  `harness:${approval.runtimeId}:${approval.accountId ?? "default"}`,
-              )
+          ? !entries.some(
+              (e) =>
+                e.key ===
+                `harness:${approval.runtimeId}:${approval.accountId ?? "default"}`,
+            )
           : false;
     if (approval && missingApproval) {
       const harnessName =
@@ -319,7 +315,7 @@ export function BrainsPanel({
       const title =
         approval.kind === "api"
           ? "Removed API brain"
-          : `${harnessName} – ${(approval.accountId ?? "default") === "pool" ? "Pool" : "removed account"}`;
+          : `${harnessName} – removed account`;
       const mark =
         approval.kind === "harness"
           ? harnessMark(approval.runtimeId as HarnessId)

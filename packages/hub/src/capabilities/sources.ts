@@ -3,9 +3,9 @@
  * stored API provider. Three source kinds are offered and resolved here:
  *
  * - **Provider** — today's `CapabilityAdapter` over a `Provider` row (in `registry.ts`).
- * - **Brain** — a signed-in harness. Codex image generation goes through the bundled
- *   subscription proxy (the same pool its turns use); Grok search runs the Grok CLI in the
- *   brain account's own home. A brain never becomes a `Provider` row.
+ * - **Brain** — a signed-in harness, run straight through its own CLI in the brain
+ *   account's own home: Grok search and images, Claude Code search. A brain never becomes
+ *   a `Provider` row.
  * - **Vault** — an API key the Secret Vault holds. The service catalogue decides the host,
  *   header and models; the key is read only for the call and goes nowhere else.
  *
@@ -29,12 +29,10 @@ import {
   vaultService,
 } from "@bokybot/protocol";
 import { cleanUntrusted } from "../agent/untrusted.ts";
-import { attachmentMediaType } from "../attachments/store.ts";
 import { egressPolicy, type PinnedFetch, pinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
 import type { FetchLike } from "../providers/types.ts";
 import { clipOutput, stripInvisible, toolError } from "../tools/types.ts";
-import { readUpTo, withAbort } from "../tools/web/fetch.ts";
 import { vaultSearchBackend } from "../tools/web/search.ts";
 import type {
   CapabilityAdapter,
@@ -83,32 +81,11 @@ const RUNTIME_NAMES: Readonly<Record<string, string>> = {
 /** The model label a Grok CLI search stores when the CLI picks its own model. */
 export const GROK_DEFAULT_MODEL = "default";
 
-/** The grouped Grok offer's name when accounts are pooled; the Account select names them. */
-const GROK_LABEL = "Grok";
-
-/**
- * OB-69d: the pooled account a selection pins, or undefined when it lets the pool choose
- * (`accountId` absent or `"pool"`). The id is a Hub slot, never a credential or an email.
- */
-export function pinnedAccount(selection: {
-  accountId?: string | undefined;
-}): string | undefined {
-  const id = selection.accountId;
-  return id && id !== "pool" ? id : undefined;
-}
-
 /** OB-69c: the label a Grok media run stores; the CLI picks its Imagine model. */
 export const GROK_MEDIA_MODEL = "default";
 
 /** The model label a Claude Code search stores: the CLI and its subscription pick it. */
 export const CLAUDE_DEFAULT_MODEL = "default";
-
-/** Codex image models the pinned CLIProxyAPI (8.0.55) accepts on its images route. */
-export const CODEX_IMAGE_MODELS = [
-  "gpt-image-2.5",
-  "gpt-image-2",
-  "gpt-image-1.5",
-] as const;
 
 const OPENAI_MODELS: Readonly<
   Partial<Record<CapabilitySlot, readonly string[]>>
@@ -184,36 +161,11 @@ export function vaultKeyLabel(item: VaultItem): string {
 }
 
 /**
- * The brain offers. A Codex brain is offered once per Hub (the pool chooses an account);
- * Grok and Claude Code are offered per account because the CLI home pins one. Only a
- * ready (signed-in) brain is offered. A Codex brain is offered with `available: false`
- * when the proxy is off, so the select can say why instead of hiding it.
+ * The brain offers. Grok and Claude Code are offered per account because the CLI home pins
+ * one. Only a ready (signed-in) brain is offered.
  */
-export function brainOffers(
-  brains: readonly BrainView[],
-  options: { poolReady: boolean; grokReady?: boolean },
-): CapabilityOffer[] {
+export function brainOffers(brains: readonly BrainView[]): CapabilityOffer[] {
   const offers: CapabilityOffer[] = [];
-  const codex = brains.find(
-    (b) => b.ref.kind === "harness" && b.ref.runtimeId === "codex" && b.ready,
-  );
-  if (codex) {
-    const label = cleanUntrusted(`${codex.label} · ChatGPT sub`).slice(
-      0,
-      LIMITS.name,
-    );
-    offers.push({
-      slot: "image",
-      source: { kind: "brain", brainId: codex.id },
-      label,
-      providerName: label,
-      models: [...CODEX_IMAGE_MODELS],
-      available: options.poolReady,
-      ...(options.poolReady
-        ? {}
-        : { note: "Turn on the subscription proxy to use Codex." }),
-    });
-  }
   for (const brain of brains) {
     if (brain.ref.kind !== "harness" || !brain.ready) continue;
     if (brain.ref.runtimeId === "claude-code") {
@@ -233,30 +185,6 @@ export function brainOffers(
       continue;
     }
     if (brain.ref.runtimeId !== "grok") continue;
-    // OB-69d: a pooled runtime is offered once; its Account select chooses "Pool (any
-    // account)" or one pooled account, so there is no per-account offer to duplicate it.
-    if (brain.pooled) {
-      if (offers.some((o) => o.label?.startsWith(`${GROK_LABEL} · `))) continue;
-      const label = cleanUntrusted(`${GROK_LABEL} · SuperGrok sub`).slice(
-        0,
-        LIMITS.name,
-      );
-      const ready = options.grokReady ?? options.poolReady;
-      for (const slot of ["x_search", "web_search", "image"] as const) {
-        offers.push({
-          slot,
-          source: { kind: "brain", brainId: brain.id },
-          label,
-          providerName: label,
-          models: [GROK_DEFAULT_MODEL],
-          available: ready,
-          ...(ready
-            ? {}
-            : { note: "Turn on the subscription proxy to use the pool." }),
-        });
-      }
-      continue;
-    }
     const label = cleanUntrusted(`${brain.label} · SuperGrok sub`).slice(
       0,
       LIMITS.name,
@@ -338,7 +266,7 @@ const HINTS: Readonly<Record<CapabilitySlot, string>> = {
   stt: "Speech needs an xAI API key in the vault (your Grok subscription doesn't include speech in the CLI). An OpenAI key also works.",
   tts: "Speech needs an xAI API key in the vault (your Grok subscription doesn't include speech in the CLI). An OpenAI key also works.",
   image:
-    "Sign in to Codex or Grok, or add an OpenAI or xAI key to the vault, to generate images.",
+    "Sign in to Grok, or add an OpenAI or xAI key to the vault, to generate images.",
   video:
     "Add an xAI key to the vault to generate video. Grok's CLI has no text-to-video tool.",
   x_search: "Sign in to Grok or add an xAI key to the vault to search X.",
@@ -480,148 +408,11 @@ export function vaultSearchFetch(options: {
   });
 }
 
-/**
- * The Codex image adapter: the pool's `/v1/images/generations` route, authenticated with
- * the supervisor's in-memory access key. The key only ever goes to the pool's loopback
- * origin, never to a provider or a public host.
- *
- * OB-69d: when the brain's account is pooled, the request names it by model prefix, so the
- * proxy serves that account rather than whichever round-robin picks.
- */
-export function codexImageAdapter(options: {
-  pool: () => { url: string; accessKey: string } | null;
-  /** OB-69d: the pooled account's model prefix, or null when it is not pooled. */
-  pin?(accountId: string): Promise<string | null>;
-  fetch?: FetchLike;
-  timeoutMs?: number;
-}): CapabilitySourceAdapter {
-  const fetchFn: FetchLike = options.fetch ?? ((url, init) => fetch(url, init));
-  return {
-    slot: "image",
-    models: () => CODEX_IMAGE_MODELS,
-    async run(input, ctx) {
-      const prompt = typeof input.text === "string" ? input.text.trim() : "";
-      if (!prompt) return toolError("invalid_input", "text is required");
-      if (ctx.source.kind !== "brain")
-        return toolError(
-          "capability_unavailable",
-          "the selected source is not a brain",
-        );
-      const brain = parseBrainId(ctx.source.brainId);
-      if (brain?.runtimeId !== "codex")
-        return toolError(
-          "capability_unavailable",
-          "the selected brain could not be read",
-        );
-      const pool = options.pool();
-      if (!pool)
-        return toolError(
-          "capability_unavailable",
-          "the subscription proxy is off; turn it on in Settings",
-        );
-      const base = ctx.selection.model;
-      if (!(CODEX_IMAGE_MODELS as readonly string[]).includes(base))
-        return toolError(
-          "capability_unavailable",
-          "the selected Codex image model is unavailable",
-        );
-      // OB-69d: a pinned selection names the account; otherwise the pool chooses.
-      const pinned = pinnedAccount(ctx.selection);
-      const prefix = pinned ? ((await options.pin?.(pinned)) ?? null) : null;
-      const model = prefix ? `${prefix}/${base}` : base;
-      const signal = AbortSignal.any([
-        ctx.signal,
-        AbortSignal.timeout(options.timeoutMs ?? 180_000),
-      ]);
-      try {
-        const origin = new URL(pool.url).origin;
-        const target = new URL("/v1/images/generations", origin);
-        const response = await withAbort(
-          fetchFn(target.href, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: `Bearer ${pool.accessKey}`,
-            },
-            body: JSON.stringify({
-              model,
-              prompt,
-              n: 1,
-              response_format: "b64_json",
-            }),
-            redirect: "error",
-            signal,
-          }),
-          signal,
-        );
-        if (!response.ok) {
-          await response.body?.cancel();
-          if (response.status === 401 || response.status === 403)
-            return toolError(
-              "capability_unavailable",
-              "the subscription proxy refused the Codex sign-in; sign in to Codex again",
-            );
-          if (response.status === 429)
-            return toolError(
-              "rate_limited",
-              "the Codex subscription is busy; try again later",
-            );
-          return toolError(
-            "capability_failed",
-            "the Codex image request failed",
-          );
-        }
-        const body = await withAbort(
-          readUpTo(
-            response,
-            Math.ceil((LIMITS.attachmentBytes * 4) / 3) + 65536,
-            signal,
-          ),
-          signal,
-        );
-        if (body.cut) throw new Error("oversized image answer");
-        const json: { data?: { b64_json?: unknown }[] } = JSON.parse(
-          new TextDecoder().decode(body.bytes),
-        );
-        const b64 = json.data?.[0]?.b64_json;
-        if (typeof b64 !== "string" || b64 === "")
-          throw new Error("missing image");
-        const bytes = Buffer.from(b64, "base64");
-        if (
-          bytes.length === 0 ||
-          bytes.length > LIMITS.attachmentBytes ||
-          bytes.toString("base64") !== b64
-        )
-          throw new Error("invalid image encoding");
-        const mediaType = attachmentMediaType(bytes);
-        if (!mediaType?.startsWith("image/"))
-          throw new Error("invalid image bytes");
-        return {
-          status: "ok",
-          output: "Image generated.",
-          truncated: false,
-          media: { bytes, mediaType },
-        };
-      } catch (e) {
-        if (e instanceof CapabilitySourceError)
-          return toolError(e.code, e.message);
-        if (ctx.signal.aborted)
-          return toolError("cancelled", "The image request was cancelled.");
-        if (signal.aborted)
-          return toolError("timeout", "The image request timed out.");
-        return toolError("capability_failed", "the Codex image request failed");
-      }
-    },
-  };
-}
-
 export interface GrokRunInput {
   accountId: string;
   query: string;
   slot: "x_search" | "web_search";
   signal: AbortSignal;
-  /** OB-69d: a pooled account the selection pins, or absent for the pool's own choice. */
-  pinAccountId?: string | undefined;
 }
 
 /** OB-69b: one headless `claude -p` search in a Claude Code account's own home. */
@@ -629,8 +420,6 @@ export interface ClaudeRunInput {
   accountId: string;
   query: string;
   signal: AbortSignal;
-  /** OB-69d: as `GrokRunInput.pinAccountId`. */
-  pinAccountId?: string | undefined;
 }
 
 /** OB-69c: one headless image generation through the Grok account's own CLI. */
@@ -639,8 +428,6 @@ export interface GrokMediaRunInput {
   prompt: string;
   slot: "image";
   signal: AbortSignal;
-  /** OB-69d: as `GrokRunInput.pinAccountId`. */
-  pinAccountId?: string | undefined;
 }
 
 /** OB-69c: the bytes a Grok media run saved, and the type its magic numbers prove. */
@@ -685,9 +472,6 @@ export function grokSearchAdapter(options: {
           query,
           slot: options.slot,
           signal,
-          ...(pinnedAccount(ctx.selection)
-            ? { pinAccountId: pinnedAccount(ctx.selection) }
-            : {}),
         });
         if (answer.trim() === "")
           throw new CapabilitySourceError(
@@ -747,9 +531,6 @@ export function grokMediaAdapter(options: {
           prompt,
           slot: options.slot,
           signal,
-          ...(pinnedAccount(ctx.selection)
-            ? { pinAccountId: pinnedAccount(ctx.selection) }
-            : {}),
         });
         if (
           media.bytes.byteLength === 0 ||
