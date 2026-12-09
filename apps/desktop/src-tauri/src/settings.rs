@@ -171,6 +171,9 @@ pub fn parse_or_migrate(text: &str) -> Option<(Settings, bool)> {
             return None;
         }
         let raw: RawV2Settings = serde_json::from_value(value).ok()?;
+        if raw.version != SETTINGS_VERSION {
+            return None;
+        }
         let mut changed = false;
         let mut hubs = Vec::with_capacity(raw.hubs.len());
         let mut seen_ids = HashSet::new();

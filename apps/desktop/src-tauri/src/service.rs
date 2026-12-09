@@ -243,36 +243,44 @@ pub fn render_launchd_plist(
     let out_log = xml_escape(&log_dir.join("node.out.log").display().to_string());
     let err_log = xml_escape(&log_dir.join("node.err.log").display().to_string());
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-         <plist version=\"1.0\">\n\
-         <dict>\n\
-           <key>Label</key>\n\
-           <string>{LAUNCHD_LABEL}</string>\n\
-           <key>ProgramArguments</key>\n\
-           <array>\n\
-             <string>{bin}</string>\n\
-             <string>--hub</string>\n\
-             <string>{origin}</string>\n\
-           </array>\n\
-           <key>EnvironmentVariables</key>\n\
-           <dict>\n\
-             <key>BOKY_NODE_HOME</key>\n\
-             <string>{home}</string>\n\
-           </dict>\n\
-           <key>RunAtLoad</key>\n\
-           <true/>\n\
-           <key>KeepAlive</key>\n\
-           <dict>\n\
-             <key>SuccessfulExit</key>\n\
-             <false/>\n\
-           </dict>\n\
-           <key>StandardOutPath</key>\n\
-           <string>{out_log}</string>\n\
-           <key>StandardErrorPath</key>\n\
-           <string>{err_log}</string>\n\
-         </dict>\n\
-         </plist>\n"
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n",
+            "<dict>\n",
+            "  <key>Label</key>\n",
+            "  <string>{label}</string>\n",
+            "  <key>ProgramArguments</key>\n",
+            "  <array>\n",
+            "    <string>{bin}</string>\n",
+            "    <string>--hub</string>\n",
+            "    <string>{origin}</string>\n",
+            "  </array>\n",
+            "  <key>EnvironmentVariables</key>\n",
+            "  <dict>\n",
+            "    <key>BOKY_NODE_HOME</key>\n",
+            "    <string>{home}</string>\n",
+            "  </dict>\n",
+            "  <key>RunAtLoad</key>\n",
+            "  <true/>\n",
+            "  <key>KeepAlive</key>\n",
+            "  <dict>\n",
+            "    <key>SuccessfulExit</key>\n",
+            "    <false/>\n",
+            "  </dict>\n",
+            "  <key>StandardOutPath</key>\n",
+            "  <string>{out_log}</string>\n",
+            "  <key>StandardErrorPath</key>\n",
+            "  <string>{err_log}</string>\n",
+            "</dict>\n",
+            "</plist>\n",
+        ),
+        label = LAUNCHD_LABEL,
+        bin = bin,
+        origin = origin,
+        home = home,
+        out_log = out_log,
+        err_log = err_log,
     )
 }
 
@@ -414,6 +422,10 @@ pub async fn download_verified_binary(hub_origin: &Url, dest: &Path) -> Result<(
         }
         attempt.follow()
     });
+
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
 
     let client = reqwest::Client::builder()
         .redirect(policy)
@@ -648,6 +660,7 @@ pub fn install_and_start_service(
 pub fn restart_service(app: &AppHandle) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        let _ = app;
         let mut cmd = new_hidden_command("systemctl");
         cmd.args(["--user", "restart", SYSTEMD_UNIT_NAME]);
         run_checked(cmd, "systemctl --user restart")
@@ -1099,7 +1112,7 @@ where
 
     let stderr_handle = std::thread::spawn(move || -> String {
         let mut buf = Vec::new();
-        if let Some(mut err_stream) = stderr {
+        if let Some(err_stream) = stderr {
             let _ = err_stream.take(16 * 1024).read_to_end(&mut buf);
         }
         String::from_utf8_lossy(&buf).trim().to_string()

@@ -302,7 +302,8 @@ fn remove_hub(
     app.state::<LoginOutput>().0.lock().unwrap().clear();
     *app.state::<PendingConfirmation>().0.lock().unwrap() = None;
     {
-        let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+        let node_state = app.state::<NodeStatusState>();
+        let mut rt = node_state.0.lock().unwrap();
         rt.last_error = None;
         rt.cached = None;
     }
@@ -331,7 +332,8 @@ fn get_pending_action(
     if window.label() != "confirm" {
         return Err("Pending actions can only be read from the confirmation window.".to_string());
     }
-    let guard = app.state::<PendingConfirmation>().0.lock().unwrap();
+    let pending_state = app.state::<PendingConfirmation>();
+    let guard = pending_state.0.lock().unwrap();
     Ok(guard.as_ref().map(|p| p.to_view()))
 }
 
@@ -350,7 +352,8 @@ fn confirm_desktop_action(
     };
 
     let pending = {
-        let mut guard = app.state::<PendingConfirmation>().0.lock().unwrap();
+        let pending_state = app.state::<PendingConfirmation>();
+        let mut guard = pending_state.0.lock().unwrap();
         match guard.as_ref() {
             Some(p) if p.nonce == nonce => guard.take().unwrap(),
             _ => return Err("This confirmation request has expired.".to_string()),
@@ -380,7 +383,8 @@ fn cancel_desktop_action(
         return Err("Actions can only be cancelled from the confirmation window.".to_string());
     }
     {
-        let mut guard = app.state::<PendingConfirmation>().0.lock().unwrap();
+        let pending_state = app.state::<PendingConfirmation>();
+        let mut guard = pending_state.0.lock().unwrap();
         match nonce {
             Some(ref target) => {
                 if guard.as_ref().is_some_and(|p| &p.nonce == target) {
@@ -419,7 +423,8 @@ fn add_and_open_hub(
     app.state::<LoginOutput>().0.lock().unwrap().clear();
     *app.state::<PendingConfirmation>().0.lock().unwrap() = None;
     {
-        let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+        let node_state = app.state::<NodeStatusState>();
+        let mut rt = node_state.0.lock().unwrap();
         rt.last_error = None;
         rt.cached = None;
     }
@@ -464,7 +469,8 @@ fn switch_to_hub_internal(app: &AppHandle, hub_id: &str) -> Result<settings::Hub
     app.state::<LoginOutput>().0.lock().unwrap().clear();
     *app.state::<PendingConfirmation>().0.lock().unwrap() = None;
     {
-        let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+        let node_state = app.state::<NodeStatusState>();
+        let mut rt = node_state.0.lock().unwrap();
         rt.last_error = None;
         rt.cached = None;
     }
@@ -607,7 +613,8 @@ fn build_desktop_status(app: &AppHandle) -> Option<bridge::DesktopStatus> {
     let hub = settings::active_hub(&snapshot)?.clone();
 
     let node = {
-        let rt = app.state::<NodeStatusState>().0.lock().unwrap();
+        let node_state = app.state::<NodeStatusState>();
+        let rt = node_state.0.lock().unwrap();
         let installing_this_hub = rt.installing_hub_id.as_deref() == Some(hub.id.as_str());
         let error_for_hub = rt
             .last_error
@@ -757,7 +764,8 @@ async fn refresh_node_status(app: AppHandle) {
         return;
     };
     let (installing, last_error) = {
-        let rt = app.state::<NodeStatusState>().0.lock().unwrap();
+        let node_state = app.state::<NodeStatusState>();
+        let rt = node_state.0.lock().unwrap();
         (
             rt.installing_hub_id.as_deref() == Some(hub.id.as_str()),
             rt.last_error
@@ -787,7 +795,8 @@ async fn refresh_node_status(app: AppHandle) {
 
 fn finish_action_error(app: &AppHandle, hub_id: &str, msg: String) {
     {
-        let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+        let node_state = app.state::<NodeStatusState>();
+        let mut rt = node_state.0.lock().unwrap();
         rt.installing_hub_id = None;
         rt.last_error = Some((hub_id.to_string(), msg));
     }
@@ -808,7 +817,8 @@ async fn execute_desktop_action(
             app.state::<Sidecar>().stop();
             app.state::<ActiveLoginProcess>().stop();
             {
-                let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+                let node_state = app.state::<NodeStatusState>();
+                let mut rt = node_state.0.lock().unwrap();
                 rt.last_error = None;
             }
             let handle = app.clone();
@@ -868,7 +878,8 @@ async fn execute_desktop_action(
     match pending.action {
         bridge::DesktopAction::NodeInstall | bridge::DesktopAction::NodeUpdate => {
             {
-                let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+                let node_state = app.state::<NodeStatusState>();
+                let mut rt = node_state.0.lock().unwrap();
                 rt.installing_hub_id = Some(pending.hub_id.clone());
                 rt.last_error = None;
             }
@@ -955,7 +966,8 @@ async fn execute_desktop_action(
             .and_then(|r| r);
 
             {
-                let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+                let node_state = app.state::<NodeStatusState>();
+                let mut rt = node_state.0.lock().unwrap();
                 rt.installing_hub_id = None;
                 if let Err(err) = svc_res {
                     rt.last_error = Some((pending.hub_id.clone(), err));
@@ -965,7 +977,8 @@ async fn execute_desktop_action(
         }
         bridge::DesktopAction::NodeRestart => {
             {
-                let mut rt = app.state::<NodeStatusState>().0.lock().unwrap();
+                let node_state = app.state::<NodeStatusState>();
+                let mut rt = node_state.0.lock().unwrap();
                 rt.last_error = None;
             }
             let node_home = match settings::ensure_node_home(&app_data_dir, &hub_entry.id) {
