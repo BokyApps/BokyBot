@@ -19,6 +19,7 @@ import type { RuntimeEvent } from "../runtimes/types.ts";
 import type { StoredConversationHandoff } from "../storage/conversation-context.ts";
 import { storeHandoffBoundary } from "./boundary.ts";
 import {
+  isAntigravityBot,
   MIN_IDLE_FLOOR_TOKENS,
   resolveContextPolicyForBot,
 } from "./context-policy.ts";
@@ -145,7 +146,7 @@ export interface CompactionServiceDeps {
 
 export interface CompactResult {
   compacted: boolean;
-  context: ConversationContext;
+  context: ConversationContext | null;
   handoffId?: StoredConversationHandoff["id"];
 }
 
@@ -253,6 +254,8 @@ export function createCompactionService(
     const conversation = storage.conversations.get(userId, conversationId);
     if (!conversation) return null;
     const bot = storage.bots.getVisible(userId, conversation.botId);
+    // Antigravity (`agy`) manages its own session and compaction natively.
+    if (bot && isAntigravityBot(bot)) return null;
     const policy = bot
       ? policyForBot(userId, bot)
       : resolveContextPolicyForBot(
@@ -346,6 +349,7 @@ export function createCompactionService(
       outputTokens,
     } = params;
     if (!storage.conversationContext) return null;
+    if (isAntigravityBot(bot)) return null;
     const conversation = storage.conversations.get(userId, conversationId);
     if (!conversation) return null;
     const policy = policyForBot(userId, bot);
@@ -711,6 +715,9 @@ export function createCompactionService(
     const bot = storage.bots.getVisible(userId, conversation.botId);
     if (!bot) {
       throw new RpcError(ErrorCode.NotFound, "not found");
+    }
+    if (isAntigravityBot(bot)) {
+      return { compacted: false, context: null };
     }
     const existingContext = buildContextView(userId, conversationId);
     if (!existingContext) {

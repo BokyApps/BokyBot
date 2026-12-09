@@ -210,6 +210,13 @@ describe("reducer: every event type", () => {
       selectConversationContext(store.getState(), ids.conversation),
     ).toEqual(refreshed);
 
+    // Passing null clears cached context (e.g. switching to a natively-managed runtime like Antigravity).
+    store.setConversationContext(ids.conversation, null);
+    expect(
+      selectConversationContext(store.getState(), ids.conversation),
+    ).toBeUndefined();
+    store.setConversationContext(ids.conversation, refreshed);
+
     // Deleting the conversation clears context state and tombstones late updates.
     store.applyEvents([
       {

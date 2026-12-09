@@ -35,6 +35,7 @@ import { createHubMcp } from "../../runtimes/mcp.ts";
 import { rulesFolderPath, writeRulesFolder } from "../../runtimes/rules.ts";
 import { type HarnessApprovals, RuntimeRefused } from "../../runtimes/types.ts";
 import { formatFencedHandoff } from "../compaction.ts";
+import { isAntigravityRuntime } from "../context-policy.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
@@ -326,6 +327,8 @@ export async function executeRuntime(
     );
   }
 
+  const isAntigravity = isAntigravityRuntime(runtimeId);
+
   // The runtime's session holds the conversation, so only this turn's words are sent. A
   // delegated run sends its task, never the conversation it came from (H-41).
   const past = delegation
@@ -334,6 +337,7 @@ export async function executeRuntime(
         userId,
         conversationId,
         run.triggerMessageId,
+        { ignoreHandoffBoundaries: isAntigravity },
       );
   markTainted(delegation ? delegation.taint : (past?.taint ?? []));
   if (bot.userId !== userId) markTainted(["other_user"]);
@@ -376,7 +380,9 @@ export async function executeRuntime(
       : null) ??
     undefined;
 
-  const activeHandoff = !delegation ? past?.handoff : undefined;
+  // Antigravity runs natively without Hub-driven structured handoff injection.
+  const activeHandoff =
+    !delegation && !isAntigravity ? past?.handoff : undefined;
   const recentTail =
     past && lastUser > 0
       ? scrub(
@@ -812,7 +818,7 @@ export async function executeRuntime(
           usage.cachedInputTokens =
             (usage.cachedInputTokens ?? 0) + event.cachedInputTokens;
         }
-        if (!delegation) {
+        if (!delegation && !isAntigravity) {
           deps.onContextUsage?.({
             inputTokens: event.inputTokens,
             cachedInputTokens: event.cachedInputTokens ?? 0,

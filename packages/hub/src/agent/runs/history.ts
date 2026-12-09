@@ -51,6 +51,7 @@ export interface HistoryLoader {
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
+    opts?: { ignoreHandoffBoundaries?: boolean },
   ): Promise<{
     messages: LlmMessage[];
     taint: TrustSource[];
@@ -75,27 +76,37 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
+    opts?: { ignoreHandoffBoundaries?: boolean },
   ): Promise<{
     messages: LlmMessage[];
     taint: TrustSource[];
     handoff?: StoredConversationHandoff;
   }> {
-    // OB-62 / context handoff: model prompt loading starts after the newest `restart` or
-    // `handoff` divider; when the newest divider is a `handoff`, the stored structured
-    // handoff artifact supplies prior context and preserves taint without raw pre-handoff rows.
-    const segment = storage.messages.promptHistorySince(
-      userId,
-      conversationId,
-      { limit: historyLimit },
-    );
-    const all = segment.messages;
-    const handoff =
-      segment.handoffBoundaryId !== null
-        ? (storage.conversationContext?.latestActiveHandoff(
-            userId,
-            conversationId,
-          ) ?? null)
-        : null;
+    let all: Message[];
+    let handoff: StoredConversationHandoff | null = null;
+    if (opts?.ignoreHandoffBoundaries) {
+      // OB-62: Antigravity manages its own session natively and ignores Hub handoff dividers.
+      all = storage.messages.historySince(userId, conversationId, {
+        limit: historyLimit,
+      });
+    } else {
+      // OB-62 / context handoff: model prompt loading starts after the newest `restart` or
+      // `handoff` divider; when the newest divider is a `handoff`, the stored structured
+      // handoff artifact supplies prior context and preserves taint without raw pre-handoff rows.
+      const segment = storage.messages.promptHistorySince(
+        userId,
+        conversationId,
+        { limit: historyLimit },
+      );
+      all = segment.messages;
+      handoff =
+        segment.handoffBoundaryId !== null
+          ? (storage.conversationContext?.latestActiveHandoff(
+              userId,
+              conversationId,
+            ) ?? null)
+          : null;
+    }
     const taint = new Set<TrustSource>();
     if (handoff?.tainted) {
       for (const t of handoff.taintSources) taint.add(t);
