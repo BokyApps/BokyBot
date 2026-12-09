@@ -3,6 +3,8 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.android)
+  alias(libs.plugins.kotlin.compose)
+  alias(libs.plugins.kotlin.serialization)
 }
 
 android {
@@ -38,6 +40,7 @@ android {
 
   buildFeatures {
     buildConfig = true
+    compose = true
   }
 
   compileOptions {
@@ -60,10 +63,34 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.appcompat)
   implementation(libs.androidx.activity.ktx)
-  implementation(libs.androidx.webkit)
+  implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.browser)
   implementation(libs.androidx.recyclerview)
   implementation(libs.material)
+
+  implementation(platform(libs.androidx.compose.bom))
+  implementation(libs.androidx.compose.ui)
+  implementation(libs.androidx.compose.ui.graphics)
+  implementation(libs.androidx.compose.ui.tooling.preview)
+  implementation(libs.androidx.compose.foundation)
+  implementation(libs.androidx.compose.material3)
+  implementation(libs.androidx.compose.material.icons.extended)
+  implementation(libs.androidx.navigation.compose)
+  implementation(libs.androidx.lifecycle.runtime.ktx)
+  implementation(libs.androidx.lifecycle.runtime.compose)
+  implementation(libs.androidx.lifecycle.viewmodel.compose)
+  implementation(libs.androidx.biometric)
+
+  implementation(libs.okhttp)
+  implementation(libs.kotlinx.coroutines.android)
+  implementation(libs.kotlinx.serialization.json)
+  implementation(libs.coil.compose)
+  implementation(libs.coil.network.okhttp)
+  implementation(libs.commonmark)
+  implementation(libs.commonmark.ext.gfm.strikethrough)
+  implementation(libs.commonmark.ext.gfm.tables)
+
+  debugImplementation(libs.androidx.compose.ui.tooling)
 
   // AA-04: one UnifiedPush instance per Hub. The connector generates this device's Web Push
   // keys and decrypts RFC 8291 messages; the FCM distributor is the play default only.
@@ -73,6 +100,7 @@ dependencies {
 
   testImplementation(libs.junit)
   testImplementation(libs.org.json)
+  testImplementation(libs.kotlinx.coroutines.test)
 }
 
 // AA-01: the `foss` build must resolve no Google/FCM artifact. The check runs over the

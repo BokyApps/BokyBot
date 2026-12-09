@@ -9,7 +9,6 @@
     <string name="hub_name">Name (optional)</string>
     <string name="hub_address_error">Enter the Hub\'s https address</string>
     <string name="hub_duplicate_error">That Hub is already in the list</string>
-    <string name="hub_same_host_error">Another Hub in the list uses this host name. Two Hubs on one host would share a sign-in, so remove the other one first.</string>
     <string name="hub_limit_error">The list is full (20 Hubs)</string>
     <string name="hub_hint">https://bokybot.example.com</string>
     <string name="hub_name_required">Give the Hub a name</string>

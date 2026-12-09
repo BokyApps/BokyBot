@@ -2,7 +2,6 @@ package dev.bokybot.app.push
 
 import dev.bokybot.app.BuildConfig
 import dev.bokybot.app.PrefsKeyValue
-import dev.bokybot.app.core.Bridge
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
 import dev.bokybot.app.core.PushPayload
@@ -24,39 +23,31 @@ class BokyPushService : PushService() {
     val hub = hub(instance) ?: return
     val keys = endpoint.pubKeySet
     if (keys == null) {
-      // A registration without Web Push keys cannot be subscribed to; fail the pending page
+      // A registration without Web Push keys cannot be subscribed to; fail the pending caller
       // instead of letting it time out.
-      PushBridge.complete(hub.id, Bridge.pushError("failed"))
+      PushBridge.complete(hub.id, PushRegistrationResult.Failed)
       return
     }
     val info = PushEndpointInfo(endpoint.url, keys.pubKey, keys.auth)
     PushRegistry.saveEndpoint(this, hub.id, info)
-    // A page that called push.register is waiting; no page means nobody needs the endpoint now.
-    val reply = Bridge.pushEndpoint(info.url, info.p256dh, info.auth) ?: return
-    PushBridge.complete(hub.id, reply)
+    PushBridge.complete(hub.id, PushRegistrationResult.Endpoint(info))
   }
 
   override fun onRegistrationFailed(reason: FailedReason, instance: String) {
     val hub = hub(instance) ?: return
     PushRegistry.clearEndpoint(this, hub.id)
-    // The connector's FailedReason is always specific (INTERNAL_ERROR, NETWORK,
-    // ACTION_REQUIRED, VAPID_REQUIRED) and never "no distributor": a missing distributor
-    // is PushRegistry's own answer (`tryUseCurrentOrDefaultDistributor` returned false),
-    // which reaches the page as `push.error no_distributor` before a registration could be
-    // attempted. Here the page's vocabulary has one word for all of these — "failed" — and
-    // the pending wait is completed either way, so no page hangs on a reason it cannot see.
-    PushBridge.complete(hub.id, Bridge.pushError("failed"))
+    PushBridge.complete(hub.id, PushRegistrationResult.Failed)
   }
 
   override fun onUnregistered(instance: String) {
     val hub = hub(instance) ?: return
     PushRegistry.clearEndpoint(this, hub.id)
-    PushBridge.complete(hub.id, Bridge.pushUnregistered())
+    PushBridge.complete(hub.id, PushRegistrationResult.Unregistered)
   }
 
   override fun onMessage(message: PushMessage, instance: String) {
     val hub = hub(instance) ?: return
-    // The page's own socket already shows the reply while it is in front.
+    // The active WebSocket connection already displays the reply while this Hub is foreground.
     if (ForegroundHub.isForeground(hub.id)) return
     // Only the connector's decrypted plaintext may become a preview; a message it could not
     // decrypt falls back to the content-free notice rather than being parsed as if it were.
