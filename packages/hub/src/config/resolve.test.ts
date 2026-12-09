@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { newId, RUNTIME_CONFIG_KEYS } from "@bokybot/protocol";
 import { assembleHub } from "../assemble.ts";
 import { createLogger } from "../log.ts";
@@ -641,5 +641,48 @@ describe("RF-14: Hub startup DB config merge", () => {
         webSearch: "tavily",
       }),
     ).toThrow(ConfigError);
+  });
+
+  test("BOKY_ANDROID_DIR falls back to bundledAndroidDir when present and non-symlink, while explicit BOKY_ANDROID_DIR always wins", () => {
+    const dir = mkdtempSync(join(tmpdir(), "boky-cfg-android-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const bundled = join(dir, "bundled-android");
+    const explicit = join(dir, "explicit-android");
+    const symlinked = join(dir, "symlinked-android");
+    mkdirSync(bundled);
+    symlinkSync(bundled, symlinked);
+
+    // Unset BOKY_ANDROID_DIR + missing fallback -> undefined.
+    const missing = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN },
+      bundledAndroidDir: join(dir, "does-not-exist"),
+    });
+    expect(missing.config.androidDir).toBeUndefined();
+    expect(missing.provenance.androidDir.source).toBe("default");
+
+    // Unset BOKY_ANDROID_DIR + symlinked fallback -> undefined (fail-closed).
+    const linked = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN },
+      bundledAndroidDir: symlinked,
+    });
+    expect(linked.config.androidDir).toBeUndefined();
+
+    // Unset BOKY_ANDROID_DIR + real bundled dir -> uses bundledAndroidDir as default.
+    const fallback = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN },
+      bundledAndroidDir: bundled,
+    });
+    expect(fallback.config.androidDir).toBe(resolve(bundled));
+    expect(fallback.provenance.androidDir.source).toBe("default");
+    expect(fallback.provenance.androidDir.value).toBe(resolve(bundled));
+
+    // Explicit BOKY_ANDROID_DIR always wins, even if the explicit directory doesn't exist yet.
+    const overridden = resolveConfig({
+      env: { BOKY_TOKEN: TOKEN, BOKY_ANDROID_DIR: explicit },
+      bundledAndroidDir: bundled,
+    });
+    expect(overridden.config.androidDir).toBe(resolve(explicit));
+    expect(overridden.provenance.androidDir.source).toBe("env");
+    expect(overridden.provenance.androidDir.value).toBe(resolve(explicit));
   });
 });

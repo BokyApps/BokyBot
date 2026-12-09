@@ -179,6 +179,52 @@ describe("GET /api/attachments/<id> (U-23)", () => {
     ).toBe(404);
   });
 
+  test("supports valid Bearer auth without cookies and never falls back to cookies on bad Bearer", async () => {
+    const { store, owner, other } = open();
+    const conn = fakeConn(fixtures.ids.vm as DeviceId);
+    const callId = newId("toolCall");
+    const bytes = png(15);
+    const put = await store.put(
+      conn,
+      {
+        callId,
+        chunk: 0,
+        data: bytes.toString("base64"),
+        last: true,
+        mediaType: "image/png",
+        size: bytes.length,
+      },
+      live,
+    );
+    await store.claim(owner, conn.identity.deviceId, callId, [
+      { id: put.id, mediaType: "image/png", size: bytes.length },
+    ]);
+    const app = appFor(store, owner, other);
+
+    const ok = await app.request(`/api/attachments/${put.id}`, {
+      headers: { authorization: `Bearer ${TOKEN_A}` },
+    });
+    expect(ok.status).toBe(200);
+    expect(Buffer.from(await ok.arrayBuffer()).equals(bytes)).toBe(true);
+
+    // Cross-user Bearer returns 404.
+    const crossUser = await app.request(`/api/attachments/${put.id}`, {
+      headers: { authorization: `Bearer ${TOKEN_B}` },
+    });
+    expect(crossUser.status).toBe(404);
+
+    // Invalid or empty Bearer alongside a valid cookie must return 401 (no cookie fallback).
+    for (const auth of ["Bearer bad-token", "Bearer", "Bearer   "]) {
+      const bad = await app.request(`/api/attachments/${put.id}`, {
+        headers: {
+          authorization: auth,
+          cookie: `boky_session=${TOKEN_A}`,
+        },
+      });
+      expect(bad.status).toBe(401);
+    }
+  });
+
   test("metadata whose file is gone answers 404, not a broken body", async () => {
     const { store, owner, other } = open();
     const conn = fakeConn(fixtures.ids.vm as DeviceId);
@@ -429,5 +475,59 @@ describe("POST /api/uploads (OB-47)", () => {
       { headers: { cookie: `boky_session=${TOKEN_B}` } },
     );
     expect(otherGet.status).toBe(404);
+  });
+
+  test("valid Bearer upload succeeds without Origin or cookie, enforces isolation, and refuses bad Bearer even with valid cookie", async () => {
+    const { store, owner, other } = open();
+    const app = appFor(store, owner, other);
+
+    const uploaded = await app.request(`${HOST}/api/uploads?name=native.txt`, {
+      method: "POST",
+      body: "native upload",
+      headers: { authorization: `Bearer ${TOKEN_A}` },
+    });
+    expect(uploaded.status).toBe(200);
+    const attachment = (await uploaded.json()) as { id: string };
+
+    // Owner Bearer reads it; another user's Bearer gets 404.
+    expect(
+      (
+        await app.request(`${HOST}/api/attachments/${attachment.id}`, {
+          headers: { authorization: `Bearer ${TOKEN_A}` },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(`${HOST}/api/attachments/${attachment.id}`, {
+          headers: { authorization: `Bearer ${TOKEN_B}` },
+        })
+      ).status,
+    ).toBe(404);
+
+    // Invalid or empty Bearer alongside a valid cookie and Origin must fail closed with 401.
+    for (const auth of ["Bearer bad-token", "Bearer", "Bearer   "]) {
+      const bad = await app.request(`${HOST}/api/uploads?name=bad.txt`, {
+        method: "POST",
+        body: "nope",
+        headers: {
+          authorization: auth,
+          cookie: `boky_session=${TOKEN_A}`,
+          origin: HOST,
+        },
+      });
+      expect(bad.status).toBe(401);
+    }
+
+    // Cookie-authenticated uploads still require same-origin Origin (403).
+    const cookieMissingOrigin = await app.request(
+      `${HOST}/api/uploads?name=cookie.txt`,
+      {
+        method: "POST",
+        body: "nope",
+        headers: { cookie: `boky_session=${TOKEN_A}` },
+      },
+    );
+    expect(cookieMissingOrigin.status).toBe(403);
   });
 });

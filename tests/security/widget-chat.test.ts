@@ -340,3 +340,82 @@ test("a member's send to a shared bot is allowed; to a foreign bot it is refused
   expect(foreign.status).toBe(404);
   expect(h.sent).toHaveLength(1);
 });
+
+test("Bearer auth succeeds without Origin, cookie, or X-Boky-Widget, enforces isolation, and never falls back to cookie", async () => {
+  const h = await setup();
+  const bearerGet = (botId: string, authorization: string, cookie?: string) =>
+    fetch(`${h.url}?botId=${encodeURIComponent(botId)}`, {
+      headers: {
+        authorization,
+        ...(cookie ? { cookie } : {}),
+      },
+    });
+  const bearerPost = (
+    body: string,
+    authorization: string,
+    extra: Record<string, string> = {},
+  ) =>
+    fetch(h.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization,
+        ...extra,
+      },
+      body,
+    });
+
+  // Valid Bearer GET & POST work with no Origin, Cookie, or X-Boky-Widget.
+  const initialGet = await bearerGet(h.owner.bot.id, "Bearer owner");
+  expect(initialGet.status).toBe(200);
+
+  const sentRes = await bearerPost(
+    JSON.stringify({ botId: h.owner.bot.id, text: "hello from widget" }),
+    "Bearer owner",
+  );
+  expect(sentRes.status).toBe(200);
+  expect(h.sent).toHaveLength(1);
+  expect(h.sent[0]?.userId).toBe(h.owner.user.id);
+
+  const afterGet = await bearerGet(h.owner.bot.id, "Bearer owner");
+  expect(afterGet.status).toBe(200);
+  expect(
+    ((await afterGet.json()) as { messages: { text: string }[] }).messages.map(
+      (m) => m.text,
+    ),
+  ).toContain("hello from widget");
+
+  // Cross-user isolation with Bearer auth: member sees shared bot, never owner's personal bot.
+  expect((await bearerGet(h.sharedBotId, "Bearer member")).status).toBe(200);
+  expect((await bearerGet(h.owner.bot.id, "Bearer member")).status).toBe(404);
+  expect(
+    (
+      await bearerPost(
+        JSON.stringify({ botId: h.owner.bot.id, text: "cross-user" }),
+        "Bearer member",
+      )
+    ).status,
+  ).toBe(404);
+  expect(h.sent).toHaveLength(1);
+
+  // Invalid or empty Bearer alongside valid cookie + valid Origin + X-Boky-Widget MUST return 401.
+  for (const badAuth of ["Bearer bogus", "Bearer", "Bearer   "]) {
+    expect(
+      (await bearerGet(h.owner.bot.id, badAuth, "boky_session=owner")).status,
+    ).toBe(401);
+    expect(
+      (
+        await bearerPost(
+          JSON.stringify({ botId: h.owner.bot.id, text: "bypass" }),
+          badAuth,
+          {
+            cookie: "boky_session=owner",
+            origin: h.origin,
+            "x-boky-widget": "1",
+          },
+        )
+      ).status,
+    ).toBe(401);
+  }
+  expect(h.sent).toHaveLength(1);
+});

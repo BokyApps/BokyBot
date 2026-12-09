@@ -387,3 +387,144 @@ test("voice accepts the same public HTTPS host behind TLS termination and refuse
   ).toBe(200);
   expect((await h.transcribe(AUDIO, { origin: "null" })).status).toBe(403);
 });
+
+test("Bearer auth succeeds on GET/transcribe/speak without Origin or cookie, enforces isolation, and never falls back to cookie", async () => {
+  const h = await setup();
+  const bearerFetch = (
+    path: string,
+    method: string,
+    auth: string,
+    body?: BodyInit,
+    extra: Record<string, string> = {},
+  ) =>
+    fetch(`${h.origin}/api/chat/voice/${path}`, {
+      method,
+      headers: {
+        authorization: auth,
+        ...extra,
+      },
+      ...(body ? { body } : {}),
+    });
+
+  // Valid Bearer works without Origin or Cookie on all three endpoints.
+  const statusRes = await bearerFetch(h.owner.bot.id, "GET", "Bearer owner");
+  expect(statusRes.status).toBe(200);
+  expect(await statusRes.json()).toEqual({ stt: true, tts: true });
+
+  const transcribeRes = await bearerFetch(
+    `${h.owner.bot.id}/transcribe`,
+    "POST",
+    "Bearer owner",
+    AUDIO,
+    { "content-type": "audio/wav" },
+  );
+  expect(transcribeRes.status).toBe(200);
+  expect(await transcribeRes.json()).toEqual({
+    text: "hello world [redacted]",
+  });
+
+  const speakRes = await bearerFetch(
+    `messages/${h.answer.id}/speak`,
+    "POST",
+    "Bearer owner",
+  );
+  expect(speakRes.status).toBe(200);
+  expect(h.seen).toHaveLength(2);
+
+  // Cross-user isolation via Bearer auth.
+  expect(
+    (await bearerFetch(h.owner.bot.id, "GET", "Bearer member")).status,
+  ).toBe(404);
+  expect(
+    (
+      await bearerFetch(
+        `${h.owner.bot.id}/transcribe`,
+        "POST",
+        "Bearer member",
+        AUDIO,
+        { "content-type": "audio/wav" },
+      )
+    ).status,
+  ).toBe(404);
+  expect(
+    (
+      await bearerFetch(
+        `messages/${h.answer.id}/speak`,
+        "POST",
+        "Bearer member",
+      )
+    ).status,
+  ).toBe(404);
+
+  // Invalid or empty Bearer with valid cookie + valid Origin MUST fail closed with 401.
+  for (const badAuth of ["Bearer invalid", "Bearer", "Bearer   "]) {
+    expect(
+      (
+        await bearerFetch(h.owner.bot.id, "GET", badAuth, undefined, {
+          cookie: "boky_session=owner",
+          origin: h.origin,
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await bearerFetch(
+          `${h.owner.bot.id}/transcribe`,
+          "POST",
+          badAuth,
+          AUDIO,
+          {
+            "content-type": "audio/wav",
+            cookie: "boky_session=owner",
+            origin: h.origin,
+          },
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await bearerFetch(
+          `messages/${h.answer.id}/speak`,
+          "POST",
+          badAuth,
+          undefined,
+          {
+            cookie: "boky_session=owner",
+            origin: h.origin,
+          },
+        )
+      ).status,
+    ).toBe(401);
+  }
+  expect(h.seen).toHaveLength(2);
+
+  // Cookie-authenticated POST without Origin is strictly rejected (403), while GET without Origin works.
+  expect(
+    (
+      await fetch(`${h.origin}/api/chat/voice/${h.owner.bot.id}`, {
+        headers: { cookie: "boky_session=owner" },
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await fetch(`${h.origin}/api/chat/voice/${h.owner.bot.id}/transcribe`, {
+        method: "POST",
+        headers: {
+          cookie: "boky_session=owner",
+          "content-type": "audio/wav",
+        },
+        body: AUDIO,
+      })
+    ).status,
+  ).toBe(403);
+  expect(
+    (
+      await fetch(`${h.origin}/api/chat/voice/messages/${h.answer.id}/speak`, {
+        method: "POST",
+        headers: { cookie: "boky_session=owner" },
+      })
+    ).status,
+  ).toBe(403);
+  expect(h.seen).toHaveLength(2);
+});

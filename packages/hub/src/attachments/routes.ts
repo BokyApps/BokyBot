@@ -3,17 +3,19 @@
  * bot sent (OB-31), for the client that owns it; and `POST /api/uploads` (OB-47): one file
  * a person attaches to a chat message.
  *
- * The session cookie is the only credential (H-10), the same one the WebSocket upgrade
- * carries, so a page never handles a token. An unknown id and another user's id answer
- * alike (404), the media type is the one the Hub validated on upload — never the file's
- * extension — and `content-length` comes from that same stored size, so a response can't be
- * longer than what was stored.
+ * Clients authenticate with the `boky_session` cookie (H-10, so a browser page never handles
+ * a token) or an `Authorization: Bearer <token>` header carrying the session token (native
+ * app). An unknown id and another user's id answer alike (404), the media type is the one
+ * the Hub validated on upload — never the file's extension — and `content-length` comes from
+ * that same stored size, so a response can't be longer than what was stored.
  *
- * An upload is a same-origin POST: the browser's `Origin` must name this Hub (or one of the
- * configured origins), and a request without one is refused, because a page on another site
- * could otherwise make the browser post a file with the user's cookie. The body is read
- * with a hard cap and cancelled past it, never buffered without bound; the `content-type`
- * header is only the browser's claim and never decides the stored type.
+ * When cookie-authenticated, an upload is a same-origin POST: the browser's `Origin` must name
+ * this Hub (or one of the configured origins), and a request without one is refused, because
+ * a page on another site could otherwise make the browser post a file with the user's cookie.
+ * When a `Bearer` header is present, cookie fallback is disabled and a valid Bearer token
+ * satisfies authentication without `Origin` or cookies. The body is read with a hard cap and
+ * cancelled past it, never buffered without bound; the `content-type` header is only the
+ * browser's claim and never decides the stored type.
  */
 
 import {
@@ -25,7 +27,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { Context } from "hono";
-import { readSessionCookie } from "../accounts/cookie.ts";
+import { authenticateSession } from "../accounts/session-auth.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
 import {
@@ -139,11 +141,13 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
         options.logger.debug("refused a malformed attachment id");
         return c.json({ error: "not_found" }, 404, NO_STORE);
       }
-      const { sessionCookie: token } = readSessionCookie(
+      const auth = authenticateSession(
+        c.req.header("authorization"),
         c.req.header("cookie"),
+        options.sessionUser,
       );
-      const userId = options.sessionUser(token);
-      if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
+      if (!auth.ok) return c.json({ error: "signed_out" }, 401, NO_STORE);
+      const userId = auth.userId;
 
       const row = options.attachments.get(userId, parsed.data);
       if (!row) return c.json({ error: "not_found" }, 404, NO_STORE);
@@ -184,33 +188,37 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
     });
 
     app.post("/api/uploads", async (c: Context<HubEnv>) => {
-      const { sessionCookie: token } = readSessionCookie(
+      const auth = authenticateSession(
+        c.req.header("authorization"),
         c.req.header("cookie"),
+        options.sessionUser,
       );
-      const userId = options.sessionUser(token);
-      if (!userId) {
+      if (!auth.ok) {
         options.logger.warn("an upload was refused without a session", {
           audit: "upload.denied",
           reason: "signed_out",
         });
         return c.json({ error: "signed_out" }, 401, NO_STORE);
       }
-      // Fail closed on a missing Origin: the route is cookie-authenticated and only the web
-      // page posts to it, so a request that cannot prove where it came from gets nothing.
-      let host = c.req.header("host");
-      if (!host) {
-        try {
-          host = new URL(c.req.url).host;
-        } catch {
-          host = undefined;
+      const userId = auth.userId;
+      // Fail closed on a missing Origin when cookie-authenticated: only the web page posts
+      // with cookies, so a request that cannot prove where it came from gets nothing.
+      if (auth.source !== "bearer") {
+        let host = c.req.header("host");
+        if (!host) {
+          try {
+            host = new URL(c.req.url).host;
+          } catch {
+            host = undefined;
+          }
         }
-      }
-      if (!originAllowed(c.req.header("origin"), host, allowed)) {
-        options.logger.warn("an upload was refused from another origin", {
-          audit: "upload.denied",
-          reason: "origin",
-        });
-        return c.json({ error: "origin" }, 403, NO_STORE);
+        if (!originAllowed(c.req.header("origin"), host, allowed)) {
+          options.logger.warn("an upload was refused from another origin", {
+            audit: "upload.denied",
+            reason: "origin",
+          });
+          return c.json({ error: "origin" }, 403, NO_STORE);
+        }
       }
       // A declared length over the cap is refused before a byte is read; a body that lies
       // about it is caught past the cap by the reader.

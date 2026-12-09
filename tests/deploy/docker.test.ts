@@ -10,7 +10,7 @@
  * This suite is what runs on every `bun test`.
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "@bokybot/hub";
 
@@ -127,6 +127,15 @@ describe("the Dockerfile", () => {
     expect(runtime).toContain("AGY_CLI_DISABLE_AUTO_UPDATE=1");
     expect(runtime).toContain("DISABLE_AUTOUPDATER=1");
     expect(runtime).toContain("COMMANDCODE_SKIP_UPDATES=1");
+  });
+
+  test("bundles optional Android APKs cleanly into /app/android with BOKY_ANDROID_DIR default", () => {
+    expect(existsSync(join(root, "deploy", "android", ".gitkeep"))).toBe(true);
+    expect(dockerfile).toContain("COPY deploy/android /tmp/android-src");
+    expect(dockerfile).toContain("bokybot-play.apk bokybot-foss.apk");
+    expect(dockerfile).toContain("! -L");
+    expect(runtime).toContain("BOKY_ANDROID_DIR=/app/android");
+    expect(runtime).toContain("COPY --from=android /app/android /app/android");
   });
 });
 

@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assembleHub } from "../assemble.ts";
+import { resolveConfig } from "../config/resolve.ts";
 import { createLogger } from "../log.ts";
 import { startHub } from "../server.ts";
 import { rawGet, startTestHub, testConfig } from "../testing.ts";
@@ -226,5 +227,33 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
     expect((await fetch(`${server.url}/install/android/foss.apk`)).status).toBe(
       200,
     );
+  });
+
+  test("empty bundled directory reports unavailable, and explicit BOKY_ANDROID_DIR overrides bundled APKs", async () => {
+    const emptyBundled = apkDir({});
+    const emptyHub = await routesHub(emptyBundled);
+    expect(
+      await (await fetch(`${emptyHub.url}/install/android.json`)).json(),
+    ).toEqual({ play: false, foss: false });
+    expect(
+      (await fetch(`${emptyHub.url}/install/android/play.apk`)).status,
+    ).toBe(404);
+
+    const bundled = apkDir({ play: "BUNDLED-PLAY" });
+    const explicit = apkDir({ foss: "EXPLICIT-FOSS" });
+    const resolved = resolveConfig({
+      env: { BOKY_ANDROID_DIR: explicit },
+      bundledAndroidDir: bundled,
+    });
+    const hub = await routesHub(resolved.config.androidDir);
+    expect(
+      await (await fetch(`${hub.url}/install/android.json`)).json(),
+    ).toEqual({ play: false, foss: true });
+    expect((await fetch(`${hub.url}/install/android/play.apk`)).status).toBe(
+      404,
+    );
+    expect(
+      await bytes(await fetch(`${hub.url}/install/android/foss.apk`)),
+    ).toBe("EXPLICIT-FOSS");
   });
 });
