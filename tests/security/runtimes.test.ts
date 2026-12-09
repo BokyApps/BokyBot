@@ -11,6 +11,7 @@ import {
   REAUTH_MS,
   requireRecentAuth,
   runtimeHandler,
+  unlockTree,
 } from "@bokybot/hub";
 import { testConfig } from "@bokybot/hub/testing";
 import {
@@ -23,13 +24,15 @@ import {
 import { brainHandler } from "../../packages/hub/src/runtimes/brains.ts";
 
 const cleanups: (() => Promise<unknown>)[] = [];
+const rmDir = (dir: string) =>
+  unlockTree(dir).then(() => rm(dir, { recursive: true, force: true }));
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
 test("every runtime operation rejects members, and every runtime change rejects stale sessions, before any registry or process access", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df33-auth-"));
-  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  cleanups.push(() => rmDir(dataDir));
   const assembled = await assembleHub(testConfig({ dataDir }), {
     logger: createLogger({ level: "silent", sink: () => {} }),
   });
@@ -131,7 +134,7 @@ test("every runtime operation rejects members, and every runtime change rejects 
 
 test("Claude Code is off on a fresh Hub, only the owner can turn it on or off, the env var does nothing, and every change is audited (DF-49)", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df49-enable-"));
-  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  cleanups.push(() => rmDir(dataDir));
   const assembled = await assembleHub(
     testConfig({ dataDir, runtimeEnv: { BOKY_EXPERIMENTAL_CLAUDE_CODE: "1" } }),
     { logger: createLogger({ level: "silent", sink: () => {} }) },
@@ -250,7 +253,7 @@ test("runtime RPCs reject command, URL and path injection as runtime ids", () =>
 
 test("runtime downloads reject upstream names that resolve to private or metadata addresses before fetching", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df33-egress-"));
-  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  cleanups.push(() => rmDir(dataDir));
   for (const address of ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"]) {
     let fetched = false;
     const manager = createRuntimeManager({
@@ -273,7 +276,7 @@ test("runtime downloads reject upstream names that resolve to private or metadat
 
 test("only a ready, signed-in harness can become the Approval brain; choosing it turns that harness on and is audited, null clears it, and the scan names no Hub default (DF-50, DF-60, OB-88, OB-89)", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df50-default-"));
-  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  cleanups.push(() => rmDir(dataDir));
   const assembled = await assembleHub(testConfig({ dataDir }), {
     logger: createLogger({ level: "silent", sink: () => {} }),
   });
@@ -405,7 +408,7 @@ test("only a ready, signed-in harness can become the Approval brain; choosing it
 
 test("an owner whose sign-in is older than ten minutes can still scan and list brains, but can't install or choose one until it confirms (DF-55)", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df55-stale-"));
-  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  cleanups.push(() => rmDir(dataDir));
   const clock = { t: 1_000_000 };
   const logger = createLogger({ level: "silent", sink: () => {} });
   const assembled = await assembleHub(testConfig({ dataDir }), { logger });
@@ -500,7 +503,7 @@ test("an owner whose sign-in is older than ten minutes can still scan and list b
 // reaches the adapter, so it does not prove the experimental-off refusal (TASKS.md DF-36).
 test("registration smoke test: production registers the Codex brain, so an owner's Codex bot never fails as an unregistered runtime, and the switch stays off (DF-36)", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df36-assemble-"));
-  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  cleanups.push(() => rmDir(dataDir));
   const assembled = await assembleHub(testConfig({ dataDir }), {
     logger: createLogger({ level: "silent", sink: () => {} }),
   });

@@ -41,7 +41,10 @@ import { runtimeHandler } from "../../packages/hub/src/runtimes/handler.ts";
 import { runtimeRegistry } from "../../packages/hub/src/runtimes/index.ts";
 import { runtimeLimits } from "../../packages/hub/src/runtimes/limits.ts";
 import { runtimeLogin } from "../../packages/hub/src/runtimes/login.ts";
-import { createRuntimeManager } from "../../packages/hub/src/runtimes/manager.ts";
+import {
+  createRuntimeManager,
+  unlockTree,
+} from "../../packages/hub/src/runtimes/manager.ts";
 import { harnessScanner } from "../../packages/hub/src/runtimes/scan.ts";
 import {
   MIGRATIONS,
@@ -52,13 +55,16 @@ import { createRepos } from "../../packages/hub/src/storage/repos.ts";
 import { seedTenant, T0 } from "../../packages/hub/src/storage/testing.ts";
 import { createEventStream } from "../../packages/hub/src/stream/index.ts";
 
-const cleanup: (() => void)[] = [];
-afterEach(() => {
-  for (const fn of cleanup.splice(0).reverse()) fn();
+const cleanup: (() => Promise<unknown> | unknown)[] = [];
+afterEach(async () => {
+  for (const fn of cleanup.splice(0).reverse()) await fn();
 });
 const rootDir = () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "df58-")));
-  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanup.push(async () => {
+    await unlockTree(root);
+    rmSync(root, { recursive: true, force: true });
+  });
   return root;
 };
 const rows = (file: string): Record<string, unknown>[] =>

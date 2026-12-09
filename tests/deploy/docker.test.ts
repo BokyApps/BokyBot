@@ -122,6 +122,12 @@ describe("the Dockerfile", () => {
       );
     }
   });
+
+  test("suppresses managed CLI self-updaters container-wide in the runtime stage", () => {
+    expect(runtime).toContain("AGY_CLI_DISABLE_AUTO_UPDATE=1");
+    expect(runtime).toContain("DISABLE_AUTOUPDATER=1");
+    expect(runtime).toContain("COMMANDCODE_SKIP_UPDATES=1");
+  });
 });
 
 describe("docker-compose.yml", () => {

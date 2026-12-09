@@ -33,7 +33,7 @@ import { BOSS_CONFIG_TOOLS } from "../bots/config-tools.ts";
 import { botManager } from "../bots/manage.ts";
 import { BOT_AUTHORING_TOOLS } from "../bots/tools.ts";
 import type { ClientConnection } from "../connection.ts";
-import { silentLogger } from "../log.ts";
+import { type Logger, silentLogger } from "../log.ts";
 import type { ToolCallRequest } from "../nodes/router.ts";
 import { fakeAcpAgent } from "../runtimes/acp.fake.ts";
 import {
@@ -47,10 +47,12 @@ import { botWorkspace, hubRuntimeFolders } from "../runtimes/folders.ts";
 import { GROK_NO_CREDITS, grokRuntime } from "../runtimes/grok.ts";
 import { runtimeRegistry } from "../runtimes/index.ts";
 import { type RuntimeLimits, runtimeLimits } from "../runtimes/limits.ts";
+import { RuntimeVerificationError } from "../runtimes/manager.ts";
 import { type RuntimeAdapter, RuntimeRefused } from "../runtimes/types.ts";
 import type { Storage } from "../storage/index.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
+import { captureLogs } from "../testing.ts";
 import type { HubTool } from "../tools/types.ts";
 import {
   type Authorization,
@@ -106,6 +108,7 @@ function harness(
     >["folders"];
     /** OB-73: a real adapter that writes under the Hub's data dir needs its own. */
     dataDir?: string;
+    logger?: Logger;
   } = {},
 ) {
   const storage = memoryStorage();
@@ -202,7 +205,7 @@ function harness(
           getAccessible: (u, id) => storage.devices.getAccessible(u, id),
         }) ?? (() => ({ cwd: "/srv/bots/alice", roots: ["/srv/bots/alice"] })),
     },
-    logger: silentLogger,
+    logger: opts.logger ?? silentLogger,
   });
   const newConversation = (): ConversationId =>
     storage.conversations.create(alice.user.id, {
@@ -1242,6 +1245,79 @@ test("DF-33 an install that fails verification never opens a runtime session", a
   expect(run.status).toBe("failed");
   expect(h.fake.opened).toEqual([]);
   expect(answers).toEqual([]);
+});
+
+test("RuntimeVerificationError logs structured reason and surfaces Hub-authored failure without leaking raw child errors", async () => {
+  const captured = captureLogs();
+  const agy = fakeRuntime(
+    [[{ type: "text", text: "must not run" }, { type: "done" }]],
+    "antigravity",
+  );
+  const h = harness(
+    [[{ type: "text", text: "must not run" }, { type: "done" }]],
+    {
+      runtimeId: "antigravity",
+      adapter: agy.adapter,
+      logger: captured.logger,
+      acquire: async () => {
+        throw new RuntimeVerificationError(
+          "antigravity",
+          "Runtime files failed verification",
+        );
+      },
+    },
+  );
+  const failed = await h.ask("hello");
+  expect(failed.run.status).toBe("failed");
+  expect(failed.run.error).toEqual({
+    code: "runtime_error",
+    message:
+      "antigravity did not start a session (Runtime files failed verification)",
+  });
+  expect(agy.opened).toEqual([]);
+  const openLogs = captured.lines
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((entry) => entry.msg === "a runtime session failed to open");
+  expect(openLogs).toEqual([
+    expect.objectContaining({
+      level: "warn",
+      msg: "a runtime session failed to open",
+      runId: failed.run.id,
+      runtimeId: "antigravity",
+      error: "RuntimeVerificationError",
+      reason: "Runtime files failed verification",
+    }),
+  ]);
+
+  const genericCaptured = captureLogs();
+  const h2 = harness(
+    [[{ type: "text", text: "must not run" }, { type: "done" }]],
+    {
+      logger: genericCaptured.logger,
+    },
+  );
+  h2.fake.adapter.openSession = async () => {
+    throw new Error("CANARY child stderr");
+  };
+  const genericFailed = await h2.ask("again");
+  expect(genericFailed.run.error).toEqual({
+    code: "runtime_error",
+    message: "fake did not start a session",
+  });
+  const genericOpenLogs = genericCaptured.lines
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((entry) => entry.msg === "a runtime session failed to open");
+  expect(genericOpenLogs).toEqual([
+    expect.objectContaining({
+      level: "warn",
+      msg: "a runtime session failed to open",
+      runId: genericFailed.run.id,
+      runtimeId: "fake",
+      error: "Error",
+    }),
+  ]);
+  expect(genericOpenLogs[0]?.reason).toBeUndefined();
+  expect(genericCaptured.lines.join("\n")).not.toContain("CANARY");
 });
 
 test("only the Hub owner's own unshared bot is marked owner-only, so a subscription runtime can refuse the rest", async () => {

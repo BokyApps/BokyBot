@@ -30,6 +30,7 @@ import { runtimeSandbox } from "../../runtimes/approval.ts";
 import { botWorkspace } from "../../runtimes/folders.ts";
 import { runtimeHandoff } from "../../runtimes/history.ts";
 import type { RuntimeEvent } from "../../runtimes/index.ts";
+import { RuntimeVerificationError } from "../../runtimes/manager.ts";
 import { createHubMcp } from "../../runtimes/mcp.ts";
 import { rulesFolderPath, writeRulesFolder } from "../../runtimes/rules.ts";
 import { type HarnessApprovals, RuntimeRefused } from "../../runtimes/types.ts";
@@ -551,16 +552,27 @@ export async function executeRuntime(
     mcp.close();
     release?.();
     if (signal.aborted) return stopped();
+    const reason =
+      e instanceof RuntimeVerificationError
+        ? e.reason
+        : e instanceof RuntimeRefused
+          ? e.message
+          : undefined;
     logger.warn("a runtime session failed to open", {
       runId,
+      runtimeId,
       error: errorName(e),
+      ...(reason ? { reason } : {}),
     });
-    // The adapter's own refusal is written for the user; anything else may echo the child.
+    // The adapter's own refusal and manager's verification error are Hub-authored for the user;
+    // anything else may echo the child.
     return fail(
       "runtime_error",
       e instanceof RuntimeRefused
         ? e.message
-        : `${runtimeId} did not start a session`,
+        : e instanceof RuntimeVerificationError
+          ? `${runtimeId} did not start a session (${e.reason})`
+          : `${runtimeId} did not start a session`,
     );
   }
 

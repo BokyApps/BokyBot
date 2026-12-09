@@ -266,6 +266,108 @@ class InstallError extends Error {
     super(message);
   }
 }
+
+const VERIFICATION_FALLBACK_REASON =
+  "Runtime failed verification or is unavailable";
+
+const VERIFICATION_REASONS = new Set<string>([
+  "Runtime files failed verification",
+  "Runtime install record failed verification",
+  "Runtime version check failed",
+  "Runtime file escapes install",
+  "Runtime file limit",
+  "Runtime size limit",
+  "Runtime unavailable",
+  VERIFICATION_FALLBACK_REASON,
+]);
+
+function classifyVerificationReason(error: unknown): string {
+  if (error instanceof RuntimeVerificationError) return error.reason;
+  if (error instanceof Error && VERIFICATION_REASONS.has(error.message)) {
+    return error.message;
+  }
+  return VERIFICATION_FALLBACK_REASON;
+}
+
+/**
+ * Safe, Hub-authored error thrown when a managed runtime fails verification or is
+ * unavailable on `acquire()`. `reason` is strictly limited to fixed Hub-authored
+ * classifications (never child output, file paths, or secrets — INV-07).
+ */
+export class RuntimeVerificationError extends Error {
+  override readonly name = "RuntimeVerificationError";
+  readonly runtimeId: ManagedRuntimeId;
+  readonly reason: string;
+
+  constructor(runtimeId: ManagedRuntimeId, reason: string) {
+    super(VERIFICATION_FALLBACK_REASON);
+    this.runtimeId = runtimeId;
+    this.reason = VERIFICATION_REASONS.has(reason)
+      ? reason
+      : VERIFICATION_FALLBACK_REASON;
+  }
+}
+
+/**
+ * Recursively locks a managed runtime version tree read-only on POSIX (`0o500` on
+ * directories bottom-up and executable files, `0o400` on non-executable files),
+ * using `lstat` so symlinks are never followed. Returns whether any mode changed.
+ */
+export async function lockTreeReadOnly(rootPath: string): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  const st = await lstat(rootPath);
+  if (st.isSymbolicLink()) return false;
+  if (st.isDirectory()) {
+    let changed = false;
+    for (const name of await readdir(rootPath)) {
+      if (await lockTreeReadOnly(join(rootPath, name))) changed = true;
+    }
+    if ((st.mode & 0o777) !== 0o500) {
+      await chmod(rootPath, 0o500);
+      changed = true;
+    }
+    return changed;
+  }
+  if (st.isFile()) {
+    const target = (st.mode & 0o111) !== 0 ? 0o500 : 0o400;
+    if ((st.mode & 0o777) !== target) {
+      await chmod(rootPath, target);
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Recursively restores owner write permissions on a locked runtime tree on POSIX
+ * (`0o700` on directories top-down and executable files, `0o600` on non-executable
+ * files), skipping symlinks and ignoring `ENOENT`.
+ */
+export async function unlockTree(rootPath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(rootPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    if ((st.mode & 0o777) !== 0o700) {
+      await chmod(rootPath, 0o700);
+    }
+    for (const name of await readdir(rootPath)) {
+      await unlockTree(join(rootPath, name));
+    }
+  } else if (st.isFile()) {
+    const target = (st.mode & 0o111) !== 0 ? 0o700 : 0o600;
+    if ((st.mode & 0o777) !== target) {
+      await chmod(rootPath, target);
+    }
+  }
+}
 type InstallStep =
   | "wait"
   | "download"
@@ -451,7 +553,9 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
                   XDG_CONFIG_HOME: join(home, ".config"),
                   XDG_DATA_HOME: join(home, ".local", "share"),
                 }
-              : { CLAUDE_CONFIG_DIR: home }),
+              : id === "commandcode"
+                ? { COMMANDCODE_SKIP_UPDATES: "1" }
+                : { CLAUDE_CONFIG_DIR: home, DISABLE_AUTOUPDATER: "1" }),
     };
   };
   const newer = (a: string, b: string) => {
@@ -724,13 +828,19 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     signal?: AbortSignal,
   ) {
     await mkdir(join(dir(id), "home"), { recursive: true, mode: 0o700 });
-    const output = await command([path, "--version"], {
-      env: childEnv(id),
-      signal: AbortSignal.any([
-        AbortSignal.timeout(15000),
-        ...(signal ? [signal] : []),
-      ]),
-    });
+    let output: string;
+    try {
+      output = await command([path, "--version"], {
+        env: childEnv(id),
+        signal: AbortSignal.any([
+          AbortSignal.timeout(15000),
+          ...(signal ? [signal] : []),
+        ]),
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new Error("Runtime version check failed");
+    }
     const parsed = parseRuntimeVersion(output);
     if (!parsed) throw new Error("Runtime version check failed");
     return RuntimeVersion.parse(parsed);
@@ -886,13 +996,18 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
       }
       verifiedCache.delete(id);
     }
-    const ijStat = await lstat(join(base, "install.json"), { bigint: true });
-    if (ijStat.isSymbolicLink() || !ijStat.isFile())
+    let record: z.infer<typeof RecordSchema>;
+    try {
+      const ijStat = await lstat(join(base, "install.json"), { bigint: true });
+      if (ijStat.isSymbolicLink() || !ijStat.isFile())
+        throw new Error("Runtime install record failed verification");
+      const raw = await readFile(join(base, "install.json"));
+      if (raw.length > 8 * 1024 * 1024 || sha(raw) !== current.recordHash)
+        throw new Error("Runtime install record failed verification");
+      record = RecordSchema.parse(JSON.parse(raw.toString()));
+    } catch {
       throw new Error("Runtime install record failed verification");
-    const raw = await readFile(join(base, "install.json"));
-    if (raw.length > 8 * 1024 * 1024 || sha(raw) !== current.recordHash)
-      throw new Error("Runtime install record failed verification");
-    const record = RecordSchema.parse(JSON.parse(raw.toString()));
+    }
     const files = await inventory(base);
     if (
       record.version !== current.version ||
@@ -1286,11 +1401,13 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
         const destination = join(dir(id), artifact.version);
         // A crash between this rename and the pointer swap leaves an orphan
         // version dir; it is never the active one (install only moves forward).
-        if (previous?.version !== artifact.version)
+        if (previous?.version !== artifact.version) {
+          await unlockTree(destination);
           await rm(destination, { recursive: true, force: true });
-        else if (await exists(destination)) {
+        } else if (await exists(destination)) {
           // A repair: the broken copy moves aside, goes once the new one is active, and
           // comes back if anything fails before then, so the pointer never dangles.
+          await unlockTree(destination);
           const aside = await mkdtemp(join(dir(id), ".replaced-"));
           await rename(destination, join(aside, "old"));
           replaced = { aside, destination };
@@ -1298,6 +1415,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
         await rename(staging, destination);
         staging = undefined;
         unactivated = destination;
+        await lockTreeReadOnly(destination);
         const nextPointer = {
           version: artifact.version,
           recordHash: sha(record),
@@ -1311,6 +1429,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
         if (replaced) {
           const { aside } = replaced;
           replaced = undefined;
+          await unlockTree(aside);
           await rm(aside, { recursive: true, force: true });
         }
         outcome = { ok: true, version: artifact.version };
@@ -1335,15 +1454,18 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
         if (!outcome.ok) verifiedCache.delete(id);
         for (const temporary of [staging, unactivated])
           if (temporary)
-            await rm(temporary, { recursive: true, force: true }).catch(() => {
-              options.logger?.warn("runtime install left temporary files", {
-                runtimeId: id,
+            await unlockTree(temporary)
+              .then(() => rm(temporary, { recursive: true, force: true }))
+              .catch(() => {
+                options.logger?.warn("runtime install left temporary files", {
+                  runtimeId: id,
+                });
               });
-            });
         // A repair that failed before its pointer swap puts the old copy back.
         if (replaced) {
           const { aside, destination } = replaced;
-          await rename(join(aside, "old"), destination)
+          await unlockTree(aside)
+            .then(() => rename(join(aside, "old"), destination))
             .then(() => rm(aside, { recursive: true, force: true }))
             .catch(() => {
               options.logger?.warn("runtime install left temporary files", {
@@ -1381,9 +1503,15 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
       signal?.throwIfAborted();
       if (found.status === "missing") throw new Error("Runtime unavailable");
       return { ...found, release };
-    } catch {
+    } catch (error) {
       release();
-      throw new Error("Runtime failed verification or is unavailable");
+      if (signal?.aborted) throw error;
+      const reason = classifyVerificationReason(error);
+      options.logger?.warn("managed runtime unavailable", {
+        runtimeId: id,
+        reason,
+      });
+      throw new RuntimeVerificationError(id, reason);
     }
   }
   let repairing: Promise<void> | undefined;
@@ -1397,11 +1525,24 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     repairing ??= (async () => {
       for (const id of INSTALLABLE) {
         if (closed) return;
-        // `managed` already swallows its errors; an unreadable pointer is broken too.
-        const broken = await pointer(id).then(
-          async (p) => !!p && !(await managed(id)),
-          () => true,
-        );
+        let current: z.infer<typeof Pointer> | null = null;
+        let unreadable = false;
+        try {
+          current = await pointer(id);
+        } catch {
+          unreadable = true;
+        }
+        const ok = current ? !!(await managed(id)) : false;
+        if (current && ok) {
+          if (!states.get(id)?.task) {
+            const changed = await lockTreeReadOnly(
+              join(dir(id), current.version),
+            ).catch(() => false);
+            if (changed) verifiedCache.delete(id);
+          }
+          continue;
+        }
+        const broken = unreadable || !!current;
         if (!broken || states.get(id)?.task) continue;
         options.logger?.warn("runtime failed verification, reinstalling it", {
           runtime: id,
