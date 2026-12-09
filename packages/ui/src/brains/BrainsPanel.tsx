@@ -32,7 +32,7 @@ import {
 } from "./BrainCards";
 import { apiModelOf } from "./BrainPicker";
 import { BrainCard, BrainChip } from "./brain-card.tsx";
-import { BrainLogo, harnessMark } from "./brain-logos.tsx";
+import { BrainLogo, BrainMarkGlyph, harnessMark } from "./brain-logos.tsx";
 import {
   accountsOf,
   HarnessBrainCard,
@@ -415,19 +415,25 @@ export function BrainsPanel({
           {data?.settings.runtimes
             // OB-99: one Antigravity account per Hub, so there is never "another".
             .filter((r) => r.status !== "missing" && r.id !== "antigravity")
-            .map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                className={button}
-                onClick={() => {
-                  setAccount({ runtimeId: r.id });
-                  setAdding(false);
-                }}
-              >
-                Another {HARNESS_NAMES[r.id]} account
-              </button>
-            ))}
+            .map((r) => {
+              const mark = harnessMark(r.id);
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  className={`${button} inline-flex items-center gap-2`}
+                  onClick={() => {
+                    setAccount({ runtimeId: r.id });
+                    setAdding(false);
+                  }}
+                >
+                  {mark.icon ? (
+                    <BrainMarkGlyph icon={mark.icon} size={16} />
+                  ) : null}
+                  Another {HARNESS_NAMES[r.id]} account
+                </button>
+              );
+            })}
           <button
             type="button"
             className={button}

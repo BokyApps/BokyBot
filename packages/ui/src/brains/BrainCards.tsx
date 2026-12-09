@@ -31,6 +31,7 @@ import { httpsLink } from "../onboarding/onboarding";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
 import type { PresetProviders } from "./BrainUsage";
+import { BrainLogo, harnessMark } from "./brain-logos.tsx";
 import type { ProviderConnection } from "./useProviderRead";
 
 export type BrainClient = Pick<HubClient, "request" | "store"> &
@@ -446,17 +447,22 @@ export function BrainCards({
               aria-labelledby={heading}
               className="min-w-0 rounded-card border border-border p-3 text-sm"
             >
-              <h3 id={heading} className="font-semibold">
-                {name}
-              </h3>
-              {h && h.found !== "none" ? (
-                <p className="text-muted">
-                  {h.found === "managed"
-                    ? "Installed by BokyBot"
-                    : "On this machine"}
-                  {h.version ? ` · ${h.version}` : ""}
-                </p>
-              ) : null}
+              <div className="flex items-center gap-3">
+                <BrainLogo mark={harnessMark(id)} />
+                <div className="min-w-0">
+                  <h3 id={heading} className="font-semibold">
+                    {name}
+                  </h3>
+                  {h && h.found !== "none" ? (
+                    <p className="text-muted">
+                      {h.found === "managed"
+                        ? "Installed by BokyBot"
+                        : "On this machine"}
+                      {h.version ? ` · ${h.version}` : ""}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
               <p className="mt-1">
                 <StateText state={state} harness={h} />
               </p>
