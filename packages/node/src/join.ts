@@ -64,6 +64,14 @@ export class JoinError extends Error {
   }
 }
 
+export interface JoinPromptInfo {
+  userCode: string;
+  checkCode: string;
+  fingerprint: string;
+  hubKeyId: string;
+  link: string;
+}
+
 export interface JoinOptions {
   /** The Hub, as the user typed it. */
   hub: string;
@@ -72,6 +80,8 @@ export interface JoinOptions {
   deviceInfo: () => DeviceInfo | Promise<DeviceInfo>;
   /** Where to tell the user what to do. */
   out: (text: string) => void;
+  /** Structured approval prompt details (e.g. for `--json` output). */
+  onPrompt?: (prompt: JoinPromptInfo) => void;
   /** Give up after this long without a decision. Default: the request's own expiry. */
   signal?: AbortSignal;
   /** For tests. */
@@ -216,6 +226,9 @@ export async function joinHub(
   }
 
   const fingerprint = await keyFingerprint(publicKey);
+  if (!fingerprint) {
+    throw new JoinError("could not compute this device's key fingerprint");
+  }
   const checkCode = await deviceCheckCode(publicKey);
   // OB-104: carry the check code in the link's fragment so opening it is one tap;
   // the Hub still never sends it and still checks it on approve.
@@ -239,6 +252,13 @@ export async function joinHub(
       "",
     ].join("\n"),
   );
+  options.onPrompt?.({
+    userCode: reg.userCode,
+    checkCode,
+    fingerprint,
+    hubKeyId,
+    link,
+  });
 
   // ── Poll ────────────────────────────────────────────────────────────────────
   let interval = reg.intervalMs;

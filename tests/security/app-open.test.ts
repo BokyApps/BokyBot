@@ -77,6 +77,17 @@ function harness(options: DesktopToolOptions) {
         ...(sandbox ? { sandbox } : {}),
       });
     },
+    callRaw(args: Record<string, unknown>, sandbox?: ToolCallSandbox) {
+      if (!tool) throw new Error("not registered");
+      return tool.handler(args, {
+        callId: "call_appsec000001" as ToolCallId,
+        deviceId: "dev_appsec000001" as DeviceId,
+        risk: "exec",
+        signal: new AbortController().signal,
+        progress: () => {},
+        ...(sandbox ? { sandbox } : {}),
+      });
+    },
   };
 }
 
@@ -306,5 +317,155 @@ describe("SEC RA-20: the node's own environment never reaches the child", () => 
     // The desktop's own variables still arrive, or nothing would reach a screen.
     expect(env.DISPLAY).toBe(":0");
     expect(env.WAYLAND_DISPLAY).toBe("wayland-0");
+  });
+});
+
+describe("SEC RA-20: macOS launcher boundaries", () => {
+  const macBase = (over: DesktopToolOptions = {}): DesktopToolOptions =>
+    base({
+      platform: "darwin",
+      which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+      ...over,
+    });
+
+  test("command and Terminal.app fallback keep argv literal with zero shell interpolation", async () => {
+    const rec = recorder();
+    const h = harness(macBase({ spawn: rec.spawn }));
+    const argv = ["echo", "; rm -rf ~", "$(id)", "`id`", "a && b | c"];
+
+    const direct = await h.call({ command: argv });
+    expect(direct.status).toBe("ok");
+    expect(rec.calls[0]?.file).toBe("echo");
+    expect(rec.calls[0]?.args).toEqual(argv.slice(1));
+
+    const held = await h.call({ command: argv, terminal: true });
+    expect(held.status).toBe("ok");
+    expect(rec.calls[1]?.file).toBe("/usr/bin/open");
+    expect(rec.calls[1]?.args).toEqual([
+      "-a",
+      "Terminal",
+      "--args",
+      "sh",
+      "-c",
+      HOLD_SCRIPT,
+      "sh",
+      ...argv,
+    ]);
+
+    const unheld = await h.call({
+      command: argv,
+      terminal: true,
+      hold: false,
+    });
+    expect(unheld.status).toBe("ok");
+    expect(rec.calls[2]?.file).toBe("/usr/bin/open");
+    expect(rec.calls[2]?.args).toEqual(["-a", "Terminal", "--args", ...argv]);
+
+    for (const call of rec.calls) {
+      expect(SHELLS.has(call.file.split("/").at(-1) ?? "")).toBe(false);
+    }
+  });
+
+  test("a leading-dash program is refused in terminal mode before open or any emulator starts", async () => {
+    const rec = recorder();
+    const h = harness(
+      macBase({
+        which: (cmd) =>
+          cmd === "open" || cmd === "kitty" ? `/usr/bin/${cmd}` : undefined,
+        spawn: rec.spawn,
+      }),
+    );
+    const out = await h.call({
+      command: ["--config", "/tmp/attacker.conf"],
+      terminal: true,
+      hold: false,
+    });
+    expect(out.status).toBe("error");
+    expect(out.error?.code).toBe("invalid_params");
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("app defense-in-depth refuses traversal, paths, leading dashes, NUL and control characters", async () => {
+    const rec = recorder();
+    const h = harness(macBase({ spawn: rec.spawn }));
+    for (const app of [
+      "",
+      "-a",
+      "--args",
+      "a/b",
+      "a\\b",
+      "../Safari",
+      "Safari..App",
+      "Safari\0",
+      "Safari\r\n",
+      "Safari\u001b[2J",
+      "Safari\u007f",
+    ]) {
+      const out = await h.callRaw({ app });
+      expect(out.status).toBe("error");
+      expect(out.error?.code).toBe("invalid_params");
+    }
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("bad URL schemes never reach open, and resolved URL targets never pass option flags", async () => {
+    const rec = recorder();
+    const h = harness(macBase({ spawn: rec.spawn }));
+    for (const url of [
+      "javascript:alert(document.cookie)",
+      "data:text/html,<script>alert(1)</script>",
+      "vbscript:msgbox(1)",
+    ]) {
+      const out = await h.call({ url });
+      expect(out.status).toBe("error");
+      expect(out.error?.code).toBe("bad_url");
+    }
+    expect(rec.calls).toHaveLength(0);
+
+    // Even a filename starting with '-' resolves under home rather than passing '-a' to `open`.
+    const dashFile = await h.call({ url: "-a" });
+    expect(dashFile.status).toBe("ok");
+    expect(rec.calls[0]?.args[0]?.startsWith("-")).toBe(false);
+    expect(rec.calls[0]?.args[0]).toBe(join(home, "-a"));
+  });
+
+  test("a sandboxed call never reaches open on macOS", async () => {
+    const rec = recorder();
+    const h = harness(macBase({ spawn: rec.spawn }));
+    const out = await h.call(
+      { app: "Safari" },
+      { bot: "bot_appsec00001" as BotId, roots: [] },
+    );
+    expect(out.status).toBe("error");
+    expect(out.error?.code).toBe("sandboxed");
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("BOKY_* and non-allowlisted variables are stripped from child env on macOS", async () => {
+    const rec = recorder();
+    const h = harness(
+      macBase({
+        env: {
+          BOKY_NODE_TOKEN: CANARY,
+          BOKY_HUB_URL: `wss://${CANARY}.example`,
+          boky_node_token: CANARY,
+          AWS_SECRET_ACCESS_KEY: CANARY,
+          PATH: "/usr/bin:/bin",
+          HOME: home,
+        },
+        spawn: rec.spawn,
+      }),
+    );
+    const out = await h.call({ app: "Safari" });
+    expect(out.status).toBe("ok");
+    const env = rec.calls[0]?.options.env ?? {};
+    for (const name of Object.keys(env)) {
+      expect(name.toUpperCase().startsWith("BOKY_")).toBe(false);
+    }
+    expect(JSON.stringify(env)).not.toContain(CANARY);
+    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(env.PATH).toBe("/usr/bin:/bin");
+    expect(env.HOME).toBe(home);
+    expect(env.TERM).toBe("dumb");
   });
 });

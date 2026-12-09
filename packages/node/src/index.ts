@@ -45,6 +45,7 @@ export {
   JoinError,
   type JoinErrorCode,
   type JoinOptions,
+  type JoinPromptInfo,
   joinHub,
 } from "./join.ts";
 export { consoleLogger, type Logger, silentLogger } from "./log.ts";

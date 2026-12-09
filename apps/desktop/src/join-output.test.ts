@@ -155,4 +155,106 @@ describe("parseJoinPrompt", () => {
       link: "https://hub.example/device#code=BDFG-HJKL&check=bad",
     });
   });
+
+  test("valid --json prompt lines parse and normalize, ignoring trailing status/ok lines", () => {
+    const jsonLog = [
+      JSON.stringify({ event: "status", message: "connecting" }),
+      JSON.stringify({
+        event: "prompt",
+        userCode: "bdfg hjkl",
+        checkCode: "o123-4567",
+        fingerprint: FINGERPRINT,
+        hubKeyId: HUB_KEY,
+        link: "https://hub.example/device#code=BDFG-HJKL&check=0123-4567",
+      }),
+      JSON.stringify({
+        ok: true,
+        deviceId: "dev_1",
+        deviceName: "Laptop",
+        hubKeyId: HUB_KEY,
+      }),
+    ].join("\n");
+    expect(parseJoinPrompt(jsonLog)).toEqual({
+      userCode: "BDFG-HJKL",
+      checkCode: "0123-4567",
+      fingerprint: FINGERPRINT,
+      link: "https://hub.example/device#code=BDFG-HJKL&check=0123-4567",
+    });
+  });
+
+  test("JSON prompt picks the latest prompt on retry and allows link: null or omitted", () => {
+    const retryLog = [
+      JSON.stringify({
+        event: "prompt",
+        userCode: "BDFG-HJKL",
+        checkCode: "0123-4567",
+        fingerprint: FINGERPRINT,
+        link: null,
+      }),
+      JSON.stringify({
+        event: "prompt",
+        userCode: "MNPR-STVW",
+        checkCode: "7K2M-9QXD",
+        fingerprint: `sha256:${"ef".repeat(32)}`,
+        link: null,
+      }),
+    ].join("\n");
+    expect(parseJoinPrompt(retryLog)).toEqual({
+      userCode: "MNPR-STVW",
+      checkCode: "7K2M-9QXD",
+      fingerprint: `sha256:${"ef".repeat(32)}`,
+      link: null,
+    });
+
+    const omittedLink = JSON.stringify({
+      userCode: "BDFG-HJKL",
+      checkCode: "0123-4567",
+      fingerprint: FINGERPRINT,
+    });
+    expect(parseJoinPrompt(omittedLink)).toEqual({
+      userCode: "BDFG-HJKL",
+      checkCode: "0123-4567",
+      fingerprint: FINGERPRINT,
+      link: null,
+    });
+  });
+
+  test("JSON prompt fails closed on invalid fields, unsafe links, or missing required fields", () => {
+    const valid = {
+      event: "prompt",
+      userCode: "BDFG-HJKL",
+      checkCode: "0123-4567",
+      fingerprint: FINGERPRINT,
+      link: "https://hub.example/device#code=BDFG-HJKL",
+    };
+
+    const invalidCases = [
+      { ...valid, fingerprint: "sha256:BAD" },
+      { ...valid, fingerprint: `sha256:${"ab".repeat(31)}` },
+      { ...valid, userCode: "AEIO-UUUU" },
+      { ...valid, userCode: 1234 },
+      { ...valid, checkCode: "bad" },
+      { ...valid, checkCode: null },
+      { event: "prompt", userCode: "BDFG-HJKL", checkCode: "0123-4567" },
+      { userCode: "BDFG-HJKL" },
+      { ...valid, link: "javascript:alert(1)" },
+      { ...valid, link: "file:///etc/passwd" },
+      { ...valid, link: "https://hub.example/device\n" },
+      { ...valid, link: "https://hub.example/device with-space" },
+      { ...valid, link: `https://hub.example/${"a".repeat(2050)}` },
+      { ...valid, link: 42 },
+    ];
+
+    for (const bad of invalidCases) {
+      expect(parseJoinPrompt(JSON.stringify(bad))).toBeNull();
+    }
+
+    // Even if an earlier valid prompt exists, a corrupt latest candidate fails closed.
+    const mixed = `${JSON.stringify(valid)}\n${JSON.stringify({ ...valid, link: "javascript:alert(1)" })}`;
+    expect(parseJoinPrompt(mixed)).toBeNull();
+
+    // Oversized JSON buffer is also refused.
+    const oversized = `${JSON.stringify(valid)}\n${"x".repeat(64 * 1024)}`;
+    expect(parseJoinPrompt(oversized)).toBeNull();
+  });
 });

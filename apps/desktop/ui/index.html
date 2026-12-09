@@ -4,31 +4,49 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>BokyBot</title>
+    <title>BokyBot — Hubs</title>
     <link rel="stylesheet" href="setup.css" />
     <script type="module" src="setup.js"></script>
   </head>
   <body>
     <main>
-      <h1>Connect to your Hub</h1>
+      <h1>BokyBot Hubs</h1>
       <p>
-        Enter your Hub's address. You'll sign in there, and this computer is
-        added to your account as a device.
+        Connect to a Hub or switch between saved Hubs. Each Hub keeps its own
+        session and device identity.
       </p>
-      <form id="hub-form">
-        <label for="hub">Hub address</label>
-        <input
-          id="hub"
-          name="hub"
-          type="url"
-          placeholder="https://boky.example.com"
-          autocomplete="url"
-          spellcheck="false"
-          required
-        />
-        <button type="submit">Connect</button>
-        <p id="error" role="alert"></p>
-      </form>
+
+      <section id="hubs-section" aria-label="Saved Hubs" hidden>
+        <h2>Saved Hubs</h2>
+        <ul id="hub-list" class="hub-list"></ul>
+      </section>
+
+      <section aria-label="Add a Hub">
+        <h2>Add a Hub</h2>
+        <form id="hub-form">
+          <label for="label">Label (optional)</label>
+          <input
+            id="label"
+            name="label"
+            type="text"
+            placeholder="Home Hub"
+            maxlength="64"
+            autocomplete="off"
+          />
+          <label for="hub">Hub address</label>
+          <input
+            id="hub"
+            name="hub"
+            type="url"
+            placeholder="https://boky.example.com"
+            autocomplete="url"
+            spellcheck="false"
+            required
+          />
+          <button id="submit-btn" type="submit">Add &amp; Open</button>
+          <p id="error" role="alert" hidden></p>
+        </form>
+      </section>
     </main>
   </body>
 </html>

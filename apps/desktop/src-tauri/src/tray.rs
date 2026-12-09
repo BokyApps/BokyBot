@@ -1,17 +1,19 @@
 //! U-20: the tray icon. The app keeps running when the window is closed, so there is one
-//! place to bring it back, start the app at login, check for an update, or quit (and stop
-//! the sidecar with it).
+//! place to bring it back, switch between saved Hubs, open the Hub manager, start the app at
+//! login, check for an update, or quit.
 
+use crate::settings::{self, HubEntry};
 use tauri::{
-    menu::{CheckMenuItem, Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuBuilder, MenuItem},
     tray::TrayIconBuilder,
-    App, AppHandle, Manager, Runtime,
+    App, AppHandle, Manager, Runtime, Url,
 };
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_updater::UpdaterExt;
 
-/// What an update check found. The tray carries the outcome in words: the app has no page
-/// of its own to say it in (the window shows the Hub's own page), and an error's text is
+pub const HUB_MENU_PREFIX: &str = "hub:";
+
+/// What an update check found. The tray carries the outcome in words: an error's text is
 /// never shown to the user (AGENTS.md: a message names the rule, never the value).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateOutcome {
@@ -35,11 +37,61 @@ pub fn update_status(outcome: UpdateOutcome) -> &'static str {
     }
 }
 
-pub fn install(app: &App) -> tauri::Result<()> {
+pub fn hub_menu_id(hub_id: &str) -> String {
+    format!("{HUB_MENU_PREFIX}{hub_id}")
+}
+
+pub fn parse_hub_menu_id(menu_id: &str) -> Option<&str> {
+    menu_id
+        .strip_prefix(HUB_MENU_PREFIX)
+        .filter(|id| settings::is_valid_hub_id(id))
+}
+
+pub fn format_hub_menu_label(hub: &HubEntry) -> String {
+    let clean_label: String = hub
+        .label
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\u{2028}' && *c != '\u{2029}')
+        .take(64)
+        .collect();
+    let label = clean_label.trim();
+
+    let host = Url::parse(&hub.url)
+        .ok()
+        .and_then(|u| match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => Some(format!("{h}:{p}")),
+            (Some(h), None) => Some(h.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| hub.url.clone());
+
+    if label.is_empty() || label.eq_ignore_ascii_case(&host) {
+        host
+    } else {
+        format!("{label} ({host})")
+    }
+}
+
+fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let show = MenuItem::with_id(app, "show", "Show BokyBot", true, None::<&str>)?;
-    // U-20: "start with the system". The tray is the app's only chrome (the window shows
-    // the Hub's own page), so the entry is toggled here. It is off until the user asks for
-    // it: an autostart entry is a change to their machine, not ours to make silently.
+    let snapshot = app.state::<crate::AppSettings>().snapshot();
+
+    let mut builder = MenuBuilder::new(app).item(&show).separator();
+
+    for hub in &snapshot.hubs {
+        let checked = snapshot.active_hub_id.as_deref() == Some(hub.id.as_str());
+        let item = CheckMenuItem::with_id(
+            app,
+            hub_menu_id(&hub.id),
+            format_hub_menu_label(hub),
+            true,
+            checked,
+            None::<&str>,
+        )?;
+        builder = builder.item(&item);
+    }
+
+    let manage_hubs = MenuItem::with_id(app, "manage_hubs", "Manage Hubs...", true, None::<&str>)?;
     let autostart = CheckMenuItem::with_id(
         app,
         "autostart",
@@ -49,49 +101,83 @@ pub fn install(app: &App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let update = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
-    let change_hub = MenuItem::with_id(app, "change_hub", "Change Hub...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &autostart, &update, &change_hub, &quit])?;
+
+    builder
+        .item(&manage_hubs)
+        .separator()
+        .item(&autostart)
+        .item(&update)
+        .item(&quit)
+        .build()
+}
+
+pub fn install(app: &App) -> tauri::Result<()> {
+    let menu = build_menu(app.handle())?;
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().expect("window icon").clone())
         .title("BokyBot")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(move |app, event| match event.id.as_ref() {
-            "show" => show_main(app),
-            "autostart" => toggle_autostart(app, &autostart),
-            // The webview is not given the updater's IPC permission, so the update is
-            // initiated from Rust. Checking is a deliberate user action, so an available
-            // update is installed and the app restarted without a second prompt (U-20); a
-            // progress dialog belongs with the onboarding UI.
-            "update" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move { check_for_updates(app).await });
+        .on_menu_event(|app, event| {
+            let id = event.id.as_ref();
+            match id {
+                "show" => show_main(app),
+                "manage_hubs" => crate::open_hub_manager_window(app),
+                "autostart" => toggle_autostart(app),
+                // The webview is not given the updater's IPC permission, so the update is
+                // initiated from Rust. Checking is a deliberate user action, so an available
+                // update is installed and the app restarted without a second prompt (U-20).
+                "update" => {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move { check_for_updates(app).await });
+                }
+                "quit" => app.exit(0),
+                _ => {
+                    if let Some(hub_id) = parse_hub_menu_id(id) {
+                        let hub_id = hub_id.to_string();
+                        crate::switch_to_hub_from_tray(app, &hub_id);
+                    }
+                }
             }
-            "change_hub" => crate::change_hub(app),
-            "quit" => app.exit(0),
-            _ => {}
         })
         .build(app)?;
     Ok(())
 }
 
+/// Rebuilds the tray menu in place so saved Hubs, active Hub checkmark, and autostart state stay current.
+pub fn rebuild_menu(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id("main") {
+        match build_menu(app) {
+            Ok(menu) => {
+                if let Err(error) = tray.set_menu(Some(menu)) {
+                    eprintln!("bokybot: couldn't update the tray menu: {error}");
+                }
+            }
+            Err(error) => {
+                eprintln!("bokybot: couldn't build the tray menu: {error}");
+            }
+        }
+    }
+}
+
 /// Whether the app is registered to start at login, as the system sees it.
-fn autostart_enabled(app: &App) -> bool {
+fn autostart_enabled<R: Runtime, M: Manager<R>>(app: &M) -> bool {
     app.autolaunch().is_enabled().unwrap_or(false)
 }
 
 /// Turns the "start with the system" entry on or off, and keeps the menu's tick in step
 /// with what the system has. It fails closed: if the current state can't be read, nothing
 /// is changed, because an entry we can't see is one we can't turn off.
-fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
+fn toggle_autostart(app: &AppHandle) {
     let manager = app.autolaunch();
     let enabled = match manager.is_enabled() {
         Ok(enabled) => enabled,
         Err(error) => {
             eprintln!("bokybot: the autostart entry could not be read: {error}");
             status(app, "BokyBot could not read its autostart entry");
+            rebuild_menu(app);
             return;
         }
     };
@@ -101,12 +187,11 @@ fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
         manager.enable()
     };
     match result {
-        Ok(()) => {
-            let _ = item.set_checked(!enabled);
-        }
+        Ok(()) => rebuild_menu(app),
         Err(error) => {
             eprintln!("bokybot: the autostart entry didn't change: {error}");
             status(app, "BokyBot could not change its autostart entry");
+            rebuild_menu(app);
         }
     }
 }
@@ -162,6 +247,7 @@ pub fn show_main(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::HubMode;
 
     #[test]
     fn every_outcome_has_a_message_and_no_error_text() {
@@ -189,5 +275,39 @@ mod tests {
             assert!(!message.is_empty());
             assert!(!message.contains("http"));
         }
+    }
+
+    #[test]
+    fn hub_menu_id_round_trips_and_rejects_unsafe_ids() {
+        assert_eq!(hub_menu_id("home-hub-1"), "hub:home-hub-1");
+        assert_eq!(parse_hub_menu_id("hub:home-hub-1"), Some("home-hub-1"));
+        assert_eq!(parse_hub_menu_id("home-hub-1"), None);
+        assert_eq!(parse_hub_menu_id("hub:"), None);
+        assert_eq!(parse_hub_menu_id("hub:../evil"), None);
+        assert_eq!(parse_hub_menu_id("hub:a/b"), None);
+    }
+
+    #[test]
+    fn format_hub_menu_label_displays_label_and_host_cleanly() {
+        let custom = HubEntry {
+            id: "h1".to_string(),
+            label: "Home\nHub".to_string(),
+            mode: HubMode::Remote,
+            url: "https://boky.example.com".to_string(),
+            port: None,
+        };
+        assert_eq!(
+            format_hub_menu_label(&custom),
+            "HomeHub (boky.example.com)"
+        );
+
+        let same_as_host = HubEntry {
+            id: "h2".to_string(),
+            label: "127.0.0.1:8080".to_string(),
+            mode: HubMode::Remote,
+            url: "http://127.0.0.1:8080".to_string(),
+            port: None,
+        };
+        assert_eq!(format_hub_menu_label(&same_as_host), "127.0.0.1:8080");
     }
 }

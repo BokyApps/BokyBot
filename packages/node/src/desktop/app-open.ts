@@ -297,6 +297,7 @@ function startLauncher(
   env: Record<string, string>,
   label: string,
   session: DesktopSession,
+  desktopLabel = sessionLabel(session),
 ): Promise<ToolOutput> {
   return new Promise((resolve) => {
     let child: SpawnedChild;
@@ -330,7 +331,7 @@ function startLauncher(
       const pid = child.pid;
       return {
         status: "ok",
-        output: `Opened ${label} on the desktop (${sessionLabel(session)})${
+        output: `Opened ${label} on the desktop (${desktopLabel})${
           typeof pid === "number" && pid > 0 ? `; pid ${pid}` : ""
         }.`,
       };
@@ -416,6 +417,181 @@ function urlTarget(
   return where.ok ? { target: where.path } : { error: where.error };
 }
 
+function openCommand(
+  args: OpenArgs,
+  deps: RunDeps,
+  cwd: string,
+  env: Record<string, string>,
+  session: DesktopSession,
+  options: {
+    terminalEnv?: Readonly<Record<string, string | undefined>>;
+    desktopLabel?: string;
+    fallbackTerminal?: (inner: string[]) => LaunchSpec | ErrorInfo;
+  } = {},
+): Promise<ToolOutput> {
+  const argv = args.command ?? [];
+  const [program, ...rest] = argv;
+  if (program === undefined) {
+    return Promise.resolve(
+      fail({
+        code: "invalid_params",
+        message: "app_open: command is empty",
+      }),
+    );
+  }
+  if (args.terminal === true) {
+    // Every emulator parses its own options up to the program, so a program that looks
+    // like an option (`--config …` for kitty) would configure the terminal instead (Sol,
+    // PR #429). A real program never needs a leading dash.
+    if (program.startsWith("-")) {
+      return Promise.resolve(
+        fail({
+          code: "invalid_params",
+          message: "app_open: command can't start with '-' in a terminal",
+        }),
+      );
+    }
+    const inner = (args.hold ?? true) ? holdWrapper(argv) : [...argv];
+    const terminal = chooseTerminal(
+      deps.which,
+      options.terminalEnv ?? deps.source,
+    );
+    let spec: LaunchSpec | ErrorInfo;
+    if (terminal) {
+      spec = {
+        file: terminal.file,
+        args: terminalArgs(terminal.name, inner),
+      };
+    } else if (options.fallbackTerminal) {
+      spec = options.fallbackTerminal(inner);
+    } else {
+      spec = {
+        code: "no_terminal",
+        message: "app_open: no terminal emulator is installed on this device",
+      };
+    }
+    if ("code" in spec) return Promise.resolve(fail(spec));
+    return startLauncher(
+      spec,
+      deps,
+      cwd,
+      env,
+      cleanLabel(program, 200),
+      session,
+      options.desktopLabel,
+    );
+  }
+  return startLauncher(
+    { file: program, args: rest },
+    deps,
+    cwd,
+    env,
+    cleanLabel(program, 200),
+    session,
+    options.desktopLabel,
+  );
+}
+
+function isUnsafeMacApp(app: string): boolean {
+  if (app.trim().length === 0) return true;
+  if (app.startsWith("-")) return true;
+  if (app.includes("/") || app.includes("\\") || app.includes("..")) {
+    return true;
+  }
+  for (let i = 0; i < app.length; i++) {
+    const code = app.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+const MACOS_SESSION: DesktopSession = { session: "none", env: {} };
+
+/**
+ * macOS (RA-20): the node runs in the user's launchd GUI/background session and launches
+ * apps, URLs/files, or Terminal windows via `/usr/bin/open` or an installed emulator.
+ */
+function openOnMacos(args: OpenArgs, deps: RunDeps): Promise<ToolOutput> {
+  const cwd = cleanCwd(args.cwd, deps);
+  if ("error" in cwd) return Promise.resolve(fail(cwd.error));
+
+  const env = childEnv(deps.source, {}, "darwin");
+
+  if (args.app !== undefined) {
+    if (isUnsafeMacApp(args.app)) {
+      return Promise.resolve(
+        fail({
+          code: "invalid_params",
+          message: "app_open: invalid app name",
+        }),
+      );
+    }
+    const openBin = deps.which("open");
+    if (!openBin) {
+      return Promise.resolve(
+        fail({
+          code: "no_launcher",
+          message: "app_open: open is not installed on this device",
+        }),
+      );
+    }
+    return startLauncher(
+      { file: openBin, args: ["-a", args.app] },
+      deps,
+      cwd.path,
+      env,
+      cleanLabel(args.app, 200),
+      MACOS_SESSION,
+      "macOS",
+    );
+  }
+
+  if (args.url !== undefined) {
+    const target = urlTarget(args.url, deps);
+    if ("error" in target) return Promise.resolve(fail(target.error));
+    if (target.target.startsWith("-")) {
+      return Promise.resolve(
+        fail({
+          code: "bad_url",
+          message: "url: cannot start with '-'",
+        }),
+      );
+    }
+    const openBin = deps.which("open");
+    if (!openBin) {
+      return Promise.resolve(
+        fail({
+          code: "no_launcher",
+          message: "app_open: open is not installed on this device",
+        }),
+      );
+    }
+    return startLauncher(
+      { file: openBin, args: [target.target] },
+      deps,
+      cwd.path,
+      env,
+      cleanLabel(target.target, 200),
+      MACOS_SESSION,
+      "macOS",
+    );
+  }
+
+  return openCommand(args, deps, cwd.path, env, MACOS_SESSION, {
+    desktopLabel: "macOS",
+    fallbackTerminal: (inner) => {
+      const openBin = deps.which("open");
+      if (!openBin) {
+        return {
+          code: "no_terminal",
+          message: "app_open: no terminal emulator is installed on this device",
+        };
+      }
+      return { file: openBin, args: ["-a", "Terminal", "--args", ...inner] };
+    },
+  });
+}
+
 function openOnLinux(
   args: OpenArgs,
   deps: RunDeps,
@@ -469,58 +645,9 @@ function openOnLinux(
     );
   }
 
-  const argv = args.command ?? [];
-  const [program, ...rest] = argv;
-  if (program === undefined) {
-    return Promise.resolve(
-      fail({
-        code: "invalid_params",
-        message: "app_open: command is empty",
-      }),
-    );
-  }
-  if (args.terminal === true) {
-    // Every emulator parses its own options up to the program, so a program that looks
-    // like an option (`--config …` for kitty) would configure the terminal instead (Sol,
-    // PR #429). A real program never needs a leading dash.
-    if (program.startsWith("-")) {
-      return Promise.resolve(
-        fail({
-          code: "invalid_params",
-          message: "app_open: command can't start with '-' in a terminal",
-        }),
-      );
-    }
-    const terminal = chooseTerminal(deps.which, {
-      ...deps.source,
-      ...session.env,
-    });
-    if (!terminal) {
-      return Promise.resolve(
-        fail({
-          code: "no_terminal",
-          message: "app_open: no terminal emulator is installed on this device",
-        }),
-      );
-    }
-    const inner = (args.hold ?? true) ? holdWrapper(argv) : [...argv];
-    return startLauncher(
-      { file: terminal.file, args: terminalArgs(terminal.name, inner) },
-      deps,
-      cwd.path,
-      env,
-      cleanLabel(program, 200),
-      session,
-    );
-  }
-  return startLauncher(
-    { file: program, args: rest },
-    deps,
-    cwd.path,
-    env,
-    cleanLabel(program, 200),
-    session,
-  );
+  return openCommand(args, deps, cwd.path, env, session, {
+    terminalEnv: merged,
+  });
 }
 
 /**
@@ -615,6 +742,9 @@ async function runAppOpen(
       session: "windows",
       env: {},
     });
+  }
+  if (deps.platform === "darwin") {
+    return openOnMacos(args, deps);
   }
   if (deps.platform !== "linux") {
     return fail({

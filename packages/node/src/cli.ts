@@ -52,6 +52,7 @@ Usage:
 Options:
   --hub <url>      The Hub's address, for example https://boky.example.com
                    (env: BOKY_HUB_URL). Plain http:// or ws:// only for localhost.
+  --home <dir>     Where this device's key and config live (env: BOKY_NODE_HOME).
   --name <name>    What to call this device when joining (default: the host name).
   --user <name>    Join with this account's password instead of a browser approval.
                    The password is read from stdin, never the command line:
@@ -154,6 +155,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
   }
   let values: {
     hub?: string | undefined;
+    home?: string | undefined;
     token?: string | undefined;
     name?: string | undefined;
     user?: string | undefined;
@@ -168,6 +170,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
       args: [...argv],
       options: {
         hub: { type: "string" },
+        home: { type: "string" },
         token: { type: "string" },
         name: { type: "string" },
         user: { type: "string" },
@@ -199,7 +202,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
     return { kind: "error", message: "unexpected argument" };
   }
 
-  const home = nodeHome(env);
+  const home = set(values.home) ?? nodeHome(env);
   const hub = set(values.hub) ?? set(env.BOKY_HUB_URL);
   if (hub) {
     try {
@@ -680,6 +683,20 @@ async function login(
         name: command.name,
         deviceInfo: collectDeviceInfo,
         out: command.json ? () => {} : io.out,
+        ...(command.json
+          ? {
+              onPrompt: (prompt) => {
+                jsonLine(io, {
+                  event: "prompt",
+                  userCode: prompt.userCode,
+                  checkCode: prompt.checkCode,
+                  fingerprint: prompt.fingerprint,
+                  hubKeyId: prompt.hubKeyId,
+                  link: prompt.link,
+                });
+              },
+            }
+          : {}),
         ...ws,
       });
     }

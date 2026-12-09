@@ -54,6 +54,8 @@ export {
   type InstallRoutesOptions,
   installOrigin,
   installRoutes,
+  NODE_TARGETS,
+  type NodeBinaryTarget,
   nodeInstallPowerShell,
   nodeInstallScript,
 } from "./install/routes.ts";

@@ -23,6 +23,10 @@ import { ConnectorsSection } from "./connectors/ConnectorsPanel";
 import { EmailAddressesPanel } from "./connectors/EmailAddressesPanel.tsx";
 import { MemorySection } from "./connectors/KnowledgePanel";
 import { SkillsPanel } from "./connectors/SkillsPanel";
+import {
+  createDesktopBridge,
+  DesktopBridgeProvider,
+} from "./desktop/desktop-bridge.ts";
 import { DeviceApprove } from "./devices/DeviceApprove";
 import { DevicesSettingsSection } from "./devices/DevicesSettingsSection.tsx";
 import {
@@ -560,10 +564,13 @@ if (!root) throw new Error("#root missing");
 // AA-02: detected once for this page. A browser gets null, and every screen keeps
 // its web path; an Android WebView gets the shell's JSON channel.
 const androidBridge = detectAndroidBridge();
+const desktopBridge = createDesktopBridge();
 createRoot(root).render(
   <StrictMode>
     <AndroidBridgeProvider value={androidBridge}>
-      <Root />
+      <DesktopBridgeProvider value={desktopBridge}>
+        <Root />
+      </DesktopBridgeProvider>
     </AndroidBridgeProvider>
   </StrictMode>,
 );

@@ -15,7 +15,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage", "nsis", "msi"],
+    "targets": ["deb", "appimage", "dmg", "nsis", "msi"],
     "externalBin": ["binaries/bokybot-node"],
     "icon": ["icons/icon.png"],
     "createUpdaterArtifacts": true

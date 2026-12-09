@@ -44,12 +44,105 @@ export interface JoinPrompt {
   link: string | null;
 }
 
+const FINGERPRINT = /^sha256:[0-9a-f]{64}$/;
+const MAX_LINK_CHARS = 2048;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+function hasWhitespaceOrControl(value: string): boolean {
+  if (/\s/.test(value)) return true;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+function validateJsonLink(
+  raw: unknown,
+): { ok: true; link: string | null } | { ok: false } {
+  if (raw === null || raw === undefined) return { ok: true, link: null };
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw.length > MAX_LINK_CHARS
+  ) {
+    return { ok: false };
+  }
+  if (hasWhitespaceOrControl(raw)) return { ok: false };
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false };
+    }
+    return { ok: true, link: raw };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function parseJsonPromptLine(obj: Record<string, unknown>): JoinPrompt | null {
+  if (
+    typeof obj.fingerprint !== "string" ||
+    !FINGERPRINT.test(obj.fingerprint)
+  ) {
+    return null;
+  }
+  if (typeof obj.userCode !== "string") return null;
+  const userCode = normalizeUserCode(obj.userCode);
+  if (!userCode) return null;
+
+  if (typeof obj.checkCode !== "string") return null;
+  const checkCode = normalizeCheckCode(obj.checkCode);
+  if (!checkCode) return null;
+
+  const linkResult = validateJsonLink(obj.link);
+  if (!linkResult.ok) return null;
+
+  return {
+    userCode,
+    checkCode,
+    fingerprint: obj.fingerprint,
+    link: linkResult.link,
+  };
+}
+
 /**
  * The fields of `text`, or `null` if it isn't a complete join prompt. `text` may be an
  * accumulation of stdout chunks; pass the whole buffer.
  */
 export function parseJoinPrompt(text: string): JoinPrompt | null {
   if (typeof text !== "string" || text.length > 64 * 1024) return null;
+
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]?.trim();
+    if (!line?.startsWith("{") || !line.endsWith("}")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(parsed)) continue;
+    if (parsed.ok !== undefined) continue;
+    if (parsed.event !== undefined && parsed.event !== "prompt") continue;
+    if (
+      parsed.event === "prompt" ||
+      Object.hasOwn(parsed, "userCode") ||
+      Object.hasOwn(parsed, "checkCode") ||
+      Object.hasOwn(parsed, "fingerprint")
+    ) {
+      return parseJsonPromptLine(parsed);
+    }
+  }
 
   const fingerprint = OWN_KEY.exec(text)?.[1];
   if (!fingerprint) return null;

@@ -22,32 +22,97 @@
  *   damaged download.
  */
 import { createHash } from "node:crypto";
+import { createReadStream, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createGunzip } from "node:zlib";
 import type { Context } from "hono";
 import { isLoopbackHost } from "../config.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import powershell from "./node.ps1" with { type: "text" };
 import script from "./node.sh" with { type: "text" };
 
+export interface NodeBinaryTarget {
+  readonly name: string;
+  readonly os: "linux" | "windows" | "darwin";
+  readonly arch: "x64" | "arm64";
+}
+
 /** The node builds the Hub hands to devices, by the name they are served under. */
-const BINARIES = [
-  "bokybot-node-linux-x64",
-  "bokybot-node-linux-arm64",
-  "bokybot-node-windows-x64.exe",
+export const NODE_TARGETS: readonly NodeBinaryTarget[] = [
+  { name: "bokybot-node-linux-x64", os: "linux", arch: "x64" },
+  { name: "bokybot-node-linux-arm64", os: "linux", arch: "arm64" },
+  { name: "bokybot-node-windows-x64.exe", os: "windows", arch: "x64" },
+  { name: "bokybot-node-windows-arm64.exe", os: "windows", arch: "arm64" },
+  { name: "bokybot-node-darwin-arm64", os: "darwin", arch: "arm64" },
+  { name: "bokybot-node-darwin-x64", os: "darwin", arch: "x64" },
 ] as const;
+
+const TARGET_NAMES = new Set(NODE_TARGETS.map((t) => t.name));
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of version/commit metadata
+const ASCII_CONTROL_RE = /[\u0000-\u001F\u007F]/g;
+
 /** What may stand in for the Hub address inside the script: no quotes, spaces or `$`. */
 const SAFE_ORIGIN =
   /^https?:\/\/([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$/;
 const PLACEHOLDER = "__BOKY_HUB__";
 /** The binaries and their checksums, and nothing else, under /install. */
 const BINARY_PATTERN =
-  "bokybot-node-(linux-(x64|arm64)|windows-x64\\.exe)(\\.sha256)?";
+  "bokybot-node-(linux-(x64|arm64)|windows-(x64|arm64)\\.exe|darwin-(arm64|x64))(\\.sha256)?";
 
 export interface InstallRoutesOptions {
   /** Where the node builds are. Unset: only the script is served, and it says so. */
   nodeDir?: string | undefined;
   /** The addresses this Hub is reached at (its allowed origins), in configured order. */
   origins: () => readonly (string | undefined)[];
+  /** Hub version metadata reported by `/install/node-version.json`. */
+  version?: string | undefined;
+  /** Hub commit metadata reported by `/install/node-version.json`. */
+  commit?: string | undefined;
+}
+
+type ResolvedBinary =
+  | { kind: "raw"; path: string; file: Bun.BunFile }
+  | { kind: "gz"; path: string; file: Bun.BunFile };
+
+function regularFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeMeta(
+  raw: string | undefined,
+  max: number,
+  fallback: string,
+): string {
+  if (typeof raw !== "string") return fallback;
+  const cleaned = raw.replace(ASCII_CONTROL_RE, "").trim().slice(0, max).trim();
+  return cleaned || fallback;
+}
+
+function gunzipSha256(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const src = createReadStream(path);
+    const gunzip = createGunzip();
+    const fail = (err: Error) => {
+      src.destroy();
+      gunzip.destroy();
+      reject(err);
+    };
+    src.on("error", fail);
+    gunzip.on("error", fail);
+    gunzip.on("data", (chunk: Buffer) => {
+      hash.update(chunk);
+    });
+    gunzip.on("end", () => {
+      resolve(hash.digest("hex"));
+    });
+    src.pipe(gunzip);
+  });
 }
 
 /** INV-18: `https` anywhere, plain `http` only on this machine. */
@@ -84,25 +149,57 @@ export function nodeInstallPowerShell(origin: string): string | null {
 }
 
 export function installRoutes(options: InstallRoutesOptions) {
+  const version = sanitizeMeta(options.version, 128, "dev");
+  const commit = sanitizeMeta(options.commit, 64, "");
   const sums = new Map<string, string>();
   const noStore = { "cache-control": "no-store" };
 
-  const binary = async (name: string): Promise<Bun.BunFile | null> => {
+  const resolveBinary = (name: string): ResolvedBinary | null => {
     if (!options.nodeDir) return null;
-    if (!(BINARIES as readonly string[]).includes(name)) return null;
-    const file = Bun.file(join(options.nodeDir, name));
-    return (await file.exists()) ? file : null;
+    if (!TARGET_NAMES.has(name)) return null;
+    const rawPath = join(options.nodeDir, name);
+    if (regularFile(rawPath)) {
+      return { kind: "raw", path: rawPath, file: Bun.file(rawPath) };
+    }
+    const gzPath = `${rawPath}.gz`;
+    if (regularFile(gzPath)) {
+      return { kind: "gz", path: gzPath, file: Bun.file(gzPath) };
+    }
+    return null;
   };
 
-  const sumOf = async (name: string, file: Bun.BunFile): Promise<string> => {
-    let sum = sums.get(name);
-    if (!sum) {
-      // Once per file, so reading the whole file into memory here is fine.
-      sum = createHash("sha256")
-        .update(new Uint8Array(await file.arrayBuffer()))
-        .digest("hex");
-      sums.set(name, sum);
+  const sumOf = async (
+    name: string,
+    resolved: ResolvedBinary,
+  ): Promise<string> => {
+    const cached = sums.get(name);
+    if (cached) return cached;
+
+    if (options.nodeDir) {
+      const sidecarPath = join(options.nodeDir, `${name}.sha256`);
+      if (regularFile(sidecarPath)) {
+        try {
+          const token = readFileSync(sidecarPath, "utf8")
+            .trim()
+            .split(/\s+/)[0];
+          if (token && SHA256_HEX.test(token)) {
+            const sum = token.toLowerCase();
+            sums.set(name, sum);
+            return sum;
+          }
+        } catch {
+          // Fall through to hashing the binary bytes if the sidecar cannot be read.
+        }
+      }
     }
+
+    const sum =
+      resolved.kind === "raw"
+        ? createHash("sha256")
+            .update(new Uint8Array(await resolved.file.arrayBuffer()))
+            .digest("hex")
+        : await gunzipSha256(resolved.path);
+    sums.set(name, sum);
     return sum;
   };
 
@@ -121,7 +218,7 @@ export function installRoutes(options: InstallRoutesOptions) {
         },
       );
     };
-    app.get("/install/node.sh", (c: Context<HubEnv>) => {
+    const serveShell = (c: Context<HubEnv>) => {
       const origin = installOrigin(options.origins());
       const body = origin ? nodeInstallScript(origin) : null;
       if (!body) return noOrigin(c);
@@ -129,7 +226,9 @@ export function installRoutes(options: InstallRoutesOptions) {
         ...noStore,
         "content-type": "text/x-shellscript; charset=utf-8",
       });
-    });
+    };
+    app.get("/install/node.sh", serveShell);
+    app.get("/install/node-macos.sh", serveShell);
     app.get("/install/node.ps1", (c: Context<HubEnv>) => {
       const origin = installOrigin(options.origins());
       const body = origin ? nodeInstallPowerShell(origin) : null;
@@ -149,26 +248,52 @@ export function installRoutes(options: InstallRoutesOptions) {
         "content-type": "text/plain; charset=utf-8",
       });
     });
+    app.get("/install/node-version.json", async (c: Context<HubEnv>) => {
+      return c.json(
+        {
+          version,
+          commit,
+          targets: await Promise.all(
+            NODE_TARGETS.map(async (t) => {
+              const resolved = resolveBinary(t.name);
+              if (!resolved) return { ...t, available: false };
+              return {
+                ...t,
+                available: true,
+                sha256: await sumOf(t.name, resolved),
+              };
+            }),
+          ),
+        },
+        200,
+        noStore,
+      );
+    });
     app.get(`/install/:name{${BINARY_PATTERN}}`, async (c) => {
       const requested = c.req.param("name");
       const isSum = requested.endsWith(".sha256");
       const name = isSum ? requested.slice(0, -".sha256".length) : requested;
-      const file = await binary(name);
-      if (!file) return c.json({ error: "not_found" }, 404);
+      const resolved = resolveBinary(name);
+      if (!resolved) return c.json({ error: "not_found" }, 404);
       if (isSum) {
         return c.text(
-          `${await sumOf(name, file)}  bokybot-node\n`,
+          `${await sumOf(name, resolved)}  bokybot-node\n`,
           200,
           noStore,
         );
       }
-      return new Response(file, {
-        headers: {
-          "content-type": "application/octet-stream",
-          "content-disposition": `attachment; filename=${name}`,
-          ...noStore,
-        },
-      });
+      const headers = {
+        "content-type": "application/octet-stream",
+        "content-disposition": `attachment; filename=${name}`,
+        ...noStore,
+      };
+      if (resolved.kind === "raw") {
+        return new Response(resolved.file, { headers });
+      }
+      return new Response(
+        resolved.file.stream().pipeThrough(new DecompressionStream("gzip")),
+        { headers },
+      );
     });
     // Reserved: any other name here is a 404, never the web app.
     app.all("/install/*", (c) => c.json({ error: "not_found" }, 404));

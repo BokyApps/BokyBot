@@ -97,18 +97,30 @@ Test-HubAddress $Hub | Out-Null
 # Windows on ARM reports the emulated architecture here, so the real one wins.
 $arch = $env:PROCESSOR_ARCHITECTURE
 if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
-if ($arch -ne 'AMD64') {
-  Die "no node build for this CPU ($arch); the Hub serves Windows x64"
+switch ($arch) {
+  'AMD64' {
+    $targetLabel = 'windows-x64'
+    $binUrl = "$Hub/install/bokybot-node-windows-x64.exe"
+    $sumUrl = "$Hub/install/bokybot-node-windows-x64.exe.sha256"
+  }
+  'ARM64' {
+    $targetLabel = 'windows-arm64'
+    $binUrl = "$Hub/install/bokybot-node-windows-arm64.exe"
+    $sumUrl = "$Hub/install/bokybot-node-windows-arm64.exe.sha256"
+  }
+  default {
+    Die "no node build for this CPU ($arch); the Hub serves Windows x64 and arm64"
+  }
 }
 
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('bokybot-node-' + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp -Force -ErrorAction Stop | Out-Null
 
-Say "Downloading the BokyBot node (windows-x64) from $Hub"
+Say "Downloading the BokyBot node ($targetLabel) from $Hub"
 $download = Join-Path $temp 'bokybot-node.exe'
-Get-Remote "$Hub/install/bokybot-node-windows-x64.exe" $download
+Get-Remote $binUrl $download
 $sumFile = Join-Path $temp 'sum.txt'
-Get-Remote "$Hub/install/bokybot-node-windows-x64.exe.sha256" $sumFile
+Get-Remote $sumUrl $sumFile
 $want = (((Get-Content -LiteralPath $sumFile -Raw -ErrorAction Stop).Trim()) -split '\s+')[0]
 $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $download -ErrorAction Stop).Hash
 if (-not $want -or $want.ToUpperInvariant() -ne $got.ToUpperInvariant()) {

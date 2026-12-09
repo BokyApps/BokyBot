@@ -22,6 +22,7 @@ import {
   parseCli,
 } from "./cli.ts";
 import { registerFilesTools } from "./files/index.ts";
+import { loadIdentity } from "./identity.ts";
 import type { Node } from "./node.ts";
 import { POLICY_FILE } from "./policy.ts";
 import { registerSandboxTool } from "./sandbox/index.ts";
@@ -136,6 +137,38 @@ describe("parseCli", () => {
       json: true,
     });
     expect(run(["hub-info"])).toMatchObject({ kind: "error" });
+  });
+
+  test("--home overrides BOKY_NODE_HOME without changing command shape", () => {
+    expect(
+      run(["--home", "/custom/node-home", "--hub", "wss://hub.example.com"]),
+    ).toEqual({
+      kind: "run",
+      hub: "wss://hub.example.com",
+      token: undefined,
+      home: "/custom/node-home",
+    });
+    expect(
+      run([
+        "--home=/custom/login-home",
+        "login",
+        "--hub",
+        "https://hub.example.com",
+        "--name",
+        "Mac",
+      ]),
+    ).toEqual({
+      kind: "login",
+      hub: "https://hub.example.com",
+      name: "Mac",
+      home: "/custom/login-home",
+    });
+    expect(run(["--home", "", "--hub", "wss://hub.example.com"])).toEqual({
+      kind: "run",
+      hub: "wss://hub.example.com",
+      token: undefined,
+      home: HOME,
+    });
   });
 
   test("--help and --version win over everything", () => {
@@ -293,6 +326,75 @@ describe("main", () => {
       expect(h.out.join("") + h.err.join("")).not.toContain(secret);
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("login --hub --json emits an event:prompt line before approval and ok:true after approval, and --home overrides BOKY_NODE_HOME", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cli-json-home-"));
+    const envHome = mkdtempSync(join(tmpdir(), "cli-json-envhome-"));
+    const hub = await FakeHub.start({
+      devicePollIntervalMs: 10,
+      hubName: "UntrustedHubBanner",
+    });
+    try {
+      const h = io();
+      const joining = main(
+        [
+          "login",
+          "--hub",
+          hub.nodeUrl,
+          "--home",
+          home,
+          "--name",
+          "Laptop",
+          "--json",
+        ],
+        { BOKY_NODE_HOME: envHome },
+        h.io,
+      );
+
+      for (let i = 0; i < 500 && h.out.length === 0; i++) {
+        await Bun.sleep(10);
+      }
+      expect(h.out).toHaveLength(1);
+      const promptLine = JSON.parse(h.out[0] ?? "") as {
+        event: string;
+        userCode: string;
+        checkCode: string;
+        fingerprint: string;
+        hubKeyId: string;
+        link: string;
+      };
+      expect(promptLine).toEqual({
+        event: "prompt",
+        userCode: expect.any(String),
+        checkCode: expect.any(String),
+        fingerprint: expect.stringMatching(/^sha256:/),
+        hubKeyId: hub.hubKeyId,
+        link: expect.stringContaining(
+          `/device#code=${promptLine.userCode}&check=${promptLine.checkCode}`,
+        ),
+      });
+      // Untrusted Hub name must never be echoed raw into JSON output.
+      expect(h.out.join("")).not.toContain("UntrustedHubBanner");
+
+      await hub.approveDevice(promptLine.userCode, promptLine.checkCode);
+
+      expect(await joining).toBe(0);
+      expect(h.out).toHaveLength(2);
+      expect(JSON.parse(h.out[1] ?? "")).toEqual({
+        ok: true,
+        deviceId: expect.any(String),
+        deviceName: "Laptop",
+        hubKeyId: hub.hubKeyId,
+      });
+      expect(h.err.join("")).toBe("");
+      expect(await loadIdentity(home)).not.toBeNull();
+      expect(await loadIdentity(envHome)).toBeNull();
+    } finally {
+      await hub.stop();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(envHome, { recursive: true, force: true });
     }
   });
 
