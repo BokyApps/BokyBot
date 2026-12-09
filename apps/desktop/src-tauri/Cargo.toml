@@ -23,6 +23,8 @@ tauri-plugin-autostart = "2"
 # It only unpacks the Tauri 1-style zipped/tar.gz bundles; `createUpdaterArtifacts: true` ships the
 # signed .exe/.msi/AppImage itself, so nothing here needs it. Don't switch to "v1Compatible".
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

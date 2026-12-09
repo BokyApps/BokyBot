@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-hub-manager"
+description = "Enables the open_hub_manager command without any pre-configured scope."
+commands.allow = ["open_hub_manager"]
+
+[[permission]]
+identifier = "deny-open-hub-manager"
+description = "Denies the open_hub_manager command without any pre-configured scope."
+commands.deny = ["open_hub_manager"]

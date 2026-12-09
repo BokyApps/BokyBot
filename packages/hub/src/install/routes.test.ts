@@ -6,22 +6,40 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HubServer } from "../server.ts";
-import { startTestHub } from "../testing.ts";
+import { assembleHub } from "../assemble.ts";
+import { createLogger } from "../log.ts";
+import { type HubServer, startHub } from "../server.ts";
+import { startTestHub, testConfig } from "../testing.ts";
 import {
   installRoutes,
+  NODE_TARGETS,
   nodeInstallPowerShell,
   nodeInstallScript,
 } from "./routes.ts";
 
 const hubs: HubServer[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+const tempDirs: string[] = [];
 afterEach(async () => {
   for (const h of hubs.splice(0)) await h.stop();
+  for (const c of cleanups.splice(0).reverse()) await c();
+  for (const d of tempDirs.splice(0)) {
+    rmSync(d, { recursive: true, force: true });
+  }
 });
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
 
 /**
  * The PowerShell on this machine, if there is one. The Windows installer is a PowerShell
@@ -53,16 +71,40 @@ fi
 /** A stand-in Windows build: the file only has to be there to be served. */
 const FAKE_WINDOWS_NODE = "MZ fake windows node";
 
+function fakeBodyFor(target: (typeof NODE_TARGETS)[number]): string {
+  return target.os === "windows"
+    ? `${FAKE_WINDOWS_NODE} (${target.arch})`
+    : `${FAKE_NODE}# ${target.name}\n`;
+}
+
 async function setup(
   origin: string | undefined = "PLACEHOLDER",
   withBinaries = true,
+  opts?: {
+    gzip?: boolean;
+    version?: string;
+    commit?: string;
+    targets?: readonly string[];
+  },
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "boky-install-"));
+  const dir = makeTempDir("boky-install-");
   if (withBinaries) {
-    for (const arch of ["x64", "arm64"]) {
-      writeFileSync(join(dir, `bokybot-node-linux-${arch}`), FAKE_NODE);
+    const allowed = opts?.targets ? new Set(opts.targets) : null;
+    for (const target of NODE_TARGETS) {
+      if (allowed && !allowed.has(target.name)) continue;
+      const body =
+        target.name === "bokybot-node-windows-x64.exe"
+          ? FAKE_WINDOWS_NODE
+          : fakeBodyFor(target);
+      if (opts?.gzip) {
+        writeFileSync(
+          join(dir, `${target.name}.gz`),
+          Bun.gzipSync(Buffer.from(body, "utf8")),
+        );
+      } else {
+        writeFileSync(join(dir, target.name), body);
+      }
     }
-    writeFileSync(join(dir, "bokybot-node-windows-x64.exe"), FAKE_WINDOWS_NODE);
   }
   let url = "";
   const hub = await startTestHub(
@@ -71,12 +113,85 @@ async function setup(
       routes: installRoutes({
         nodeDir: dir,
         origins: () => [origin === "PLACEHOLDER" ? url : origin],
+        version: opts?.version,
+        commit: opts?.commit,
       }),
     },
   );
   url = hub.url;
   hubs.push(hub);
   return { hub, dir, url };
+}
+
+function createDarwinTestBin(arch: "arm64" | "x86_64"): {
+  bin: string;
+  realHashTool: string;
+} {
+  const bin = makeTempDir("boky-darwin-bin-");
+  const requiredCmds = [
+    "sh",
+    "curl",
+    "cut",
+    "mktemp",
+    "mkdir",
+    "chmod",
+    "mv",
+    "rm",
+    "sed",
+    "cat",
+    "id",
+    "printf",
+  ];
+  for (const cmd of requiredCmds) {
+    const found = Bun.which(cmd);
+    if (!found) continue;
+    symlinkSync(found, join(bin, cmd));
+  }
+  const sha256sumPath = Bun.which("sha256sum");
+  const shasumPath = Bun.which("shasum");
+  const realHashTool = sha256sumPath ?? shasumPath ?? "";
+  if (!realHashTool) {
+    throw new Error("expected sha256sum or shasum on test host");
+  }
+
+  writeFileSync(
+    join(bin, "uname"),
+    `#!/bin/sh
+if [ "$1" = "-s" ]; then
+  echo "Darwin"
+elif [ "$1" = "-m" ]; then
+  echo "${arch}"
+else
+  echo "Darwin"
+fi
+`,
+  );
+  chmodSync(join(bin, "uname"), 0o755);
+
+  const hashExec = sha256sumPath
+    ? `exec "${sha256sumPath}" "$@"`
+    : `exec "${shasumPath}" -a 256 "$@"`;
+  writeFileSync(
+    join(bin, "shasum"),
+    `#!/bin/sh
+echo "shasum $*" >> "$HOME/calls.log"
+if [ "$1" = "-a" ] && [ "$2" = "256" ]; then
+  shift 2
+fi
+${hashExec}
+`,
+  );
+  chmodSync(join(bin, "shasum"), 0o755);
+
+  writeFileSync(
+    join(bin, "launchctl"),
+    `#!/bin/sh
+echo "launchctl $*" >> "$HOME/calls.log"
+`,
+  );
+  chmodSync(join(bin, "launchctl"), 0o755);
+
+  return { bin, realHashTool };
 }
 
 describe("the node installer the Hub serves (D-11)", () => {
@@ -154,12 +269,16 @@ describe("the node installer the Hub serves (D-11)", () => {
     );
   });
 
-  test("only the Windows build the Hub has is served: other names are 404", async () => {
+  test("only the fixed target names are served: other names are 404", async () => {
     const { url } = await setup();
     for (const path of [
-      "bokybot-node-windows-arm64.exe",
+      "bokybot-node-windows-x86.exe",
+      "bokybot-node-darwin-x64.exe",
+      "bokybot-node-darwin-arm64.exe",
       "bokybot-node-windows-x64",
       "bokybot-node-windows-x64.exe.exe",
+      "bokybot-node-linux-x64.gz",
+      "bokybot-node-darwin-arm64.gz",
     ]) {
       const r = await fetch(`${url}/install/${path}`);
       expect(r.status).toBe(404);
@@ -178,7 +297,11 @@ describe("the node installer the Hub serves (D-11)", () => {
       },
     );
     hubs.push(hub);
-    for (const path of ["/install/node.sh", "/install/node.ps1"]) {
+    for (const path of [
+      "/install/node.sh",
+      "/install/node-macos.sh",
+      "/install/node.ps1",
+    ]) {
       const r = await fetch(`${hub.url}${path}`);
       expect(r.status).toBe(503);
       expect(r.headers.get("x-bokybot-error")).toBe("no_https_origin");
@@ -335,4 +458,448 @@ describe("the node installer the Hub serves (D-11)", () => {
       expect(existsSync(binary)).toBe(false);
     },
   );
+
+  test("serves all 6 targets from raw files with matching SHA-256 checksums", async () => {
+    const { url } = await setup();
+    for (const target of NODE_TARGETS) {
+      const res = await fetch(`${url}/install/${target.name}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("application/octet-stream");
+      expect(res.headers.get("content-disposition")).toBe(
+        `attachment; filename=${target.name}`,
+      );
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const expectedBody =
+        target.name === "bokybot-node-windows-x64.exe"
+          ? FAKE_WINDOWS_NODE
+          : fakeBodyFor(target);
+      expect(new TextDecoder().decode(bytes)).toBe(expectedBody);
+
+      const sumRes = await fetch(`${url}/install/${target.name}.sha256`);
+      expect(sumRes.status).toBe(200);
+      expect(sumRes.headers.get("cache-control")).toBe("no-store");
+      const expectedHex = createHash("sha256").update(bytes).digest("hex");
+      expect(await sumRes.text()).toBe(`${expectedHex}  bokybot-node\n`);
+    }
+  });
+
+  test("transparently decompresses .gz builds and hashes uncompressed bytes", async () => {
+    const { url, dir } = await setup("PLACEHOLDER", true, { gzip: true });
+    for (const target of NODE_TARGETS) {
+      expect(existsSync(join(dir, target.name))).toBe(false);
+      expect(existsSync(join(dir, `${target.name}.gz`))).toBe(true);
+
+      const res = await fetch(`${url}/install/${target.name}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("application/octet-stream");
+      expect(res.headers.get("content-disposition")).toBe(
+        `attachment; filename=${target.name}`,
+      );
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const expectedBody =
+        target.name === "bokybot-node-windows-x64.exe"
+          ? FAKE_WINDOWS_NODE
+          : fakeBodyFor(target);
+      expect(new TextDecoder().decode(bytes)).toBe(expectedBody);
+
+      const sumRes = await fetch(`${url}/install/${target.name}.sha256`);
+      expect(sumRes.status).toBe(200);
+      const expectedHex = createHash("sha256").update(bytes).digest("hex");
+      expect(await sumRes.text()).toBe(`${expectedHex}  bokybot-node\n`);
+
+      const headRes = await fetch(`${url}/install/${target.name}`, {
+        method: "HEAD",
+      });
+      expect(headRes.status).toBe(200);
+      expect(await headRes.text()).toBe("");
+    }
+  });
+
+  test("prefers raw files over .gz when both are present", async () => {
+    const { url, dir } = await setup("PLACEHOLDER", false);
+    const name = "bokybot-node-darwin-arm64";
+    writeFileSync(join(dir, name), "RAW-BUILD");
+    writeFileSync(
+      join(dir, `${name}.gz`),
+      Bun.gzipSync(Buffer.from("GZ-BUILD", "utf8")),
+    );
+    expect(await (await fetch(`${url}/install/${name}`)).text()).toBe(
+      "RAW-BUILD",
+    );
+  });
+
+  test("uses valid precomputed .sha256 sidecars without decompressing .gz", async () => {
+    const { url, dir } = await setup("PLACEHOLDER", false);
+    const name = "bokybot-node-linux-x64";
+    // Invalid gzip content proves sumOf uses the sidecar rather than decompressing.
+    writeFileSync(join(dir, `${name}.gz`), "not-valid-gzip-stream");
+    const upperHex = "A1".repeat(32);
+    writeFileSync(join(dir, `${name}.sha256`), `  ${upperHex}  bokybot-node\n`);
+
+    const sumRes = await fetch(`${url}/install/${name}.sha256`);
+    expect(sumRes.status).toBe(200);
+    expect(await sumRes.text()).toBe(
+      `${upperHex.toLowerCase()}  bokybot-node\n`,
+    );
+
+    const versionRes = await fetch(`${url}/install/node-version.json`);
+    expect(versionRes.status).toBe(200);
+    const json = (await versionRes.json()) as {
+      targets: {
+        name: string;
+        os: string;
+        arch: string;
+        available: boolean;
+        sha256?: string;
+      }[];
+    };
+    const entry = json.targets.find((t) => t.name === name);
+    expect(entry).toEqual({
+      name,
+      os: "linux",
+      arch: "x64",
+      available: true,
+      sha256: upperHex.toLowerCase(),
+    });
+  });
+
+  test("falls back to hashing uncompressed bytes if .sha256 sidecar is invalid", async () => {
+    const { url, dir } = await setup("PLACEHOLDER", false);
+    const name = "bokybot-node-windows-arm64.exe";
+    const body = "MZ real windows arm64";
+    writeFileSync(
+      join(dir, `${name}.gz`),
+      Bun.gzipSync(Buffer.from(body, "utf8")),
+    );
+    writeFileSync(join(dir, `${name}.sha256`), "not-a-valid-sha256\n");
+
+    const sumRes = await fetch(`${url}/install/${name}.sha256`);
+    expect(sumRes.status).toBe(200);
+    const expectedHex = createHash("sha256").update(body).digest("hex");
+    expect(await sumRes.text()).toBe(`${expectedHex}  bokybot-node\n`);
+  });
+
+  test("refuses symlinked binaries and ignores symlinked .sha256 sidecars", async () => {
+    const { url, dir } = await setup("PLACEHOLDER", false);
+    const outside = makeTempDir("boky-install-outside-");
+    const canary = join(outside, "secret.txt");
+    writeFileSync(canary, "CANARY-SECRET");
+
+    // Symlinked raw binary and symlinked .gz binary must return 404.
+    symlinkSync(canary, join(dir, "bokybot-node-linux-x64"));
+    symlinkSync(canary, join(dir, "bokybot-node-darwin-arm64.gz"));
+
+    // Regular binary with a symlinked .sha256 sidecar must ignore the symlinked sidecar.
+    const realBody = "real-linux-arm64";
+    writeFileSync(join(dir, "bokybot-node-linux-arm64"), realBody);
+    const fakeSidecar = join(outside, "fake.sha256");
+    writeFileSync(fakeSidecar, `${"0".repeat(64)}  bokybot-node\n`);
+    symlinkSync(fakeSidecar, join(dir, "bokybot-node-linux-arm64.sha256"));
+
+    for (const path of [
+      "/install/bokybot-node-linux-x64",
+      "/install/bokybot-node-linux-x64.sha256",
+      "/install/bokybot-node-darwin-arm64",
+      "/install/bokybot-node-darwin-arm64.sha256",
+    ]) {
+      const r = await fetch(`${url}${path}`);
+      expect(r.status).toBe(404);
+      expect(await r.text()).not.toContain("CANARY");
+    }
+
+    const realHex = createHash("sha256").update(realBody).digest("hex");
+    expect(
+      await (
+        await fetch(`${url}/install/bokybot-node-linux-arm64.sha256`)
+      ).text(),
+    ).toBe(`${realHex}  bokybot-node\n`);
+
+    const versionJson = (await (
+      await fetch(`${url}/install/node-version.json`)
+    ).json()) as {
+      targets: {
+        name: string;
+        os: string;
+        arch: string;
+        available: boolean;
+        sha256?: string;
+      }[];
+    };
+    expect(
+      versionJson.targets.find((t) => t.name === "bokybot-node-linux-x64"),
+    ).toEqual({
+      name: "bokybot-node-linux-x64",
+      os: "linux",
+      arch: "x64",
+      available: false,
+    });
+    expect(
+      versionJson.targets.find((t) => t.name === "bokybot-node-darwin-arm64"),
+    ).toEqual({
+      name: "bokybot-node-darwin-arm64",
+      os: "darwin",
+      arch: "arm64",
+      available: false,
+    });
+    expect(
+      versionJson.targets.find((t) => t.name === "bokybot-node-linux-arm64"),
+    ).toEqual({
+      name: "bokybot-node-linux-arm64",
+      os: "linux",
+      arch: "arm64",
+      available: true,
+      sha256: realHex,
+    });
+  });
+
+  test("GET /install/node-version.json reports defaults, sanitizes version/commit, and lists all 6 targets", async () => {
+    const defaults = await setup("PLACEHOLDER", true, {
+      targets: ["bokybot-node-linux-x64", "bokybot-node-darwin-arm64"],
+    });
+    const defRes = await fetch(`${defaults.url}/install/node-version.json`);
+    expect(defRes.status).toBe(200);
+    expect(defRes.headers.get("cache-control")).toBe("no-store");
+    const defBody = (await defRes.json()) as {
+      version: string;
+      commit: string;
+      targets: {
+        name: string;
+        os: string;
+        arch: string;
+        available: boolean;
+        sha256?: string;
+      }[];
+    };
+    expect(defBody.version).toBe("dev");
+    expect(defBody.commit).toBe("");
+    expect(defBody.targets).toHaveLength(6);
+    expect(defBody.targets.map((t) => t.name)).toEqual(
+      NODE_TARGETS.map((t) => t.name),
+    );
+    expect(
+      defBody.targets.filter((t) => t.available).map((t) => t.name),
+    ).toEqual(["bokybot-node-linux-x64", "bokybot-node-darwin-arm64"]);
+    for (const t of defBody.targets) {
+      if (t.available) {
+        expect(t.sha256).toMatch(/^[0-9a-f]{64}$/);
+      } else {
+        expect("sha256" in t).toBe(false);
+      }
+    }
+
+    const longVersion = `  v2.1.0\r\n\x00\x1b${"a".repeat(200)}  `;
+    const longCommit = `\tdeadbeef\x7f${"f".repeat(100)}\n`;
+    const custom = await setup("PLACEHOLDER", true, {
+      gzip: true,
+      version: longVersion,
+      commit: longCommit,
+    });
+    const customRes = await fetch(`${custom.url}/install/node-version.json`);
+    expect(customRes.status).toBe(200);
+    expect(customRes.headers.get("cache-control")).toBe("no-store");
+    const customBody = (await customRes.json()) as {
+      version: string;
+      commit: string;
+      targets: { available: boolean; sha256?: string }[];
+    };
+    expect(customBody.version).toBe(`v2.1.0${"a".repeat(122)}`);
+    expect(customBody.version).toHaveLength(128);
+    expect(customBody.commit).toBe(`deadbeef${"f".repeat(56)}`);
+    expect(customBody.commit).toHaveLength(64);
+    expect(customBody.targets.every((t) => t.available)).toBe(true);
+  });
+
+  test("GET /install/node-macos.sh matches /install/node.sh and contains macOS LaunchAgent wiring", async () => {
+    const { url } = await setup();
+    const shRes = await fetch(`${url}/install/node.sh`);
+    const macRes = await fetch(`${url}/install/node-macos.sh`);
+    expect(macRes.status).toBe(shRes.status);
+    expect(macRes.headers.get("content-type")).toBe(
+      shRes.headers.get("content-type"),
+    );
+    expect(macRes.headers.get("cache-control")).toBe(
+      shRes.headers.get("cache-control"),
+    );
+    const macBody = await macRes.text();
+    const shBody = await shRes.text();
+    expect(macBody).toBe(shBody);
+    expect(macBody).toContain("LaunchAgents");
+    expect(macBody).toContain("launchctl");
+    expect(macBody).toContain("shasum");
+    expect(macBody).toContain("bot.boky.node.plist");
+  });
+
+  test("node.sh passes sh -n syntax check", () => {
+    const r = Bun.spawnSync(["sh", "-n", join(import.meta.dir, "node.sh")]);
+    expect(r.exitCode).toBe(0);
+  });
+
+  test("simulated Darwin install creates LaunchAgent plist, uses shasum, is idempotent, and uninstalls cleanly", async () => {
+    const { url } = await setup("PLACEHOLDER", true, { gzip: true });
+    const script = await (await fetch(`${url}/install/node-macos.sh`)).text();
+
+    for (const [unameArch, expectedTarget] of [
+      ["arm64", "darwin-arm64"],
+      ["x86_64", "darwin-x64"],
+    ] as const) {
+      const home = makeTempDir(`boky-darwin-home-${unameArch}-`);
+      const { bin } = createDarwinTestBin(unameArch);
+
+      const run = async (
+        args: string[] = [],
+        extraEnv: Record<string, string> = {},
+      ) => {
+        const p = Bun.spawn(["sh", "-s", "--", ...args], {
+          stdin: new TextEncoder().encode(script),
+          env: { HOME: home, PATH: bin, ...extraEnv },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const exitCode = await p.exited;
+        return {
+          exitCode,
+          stdout: await new Response(p.stdout).text(),
+          stderr: await new Response(p.stderr).text(),
+        };
+      };
+
+      const first = await run(["--name", "MacBook"]);
+      expect(first.exitCode).toBe(0);
+      expect(first.stdout).toContain(`(${expectedTarget})`);
+
+      const installedBin = join(
+        home,
+        "Library/Application Support/BokyBot/bin/bokybot-node",
+      );
+      const plistPath = join(home, "Library/LaunchAgents/bot.boky.node.plist");
+      const logDir = join(home, "Library/Logs/BokyBot");
+      const nodeHome = join(home, ".config/bokybot-node");
+      expect(existsSync(installedBin)).toBe(true);
+      expect(statSync(installedBin).mode & 0o111).not.toBe(0);
+      expect(existsSync(logDir)).toBe(true);
+
+      const plist = readFileSync(plistPath, "utf8");
+      expect(plist).toContain("<key>Label</key>");
+      expect(plist).toContain("<string>bot.boky.node</string>");
+      expect(plist).toContain(`<string>${installedBin}</string>`);
+      expect(plist).toContain("<string>--hub</string>");
+      expect(plist).toContain(`<string>${url}</string>`);
+      expect(plist).toContain("<key>BOKY_NODE_HOME</key>");
+      expect(plist).toContain(`<string>${nodeHome}</string>`);
+      expect(plist).toContain("<key>RunAtLoad</key>");
+      expect(plist).toContain("<true/>");
+      expect(plist).toContain("<key>KeepAlive</key>");
+      expect(plist).toContain("<key>SuccessfulExit</key>");
+      expect(plist).toContain("<false/>");
+      expect(plist).toContain(
+        `<string>${join(logDir, "node.out.log")}</string>`,
+      );
+      expect(plist).toContain(
+        `<string>${join(logDir, "node.err.log")}</string>`,
+      );
+
+      const uid = String(process.getuid?.() ?? "");
+      let calls = readFileSync(join(home, "calls.log"), "utf8");
+      expect(calls).toContain("shasum -a 256");
+      expect(calls).toContain(`fake-node login --hub ${url} --name MacBook`);
+      expect(calls).toContain(`launchctl bootout gui/${uid} ${plistPath}`);
+      expect(calls).toContain(`launchctl bootstrap gui/${uid} ${plistPath}`);
+
+      // Idempotent re-run keeps device.json and does not call login again.
+      const second = await run();
+      expect(second.exitCode).toBe(0);
+      calls = readFileSync(join(home, "calls.log"), "utf8");
+      expect(calls.match(/fake-node login/g)).toHaveLength(1);
+      expect(calls.match(/launchctl bootstrap/g)).toHaveLength(2);
+
+      // Uninstall stops LaunchAgent and removes plist and binary.
+      const uninstall = await run(["--uninstall"]);
+      expect(uninstall.exitCode).toBe(0);
+      expect(uninstall.stdout).toContain("Removed the BokyBot node");
+      expect(existsSync(plistPath)).toBe(false);
+      expect(existsSync(installedBin)).toBe(false);
+      calls = readFileSync(join(home, "calls.log"), "utf8");
+      expect(calls.match(/launchctl bootout/g)).toHaveLength(3);
+    }
+  });
+
+  test("Darwin plist XML-escapes special characters in paths", async () => {
+    const { url } = await setup();
+    const script = await (await fetch(`${url}/install/node-macos.sh`)).text();
+    const home = makeTempDir("boky-darwin-xml-");
+    const { bin } = createDarwinTestBin("arm64");
+    const specialNodeHome = join(home, "node&<>\"'dir");
+    mkdirSync(specialNodeHome, { recursive: true });
+    writeFileSync(join(specialNodeHome, "device.json"), "{}");
+
+    const p = Bun.spawn(["sh", "-s"], {
+      stdin: new TextEncoder().encode(script),
+      env: { HOME: home, PATH: bin, BOKY_NODE_HOME: specialNodeHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await p.exited).toBe(0);
+    const plist = readFileSync(
+      join(home, "Library/LaunchAgents/bot.boky.node.plist"),
+      "utf8",
+    );
+    expect(plist).toContain(
+      `<string>${join(home, "node&amp;&lt;&gt;&quot;&apos;dir")}</string>`,
+    );
+  });
+
+  test("assembleHub forwards version and commit through wireRoutes to node-version.json", async () => {
+    const dataDir = makeTempDir("boky-install-data-");
+    const nodeDir = makeTempDir("boky-install-node-");
+    const body = "fake-mac-node";
+    writeFileSync(
+      join(nodeDir, "bokybot-node-darwin-arm64.gz"),
+      Bun.gzipSync(Buffer.from(body, "utf8")),
+    );
+    const logger = createLogger({ level: "error", sink: () => {} });
+    const config = testConfig({ dataDir, nodeDir, hubNode: false });
+    const assembled = await assembleHub(config, {
+      logger,
+      version: "2.4.0",
+      commit: "abc1234",
+    });
+    const server = await startHub(config, {
+      logger,
+      handler: assembled.handler,
+      authenticator: assembled.authenticator,
+      routes: assembled.routes,
+    });
+    cleanups.push(async () => {
+      await server.stop();
+      await assembled.close();
+    });
+
+    const res = await fetch(`${server.url}/install/node-version.json`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      version: string;
+      commit: string;
+      targets: {
+        name: string;
+        os: string;
+        arch: string;
+        available: boolean;
+        sha256?: string;
+      }[];
+    };
+    expect(json.version).toBe("2.4.0");
+    expect(json.commit).toBe("abc1234");
+    const mac = json.targets.find(
+      (t) => t.name === "bokybot-node-darwin-arm64",
+    );
+    expect(mac).toEqual({
+      name: "bokybot-node-darwin-arm64",
+      os: "darwin",
+      arch: "arm64",
+      available: true,
+      sha256: createHash("sha256").update(body).digest("hex"),
+    });
+  });
 });

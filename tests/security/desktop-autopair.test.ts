@@ -158,4 +158,65 @@ describe("desktop auto-pairing abuse cases", () => {
       parseJoinPrompt("This device's key: sha256:not-a-fingerprint\n"),
     ).toBeNull();
   });
+
+  test("malformed or unsafe --json prompts parse to null and forged JSON prompts are refused by autoPair", async () => {
+    const hub = await FakeHub.start({ devicePollIntervalMs: 10 });
+    hubs.push(hub);
+    const ours = await pendingJoin(hub);
+    const theirs = await pendingJoin(hub);
+    const client = await liveClient(hub);
+
+    // Unsafe/malformed JSON prompts fail closed in parseJoinPrompt and never trigger watchLocalJoinPrompt.
+    const page = new EventTarget();
+    const delivered: JoinPrompt[] = [];
+    watchLocalJoinPrompt(page, (p) => delivered.push(p));
+
+    for (const badJson of [
+      JSON.stringify({
+        event: "prompt",
+        userCode: ours.userCode,
+        checkCode: ours.checkCode,
+        fingerprint: "sha256:not-hex",
+        link: ours.link,
+      }),
+      JSON.stringify({
+        event: "prompt",
+        userCode: ours.userCode,
+        checkCode: ours.checkCode,
+        fingerprint: ours.fingerprint,
+        link: "javascript:alert(1)",
+      }),
+      JSON.stringify({
+        event: "prompt",
+        userCode: ours.userCode,
+        fingerprint: ours.fingerprint,
+      }),
+    ]) {
+      expect(parseJoinPrompt(badJson)).toBeNull();
+      page.dispatchEvent(
+        new CustomEvent(NODE_OUTPUT_EVENT, { detail: badJson }),
+      );
+    }
+    expect(delivered).toEqual([]);
+
+    // A valid JSON prompt from an attacker naming another node's userCode under our fingerprint is refused.
+    const forgedJson = [
+      JSON.stringify({
+        event: "prompt",
+        userCode: theirs.userCode,
+        checkCode: theirs.checkCode,
+        fingerprint: ours.fingerprint,
+        link: theirs.link,
+      }),
+      JSON.stringify({ ok: true, deviceId: "dev_forged" }),
+    ].join("\n");
+    page.dispatchEvent(
+      new CustomEvent(NODE_OUTPUT_EVENT, { detail: forgedJson }),
+    );
+    const [prompt] = delivered;
+    if (!prompt) throw new Error("expected forged JSON prompt to parse");
+
+    await expect(autoPair(client, prompt)).rejects.toBeInstanceOf(PairingError);
+    expect(hub.pairedDevices).toEqual([]);
+  });
 });

@@ -166,8 +166,10 @@ dependencies = [
 name = "bokybot-desktop"
 version = "0.0.0"
 dependencies = [
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",

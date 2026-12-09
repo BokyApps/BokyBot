@@ -56,16 +56,27 @@ COPY --from=build /app /app
 RUN bun build --compile --root packages/node/src/files --outfile=/tmp/grep-probe \
       packages/node/src/files/grep-probe.ts packages/node/src/files/grep-worker.ts \
  && /tmp/grep-probe && rm /tmp/grep-probe \
- && for t in x64-baseline:x64 arm64:arm64; do \
-      bun build --compile --target="bun-linux-${t%%:*}" --external playwright \
+ && mkdir -p /app/node \
+ && for spec in \
+      bun-linux-x64-baseline:bokybot-node-linux-x64 \
+      bun-linux-arm64:bokybot-node-linux-arm64 \
+      bun-windows-x64:bokybot-node-windows-x64.exe \
+      bun-windows-arm64:bokybot-node-windows-arm64.exe \
+      bun-darwin-arm64:bokybot-node-darwin-arm64 \
+      bun-darwin-x64:bokybot-node-darwin-x64; do \
+      target="${spec%%:*}"; \
+      name="${spec#*:}"; \
+      out="/app/node/${name}"; \
+      bun build --compile --target="$target" --external playwright \
         --external playwright-core --root packages/node/src/files \
-        --outfile="/app/node/bokybot-node-linux-${t##*:}" \
+        --outfile="$out" \
         packages/node/src/cli.ts packages/node/src/files/grep-worker.ts || exit 1; \
-    done \
- && bun build --compile --target=bun-windows-x64 --external playwright \
-      --external playwright-core --root packages/node/src/files \
-      --outfile=/app/node/bokybot-node-windows-x64.exe \
-      packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
+      [ -f "$out" ] || { echo "missing compiled output: $out" >&2; exit 1; }; \
+      sum="$(sha256sum "$out" | cut -d' ' -f1)"; \
+      printf '%s  bokybot-node\n' "$sum" > "/app/node/${name}.sha256"; \
+      gzip -9 -c "$out" > "/app/node/${name}.gz" || exit 1; \
+      rm -f "$out"; \
+    done
 
 FROM oven/bun:1.4.2-alpine AS runtime
 WORKDIR /app

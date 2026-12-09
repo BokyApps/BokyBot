@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cancel-desktop-action"
+description = "Enables the cancel_desktop_action command without any pre-configured scope."
+commands.allow = ["cancel_desktop_action"]
+
+[[permission]]
+identifier = "deny-cancel-desktop-action"
+description = "Denies the cancel_desktop_action command without any pre-configured scope."
+commands.deny = ["cancel_desktop_action"]

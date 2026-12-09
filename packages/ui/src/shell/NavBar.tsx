@@ -1,6 +1,7 @@
 import type { HubClient } from "@bokybot/client";
 import type { ReactNode } from "react";
 import { SubscriptionUsagePanel } from "../brains/SubscriptionUsage.tsx";
+import { DesktopNodePrompt } from "../desktop/DesktopNodePrompt.tsx";
 import { HubUpdateButton } from "../updates/HubUpdateControl.tsx";
 import type { Tab } from "./tabs";
 import type { ShellAuth } from "./types.ts";
@@ -65,6 +66,7 @@ export function BarFooter({
           auth={auth}
         />
       ) : null}
+      <DesktopNodePrompt rail={rail} />
       <div
         className={
           rail

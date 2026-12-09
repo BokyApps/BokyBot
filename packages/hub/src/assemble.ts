@@ -76,6 +76,8 @@ export interface AssembleOptions {
    * so a test can shrink this one to prove the hand-off outlives it.
    */
   toolTimeoutMs?: number;
+  version?: string | undefined;
+  commit?: string | undefined;
 }
 
 export async function assembleHub(config: HubConfig, options: AssembleOptions) {
@@ -322,6 +324,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     remoteMcp: connW.remoteMcp,
     proxy: agentW.proxy,
     agent: agentW.agent,
+    version: options.version ?? process.env.BOKY_VERSION,
+    commit: options.commit ?? process.env.BOKY_COMMIT,
   });
   const authenticator = wireAuthenticator({
     ...ctx,

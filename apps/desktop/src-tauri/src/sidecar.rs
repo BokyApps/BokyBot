@@ -11,7 +11,7 @@
 //!   (`apps/desktop/src/join-output.ts`) and approves it from the session it already holds.
 //! - A crash restarts with bounded backoff; quitting stops the child.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 use tauri::Url;
 
@@ -78,6 +78,23 @@ pub fn app_setup_url() -> Url {
     Url::parse("http://tauri.localhost/index.html").expect("valid app setup URL")
 }
 
+/// The URL of the bundled action-confirmation page, in the form this platform serves it.
+#[cfg(not(any(windows, target_os = "android")))]
+pub fn app_confirm_url() -> Url {
+    Url::parse("tauri://localhost/confirm.html").expect("valid app confirm URL")
+}
+
+/// The URL of the bundled action-confirmation page, in the form this platform serves it.
+#[cfg(any(windows, target_os = "android"))]
+pub fn app_confirm_url() -> Url {
+    Url::parse("http://tauri.localhost/confirm.html").expect("valid app confirm URL")
+}
+
+/// Canonical ASCII origin serialization (e.g. `https://hub.example` or `http://127.0.0.1:8080`).
+pub fn canonical_origin(url: &Url) -> String {
+    url.origin().ascii_serialization()
+}
+
 /// Appends a chunk of the node's login output, keeping only the last `MAX_OUTPUT_BYTES`.
 pub fn append_output(buffer: &mut String, chunk: &str) {
     buffer.push_str(chunk);
@@ -105,19 +122,23 @@ pub fn node_output_script(text: &str) -> String {
 }
 
 /// A JSON string literal with the HTML-sensitive characters escaped. `serde_json` leaves
-/// `<`, `>` and `&` raw (they only matter in an HTML context), so a node output containing
-/// `</script>` would close a tag if this literal were ever inlined into a page instead of
-/// `eval`'d. `\u003c` and its siblings decode back to the original characters in both a JS
-/// eval and `JSON.parse`, so the delivery is unchanged (rvapi #137).
-fn html_safe_literal(text: &str) -> String {
+/// `<`, `>`, `&`, U+2028 and U+2029 raw (they only matter in HTML or inline JS), so a node
+/// output containing `</script>` or line/paragraph separators would break out if this literal
+/// were ever inlined into a page instead of `eval`'d. `\u003c` and its siblings decode back to
+/// the original characters in both a JS eval and `JSON.parse`, so the delivery is unchanged
+/// (rvapi #137).
+pub(crate) fn html_safe_literal(text: &str) -> String {
     serde_json::to_string(text)
         .unwrap_or_else(|_| "\"\"".to_string())
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 /// Bounded exponential backoff for a crashing node: 0.5s, 1s, 2s, … capped at 30s.
+#[allow(dead_code)]
 pub fn backoff(attempt: u32) -> Duration {
     let ms = 500u64.saturating_mul(1u64 << attempt.min(6));
     Duration::from_millis(ms.min(30_000))
@@ -125,8 +146,22 @@ pub fn backoff(attempt: u32) -> Duration {
 
 /// The argv that joins the Hub by sign-in when there is no identity yet. No secret here: the
 /// flow prints a code the signed-in webview approves.
+#[allow(dead_code)]
 pub fn login_args(hub: &str) -> Vec<String> {
     vec!["login".to_string(), "--hub".to_string(), hub.to_string()]
+}
+
+/// The argv that joins the Hub in `--json` mode for desktop node installation. No secret here:
+/// stdout emits a structured `{"event":"prompt",...}` line for the signed-in webview to approve.
+pub fn login_json_args(hub: &str, name: &str) -> Vec<String> {
+    vec![
+        "login".to_string(),
+        "--hub".to_string(),
+        hub.to_string(),
+        "--name".to_string(),
+        name.to_string(),
+        "--json".to_string(),
+    ]
 }
 
 /// The Hub a device identity belongs to, as the identity file says it, or `None` when the
@@ -140,9 +175,25 @@ pub fn hub_from_identity(text: &str) -> Option<String> {
     value.get("hub")?.as_str().map(str::to_string)
 }
 
+/// The device ID a device identity records (`certificate.deviceId`, or fallback `deviceId`),
+/// validated to be non-empty, <= 128 characters, and free of control characters.
+pub fn device_id_from_identity(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let raw = value
+        .get("certificate")
+        .and_then(|cert| cert.get("deviceId"))
+        .or_else(|| value.get("deviceId"))?
+        .as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// The environment for every node child. `BOKY_NODE_HOME` always; a setup token, if one was
 /// configured, only here — never in argv (S-03).
-pub fn node_env(home: &PathBuf, token: Option<&str>) -> Vec<(String, String)> {
+pub fn node_env(home: &Path, token: Option<&str>) -> Vec<(String, String)> {
     let mut env = vec![(
         "BOKY_NODE_HOME".to_string(),
         home.display().to_string(),
@@ -156,6 +207,7 @@ pub fn node_env(home: &PathBuf, token: Option<&str>) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn backoff_grows_then_saturates_at_thirty_seconds() {
@@ -284,5 +336,79 @@ mod tests {
         assert_eq!(hub_from_identity("not json"), None);
         assert_eq!(hub_from_identity(r#"{"v":0}"#), None);
         assert_eq!(hub_from_identity(r#"{"hub":7}"#), None);
+    }
+
+    #[test]
+    fn html_safe_literal_escapes_line_and_paragraph_separators() {
+        let text = "a\u{2028}b\u{2029}c</script>";
+        let escaped = html_safe_literal(text);
+        assert_eq!(
+            escaped,
+            "\"a\\u2028b\\u2029c\\u003c/script\\u003e\""
+        );
+        let decoded: String = serde_json::from_str(&escaped).unwrap();
+        assert_eq!(decoded, text);
+    }
+
+    #[test]
+    fn canonical_origin_strips_paths_queries_and_trailing_slash() {
+        let url = Url::parse("https://Hub.Example.com:8443/some/path?a=1#frag").unwrap();
+        assert_eq!(canonical_origin(&url), "https://hub.example.com:8443");
+        let root = Url::parse("https://hub.example.com/").unwrap();
+        assert_eq!(canonical_origin(&root), "https://hub.example.com");
+    }
+
+    #[test]
+    fn login_json_args_passes_hub_name_and_json_flag_without_secrets() {
+        let args = login_json_args("https://hub.example", "Work Laptop");
+        assert_eq!(
+            args,
+            vec![
+                "login",
+                "--hub",
+                "https://hub.example",
+                "--name",
+                "Work Laptop",
+                "--json"
+            ]
+        );
+        assert!(!args.iter().any(|a| a.contains("TOKEN")));
+    }
+
+    #[test]
+    fn device_id_from_identity_reads_certificate_or_fallback_and_validates() {
+        assert_eq!(
+            device_id_from_identity(
+                r#"{"v":0,"certificate":{"deviceId":"dev_abc123"}}"#
+            )
+            .as_deref(),
+            Some("dev_abc123")
+        );
+        assert_eq!(
+            device_id_from_identity(r#"{"deviceId":"dev_fallback"}"#).as_deref(),
+            Some("dev_fallback")
+        );
+        assert_eq!(
+            device_id_from_identity(r#"{"certificate":{"deviceId":""}}"#),
+            None
+        );
+        assert_eq!(
+            device_id_from_identity(&format!(
+                r#"{{"certificate":{{"deviceId":"{}"}}}}"#,
+                "a".repeat(129)
+            )),
+            None
+        );
+        assert_eq!(
+            device_id_from_identity(r#"{"certificate":{"deviceId":"dev_\nid"}}"#),
+            None
+        );
+        assert_eq!(device_id_from_identity("not json"), None);
+    }
+
+    #[test]
+    fn app_confirm_url_is_the_apps_own_page() {
+        assert!(is_app_page(&app_confirm_url()));
+        assert!(app_confirm_url().as_str().ends_with("/confirm.html"));
     }
 }
