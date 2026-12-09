@@ -677,6 +677,9 @@ export async function executeRuntime(
       if (event.type !== "reasoning") endReasoning();
       if (event.type === "text") {
         text += event.text;
+      } else if (event.type === "reset_text") {
+        // Adapter discarded buffered text from a failed attempt before retrying.
+        text = "";
       } else if (event.type === "narration") {
         // Not the answer (INV-06): the trace's, with any text before it.
         if (text.trim() !== "") note("info", text.trim());

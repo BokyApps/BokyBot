@@ -223,6 +223,12 @@ export interface RuntimeSession {
 export type RuntimeEvent =
   | { type: "text"; text: string }
   /**
+   * Discards buffered `text` from a failed attempt that the adapter is about to retry
+   * (e.g., an error chunk the runtime emitted before failing), so it cannot leak into the
+   * retried answer or trace narration.
+   */
+  | { type: "reset_text" }
+  /**
    * OB-14: an image the runtime made itself (Codex's image generation). Raw bytes, untrusted:
    * the loop saves it through the attachment store, which checks its type, and attaches it.
    */

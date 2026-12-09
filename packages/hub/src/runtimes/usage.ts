@@ -27,7 +27,7 @@ export const USAGE_MIN_REFRESH_MS = 30_000;
  * a request after 15 s and the panel then shows nothing at all, so a source that hangs is
  * left out at this mark and the healthy ones are still answered in time.
  */
-export const USAGE_READ_DEADLINE_MS = 10_000;
+export const USAGE_READ_DEADLINE_MS = 13_000;
 
 const pct = (v: unknown): number | null =>
   typeof v === "number" && Number.isFinite(v)
