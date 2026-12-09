@@ -136,17 +136,9 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     enabled: (id) => storage.runtimeSettings.enabled(id),
     env: (id, accountId) =>
       harnessEnv(config.dataDir, config.runtimeEnv ?? {}, id, accountId),
-    // OB-26: the judge reaches a pooled account the way its bots do.
-    pool: (id, accountId) => {
-      const wired = deps.runtimes();
-      return wired.poolable(id)
-        ? wired.poolRoute(id)(accountId)
-        : Promise.resolve(null);
-    },
     // OB-88: a removed account is gone; don't run against a deleted slot or fall back.
     accountExists: (id, accountId) =>
       accountId === "default" ||
-      accountId === "pool" ||
       storage.runtimeAccounts.get(id, accountId) !== undefined,
     // OB-88: an unready, signed-out, or refused account fails closed (unavailable → human).
     accountReady: async (id, accountId) => {
@@ -154,8 +146,6 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
       if (!harnesses) return true;
       const row = (await harnesses.scan()).find((h) => h.id === id);
       if (row?.adapter !== "ready") return false;
-      if (accountId === "pool")
-        return row.accounts?.some((a) => a.pooled === true) ?? false;
       if (row.accounts)
         return row.accounts.some(
           (a) => a.id === accountId && a.ready && !a.refused,

@@ -1115,10 +1115,6 @@ const NO_TARGET: Record<string, string> = {
     "owner-only per-brain swarm toggle with directional step-up; member refusal and audit tested in tests/security/projects.test.ts and step-up.test.ts",
   "runtime.login.signOut":
     "owner-only sign-out; role and recent sign-in tested in runtimes.test",
-  "runtime.pool.list":
-    "owner-only pool read with no credential or target; member refusal and token absence tested in grok-pool.test (OB-69d)",
-  "runtime.pool.move":
-    "owner-only move of an existing account; member refusal and unknown account tested in grok-pool.test (OB-69d)",
   "folder.roots.get":
     "owner-only Hub setting; member refusal is tested in folder-picker.test",
   "folder.roots.set":

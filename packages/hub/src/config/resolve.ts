@@ -57,8 +57,6 @@ export const ENV = {
   subscriptionsOff: "BOKY_SUBSCRIPTIONS_OFF",
   memoryProvider: "BOKY_MEMORY_PROVIDER",
   mnemosyneBin: "BOKY_MNEMOSYNE_BIN",
-  cliProxy: "BOKY_CLIPROXY",
-  cliProxyBin: "BOKY_CLIPROXY_BIN",
   hindsightUrl: "BOKY_HINDSIGHT_URL",
   hindsightApiKey: "BOKY_HINDSIGHT_API_KEY",
   // M-06: Hindsight's own extraction LLM. These keep Hindsight's names (compose forwards
@@ -116,7 +114,6 @@ export const BOOTSTRAP_KEYS = [
   "vaultKeyPrevious",
   "vaultKeyPreviousFile",
   "mnemosyneBin",
-  "cliProxyBin",
   "hindsightUrl",
   "hindsightApiKey",
   "webSearch",
@@ -437,8 +434,6 @@ export interface HubConfig {
   vault: VaultKeyConfig;
   /** M-04/M-05: long-term recall. Absent means none. */
   memory?: RecallConfig;
-  /** OB-25: the bundled subscription proxy; absent means none runs. */
-  cliProxy?: { bin?: string };
   /** SEC-25: stage every memory write for approval. Absent means only tainted or unattended ones. */
   memoryWriteApproval?: boolean;
   /**
@@ -800,10 +795,6 @@ const BootstrapEnvSchema = z.object({
     .string()
     .refine((p) => p.startsWith("/") && !p.includes("\0"), "an absolute path")
     .optional(),
-  [ENV.cliProxyBin]: z
-    .string()
-    .refine((p) => p.startsWith("/") && !p.includes("\0"), "an absolute path")
-    .optional(),
   // Layer 1 (env-only): Hindsight receives the bootstrap bearer `HINDSIGHT_API_KEY` and
   // user memories, so its destination cannot be redirected from the database.
   [ENV.hindsightUrl]: MemoryUrlString.optional(),
@@ -869,7 +860,6 @@ const RuntimeEnvSchema = z.object({
   [ENV.xaiClientId]: XaiClientIdString.optional(),
   [ENV.subscriptionsOff]: SubscriptionList.optional(),
   [ENV.memoryProvider]: MemoryProviderEnum.optional(),
-  [ENV.cliProxy]: Flag.optional(),
   // M-06: shape check runs only when Hindsight is the active provider, so a malformed value
   // for an unused env var cannot stop the Hub from starting.
   [ENV.hindsightLlmProvider]: z.string().optional(),
@@ -922,7 +912,6 @@ const RuntimeSettingFieldSchemas = {
   xaiClientId: XaiClientIdString,
   subscriptionsOff: z.array(SubscriptionName).max(16),
   memoryProvider: MemoryProviderEnum,
-  cliProxy: z.boolean(),
   hindsightLlmProvider: HindsightProviderString,
   hindsightLlmModel: HindsightModelString,
   memoryWriteApproval: z.boolean(),
@@ -966,7 +955,6 @@ type RuntimeValueMap = {
   xaiClientId: string;
   subscriptionsOff: SubscriptionName[];
   memoryProvider: "mnemosyne" | "hindsight" | "sqlite" | "none";
-  cliProxy: boolean;
   hindsightLlmProvider: string;
   hindsightLlmModel: string;
   memoryWriteApproval: boolean;
@@ -1067,7 +1055,6 @@ interface ParsedBootstrap {
   vault: VaultKeyConfig;
   externalSecrets?: ExternalSecretsConfig;
   mnemosyneBin?: string;
-  cliProxyBin?: string;
   hindsightUrl?: string;
   hindsightApiKey?: string;
   webSearch?: "brave" | "tavily" | "searxng" | "none";
@@ -1140,9 +1127,6 @@ function buildConfigAndProvenance(
 
   const subscriptionsOffPick = pick("subscriptionsOff");
   const subscriptionsOff: SubscriptionName[] = subscriptionsOffPick.value ?? [];
-
-  const cliProxyPick = pick("cliProxy");
-  const cliProxyEnabled = cliProxyPick.value ?? true;
 
   const memoryWriteApprovalPick = pick("memoryWriteApproval");
   const memoryWriteApproval = memoryWriteApprovalPick.value ?? false;
@@ -1271,13 +1255,6 @@ function buildConfigAndProvenance(
       ws: { ...bootstrap.ws },
       vault: { ...bootstrap.vault },
       ...(memoryWriteApproval ? { memoryWriteApproval: true } : {}),
-      ...(cliProxyEnabled
-        ? {
-            cliProxy: bootstrap.cliProxyBin
-              ? { bin: bootstrap.cliProxyBin }
-              : {},
-          }
-        : {}),
       ...(claudeCodeAuth === "api-key"
         ? { claudeCodeAuth: "api-key" as const }
         : {}),
@@ -1409,11 +1386,6 @@ function buildConfigAndProvenance(
       bootSource("mnemosyneBin"),
       bootstrap.mnemosyneBin ?? null,
     ),
-    cliProxyBin: provenanceEntry(
-      "cliProxyBin",
-      bootSource("cliProxyBin"),
-      bootstrap.cliProxyBin ?? null,
-    ),
     hindsightUrl: provenanceEntry(
       "hindsightUrl",
       bootSource("hindsightUrl"),
@@ -1493,7 +1465,6 @@ function buildConfigAndProvenance(
       memoryProviderPick.source,
       memoryProvider,
     ),
-    cliProxy: provenanceEntry("cliProxy", cliProxyPick.source, cliProxyEnabled),
     hindsightLlmProvider: provenanceEntry(
       "hindsightLlmProvider",
       hindsightLlmProviderPick.source,
@@ -1685,7 +1656,6 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
       ? resolve(fallbackAndroidDir)
       : undefined;
   const mnemosyneBin = b[ENV.mnemosyneBin];
-  const cliProxyBin = b[ENV.cliProxyBin];
   const hindsightUrl = b[ENV.hindsightUrl];
   const hindsightApiKey = b[ENV.hindsightApiKey];
   const webSearch = b[ENV.webSearch];
@@ -1720,7 +1690,6 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
     },
     ...(Object.keys(externalSecrets).length > 0 ? { externalSecrets } : {}),
     ...(mnemosyneBin ? { mnemosyneBin } : {}),
-    ...(cliProxyBin ? { cliProxyBin } : {}),
     ...(hindsightUrl ? { hindsightUrl } : {}),
     ...(hindsightApiKey ? { hindsightApiKey } : {}),
     ...(webSearch ? { webSearch } : {}),
@@ -1742,7 +1711,6 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
   setIf("xaiClientId", r[ENV.xaiClientId]);
   setIf("subscriptionsOff", r[ENV.subscriptionsOff]);
   setIf("memoryProvider", r[ENV.memoryProvider]);
-  setIf("cliProxy", r[ENV.cliProxy]);
   setIf("hindsightLlmProvider", r[ENV.hindsightLlmProvider]);
   setIf("hindsightLlmModel", r[ENV.hindsightLlmModel]);
   setIf("memoryWriteApproval", r[ENV.memoryWriteApproval]);
@@ -1815,8 +1783,6 @@ function originFromConfig(config: HubConfig): ConfigOrigin {
   const mnemosyneBin =
     config.memory?.provider === "mnemosyne" ? config.memory.bin : undefined;
   if (mnemosyneBin) envPresent.add("mnemosyneBin");
-  const cliProxyBin = config.cliProxy?.bin;
-  if (cliProxyBin) envPresent.add("cliProxyBin");
   const hindsightUrl =
     config.memory?.provider === "hindsight" ? config.memory.url : undefined;
   if (hindsightUrl) envPresent.add("hindsightUrl");
@@ -1859,7 +1825,6 @@ function originFromConfig(config: HubConfig): ConfigOrigin {
       ? { externalSecrets: config.externalSecrets }
       : {}),
     ...(mnemosyneBin ? { mnemosyneBin } : {}),
-    ...(cliProxyBin ? { cliProxyBin } : {}),
     ...(hindsightUrl ? { hindsightUrl } : {}),
     ...(hindsightApiKey ? { hindsightApiKey } : {}),
     ...(webSearch ? { webSearch } : {}),
@@ -1889,7 +1854,6 @@ function originFromConfig(config: HubConfig): ConfigOrigin {
     if (config.memory.llmModel !== "gpt-5-mini")
       lockedRuntime.hindsightLlmModel = config.memory.llmModel;
   }
-  if (config.cliProxy === undefined) lockedRuntime.cliProxy = false;
   if (config.memoryWriteApproval) lockedRuntime.memoryWriteApproval = true;
   if (config.claudeCodeAuth)
     lockedRuntime.claudeCodeAuth = config.claudeCodeAuth;
@@ -1968,7 +1932,6 @@ export function registerTestConfigOrigin(
     ...(merged.memory?.provider === "mnemosyne" && merged.memory.bin
       ? { mnemosyneBin: merged.memory.bin }
       : {}),
-    ...(merged.cliProxy?.bin ? { cliProxyBin: merged.cliProxy.bin } : {}),
     ...(merged.memory?.provider === "hindsight"
       ? { hindsightUrl: merged.memory.url }
       : {}),
@@ -2012,8 +1975,6 @@ export function registerTestConfigOrigin(
       lockedRuntime.hindsightLlmModel = overrides.memory.llmModel;
     }
   }
-  if ("cliProxy" in overrides)
-    lockedRuntime.cliProxy = overrides.cliProxy !== undefined;
   if ("memoryWriteApproval" in overrides)
     lockedRuntime.memoryWriteApproval = Boolean(overrides.memoryWriteApproval);
   if ("claudeCodeAuth" in overrides)

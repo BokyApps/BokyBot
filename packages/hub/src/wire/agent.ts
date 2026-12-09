@@ -598,8 +598,6 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       ),
     accountReady: async (id, accountId) => {
       const h = (await harnesses.scan()).find((h) => h.id === id);
-      // OB-69d: "Pool (any account)" is ready while at least one account is pooled.
-      if (accountId === "pool") return !!h?.accounts?.some((a) => a.pooled);
       return !!h?.accounts?.some(
         (a) => a.id === accountId && a.ready && !a.refused,
       );

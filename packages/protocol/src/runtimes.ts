@@ -58,8 +58,8 @@ export const RuntimeView = z.object({
 export type RuntimeView = z.infer<typeof RuntimeView>;
 
 /**
- * OB-28: the subscriptions whose usage the sidebar shows. Claude Code and Codex are read
- * through the Hub's account pool; the rest join as their brains report usage.
+ * OB-28: the subscriptions whose usage the sidebar shows, each read through its own brain's
+ * login.
  */
 export const SubscriptionId = z.enum([
   "claude-code",
@@ -117,41 +117,10 @@ export const RuntimeAccountView = z.object({
   refused: z.boolean(),
   ready: z.boolean(),
   reason: z.string().max(240).optional(),
-  /**
-   * OB-69d: the account's login is in the Hub's subscription pool, so its CLI home holds
-   * no credential. A pooled Grok account can still be moved (it already is) or signed out.
-   */
-  pooled: z.boolean().optional(),
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm: z.boolean().optional(),
 });
 export type RuntimeAccountView = z.infer<typeof RuntimeAccountView>;
-
-/**
- * OB-69d: one account in the subscription pool, as Settings and the capability Account
- * select name it. The proxy's credential file name is internal; `accountId` is the Hub's
- * slot, and this row never carries a token, a key or an endpoint.
- */
-export const PooledAccountView = z.object({
-  runtimeId: ManagedRuntimeId,
-  accountId: BrainAccountId,
-  /** The account's email as the proxy reports it; null when it did not name one. */
-  email: z.email().max(320).nullable(),
-  /** The proxy's own status word (`active`, `error`, …), or null. */
-  status: z.string().max(64).nullable(),
-  disabled: z.boolean(),
-  /** A short, sanitised reason the account can't serve right now (never far-end text). */
-  lastError: z.string().max(200).optional(),
-});
-export type PooledAccountView = z.infer<typeof PooledAccountView>;
-
-/** OB-69d: the owner clicked "Move to the pool". A failure says why, in plain words. */
-export const PoolMoveResult = z.object({
-  ok: z.boolean(),
-  /** Why the move did not happen; the direct login is untouched when it did not. */
-  reason: z.string().max(240).optional(),
-});
-export type PoolMoveResult = z.infer<typeof PoolMoveResult>;
 
 export const HarnessView = z.object({
   id: HarnessId,
@@ -164,8 +133,6 @@ export const HarnessView = z.object({
   tooOld: z.boolean(),
   /** Checked only for a `ready` adapter; `refused` is an account on the deny list. */
   signIn: z.enum(["signed-in", "signed-out", "unknown", "refused"]),
-  /** OB-69d: this account's login is in the subscription pool (see `RuntimeAccountView`). */
-  pooled: z.boolean().optional(),
   account: z.email().max(320).optional(),
   mode: z.enum(["subscription", "api-key"]).optional(),
   adapter: z.enum(["ready", "coming-soon", "unsupported"]),
@@ -228,8 +195,6 @@ export const BrainView = z.object({
   /** Usable now. When not, `reason` says why, and the brain can't be picked. */
   ready: z.boolean(),
   reason: z.string().max(240).optional(),
-  /** OB-69d: this brain's login is in the subscription pool (or it is the pool itself). */
-  pooled: z.boolean().optional(),
   /** The brain's own list; a harness that couldn't list its models has none. */
   models: z.array(BrainModel).max(1024),
   /** Whether background tasks on this brain may spawn a swarm of workers. */

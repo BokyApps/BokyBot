@@ -9,15 +9,13 @@
  * parses it defensively, and anything else becomes one plain text result.
  *
  * A subscription login belongs to the Hub owner (DF-35/36); the capability service refuses
- * another user's or a shared bot's run before this module is reached. A pooled account has
- * no login in its home (OB-26), so the CLI is pointed at the proxy exactly as a judge run
- * is (`approvals/harness-judge.ts`); the proxy key reaches only that loopback origin.
+ * another user's or a shared bot's run before this module is reached. The CLI signs in with
+ * the account's own login, in that account's own home.
  */
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { LIMITS } from "@bokybot/protocol";
 import { claudeSupported } from "../runtimes/claude-code.ts";
-import type { PoolRoute } from "../runtimes/cliproxy/pool.ts";
 import { harnessEnv, run } from "../runtimes/scan.ts";
 import type { RuntimeInstall } from "../runtimes/types.ts";
 import { clipOutput, stripInvisible, toolError } from "../tools/types.ts";
@@ -27,7 +25,6 @@ import {
   CLAUDE_DEFAULT_MODEL,
   type ClaudeRunInput,
   parseBrainId,
-  pinnedAccount,
 } from "./sources.ts";
 
 /**
@@ -83,8 +80,6 @@ export interface ClaudeCapabilityOptions {
   env: Readonly<Record<string, string | undefined>>;
   /** The Claude Code runtime's detect, so this uses the same installed binary. */
   detect(): Promise<RuntimeInstall>;
-  /** OB-26: the proxy route for a pooled account; null or absent when it signs in itself. */
-  pool?(accountId: string): Promise<PoolRoute>;
   /** Tests inject a fake CLI. */
   run?: typeof run;
   timeoutMs?: number;
@@ -230,14 +225,6 @@ export function claudeCapabilityRun(options: ClaudeCapabilityOptions) {
         "capability_unavailable",
         "this Claude Code version is too old; update it in Settings",
       );
-    // A pooled account's login is in the proxy, not in its CLI home (OB-26). The judge
-    // takes the same route, and the access key goes only to the proxy's loopback origin.
-    const route = (await options.pool?.(input.accountId)) ?? null;
-    if (route === "unavailable")
-      throw new CapabilitySourceError(
-        "capability_unavailable",
-        "the subscription proxy that holds this Claude sign-in is off; turn it on in Settings",
-      );
     const root = join(options.dataDir, "capability-runs");
     await mkdir(root, { recursive: true, mode: 0o700 });
     const cwd = await mkdtemp(join(root, "claude-"));
@@ -281,15 +268,9 @@ export function claudeCapabilityRun(options: ClaudeCapabilityOptions) {
           ),
           // The account's own runs set these (runtimes/claude-code.ts): an `@file` in the
           // query must not be inlined before any tool check, and a child must never inherit
-          // the proxy token.
+          // a credential.
           CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
-          ...(route
-            ? {
-                ANTHROPIC_BASE_URL: route.url,
-                ANTHROPIC_AUTH_TOKEN: route.accessKey,
-              }
-            : {}),
         },
         timeoutMs,
         { cwd, signal: input.signal },
@@ -362,9 +343,6 @@ export function claudeSearchAdapter(options: {
           accountId: brain.accountId,
           query,
           signal,
-          ...(pinnedAccount(ctx.selection)
-            ? { pinAccountId: pinnedAccount(ctx.selection) }
-            : {}),
         });
         if (answer.trim() === "")
           throw new CapabilitySourceError(

@@ -21,8 +21,6 @@ export function runtimeAccountHandler(options: {
   /** OB-58: an account added, renamed or removed makes the cached scan stale. */
   invalidate?(): void;
   login: RuntimeLoginService;
-  /** OB-26: takes a removed account's login out of the pool. */
-  unpool?(runtimeId: ManagedRuntimeId, accountId: string): Promise<void>;
   now?: () => number;
 }): ConnectionHandler {
   const { storage, login } = options;
@@ -161,8 +159,6 @@ export function runtimeAccountHandler(options: {
               ? { kind: "harness", runtimeId, accountId: "default" }
               : { kind: "api" };
             await login.signOut(runtimeId, accountId);
-            // Before the home goes: the pool marker inside it names the proxy credential.
-            await options.unpool?.(runtimeId, accountId);
             unchanged();
             await deleteAccountHome(options.dataDir, runtimeId, accountId);
             storage.db.transaction(() => {

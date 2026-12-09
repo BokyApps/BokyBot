@@ -1,7 +1,6 @@
 /**
- * The Capabilities section of Settings (OB-75/OB-78d/OB-69d): configured and empty, a pooled
- * Grok source with its Account select, per-row Test results, and the vault-key recipe groups
- * (RF-17 scenario module).
+ * The Capabilities section of Settings (OB-75/OB-78d): configured and empty, per-row Test
+ * results, and the vault-key recipe groups (RF-17 scenario module).
  */
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -68,69 +67,6 @@ export const capabilityScreens: readonly Screen[] = [
         ),
     }),
   ),
-  // OB-69d: a pooled Grok source with its Account select (a named account), and the same
-  // list open so every option is in a still screenshot.
-  {
-    name: "settings-capabilities-pooled-account",
-    tab: "settings",
-    render: () =>
-      renderToStaticMarkup(
-        <App
-          initialTab="settings"
-          settings={
-            <CapabilitiesPanel
-              client={noCapabilities}
-              initial={{
-                offers: capabilityOffers,
-                sourceOffers: capabilitySourceOffers,
-                vaultKeys: capabilityVaultKeys,
-                selections: {
-                  ...capabilitySelections,
-                  x_search: {
-                    source: {
-                      kind: "brain",
-                      brainId: "harness:grok:default",
-                    },
-                    model: "default",
-                    accountId: "a-second",
-                  },
-                },
-                allSelections: {
-                  ...capabilitySelections,
-                  x_search: {
-                    source: {
-                      kind: "brain",
-                      brainId: "harness:grok:default",
-                    },
-                    model: "default",
-                    accountId: "a-second",
-                  },
-                },
-              }}
-              initialPooledAccounts={{
-                grok: [
-                  {
-                    runtimeId: "grok",
-                    accountId: "default",
-                    email: "sarel@example.com",
-                    status: "active",
-                    disabled: false,
-                  },
-                  {
-                    runtimeId: "grok",
-                    accountId: "a-second",
-                    email: "work@example.com",
-                    status: "active",
-                    disabled: false,
-                  },
-                ],
-              }}
-              showOptions
-            />
-          }
-        />,
-      ),
-  },
   // OB-75: each row's Test result sits under its own row. One screen shows a generated
   // image and the Hub's fixed failure sentence, so both a media result and an error row are
   // in the proof. (The bytes are an attachment the Hub serves at /api/attachments/<id>; a

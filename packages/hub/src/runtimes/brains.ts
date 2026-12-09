@@ -197,7 +197,6 @@ export function createBrains(options: BrainHandlerOptions): {
         label: string;
         email: string | null | undefined;
         reason?: string | undefined;
-        pooled?: boolean | undefined;
       }[] = h.accounts ?? [
         {
           id: "default",
@@ -206,22 +205,7 @@ export function createBrains(options: BrainHandlerOptions): {
           reason: harnessNotReady(h),
         },
       ];
-      // OB-69d: a runtime with pooled accounts also offers "let the pool choose", named
-      // once between its accounts. Picking an account's brain pins that account.
-      const pooled = accounts.some((a) => a.pooled === true);
-      const rows = pooled
-        ? [
-            ...accounts,
-            {
-              id: "pool",
-              label: "Pool (any account)",
-              email: null,
-              reason: undefined,
-              pooled: true,
-            },
-          ]
-        : accounts;
-      for (const a of rows) {
+      for (const a of accounts) {
         const reason = a.reason;
         const idKey = `harness:${id.data}:${a.id}`;
         const allowSwarm = storage.runtimeSettings.allowSwarm(idKey);
@@ -237,7 +221,6 @@ export function createBrains(options: BrainHandlerOptions): {
               : NAMES[id.data],
             ...(a.email ? { account: a.email } : {}),
             ready: reason === undefined,
-            ...(a.pooled === true ? { pooled: true } : {}),
             ...(reason ? { reason } : {}),
             ...(allowSwarm ? { allowSwarm: true } : {}),
           },
@@ -264,12 +247,6 @@ export function createBrains(options: BrainHandlerOptions): {
       if (!id.success)
         throw new RpcError(ErrorCode.InvalidParams, "brain: not a brain");
       const row = (await scan()).find((h) => h.id === id.data);
-      // OB-69d: "Pool (any account)" is a real choice once one account is pooled.
-      if (brain.accountId === "pool") {
-        if (!row?.accounts?.some((a) => a.pooled === true))
-          throw new RpcError(ErrorCode.Conflict, "brain is not ready");
-        return brain;
-      }
       if (
         row?.adapter !== "ready" ||
         (row.accounts
@@ -392,7 +369,6 @@ export function createBrains(options: BrainHandlerOptions): {
             }
             if (
               brain.accountId !== "default" &&
-              brain.accountId !== "pool" &&
               !storage.runtimeAccounts.get(parsed.data, brain.accountId)
             ) {
               throw new RpcError(ErrorCode.NotFound, "account not found");

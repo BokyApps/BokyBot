@@ -604,17 +604,6 @@ test("DF-50: Sign out runs the CLI's own sign-out under the Hub's config dir, an
   });
 });
 
-test("OB-26: Sign out takes the account out of the pool first, so a pooled login stops serving whatever the CLI says (Sol, #406)", async () => {
-  const unpooled: string[] = [];
-  const { login } = await setup({
-    onSignedOut: async (id, accountId) => {
-      unpooled.push(`${id}:${accountId}`);
-    },
-  });
-  await login.signOut("claude-code");
-  expect(unpooled).toEqual(["claude-code:default"]);
-});
-
 test("OB-58: a finished sign-in drops the cached scan, so the picker's next read sees it", async () => {
   const { bin, login, until, scan } = await setup();
   await knobs(bin, { ACCOUNT: "owner@example.com" });

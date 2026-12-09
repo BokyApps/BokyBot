@@ -1,7 +1,7 @@
 /**
  * OB-29: Command Code as a bot's brain (Sarel 2026-11-06). Its plan works only inside its own
- * CLI, so it can't join the CLIProxyAPI pool: the Hub drives the CLI itself, one headless run
- * per turn (`commandcode -p --output-format json`, resumed with `--resume`).
+ * CLI, so the Hub drives the CLI itself, one headless run per turn
+ * (`commandcode -p --output-format json`, resumed with `--resume`).
  *
  * - **Every tool asks the Hub.** A headless run blocks writes and shell outright, and a hook
  *   can't lift that, so the run uses `--yolo` and a `PreToolUse` hook (`commandcode-hook.ts`)

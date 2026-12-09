@@ -625,27 +625,6 @@ describe("DF-36: Codex is a ready brain in the scan", () => {
   });
 });
 
-test("OB-26: a pooled Claude account is signed in as its pool marker says, though its CLI home has no login; the refused one stays refused", async () => {
-  const { dirs, fake, claude, scan } = await setup();
-  await fake(dirs.bin, "claude", claude("2.1.300", '{"loggedIn":false}'));
-  const pooled = (email: string) =>
-    scan({
-      pooled: async (id) => (id === "claude-code" ? { email } : null),
-      denyAccounts: ["work@example.com"],
-    }).then((list) => byId(list, "claude-code"));
-  expect(await pooled("sarel@example.com")).toMatchObject({
-    signIn: "signed-in",
-    account: "sarel@example.com",
-  });
-  expect(await pooled("Work@Example.com")).toMatchObject({
-    signIn: "refused",
-  });
-  // Without the pool the same CLI home reads as signed out.
-  expect(byId(await scan(), "claude-code")).toMatchObject({
-    signIn: "signed-out",
-  });
-});
-
 describe("OB-58: the scan is cached briefly, so a picker reopened is not another scan", () => {
   /** One managed probe per managed harness; the count is the number of real scans. */
   const probes = () => {

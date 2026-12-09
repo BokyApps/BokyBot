@@ -200,8 +200,6 @@ import {
   BrainView,
   HarnessView,
   ManagedRuntimeId,
-  PooledAccountView,
-  PoolMoveResult,
   RuntimeAccountView,
   RuntimeView,
   SubscriptionId,
@@ -1473,27 +1471,6 @@ export const ClientToHub = {
       accountId: BrainAccountId.optional(),
     }),
     z.object({ ok: z.boolean() }),
-  ),
-  /**
-   * OB-69d: the pooled accounts of one runtime, for the Brains card and the capability
-   * Account select. Owner only; a pooled row carries no credential, key or endpoint.
-   */
-  "runtime.pool.list": request(
-    z.object({ runtimeId: ManagedRuntimeId }).strict(),
-    z.object({ accounts: z.array(PooledAccountView).max(16) }),
-  ),
-  /**
-   * OB-69d: "Move to the pool" for a direct Grok login. The import is verified with one
-   * pooled call before the CLI's token is removed; a failure leaves it where it was.
-   */
-  "runtime.pool.move": request(
-    z
-      .object({
-        runtimeId: ManagedRuntimeId,
-        accountId: BrainAccountId,
-      })
-      .strict(),
-    PoolMoveResult,
   ),
   "folder.roots.get": request(z.object({}), FolderRootsSettings),
   "folder.roots.set": request(

@@ -567,176 +567,40 @@ test("OB-69c: a Grok version the image run wasn't checked against never starts t
 });
 
 /* ---------------------------------------------------------------------------------------
- * OB-69d: Grok sources through the pool, with a pin
+ * Straight harness (Sarel 2026-12-09): no subscription proxy
  * ------------------------------------------------------------------------------------- */
 
-const poolRoute = {
-  url: "http://127.0.0.1:40123",
-  accessKey: "a".repeat(64),
-  prefix: "g-abc123def456",
-};
-const MODELS = "  * grok-4.7 (default)\n  - grok-4.6\n";
-
-test("a pinned pooled Grok search runs through the proxy with the account's model prefix, in that account's home", async () => {
+test("a Grok search runs on the account's own login: no proxy key or base URL, no model prefix", async () => {
   const dir = dataDir();
   const calls: { argv: string[]; env: Record<string, string> }[] = [];
   const fake: typeof run = async (argv, env) => {
     calls.push({ argv, env });
-    return argv[1] === "models"
-      ? { code: 0, stdout: MODELS }
-      : {
-          code: 0,
-          stdout: JSON.stringify({ type: "result", result: "Grok answer" }),
-        };
+    return {
+      code: 0,
+      stdout: JSON.stringify({ type: "result", result: "Grok answer" }),
+    };
   };
   const runner = grokCapabilityRun({
     dataDir: dir,
     env: {},
     detect: async () => install,
-    pool: async () => poolRoute,
-    pin: async () => poolRoute.prefix,
     run: fake,
   });
   await expect(
     runner({
-      accountId: "default",
-      pinAccountId: "a-0123456789abcdef01234567",
+      accountId: "a-0123456789abcdef01234567",
       query: "the news",
       slot: "x_search",
       signal: AbortSignal.timeout(1000),
     }),
   ).resolves.toBe("Grok answer");
-  const search = calls.find((c) => c.argv[1] !== "models");
+  expect(calls).toHaveLength(1);
+  const search = calls[0];
   if (!search) throw new Error("the search did not run");
-  expect(search.argv).toContain("-m");
-  expect(arg(search.argv, "-m")).toBe("g-abc123def456/grok-4.7");
-  expect(search.env.XAI_API_KEY).toBe(poolRoute.accessKey);
-  expect(search.env.GROK_XAI_API_BASE_URL).toBe("http://127.0.0.1:40123/v1");
+  expect(search.argv).not.toContain("-m");
+  expect(search.env.XAI_API_KEY).toBeUndefined();
+  expect(search.env.GROK_XAI_API_BASE_URL).toBeUndefined();
   expect(search.env.HOME).toEndWith(
     "runtimes/grok/accounts/a-0123456789abcdef01234567/home",
-  );
-  // OB-69c: the search policy is unchanged by the pool.
-  expect(arg(search.argv, "--tools")).toBe("x_search,XSearch");
-  expect(arg(search.argv, "--permission-mode")).toBe("dontAsk");
-});
-
-test("the pool's own choice sends a plain model, and a pin that is not pooled is refused before the CLI runs", async () => {
-  const dir = dataDir();
-  const calls: string[][] = [];
-  const fake: typeof run = async (argv) => {
-    calls.push(argv);
-    return {
-      code: 0,
-      stdout: JSON.stringify({ type: "result", result: "ok" }),
-    };
-  };
-  const runner = grokCapabilityRun({
-    dataDir: dir,
-    env: {},
-    detect: async () => install,
-    pool: async () => ({ ...poolRoute, prefix: null }),
-    pin: async () => poolRoute.prefix,
-    run: fake,
-  });
-  await runner({
-    accountId: "a-0123456789abcdef01234567",
-    query: "the news",
-    slot: "web_search",
-    signal: AbortSignal.timeout(1000),
-  });
-  expect(calls[0]).not.toContain("-m");
-
-  const lost = grokCapabilityRun({
-    dataDir: dir,
-    env: {},
-    detect: async () => install,
-    pool: async () => poolRoute,
-    pin: async () => null,
-    run: fake,
-  });
-  await expect(
-    lost({
-      accountId: "default",
-      pinAccountId: "a-aaaaaaaaaaaaaaaaaaaaaaaa",
-      query: "the news",
-      slot: "web_search",
-      signal: AbortSignal.timeout(1000),
-    }),
-  ).rejects.toThrow("not available");
-  expect(calls).toHaveLength(1);
-});
-
-test("OB-73 through the pool: a 402 in a search answer is the fixed sentence, never the far-end text", async () => {
-  const dir = dataDir();
-  const fake: typeof run = async (argv) =>
-    argv[1] === "models"
-      ? { code: 0, stdout: MODELS }
-      : {
-          code: 1,
-          stdout: JSON.stringify({
-            type: "error",
-            message:
-              '{"http_status":402,"error":"personal-team-blocked:spending-limit"}',
-          }),
-        };
-  const runner = grokCapabilityRun({
-    dataDir: dir,
-    env: {},
-    detect: async () => install,
-    pool: async () => poolRoute,
-    pin: async () => poolRoute.prefix,
-    run: fake,
-  });
-  const error = await runner({
-    accountId: "default",
-    pinAccountId: "a-0123456789abcdef01234567",
-    query: "the news",
-    slot: "x_search",
-    signal: AbortSignal.timeout(1000),
-  }).catch((e: unknown) => e);
-  expect(error).toBeInstanceOf(CapabilitySourceError);
-  expect((error as CapabilitySourceError).message).toBe(GROK_NO_CREDITS);
-  expect((error as CapabilitySourceError).message).not.toContain(
-    "spending-limit",
-  );
-});
-
-test("a pinned pooled image run keeps the single-tool allowlist and `--always-approve`, and names the account", async () => {
-  const dir = dataDir();
-  const calls: string[][] = [];
-  const fake: typeof run = async (argv, _env, _timeout, options) => {
-    calls.push(argv);
-    if (argv[1] === "models") return { code: 0, stdout: MODELS };
-    writeFileSync(join(options?.cwd ?? "", "image.png"), png);
-    return {
-      code: 0,
-      stdout: JSON.stringify({ type: "result", result: "image.png" }),
-    };
-  };
-  const runner = grokMediaRun({
-    dataDir: dir,
-    env: {},
-    detect: async () => install,
-    pool: async () => poolRoute,
-    pin: async () => poolRoute.prefix,
-    run: fake,
-    sessionId: () => "11111111-1111-4111-8111-111111111111",
-  });
-  const media = await runner({
-    accountId: "default",
-    pinAccountId: "a-0123456789abcdef01234567",
-    prompt: "a red apple",
-    slot: "image",
-    signal: AbortSignal.timeout(2000),
-  });
-  expect(media.bytes.byteLength).toBeGreaterThan(0);
-  const image = calls.find((argv) => argv[1] !== "models");
-  if (!image) throw new Error("the image run did not start");
-  expect(arg(image, "-m")).toBe("g-abc123def456/grok-4.7");
-  expect(arg(image, "--tools")).toBe(GROK_MEDIA_TOOLS.image);
-  expect(image).toContain("--always-approve");
-  expect(arg(image, "--disallowed-tools")).toContain("run_terminal_cmd");
-  expect(arg(image, "--disallowed-tools")).not.toContain(
-    GROK_MEDIA_TOOLS.image,
   );
 });

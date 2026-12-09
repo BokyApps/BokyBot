@@ -54,7 +54,7 @@ interface SentCall {
 }
 
 describe("resolveBrainSwarm", () => {
-  test("resolves direct runtime, explicit pool override, pool account inheritance, and model presets", () => {
+  test("resolves direct runtime accounts and model presets independently", () => {
     const storage = memoryStorage();
     const owner = seedTenant(storage, "Owner", "owner");
 
@@ -68,9 +68,13 @@ describe("resolveBrainSwarm", () => {
       createdAt: T0,
     });
 
-    const botPool: Bot = {
+    const botWork: Bot = {
       ...owner.bot,
-      brain: { kind: "harness", runtimeId: "claude-code", accountId: "pool" },
+      brain: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "work",
+      },
     };
     const botDirect: Bot = {
       ...owner.bot,
@@ -88,24 +92,17 @@ describe("resolveBrainSwarm", () => {
 
     // Initially off everywhere.
     expect(resolveBrainSwarm(storage, botDirect)).toBe(false);
-    expect(resolveBrainSwarm(storage, botPool)).toBe(false);
+    expect(resolveBrainSwarm(storage, botWork)).toBe(false);
     expect(resolveBrainSwarm(storage, botPreset)).toBe(false);
 
-    // Enabling a pooled runtime account enables `:pool` automatically.
+    // Enabling a secondary runtime account applies only to that account.
     storage.runtimeSettings.setAllowSwarm(
       "harness:claude-code:work",
       true,
       T0 + 1,
     );
-    expect(resolveBrainSwarm(storage, botPool)).toBe(true);
-
-    // Explicit `:pool` override wins over pooled accounts.
-    storage.runtimeSettings.setAllowSwarm(
-      "harness:claude-code:pool",
-      false,
-      T0 + 2,
-    );
-    expect(resolveBrainSwarm(storage, botPool)).toBe(false);
+    expect(resolveBrainSwarm(storage, botWork)).toBe(true);
+    expect(resolveBrainSwarm(storage, botDirect)).toBe(false);
 
     // Direct runtime + preset brain resolution.
     storage.runtimeSettings.setAllowSwarm(
