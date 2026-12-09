@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.bokybot.app.BuildConfig
 import dev.bokybot.app.core.Hub
+import dev.bokybot.app.node.DeviceAccessSnapshot
 import dev.bokybot.app.push.PushEndpointInfo
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubState
@@ -73,6 +74,8 @@ fun SettingsScreen(
   pushEndpoint: PushEndpointInfo?,
   pushBusy: Boolean,
   themeMode: ThemeMode,
+  deviceAccess: DeviceAccessSnapshot,
+  deviceAccessActions: DeviceAccessActions,
   onSelectHub: (String) -> Unit,
   onAddHub: (url: String, name: String, onError: (String?) -> Unit) -> Unit,
   onRenameHub: (hubId: String, name: String) -> Boolean,
@@ -251,6 +254,12 @@ fun SettingsScreen(
         }
       }
     }
+
+    // Device Access Node
+    DeviceAccessSection(
+      snapshot = deviceAccess,
+      actions = deviceAccessActions,
+    )
 
     // Hubs Management
     Surface(

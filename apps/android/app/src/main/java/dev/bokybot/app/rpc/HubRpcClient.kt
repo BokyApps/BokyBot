@@ -12,6 +12,7 @@ import dev.bokybot.app.protocol.ChatSendResult
 import dev.bokybot.app.protocol.ConversationDeleteResult
 import dev.bokybot.app.protocol.ConversationRestartResult
 import dev.bokybot.app.protocol.ConversationResult
+import dev.bokybot.app.protocol.DeviceApproveResult
 import dev.bokybot.app.protocol.ErrorCode
 import dev.bokybot.app.protocol.HelloResult
 import dev.bokybot.app.protocol.HubEvent
@@ -422,6 +423,21 @@ class HubRpcClient(
         put("scope", scopeValue)
       },
       ApprovalRespondResult.serializer(),
+    )
+
+  suspend fun approveDevice(
+    userCode: String,
+    checkCode: String,
+    name: String? = null,
+  ): DeviceApproveResult =
+    call(
+      "device.approve",
+      buildJsonObject {
+        put("userCode", userCode)
+        put("checkCode", checkCode)
+        name?.takeIf { it.isNotBlank() }?.let { put("name", it.trim()) }
+      },
+      DeviceApproveResult.serializer(),
     )
 
   suspend fun submitPlainSecret(
