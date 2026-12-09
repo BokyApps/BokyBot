@@ -67,6 +67,19 @@ RUN bun build --compile --root packages/node/src/files --outfile=/tmp/grep-probe
       --outfile=/app/node/bokybot-node-windows-x64.exe \
       packages/node/src/cli.ts packages/node/src/files/grep-worker.ts
 
+# Optional pre-built Android APKs (AA-07a): release builds may drop bokybot-play.apk and
+# bokybot-foss.apk into deploy/android/. When none are present (dev builds), /app/android
+# is an empty directory so builds succeed and /install/android.json reports false.
+FROM oven/bun:1.4.2-alpine AS android
+COPY deploy/android /tmp/android-src
+RUN mkdir -p /app/android \
+ && for apk in bokybot-play.apk bokybot-foss.apk; do \
+      if [ -f "/tmp/android-src/$apk" ] && [ ! -L "/tmp/android-src/$apk" ]; then \
+        cp "/tmp/android-src/$apk" "/app/android/$apk"; \
+      fi; \
+    done \
+ && rm -rf /tmp/android-src
+
 FROM oven/bun:1.4.2-alpine AS runtime
 WORKDIR /app
 
@@ -81,6 +94,7 @@ ARG BOKY_COMMIT=
 # Hub SHA-256 verification.
 ENV BOKY_UI_DIR=/app/ui \
     BOKY_NODE_DIR=/app/node \
+    BOKY_ANDROID_DIR=/app/android \
     BOKY_DATA_DIR=/data \
     BOKY_PORT=8080 \
     BOKY_VERSION=${BOKY_VERSION} \
@@ -97,6 +111,7 @@ COPY --from=build /app/boky-node.js /app/boky-node.js
 COPY --from=build /app/grep-worker.js /app/grep-worker.js
 COPY --from=build /app/packages/ui/dist /app/ui
 COPY --from=nodes /app/node /app/node
+COPY --from=android /app/android /app/android
 # The starter skills the Hub seeds into /data/skills on first start (K-02, I-01). In the
 # bundle, `BUNDLED_DIR` (`import.meta.dir/../../skills`) resolves from /app to /skills.
 COPY --from=build /app/packages/hub/skills /skills

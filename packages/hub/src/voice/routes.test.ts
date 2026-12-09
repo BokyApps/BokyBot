@@ -141,3 +141,20 @@ test("a voice note without a credential is refused", async () => {
   });
   expect(res.status).toBe(401);
 });
+
+test("an invalid or empty Bearer header never falls back to a valid session cookie", async () => {
+  const h = await hub();
+  const cookie = await claim(h.post);
+  for (const authorization of ["Bearer invalid-token", "Bearer", "Bearer   "]) {
+    const res = await fetch(`${h.server.url}/api/voice/transcribe`, {
+      method: "POST",
+      headers: {
+        "content-type": "audio/webm",
+        authorization,
+        cookie,
+      },
+      body: new Uint8Array([1, 2, 3]),
+    });
+    expect(res.status).toBe(401);
+  }
+});

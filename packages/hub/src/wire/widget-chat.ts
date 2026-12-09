@@ -9,12 +9,14 @@
  * the socket's `chat.send` handler calls, so tainting, approvals, the audit log, the event
  * broadcasts and the push notifications are exactly the same.
  *
- * The session cookie is the only credential (H-10), the same `boky_session` the browser
- * and `/api/auth/*` use. The widget is not a browser, so it cannot lean on the cookie's
- * `SameSite` alone: the POST must also name this Hub in `Origin` and carry the
- * `X-Boky-Widget` header, a cross-site page can set neither. Identity comes from the
- * session (INV-03), never a parameter; a bot the user cannot see answers 404, the same
- * as an unknown id, so the endpoint is never an oracle for another user's bots.
+ * Clients authenticate with the `boky_session` cookie (H-10, the same credential the
+ * browser and `/api/auth/*` use) or an `Authorization: Bearer <token>` header carrying the
+ * session token (native Android widget). When cookie-authenticated, a POST must also name
+ * this Hub in `Origin` and carry the `X-Boky-Widget` header, since a cross-site page can set
+ * neither. When a `Bearer` header is present, cookie fallback is disabled and a valid Bearer
+ * token satisfies authentication without `Origin`, cookies, or `X-Boky-Widget`. Identity
+ * comes from the session (INV-03), never a parameter; a bot the user cannot see answers 404,
+ * the same as an unknown id, so the endpoint is never an oracle for another user's bots.
  */
 
 import {
@@ -27,7 +29,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { bodyLimit } from "hono/body-limit";
-import { readSessionCookie } from "../accounts/cookie.ts";
+import { authenticateSession } from "../accounts/session-auth.ts";
 import type { AgentLoop } from "../agent/runs/types.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import type { HubApp } from "../http.ts";
@@ -121,9 +123,6 @@ function readBody(raw: unknown): WidgetSendBody | null {
 export function widgetChatRoutes(options: WidgetChatRoutesOptions) {
   const { storage, agent, logger } = options;
   return (app: HubApp): void => {
-    const userOf = (cookie: string | undefined) =>
-      options.sessionUser(readSessionCookie(cookie).sessionCookie);
-
     /** The bot, checked against the caller's own view; unknown and invisible answer alike. */
     const botOf = (userId: UserId, raw: string): Bot | null => {
       const id = BotId.safeParse(raw);
@@ -161,8 +160,13 @@ export function widgetChatRoutes(options: WidgetChatRoutesOptions) {
     };
 
     app.get("/api/widget/chat", (c) => {
-      const userId = userOf(c.req.header("cookie"));
-      if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
+      const auth = authenticateSession(
+        c.req.header("authorization"),
+        c.req.header("cookie"),
+        options.sessionUser,
+      );
+      if (!auth.ok) return c.json({ error: "signed_out" }, 401, NO_STORE);
+      const userId = auth.userId;
       const bot = botOf(userId, c.req.query("botId") ?? "");
       if (!bot) return c.json({ error: "not_found" }, 404, NO_STORE);
       // The main chat is the widget's conversation: a topic is a side chat the web UI
@@ -195,28 +199,35 @@ export function widgetChatRoutes(options: WidgetChatRoutesOptions) {
         onError: (c) => c.json({ error: "too_large" }, 413, NO_STORE),
       }),
       async (c) => {
-        const userId = userOf(c.req.header("cookie"));
-        if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
-        // The widget POST's two CSRF proofs: an Origin this Hub answers to, and a header
-        // no cross-site page can set. Either missing, and there is no send.
-        let host = c.req.header("host");
-        if (!host) {
-          try {
-            host = new URL(c.req.url).host;
-          } catch {
-            host = undefined;
+        const auth = authenticateSession(
+          c.req.header("authorization"),
+          c.req.header("cookie"),
+          options.sessionUser,
+        );
+        if (!auth.ok) return c.json({ error: "signed_out" }, 401, NO_STORE);
+        const userId = auth.userId;
+        if (auth.source !== "bearer") {
+          // Cookie-authenticated POST's two CSRF proofs: an Origin this Hub answers to, and
+          // a header no cross-site page can set. Either missing, and there is no send.
+          let host = c.req.header("host");
+          if (!host) {
+            try {
+              host = new URL(c.req.url).host;
+            } catch {
+              host = undefined;
+            }
           }
-        }
-        const allowed = new Set(options.origins());
-        if (
-          !originAllowed(c.req.header("origin"), host, allowed) ||
-          c.req.header("x-boky-widget") !== "1"
-        ) {
-          logger.warn("a widget send was refused on CSRF grounds", {
-            audit: "widget.denied",
-            reason: "origin",
-          });
-          return c.json({ error: "forbidden" }, 403, NO_STORE);
+          const allowed = new Set(options.origins());
+          if (
+            !originAllowed(c.req.header("origin"), host, allowed) ||
+            c.req.header("x-boky-widget") !== "1"
+          ) {
+            logger.warn("a widget send was refused on CSRF grounds", {
+              audit: "widget.denied",
+              reason: "origin",
+            });
+            return c.json({ error: "forbidden" }, 403, NO_STORE);
+          }
         }
         let body: WidgetSendBody | null = null;
         try {

@@ -26,15 +26,25 @@ import {
 import { type Passkeys, relyingParty } from "./passkeys.ts";
 import type { Accounts } from "./service.ts";
 import { SESSION_TTL_MS } from "./service.ts";
+import {
+  authenticateSession,
+  hasBearerAuthorization,
+  type SessionAuthResult,
+} from "./session-auth.ts";
 
 export * from "./app.ts";
 export * from "./cookie.ts";
 export * from "./passkeys.ts";
 export * from "./service.ts";
+export * from "./session-auth.ts";
 export * from "./step-up.ts";
 export * from "./totp.ts";
 
 const NO_STORE = { "cache-control": "no-store" } as const;
+const BEARER_AUTH_POST_PATHS: ReadonlySet<string> = new Set([
+  "/api/auth/logout",
+  "/api/auth/reauth",
+]);
 
 /**
  * Sessions for clients, device signatures for nodes (H-12), and the bootstrap token for
@@ -253,6 +263,18 @@ export function accountRoutes(options: AccountRoutesOptions) {
     const userId = token ? accounts.sessionUser(token) : null;
     return token && userId ? { token, userId } : null;
   };
+  const bearerRouteAuth = new WeakMap<Request, SessionAuthResult>();
+  const resolveBearerRouteAuth = (c: Context<HubEnv>): SessionAuthResult => {
+    const cached = bearerRouteAuth.get(c.req.raw);
+    if (cached !== undefined) return cached;
+    const auth = authenticateSession(
+      c.req.header("authorization"),
+      c.req.header("cookie"),
+      (token) => (token ? accounts.sessionUser(token) : null),
+    );
+    bearerRouteAuth.set(c.req.raw, auth);
+    return auth;
+  };
   /**
    * Adding a sign-in method or changing one needs a recent proof (step-up, T1.02): a stolen
    * or left-open session alone can't plant its own passkey or TOTP seed.
@@ -319,20 +341,35 @@ export function accountRoutes(options: AccountRoutesOptions) {
         // The app's exchange is called by a native app, which sends no `Origin`: what
         // authenticates it is the one-time code in its body, not a cookie (U-21).
         if (c.req.path === "/api/auth/app/exchange") return next();
-        if (c.req.method !== "GET" && !sameOrigin(c)) {
-          return refuse(
-            c,
-            403,
-            "origin",
-            "requests must come from this Hub's own page",
-          );
+        if (c.req.method !== "GET") {
+          if (
+            c.req.method === "POST" &&
+            BEARER_AUTH_POST_PATHS.has(c.req.path) &&
+            hasBearerAuthorization(c.req.header("authorization"))
+          ) {
+            const auth = resolveBearerRouteAuth(c);
+            if (!auth.ok) return refuse(c, 401, "signed_out");
+            return next();
+          }
+          if (!sameOrigin(c)) {
+            return refuse(
+              c,
+              403,
+              "origin",
+              "requests must come from this Hub's own page",
+            );
+          }
         }
         return next();
       });
     }
 
     app.get("/api/auth/state", (c) => {
-      const s = sessionOf(c);
+      const auth = resolveBearerRouteAuth(c);
+      if (auth.source === "bearer" && !auth.ok) {
+        return refuse(c, 401, "signed_out");
+      }
+      const s = auth.ok ? { token: auth.token, userId: auth.userId } : null;
       const profile = s ? accounts.profile(s.userId) : null;
       return c.json(
         {
@@ -407,8 +444,13 @@ export function accountRoutes(options: AccountRoutesOptions) {
     });
 
     app.post("/api/auth/logout", (c) => {
-      const s = sessionOf(c);
-      if (s) accounts.endSession(s.token);
+      const auth = resolveBearerRouteAuth(c);
+      if (auth.source === "bearer") {
+        if (!auth.ok) return refuse(c, 401, "signed_out");
+        accounts.endSession(auth.token);
+        return c.json({ ok: true }, 200, NO_STORE);
+      }
+      if (auth.ok) accounts.endSession(auth.token);
       return c.json({ ok: true }, 200, {
         ...NO_STORE,
         "set-cookie": clearedSessionCookie(secureCookies),
@@ -514,13 +556,13 @@ export function accountRoutes(options: AccountRoutesOptions) {
     });
 
     app.post("/api/auth/reauth", async (c) => {
-      const s = sessionOf(c);
-      if (!s) return refuse(c, 401, "signed_out");
+      const auth = resolveBearerRouteAuth(c);
+      if (!auth.ok) return refuse(c, 401, "signed_out");
       const b = await body(c);
       if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
       const totp = str(b.totp, 16);
       const r = await accounts.reauth({
-        token: s.token,
+        token: auth.token,
         password: str(b.password),
         totp: totp || undefined,
         ip: ipOf(c),

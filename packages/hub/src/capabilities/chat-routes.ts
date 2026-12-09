@@ -8,14 +8,15 @@ import {
   newId,
   type UserId,
 } from "@bokybot/protocol";
+import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { readSessionCookie } from "../accounts/cookie.ts";
+import { authenticateSession } from "../accounts/session-auth.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import {
   type AttachmentStore,
   attachmentMediaType,
 } from "../attachments/store.ts";
-import type { HubApp } from "../http.ts";
+import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
 import { MAX_TRANSCRIBE_BYTES } from "../voice/routes.ts";
@@ -37,28 +38,45 @@ export function chatVoiceRoutes(options: {
     { signature: string; attachment: Attachment }
   >();
   const busy = new Set<UserId>();
+  const requestUsers = new WeakMap<Request, UserId>();
   return (app: HubApp) => {
     app.use("/api/chat/voice/*", async (c, next) => {
       c.header("cache-control", "no-store");
-      const { sessionCookie } = readSessionCookie(c.req.header("cookie"));
-      const userId = options.sessionUser(sessionCookie);
-      if (!userId) return c.json({ error: "signed_out" }, 401);
-      // Cookies alone cannot authorize a cross-origin request that spends a provider key.
-      const origin = c.req.header("origin");
-      let sameHost = true;
-      if (origin !== undefined) {
-        try {
-          const parsed = new URL(origin);
-          // Match accountRoutes: TLS may terminate before Bun sees the request.
-          sameHost =
-            ["https:", "http:"].includes(parsed.protocol) &&
-            parsed.host === c.req.header("host");
-        } catch {
-          sameHost = false;
+      const auth = authenticateSession(
+        c.req.header("authorization"),
+        c.req.header("cookie"),
+        options.sessionUser,
+      );
+      if (!auth.ok) return c.json({ error: "signed_out" }, 401);
+      if (auth.source !== "bearer") {
+        // Cookies alone cannot authorize a cross-origin request that spends a provider key.
+        let host = c.req.header("host");
+        if (!host) {
+          try {
+            host = new URL(c.req.url).host;
+          } catch {
+            host = undefined;
+          }
         }
+        const origin = c.req.header("origin");
+        let sameHost = c.req.method === "GET";
+        if (origin !== undefined) {
+          try {
+            const parsed = new URL(origin);
+            // Match accountRoutes: TLS may terminate before Bun sees the request.
+            sameHost =
+              ["https:", "http:"].includes(parsed.protocol) &&
+              host !== undefined &&
+              parsed.host === host;
+          } catch {
+            sameHost = false;
+          }
+        }
+        if (!sameHost || c.req.header("sec-fetch-site") === "cross-site")
+          return c.json({ error: "forbidden" }, 403);
       }
-      if (!sameHost || c.req.header("sec-fetch-site") === "cross-site")
-        return c.json({ error: "forbidden" }, 403);
+      const userId = auth.userId;
+      requestUsers.set(c.req.raw, userId);
       if (c.req.method === "GET") return next();
       if (busy.has(userId)) return c.json({ error: "busy" }, 429);
       busy.add(userId);
@@ -68,8 +86,13 @@ export function chatVoiceRoutes(options: {
         busy.delete(userId);
       }
     });
-    const userOf = (cookie: string | undefined) =>
-      options.sessionUser(readSessionCookie(cookie).sessionCookie);
+    const userOf = (c: Context<HubEnv>): UserId | null =>
+      requestUsers.get(c.req.raw) ??
+      authenticateSession(
+        c.req.header("authorization"),
+        c.req.header("cookie"),
+        options.sessionUser,
+      ).userId;
     const botOf = (userId: UserId | null, raw: string) => {
       const id = BotId.safeParse(raw);
       const bot =
@@ -78,7 +101,7 @@ export function chatVoiceRoutes(options: {
     };
 
     app.get("/api/chat/voice/:botId", (c) => {
-      const bot = botOf(userOf(c.req.header("cookie")), c.req.param("botId"));
+      const bot = botOf(userOf(c), c.req.param("botId"));
       if (!bot) return c.json({ error: "not_found" }, 404, NO_STORE);
       return c.json(
         {
@@ -96,7 +119,7 @@ export function chatVoiceRoutes(options: {
         onError: (c) => c.json({ error: "too_large" }, 413, NO_STORE),
       }),
       async (c) => {
-        const userId = userOf(c.req.header("cookie"));
+        const userId = userOf(c);
         if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
         const bot = botOf(userId, c.req.param("botId"));
         if (!bot) return c.json({ error: "not_found" }, 404, NO_STORE);
@@ -148,7 +171,7 @@ export function chatVoiceRoutes(options: {
       },
     );
     app.post("/api/chat/voice/messages/:messageId/speak", async (c) => {
-      const userId = userOf(c.req.header("cookie"));
+      const userId = userOf(c);
       if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
       const id = MessageId.safeParse(c.req.param("messageId"));
       const message = id.success ? storage.messages.get(userId, id.data) : null;

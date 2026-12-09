@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { isIP } from "node:net";
 import { resolve, sep } from "node:path";
 import {
@@ -248,6 +249,8 @@ export interface ResolvedConfig {
 export interface ResolveConfigInput {
   env?: Record<string, string | undefined>;
   settings?: Record<string, unknown>;
+  /** Optional bundled APK directory override (defaults to `BUNDLED_ANDROID_DIR`, for tests). */
+  bundledAndroidDir?: string;
 }
 
 export const DEFAULT_HOST = "127.0.0.1";
@@ -1033,6 +1036,17 @@ function parseSettingsLayer(
 /** Where `bun run --filter @bokybot/ui build` puts the UI, relative to this file. */
 const DEFAULT_UI_DIR = resolve(import.meta.dir, "../../../ui/dist");
 
+/** Where release images bundle APKs beside `hub.js` (`/app/android`) when `BOKY_ANDROID_DIR` is unset. */
+export const BUNDLED_ANDROID_DIR = resolve(import.meta.dir, "android");
+
+function isRealDirectory(dir: string): boolean {
+  try {
+    return lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 interface ParsedBootstrap {
   host: string;
   port: number;
@@ -1663,7 +1677,13 @@ export function resolveConfig(input: ResolveConfigInput = {}): ResolvedConfig {
   const vaultKeyFile = b[ENV.vaultKeyFile];
   const mobileDir = b[ENV.mobileDir];
   const nodeDir = b[ENV.nodeDir];
-  const androidDir = b[ENV.androidDir];
+  const explicitAndroidDir = b[ENV.androidDir];
+  const fallbackAndroidDir = input.bundledAndroidDir ?? BUNDLED_ANDROID_DIR;
+  const androidDir = explicitAndroidDir
+    ? resolve(explicitAndroidDir)
+    : isRealDirectory(fallbackAndroidDir)
+      ? resolve(fallbackAndroidDir)
+      : undefined;
   const mnemosyneBin = b[ENV.mnemosyneBin];
   const cliProxyBin = b[ENV.cliProxyBin];
   const hindsightUrl = b[ENV.hindsightUrl];
