@@ -1,7 +1,11 @@
 /**
  * RA-15: Settings > Devices > "Add a device". The Hub already serves its own node installer
- * (D-11, `packages/hub/src/install/routes.ts`); this puts the two one-liners and the plain
+ * (D-11, `packages/hub/src/install/routes.ts`); this puts the one-liners and the plain
  * downloads where people look for them, with this Hub's address filled in.
+ *
+ * When running inside the BokyBot Desktop app (`useDesktopBridge()`), a prominent
+ * "This computer" card appears above and the CLI/manual instructions tuck neatly into
+ * a collapsed disclosure.
  *
  * The address is the one this page was opened at: that is the address the user knows reaches
  * the Hub. The scripts themselves carry the Hub's configured https origin (INV-18), so a
@@ -12,7 +16,9 @@
  * is approved in a signed-in browser (H-12), which is why the commands carry no token.
  */
 import { useId, useState } from "react";
+import { useDesktopBridge } from "../desktop/desktop-bridge.ts";
 import { useFeature } from "../shared/features.tsx";
+import { DesktopNodeCard, type NodeVersionInfo } from "./DesktopNodeCard.tsx";
 
 const secondary =
   "min-h-11 shrink-0 rounded-card border border-border px-3 py-2 text-sm text-fg disabled:opacity-60";
@@ -21,7 +27,10 @@ const secondary =
 export const NODE_DOWNLOADS: readonly { file: string; label: string }[] = [
   { file: "bokybot-node-linux-x64", label: "Linux (x64)" },
   { file: "bokybot-node-linux-arm64", label: "Linux (ARM64)" },
+  { file: "bokybot-node-darwin-arm64", label: "macOS (Apple Silicon)" },
+  { file: "bokybot-node-darwin-x64", label: "macOS (Intel)" },
   { file: "bokybot-node-windows-x64.exe", label: "Windows (x64)" },
+  { file: "bokybot-node-windows-arm64.exe", label: "Windows (ARM64)" },
 ];
 
 const LOOPBACK = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
@@ -42,8 +51,10 @@ export function originIsSafe(origin: string): boolean {
 export function installCommands(origin: string) {
   return {
     linux: `curl -fsSL ${origin}/install/node.sh | sh`,
+    macos: `curl -fsSL ${origin}/install/node.sh | sh`,
     windows: `irm ${origin}/install/node.ps1 | iex`,
     linuxManual: `chmod +x ./bokybot-node-linux-x64 && ./bokybot-node-linux-x64 login --hub ${origin}`,
+    macosManual: `chmod +x ./bokybot-node-darwin-arm64 && ./bokybot-node-darwin-arm64 login --hub ${origin}`,
     windowsManual: `.\\bokybot-node-windows-x64.exe login --hub ${origin}`,
   };
 }
@@ -95,17 +106,23 @@ export function InstallNodePanel({
   copy = async (text) => {
     await navigator.clipboard.writeText(text);
   },
+  loadDesktopNodeVersion,
 }: {
   /** Injectable for tests; the page's own address otherwise. */
   origin?: string;
   copy?: (text: string) => Promise<void>;
+  /** Injectable node version fetcher for `DesktopNodeCard` tests. */
+  loadDesktopNodeVersion?:
+    | ((origin: string) => Promise<NodeVersionInfo | null>)
+    | undefined;
 }) {
   const devicesOn = useFeature("devices");
-  if (!origin) return null;
+  const desktop = useDesktopBridge();
+  if (!origin && desktop === null) return null;
+
   const c = installCommands(origin);
-  return (
-    <section aria-label="Add a device" className="flex min-w-0 flex-col gap-3">
-      <h2 className="text-lg font-semibold">Add a device</h2>
+  const oneLiners = origin ? (
+    <>
       <p className="text-sm text-muted">
         Run one line on the device, as yourself (no root or administrator
         needed). It downloads the node from this Hub, checks it, and prints a
@@ -125,41 +142,84 @@ export function InstallNodePanel({
         </p>
       )}
       <Command label="Linux (terminal)" command={c.linux} copy={copy} />
+      <Command label="macOS (Terminal)" command={c.macos} copy={copy} />
       <Command label="Windows (PowerShell)" command={c.windows} copy={copy} />
+    </>
+  ) : null;
+
+  const manualDownloads = origin ? (
+    <div className="flex min-w-0 flex-col gap-3">
+      <ul aria-label="Node downloads" className="flex flex-col gap-1">
+        {NODE_DOWNLOADS.map((d) => (
+          <li key={d.file} className="flex flex-wrap gap-x-3">
+            <a
+              href={`${origin}/install/${d.file}`}
+              download
+              className="underline"
+            >
+              {d.label}
+            </a>
+            <a
+              href={`${origin}/install/${d.file}.sha256`}
+              className="text-muted underline"
+            >
+              SHA-256
+            </a>
+          </li>
+        ))}
+      </ul>
+      <p className="text-muted">
+        Then join this Hub from the folder you saved it in (on ARM64, use that
+        file's name). Run it again without <code>login</code> to start it;
+        unlike the one-liners, a manual download doesn't start by itself when
+        you sign in.
+      </p>
+      <Command label="Linux" command={c.linuxManual} copy={copy} />
+      <Command label="macOS" command={c.macosManual} copy={copy} />
+      <Command label="Windows" command={c.windowsManual} copy={copy} />
+    </div>
+  ) : null;
+
+  if (desktop !== null) {
+    return (
+      <div className="flex min-w-0 flex-col gap-4">
+        <DesktopNodeCard
+          origin={origin}
+          {...(loadDesktopNodeVersion !== undefined
+            ? { loadVersion: loadDesktopNodeVersion }
+            : {})}
+        />
+        {origin ? (
+          <details className="min-w-0 rounded-card border border-border bg-surface px-4 py-2 text-sm">
+            <summary className="min-h-11 cursor-pointer py-2 font-medium">
+              Install on another computer (CLI &amp; manual downloads)
+            </summary>
+            <section
+              aria-label="Add a device"
+              className="flex min-w-0 flex-col gap-3 pt-2 pb-2"
+            >
+              {oneLiners}
+              <div className="flex min-w-0 flex-col gap-3 border-t border-border pt-3">
+                <h3 className="font-medium">Download it yourself</h3>
+                {manualDownloads}
+              </div>
+            </section>
+          </details>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <section aria-label="Add a device" className="flex min-w-0 flex-col gap-3">
+      <h2 className="text-lg font-semibold">Add a device</h2>
+      {oneLiners}
       {/* RA-18: open, so the plain downloads are seen without hunting for them. */}
       <details open className="min-w-0 text-sm">
         <summary className="min-h-11 cursor-pointer py-2 font-medium">
           Download it yourself
         </summary>
-        <div className="flex min-w-0 flex-col gap-3">
-          <ul aria-label="Node downloads" className="flex flex-col gap-1">
-            {NODE_DOWNLOADS.map((d) => (
-              <li key={d.file} className="flex flex-wrap gap-x-3">
-                <a
-                  href={`${origin}/install/${d.file}`}
-                  download
-                  className="underline"
-                >
-                  {d.label}
-                </a>
-                <a
-                  href={`${origin}/install/${d.file}.sha256`}
-                  className="text-muted underline"
-                >
-                  SHA-256
-                </a>
-              </li>
-            ))}
-          </ul>
-          <p className="text-muted">
-            Then join this Hub from the folder you saved it in (on ARM64, use
-            that file's name). Run it again without <code>login</code> to start
-            it; unlike the one-liners, a manual download doesn't start by itself
-            when you sign in.
-          </p>
-          <Command label="Linux" command={c.linuxManual} copy={copy} />
-          <Command label="Windows" command={c.windowsManual} copy={copy} />
-        </div>
+        {manualDownloads}
       </details>
     </section>
   );

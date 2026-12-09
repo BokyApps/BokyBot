@@ -388,6 +388,8 @@ export interface WireRoutesDeps extends WireContext {
   proxy: WireAgent["proxy"];
   /** AA-09: the widget chat endpoints send through the agent loop's own `send`. */
   agent: WireAgent["agent"];
+  version?: string | undefined;
+  commit?: string | undefined;
 }
 
 /** The HTTP routes `startHub` registers on the app: sign-in, uploads, installer, desktop. */
@@ -486,6 +488,8 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
         ...(config.allowedOrigins ?? []),
         hubPageOrigin(config, config.port),
       ],
+      version: deps.version ?? process.env.BOKY_VERSION,
+      commit: deps.commit ?? process.env.BOKY_COMMIT,
     })(app);
   };
 }

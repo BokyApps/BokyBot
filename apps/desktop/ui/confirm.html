@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Confirm BokyBot Action</title>
+    <link rel="stylesheet" href="setup.css" />
+    <script type="module" src="confirm.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1 id="title">Confirm action</h1>
+      <p id="summary">Loading pending action…</p>
+      <dl class="details">
+        <dt>Hub</dt>
+        <dd id="hub-label">—</dd>
+        <dt>Origin</dt>
+        <dd><code id="hub-origin">—</code></dd>
+      </dl>
+      <p id="error" role="alert" hidden></p>
+      <div class="button-row">
+        <button id="cancel-btn" type="button" class="secondary">Cancel</button>
+        <button id="confirm-btn" type="button" disabled>Confirm</button>
+      </div>
+    </main>
+  </body>
+</html>

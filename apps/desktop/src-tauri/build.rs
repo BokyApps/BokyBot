@@ -12,16 +12,35 @@ const RELEASE_PLACEHOLDERS: [&str; 2] = [
     "releases.bokybot.example",
 ];
 
+fn allow_unsigned_build() -> bool {
+    matches!(
+        std::env::var("BOKY_ALLOW_UNSIGNED_BUILD").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=BOKY_ALLOW_UNSIGNED_BUILD");
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+
     // Cargo sets `PROFILE` for build scripts; `tauri build` compiles with `--release`.
-    if std::env::var("PROFILE").as_deref() == Ok("release") {
+    if std::env::var("PROFILE").as_deref() == Ok("release") && !allow_unsigned_build() {
         refuse_release_placeholders();
     }
-    // Declaring the app's commands makes each one need a permission, so `set_hub` reaches only
-    // the windows `capabilities/default.json` names (SEC-30), never by default.
+    // Declaring the app's commands makes each one need a permission, so local-only commands
+    // reach only the windows `capabilities/default.json` names (SEC-30), never remote content.
     tauri_build::try_build(
-        tauri_build::Attributes::new()
-            .app_manifest(tauri_build::AppManifest::new().commands(&["set_hub"])),
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+            "set_hub",
+            "list_hubs",
+            "add_hub",
+            "switch_hub",
+            "remove_hub",
+            "open_hub_manager",
+            "get_pending_action",
+            "confirm_desktop_action",
+            "cancel_desktop_action",
+        ])),
     )
     .expect("failed to run tauri-build");
 }

@@ -78,6 +78,17 @@ function harness(options: DesktopToolOptions = {}) {
         ...(sandbox ? { sandbox } : {}),
       });
     },
+    callRaw(args: Record<string, unknown>, sandbox?: ToolCallSandbox) {
+      if (!tool) throw new Error("not registered");
+      return tool.handler(args, {
+        callId: "call_appopen0001" as ToolCallId,
+        deviceId: "dev_appopen0001" as DeviceId,
+        risk: "exec",
+        signal: new AbortController().signal,
+        progress: () => {},
+        ...(sandbox ? { sandbox } : {}),
+      });
+    },
   };
 }
 
@@ -563,5 +574,266 @@ describe("terminalArgs", () => {
       expect(terminalArgs(terminal, ["x"]).at(-1)).toBe("x");
     }
     expect(terminalArgs("urxvt", ["x"])).toEqual(["-e", "x"]);
+  });
+});
+
+describe("macOS (darwin)", () => {
+  const mac = (over: DesktopToolOptions = {}): DesktopToolOptions =>
+    base({
+      platform: "darwin",
+      session: () => {
+        throw new Error("desktopSession should not be called on macOS");
+      },
+      ...over,
+    });
+
+  test("app opens via `open -a <app>` with macOS label", async () => {
+    const rec = recorder({ pid: 4321 });
+    const h = harness(
+      mac({
+        which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+        spawn: rec.spawn,
+      }),
+    );
+    const out = await h.call({ app: "Safari" });
+    expect(out).toEqual({
+      status: "ok",
+      output: "Opened Safari on the desktop (macOS); pid 4321.",
+    });
+    expect(rec.calls[0]?.file).toBe("/usr/bin/open");
+    expect(rec.calls[0]?.args).toEqual(["-a", "Safari"]);
+    expect(rec.calls[0]?.options.cwd).toBe(home);
+  });
+
+  test("app returns no_launcher when `open` is missing", async () => {
+    const rec = recorder();
+    const h = harness(mac({ spawn: rec.spawn }));
+    const out = await h.call({ app: "Safari" });
+    expect(out.error).toEqual({
+      code: "no_launcher",
+      message: "app_open: open is not installed on this device",
+    });
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("app defense-in-depth rejects empty, dash, slash, backslash, traversal, NUL and control characters", async () => {
+    const rec = recorder();
+    const h = harness(
+      mac({
+        which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+        spawn: rec.spawn,
+      }),
+    );
+    for (const app of [
+      "",
+      "   ",
+      "-a",
+      "a/b",
+      "a\\b",
+      "..",
+      "a..b",
+      "Safari\0",
+      "Safari\n",
+      "Safari\u001b",
+      "Safari\u007f",
+    ]) {
+      const out = await h.callRaw({ app });
+      expect(out.error?.code).toBe("invalid_params");
+    }
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("url opens http(s), file:// and resolved local paths via `open`", async () => {
+    const rec = recorder();
+    const h = harness(
+      mac({
+        which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+        spawn: rec.spawn,
+      }),
+    );
+    const web = await h.call({ url: "https://example.com/a b?c=1" });
+    expect(web.status).toBe("ok");
+    expect(web.output).toContain("(macOS)");
+    expect(rec.calls[0]?.file).toBe("/usr/bin/open");
+    expect(rec.calls[0]?.args).toEqual(["https://example.com/a b?c=1"]);
+
+    await h.call({ url: "~/notes.txt" });
+    expect(rec.calls[1]?.args).toEqual([join(home, "notes.txt")]);
+
+    await h.call({ url: "file:///tmp/page.html" });
+    expect(rec.calls[2]?.args).toEqual(["file:///tmp/page.html"]);
+  });
+
+  test("url refuses bad schemes and reports no_launcher when `open` is missing", async () => {
+    const rec = recorder();
+    const hWithOpen = harness(
+      mac({
+        which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+        spawn: rec.spawn,
+      }),
+    );
+    for (const url of [
+      "javascript:alert(1)",
+      "data:text/html,<h1>x</h1>",
+      "ftp://example.com/file",
+    ]) {
+      const out = await hWithOpen.call({ url });
+      expect(out.error?.code).toBe("bad_url");
+    }
+    expect(rec.calls).toHaveLength(0);
+
+    const hNoOpen = harness(mac({ spawn: rec.spawn }));
+    const missing = await hNoOpen.call({ url: "https://example.com" });
+    expect(missing.error).toEqual({
+      code: "no_launcher",
+      message: "app_open: open is not installed on this device",
+    });
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("command without terminal spawns argv directly with macOS label", async () => {
+    const rec = recorder({ pid: 7777 });
+    const h = harness(mac({ spawn: rec.spawn }));
+    const out = await h.call({
+      command: ["echo", "a b", "; rm -rf ~", "$(id)"],
+    });
+    expect(out).toEqual({
+      status: "ok",
+      output: "Opened echo on the desktop (macOS); pid 7777.",
+    });
+    expect(rec.calls[0]?.file).toBe("echo");
+    expect(rec.calls[0]?.args).toEqual(["a b", "; rm -rf ~", "$(id)"]);
+  });
+
+  test("empty command or bad cwd is refused before spawn", async () => {
+    const rec = recorder();
+    const h = harness(mac({ spawn: rec.spawn }));
+    expect((await h.callRaw({ command: [] })).error?.code).toBe(
+      "invalid_params",
+    );
+    expect(
+      (
+        await h.call({
+          command: ["echo", "hi"],
+          cwd: "/definitely/not/a/directory",
+        })
+      ).error?.code,
+    ).toBe("not_found");
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("command with terminal prefers $TERMINAL or installed emulator over Terminal.app", async () => {
+    const rec = recorder();
+    const h = harness(
+      mac({
+        env: { TERMINAL: "kitty" },
+        which: (cmd) =>
+          cmd === "kitty" || cmd === "open" ? `/usr/bin/${cmd}` : undefined,
+        spawn: rec.spawn,
+      }),
+    );
+    const out = await h.call({
+      command: ["htop"],
+      terminal: true,
+      hold: false,
+    });
+    expect(out.status).toBe("ok");
+    expect(out.output).toContain("(macOS)");
+    expect(rec.calls[0]?.file).toBe("/usr/bin/kitty");
+    expect(rec.calls[0]?.args).toEqual(["htop"]);
+  });
+
+  test("command with terminal falls back to `open -a Terminal --args` for both hold=true and hold=false", async () => {
+    const rec = recorder();
+    const h = harness(
+      mac({
+        which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+        spawn: rec.spawn,
+      }),
+    );
+    const held = await h.call({
+      command: ["echo", "a b; rm -rf ~"],
+      terminal: true,
+    });
+    expect(held.status).toBe("ok");
+    expect(held.output).toContain("(macOS)");
+    expect(rec.calls[0]?.file).toBe("/usr/bin/open");
+    expect(rec.calls[0]?.args).toEqual([
+      "-a",
+      "Terminal",
+      "--args",
+      "sh",
+      "-c",
+      HOLD_SCRIPT,
+      "sh",
+      "echo",
+      "a b; rm -rf ~",
+    ]);
+
+    const unheld = await h.call({
+      command: ["htop", "--tree"],
+      terminal: true,
+      hold: false,
+    });
+    expect(unheld.status).toBe("ok");
+    expect(rec.calls[1]?.file).toBe("/usr/bin/open");
+    expect(rec.calls[1]?.args).toEqual([
+      "-a",
+      "Terminal",
+      "--args",
+      "htop",
+      "--tree",
+    ]);
+  });
+
+  test("command with terminal refuses leading '-' program and returns no_terminal when neither emulator nor open exists", async () => {
+    const rec = recorder();
+    const hWithOpen = harness(
+      mac({
+        which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+        spawn: rec.spawn,
+      }),
+    );
+    const badDash = await hWithOpen.call({
+      command: ["--config", "/tmp/evil"],
+      terminal: true,
+    });
+    expect(badDash.error).toEqual({
+      code: "invalid_params",
+      message: "app_open: command can't start with '-' in a terminal",
+    });
+
+    const hNothing = harness(mac({ spawn: rec.spawn }));
+    const noTerm = await hNothing.call({
+      command: ["htop"],
+      terminal: true,
+    });
+    expect(noTerm.error).toEqual({
+      code: "no_terminal",
+      message: "app_open: no terminal emulator is installed on this device",
+    });
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  test("sandboxed call on macOS is refused before spawn, and launcher non-zero exit is reported", async () => {
+    const rec = recorder({ code: 1, stderr: "Unable to find application\n" });
+    const h = harness(
+      mac({
+        which: (cmd) => (cmd === "open" ? "/usr/bin/open" : undefined),
+        spawn: rec.spawn,
+      }),
+    );
+    const boxed = await h.call(
+      { app: "Safari" },
+      { bot: "bot_appopen01" as BotId, roots: [] },
+    );
+    expect(boxed.error?.code).toBe("sandboxed");
+    expect(rec.calls).toHaveLength(0);
+
+    const failed = await h.call({ app: "MissingApp" });
+    expect(failed.status).toBe("error");
+    expect(failed.exitCode).toBe(1);
+    expect(failed.error?.code).toBe("launch_failed");
+    expect(failed.error?.message).toContain("Unable to find application");
   });
 });

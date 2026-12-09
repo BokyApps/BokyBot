@@ -1,9 +1,10 @@
 :root {
-  /* The shared UI's tokens (packages/ui/src/styles.css), so first run looks like the app. */
+  /* The shared UI's tokens (packages/ui/src/styles.css), so local desktop pages look like the app. */
   color-scheme: light dark;
   --bg: #fafaf9;
   --fg: #1c1c1a;
   --muted: #6b6b66;
+  --surface: #ffffff;
   --border: #e4e4e0;
   --accent: #5b5bd6;
   --accent-fg: #ffffff;
@@ -16,11 +17,16 @@
     --bg: #111110;
     --fg: #ededea;
     --muted: #9a9a93;
+    --surface: #1b1b19;
     --border: #33332f;
     --accent: #8b8bf0;
     --accent-fg: #111110;
     --danger: #f0716b;
   }
+}
+
+[hidden] {
+  display: none;
 }
 
 body {
@@ -32,16 +38,26 @@ body {
 
 main {
   box-sizing: border-box;
-  max-width: 28rem;
+  max-width: 30rem;
   margin: 0 auto;
-  padding: 3rem 1rem;
+  padding: 2.5rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
 }
 
 h1 {
+  margin: 0;
   font-size: 1.25rem;
 }
 
+h2 {
+  margin: 0 0 0.75rem;
+  font-size: 0.9375rem;
+}
+
 p {
+  margin: 0;
   color: var(--muted);
   font-size: 0.875rem;
   line-height: 1.5;
@@ -60,8 +76,8 @@ label {
 input,
 button {
   box-sizing: border-box;
-  min-height: 2.75rem;
-  border-radius: 14px;
+  min-height: 2.5rem;
+  border-radius: 12px;
   font: inherit;
   font-size: 0.875rem;
   padding: 0.5rem 0.75rem;
@@ -78,10 +94,115 @@ button {
   background: var(--accent);
   color: var(--accent-fg);
   font-weight: 500;
+  cursor: pointer;
+}
+
+button.secondary {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg);
+}
+
+button.danger {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--danger);
 }
 
 button:disabled {
   opacity: 0.6;
+  cursor: default;
+}
+
+.hub-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.hub-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.hub-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.hub-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.hub-label {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.badge {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+}
+
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.hub-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.details {
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+}
+
+.details dt {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.button-row {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
 }
 
 #error {

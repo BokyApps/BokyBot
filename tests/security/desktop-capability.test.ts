@@ -33,6 +33,18 @@ const capability = JSON.parse(
   ),
 ) as Capability;
 
+const EXPECTED_PERMISSIONS = [
+  "allow-add-hub",
+  "allow-cancel-desktop-action",
+  "allow-confirm-desktop-action",
+  "allow-get-pending-action",
+  "allow-list-hubs",
+  "allow-open-hub-manager",
+  "allow-remove-hub",
+  "allow-set-hub",
+  "allow-switch-hub",
+];
+
 describe("the desktop capability", () => {
   test("names no remote URL, so the Hub page gets no IPC at all", () => {
     // Absent or `{ urls: [] }` are both safe; only a non-empty list would open it up.
@@ -43,8 +55,10 @@ describe("the desktop capability", () => {
     expect(capability.local).toBe(true);
   });
 
-  test("reaches the main window with nothing but the local `set_hub`", () => {
-    expect(capability.windows).toEqual(["main"]);
-    expect(capability.permissions).toEqual(["allow-set-hub"]);
+  test("reaches only the main and confirm windows with the local-only allowlist", () => {
+    expect(capability.windows).toEqual(["main", "confirm"]);
+    expect([...(capability.permissions ?? [])].sort()).toEqual(
+      EXPECTED_PERMISSIONS,
+    );
   });
 });
