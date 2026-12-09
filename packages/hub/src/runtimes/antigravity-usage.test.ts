@@ -14,10 +14,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ANTIGRAVITY_USAGE_STALE_FALLBACK_MS,
+  ANTIGRAVITY_USAGE_TIMEOUT_MS,
   type AntigravityUsageRun,
   antigravityPlanUsage,
   antigravityWindows,
 } from "./antigravity-usage.ts";
+import { USAGE_READ_DEADLINE_MS } from "./usage.ts";
 
 const WINDOW_NAME = /^[A-Za-z0-9][\w .-]{0,63}$/;
 
@@ -465,5 +468,77 @@ describe("antigravityPlanUsage", () => {
       timeoutMs: 2_000,
     });
     expect(res).toBeNull();
+  });
+
+  test("timeout stays under USAGE_READ_DEADLINE_MS and falls back to bounded cached usage on timeout only", async () => {
+    expect(ANTIGRAVITY_USAGE_TIMEOUT_MS).toBeGreaterThanOrEqual(10_000);
+    expect(ANTIGRAVITY_USAGE_TIMEOUT_MS).toBeLessThan(USAGE_READ_DEADLINE_MS);
+
+    const root = await tempDir();
+    const home = await signedInHome(root);
+    let clock = 1_000_000;
+
+    // 1. Successful read populates the cache for this profile root.
+    const fresh = await antigravityPlanUsage({
+      path: "/bin/agy",
+      home,
+      env: {},
+      now: () => clock,
+      run: async () => ({ code: 0, stdout: JSON.stringify(LIVE_USAGE) }),
+    });
+    expect(fresh).toEqual(antigravityWindows(LIVE_USAGE));
+
+    // 2. Subsequent timeout (`null`) within TTL returns cached usage instead of failing.
+    clock += 60_000;
+    const fallback = await antigravityPlanUsage({
+      path: "/bin/agy",
+      home,
+      env: {},
+      now: () => clock,
+      run: async () => null,
+    });
+    expect(fallback).toEqual(antigravityWindows(LIVE_USAGE));
+    expect(fallback).not.toBe(fresh);
+
+    // 3. Explicit non-zero exit still returns null (never masks real CLI errors).
+    const failed = await antigravityPlanUsage({
+      path: "/bin/agy",
+      home,
+      env: {},
+      now: () => clock,
+      run: async () => ({ code: 1, stdout: "" }),
+    });
+    expect(failed).toBeNull();
+
+    // 4. Past the stale fallback TTL, a timeout returns null again.
+    clock += ANTIGRAVITY_USAGE_STALE_FALLBACK_MS + 1;
+    const expired = await antigravityPlanUsage({
+      path: "/bin/agy",
+      home,
+      env: {},
+      now: () => clock,
+      run: async () => null,
+    });
+    expect(expired).toBeNull();
+
+    // 5. Repopulate cache, then sign out -> returns null and clears cached usage.
+    const refreshed = await antigravityPlanUsage({
+      path: "/bin/agy",
+      home,
+      env: {},
+      now: () => clock,
+      run: async () => ({ code: 0, stdout: JSON.stringify(LIVE_USAGE) }),
+    });
+    expect(refreshed).toEqual(antigravityWindows(LIVE_USAGE));
+    await rm(join(home, "antigravity-acp", "acp_token.json"));
+    expect(
+      await antigravityPlanUsage({
+        path: "/bin/agy",
+        home,
+        env: {},
+        now: () => clock,
+        run: async () => null,
+      }),
+    ).toBeNull();
   });
 });

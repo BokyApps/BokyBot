@@ -20,18 +20,26 @@ import {
 import type { RuntimeUsage } from "./types.ts";
 
 /**
- * Bounded per-read timeout strictly under `USAGE_READ_DEADLINE_MS` (10 s), so a hung
- * `agy usage` process degrades to unavailable without blocking other subscriptions.
+ * Bounded per-read timeout strictly under `USAGE_READ_DEADLINE_MS` (13 s), giving `agy`
+ * headroom for periodic cache rebuilds while still degrading without blocking other sources.
  */
-export const ANTIGRAVITY_USAGE_TIMEOUT_MS = 8_000;
+export const ANTIGRAVITY_USAGE_TIMEOUT_MS = 12_000;
+/** How long the last successful usage reading may stand in for a timed-out `agy usage`. */
+export const ANTIGRAVITY_USAGE_STALE_FALLBACK_MS = 30 * 60_000;
 
 const OUTPUT_LIMIT = 64 * 1024;
 const MAX_WINDOWS = 8;
 const MAX_GROUPS = 32;
 const MAX_BUCKETS = 32;
+const MAX_CACHED_PROFILES = 16;
 /** Ignore epoch-0 (`1970-01-01T00:00:00Z`) and negative/sentinel reset timestamps. */
 const MIN_RESET_MS = 86_400_000;
 const WINDOW_NAME = /^[A-Za-z0-9][\w .-]{0,63}$/;
+
+const lastUsageByRoot = new Map<
+  string,
+  { at: number; windows: RuntimeUsage["windows"] }
+>();
 
 export type AntigravityUsageRun = (
   argv: string[],
@@ -46,6 +54,8 @@ export interface AntigravityPlanUsageOptions {
   env: Readonly<Record<string, string | undefined>>;
   run?: AntigravityUsageRun;
   timeoutMs?: number;
+  now?: () => number;
+  staleFallbackMs?: number;
 }
 
 const record = (v: unknown): Record<string, unknown> | null =>
@@ -177,6 +187,7 @@ const runUsageCommand: AntigravityUsageRun = async (
   }
 
   let failed = false;
+  let overflowed = false;
   let settled = false;
   let resolveTimeout!: () => void;
   const timedOut = new Promise<void>((resolve) => {
@@ -219,11 +230,13 @@ const runUsageCommand: AntigravityUsageRun = async (
       if (done) break;
       bytes += value.byteLength;
       if (bytes > OUTPUT_LIMIT) {
+        overflowed = true;
         kill();
-        return null;
+        return { code: -1, stdout: "" };
       }
       chunks.push(decoder.decode(value, { stream: true }));
     }
+    if (overflowed) return { code: -1, stdout: "" };
     if (failed) return null;
     chunks.push(decoder.decode());
     const code = await child.exited;
@@ -270,8 +283,18 @@ export async function antigravityPlanUsage(
       ["antigravity-acp"],
       "directory",
     );
-    if (!acpDir) return null;
-    if (!(await antigravitySignedIn(root))) return null;
+    if (!acpDir) {
+      lastUsageByRoot.delete(root);
+      return null;
+    }
+    if (!(await antigravitySignedIn(root))) {
+      lastUsageByRoot.delete(root);
+      return null;
+    }
+
+    const now = options.now ?? Date.now;
+    const staleFallbackMs =
+      options.staleFallbackMs ?? ANTIGRAVITY_USAGE_STALE_FALLBACK_MS;
 
     tmpHome = await mkdtemp(join(tmpdir(), "boky-agy-usage-"));
     await chmod(tmpHome, 0o700);
@@ -299,7 +322,14 @@ export async function antigravityPlanUsage(
       options.timeoutMs ?? ANTIGRAVITY_USAGE_TIMEOUT_MS,
       { cwd: tmpHome },
     );
-    if (out?.code !== 0) return null;
+    if (out === null) {
+      const cached = lastUsageByRoot.get(root);
+      if (cached && now() - cached.at <= staleFallbackMs) {
+        return cached.windows.map((w) => ({ ...w }));
+      }
+      return null;
+    }
+    if (out.code !== 0) return null;
 
     let parsed: unknown;
     try {
@@ -308,7 +338,19 @@ export async function antigravityPlanUsage(
       return null;
     }
     const windows = antigravityWindows(parsed);
-    return windows.length ? windows : null;
+    if (!windows.length) return null;
+    if (
+      !lastUsageByRoot.has(root) &&
+      lastUsageByRoot.size >= MAX_CACHED_PROFILES
+    ) {
+      const oldestKey = lastUsageByRoot.keys().next().value;
+      if (oldestKey !== undefined) lastUsageByRoot.delete(oldestKey);
+    }
+    lastUsageByRoot.set(root, {
+      at: now(),
+      windows: windows.map((w) => ({ ...w })),
+    });
+    return windows;
   } catch {
     return null;
   } finally {
