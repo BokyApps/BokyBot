@@ -24,6 +24,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { BrainMarkGlyph, subscriptionMark } from "./brain-logos.tsx";
 
 export const SUBSCRIPTION_LABEL: Record<SubscriptionId, string> = {
   "claude-code": "Claude Code",
@@ -230,15 +231,22 @@ export function UsageBars({
       </div>
       {/* Sarel 2026-11-15: "display them by brain, not by provider": one heading per
           account, titled as its Brains card is, with its limits underneath. */}
-      {subscriptions.flatMap((s) =>
-        s.accounts.map((a, i) => {
+      {subscriptions.flatMap((s) => {
+        const mark = subscriptionMark(s.id);
+        return s.accounts.map((a, i) => {
           const title = brainTitle(s, a);
           return (
             // Two slots may share a label (one login in two slots): the index tells them apart.
             // biome-ignore lint/suspicious/noArrayIndexKey: the Hub's order is stable per read
             <div key={`${s.id}:${i}`} className="flex flex-col gap-1">
-              <div className="truncate text-sm font-medium" title={title}>
-                {title}
+              <div
+                className="flex items-center gap-1.5 text-sm font-medium"
+                title={title}
+              >
+                {mark.icon ? (
+                  <BrainMarkGlyph icon={mark.icon} size={14} />
+                ) : null}
+                <span className="truncate">{title}</span>
               </div>
               {a.unavailable ? (
                 <div className="text-xs text-muted">Usage unavailable</div>
@@ -272,8 +280,8 @@ export function UsageBars({
               })}
             </div>
           );
-        }),
-      )}
+        });
+      })}
     </section>
   );
 }
