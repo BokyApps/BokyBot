@@ -178,8 +178,9 @@ function makeAgentFixture() {
   git(repo, "push", "-u", "origin", "main");
 
   const podmanLog = join(root, "podman.log");
+  const systemctlLog = join(root, "systemctl.log");
 
-  // Stub podman (unshare runs natively in tmp) and systemctl (fail if unexpectedly called).
+  // Stub podman (unshare runs natively in tmp) and systemctl.
   const podmanStub = join(binDir, "podman");
   writeFileSync(
     podmanStub,
@@ -197,6 +198,11 @@ if [ "$1" = "inspect" ]; then
 fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   case "$*" in
+    *"org.bokybot.preflight"*)
+      if [ -n "\${STUB_PREFLIGHT_LABEL:-}" ]; then
+        echo "\${STUB_PREFLIGHT_LABEL}"
+      fi
+      ;;
     *"--format {{.Id}}"*|*"'{{.Id}}'"*)
       echo "sha256:0000"
       ;;
@@ -208,13 +214,29 @@ if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   esac
   exit 0
 fi
+if [ "$1" = "run" ]; then
+  case "$*" in
+    *"--check-migrations"*)
+      if [ -n "\${STUB_PREFLIGHT_STDERR:-}" ]; then
+        printf '%s\\n' "\${STUB_PREFLIGHT_STDERR}" >&2
+      fi
+      exit "\${STUB_PREFLIGHT_EXIT:-0}"
+      ;;
+  esac
+fi
 exit 0
 `,
   );
   chmodSync(podmanStub, 0o755);
 
   const systemctlStub = join(binDir, "systemctl");
-  writeFileSync(systemctlStub, "#!/bin/sh\nexit 0\n");
+  writeFileSync(
+    systemctlStub,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${systemctlLog}"
+exit 0
+`,
+  );
   chmodSync(systemctlStub, 0o755);
 
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -226,11 +248,21 @@ exit 0
         ...process.env,
         PATH: `${binDir}:${process.env.PATH ?? ""}`,
         XDG_RUNTIME_DIR: root,
+        XDG_STATE_HOME: join(root, "state"),
         ...extraEnv,
       },
     });
 
-  return { root, remote, repo, deployDir, dataDir, podmanLog, runAgent };
+  return {
+    root,
+    remote,
+    repo,
+    deployDir,
+    dataDir,
+    podmanLog,
+    systemctlLog,
+    runAgent,
+  };
 }
 
 test("access control: member callers are refused with Forbidden on all hub.update.* methods", async () => {
@@ -512,4 +544,54 @@ test("update-agent.sh builds latest origin/main in isolation without mutating di
   expect(hostCurrent.status).toBe("updated");
   expect(hostCurrent.progressMessage).toBe("Already up to date.");
   expect(hostCurrent.appliedCommit).toBe(originSha);
+});
+
+test("update-agent.sh aborts before tagging or restarting when migration pre-flight fails", () => {
+  const f = makeAgentFixture();
+  const reqPath = join(f.dataDir, "updates", "request.json");
+  mkdirSync(join(f.dataDir, "updates"), { recursive: true });
+  writeFileSync(reqPath, JSON.stringify({ id: "req-preflight-0001" }));
+
+  const res = f.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      f.repo,
+      "--deploy-dir",
+      f.deployDir,
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    {
+      STUB_PREFLIGHT_LABEL: "1",
+      STUB_PREFLIGHT_EXIT: "78",
+      STUB_PREFLIGHT_STDERR:
+        "bokybot-hub: migration preflight failed: database schema is at version 121, but this build only knows versions up to 120.",
+    },
+  );
+  expect(res.exitCode).toBe(0);
+
+  const podmanCalls = readFileSync(f.podmanLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  expect(
+    podmanCalls.some(
+      (line) => line.startsWith("run ") && line.includes("--check-migrations"),
+    ),
+  ).toBe(true);
+  // Must NOT re-tag :current or restart bokybot-hub!
+  expect(podmanCalls.some((line) => line.startsWith("tag "))).toBe(false);
+  expect(existsSync(f.systemctlLog)).toBe(false);
+
+  const hostAfter = JSON.parse(
+    readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
+  ) as { status: string; error: string | null };
+  expect(hostAfter.status).toBe("failed");
+  expect(hostAfter.error).toContain("Pre-flight migration check failed");
+  expect(hostAfter.error).toContain("version 121");
 });

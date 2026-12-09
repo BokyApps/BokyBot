@@ -21,6 +21,7 @@ REPO_DIR=$(dirname -- "$SCRIPT_DIR")
 REPO_URL=""
 MODE=""
 DATA_DIR=""
+DATA_DIR_EXPLICIT=0
 VOLUME_NAME="bokybot-hub-data"
 SERVICE_NAME="bokybot-hub"
 TARGET_IMAGE=""
@@ -52,6 +53,7 @@ while [ $# -gt 0 ]; do
       ;;
     --data-dir)
       DATA_DIR="${2:?--data-dir needs a value}"
+      DATA_DIR_EXPLICIT=1
       shift 2
       ;;
     --volume)
@@ -371,6 +373,11 @@ wait_health() {
   local i=0
   while [ "$i" -le 45 ]; do
     if [ "$MODE" = "podman-quadlet" ]; then
+      local svc_state=""
+      svc_state=$(systemctl --user is-active "$SERVICE_NAME" 2>/dev/null | tr -d '\r[:space:]' || true)
+      if [ "$svc_state" = "failed" ]; then
+        return 1
+      fi
       if [ -n "$HEALTH_URL" ]; then
         if curl -fsS --connect-timeout 5 --max-time 10 "$HEALTH_URL" >/dev/null 2>&1; then
           return 0
@@ -389,6 +396,50 @@ wait_health() {
     sleep 2
   done
   return 1
+}
+
+preflight_image_migrations() {
+  local runtime="$1"
+  local image_ref="$2"
+  local mount_src="$3"
+  local log_file="$4"
+  local label=""
+  label=$("$runtime" image inspect "$image_ref" --format '{{index .Config.Labels "org.bokybot.preflight"}}' 2>/dev/null | tr -d '\r[:space:]' || true)
+  if [ "$label" != "1" ]; then
+    return 0
+  fi
+  local -a cmd=(
+    "$runtime" run --rm
+    --network=none
+    --read-only
+    --cap-drop=all
+    --security-opt=no-new-privileges
+    --tmpfs /tmp:size=64m
+  )
+  if [ "$runtime" = "podman" ]; then
+    cmd+=(--tmpfs /home/bun:size=16m,mode=0700,U)
+  else
+    cmd+=(--tmpfs /home/bun:size=16m,mode=0700)
+  fi
+  cmd+=(-v "${mount_src}:/data:ro" "$image_ref" --check-migrations)
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 30 "${cmd[@]}" >"$log_file" 2>&1
+  else
+    "${cmd[@]}" >"$log_file" 2>&1
+  fi
+}
+
+stamp_last_good_podman() {
+  local image_id="$1"
+  [ -n "$image_id" ] || return 0
+  local repo_part="${TARGET_IMAGE%:*}"
+  podman tag "$image_id" "${repo_part}:last-good" >/dev/null 2>&1 || true
+  local host_state="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/bokybot"
+  if mkdir -p "$host_state" 2>/dev/null; then
+    printf '%s\n' "$image_id" >"${host_state}/last-good-image.tmp.$$" 2>/dev/null \
+      && mv -f "${host_state}/last-good-image.tmp.$$" "${host_state}/last-good-image" 2>/dev/null \
+      || rm -f "${host_state}/last-good-image.tmp.$$" 2>/dev/null || true
+  fi
 }
 
 resolve_repo_url() {
@@ -609,6 +660,32 @@ EOF
   fi
   rm -f "$build_log"
 
+  local preflight_log
+  preflight_log=$(mktemp)
+  register_cleanup "$preflight_log"
+  local preflight_mount="$VOLUME_NAME"
+  if [ "$DATA_DIR_EXPLICIT" -eq 1 ]; then
+    preflight_mount="$DATA_DIR"
+  fi
+  write_host_json "applying" "$req_id" "Running pre-flight migration check (${new_short})..."
+  local preflight_rc=0
+  set +e
+  preflight_image_migrations podman "localhost/bokybot-hub:${new_short}" "$preflight_mount" "$preflight_log"
+  preflight_rc=$?
+  set -e
+  if [ "$preflight_rc" -ne 0 ]; then
+    local pdetail=""
+    if [ -s "$preflight_log" ]; then
+      cat "$preflight_log" >&2 || true
+      pdetail=$(extract_log_error "$preflight_log")
+    fi
+    rm -f "$preflight_log"
+    echo "bokybot-update-agent: pre-flight migration check failed (${new_short}): ${pdetail}" >&2
+    write_host_json "failed" "$req_id" "" "Pre-flight migration check failed${pdetail:+ ($pdetail)}. Kept running version."
+    return 1
+  fi
+  rm -f "$preflight_log"
+
   if [ -n "$old_image_id" ]; then
     podman tag "$old_image_id" localhost/bokybot-hub:rollback-prev >/dev/null 2>&1 || true
   fi
@@ -637,12 +714,17 @@ EOF
     if [ -n "$old_image_id" ]; then
       podman tag "$old_image_id" "$TARGET_IMAGE" >/dev/null 2>&1 || true
     fi
+    systemctl --user reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
     systemctl --user restart "$SERVICE_NAME" >/dev/null 2>&1 || true
     wait_health || true
     write_host_json "failed" "$req_id" "" "Updated Hub failed healthcheck${rdetail:+ ($rdetail)} and rolled back cleanly."
     return 1
   fi
   rm -f "$restart_err"
+
+  local new_image_id=""
+  new_image_id=$(podman image inspect "$TARGET_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
+  stamp_last_good_podman "$new_image_id"
 
   say "bokybot-update-agent: updated $SERVICE_NAME to $new_ver ($new_commit)"
   write_host_json "updated" "$req_id" "Updated to ${BRANCH}@${new_short}." "" "$new_ver" "$new_commit"
@@ -772,6 +854,28 @@ apply_docker_compose_branch() {
     return 1
   fi
   rm -f "$build_log"
+
+  local preflight_log
+  preflight_log=$(mktemp)
+  register_cleanup "$preflight_log"
+  write_host_json "applying" "$req_id" "Running pre-flight migration check (${new_short})..."
+  local preflight_rc=0
+  set +e
+  preflight_image_migrations docker "$staging_tag" "$DATA_DIR" "$preflight_log"
+  preflight_rc=$?
+  set -e
+  if [ "$preflight_rc" -ne 0 ]; then
+    local pdetail=""
+    if [ -s "$preflight_log" ]; then
+      cat "$preflight_log" >&2 || true
+      pdetail=$(extract_log_error "$preflight_log")
+    fi
+    rm -f "$preflight_log"
+    echo "bokybot-update-agent: pre-flight migration check failed (${new_short}): ${pdetail}" >&2
+    write_host_json "failed" "$req_id" "" "Pre-flight migration check failed${pdetail:+ ($pdetail)}. Kept running version."
+    return 1
+  fi
+  rm -f "$preflight_log"
 
   local repo_part="${hub_image%:*}"
   if [ -n "$old_image_id" ]; then

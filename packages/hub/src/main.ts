@@ -14,6 +14,69 @@ import {
 import { recallProvider } from "./memory/recall/select.ts";
 import { hubNodeUrl } from "./nodes/hub-device.ts";
 import { startHub } from "./server.ts";
+import {
+  MigrationError,
+  StorageError,
+  verifyMigrationsInDir,
+} from "./storage/index.ts";
+
+/** Exit code for non-retryable schema/migration incompatibility (`EX_CONFIG`). */
+const EXIT_MIGRATION_INCOMPATIBLE = 78;
+
+function parseCheckMigrationsArgs(argv: readonly string[]): {
+  enabled: boolean;
+  dataDir?: string;
+} {
+  let enabled = false;
+  let dataDir: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--check-migrations") {
+      enabled = true;
+    } else if (arg === "--data-dir") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("-")) {
+        process.stderr.write("bokybot-hub: --data-dir requires a path\n");
+        process.exit(2);
+      }
+      dataDir = value;
+      i += 1;
+    } else if (arg?.startsWith("--data-dir=")) {
+      const value = arg.slice("--data-dir=".length);
+      if (!value) {
+        process.stderr.write("bokybot-hub: --data-dir requires a path\n");
+        process.exit(2);
+      }
+      dataDir = value;
+    }
+  }
+  return { enabled, ...(dataDir !== undefined ? { dataDir } : {}) };
+}
+
+const preflight = parseCheckMigrationsArgs(process.argv.slice(2));
+if (preflight.enabled) {
+  try {
+    const result = verifyMigrationsInDir(
+      preflight.dataDir !== undefined ? { dir: preflight.dataDir } : {},
+    );
+    process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
+    process.exit(0);
+  } catch (err) {
+    if (err instanceof MigrationError) {
+      process.stderr.write(
+        `bokybot-hub: migration preflight failed: ${err.message}\n`,
+      );
+      process.exit(EXIT_MIGRATION_INCOMPATIBLE);
+    }
+    if (err instanceof StorageError) {
+      process.stderr.write(
+        `bokybot-hub: storage preflight failed: ${err.message}\n`,
+      );
+      process.exit(2);
+    }
+    throw err;
+  }
+}
 
 let config: ReturnType<typeof loadConfig>;
 try {
@@ -30,7 +93,18 @@ try {
 dropSecretEnv(process.env);
 
 const logger = createLogger({ level: config.logLevel });
-const assembled = await assembleHub(config, { logger, syncLogLevel: true });
+let assembled: Awaited<ReturnType<typeof assembleHub>>;
+try {
+  assembled = await assembleHub(config, { logger, syncLogLevel: true });
+} catch (err) {
+  if (err instanceof MigrationError) {
+    process.stderr.write(
+      `bokybot-hub: fatal schema/migration incompatibility: ${err.message}\n`,
+    );
+    process.exit(EXIT_MIGRATION_INCOMPATIBLE);
+  }
+  throw err;
+}
 // RF-14: after storage opens and migrates, use the DB-merged effective runtime config.
 const effectiveConfig = assembled.config;
 // OB-28: warms the sidebar's usage cache, and the log shows each brain's usage can be read.
