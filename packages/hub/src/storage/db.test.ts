@@ -10,8 +10,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DATA_DIR_ENV, DB_FILENAME, openDb, resolveDataDir } from "./db.ts";
+import { join, resolve } from "node:path";
+import {
+  DATA_DIR_ENV,
+  DB_FILENAME,
+  openDb,
+  resolveDataDir,
+  verifyMigrationsInDir,
+} from "./db.ts";
 import { MigrationError, StorageError } from "./errors.ts";
 import { schemaVersion } from "./migrate.ts";
 import { MIGRATIONS } from "./migrations.ts";
@@ -193,5 +199,99 @@ describe("opening", () => {
       check.query("SELECT COUNT(*) AS n FROM schema_migrations").get(),
     ).toEqual({ n: MIGRATIONS.length + 1 });
     check.close();
+  });
+});
+
+describe("verifyMigrationsInDir & CLI --check-migrations", () => {
+  const HUB_MAIN = resolve(import.meta.dir, "..", "main.ts");
+
+  test("does not create a database or directory when checking an empty data dir", () => {
+    const dir = join(root, "does-not-exist");
+    const res = verifyMigrationsInDir({ dir });
+    expect(res.currentVersion).toBe(0);
+    expect(res.targetVersion).toBe(MIGRATIONS.length);
+    expect(res.pending.length).toBe(MIGRATIONS.length);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("verifies a live WAL database read-only without applying pending migrations", () => {
+    const dir = join(root, "live-wal");
+    const live = openDb({ dir, migrations: MIGRATIONS.slice(0, 10) });
+    try {
+      const res = verifyMigrationsInDir({ dir });
+      expect(res.currentVersion).toBe(10);
+      expect(res.targetVersion).toBe(MIGRATIONS.length);
+      expect(res.pending.length).toBe(MIGRATIONS.length - 10);
+      // Confirm the live DB was NOT mutated.
+      expect(schemaVersion(live)).toBe(10);
+    } finally {
+      live.close();
+    }
+  });
+
+  test("CLI --check-migrations exits 0 when compatible and 78 on downgrade or collision without BOKY_TOKEN", () => {
+    const dir = join(root, "cli-preflight");
+    openDb({ dir }).close();
+
+    const ok = Bun.spawnSync(
+      ["bun", "run", HUB_MAIN, "--check-migrations", "--data-dir", dir],
+      { env: { PATH: process.env.PATH ?? "" } },
+    );
+    expect(ok.exitCode).toBe(0);
+    const parsed = JSON.parse(ok.stdout.toString("utf8")) as {
+      ok: boolean;
+      currentVersion: number;
+      targetVersion: number;
+      pending: unknown[];
+    };
+    expect(parsed).toEqual({
+      ok: true,
+      currentVersion: MIGRATIONS.length,
+      targetVersion: MIGRATIONS.length,
+      pending: [],
+    });
+
+    // Simulate a live staging DB with a migration one version ahead of this build.
+    const raw = new Database(join(dir, DB_FILENAME));
+    raw
+      .query(
+        "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, 'conversation_context_handoff', ?, 1)",
+      )
+      .run(MIGRATIONS.length + 1, "a".repeat(64));
+    raw.close();
+
+    const ahead = Bun.spawnSync(
+      ["bun", "run", HUB_MAIN, "--check-migrations", "--data-dir", dir],
+      { env: { PATH: process.env.PATH ?? "" } },
+    );
+    expect(ahead.exitCode).toBe(78);
+    expect(ahead.stderr.toString("utf8")).toContain(
+      "migration preflight failed",
+    );
+    expect(ahead.stderr.toString("utf8")).toContain(
+      `version ${MIGRATIONS.length + 1}`,
+    );
+
+    // Simulate a same-version branch collision (different name & checksum on latest version).
+    const raw2 = new Database(join(dir, DB_FILENAME));
+    raw2
+      .query("DELETE FROM schema_migrations WHERE version = ?")
+      .run(MIGRATIONS.length + 1);
+    raw2
+      .query(
+        "UPDATE schema_migrations SET name = 'other_branch_migration', checksum = ? WHERE version = ?",
+      )
+      .run("b".repeat(64), MIGRATIONS.length);
+    raw2.close();
+
+    const collision = Bun.spawnSync(
+      ["bun", "run", HUB_MAIN, "--check-migrations", "--data-dir", dir],
+      { env: { PATH: process.env.PATH ?? "" } },
+    );
+    expect(collision.exitCode).toBe(78);
+    expect(collision.stderr.toString("utf8")).toContain("collision");
+    expect(collision.stderr.toString("utf8")).toContain(
+      "other_branch_migration",
+    );
   });
 });

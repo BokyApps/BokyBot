@@ -27,6 +27,8 @@ export {
   type OpenDbOptions,
   openDb,
   resolveDataDir,
+  type VerifyMigrationsInDirOptions,
+  verifyMigrationsInDir,
 } from "./db.ts";
 export type { DevicePatch, DevicesRepo, NewDevice } from "./devices.ts";
 export {
@@ -45,9 +47,11 @@ export {
 export type { MessagePatch, MessagesRepo, NewMessage } from "./messages.ts";
 export {
   checksum,
+  type MigrationPreflightResult,
   type MigrationResult,
   migrate,
   schemaVersion,
+  verifyMigrations,
 } from "./migrate.ts";
 export { MIGRATIONS, type Migration } from "./migrations.ts";
 export type {

@@ -8,7 +8,12 @@ import { MigrationError } from "./errors.ts";
 import { eventsRepo } from "./events.ts";
 import { hubConfigSettingsRepo } from "./hub-config-settings.ts";
 import { hubSettingsRepo } from "./hub-settings.ts";
-import { checksum, migrate, schemaVersion } from "./migrate.ts";
+import {
+  checksum,
+  migrate,
+  schemaVersion,
+  verifyMigrations,
+} from "./migrate.ts";
 import {
   LEGACY_MIGRATIONS,
   MIGRATIONS,
@@ -195,6 +200,67 @@ describe("refusals (all before anything changes)", () => {
     expect(() => migrate(db, [m1, m3])).toThrow(/numbered 1\.\.N/);
     expect(() => migrate(db, [{ ...m1, sql: "  " }])).toThrow(/name and SQL/);
     expect(tables()).toEqual([]);
+  });
+
+  test("a branch migration collision reports both DB and build migration names", () => {
+    migrate(db, [m1, m2]);
+    const colliding: Migration = {
+      version: 2,
+      name: "provider_free_models",
+      sql: "CREATE TABLE free_models (id INTEGER PRIMARY KEY) STRICT;",
+    };
+    const run = () => migrate(db, [m1, colliding]);
+    expect(run).toThrow(MigrationError);
+    expect(run).toThrow(
+      /migration 2 collision: database applied "create_b", but this build has "provider_free_models" \(checksum mismatch\)/,
+    );
+  });
+});
+
+describe("verifyMigrations (read-only preflight)", () => {
+  test("reports pending migrations on a fresh database without creating schema_migrations", () => {
+    const res = verifyMigrations(db, [m1, m2]);
+    expect(res).toEqual({
+      currentVersion: 0,
+      targetVersion: 2,
+      pending: [
+        { version: 1, name: "create_a" },
+        { version: 2, name: "create_b" },
+      ],
+    });
+    expect(tables()).toEqual([]);
+  });
+
+  test("reports pending migrations on an existing database without applying them", () => {
+    migrate(db, [m1]);
+    const res = verifyMigrations(db, [m1, m2, m3]);
+    expect(res).toEqual({
+      currentVersion: 1,
+      targetVersion: 3,
+      pending: [
+        { version: 2, name: "create_b" },
+        { version: 3, name: "create_c" },
+      ],
+    });
+    expect(tables()).toEqual(["a", "schema_migrations"]);
+    expect(schemaVersion(db)).toBe(1);
+  });
+
+  test("refuses schema downgrade and branch migration collisions before cutover", () => {
+    migrate(db, [m1, m2]);
+    expect(() => verifyMigrations(db, [m1])).toThrow(MigrationError);
+    expect(() => verifyMigrations(db, [m1])).toThrow(
+      /version 2.*up to 1.*Upgrade/,
+    );
+    const colliding: Migration = {
+      version: 2,
+      name: "different_branch_migration",
+      sql: "CREATE TABLE other (id INTEGER PRIMARY KEY) STRICT;",
+    };
+    expect(() => verifyMigrations(db, [m1, colliding])).toThrow(MigrationError);
+    expect(() => verifyMigrations(db, [m1, colliding])).toThrow(
+      /migration 2 collision: database applied "create_b", but this build has "different_branch_migration"/,
+    );
   });
 });
 

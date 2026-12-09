@@ -10,6 +10,15 @@ export interface MigrationResult {
   version: number;
 }
 
+export interface MigrationPreflightResult {
+  /** Highest migration currently recorded in the database (0 on a fresh DB). */
+  currentVersion: number;
+  /** Highest migration known to this build. */
+  targetVersion: number;
+  /** Migrations that would be applied on start, in order. */
+  pending: ReadonlyArray<{ version: number; name: string }>;
+}
+
 interface AppliedRow {
   version: number;
   name: string;
@@ -32,6 +41,81 @@ function validateList(migrations: readonly Migration[]): void {
       throw new MigrationError(`migration ${m.version} needs a name and SQL`);
     }
   });
+}
+
+function checkHistory(
+  history: readonly AppliedRow[],
+  migrations: readonly Migration[],
+): void {
+  const latest = migrations.length;
+  const newest = history.at(-1)?.version ?? 0;
+  if (newest > latest) {
+    throw new MigrationError(
+      `database schema is at version ${newest}, but this build only knows versions up to ${latest}. ` +
+        "Upgrade the Hub: an older build must not run against a newer database.",
+    );
+  }
+
+  history.forEach((row, i) => {
+    if (row.version !== i + 1) {
+      throw new MigrationError(
+        `migration history has a gap: expected version ${i + 1}, found ${row.version}`,
+      );
+    }
+    // In range and contiguous, so the code has this migration.
+    const known = migrations[i] as Migration;
+    if (row.checksum !== checksum(known)) {
+      if (row.name !== known.name) {
+        throw new MigrationError(
+          `migration ${row.version} collision: database applied "${row.name}", ` +
+            `but this build has "${known.name}" (checksum mismatch). ` +
+            "Integrate with the live schema branch and renumber the new migration.",
+        );
+      }
+      throw new MigrationError(
+        `migration ${row.version} (${known.name}) was changed after it was applied (checksum mismatch). ` +
+          "Never edit a shipped migration; add a new one.",
+      );
+    }
+  });
+}
+
+/**
+ * Read-only pre-flight check against `db`: validates `migrations` and verifies that `db`'s
+ * recorded `schema_migrations` history is strictly compatible with this build without
+ * creating tables or modifying anything. Throws `MigrationError` on version downgrade,
+ * history gap, branch collision, or checksum mismatch.
+ */
+export function verifyMigrations(
+  db: Database,
+  migrations: readonly Migration[] = MIGRATIONS,
+): MigrationPreflightResult {
+  validateList(migrations);
+  const table = db
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+    )
+    .get();
+  if (!table) {
+    return {
+      currentVersion: 0,
+      targetVersion: migrations.length,
+      pending: migrations.map((m) => ({ version: m.version, name: m.name })),
+    };
+  }
+  const history = db
+    .query<AppliedRow, []>(
+      "SELECT version, name, checksum FROM schema_migrations ORDER BY version",
+    )
+    .all();
+  checkHistory(history, migrations);
+  return {
+    currentVersion: history.length,
+    targetVersion: migrations.length,
+    pending: migrations
+      .slice(history.length)
+      .map((m) => ({ version: m.version, name: m.name })),
+  };
 }
 
 /**
@@ -68,29 +152,7 @@ export function migrate(
     )
     .all();
 
-  const newest = history.at(-1)?.version ?? 0;
-  if (newest > latest) {
-    throw new MigrationError(
-      `database schema is at version ${newest}, but this build only knows versions up to ${latest}. ` +
-        "Upgrade the Hub: an older build must not run against a newer database.",
-    );
-  }
-
-  history.forEach((row, i) => {
-    if (row.version !== i + 1) {
-      throw new MigrationError(
-        `migration history has a gap: expected version ${i + 1}, found ${row.version}`,
-      );
-    }
-    // In range and contiguous, so the code has this migration.
-    const known = migrations[i] as Migration;
-    if (row.checksum !== checksum(known)) {
-      throw new MigrationError(
-        `migration ${row.version} (${known.name}) was changed after it was applied (checksum mismatch). ` +
-          "Never edit a shipped migration; add a new one.",
-      );
-    }
-  });
+  checkHistory(history, migrations);
 
   const applied: number[] = [];
   const apply = db.transaction((m: Migration): boolean => {

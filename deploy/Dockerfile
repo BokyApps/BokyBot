@@ -93,6 +93,7 @@ RUN mkdir -p /app/android \
 
 FROM oven/bun:1.4.2-alpine AS runtime
 WORKDIR /app
+LABEL org.bokybot.preflight="1"
 
 # The Hub keeps its own secure defaults: it binds loopback unless it is *told* how it is
 # exposed, and `BOKY_TLS_TERMINATED_UPSTREAM` is that acknowledgement (see config.ts). A
