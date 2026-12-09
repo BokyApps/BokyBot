@@ -1,8 +1,22 @@
 package dev.bokybot.app.core
 
+/** A bot as cached for widgets and shortcuts: id, display name, optional 96 px PNG avatar. */
+data class BotInfo(val id: String, val name: String, val avatarPng: ByteArray?) {
+  // A data class with a ByteArray would compare by identity; the tests expect content.
+  override fun equals(other: Any?): Boolean =
+    this === other ||
+      (other is BotInfo &&
+        id == other.id &&
+        name == other.name &&
+        (avatarPng == null && other.avatarPng == null ||
+          avatarPng != null && other.avatarPng != null && avatarPng.contentEquals(other.avatarPng)))
+
+  override fun hashCode(): Int = 31 * (31 * id.hashCode() + name.hashCode()) + (avatarPng?.contentHashCode() ?: 0)
+}
+
 /**
- * A bot as the widget and the launcher shortcuts need it (AA-05): the page's own id and
- * name, the avatar file on this phone, and when the page last sent the list.
+ * A bot as the widget and the launcher shortcuts need it (AA-05): the Hub's own id and
+ * name, the avatar file on this phone, and when the list was synced.
  */
 data class CachedBot(
   val id: String,
@@ -12,17 +26,16 @@ data class CachedBot(
 )
 
 /**
- * The last `bots` list each Hub's page sent (AA-05), persisted through a [KeyValue] and
+ * The last bots list each Hub synced (AA-05), persisted through a [KeyValue] and
  * with the avatars in [AvatarFiles].
  *
- * The whole list is replaced on every message (`docs/design/android-app.md`, "Page ↔
- * native bridge"), so a bot the page stopped offering disappears from the widget picker and
- * its launcher shortcut. The stored document is decoded defensively: a corrupt entry is
- * skipped and a corrupt document is an empty list, as [HubStore] does for the Hub list.
+ * The whole list is replaced on every sync, so a bot the Hub stopped offering disappears from
+ * the widget picker and its launcher shortcut. The stored document is decoded defensively: a
+ * corrupt entry is skipped and a corrupt document is an empty list, as [HubStore] does for
+ * the Hub list.
  *
- * Avatars are validated again here, after [Bridge]: the PNG's IHDR says how large the image
- * really is, and a 96 px avatar that claims 4096 px would be decoded at that size by the
- * widget. Anything over [MAX_AVATAR_DIMENSION] is refused and the bot is kept without one.
+ * Avatars are validated via the PNG IHDR dimensions: anything over [MAX_AVATAR_DIMENSION] is
+ * refused and the bot is kept without one.
  */
 class BotCache(
   private val store: KeyValue,
@@ -30,7 +43,7 @@ class BotCache(
   private val now: () -> Long = { System.currentTimeMillis() },
 ) {
   companion object {
-    const val MAX_BOTS = Bridge.MAX_BOTS
+    const val MAX_BOTS = 64
 
     /** The design's avatar is 96×96; 256 leaves room for a retina one and bounds decoding. */
     const val MAX_AVATAR_DIMENSION = 256

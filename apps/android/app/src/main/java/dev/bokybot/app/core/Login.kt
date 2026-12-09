@@ -13,14 +13,15 @@ import org.json.JSONObject
  * one-time code exchange the Hub serves (`packages/hub/src/accounts/app.ts`).
  *
  * The callback is untrusted input — any app can fire `bokybot://auth?...` — so only a
- * callback whose `state` is the one this attempt generated is accepted. The token never
- * goes to the page, only into the WebView's cookie jar.
+ * callback whose `state` is the one this attempt generated is accepted. The returned session
+ * token is persisted in the encrypted per-Hub token store and sent as `Authorization: Bearer`
+ * or `client.auth` (`method = "session"`), never in cookies.
  */
 object Login {
   const val CALLBACK_URL = "bokybot://auth"
   const val EXCHANGE_PATH = "/api/auth/app/exchange"
-  const val SESSION_COOKIE = "boky_session"
-  const val MAX_AGE_SECONDS = 2592000
+  const val LOGOUT_PATH = "/api/auth/logout"
+  const val AUTH_STATE_PATH = "/api/auth/state"
 
   private val STATE = Regex("^[A-Za-z0-9_-]{16,128}$")
   private val CODE = Regex("^[A-Za-z0-9_-]{16,512}$")
@@ -127,30 +128,13 @@ object Login {
     return (token as? String)?.takeIf { TOKEN.matches(it) }
   }
 
-  /**
-   * The cookie the WebView receives, byte for byte as the Hub writes it
-   * (`accounts/cookie.ts`): the token as the value, `HttpOnly`, `SameSite=Strict`, `Secure`.
-   */
-  fun sessionCookie(token: String): String? {
-    if (!TOKEN.matches(token)) return null
-    return "$SESSION_COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=$MAX_AGE_SECONDS"
-  }
+  /** Whether [token] satisfies the Hub's session token format (no whitespace, CR/LF, or delimiters). */
+  fun isValidToken(token: String?): Boolean =
+    token != null && TOKEN.matches(token)
 
-  /**
-   * Whether a `Cookie` header (such as `CookieManager.getCookie(origin)`) carries a non-empty
-   * Hub session cookie. Used to clear cached widget transcripts whenever the session is gone,
-   * including offline.
-   */
-  fun hasSessionCookie(cookieHeader: String?): Boolean {
-    if (cookieHeader.isNullOrBlank()) return false
-    for (part in cookieHeader.split(';')) {
-      val eq = part.indexOf('=')
-      if (eq <= 0) continue
-      if (part.substring(0, eq).trim() != SESSION_COOKIE) continue
-      if (part.substring(eq + 1).trim().isNotEmpty()) return true
-    }
-    return false
-  }
+  /** Formats `Authorization: Bearer <token>`, or `null` if [token] is absent or malformed. */
+  fun bearerHeader(token: String?): String? =
+    if (isValidToken(token)) "Bearer $token" else null
 
   private fun query(raw: String?): Map<String, String> {
     if (raw.isNullOrEmpty()) return emptyMap()

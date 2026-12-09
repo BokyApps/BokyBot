@@ -11,13 +11,20 @@ import { join } from "node:path";
 import { HubClient } from "@bokybot/client";
 import {
   assembleHub,
+  BOOTSTRAP_USER_ID,
   base32Decode,
   createLogger,
+  REAUTH_MS,
   startHub,
   totpAt,
 } from "@bokybot/hub";
 import { TEST_TOKEN, testConfig } from "@bokybot/hub/testing";
-import { ErrorCode, PROTOCOL_VERSION, type User } from "@bokybot/protocol";
+import {
+  ErrorCode,
+  newId,
+  PROTOCOL_VERSION,
+  type User,
+} from "@bokybot/protocol";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -26,7 +33,7 @@ afterEach(async () => {
 
 const PASSWORD = "correct horse battery staple";
 
-async function hub() {
+async function hub(options: { now?: () => number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "h10-"));
   const lines: string[] = [];
   const logger = createLogger({
@@ -34,7 +41,10 @@ async function hub() {
     sink: (line: string) => lines.push(line),
   });
   const config = testConfig({ dataDir: dir });
-  const assembled = await assembleHub(config, { logger });
+  const assembled = await assembleHub(config, {
+    logger,
+    ...(options.now ? { now: options.now } : {}),
+  });
   const server = await startHub(config, {
     logger,
     handler: assembled.handler,
@@ -57,7 +67,14 @@ async function hub() {
       headers: { "content-type": "application/json", origin, ...headers },
       body: JSON.stringify(body),
     });
-  return { server, origin, post, lines, accounts: assembled.accounts };
+  return {
+    server,
+    origin,
+    post,
+    lines,
+    accounts: assembled.accounts,
+    storage: assembled.storage,
+  };
 }
 
 function cookieOf(res: Response): string {
@@ -354,4 +371,269 @@ test("DF-24: each session changes only its own validated avatar and fresh sessio
       expect.objectContaining({ userId: original.id, avatar: "preset:boss" }),
     ]),
   });
+});
+
+test("Bearer auth on /api/auth/state, /api/auth/reauth, and /api/auth/logout obeys CSRF and fails closed", async () => {
+  const clock = { t: Date.now() };
+  const h = await hub({ now: () => clock.t });
+  const claim = await h.post("/api/setup/admin", {
+    username: "sarel",
+    password: PASSWORD,
+  });
+  const ownerCookie = cookieOf(claim);
+  const ownerToken = h.accounts.startSession(BOOTSTRAP_USER_ID, "app");
+  const ownerLogin = await h.post("/api/auth/login", {
+    loginName: "sarel",
+    password: PASSWORD,
+  });
+  expect(ownerLogin.status).toBe(200);
+
+  // Create a member account with its own Bearer session to verify cross-user isolation.
+  const invite = h.accounts.createInvite(BOOTSTRAP_USER_ID);
+  if (!invite.ok) throw new Error("invite failed");
+  const joined = await h.accounts.acceptInvite({
+    token: invite.token,
+    loginName: "anna",
+    password: "anna password secret",
+    ip: "127.0.0.1",
+    userAgent: "app",
+  });
+  if (!joined.ok) throw new Error("join failed");
+  const memberToken = joined.token;
+
+  // Unauthenticated GET /api/auth/state (neither Bearer nor cookie) preserves 200 signedIn: false.
+  const anonState = await fetch(`${h.origin}/api/auth/state`);
+  expect(anonState.status).toBe(200);
+  expect(await anonState.json()).toEqual({ claimed: true, signedIn: false });
+
+  // Valid Bearer GET /api/auth/state returns each token's own identity without cookie or Origin.
+  const ownerStateRes = await fetch(`${h.origin}/api/auth/state`, {
+    headers: { authorization: `Bearer ${ownerToken}` },
+  });
+  expect(ownerStateRes.status).toBe(200);
+  expect(await ownerStateRes.json()).toMatchObject({
+    claimed: true,
+    signedIn: true,
+    loginName: "sarel",
+    role: "owner",
+    recent: true,
+  });
+
+  const memberStateRes = await fetch(`${h.origin}/api/auth/state`, {
+    headers: { authorization: `Bearer ${memberToken}` },
+  });
+  expect(memberStateRes.status).toBe(200);
+  expect(await memberStateRes.json()).toMatchObject({
+    claimed: true,
+    signedIn: true,
+    loginName: "anna",
+    role: "member",
+  });
+
+  // Invalid or empty Bearer alongside a valid cookie must fail closed (401), never falling back.
+  for (const badAuth of ["Bearer bad-token", "Bearer", "Bearer   "]) {
+    expect(
+      (
+        await fetch(`${h.origin}/api/auth/state`, {
+          headers: { authorization: badAuth, cookie: ownerCookie },
+        })
+      ).status,
+    ).toBe(401);
+  }
+
+  // Advance clock past REAUTH_MS so recent becomes false, then reauth via Bearer without Origin or cookie.
+  clock.t += REAUTH_MS + 1_000;
+  const staleState = await fetch(`${h.origin}/api/auth/state`, {
+    headers: { authorization: `Bearer ${ownerToken}` },
+  });
+  expect(((await staleState.json()) as { recent: boolean }).recent).toBe(false);
+
+  // Member Bearer token cannot reauth using owner's password.
+  const crossReauth = await fetch(`${h.origin}/api/auth/reauth`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${memberToken}`,
+    },
+    body: JSON.stringify({ password: PASSWORD }),
+  });
+  expect(crossReauth.status).toBe(401);
+
+  // Wrong password on owner Bearer fails with 401.
+  const badPwReauth = await fetch(`${h.origin}/api/auth/reauth`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({ password: "wrong password here" }),
+  });
+  expect(badPwReauth.status).toBe(401);
+
+  // Invalid/empty Bearer + valid cookie + valid Origin on reauth fails closed with 401.
+  for (const badAuth of ["Bearer bad-token", "Bearer", "Bearer   "]) {
+    expect(
+      (
+        await fetch(`${h.origin}/api/auth/reauth`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: badAuth,
+            cookie: ownerCookie,
+            origin: h.origin,
+          },
+          body: JSON.stringify({ password: PASSWORD }),
+        })
+      ).status,
+    ).toBe(401);
+  }
+
+  // Valid Bearer reauth succeeds without Origin or cookie and marks session recent again.
+  const okReauth = await fetch(`${h.origin}/api/auth/reauth`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({ password: PASSWORD }),
+  });
+  expect(okReauth.status).toBe(200);
+  expect(await okReauth.json()).toEqual({ ok: true });
+
+  const refreshedState = await fetch(`${h.origin}/api/auth/state`, {
+    headers: { authorization: `Bearer ${ownerToken}` },
+  });
+  expect(((await refreshedState.json()) as { recent: boolean }).recent).toBe(
+    true,
+  );
+
+  // Cookie-authenticated reauth and logout without Origin or with foreign Origin still fail 403.
+  for (const path of ["/api/auth/reauth", "/api/auth/logout"]) {
+    for (const headers of [
+      { cookie: ownerCookie },
+      { cookie: ownerCookie, origin: "https://evil.example" },
+    ]) {
+      const r = await fetch(`${h.origin}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ password: PASSWORD }),
+      });
+      expect([path, r.status]).toEqual([path, 403]);
+      expect(((await r.json()) as { error: string }).error).toBe("origin");
+    }
+  }
+
+  // All other state-changing /api/auth/* and /api/setup/* routes STILL enforce Origin even when valid Bearer is sent.
+  const nonBearerAuthPosts = [
+    "/api/setup/admin",
+    "/api/auth/login",
+    "/api/auth/logout-everywhere",
+    "/api/auth/invites",
+    "/api/auth/invites/revoke",
+    "/api/auth/invite/accept",
+    "/api/auth/members/disable",
+    "/api/auth/reauth/passkey",
+    "/api/auth/totp/begin",
+    "/api/auth/totp/enable",
+    "/api/auth/passkey/register/options",
+    "/api/auth/passkey/register/verify",
+    "/api/auth/passkey/login/options",
+    "/api/auth/passkey/login/verify",
+    "/api/auth/passkey/remove",
+    "/api/auth/password",
+  ];
+  for (const path of nonBearerAuthPosts) {
+    for (const extra of [
+      {} as Record<string, string>,
+      { origin: "https://evil.example" },
+    ]) {
+      const r = await fetch(`${h.origin}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerToken}`,
+          cookie: ownerCookie,
+          ...extra,
+        },
+        body: "{}",
+      });
+      expect([path, r.status]).toEqual([path, 403]);
+      expect(((await r.json()) as { error: string }).error).toBe("origin");
+    }
+  }
+
+  // Invalid/empty Bearer + valid cookie on logout fails closed with 401 and leaves cookie session alive.
+  for (const badAuth of ["Bearer bad-token", "Bearer", "Bearer   "]) {
+    expect(
+      (
+        await fetch(`${h.origin}/api/auth/logout`, {
+          method: "POST",
+          headers: {
+            authorization: badAuth,
+            cookie: ownerCookie,
+            origin: h.origin,
+          },
+        })
+      ).status,
+    ).toBe(401);
+  }
+  expect(
+    (
+      (await (
+        await fetch(`${h.origin}/api/auth/state`, {
+          headers: { cookie: ownerCookie },
+        })
+      ).json()) as { signedIn: boolean }
+    ).signedIn,
+  ).toBe(true);
+
+  // Open a live WebSocket for ownerToken, then revoke via Bearer POST /api/auth/logout without Origin or cookie.
+  const bearerSocket = await wsAuth(h.server.url, {
+    method: "session",
+    token: ownerToken,
+  });
+  cleanups.push(() => bearerSocket.ws.close());
+  expect(bearerSocket.authed.result).toBeDefined();
+
+  const logoutRes = await fetch(`${h.origin}/api/auth/logout`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${ownerToken}` },
+  });
+  expect(logoutRes.status).toBe(200);
+  expect(await logoutRes.json()).toEqual({ ok: true });
+
+  const started = Date.now();
+  while (bearerSocket.closed() === undefined && Date.now() - started < 5000)
+    await Bun.sleep(10);
+  expect(bearerSocket.closed()).toBe(4001);
+
+  // Subsequent Bearer requests using the revoked token fail with 401 across all Bearer routes.
+  const botId = h.storage.bots.list(BOOTSTRAP_USER_ID)[0]?.id ?? "bot_missing";
+  for (const [method, path] of [
+    ["GET", "/api/auth/state"],
+    ["POST", "/api/auth/reauth"],
+    ["POST", "/api/auth/logout"],
+    ["GET", `/api/attachments/${newId("attachment")}`],
+    ["POST", "/api/uploads?name=a.txt"],
+    ["GET", `/api/chat/voice/${botId}`],
+    ["GET", `/api/widget/chat?botId=${botId}`],
+  ] as const) {
+    const r = await fetch(`${h.origin}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${ownerToken}`,
+        ...(method === "POST" ? { "content-type": "application/json" } : {}),
+      },
+      ...(method === "POST" ? { body: "{}" } : {}),
+    });
+    expect([path, r.status]).toEqual([path, 401]);
+  }
+
+  // The separate cookie session was NOT revoked by logging out the Bearer token.
+  const cookieStillAlive = await fetch(`${h.origin}/api/auth/state`, {
+    headers: { cookie: ownerCookie },
+  });
+  expect(
+    ((await cookieStillAlive.json()) as { signedIn: boolean }).signedIn,
+  ).toBe(true);
 });

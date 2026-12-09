@@ -14,8 +14,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
 import dev.bokybot.app.BuildConfig
-import dev.bokybot.app.HubListActivity
 import dev.bokybot.app.Insets
+import dev.bokybot.app.MainActivity
 import dev.bokybot.app.PrefsKeyValue
 import dev.bokybot.app.R
 import dev.bokybot.app.core.BotCache
@@ -70,7 +70,7 @@ class WidgetConfigActivity : AppCompatActivity() {
       empty.visibility = View.VISIBLE
       list.visibility = View.GONE
       findViewById<View>(R.id.open_hubs).setOnClickListener {
-        startActivity(Intent(this, HubListActivity::class.java))
+        startActivity(Intent(this, MainActivity::class.java))
         finish()
       }
       return

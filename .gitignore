@@ -18,3 +18,5 @@ packages/node/src/files/grep-probe.exe
 # Local gate receipts and keys (scripts/gate.ts): per-machine, never committed.
 .gate/
 security-report.md
+# Locally staged release APKs for Docker builds (deploy/Dockerfile copies these optionally).
+deploy/android/*.apk

@@ -16,8 +16,8 @@
  */
 import type { UserId } from "@bokybot/protocol";
 import type { Context } from "hono";
-import { readSessionCookie } from "../accounts/cookie.ts";
 import type { Accounts } from "../accounts/service.ts";
+import { authenticateSession } from "../accounts/session-auth.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { OpenAiTranscriber } from "./voice.ts";
@@ -45,16 +45,12 @@ export function voiceRoutes(options: VoiceRoutesOptions) {
   const { accounts, logger } = options;
 
   /** The signed-in user of a request: the app's bearer token, or the session cookie. */
-  const userOf = (c: Context<HubEnv>): UserId | null => {
-    const header = c.req.header("authorization") ?? "";
-    const bearer = header.toLowerCase().startsWith("bearer ")
-      ? header.slice(7).trim()
-      : "";
-    const cookie = readSessionCookie(c.req.header("cookie")).sessionCookie;
-    const token = bearer !== "" ? bearer : (cookie ?? "");
-    if (token === "") return null;
-    return accounts.sessionUser(token);
-  };
+  const userOf = (c: Context<HubEnv>): UserId | null =>
+    authenticateSession(
+      c.req.header("authorization"),
+      c.req.header("cookie"),
+      (token) => (token ? accounts.sessionUser(token) : null),
+    ).userId;
 
   return (app: HubApp) => {
     app.post("/api/voice/transcribe", async (c) => {
