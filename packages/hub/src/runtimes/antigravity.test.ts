@@ -177,7 +177,7 @@ describe("Antigravity version, env, and login helpers", () => {
 describe("watchAntigravityTurnOutcome & parseAntigravityErrorStep", () => {
   const NOW = Date.parse("2026-11-23T04:00:00.000Z");
 
-  test("classifies quota, 429, invalid thinking signature, and generic errors safely", () => {
+  test("classifies quota, 429, invalid thinking signature, transient upstream failures, invalid_argument, and generic errors safely", () => {
     const quota = parseAntigravityErrorStep(
       "end_turn",
       "Error 429, Message: secret internal detail, Status: RESOURCE_EXHAUSTED reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2026-11-23T09:00:00Z",
@@ -185,6 +185,8 @@ describe("watchAntigravityTurnOutcome & parseAntigravityErrorStep", () => {
     );
     expect(quota).toEqual({
       kind: "quota",
+      httpStatus: "429",
+      statusName: "RESOURCE_EXHAUSTED",
       message: "You have reached your Antigravity quota for this period.",
       resetsAt: Date.parse("2026-11-23T09:00:00Z"),
     });
@@ -196,16 +198,24 @@ describe("watchAntigravityTurnOutcome & parseAntigravityErrorStep", () => {
     );
     expect(retry).toEqual({
       kind: "quota",
+      httpStatus: "429",
+      statusName: "RESOURCE_EXHAUSTED",
       message: "Antigravity rate limit reached. Try again shortly.",
       resetsAt: NOW + 150_000,
     });
 
     const broken = parseAntigravityErrorStep(
       "end_turn",
-      "messages.3.content.0.thinking.signature: Field required",
+      "Error 400, Message: messages.3.content.0.thinking.signature: Field required, Status: INVALID_ARGUMENT",
       NOW,
     );
-    expect(broken?.kind).toBe("broken");
+    expect(broken).toEqual({
+      kind: "broken",
+      httpStatus: "400",
+      statusName: "INVALID_ARGUMENT",
+      message:
+        "Antigravity's saved session can no longer be resumed. The next message starts a fresh session.",
+    });
 
     const unavailable = parseAntigravityErrorStep(
       "end_turn",
@@ -215,6 +225,8 @@ describe("watchAntigravityTurnOutcome & parseAntigravityErrorStep", () => {
     expect(unavailable).toEqual({
       kind: "transient",
       reason: "provider_unavailable",
+      httpStatus: "503",
+      statusName: "UNAVAILABLE",
       message:
         "Antigravity is temporarily out of capacity for this model. Try again shortly.",
       resetsAt: NOW + 45_000,
@@ -231,18 +243,120 @@ describe("watchAntigravityTurnOutcome & parseAntigravityErrorStep", () => {
       message:
         "Antigravity hit a temporary model output error after retries. Try again shortly.",
     });
-    expect(retriesExhausted?.message).not.toContain("INTERNAL_STACK_PATH");
+    expect(JSON.stringify(retriesExhausted)).not.toContain(
+      "INTERNAL_STACK_PATH",
+    );
 
-    const generic = parseAntigravityErrorStep(
+    const internal = parseAntigravityErrorStep(
       "end_turn",
       "Error 500, Message: INTERNAL_SECRET_PATH=/etc/passwd, Status: INTERNAL",
       NOW,
     );
+    expect(internal).toEqual({
+      kind: "transient",
+      reason: "upstream_internal",
+      httpStatus: "500",
+      statusName: "INTERNAL",
+      message: "Antigravity hit a temporary upstream error. Try again shortly.",
+    });
+    expect(JSON.stringify(internal)).not.toContain("INTERNAL_SECRET_PATH");
+    expect(JSON.stringify(internal)).not.toContain("/etc/passwd");
+
+    const badGateway = parseAntigravityErrorStep(
+      "end_turn",
+      "BAD_GATEWAY (code 502): upstream proxy failed at /internal/node",
+      NOW,
+    );
+    expect(badGateway).toEqual({
+      kind: "transient",
+      reason: "upstream_internal",
+      httpStatus: "502",
+      statusName: "BAD_GATEWAY",
+      message: "Antigravity hit a temporary upstream error. Try again shortly.",
+    });
+    expect(JSON.stringify(badGateway)).not.toContain("/internal/node");
+
+    const deadline = parseAntigravityErrorStep(
+      "end_turn",
+      "DEADLINE_EXCEEDED (code 504): upstream timed out",
+      NOW,
+    );
+    expect(deadline).toEqual({
+      kind: "transient",
+      reason: "upstream_timeout",
+      httpStatus: "504",
+      statusName: "DEADLINE_EXCEEDED",
+      message:
+        "Antigravity timed out waiting for the upstream model. Try again shortly.",
+    });
+
+    const ctxDeadline = parseAntigravityErrorStep(
+      "end_turn",
+      "Post https://10.0.0.5/secret: context deadline exceeded",
+      NOW,
+    );
+    expect(ctxDeadline).toEqual({
+      kind: "transient",
+      reason: "upstream_timeout",
+      message:
+        "Antigravity timed out waiting for the upstream model. Try again shortly.",
+    });
+    expect(JSON.stringify(ctxDeadline)).not.toContain("10.0.0.5");
+
+    for (const raw of [
+      "read tcp 10.0.0.1:443: connection reset by peer",
+      "stream error: unexpected EOF from /secret/socket",
+    ]) {
+      const netErr = parseAntigravityErrorStep("end_turn", raw, NOW);
+      expect(netErr).toEqual({
+        kind: "transient",
+        reason: "provider_unavailable",
+        message:
+          "Antigravity lost its connection to the upstream model. Try again shortly.",
+      });
+      expect(JSON.stringify(netErr)).not.toContain("10.0.0.1");
+      expect(JSON.stringify(netErr)).not.toContain("/secret/socket");
+    }
+
+    const liveInvalidArg = parseAntigravityErrorStep(
+      "end_turn",
+      "agent executor error: generating and executing: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+      NOW,
+    );
+    expect(liveInvalidArg).toEqual({
+      kind: "invalid_argument",
+      httpStatus: "400",
+      statusName: "INVALID_ARGUMENT",
+      message:
+        "Antigravity rejected this turn (invalid request). The session was reset; try again.",
+    });
+
+    const transportInvalidArg = parseAntigravityErrorStep(
+      "end_turn",
+      "transport error (InvalidArgument, HTTP 400): bad payload at /secret/path",
+      NOW,
+    );
+    expect(transportInvalidArg).toEqual({
+      kind: "invalid_argument",
+      httpStatus: "400",
+      statusName: "INVALID_ARGUMENT",
+      message:
+        "Antigravity rejected this turn (invalid request). The session was reset; try again.",
+    });
+    expect(JSON.stringify(transportInvalidArg)).not.toContain("/secret/path");
+
+    const generic = parseAntigravityErrorStep(
+      "end_turn",
+      "Error 403, Message: INTERNAL_SECRET_PATH=/etc/passwd, Status: PERMISSION_DENIED",
+      NOW,
+    );
     expect(generic).toEqual({
       kind: "error",
+      httpStatus: "403",
+      statusName: "PERMISSION_DENIED",
       message: "Antigravity stopped this turn because of an error.",
     });
-    expect(generic?.message).not.toContain("INTERNAL_SECRET_PATH");
+    expect(JSON.stringify(generic)).not.toContain("INTERNAL_SECRET_PATH");
   });
 
   test("reads new step_type=17 rows from SQLite and refuses symlinked DBs", async () => {
@@ -1244,6 +1358,914 @@ describe("antigravityRuntime ACP lifecycle", () => {
       events.push(ev);
     }
     expect(events).toEqual([{ type: "done" }]);
+    await session.close();
+  });
+});
+
+describe("antigravityRuntime bounded retry & recovery", () => {
+  async function writeErrorStep(
+    home: string,
+    sessionId: string,
+    idx: number,
+    payload: string,
+  ) {
+    const convDir = join(home, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true });
+    const db = new Database(join(convDir, `${sessionId}.db`));
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    db.query(
+      "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, 17, ?)",
+    ).run(idx, Buffer.from(payload));
+    db.close();
+  }
+
+  function makeWarnLogger() {
+    const logs: { msg: string; fields?: Record<string, unknown> }[] = [];
+    return {
+      logs,
+      logger: {
+        warn(msg: string, fields?: Record<string, unknown>) {
+          logs.push(fields ? { msg, fields } : { msg });
+        },
+      },
+    };
+  }
+
+  test("retries transient 503 failure with capped retryDelay backoff and succeeds without emitting an error", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logs, logger } = makeWarnLogger();
+    const sleepCalls: number[] = [];
+    const promptPayloads: unknown[] = [];
+    const promptSessions: unknown[] = [];
+    let attempt = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-t1" },
+          });
+        } else if (frame.method === "session/prompt") {
+          attempt++;
+          const p = frame.params as Record<string, unknown>;
+          promptSessions.push(p.sessionId);
+          promptPayloads.push(p.prompt);
+          if (attempt === 1) {
+            void writeErrorStep(
+              home,
+              "sess-t1",
+              1,
+              "UNAVAILABLE (code 503): No capacity available [retryDelay:45s]",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+          } else {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess-t1",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Recovered answer" },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+      now: () => 1_000_000,
+      retryBackoffMs: [10, 20],
+      retrySleep: async (ms) => {
+        sleepCalls.push(ms);
+        return true;
+      },
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "hello" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+
+    expect(attempt).toBe(2);
+    expect(sleepCalls).toEqual([5_000]);
+    expect(promptSessions).toEqual(["sess-t1", "sess-t1"]);
+    expect(promptPayloads[1]).toEqual(promptPayloads[0]);
+    expect(logs).toEqual([
+      {
+        msg: "antigravity turn failed",
+        fields: {
+          kind: "transient",
+          reason: "provider_unavailable",
+          httpStatus: "503",
+          statusName: "UNAVAILABLE",
+          stopReason: "end_turn",
+          attempt: 1,
+          willRetry: true,
+        },
+      },
+    ]);
+    expect(events).toEqual([
+      { type: "text", text: "Recovered answer" },
+      { type: "done" },
+    ]);
+    await session.close();
+  });
+
+  test("retries transient failure with continuation prompt when tools already ran", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logger } = makeWarnLogger();
+    const promptPayloads: unknown[] = [];
+    let attempt = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-t2" },
+          });
+        } else if (frame.method === "session/prompt") {
+          attempt++;
+          promptPayloads.push((frame.params as Record<string, unknown>).prompt);
+          if (attempt === 1) {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess-t2",
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call-1",
+                  kind: "read",
+                  status: "completed",
+                },
+              },
+            });
+            void writeErrorStep(
+              home,
+              "sess-t2",
+              1,
+              "Output retries exhausted after 4 attempts",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+          } else {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess-t2",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Finished after tool" },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+      retryBackoffMs: [0, 0],
+      retrySleep: async () => true,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "run tool" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+
+    expect(attempt).toBe(2);
+    expect(promptPayloads[1]).toEqual([
+      {
+        type: "text",
+        text: "Continue from where the previous step stopped due to a temporary provider error.",
+      },
+    ]);
+    expect(events.at(-1)).toEqual({ type: "done" });
+    await session.close();
+  });
+
+  test("stops transient retries after 2 retries and never retries after assistant text was emitted", async () => {
+    // 1. Bounded exhaustion after 3 attempts (2 retries)
+    const dataDir1 = await tempDir();
+    const cwd1 = await tempDir();
+    const home1 = accountDirs(dataDir1, "antigravity", "default").home;
+    const w1 = makeWarnLogger();
+    const sleeps1: number[] = [];
+    let attempt1 = 0;
+    const s1 = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-exhaust" },
+          });
+        } else if (frame.method === "session/prompt") {
+          attempt1++;
+          void writeErrorStep(
+            home1,
+            "sess-exhaust",
+            attempt1,
+            "UNAVAILABLE (code 503): No capacity available",
+          ).then(() => {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          });
+        }
+      },
+    });
+    const rt1 = antigravityRuntime({
+      dataDir: dataDir1,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: w1.logger,
+      spawn: s1.spawn,
+      retryBackoffMs: [10, 20],
+      retrySleep: async (ms) => {
+        sleeps1.push(ms);
+        return true;
+      },
+    });
+    const sess1 = await rt1.openSession(makeSpec(cwd1));
+    const events1: RuntimeEvent[] = [];
+    for await (const ev of sess1.turn(
+      { text: "go" },
+      new AbortController().signal,
+    )) {
+      events1.push(ev);
+    }
+    expect(attempt1).toBe(3);
+    expect(sleeps1).toEqual([10, 20]);
+    expect(w1.logs.map((l) => l.fields)).toEqual([
+      expect.objectContaining({ attempt: 1, willRetry: true }),
+      expect.objectContaining({ attempt: 2, willRetry: true }),
+      expect.objectContaining({ attempt: 3, willRetry: false }),
+    ]);
+    expect(events1).toEqual([
+      {
+        type: "error",
+        message:
+          "Antigravity is temporarily out of capacity for this model. Try again shortly.",
+      },
+    ]);
+    await sess1.close();
+
+    // 2. Does not retry once assistant text delta was emitted
+    const dataDir2 = await tempDir();
+    const cwd2 = await tempDir();
+    const home2 = accountDirs(dataDir2, "antigravity", "default").home;
+    const w2 = makeWarnLogger();
+    let attempt2 = 0;
+    const s2 = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-emitted" },
+          });
+        } else if (frame.method === "session/prompt") {
+          attempt2++;
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "sess-emitted",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "partial" },
+              },
+            },
+          });
+          void writeErrorStep(
+            home2,
+            "sess-emitted",
+            1,
+            "UNAVAILABLE (code 503): No capacity available",
+          ).then(() => {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          });
+        }
+      },
+    });
+    const rt2 = antigravityRuntime({
+      dataDir: dataDir2,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: w2.logger,
+      spawn: s2.spawn,
+      retryBackoffMs: [0, 0],
+      retrySleep: async () => true,
+    });
+    const sess2 = await rt2.openSession(makeSpec(cwd2));
+    const events2: RuntimeEvent[] = [];
+    for await (const ev of sess2.turn(
+      { text: "go" },
+      new AbortController().signal,
+    )) {
+      events2.push(ev);
+    }
+    expect(attempt2).toBe(1);
+    expect(w2.logs[0]?.fields).toMatchObject({
+      attempt: 1,
+      willRetry: false,
+    });
+    expect(events2).toEqual([
+      { type: "text", text: "partial" },
+      {
+        type: "error",
+        message:
+          "Antigravity is temporarily out of capacity for this model. Try again shortly.",
+      },
+    ]);
+    await sess2.close();
+  });
+
+  test("AbortSignal cancels retry backoff promptly without issuing another prompt", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logs, logger } = makeWarnLogger();
+    const controller = new AbortController();
+    let promptCount = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-abort" },
+          });
+        } else if (frame.method === "session/prompt") {
+          promptCount++;
+          void writeErrorStep(
+            home,
+            "sess-abort",
+            1,
+            "UNAVAILABLE (code 503): No capacity available",
+          ).then(() => {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+      retryBackoffMs: [5_000],
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const started = Date.now();
+    const abortSoon = (async () => {
+      while (logs.length === 0) await Bun.sleep(5);
+      controller.abort();
+    })();
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn({ text: "wait" }, controller.signal)) {
+      events.push(ev);
+    }
+    await abortSoon;
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(promptCount).toBe(1);
+    expect(events).toEqual([]);
+    await session.close();
+  });
+
+  test("recovers from INVALID_ARGUMENT (code 400) before tools by opening a fresh session, re-applying model/reasoning, and replaying with handoff", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logs, logger } = makeWarnLogger();
+    const setConfigs: Record<string, unknown>[] = [];
+    const prompts: { sessionId: unknown; prompt: unknown }[] = [];
+    let newCount = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/resume") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-3-pro",
+                  options: [{ value: "gemini-3-flash" }],
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "medium",
+                  options: [{ value: "high" }],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/new") {
+          newCount++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              sessionId: "sess-fresh",
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-3-pro",
+                  options: [{ value: "gemini-3-flash" }],
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "medium",
+                  options: [{ value: "high" }],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/set_config_option") {
+          const p = frame.params as Record<string, unknown>;
+          setConfigs.push(p);
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue:
+                    p.configId === "model" ? p.value : "gemini-3-flash",
+                  options: [{ value: "gemini-3-flash" }],
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue:
+                    p.configId === "thought_level" ? p.value : "high",
+                  options: [{ value: "high" }],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/prompt") {
+          const p = frame.params as Record<string, unknown>;
+          prompts.push({ sessionId: p.sessionId, prompt: p.prompt });
+          if (p.sessionId === "sess-old") {
+            void writeErrorStep(
+              home,
+              "sess-old",
+              1,
+              "agent executor error: generating and executing: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+          } else {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess-fresh",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Fresh session answer" },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, {
+        resumeId: "sess-old",
+        model: "gemini-3-flash",
+        reasoning: "high",
+        handoff: "user: prior question",
+      }),
+    );
+    expect(session.resumeId).toBe("sess-old");
+
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "hello" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+
+    expect(newCount).toBe(1);
+    expect(session.resumeId).toBe("sess-fresh");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]?.sessionId).toBe("sess-old");
+    expect(prompts[1]?.sessionId).toBe("sess-fresh");
+    expect(JSON.stringify(prompts[1]?.prompt)).toContain("prior question");
+    expect(JSON.stringify(prompts[1]?.prompt)).toContain("hello");
+    expect(setConfigs).toEqual([
+      { sessionId: "sess-old", configId: "model", value: "gemini-3-flash" },
+      { sessionId: "sess-old", configId: "thought_level", value: "high" },
+      { sessionId: "sess-fresh", configId: "model", value: "gemini-3-flash" },
+      { sessionId: "sess-fresh", configId: "thought_level", value: "high" },
+    ]);
+    expect(logs).toEqual([
+      {
+        msg: "antigravity turn failed",
+        fields: {
+          kind: "invalid_argument",
+          httpStatus: "400",
+          statusName: "INVALID_ARGUMENT",
+          stopReason: "end_turn",
+          attempt: 1,
+          willRetry: true,
+        },
+      },
+    ]);
+    expect(events).toEqual([
+      { type: "text", text: "Fresh session answer" },
+      { type: "done" },
+    ]);
+    await session.close();
+  });
+
+  test("recovers from INVALID_ARGUMENT (code 400) after tools with continuation prompt on same session", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logger } = makeWarnLogger();
+    const prompts: { sessionId: unknown; prompt: unknown }[] = [];
+    let newCount = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          newCount++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-tools-400" },
+          });
+        } else if (frame.method === "session/prompt") {
+          const p = frame.params as Record<string, unknown>;
+          prompts.push({ sessionId: p.sessionId, prompt: p.prompt });
+          if (prompts.length === 1) {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess-tools-400",
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call-1",
+                  kind: "read",
+                  status: "completed",
+                },
+              },
+            });
+            void writeErrorStep(
+              home,
+              "sess-tools-400",
+              1,
+              "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+          } else {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "sess-tools-400",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Continued answer" },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "inspect" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+
+    expect(newCount).toBe(1);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toEqual({
+      sessionId: "sess-tools-400",
+      prompt: [
+        {
+          type: "text",
+          text: "Continue from where the previous step stopped.",
+        },
+      ],
+    });
+    expect(events.at(-1)).toEqual({ type: "done" });
+    await session.close();
+  });
+
+  test("clears resumeId when terminal INVALID_ARGUMENT (code 400) persists after retry", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logs, logger } = makeWarnLogger();
+    let promptCount = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/resume") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-fresh-fail" },
+          });
+        } else if (frame.method === "session/prompt") {
+          promptCount++;
+          const sid = (frame.params as Record<string, unknown>)
+            .sessionId as string;
+          void writeErrorStep(
+            home,
+            sid,
+            1,
+            "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+          ).then(() => {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, { resumeId: "sess-old-fail" }),
+    );
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "hello" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+
+    expect(promptCount).toBe(2);
+    expect(session.resumeId).toBeUndefined();
+    expect(logs.map((l) => l.fields)).toEqual([
+      expect.objectContaining({
+        kind: "invalid_argument",
+        attempt: 1,
+        willRetry: true,
+      }),
+      expect.objectContaining({
+        kind: "invalid_argument",
+        attempt: 2,
+        willRetry: false,
+      }),
+    ]);
+    expect(events).toEqual([
+      {
+        type: "error",
+        message:
+          "Antigravity rejected this turn (invalid request). The session was reset; try again.",
+      },
+    ]);
     await session.close();
   });
 });
