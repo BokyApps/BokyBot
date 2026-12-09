@@ -24,13 +24,13 @@ class WidgetChatClientTest {
     }
   }
 
-  private val cookie = "boky_session=session-token-0123456789"
+  private val token = "session-token-0123456789"
 
   private fun client(
     http: FakeHttp,
     origin: String = "https://hub.example.com",
-    sessionCookie: String? = cookie,
-  ) = WidgetChatClient(origin, sessionCookie, http)
+    bearerToken: String? = token,
+  ) = WidgetChatClient(origin, bearerToken, http)
 
   private fun body(text: String): ByteArrayInputStream =
     ByteArrayInputStream(text.toByteArray(StandardCharsets.UTF_8))
@@ -50,7 +50,7 @@ class WidgetChatClientTest {
     """.trimIndent()
 
   @Test
-  fun `a GET builds the Hub's own URL and carries only the cookie and accept`() {
+  fun `a GET builds the Hub's own URL and carries only Bearer auth and accept`() {
     val http = FakeHttp()
     http.answer = { WidgetHttpResponse(200, body(chatJson)) }
     val state = client(http).fetch("bot_boss") as WidgetChatClient.ChatState.Chat
@@ -59,7 +59,8 @@ class WidgetChatClientTest {
     assertEquals("GET", request.method)
     assertEquals("https://hub.example.com/api/widget/chat?botId=bot_boss", request.url)
     assertEquals("application/json", request.headers["Accept"])
-    assertEquals(cookie, request.headers["Cookie"])
+    assertEquals("Bearer $token", request.headers["Authorization"])
+    assertNull(request.headers["Cookie"])
     assertNull(request.body)
     // Only the user and assistant lines are drawn, oldest first, with their timestamps.
     assertEquals("Boss", state.botName)
@@ -119,7 +120,7 @@ class WidgetChatClientTest {
   }
 
   @Test
-  fun `a POST carries the Origin, the widget header and the JSON body`() {
+  fun `a POST carries Bearer auth, the widget header and the JSON body`() {
     val http = FakeHttp()
     http.answer = {
       WidgetHttpResponse(
@@ -134,10 +135,11 @@ class WidgetChatClientTest {
     val request = http.requests[0]
     assertEquals("POST", request.method)
     assertEquals("https://hub.example.com/api/widget/chat", request.url)
-    assertEquals("https://hub.example.com", request.headers["Origin"])
     assertEquals("1", request.headers[WidgetChatClient.WIDGET_HEADER])
     assertEquals("application/json", request.headers["Content-Type"])
-    assertEquals(cookie, request.headers["Cookie"])
+    assertEquals("Bearer $token", request.headers["Authorization"])
+    assertNull(request.headers["Cookie"])
+    assertNull(request.headers["Origin"])
     val sent = String(request.body ?: ByteArray(0), StandardCharsets.UTF_8)
     assertTrue(sent.contains("\"botId\":\"bot_boss\""))
     // The text is trimmed before it leaves the phone.
@@ -149,11 +151,12 @@ class WidgetChatClientTest {
   }
 
   @Test
-  fun `a POST without a session sends no cookie, and one without a client id sends none`() {
+  fun `a POST without a session sends no Authorization, and one without a client id sends none`() {
     val http = FakeHttp()
     http.answer = { WidgetHttpResponse(200, body("{}")) }
-    client(http, sessionCookie = null).send("bot_boss", "hi", null)
+    client(http, bearerToken = null).send("bot_boss", "hi", null)
     val request = http.requests[0]
+    assertNull(request.headers["Authorization"])
     assertNull(request.headers["Cookie"])
     val sent = String(request.body ?: ByteArray(0), StandardCharsets.UTF_8)
     assertFalse(sent.contains("clientMessageId"))
@@ -225,7 +228,7 @@ class WidgetChatClientTest {
     val client =
       WidgetChatClient(
         "https://hub.example.com",
-        cookie,
+        token,
         http,
         overallTimeoutMs = 6_000,
         nowNs = { clock += 1_000_000_000L; clock },
@@ -238,7 +241,7 @@ class WidgetChatClientTest {
   }
 
   @Test
-  fun `origin is canonicalized before building request URLs and Origin headers`() {
+  fun `origin is canonicalized before building request URLs`() {
     val http = FakeHttp()
     http.answer = {
       WidgetHttpResponse(
@@ -246,29 +249,28 @@ class WidgetChatClientTest {
         body("""{"conversationId":"cnv_1","messageId":"msg_1","runId":"run_1"}"""),
       )
     }
-    val client = WidgetChatClient("HTTPS://Hub.Example.Com:443/evil?x=1#frag", cookie, http)
+    val client = WidgetChatClient("HTTPS://Hub.Example.Com:443/evil?x=1#frag", token, http)
     assertTrue(client.valid)
     client.send("bot_boss", "hi", "abcd1234")
     val req = http.requests.single()
     assertEquals("https://hub.example.com/api/widget/chat", req.url)
-    assertEquals("https://hub.example.com", req.headers["Origin"])
   }
 
   @Test
-  fun `cookie values containing CR or LF are dropped before touching the wire`() {
+  fun `token values containing CR, LF, or spaces are dropped before touching the wire`() {
     val http = FakeHttp()
     http.answer = { WidgetHttpResponse(401, body("""{"error":"signed_out"}""")) }
-    val injected = "boky_session=abc\r\nX-Injected: evil"
+    val injected = "abc1234567890123\r\nX-Injected: evil"
     val client = WidgetChatClient("https://hub.example.com", injected, http)
     assertEquals(WidgetChatClient.ChatState.SignedOut, client.fetch("bot_boss"))
-    assertNull(http.requests.single().headers["Cookie"])
+    assertNull(http.requests.single().headers["Authorization"])
   }
 
   @Test
-  fun `redirect status codes fail closed without following or leaking cookies`() {
+  fun `redirect status codes fail closed without following or leaking bearer tokens`() {
     val http = FakeHttp()
     http.answer = { WidgetHttpResponse(302, body("")) }
-    val client = WidgetChatClient("https://hub.example.com", cookie, http)
+    val client = WidgetChatClient("https://hub.example.com", token, http)
     assertEquals(WidgetChatClient.ChatState.Unusable, client.fetch("bot_boss"))
     assertEquals(WidgetChatClient.SendResult.Network, client.send("bot_boss", "hi", "abcd1234"))
   }

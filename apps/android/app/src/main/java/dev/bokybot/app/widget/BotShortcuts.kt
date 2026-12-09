@@ -5,7 +5,7 @@ import android.content.Intent
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
-import dev.bokybot.app.HubActivity
+import dev.bokybot.app.MainActivity
 import dev.bokybot.app.R
 import dev.bokybot.app.core.CachedBot
 import dev.bokybot.app.core.DeepLink
@@ -75,10 +75,10 @@ class BotShortcuts(private val context: Context) {
     val fragment = DeepLink.bot(bot.id) ?: return null
     val intent =
       Intent(Intent.ACTION_VIEW)
-        .setClass(context, HubActivity::class.java)
-        .putExtra(HubActivity.EXTRA_HUB_ID, hub.id)
-        .putExtra(HubActivity.EXTRA_FRAGMENT, fragment)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        .setClass(context, MainActivity::class.java)
+        .putExtra(MainActivity.EXTRA_HUB_ID, hub.id)
+        .putExtra(MainActivity.EXTRA_FRAGMENT, fragment)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     return ShortcutInfoCompat.Builder(context, ShortcutSpec.id(hub.id, bot.id))
       .setShortLabel(ShortcutSpec.shortLabel(bot.name))
       .setLongLabel(bot.name)
