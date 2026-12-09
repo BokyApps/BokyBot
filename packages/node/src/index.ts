@@ -28,6 +28,7 @@ export * from "./coding-cli/index.ts";
 export * from "./desktop/index.ts";
 export * from "./desktop-box/index.ts";
 export { collectDeviceInfo, NODE_VERSION } from "./device.ts";
+export * from "./diagnostics/index.ts";
 export { echoHandler, echoTool, registerEcho } from "./echo.ts";
 export * from "./files/index.ts";
 export * from "./gui/index.ts";

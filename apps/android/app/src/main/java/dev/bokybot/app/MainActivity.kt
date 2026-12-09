@@ -54,11 +54,13 @@ class MainActivity : AppCompatActivity() {
     const val EXTRA_CALLBACK = "dev.bokybot.app.extra.CALLBACK"
     const val EXTRA_SIGN_IN = "dev.bokybot.app.extra.SIGN_IN"
     const val EXTRA_SHARE = "dev.bokybot.app.extra.SHARE"
+    const val EXTRA_OPEN_SETTINGS = "dev.bokybot.app.extra.OPEN_SETTINGS"
   }
 
   private val viewModel: AppViewModel by viewModels()
 
   private var pendingOpenChat by mutableStateOf<NavEvent.OpenChat?>(null)
+  private var pendingOpenSettings by mutableStateOf(false)
   private var destructiveDialog by mutableStateOf<DestructiveDialogState?>(null)
 
   private var isResumedState = false
@@ -71,6 +73,28 @@ class MainActivity : AppCompatActivity() {
     registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       pendingPermissionCallback?.invoke(granted)
       pendingPermissionCallback = null
+    }
+
+  private val openDocumentTreeLauncher =
+    registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      if (uri != null) {
+        try {
+          contentResolver.takePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+          )
+        } catch (_: Exception) {
+          try {
+            contentResolver.takePersistableUriPermission(
+              uri,
+              Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+          } catch (_: Exception) {
+            // Provider may not grant persistable permissions; controller validates access.
+          }
+        }
+        viewModel.addSafFolder(uri)
+      }
     }
 
   private val permissionPrompt =
@@ -98,6 +122,15 @@ class MainActivity : AppCompatActivity() {
           viewModel = viewModel,
           pendingOpenChat = pendingOpenChat,
           onConsumedPendingOpenChat = { pendingOpenChat = null },
+          pendingOpenSettings = pendingOpenSettings,
+          onConsumedPendingOpenSettings = { pendingOpenSettings = false },
+          onPickSafFolder = {
+            try {
+              openDocumentTreeLauncher.launch(null)
+            } catch (_: Exception) {
+              viewModel.showMessage("No folder picker available on this device")
+            }
+          },
           onLaunchCustomTab = ::launchAuthCustomTab,
           onOpenExternalUrl = ::openExternalUrl,
           onStartShareIntent = { shareIntent ->
@@ -173,6 +206,7 @@ class MainActivity : AppCompatActivity() {
   override fun onResume() {
     super.onResume()
     isResumedState = true
+    viewModel.refreshDeviceAccess()
     val hubId = currentActiveHubId ?: viewModel.activeHub.value?.id
     currentActiveHubId = hubId
     if (hubId != null) {
@@ -217,6 +251,7 @@ class MainActivity : AppCompatActivity() {
     val fragment = intent.getStringExtra(EXTRA_FRAGMENT)
     val signInRequested = intent.getBooleanExtra(EXTRA_SIGN_IN, false)
     val shareRequested = intent.getBooleanExtra(EXTRA_SHARE, false)
+    val openSettingsRequested = intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false)
 
     if (!callbackUri.isNullOrBlank() && !hubId.isNullOrBlank()) {
       viewModel.handleAuthCallback(hubId, callbackUri)
@@ -236,6 +271,10 @@ class MainActivity : AppCompatActivity() {
       if (viewModel.activeHub.value?.id != hubId) {
         viewModel.switchHub(hubId)
       }
+    }
+
+    if (openSettingsRequested) {
+      pendingOpenSettings = true
     }
 
     if (!fragment.isNullOrBlank()) {
@@ -258,7 +297,7 @@ class MainActivity : AppCompatActivity() {
           viewModel.checkPendingShare(targetShareHubId)
         }
       }
-    } else if (targetShareHubId != null && fragment.isNullOrBlank()) {
+    } else if (targetShareHubId != null && fragment.isNullOrBlank() && !openSettingsRequested) {
       viewModel.checkPendingShare(targetShareHubId)
     }
   }

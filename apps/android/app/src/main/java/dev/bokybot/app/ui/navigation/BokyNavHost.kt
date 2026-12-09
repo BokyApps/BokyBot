@@ -63,6 +63,7 @@ import dev.bokybot.app.ui.NavEvent
 import dev.bokybot.app.ui.chat.ChatScreen
 import dev.bokybot.app.ui.chats.ChatsScreen
 import dev.bokybot.app.ui.onboarding.OnboardingScreen
+import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.settings.SettingsScreen
 import dev.bokybot.app.ui.tasks.TasksScreen
 import kotlinx.serialization.Serializable
@@ -85,6 +86,9 @@ fun BokyNavHost(
   viewModel: AppViewModel,
   pendingOpenChat: NavEvent.OpenChat?,
   onConsumedPendingOpenChat: () -> Unit,
+  pendingOpenSettings: Boolean,
+  onConsumedPendingOpenSettings: () -> Unit,
+  onPickSafFolder: () -> Unit,
   onLaunchCustomTab: (String) -> Boolean,
   onOpenExternalUrl: (String) -> Unit,
   onStartShareIntent: (Intent) -> Unit,
@@ -104,6 +108,7 @@ fun BokyNavHost(
   val hubState by viewModel.hubState.collectAsStateWithLifecycle()
   val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
   val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+  val deviceAccess by viewModel.deviceAccessState.collectAsStateWithLifecycle()
   val pendingShare by viewModel.pendingShareForPicker.collectAsStateWithLifecycle()
   val pushEndpoint by viewModel.pushEndpoint.collectAsStateWithLifecycle()
   val pushBusy by viewModel.pushBusy.collectAsStateWithLifecycle()
@@ -180,6 +185,24 @@ fun BokyNavHost(
     if (hubs.isNotEmpty()) {
       navigateToChat(target.conversationId, target.botId)
       onConsumedPendingOpenChat()
+    }
+  }
+
+  LaunchedEffect(pendingOpenSettings, hubs) {
+    if (pendingOpenSettings) {
+      if (hubs.isNotEmpty()) {
+        selectedTab = HomeTab.SETTINGS
+        val isOnboarding = navController.currentBackStackEntry?.destination?.hasRoute<OnboardingRoute>() == true
+        if (isOnboarding) {
+          navController.navigate(HomeRoute) {
+            popUpTo<OnboardingRoute> { inclusive = true }
+            launchSingleTop = true
+          }
+        } else if (navController.currentBackStackEntry?.destination?.hasRoute<ChatRoute>() == true) {
+          navController.popBackStack<HomeRoute>(inclusive = false)
+        }
+      }
+      onConsumedPendingOpenSettings()
     }
   }
 
@@ -418,6 +441,28 @@ fun BokyNavHost(
                   pushEndpoint = pushEndpoint,
                   pushBusy = pushBusy,
                   themeMode = themeMode,
+                  deviceAccess = deviceAccess,
+                  deviceAccessActions =
+                    DeviceAccessActions(
+                      onSelectLevel = { level -> viewModel.selectDeviceAccessLevel(level) },
+                      onPairNow = { viewModel.pairDeviceNode() },
+                      onReconnectNode = { viewModel.reconnectDeviceNode() },
+                      onStopNode = { viewModel.stopDeviceNode() },
+                      onUnpairDevice = { viewModel.unpairDeviceNode() },
+                      onPickSafFolder = onPickSafFolder,
+                      onRemoveSafFolder = { uriString -> viewModel.removeSafFolder(uriString) },
+                      onSetAllFilesToggle = { enabled -> viewModel.setAllFilesToggle(enabled) },
+                      onRequestShizukuPermission = { viewModel.requestShizukuPermission() },
+                      onReconnectShizuku = { viewModel.reconnectShizuku() },
+                      onOpenManageAllFilesSettings = { viewModel.openManageAllFilesSettings() },
+                      onOpenUsageAccessSettings = { viewModel.openUsageAccessSettings() },
+                      onOpenNotificationListenerSettings = { viewModel.openNotificationListenerSettings() },
+                      onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                      onOpenAppDetailsSettings = { viewModel.openAppDetailsSettings() },
+                      onClearAuditLog = { viewModel.clearDeviceAuditLog() },
+                      onSignInForReauth = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
+                      onOpenVerificationUri = onOpenExternalUrl,
+                    ),
                   onSelectHub = { hubId -> viewModel.switchHub(hubId) },
                   onAddHub = { url, name, onError ->
                     viewModel.addHubAndSignIn(

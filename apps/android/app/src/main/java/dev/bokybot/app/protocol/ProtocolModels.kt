@@ -528,6 +528,11 @@ data class PushUnsubscribeResult(
   val removed: Boolean,
 )
 
+@Serializable
+data class DeviceApproveResult(
+  val deviceId: String,
+)
+
 // ── Event Stream Models ─────────────────────────────────────────────────────────
 
 sealed interface HubEvent {

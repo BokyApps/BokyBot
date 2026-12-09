@@ -115,7 +115,7 @@ export const DeviceInfo = z.object({
    */
   desktop: z
     .object({
-      session: z.enum(["wayland", "x11", "windows", "none"]),
+      session: z.enum(["wayland", "x11", "windows", "android", "none"]),
       name: UntrustedLabel.optional(),
     })
     .optional(),

@@ -11,6 +11,8 @@ import dev.bokybot.app.network.HubHttpClients
 import dev.bokybot.app.network.HubImageLoader
 import dev.bokybot.app.network.NetworkMonitor
 import dev.bokybot.app.network.UploadClient
+import dev.bokybot.app.node.DeviceAccessController
+import dev.bokybot.app.node.PlatformDeviceAccessFactory
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.push.ForegroundHub
 import dev.bokybot.app.push.Notifier
@@ -79,9 +81,20 @@ class AppContainer(context: Context) {
 
   private val wsTransport = OkHttpWsTransport(baseHttpClient)
 
+  val deviceAccess: DeviceAccessController =
+    PlatformDeviceAccessFactory.create(
+      context = appContext,
+      prefs = prefs,
+      hubStore = hubStore,
+      secretStore = secretStore,
+      baseHttpClient = baseHttpClient,
+      allowLoopbackHttp = BuildConfig.DEBUG,
+    )
+
   val networkMonitor =
     NetworkMonitor(appContext) {
       _activeClient.value?.reconnectNow()
+      deviceAccess.reconnectNode()
     }
 
   init {
@@ -122,6 +135,8 @@ class AppContainer(context: Context) {
     val current = _activeClient.value
     if (current != null && current.hub.id == hubId) {
       current.reconnectNow()
+      val hub = _activeHub.value?.takeIf { it.id == hubId } ?: current.hub
+      deviceAccess.onActiveHubChanged(hub, current)
     } else {
       switchHub(hubId)
     }
@@ -156,6 +171,7 @@ class AppContainer(context: Context) {
     transcriptStore.markHubSignedOut(hubId)
     notifier.cancelHub(hub)
     FavouriteBotWidget.updateHub(appContext, hubId)
+    deviceAccess.onHubSignedOut(hubId)
   }
 
   fun removeHub(hub: Hub) {
@@ -178,6 +194,7 @@ class AppContainer(context: Context) {
     hubStore.remove(hub.id)
     clearImageCache()
     FavouriteBotWidget.updateAll(appContext)
+    deviceAccess.onHubRemoved(hub.id)
 
     val remaining = hubStore.list()
     _hubs.value = remaining
@@ -224,10 +241,12 @@ class AppContainer(context: Context) {
           transcriptStore.markHubSignedOut(hub.id)
           notifier.cancelHub(hub)
           FavouriteBotWidget.updateHub(appContext, hub.id)
+          deviceAccess.onHubSignedOut(hub.id)
         },
       )
     _activeClient.value = client
     client.start()
+    deviceAccess.onActiveHubChanged(hub, client)
   }
 
   private fun syncBotsToAndroid(hub: Hub, bots: List<Bot>) {

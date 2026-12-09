@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import dev.bokybot.app.PrefsKeyValue
 import dev.bokybot.app.core.KeyValue
+import dev.bokybot.app.protocol.RpcFrameCodec
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
@@ -99,11 +100,40 @@ class EncryptedHubSecretStore(
     synchronized(lock) { store.put(pinKey(hubId), null) }
   }
 
+  override fun getNodeIdentity(hubId: String): StoredNodeIdentity? {
+    if (!HubSecretFormats.isValidHubId(hubId)) return null
+    val raw = synchronized(lock) { store.get(nodeIdKey(hubId)) } ?: return null
+    val plain = cipher.decrypt(raw, aad(hubId, FIELD_NODE_IDENTITY)) ?: return null
+    val parsed =
+      try {
+        RpcFrameCodec.JsonFormat.decodeFromString(StoredNodeIdentity.serializer(), plain)
+      } catch (_: Exception) {
+        return null
+      }
+    return parsed.takeIf { HubSecretFormats.isValidNodeIdentity(it) }
+  }
+
+  override fun setNodeIdentity(hubId: String, identity: StoredNodeIdentity): Boolean {
+    if (!HubSecretFormats.isValidHubId(hubId) || !HubSecretFormats.isValidNodeIdentity(identity)) {
+      return false
+    }
+    val json = RpcFrameCodec.JsonFormat.encodeToString(StoredNodeIdentity.serializer(), identity)
+    val encrypted = cipher.encrypt(json, aad(hubId, FIELD_NODE_IDENTITY)) ?: return false
+    synchronized(lock) { store.put(nodeIdKey(hubId), encrypted) }
+    return true
+  }
+
+  override fun clearNodeIdentity(hubId: String) {
+    if (!HubSecretFormats.isValidHubId(hubId)) return
+    synchronized(lock) { store.put(nodeIdKey(hubId), null) }
+  }
+
   override fun clearHub(hubId: String) {
     if (!HubSecretFormats.isValidHubId(hubId)) return
     synchronized(lock) {
       store.put(tokenKey(hubId), null)
       store.put(pinKey(hubId), null)
+      store.put(nodeIdKey(hubId), null)
     }
   }
 
@@ -111,12 +141,15 @@ class EncryptedHubSecretStore(
 
   private fun pinKey(hubId: String): String = "keypin.$hubId"
 
+  private fun nodeIdKey(hubId: String): String = "nodeid.$hubId"
+
   private fun aad(hubId: String, field: String): ByteArray =
     "$hubId:$field".toByteArray(Charsets.UTF_8)
 
   private companion object {
     const val FIELD_TOKEN = "sessionToken"
     const val FIELD_PIN = "hubKeyId"
+    const val FIELD_NODE_IDENTITY = "nodeIdentity"
   }
 }
 
