@@ -2,6 +2,7 @@ package dev.bokybot.app.security
 
 import dev.bokybot.app.core.KeyValue
 import java.security.SecureRandom
+import java.util.Base64
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import org.junit.Assert.assertEquals
@@ -82,8 +83,10 @@ class EncryptedHubSecretStoreTest {
     kv.put("keypin.$hubA", rawA)
     assertNull(store.getPinnedHubKeyId(hubA))
 
-    // Flipping a byte in ciphertext must fail authentication tag.
-    val flipped = rawA.dropLast(1) + if (rawA.last() == 'A') 'B' else 'A'
+    // Flipping a bit in the decoded ciphertext/tag must fail authentication tag verification.
+    val rawBytes = Base64.getUrlDecoder().decode(rawA.removePrefix("v1:"))
+    rawBytes[rawBytes.lastIndex] = (rawBytes.last().toInt() xor 0x01).toByte()
+    val flipped = "v1:" + Base64.getUrlEncoder().withoutPadding().encodeToString(rawBytes)
     kv.put("token.$hubA", flipped)
     assertNull(store.getSessionToken(hubA))
   }
