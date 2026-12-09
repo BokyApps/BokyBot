@@ -211,10 +211,10 @@ export function SettingsPage({
   return (
     <div className="min-w-0">
       {title ? <h1 className="mb-3 text-xl font-semibold">Settings</h1> : null}
-      <div className="flex min-w-0 flex-col overflow-hidden rounded-card border border-border md:flex-row">
+      <div className="flex min-w-0 flex-col rounded-card border border-border md:flex-row">
         <nav
           aria-label="Settings sections"
-          className="flex shrink-0 flex-row flex-wrap gap-1 border-b border-border bg-surface p-2 md:w-48 md:flex-col md:border-r md:border-b-0"
+          className="flex shrink-0 flex-row flex-wrap gap-1 rounded-t-card border-b border-border bg-surface p-2 md:w-48 md:flex-col md:rounded-tr-none md:rounded-l-card md:border-r md:border-b-0"
         >
           {shown.map((s) => (
             <button

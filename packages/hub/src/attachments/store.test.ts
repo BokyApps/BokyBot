@@ -19,6 +19,7 @@ import { silentLogger } from "../log.ts";
 import { openStorage, type Storage } from "../storage/index.ts";
 import {
   type AttachmentStore,
+  attachmentMediaType,
   createAttachmentStore,
   type PendingCallCheck,
   sanitizeUploadName,
@@ -621,5 +622,23 @@ describe("OB-47: a person's uploads", () => {
     await expect(
       store.saveUpload(user, { bytes: new Uint8Array(0), name: "empty.txt" }),
     ).rejects.toThrow("too large");
+  });
+
+  test("ISO-BMFF HEIC/HEIF/AVIF image brands are not misclassified as video/mp4", () => {
+    const ftyp = (brand: string) =>
+      Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from(`ftyp${brand}`)]);
+
+    for (const brand of ["isom", "mp42", "qt  ", "vide"]) {
+      expect(attachmentMediaType(ftyp(brand))).toBe("video/mp4");
+      expect(uploadMediaType(ftyp(brand))).toBe("video/mp4");
+    }
+
+    for (const brand of ["heic", "heix", "mif1", "msf1", "avif", "avis"]) {
+      expect(attachmentMediaType(ftyp(brand))).toBeUndefined();
+      expect(uploadMediaType(ftyp(brand))).toBe("application/octet-stream");
+    }
+
+    // Truncated ftyp box (< 12 bytes) fails closed instead of sniffing as video/mp4.
+    expect(attachmentMediaType(Buffer.from("0000ftyp"))).toBeUndefined();
   });
 });

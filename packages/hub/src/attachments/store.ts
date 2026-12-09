@@ -56,6 +56,27 @@ const MAX_BYTES_PER_USER = 4 * 1024 * 1024 * 1024;
 const MAX_STAGED = 64;
 
 /**
+ * ISO-BMFF major brands that identify still images or image sequences (HEIC/HEIF/AVIF),
+ * rather than MP4/QuickTime video, even though both share the `ftyp` box header.
+ */
+const ISO_BMFF_IMAGE_BRANDS = new Set([
+  "heic",
+  "heix",
+  "hevc",
+  "hevx",
+  "heim",
+  "heis",
+  "hevm",
+  "hevs",
+  "mif1",
+  "msf1",
+  "avif",
+  "avis",
+  "miaf",
+  "jxl ",
+]);
+
+/**
  * The first bytes each allowed media type must have (U-23 review 7). The label on the wire is
  * a claim; this is what makes the Hub's "the media type the Hub validated" true.
  *
@@ -75,7 +96,12 @@ const MAGIC: Record<AttachmentMediaType, (bytes: Buffer) => boolean> = {
     b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])),
   "video/webm": (b) =>
     b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])),
-  "video/mp4": (b) => b.subarray(4, 8).toString("latin1") === "ftyp",
+  "video/mp4": (b) => {
+    if (b.length < 12 || b.subarray(4, 8).toString("latin1") !== "ftyp") {
+      return false;
+    }
+    return !ISO_BMFF_IMAGE_BRANDS.has(b.subarray(8, 12).toString("latin1"));
+  },
   "image/png": (b) =>
     b
       .subarray(0, 8)
