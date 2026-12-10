@@ -19,3 +19,7 @@ data
 # RF-07: local gate receipts never enter an image; end-user builds have no gate history.
 .gate
 **/*.tsbuildinfo
+apps/android/.gradle
+apps/android/.kotlin
+apps/android/build
+apps/android/app/build

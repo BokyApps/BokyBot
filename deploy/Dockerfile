@@ -47,7 +47,10 @@ RUN bun run --filter @bokybot/ui build \
 # ARM boards. Cross-compiling fetches Bun's runtime per target, so this step needs the network.
 FROM oven/bun:1.4.2-debian AS nodes
 WORKDIR /app
-COPY --from=build /app /app
+COPY --from=build /app/package.json /app/tsconfig.json /app/
+COPY --from=build /app/node_modules /app/node_modules
+COPY --from=build /app/packages/protocol /app/packages/protocol
+COPY --from=build /app/packages/node /app/packages/node
 # Playwright stays out (it can't run from inside a single file); the browser tool loads it
 # from the device when it's installed there. The grep worker goes in as a second entrypoint,
 # with `--root` at its folder so the binary can find it (S-03 FINDINGS, "The compile
@@ -95,6 +98,24 @@ FROM oven/bun:1.4.2-alpine AS runtime
 WORKDIR /app
 LABEL org.bokybot.preflight="1"
 
+# The base image already has an unprivileged `bun` user (uid 1000). Give it the data directory
+# here, in the image, so a fresh named volume inherits that ownership instead of root's.
+#
+# `apk upgrade` first: the base tag is fixed, but Alpine ships security fixes for its packages
+# (OpenSSL above all) between bun releases, and the nightly Trivy scan (SEC-12) fails on any
+# High finding that already has a fix. Upgrading in place picks those up on every build.
+#
+# `bubblewrap` and `socat`: the Claude Code runtime (DF-35) starts its sandbox with
+# `failIfUnavailable`, and on Linux that sandbox needs both, so without them it never answers.
+# `bash`, `git`, `curl`, `jq`: Antigravity (`run_command`), Claude Code (`Bash`), Codex, and
+# SysAdmin bots expect `bash` and standard CLI utilities in `$PATH`.
+# `openssh-client`: provides `ssh` and `ssh-keygen` for Secret Vault SSH keys (`ssh_key`, `vault_ssh`).
+RUN apk upgrade --no-cache \
+ && apk add --no-cache nodejs npm bubblewrap socat bash git curl jq openssh-client \
+ && npm install -g --ignore-scripts command-code@1.95.0 \
+ && npm cache clean --force \
+ && mkdir -p /data && chown bun:bun /data
+
 # The Hub keeps its own secure defaults: it binds loopback unless it is *told* how it is
 # exposed, and `BOKY_TLS_TERMINATED_UPSTREAM` is that acknowledgement (see config.ts). A
 # deployment sets both, deliberately. Nothing here does, so this image on its own is reachable
@@ -134,23 +155,6 @@ COPY --from=build /app/packages/hub/registry /registry
 # (`new URL("./platform/", import.meta.url)`) resolves from /app/hub.js to /app/platform.
 COPY --from=build /app/packages/hub/src/memory/wiki/platform /app/platform
 
-# The base image already has an unprivileged `bun` user (uid 1000). Give it the data directory
-# here, in the image, so a fresh named volume inherits that ownership instead of root's.
-#
-# `apk upgrade` first: the base tag is fixed, but Alpine ships security fixes for its packages
-# (OpenSSL above all) between bun releases, and the nightly Trivy scan (SEC-12) fails on any
-# High finding that already has a fix. Upgrading in place picks those up on every build.
-#
-# `bubblewrap` and `socat`: the Claude Code runtime (DF-35) starts its sandbox with
-# `failIfUnavailable`, and on Linux that sandbox needs both, so without them it never answers.
-# `bash`, `git`, `curl`, `jq`: Antigravity (`run_command`), Claude Code (`Bash`), Codex, and
-# SysAdmin bots expect `bash` and standard CLI utilities in `$PATH`.
-# `openssh-client`: provides `ssh` and `ssh-keygen` for Secret Vault SSH keys (`ssh_key`, `vault_ssh`).
-RUN apk upgrade --no-cache \
- && apk add --no-cache nodejs npm bubblewrap socat bash git curl jq openssh-client \
- && npm install -g --ignore-scripts command-code@1.95.0 \
- && npm cache clean --force \
- && mkdir -p /data && chown bun:bun /data
 USER bun
 
 # Everything the Hub owns lives here: the database now, the event log and vault later (H-02,
