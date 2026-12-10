@@ -1074,4 +1074,110 @@ describe("container bwrap /proc fallback, hostAccess, and Hub MCP", () => {
     expect(agent.answers()).toHaveLength(3);
     await session.close();
   });
+
+  test("session/load timeout rejects openSession instead of falling through to session/new on wedged transport", async () => {
+    let sawNew = false;
+    const rt = acpRuntime({
+      id: "acp:test",
+      args: ["acp"],
+      detect: async () => ({ status: "managed", path: "/opt/acp" }),
+      env: { HOME: "/home/u" },
+      gated: false,
+      setupMs: 40,
+      spawn: () => {
+        let onLine: ((line: string) => void) | undefined;
+        const queue: string[] = [];
+        const push = (msg: object) => {
+          const s = JSON.stringify({ jsonrpc: "2.0", ...msg });
+          if (onLine) {
+            const fn = onLine;
+            onLine = undefined;
+            fn(s);
+          } else queue.push(s);
+        };
+        let closed = false;
+        return {
+          write(line) {
+            const m = JSON.parse(line) as { id?: number; method?: string };
+            if (m.method === "initialize") {
+              push({
+                id: m.id,
+                result: {
+                  protocolVersion: 1,
+                  agentCapabilities: { loadSession: true },
+                },
+              });
+            } else if (m.method === "session/load") {
+              // Hang intentionally to trigger setupMs timeout.
+            } else if (m.method === "session/new") {
+              sawNew = true;
+              push({ id: m.id, result: { sessionId: "unexpected" } });
+            }
+          },
+          lines: (async function* () {
+            while (!closed) {
+              if (queue.length) yield queue.shift() as string;
+              else
+                await new Promise<void>((r) => {
+                  onLine = (s) => {
+                    queue.push(s);
+                    r();
+                  };
+                });
+            }
+          })(),
+          close: async () => {
+            closed = true;
+          },
+        };
+      },
+    });
+
+    await expect(
+      rt.openSession({ ...spec().spec, resumeId: "sess-hung" }),
+    ).rejects.toThrow("the agent did not open a session");
+    expect(sawNew).toBe(false);
+  });
+
+  test("tool_call_update with status cancelled emits a terminal tool_result", async () => {
+    const agent = fakeAcpAgent({
+      turns: [
+        [
+          {
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "call-cancel-1",
+              kind: "execute",
+              status: "in_progress",
+              rawInput: { command: "sleep 10" },
+            },
+          },
+          {
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "call-cancel-1",
+              status: "cancelled",
+            },
+          },
+        ],
+      ],
+    });
+    const rt = acpRuntime({
+      id: "acp:test",
+      args: ["acp"],
+      detect: async () => ({ status: "managed", path: "/opt/acp" }),
+      env: { HOME: "/home/u" },
+      gated: false,
+      spawn: agent.spawn,
+    });
+    const session = await rt.openSession(spec().spec);
+    const events = await collect(session.turn({ text: "run" }, run()));
+    expect(events).toContainEqual({
+      type: "tool_result",
+      id: "call-cancel-1",
+      status: "error",
+      output: "",
+    });
+    await session.close();
+  });
 });

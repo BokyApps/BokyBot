@@ -168,6 +168,37 @@ describe("OB-28 Claude Code plan usage, straight from the account's login", () =
     for (const d of [elsewhere, dir])
       await rm(d, { recursive: true, force: true });
   });
+
+  test("normalizes expiresAt in epoch seconds as well as milliseconds", async () => {
+    const nowSec = Math.floor(NOW / 1000);
+    const validSecDir = await home(login({ expiresAt: nowSec + 3600 }));
+    const expiredSecDir = await home(login({ expiresAt: nowSec - 10 }));
+    let calls = 0;
+    const fetch = async () => {
+      calls++;
+      return new Response(JSON.stringify(CLAUDE));
+    };
+    const valid = await claudePlanUsage({
+      home: validSecDir,
+      fetch,
+      now: () => NOW,
+    });
+    expect(valid?.map((w) => w.name)).toEqual([
+      "5-hour",
+      "Weekly",
+      "Weekly Sonnet",
+    ]);
+    expect(calls).toBe(1);
+    const expired = await claudePlanUsage({
+      home: expiredSecDir,
+      fetch,
+      now: () => NOW,
+    });
+    expect(expired).toBeNull();
+    expect(calls).toBe(1);
+    for (const d of [validSecDir, expiredSecDir])
+      await rm(d, { recursive: true, force: true });
+  });
 });
 
 describe("OB-28 subscription usage", () => {

@@ -1777,3 +1777,60 @@ describe("streamed runtime hashing", () => {
     });
   });
 });
+
+describe("B3: antigravity disk-backed TMPDIR and close() aborting shared detachedSignal", () => {
+  test("childEnv passes disk-backed TMPDIR under antigravity home when checking agy --version", async () => {
+    const h = await setup();
+    const seenEnvs: Record<string, string>[] = [];
+    const mgr = createRuntimeManager({
+      ...h.options,
+      command: async (argv, opts) => {
+        seenEnvs.push(opts.env);
+        return h.options.command ? h.options.command(argv, opts) : "1.0.0\n";
+      },
+    });
+    cleanup.push(() => mgr.close());
+    const res = await mgr.install("antigravity");
+    expect(res.ok).toBe(true);
+    const agyEnv = seenEnvs.at(-1);
+    const expectedTmp = join(
+      h.dataDir,
+      "runtimes/antigravity/home/antigravity-acp/tmp",
+    );
+    expect(agyEnv?.TMPDIR).toBe(expectedTmp);
+    expect((await stat(expectedTmp)).isDirectory()).toBe(true);
+  });
+
+  test("manager.close() aborts in-flight detachedSignal verification immediately", async () => {
+    const h = await setup();
+    await h.manager.install("codex");
+    let commandSignalAborted = false;
+    let commandStarted!: () => void;
+    const waitStarted = new Promise<void>((r) => {
+      commandStarted = r;
+    });
+    const restarted = createRuntimeManager({
+      ...h.options,
+      command: async (_argv, { signal }) => {
+        commandStarted();
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              commandSignalAborted = true;
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+        return "1.0.0\n";
+      },
+    });
+
+    const detectPromise = restarted.detect("codex").catch(() => null);
+    await waitStarted;
+    await restarted.close();
+    await detectPromise;
+    expect(commandSignalAborted).toBe(true);
+  });
+});

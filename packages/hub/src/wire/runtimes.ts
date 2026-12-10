@@ -22,7 +22,6 @@ import {
   verifiedAntigravityInstall,
 } from "../runtimes/antigravity.ts";
 import { antigravitySignedIn } from "../runtimes/antigravity-paths.ts";
-import { antigravityPlanUsage } from "../runtimes/antigravity-usage.ts";
 import { createBrains } from "../runtimes/brains.ts";
 import {
   type ClaudeAuthMode,
@@ -210,14 +209,8 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     );
     const label = account?.label || account?.email || "Antigravity";
     try {
-      const raw = await antigravityPlanUsage({
-        path: install.path,
-        home: dirs.home,
-        env: config.runtimeEnv ?? {},
-      });
-      const windows = raw
-        ? (usageView({ windows: raw }, now())?.windows ?? [])
-        : [];
+      const raw = await antigravity.usage();
+      const windows = raw ? (usageView(raw, now())?.windows ?? []) : [];
       if (windows.length)
         return {
           id: "antigravity",

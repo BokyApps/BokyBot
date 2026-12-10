@@ -107,18 +107,6 @@ try {
 }
 // RF-14: after storage opens and migrates, use the DB-merged effective runtime config.
 const effectiveConfig = assembled.config;
-// OB-28: warms the sidebar's usage cache, and the log shows each brain's usage can be read.
-void assembled.subscriptions.list().then(
-  (usage) => {
-    const accounts = usage.flatMap((s) => s.accounts);
-    logger.info("subscription usage read", {
-      subscriptions: usage.length,
-      accounts: accounts.length,
-      unavailable: accounts.filter((a) => a.unavailable).length,
-    });
-  },
-  () => {},
-);
 const hub = await startHub(effectiveConfig, {
   logger,
   handler: assembled.handler,
@@ -142,7 +130,23 @@ if (assembled.storage.hubSettings.get("projects")) assembled.projects.start();
 assembled.purelymail.start();
 assembled.agentMail.start();
 assembled.runtimeManager.start();
-void assembled.warmBrains().catch(() => {});
+// OB-28: defer usage warmup until after runtimeManager.start() and warmBrains() finish,
+// avoiding the 3-way boot race on Antigravity verification, model probing, and usage.
+void assembled
+  .warmBrains()
+  .catch(() => {})
+  .then(() => assembled.subscriptions.list())
+  .then(
+    (usage) => {
+      const accounts = usage.flatMap((s) => s.accounts);
+      logger.info("subscription usage read", {
+        subscriptions: usage.length,
+        accounts: accounts.length,
+        unavailable: accounts.filter((a) => a.unavailable).length,
+      });
+    },
+    () => {},
+  );
 // OB-20: the bundled Mnemosyne installs in the background on first start (and after an
 // upgrade changes its pins); until then recall says memory is unavailable.
 if (

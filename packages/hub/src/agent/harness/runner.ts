@@ -493,11 +493,22 @@ export async function executeRuntime(
   };
   // OB-51: the user's primary bot, read once for this run's prompt.
   const primaryBotName = options.primaryBotName?.(userId)?.trim() ?? "";
+  let lastActivityAt = now();
+  let inFlightHubMcpCalls = 0;
   const mcp = createHubMcp({
     specs: ctx.specs,
     devices: ctx.devices,
     addSecret: (value) => logger.addSecret(value),
-    call: ctx.call,
+    call: async (name, args) => {
+      inFlightHubMcpCalls++;
+      lastActivityAt = now();
+      try {
+        return await ctx.call(name, args);
+      } finally {
+        inFlightHubMcpCalls--;
+        lastActivityAt = now();
+      }
+    },
     signal,
     // OB-102: without a limit the bridge lives as long as the run (its signal closes it).
     expiresAt:
@@ -584,6 +595,7 @@ export async function executeRuntime(
       }),
       hostAccess: true,
       mcp,
+      signal,
       instructions,
       ...(handoff ? { handoff } : {}),
       ...(brain.model ? { model: brain.model } : {}),
@@ -689,7 +701,7 @@ export async function executeRuntime(
   >();
   const turnController = new AbortController();
   const turnSignal = AbortSignal.any([signal, turnController.signal]);
-  let lastActivityAt = now();
+  lastActivityAt = now();
   const inFlightCalls = new Set<string>();
   let stalledSilently = false;
   let capturedRuntimeTimer: { delaySeconds: number; note?: string } | undefined;
@@ -705,9 +717,12 @@ export async function executeRuntime(
     );
     stallTimer = setInterval(() => {
       if (turnSignal.aborted) return;
+      const liveRun = storage.runs.get(userId, runId);
       if (
         inFlightCalls.size > 0 ||
-        storage.runs.get(userId, runId)?.waiting !== undefined
+        inFlightHubMcpCalls > 0 ||
+        liveRun?.waiting !== undefined ||
+        liveRun?.status === "awaiting_approval"
       ) {
         lastActivityAt = now();
         return;
@@ -888,13 +903,13 @@ export async function executeRuntime(
     keep(session.resumeId);
     sessionEnded = true;
     mcp.close();
-    // A hung runtime must not hold cancellation open, or release its update lease.
-    void session.close().then(
-      () => {
+    // A hung runtime must not hold cancellation open, and must always release its update lease.
+    void session
+      .close()
+      .catch(() => {})
+      .finally(() => {
         release?.();
-      },
-      () => {},
-    );
+      });
   }
 
   if (signal.aborted) return stopped();

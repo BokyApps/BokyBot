@@ -139,6 +139,8 @@ export interface SessionSpec {
    */
   handoff?: string;
   mcp: HubMcpEndpoint;
+  /** Caller cancellation signal for session setup (optional). */
+  signal?: AbortSignal;
   model?: string;
   reasoning?: string;
   /**

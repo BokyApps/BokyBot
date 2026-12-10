@@ -12,10 +12,12 @@ import {
 } from "@bokybot/protocol";
 import { z } from "zod";
 import { silentLogger } from "../../log.ts";
-import type {
-  RuntimeAdapter,
-  RuntimeEvent,
-  RuntimeSession,
+import {
+  type RuntimeAdapter,
+  type RuntimeEvent,
+  type RuntimeSession,
+  runtimeRegistry,
+  type SessionSpec,
 } from "../../runtimes/index.ts";
 import { runtimeLimits } from "../../runtimes/limits.ts";
 import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
@@ -1601,6 +1603,148 @@ describe("harness/runner: executeRuntime", () => {
       expect(env.storage.runtimeSessions.get(userId, convId, key)).toBe(
         "sess_newer",
       );
+    });
+  });
+
+  describe("lease cleanup and task silentStallMs guards (B2)", () => {
+    test("releases runtime update lease even when session.close() rejects", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-lease-"));
+      try {
+        let released = 0;
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_lease",
+          turn: async function* () {
+            yield { type: "text", text: "done" };
+            yield { type: "done" };
+          },
+          setModel: async () => {},
+          close: async () => {
+            throw new Error("close boom");
+          },
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        const prevRuntimes = env.deps.options.runtimes;
+        if (!prevRuntimes) throw new Error("expected runtimes");
+        env.deps.options.runtimes = {
+          ...prevRuntimes,
+          registry: runtimeRegistry([adapter], async () => () => {
+            released++;
+          }),
+        };
+        const ended = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          env.alice.run,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        expect(ended.status).toBe("succeeded");
+        // Flush microtask queue so session.close().catch().finally() runs.
+        await new Promise((r) => setTimeout(r, 10));
+        expect(released).toBe(1);
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("task silentStallMs spares runs while a Hub MCP call is in flight or run.status is awaiting_approval", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-mcp-stall-"));
+      try {
+        let currentNow = T0 + 1_000;
+        let mcpFromOpen!: SessionSpec["mcp"];
+        const adapter = makeFakeAdapter(async (spec) => {
+          mcpFromOpen = spec.mcp;
+          return {
+            resumeId: "sess_stall_guard",
+            turn: async function* () {
+              // Call Hub MCP directly (like Codex/agy bridge) without emitting runtime tool_call events.
+              await mcpFromOpen.callTool("tool_call", {
+                name: "mcp_hub_slow_hub_tool",
+                args: {},
+              });
+              // Now wait past silentStallMs while run.status === "awaiting_approval".
+              await new Promise((r) => setTimeout(r, 80));
+              yield { type: "text", text: "completed after mcp + approval" };
+              yield { type: "done" };
+            },
+            setModel: async () => {},
+            close: async () => {},
+          };
+        });
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        env.deps.options.now = () => currentNow;
+        env.deps.options.taskSilentStallMs = 45;
+
+        const taskRun = env.storage.runs.create(env.alice.user.id, {
+          id: newId("run"),
+          conversationId: env.alice.conversation.id,
+          botId: env.bot.id,
+          trigger: "task",
+          status: "running",
+          startedAt: T0 + 1,
+        });
+
+        // Advance logical clock periodically so silentStallMs would fire if not guarded.
+        const ticker = setInterval(() => {
+          currentNow += 20;
+        }, 15);
+        try {
+          const ended = await executeRuntime(
+            env.deps,
+            env.alice.user.id,
+            env.bot,
+            env.activeBrain,
+            taskRun,
+            new AbortController().signal,
+            () => false,
+            {
+              unattended: false,
+              state: env.state,
+              specs: [
+                {
+                  name: "slow_hub_tool",
+                  description: "slow tool",
+                  params: { type: "object", properties: {} },
+                  risk: "read",
+                  targetable: false,
+                  egress: false,
+                },
+              ],
+              call: async () => {
+                // Stay in flight longer than silentStallMs.
+                await new Promise((r) => setTimeout(r, 90));
+                // Transition run to awaiting_approval right before returning to test the second guard.
+                env.storage.runs.update(env.alice.user.id, taskRun.id, {
+                  status: "awaiting_approval",
+                });
+                return hubAuthored("ok");
+              },
+              devices: [],
+              roster: [],
+              devicePrompt: { list: "", reach: "" },
+              allowedDevices: "all",
+              taskContext: { allowSwarm: false, taskId: newId("task") },
+            },
+          );
+          expect(ended.status).toBe("succeeded");
+        } finally {
+          clearInterval(ticker);
+        }
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
     });
   });
 });

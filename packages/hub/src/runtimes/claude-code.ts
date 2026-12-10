@@ -585,12 +585,16 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                   m.subtype === "success"
                     ? m.result
                     : m.errors.join("; ") || m.subtype;
-                yield m.subtype === "success" && !m.is_error
-                  ? { type: "done" }
-                  : {
+                const failed = !(m.subtype === "success" && !m.is_error);
+                if (failed && SESSION_LOST.test(failure)) {
+                  resumeId = undefined;
+                }
+                yield failed
+                  ? {
                       type: "error",
                       message: failure,
-                    };
+                    }
+                  : { type: "done" };
                 return;
               }
             }

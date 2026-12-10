@@ -34,7 +34,15 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { BotId, Risk } from "@bokybot/protocol";
@@ -52,6 +60,7 @@ import {
   ANTIGRAVITY_USAGE_TIMEOUT_MS,
   type AntigravityUsageRun,
   antigravityPlanUsage,
+  cachedAntigravityUsage,
 } from "./antigravity-usage.ts";
 import {
   type RuntimeAdapter,
@@ -215,16 +224,28 @@ export function antigravityEnv(
   };
 }
 
+const ANTIGRAVITY_SETTINGS_JSON = `${JSON.stringify({ auth: { type: "oauth-personal" } })}\n`;
+
 /** Ensures `<home>/antigravity-acp/settings.json` exists with `oauth-personal` and `0o700`. */
 export async function prepareAntigravityProfile(home: string): Promise<string> {
   const acpDir = join(home, "antigravity-acp");
   await mkdir(home, { recursive: true, mode: 0o700 });
   await mkdir(acpDir, { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(acpDir, "settings.json"),
-    `${JSON.stringify({ auth: { type: "oauth-personal" } })}\n`,
-    { mode: 0o600 },
-  );
+  const settingsPath = join(acpDir, "settings.json");
+  const existing = await readFile(settingsPath, "utf8").catch(() => undefined);
+  if (existing !== ANTIGRAVITY_SETTINGS_JSON) {
+    const tmpPath = join(
+      acpDir,
+      `.settings.json.${randomBytes(6).toString("hex")}.tmp`,
+    );
+    try {
+      await writeFile(tmpPath, ANTIGRAVITY_SETTINGS_JSON, { mode: 0o600 });
+      await rename(tmpPath, settingsPath);
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
   return acpDir;
 }
 
@@ -350,6 +371,9 @@ const TRANSPORT_ERROR =
 const STATUS_NAME = /^[A-Z][A-Z_]{1,39}$/;
 const ANTIGRAVITY_ERROR_CHUNK =
   /^\s*(?:Error:(?:\s|$)|Agent execution terminated due to error\b|Your AI credits balance is too low\b)/;
+const ANTIGRAVITY_ERROR_START = new RegExp(
+  `^\\s*(?:Error:(?:\\s|$)|Agent execution terminated due to error\\b|Your AI credits balance is too low\\b|API Error: \\d{3}\\b|transport error \\([A-Za-z_]{2,40},\\s*HTTP \\d{3}\\)|(?:${KNOWN_STATUS_NAMES.join("|")}|[A-Z_]{2,40}) \\(code \\d{3}\\):)`,
+);
 const MAX_ATTEMPT_TEXT_BYTES = 4_096;
 
 /**
@@ -364,6 +388,17 @@ export function isAntigravityErrorChunk(text: string): boolean {
     STATUS_ERROR.test(text) ||
     TRANSPORT_ERROR.test(text)
   );
+}
+
+/**
+ * Evaluates accumulated text for a single turn attempt once the attempt completes.
+ * Deferring the check until completion avoids prematurely latching `emittedText` when `agy`
+ * splits an error header across chunks (e.g. `"Error"` followed by `": API Error: 503..."`),
+ * while still blocking retries if real assistant prose was streamed before an error.
+ */
+function hasRealAssistantText(attemptText: string): boolean {
+  if (attemptText.trim() === "") return false;
+  return !ANTIGRAVITY_ERROR_START.test(attemptText);
 }
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const NO_CAPACITY_AVAILABLE = /\bNo capacity available\b/i;
@@ -588,7 +623,7 @@ function readSqliteSteps<T>(
   let db: Database | undefined;
   try {
     db = new Database(file, { readonly: true });
-    db.exec("PRAGMA busy_timeout = 100");
+    db.exec("PRAGMA busy_timeout = 750");
     const hasSteps = db
       .query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'",
@@ -672,9 +707,9 @@ export async function watchAntigravityTurnOutcome(
         const row = db
           .query(
             `SELECT step_type AS type, substr(step_payload, 1, ?) AS payload
-             FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
+             FROM steps WHERE idx > ? AND step_type = ? ORDER BY idx DESC LIMIT 1`,
           )
-          .get(MAX_ERROR_PAYLOAD_BYTES, startIndex) as {
+          .get(MAX_ERROR_PAYLOAD_BYTES, startIndex, ERROR_STEP_TYPE) as {
           type?: unknown;
           payload?: unknown;
         } | null;
@@ -930,6 +965,23 @@ function isRetryableSetupError(err: unknown, signedIn: boolean): boolean {
   return err instanceof Error && err.message === "antigravity acp exited";
 }
 
+function classifyAntigravityError(err: unknown): string {
+  if (isNoBrowserAuthError(err)) return "no_browser_auth";
+  if (isSignInRequiredError(err)) return "auth_required";
+  if (isSetupTimeoutError(err)) return "timeout";
+  if (err instanceof AntigravityAcpError) return "acp_error";
+  if (err instanceof RuntimeRefused) return "refused";
+  if (err instanceof z.ZodError) return "invalid_response";
+  if (err instanceof Error) {
+    if (err.message === "antigravity acp exited") return "process_exited";
+    if (err.message === "antigravity acp protocol version unsupported")
+      return "protocol_unsupported";
+    if (err.message === "model not offered") return "model_not_offered";
+    if (err.message === "model not applied") return "model_not_applied";
+  }
+  return "unexpected_error";
+}
+
 function connect(
   transport: AcpTransport,
   serve: {
@@ -1142,17 +1194,53 @@ export function antigravityRuntime(
   const reasoningByModel = new Map<string, string[]>();
   let authGate: Promise<void> = Promise.resolve();
 
-  const withAuthGate = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const withAuthGate = async <T>(
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    signal?.throwIfAborted();
     const prev = authGate;
     let release!: () => void;
     authGate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await prev;
+    let acquired = false;
     try {
+      if (signal) {
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new DOMException("Aborted", "AbortError"),
+            );
+            return;
+          }
+          const onAbort = () => {
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new DOMException("Aborted", "AbortError"),
+            );
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          void prev.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      } else {
+        await prev;
+      }
+      acquired = true;
+      signal?.throwIfAborted();
       return await fn();
     } finally {
-      release();
+      if (acquired) {
+        release();
+      } else {
+        void prev.finally(() => release());
+      }
     }
   };
 
@@ -1192,7 +1280,10 @@ export function antigravityRuntime(
     if (accountId !== ANTIGRAVITY_ACCOUNT) return [];
     const dirs = accountDirs(options.dataDir, "antigravity", accountId);
     if (!(await antigravitySignedIn(dirs.home))) return [];
-    await prepareAntigravityProfile(dirs.home);
+    await withAuthGate(
+      () => prepareAntigravityProfile(dirs.home),
+      AbortSignal.timeout(setupMs),
+    );
     const probeCwd = await mkdtemp(join(tmpdir(), "boky-agy-probe-"));
     const tempDir = await makeSessionTemp(dirs.home);
     let transport: AcpTransport | undefined;
@@ -1217,12 +1308,15 @@ export function antigravityRuntime(
         ),
       );
       if (init.protocolVersion !== PROTOCOL_VERSION) return [];
-      await withAuthGate(() =>
-        rpc.request(
-          "authenticate",
-          { methodId: "oauth-personal" },
-          AbortSignal.timeout(setupMs),
-        ),
+      const probeAuthSignal = AbortSignal.timeout(setupMs);
+      await withAuthGate(
+        () =>
+          rpc.request(
+            "authenticate",
+            { methodId: "oauth-personal" },
+            probeAuthSignal,
+          ),
+        probeAuthSignal,
       );
       const created = Created.parse(
         await rpc.request(
@@ -1278,7 +1372,14 @@ export function antigravityRuntime(
       );
     }
 
-    await prepareAntigravityProfile(dirs.home);
+    const setupSignal = () =>
+      spec.signal
+        ? AbortSignal.any([AbortSignal.timeout(setupMs), spec.signal])
+        : AbortSignal.timeout(setupMs);
+    await withAuthGate(
+      () => prepareAntigravityProfile(dirs.home),
+      setupSignal(),
+    );
     const mcp = spec.mcp.stdio();
     let tempDir = "";
     let transport: AcpTransport | undefined;
@@ -1346,7 +1447,10 @@ export function antigravityRuntime(
         });
       }
       if (
-        (merged.status === "completed" || merged.status === "failed") &&
+        (merged.status === "completed" ||
+          merged.status === "failed" ||
+          merged.status === "cancelled" ||
+          merged.status === "canceled") &&
         !turn.reported.has(merged.toolCallId)
       ) {
         turn.reported.add(merged.toolCallId);
@@ -1419,13 +1523,6 @@ export function antigravityRuntime(
                     0,
                     MAX_ATTEMPT_TEXT_BYTES - turn.attemptText.length,
                   );
-                }
-                if (
-                  chunkText.trim() !== "" &&
-                  !isAntigravityErrorChunk(chunkText) &&
-                  !isAntigravityErrorChunk(turn.attemptText)
-                ) {
-                  turn.emittedText = true;
                 }
               }
               turn.push({
@@ -1507,7 +1604,7 @@ export function antigravityRuntime(
               },
               clientInfo: ANTIGRAVITY_CLIENT_INFO,
             },
-            AbortSignal.timeout(setupMs),
+            setupSignal(),
           ),
         );
         if (init.protocolVersion !== PROTOCOL_VERSION)
@@ -1516,12 +1613,15 @@ export function antigravityRuntime(
           init.agentCapabilities?.promptCapabilities?.image === true;
 
         setupStage = "authenticate";
-        await withAuthGate(() =>
-          rpc.request(
-            "authenticate",
-            { methodId: "oauth-personal" },
-            AbortSignal.timeout(setupMs),
-          ),
+        const authSig = setupSignal();
+        await withAuthGate(
+          () =>
+            rpc.request(
+              "authenticate",
+              { methodId: "oauth-personal" },
+              authSig,
+            ),
+          authSig,
         );
 
         // OB-99: no `_meta` system prompt, ever: `spec.instructions` is not sent at all.
@@ -1558,7 +1658,7 @@ export function antigravityRuntime(
               await rpc.request(
                 "session/resume",
                 { sessionId: spec.resumeId, ...where },
-                AbortSignal.timeout(setupMs),
+                setupSignal(),
               ),
             );
             offeredModels = opened?.models;
@@ -1567,17 +1667,19 @@ export function antigravityRuntime(
             currentResumeId = sessionId;
             fresh = false;
           } catch (err) {
-            if (isSignInRequiredError(err)) throw err;
+            if (
+              isSignInRequiredError(err) ||
+              isRetryableSetupError(err, true) ||
+              spec.signal?.aborted
+            ) {
+              throw err;
+            }
           }
         }
         if (fresh) {
           setupStage = "session/new";
           const created = Created.parse(
-            await rpc.request(
-              "session/new",
-              where,
-              AbortSignal.timeout(setupMs),
-            ),
+            await rpc.request("session/new", where, setupSignal()),
           );
           sessionId = created.sessionId;
           currentResumeId = sessionId;
@@ -1594,6 +1696,7 @@ export function antigravityRuntime(
           ? MAX_TIMEOUT_SETUP_ATTEMPTS
           : MAX_SETUP_ATTEMPTS;
         const canRetry =
+          !spec.signal?.aborted &&
           setupAttempt < maxAttemptsForErr &&
           setupStage !== "spawn" &&
           isRetryableSetupError(err, signedInNow);
@@ -1605,7 +1708,7 @@ export function antigravityRuntime(
             stage: setupStage,
             attempt: setupAttempt,
             signedIn: signedInNow,
-            error: err instanceof Error ? err.name : "unknown",
+            reason: classifyAntigravityError(err),
             ...(err instanceof AntigravityAcpError ? { code: err.code } : {}),
             noBrowserFallback: isNoBrowserAuthError(err),
           },
@@ -1617,7 +1720,13 @@ export function antigravityRuntime(
               Math.min(setupAttempt - 1, retryBackoffMs.length - 1)
             ] ?? 1_500,
           );
-          await retrySleep(backoffMs, new AbortController().signal);
+          const slept = await retrySleep(
+            backoffMs,
+            spec.signal ?? new AbortController().signal,
+          );
+          if (!slept || spec.signal?.aborted) {
+            throw new Error("Antigravity did not open a session");
+          }
           continue;
         }
         if (isNoBrowserAuthError(err)) {
@@ -1714,18 +1823,27 @@ export function antigravityRuntime(
         await rpc.request("session/new", where, timeout),
       );
       sessionId = created.sessionId;
-      currentResumeId = sessionId;
       offeredModels = created.models;
       configOptions = created.configOptions;
       refreshCatalog();
-      if (activeModel) await setModel(activeModel, activeReasoning, signal);
-      else if (activeReasoning) await setReasoning(activeReasoning, signal);
+      try {
+        if (activeModel) await setModel(activeModel, activeReasoning, signal);
+        else if (activeReasoning) await setReasoning(activeReasoning, signal);
+      } catch (err) {
+        currentResumeId = undefined;
+        throw err;
+      }
+      currentResumeId = sessionId;
     };
 
     try {
-      if (spec.model) await setModel(spec.model, spec.reasoning);
-      else if (spec.reasoning) await setReasoning(spec.reasoning);
-    } catch {
+      if (spec.model) await setModel(spec.model, spec.reasoning, spec.signal);
+      else if (spec.reasoning) await setReasoning(spec.reasoning, spec.signal);
+    } catch (err) {
+      options.logger.warn("antigravity model setup failed", {
+        reason: classifyAntigravityError(err),
+        ...(err instanceof AntigravityAcpError ? { code: err.code } : {}),
+      });
       await cleanup();
       throw new Error("Antigravity did not take the selected model");
     }
@@ -1802,10 +1920,11 @@ export function antigravityRuntime(
 
         const runTurn = async () => {
           try {
-            let retries = 0;
+            let transientRetries = 0;
+            let resetRetries = 0;
             let activePrompt = promptForSession;
             for (;;) {
-              const attempt = retries + 1;
+              const attempt = transientRetries + resetRetries + 1;
               const checkOutcome = await watchAntigravityTurnOutcome(
                 dirs.home,
                 sessionId,
@@ -1819,11 +1938,31 @@ export function antigravityRuntime(
                 });
               } catch (err: unknown) {
                 if (signal.aborted || turn !== activeTurn) return;
+                const noBrowser = isNoBrowserAuthError(err);
+                const signedInNow = noBrowser
+                  ? await antigravitySignedIn(dirs.home)
+                  : undefined;
+                if (signal.aborted || turn !== activeTurn) return;
+                options.logger.warn("antigravity prompt failed", {
+                  reason: classifyAntigravityError(err),
+                  ...(err instanceof AntigravityAcpError
+                    ? { code: err.code }
+                    : {}),
+                  ...(signedInNow !== undefined
+                    ? { signedIn: signedInNow }
+                    : {}),
+                  noBrowserFallback: noBrowser,
+                  attempt,
+                });
                 push({
                   type: "error",
-                  message: isSignInRequiredError(err)
-                    ? ANTIGRAVITY_SIGN_IN_REQUIRED
-                    : "Antigravity failed this turn",
+                  message: noBrowser
+                    ? signedInNow
+                      ? ANTIGRAVITY_AUTH_TRANSIENT
+                      : ANTIGRAVITY_SIGN_IN_REQUIRED
+                    : isSignInRequiredError(err)
+                      ? ANTIGRAVITY_SIGN_IN_REQUIRED
+                      : "Antigravity failed this turn",
                 });
                 return;
               }
@@ -1850,14 +1989,17 @@ export function antigravityRuntime(
               const failure = await checkOutcome(stopReason);
               if (signal.aborted || turn !== activeTurn) return;
               if (failure) {
-                const canRetry = !signal.aborted && !activeTurn.emittedText;
+                const emittedRealText =
+                  activeTurn.emittedText ||
+                  hasRealAssistantText(activeTurn.attemptText);
+                const canRetry = !signal.aborted && !emittedRealText;
                 const willRetry =
                   canRetry &&
                   (failure.kind === "transient"
-                    ? retries < 2
+                    ? transientRetries < 2
                     : failure.kind === "invalid_argument" ||
                         failure.kind === "broken"
-                      ? retries < 1
+                      ? resetRetries < 1
                       : false);
                 options.logger.warn("antigravity turn failed", {
                   kind: failure.kind,
@@ -1876,13 +2018,16 @@ export function antigravityRuntime(
                 });
                 if (willRetry) {
                   activeTurn.attemptText = "";
+                  activeTurn.emittedText = false;
                   if (activeTurn.bufferedAttemptText) {
                     activeTurn.bufferedAttemptText = false;
                     push({ type: "reset_text" });
                   }
                   if (failure.kind === "transient") {
                     const baseDelay =
-                      retryBackoffMs[retries] ?? retryBackoffMs.at(-1) ?? 3_000;
+                      retryBackoffMs[transientRetries] ??
+                      retryBackoffMs.at(-1) ??
+                      3_000;
                     const resetDelay =
                       failure.resetsAt !== undefined
                         ? Math.max(
@@ -1899,7 +2044,7 @@ export function antigravityRuntime(
                     activePrompt = activeTurn.ranTools
                       ? [{ type: "text", text: TRANSIENT_CONTINUATION_PROMPT }]
                       : promptForSession;
-                    retries++;
+                    transientRetries++;
                     continue;
                   }
                   if (
@@ -1923,7 +2068,7 @@ export function antigravityRuntime(
                         { type: "text", text: RECOVERY_CONTINUATION_PROMPT },
                       ];
                     }
-                    retries++;
+                    resetRetries++;
                     continue;
                   }
                 }
@@ -2031,18 +2176,28 @@ export function antigravityRuntime(
         "antigravity",
         ANTIGRAVITY_ACCOUNT,
       );
-      return withAuthGate(async () => {
-        const remainingMs = timeoutMs - (now() - startedAt);
-        if (remainingMs <= 0) return null;
-        const windows = await antigravityPlanUsage({
-          path: install.path,
-          home: dirs.home,
-          env: options.env,
-          ...(options.usageRun ? { run: options.usageRun } : {}),
-          timeoutMs: remainingMs,
-        });
-        return windows ? { windows } : null;
-      });
+      const staleFallback = async () => {
+        const cached = await cachedAntigravityUsage(dirs.home, { now });
+        return cached ? { windows: cached } : null;
+      };
+      try {
+        return await withAuthGate(async () => {
+          const remainingMs = timeoutMs - (now() - startedAt);
+          if (remainingMs <= 0) return staleFallback();
+          const windows = await antigravityPlanUsage({
+            path: install.path,
+            home: dirs.home,
+            env: options.env,
+            ...(options.usageRun ? { run: options.usageRun } : {}),
+            timeoutMs: remainingMs,
+            now,
+          });
+          return windows ? { windows } : null;
+        }, AbortSignal.timeout(timeoutMs));
+      } catch (err) {
+        if (isSetupTimeoutError(err)) return staleFallback();
+        throw err;
+      }
     },
     openSession,
   };

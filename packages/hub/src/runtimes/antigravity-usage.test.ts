@@ -19,6 +19,7 @@ import {
   type AntigravityUsageRun,
   antigravityPlanUsage,
   antigravityWindows,
+  cachedAntigravityUsage,
 } from "./antigravity-usage.ts";
 import { USAGE_READ_DEADLINE_MS } from "./usage.ts";
 
@@ -540,5 +541,49 @@ describe("antigravityPlanUsage", () => {
         run: async () => null,
       }),
     ).toBeNull();
+  });
+
+  test("stdout overflow kills child cleanly without falling back to stale cache and removes u-* temp dir", async () => {
+    const home = await signedInHome(await tempDir());
+    const binDir = await tempDir();
+    const spamScript = join(binDir, "agy-spam");
+    await writeFile(
+      spamScript,
+      `#!/bin/sh
+# Write > 64 KiB to stdout immediately to trigger OUTPUT_LIMIT overflow.
+head -c 262144 /dev/zero | tr '\0' 'x'
+`,
+    );
+    await chmod(spamScript, 0o755);
+
+    let clock = 5_000_000;
+    const primed = await antigravityPlanUsage({
+      path: spamScript,
+      home,
+      env: {},
+      now: () => clock,
+      run: async () => ({ code: 0, stdout: JSON.stringify(LIVE_USAGE) }),
+    });
+    expect(primed).toEqual(antigravityWindows(LIVE_USAGE));
+    expect(
+      await cachedAntigravityUsage(home, { now: () => clock + 1_000 }),
+    ).toEqual(antigravityWindows(LIVE_USAGE));
+
+    // Real subprocess stdout overflow must return null (NOT stale cached windows).
+    clock += 1_000;
+    const overflowed = await antigravityPlanUsage({
+      path: spamScript,
+      home,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      now: () => clock,
+      timeoutMs: 2_000,
+    });
+    expect(overflowed).toBeNull();
+
+    // And no leaked u-* dirs remain under antigravity-acp/tmp.
+    const tmpRoot = join(home, "antigravity-acp", "tmp");
+    const { readdir } = await import("node:fs/promises");
+    const remaining = await readdir(tmpRoot).catch(() => []);
+    expect(remaining.filter((n) => n.startsWith("u-"))).toEqual([]);
   });
 });

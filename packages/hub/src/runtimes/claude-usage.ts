@@ -65,8 +65,13 @@ export async function claudePlanUsage(options: {
     const parsed = Credentials.safeParse(JSON.parse(text));
     if (!parsed.success) return null;
     const o = parsed.data.claudeAiOauth;
-    if (o.expiresAt !== undefined && o.expiresAt <= (options.now ?? Date.now)())
-      return null;
+    if (o.expiresAt !== undefined) {
+      const expiresAtMs =
+        o.expiresAt > 0 && o.expiresAt < 1e12
+          ? o.expiresAt * 1000
+          : o.expiresAt;
+      if (expiresAtMs <= (options.now ?? Date.now)()) return null;
+    }
     token = o.accessToken;
   } catch {
     return null;

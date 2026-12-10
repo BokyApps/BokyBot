@@ -195,7 +195,7 @@ const runUsageCommand: AntigravityUsageRun = async (
   });
   const reader = child.stdout.getReader();
 
-  const kill = () => {
+  const kill = (asTimeout: boolean) => {
     if (settled) return;
     failed = true;
     settled = true;
@@ -214,10 +214,10 @@ const runUsageCommand: AntigravityUsageRun = async (
       /* Already gone. */
     }
     reader.cancel().catch(() => {});
-    resolveTimeout();
+    if (asTimeout) resolveTimeout();
   };
 
-  const timer = setTimeout(kill, timeoutMs);
+  const timer = setTimeout(() => kill(true), timeoutMs);
   const readOutput = async (): Promise<{
     code: number;
     stdout: string;
@@ -231,7 +231,7 @@ const runUsageCommand: AntigravityUsageRun = async (
       bytes += value.byteLength;
       if (bytes > OUTPUT_LIMIT) {
         overflowed = true;
-        kill();
+        kill(false);
         return { code: -1, stdout: "" };
       }
       chunks.push(decoder.decode(value, { stream: true }));
@@ -252,14 +252,63 @@ const runUsageCommand: AntigravityUsageRun = async (
     ]);
   } finally {
     clearTimeout(timer);
-    void child.exited.catch(() => {});
     try {
       reader.releaseLock();
     } catch {
       /* Reader already released or cancelled. */
     }
+    // Wait briefly for the killed child to exit before antigravityPlanUsage removes runTmp,
+    // so agy cannot keep writing into or recreating u-* temp directories after rm().
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      child.exited.catch(() => {}),
+      new Promise<void>((resolve) => {
+        exitTimer = setTimeout(resolve, 2_000);
+        exitTimer.unref?.();
+      }),
+    ]);
+    if (exitTimer !== undefined) clearTimeout(exitTimer);
   }
 };
+
+/**
+ * Returns cached Antigravity quota windows for `home` if still within `staleFallbackMs`
+ * and the profile is still signed in.
+ */
+export async function cachedAntigravityUsage(
+  home: string,
+  options?: {
+    now?: () => number;
+    staleFallbackMs?: number;
+  },
+): Promise<RuntimeUsage["windows"] | null> {
+  try {
+    const homeInfo = await lstat(home).catch(() => undefined);
+    if (!homeInfo || homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) {
+      return null;
+    }
+    const root = await antigravityProfileRoot(home);
+    if (!root) return null;
+    const acpDir = await antigravityManagedPath(
+      root,
+      ["antigravity-acp"],
+      "directory",
+    );
+    if (!acpDir || !(await antigravitySignedIn(root))) {
+      lastUsageByRoot.delete(root);
+      return null;
+    }
+    const cached = lastUsageByRoot.get(root);
+    if (!cached) return null;
+    const now = options?.now ?? Date.now;
+    const staleFallbackMs =
+      options?.staleFallbackMs ?? ANTIGRAVITY_USAGE_STALE_FALLBACK_MS;
+    if (now() - cached.at > staleFallbackMs) return null;
+    return cached.windows.map((w) => ({ ...w }));
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Reads quota windows for the Hub's Antigravity account by invoking `agy usage --json`.

@@ -774,7 +774,10 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
           });
         }
         if (
-          (merged.status === "completed" || merged.status === "failed") &&
+          (merged.status === "completed" ||
+            merged.status === "failed" ||
+            merged.status === "cancelled" ||
+            merged.status === "canceled") &&
           !turn.reported.has(merged.toolCallId)
         ) {
           turn.reported.add(merged.toolCallId);
@@ -881,8 +884,17 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
             sessionId = spec.resumeId;
             fresh = false;
           } catch (e) {
-            // A lost session starts over with a handoff; a sign-in problem does not.
-            if (e instanceof AcpError && e.code === AUTH_REQUIRED) throw e;
+            // A lost session starts over with a handoff; a sign-in problem, timeout, or dead transport does not.
+            if (
+              (e instanceof AcpError && e.code === AUTH_REQUIRED) ||
+              (e instanceof Error &&
+                (e.message === "acp request aborted" ||
+                  e.message === "acp agent exited" ||
+                  e.name === "AbortError" ||
+                  e.name === "TimeoutError"))
+            ) {
+              throw e;
+            }
           }
         }
         if (fresh) {

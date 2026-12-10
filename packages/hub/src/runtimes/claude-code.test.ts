@@ -847,4 +847,30 @@ describe("a bot on the host", () => {
       },
     });
   });
+
+  test("clears resumeId when a turn result error matches SESSION_LOST", async () => {
+    const h = harness([
+      [
+        msg({
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          errors: ["No conversation found with session id sess-dead"],
+          usage: { input_tokens: 1, output_tokens: 0 },
+        }),
+      ],
+    ]);
+    const session = await h.adapter.openSession({
+      ...h.spec(),
+      resumeId: "sess-dead",
+    });
+    expect(session.resumeId).toBe("sess-dead");
+    const events = await collect(session.turn({ text: "hello" }, run()));
+    expect(events.at(-1)).toEqual({
+      type: "error",
+      message: "No conversation found with session id sess-dead",
+    });
+    expect(session.resumeId).toBeUndefined();
+    await session.close();
+  });
 });

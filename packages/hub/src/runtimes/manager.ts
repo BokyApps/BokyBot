@@ -151,18 +151,34 @@ export const runtimeCommand: RuntimeCommand = async (argv, options) => {
  */
 const SHARED_VERIFY_TIMEOUT_MS = 5 * 60_000;
 
-/** An internal signal that aborts after `ms`; `done()` clears its (unref'd) timer. */
-export function detachedSignal(ms: number): {
+/** An internal signal that aborts after `ms` (or when `parent` aborts); `done()` cleans up. */
+export function detachedSignal(
+  ms: number,
+  parent?: AbortSignal,
+): {
   signal: AbortSignal;
   done: () => void;
 } {
   const controller = new AbortController();
+  const onParentAbort = () =>
+    controller.abort(parent?.reason ?? new Error("Runtime manager closed"));
+  if (parent?.aborted) {
+    onParentAbort();
+    return { signal: controller.signal, done: () => {} };
+  }
+  parent?.addEventListener("abort", onParentAbort, { once: true });
   const timer = setTimeout(
     () => controller.abort(new Error("Runtime operation timed out")),
     ms,
   );
   (timer as { unref?: () => void }).unref?.();
-  return { signal: controller.signal, done: () => clearTimeout(timer) };
+  return {
+    signal: controller.signal,
+    done: () => {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+    },
+  };
 }
 
 /**
@@ -582,6 +598,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
         : id === "antigravity"
           ? {
               GEMINI_HOME: home,
+              TMPDIR: join(home, "antigravity-acp", "tmp"),
               AGY_CLI_DISABLE_AUTO_UPDATE: "1",
             }
           : id === "grok"
@@ -866,6 +883,12 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     signal?: AbortSignal,
   ) {
     await mkdir(join(dir(id), "home"), { recursive: true, mode: 0o700 });
+    if (id === "antigravity") {
+      await mkdir(join(dir(id), "home", "antigravity-acp", "tmp"), {
+        recursive: true,
+        mode: 0o700,
+      });
+    }
     let output: string;
     try {
       output = await command([path, "--version"], {
@@ -1081,7 +1104,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
       // Shared by every concurrent caller, so it runs under its own bounded signal, never
       // the first caller's: that caller cancelling must not abort (and poison with a
       // `RuntimeVerificationError`) the verification a second caller is still waiting on.
-      const shared = detachedSignal(SHARED_VERIFY_TIMEOUT_MS);
+      const shared = detachedSignal(SHARED_VERIFY_TIMEOUT_MS, checks.signal);
       task = verified(id, current, shared.signal).finally(() => {
         shared.done();
         if (verifiedPending.get(key) === task) verifiedPending.delete(key);
@@ -1137,7 +1160,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     let task = detectPending.get(id);
     if (!task) {
       // As in `verifyManaged`: the shared detection is detached from caller 1's signal.
-      const shared = detachedSignal(SHARED_VERIFY_TIMEOUT_MS);
+      const shared = detachedSignal(SHARED_VERIFY_TIMEOUT_MS, checks.signal);
       task = runDetect(id, shared.signal).finally(() => {
         shared.done();
         if (detectPending.get(id) === task) detectPending.delete(id);

@@ -646,4 +646,33 @@ describe("createProjectTools", () => {
         .at(-1)?.text,
     ).toBe("**Task completed:** External reopen\n\nCompleted cleanly.");
   });
+
+  test("task_spawn and task_handoff propagate ctx.originDeviceId to spawned and handed-off task runs", async () => {
+    const { owner, helper: secondBot, byName, sent, toolCtx } = setup();
+    const spawnTool = must(byName.get("task_spawn"), "task_spawn");
+    const handoffTool = must(byName.get("task_handoff"), "task_handoff");
+
+    const spawned = await spawnTool.run(
+      {
+        title: "Device routed task",
+        prompt: "Check local machine",
+        bot: owner.bot.id,
+      },
+      toolCtx({ originDeviceId: owner.device.id }),
+    );
+    expect(spawned.status).toBe("ok");
+    const { taskId } = JSON.parse(spawned.output) as { taskId: TaskId };
+    expect(sent[0]?.params.originDeviceId).toBe(owner.device.id);
+
+    const handed = await handoffTool.run(
+      {
+        taskId,
+        bot: secondBot.id,
+        note: "Continue on same device",
+      },
+      toolCtx({ originDeviceId: owner.device.id }),
+    );
+    expect(handed.status).toBe("ok");
+    expect(sent[1]?.params.originDeviceId).toBe(owner.device.id);
+  });
 });

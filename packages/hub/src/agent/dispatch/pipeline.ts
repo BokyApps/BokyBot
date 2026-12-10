@@ -284,6 +284,7 @@ export function createToolExecutionPipeline(
           runId,
           callId,
           conversationId: run.conversationId,
+          ...(run.originDeviceId ? { originDeviceId: run.originDeviceId } : {}),
           progress: (text) => {
             if (!signal.aborted)
               ctx.note(

@@ -245,6 +245,9 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           },
           {
             ...(ctx.runId ? { sourceRunId: ctx.runId } : {}),
+            ...(ctx.originDeviceId
+              ? { originDeviceId: ctx.originDeviceId }
+              : {}),
             ...(ctx.tainted ? { tainted: true, taintSources } : {}),
           },
         );
@@ -379,6 +382,9 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
           {
             inTaskConversation,
             ...(ctx.runId ? { runId: ctx.runId } : {}),
+            ...(ctx.originDeviceId
+              ? { originDeviceId: ctx.originDeviceId }
+              : {}),
           },
         );
         return okOutput(

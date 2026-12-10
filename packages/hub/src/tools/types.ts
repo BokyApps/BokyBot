@@ -7,6 +7,7 @@ import type {
   Attachment,
   Bot,
   ConversationId,
+  DeviceId,
   ErrorInfo,
   RunId,
   SafetyPreset,
@@ -32,6 +33,8 @@ export interface HubToolContext {
   callId?: ToolCallId;
   /** The conversation the run is in, for state that outlives one message (DA-06's `todo`). */
   conversationId?: ConversationId;
+  /** The device where this run originated, for default device routing in spawned/handed-off tasks. */
+  originDeviceId?: DeviceId;
   /** A run nobody is watching (a routine's, H-30): it can't change what runs unattended. */
   unattended?: boolean;
   /**

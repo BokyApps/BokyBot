@@ -1,7 +1,15 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotId, ConversationId } from "@bokybot/protocol";
@@ -20,6 +28,7 @@ import {
   isAntigravityErrorChunk,
   parseAntigravityAuthorizationUrl,
   parseAntigravityErrorStep,
+  prepareAntigravityProfile,
   watchAntigravityTurnOutcome,
 } from "./antigravity.ts";
 import {
@@ -3199,6 +3208,607 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     expect(authCalls).toBe(3);
     expect(fastSpawned).toHaveLength(3);
     expect(sleepCalls).toEqual([10, 20]);
+    await session.close();
+  });
+
+  test("prepareAntigravityProfile writes settings.json atomically and skips rewrite when unchanged", async () => {
+    const home = await tempDir();
+    const acpDir = await prepareAntigravityProfile(home);
+    const settingsPath = join(acpDir, "settings.json");
+    const first = await stat(settingsPath);
+    // Second call with identical content skips temp+rename, keeping the exact same inode.
+    await prepareAntigravityProfile(home);
+    const second = await stat(settingsPath);
+    expect(second.ino).toBe(first.ino);
+    const entries = await readdir(acpDir);
+    expect(entries.filter((e) => e.includes(".tmp"))).toEqual([]);
+  });
+
+  test("watchAntigravityTurnOutcome finds step_type=17 even when a later non-error step follows", async () => {
+    const root = await tempDir();
+    const convDir = join(root, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true });
+    const dbPath = join(convDir, "sess-trailing.db");
+    const db = new Database(dbPath);
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    db.query(
+      "INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 1, ?)",
+    ).run(Buffer.from("init"));
+    db.close();
+
+    const check = await watchAntigravityTurnOutcome(
+      root,
+      "sess-trailing",
+      () => 1_700_000_000_000,
+    );
+    const db2 = new Database(dbPath);
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 17, ?)",
+      )
+      .run(Buffer.from("UNAVAILABLE (code 503): No capacity available"));
+    db2
+      .query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (3, 4, ?)",
+      )
+      .run(Buffer.from("trailing metadata"));
+    db2.close();
+
+    expect(await check("end_turn")).toMatchObject({
+      kind: "transient",
+      reason: "provider_unavailable",
+      httpStatus: "503",
+    });
+  });
+
+  test("usage() falls back to cached stale usage when remainingMs <= 0 after authGate wait", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const acpDir = join(home, "antigravity-acp");
+    await mkdir(acpDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(acpDir, "acp_token.json"), "{}", { mode: 0o600 });
+
+    let clock = 2_000_000;
+    let releaseAuth!: () => void;
+    const authHeld = new Promise<void>((r) => {
+      releaseAuth = r;
+    });
+    let authStarted!: () => void;
+    const waitAuthStarted = new Promise<void>((r) => {
+      authStarted = r;
+    });
+    let usageCalls = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          authStarted();
+          void authHeld.then(() =>
+            send({ jsonrpc: "2.0", id: frame.id, result: {} }),
+          );
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-stale-gate" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      now: () => clock,
+      usageTimeoutMs: 50,
+      usageRun: async () => {
+        usageCalls++;
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      {
+                        window: "5h",
+                        remaining_fraction: 0.4,
+                        reset_time: "2026-12-08T16:26:19Z",
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      },
+    });
+
+    // Prime cache via normal usage().
+    const first = await rt.usage();
+    expect(first?.windows).toHaveLength(1);
+    expect(usageCalls).toBe(1);
+
+    // Hold authGate via openSession, advance clock past usageTimeoutMs, then release.
+    const openPromise = rt.openSession(makeSpec(cwd));
+    await waitAuthStarted;
+    const usagePromise = rt.usage();
+    clock += 100;
+    releaseAuth();
+    const [session, stale] = await Promise.all([openPromise, usagePromise]);
+    expect(stale).toEqual(first);
+    expect(usageCalls).toBe(1);
+    await session.close();
+  });
+
+  test("session/resume timeout rethrows to retry on a fresh spawn instead of falling through to session/new on wedged transport", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let spawnCount = 0;
+    const newCallsBySpawn: number[] = [];
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          spawnCount++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/resume") {
+          if (spawnCount === 1) {
+            // Hang on first spawn so session/resume times out.
+            return;
+          }
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          newCallsBySpawn.push(spawnCount);
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "should-not-happen" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      setupMs: 40,
+      retryBackoffMs: [0],
+      retrySleep: async () => true,
+    });
+
+    const session = await rt.openSession({
+      ...makeSpec(cwd),
+      resumeId: "sess-prev-1",
+    });
+    expect(session.resumeId).toBe("sess-prev-1");
+    expect(spawnCount).toBe(2);
+    expect(newCallsBySpawn).toEqual([]);
+    await session.close();
+  });
+
+  test("openSession respects spec.signal during retrySleep and withAuthGate wait", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const controller = new AbortController();
+    let sleptSignalAborted = false;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            error: { code: -32603, message: "No browser is available here" },
+          });
+        }
+      },
+    });
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    await mkdir(join(home, "antigravity-acp"), { recursive: true });
+    await writeFile(join(home, "antigravity-acp", "acp_token.json"), "{}");
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      retryBackoffMs: [5_000],
+      retrySleep: async (_ms, sig) => {
+        controller.abort();
+        sleptSignalAborted = sig.aborted;
+        return !sig.aborted;
+      },
+    });
+
+    await expect(
+      rt.openSession({ ...makeSpec(cwd), signal: controller.signal }),
+    ).rejects.toThrow("Antigravity did not open a session");
+    expect(sleptSignalAborted).toBe(true);
+  });
+
+  test("session/prompt no-browser auth error when signed in emits ANTIGRAVITY_AUTH_TRANSIENT and logs safe reason", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    await mkdir(join(home, "antigravity-acp"), { recursive: true });
+    await writeFile(join(home, "antigravity-acp", "acp_token.json"), "{}");
+    const { logs, logger } = makeWarnLogger();
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-prompt-auth" },
+          });
+        } else if (frame.method === "session/prompt") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            error: {
+              code: -32603,
+              message: "No browser is available here (secret detail)",
+            },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      { text: "hello" },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+    expect(events).toEqual([
+      { type: "error", message: ANTIGRAVITY_AUTH_TRANSIENT },
+    ]);
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        msg: "antigravity prompt failed",
+        fields: expect.objectContaining({
+          reason: "no_browser_auth",
+          signedIn: true,
+          code: -32603,
+        }),
+      }),
+    );
+    expect(JSON.stringify(logs)).not.toContain("secret detail");
+    await session.close();
+  });
+
+  test("chunk-split error header does not block retry, transient+reset retries are independent, and cancelled tool emits tool_result", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const convDir = join(home, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true });
+    let promptAttempt = 0;
+    let sessionSeq = 0;
+    let activeSid = "";
+    const writeStep = (sid: string, idx: number, payload: string) => {
+      const db = new Database(join(convDir, `${sid}.db`));
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+      );
+      db.query(
+        "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, 17, ?)",
+      ).run(idx, Buffer.from(payload));
+      db.close();
+    };
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          sessionSeq++;
+          activeSid = `agy-split-${sessionSeq}`;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: activeSid },
+          });
+        } else if (frame.method === "session/prompt") {
+          promptAttempt++;
+          if (promptAttempt === 1) {
+            // Split "Error: API Error: 503" across two chunks so chunk 1 alone is "Err"
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: activeSid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Err" },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: activeSid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: {
+                    type: "text",
+                    text: "or: UNAVAILABLE (code 503): No capacity available",
+                  },
+                },
+              },
+            });
+            writeStep(
+              activeSid,
+              1,
+              "UNAVAILABLE (code 503): No capacity available",
+            );
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          } else if (promptAttempt === 2) {
+            // Second attempt hits INVALID_ARGUMENT -> must STILL get its independent reset retry!
+            writeStep(
+              activeSid,
+              2,
+              "INVALID_ARGUMENT (code 400): Request contains an invalid argument",
+            );
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          } else {
+            // Third attempt runs a cancelled tool call then finishes cleanly.
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: activeSid,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-cancel",
+                  kind: "execute",
+                  status: "in_progress",
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: activeSid,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc-cancel",
+                  status: "cancelled",
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: activeSid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Recovered cleanly" },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      retryBackoffMs: [0],
+      retrySleep: async () => true,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      { text: "go" },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+    expect(promptAttempt).toBe(3);
+    expect(sessionSeq).toBe(2);
+    expect(events).toContainEqual({ type: "reset_text" });
+    expect(events).toContainEqual({
+      type: "tool_result",
+      id: "tc-cancel",
+      status: "error",
+      output: "",
+    });
+    expect(events.at(-1)).toEqual({ type: "done" });
+    await session.close();
+  });
+
+  test("openFreshSession clears currentResumeId if setModel fails on the replacement session", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const convDir = join(home, "antigravity-acp", "conversations");
+    await mkdir(convDir, { recursive: true });
+    let newCount = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          newCount++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              sessionId: `agy-model-${newCount}`,
+              models: {
+                availableModels:
+                  newCount === 1
+                    ? [{ modelId: "gemini-3-pro", name: "Gemini 3 Pro" }]
+                    : [{ modelId: "other-model", name: "Other" }],
+              },
+            },
+          });
+        } else if (frame.method === "session/set_model") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/prompt") {
+          const db = new Database(join(convDir, "agy-model-1.db"));
+          db.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+          );
+          db.query(
+            "INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 17, ?)",
+          ).run(Buffer.from("INVALID_ARGUMENT (code 400): bad session"));
+          db.close();
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.26",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    const session = await rt.openSession({
+      ...makeSpec(cwd),
+      model: "gemini-3-pro",
+    });
+    expect(session.resumeId).toBe("agy-model-1");
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      { text: "go" },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+    expect(events.at(-1)?.type).toBe("error");
+    expect(session.resumeId).toBeUndefined();
     await session.close();
   });
 });

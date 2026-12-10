@@ -210,9 +210,15 @@ export function createHubMcp(options: {
   let dir: string | undefined;
   const token = randomBytes(32).toString("hex");
   const release = options.addSecret?.(token);
-  if (options.signal.aborted) release?.();
+  let secretReleased = false;
+  const releaseSecret = () => {
+    if (secretReleased) return;
+    secretReleased = true;
+    release?.();
+  };
+  if (options.signal.aborted) releaseSecret();
   else if (release)
-    options.signal.addEventListener("abort", release, { once: true });
+    options.signal.addEventListener("abort", releaseSecret, { once: true });
 
   const endpoint: ReturnType<typeof createHubMcp> = {
     catalog: () => catalog.map((t) => ({ ...t })),
@@ -307,6 +313,8 @@ export function createHubMcp(options: {
     close() {
       closed = true;
       options.signal.removeEventListener("abort", endpoint.close);
+      if (release) options.signal.removeEventListener("abort", releaseSecret);
+      releaseSecret();
       bridge?.stop(true);
       if (dir) rmSync(dir, { recursive: true, force: true });
     },

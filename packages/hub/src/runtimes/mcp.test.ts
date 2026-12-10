@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { llmParamsSchema, type ToolSpec } from "@bokybot/protocol";
+import { LIMITS, llmParamsSchema, type ToolSpec } from "@bokybot/protocol";
 import { mcpSpecs } from "../nodes/mcp.ts";
 import { createHubMcp, type HubMcpEndpoint } from "./mcp.ts";
 
@@ -340,3 +340,139 @@ test("DF-64 tool_search lists every tool for an empty, generic or unmatched quer
     },
   ]);
 });
+
+test("endpoint.close releases the scrubber secret once even without an abort signal", () => {
+  const controller = new AbortController();
+  let released = 0;
+  const endpoint = createHubMcp({
+    specs: [spec],
+    call: async () => "ok",
+    signal: controller.signal,
+    expiresAt: Date.now() + 60_000,
+    addSecret: () => () => {
+      released++;
+    },
+  });
+  expect(released).toBe(0);
+  endpoint.close();
+  expect(released).toBe(1);
+  // Subsequent abort or second close does not double-release.
+  controller.abort();
+  endpoint.close();
+  expect(released).toBe(1);
+});
+
+test("boky-mcp dispatches concurrently, ignores empty lines and id:null notifications, and enforces frameBytes per line", async () => {
+  const controller = new AbortController();
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((r) => {
+    releaseSlow = r;
+  });
+  let slowStarted!: () => void;
+  const waitSlowStarted = new Promise<void>((r) => {
+    slowStarted = r;
+  });
+  const endpoint = createHubMcp({
+    specs: [spec],
+    call: async (_name, args) => {
+      if ((args as { path?: string }).path === "slow") {
+        slowStarted();
+        await slowGate;
+        return "slow-done";
+      }
+      return "fast-done";
+    },
+    signal: controller.signal,
+    expiresAt: Date.now() + 60_000,
+  });
+  endpoints.push(endpoint);
+
+  const config = endpoint.stdio();
+  const child = Bun.spawn([config.command, ...config.args], {
+    env: config.env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  // Start a slow tools/call, then send blank lines, id:null notification, and a ping.
+  const reader = child.stdout.getReader();
+  const decoder = new TextDecoder();
+  let outBuf = "";
+  const nextFrame = async () => {
+    for (;;) {
+      const nl = outBuf.indexOf("\n");
+      if (nl >= 0) {
+        const line = outBuf.slice(0, nl);
+        outBuf = outBuf.slice(nl + 1);
+        return JSON.parse(line) as Record<string, unknown>;
+      }
+      const { done, value } = await reader.read();
+      if (done) throw new Error("unexpected EOF");
+      outBuf += decoder.decode(value, { stream: true });
+    }
+  };
+
+  child.stdin.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "tool_call",
+        arguments: { name: "mcp_hub_files_read", args: { path: "slow" } },
+      },
+    })}\n`,
+  );
+  child.stdin.flush();
+  await waitSlowStarted;
+
+  // Send empty lines, id:null notification, and ping while slow call is still blocked.
+  child.stdin.write(
+    `\n   \n${JSON.stringify({ jsonrpc: "2.0", id: null, method: "notifications/cancelled" })}\n${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`,
+  );
+  child.stdin.flush();
+
+  // Ping (id: 2) must arrive BEFORE slow tools/call (id: 1) finishes, with no -32600 errors.
+  const pingRes = await nextFrame();
+  expect(pingRes).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+
+  releaseSlow();
+  const slowRes = await nextFrame();
+  expect(slowRes).toMatchObject({
+    jsonrpc: "2.0",
+    id: 1,
+    result: { content: [{ type: "text", text: "slow-done" }] },
+  });
+
+  // Two coalesced valid frames whose combined size exceeds LIMITS.frameBytes (>1 MiB)
+  // must both succeed because the limit is enforced per line, not per coalesced buffer.
+  const pad = "a".repeat(Math.floor(LIMITS.frameBytes * 0.6));
+  const f3 = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "ping",
+    params: { pad },
+  });
+  const f4 = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "ping",
+    params: { pad },
+  });
+  expect(Buffer.byteLength(f3) + Buffer.byteLength(f4)).toBeGreaterThan(
+    LIMITS.frameBytes,
+  );
+  child.stdin.write(`${f3}\n${f4}\n`);
+  child.stdin.end();
+
+  const coalesced = [await nextFrame(), await nextFrame()].sort(
+    (a, b) => Number(a.id) - Number(b.id),
+  );
+  expect(coalesced).toEqual([
+    { jsonrpc: "2.0", id: 3, result: {} },
+    { jsonrpc: "2.0", id: 4, result: {} },
+  ]);
+  reader.releaseLock();
+  expect(await child.exited).toBe(0);
+}, 10_000);
