@@ -49,6 +49,7 @@ import {
   antigravitySignedIn,
 } from "./antigravity-paths.ts";
 import {
+  ANTIGRAVITY_USAGE_TIMEOUT_MS,
   type AntigravityUsageRun,
   antigravityPlanUsage,
 } from "./antigravity-usage.ts";
@@ -914,19 +915,19 @@ function isSignInRequiredError(err: unknown): boolean {
   );
 }
 
+function isSetupTimeoutError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" ||
+      err.name === "TimeoutError" ||
+      err.message === "antigravity acp aborted")
+  );
+}
+
 function isRetryableSetupError(err: unknown, signedIn: boolean): boolean {
   if (signedIn && isNoBrowserAuthError(err)) return true;
-  if (err instanceof Error) {
-    if (
-      err.name === "AbortError" ||
-      err.name === "TimeoutError" ||
-      err.message === "antigravity acp aborted" ||
-      err.message === "antigravity acp exited"
-    ) {
-      return true;
-    }
-  }
-  return false;
+  if (isSetupTimeoutError(err)) return true;
+  return err instanceof Error && err.message === "antigravity acp exited";
 }
 
 function connect(
@@ -1464,7 +1465,8 @@ export function antigravityRuntime(
       };
     };
     let where!: SessionParams;
-    const MAX_SETUP_ATTEMPTS = 2;
+    const MAX_SETUP_ATTEMPTS = 3;
+    const MAX_TIMEOUT_SETUP_ATTEMPTS = 2;
     for (
       let setupAttempt = 1;
       setupAttempt <= MAX_SETUP_ATTEMPTS;
@@ -1588,8 +1590,11 @@ export function antigravityRuntime(
         await cleanup();
         if (err instanceof RuntimeRefused) throw err;
         const signedInNow = await antigravitySignedIn(dirs.home);
+        const maxAttemptsForErr = isSetupTimeoutError(err)
+          ? MAX_TIMEOUT_SETUP_ATTEMPTS
+          : MAX_SETUP_ATTEMPTS;
         const canRetry =
-          setupAttempt < MAX_SETUP_ATTEMPTS &&
+          setupAttempt < maxAttemptsForErr &&
           setupStage !== "spawn" &&
           isRetryableSetupError(err, signedInNow);
         options.logger.warn(
@@ -1608,7 +1613,9 @@ export function antigravityRuntime(
         if (canRetry) {
           const backoffMs = Math.min(
             MAX_RETRY_BACKOFF_MS,
-            retryBackoffMs[0] ?? 1_500,
+            retryBackoffMs[
+              Math.min(setupAttempt - 1, retryBackoffMs.length - 1)
+            ] ?? 1_500,
           );
           await retrySleep(backoffMs, new AbortController().signal);
           continue;
@@ -2015,6 +2022,8 @@ export function antigravityRuntime(
     // OB-99: quota usage via Google's official unmodified `agy usage --json` CLI.
     // Never reads tokens or calls Google endpoints from Hub code (`antigravity-usage.ts`).
     usage: async () => {
+      const startedAt = now();
+      const timeoutMs = options.usageTimeoutMs ?? ANTIGRAVITY_USAGE_TIMEOUT_MS;
       const install = await options.detect();
       if (!verifiedAntigravityInstall(install)) return null;
       const dirs = accountDirs(
@@ -2022,16 +2031,18 @@ export function antigravityRuntime(
         "antigravity",
         ANTIGRAVITY_ACCOUNT,
       );
-      const windows = await antigravityPlanUsage({
-        path: install.path,
-        home: dirs.home,
-        env: options.env,
-        ...(options.usageRun ? { run: options.usageRun } : {}),
-        ...(options.usageTimeoutMs !== undefined
-          ? { timeoutMs: options.usageTimeoutMs }
-          : {}),
+      return withAuthGate(async () => {
+        const remainingMs = timeoutMs - (now() - startedAt);
+        if (remainingMs <= 0) return null;
+        const windows = await antigravityPlanUsage({
+          path: install.path,
+          home: dirs.home,
+          env: options.env,
+          ...(options.usageRun ? { run: options.usageRun } : {}),
+          timeoutMs: remainingMs,
+        });
+        return windows ? { windows } : null;
       });
-      return windows ? { windows } : null;
     },
     openSession,
   };
