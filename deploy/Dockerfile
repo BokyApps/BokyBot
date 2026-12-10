@@ -111,7 +111,7 @@ LABEL org.bokybot.preflight="1"
 # SysAdmin bots expect `bash` and standard CLI utilities in `$PATH`.
 # `openssh-client`: provides `ssh` and `ssh-keygen` for Secret Vault SSH keys (`ssh_key`, `vault_ssh`).
 RUN apk upgrade --no-cache \
- && apk add --no-cache nodejs npm bubblewrap socat bash git curl jq openssh-client \
+ && apk add --no-cache tini nodejs npm bubblewrap socat bash git curl jq openssh-client \
  && npm install -g --ignore-scripts command-code@1.95.0 \
  && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data
@@ -170,4 +170,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["bun", "-e", "const fs = await import('node:fs'); try { fs.accessSync(process.env.BOKY_DATA_DIR ?? '/data', fs.constants.W_OK); } catch { throw new Error('the data directory is not writable'); } const r = await fetch(`http://127.0.0.1:${process.env.BOKY_PORT ?? 8080}/healthz`); process.exit(r.ok ? 0 : 1);"]
 
-ENTRYPOINT ["bun", "run", "/app/hub.js"]
+ENTRYPOINT ["/sbin/tini", "--", "bun", "run", "/app/hub.js"]

@@ -27,6 +27,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     image: bokybot/hub:dev
+    init: true
     restart: unless-stopped
     ports:
       # host:container — loopback on the host, whatever the container binds. Change the host

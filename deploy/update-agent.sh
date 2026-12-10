@@ -637,9 +637,53 @@ EOF
   local build_log
   build_log=$(mktemp)
   register_cleanup "$build_log"
+
+  # Throttle container build CPU and disk I/O so builds do not starve the live Hub.
+  local -a build_prefix=()
+  local build_disk=""
+  if command -v findmnt >/dev/null 2>&1 && command -v lsblk >/dev/null 2>&1; then
+    local mount_dev="" dev_type="" pk="" hops=0
+    mount_dev=$(findmnt -n -o SOURCE --target "${HOME:-/}" 2>/dev/null || true)
+    mount_dev="${mount_dev%%\[*}"
+    if [ -b "$mount_dev" ]; then
+      while [ "$hops" -lt 8 ]; do
+        dev_type=$(lsblk -ndo TYPE "$mount_dev" 2>/dev/null | head -n1 || true)
+        if [ "$dev_type" = "disk" ]; then
+          build_disk="$mount_dev"
+          break
+        fi
+        pk=$(lsblk -ndo PKNAME "$mount_dev" 2>/dev/null | head -n1 || true)
+        [ -n "$pk" ] && [ -b "/dev/$pk" ] || break
+        mount_dev="/dev/$pk"
+        hops=$((hops + 1))
+      done
+    fi
+  fi
+  if [ -n "$build_disk" ] && command -v systemd-run >/dev/null 2>&1; then
+    if systemd-run --user --quiet --scope \
+      -p IOWeight=10 \
+      -p "IOWriteBandwidthMax=${build_disk} 30M" \
+      -p "IOReadBandwidthMax=${build_disk} 50M" \
+      -- true >/dev/null 2>&1; then
+      build_prefix+=(
+        systemd-run --user --quiet --scope
+        -p IOWeight=10
+        -p "IOWriteBandwidthMax=${build_disk} 30M"
+        -p "IOReadBandwidthMax=${build_disk} 50M"
+        --
+      )
+    fi
+  fi
+  if command -v nice >/dev/null 2>&1; then
+    build_prefix+=(nice -n 19)
+  fi
+  if command -v ionice >/dev/null 2>&1; then
+    build_prefix+=(ionice -c3)
+  fi
+
   local build_rc=0
   set +e
-  CONTAINERS_REGISTRIES_CONF="$reg_conf" podman build \
+  CONTAINERS_REGISTRIES_CONF="$reg_conf" ${build_prefix[@]+"${build_prefix[@]}"} podman build \
     -f "$build_src/deploy/Dockerfile" \
     --build-arg "BOKY_VERSION=${new_ver}" \
     --build-arg "BOKY_COMMIT=${new_commit}" \

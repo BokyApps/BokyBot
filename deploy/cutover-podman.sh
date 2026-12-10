@@ -185,7 +185,7 @@ run_preflight() {
     --read-only
     --cap-drop=all
     --security-opt=no-new-privileges
-    --tmpfs /tmp:size=64m
+    --tmpfs /tmp:size=512m
     --tmpfs /home/bun:size=16m,mode=0700,U
     -v "${mount_src}:/data:ro"
     "$IMAGE" --check-migrations
