@@ -35,6 +35,7 @@ import {
   parseRuntimeVersion,
   type RuntimeCommand,
   RuntimeVerificationError,
+  sha256File,
   unlockTree,
 } from "./manager.ts";
 import realLock from "./runtimes.lock.json";
@@ -1636,5 +1637,143 @@ describe("read-only runtime lockdown and structured verification errors", () => 
     expect(sanitized.reason).toBe(
       "Runtime failed verification or is unavailable",
     );
+  });
+});
+
+describe("shared verification is detached from the first caller's signal", () => {
+  /**
+   * A fresh manager over an installed Codex whose `--version` check waits on a gate and,
+   * like the real runner, fails as soon as its own signal aborts.
+   */
+  async function gated() {
+    const h = await setup();
+    await h.manager.install("codex");
+    let open: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let started = 0;
+    const versionCalls: number[] = [];
+    const restarted = createRuntimeManager({
+      ...h.options,
+      command: async (argv, { signal }) => {
+        started++;
+        versionCalls.push(Date.now());
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) reject(new Error("Runtime command failed"));
+          signal.addEventListener(
+            "abort",
+            () => reject(new Error("Runtime command failed")),
+            { once: true },
+          );
+          void gate.then(resolve);
+        });
+        return `codex-cli ${await readFile(argv[0] ?? "", "utf8")}`;
+      },
+    });
+    cleanup.push(() => restarted.close());
+    const waitStarted = async () => {
+      for (let i = 0; i < 500 && started === 0; i++) await Bun.sleep(5);
+      expect(started).toBeGreaterThan(0);
+    };
+    return { h, restarted, open: () => open(), waitStarted, versionCalls };
+  }
+
+  test("acquire: caller 1 cancelling never aborts or poisons caller 2", async () => {
+    const { restarted, open, waitStarted, versionCalls } = await gated();
+    const abort = new AbortController();
+    const first = restarted.acquire("codex", abort.signal);
+    const second = restarted.acquire("codex");
+    await waitStarted();
+    abort.abort();
+    await expect(first).rejects.toThrow("cancelled");
+    open();
+    const lease = await second;
+    expect(lease.status).toBe("managed");
+    expect(lease.version).toBe("1.0.0");
+    lease.release();
+    // One shared verification served both callers.
+    expect(versionCalls).toHaveLength(1);
+  });
+
+  test("detect: caller 1 cancelling never aborts or poisons caller 2", async () => {
+    const { restarted, open, waitStarted } = await gated();
+    const abort = new AbortController();
+    const first = restarted.detect("codex", abort.signal);
+    const second = restarted.detect("codex");
+    await waitStarted();
+    abort.abort();
+    await expect(first).rejects.toThrow("cancelled");
+    open();
+    const found = await second;
+    expect(found).toMatchObject({ status: "managed", version: "1.0.0" });
+    // The shared result is cached for the next caller too.
+    expect(await restarted.detect("codex")).toMatchObject({
+      status: "managed",
+      version: "1.0.0",
+    });
+  });
+
+  test("a caller that cancels still rejects promptly while the shared check runs on", async () => {
+    const { restarted, open, waitStarted } = await gated();
+    const abort = new AbortController();
+    const first = restarted.acquire("codex", abort.signal);
+    await waitStarted();
+    abort.abort();
+    await expect(first).rejects.toThrow("cancelled");
+    open();
+    // The detached verification still completed and a later caller gets it.
+    const lease = await restarted.acquire("codex");
+    expect(lease.version).toBe("1.0.0");
+    lease.release();
+  });
+});
+
+describe("streamed runtime hashing", () => {
+  test("sha256File matches a whole-buffer SHA-256 and yields to the event loop", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "df33-hash-"));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const data = new Uint8Array(3 * 1024 * 1024 + 12_345);
+    for (let i = 0; i < data.length; i++) data[i] = (i * 31 + 7) & 0xff;
+    const file = join(dir, "blob");
+    await writeFile(file, data);
+    let ticks = 0;
+    const ticker = setInterval(() => {
+      ticks++;
+    }, 0);
+    let hashed: string;
+    try {
+      hashed = await sha256File(file, 64 * 1024);
+    } finally {
+      clearInterval(ticker);
+    }
+    expect(hashed).toBe(digest(data));
+    expect(ticks).toBeGreaterThan(0);
+    // An empty file hashes like an empty buffer.
+    const empty = join(dir, "empty");
+    await writeFile(empty, "");
+    expect(await sha256File(empty)).toBe(digest(""));
+  });
+
+  test("a managed install verifies with streamed hashes identical to its record", async () => {
+    const h = await setup();
+    await h.manager.install("codex");
+    const record = JSON.parse(
+      await readFile(
+        join(h.dataDir, "runtimes/codex/1.0.0/install.json"),
+        "utf8",
+      ),
+    ) as { files: Record<string, string> };
+    for (const [rel, hash] of Object.entries(record.files)) {
+      expect(
+        await sha256File(join(h.dataDir, "runtimes/codex/1.0.0", rel)),
+      ).toBe(hash);
+    }
+    const restarted = createRuntimeManager(h.options);
+    cleanup.push(() => restarted.close());
+    expect(await restarted.detect("codex")).toMatchObject({
+      status: "managed",
+      version: "1.0.0",
+    });
   });
 });

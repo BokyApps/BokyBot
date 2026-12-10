@@ -35,7 +35,7 @@ import { createHubMcp } from "../../runtimes/mcp.ts";
 import { rulesFolderPath, writeRulesFolder } from "../../runtimes/rules.ts";
 import { type HarnessApprovals, RuntimeRefused } from "../../runtimes/types.ts";
 import { formatFencedHandoff } from "../compaction.ts";
-import { isAntigravityRuntime } from "../context-policy.ts";
+import { isHarnessRuntime } from "../context-policy.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
@@ -327,7 +327,10 @@ export async function executeRuntime(
     );
   }
 
-  const isAntigravity = isAntigravityRuntime(runtimeId);
+  // Every harness runtime (Antigravity, Claude Code, Codex, Grok, Command Code, ...) owns
+  // its session and its context compaction: Hub neither tracks its context usage nor
+  // seeds or consumes structured handoffs, and history ignores Hub handoff dividers.
+  const nativeContext = isHarnessRuntime(runtimeId);
 
   // The runtime's session holds the conversation, so only this turn's words are sent. A
   // delegated run sends its task, never the conversation it came from (H-41).
@@ -337,7 +340,7 @@ export async function executeRuntime(
         userId,
         conversationId,
         run.triggerMessageId,
-        { ignoreHandoffBoundaries: isAntigravity },
+        { ignoreHandoffBoundaries: nativeContext },
       );
   markTainted(delegation ? delegation.taint : (past?.taint ?? []));
   if (bot.userId !== userId) markTainted(["other_user"]);
@@ -380,9 +383,9 @@ export async function executeRuntime(
       : null) ??
     undefined;
 
-  // Antigravity runs natively without Hub-driven structured handoff injection.
+  // Harness runtimes run natively without Hub-driven structured handoff injection.
   const activeHandoff =
-    !delegation && !isAntigravity ? past?.handoff : undefined;
+    !delegation && !nativeContext ? past?.handoff : undefined;
   const recentTail =
     past && lastUser > 0
       ? scrub(
@@ -465,6 +468,19 @@ export async function executeRuntime(
       return;
     if (id && id !== resumeId) {
       storage.runtimeSessions.put(userId, conversationId, sessionKey, id);
+    } else if (!id && resumeId) {
+      // The turn resumed a stored session, and the adapter now reports none: it invalidated
+      // that session (Antigravity `INVALID_ARGUMENT` / invalid thinking signature with no
+      // fresh replacement, a Claude Code or Command Code session the CLI could not find,
+      // ...). Evict the stale row so the next turn opens a fresh session instead of
+      // resuming the broken one again. A turn whose session stayed valid still reports its
+      // id, so this never drops a working session.
+      storage.runtimeSessions.drop(
+        userId,
+        conversationId,
+        sessionKey,
+        resumeId,
+      );
     }
     if (id && shouldSeedHandoff && activeHandoff) {
       storage.conversationContext?.markHandoffConsumed(
@@ -818,7 +834,7 @@ export async function executeRuntime(
           usage.cachedInputTokens =
             (usage.cachedInputTokens ?? 0) + event.cachedInputTokens;
         }
-        if (!delegation && !isAntigravity) {
+        if (!delegation && !nativeContext) {
           deps.onContextUsage?.({
             inputTokens: event.inputTokens,
             cachedInputTokens: event.cachedInputTokens ?? 0,

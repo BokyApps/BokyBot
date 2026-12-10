@@ -19,7 +19,7 @@ import type { RuntimeEvent } from "../runtimes/types.ts";
 import type { StoredConversationHandoff } from "../storage/conversation-context.ts";
 import { storeHandoffBoundary } from "./boundary.ts";
 import {
-  isAntigravityBot,
+  isHarnessBot,
   MIN_IDLE_FLOOR_TOKENS,
   resolveContextPolicyForBot,
 } from "./context-policy.ts";
@@ -254,8 +254,9 @@ export function createCompactionService(
     const conversation = storage.conversations.get(userId, conversationId);
     if (!conversation) return null;
     const bot = storage.bots.getVisible(userId, conversation.botId);
-    // Antigravity (`agy`) manages its own session and compaction natively.
-    if (bot && isAntigravityBot(bot)) return null;
+    // Every harness brain (Antigravity, Claude Code, Codex, Grok, Command Code, ...)
+    // manages its own session and compaction natively; Hub reports no context for it.
+    if (bot && isHarnessBot(bot)) return null;
     const policy = bot
       ? policyForBot(userId, bot)
       : resolveContextPolicyForBot(
@@ -349,7 +350,7 @@ export function createCompactionService(
       outputTokens,
     } = params;
     if (!storage.conversationContext) return null;
-    if (isAntigravityBot(bot)) return null;
+    if (isHarnessBot(bot)) return null;
     const conversation = storage.conversations.get(userId, conversationId);
     if (!conversation) return null;
     const policy = policyForBot(userId, bot);
@@ -716,7 +717,7 @@ export function createCompactionService(
     if (!bot) {
       throw new RpcError(ErrorCode.NotFound, "not found");
     }
-    if (isAntigravityBot(bot)) {
+    if (isHarnessBot(bot)) {
       return { compacted: false, context: null };
     }
     const existingContext = buildContextView(userId, conversationId);

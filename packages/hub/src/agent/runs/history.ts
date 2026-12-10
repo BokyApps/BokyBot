@@ -85,7 +85,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     let all: Message[];
     let handoff: StoredConversationHandoff | null = null;
     if (opts?.ignoreHandoffBoundaries) {
-      // OB-62: Antigravity manages its own session natively and ignores Hub handoff dividers.
+      // OB-62: harness runtimes manage their own session natively and ignore Hub handoff dividers.
       all = storage.messages.historySince(userId, conversationId, {
         limit: historyLimit,
       });

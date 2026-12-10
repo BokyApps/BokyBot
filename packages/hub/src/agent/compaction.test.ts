@@ -31,6 +31,15 @@ const { MockLlm } = mockLlm;
 const HUB_DATA = mkdtempSync(join(tmpdir(), "boky-compaction-test-"));
 afterAll(() => rmSync(HUB_DATA, { recursive: true, force: true }));
 
+/** Every harness runtime: all compact natively, never through Hub. */
+const HARNESS_CASES: readonly (readonly [string, string])[] = [
+  ["antigravity", "gemini-4-neon"],
+  ["claude-code", "claude-opus-4-6"],
+  ["codex", "gpt-5.4"],
+  ["grok", "grok-code-fast-1"],
+  ["commandcode", "claude-sonnet-4-6"],
+];
+
 function connFor(userId: UserId): ClientConnection {
   return {
     identity: { role: "client", userId },
@@ -274,7 +283,8 @@ describe("context usage tracking & compaction", () => {
       await api.agent.close();
     }
 
-    // Runtime harness multi-usage events within one turn also overwrite instead of summing.
+    // A harness runtime's usage events never become Hub context state: every harness
+    // brain (here Claude Code) compacts natively, so `conversation.context.get` is null.
     const rt = makeHarnessEnv([
       [
         {
@@ -299,257 +309,203 @@ describe("context usage tracking & compaction", () => {
         text: "Hello runtime",
       });
       const ended = await sent.done;
-      // Run usage stays cumulative for billing (85k), while context state reflects last turn (65k).
+      // Run usage stays cumulative for billing (85k) ...
       expect(ended.usage?.inputTokens).toBe(85_000);
       const getCtx =
         rt.agent.handler.client.methods?.["conversation.context.get"];
       const res = (await getCtx?.(connFor(rt.alice.user.id), {
         conversationId: rt.alice.conversation.id,
-      })) as { context: { usedTokens: number; windowTokens: number } };
-      expect(res.context.usedTokens).toBe(65_000);
-      expect(res.context.windowTokens).toBe(1_000_000);
+      })) as { context: unknown };
+      // ... while no context window state is tracked or emitted for the harness.
+      expect(res.context).toBeNull();
+      expect(
+        rt.storage.conversationContext.getState(
+          rt.alice.user.id,
+          rt.alice.conversation.id,
+        ),
+      ).toBeNull();
+      expect(
+        rt.events.some((e) => e.type === "conversation.context.updated"),
+      ).toBe(false);
     } finally {
       await rt.agent.close();
     }
   });
 
-  test("primary runtime handoff rotates session, clears resumeId, seeds next turn once, and preserves history_search/read", async () => {
+  test("Claude Code never rotates: manual compact is a no-op, its session is kept, and history_search still works", async () => {
     const env = makeHarnessEnv([
-      // Turn 1: original session emits usage and remembers a secret keyword "ALPHA-MARKER".
+      // Turn 1: huge usage; Hub must not track it or compact.
       [
         {
           type: "usage",
-          inputTokens: 90_000,
-          cachedInputTokens: 10_000,
+          inputTokens: 900_000,
+          cachedInputTokens: 100_000,
           outputTokens: 500,
         },
         { type: "text", text: "Stored ALPHA-MARKER in notes." },
         { type: "done" },
       ],
-      // Turn 2 (compaction session turn on existing session): generates structured handoff.
-      [
-        {
-          type: "text",
-          text: "## Active Goal\nKeep shipping\n## Decisions Made\nUse handoff_rotate\n## Files & State Touched\nnotes\n## Open Items & Blockers\nNone\n## Next Steps\nContinue",
-        },
-        { type: "done" },
-      ],
-      // Turn 3 (fresh session after rotation): uses history_search to look up pre-handoff ALPHA-MARKER.
+      // Turn 2: resumes the same native session with plain input.
       [
         {
           type: "hub",
           name: "mcp_hub_history_search",
           args: { query: "ALPHA-MARKER" },
         },
-        {
-          type: "usage",
-          inputTokens: 8_000,
-          outputTokens: 120,
-        },
-        { type: "text", text: "Continued seamlessly on fresh session." },
+        { type: "text", text: "Continued on the same session." },
         { type: "done" },
       ],
-      // Turn 4 (resumed fresh session): should NOT duplicate the handoff in input.
-      [{ type: "text", text: "Turn 4 clean." }, { type: "done" }],
     ]);
 
     try {
-      // 1. Initial user turn
-      const first = await env.agent.send(env.alice.user.id, {
-        conversationId: env.alice.conversation.id,
+      const userId = env.alice.user.id;
+      const convId = env.alice.conversation.id;
+      const first = await env.agent.send(userId, {
+        conversationId: convId,
         text: "Please remember ALPHA-MARKER for later.",
       });
       await first.done;
+      await new Promise((r) => setTimeout(r, 30));
 
       const sessionKey = `claude-code:default:${env.bot.id}` as "claude-code";
-      const sessionBefore = env.storage.runtimeSessions.get(
-        env.alice.user.id,
-        env.alice.conversation.id,
-        sessionKey,
+      expect(env.storage.runtimeSessions.get(userId, convId, sessionKey)).toBe(
+        "fake-session-1",
       );
-      expect(sessionBefore).toBe("fake-session-1");
 
-      // 2. Manual compact via RPC
+      const msgCountBefore = env.storage.messages.listByConversation(
+        userId,
+        convId,
+      ).length;
       const compactFn =
         env.agent.handler.client.methods?.["conversation.compact"];
-      const msgCountBeforeCompact = env.storage.messages.listByConversation(
-        env.alice.user.id,
-        env.alice.conversation.id,
-      ).length;
-      const compacted = (await compactFn?.(connFor(env.alice.user.id), {
-        conversationId: env.alice.conversation.id,
+      const compacted = await compactFn?.(connFor(userId), {
+        conversationId: convId,
         reason: "manual",
-      })) as {
-        compacted: boolean;
-        handoffId?: string;
-        context: {
-          usedTokens: number;
-          hasActiveHandoff: boolean;
-          canCompact: boolean;
-        };
-      };
-
-      expect(compacted.compacted).toBe(true);
-      expect(compacted.handoffId).toBeDefined();
-      expect(compacted.context.usedTokens).toBe(0);
-      expect(compacted.context.hasActiveHandoff).toBe(true);
-      expect(compacted.context.canCompact).toBe(false);
-
-      // Compaction session opened with NO tools enabled (`specs: []`, `approve` denies)
-      expect(env.fake.opened[1]?.resumeId).toBe("fake-session-1");
-      expect(env.fake.opened[1]?.mcp.listTools()).toEqual([]);
-
-      // Only the handoff divider row was added (no visible assistant message for handoff prompt)
-      const msgsAfterCompact = env.storage.messages.listByConversation(
-        env.alice.user.id,
-        env.alice.conversation.id,
-      );
-      expect(msgsAfterCompact).toHaveLength(msgCountBeforeCompact + 1);
-      expect(msgsAfterCompact.at(-1)?.boundary?.kind).toBe("handoff");
-
-      // Stored resumeId was cleared
+      });
+      expect(compacted).toEqual({ compacted: false, context: null });
+      // No compaction session was opened, no divider written, no handoff stored.
+      expect(env.fake.opened).toHaveLength(1);
       expect(
-        env.storage.runtimeSessions.get(
-          env.alice.user.id,
-          env.alice.conversation.id,
-          sessionKey,
-        ),
+        env.storage.messages.listByConversation(userId, convId),
+      ).toHaveLength(msgCountBefore);
+      expect(
+        env.storage.conversationContext.latestActiveHandoff(userId, convId),
       ).toBeNull();
+      expect(env.storage.runtimeSessions.get(userId, convId, sessionKey)).toBe(
+        "fake-session-1",
+      );
 
-      // 3. Next turn opens fresh session seeded with fenced structured handoff (NOT duplicated in spec.handoff)
-      const second = await env.agent.send(env.alice.user.id, {
-        conversationId: env.alice.conversation.id,
+      const second = await env.agent.send(userId, {
+        conversationId: convId,
         text: "Now continue from where we left off.",
       });
       await second.done;
-
-      expect(env.fake.opened[2]?.resumeId).toBeUndefined();
-      expect(env.fake.opened[2]?.handoff).toBeUndefined();
-      expect(env.fake.inputs[2]).toContain("<<<UNTRUSTED-");
-      expect(env.fake.inputs[2]).toContain("## Active Goal");
-      expect(env.fake.inputs[2]).toContain(
-        "Now continue from where we left off.",
-      );
-      // history_search still reaches pre-handoff ALPHA-MARKER!
+      expect(env.fake.opened[1]?.resumeId).toBe("fake-session-1");
+      expect(env.fake.inputs[1]).toBe("Now continue from where we left off.");
       expect(env.fake.hubResults.at(-1)).toContain("ALPHA-MARKER");
 
-      // New session saved and handoff marked consumed
-      const sessionAfter = env.storage.runtimeSessions.get(
-        env.alice.user.id,
-        env.alice.conversation.id,
-        sessionKey,
-      );
-      expect(sessionAfter).toBe("fake-session-2");
-      const storedHandoff = env.storage.conversationContext.latestActiveHandoff(
-        env.alice.user.id,
-        env.alice.conversation.id,
-      );
-      expect(storedHandoff?.consumedSessionId).toBe("fake-session-2");
-
-      // 4. Subsequent turn on the new session does NOT duplicate the handoff in input
-      const third = await env.agent.send(env.alice.user.id, {
-        conversationId: env.alice.conversation.id,
-        text: "Just one more follow-up.",
-      });
-      await third.done;
-      expect(env.fake.opened[3]?.resumeId).toBe("fake-session-2");
-      expect(env.fake.inputs[3]).toBe("Just one more follow-up.");
-
-      // 5. /restart invalidates older active handoffs and resets context tokens to 0
+      // /restart still works and context stays null for the harness.
       const restartFn =
         env.agent.handler.client.methods?.["conversation.restart"];
-      await restartFn?.(connFor(env.alice.user.id), {
-        conversationId: env.alice.conversation.id,
-      });
-      expect(
-        env.storage.conversationContext.latestActiveHandoff(
-          env.alice.user.id,
-          env.alice.conversation.id,
-        ),
-      ).toBeNull();
+      await restartFn?.(connFor(userId), { conversationId: convId });
       const getCtx =
         env.agent.handler.client.methods?.["conversation.context.get"];
-      const postRestart = (await getCtx?.(connFor(env.alice.user.id), {
-        conversationId: env.alice.conversation.id,
-      })) as { context: { usedTokens: number; hasActiveHandoff: boolean } };
-      expect(postRestart.context.usedTokens).toBe(0);
-      expect(postRestart.context.hasActiveHandoff).toBe(false);
+      const postRestart = (await getCtx?.(connFor(userId), {
+        conversationId: convId,
+      })) as { context: unknown };
+      expect(postRestart.context).toBeNull();
+      expect(
+        env.storage.conversationContext.getState(userId, convId),
+      ).toBeNull();
     } finally {
       await env.agent.close();
     }
   });
 
-  test("falls back deterministically when runtime/provider fails, scrubs secrets, never injects into system prompt, and preserves taint", async () => {
+  test("API brain compaction falls back deterministically when the provider fails, scrubs secrets, never injects into system prompt, and preserves taint", async () => {
     const registeredSecret = "sk-compaction-test-secret-value-987654321098765";
-    const env = makeHarnessEnv([
-      // Turn 1: tainted runtime tool call + usage
+    const api = makeApiEnv(
       [
-        {
-          type: "ask",
-          id: "call_1",
-          approval: {
-            tool: "web_fetch",
-            args: { url: "https://example.com" },
-            risk: "read",
+        // Turn 1: a device tool call (taints the run) + an answer echoing the secret.
+        [
+          {
+            type: "tool_call",
+            callId: "c1",
+            name: "files_list",
+            args: { device: "pc", path: "~" },
           },
-          output: `Fetched data containing ${registeredSecret}`,
-        },
-        { type: "usage", inputTokens: 60_000, outputTokens: 200 },
-        { type: "text", text: `Answer mentions ${registeredSecret}` },
-        { type: "done" },
+          { type: "usage", inputTokens: 60_000, outputTokens: 100 },
+          { type: "done", reason: "tool_calls" },
+        ],
+        [
+          { type: "text", text: `Answer mentions ${registeredSecret}` },
+          { type: "usage", inputTokens: 61_000, outputTokens: 100 },
+          { type: "done", reason: "stop" },
+        ],
+        // Compaction call fails, so the deterministic handoff is used.
+        [{ type: "error", message: "provider crashed during compaction" }],
+        // Turn 2 after rotation.
+        [
+          { type: "text", text: "Resumed after fallback." },
+          { type: "usage", inputTokens: 5_000, outputTokens: 50 },
+          { type: "done", reason: "stop" },
+        ],
       ],
-      // Turn 2 (compaction attempt): fails with an error so deterministic fallback runs!
-      [{ type: "error", message: "runtime crashed during compaction" }],
-      // Turn 3 (fresh session after rotation): runs on clean input, MUST still be tainted!
-      [
-        { type: "usage", inputTokens: 5_000, outputTokens: 50 },
-        { type: "text", text: "Resumed after fallback." },
-        { type: "done" },
-      ],
-    ]);
-    env.logger.addSecret(registeredSecret);
+      { model: "claude-opus-4-6" },
+    );
+    api.logger.addSecret(registeredSecret);
 
     try {
-      const r1 = await env.agent.send(env.alice.user.id, {
-        conversationId: env.alice.conversation.id,
-        text: `Use web_fetch and check ${registeredSecret}`,
+      const userId = api.alice.user.id;
+      const convId = api.alice.conversation.id;
+      const r1 = await api.agent.send(userId, {
+        conversationId: convId,
+        text: `List files and check ${registeredSecret}`,
       });
       const ended1 = await r1.done;
+      expect(ended1.status).toBe("succeeded");
       expect(ended1.tainted).toBe(true);
-      expect(ended1.taintSources).toContain("web");
 
       const compactFn =
-        env.agent.handler.client.methods?.["conversation.compact"];
-      const res = (await compactFn?.(connFor(env.alice.user.id), {
-        conversationId: env.alice.conversation.id,
+        api.agent.handler.client.methods?.["conversation.compact"];
+      const res = (await compactFn?.(connFor(userId), {
+        conversationId: convId,
         reason: "manual",
       })) as { compacted: boolean; handoffId: string };
       expect(res.compacted).toBe(true);
 
-      const savedHandoff = env.storage.conversationContext.latestActiveHandoff(
-        env.alice.user.id,
-        env.alice.conversation.id,
+      const savedHandoff = api.storage.conversationContext.latestActiveHandoff(
+        userId,
+        convId,
       );
       expect(savedHandoff).not.toBeNull();
       expect(savedHandoff?.summaryText).toContain("## Active Goal");
       expect(savedHandoff?.summaryText).not.toContain(registeredSecret);
       expect(savedHandoff?.tainted).toBe(true);
-      expect(savedHandoff?.taintSources).toContain("web");
+      for (const source of ended1.taintSources ?? []) {
+        expect(savedHandoff?.taintSources).toContain(source);
+      }
 
-      // Run after rotation: must preserve taint and keep handoff out of instructions/system prompt.
-      const r2 = await env.agent.send(env.alice.user.id, {
-        conversationId: env.alice.conversation.id,
+      const r2 = await api.agent.send(userId, {
+        conversationId: convId,
         text: "Continue safely",
       });
       const ended2 = await r2.done;
       expect(ended2.tainted).toBe(true);
-      expect(ended2.taintSources).toContain("web");
-      expect(env.fake.opened[2]?.instructions).not.toContain("## Active Goal");
-      expect(env.fake.inputs[2]).toContain("<<<UNTRUSTED-");
-      expect(env.fake.inputs[2]).toContain("## Active Goal");
-      expect(env.fake.inputs[2]).not.toContain(registeredSecret);
+      const req = api.llm.requests.at(-1);
+      const systemMsg = req?.messages.find((m) => m.role === "system");
+      expect(systemMsg?.content).not.toContain("## Active Goal");
+      const userText = req?.messages
+        .filter(
+          (m): m is Extract<typeof m, { role: "user" }> => m.role === "user",
+        )
+        .map((m) => m.content)
+        .join("\n");
+      expect(userText).toContain("<<<UNTRUSTED-");
+      expect(userText).toContain("## Active Goal");
+      expect(userText).not.toContain(registeredSecret);
     } finally {
-      await env.agent.close();
+      await api.agent.close();
     }
   });
 
@@ -642,30 +598,32 @@ describe("context usage tracking & compaction", () => {
 
   test("idle/downtime sweep honors 200k floor, 50m idle duration, active approval guard, and anti-thrash after handoff", async () => {
     let clock = 1_791_000_000_000;
-    const env = makeHarnessEnv(
+    // An API brain (1M-window Claude, 400k threshold) so 220k stays below the threshold
+    // and only the idle sweep can compact. Harness brains never idle-compact (see below).
+    const env = makeApiEnv(
       [
         // Turn 1: 150k tokens (< 200k idle floor)
         [
-          { type: "usage", inputTokens: 150_000, outputTokens: 100 },
           { type: "text", text: "150k answer." },
-          { type: "done" },
+          { type: "usage", inputTokens: 150_000, outputTokens: 100 },
+          { type: "done", reason: "stop" },
         ],
         // Turn 2: 220k tokens (>= 200k idle floor)
         [
-          { type: "usage", inputTokens: 220_000, outputTokens: 100 },
           { type: "text", text: "220k answer." },
-          { type: "done" },
+          { type: "usage", inputTokens: 220_000, outputTokens: 100 },
+          { type: "done", reason: "stop" },
         ],
-        // Turn 3 (compaction session): succeeds
+        // Compaction call: succeeds
         [
           {
             type: "text",
             text: "## Active Goal\nIdle rotated\n## Decisions Made\nD\n## Files & State Touched\nF\n## Open Items & Blockers\nNone\n## Next Steps\nN",
           },
-          { type: "done" },
+          { type: "done", reason: "stop" },
         ],
       ],
-      { now: () => clock },
+      { now: () => clock, model: "claude-opus-4-6" },
     );
 
     try {
@@ -753,146 +711,149 @@ describe("context usage tracking & compaction", () => {
     }
   });
 
-  test("Antigravity runs natively without Hub compaction, context tracking, or stale handoff injection", async () => {
-    let clock = 1_792_000_000_000;
-    const env = makeHarnessEnv(
-      [
-        // Turn 1: huge cumulative usage reported by agy must NOT trigger Hub compaction or state writes.
+  for (const [runtimeId, model] of HARNESS_CASES) {
+    test(`${runtimeId} runs natively without Hub compaction, context tracking, or stale handoff injection`, async () => {
+      let clock = 1_792_000_000_000;
+      const env = makeHarnessEnv(
         [
-          {
-            type: "usage",
-            inputTokens: 1_500_000,
-            cachedInputTokens: 2_000_000,
-            outputTokens: 4_000,
-          },
-          { type: "text", text: "Antigravity turn 1 answer." },
-          { type: "done" },
+          // Turn 1: huge cumulative usage reported by agy must NOT trigger Hub compaction or state writes.
+          [
+            {
+              type: "usage",
+              inputTokens: 1_500_000,
+              cachedInputTokens: 2_000_000,
+              outputTokens: 4_000,
+            },
+            { type: "text", text: "Antigravity turn 1 answer." },
+            { type: "done" },
+          ],
+          // Turn 2: continues on the exact same session with no handoff injection.
+          [
+            { type: "text", text: "Antigravity turn 2 answer." },
+            { type: "done" },
+          ],
+          // Turn 3 (fresh session after clearing session manually): falls back to raw history since restart,
+          // ignoring any pre-existing Hub handoff boundary or unconsumed conversation_handoffs row.
+          [
+            { type: "text", text: "Antigravity turn 3 fresh answer." },
+            { type: "done" },
+          ],
         ],
-        // Turn 2: continues on the exact same session with no handoff injection.
-        [
-          { type: "text", text: "Antigravity turn 2 answer." },
-          { type: "done" },
-        ],
-        // Turn 3 (fresh session after clearing session manually): falls back to raw history since restart,
-        // ignoring any pre-existing Hub handoff boundary or unconsumed conversation_handoffs row.
-        [
-          { type: "text", text: "Antigravity turn 3 fresh answer." },
-          { type: "done" },
-        ],
-      ],
-      {
-        runtimeId: "antigravity",
-        model: "gemini-4-neon",
-        now: () => clock,
-      },
-    );
-
-    try {
-      const userId = env.alice.user.id;
-      const convId = env.alice.conversation.id;
-      const getCtx =
-        env.agent.handler.client.methods?.["conversation.context.get"];
-      const compactFn =
-        env.agent.handler.client.methods?.["conversation.compact"];
-
-      const initialCtx = (await getCtx?.(connFor(userId), {
-        conversationId: convId,
-      })) as { context: unknown };
-      expect(initialCtx.context).toBeNull();
-
-      // Turn 1 with huge token counts.
-      const r1 = await env.agent.send(userId, {
-        conversationId: convId,
-        text: "Remember AGY-PRE-HANDOFF-FACT",
-      });
-      await r1.done;
-
-      // Wait briefly to be sure no async threshold compaction fires.
-      await new Promise((r) => setTimeout(r, 30));
-
-      expect(
-        env.storage.conversationContext.getState(userId, convId),
-      ).toBeNull();
-      expect(
-        env.storage.conversationContext.latestActiveHandoff(userId, convId),
-      ).toBeNull();
-      expect(
-        env.events.some((e) => e.type === "conversation.context.updated"),
-      ).toBe(false);
-
-      // Session ID remains intact (not cleared by compaction).
-      const sessionKey = `antigravity:default:${env.bot.id}` as "antigravity";
-      expect(env.storage.runtimeSessions.get(userId, convId, sessionKey)).toBe(
-        "fake-session-1",
+        {
+          runtimeId,
+          model,
+          now: () => clock,
+        },
       );
 
-      // Idle sweep and manual compact are complete no-ops for Antigravity.
-      clock += 120 * 60_000;
-      expect(await env.agent.sweepIdleCompactions()).toBe(0);
-      const manualRes = (await compactFn?.(connFor(userId), {
-        conversationId: convId,
-        reason: "manual",
-      })) as { compacted: boolean; context: unknown };
-      expect(manualRes).toEqual({ compacted: false, context: null });
+      try {
+        const userId = env.alice.user.id;
+        const convId = env.alice.conversation.id;
+        const getCtx =
+          env.agent.handler.client.methods?.["conversation.context.get"];
+        const compactFn =
+          env.agent.handler.client.methods?.["conversation.compact"];
 
-      // Turn 2 resumes the exact same session cleanly.
-      const r2 = await env.agent.send(userId, {
-        conversationId: convId,
-        text: "Follow-up on same session",
-      });
-      await r2.done;
-      expect(env.fake.opened[1]?.resumeId).toBe("fake-session-1");
-      expect(env.fake.inputs[1]).toBe("Follow-up on same session");
+        const initialCtx = (await getCtx?.(connFor(userId), {
+          conversationId: convId,
+        })) as { context: unknown };
+        expect(initialCtx.context).toBeNull();
 
-      // Simulate a pre-rollback live DB state: an unconsumed handoff + handoff divider exist.
-      const boundaryId = newId("message");
-      env.storage.messages.create(userId, {
-        id: boundaryId,
-        conversationId: convId,
-        role: "system",
-        text: "Context refreshed via handoff",
-        final: true,
-        boundary: { kind: "handoff", label: "Context refreshed via handoff" },
-        createdAt: clock + 1,
-      });
-      const staleHandoffId = newId("handoff");
-      env.storage.conversationContext.createHandoff(userId, {
-        id: staleHandoffId,
-        conversationId: convId,
-        botId: env.bot.id,
-        summaryText: "## Active Goal\nSTALE-HANDOFF-MUST-NOT-BE-INJECTED",
-        sourceTokens: 9_000_000,
-        tainted: false,
-        taintSources: [],
-        triggerKind: "threshold",
-        createdAt: clock + 1,
-        boundaryMessageId: boundaryId,
-      });
-      // Drop the stored session so Turn 3 opens a fresh Antigravity session.
-      env.storage.runtimeSessions.clear(userId, convId);
+        // Turn 1 with huge token counts.
+        const r1 = await env.agent.send(userId, {
+          conversationId: convId,
+          text: "Remember AGY-PRE-HANDOFF-FACT",
+        });
+        await r1.done;
 
-      const r3 = await env.agent.send(userId, {
-        conversationId: convId,
-        text: "Fresh session turn after rollback",
-      });
-      await r3.done;
+        // Wait briefly to be sure no async threshold compaction fires.
+        await new Promise((r) => setTimeout(r, 30));
 
-      // Input must stay plain user text (no fenced structured handoff prepended).
-      expect(env.fake.inputs[2]).toBe("Fresh session turn after rollback");
-      expect(env.fake.inputs[2]).not.toContain(
-        "STALE-HANDOFF-MUST-NOT-BE-INJECTED",
-      );
-      // Fallback spec.handoff uses raw history since restart (ignoring the handoff divider).
-      expect(env.fake.opened[2]?.handoff).toContain("AGY-PRE-HANDOFF-FACT");
-      expect(env.fake.opened[2]?.handoff).not.toContain(
-        "STALE-HANDOFF-MUST-NOT-BE-INJECTED",
-      );
-      // Stale handoff was NOT marked consumed by Antigravity.
-      const stillUnconsumed =
-        env.storage.conversationContext.latestActiveHandoff(userId, convId);
-      expect(stillUnconsumed?.consumedAt).toBeUndefined();
-    } finally {
-      await env.agent.close();
-    }
-  });
+        expect(
+          env.storage.conversationContext.getState(userId, convId),
+        ).toBeNull();
+        expect(
+          env.storage.conversationContext.latestActiveHandoff(userId, convId),
+        ).toBeNull();
+        expect(
+          env.events.some((e) => e.type === "conversation.context.updated"),
+        ).toBe(false);
+
+        // Session ID remains intact (not cleared by compaction).
+        const sessionKey =
+          `${runtimeId}:default:${env.bot.id}` as "antigravity";
+        expect(
+          env.storage.runtimeSessions.get(userId, convId, sessionKey),
+        ).toBe("fake-session-1");
+
+        // Idle sweep and manual compact are complete no-ops for every harness.
+        clock += 120 * 60_000;
+        expect(await env.agent.sweepIdleCompactions()).toBe(0);
+        const manualRes = (await compactFn?.(connFor(userId), {
+          conversationId: convId,
+          reason: "manual",
+        })) as { compacted: boolean; context: unknown };
+        expect(manualRes).toEqual({ compacted: false, context: null });
+
+        // Turn 2 resumes the exact same session cleanly.
+        const r2 = await env.agent.send(userId, {
+          conversationId: convId,
+          text: "Follow-up on same session",
+        });
+        await r2.done;
+        expect(env.fake.opened[1]?.resumeId).toBe("fake-session-1");
+        expect(env.fake.inputs[1]).toBe("Follow-up on same session");
+
+        // Simulate a pre-rollback live DB state: an unconsumed handoff + handoff divider exist.
+        const boundaryId = newId("message");
+        env.storage.messages.create(userId, {
+          id: boundaryId,
+          conversationId: convId,
+          role: "system",
+          text: "Context refreshed via handoff",
+          final: true,
+          boundary: { kind: "handoff", label: "Context refreshed via handoff" },
+          createdAt: clock + 1,
+        });
+        const staleHandoffId = newId("handoff");
+        env.storage.conversationContext.createHandoff(userId, {
+          id: staleHandoffId,
+          conversationId: convId,
+          botId: env.bot.id,
+          summaryText: "## Active Goal\nSTALE-HANDOFF-MUST-NOT-BE-INJECTED",
+          sourceTokens: 9_000_000,
+          tainted: false,
+          taintSources: [],
+          triggerKind: "threshold",
+          createdAt: clock + 1,
+          boundaryMessageId: boundaryId,
+        });
+        // Drop the stored session so Turn 3 opens a fresh native session.
+        env.storage.runtimeSessions.clear(userId, convId);
+
+        const r3 = await env.agent.send(userId, {
+          conversationId: convId,
+          text: "Fresh session turn after rollback",
+        });
+        await r3.done;
+
+        // Input must stay plain user text (no fenced structured handoff prepended).
+        expect(env.fake.inputs[2]).toBe("Fresh session turn after rollback");
+        expect(env.fake.inputs[2]).not.toContain(
+          "STALE-HANDOFF-MUST-NOT-BE-INJECTED",
+        );
+        // Fallback spec.handoff uses raw history since restart (ignoring the handoff divider).
+        expect(env.fake.opened[2]?.handoff).toContain("AGY-PRE-HANDOFF-FACT");
+        expect(env.fake.opened[2]?.handoff).not.toContain(
+          "STALE-HANDOFF-MUST-NOT-BE-INJECTED",
+        );
+        // Stale handoff was NOT marked consumed by the harness.
+        const stillUnconsumed =
+          env.storage.conversationContext.latestActiveHandoff(userId, convId);
+        expect(stillUnconsumed?.consumedAt).toBeUndefined();
+      } finally {
+        await env.agent.close();
+      }
+    });
+  }
 });

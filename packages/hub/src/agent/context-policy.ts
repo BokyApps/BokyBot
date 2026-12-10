@@ -63,6 +63,24 @@ export function isAntigravityBot(bot: Bot | null | undefined): boolean {
 }
 
 /**
+ * A harness runtime (`antigravity`, `claude-code`, `codex`, `grok`, `commandcode`,
+ * `opencode`, `acp:*`, ...) owns its native session and its own context compaction.
+ * Only harness brains carry a `runtimeId`; an API brain never does.
+ */
+export function isHarnessRuntime(runtimeId: string | undefined): boolean {
+  return (runtimeId ?? "").trim() !== "";
+}
+
+/**
+ * Every harness brain runs natively: Hub never tracks its context usage, never runs
+ * threshold/idle autocompaction on it, and never rotates its session via a handoff.
+ */
+export function isHarnessBot(bot: Bot | null | undefined): boolean {
+  if (!bot?.brain) return false;
+  return normalizeBrain(bot.brain).kind === "harness";
+}
+
+/**
  * Resolves effective context window, autocompact trigger threshold, idle compaction defaults,
  * and compaction strategy for a bot's active runtime harness or API provider + model.
  */
@@ -77,6 +95,7 @@ export function resolveContextPolicy(input: ContextPolicyInput): ContextPolicy {
 
   // Antigravity (`agy`) manages its own session and context compaction natively;
   // Hub does not run threshold/idle autocompact or handoff session rotation on it.
+  // (Every other harness runtime gets the same treatment below.)
   if (isAntigravityRuntime(rt)) {
     const windowTokens = Math.max(1, overrideWindow ?? 512_000);
     const thresholdTokens = Math.max(
@@ -150,6 +169,21 @@ export function resolveContextPolicy(input: ContextPolicyInput): ContextPolicy {
   const windowTokens = Math.max(1, baseWindow);
   const rawThreshold = overrideThreshold ?? defaultThreshold;
   const thresholdTokens = Math.max(1, Math.min(windowTokens, rawThreshold));
+
+  // Every harness runtime (Claude Code, Codex, Grok, Command Code, ...) manages its own
+  // session and context compaction natively, like Antigravity above: Hub never runs
+  // threshold/idle autocompact or handoff session rotation on it.
+  if (isHarnessRuntime(rt)) {
+    return {
+      windowTokens,
+      thresholdTokens,
+      strategy: "native_compact",
+      autoCompactEnabled: false,
+      idleEnabled: false,
+      idleMinutes: DEFAULT_IDLE_MINUTES,
+      idleMinTokens: DEFAULT_IDLE_MIN_TOKENS,
+    };
+  }
 
   const autoCompactEnabled = input.overrides?.autoCompactEnabled ?? true;
   const idleEnabled = input.overrides?.idleEnabled ?? true;

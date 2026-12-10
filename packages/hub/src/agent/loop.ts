@@ -38,7 +38,7 @@ import type { LlmMessage } from "../providers/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
 import { createCompactionService, formatFencedHandoff } from "./compaction.ts";
 import { DEFAULT_TOOL_OUTPUT_CHARS } from "./context.ts";
-import { isAntigravityRuntime } from "./context-policy.ts";
+import { isHarnessRuntime } from "./context-policy.ts";
 import { createCostAccounting } from "./cost/tracker.ts";
 import {
   type AuditBase,
@@ -447,9 +447,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           conversationId,
           run.triggerMessageId,
           {
-            ignoreHandoffBoundaries: isAntigravityRuntime(
-              runtimeBrain?.runtimeId,
-            ),
+            // Every harness brain runs natively and ignores Hub handoff dividers.
+            ignoreHandoffBoundaries: isHarnessRuntime(runtimeBrain?.runtimeId),
           },
         );
     // OB-47: the trigger message is the one this run is answering. Its attachments are

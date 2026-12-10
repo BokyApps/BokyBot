@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { createReadStream, readdirSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -144,6 +144,44 @@ export const runtimeCommand: RuntimeCommand = async (argv, options) => {
     options.signal.removeEventListener("abort", abort);
   }
 };
+
+/**
+ * Bound on a verification/detection shared by concurrent callers. It runs under its own
+ * signal (never a caller's), so one caller cancelling cannot abort it for the others.
+ */
+const SHARED_VERIFY_TIMEOUT_MS = 5 * 60_000;
+
+/** An internal signal that aborts after `ms`; `done()` clears its (unref'd) timer. */
+export function detachedSignal(ms: number): {
+  signal: AbortSignal;
+  done: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error("Runtime operation timed out")),
+    ms,
+  );
+  (timer as { unref?: () => void }).unref?.();
+  return { signal: controller.signal, done: () => clearTimeout(timer) };
+}
+
+/**
+ * SHA-256 of a file, streamed in bounded chunks and yielding to the event loop between
+ * them, so hashing a 400+ MB runtime binary (Claude Code 2.1.x) never blocks the Hub's
+ * event loop or starves node WebSocket heartbeats, and never holds the whole file in memory.
+ */
+export async function sha256File(
+  path: string,
+  chunkBytes = 1024 * 1024,
+): Promise<string> {
+  const hash = createHash("sha256");
+  const stream = createReadStream(path, { highWaterMark: chunkBytes });
+  for await (const chunk of stream) {
+    hash.update(chunk as Uint8Array);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  return hash.digest("hex");
+}
 
 function abortable<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return task;
@@ -878,7 +916,7 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
             total += (await lstat(actual)).size;
             if (total > 1024 * 1024 * 1024)
               throw new Error("Runtime size limit");
-            hash = sha(await readFile(actual));
+            hash = await sha256File(actual);
             hashed.set(actual, hash);
           }
           files[rel] = hash;
@@ -1040,11 +1078,17 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
     const key = `${id}:${current.version}:${current.recordHash}`;
     let task = verifiedPending.get(key);
     if (!task) {
-      task = verified(id, current, signal).finally(() => {
+      // Shared by every concurrent caller, so it runs under its own bounded signal, never
+      // the first caller's: that caller cancelling must not abort (and poison with a
+      // `RuntimeVerificationError`) the verification a second caller is still waiting on.
+      const shared = detachedSignal(SHARED_VERIFY_TIMEOUT_MS);
+      task = verified(id, current, shared.signal).finally(() => {
+        shared.done();
         if (verifiedPending.get(key) === task) verifiedPending.delete(key);
       });
       verifiedPending.set(key, task);
     }
+    // Each caller races only its own signal against the shared task.
     return signal ? abortable(task, signal) : task;
   }
   async function runDetect(id: ManagedRuntimeId, signal?: AbortSignal) {
@@ -1092,7 +1136,10 @@ export function createRuntimeManager(options: RuntimeManagerOptions) {
   async function detect(id: ManagedRuntimeId, signal?: AbortSignal) {
     let task = detectPending.get(id);
     if (!task) {
-      task = runDetect(id, signal).finally(() => {
+      // As in `verifyManaged`: the shared detection is detached from caller 1's signal.
+      const shared = detachedSignal(SHARED_VERIFY_TIMEOUT_MS);
+      task = runDetect(id, shared.signal).finally(() => {
+        shared.done();
         if (detectPending.get(id) === task) detectPending.delete(id);
       });
       detectPending.set(id, task);

@@ -1445,4 +1445,162 @@ describe("harness/runner: executeRuntime", () => {
       }
     });
   });
+
+  describe("stored native session after a turn (keep)", () => {
+    /**
+     * A session whose `resumeId` the turn can change, as a real adapter does when it
+     * invalidates a broken session (Antigravity INVALID_ARGUMENT / invalid thinking
+     * signature) or opens a fresh replacement.
+     */
+    function mutableAdapter(
+      script: (ctl: {
+        set: (id: string | undefined) => void;
+      }) => AsyncIterable<RuntimeEvent>,
+    ) {
+      const opened: (string | undefined)[] = [];
+      const adapter = makeFakeAdapter(async (spec) => {
+        opened.push(spec.resumeId);
+        let current: string | undefined = spec.resumeId ?? "sess_fresh";
+        return {
+          get resumeId() {
+            return current;
+          },
+          turn: () =>
+            script({
+              set: (id) => {
+                current = id;
+              },
+            }),
+          setModel: async () => {},
+          close: async () => {},
+        };
+      });
+      return { adapter, opened };
+    }
+
+    async function runOnce(adapter: RuntimeAdapter, seed?: string) {
+      const env = setupRuntimeEnv({ adapter });
+      const key = `claude:default:${env.bot.id}` as "claude";
+      const userId = env.alice.user.id;
+      const convId = env.alice.run.conversationId;
+      if (seed) env.storage.runtimeSessions.put(userId, convId, key, seed);
+      const ended = await executeRuntime(
+        env.deps,
+        userId,
+        env.bot,
+        env.activeBrain,
+        env.alice.run,
+        new AbortController().signal,
+        () => false,
+        {
+          unattended: false,
+          state: env.state,
+          specs: [],
+          call: async () => hubAuthored("ok"),
+          devices: [],
+          roster: [],
+          devicePrompt: { list: "", reach: "" },
+          allowedDevices: "all",
+        },
+      );
+      return {
+        env,
+        ended,
+        stored: () => env.storage.runtimeSessions.get(userId, convId, key),
+      };
+    }
+
+    test("a session the adapter invalidates (resumeId cleared) is evicted, not left to be resumed again", async () => {
+      const { adapter, opened } = mutableAdapter(async function* (ctl) {
+        // INVALID_ARGUMENT after tools ran: the adapter drops the broken session.
+        ctl.set(undefined);
+        yield {
+          type: "error",
+          message: "INVALID_ARGUMENT: invalid thinking signature",
+        };
+      });
+      const r = await runOnce(adapter, "sess_broken");
+      expect(opened).toEqual(["sess_broken"]);
+      expect(r.ended.status).toBe("failed");
+      expect(r.stored()).toBeNull();
+    });
+
+    test("a valid session is kept on a successful turn", async () => {
+      const { adapter } = mutableAdapter(async function* () {
+        yield { type: "text", text: "OK" };
+        yield { type: "done" };
+      });
+      const r = await runOnce(adapter, "sess_ok");
+      expect(r.ended.status).toBe("succeeded");
+      expect(r.stored()).toBe("sess_ok");
+    });
+
+    test("a failed turn that did not invalidate its session keeps it (e.g. quota or transient error)", async () => {
+      const { adapter } = mutableAdapter(async function* () {
+        yield { type: "error", message: "UNAVAILABLE (code 503)" };
+      });
+      const r = await runOnce(adapter, "sess_ok");
+      expect(r.ended.status).toBe("failed");
+      expect(r.stored()).toBe("sess_ok");
+    });
+
+    test("a fresh replacement session replaces the broken one", async () => {
+      const { adapter } = mutableAdapter(async function* (ctl) {
+        ctl.set("sess_replacement");
+        yield { type: "text", text: "OK" };
+        yield { type: "done" };
+      });
+      const r = await runOnce(adapter, "sess_broken");
+      expect(r.ended.status).toBe("succeeded");
+      expect(r.stored()).toBe("sess_replacement");
+    });
+
+    test("a new conversation whose first turn reports no session stores nothing and drops nothing", async () => {
+      const { adapter } = mutableAdapter(async function* (ctl) {
+        ctl.set(undefined);
+        yield { type: "error", message: "did not start" };
+      });
+      const r = await runOnce(adapter);
+      expect(r.ended.status).toBe("failed");
+      expect(r.stored()).toBeNull();
+    });
+
+    test("eviction drops only the stale row, never a newer session saved meanwhile", async () => {
+      let putNewer: (id: string) => void = () => {};
+      const { adapter } = mutableAdapter(async function* (ctl) {
+        putNewer("sess_newer");
+        ctl.set(undefined);
+        yield { type: "error", message: "INVALID_ARGUMENT" };
+      });
+      const env = setupRuntimeEnv({ adapter });
+      const key = `claude:default:${env.bot.id}` as "claude";
+      const userId = env.alice.user.id;
+      const convId = env.alice.run.conversationId;
+      env.storage.runtimeSessions.put(userId, convId, key, "sess_broken");
+      putNewer = (id) =>
+        env.storage.runtimeSessions.put(userId, convId, key, id);
+      await executeRuntime(
+        env.deps,
+        userId,
+        env.bot,
+        env.activeBrain,
+        env.alice.run,
+        new AbortController().signal,
+        () => false,
+        {
+          unattended: false,
+          state: env.state,
+          specs: [],
+          call: async () => hubAuthored("ok"),
+          devices: [],
+          roster: [],
+          devicePrompt: { list: "", reach: "" },
+          allowedDevices: "all",
+        },
+      );
+      expect(env.storage.runtimeSessions.get(userId, convId, key)).toBe(
+        "sess_newer",
+      );
+    });
+  });
 });

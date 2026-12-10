@@ -5,6 +5,8 @@ import {
   DEFAULT_IDLE_MIN_TOKENS,
   DEFAULT_IDLE_MINUTES,
   isAntigravityBot,
+  isHarnessBot,
+  isHarnessRuntime,
   MIN_IDLE_FLOOR_TOKENS,
   resolveContextPolicy,
   resolveContextPolicyForBot,
@@ -63,10 +65,17 @@ describe("context-policy", () => {
       "claude-sonnet-4-6[1m]",
       "claude-opus-4-7",
     ]) {
-      const p = resolveContextPolicy({ runtimeId: "claude-code", model });
+      const p = resolveContextPolicy({ providerKind: "anthropic", model });
       expect(p.windowTokens).toBe(1_000_000);
       expect(p.thresholdTokens).toBe(400_000);
       expect(p.strategy).toBe("handoff_rotate");
+
+      // The Claude Code harness keeps the same window but compacts natively.
+      const cc = resolveContextPolicy({ runtimeId: "claude-code", model });
+      expect(cc.windowTokens).toBe(1_000_000);
+      expect(cc.strategy).toBe("native_compact");
+      expect(cc.autoCompactEnabled).toBe(false);
+      expect(cc.idleEnabled).toBe(false);
     }
 
     for (const model of [
@@ -89,7 +98,17 @@ describe("context-policy", () => {
     });
     expect(codex.windowTokens).toBe(272_000);
     expect(codex.thresholdTokens).toBe(244_800);
-    expect(codex.strategy).toBe("handoff_rotate");
+    // The Codex harness compacts natively; Hub never rotates it.
+    expect(codex.strategy).toBe("native_compact");
+    expect(codex.autoCompactEnabled).toBe(false);
+
+    const apiGpt = resolveContextPolicy({
+      providerKind: "openai-compatible",
+      model: "gpt-5.4",
+    });
+    expect(apiGpt.windowTokens).toBe(272_000);
+    expect(apiGpt.thresholdTokens).toBe(244_800);
+    expect(apiGpt.strategy).toBe("handoff_rotate");
 
     const largeConfigured = resolveContextPolicy({
       providerKind: "openai-compatible",
@@ -163,6 +182,80 @@ describe("context-policy", () => {
     expect(p.strategy).toBe("native_compact");
     expect(p.autoCompactEnabled).toBe(false);
     expect(p.idleEnabled).toBe(false);
+    storage.db.close();
+  });
+
+  test("every harness runtime compacts natively; overrides cannot re-enable Hub autocompact", () => {
+    for (const [runtimeId, model] of [
+      ["antigravity", "gemini-4-neon"],
+      ["claude-code", "claude-opus-4-6"],
+      ["claude-code", "claude-sonnet-4-6"],
+      ["codex", "gpt-5.4"],
+      ["grok", "grok-code-fast-1"],
+      ["commandcode", "claude-sonnet-4-6"],
+      ["opencode", "custom-model"],
+      ["acp:gemini", "gemini-2.5-pro"],
+    ] as const) {
+      expect(isHarnessRuntime(runtimeId)).toBe(true);
+      const p = resolveContextPolicy({
+        runtimeId,
+        model,
+        overrides: { autoCompactEnabled: true, idleEnabled: true },
+      });
+      expect(p.strategy).toBe("native_compact");
+      expect(p.autoCompactEnabled).toBe(false);
+      expect(p.idleEnabled).toBe(false);
+      expect(p.windowTokens).toBeGreaterThan(0);
+    }
+    expect(isHarnessRuntime(undefined)).toBe(false);
+    expect(isHarnessRuntime("  ")).toBe(false);
+  });
+
+  test("API brains keep Hub compaction and handoff rotation", () => {
+    for (const input of [
+      { providerKind: "anthropic", model: "claude-sonnet-4-6" },
+      { providerKind: "anthropic", model: "claude-opus-4-6" },
+      { providerKind: "gemini", model: "gemini-4-neon" },
+      { providerKind: "openai-compatible", model: "gpt-5.4" },
+      { model: "grok-4.2" },
+      { model: "custom-model" },
+    ]) {
+      const p = resolveContextPolicy(input);
+      expect(p.strategy).toBe("handoff_rotate");
+      expect(p.autoCompactEnabled).toBe(true);
+      expect(p.idleEnabled).toBe(true);
+    }
+  });
+
+  test("isHarnessBot covers every harness brain (and legacy runtime brains) but not API brains", () => {
+    const storage = memoryStorage();
+    const { user, bot } = seedTenant(storage, "alice", "owner");
+    for (const runtimeId of [
+      "antigravity",
+      "claude-code",
+      "codex",
+      "grok",
+      "commandcode",
+    ]) {
+      const harnessBot = storage.bots.update(user.id, bot.id, {
+        brain: { kind: "harness", runtimeId, accountId: "default" },
+      });
+      expect(harnessBot).not.toBeNull();
+      if (!harnessBot) continue;
+      expect(isHarnessBot(harnessBot)).toBe(true);
+      expect(isAntigravityBot(harnessBot)).toBe(runtimeId === "antigravity");
+      const p = resolveContextPolicyForBot(storage, user.id, harnessBot);
+      expect(p.strategy).toBe("native_compact");
+      expect(p.autoCompactEnabled).toBe(false);
+      expect(p.idleEnabled).toBe(false);
+    }
+    expect(isHarnessBot({ ...bot, brain: undefined })).toBe(false);
+    expect(
+      isHarnessBot({
+        ...bot,
+        brain: { kind: "api", providerId: bot.model?.providerId },
+      } as typeof bot),
+    ).toBe(false);
     storage.db.close();
   });
 });

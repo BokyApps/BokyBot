@@ -93,6 +93,26 @@ export function runtimeSessionsRepo(db: Database) {
       ).run(userId, conversationId, runtimeId, resumeId);
     },
 
+    /**
+     * Evicts one stored native session the runtime reported as broken or reset (e.g. an
+     * Antigravity `INVALID_ARGUMENT` / invalid thinking signature, or a session the CLI could
+     * no longer find). Only the row still holding `resumeId` goes, so a newer session another
+     * turn already saved is never dropped. Returns how many rows went (0 or 1).
+     */
+    drop(
+      userId: UserId,
+      conversationId: ConversationId,
+      runtimeId: RuntimeId,
+      resumeId: string,
+    ): number {
+      return db
+        .query(
+          `DELETE FROM runtime_sessions
+           WHERE user_id = ? AND conversation_id = ? AND runtime_id = ? AND resume_id = ?`,
+        )
+        .run(userId, conversationId, runtimeId, resumeId).changes;
+    },
+
     /** OB-32: drops every runtime session of the conversation; returns how many went. */
     clear(userId: UserId, conversationId: ConversationId): number {
       conversationGenerations.set(
