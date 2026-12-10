@@ -45,8 +45,6 @@ export const ID_PREFIXES = {
   desktopHelp: "dhf",
   // GitHub / Forgejo account PAT connection for bot & project repository access.
   gitAccount: "git",
-  // Structured handoff artifact created during context rotation.
-  handoff: "hnd",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -123,8 +121,6 @@ export const DesktopHelpId = idSchema("desktopHelp");
 export type DesktopHelpId = z.infer<typeof DesktopHelpId>;
 export const GitAccountId = idSchema("gitAccount");
 export type GitAccountId = z.infer<typeof GitAccountId>;
-export const HandoffId = idSchema("handoff");
-export type HandoffId = z.infer<typeof HandoffId>;
 
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lowercase
 

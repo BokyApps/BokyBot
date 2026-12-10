@@ -1035,21 +1035,6 @@ export class HubClient {
     return this.#request("conversation.restart", { conversationId });
   }
 
-  /** Fetches the conversation's live context window state and compaction policy. */
-  conversationContextGet(
-    conversationId: ConversationId,
-  ): Promise<ResultOf<typeof ClientToHub, "conversation.context.get">> {
-    return this.#request("conversation.context.get", { conversationId });
-  }
-
-  /** Manually refreshes the conversation via a structured handoff + fresh session rotation. */
-  conversationCompact(
-    conversationId: ConversationId,
-    reason: "manual" = "manual",
-  ): Promise<ResultOf<typeof ClientToHub, "conversation.compact">> {
-    return this.#request("conversation.compact", { conversationId, reason });
-  }
-
   /**
    * OB-61: starts a topical (one-off) chat with a bot. Its title and expiry are the user's;
    * an absent expiry is a week. The Hub refuses a bot the caller can't see (NotFound).

@@ -89,64 +89,6 @@ export function brainBoundary(
   };
 }
 
-/** Formats token counts cleanly for handoff labels (e.g. `412000` -> `412k`, `1000000` -> `1M`). */
-export function formatCompactTokenCount(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
-  }
-  if (tokens >= 1_000) {
-    return `${Math.round(tokens / 1_000)}k`;
-  }
-  return String(Math.round(tokens));
-}
-
-/** Divider stored when a conversation rotates to a fresh session via a structured handoff. */
-export function handoffBoundary(
-  conversationId: ConversationId,
-  label: string,
-  at: number,
-): BoundaryRow {
-  return {
-    id: newId("message"),
-    conversationId,
-    role: "system",
-    text: "",
-    final: true,
-    boundary: {
-      kind: "handoff",
-      label: cleanLabel(label) || "Context refreshed via handoff",
-    },
-    createdAt: at,
-  };
-}
-
-/** Stores a `handoff` divider row and puts it on the message stream. */
-export function storeHandoffBoundary(options: {
-  storage: Pick<Storage, "messages">;
-  emit: Emit;
-  userId: UserId;
-  conversationId: ConversationId;
-  sourceTokens?: number | undefined;
-  label?: string | undefined;
-  at: number;
-}): Message {
-  const { storage, emit, userId, conversationId, sourceTokens, label, at } =
-    options;
-  const resolvedLabel =
-    label ??
-    (sourceTokens !== undefined && sourceTokens > 0
-      ? `Context refreshed via handoff · ${formatCompactTokenCount(sourceTokens)} → fresh session`
-      : "Context refreshed via handoff");
-  const message = storage.messages.create(
-    userId,
-    handoffBoundary(conversationId, resolvedLabel, at),
-  );
-  emit(userId, { type: "message.created", data: { message } });
-  return message;
-}
-
 /**
  * OB-62: the brain a bot will think with, as the header names it: `model:effort`, the model
  * alone with no level. A harness without a model is named by the harness, as OB-57's header

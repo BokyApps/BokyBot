@@ -28,7 +28,6 @@ import type {
   BotId,
   BrowserHelp,
   Conversation,
-  ConversationContext,
   ConversationId,
   DesktopDeviceView,
   DesktopHelp,
@@ -78,8 +77,6 @@ export interface HubState {
   /** The last `seq` applied. 0 means nothing yet. Resume with this. */
   readonly lastSeq: number;
   readonly conversations: Readonly<Record<string, Conversation>>;
-  /** Live context window usage & compaction state by conversation id (in memory only). */
-  readonly conversationContexts: Readonly<Record<string, ConversationContext>>;
   /** By conversation id. */
   readonly messages: Readonly<Record<string, ConversationMessages>>;
   readonly runs: Readonly<Record<string, Run>>;
@@ -181,7 +178,6 @@ const EMPTY_RECORD: Readonly<Record<string, never>> = Object.freeze({});
 export const initialState: HubState = Object.freeze({
   lastSeq: 0,
   conversations: EMPTY_RECORD,
-  conversationContexts: EMPTY_RECORD,
   messages: EMPTY_RECORD,
   runs: EMPTY_RECORD,
   runIds: EMPTY_RECORD,
@@ -278,14 +274,6 @@ class Draft {
         break;
       case "conversation.deleted":
         this.removeConversation(e.data.conversationId);
-        break;
-      case "conversation.context.updated":
-        if (!this.#gone(e.data.conversationId)) {
-          this.s.conversationContexts = this.#w(this.s.conversationContexts);
-          (this.s.conversationContexts as Record<string, ConversationContext>)[
-            e.data.conversationId
-          ] = e.data.context;
-        }
         break;
       case "message.created":
       case "message.updated":
@@ -402,12 +390,6 @@ class Draft {
     if (own(this.s.conversations, id)) {
       this.s.conversations = this.#w(this.s.conversations);
       delete (this.s.conversations as Record<string, Conversation>)[id];
-    }
-    if (own(this.s.conversationContexts, id)) {
-      this.s.conversationContexts = this.#w(this.s.conversationContexts);
-      delete (
-        this.s.conversationContexts as Record<string, ConversationContext>
-      )[id];
     }
     if (own(this.s.messages, id)) {
       this.s.messages = this.#w(this.s.messages);
@@ -1786,15 +1768,6 @@ export function selectChatScreenSessions(
   return NO_SCREEN_SESSIONS;
 }
 
-export function selectConversationContext(
-  state: HubState,
-  conversationId: string | undefined,
-): ConversationContext | undefined {
-  return conversationId
-    ? own(state.conversationContexts, conversationId)
-    : undefined;
-}
-
 // ── The store ───────────────────────────────────────────────────────────────────
 
 export interface HubStore {
@@ -1816,11 +1789,6 @@ export interface HubStore {
   pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
-  /** Updates or clears one conversation's context window state from an RPC answer (`conversation.context.get` / `conversation.compact`). */
-  setConversationContext(
-    conversationId: string,
-    context: ConversationContext | null,
-  ): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
   reset(): void;
 }
@@ -1875,23 +1843,6 @@ export function createStore(initial: HubState = initialState): HubStore {
       set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
-    setConversationContext(conversationId, context) {
-      if (Object.hasOwn(state.deleted, conversationId)) return;
-      if (context === null) {
-        if (!own(state.conversationContexts, conversationId)) return;
-        const next = { ...state.conversationContexts };
-        delete next[conversationId];
-        set({ ...state, conversationContexts: next });
-        return;
-      }
-      set({
-        ...state,
-        conversationContexts: {
-          ...state.conversationContexts,
-          [conversationId]: context,
-        },
-      });
-    },
     reset: () => set(initialState),
   };
 }

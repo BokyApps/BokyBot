@@ -778,40 +778,15 @@ export type MessageRequester = z.infer<typeof MessageRequester>;
  * `restart` line is where the bot starts fresh: the Hub stores it as a message-shaped row so
  * the transcript keeps it across reloads, but it is never model input, never counts toward
  * the history limit and is not matched by the history tools. A `brain` line is informational
- * (the hand-over still carries the conversation across a brain switch). A `handoff` line marks
- * a context refresh + fresh session rotation via a structured handoff artifact. `label` is the
- * Hub's own display text ("Boss restarted", "Boss now uses gpt-6-luna:high",
- * "Context refreshed via handoff"), never a value from another user; clients render it as text.
+ * (the hand-over still carries the conversation across a brain switch). `label` is the Hub's
+ * own display text ("Boss restarted", "Boss now uses gpt-6-luna:high"), never a value from
+ * another user; clients render it as text.
  */
 export const MessageBoundary = z.object({
-  kind: z.enum(["restart", "brain", "handoff"]),
+  kind: z.enum(["restart", "brain"]),
   label: z.string().min(1).max(200).optional(),
 });
 export type MessageBoundary = z.infer<typeof MessageBoundary>;
-
-export const CompactionStrategy = z.enum(["handoff_rotate", "native_compact"]);
-export type CompactionStrategy = z.infer<typeof CompactionStrategy>;
-
-export const CompactionKind = z.enum(["manual", "threshold", "idle"]);
-export type CompactionKind = z.infer<typeof CompactionKind>;
-
-export const ConversationContext = z.object({
-  usedTokens: z.number().int().nonnegative(),
-  windowTokens: z.number().int().positive(),
-  thresholdTokens: z.number().int().positive(),
-  percent: z.number().min(0).max(100),
-  strategy: CompactionStrategy,
-  autoCompactEnabled: z.boolean(),
-  idleEnabled: z.boolean(),
-  idleMinutes: z.number().int().positive(),
-  idleMinTokens: z.number().int().nonnegative(),
-  compacting: z.boolean(),
-  lastCompactedAt: Timestamp.optional(),
-  lastCompactionKind: CompactionKind.optional(),
-  hasActiveHandoff: z.boolean(),
-  canCompact: z.boolean(),
-});
-export type ConversationContext = z.infer<typeof ConversationContext>;
 
 /**
  * A chat message. Only user input and the **final** assistant answer are messages;

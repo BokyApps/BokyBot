@@ -937,18 +937,6 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       refused: NOT_FOUND,
     },
   ],
-  "conversation.context.get": [
-    {
-      params: (v) => ({ conversationId: v.conversation.id }),
-      refused: NOT_FOUND,
-    },
-  ],
-  "conversation.compact": [
-    {
-      params: (v) => ({ conversationId: v.conversation.id, reason: "manual" }),
-      refused: NOT_FOUND,
-    },
-  ],
   // OB-61: another user's bot cannot be started as a topical chat, and another user's
   // conversation cannot be renamed or given an expiry.
   "conversation.createTopic": [

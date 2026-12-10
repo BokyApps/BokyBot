@@ -13,15 +13,13 @@ import type {
 import type { AttachmentStore } from "../../attachments/store.ts";
 import type { LlmMessage } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
-import type { StoredConversationHandoff } from "../../storage/conversation-context.ts";
 import type { Storage } from "../../storage/index.ts";
 import { attachmentSection, loadAttachments } from "../attachments.ts";
 import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
 import { systemMessageFenceSource } from "./email.ts";
 
 export interface HistoryLoaderDeps {
-  storage: Pick<Storage, "messages" | "runs"> &
-    Partial<Pick<Storage, "conversationContext">>;
+  storage: Pick<Storage, "messages" | "runs">;
   attachments: Pick<AttachmentStore, "read"> | undefined;
   historyLimit: number;
   held: (text: string, found: HoldContext) => string;
@@ -51,12 +49,7 @@ export interface HistoryLoader {
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
-    opts?: { ignoreHandoffBoundaries?: boolean },
-  ): Promise<{
-    messages: LlmMessage[];
-    taint: TrustSource[];
-    handoff?: StoredConversationHandoff;
-  }>;
+  ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }>;
   /**
    * OB-47: the triggering user message as this run's model reads it: the user's text, then
    * each attachment in order with its content — a fenced text file, a note naming anything
@@ -76,42 +69,14 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
-    opts?: { ignoreHandoffBoundaries?: boolean },
-  ): Promise<{
-    messages: LlmMessage[];
-    taint: TrustSource[];
-    handoff?: StoredConversationHandoff;
-  }> {
-    let all: Message[];
-    let handoff: StoredConversationHandoff | null = null;
-    if (opts?.ignoreHandoffBoundaries) {
-      // OB-62: harness runtimes manage their own session natively and ignore Hub handoff dividers.
-      all = storage.messages.historySince(userId, conversationId, {
-        limit: historyLimit,
-      });
-    } else {
-      // OB-62 / context handoff: model prompt loading starts after the newest `restart` or
-      // `handoff` divider; when the newest divider is a `handoff`, the stored structured
-      // handoff artifact supplies prior context and preserves taint without raw pre-handoff rows.
-      const segment = storage.messages.promptHistorySince(
-        userId,
-        conversationId,
-        { limit: historyLimit },
-      );
-      all = segment.messages;
-      handoff =
-        segment.handoffBoundaryId !== null
-          ? (storage.conversationContext?.latestActiveHandoff(
-              userId,
-              conversationId,
-            ) ?? null)
-          : null;
-    }
+  ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }> {
+    // OB-62: a restart divider is where this bot's context starts fresh: everything above
+    // the newest one is shown in the transcript but never reaches a model again (the query
+    // also keeps dividers out of the limit).
+    const all = storage.messages.historySince(userId, conversationId, {
+      limit: historyLimit,
+    });
     const taint = new Set<TrustSource>();
-    if (handoff?.tainted) {
-      for (const t of handoff.taintSources) taint.add(t);
-      if (handoff.taintSources.length === 0) taint.add("model");
-    }
     const messages: LlmMessage[] = [];
     for (const m of all) {
       if (m.boundary) continue;
@@ -190,11 +155,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         });
       }
     }
-    return {
-      messages,
-      taint: [...taint],
-      ...(handoff ? { handoff } : {}),
-    };
+    return { messages, taint: [...taint] };
   }
 
   async function renderModelUserTurn(

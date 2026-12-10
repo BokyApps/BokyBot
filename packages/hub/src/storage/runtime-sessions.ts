@@ -21,7 +21,6 @@ export function runtimeSessionsRepo(db: Database) {
    * on the old brain can't revive the one a change dropped.
    */
   const brainGenerations = new Map<BotId, number>();
-  const conversationGenerations = new Map<ConversationId, number>();
   let allGeneration = 0;
   return {
     get(
@@ -115,10 +114,6 @@ export function runtimeSessionsRepo(db: Database) {
 
     /** OB-32: drops every runtime session of the conversation; returns how many went. */
     clear(userId: UserId, conversationId: ConversationId): number {
-      conversationGenerations.set(
-        conversationId,
-        (conversationGenerations.get(conversationId) ?? 0) + 1,
-      );
       return db
         .query(
           "DELETE FROM runtime_sessions WHERE user_id = ? AND conversation_id = ?",
@@ -185,11 +180,6 @@ export function runtimeSessionsRepo(db: Database) {
     /** OB-50: see `dropForBot` / `dropAll`; a turn compares this before it saves its session back. */
     brainGeneration(botId: BotId): number {
       return (brainGenerations.get(botId) ?? 0) + allGeneration;
-    },
-
-    /** Bumped by `clear(userId, conversationId)` and `dropAll`; guards against stale resumeId writes after handoff rotation. */
-    conversationGeneration(conversationId: ConversationId): number {
-      return (conversationGenerations.get(conversationId) ?? 0) + allGeneration;
     },
   };
 }

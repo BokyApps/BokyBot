@@ -24,10 +24,6 @@ import {
 import type { LlmMessage } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
 import { storeRestartBoundary } from "../boundary.ts";
-import {
-  type CompactionService,
-  createCompactionService,
-} from "../compaction.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { errorName } from "../dispatch/util.ts";
 import {
@@ -62,7 +58,6 @@ export interface ChatCoordinatorDeps {
   active: Map<RunId, ActiveRun>;
   restarts: Map<ConversationId, number>;
   orderedBy: Map<RunId, { botId: BotId; name: string }>;
-  compaction?: CompactionService;
   isClosing: () => boolean;
   maxActivePerUser: number;
   maxActiveTasksPerUser?: number;
@@ -112,7 +107,6 @@ export function createChatCoordinator(
     active,
     restarts,
     orderedBy,
-    compaction,
     isClosing,
     maxActivePerUser,
     maxActiveTasksPerUser = DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
@@ -122,16 +116,6 @@ export function createChatCoordinator(
   } = deps;
   const { storage, stream, logger } = options;
   const { held } = sanitizers;
-  const compactionService =
-    compaction ??
-    createCompactionService({
-      options,
-      sanitizers,
-      active,
-      restarts,
-      isClosing,
-      now,
-    });
 
   /**
    * OB-63: each conversation's messages that are waiting for a run, oldest first. The cap
@@ -869,16 +853,6 @@ export function createChatCoordinator(
           error: errorName(e),
         });
       }
-      if (
-        !isClosing() &&
-        ended.status === "succeeded" &&
-        ended.trigger !== "delegation" &&
-        !handoffs.hasQueued(runId) &&
-        !activeChatRun(chatId) &&
-        !(waiting.get(chatId)?.length ?? 0)
-      ) {
-        void compactionService.maybeCompactAfterTurn(userId, chatId);
-      }
     });
     return { conversationId, messageId, runId, done };
   };
@@ -993,7 +967,6 @@ export function createChatCoordinator(
           const botName =
             storage.bots.getVisible(userId, conversation.botId)?.name ??
             "The bot";
-          const restartAt = now();
           stream.commit((emit) => {
             storeRestartBoundary({
               storage,
@@ -1001,40 +974,10 @@ export function createChatCoordinator(
               userId,
               conversationId: conversation.id,
               botName,
-              at: restartAt,
+              at: now(),
             });
           });
-          compactionService.resetAfterRestart(
-            userId,
-            params.conversationId,
-            restartAt,
-          );
           return { stopped, cleared };
-        },
-        "conversation.context.get": async (conn, params) => {
-          const userId = conn.identity.userId;
-          const conversation = storage.conversations.get(
-            userId,
-            params.conversationId,
-          );
-          if (!conversation) throw notFound();
-          const context = compactionService.getContext(
-            userId,
-            params.conversationId,
-          );
-          return { context };
-        },
-        "conversation.compact": async (conn, params) => {
-          const res = await compactionService.compactConversation(
-            conn.identity.userId,
-            params.conversationId,
-            { trigger: params.reason ?? "manual" },
-          );
-          return {
-            compacted: res.compacted,
-            context: res.context,
-            ...(res.handoffId ? { handoffId: res.handoffId } : {}),
-          };
         },
         // OB-61: a one-off chat with a bot, with fresh context. A group is always a
         // topic; a main chat is made by `chat.send` on first use, never here.

@@ -548,9 +548,6 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       dataDir: config.dataDir,
       folders: botFolders,
     },
-    compaction: {
-      idleSweepMs: 60_000,
-    },
     logger,
     now,
   });

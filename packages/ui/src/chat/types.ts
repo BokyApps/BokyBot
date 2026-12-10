@@ -13,7 +13,6 @@ import type {
   BotBrain,
   BrowserHelp,
   Conversation,
-  ConversationContext,
   DesktopHelp,
   Device,
   Message,
@@ -266,12 +265,6 @@ export interface ChatViewProps {
     | ((
         conversationId: Conversation["id"],
       ) => Promise<{ stopped: number; cleared: number }>)
-    | undefined;
-  /** Live context window usage & compaction policy for the open conversation. */
-  conversationContext?: ConversationContext | undefined;
-  /** Manually refreshes the open conversation via a structured handoff + fresh session rotation. */
-  onCompact?:
-    | ((conversationId: Conversation["id"]) => Promise<void>)
     | undefined;
   /**
    * AA-02: a share from the Android shell waiting for a chat. The list shows a

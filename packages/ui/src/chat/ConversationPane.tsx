@@ -53,7 +53,6 @@ import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
 import { ContextDivider } from "./ContextDivider.tsx";
-import { ContextMeter } from "./ContextMeter.tsx";
 import { FlowCards } from "./FlowCards.tsx";
 import {
   brainSummary,
@@ -145,8 +144,6 @@ export function ConversationPane({
   onUpdateTopic,
   onDeleteTopic,
   onRestart,
-  conversationContext,
-  onCompact,
   share,
   onShareApplied,
   onChangeBrain,
@@ -174,8 +171,6 @@ export function ConversationPane({
   onUpdateTopic: ChatViewProps["onUpdateTopic"];
   onDeleteTopic: ChatViewProps["onDeleteTopic"];
   onRestart: ChatViewProps["onRestart"];
-  conversationContext?: ChatViewProps["conversationContext"];
-  onCompact?: ChatViewProps["onCompact"];
   share: ChatViewProps["share"];
   onShareApplied: ChatViewProps["onShareApplied"];
   onChangeBrain: ChatViewProps["onChangeBrain"];
@@ -729,13 +724,6 @@ export function ConversationPane({
               </p>
             ) : null}
           </div>
-          {selected && conversationContext ? (
-            <ContextMeter
-              context={conversationContext}
-              running={running}
-              onCompact={onCompact ? () => onCompact(selected.id) : undefined}
-            />
-          ) : null}
           {headerFor && (widget || bot) ? (
             <div className="flex shrink-0 gap-1">
               {bot && onNewTopic ? (

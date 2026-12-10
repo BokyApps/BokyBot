@@ -20,7 +20,6 @@ import type {
   Approval,
   BrowserHelp,
   Conversation,
-  ConversationContext,
   DesktopDeviceView,
   DesktopHelp,
   Device,
@@ -63,7 +62,6 @@ import {
   selectChatSecretRequests,
   selectConversation,
   selectConversationApprovals,
-  selectConversationContext,
   selectConversationQuarantines,
   selectConversationScreenSessions,
   selectConversationSecretRequests,
@@ -162,14 +160,6 @@ export function useConversation(
 ): Conversation | undefined {
   return useHubSelector((s) =>
     conversationId ? selectConversation(s, conversationId) : undefined,
-  );
-}
-
-export function useConversationContext(
-  conversationId: string | null | undefined,
-): ConversationContext | undefined {
-  return useHubSelector((s) =>
-    selectConversationContext(s, conversationId ?? undefined),
   );
 }
 
