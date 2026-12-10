@@ -876,8 +876,11 @@ describe("SSH keys in Vault panel", () => {
     );
     await s.click("Add item");
     await until(() => s.hasRow("Prod Bastion"), "the pasted ssh key");
-    expect(s.view.container.textContent).toContain("ED25519");
-    expect(s.view.container.textContent).toContain("deploy@10.0.0.10 +1");
+    const bastionRow = s.row("Prod Bastion");
+    expect(bastionRow.getByText("ED25519")).toBeTruthy();
+    expect(s.view.container.textContent).not.toContain("deploy@10.0.0.10");
+    expect(s.view.container.textContent).not.toContain("SHA256:");
+    expect(s.view.container.textContent).not.toContain("Passphrase");
     expect(s.view.container.textContent).not.toContain("abc123");
 
     // 2. Generate Ed25519 key via hub RPC

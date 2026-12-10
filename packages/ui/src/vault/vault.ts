@@ -103,29 +103,7 @@ export function vaultSubtitle(
         : "Sudo on a device that is no longer paired";
     }
     case "ssh_key": {
-      const parts: string[] = [];
-      if (item.keyType) parts.push(item.keyType.toUpperCase());
-      const hosts = item.hosts ?? [];
-      if (item.sshUsername && hosts.length > 0) {
-        parts.push(
-          `${item.sshUsername}@${hosts[0]}${hosts.length > 1 ? ` +${hosts.length - 1}` : ""}`,
-        );
-      } else if (hosts.length > 0) {
-        parts.push(
-          `${hosts[0]}${hosts.length > 1 ? ` +${hosts.length - 1}` : ""}`,
-        );
-      } else if (item.sshUsername) {
-        parts.push(`${item.sshUsername}@*`);
-      }
-      if (item.fingerprint) {
-        parts.push(
-          item.fingerprint.length > 22
-            ? `${item.fingerprint.slice(0, 22)}…`
-            : item.fingerprint,
-        );
-      }
-      if (item.hasPassphrase) parts.push("Passphrase");
-      return parts.length > 0 ? parts.join(" · ") : "SSH key";
+      return item.keyType ? item.keyType.toUpperCase() : "SSH key";
     }
   }
 }

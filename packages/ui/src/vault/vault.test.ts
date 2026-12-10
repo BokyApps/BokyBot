@@ -640,8 +640,18 @@ describe("SSH keys in Vault helpers", () => {
   });
 
   test("formats ssh_key subtitle and matches ssh metadata in query search", () => {
-    expect(vaultSubtitle(f.vaultSshKey)).toContain("ED25519");
-    expect(vaultSubtitle(f.vaultSshKey)).toContain("deploy@203.0.113.10");
+    expect(vaultSubtitle(f.vaultSshKey)).toBe("ED25519");
+    expect(
+      vaultSubtitle({
+        ...f.vaultSshKey,
+        sshUsername: "deploy",
+        hosts: ["203.0.113.10", "bastion.example:2222"],
+        fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+        hasPassphrase: true,
+      }),
+    ).toBe("ED25519");
+    const { keyType: _keyType, ...sshWithoutKeyType } = f.vaultSshKey;
+    expect(vaultSubtitle(sshWithoutKeyType)).toBe("SSH key");
     expect(vaultMatchesQuery(f.vaultSshKey, "203.0.113.10")).toBe(true);
     expect(vaultMatchesQuery(f.vaultSshKey, "deploy")).toBe(true);
     expect(vaultMatchesQuery(f.vaultSshKey, "ed25519")).toBe(true);
