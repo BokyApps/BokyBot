@@ -213,23 +213,40 @@ export function eventsRepo(db: Database) {
         );
       }
       const limit = pageSize(opts.limit, 1000, 10_000);
-      const traceClause = opts.excludeTraceSteps
-        ? " AND type != 'trace.step'"
-        : "";
       if (opts.maxSeq !== undefined) {
+        if (opts.excludeTraceSteps) {
+          return db
+            .query<EventRow, [string, number, number, number]>(
+              `SELECT seq, ts, type, data FROM events
+               WHERE user_id = ? AND seq > ? AND seq <= ? AND type != 'trace.step'
+               ORDER BY seq LIMIT ?`,
+            )
+            .all(userId, after, opts.maxSeq, limit)
+            .map((r) => fromRow(userId, r));
+        }
         return db
           .query<EventRow, [string, number, number, number]>(
             `SELECT seq, ts, type, data FROM events
-             WHERE user_id = ? AND seq > ? AND seq <= ?${traceClause}
+             WHERE user_id = ? AND seq > ? AND seq <= ?
              ORDER BY seq LIMIT ?`,
           )
           .all(userId, after, opts.maxSeq, limit)
           .map((r) => fromRow(userId, r));
       }
+      if (opts.excludeTraceSteps) {
+        return db
+          .query<EventRow, [string, number, number]>(
+            `SELECT seq, ts, type, data FROM events
+             WHERE user_id = ? AND seq > ? AND type != 'trace.step'
+             ORDER BY seq LIMIT ?`,
+          )
+          .all(userId, after, limit)
+          .map((r) => fromRow(userId, r));
+      }
       return db
         .query<EventRow, [string, number, number]>(
           `SELECT seq, ts, type, data FROM events
-           WHERE user_id = ? AND seq > ?${traceClause} ORDER BY seq LIMIT ?`,
+           WHERE user_id = ? AND seq > ? ORDER BY seq LIMIT ?`,
         )
         .all(userId, after, limit)
         .map((r) => fromRow(userId, r));
@@ -255,19 +272,24 @@ export function eventsRepo(db: Database) {
         excludeTraceSteps?: boolean;
       } = {},
     ): Event[] {
-      const sql = opts.excludeTraceSteps
-        ? `SELECT seq, ts, type, data FROM events
-           WHERE user_id = ? AND seq < ? AND type != 'trace.step'
-           ORDER BY seq DESC LIMIT ?`
-        : `SELECT seq, ts, type, data FROM events
-           WHERE user_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`;
+      const before = opts.before ?? Number.MAX_SAFE_INTEGER;
+      const limit = pageSize(opts.limit, 100, 10_000);
+      if (opts.excludeTraceSteps) {
+        return db
+          .query<EventRow, [string, number, number]>(
+            `SELECT seq, ts, type, data FROM events
+             WHERE user_id = ? AND seq < ? AND type != 'trace.step'
+             ORDER BY seq DESC LIMIT ?`,
+          )
+          .all(userId, before, limit)
+          .map((r) => fromRow(userId, r));
+      }
       return db
-        .query<EventRow, [string, number, number]>(sql)
-        .all(
-          userId,
-          opts.before ?? Number.MAX_SAFE_INTEGER,
-          pageSize(opts.limit, 100, 10_000),
+        .query<EventRow, [string, number, number]>(
+          `SELECT seq, ts, type, data FROM events
+           WHERE user_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`,
         )
+        .all(userId, before, limit)
         .map((r) => fromRow(userId, r));
     },
 
