@@ -36,6 +36,10 @@ data class HubState(
   val deletedConversations: Set<String> = emptySet(),
   val botsVersion: Long = 0L,
   val lastReadAtByConversation: Map<String, Long> = emptyMap(),
+  val hasMoreMessagesByConversation: Map<String, Boolean> = emptyMap(),
+  val loadingOlderMessages: Set<String> = emptySet(),
+  val loadingTraceRunIds: Set<String> = emptySet(),
+  val loadedTraceRunIds: Set<String> = emptySet(),
 )
 
 object HubSelectors {

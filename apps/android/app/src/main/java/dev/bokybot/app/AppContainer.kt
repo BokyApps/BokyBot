@@ -2,11 +2,13 @@ package dev.bokybot.app
 
 import android.content.Context
 import coil3.ImageLoader
-import dev.bokybot.app.cache.FileHubCache
+import dev.bokybot.app.cache.HubCache
+import dev.bokybot.app.cache.RoomHubCache
 import dev.bokybot.app.core.BotInfo
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
 import dev.bokybot.app.network.AuthHttpClient
+import dev.bokybot.app.network.HttpBootstrapClient
 import dev.bokybot.app.network.HubHttpClients
 import dev.bokybot.app.network.HubImageLoader
 import dev.bokybot.app.network.NetworkMonitor
@@ -49,8 +51,9 @@ class AppContainer(context: Context) {
 
   val baseHttpClient = HubHttpClients.baseClient()
   val authHttpClient = AuthHttpClient(baseHttpClient, BuildConfig.DEBUG)
+  val bootstrapHttpClient = HttpBootstrapClient(baseHttpClient, BuildConfig.DEBUG)
   val uploadClient = UploadClient(baseHttpClient, BuildConfig.DEBUG)
-  val hubCache = FileHubCache(File(appContext.filesDir, "hub_cache"))
+  val hubCache: HubCache = RoomHubCache.create(appContext)
 
   val botCache = WidgetStores.bots(appContext)
   val widgetStore = WidgetStores.widgets(appContext)
@@ -165,7 +168,7 @@ class AppContainer(context: Context) {
     if (_activeClient.value?.hub?.id == hubId) {
       _activeClient.value?.clearLocalStateOnSignOut()
     } else {
-      hubCache.clear(hubId)
+      appScope.launch { hubCache.clear(hubId) }
     }
     clearImageCache()
     transcriptStore.markHubSignedOut(hubId)
@@ -186,7 +189,7 @@ class AppContainer(context: Context) {
     PendingShares.drop(hub.id)
     PendingSignIn(appContext).clearIfHub(hub.id)
     secretStore.clearHub(hub.id)
-    hubCache.clear(hub.id)
+    appScope.launch { hubCache.clear(hub.id) }
     botCache.clear(hub.id)
     transcriptStore.forgetHub(hub.id)
     widgetStore.forgetHub(hub.id)
@@ -243,6 +246,7 @@ class AppContainer(context: Context) {
           FavouriteBotWidget.updateHub(appContext, hub.id)
           deviceAccess.onHubSignedOut(hub.id)
         },
+        bootstrapClient = bootstrapHttpClient,
       )
     _activeClient.value = client
     client.start()

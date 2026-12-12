@@ -1,15 +1,17 @@
 package dev.bokybot.app.rpc
 
 import dev.bokybot.app.cache.HubCache
-import dev.bokybot.app.cache.HubSnapshot
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.Login
+import dev.bokybot.app.network.BootstrapFetchResult
+import dev.bokybot.app.network.HubBootstrapClient
 import dev.bokybot.app.protocol.ApprovalRespondResult
 import dev.bokybot.app.protocol.AuthResult
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.protocol.BotListResult
 import dev.bokybot.app.protocol.ChatSendResult
 import dev.bokybot.app.protocol.ConversationDeleteResult
+import dev.bokybot.app.protocol.ConversationMessagesResult
 import dev.bokybot.app.protocol.ConversationRestartResult
 import dev.bokybot.app.protocol.ConversationResult
 import dev.bokybot.app.protocol.DeviceApproveResult
@@ -25,10 +27,13 @@ import dev.bokybot.app.protocol.PushUnsubscribeResult
 import dev.bokybot.app.protocol.RpcFrameCodec
 import dev.bokybot.app.protocol.RpcInboundFrame
 import dev.bokybot.app.protocol.RunCancelResult
+import dev.bokybot.app.protocol.RunTraceStepsResult
 import dev.bokybot.app.protocol.SecretAnswerResult
 import dev.bokybot.app.protocol.SubscribeResult
 import dev.bokybot.app.protocol.TaskListResult
+import dev.bokybot.app.protocol.TraceStep
 import dev.bokybot.app.security.HubSecretStore
+import dev.bokybot.app.state.HubCacheDelta
 import dev.bokybot.app.state.HubState
 import dev.bokybot.app.state.HubStateReducer
 import java.io.IOException
@@ -126,12 +131,18 @@ class HubRpcClient(
   private val randomSample: () -> Double = { Random.nextDouble() },
   private val onBotsSynced: (List<dev.bokybot.app.protocol.Bot>) -> Unit = {},
   private val onAuthCleared: () -> Unit = {},
+  private val bootstrapClient: HubBootstrapClient? = null,
+  private val eventBatchWindowMs: Long = DEFAULT_EVENT_BATCH_WINDOW_MS,
 ) {
   companion object {
     private const val CLOSE_HEARTBEAT_TIMEOUT = 4000
     private const val CLOSE_SIGNED_OUT = 4001
+    private const val CLOSE_BACKPRESSURE = 4002
     private const val MAX_INVALID_FRAMES = 5
     private const val SEND_ATTEMPTS = 3
+    private const val EVENT_CHANNEL_CAPACITY = 512
+    private const val EVENT_BATCH_MAX = 100
+    const val DEFAULT_EVENT_BATCH_WINDOW_MS = 50L
 
     private val secureRandom = SecureRandom()
 
@@ -149,7 +160,7 @@ class HubRpcClient(
   }
 
   private val scope = CoroutineScope(SupervisorJob() + dispatcher)
-  private val eventChannel = Channel<HubEvent>(Channel.UNLIMITED)
+  private val eventChannel = Channel<HubEvent>(EVENT_CHANNEL_CAPACITY)
   private val nextId = AtomicLong(1L)
   private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
 
@@ -193,18 +204,75 @@ class HubRpcClient(
   fun start() {
     if (closed || started) return
     started = true
-    val cached = cache.load(hub.id)
-    if (cached != null) {
-      val loaded = cached.toState()
-      _hubState.value = loaded
-      lastSyncedBotsVersion = loaded.botsVersion
-    }
-    scope.launch {
-      for (event in eventChannel) {
-        applyInboundEvent(event)
+    // Start batched event drainer (bounded channel, single draft pass + single StateFlow emission per batch).
+    scope.launch { drainEventBatches() }
+    // Hydrate SQLite/Room cache off the main thread before opening the WebSocket sync loop.
+    lifecycleJob =
+      scope.launch {
+        hydrateCacheOffMainThread()
+        runConnectionLoop()
+      }
+  }
+
+  private fun hydrateCacheOffMainThread() {
+    val loaded =
+      try {
+        cache.loadState(hub.id)
+      } catch (_: OutOfMemoryError) {
+        null
+      } catch (_: Exception) {
+        null
+      }
+    if (loaded != null) {
+      synchronized(stateLock) {
+        if (_hubState.value.lastSeq == 0L && loaded.lastSeq > 0L) {
+          _hubState.value = loaded
+          lastSyncedBotsVersion = loaded.botsVersion
+        } else if (_hubState.value.conversations.isEmpty() && loaded.conversations.isNotEmpty()) {
+          _hubState.value = loaded
+          lastSyncedBotsVersion = loaded.botsVersion
+        }
       }
     }
-    lifecycleJob = scope.launch { runConnectionLoop() }
+  }
+
+  private suspend fun drainEventBatches() {
+    val batch = ArrayList<HubEvent>(EVENT_BATCH_MAX)
+    while (!closed) {
+      val first = eventChannel.receiveCatching().getOrNull() ?: break
+      batch.clear()
+      batch.add(first)
+
+      // Drain any immediately queued events up to batch cap.
+      while (batch.size < EVENT_BATCH_MAX) {
+        val next = eventChannel.tryReceive().getOrNull() ?: break
+        batch.add(next)
+      }
+
+      // If more events may be streaming in right behind this one, coalesce briefly (e.g. 50ms)
+      // so high-frequency bursts emit one StateFlow update instead of flooding Compose.
+      if (batch.size < EVENT_BATCH_MAX && eventBatchWindowMs > 0L) {
+        val deadline = clockMs() + eventBatchWindowMs
+        while (batch.size < EVENT_BATCH_MAX) {
+          val remaining = deadline - clockMs()
+          if (remaining <= 0L) break
+          val polled =
+            try {
+              withTimeout(remaining) { eventChannel.receiveCatching().getOrNull() }
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+              break
+            }
+          if (polled == null) break
+          batch.add(polled)
+          while (batch.size < EVENT_BATCH_MAX) {
+            val next = eventChannel.tryReceive().getOrNull() ?: break
+            batch.add(next)
+          }
+        }
+      }
+
+      applyInboundBatch(batch)
+    }
   }
 
   /** Triggers an immediate reconnect (for example when connectivity changes or user retries). */
@@ -240,8 +308,15 @@ class HubRpcClient(
 
   /** Marks a conversation read locally so unread counts drop and persist. */
   fun markConversationRead(conversationId: String, readAtMs: Long = clockMs()) {
-    _hubState.update { HubStateReducer.markConversationRead(it, conversationId, readAtMs) }
-    schedulePersist()
+    val updated =
+      synchronized(stateLock) {
+        val prev = _hubState.value
+        val next = HubStateReducer.markConversationRead(prev, conversationId, readAtMs)
+        if (next === prev) return
+        _hubState.value = next
+        next
+      }
+    scheduleDeltaPersist(HubCacheDelta(metaChanged = true), updated)
   }
 
   /** Clears local cache and resets client state (used on explicit sign-out). */
@@ -249,9 +324,12 @@ class HubRpcClient(
     activeAuthenticated = false
     activeSocket?.close(1000, "signed out")
     activeSocket = null
-    cache.clear(hub.id)
-    _hubState.value = HubState()
+    synchronized(stateLock) {
+      subscribeHeadSeq = null
+      _hubState.value = HubState()
+    }
     _connectionState.value = ConnectionState.AuthRequired(null)
+    scope.launch { cache.clear(hub.id) }
     onAuthCleared()
   }
 
@@ -272,11 +350,14 @@ class HubRpcClient(
 
   suspend fun listBots(): BotListResult =
     call("bot.list", JsonObject(emptyMap()), BotListResult.serializer()).also { res ->
-      _hubState.update { state ->
-        state.copy(bots = res.bots, primaryBotId = res.primaryBotId)
-      }
+      val updated =
+        synchronized(stateLock) {
+          val next = _hubState.value.copy(bots = res.bots, primaryBotId = res.primaryBotId)
+          _hubState.value = next
+          next
+        }
       onBotsSynced(res.bots)
-      schedulePersist()
+      scheduleDeltaPersist(HubCacheDelta(metaChanged = true, botsChanged = true), updated)
     }
 
   suspend fun listTasks(stateFilter: String? = null, botId: String? = null): TaskListResult {
@@ -285,13 +366,115 @@ class HubRpcClient(
       botId?.let { put("botId", it) }
     }
     val res = call("task.list", params, TaskListResult.serializer())
-    _hubState.update { current ->
-      val map = LinkedHashMap<String, dev.bokybot.app.protocol.Task>()
-      for (t in res.tasks) map[t.id] = t
-      current.copy(tasks = map)
-    }
-    schedulePersist()
+    val (updated, removedIds) =
+      synchronized(stateLock) {
+        val prev = _hubState.value
+        val map = LinkedHashMap<String, dev.bokybot.app.protocol.Task>(res.tasks.size)
+        for (t in res.tasks) map[t.id] = t
+        val removed = prev.tasks.keys - map.keys
+        val next = prev.copy(tasks = map)
+        _hubState.value = next
+        next to removed
+      }
+    scheduleDeltaPersist(
+      HubCacheDelta(upsertedTasks = res.tasks, deletedTaskIds = removedIds),
+      updated,
+    )
     return res
+  }
+
+  /**
+   * Paginates older messages for [conversationId] via `conversation.messages`, prepending them
+   * into [hubState] and persisting only the newly loaded rows incrementally to Room.
+   */
+  suspend fun loadOlderMessages(
+    conversationId: String,
+    limit: Int = 50,
+  ): Boolean {
+    val oldestId: String?
+    synchronized(stateLock) {
+      val current = _hubState.value
+      if (conversationId in current.loadingOlderMessages) return false
+      if (current.hasMoreMessagesByConversation[conversationId] != true) return false
+      oldestId = current.messages[conversationId]?.firstOrNull()?.id
+      _hubState.value = current.copy(loadingOlderMessages = current.loadingOlderMessages + conversationId)
+    }
+    return try {
+      val params = buildJsonObject {
+        put("conversationId", conversationId)
+        oldestId?.let { put("before", it) }
+        put("limit", limit.coerceIn(1, 200))
+      }
+      val res = call("conversation.messages", params, ConversationMessagesResult.serializer())
+      val updated =
+        synchronized(stateLock) {
+          val next =
+            HubStateReducer.prependMessages(
+              state = _hubState.value,
+              conversationId = conversationId,
+              older = res.messages,
+              hasMore = res.hasMore,
+            )
+          _hubState.value = next
+          next
+        }
+      if (res.messages.isNotEmpty() || !res.hasMore) {
+        scheduleDeltaPersist(
+          HubCacheDelta(metaChanged = true, upsertedMessages = res.messages),
+          updated,
+        )
+      }
+      res.messages.isNotEmpty()
+    } catch (e: CancellationException) {
+      synchronized(stateLock) {
+        _hubState.update { it.copy(loadingOlderMessages = it.loadingOlderMessages - conversationId) }
+      }
+      throw e
+    } catch (_: Exception) {
+      synchronized(stateLock) {
+        _hubState.update { it.copy(loadingOlderMessages = it.loadingOlderMessages - conversationId) }
+      }
+      false
+    }
+  }
+
+  /**
+   * Fetches a run's `trace_steps` on demand via `run.traceSteps` when the user expands a
+   * `TraceAccordion`. Cached strictly in the bounded in-memory LRU — never persisted to SQLite.
+   */
+  suspend fun loadRunTraceSteps(runId: String): List<TraceStep> {
+    synchronized(stateLock) {
+      val current = _hubState.value
+      if (runId in current.loadedTraceRunIds) {
+        return current.stepsByRun[runId].orEmpty()
+      }
+      if (runId in current.loadingTraceRunIds) {
+        return current.stepsByRun[runId].orEmpty()
+      }
+      _hubState.value = current.copy(loadingTraceRunIds = current.loadingTraceRunIds + runId)
+    }
+    return try {
+      val res =
+        call(
+          "run.traceSteps",
+          buildJsonObject { put("runId", runId) },
+          RunTraceStepsResult.serializer(),
+        )
+      synchronized(stateLock) {
+        _hubState.update { HubStateReducer.setRunTraceSteps(it, runId, res.steps) }
+      }
+      res.steps
+    } catch (e: CancellationException) {
+      synchronized(stateLock) {
+        _hubState.update { it.copy(loadingTraceRunIds = it.loadingTraceRunIds - runId) }
+      }
+      throw e
+    } catch (_: Exception) {
+      synchronized(stateLock) {
+        _hubState.update { it.copy(loadingTraceRunIds = it.loadingTraceRunIds - runId) }
+      }
+      _hubState.value.stepsByRun[runId].orEmpty()
+    }
   }
 
   suspend fun sendChat(
@@ -346,14 +529,18 @@ class HubRpcClient(
       expiryDays?.let { put("expiryDays", it) }
     }
     val result = call("conversation.createTopic", params, ConversationResult.serializer())
-    _hubState.update { state ->
-      if (result.conversation.id in state.deletedConversations) {
-        state
-      } else {
-        state.copy(conversations = state.conversations + (result.conversation.id to result.conversation))
+    val updated =
+      synchronized(stateLock) {
+        val state = _hubState.value
+        if (result.conversation.id in state.deletedConversations) {
+          state
+        } else {
+          val next = state.copy(conversations = state.conversations + (result.conversation.id to result.conversation))
+          _hubState.value = next
+          next
+        }
       }
-    }
-    schedulePersist()
+    scheduleDeltaPersist(HubCacheDelta(upsertedConversations = listOf(result.conversation)), updated)
     return result
   }
 
@@ -370,14 +557,18 @@ class HubRpcClient(
         },
         ConversationResult.serializer(),
       )
-    _hubState.update { state ->
-      if (result.conversation.id in state.deletedConversations) {
-        state
-      } else {
-        state.copy(conversations = state.conversations + (result.conversation.id to result.conversation))
+    val updated =
+      synchronized(stateLock) {
+        val state = _hubState.value
+        if (result.conversation.id in state.deletedConversations) {
+          state
+        } else {
+          val next = state.copy(conversations = state.conversations + (result.conversation.id to result.conversation))
+          _hubState.value = next
+          next
+        }
       }
-    }
-    schedulePersist()
+    scheduleDeltaPersist(HubCacheDelta(upsertedConversations = listOf(result.conversation)), updated)
     return result
   }
 
@@ -611,7 +802,16 @@ class HubRpcClient(
         }
 
         override fun onMessage(text: String) {
-          when (val frame = RpcFrameCodec.decode(text, activeMaxFrameBytes)) {
+          val frame =
+            try {
+              RpcFrameCodec.decode(text, activeMaxFrameBytes)
+            } catch (_: OutOfMemoryError) {
+              socketHandle.close(CLOSE_BACKPRESSURE, "frame decode oom")
+              return
+            } catch (_: Exception) {
+              RpcInboundFrame.Invalid
+            }
+          when (frame) {
             is RpcInboundFrame.SuccessResponse -> {
               pending.remove(RpcFrameCodec.idKey(frame.id))?.complete(frame.result)
             }
@@ -638,9 +838,19 @@ class HubRpcClient(
             }
             is RpcInboundFrame.Notification -> {
               if (frame.method == "event") {
-                val event = HubEventParser.parse(frame.params)
+                val event =
+                  try {
+                    HubEventParser.parse(frame.params)
+                  } catch (_: OutOfMemoryError) {
+                    socketHandle.close(CLOSE_BACKPRESSURE, "event parse oom")
+                    return
+                  }
                 if (event != null) {
-                  eventChannel.trySend(event)
+                  val offered = eventChannel.trySend(event)
+                  if (!offered.isSuccess && !closed) {
+                    // Bounded buffer filled: reconnect cleanly from last persisted seq rather than OOMing.
+                    socketHandle.close(CLOSE_BACKPRESSURE, "event queue overflow")
+                  }
                 }
               }
             }
@@ -780,32 +990,69 @@ class HubRpcClient(
           }
         }
 
-      // 5. Initial sync: bot.list + client.subscribe(cursor) + best-effort task.list
+      // 5. Initial sync:
+      //    - On fresh state (`lastSeq == 0`) with a bootstrap client, fetch lean gzipped
+      //      `GET /api/client/bootstrap` (no historical traces), commit to Room in one
+      //      transaction, then subscribe from `headSeq` with `includeTraces = "live"`.
+      //    - On warm state (`lastSeq > 0`), subscribe from `lastSeq` with `includeTraces = "live"`,
+      //      falling back to bootstrap on `CursorExpired`.
       _connectionState.value = ConnectionState.Syncing(0L)
-      val botsResult = callRaw(initialSocket, "bot.list", JsonObject(emptyMap()), BotListResult.serializer())
-      synchronized(stateLock) {
-        _hubState.update { state ->
-          state.copy(bots = botsResult.bots, primaryBotId = botsResult.primaryBotId)
-        }
-      }
-      onBotsSynced(botsResult.bots)
-
-      subscribeWithCursorRecovery(initialSocket)
-
-      // Best-effort task list refresh (members or Hubs with projects off may get Forbidden).
-      try {
-        val taskResult = callRaw(initialSocket, "task.list", JsonObject(emptyMap()), TaskListResult.serializer())
-        synchronized(stateLock) {
-          _hubState.update { state ->
-            val map = LinkedHashMap<String, dev.bokybot.app.protocol.Task>()
-            for (t in taskResult.tasks) map[t.id] = t
-            state.copy(tasks = map)
+      val initialSeq = synchronized(stateLock) { _hubState.value.lastSeq.coerceAtLeast(0L) }
+      var usedBootstrap = false
+      if (initialSeq == 0L && bootstrapClient != null) {
+        when (val boot = fetchAndApplyBootstrap(token)) {
+          BootstrapOutcome.Applied -> {
+            usedBootstrap = true
+            val headSeq = synchronized(stateLock) { _hubState.value.lastSeq }
+            val sub = subscribeWithTraceFilter(initialSocket, headSeq)
+            finishSubscribeTransition(sub)
+          }
+          BootstrapOutcome.NotSupported -> {
+            // Older Hub: gracefully fall back to legacy WS replay sync.
+          }
+          is BootstrapOutcome.Unauthorized -> {
+            initialSocket.close(CLOSE_SIGNED_OUT, "unauthorized")
+            clearAuthAndNotify(boot.message)
+            return SessionOutcome.StopLoop
+          }
+          is BootstrapOutcome.Failed -> {
+            initialSocket.close(1001, "bootstrap failed")
+            return SessionOutcome.Retry(wasStable = false, message = boot.message)
           }
         }
-      } catch (_: RpcCallException) {
-        // Ignore Forbidden / NotFound when tasks feature is off or user is member.
       }
-      schedulePersist()
+
+      if (!usedBootstrap) {
+        val botsResult =
+          callRaw(initialSocket, "bot.list", JsonObject(emptyMap()), BotListResult.serializer())
+        synchronized(stateLock) {
+          _hubState.update { state ->
+            state.copy(bots = botsResult.bots, primaryBotId = botsResult.primaryBotId)
+          }
+        }
+        onBotsSynced(botsResult.bots)
+
+        val recoveryOutcome = subscribeWithCursorRecovery(initialSocket, token)
+        if (recoveryOutcome is SessionOutcome) {
+          return recoveryOutcome
+        }
+
+        // Best-effort task list refresh (members or Hubs with projects off may get Forbidden).
+        try {
+          val taskResult =
+            callRaw(initialSocket, "task.list", JsonObject(emptyMap()), TaskListResult.serializer())
+          synchronized(stateLock) {
+            _hubState.update { state ->
+              val map = LinkedHashMap<String, dev.bokybot.app.protocol.Task>()
+              for (t in taskResult.tasks) map[t.id] = t
+              state.copy(tasks = map)
+            }
+          }
+        } catch (_: RpcCallException) {
+          // Ignore Forbidden / NotFound when tasks feature is off or user is member.
+        }
+        scheduleFullReplacePersist()
+      }
 
       // Wait until the socket disconnects.
       val (closeCode, closeReason) = disconnected.await()
@@ -830,6 +1077,9 @@ class HubRpcClient(
       return SessionOutcome.Retry(wasStable = wasStable, message = e.message)
     } catch (e: CancellationException) {
       throw e
+    } catch (_: OutOfMemoryError) {
+      initialSocket.close(CLOSE_BACKPRESSURE, "oom recovery")
+      return SessionOutcome.Retry(wasStable = false, message = "Recovered from memory pressure")
     } catch (e: Exception) {
       initialSocket.close(1001, "connect error")
       val wasStable =
@@ -843,16 +1093,76 @@ class HubRpcClient(
     }
   }
 
-  private suspend fun subscribeWithCursorRecovery(socket: WsSocket) {
-    val initialCursor = synchronized(stateLock) { _hubState.value.lastSeq.coerceAtLeast(0L) }
-    val sub =
-      try {
+  private sealed interface BootstrapOutcome {
+    data object Applied : BootstrapOutcome
+
+    data object NotSupported : BootstrapOutcome
+
+    data class Unauthorized(val message: String?) : BootstrapOutcome
+
+    data class Failed(val message: String?) : BootstrapOutcome
+  }
+
+  private suspend fun fetchAndApplyBootstrap(token: String): BootstrapOutcome {
+    val client = bootstrapClient ?: return BootstrapOutcome.NotSupported
+    return when (val res = client.fetch(hub.origin, token)) {
+      is BootstrapFetchResult.Success -> {
+        while (eventChannel.tryReceive().isSuccess) Unit
+        val next =
+          synchronized(stateLock) {
+            subscribeHeadSeq = null
+            val hydrated = HubStateReducer.applyBootstrap(_hubState.value, res.payload)
+            _hubState.value = hydrated
+            lastSyncedBotsVersion = hydrated.botsVersion
+            hydrated
+          }
+        // Persist the entire bootstrap snapshot atomically in a single Room transaction.
+        cache.replaceAll(hub.id, next)
+        onBotsSynced(next.bots)
+        BootstrapOutcome.Applied
+      }
+      is BootstrapFetchResult.Unauthorized -> BootstrapOutcome.Unauthorized(res.message)
+      BootstrapFetchResult.NotSupported -> BootstrapOutcome.NotSupported
+      is BootstrapFetchResult.Failed -> BootstrapOutcome.Failed(res.message)
+    }
+  }
+
+  private suspend fun subscribeWithTraceFilter(
+    socket: WsSocket,
+    cursor: Long,
+  ): SubscribeResult =
+    try {
+      callRaw(
+        socket,
+        "client.subscribe",
+        buildJsonObject {
+          put("cursor", cursor)
+          put("includeTraces", "live")
+        },
+        SubscribeResult.serializer(),
+      )
+    } catch (e: RpcCallException) {
+      // Backward compatibility safeguard: older Hubs reject unknown `includeTraces` param.
+      if (e.code == ErrorCode.INVALID_PARAMS) {
         callRaw(
           socket,
           "client.subscribe",
-          buildJsonObject { put("cursor", initialCursor) },
+          buildJsonObject { put("cursor", cursor) },
           SubscribeResult.serializer(),
         )
+      } else {
+        throw e
+      }
+    }
+
+  private suspend fun subscribeWithCursorRecovery(
+    socket: WsSocket,
+    token: String,
+  ): SessionOutcome? {
+    val initialCursor = synchronized(stateLock) { _hubState.value.lastSeq.coerceAtLeast(0L) }
+    val sub =
+      try {
+        subscribeWithTraceFilter(socket, initialCursor)
       } catch (e: RpcCallException) {
         if (e.code == ErrorCode.CURSOR_EXPIRED && initialCursor > 0L) {
           // Drop any stale buffered events before resetting state to 0.
@@ -870,56 +1180,88 @@ class HubRpcClient(
               )
             }
           }
-          callRaw(
-            socket,
-            "client.subscribe",
-            buildJsonObject { put("cursor", 0L) },
-            SubscribeResult.serializer(),
-          )
+          if (bootstrapClient != null) {
+            when (val boot = fetchAndApplyBootstrap(token)) {
+              BootstrapOutcome.Applied -> {
+                val headSeq = synchronized(stateLock) { _hubState.value.lastSeq }
+                subscribeWithTraceFilter(socket, headSeq)
+              }
+              BootstrapOutcome.NotSupported -> subscribeWithTraceFilter(socket, 0L)
+              is BootstrapOutcome.Unauthorized -> {
+                socket.close(CLOSE_SIGNED_OUT, "unauthorized")
+                clearAuthAndNotify(boot.message)
+                return SessionOutcome.StopLoop
+              }
+              is BootstrapOutcome.Failed -> {
+                socket.close(1001, "bootstrap recovery failed")
+                return SessionOutcome.Retry(wasStable = false, message = boot.message)
+              }
+            }
+          } else {
+            subscribeWithTraceFilter(socket, 0L)
+          }
         } else {
           throw e
         }
       }
+    finishSubscribeTransition(sub)
+    return null
+  }
+
+  private fun finishSubscribeTransition(sub: SubscribeResult) {
     val validDevices = sub.deviceIds?.toSet()
-    synchronized(stateLock) {
-      if (validDevices != null) {
-        _hubState.update { HubStateReducer.pruneDevices(it, validDevices) }
-      }
-      subscribeHeadSeq = sub.headSeq
-      _connectionState.value =
-        if (_hubState.value.lastSeq >= sub.headSeq) {
-          ConnectionState.Live
-        } else {
-          ConnectionState.Syncing(sub.headSeq)
+    var prunedDevices: Set<String> = emptySet()
+    val nextState =
+      synchronized(stateLock) {
+        var current = _hubState.value
+        if (validDevices != null) {
+          prunedDevices = current.devices.keys - validDevices
+          current = HubStateReducer.pruneDevices(current, validDevices)
+          _hubState.value = current
         }
+        subscribeHeadSeq = sub.headSeq
+        _connectionState.value =
+          if (current.lastSeq >= sub.headSeq) {
+            ConnectionState.Live
+          } else {
+            ConnectionState.Syncing(sub.headSeq)
+          }
+        current
+      }
+    if (prunedDevices.isNotEmpty()) {
+      scheduleDeltaPersist(HubCacheDelta(deletedDeviceIds = prunedDevices), nextState)
     }
   }
 
-  private fun applyInboundEvent(event: HubEvent) {
+  private fun applyInboundBatch(events: List<HubEvent>) {
+    if (events.isEmpty()) return
     var syncedBots: List<dev.bokybot.app.protocol.Bot>? = null
-    var changed = false
-    synchronized(stateLock) {
-      val prev = _hubState.value
-      val next = HubStateReducer.apply(prev, event)
-      if (next !== prev) {
-        changed = true
-        _hubState.value = next
-        val targetHead = subscribeHeadSeq
-        if (targetHead != null && _connectionState.value is ConnectionState.Syncing && next.lastSeq >= targetHead) {
-          _connectionState.value = ConnectionState.Live
+    val result =
+      synchronized(stateLock) {
+        val prev = _hubState.value
+        val reduced = HubStateReducer.applyBatch(prev, events)
+        if (reduced.changed) {
+          val next = reduced.state
+          _hubState.value = next
+          val targetHead = subscribeHeadSeq
+          if (targetHead != null && _connectionState.value is ConnectionState.Syncing && next.lastSeq >= targetHead) {
+            _connectionState.value = ConnectionState.Live
+          }
+          if (next.botsVersion != lastSyncedBotsVersion) {
+            lastSyncedBotsVersion = next.botsVersion
+            syncedBots = next.bots
+          }
         }
-        if (next.botsVersion != lastSyncedBotsVersion) {
-          lastSyncedBotsVersion = next.botsVersion
-          syncedBots = next.bots
-        }
+        reduced
       }
-    }
-    if (changed) {
+    if (result.changed) {
       if (syncedBots != null) {
         onBotsSynced(syncedBots!!)
         scheduleBotListRefresh()
       }
-      schedulePersist()
+      if (result.delta.hasChanges) {
+        cache.applyDelta(hub.id, result.delta, result.state)
+      }
     }
   }
 
@@ -937,12 +1279,24 @@ class HubRpcClient(
       }
   }
 
-  private fun schedulePersist() {
+  private fun scheduleDeltaPersist(delta: HubCacheDelta, stateSnapshot: HubState) {
+    if (!delta.hasChanges) return
+    scope.launch {
+      if (!closed) {
+        cache.applyDelta(hub.id, delta, stateSnapshot)
+      }
+    }
+  }
+
+  private fun scheduleFullReplacePersist() {
     persistJob?.cancel()
     persistJob =
       scope.launch {
         delay(persistDelayMs)
-        cache.save(hub.id, HubSnapshot.fromState(_hubState.value))
+        if (!closed) {
+          val snapshot = synchronized(stateLock) { _hubState.value }
+          cache.replaceAll(hub.id, snapshot)
+        }
       }
   }
 

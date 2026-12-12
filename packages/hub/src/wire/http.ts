@@ -48,6 +48,7 @@ import type { HubUpdatesService } from "../updates/index.ts";
 import { voiceRoutes } from "../voice/routes.ts";
 import type { WireAgent } from "./agent.ts";
 import type { WireCapabilities, WireProviders } from "./capabilities.ts";
+import { clientBootstrapRoutes } from "./client-bootstrap.ts";
 import type { WireContext } from "./common.ts";
 import type { WireConnectors } from "./connectors.ts";
 import type { WireNodes } from "./nodes.ts";
@@ -379,6 +380,7 @@ export interface WireRoutesDeps extends WireContext {
   proxy: WireAgent["proxy"];
   /** AA-09: the widget chat endpoints send through the agent loop's own `send`. */
   agent: WireAgent["agent"];
+  projects: WireAgent["projects"];
   version?: string | undefined;
   commit?: string | undefined;
 }
@@ -409,6 +411,12 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
       capabilities,
       attachments,
       logger,
+    })(app);
+    // Streamlined lean bootstrap for native/mobile clients (gzipped, no historical traces).
+    clientBootstrapRoutes({
+      sessionUser: (token) => (token ? accounts.sessionUser(token) : null),
+      storage,
+      projects: deps.projects,
     })(app);
     // AA-09: the home-screen widget's chat. The session cookie is the credential and the
     // POST carries this Hub's own Origin plus the widget header, so nothing a hostile page

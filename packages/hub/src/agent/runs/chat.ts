@@ -937,6 +937,24 @@ export function createChatCoordinator(
         "run.cancel": (conn, params) => ({
           cancelled: cancel(conn.identity.userId, params.runId),
         }),
+        "run.traceSteps": (conn, params) => {
+          const userId = conn.identity.userId;
+          const run = storage.runs.get(userId, params.runId);
+          if (!run) throw notFound();
+          return { steps: storage.traceSteps.listForRun(userId, run.id) };
+        },
+        "conversation.messages": (conn, params) => {
+          const userId = conn.identity.userId;
+          const conversation = storage.conversations.get(
+            userId,
+            params.conversationId,
+          );
+          if (!conversation) throw notFound();
+          return storage.messages.pageBefore(userId, conversation.id, {
+            ...(params.before !== undefined ? { before: params.before } : {}),
+            ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          });
+        },
         // OB-32: stop the conversation's turns and drop its runtime sessions, so the next
         // message starts fresh with the bots as they are now. The caller's own only.
         "conversation.restart": (conn, params) => {

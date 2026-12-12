@@ -201,6 +201,21 @@ export function approvalsRepo(db: Database) {
         .map(fromRow);
     },
 
+    /** Pending approvals `userId` may decide (own runs or shared-device decider). */
+    listPendingForDecider(userId: UserId, limit?: number): Approval[] {
+      return db
+        .query<ApprovalRow, [string, number]>(
+          `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args,
+                  args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified,
+                  taint_sources, created_at, expires_at, decider_id
+           FROM approvals
+           WHERE COALESCE(decider_id, user_id) = ? AND status = 'pending'
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        )
+        .all(userId, pageSize(limit, 200, 500))
+        .map(fromRow);
+    },
+
     /**
      * Settles a pending approval. Returns the settled approval, or `null` if there is no
      * such approval for this user or it was no longer pending (already decided, expired or

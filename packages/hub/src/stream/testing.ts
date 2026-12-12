@@ -96,8 +96,15 @@ export async function startStreamHub(
 }
 
 /** Subscribes from `cursor` and returns the response (`{ result }` or `{ error }`). */
-export function subscribe(socket: TestSocket, cursor: number) {
-  return socket.call(ClientToHub, "client.subscribe", { cursor });
+export function subscribe(
+  socket: TestSocket,
+  cursor: number,
+  includeTraces?: "all" | "live" | "none",
+) {
+  return socket.call(ClientToHub, "client.subscribe", {
+    cursor,
+    ...(includeTraces !== undefined ? { includeTraces } : {}),
+  });
 }
 
 /** The next `n` events the socket receives, skipping anything that isn't an event. */

@@ -716,6 +716,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun loadOlderMessages(conversationId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      client.loadOlderMessages(conversationId)
+    }
+  }
+
+  fun loadRunTraceSteps(runId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      client.loadRunTraceSteps(runId)
+    }
+  }
+
   fun respondApproval(approval: Approval, decision: String, scope: String = "once") {
     val client = activeClient.value ?: return
     viewModelScope.launch {

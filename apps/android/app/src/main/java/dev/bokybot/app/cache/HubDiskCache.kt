@@ -12,6 +12,7 @@ import dev.bokybot.app.protocol.SecretRequest
 import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.protocol.TraceStep
 import dev.bokybot.app.protocol.User
+import dev.bokybot.app.state.HubCacheDelta
 import dev.bokybot.app.state.HubState
 import dev.bokybot.app.state.HubStateReducer
 import java.io.File
@@ -19,8 +20,8 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.Serializable
 
 /**
- * Serializable snapshot of non-secret Hub state for instant cold-start rendering prior to
- * `client.subscribe(lastSeq)`. Never stores tokens, secret values, or ephemeral help cards.
+ * Serializable snapshot of non-secret Hub state. Never stores tokens, secret values,
+ * ephemeral help cards, or historical `trace_steps`.
  */
 @Serializable
 data class HubSnapshot(
@@ -39,6 +40,7 @@ data class HubSnapshot(
   val tasks: List<Task> = emptyList(),
   val deletedConversations: List<String> = emptyList(),
   val lastReadAtByConversation: Map<String, Long> = emptyMap(),
+  val hasMoreMessagesByConversation: Map<String, Boolean> = emptyMap(),
 ) {
   companion object {
     const val VERSION = 1
@@ -53,13 +55,15 @@ data class HubSnapshot(
         conversations = state.conversations.values.toList(),
         messages = state.messages.values.flatten(),
         runs = state.runs.values.toList(),
-        steps = state.stepsByRun.values.flatten(),
+        // Historical trace_steps are NEVER persisted to disk.
+        steps = emptyList(),
         approvals = state.approvals.values.toList(),
         secretRequests = state.secretRequests.values.toList(),
         devices = state.devices.values.toList(),
         tasks = state.tasks.values.toList(),
         deletedConversations = state.deletedConversations.toList(),
         lastReadAtByConversation = state.lastReadAtByConversation,
+        hasMoreMessagesByConversation = state.hasMoreMessagesByConversation,
       )
   }
 
@@ -87,15 +91,6 @@ data class HubSnapshot(
         runIdMap.getOrPut(r.conversationId) { ArrayList() }.add(r.id)
       }
     }
-    val stepMap = LinkedHashMap<String, MutableList<TraceStep>>()
-    for (s in steps) {
-      if (s.conversationId !in deleted) {
-        stepMap.getOrPut(s.runId) { ArrayList() }.add(s)
-      }
-    }
-    for (list in stepMap.values) {
-      list.sortBy { it.index }
-    }
     val approvalMap = LinkedHashMap<String, Approval>(approvals.size)
     for (a in approvals) {
       if (a.conversationId !in deleted) approvalMap[a.id] = a
@@ -113,6 +108,7 @@ data class HubSnapshot(
       taskMap[t.id] = t
     }
     val readMap = lastReadAtByConversation.filterKeys { it !in deleted }
+    val hasMoreMap = hasMoreMessagesByConversation.filter { (k, v) -> v && k !in deleted }
     return HubState(
       lastSeq = lastSeq.coerceAtLeast(0L),
       user = user,
@@ -122,13 +118,15 @@ data class HubSnapshot(
       messages = msgMap,
       runs = runMap,
       runIdsByConversation = runIdMap,
-      stepsByRun = stepMap,
+      // Historical trace_steps are kept in-memory only and fetched on demand.
+      stepsByRun = emptyMap(),
       approvals = approvalMap,
       secretRequests = secretMap,
       devices = deviceMap,
       tasks = taskMap,
       deletedConversations = deleted,
       lastReadAtByConversation = readMap,
+      hasMoreMessagesByConversation = hasMoreMap,
     )
   }
 }
@@ -139,6 +137,17 @@ interface HubCache {
   fun save(hubId: String, snapshot: HubSnapshot)
 
   fun clear(hubId: String)
+
+  /** Hydrates full [HubState] from cache (must be called off the main thread). */
+  fun loadState(hubId: String): HubState? = load(hubId)?.toState()
+
+  /** Atomically replaces all cached state for [hubId] (e.g. after `/api/client/bootstrap`). */
+  fun replaceAll(hubId: String, state: HubState) = save(hubId, HubSnapshot.fromState(state))
+
+  /** Applies an incremental [HubCacheDelta] for [hubId] in a single transaction. */
+  fun applyDelta(hubId: String, delta: HubCacheDelta, state: HubState) {
+    if (delta.hasChanges) save(hubId, HubSnapshot.fromState(state))
+  }
 }
 
 class InMemoryHubCache : HubCache {
@@ -148,7 +157,7 @@ class InMemoryHubCache : HubCache {
     if (Ids.isHub(hubId)) snapshots[hubId] else null
 
   override fun save(hubId: String, snapshot: HubSnapshot) {
-    if (Ids.isHub(hubId)) snapshots[hubId] = snapshot
+    if (Ids.isHub(hubId)) snapshots[hubId] = snapshot.copy(steps = emptyList())
   }
 
   override fun clear(hubId: String) {
@@ -156,7 +165,10 @@ class InMemoryHubCache : HubCache {
   }
 }
 
-/** Per-Hub JSON disk cache stored atomically under `rootDir/<hubId>.json`. */
+/**
+ * Legacy per-Hub JSON disk cache retained only for tests/migration cleanup; production builds use
+ * [RoomHubCache] (SQLite via Room).
+ */
 class FileHubCache(private val rootDir: File) : HubCache {
   private val lock = Any()
   private val json = RpcFrameCodec.JsonFormat
@@ -174,7 +186,7 @@ class FileHubCache(private val rootDir: File) : HubCache {
       }
     return try {
       val parsed = json.decodeFromString(HubSnapshot.serializer(), raw)
-      parsed.takeIf { it.version == HubSnapshot.VERSION }
+      parsed.takeIf { it.version == HubSnapshot.VERSION }?.copy(steps = emptyList())
     } catch (_: Exception) {
       null
     }
@@ -184,7 +196,7 @@ class FileHubCache(private val rootDir: File) : HubCache {
     val file = fileFor(hubId) ?: return
     val encoded =
       try {
-        json.encodeToString(HubSnapshot.serializer(), snapshot)
+        json.encodeToString(HubSnapshot.serializer(), snapshot.copy(steps = emptyList()))
       } catch (_: Exception) {
         return
       }

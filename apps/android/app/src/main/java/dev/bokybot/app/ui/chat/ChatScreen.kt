@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -107,6 +109,8 @@ fun ChatScreen(
   onRetryConnection: () -> Unit,
   onTrustNewKey: (String?) -> Unit,
   onBack: () -> Unit,
+  onLoadOlderMessages: (conversationId: String) -> Unit = {},
+  onLoadTraceSteps: (runId: String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var resolvedConversationId by remember(initialConversationId, initialBotId) {
@@ -157,10 +161,23 @@ fun ChatScreen(
     if (cid != null) onMarkRead(cid)
   }
 
+  val hasMoreOlder =
+    resolvedConversationId?.let { hubState.hasMoreMessagesByConversation[it] == true } == true
+  val isLoadingOlder =
+    resolvedConversationId?.let { it in hubState.loadingOlderMessages } == true
+
   val listState = rememberLazyListState()
+  val headerOffset = if (hasMoreOlder || isLoadingOlder) 1 else 0
   val totalItemsCount =
-    messages.size + pendingApprovals.size + activeSecrets.size + browserHelps.size + desktopHelps.size
-  LaunchedEffect(totalItemsCount, messages.lastOrNull()?.text?.length) {
+    headerOffset +
+      messages.size + pendingApprovals.size + activeSecrets.size + browserHelps.size + desktopHelps.size
+  val lastMessageId = messages.lastOrNull()?.id
+  val lastMessageLen = messages.lastOrNull()?.text?.length ?: 0
+  val tailCardsCount =
+    pendingApprovals.size + activeSecrets.size + browserHelps.size + desktopHelps.size
+  // Auto-scroll to bottom ONLY when new tail messages/cards arrive or stream grows — NOT when
+  // older history is prepended at the top.
+  LaunchedEffect(resolvedConversationId, lastMessageId, lastMessageLen, tailCardsCount) {
     if (totalItemsCount > 0) {
       listState.animateScrollToItem((totalItemsCount - 1).coerceAtLeast(0))
     }
@@ -355,13 +372,45 @@ fun ChatScreen(
           verticalArrangement = Arrangement.spacedBy(10.dp),
           modifier = Modifier.fillMaxSize(),
         ) {
+          if (hasMoreOlder || isLoadingOlder) {
+            item(key = "load_older_header") {
+              val cid = resolvedConversationId
+              if (cid != null && hasMoreOlder && !isLoadingOlder) {
+                LaunchedEffect(cid, messages.firstOrNull()?.id) {
+                  onLoadOlderMessages(cid)
+                }
+              }
+              Box(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                if (isLoadingOlder) {
+                  CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else if (cid != null) {
+                  TextButton(onClick = { onLoadOlderMessages(cid) }) {
+                    Text("Load older messages")
+                  }
+                }
+              }
+            }
+          }
+
           items(messages, key = { it.id }) { msg ->
-            val run = msg.runId?.let { hubState.runs[it] }
-            val steps = msg.runId?.let { HubSelectors.traceStepsForRun(hubState, it) }.orEmpty()
+            val runId = msg.runId
+            val run = runId?.let { hubState.runs[it] }
+            val steps = runId?.let { HubSelectors.traceStepsForRun(hubState, it) }.orEmpty()
+            val isLoadingSteps = runId != null && runId in hubState.loadingTraceRunIds
+            val hasLoadedSteps = runId != null && (steps.isNotEmpty() || runId in hubState.loadedTraceRunIds)
             MessageItemRow(
               message = msg,
               run = run,
               steps = steps,
+              isLoadingSteps = isLoadingSteps,
+              hasLoadedSteps = hasLoadedSteps,
+              onLoadTraceSteps =
+                runId?.let { rid ->
+                  { onLoadTraceSteps(rid) }
+                },
               hubOrigin = hub?.origin,
               imageLoader = imageLoader,
               onOpenImage = { lightboxAttachment = it },
@@ -506,6 +555,9 @@ private fun MessageItemRow(
   message: Message,
   run: dev.bokybot.app.protocol.Run?,
   steps: List<dev.bokybot.app.protocol.TraceStep>,
+  isLoadingSteps: Boolean,
+  hasLoadedSteps: Boolean,
+  onLoadTraceSteps: (() -> Unit)?,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   onOpenImage: (Attachment) -> Unit,
@@ -537,10 +589,14 @@ private fun MessageItemRow(
     modifier = Modifier.fillMaxWidth(),
     horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
   ) {
-    if (!isUser && steps.isNotEmpty()) {
+    if (!isUser && (steps.isNotEmpty() || message.runId != null)) {
       TraceAccordion(
         run = run,
         steps = steps,
+        runId = message.runId,
+        isLoading = isLoadingSteps,
+        hasLoaded = hasLoadedSteps,
+        onLoadSteps = onLoadTraceSteps,
         modifier = Modifier.widthIn(max = 360.dp).padding(bottom = 6.dp),
       )
     }

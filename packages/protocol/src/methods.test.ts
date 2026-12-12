@@ -730,7 +730,10 @@ const samples: Record<
       params: { method: "token", token: "bootstrap-token" },
       result: { user: f.owner },
     },
-    "client.subscribe": { params: { cursor: 0 }, result: { headSeq: 17 } },
+    "client.subscribe": {
+      params: { cursor: 0, includeTraces: "live" },
+      result: { headSeq: 17 },
+    },
     "chat.send": {
       params: {
         clientMessageId: "cm_0001abcd",
@@ -744,6 +747,18 @@ const samples: Record<
       },
     },
     "run.cancel": { params: { runId: f.ids.run }, result: { cancelled: true } },
+    "run.traceSteps": {
+      params: { runId: f.ids.run },
+      result: { steps: f.traceSteps },
+    },
+    "conversation.messages": {
+      params: {
+        conversationId: f.ids.conversation,
+        before: f.ids.userMessage,
+        limit: 50,
+      },
+      result: { messages: [f.userMessage], hasMore: true },
+    },
     "conversation.setBots": {
       params: { conversationId: f.ids.conversation, botIds: [f.ids.boss] },
       result: { conversation: f.conversation },

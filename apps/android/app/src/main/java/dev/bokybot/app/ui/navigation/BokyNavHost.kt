@@ -564,6 +564,8 @@ fun BokyNavHost(
           onRetryConnection = { viewModel.reconnect() },
           onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
           onBack = { navController.popBackStack() },
+          onLoadOlderMessages = { convId -> viewModel.loadOlderMessages(convId) },
+          onLoadTraceSteps = { runId -> viewModel.loadRunTraceSteps(runId) },
         )
       }
     }

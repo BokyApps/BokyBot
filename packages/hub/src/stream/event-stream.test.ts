@@ -751,4 +751,100 @@ describe("run-scoped sudo secret cards and older clients (OB-95)", () => {
     const events = await nextEvents(alice, 2);
     expect(events.map((e) => e.type)).toContain("device.deleted");
   });
+
+  test("includeTraces: 'live' skips historical trace.step replay but delivers live trace.step events", async () => {
+    hub = await startStreamHub();
+    const h = hub;
+    const run = h.storage.runs.create(h.alice.user.id, {
+      id: newId("run"),
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      status: "running",
+      trigger: "user",
+      startedAt: T0,
+    });
+    const makeTraceEvent = (index: number, text: string) => ({
+      type: "trace.step" as const,
+      data: {
+        step: {
+          id: newId("traceStep"),
+          userId: h.alice.user.id,
+          runId: run.id,
+          conversationId: h.alice.conversation.id,
+          index,
+          kind: "reasoning" as const,
+          text,
+          startedAt: T0 + index,
+        },
+      },
+    });
+
+    // Historical events: seq 1 (seeded), seq 2 (msg), seq 3 (trace), seq 4 (trace)
+    const histMsg = h.stream.publish(
+      h.alice.user.id,
+      messageEvent(h, "alice", "hello"),
+    );
+    h.stream.publish(h.alice.user.id, makeTraceEvent(0, "historical 0"));
+    h.stream.publish(h.alice.user.id, makeTraceEvent(1, "historical 1"));
+
+    const alice = await h.client("alice");
+    const res = await subscribe(alice, 0, "live");
+    // Trailing historical trace.step events (3, 4) are skipped, so headSeq is 2.
+    expect(res).toMatchObject({ result: { headSeq: histMsg.seq } });
+    const replayed = await nextEvents(alice, 2);
+    expect(replayed.map((e) => e.type)).not.toContain("trace.step");
+    expect(replayed.at(-1)?.seq).toBe(histMsg.seq);
+    expect(await drainEvents(alice)).toEqual([]);
+
+    // Live trace.step committed after subscribe MUST arrive!
+    const liveTrace = h.stream.publish(
+      h.alice.user.id,
+      makeTraceEvent(2, "live step"),
+    );
+    const liveEvents = await nextEvents(alice, 1);
+    expect(liveEvents).toEqual([liveTrace]);
+  });
+
+  test("includeTraces: 'none' suppresses both historical and live trace.step events", async () => {
+    hub = await startStreamHub();
+    const h = hub;
+    const run = h.storage.runs.create(h.alice.user.id, {
+      id: newId("run"),
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      status: "running",
+      trigger: "user",
+      startedAt: T0,
+    });
+    const traceInput = (index: number) => ({
+      type: "trace.step" as const,
+      data: {
+        step: {
+          id: newId("traceStep"),
+          userId: h.alice.user.id,
+          runId: run.id,
+          conversationId: h.alice.conversation.id,
+          index,
+          kind: "note" as const,
+          text: `step ${index}`,
+          level: "info" as const,
+          startedAt: T0 + index,
+        },
+      },
+    });
+    h.stream.publish(h.alice.user.id, traceInput(0));
+    const alice = await h.client("alice");
+    const res = await subscribe(alice, 0, "none");
+    expect(res).toMatchObject({ result: { headSeq: 1 } });
+    expect((await nextEvents(alice, 1)).map((e) => e.seq)).toEqual([1]);
+
+    // Live trace.step is suppressed, while subsequent message.created arrives.
+    h.stream.publish(h.alice.user.id, traceInput(1));
+    const msg = h.stream.publish(
+      h.alice.user.id,
+      messageEvent(h, "alice", "after suppressed trace"),
+    );
+    expect(await nextEvents(alice, 1)).toEqual([msg]);
+    expect(await drainEvents(alice)).toEqual([]);
+  });
 });

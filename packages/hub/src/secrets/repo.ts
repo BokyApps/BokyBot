@@ -130,6 +130,18 @@ export function secretsRepo(db: Database) {
       return row ? requestFrom(row) : null;
     },
 
+    /** Pending or active-delivery secret requests for `userId` (newest first). */
+    listPendingRequests(userId: UserId, limit = 200): SecretRequest[] {
+      return db
+        .query<RequestRow, [string, number]>(
+          `SELECT ${REQUEST_COLUMNS} FROM secret_requests
+           WHERE user_id = ? AND (status = 'pending' OR delivery = 'submitting')
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        )
+        .all(userId, Math.max(1, Math.min(limit, 500)))
+        .map(requestFrom);
+    },
+
     /** How many requests a run has raised, and how many of them are still pending. */
     countForRun(
       userId: UserId,

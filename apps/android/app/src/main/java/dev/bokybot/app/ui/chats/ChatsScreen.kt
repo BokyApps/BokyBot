@@ -91,7 +91,11 @@ fun ChatsScreen(
   var groupTarget by remember { mutableStateOf<Conversation?>(null) }
 
   val bots = hubState.bots
-  val conversations = remember(hubState, selectedBotFilter) {
+  val botsById = remember(bots) { bots.associateBy { it.id } }
+  val runningBotIds = remember(hubState.runs) {
+    hubState.runs.values.asSequence().filter { it.isActive }.map { it.botId }.toHashSet()
+  }
+  val conversations = remember(hubState.conversations, selectedBotFilter) {
     val all = HubSelectors.activeConversations(hubState)
     val filter = selectedBotFilter
     if (filter == null) all else all.filter { it.botId == filter || filter in it.participantBotIds }
@@ -133,7 +137,7 @@ fun ChatsScreen(
             )
           }
           items(bots, key = { it.id }) { bot ->
-            val running = HubSelectors.isBotRunning(hubState, bot.id)
+            val running = bot.id in runningBotIds
             var botMenuExpanded by remember { mutableStateOf(false) }
             Box {
               FilterChip(
@@ -258,11 +262,17 @@ fun ChatsScreen(
             )
           }
           items(conversations, key = { it.id }) { conv ->
-            val leadBot = bots.firstOrNull { it.id == conv.botId }
-            val activeRun = HubSelectors.activeRun(hubState, conv.id)
-            val messages = HubSelectors.messagesFor(hubState, conv.id)
-            val lastMessage = messages.lastOrNull { it.boundary == null }
-            val unread = HubSelectors.unreadCountFor(hubState, conv.id)
+            val leadBot = botsById[conv.botId]
+            val activeRun =
+              remember(hubState.runs, hubState.runIdsByConversation, conv.id) {
+                HubSelectors.activeRun(hubState, conv.id)
+              }
+            val messages = hubState.messages[conv.id].orEmpty()
+            val lastMessage = remember(messages) { messages.lastOrNull { it.boundary == null } }
+            val unread =
+              remember(messages, hubState.lastReadAtByConversation[conv.id]) {
+                HubSelectors.unreadCountFor(hubState, conv.id)
+              }
             ConversationRow(
               conversation = conv,
               bot = leadBot,

@@ -324,6 +324,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     remoteMcp: connW.remoteMcp,
     proxy: agentW.proxy,
     agent: agentW.agent,
+    projects: agentW.projects,
     version: options.version ?? process.env.BOKY_VERSION,
     commit: options.commit ?? process.env.BOKY_COMMIT,
   });

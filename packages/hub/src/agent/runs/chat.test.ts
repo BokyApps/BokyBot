@@ -5,6 +5,7 @@ import {
   type ConversationId,
   ErrorCode,
   MAX_WAITING_MESSAGES,
+  type MessageId,
   newId,
   RpcError,
   type Run,
@@ -465,5 +466,128 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     activeResolvers.get(task2Sent.runId)?.();
     activeResolvers.get(chatSent.runId)?.();
     await Promise.all([task2Sent.done, chatSent.done]);
+  });
+
+  test("conversation.messages paginates oldest-first with before/hasMore and enforces user isolation", async () => {
+    const s = setup();
+    const conv = s.storage.conversations.create(s.alice.user.id, {
+      id: newId("conversation"),
+      botId: s.alice.bot.id,
+      kind: "topic",
+      title: "Paginated chat",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const createdIds: MessageId[] = [];
+    for (let i = 0; i < 5; i++) {
+      const m = s.storage.messages.create(s.alice.user.id, {
+        id: newId("message"),
+        conversationId: conv.id,
+        role: i % 2 === 0 ? "user" : "assistant",
+        text: `msg-${i}`,
+        final: true,
+        createdAt: T0 + i * 1000,
+      });
+      createdIds.push(m.id);
+    }
+
+    const msgHandler =
+      s.coordinator.handler.client.methods?.["conversation.messages"];
+    const page1 = await msgHandler?.(s.fakeConn, {
+      conversationId: conv.id,
+      limit: 2,
+    });
+    expect(page1?.messages.map((m) => m.text)).toEqual(["msg-3", "msg-4"]);
+    expect(page1?.hasMore).toBe(true);
+
+    const page2 = await msgHandler?.(s.fakeConn, {
+      conversationId: conv.id,
+      before: createdIds[3],
+      limit: 2,
+    });
+    expect(page2?.messages.map((m) => m.text)).toEqual(["msg-1", "msg-2"]);
+    expect(page2?.hasMore).toBe(true);
+
+    const page3 = await msgHandler?.(s.fakeConn, {
+      conversationId: conv.id,
+      before: createdIds[1],
+      limit: 2,
+    });
+    expect(page3?.messages.map((m) => m.text)).toEqual(["msg-0"]);
+    expect(page3?.hasMore).toBe(false);
+
+    // Another user gets NotFound (INV-04).
+    const bob = seedTenant(s.storage, "bob");
+    const bobConn = {
+      ...s.fakeConn,
+      identity: {
+        role: "client" as const,
+        userId: bob.user.id,
+        user: bob.user,
+      },
+    };
+    let err: unknown;
+    try {
+      await msgHandler?.(bobConn, { conversationId: conv.id });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(RpcError);
+    expect((err as RpcError).code).toBe(ErrorCode.NotFound);
+  });
+
+  test("run.traceSteps loads steps in order and refuses another user's run", async () => {
+    const s = setup();
+    const run = s.storage.runs.create(s.alice.user.id, {
+      id: newId("run"),
+      conversationId: s.alice.conversation.id,
+      botId: s.alice.bot.id,
+      status: "succeeded",
+      trigger: "user",
+      startedAt: T0,
+      finishedAt: T0 + 500,
+    });
+    s.storage.traceSteps.put(s.alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: s.alice.conversation.id,
+      index: 0,
+      kind: "reasoning",
+      text: "thinking...",
+      startedAt: T0 + 10,
+    });
+    s.storage.traceSteps.put(s.alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: s.alice.conversation.id,
+      index: 1,
+      kind: "note",
+      text: "done",
+      level: "info",
+      startedAt: T0 + 20,
+    });
+
+    const traceHandler =
+      s.coordinator.handler.client.methods?.["run.traceSteps"];
+    const res = await traceHandler?.(s.fakeConn, { runId: run.id });
+    expect(res?.steps.map((st) => st.index)).toEqual([0, 1]);
+
+    const bob = seedTenant(s.storage, "bob");
+    const bobConn = {
+      ...s.fakeConn,
+      identity: {
+        role: "client" as const,
+        userId: bob.user.id,
+        user: bob.user,
+      },
+    };
+    let err: unknown;
+    try {
+      await traceHandler?.(bobConn, { runId: run.id });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(RpcError);
+    expect((err as RpcError).code).toBe(ErrorCode.NotFound);
   });
 });

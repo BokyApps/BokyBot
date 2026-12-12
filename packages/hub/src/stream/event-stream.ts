@@ -66,6 +66,8 @@ export interface EventStreamOptions {
   onEvents?: (userId: UserId, events: readonly Event[]) => void;
 }
 
+type IncludeTracesMode = "all" | "live" | "none";
+
 interface Subscriber {
   conn: ClientConnection;
   userId: UserId;
@@ -75,6 +77,14 @@ interface Subscriber {
   replaying: boolean;
   /** Bumped by a re-subscribe, so a stale replay loop stops. */
   generation: number;
+  /** Trace-step filter requested on `client.subscribe` (default `"all"`). */
+  includeTraces: IncludeTracesMode;
+  /**
+   * The log head at subscribe time: for `includeTraces: "live"`, `trace.step` events with
+   * `seq <= replayCutoff` are skipped as historical, while those with `seq > replayCutoff`
+   * are delivered live even if they commit while replay is still running.
+   */
+  replayCutoff: number;
 }
 
 export interface EventStream {
@@ -197,6 +207,10 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       const frame = encode(event);
       for (const sub of [...subs]) {
         if (sub.replaying) continue;
+        if (sub.includeTraces === "none" && event.type === "trace.step") {
+          sub.lastSent = Math.max(sub.lastSent, event.seq);
+          continue;
+        }
         if (frame === null) fail(sub, "event could not be encoded");
         else deliver(sub, event, frame);
       }
@@ -223,17 +237,26 @@ export function createEventStream(options: EventStreamOptions): EventStream {
     await yieldToLoop();
     for (;;) {
       if (sub.generation !== generation || sub.conn.closed) return;
+      const inHistoricalPhase =
+        sub.includeTraces === "live" && sub.lastSent < sub.replayCutoff;
+      const excludeTraceSteps =
+        sub.includeTraces === "none" || inHistoricalPhase;
+      let snapshotHead: number;
       let page: Event[];
       try {
+        snapshotHead = storage.events.headSeq(sub.userId);
         page = storage.events.list(sub.userId, {
           after: sub.lastSent,
+          ...(inHistoricalPhase ? { maxSeq: sub.replayCutoff } : {}),
           limit: pageSize,
+          excludeTraceSteps,
         });
       } catch (err) {
         // A row that no longer parses. Skipping it would leave the client silently wrong.
         fail(sub, "event replay failed", err);
         return;
       }
+      let yielded = false;
       for (const event of page) {
         // PR-20: replay filters by today's audience. A device event stays in an ex-sharee's
         // log, but is never replayed to them once the share or the device is gone.
@@ -250,12 +273,25 @@ export function createEventStream(options: EventStreamOptions): EventStream {
         if (!deliver(sub, event, frame)) return;
         if (sub.conn.backpressured()) {
           // Bun closes a socket whose buffer hits the hard limit; a big log must be paced.
+          yielded = true;
           await sub.conn.drained();
           if (sub.generation !== generation || sub.conn.closed) return;
         }
       }
-      if (page.length < pageSize) {
+      if (inHistoricalPhase) {
+        if (page.length < pageSize) {
+          // Finished replaying historical non-trace events up to replayCutoff; now catch up
+          // any live events (including live trace.step) appended after subscribe time.
+          sub.lastSent = Math.max(sub.lastSent, sub.replayCutoff);
+        }
+        await yieldToLoop();
+        continue;
+      }
+      if (page.length < pageSize && !yielded) {
         // Same tick as the last read: nothing can be appended in between.
+        if (sub.includeTraces === "none") {
+          sub.lastSent = Math.max(sub.lastSent, snapshotHead);
+        }
         sub.replaying = false;
         return;
       }
@@ -270,13 +306,15 @@ export function createEventStream(options: EventStreamOptions): EventStream {
   function lastDeliverableSeq(
     userId: UserId,
     counter: number,
-    sub: Pick<Subscriber, "conn">,
+    sub: Pick<Subscriber, "conn" | "includeTraces">,
   ): number {
+    const excludeTraceSteps = sub.includeTraces !== "all";
     let before: number | undefined;
     for (let scanned = 0; scanned < 2000; ) {
       const page = storage.events.latest(userId, {
         limit: 200,
         ...(before === undefined ? {} : { before }),
+        excludeTraceSteps,
       });
       if (page.length === 0) return 0;
       for (const event of page) {
@@ -466,7 +504,7 @@ export function createEventStream(options: EventStreamOptions): EventStream {
         }
       },
       methods: {
-        "client.subscribe"(conn, { cursor }) {
+        "client.subscribe"(conn, { cursor, includeTraces }) {
           // INV-05: the user is the connection's, never a param.
           const userId = conn.identity.userId;
           const counter = storage.events.headSeq(userId);
@@ -476,12 +514,14 @@ export function createEventStream(options: EventStreamOptions): EventStream {
               "cursor is ahead of this hub's log; start again from 0",
             );
           }
+          const mode: IncludeTracesMode = includeTraces ?? "all";
           // The client is "live" once it has applied headSeq, so headSeq must be a seq it
-          // will actually receive: not one replay skips (an ex-sharee's device event).
+          // will actually receive: not one replay skips (an ex-sharee's device event, or
+          // historical trace.step when includeTraces !== "all").
           // OB-92: nor one this client can't read.
           const headSeq = Math.max(
             cursor,
-            lastDeliverableSeq(userId, counter, { conn }),
+            lastDeliverableSeq(userId, counter, { conn, includeTraces: mode }),
           );
           const previous = byConn.get(conn.id);
           if (previous) {
@@ -494,6 +534,8 @@ export function createEventStream(options: EventStreamOptions): EventStream {
             lastSent: cursor,
             replaying: true,
             generation: (previous?.generation ?? 0) + 1,
+            includeTraces: mode,
+            replayCutoff: counter,
           };
           byConn.set(conn.id, sub);
           const set = byUser.get(userId);

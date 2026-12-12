@@ -320,6 +320,62 @@ export function messagesRepo(db: Database) {
     },
 
     /**
+     * Paginated messages for one conversation, oldest first, with `hasMore`.
+     * When `before` is omitted, returns the newest `limit` messages (default 50, max 200).
+     * When `before` is provided, returns up to `limit` messages strictly before that anchor;
+     * an anchor belonging to another user or conversation matches nothing (INV-04).
+     */
+    pageBefore(
+      userId: UserId,
+      conversationId: ConversationId,
+      opts: { before?: MessageId; limit?: number } = {},
+    ): { messages: Message[]; hasMore: boolean } {
+      const limit = pageSize(opts.limit, 50, 200);
+      let rows: MessageRow[];
+      if (opts.before !== undefined) {
+        const anchor = db
+          .query<{ created_at: number; rid: number }, [string, string, string]>(
+            `SELECT created_at, rowid AS rid FROM messages
+             WHERE id = ? AND user_id = ? AND conversation_id = ?`,
+          )
+          .get(opts.before, userId, conversationId);
+        if (!anchor) return { messages: [], hasMore: false };
+        rows = db
+          .query<MessageRow, [string, string, number, number, number, number]>(
+            `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+             FROM (
+               SELECT rowid AS rid, * FROM messages
+               WHERE user_id = ? AND conversation_id = ?
+                 AND (created_at < ? OR (created_at = ? AND rowid < ?))
+               ORDER BY created_at DESC, rowid DESC LIMIT ?
+             ) ORDER BY created_at, rid`,
+          )
+          .all(
+            userId,
+            conversationId,
+            anchor.created_at,
+            anchor.created_at,
+            anchor.rid,
+            limit + 1,
+          );
+      } else {
+        rows = db
+          .query<MessageRow, [string, string, number]>(
+            `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+             FROM (
+               SELECT rowid AS rid, * FROM messages
+               WHERE user_id = ? AND conversation_id = ?
+               ORDER BY created_at DESC, rowid DESC LIMIT ?
+             ) ORDER BY created_at, rid`,
+          )
+          .all(userId, conversationId, limit + 1);
+      }
+      const hasMore = rows.length > limit;
+      const sliced = hasMore ? rows.slice(rows.length - limit) : rows;
+      return { messages: sliced.map(fromRow), hasMore };
+    },
+
+    /**
      * OB-66: the attachment ids the conversation's messages reference, for a chat deletion
      * that takes its uploads with it. Distinct, so an id named twice is removed once.
      */

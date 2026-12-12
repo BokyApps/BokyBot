@@ -56,9 +56,14 @@ fun TraceAccordion(
   run: Run?,
   steps: List<TraceStep>,
   modifier: Modifier = Modifier,
+  runId: String? = run?.id,
+  isLoading: Boolean = false,
+  hasLoaded: Boolean = steps.isNotEmpty(),
+  onLoadSteps: (() -> Unit)? = null,
 ) {
-  if (steps.isEmpty()) return
-  var expanded by remember(run?.id) { mutableStateOf(false) }
+  val canLoadOnDemand = runId != null && onLoadSteps != null
+  if (steps.isEmpty() && !canLoadOnDemand) return
+  var expanded by remember(runId ?: run?.id) { mutableStateOf(false) }
 
   val items = remember(steps) {
     val resultsByCall = HashMap<String, TraceStep>()
@@ -98,8 +103,11 @@ fun TraceAccordion(
       ?.tool
   val summaryLabel =
     when {
+      isLoading -> "Loading trace…"
       activeTool != null -> "Running $activeTool…"
       toolCount > 0 -> "$toolCount tool ${if (toolCount == 1) "step" else "steps"}"
+      steps.isNotEmpty() -> "Reasoning & trace"
+      hasLoaded -> "No trace steps"
       else -> "Reasoning & trace"
     }
 
@@ -113,11 +121,17 @@ fun TraceAccordion(
         modifier =
           Modifier
             .fillMaxWidth()
-            .clickable { expanded = !expanded }
+            .clickable {
+              val nextExpanded = !expanded
+              expanded = nextExpanded
+              if (nextExpanded && steps.isEmpty() && !hasLoaded && !isLoading) {
+                onLoadSteps?.invoke()
+              }
+            }
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        if (activeTool != null && run?.isActive == true) {
+        if (isLoading || (activeTool != null && run?.isActive == true)) {
           CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
         } else {
           Icon(
@@ -148,12 +162,26 @@ fun TraceAccordion(
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-          items.forEach { item ->
-            when (item) {
-              is TraceDisplayItem.ToolPair -> ToolStepCard(call = item.call, result = item.result)
-              is TraceDisplayItem.Reasoning -> ReasoningStepCard(step = item.step)
-              is TraceDisplayItem.Note -> NoteStepCard(step = item.step)
-              is TraceDisplayItem.OrphanResult -> ResultOnlyCard(step = item.step)
+          if (isLoading && items.isEmpty()) {
+            Text(
+              text = "Loading trace steps…",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          } else if (items.isEmpty()) {
+            Text(
+              text = "No tool calls or reasoning steps recorded for this reply.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          } else {
+            items.forEach { item ->
+              when (item) {
+                is TraceDisplayItem.ToolPair -> ToolStepCard(call = item.call, result = item.result)
+                is TraceDisplayItem.Reasoning -> ReasoningStepCard(step = item.step)
+                is TraceDisplayItem.Note -> NoteStepCard(step = item.step)
+                is TraceDisplayItem.OrphanResult -> ResultOnlyCard(step = item.step)
+              }
             }
           }
         }

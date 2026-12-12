@@ -533,6 +533,34 @@ data class DeviceApproveResult(
   val deviceId: String,
 )
 
+@Serializable
+data class ConversationMessagesResult(
+  val messages: List<Message> = emptyList(),
+  val hasMore: Boolean = false,
+)
+
+@Serializable
+data class RunTraceStepsResult(
+  val steps: List<TraceStep> = emptyList(),
+)
+
+@Serializable
+data class ClientBootstrapResponse(
+  val headSeq: Long = 0L,
+  val user: User? = null,
+  val bots: List<Bot> = emptyList(),
+  val primaryBotId: String? = null,
+  val devices: List<Device> = emptyList(),
+  val tasks: List<Task> = emptyList(),
+  val activeRuns: List<Run> = emptyList(),
+  val recentRuns: List<Run> = emptyList(),
+  val pendingApprovals: List<Approval> = emptyList(),
+  val pendingSecrets: List<SecretRequest> = emptyList(),
+  val conversations: List<Conversation> = emptyList(),
+  val recentMessages: Map<String, List<Message>> = emptyMap(),
+  val hasMoreMessages: Map<String, Boolean> = emptyMap(),
+)
+
 // ── Event Stream Models ─────────────────────────────────────────────────────────
 
 sealed interface HubEvent {

@@ -110,6 +110,7 @@ import {
   SkillProposal,
   SubscriptionName,
   ToolResultStatus,
+  TraceStep,
   User,
   WikiFolder,
   WikiPageMetaView,
@@ -1505,7 +1506,17 @@ export const ClientToHub = {
    * that far (the client must then refetch from 0).
    */
   "client.subscribe": request(
-    z.object({ cursor: z.number().int().nonnegative() }),
+    z.object({
+      cursor: z.number().int().nonnegative(),
+      /**
+       * Optional trace-step filter for lightweight clients (e.g. mobile):
+       * - `"all"` (default): replay and stream all events including `trace.step`.
+       * - `"live"`: skip historical `trace.step` events during replay, while still
+       *   streaming live `trace.step` events for active runs.
+       * - `"none"`: skip `trace.step` events in both replay and live delivery.
+       */
+      includeTraces: z.enum(["all", "live", "none"]).optional(),
+    }),
     z.object({
       headSeq: z.number().int().nonnegative(),
       deviceIds: z.array(DeviceId).max(LIMITS.list).optional(),
@@ -1528,6 +1539,30 @@ export const ClientToHub = {
   "run.cancel": request(
     z.object({ runId: RunId }),
     z.object({ cancelled: z.boolean() }),
+  ),
+  /**
+   * On-demand trace step loader for clients that skip historical `trace.step` events during
+   * bootstrap/sync. Scoped to the caller's own runs (`NotFound` for unknown or other users).
+   */
+  "run.traceSteps": request(
+    z.object({ runId: RunId }),
+    z.object({ steps: z.array(TraceStep) }),
+  ),
+  /**
+   * Paginated message history for one conversation (oldest first). When `before` is omitted,
+   * returns the most recent `limit` messages; when provided, returns up to `limit` messages
+   * strictly before that message. `NotFound` for a conversation that isn't the caller's.
+   */
+  "conversation.messages": request(
+    z.object({
+      conversationId: ConversationId,
+      before: MessageId.optional(),
+      limit: z.number().int().positive().max(200).optional(),
+    }),
+    z.object({
+      messages: z.array(Message).max(200),
+      hasMore: z.boolean(),
+    }),
   ),
   /**
    * H-51: replaces a conversation's participants with `botIds` (the lead always stays,
