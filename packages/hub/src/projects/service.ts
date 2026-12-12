@@ -34,6 +34,7 @@ import { effectiveBrainId } from "../bots/brain.ts";
 import { turnedOff } from "../features.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
+import { ANTIGRAVITY_AUTH_TRANSIENT } from "../runtimes/antigravity.ts";
 import type { BotsRepo } from "../storage/bots.ts";
 import type { ConversationsRepo } from "../storage/conversations.ts";
 import type { MessagesRepo } from "../storage/messages.ts";
@@ -55,6 +56,13 @@ export const STALL_RECOVERY_DELAY_MS = 15_000;
 /** Fixed Hub-authored resume prompt after a silent harness stall. */
 export const STALL_RECOVERY_PROMPT =
   "[BokyBot stall recovery] The previous turn stalled with no runtime activity. Check current state, continue with a different approach, call task_checkin if waiting on a background job, or call task_settle when done.";
+/** Delay before automatically retrying a check-in run whose runtime session failed to open transiently. */
+export const CHECKIN_TRANSIENT_RETRY_DELAY_MS = 120_000;
+/** Maximum automatic deferral retries for a scheduled check-in that fails at session-open with a transient runtime error. */
+export const MAX_CHECKIN_TRANSIENT_RETRIES = 2;
+/** Fallback note when automatically deferring a scheduled check-in that had no custom note. */
+export const CHECKIN_TRANSIENT_RETRY_PROMPT =
+  "[BokyBot check-in retry] The previous check-in could not start a runtime session due to a temporary runtime error. Check current state, continue if ready, call task_checkin if still waiting on a background job, or call task_settle when done.";
 
 /** How long a settled task is kept before automatic removal if not reopened (7 days). */
 export const SETTLED_TASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -189,6 +197,23 @@ interface PendingHandoffStart {
   originDeviceId?: DeviceId | undefined;
 }
 
+interface CheckinRunMeta {
+  taskId: TaskId;
+  note?: string | undefined;
+}
+
+const TRANSIENT_SESSION_OPEN_ERROR = /^[a-z0-9_-]+ did not start a session$/;
+
+function isTransientSessionOpenError(error: Run["error"]): boolean {
+  if (error?.code !== "runtime_error") return false;
+  const msg = error.message.trim();
+  return (
+    TRANSIENT_SESSION_OPEN_ERROR.test(msg) ||
+    msg === ANTIGRAVITY_AUTH_TRANSIENT ||
+    msg.startsWith("Antigravity authentication timed out")
+  );
+}
+
 const SPOOFING_CHARS =
   /\p{Cf}|[\u{E0100}-\u{E01EF}]|[\uFE00-\uFE0D]|[\uFE0E\uFE0F]{2,}/gu;
 
@@ -312,6 +337,9 @@ export function createProjectService(options: TaskServiceOptions) {
   const pending = new Set<Promise<void>>();
   const pendingHandoffStarts = new Map<RunId, PendingHandoffStart>();
   const keepOpenRuns = new Map<RunId, TaskId>();
+  const pendingCheckinStarts = new Map<TaskId, { note?: string | undefined }>();
+  const checkinRuns = new Map<RunId, CheckinRunMeta>();
+  const checkinTransientRetries = new Map<TaskId, number>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
   const conversationWaiters = new Map<ConversationId, Set<() => void>>();
   const reportedRuns = new Set<RunId>();
@@ -328,6 +356,16 @@ export function createProjectService(options: TaskServiceOptions) {
     for (const [runId, trackedTaskId] of keepOpenRuns) {
       if (trackedTaskId === taskId) {
         keepOpenRuns.delete(runId);
+      }
+    }
+  };
+
+  const clearCheckinTrackingForTask = (taskId: TaskId): void => {
+    pendingCheckinStarts.delete(taskId);
+    checkinTransientRetries.delete(taskId);
+    for (const [runId, meta] of checkinRuns) {
+      if (meta.taskId === taskId) {
+        checkinRuns.delete(runId);
       }
     }
   };
@@ -434,6 +472,16 @@ export function createProjectService(options: TaskServiceOptions) {
           },
         },
       );
+      const pendingCheckin = pendingCheckinStarts.get(task.id);
+      if (pendingCheckin) {
+        pendingCheckinStarts.delete(task.id);
+        checkinRuns.set(sent.runId, {
+          taskId: task.id,
+          ...(pendingCheckin.note !== undefined
+            ? { note: pendingCheckin.note }
+            : {}),
+        });
+      }
       const latest = repo.get(userId, task.id);
       if (latest && latest.lastRunId !== sent.runId) {
         return (
@@ -457,6 +505,7 @@ export function createProjectService(options: TaskServiceOptions) {
       }
       return latest ?? task;
     } catch (err) {
+      pendingCheckinStarts.delete(task.id);
       options.logger?.warn("a task run could not start", {
         taskId: task.id,
         error: err instanceof Error ? err.name : "unknown",
@@ -675,6 +724,7 @@ export function createProjectService(options: TaskServiceOptions) {
       }
     } else if (saved.state === "settled") {
       clearKeepOpenForTask(saved.id);
+      clearCheckinTrackingForTask(saved.id);
     }
     return saved;
   };
@@ -772,6 +822,7 @@ export function createProjectService(options: TaskServiceOptions) {
       return saved;
     });
     clearKeepOpenForTask(updated.id);
+    clearCheckinTrackingForTask(updated.id);
 
     const handoffPrompt =
       noteText?.trim() ||
@@ -833,6 +884,7 @@ export function createProjectService(options: TaskServiceOptions) {
       emit(userId, { type: "task.updated", data: { task: saved } });
       return saved;
     });
+    clearCheckinTrackingForTask(updated.id);
 
     return startTaskRun(userId, updated, nextPrompt ?? updated.prompt);
   };
@@ -886,6 +938,7 @@ export function createProjectService(options: TaskServiceOptions) {
       delete next.settledAt;
       const saved = repo.update(userId, next);
       if (!saved) throw new RpcError(ErrorCode.NotFound, "Task not found");
+      checkinTransientRetries.delete(saved.id);
       emit(userId, { type: "task.updated", data: { task: saved } });
       return saved;
     });
@@ -954,6 +1007,7 @@ export function createProjectService(options: TaskServiceOptions) {
       }
     }
     clearKeepOpenForTask(current.id);
+    clearCheckinTrackingForTask(current.id);
     options.stopConversation(current.userId, current.conversationId);
     for (const notify of [
       ...(conversationWaiters.get(current.conversationId) ?? []),
@@ -1032,6 +1086,23 @@ export function createProjectService(options: TaskServiceOptions) {
     const current = repo.getByConversation(run.userId, run.conversationId);
     if (!current) return;
 
+    if (event.type === "run.started") {
+      if (run.trigger === "user") {
+        checkinTransientRetries.delete(current.id);
+      } else {
+        const pendingCheckin = pendingCheckinStarts.get(current.id);
+        if (pendingCheckin) {
+          pendingCheckinStarts.delete(current.id);
+          checkinRuns.set(run.id, {
+            taskId: current.id,
+            ...(pendingCheckin.note !== undefined
+              ? { note: pendingCheckin.note }
+              : {}),
+          });
+        }
+      }
+    }
+
     if (
       event.type !== "run.started" &&
       current.lastRunId !== undefined &&
@@ -1098,8 +1169,13 @@ export function createProjectService(options: TaskServiceOptions) {
         clearCheckinFields(next, run.trigger === "user");
       }
       let autoRecovering = false;
+      let clearTransientRetries = false;
+      let nextCheckinRetryCount: number | undefined;
+      const checkinRun =
+        event.type === "run.finished" ? checkinRuns.get(run.id) : undefined;
       if (event.type === "run.finished") {
         if (run.status === "succeeded") {
+          clearTransientRetries = true;
           if (next.state === "settled") {
             clearCheckinFields(next);
           } else if (latest.checkinAt === undefined) {
@@ -1118,10 +1194,44 @@ export function createProjectService(options: TaskServiceOptions) {
           next.checkinAt = at + STALL_RECOVERY_DELAY_MS;
           next.checkinPrompt = STALL_RECOVERY_PROMPT;
           autoRecovering = true;
+        } else if (
+          run.status === "failed" &&
+          checkinRun !== undefined &&
+          checkinRun.taskId === latest.id &&
+          isTransientSessionOpenError(run.error) &&
+          latest.state === "working" &&
+          latest.checkinAt === undefined &&
+          (checkinTransientRetries.get(latest.id) ?? 0) <
+            MAX_CHECKIN_TRANSIENT_RETRIES &&
+          (latest.checkinCount ?? 0) < MAX_TASK_CHECKINS
+        ) {
+          const at = next.updatedAt;
+          nextCheckinRetryCount =
+            (checkinTransientRetries.get(latest.id) ?? 0) + 1;
+          next.checkinAt = at + CHECKIN_TRANSIENT_RETRY_DELAY_MS;
+          next.checkinPrompt =
+            checkinRun.note ?? CHECKIN_TRANSIENT_RETRY_PROMPT;
+          autoRecovering = true;
         }
       }
       const saved = repo.update(run.userId, next);
       if (!saved) return;
+      if (clearTransientRetries) {
+        checkinTransientRetries.delete(saved.id);
+      } else if (nextCheckinRetryCount !== undefined) {
+        checkinTransientRetries.set(saved.id, nextCheckinRetryCount);
+        options.logger?.warn(
+          "deferring scheduled check-in after transient session-open failure",
+          {
+            taskId: saved.id,
+            runId: run.id,
+            retryAttempt: nextCheckinRetryCount,
+            maxRetries: MAX_CHECKIN_TRANSIENT_RETRIES,
+            checkinAt: saved.checkinAt,
+            checkinCount: saved.checkinCount ?? 0,
+          },
+        );
+      }
       emit(run.userId, { type: "task.updated", data: { task: saved } });
 
       const waitingForCheckin =
@@ -1208,6 +1318,7 @@ export function createProjectService(options: TaskServiceOptions) {
     } finally {
       if (event.type === "run.finished") {
         keepOpenRuns.delete(event.data.run.id);
+        checkinRuns.delete(event.data.run.id);
       }
     }
   };
@@ -1341,6 +1452,7 @@ export function createProjectService(options: TaskServiceOptions) {
       const bot = options.bots.get(task.userId, task.botId);
       if (!bot || bot.archivedAt !== undefined) continue;
       let dispatchPrompt: string | undefined;
+      let checkinNote: string | undefined;
       const updatedTask = options.stream.commit((emit) => {
         const cur = repo.get(task.userId, task.id);
         if (!cur) return null;
@@ -1355,6 +1467,7 @@ export function createProjectService(options: TaskServiceOptions) {
           return null;
         }
         const nextCount = (cur.checkinCount ?? 0) + 1;
+        checkinNote = cur.checkinPrompt;
         dispatchPrompt = formatCheckinPrompt(nextCount, cur.checkinPrompt);
         const next: Task = {
           ...cur,
@@ -1371,6 +1484,9 @@ export function createProjectService(options: TaskServiceOptions) {
       });
       if (!updatedTask || dispatchPrompt === undefined) continue;
       firing.add(task.id);
+      pendingCheckinStarts.set(task.id, {
+        ...(checkinNote !== undefined ? { note: checkinNote } : {}),
+      });
       const p = startTaskRun(
         task.userId,
         updatedTask,
@@ -1455,6 +1571,9 @@ export function createProjectService(options: TaskServiceOptions) {
     for (const handle of pendingTimers.values()) clearTimeout(handle);
     pendingTimers.clear();
     keepOpenRuns.clear();
+    pendingCheckinStarts.clear();
+    checkinRuns.clear();
+    checkinTransientRetries.clear();
     return Promise.allSettled([...pending]).then(() => undefined);
   };
 

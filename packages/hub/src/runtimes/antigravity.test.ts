@@ -3811,4 +3811,262 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     expect(session.resumeId).toBeUndefined();
     await session.close();
   });
+
+  test("isTaskRun uses 4 setup attempts with [15_000, 45_000, 90_000] backoff on timeouts while interactive stays at 2 attempts / [1_500]", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+
+    // 1. Task run: 3 startup timeouts then succeeds on attempt 4 with wide backoff.
+    let taskNewAttempts = 0;
+    const taskSleeps: number[] = [];
+    const { spawn: taskSpawn, spawned: taskSpawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          taskNewAttempts++;
+          if (taskNewAttempts < 4) return;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-task-attempt-4" },
+          });
+        }
+      },
+    });
+    const taskRt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn: taskSpawn,
+      setupMs: 30,
+      retrySleep: async (ms) => {
+        taskSleeps.push(ms);
+        return true;
+      },
+    });
+
+    const session = await taskRt.openSession({
+      ...makeSpec(cwd),
+      isTaskRun: true,
+    });
+    expect(session.resumeId).toBe("agy-task-attempt-4");
+    expect(taskNewAttempts).toBe(4);
+    expect(taskSpawned).toHaveLength(4);
+    expect(taskSleeps).toEqual([15_000, 45_000, 90_000]);
+    await session.close();
+
+    // 2. Interactive run (!isTaskRun): stays capped at 2 attempts and 1_500ms backoff.
+    const interactiveSleeps: number[] = [];
+    const { spawn: interactiveSpawn, spawned: interactiveSpawned } =
+      makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          }
+          // Never answer session/new so setupMs triggers.
+        },
+      });
+    const interactiveRt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn: interactiveSpawn,
+      setupMs: 30,
+      retrySleep: async (ms) => {
+        interactiveSleeps.push(ms);
+        return true;
+      },
+    });
+
+    await expect(interactiveRt.openSession(makeSpec(cwd))).rejects.toThrow(
+      "Antigravity did not open a session",
+    );
+    expect(interactiveSpawned).toHaveLength(2);
+    expect(interactiveSleeps).toEqual([1_500]);
+  });
+
+  test("isTaskRun uses 4 setup attempts with [15_000, 45_000, 90_000] backoff on transient signed-in no_browser_auth while interactive stays at 3 attempts / [1_500, 3_000]", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const acpDir = join(home, "antigravity-acp");
+    await mkdir(acpDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(acpDir, "antigravity-oauth-token"), "signed-in\n", {
+      mode: 0o600,
+    });
+
+    const taskSleeps: number[] = [];
+    const { spawn: taskSpawn, spawned: taskSpawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            error: {
+              code: -32603,
+              message:
+                "No browser is available here (this is a remote (SSH) session).",
+            },
+          });
+        }
+      },
+    });
+    const taskRt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn: taskSpawn,
+      retrySleep: async (ms) => {
+        taskSleeps.push(ms);
+        return true;
+      },
+    });
+
+    await expect(
+      taskRt.openSession({ ...makeSpec(cwd), isTaskRun: true }),
+    ).rejects.toThrow(ANTIGRAVITY_AUTH_TRANSIENT);
+    expect(taskSpawned).toHaveLength(4);
+    expect(taskSleeps).toEqual([15_000, 45_000, 90_000]);
+
+    // Interactive run (!isTaskRun) stays at 3 attempts with [1_500, 3_000].
+    const interactiveSleeps: number[] = [];
+    const { spawn: interactiveSpawn, spawned: interactiveSpawned } =
+      makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            });
+          } else if (frame.method === "authenticate") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32603,
+                message:
+                  "No browser is available here (this is a remote (SSH) session).",
+              },
+            });
+          }
+        },
+      });
+    const interactiveRt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn: interactiveSpawn,
+      retrySleep: async (ms) => {
+        interactiveSleeps.push(ms);
+        return true;
+      },
+    });
+
+    await expect(interactiveRt.openSession(makeSpec(cwd))).rejects.toThrow(
+      ANTIGRAVITY_AUTH_TRANSIENT,
+    );
+    expect(interactiveSpawned).toHaveLength(3);
+    expect(interactiveSleeps).toEqual([1_500, 3_000]);
+  });
+
+  test("isTaskRun aborts promptly on spec.signal during wider setup backoff sleep", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const controller = new AbortController();
+
+    const { spawn, spawned } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        }
+        // Stall session/new so setupMs triggers attempt 1 failure and enters 15s backoff.
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      setupMs: 30,
+    });
+
+    const startedAt = Date.now();
+    const abortTimer = setTimeout(() => controller.abort(), 80);
+    try {
+      await expect(
+        rt.openSession({
+          ...makeSpec(cwd),
+          isTaskRun: true,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow("Antigravity did not open a session");
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(spawned).toHaveLength(1);
+  });
 });

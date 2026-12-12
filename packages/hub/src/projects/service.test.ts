@@ -24,6 +24,10 @@ import {
 } from "@bokybot/protocol";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
 import { type Logger, silentLogger } from "../log.ts";
+import {
+  ANTIGRAVITY_AUTH_TRANSIENT,
+  ANTIGRAVITY_SIGN_IN_REQUIRED,
+} from "../runtimes/antigravity.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import {
   createEventStream,
@@ -31,7 +35,10 @@ import {
   type EventStream,
 } from "../stream/event-stream.ts";
 import {
+  CHECKIN_TRANSIENT_RETRY_DELAY_MS,
+  CHECKIN_TRANSIENT_RETRY_PROMPT,
   createProjectService,
+  MAX_CHECKIN_TRANSIENT_RETRIES,
   type ProjectService,
   resolveBrainSwarm,
   SETTLED_TASK_SWEEP_MS,
@@ -268,6 +275,7 @@ describe("createProjectService", () => {
       sent,
       stopped,
       service,
+      now: () => nowMs,
       advance: (ms: number) => {
         nowMs += ms;
       },
@@ -1941,6 +1949,363 @@ describe("createProjectService", () => {
     );
     expect(steered.checkinCount).toBeUndefined();
     expect(steered.stallRecoveries).toBeUndefined();
+  });
+
+  test("auto-defers scheduled check-ins on transient session-open failures up to cap, preserves note, and resets after success", async () => {
+    const s = setup();
+    const sourceConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Main",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Long backup",
+        prompt: "Back up volume",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+
+    const finishRun = (
+      runId: RunId,
+      status: "succeeded" | "failed",
+      error?: { code: string; message: string },
+    ) => {
+      s.service.onRunEvent({
+        type: "run.started",
+        data: {
+          run: {
+            id: runId,
+            userId: s.owner.user.id,
+            botId: s.owner.bot.id,
+            conversationId: task.conversationId,
+            trigger: "task",
+            status: "running",
+            tainted: false,
+            taintSources: [],
+            startedAt: s.now(),
+          },
+        },
+      });
+      s.service.onRunEvent({
+        type: "run.finished",
+        data: {
+          run: {
+            id: runId,
+            userId: s.owner.user.id,
+            botId: s.owner.bot.id,
+            conversationId: task.conversationId,
+            trigger: "task",
+            status,
+            ...(error ? { error } : {}),
+            tainted: false,
+            taintSources: [],
+            startedAt: s.now(),
+            finishedAt: s.now(),
+          },
+        },
+      });
+    };
+
+    // Bot schedules a check-in with a custom note, then finishes initial run cleanly.
+    s.service.scheduleCheckin(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: task.id, delayMs: 60_000, note: "Check backup rsync status" },
+    );
+    finishRun(must(task.lastRunId, "initial run"), "succeeded");
+
+    // Tick dispatches check-in #1.
+    s.advance(61_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const afterTick1 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterTick1.checkinCount).toBe(1);
+
+    // Check-in #1 fails at session-open -> auto-defers by +120s, preserves note, keeps working, no failure report.
+    const fail1At = s.now();
+    finishRun(must(afterTick1.lastRunId, "checkin1 run"), "failed", {
+      code: "runtime_error",
+      message: "antigravity did not start a session",
+    });
+    const deferred1 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(deferred1.state).toBe("working");
+    expect(deferred1.checkinAt).toBe(
+      fail1At + CHECKIN_TRANSIENT_RETRY_DELAY_MS,
+    );
+    expect(deferred1.checkinPrompt).toBe("Check backup rsync status");
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
+    ).toHaveLength(0);
+
+    // Retry #1 fires -> fails with ANTIGRAVITY_AUTH_TRANSIENT -> auto-defers again (retry 2 of 2).
+    s.advance(CHECKIN_TRANSIENT_RETRY_DELAY_MS + 1_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const afterTick2 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterTick2.checkinCount).toBe(2);
+    const fail2At = s.now();
+    finishRun(must(afterTick2.lastRunId, "checkin2 run"), "failed", {
+      code: "runtime_error",
+      message: ANTIGRAVITY_AUTH_TRANSIENT,
+    });
+    const deferred2 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(deferred2.state).toBe("working");
+    expect(deferred2.checkinAt).toBe(
+      fail2At + CHECKIN_TRANSIENT_RETRY_DELAY_MS,
+    );
+    expect(deferred2.checkinPrompt).toBe("Check backup rsync status");
+    expect(
+      s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
+    ).toHaveLength(0);
+
+    // Retry #2 fires -> succeeds and schedules a new note-less check-in (resets transient retry budget).
+    s.advance(CHECKIN_TRANSIENT_RETRY_DELAY_MS + 1_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const afterTick3 = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(afterTick3.checkinCount).toBe(3);
+    s.service.scheduleCheckin(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: task.id, delayMs: 60_000 },
+    );
+    finishRun(must(afterTick3.lastRunId, "checkin3 run"), "succeeded");
+
+    // Subsequent check-in has fresh MAX_CHECKIN_TRANSIENT_RETRIES budget and uses fallback prompt when note was absent.
+    for (let i = 0; i < MAX_CHECKIN_TRANSIENT_RETRIES; i++) {
+      s.advance(CHECKIN_TRANSIENT_RETRY_DELAY_MS + 1_000);
+      s.service.tick();
+      await new Promise((r) => setTimeout(r, 10));
+      const cur = s.service.getTask(s.owner.user.id, { kind: "user" }, task.id);
+      finishRun(must(cur.lastRunId, `retry run ${i}`), "failed", {
+        code: "runtime_error",
+        message: "antigravity did not start a session",
+      });
+      const deferred = s.service.getTask(
+        s.owner.user.id,
+        { kind: "user" },
+        task.id,
+      );
+      expect(deferred.state).toBe("working");
+      expect(deferred.checkinAt).toBeDefined();
+      expect(deferred.checkinPrompt).toBe(CHECKIN_TRANSIENT_RETRY_PROMPT);
+    }
+
+    // 3rd consecutive failure exhausts MAX_CHECKIN_TRANSIENT_RETRIES -> stops deferring and reports failure.
+    s.advance(CHECKIN_TRANSIENT_RETRY_DELAY_MS + 1_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const exhaustedTick = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    finishRun(must(exhaustedTick.lastRunId, "exhausted run"), "failed", {
+      code: "runtime_error",
+      message: "antigravity did not start a session",
+    });
+    const exhausted = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      task.id,
+    );
+    expect(exhausted.checkinAt).toBeUndefined();
+    const msgs = s.storage.messages.listByConversation(
+      s.owner.user.id,
+      sourceConv.id,
+    );
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]?.text).toContain("**Task failed:** Long backup");
+  });
+
+  test("does not defer non-transient errors, non-check-in runs, or check-ins already at MAX_TASK_CHECKINS", async () => {
+    const s = setup();
+    const sourceConv = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Main",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+
+    // 1. Initial (non-check-in) task run failing with transient open error does NOT auto-defer.
+    const t1 = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Initial open fail",
+        prompt: "Do work",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: must(t1.lastRunId, "t1.lastRunId"),
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: t1.conversationId,
+          trigger: "task",
+          status: "failed",
+          error: {
+            code: "runtime_error",
+            message: "antigravity did not start a session",
+          },
+          tainted: false,
+          taintSources: [],
+          startedAt: s.now(),
+          finishedAt: s.now(),
+        },
+      },
+    });
+    expect(
+      s.service.getTask(s.owner.user.id, { kind: "user" }, t1.id).checkinAt,
+    ).toBeUndefined();
+
+    // 2. Check-in failing with non-transient sign-in or verification error does NOT auto-defer.
+    for (const nonTransientMsg of [
+      ANTIGRAVITY_SIGN_IN_REQUIRED,
+      "antigravity did not start a session (Runtime files failed verification)",
+    ]) {
+      const t = await s.service.createTask(
+        s.owner.user.id,
+        { kind: "user" },
+        {
+          title: "Non-transient checkin",
+          prompt: "Do work",
+          botId: s.owner.bot.id,
+          sourceConversationId: sourceConv.id,
+        },
+      );
+      s.service.scheduleCheckin(
+        s.owner.user.id,
+        { kind: "bot", botId: s.owner.bot.id },
+        { taskId: t.id, delayMs: 60_000 },
+      );
+      s.service.onRunEvent({
+        type: "run.finished",
+        data: {
+          run: {
+            id: must(t.lastRunId, "t.lastRunId"),
+            userId: s.owner.user.id,
+            botId: s.owner.bot.id,
+            conversationId: t.conversationId,
+            trigger: "task",
+            status: "succeeded",
+            tainted: false,
+            taintSources: [],
+            startedAt: s.now(),
+            finishedAt: s.now(),
+          },
+        },
+      });
+      s.advance(61_000);
+      s.service.tick();
+      await new Promise((r) => setTimeout(r, 10));
+      const fired = s.service.getTask(s.owner.user.id, { kind: "user" }, t.id);
+      s.service.onRunEvent({
+        type: "run.finished",
+        data: {
+          run: {
+            id: must(fired.lastRunId, "fired.lastRunId"),
+            userId: s.owner.user.id,
+            botId: s.owner.bot.id,
+            conversationId: t.conversationId,
+            trigger: "task",
+            status: "failed",
+            error: { code: "runtime_error", message: nonTransientMsg },
+            tainted: false,
+            taintSources: [],
+            startedAt: s.now(),
+            finishedAt: s.now(),
+          },
+        },
+      });
+      expect(
+        s.service.getTask(s.owner.user.id, { kind: "user" }, t.id).checkinAt,
+      ).toBeUndefined();
+    }
+
+    // 3. Check-in hitting MAX_TASK_CHECKINS does NOT schedule beyond the cap.
+    const tCap = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Capped checkin",
+        prompt: "Do work",
+        botId: s.owner.bot.id,
+        sourceConversationId: sourceConv.id,
+      },
+    );
+    const stored = must(
+      s.service.repo.get(s.owner.user.id, tCap.id),
+      "stored tCap",
+    );
+    s.service.repo.update(s.owner.user.id, {
+      ...stored,
+      checkinCount: MAX_TASK_CHECKINS - 1,
+      checkinAt: s.now() + 60_000,
+      lastRunStatus: "succeeded",
+    });
+    s.advance(61_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    const atCap = s.service.getTask(s.owner.user.id, { kind: "user" }, tCap.id);
+    expect(atCap.checkinCount).toBe(MAX_TASK_CHECKINS);
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: must(atCap.lastRunId, "atCap.lastRunId"),
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: tCap.conversationId,
+          trigger: "task",
+          status: "failed",
+          error: {
+            code: "runtime_error",
+            message: "antigravity did not start a session",
+          },
+          tainted: false,
+          taintSources: [],
+          startedAt: s.now(),
+          finishedAt: s.now(),
+        },
+      },
+    });
+    expect(
+      s.service.getTask(s.owner.user.id, { kind: "user" }, tCap.id).checkinAt,
+    ).toBeUndefined();
   });
 
   test("pruneSettled removes settled tasks at or past 7 days with cascade + event purge while keeping sourceConversationId intact", async () => {

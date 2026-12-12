@@ -1127,7 +1127,9 @@ export function antigravityHandoff(handoff: string): string {
 }
 
 const DEFAULT_TRANSIENT_BACKOFF_MS = [1_500, 3_000] as const;
-const MAX_RETRY_BACKOFF_MS = 5_000;
+const TASK_SETUP_BACKOFF_MS = [15_000, 45_000, 90_000] as const;
+const MAX_TURN_RETRY_BACKOFF_MS = 5_000;
+const MAX_RETRY_BACKOFF_MS = 90_000;
 const TRANSIENT_CONTINUATION_PROMPT =
   "Continue from where the previous step stopped due to a temporary provider error.";
 const RECOVERY_CONTINUATION_PROMPT =
@@ -1564,9 +1566,23 @@ export function antigravityRuntime(
     let where!: SessionParams;
     const MAX_SETUP_ATTEMPTS = 3;
     const MAX_TIMEOUT_SETUP_ATTEMPTS = 2;
+    const MAX_TASK_SETUP_ATTEMPTS = 4;
+    const isTaskRun = spec.isTaskRun === true;
+    const maxSetupAttempts = isTaskRun
+      ? MAX_TASK_SETUP_ATTEMPTS
+      : MAX_SETUP_ATTEMPTS;
+    const maxTimeoutSetupAttempts = isTaskRun
+      ? MAX_TASK_SETUP_ATTEMPTS
+      : MAX_TIMEOUT_SETUP_ATTEMPTS;
+    const setupBackoffMs =
+      options.retryBackoffMs ??
+      (isTaskRun ? TASK_SETUP_BACKOFF_MS : DEFAULT_TRANSIENT_BACKOFF_MS);
+    const maxSetupBackoffMs = isTaskRun
+      ? MAX_RETRY_BACKOFF_MS
+      : MAX_TURN_RETRY_BACKOFF_MS;
     for (
       let setupAttempt = 1;
-      setupAttempt <= MAX_SETUP_ATTEMPTS;
+      setupAttempt <= maxSetupAttempts;
       setupAttempt++
     ) {
       let setupStage:
@@ -1693,8 +1709,8 @@ export function antigravityRuntime(
         if (err instanceof RuntimeRefused) throw err;
         const signedInNow = await antigravitySignedIn(dirs.home);
         const maxAttemptsForErr = isSetupTimeoutError(err)
-          ? MAX_TIMEOUT_SETUP_ATTEMPTS
-          : MAX_SETUP_ATTEMPTS;
+          ? maxTimeoutSetupAttempts
+          : maxSetupAttempts;
         const canRetry =
           !spec.signal?.aborted &&
           setupAttempt < maxAttemptsForErr &&
@@ -1707,6 +1723,8 @@ export function antigravityRuntime(
           {
             stage: setupStage,
             attempt: setupAttempt,
+            maxAttempts: maxAttemptsForErr,
+            isTaskRun,
             signedIn: signedInNow,
             reason: classifyAntigravityError(err),
             ...(err instanceof AntigravityAcpError ? { code: err.code } : {}),
@@ -1715,9 +1733,9 @@ export function antigravityRuntime(
         );
         if (canRetry) {
           const backoffMs = Math.min(
-            MAX_RETRY_BACKOFF_MS,
-            retryBackoffMs[
-              Math.min(setupAttempt - 1, retryBackoffMs.length - 1)
+            maxSetupBackoffMs,
+            setupBackoffMs[
+              Math.min(setupAttempt - 1, setupBackoffMs.length - 1)
             ] ?? 1_500,
           );
           const slept = await retrySleep(
@@ -2033,7 +2051,7 @@ export function antigravityRuntime(
                         ? Math.max(
                             0,
                             Math.min(
-                              MAX_RETRY_BACKOFF_MS,
+                              MAX_TURN_RETRY_BACKOFF_MS,
                               failure.resetsAt - now(),
                             ),
                           )
