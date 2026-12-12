@@ -678,7 +678,10 @@ EOF
     build_prefix+=(nice -n 19)
   fi
   if command -v ionice >/dev/null 2>&1; then
-    build_prefix+=(ionice -c3)
+    # Use lowest best-effort priority (-c2 -n7) instead of idle (-c3): idle class can
+    # starve podman's storage-untar while it holds the global storage lock, stalling
+    # live container healthchecks.
+    build_prefix+=(ionice -c2 -n7)
   fi
 
   local build_rc=0
@@ -1000,7 +1003,13 @@ apply_docker_compose() {
 
 LAST_UPDATE_OUTCOME=""
 
-process_one() {
+has_request() {
+  run_vol_sh "$UPDATES_DIR" <<'EOF'
+test -e "$1/request.json" || test -L "$1/request.json"
+EOF
+}
+
+process_one_locked() {
   local req_id=""
   local rc=0
   req_id=$(pop_request) || rc=$?
@@ -1037,39 +1046,77 @@ process_one() {
 }
 
 LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-LOCK_FILE="$LOCK_DIR/bokybot-update-agent-${MODE}.lock"
+# Separate singleton daemon lock (held for --watch lifetime) from the active deploy lock
+# shared with cutover-podman.sh so an idle watch daemon never blocks manual cutovers.
+DAEMON_LOCK_FILE="$LOCK_DIR/bokybot-update-agent-daemon-${MODE}.lock"
+DEPLOY_LOCK_FILE="$LOCK_DIR/bokybot-update-agent-${MODE}.lock"
 
-acquire_lock() {
+acquire_daemon_lock() {
   mkdir -p "$LOCK_DIR"
-  exec 9>"$LOCK_FILE"
-  if ! flock -n 9; then
-    say "bokybot-update-agent: another updater instance is already active"
+  exec 8>"$DAEMON_LOCK_FILE"
+  if ! flock -n 8; then
+    say "bokybot-update-agent: another watch daemon is already active"
     exit 0
   fi
 }
 
+process_one() {
+  if ! has_request; then
+    return 0
+  fi
+  mkdir -p "$LOCK_DIR"
+  {
+    if ! flock -n 9; then
+      say "bokybot-update-agent: deploy lock busy, deferring update request"
+      return 0
+    fi
+    process_one_locked
+  } 9>"$DEPLOY_LOCK_FILE"
+}
+
 case "$ACTION" in
   init)
-    acquire_lock
-    write_host_json "idle"
+    mkdir -p "$LOCK_DIR"
+    {
+      if ! flock -n 9; then
+        say "bokybot-update-agent: another updater instance is already active"
+        exit 0
+      fi
+      write_host_json "idle"
+    } 9>"$DEPLOY_LOCK_FILE"
     ;;
   once)
-    acquire_lock
-    if ! run_vol_sh "$UPDATES_DIR" <<'EOF'
+    mkdir -p "$LOCK_DIR"
+    {
+      if ! flock -n 9; then
+        say "bokybot-update-agent: another updater instance is already active"
+        exit 0
+      fi
+      if ! run_vol_sh "$UPDATES_DIR" <<'EOF'
 test -e "$1/host.json" && test ! -L "$1/host.json"
 EOF
-    then
-      write_host_json "idle"
-    fi
-    process_one
+      then
+        write_host_json "idle"
+      fi
+      process_one_locked
+    } 9>"$DEPLOY_LOCK_FILE"
     ;;
   watch)
-    acquire_lock
-    write_host_json "idle"
+    acquire_daemon_lock
     STOP=0
     PENDING_IDLE_AT=""
+    NEEDS_IDLE_INIT=1
     trap 'STOP=1' INT TERM
     while [ "$STOP" -eq 0 ]; do
+      if [ "$NEEDS_IDLE_INIT" -eq 1 ]; then
+        mkdir -p "$LOCK_DIR"
+        {
+          if flock -n 9; then
+            write_host_json "idle"
+            NEEDS_IDLE_INIT=0
+          fi
+        } 9>"$DEPLOY_LOCK_FILE"
+      fi
       LAST_UPDATE_OUTCOME=""
       process_one || true
       if [ "$LAST_UPDATE_OUTCOME" = "updated" ]; then
@@ -1077,11 +1124,20 @@ EOF
       elif [ "$LAST_UPDATE_OUTCOME" = "failed" ]; then
         PENDING_IDLE_AT=""
       elif [ -n "$PENDING_IDLE_AT" ] && [ "$(date +%s)" -ge "$PENDING_IDLE_AT" ]; then
-        write_host_json "idle"
-        PENDING_IDLE_AT=""
+        mkdir -p "$LOCK_DIR"
+        {
+          if flock -n 9; then
+            write_host_json "idle"
+            PENDING_IDLE_AT=""
+          fi
+        } 9>"$DEPLOY_LOCK_FILE"
       fi
-      sleep 3 &
-      wait $! 2>/dev/null || true
+      sleep 3 8>&- &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      if [ "$STOP" -ne 0 ]; then
+        kill "$sleep_pid" 2>/dev/null || true
+      fi
     done
     ;;
 esac

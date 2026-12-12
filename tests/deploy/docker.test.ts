@@ -10,7 +10,7 @@
  * This suite is what runs on every `bun test`.
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "@bokybot/hub";
 
@@ -127,6 +127,38 @@ describe("the Dockerfile", () => {
     expect(runtime).toContain("AGY_CLI_DISABLE_AUTO_UPDATE=1");
     expect(runtime).toContain("DISABLE_AUTOUPDATER=1");
     expect(runtime).toContain("COMMANDCODE_SKIP_UPDATES=1");
+  });
+
+  test("copies only workspace package.json manifests before bun install so native/Android edits do not bust the install cache", () => {
+    const build = stages[0] ?? "";
+    const installIdx = build.indexOf("RUN bun install --frozen-lockfile");
+    expect(installIdx).toBeGreaterThan(0);
+    const beforeInstall = build.slice(0, installIdx);
+    const afterInstall = build.slice(installIdx);
+
+    // Copying whole `apps/` before `bun install` invalidates the 409-package install layer on
+    // every Android/desktop/mobile source edit.
+    expect(beforeInstall).not.toMatch(/^COPY\s+apps\s+/m);
+    expect(build).not.toMatch(/^COPY\s+apps\/android\/(?!package\.json\b)/m);
+
+    // Every workspace package.json under packages/ and apps/ must be copied before bun install
+    // so `bun install --frozen-lockfile` resolves the full workspace cleanly.
+    for (const dir of ["packages", "apps"] as const) {
+      for (const entry of readdirSync(join(root, dir), {
+        withFileTypes: true,
+      })) {
+        if (!entry.isDirectory()) continue;
+        const manifest = `${dir}/${entry.name}/package.json`;
+        if (!existsSync(join(root, manifest))) continue;
+        expect(beforeInstall).toContain(
+          `COPY ${manifest} ${dir}/${entry.name}/`,
+        );
+      }
+    }
+
+    // `@bokybot/ui` imports `@bokybot/desktop` (`apps/desktop/src`), so desktop TS sources are
+    // copied only after `bun install`.
+    expect(afterInstall).toContain("COPY apps/desktop/src ./apps/desktop/src");
   });
 
   test("bundles optional Android APKs cleanly into /app/android with BOKY_ANDROID_DIR default", () => {

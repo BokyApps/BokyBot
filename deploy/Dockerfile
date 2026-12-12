@@ -17,19 +17,23 @@ FROM oven/bun:1.4.2-alpine AS build
 WORKDIR /app
 
 # Manifests first, so `bun install` is the slow layer that only changes with the lockfile.
-# Every workspace manifest is needed: the lockfile resolves the whole workspace at once. `apps`
-# is copied whole because the root `workspaces` glob includes it — today it holds only
-# placeholders, and the moment U-20/U-21 add a manifest the install would fail without it.
+# Every workspace manifest is needed: the lockfile resolves the whole workspace at once. Copy
+# ONLY the `package.json` manifests under `apps/` (never `apps/android/**` or native sources),
+# so Android/desktop/mobile source edits do not bust the `bun install` layer.
 COPY package.json bun.lock tsconfig.json ./
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/client/package.json packages/client/
 COPY packages/hub/package.json packages/hub/
 COPY packages/node/package.json packages/node/
 COPY packages/ui/package.json packages/ui/
-COPY apps ./apps
+COPY apps/android/package.json apps/android/
+COPY apps/desktop/package.json apps/desktop/
+COPY apps/mobile/package.json apps/mobile/
 RUN bun install --frozen-lockfile
 
 COPY packages ./packages
+# `@bokybot/ui` imports auto-pairing TypeScript helpers from `@bokybot/desktop` (`apps/desktop/src`).
+COPY apps/desktop/src ./apps/desktop/src
 # The Hub and its runtime MCP child (DF-34), plus the UI served from BOKY_UI_DIR.
 # Also bundle the Hub's own node (DF-16) and grep worker so the containerized Hub
 # registers "Hub (this server)" without needing workspace node_modules.

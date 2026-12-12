@@ -21,6 +21,7 @@ import { join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const CUTOVER_SCRIPT = join(REPO_ROOT, "deploy", "cutover-podman.sh");
+const UPDATE_AGENT_SCRIPT = join(REPO_ROOT, "deploy", "update-agent.sh");
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -45,6 +46,10 @@ function makeCutoverFixture() {
   writeFileSync(
     podmanStub,
     `#!/bin/sh
+if [ "$1" = "unshare" ]; then
+  shift
+  exec "$@"
+fi
 printf '%s\\n' "$*" >> "${podmanLog}"
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   ref="$3"
@@ -151,6 +156,7 @@ exit 0
 
   return {
     root,
+    binDir,
     stateDir,
     dataDir,
     podmanLog,
@@ -256,4 +262,146 @@ test("cutover-podman.sh cuts over cleanly and stamps last-good on healthy boot",
   expect(
     readFileSync(join(f.stateDir, "last-cutover.status"), "utf8"),
   ).toContain("status=ok");
+});
+
+test("update-agent.sh --watch holds only its daemon lock while idle so cutover-podman.sh never deadlocks", async () => {
+  const f = makeCutoverFixture();
+  const agentEnv = {
+    ...process.env,
+    HOME: f.root,
+    PATH: `${f.binDir}:${process.env.PATH ?? ""}`,
+    XDG_RUNTIME_DIR: f.root,
+  };
+
+  const daemon = Bun.spawn(
+    [
+      "/bin/bash",
+      UPDATE_AGENT_SCRIPT,
+      "--mode",
+      "podman-quadlet",
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--watch",
+    ],
+    {
+      cwd: f.root,
+      env: agentEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  cleanups.push(() => {
+    try {
+      daemon.kill("SIGTERM");
+    } catch {
+      // already exited
+    }
+  });
+
+  // Wait for the daemon to finish startup and write updates/host.json.
+  const hostJson = join(f.dataDir, "updates", "host.json");
+  const deadline = Date.now() + 5000;
+  while (!existsSync(hostJson) && Date.now() < deadline) {
+    await Bun.sleep(50);
+  }
+  expect(existsSync(hostJson)).toBe(true);
+
+  const daemonLock = join(
+    f.root,
+    "bokybot-update-agent-daemon-podman-quadlet.lock",
+  );
+  const deployLock = join(f.root, "bokybot-update-agent-podman-quadlet.lock");
+
+  // 1. Singleton daemon lock IS held: a second --watch exits cleanly without taking over.
+  const secondWatch = Bun.spawnSync(
+    [
+      "/bin/bash",
+      UPDATE_AGENT_SCRIPT,
+      "--mode",
+      "podman-quadlet",
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--watch",
+    ],
+    { cwd: f.root, env: agentEnv },
+  );
+  expect(secondWatch.exitCode).toBe(0);
+  expect(secondWatch.stdout.toString("utf8")).toContain(
+    "another watch daemon is already active",
+  );
+  const daemonLockProbe = Bun.spawnSync(["flock", "-n", daemonLock, "true"]);
+  expect(daemonLockProbe.exitCode).not.toBe(0);
+
+  // 2. Active deploy lock is NOT held while idle: flock -n and cutover-podman.sh both succeed!
+  const deployLockProbe = Bun.spawnSync(["flock", "-n", deployLock, "true"]);
+  expect(deployLockProbe.exitCode).toBe(0);
+
+  const cutoverRes = f.runCutover([
+    "--image",
+    "localhost/bokybot-hub:goodnew",
+    "--data-dir",
+    f.dataDir,
+    "--state-dir",
+    f.stateDir,
+  ]);
+  expect(cutoverRes.exitCode).toBe(0);
+  expect(
+    readFileSync(join(f.stateDir, "last-cutover.status"), "utf8"),
+  ).toContain("status=ok");
+
+  // 3. When deploy lock IS externally held, --once exits gracefully without popping request.json.
+  const reqPath = join(f.dataDir, "updates", "request.json");
+  writeFileSync(reqPath, JSON.stringify({ id: "req-lock-busy-0001" }));
+  const holder = Bun.spawn(["flock", deployLock, "sleep", "30"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  cleanups.push(() => {
+    try {
+      holder.kill("SIGTERM");
+    } catch {
+      // already exited
+    }
+  });
+  const lockDeadline = Date.now() + 3000;
+  while (Date.now() < lockDeadline) {
+    if (Bun.spawnSync(["flock", "-n", deployLock, "true"]).exitCode !== 0) {
+      break;
+    }
+    await Bun.sleep(25);
+  }
+  const busyOnce = Bun.spawnSync(
+    [
+      "/bin/bash",
+      UPDATE_AGENT_SCRIPT,
+      "--mode",
+      "podman-quadlet",
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    { cwd: f.root, env: agentEnv },
+  );
+  expect(busyOnce.exitCode).toBe(0);
+  expect(busyOnce.stdout.toString("utf8")).toContain("already active");
+  expect(existsSync(reqPath)).toBe(true);
+
+  holder.kill("SIGTERM");
+  await holder.exited;
+  daemon.kill("SIGTERM");
+  await daemon.exited;
+});
+
+test("update-agent.sh throttles podman builds with best-effort ionice (-c2 -n7) instead of idle (-c3)", () => {
+  const script = readFileSync(UPDATE_AGENT_SCRIPT, "utf8");
+  expect(script).toContain("ionice -c2 -n7");
+  expect(script).not.toContain("ionice -c3");
+  expect(script).toContain("nice -n 19");
+  expect(script).toContain("IOWriteBandwidthMax=");
 });
