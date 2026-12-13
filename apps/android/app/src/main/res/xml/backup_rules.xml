@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Explicitly exclude all app data from Android Auto Backup (API 26–30) so uninstall + reinstall
+    or cloud restore never resurrects Hub config, encrypted tokens, Room caches, or sign-in state.
+-->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>

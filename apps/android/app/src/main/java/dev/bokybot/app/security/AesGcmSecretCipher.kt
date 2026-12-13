@@ -2,6 +2,7 @@ package dev.bokybot.app.security
 
 import java.security.GeneralSecurityException
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -21,6 +22,16 @@ fun interface SecretKeyProvider {
 class AesGcmSecretCipher(
   private val keyProvider: SecretKeyProvider,
 ) {
+  sealed interface DecryptResult {
+    data class Success(val plaintext: String) : DecryptResult
+
+    /** Malformed ciphertext or GCM authentication tag mismatch (wrong key, AAD, or tampered). */
+    data object Corrupt : DecryptResult
+
+    /** Non-tag cryptographic/Keystore error (may be transient). */
+    data object Error : DecryptResult
+  }
+
   companion object {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val PREFIX = "v1:"
@@ -46,17 +57,20 @@ class AesGcmSecretCipher(
     }
   }
 
-  fun decrypt(encoded: String, aad: ByteArray): String? {
-    if (!encoded.startsWith(PREFIX)) return null
+  fun decrypt(encoded: String, aad: ByteArray): String? =
+    (decryptResult(encoded, aad) as? DecryptResult.Success)?.plaintext
+
+  fun decryptResult(encoded: String, aad: ByteArray): DecryptResult {
+    if (!encoded.startsWith(PREFIX)) return DecryptResult.Corrupt
     val payload = encoded.substring(PREFIX.length)
     val combined =
       try {
         Base64.getUrlDecoder().decode(payload)
       } catch (_: IllegalArgumentException) {
-        return null
+        return DecryptResult.Corrupt
       }
     // Must contain 12-byte IV + at least 16-byte GCM tag + 1 byte of plaintext.
-    if (combined.size <= IV_BYTES + TAG_BITS / 8) return null
+    if (combined.size <= IV_BYTES + TAG_BITS / 8) return DecryptResult.Corrupt
     val iv = combined.copyOfRange(0, IV_BYTES)
     val ciphertext = combined.copyOfRange(IV_BYTES, combined.size)
     return try {
@@ -64,9 +78,11 @@ class AesGcmSecretCipher(
       val cipher = Cipher.getInstance(TRANSFORMATION)
       cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
       cipher.updateAAD(aad)
-      String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+      DecryptResult.Success(String(cipher.doFinal(ciphertext), Charsets.UTF_8))
+    } catch (_: AEADBadTagException) {
+      DecryptResult.Corrupt
     } catch (_: GeneralSecurityException) {
-      null
+      DecryptResult.Error
     }
   }
 }
