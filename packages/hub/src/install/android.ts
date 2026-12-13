@@ -72,7 +72,11 @@ export function androidRoutes(options: AndroidRoutesOptions) {
     }
     const cached = versionCache.get(flavour);
     let version: string | null;
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
       version = cached.version;
     } else {
       version = readApkVersionName(path, stat.size);

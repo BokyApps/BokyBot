@@ -55,11 +55,7 @@ function extractManifestFromApkFd(fd: number, fileSize: number): Buffer | null {
 
   const cdSize = tail.readUInt32LE(eocdPos + 12);
   const cdOffset = tail.readUInt32LE(eocdPos + 16);
-  if (
-    cdSize === 0 ||
-    cdSize > MAX_CD_BYTES ||
-    cdOffset + cdSize > fileSize
-  ) {
+  if (cdSize === 0 || cdSize > MAX_CD_BYTES || cdOffset + cdSize > fileSize) {
     return null;
   }
 
@@ -113,7 +109,12 @@ function extractManifestFromApkFd(fd: number, fileSize: number): Buffer | null {
   return null;
 }
 
-function parseStringPool(buf: Buffer, off: number, hdrSize: number, chunkSize: number): string[] {
+function parseStringPool(
+  buf: Buffer,
+  off: number,
+  hdrSize: number,
+  chunkSize: number,
+): string[] {
   if (hdrSize < 28 || off + chunkSize > buf.length) return [];
   const stringCount = buf.readUInt32LE(off + 8);
   const flags = buf.readUInt32LE(off + 16);
@@ -196,7 +197,10 @@ export function parseVersionNameFromManifest(buf: Buffer): string | null {
       for (let i = 0; i < count; i++) {
         resIds[i] = buf.readUInt32LE(pos + hdrSize + i * 4);
       }
-    } else if (type === RES_XML_START_ELEMENT_TYPE && pos + 36 <= pos + chunkSize) {
+    } else if (
+      type === RES_XML_START_ELEMENT_TYPE &&
+      pos + 36 <= pos + chunkSize
+    ) {
       const nameIdx = buf.readInt32LE(pos + 20);
       const tagName = nameIdx >= 0 ? strings[nameIdx] : undefined;
       if (tagName === "manifest") {
@@ -204,12 +208,16 @@ export function parseVersionNameFromManifest(buf: Buffer): string | null {
         const attrSize = buf.readUInt16LE(pos + 26);
         const attrCount = buf.readUInt16LE(pos + 28);
         const attrsBase = pos + 16 + attrStart;
-        if (attrSize >= 20 && attrsBase + attrCount * attrSize <= pos + chunkSize) {
+        if (
+          attrSize >= 20 &&
+          attrsBase + attrCount * attrSize <= pos + chunkSize
+        ) {
           for (let i = 0; i < attrCount; i++) {
             const a = attrsBase + i * attrSize;
             const attrNameIdx = buf.readInt32LE(a + 4);
             const isVersionName =
-              (attrNameIdx >= 0 && resIds[attrNameIdx] === ANDROID_VERSION_NAME_RES_ID) ||
+              (attrNameIdx >= 0 &&
+                resIds[attrNameIdx] === ANDROID_VERSION_NAME_RES_ID) ||
               (attrNameIdx >= 0 && strings[attrNameIdx] === "versionName");
             if (!isVersionName) continue;
             const rawValIdx = buf.readInt32LE(a + 8);
@@ -218,7 +226,9 @@ export function parseVersionNameFromManifest(buf: Buffer): string | null {
             const raw =
               rawValIdx >= 0 && rawValIdx < strings.length
                 ? strings[rawValIdx]
-                : valueType === ATTR_TYPE_STRING && valueData >= 0 && valueData < strings.length
+                : valueType === ATTR_TYPE_STRING &&
+                    valueData >= 0 &&
+                    valueData < strings.length
                   ? strings[valueData]
                   : null;
             if (raw && SAFE_VERSION_RE.test(raw)) return raw;
@@ -238,7 +248,10 @@ export function parseVersionNameFromManifest(buf: Buffer): string | null {
  * Reads `android:versionName` from an APK file on disk, returning `null` if the file is
  * not a valid APK or carries no safe version string.
  */
-export function readApkVersionName(apkPath: string, fileSize: number): string | null {
+export function readApkVersionName(
+  apkPath: string,
+  fileSize: number,
+): string | null {
   let fd: number | undefined;
   try {
     fd = openSync(apkPath, "r");
