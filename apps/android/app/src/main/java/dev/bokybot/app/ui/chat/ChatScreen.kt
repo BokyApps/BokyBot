@@ -77,7 +77,9 @@ import dev.bokybot.app.protocol.TraceStep
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.state.HubState
+import dev.bokybot.app.ui.OutgoingMessage
 import dev.bokybot.app.ui.PendingUpload
+import dev.bokybot.app.ui.chatComposerKey
 import dev.bokybot.app.ui.components.BotAvatarView
 import dev.bokybot.app.ui.components.ConnectionBanner
 import dev.bokybot.app.ui.components.GroupBotsDialog
@@ -98,6 +100,8 @@ fun ChatScreen(
   initialBotId: String?,
   composerTextForKey: (String) -> String,
   uploadsForKey: (String) -> List<PendingUpload>,
+  pendingMessages: List<OutgoingMessage>,
+  onRetryMessage: (clientMessageId: String, onConversationCreated: (String) -> Unit) -> Unit,
   onUpdateComposerText: (composerKey: String, text: String) -> Unit,
   onEnqueueUploads: (composerKey: String, uris: List<Uri>) -> Unit,
   onCancelUpload: (composerKey: String, localId: String) -> Unit,
@@ -107,7 +111,6 @@ fun ChatScreen(
     composerKey: String,
     conversationId: String?,
     botId: String?,
-    text: String,
     onConversationCreated: (String) -> Unit,
   ) -> Unit,
   onCancelRun: (runId: String) -> Unit,
@@ -149,12 +152,38 @@ fun ChatScreen(
     resolvedConversationId?.let { HubSelectors.conversation(hubState, it) }
   val leadBotId = conversation?.botId ?: initialBotId
   val leadBot: Bot? = leadBotId?.let { id -> hubState.bots.firstOrNull { it.id == id } }
-  val composerKey = resolvedConversationId ?: "bot:${leadBotId ?: "default"}"
+  // Keep the draft address stable when the first message creates a conversation.
+  val composerKey = chatComposerKey(initialConversationId, initialBotId)
 
-  val messages =
+  val confirmedMessages =
     remember(hubState.messages, resolvedConversationId) {
       resolvedConversationId?.let { HubSelectors.messagesFor(hubState, it) }.orEmpty()
     }
+  val outgoing = remember(pendingMessages, hub?.id, composerKey, leadBotId, conversation, resolvedConversationId, confirmedMessages) {
+    pendingMessages.filter { pending ->
+      pending.hubId == hub?.id && (
+        pending.composerKey == composerKey ||
+          (resolvedConversationId != null && pending.result?.conversationId == resolvedConversationId) ||
+          (pending.conversationId == null && pending.botId == leadBotId && conversation?.kind == "main")
+        ) && confirmedMessages.none {
+          it.id == pending.result?.messageId || it.clientMessageId == pending.clientMessageId
+        }
+    }
+  }
+  val outgoingById = remember(outgoing) { outgoing.associateBy { "pending:${it.clientMessageId}" } }
+  val messages = remember(confirmedMessages, outgoing, resolvedConversationId) {
+    if (outgoing.isEmpty()) confirmedMessages
+    else (confirmedMessages + outgoing.map {
+      Message(
+        id = "pending:${it.clientMessageId}",
+        conversationId = resolvedConversationId.orEmpty(),
+        role = "user",
+        text = it.text,
+        attachments = it.uploads.mapNotNull { upload -> upload.attachment },
+        createdAt = it.createdAt,
+      )
+    }).sortedBy { it.createdAt }
+  }
   val activeRun =
     remember(hubState.runs, hubState.runIdsByConversation, resolvedConversationId) {
       resolvedConversationId?.let { HubSelectors.activeRun(hubState, it) }
@@ -355,6 +384,7 @@ fun ChatScreen(
         text = composerTextForKey(composerKey),
         uploads = uploadsForKey(composerKey),
         isRunActive = activeRun != null,
+        isSending = outgoing.any { it.sending },
         botName = leadBot?.name ?: "Bot",
         onTextChange = { onUpdateComposerText(composerKey, it) },
         onPickMedia = {
@@ -369,7 +399,6 @@ fun ChatScreen(
             composerKey,
             resolvedConversationId,
             leadBotId,
-            composerTextForKey(composerKey),
           ) { newConvId ->
             if (resolvedConversationId == null) resolvedConversationId = newConvId
           }
@@ -520,24 +549,43 @@ fun ChatScreen(
             val streamingLabel =
               if (activeRun != null && runId == activeRun.id) activeRunStatusLabel
               else "Streaming…"
-            MessageItemRow(
-              message = msg,
-              run = run,
-              steps = steps,
-              isLoadingSteps = isLoadingSteps,
-              hasLoadedSteps = hasLoadedSteps,
-              isStreaming = isStreamingThisMsg,
-              streamingLabel = streamingLabel,
-              onLoadTraceSteps =
-                runId?.let { rid ->
-                  { onLoadTraceSteps(rid) }
-                },
-              hubOrigin = hub?.origin,
-              imageLoader = imageLoader,
-              onOpenImage = { lightboxAttachment = it },
-              onDownloadAttachment = onDownloadAttachment,
-              onOpenExternalUrl = onOpenExternalUrl,
-            )
+            Column {
+              MessageItemRow(
+                message = msg,
+                run = run,
+                steps = steps,
+                isLoadingSteps = isLoadingSteps,
+                hasLoadedSteps = hasLoadedSteps,
+                isStreaming = isStreamingThisMsg,
+                streamingLabel = streamingLabel,
+                onLoadTraceSteps =
+                  runId?.let { rid ->
+                    { onLoadTraceSteps(rid) }
+                  },
+                hubOrigin = hub?.origin,
+                imageLoader = imageLoader,
+                onOpenImage = { lightboxAttachment = it },
+                onDownloadAttachment = onDownloadAttachment,
+                onOpenExternalUrl = onOpenExternalUrl,
+              )
+              outgoingById[msg.id]?.let { pending ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
+                  verticalAlignment = Alignment.CenterVertically) {
+                  if (pending.failed) {
+                    Text("Could not send", style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = {
+                      onRetryMessage(pending.clientMessageId) { newConvId ->
+                        if (resolvedConversationId == null) resolvedConversationId = newConvId
+                      }
+                    }) { Text("Retry") }
+                  } else {
+                    Text("Sending…", style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant)
+                  }
+                }
+              }
+            }
           }
 
           if (hasMoreOlder || isLoadingOlder) {

@@ -823,6 +823,11 @@ export type MessageEmail = z.infer<typeof MessageEmail>;
 
 export const Message = z.object({
   id: MessageId,
+  /** Echoed on live user-message events to reconcile optimistic sends before the RPC ack. */
+  clientMessageId: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{8,64}$/)
+    .optional(),
   userId: UserId,
   conversationId: ConversationId,
   role: MessageRole,

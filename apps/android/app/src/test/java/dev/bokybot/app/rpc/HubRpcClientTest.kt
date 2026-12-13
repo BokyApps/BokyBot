@@ -9,10 +9,16 @@ import dev.bokybot.app.protocol.Message
 import dev.bokybot.app.protocol.RpcFrameCodec
 import dev.bokybot.app.protocol.RpcInboundFrame
 import dev.bokybot.app.security.InMemoryHubSecretStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -143,6 +149,127 @@ class HubRpcClientTest {
       },
     )
     put("primaryBotId", "bot_boss")
+  }
+
+  private fun answerSetup(req: RpcInboundFrame.Request, socket: FakeSocket) {
+    when (req.method) {
+      "client.hello" -> socket.pushResult(req.id, helloResult())
+      "client.auth" -> socket.pushResult(req.id, authOkResult)
+      "bot.list" -> socket.pushResult(req.id, botListResult)
+      "client.subscribe" -> socket.pushResult(req.id, buildJsonObject { put("headSeq", 0); put("replayed", 0) })
+      "task.list" -> socket.pushResult(req.id, buildJsonObject { put("tasks", JsonArray(emptyList())) })
+    }
+  }
+
+  @Test
+  fun `lost ack retries on replacement socket with stable id and ignores stale callbacks`() = runTest {
+    val ids = mutableListOf<String>()
+    val transport = ScriptedTransport { attempt, socket ->
+      socket.onSend = { req, s ->
+        answerSetup(req, s)
+        if (req.method == "chat.send") {
+          ids.add(req.params["clientMessageId"]!!.jsonPrimitive.content)
+          if (attempt == 0) s.close(1001, "lost ack")
+          else s.pushResult(req.id, buildJsonObject {
+            put("conversationId", "cnv_main"); put("messageId", "msg_once"); put("runId", "run_once")
+          })
+        }
+      }
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), requestTimeoutMs = 100L,
+      backoff = ReconnectBackoff(initialDelayMs = 10L, jitter = 0.0))
+    try {
+      client.start()
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      val result = async { client.sendChat(conversationId = "cnv_main", text = "Once", clientMessageId = "client_stable_1") }
+      runCurrent()
+      advanceTimeBy(11L)
+      runCurrent()
+      assertEquals("msg_once", result.await().messageId)
+      assertEquals(listOf("client_stable_1", "client_stable_1"), ids)
+      transport.sockets.first().close(1001, "late old socket callback")
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+    } finally { client.close() }
+  }
+
+  @Test
+  fun `silent socket request timeout recovers and retries instead of cancelling send`() = runTest {
+    val ids = mutableListOf<String>()
+    val transport = ScriptedTransport { attempt, socket ->
+      socket.onSend = { req, s ->
+        answerSetup(req, s)
+        if (req.method == "chat.send") {
+          ids.add(req.params["clientMessageId"]!!.jsonPrimitive.content)
+          if (attempt > 0) s.pushResult(req.id, buildJsonObject {
+            put("conversationId", "cnv_main"); put("messageId", "msg_once"); put("runId", "run_once")
+          })
+        }
+      }
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), requestTimeoutMs = 100L,
+      backoff = ReconnectBackoff(initialDelayMs = 10L, jitter = 0.0))
+    try {
+      client.start()
+      runCurrent()
+      val result = async { client.sendChat(conversationId = "cnv_main", text = "Once", clientMessageId = "client_timeout_1") }
+      runCurrent()
+      advanceTimeBy(111L)
+      runCurrent()
+      assertEquals("msg_once", result.await().messageId)
+      assertEquals(listOf("client_timeout_1", "client_timeout_1"), ids)
+      assertEquals(4000, transport.sockets.first().closedCode)
+    } finally { client.close() }
+  }
+
+  @Test
+  fun `caller deadline cancels only its request without retrying or killing live socket`() = runTest {
+    var sends = 0
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        answerSetup(req, s)
+        if (req.method == "chat.send") sends++
+      }
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), requestTimeoutMs = 100L)
+    try {
+      client.start()
+      runCurrent()
+      val cancelled = async {
+        try {
+          withTimeout(10L) { client.sendChat(conversationId = "cnv_main", text = "Cancel") }
+          false
+        } catch (_: CancellationException) { true }
+      }
+      runCurrent()
+      advanceTimeBy(11L)
+      runCurrent()
+      assertTrue(cancelled.await())
+      assertEquals(1, sends)
+      assertNull(transport.sockets.single().closedCode)
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+    } finally { client.close() }
+  }
+
+  @Test
+  fun `handshake timeout and ordinary backoff continue reconnecting`() = runTest {
+    val transport = ScriptedTransport { attempt, socket ->
+      if (attempt > 0) socket.onSend = { req, s -> answerSetup(req, s) }
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), requestTimeoutMs = 100L,
+      backoff = ReconnectBackoff(initialDelayMs = 10L, jitter = 0.0))
+    try {
+      client.start()
+      runCurrent()
+      advanceTimeBy(111L)
+      runCurrent()
+      assertEquals(2, transport.attempts)
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+    } finally { client.close() }
   }
 
   @Test
