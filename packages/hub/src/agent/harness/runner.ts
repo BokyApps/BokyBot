@@ -449,9 +449,9 @@ export async function executeRuntime(
       }
     },
     signal,
-    // OB-102: without a limit the bridge lives as long as the run (its signal closes it).
-    expiresAt:
-      maxRunMs === undefined ? Number.POSITIVE_INFINITY : now() + maxRunMs,
+    // OB-102: without a limit the bridge lives as long as the run (its signal closes it);
+    // bounded runs start the MCP expiration clock once session setup completes.
+    expiresAt: Number.POSITIVE_INFINITY,
     now,
     logger,
   });
@@ -574,6 +574,9 @@ export async function executeRuntime(
         return "allow";
       },
     });
+    if (maxRunMs !== undefined) {
+      mcp.setExpiresAt(now() + maxRunMs);
+    }
   } catch (e) {
     sessionEnded = true;
     mcp.close();
@@ -615,19 +618,46 @@ export async function executeRuntime(
         sent: number;
       }
     | undefined;
+  const isTransientSqliteBusyError = (e: unknown): boolean => {
+    if (!(e instanceof Error)) return false;
+    const code = (e as { code?: unknown }).code;
+    if (
+      typeof code === "string" &&
+      /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code)
+    ) {
+      return true;
+    }
+    return /\b(?:database (?:is|table is) locked|SQLITE_BUSY|SQLITE_LOCKED)\b/i.test(
+      e.message,
+    );
+  };
   const flushReasoning = (end: boolean) => {
     if (!reasoning) return;
     if (!end && now() - reasoning.sent < flushMs) return;
     reasoning.sent = now();
-    put({
-      id: reasoning.id,
-      index: reasoning.index,
-      kind: "reasoning",
-      text: clip(reasoning.text, TRACE_TEXT),
-      startedAt: reasoning.startedAt,
-      ...(end ? { endedAt: now() } : {}),
-    });
-    if (end) reasoning = undefined;
+    try {
+      put({
+        id: reasoning.id,
+        index: reasoning.index,
+        kind: "reasoning",
+        text: clip(reasoning.text, TRACE_TEXT),
+        startedAt: reasoning.startedAt,
+        ...(end ? { endedAt: now() } : {}),
+      });
+      if (end) reasoning = undefined;
+    } catch (e) {
+      if (!end && isTransientSqliteBusyError(e)) {
+        logger.warn(
+          "deferred reasoning trace flush due to sqlite lock contention",
+          {
+            runId,
+            error: errorName(e),
+          },
+        );
+        return;
+      }
+      throw e;
+    }
   };
   const endReasoning = () => flushReasoning(true);
   /** The runtime's call ids, to the Hub's id and tool name for its result. */
@@ -832,18 +862,21 @@ export async function executeRuntime(
   } finally {
     if (stallTimer) clearInterval(stallTimer);
     void Promise.resolve(iterator.return?.()).catch(() => {});
-    endReasoning();
-    // Kept even when the turn failed: the runtime's session still holds what was said.
-    keep(session.resumeId);
-    sessionEnded = true;
-    mcp.close();
-    // A hung runtime must not hold cancellation open, and must always release its update lease.
-    void session
-      .close()
-      .catch(() => {})
-      .finally(() => {
-        release?.();
-      });
+    try {
+      endReasoning();
+      // Kept even when the turn failed: the runtime's session still holds what was said.
+      keep(session.resumeId);
+    } finally {
+      sessionEnded = true;
+      mcp.close();
+      // A hung runtime must not hold cancellation open, and must always release its update lease.
+      void session
+        .close()
+        .catch(() => {})
+        .finally(() => {
+          release?.();
+        });
+    }
   }
 
   if (signal.aborted) return stopped();

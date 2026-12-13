@@ -65,6 +65,7 @@ import {
   hubSendFolders,
   projectWorkspace,
 } from "../runtimes/folders.ts";
+import { runtimeLimits } from "../runtimes/limits.ts";
 import { skillReadTool } from "../skills/index.ts";
 import type { EventInput } from "../stream/index.ts";
 import { thinkTool, todoTool, webFetchTool } from "../tools/index.ts";
@@ -547,6 +548,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       registry: runtimeRegistry,
       dataDir: config.dataDir,
       folders: botFolders,
+      limits: runtimeLimits({ now }),
     },
     logger,
     now,

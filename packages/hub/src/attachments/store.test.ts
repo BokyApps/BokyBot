@@ -21,6 +21,7 @@ import {
   type AttachmentStore,
   attachmentMediaType,
   createAttachmentStore,
+  hasValidJpegEoi,
   type PendingCallCheck,
   sanitizeUploadName,
   UPLOAD_TEXT_MAX_BYTES,
@@ -640,5 +641,91 @@ describe("OB-47: a person's uploads", () => {
 
     // Truncated ftyp box (< 12 bytes) fails closed instead of sniffing as video/mp4.
     expect(attachmentMediaType(Buffer.from("0000ftyp"))).toBeUndefined();
+  });
+
+  test("validates JPEG EOI on full buffers in saveUpload and claim while preserving 64-byte head sniffing in saveFile", async () => {
+    const validJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0xff, 0xd9]);
+    const paddedJpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9, 0x00, 0x00,
+    ]);
+    const truncatedJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00, 0x00]);
+    const tooShortJpeg = Buffer.from([0xff, 0xd8, 0xff]);
+
+    expect(hasValidJpegEoi(validJpeg)).toBe(true);
+    expect(hasValidJpegEoi(paddedJpeg)).toBe(true);
+    expect(hasValidJpegEoi(truncatedJpeg)).toBe(false);
+    expect(hasValidJpegEoi(tooShortJpeg)).toBe(false);
+
+    const clock = { now: 1_000 };
+    const { store, user } = uploadStore(clock);
+
+    // Valid JPEG and NUL-padded JPEG succeed in saveUpload.
+    const savedValid = await store.saveUpload(user, {
+      bytes: validJpeg,
+      name: "valid.jpg",
+    });
+    expect(savedValid.mediaType).toBe("image/jpeg");
+
+    const savedPadded = await store.saveUpload(user, {
+      bytes: paddedJpeg,
+      name: "padded.jpg",
+    });
+    expect(savedPadded.mediaType).toBe("image/jpeg");
+
+    // Truncated JPEG is rejected by saveUpload with InvalidParams.
+    await expect(
+      store.saveUpload(user, { bytes: truncatedJpeg, name: "truncated.jpg" }),
+    ).rejects.toThrow("incomplete or corrupted");
+
+    // Oversized truncated JPEG (> 5 MiB) still fails with "too large" first.
+    const hugeTruncated = Buffer.alloc(LIMITS.attachmentBytes + 1);
+    hugeTruncated.set([0xff, 0xd8, 0xff, 0xda], 0);
+    await expect(
+      store.saveUpload(user, { bytes: hugeTruncated, name: "huge.jpg" }),
+    ).rejects.toThrow("image is too large");
+
+    // Node put + claim drops truncated JPEGs while keeping valid JPEGs.
+    const conn = fakeConn(newId("device"));
+    const callOk = newId("toolCall");
+    const putOk = await store.put(
+      conn,
+      first(callOk, validJpeg, { mediaType: "image/jpeg" }),
+      live,
+    );
+    expect(
+      await store.claim(user, conn.identity.deviceId, callOk, [
+        { id: putOk.id, mediaType: "image/jpeg", size: validJpeg.length },
+      ]),
+    ).toHaveLength(1);
+
+    const callBad = newId("toolCall");
+    const putBad = await store.put(
+      conn,
+      first(callBad, truncatedJpeg, { mediaType: "image/jpeg" }),
+      live,
+    );
+    expect(
+      await store.claim(user, conn.identity.deviceId, callBad, [
+        { id: putBad.id, mediaType: "image/jpeg", size: truncatedJpeg.length },
+      ]),
+    ).toEqual([]);
+
+    // saveFile sniffs only the 64-byte head prefix on a >64-byte valid JPEG -> still image/jpeg.
+    const largeValidJpeg = Buffer.alloc(256, 0x11);
+    largeValidJpeg.set([0xff, 0xd8, 0xff, 0xe0], 0);
+    largeValidJpeg.set([0xff, 0xd9], largeValidJpeg.length - 2);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(largeValidJpeg);
+        controller.close();
+      },
+    });
+    const sent = await store.saveFile(user, newId("toolCall"), {
+      name: "large.jpg",
+      size: largeValidJpeg.length,
+      maxBytes: LIMITS.fileBytes,
+      source: stream,
+    });
+    expect(sent.mediaType).toBe("image/jpeg");
   });
 });

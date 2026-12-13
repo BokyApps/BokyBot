@@ -79,7 +79,7 @@ describe("pragmas", () => {
     const db = openDb({ dir: join(root, "d") });
     expect(pragma(db, "journal_mode")).toBe("wal");
     expect(pragma(db, "foreign_keys")).toBe(1);
-    expect(pragma(db, "busy_timeout")).toBe(5000);
+    expect(pragma(db, "busy_timeout")).toBe(15000);
     expect(pragma(db, "synchronous")).toBe(1); // 1 = NORMAL
     expect(pragma(db, "secure_delete")).toBe(1);
     db.close();

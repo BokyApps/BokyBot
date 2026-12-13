@@ -129,6 +129,23 @@ const INLINE = (type: AttachmentMediaType) =>
   type.startsWith("audio/") ||
   type.startsWith("video/");
 
+/**
+ * Checks a complete JPEG buffer for SOI (`0xFF 0xD8`) and EOI (`0xFF 0xD9`),
+ * ignoring trailing `0x00` padding bytes. Must only be called on full buffers
+ * (never on 64-byte stream sniff prefixes).
+ */
+export function hasValidJpegEoi(bytes: Uint8Array): boolean {
+  let end = bytes.byteLength - 1;
+  while (end >= 2 && bytes[end] === 0x00) end--;
+  return (
+    end >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[end - 1] === 0xff &&
+    bytes[end] === 0xd9
+  );
+}
+
 /** The media type the bytes are, or undefined: never the catch-all. */
 export function attachmentMediaType(
   bytes: Uint8Array,
@@ -407,7 +424,10 @@ export function createAttachmentStore(
     >,
   ): Promise<Attachment | null> {
     const bytes = bytesFor(up);
-    if (!MAGIC[up.mediaType](bytes)) {
+    if (
+      !MAGIC[up.mediaType](bytes) ||
+      (up.mediaType === "image/jpeg" && !hasValidJpegEoi(bytes))
+    ) {
       log.warn("dropped an attachment whose bytes are not its media type", {
         userId,
         callId: up.callId,
@@ -719,6 +739,12 @@ export function createAttachmentStore(
       const mediaType = uploadMediaType(upload.bytes);
       if (mediaType.startsWith("image/") && size > LIMITS.attachmentBytes) {
         throw new RpcError(ErrorCode.InvalidParams, "the image is too large");
+      }
+      if (mediaType === "image/jpeg" && !hasValidJpegEoi(upload.bytes)) {
+        throw new RpcError(
+          ErrorCode.InvalidParams,
+          "the image is incomplete or corrupted",
+        );
       }
       const name = sanitizeUploadName(upload.name);
       await mkdir(bytesDir, { recursive: true, mode: 0o700 });

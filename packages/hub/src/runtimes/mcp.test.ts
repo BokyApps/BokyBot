@@ -671,3 +671,47 @@ test("boky-mcp retries transient socket stalls for discovery and pre-accept EAGA
     },
   ]);
 }, 10_000);
+
+test("setExpiresAt updates bridge liveness window dynamically", async () => {
+  const controller = new AbortController();
+  let now = 1_000;
+  const endpoint = createHubMcp({
+    specs: [spec],
+    call: async () => "ok",
+    signal: controller.signal,
+    expiresAt: Number.POSITIVE_INFINITY,
+    now: () => now,
+  });
+  endpoints.push(endpoint);
+
+  expect(endpoint.listTools().length).toBeGreaterThan(0);
+
+  // Advance clock across a slow setup phase while still infinite.
+  now = 50_000;
+  expect(endpoint.listTools().length).toBeGreaterThan(0);
+
+  // Set deadline after setup completes.
+  endpoint.setExpiresAt(now + 10_000);
+  now = 59_999;
+  expect(endpoint.listTools().length).toBeGreaterThan(0);
+  expect(
+    await endpoint.callTool("tool_call", {
+      name: "mcp_hub_files_read",
+      args: { path: "a.txt" },
+    }),
+  ).toEqual({ content: [{ type: "text", text: "ok" }] });
+
+  // Once past the updated deadline, bridge reports run_ended.
+  now = 60_000;
+  expect(endpoint.listTools()).toEqual([]);
+  expect(
+    await endpoint.callTool("tool_call", {
+      name: "mcp_hub_files_read",
+      args: { path: "a.txt" },
+    }),
+  ).toEqual({ content: [{ type: "text", text: "run_ended" }], isError: true });
+
+  // Extending the deadline makes it live again while signal is not aborted.
+  endpoint.setExpiresAt(now + 5_000);
+  expect(endpoint.listTools().length).toBeGreaterThan(0);
+});

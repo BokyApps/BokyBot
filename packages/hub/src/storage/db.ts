@@ -76,10 +76,12 @@ function createPrivateFile(path: string): void {
   }
 }
 
+export const DB_BUSY_TIMEOUT_MS = 15_000;
+
 function configure(db: Database, inMemory: boolean): void {
   // Wait for a competing writer instead of failing at once. Set first: switching to WAL
   // needs a lock too.
-  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}`);
   if (!inMemory) {
     const row = db
       .query<{ journal_mode: string }, []>("PRAGMA journal_mode = WAL")
@@ -187,7 +189,7 @@ export function verifyMigrationsInDir(
   const checkFile = (target: string): MigrationPreflightResult => {
     const db = new Database(target, { readonly: true, strict: true });
     try {
-      db.exec("PRAGMA busy_timeout = 5000");
+      db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}`);
       db.exec("PRAGMA query_only = ON");
       return verifyMigrations(db, migrations);
     } finally {

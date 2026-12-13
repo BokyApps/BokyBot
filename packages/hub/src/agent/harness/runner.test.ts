@@ -1746,5 +1746,241 @@ describe("harness/runner: executeRuntime", () => {
         rmSync(dataDir, { recursive: true, force: true });
       }
     });
+
+    test("swallows transient SQLITE_BUSY on intermediate reasoning flushes while persisting final reasoning", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-sqlite-busy-"));
+      try {
+        let currentNow = T0 + 1_000;
+        const adapter = makeFakeAdapter(async () => ({
+          resumeId: "sess_busy_reasoning",
+          turn: async function* () {
+            yield { type: "reasoning", text: "step 1: checking state; " };
+            currentNow += 500;
+            yield { type: "reasoning", text: "step 2: continuing" };
+            yield { type: "text", text: "final answer" };
+            yield { type: "done" };
+          },
+          setModel: async () => {},
+          close: async () => {},
+        }));
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        env.deps.now = () => currentNow;
+
+        const warnings: { msg: string; fields?: Record<string, unknown> }[] =
+          [];
+        env.deps.options.logger = {
+          ...env.deps.options.logger,
+          warn(msg, fields) {
+            warnings.push(fields ? { msg, fields } : { msg });
+          },
+        };
+
+        const origPut = env.storage.traceSteps.put.bind(env.storage.traceSteps);
+        let reasoningPuts = 0;
+        env.storage.traceSteps.put = (userId, step) => {
+          if (step.kind === "reasoning") {
+            reasoningPuts++;
+            if (reasoningPuts === 1) {
+              throw Object.assign(new Error("database is locked"), {
+                code: "SQLITE_BUSY",
+              });
+            }
+          }
+          return origPut(userId, step);
+        };
+
+        const ended = await executeRuntime(
+          { ...env.deps, flushMs: 250 },
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          env.alice.run,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [],
+            call: async () => hubAuthored("ok"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        expect(ended.status).toBe("succeeded");
+        expect(reasoningPuts).toBeGreaterThanOrEqual(2);
+        expect(warnings).toContainEqual({
+          msg: "deferred reasoning trace flush due to sqlite lock contention",
+          fields: {
+            runId: env.alice.run.id,
+            error: "Error",
+          },
+        });
+        const steps = env.storage.traceSteps.listForRun(
+          env.alice.user.id,
+          env.alice.run.id,
+        );
+        const reasoningStep = steps.findLast((s) => s.kind === "reasoning");
+        expect(reasoningStep?.text).toBe(
+          "step 1: checking state; step 2: continuing",
+        );
+        expect(reasoningStep?.endedAt).toBeDefined();
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("starts MCP bridge maxRunMs expiration clock after openSession finishes", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-mcp-expiry-"));
+      try {
+        let currentNow = T0 + 1_000;
+        let toolResultDuringTurn: unknown;
+        let toolResultAfterExpiry: unknown;
+        const adapter = makeFakeAdapter(async (spec) => {
+          // Simulate slow openSession advancing clock well past maxRunMs (5_000 ms).
+          currentNow += 12_000;
+          return {
+            resumeId: "sess_slow_open",
+            turn: async function* () {
+              // Advance 3_000 ms into the turn (still inside the fresh 5_000 ms post-open window).
+              currentNow += 3_000;
+              toolResultDuringTurn = await spec.mcp.callTool("tool_call", {
+                name: "mcp_hub_ping_tool",
+                args: {},
+              });
+              // Advance past the 5_000 ms post-open window -> bridge must now expire.
+              currentNow += 3_000;
+              toolResultAfterExpiry = await spec.mcp.callTool("tool_call", {
+                name: "mcp_hub_ping_tool",
+                args: {},
+              });
+              yield { type: "text", text: "done after slow open" };
+              yield { type: "done" };
+            },
+            setModel: async () => {},
+            close: async () => {},
+          };
+        });
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        env.deps.now = () => currentNow;
+        env.deps.maxRunMs = 5_000;
+
+        const ended = await executeRuntime(
+          env.deps,
+          env.alice.user.id,
+          env.bot,
+          env.activeBrain,
+          env.alice.run,
+          new AbortController().signal,
+          () => false,
+          {
+            unattended: false,
+            state: env.state,
+            specs: [
+              {
+                name: "ping_tool",
+                description: "ping",
+                params: { type: "object", properties: {} },
+                risk: "read",
+                targetable: false,
+                egress: false,
+              },
+            ],
+            call: async () => hubAuthored("pong"),
+            devices: [],
+            roster: [],
+            devicePrompt: { list: "", reach: "" },
+            allowedDevices: "all",
+          },
+        );
+        expect(ended.status).toBe("succeeded");
+        expect(toolResultDuringTurn).toEqual({
+          content: [{ type: "text", text: "pong" }],
+        });
+        expect(toolResultAfterExpiry).toEqual({
+          content: [{ type: "text", text: "run_ended" }],
+          isError: true,
+        });
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("closes session, closes MCP bridge, and releases runtime lease even when final endReasoning() throws SQLITE_BUSY", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "boky-runner-end-busy-"));
+      try {
+        let sessionClosed = 0;
+        let released = 0;
+        let capturedMcp!: SessionSpec["mcp"];
+        const adapter = makeFakeAdapter(async (spec) => {
+          capturedMcp = spec.mcp;
+          return {
+            resumeId: "sess_end_busy",
+            turn: async function* () {
+              yield { type: "reasoning", text: "thinking hard..." };
+              yield { type: "text", text: "done" };
+              yield { type: "done" };
+            },
+            setModel: async () => {},
+            close: async () => {
+              sessionClosed++;
+            },
+          };
+        });
+        const env = setupRuntimeEnv({ adapter, dataDir });
+        const runtimes = env.deps.options.runtimes;
+        if (!runtimes) throw new Error("missing runtimes");
+        env.deps.options.runtimes = {
+          ...runtimes,
+          registry: {
+            ...runtimes.registry,
+            acquire: async () => () => {
+              released++;
+            },
+          },
+        };
+
+        // Throw SQLITE_BUSY on every reasoning put (including final endReasoning()).
+        const origPut = env.storage.traceSteps.put.bind(env.storage.traceSteps);
+        env.storage.traceSteps.put = (userId, step) => {
+          if (step.kind === "reasoning") {
+            throw Object.assign(new Error("database is locked"), {
+              code: "SQLITE_BUSY",
+            });
+          }
+          return origPut(userId, step);
+        };
+
+        await expect(
+          executeRuntime(
+            env.deps,
+            env.alice.user.id,
+            env.bot,
+            env.activeBrain,
+            env.alice.run,
+            new AbortController().signal,
+            () => false,
+            {
+              unattended: false,
+              state: env.state,
+              specs: [],
+              call: async () => hubAuthored("ok"),
+              devices: [],
+              roster: [],
+              devicePrompt: { list: "", reach: "" },
+              allowedDevices: "all",
+            },
+          ),
+        ).rejects.toThrow("database is locked");
+
+        await new Promise((r) => setTimeout(r, 10));
+        expect(sessionClosed).toBe(1);
+        expect(released).toBe(1);
+        expect(capturedMcp.listTools()).toEqual([]);
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 });

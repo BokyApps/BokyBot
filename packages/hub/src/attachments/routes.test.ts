@@ -530,4 +530,38 @@ describe("POST /api/uploads (OB-47)", () => {
     );
     expect(cookieMissingOrigin.status).toBe(403);
   });
+
+  test("valid and NUL-padded JPEGs upload as image/jpeg, truncated JPEGs return 400 invalid, and >5 MiB truncated JPEGs still return 413 too_large", async () => {
+    const { store, owner, other } = open();
+    const app = appFor(store, owner, other);
+
+    const validJpeg = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0xff, 0xd9,
+    ]);
+    const okRes = await post(app, validJpeg, { name: "photo.jpg" });
+    expect(okRes.status).toBe(200);
+    expect((await okRes.json()) as { mediaType: string }).toMatchObject({
+      mediaType: "image/jpeg",
+    });
+
+    const paddedJpeg = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9, 0x00, 0x00,
+    ]);
+    const paddedRes = await post(app, paddedJpeg, { name: "padded.jpg" });
+    expect(paddedRes.status).toBe(200);
+    expect((await paddedRes.json()) as { mediaType: string }).toMatchObject({
+      mediaType: "image/jpeg",
+    });
+
+    const truncatedJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00, 0x00]);
+    const badRes = await post(app, truncatedJpeg, { name: "corrupt.jpg" });
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toEqual({ error: "invalid" });
+
+    const hugeTruncatedJpeg = new Uint8Array(LIMITS.attachmentBytes + 1);
+    hugeTruncatedJpeg.set([0xff, 0xd8, 0xff, 0xda], 0);
+    const hugeRes = await post(app, hugeTruncatedJpeg, { name: "huge.jpg" });
+    expect(hugeRes.status).toBe(413);
+    expect(await hugeRes.json()).toEqual({ error: "too_large" });
+  });
 });

@@ -253,13 +253,21 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
           maxBytes,
         });
       } catch (e) {
-        // `saveUpload` names only the rule and never the bytes; a cap failure is a 413.
+        // `saveUpload` names only the rule and never the bytes; size caps are 413, corrupt payloads are 400.
         if (e instanceof RpcError && e.code === ErrorCode.InvalidParams) {
-          options.logger.warn("an upload was refused as too large", {
+          const tooLarge = e.message.includes("too large");
+          if (tooLarge) {
+            options.logger.warn("an upload was refused as too large", {
+              audit: "upload.denied",
+              reason: "too_large",
+            });
+            return c.json({ error: "too_large" }, 413, NO_STORE);
+          }
+          options.logger.warn("an upload was refused as invalid", {
             audit: "upload.denied",
-            reason: "too_large",
+            reason: "invalid",
           });
-          return c.json({ error: "too_large" }, 413, NO_STORE);
+          return c.json({ error: "invalid" }, 400, NO_STORE);
         }
         throw e;
       }
