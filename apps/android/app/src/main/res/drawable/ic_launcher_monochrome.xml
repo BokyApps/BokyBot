@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- BokyBot Boss-face themed monochrome icon foreground (Android 13+):
+     1-bit pixel-art silhouette with crown gem, hairline, eye, and smile cutouts. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M40,28h2v14h-2zM52,28h4v10h-4zM66,28h2v14h-2zM38,30h2v44h-2zM42,30h2v12h-2zM50,30h2v12h-2zM56,30h2v12h-2zM64,30h2v12h-2zM68,30h2v22h-2zM48,32h2v10h-2zM58,32h2v10h-2zM44,34h4v4h-4zM60,34h4v4h-4zM44,38h2v4h-2zM62,38h2v4h-2zM36,40h2v30h-2zM46,40h2v2h-2zM52,40h4v2h-4zM60,40h2v2h-2zM70,40h2v30h-2zM34,42h2v24h-2zM72,42h2v14h-2zM40,44h28v6h-28zM40,50h18v2h-18zM40,52h6v2h-6zM58,52h10v2h-10zM50,54h8v18h-8zM66,54h4v20h-4zM40,56h10v4h-10zM58,56h8v4h-8zM72,58h2v8h-2zM32,60h2v4h-2zM40,60h4v16h-4zM48,60h2v20h-2zM58,60h2v10h-2zM64,60h2v18h-2zM74,60h2v4h-2zM44,64h4v14h-4zM60,64h4v14h-4zM58,72h2v8h-2zM50,74h8v6h-8zM66,74h2v2h-2zM42,76h2v2h-2zM46,78h2v2h-2zM60,78h2v2h-2z" />
+</vector>
