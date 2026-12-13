@@ -4,6 +4,14 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,9 +28,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -45,11 +55,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import dev.bokybot.app.core.Hub
@@ -57,6 +72,8 @@ import dev.bokybot.app.protocol.Approval
 import dev.bokybot.app.protocol.Attachment
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.protocol.Message
+import dev.bokybot.app.protocol.Run
+import dev.bokybot.app.protocol.TraceStep
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.state.HubState
@@ -65,7 +82,10 @@ import dev.bokybot.app.ui.components.BotAvatarView
 import dev.bokybot.app.ui.components.ConnectionBanner
 import dev.bokybot.app.ui.components.GroupBotsDialog
 import dev.bokybot.app.ui.markdown.MarkdownText
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlin.math.PI
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -139,6 +159,26 @@ fun ChatScreen(
     remember(hubState.runs, hubState.runIdsByConversation, resolvedConversationId) {
       resolvedConversationId?.let { HubSelectors.activeRun(hubState, it) }
     }
+  val latestRun =
+    remember(hubState.runs, hubState.runIdsByConversation, resolvedConversationId) {
+      resolvedConversationId?.let { HubSelectors.latestRun(hubState, it) }
+    }
+  val activeRunSteps =
+    remember(hubState.stepsByRun, activeRun?.id) {
+      activeRun?.id?.let { HubSelectors.traceStepsForRun(hubState, it) }.orEmpty()
+    }
+  val activeRunHasAssistantMsg =
+    remember(messages, activeRun?.id) {
+      activeRun != null && messages.any { it.runId == activeRun.id && it.role == "assistant" }
+    }
+  val activeRunStatusLabel =
+    remember(activeRun?.id, activeRun?.status, activeRunSteps) {
+      activeRun?.let { HubSelectors.activeRunStatusLabel(it, activeRunSteps) }.orEmpty()
+    }
+  val showFailedRunCard =
+    remember(activeRun?.id, latestRun?.id, latestRun?.status, latestRun?.finishedAt, messages) {
+      HubSelectors.shouldShowFailedRunCard(activeRun, latestRun, messages)
+    }
   val pendingApprovals =
     remember(hubState.approvals, resolvedConversationId) {
       resolvedConversationId?.let { HubSelectors.pendingApprovalsFor(hubState, it) }.orEmpty()
@@ -166,20 +206,30 @@ fun ChatScreen(
   val isLoadingOlder =
     resolvedConversationId?.let { it in hubState.loadingOlderMessages } == true
 
+  // LazyColumn uses reverseLayout = true so index 0 is the bottom of the chat on frame 0
+  // with zero scroll animation, and prepending older history at the far end never shifts viewport.
   val listState = rememberLazyListState()
-  val headerOffset = if (hasMoreOlder || isLoadingOlder) 1 else 0
-  val totalItemsCount =
-    headerOffset +
-      messages.size + pendingApprovals.size + activeSecrets.size + browserHelps.size + desktopHelps.size
+  val coroutineScope = rememberCoroutineScope()
   val lastMessageId = messages.lastOrNull()?.id
   val lastMessageLen = messages.lastOrNull()?.text?.length ?: 0
   val tailCardsCount =
     pendingApprovals.size + activeSecrets.size + browserHelps.size + desktopHelps.size
-  // Auto-scroll to bottom ONLY when new tail messages/cards arrive or stream grows — NOT when
-  // older history is prepended at the top.
-  LaunchedEffect(resolvedConversationId, lastMessageId, lastMessageLen, tailCardsCount) {
-    if (totalItemsCount > 0) {
-      listState.animateScrollToItem((totalItemsCount - 1).coerceAtLeast(0))
+  var hasInitializedScroll by remember(resolvedConversationId) { mutableStateOf(false) }
+
+  LaunchedEffect(
+    resolvedConversationId,
+    lastMessageId,
+    lastMessageLen,
+    activeRun?.id,
+    showFailedRunCard,
+    tailCardsCount,
+  ) {
+    if (!hasInitializedScroll) {
+      hasInitializedScroll = true
+      return@LaunchedEffect
+    }
+    if (listState.firstVisibleItemIndex <= 2) {
+      listState.animateScrollToItem(0)
     }
   }
 
@@ -206,7 +256,7 @@ fun ChatScreen(
     }
   val subtitle =
     when {
-      activeRun != null -> "${leadBot?.name ?: "Bot"} · ${activeRun.status.replace('_', ' ')}…"
+      activeRun != null -> "${leadBot?.name ?: "Bot"} · $activeRunStatusLabel"
       conversation != null && !conversation.isMain -> {
         val extra = (conversation.participantBotIds.size - 1).coerceAtLeast(0)
         if (extra > 0) "${leadBot?.name ?: "Topic"} +$extra bots" else (leadBot?.name ?: "Topic")
@@ -323,6 +373,7 @@ fun ChatScreen(
           ) { newConvId ->
             if (resolvedConversationId == null) resolvedConversationId = newConvId
           }
+          coroutineScope.launch { listState.animateScrollToItem(0) }
         },
         onStopRun = {
           activeRun?.let { onCancelRun(it.id) }
@@ -343,7 +394,8 @@ fun ChatScreen(
         onTrustNewKey = onTrustNewKey,
       )
 
-      if (messages.isEmpty() && pendingApprovals.isEmpty() && activeSecrets.isEmpty() &&
+      if (messages.isEmpty() && activeRun == null && !showFailedRunCard &&
+        pendingApprovals.isEmpty() && activeSecrets.isEmpty() &&
         browserHelps.isEmpty() && desktopHelps.isEmpty()
       ) {
         Box(
@@ -368,10 +420,126 @@ fun ChatScreen(
       } else {
         LazyColumn(
           state = listState,
+          reverseLayout = true,
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
           modifier = Modifier.fillMaxSize(),
         ) {
+          items(desktopHelps.asReversed(), key = { "dhf:${it.id}" }) { help ->
+            val botName = hubState.bots.firstOrNull { it.id == help.botId }?.name
+            DesktopHelpCard(
+              help = help,
+              botName = botName,
+              hubOrigin = hub?.origin,
+              onOpenExternalUrl = onOpenExternalUrl,
+              onFinish = onFinishDesktopHelp,
+            )
+          }
+
+          items(browserHelps.asReversed(), key = { "bhp:${it.id}" }) { help ->
+            val botName = hubState.bots.firstOrNull { it.id == help.botId }?.name
+            BrowserHelpCard(
+              help = help,
+              botName = botName,
+              hubOrigin = hub?.origin,
+              onOpenExternalUrl = onOpenExternalUrl,
+              onFinish = onFinishBrowserHelp,
+            )
+          }
+
+          items(activeSecrets.asReversed(), key = { "srq:${it.id}" }) { req ->
+            val botName = hubState.bots.firstOrNull { it.id == req.botId }?.name
+            val devId =
+              when (val u = req.use) {
+                is dev.bokybot.app.protocol.SecretUse.File -> u.deviceId
+                is dev.bokybot.app.protocol.SecretUse.Terminal -> u.deviceId
+                is dev.bokybot.app.protocol.SecretUse.Sudo -> u.deviceId
+                else -> null
+              }
+            val devName = devId?.let { hubState.devices[it]?.name }
+            SecretRequestCard(
+              request = req,
+              botName = botName,
+              deviceName = devName,
+              onSubmitPlain = onSubmitPlainSecret,
+              onSubmitVault = onSubmitVaultSecret,
+              onCancel = onCancelSecret,
+            )
+          }
+
+          items(pendingApprovals.asReversed(), key = { "apr:${it.id}" }) { approval ->
+            val devName = approval.deviceId?.let { hubState.devices[it]?.name }
+            ApprovalCard(
+              approval = approval,
+              deviceName = devName,
+              onRespond = onRespondApproval,
+            )
+          }
+
+          if (activeRun != null && !activeRunHasAssistantMsg) {
+            item(key = "active_run_indicator:${activeRun.id}") {
+              ActiveRunIndicatorRow(
+                run = activeRun,
+                statusLabel = activeRunStatusLabel,
+                steps = activeRunSteps,
+                bot = leadBot,
+                fallbackName = title,
+                hubOrigin = hub?.origin,
+                imageLoader = imageLoader,
+              )
+            }
+          } else if (showFailedRunCard && latestRun != null) {
+            item(key = "failed_run:${latestRun.id}") {
+              val failedSteps = HubSelectors.traceStepsForRun(hubState, latestRun.id)
+              val hasAssistantForFailedRun =
+                messages.any { it.runId == latestRun.id && it.role == "assistant" }
+              FailedRunCard(
+                run = latestRun,
+                steps = if (hasAssistantForFailedRun) emptyList() else failedSteps,
+                isLoadingSteps = latestRun.id in hubState.loadingTraceRunIds,
+                hasLoadedSteps =
+                  failedSteps.isNotEmpty() || latestRun.id in hubState.loadedTraceRunIds,
+                onLoadTraceSteps =
+                  if (hasAssistantForFailedRun) null
+                  else {
+                    { onLoadTraceSteps(latestRun.id) }
+                  },
+              )
+            }
+          }
+
+          items(messages.asReversed(), key = { it.id }) { msg ->
+            val runId = msg.runId
+            val run = runId?.let { hubState.runs[it] }
+            val steps = runId?.let { HubSelectors.traceStepsForRun(hubState, it) }.orEmpty()
+            val isLoadingSteps = runId != null && runId in hubState.loadingTraceRunIds
+            val hasLoadedSteps =
+              runId != null && (steps.isNotEmpty() || runId in hubState.loadedTraceRunIds)
+            val isStreamingThisMsg =
+              msg.role == "assistant" && (!msg.final || (activeRun != null && runId == activeRun.id))
+            val streamingLabel =
+              if (activeRun != null && runId == activeRun.id) activeRunStatusLabel
+              else "Streaming…"
+            MessageItemRow(
+              message = msg,
+              run = run,
+              steps = steps,
+              isLoadingSteps = isLoadingSteps,
+              hasLoadedSteps = hasLoadedSteps,
+              isStreaming = isStreamingThisMsg,
+              streamingLabel = streamingLabel,
+              onLoadTraceSteps =
+                runId?.let { rid ->
+                  { onLoadTraceSteps(rid) }
+                },
+              hubOrigin = hub?.origin,
+              imageLoader = imageLoader,
+              onOpenImage = { lightboxAttachment = it },
+              onDownloadAttachment = onDownloadAttachment,
+              onOpenExternalUrl = onOpenExternalUrl,
+            )
+          }
+
           if (hasMoreOlder || isLoadingOlder) {
             item(key = "load_older_header") {
               val cid = resolvedConversationId
@@ -393,81 +561,6 @@ fun ChatScreen(
                 }
               }
             }
-          }
-
-          items(messages, key = { it.id }) { msg ->
-            val runId = msg.runId
-            val run = runId?.let { hubState.runs[it] }
-            val steps = runId?.let { HubSelectors.traceStepsForRun(hubState, it) }.orEmpty()
-            val isLoadingSteps = runId != null && runId in hubState.loadingTraceRunIds
-            val hasLoadedSteps = runId != null && (steps.isNotEmpty() || runId in hubState.loadedTraceRunIds)
-            MessageItemRow(
-              message = msg,
-              run = run,
-              steps = steps,
-              isLoadingSteps = isLoadingSteps,
-              hasLoadedSteps = hasLoadedSteps,
-              onLoadTraceSteps =
-                runId?.let { rid ->
-                  { onLoadTraceSteps(rid) }
-                },
-              hubOrigin = hub?.origin,
-              imageLoader = imageLoader,
-              onOpenImage = { lightboxAttachment = it },
-              onDownloadAttachment = onDownloadAttachment,
-              onOpenExternalUrl = onOpenExternalUrl,
-            )
-          }
-
-          items(pendingApprovals, key = { "apr:${it.id}" }) { approval ->
-            val devName = approval.deviceId?.let { hubState.devices[it]?.name }
-            ApprovalCard(
-              approval = approval,
-              deviceName = devName,
-              onRespond = onRespondApproval,
-            )
-          }
-
-          items(activeSecrets, key = { "srq:${it.id}" }) { req ->
-            val botName = hubState.bots.firstOrNull { it.id == req.botId }?.name
-            val devId =
-              when (val u = req.use) {
-                is dev.bokybot.app.protocol.SecretUse.File -> u.deviceId
-                is dev.bokybot.app.protocol.SecretUse.Terminal -> u.deviceId
-                is dev.bokybot.app.protocol.SecretUse.Sudo -> u.deviceId
-                else -> null
-              }
-            val devName = devId?.let { hubState.devices[it]?.name }
-            SecretRequestCard(
-              request = req,
-              botName = botName,
-              deviceName = devName,
-              onSubmitPlain = onSubmitPlainSecret,
-              onSubmitVault = onSubmitVaultSecret,
-              onCancel = onCancelSecret,
-            )
-          }
-
-          items(browserHelps, key = { "bhp:${it.id}" }) { help ->
-            val botName = hubState.bots.firstOrNull { it.id == help.botId }?.name
-            BrowserHelpCard(
-              help = help,
-              botName = botName,
-              hubOrigin = hub?.origin,
-              onOpenExternalUrl = onOpenExternalUrl,
-              onFinish = onFinishBrowserHelp,
-            )
-          }
-
-          items(desktopHelps, key = { "dhf:${it.id}" }) { help ->
-            val botName = hubState.bots.firstOrNull { it.id == help.botId }?.name
-            DesktopHelpCard(
-              help = help,
-              botName = botName,
-              hubOrigin = hub?.origin,
-              onOpenExternalUrl = onOpenExternalUrl,
-              onFinish = onFinishDesktopHelp,
-            )
           }
         }
       }
@@ -551,12 +644,182 @@ fun ChatScreen(
 }
 
 @Composable
-private fun MessageItemRow(
-  message: Message,
-  run: dev.bokybot.app.protocol.Run?,
-  steps: List<dev.bokybot.app.protocol.TraceStep>,
+private fun ActiveRunIndicatorRow(
+  run: Run,
+  statusLabel: String,
+  steps: List<TraceStep>,
+  bot: Bot?,
+  fallbackName: String,
+  hubOrigin: String?,
+  imageLoader: ImageLoader,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+    verticalAlignment = Alignment.Top,
+  ) {
+    BotAvatarView(
+      avatar = bot?.avatar,
+      name = bot?.name ?: fallbackName,
+      hubOrigin = hubOrigin,
+      imageLoader = imageLoader,
+      size = 32.dp,
+      isRunning = true,
+    )
+    Spacer(Modifier.width(8.dp))
+    Column(
+      modifier = Modifier.widthIn(max = 330.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          PulsingDotsIndicator(
+            color = MaterialTheme.colorScheme.primary,
+            dotSize = 6.dp,
+          )
+          Text(
+            text = statusLabel,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+      if (steps.isNotEmpty()) {
+        TraceAccordion(
+          run = run,
+          steps = steps,
+          runId = run.id,
+          isLoading = false,
+          hasLoaded = true,
+          onLoadSteps = null,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun FailedRunCard(
+  run: Run,
+  steps: List<TraceStep>,
   isLoadingSteps: Boolean,
   hasLoadedSteps: Boolean,
+  onLoadTraceSteps: (() -> Unit)?,
+) {
+  val errorText = run.error?.message?.takeIf { it.isNotBlank() } ?: "Run failed"
+  Column(
+    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+    verticalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    if (steps.isNotEmpty() || onLoadTraceSteps != null) {
+      TraceAccordion(
+        run = run,
+        steps = steps,
+        runId = run.id,
+        isLoading = isLoadingSteps,
+        hasLoaded = hasLoadedSteps,
+        onLoadSteps = onLoadTraceSteps,
+        modifier = Modifier.widthIn(max = 360.dp),
+      )
+    }
+    Surface(
+      shape = RoundedCornerShape(14.dp),
+      color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f),
+      border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+      modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.ErrorOutline,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(18.dp),
+          )
+          Text(
+            text = "The run failed",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.error,
+          )
+        }
+        Text(
+          text = errorText,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun PulsingDotsIndicator(
+  color: Color,
+  dotSize: Dp = 6.dp,
+) {
+  val infiniteTransition = rememberInfiniteTransition(label = "pulsing_dots")
+  val phase by infiniteTransition.animateFloat(
+    initialValue = 0f,
+    targetValue = (2.0 * PI).toFloat(),
+    animationSpec =
+      infiniteRepeatable(
+        animation = tween(durationMillis = 1200, easing = LinearEasing),
+        repeatMode = RepeatMode.Restart,
+      ),
+    label = "pulsing_dots_phase",
+  )
+
+  Row(
+    horizontalArrangement = Arrangement.spacedBy(4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    for (i in 0 until 3) {
+      val wave = ((sin((phase - i * 0.9f).toDouble()) + 1.0) * 0.5).toFloat()
+      val alpha = 0.28f + 0.72f * wave
+      val scale = 0.75f + 0.30f * wave
+      Box(
+        modifier =
+          Modifier
+            .size(dotSize)
+            .graphicsLayer {
+              this.alpha = alpha
+              scaleX = scale
+              scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(color),
+      )
+    }
+  }
+}
+
+@Composable
+private fun MessageItemRow(
+  message: Message,
+  run: Run?,
+  steps: List<TraceStep>,
+  isLoadingSteps: Boolean,
+  hasLoadedSteps: Boolean,
+  isStreaming: Boolean,
+  streamingLabel: String,
   onLoadTraceSteps: (() -> Unit)?,
   hubOrigin: String?,
   imageLoader: ImageLoader,
@@ -657,13 +920,22 @@ private fun MessageItemRow(
           }
         }
 
-        if (!message.final) {
-          Text(
-            text = "Streaming…",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.Medium,
-          )
+        if (isStreaming) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+          ) {
+            PulsingDotsIndicator(
+              color = MaterialTheme.colorScheme.primary,
+              dotSize = 5.dp,
+            )
+            Text(
+              text = streamingLabel,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+              fontWeight = FontWeight.Medium,
+            )
+          }
         }
 
         if (message.waiting) {
