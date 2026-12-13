@@ -30,6 +30,7 @@ import dev.bokybot.app.protocol.Approval
 import dev.bokybot.app.protocol.Attachment
 import dev.bokybot.app.protocol.ChatSendResult
 import dev.bokybot.app.protocol.ErrorCode
+import dev.bokybot.app.protocol.Routine
 import dev.bokybot.app.push.PushBridge
 import dev.bokybot.app.push.PushEndpointInfo
 import dev.bokybot.app.push.PushRegistrationResult
@@ -139,6 +140,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
   private val _pushBusy = MutableStateFlow(false)
   val pushBusy: StateFlow<Boolean> = _pushBusy.asStateFlow()
+
+  private val _routines = MutableStateFlow<List<Routine>>(emptyList())
+  val routines: StateFlow<List<Routine>> = _routines.asStateFlow()
+
+  private val _tasksRefreshing = MutableStateFlow(false)
+  val tasksRefreshing: StateFlow<Boolean> = _tasksRefreshing.asStateFlow()
 
   private val uploadCalls = ConcurrentHashMap<String, Call>()
 
@@ -799,6 +806,81 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val client = activeClient.value ?: return
     viewModelScope.launch {
       runCatching { client.finishDesktopHelp(helpId, outcome) }
+    }
+  }
+
+  // ── Tasks & Routines ──────────────────────────────────────────────────────────
+
+  fun refreshTasks() {
+    val client = activeClient.value ?: return
+    if (_tasksRefreshing.value) return
+    _tasksRefreshing.value = true
+    viewModelScope.launch {
+      try {
+        runCatching { client.listTasks() }
+        _routines.value = runCatching { client.listRoutines().routines }.getOrDefault(_routines.value)
+      } finally {
+        _tasksRefreshing.value = false
+      }
+    }
+  }
+
+  fun settleOrReopenTask(taskId: String, state: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.updateTask(taskId = taskId, state = state)
+      } catch (_: Exception) {
+        showMessage("Could not update task")
+      }
+    }
+  }
+
+  fun runTask(taskId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.runTask(taskId)
+      } catch (_: Exception) {
+        showMessage("Could not run task")
+      }
+    }
+  }
+
+  fun deleteTask(taskId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        client.deleteTask(taskId)
+      } catch (_: Exception) {
+        showMessage("Could not delete task")
+      }
+    }
+  }
+
+  fun toggleRoutine(routineId: String, enabled: Boolean) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        val saved = client.updateRoutine(routineId, enabled).routine
+        _routines.value = _routines.value.map { if (it.id == saved.id) saved else it }
+      } catch (_: Exception) {
+        showMessage("Could not update routine")
+      }
+    }
+  }
+
+  fun deleteRoutine(routineId: String) {
+    val client = activeClient.value ?: return
+    viewModelScope.launch {
+      try {
+        val result = client.deleteRoutine(routineId)
+        if (result.deleted) {
+          _routines.value = _routines.value.filterNot { it.id == routineId }
+        }
+      } catch (_: Exception) {
+        showMessage("Could not delete routine")
+      }
     }
   }
 

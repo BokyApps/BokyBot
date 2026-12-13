@@ -434,6 +434,27 @@ data class Task(
   val settledAt: Long? = null,
 )
 
+@Serializable
+data class Routine(
+  val id: String,
+  val userId: String = "",
+  val botId: String,
+  val conversationId: String,
+  val title: String,
+  val prompt: String = "",
+  val cron: String,
+  val timezone: String = "UTC",
+  val enabled: Boolean = true,
+  val nextRunAt: Long? = null,
+  val lastRunAt: Long? = null,
+  val lastRunId: String? = null,
+  val lastStatus: String? = null,
+  val createdInRunId: String? = null,
+  val tools: List<String>? = null,
+  val createdAt: Long = 0L,
+  val updatedAt: Long = 0L,
+)
+
 // ── RPC Response Models ─────────────────────────────────────────────────────────
 
 @Serializable
@@ -511,6 +532,37 @@ data class OkResult(
 @Serializable
 data class TaskListResult(
   val tasks: List<Task> = emptyList(),
+)
+
+@Serializable
+data class TaskResult(
+  val task: Task,
+)
+
+@Serializable
+data class TaskDeleteResult(
+  val ok: Boolean = true,
+  val taskId: String = "",
+)
+
+@Serializable
+data class RoutineListResult(
+  val routines: List<Routine> = emptyList(),
+)
+
+@Serializable
+data class RoutineResult(
+  val routine: Routine,
+)
+
+@Serializable
+data class RoutineDeleteResult(
+  val deleted: Boolean = false,
+)
+
+@Serializable
+data class RoutineRunsResult(
+  val runs: List<Run> = emptyList(),
 )
 
 @Serializable

@@ -114,6 +114,8 @@ fun BokyNavHost(
   val pushBusy by viewModel.pushBusy.collectAsStateWithLifecycle()
   val composerTexts by viewModel.composerTexts.collectAsStateWithLifecycle()
   val uploadsByComposer by viewModel.uploadsByComposer.collectAsStateWithLifecycle()
+  val routines by viewModel.routines.collectAsStateWithLifecycle()
+  val tasksRefreshing by viewModel.tasksRefreshing.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
   var selectedTab by rememberSaveable { mutableStateOf(HomeTab.CHATS) }
@@ -422,9 +424,21 @@ fun BokyNavHost(
                   hubState = hubState,
                   connectionState = connectionState,
                   imageLoader = viewModel.container.imageLoader,
+                  routines = routines,
+                  refreshing = tasksRefreshing,
                   onOpenTaskConversation = { conversationId, botId ->
                     navController.navigate(ChatRoute(conversationId = conversationId, botId = botId))
                   },
+                  onSettleOrReopenTask = { taskId, state ->
+                    viewModel.settleOrReopenTask(taskId, state)
+                  },
+                  onDeleteTask = { taskId -> viewModel.deleteTask(taskId) },
+                  onRunTask = { taskId -> viewModel.runTask(taskId) },
+                  onToggleRoutine = { routineId, enabled ->
+                    viewModel.toggleRoutine(routineId, enabled)
+                  },
+                  onDeleteRoutine = { routineId -> viewModel.deleteRoutine(routineId) },
+                  onRefresh = { viewModel.refreshTasks() },
                   onSignIn = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
                   onRetryConnection = { viewModel.reconnect() },
                   onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },

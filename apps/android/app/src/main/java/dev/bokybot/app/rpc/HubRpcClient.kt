@@ -24,13 +24,18 @@ import dev.bokybot.app.protocol.ProtocolLimits
 import dev.bokybot.app.protocol.PushConfigResult
 import dev.bokybot.app.protocol.PushSubscribeResult
 import dev.bokybot.app.protocol.PushUnsubscribeResult
+import dev.bokybot.app.protocol.RoutineDeleteResult
+import dev.bokybot.app.protocol.RoutineListResult
+import dev.bokybot.app.protocol.RoutineResult
 import dev.bokybot.app.protocol.RpcFrameCodec
 import dev.bokybot.app.protocol.RpcInboundFrame
 import dev.bokybot.app.protocol.RunCancelResult
 import dev.bokybot.app.protocol.RunTraceStepsResult
 import dev.bokybot.app.protocol.SecretAnswerResult
 import dev.bokybot.app.protocol.SubscribeResult
+import dev.bokybot.app.protocol.TaskDeleteResult
 import dev.bokybot.app.protocol.TaskListResult
+import dev.bokybot.app.protocol.TaskResult
 import dev.bokybot.app.protocol.TraceStep
 import dev.bokybot.app.security.HubSecretStore
 import dev.bokybot.app.state.HubCacheDelta
@@ -382,6 +387,80 @@ class HubRpcClient(
     )
     return res
   }
+
+  suspend fun updateTask(taskId: String, state: String? = null, title: String? = null): TaskResult {
+    val params = buildJsonObject {
+      put("taskId", taskId)
+      state?.let { put("state", it) }
+      title?.takeIf { it.isNotBlank() }?.let { put("title", it.trim()) }
+    }
+    val res = call("task.update", params, TaskResult.serializer())
+    val updated =
+      synchronized(stateLock) {
+        val next = _hubState.value.copy(tasks = _hubState.value.tasks + (res.task.id to res.task))
+        _hubState.value = next
+        next
+      }
+    scheduleDeltaPersist(HubCacheDelta(upsertedTasks = listOf(res.task)), updated)
+    return res
+  }
+
+  suspend fun runTask(taskId: String): TaskResult {
+    val res =
+      call(
+        "task.run",
+        buildJsonObject { put("taskId", taskId) },
+        TaskResult.serializer(),
+      )
+    val updated =
+      synchronized(stateLock) {
+        val next = _hubState.value.copy(tasks = _hubState.value.tasks + (res.task.id to res.task))
+        _hubState.value = next
+        next
+      }
+    scheduleDeltaPersist(HubCacheDelta(upsertedTasks = listOf(res.task)), updated)
+    return res
+  }
+
+  suspend fun deleteTask(taskId: String): TaskDeleteResult {
+    val res =
+      call(
+        "task.delete",
+        buildJsonObject { put("taskId", taskId) },
+        TaskDeleteResult.serializer(),
+      )
+    if (res.ok) {
+      val (updated, removedIds) =
+        synchronized(stateLock) {
+          val prev = _hubState.value
+          val next = prev.copy(tasks = prev.tasks - res.taskId)
+          _hubState.value = next
+          next to setOf(res.taskId)
+        }
+      scheduleDeltaPersist(HubCacheDelta(deletedTaskIds = removedIds), updated)
+    }
+    return res
+  }
+
+  suspend fun listRoutines(): RoutineListResult =
+    call("routine.list", JsonObject(emptyMap()), RoutineListResult.serializer())
+
+  suspend fun updateRoutine(routineId: String, enabled: Boolean): RoutineResult =
+    call(
+      "routine.update",
+      buildJsonObject {
+        put("routineId", routineId)
+        put("enabled", enabled)
+      },
+      RoutineResult.serializer(),
+    )
+
+  suspend fun deleteRoutine(routineId: String): RoutineDeleteResult =
+    call(
+      "routine.delete",
+      buildJsonObject { put("routineId", routineId) },
+      RoutineDeleteResult.serializer(),
+    )
 
   /**
    * Paginates older messages for [conversationId] via `conversation.messages`, prepending them
