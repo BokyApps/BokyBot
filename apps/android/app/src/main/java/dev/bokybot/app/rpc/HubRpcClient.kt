@@ -49,15 +49,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -176,6 +182,9 @@ class HubRpcClient(
   private var reconnectWakeup: CompletableDeferred<Unit>? = null
   private var persistJob: Job? = null
   private var botRefreshJob: Job? = null
+
+  @Volatile
+  private var activeSession: Any? = null
 
   @Volatile
   private var activeSocket: WsSocket? = null
@@ -484,7 +493,7 @@ class HubRpcClient(
     text: String,
     attachments: List<String> = emptyList(),
     clientMessageId: String = newClientMessageId(),
-  ): ChatSendResult {
+  ): ChatSendResult = withContext(dispatcher) {
     val params = buildJsonObject {
       put("clientMessageId", clientMessageId)
       conversationId?.let { put("conversationId", it) }
@@ -500,11 +509,22 @@ class HubRpcClient(
     var lastError: Throwable? = null
     repeat(SEND_ATTEMPTS) { attempt ->
       try {
-        return call("chat.send", params, ChatSendResult.serializer())
+        // Retry only once a replacement socket is authenticated and synced, retaining
+        // the logical send's id across both transport retries and explicit UI Retry.
+        reconnectNow()
+        val ready = withTimeoutOrNull(requestTimeoutMs) {
+          connectionState.first {
+            it == ConnectionState.Live || it is ConnectionState.AuthRequired ||
+              it is ConnectionState.HubKeyChanged || it is ConnectionState.UnsupportedProtocol ||
+              it == ConnectionState.Closed
+          }
+        }
+        if (ready != ConnectionState.Live) throw HubTransportException("not connected")
+        return@withContext call("chat.send", params, ChatSendResult.serializer())
       } catch (e: HubTransportException) {
         lastError = e
         if (attempt < SEND_ATTEMPTS - 1 && !closed) {
-          delay(250L * (attempt + 1))
+          reconnectNow()
         }
       }
     }
@@ -759,7 +779,7 @@ class HubRpcClient(
           val wake = CompletableDeferred<Unit>()
           reconnectWakeup = wake
           try {
-            withTimeout(waitMs.coerceAtLeast(1L)) { wake.await() }
+            withTimeoutOrNull(waitMs.coerceAtLeast(1L)) { wake.await() }
           } catch (_: CancellationException) {
             throw CancellationException("Client stopped")
           } catch (_: Exception) {
@@ -787,6 +807,8 @@ class HubRpcClient(
     activeMaxFrameBytes = ProtocolLimits.PRE_AUTH_FRAME_BYTES
     subscribeHeadSeq = null
 
+    val session = Any()
+    activeSession = session
     val opened = CompletableDeferred<WsSocket>()
     val disconnected = CompletableDeferred<Pair<Int?, String?>>()
     var invalidFrames = 0
@@ -795,6 +817,7 @@ class HubRpcClient(
     val listener =
       object : WsListener {
         override fun onOpen(socket: WsSocket) {
+          if (activeSession !== session) return
           socketHandle = socket
           activeSocket = socket
           activeLastSentAtMs = clockMs()
@@ -802,6 +825,7 @@ class HubRpcClient(
         }
 
         override fun onMessage(text: String) {
+          if (activeSession !== session) return
           val frame =
             try {
               RpcFrameCodec.decode(text, activeMaxFrameBytes)
@@ -864,18 +888,26 @@ class HubRpcClient(
         }
 
         override fun onFailure(error: Throwable?) {
+          if (activeSession !== session) return
           if (!opened.isCompleted) {
             opened.completeExceptionally(
               error ?: HubTransportException("WebSocket connection failed"),
             )
           }
+          activeAuthenticated = false
+          if (!closed) _connectionState.value = ConnectionState.Connecting
+          failAllPending(HubTransportException("connection lost"))
           disconnected.complete(null to error?.message)
         }
 
         override fun onClosed(code: Int, reason: String) {
+          if (activeSession !== session) return
           if (!opened.isCompleted) {
             opened.completeExceptionally(HubTransportException("WebSocket closed ($code)"))
           }
+          activeAuthenticated = false
+          if (!closed) _connectionState.value = ConnectionState.Connecting
+          failAllPending(HubTransportException("connection lost"))
           disconnected.complete(code to reason)
         }
       }
@@ -981,7 +1013,7 @@ class HubRpcClient(
                   )
                 }
               } catch (_: Exception) {
-                initialSocket.close(CLOSE_HEARTBEAT_TIMEOUT, "heartbeat timeout")
+                initialSocket.cancel()
                 break
               } finally {
                 pinging = false
@@ -1075,6 +1107,9 @@ class HubRpcClient(
       val wasStable =
         authenticatedAtMs != null && (clockMs() - authenticatedAtMs >= backoff.stableAfterMs)
       return SessionOutcome.Retry(wasStable = wasStable, message = e.message)
+    } catch (e: TimeoutCancellationException) {
+      initialSocket.cancel()
+      return SessionOutcome.Retry(wasStable = false, message = "connection timed out")
     } catch (e: CancellationException) {
       throw e
     } catch (_: OutOfMemoryError) {
@@ -1088,7 +1123,8 @@ class HubRpcClient(
     } finally {
       heartbeatJob?.cancel()
       activeAuthenticated = false
-      if (activeSocket === initialSocket) activeSocket = null
+      activeSocket = null
+      if (activeSession === session) activeSession = null
       failAllPending(HubTransportException("connection lost"))
     }
   }
@@ -1312,12 +1348,12 @@ class HubRpcClient(
     method: String,
     params: JsonObject,
     serializer: KSerializer<T>,
-  ): T {
+  ): T = withContext(dispatcher) {
     val socket = activeSocket
     if (socket == null || !activeAuthenticated) {
       throw HubTransportException("not connected")
     }
-    return callRaw(socket, method, params, serializer)
+    callRaw(socket, method, params, serializer)
   }
 
   private suspend fun <T> callRaw(
@@ -1326,6 +1362,7 @@ class HubRpcClient(
     params: JsonObject,
     serializer: KSerializer<T>,
   ): T {
+    val session = activeSession
     val idNum = nextId.getAndIncrement()
     val idKey = "n:$idNum"
     val deferred = CompletableDeferred<JsonObject>()
@@ -1333,11 +1370,26 @@ class HubRpcClient(
     val encoded = RpcFrameCodec.encodeRequest(idNum, method, params)
     if (!sendRaw(socket, encoded)) {
       pending.remove(idKey)
+      if (activeSession === session) {
+        activeAuthenticated = false
+        if (!closed) _connectionState.value = ConnectionState.Connecting
+      }
+      socket.cancel()
       throw HubTransportException("failed to send frame")
     }
     return try {
       val resultJson = withTimeout(requestTimeoutMs) { deferred.await() }
       RpcFrameCodec.JsonFormat.decodeFromJsonElement(serializer, resultJson)
+    } catch (e: TimeoutCancellationException) {
+      // A silent/half-open socket must be replaced before an idempotent retry.
+      pending.remove(idKey)
+      currentCoroutineContext().ensureActive() // preserve cancellation from an outer caller deadline
+      if (activeSession === session) {
+        activeAuthenticated = false
+        if (!closed) _connectionState.value = ConnectionState.Connecting
+      }
+      socket.cancel()
+      throw HubTransportException("request timed out")
     } catch (e: CancellationException) {
       pending.remove(idKey)
       throw e

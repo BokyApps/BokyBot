@@ -52,6 +52,7 @@ fun ChatComposer(
   text: String,
   uploads: List<PendingUpload>,
   isRunActive: Boolean,
+  isSending: Boolean,
   botName: String,
   onTextChange: (String) -> Unit,
   onPickMedia: () -> Unit,
@@ -67,7 +68,7 @@ fun ChatComposer(
 
   val hasUploading = uploads.any { it.status == PendingUpload.Status.UPLOADING }
   val hasUploaded = uploads.any { it.status == PendingUpload.Status.UPLOADED }
-  val canSend = !hasUploading && (text.isNotBlank() || hasUploaded)
+  val canSend = !isSending && !hasUploading && (text.isNotBlank() || hasUploaded)
 
   Surface(
     color = MaterialTheme.colorScheme.surface,

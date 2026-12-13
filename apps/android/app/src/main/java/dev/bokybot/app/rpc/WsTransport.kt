@@ -11,6 +11,9 @@ interface WsSocket {
   fun send(text: String): Boolean
 
   fun close(code: Int, reason: String)
+
+  /** Abort a dead connection without waiting for a WebSocket close handshake. */
+  fun cancel() = close(4000, "connection timeout")
 }
 
 interface WsListener {
@@ -51,6 +54,8 @@ class OkHttpWsTransport(
                 override fun close(code: Int, reason: String) {
                   webSocket.close(code, reason)
                 }
+
+                override fun cancel() = webSocket.cancel()
               }
             activeSocket = wrapped
             listener.onOpen(wrapped)
@@ -81,6 +86,8 @@ class OkHttpWsTransport(
         override fun close(code: Int, reason: String) {
           webSocket.close(code, reason)
         }
+
+        override fun cancel() = webSocket.cancel()
       }
   }
 }

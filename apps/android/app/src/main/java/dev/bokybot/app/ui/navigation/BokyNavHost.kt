@@ -112,6 +112,7 @@ fun BokyNavHost(
   val pendingShare by viewModel.pendingShareForPicker.collectAsStateWithLifecycle()
   val pushEndpoint by viewModel.pushEndpoint.collectAsStateWithLifecycle()
   val pushBusy by viewModel.pushBusy.collectAsStateWithLifecycle()
+  val pendingMessages by viewModel.pendingMessages.collectAsStateWithLifecycle()
   val composerTexts by viewModel.composerTexts.collectAsStateWithLifecycle()
   val uploadsByComposer by viewModel.uploadsByComposer.collectAsStateWithLifecycle()
 
@@ -506,17 +507,22 @@ fun BokyNavHost(
           initialBotId = route.botId,
           composerTextForKey = { key -> composerTexts[key].orEmpty() },
           uploadsForKey = { key -> uploadsByComposer[key].orEmpty() },
+          pendingMessages = pendingMessages,
+          onRetryMessage = { id, onConversationCreated ->
+            viewModel.retryMessage(id) { result ->
+              if (result != null) onConversationCreated(result.conversationId)
+            }
+          },
           onUpdateComposerText = { key, text -> viewModel.updateComposerText(key, text) },
           onEnqueueUploads = { key, uris -> viewModel.enqueueUriUploads(key, uris) },
           onCancelUpload = { key, localId -> viewModel.cancelUpload(key, localId) },
           onRetryUpload = { key, localId -> viewModel.retryUpload(key, localId) },
           onRemoveUpload = { key, localId -> viewModel.removeUpload(key, localId) },
-          onSendMessage = { key, convId, botId, text, onConversationCreated ->
+          onSendMessage = { key, convId, botId, onConversationCreated ->
             viewModel.sendMessage(
               composerKey = key,
               conversationId = convId,
               botId = botId,
-              text = text,
             ) { res ->
               if (res != null) onConversationCreated(res.conversationId)
             }

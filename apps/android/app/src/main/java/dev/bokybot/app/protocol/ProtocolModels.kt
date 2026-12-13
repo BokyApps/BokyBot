@@ -117,6 +117,7 @@ data class Message(
   val boundary: MessageBoundary? = null,
   val waiting: Boolean = false,
   val createdAt: Long = 0L,
+  val clientMessageId: String? = null,
 )
 
 @Serializable

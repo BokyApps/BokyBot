@@ -39,6 +39,7 @@ import dev.bokybot.app.rpc.HubRpcClient
 import dev.bokybot.app.rpc.RpcCallException
 import dev.bokybot.app.share.PendingShares
 import dev.bokybot.app.share.StagedShare
+import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.state.HubState
 import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.widget.FavouriteBotWidget
@@ -59,6 +60,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -134,6 +136,34 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   private val _uploadsByComposer = MutableStateFlow<Map<String, List<PendingUpload>>>(emptyMap())
   val uploadsByComposer: StateFlow<Map<String, List<PendingUpload>>> = _uploadsByComposer.asStateFlow()
 
+  private val chatSender = ChatSendController(
+    scope = viewModelScope,
+    readText = ::composerText,
+    writeText = ::updateComposerText,
+    readUploads = { _uploadsByComposer.value[it].orEmpty() },
+    writeUploads = { key, uploads -> _uploadsByComposer.update { it + (key to uploads) } },
+    send = { outgoing ->
+      val client = activeClient.value?.takeIf { it.hub.id == outgoing.hubId }
+        ?: throw IllegalStateException("Not connected to Hub")
+      client.sendChat(
+        conversationId = outgoing.conversationId,
+        botId = if (outgoing.conversationId == null) outgoing.botId else null,
+        text = outgoing.text.trim(),
+        attachments = outgoing.attachmentIds,
+        clientMessageId = outgoing.clientMessageId,
+      )
+    },
+    onError = { e ->
+      showMessage(when ((e as? RpcCallException)?.code) {
+        ErrorCode.RATE_LIMITED -> "Too many waiting messages right now"
+        ErrorCode.NOT_FOUND -> "Chat or attachment not found"
+        else -> "Could not send message. Tap Retry to try again."
+      })
+    },
+    canRestore = { activeHub.value?.id == it },
+  )
+  val pendingMessages = chatSender.pending
+
   private val _pushEndpoint = MutableStateFlow<PushEndpointInfo?>(null)
   val pushEndpoint: StateFlow<PushEndpointInfo?> = _pushEndpoint.asStateFlow()
 
@@ -145,6 +175,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   private var onboardingAttemptInFlight = false
 
   init {
+    viewModelScope.launch {
+      container.activeClient.flatMapLatest { client ->
+        client?.hubState?.let { state -> state.map { client.hub.id to it } } ?: flowOf(null)
+      }.collect { snapshot ->
+        snapshot?.let { (hubId, state) -> reconcileOutgoing(hubId, state) }
+      }
+    }
     viewModelScope.launch {
       container.activeHub.collect { hub ->
         _pushEndpoint.value = hub?.let { PushRegistry.endpoint(container.appContext, it.id) }
@@ -582,52 +619,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     composerKey: String,
     conversationId: String?,
     botId: String?,
-    text: String,
     onDone: (ChatSendResult?) -> Unit,
   ) {
-    val client = activeClient.value ?: run {
+    val hubId = activeClient.value?.hub?.id ?: run {
       showMessage("Not connected to Hub")
       onDone(null)
       return
     }
-    val uploads = _uploadsByComposer.value[composerKey].orEmpty()
-    if (uploads.any { it.status == PendingUpload.Status.UPLOADING }) {
-      showMessage("Wait for uploads to finish before sending")
-      onDone(null)
-      return
+    chatSender.submit(hubId, composerKey, conversationId, botId) { result ->
+      reconcileOutgoing(hubId)
+      onDone(result)
     }
-    val attachmentIds = uploads.mapNotNull { it.attachment?.id }
-    val trimmed = text.trim()
-    if (trimmed.isEmpty() && attachmentIds.isEmpty()) {
-      onDone(null)
-      return
+  }
+
+  fun retryMessage(clientMessageId: String, onDone: (ChatSendResult?) -> Unit) {
+    chatSender.retry(clientMessageId) { result ->
+      activeHub.value?.id?.let { reconcileOutgoing(it) }
+      onDone(result)
     }
-    viewModelScope.launch {
-      try {
-        val result =
-          client.sendChat(
-            conversationId = conversationId,
-            botId = if (conversationId == null) botId else null,
-            text = trimmed,
-            attachments = attachmentIds,
-          )
-        clearComposerText(composerKey)
-        _uploadsByComposer.update { it - composerKey }
-        onDone(result)
-      } catch (e: RpcCallException) {
-        showMessage(
-          when (e.code) {
-            ErrorCode.RATE_LIMITED -> "Too many waiting messages right now"
-            ErrorCode.NOT_FOUND -> "Chat or attachment not found"
-            else -> "Could not send message"
-          },
-        )
-        onDone(null)
-      } catch (_: Exception) {
-        showMessage("Failed to send message")
-        onDone(null)
-      }
-    }
+  }
+
+  private fun reconcileOutgoing(
+    hubId: String,
+    state: HubState? = activeClient.value?.takeIf { it.hub.id == hubId }?.hubState?.value,
+  ) {
+    if (state == null) return
+    val conversationIds = chatSender.pending.value.filter { it.hubId == hubId }.mapNotNull { pending ->
+      pending.result?.conversationId ?: pending.conversationId
+        ?: pending.botId?.let { HubSelectors.mainConversationForBot(state, it)?.id }
+    }.toSet()
+    if (conversationIds.isEmpty()) return
+    chatSender.reconcile(hubId, conversationIds.flatMap { state.messages[it].orEmpty() })
   }
 
   fun cancelRun(runId: String) {

@@ -153,12 +153,12 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     const first = await coordinator.send(alice.user.id, {
       conversationId: alice.conversation.id,
       text: "hello once",
-      clientMessageId: "cm_1",
+      clientMessageId: "client_0001",
     });
     const second = await coordinator.send(alice.user.id, {
       conversationId: alice.conversation.id,
       text: "hello once",
-      clientMessageId: "cm_1",
+      clientMessageId: "client_0001",
     });
     expect(second.runId).toBe(first.runId);
     expect(second.messageId).toBe(first.messageId);
@@ -171,13 +171,85 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       {
         conversationId: alice.conversation.id,
         text: "routine ping",
-        clientMessageId: "cm_1",
+        clientMessageId: "client_0001",
       },
       { routineId: newId("routine") },
     );
     expect(third.runId).not.toBe(first.runId);
     await third.done;
     expect(getRunStarts()).toBe(2);
+  });
+
+  test("RPC acknowledges before runtime setup and concurrent reconnect resends start one run", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const s = setup({
+      executeChatRun: async (userId, _bot, run) => {
+        await gate; // session opening/model work can take arbitrarily long
+        return s.finish(userId, run.id, "succeeded");
+      },
+    });
+    const params = {
+      conversationId: s.alice.conversation.id,
+      text: "send exactly once",
+      clientMessageId: "client_reconnect_1",
+    };
+    const handler = s.coordinator.handler.client?.methods?.["chat.send"];
+    if (!handler) throw new Error("missing chat.send handler");
+    const [first, retry] = await Promise.all([
+      handler(s.fakeConn, params),
+      handler(s.fakeConn, params),
+    ]);
+    expect(first).toEqual(retry);
+    // Stronger than a timing threshold: acceptance returns before setup even starts.
+    expect(s.getRunStarts()).toBe(0);
+    expect(
+      s.storage.messages
+        .listByConversation(s.alice.user.id, params.conversationId)
+        .filter((message) => message.text === params.text),
+    ).toHaveLength(1);
+    await Bun.sleep(5);
+    expect(s.getRunStarts()).toBe(1);
+    const replay = await s.coordinator.send(s.alice.user.id, params);
+    expect(String(replay.messageId)).toBe(first.messageId);
+    release();
+    await replay.done;
+  });
+
+  test("a run cancelled immediately after acceptance never starts runtime setup", async () => {
+    const s = setup();
+    const sent = await s.coordinator.send(s.alice.user.id, {
+      conversationId: s.alice.conversation.id,
+      text: "cancel before setup",
+      clientMessageId: "client_cancel_123",
+    });
+    expect(s.coordinator.cancel(s.alice.user.id, sent.runId)).toBe(true);
+    expect((await sent.done).status).toBe("cancelled");
+    expect(s.getRunStarts()).toBe(0);
+  });
+
+  test("failed acceptance can retry the same id and dedupe is scoped to its user", async () => {
+    const s = setup();
+    const bob = seedTenant(s.storage, "bob", "owner");
+    const params = { text: "hello", clientMessageId: "client_retry_123" };
+    await expect(
+      s.coordinator.send(s.alice.user.id, {
+        ...params,
+        conversationId: bob.conversation.id,
+      }),
+    ).rejects.toBeInstanceOf(RpcError);
+    const alice = await s.coordinator.send(s.alice.user.id, {
+      ...params,
+      conversationId: s.alice.conversation.id,
+    });
+    const bobSend = await s.coordinator.send(bob.user.id, {
+      ...params,
+      conversationId: bob.conversation.id,
+    });
+    expect(alice.messageId).not.toBe(bobSend.messageId);
+    await Promise.all([alice.done, bobSend.done]);
   });
 
   test("enforces maxActivePerUser for chat runs", async () => {
@@ -217,6 +289,7 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     expect(caught).toBeInstanceOf(RpcError);
     expect((caught as RpcError).code).toBe(ErrorCode.RateLimited);
 
+    await Bun.sleep(5);
     releaseFirst();
     await first.done;
   });

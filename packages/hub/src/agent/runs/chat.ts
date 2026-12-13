@@ -651,8 +651,13 @@ export function createChatCoordinator(
         emit(userId, {
           type: "message.created",
           data: {
-            message:
-              steerRun === undefined ? message : { ...message, waiting: true },
+            message: {
+              ...message,
+              ...(!origin && params.clientMessageId
+                ? { clientMessageId: params.clientMessageId }
+                : {}),
+              ...(steerRun === undefined ? {} : { waiting: true }),
+            },
           },
         });
         if (steerRun !== undefined) {
@@ -769,6 +774,10 @@ export function createChatCoordinator(
     // `done` never rejects: an unhandled rejection here would take the whole Hub down
     // (review M2), for a failure that belongs to one run.
     const done = (async () => {
+      // Let the RPC response flush before runtime setup, history, commands or model work.
+      // Also register `active` before any executor can complete or re-enter `send`.
+      await Bun.sleep(0);
+      if (controller.signal.aborted) return finish(userId, runId, "cancelled");
       const reply = command?.(userId, chatId, text) ?? null;
       return reply === null
         ? executeChatRun(
