@@ -18,6 +18,7 @@ import type { AcpSpawn, AcpTransport } from "./acp.ts";
 import {
   ANTIGRAVITY_AUTH_TRANSIENT,
   ANTIGRAVITY_CLIENT_INFO,
+  ANTIGRAVITY_INVALID_IMAGE,
   ANTIGRAVITY_SIGN_IN_REQUIRED,
   antigravityEnv,
   antigravityHandoff,
@@ -4068,5 +4069,398 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     const elapsedMs = Date.now() - startedAt;
     expect(elapsedMs).toBeLessThan(2_000);
     expect(spawned).toHaveLength(1);
+  });
+
+  test("retries once without unreadable images when session/prompt rejects malformed JPEG with -32602", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const { logs, logger } = makeWarnLogger();
+    const prompts: Array<{
+      sessionId: string;
+      prompt: Array<Record<string, unknown>>;
+    }> = [];
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { promptCapabilities: { image: true } },
+            },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-bad-jpeg" },
+          });
+        } else if (frame.method === "session/prompt") {
+          const p = frame.params as {
+            sessionId: string;
+            prompt: Array<Record<string, unknown>>;
+          };
+          prompts.push(p);
+          if (prompts.length === 1) {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32602,
+                message:
+                  "Invalid prompt: prompt[1]: image: invalid image/jpeg payload: invalid or corrupt image/jpeg: invalid JPEG format: short Huffman data",
+              },
+            });
+          } else {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: p.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: {
+                    type: "text",
+                    text: "Could not read screenshot.jpg; please resend as PNG.",
+                  },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      {
+        text: "what is in this screenshot?",
+        images: [
+          {
+            name: "screenshot.jpg",
+            mediaType: "image/jpeg",
+            bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00]),
+          },
+        ],
+      },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]?.sessionId).toBe("agy-bad-jpeg");
+    expect(prompts[1]?.sessionId).toBe("agy-bad-jpeg");
+    expect(prompts[0]?.prompt[1]).toEqual({
+      type: "image",
+      mimeType: "image/jpeg",
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00]).toString("base64"),
+    });
+    expect(prompts[1]?.prompt).toEqual([
+      { type: "text", text: "what is in this screenshot?" },
+      {
+        type: "text",
+        text: '[An attached image "screenshot.jpg" could not be decoded by Antigravity because the file appears malformed or incomplete (e.g. missing JPEG end-of-image marker). Let the user know so they can re-save or re-send it as PNG.]',
+      },
+    ]);
+    expect(events).toEqual([
+      {
+        type: "text",
+        text: "Could not read screenshot.jpg; please resend as PNG.",
+      },
+      { type: "done" },
+    ]);
+    expect(logs).toContainEqual({
+      msg: "antigravity rejected image payload; retrying turn without unreadable images",
+      fields: {
+        reason: "invalid_image",
+        code: -32602,
+        imageCount: 1,
+        attempt: 1,
+      },
+    });
+    expect(JSON.stringify(logs)).not.toContain("short Huffman data");
+    await session.close();
+  });
+
+  test("emits clear Hub-authored invalid-image error when -32602 persists after stripping images or without image blocks", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+
+    // Case 1: persists even after stripping image blocks
+    {
+      const { logs, logger } = makeWarnLogger();
+      let promptCalls = 0;
+      const { spawn } = makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: { promptCapabilities: { image: true } },
+              },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: "agy-bad-img-persist" },
+            });
+          } else if (frame.method === "session/prompt") {
+            promptCalls++;
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32602,
+                message:
+                  "Invalid prompt: prompt[1]: image: invalid image/jpeg payload: corrupt JPEG",
+              },
+            });
+          }
+        },
+      });
+
+      const rt = antigravityRuntime({
+        dataDir,
+        env: { PATH: "/usr/bin" },
+        detect: async () => ({
+          status: "managed",
+          path: "/usr/bin/agy",
+          version: "1.5.27",
+        }),
+        enabled: () => true,
+        ownerOnly: () => true,
+        logger,
+        spawn,
+      });
+
+      const session = await rt.openSession(makeSpec(cwd));
+      const events: RuntimeEvent[] = [];
+      for await (const e of session.turn(
+        {
+          text: "check this",
+          images: [
+            {
+              name: "broken.jpg",
+              mediaType: "image/jpeg",
+              bytes: new Uint8Array([0xff, 0xd8]),
+            },
+          ],
+        },
+        new AbortController().signal,
+      )) {
+        events.push(e);
+      }
+
+      expect(promptCalls).toBe(2);
+      expect(events).toEqual([
+        { type: "error", message: ANTIGRAVITY_INVALID_IMAGE },
+      ]);
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          msg: "antigravity prompt failed",
+          fields: expect.objectContaining({
+            reason: "invalid_image",
+            code: -32602,
+            attempt: 2,
+          }),
+        }),
+      );
+      await session.close();
+    }
+
+    // Case 2: -32602 invalid-image error when no image blocks were sent
+    {
+      const { logs, logger } = makeWarnLogger();
+      let promptCalls = 0;
+      const { spawn } = makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: "agy-bad-img-no-blocks" },
+            });
+          } else if (frame.method === "session/prompt") {
+            promptCalls++;
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32602,
+                message: "invalid image payload: decode failed",
+              },
+            });
+          }
+        },
+      });
+
+      const rt = antigravityRuntime({
+        dataDir,
+        env: { PATH: "/usr/bin" },
+        detect: async () => ({
+          status: "managed",
+          path: "/usr/bin/agy",
+          version: "1.5.27",
+        }),
+        enabled: () => true,
+        ownerOnly: () => true,
+        logger,
+        spawn,
+      });
+
+      const session = await rt.openSession(makeSpec(cwd));
+      const events: RuntimeEvent[] = [];
+      for await (const e of session.turn(
+        { text: "hello" },
+        new AbortController().signal,
+      )) {
+        events.push(e);
+      }
+
+      expect(promptCalls).toBe(1);
+      expect(events).toEqual([
+        { type: "error", message: ANTIGRAVITY_INVALID_IMAGE },
+      ]);
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          msg: "antigravity prompt failed",
+          fields: expect.objectContaining({
+            reason: "invalid_image",
+            code: -32602,
+            attempt: 1,
+          }),
+        }),
+      );
+      await session.close();
+    }
+  });
+
+  test("does not retry non-image -32602 errors as invalid_image", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const { logs, logger } = makeWarnLogger();
+    let promptCalls = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { promptCapabilities: { image: true } },
+            },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-non-image-32602" },
+          });
+        } else if (frame.method === "session/prompt") {
+          promptCalls++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            error: {
+              code: -32602,
+              message: "Invalid params: missing required field prompt",
+            },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      {
+        text: "look at this",
+        images: [
+          {
+            name: "photo.png",
+            mediaType: "image/png",
+            bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+          },
+        ],
+      },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+
+    expect(promptCalls).toBe(1);
+    expect(events).toEqual([
+      { type: "error", message: "Antigravity failed this turn" },
+    ]);
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        msg: "antigravity prompt failed",
+        fields: expect.objectContaining({
+          reason: "acp_error",
+          code: -32602,
+          attempt: 1,
+        }),
+      }),
+    );
+    expect(logs.some((l) => l.msg.includes("rejected image payload"))).toBe(
+      false,
+    );
+    await session.close();
   });
 });

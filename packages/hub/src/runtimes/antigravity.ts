@@ -76,8 +76,17 @@ import {
 const PROTOCOL_VERSION = 1;
 const SETUP_MS = 90_000;
 const AUTH_REQUIRED = -32000;
+const INVALID_PARAMS = -32602;
 const INTERNAL_ERROR = -32603;
 const NO_BROWSER_PREFIX = "No browser is available here";
+const INVALID_IMAGE_ERROR_RE =
+  /\bimage\b.*(invalid|corrupt|huffman|decode|unsupported|malformed)|(invalid|corrupt|malformed)\s+image|invalid\s+jpeg/i;
+const SUPPORTED_IMAGE_MEDIA_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/bmp",
+]);
 const OUTPUT_LIMIT = 16_000;
 
 /**
@@ -102,6 +111,8 @@ export const ANTIGRAVITY_SIGN_IN_REQUIRED =
   "Sign in to Antigravity in Settings before you continue.";
 export const ANTIGRAVITY_AUTH_TRANSIENT =
   "Antigravity authentication timed out while refreshing your session; please try again.";
+export const ANTIGRAVITY_INVALID_IMAGE =
+  "Antigravity could not decode the attached image (malformed or incomplete image file). Try re-saving or sending it as PNG.";
 export const ANTIGRAVITY_CODE_REDIRECT_URI =
   "https://antigravity.google/oauth-callback";
 const MAX_AUTH_URL_LENGTH = 16_384;
@@ -950,6 +961,14 @@ function isSignInRequiredError(err: unknown): boolean {
   );
 }
 
+function isInvalidImagePromptError(err: unknown): err is AntigravityAcpError {
+  return (
+    err instanceof AntigravityAcpError &&
+    err.code === INVALID_PARAMS &&
+    INVALID_IMAGE_ERROR_RE.test(err.errorMessage ?? "")
+  );
+}
+
 function isSetupTimeoutError(err: unknown): boolean {
   return (
     err instanceof Error &&
@@ -968,6 +987,7 @@ function isRetryableSetupError(err: unknown, signedIn: boolean): boolean {
 function classifyAntigravityError(err: unknown): string {
   if (isNoBrowserAuthError(err)) return "no_browser_auth";
   if (isSignInRequiredError(err)) return "auth_required";
+  if (isInvalidImagePromptError(err)) return "invalid_image";
   if (isSetupTimeoutError(err)) return "timeout";
   if (err instanceof AntigravityAcpError) return "acp_error";
   if (err instanceof RuntimeRefused) return "refused";
@@ -1898,31 +1918,43 @@ export function antigravityRuntime(
 
         // OB-99: no instructions preamble. A fresh session gets the earlier conversation
         // (DF-39) as one block labelled and fenced as data, the generic ACP adapter's shape.
-        const buildPrompt = (includeHandoff: boolean) => {
+        type PromptItem = {
+          type: string;
+          text?: string;
+          mimeType?: string;
+          data?: string;
+        };
+        const unreadableImageNote = (name?: string) =>
+          `[An attached image "${name?.trim() || "attached image"}" could not be decoded by Antigravity because the file appears malformed or incomplete (e.g. missing JPEG end-of-image marker). Let the user know so they can re-save or re-send it as PNG.]`;
+
+        const buildPrompt = (
+          includeHandoff: boolean,
+          stripImages = false,
+        ): PromptItem[] => {
           const preamble: string[] = [];
           if (includeHandoff && spec.handoff)
             preamble.push(antigravityHandoff(spec.handoff));
-          const items: {
-            type: string;
-            text?: string;
-            mimeType?: string;
-            data?: string;
-          }[] = [
+          const items: PromptItem[] = [
             ...preamble.map((text) => ({ type: "text", text })),
             { type: "text", text: input.text },
           ];
           for (const image of input.images ?? []) {
             if (
               takesImages &&
-              ["image/png", "image/jpeg", "image/webp", "image/bmp"].includes(
-                image.mediaType,
-              )
+              SUPPORTED_IMAGE_MEDIA_TYPES.has(image.mediaType)
             ) {
-              items.push({
-                type: "image",
-                mimeType: image.mediaType,
-                data: Buffer.from(image.bytes).toString("base64"),
-              });
+              if (stripImages) {
+                items.push({
+                  type: "text",
+                  text: unreadableImageNote(image.name),
+                });
+              } else {
+                items.push({
+                  type: "image",
+                  mimeType: image.mediaType,
+                  data: Buffer.from(image.bytes).toString("base64"),
+                });
+              }
             } else {
               items.push({
                 type: "text",
@@ -1933,6 +1965,22 @@ export function antigravityRuntime(
           return items;
         };
 
+        const stripImageBlocks = (items: PromptItem[]): PromptItem[] => {
+          const sentImages = (input.images ?? []).filter(
+            (img) =>
+              takesImages && SUPPORTED_IMAGE_MEDIA_TYPES.has(img.mediaType),
+          );
+          let imageIdx = 0;
+          return items.map((item) => {
+            if (item.type !== "image") return item;
+            const name = sentImages[imageIdx++]?.name;
+            return {
+              type: "text",
+              text: unreadableImageNote(name),
+            };
+          });
+        };
+
         let promptForSession = buildPrompt(fresh);
         fresh = false;
 
@@ -1940,9 +1988,14 @@ export function antigravityRuntime(
           try {
             let transientRetries = 0;
             let resetRetries = 0;
+            let retriedWithoutImages = false;
             let activePrompt = promptForSession;
             for (;;) {
-              const attempt = transientRetries + resetRetries + 1;
+              const attempt =
+                transientRetries +
+                resetRetries +
+                (retriedWithoutImages ? 1 : 0) +
+                1;
               const checkOutcome = await watchAntigravityTurnOutcome(
                 dirs.home,
                 sessionId,
@@ -1956,6 +2009,27 @@ export function antigravityRuntime(
                 });
               } catch (err: unknown) {
                 if (signal.aborted || turn !== activeTurn) return;
+                const invalidImage = isInvalidImagePromptError(err);
+                if (invalidImage) {
+                  const imageCount = activePrompt.filter(
+                    (item) => item.type === "image",
+                  ).length;
+                  if (!retriedWithoutImages && imageCount > 0) {
+                    retriedWithoutImages = true;
+                    options.logger.warn(
+                      "antigravity rejected image payload; retrying turn without unreadable images",
+                      {
+                        reason: "invalid_image",
+                        code: err.code,
+                        imageCount,
+                        attempt,
+                      },
+                    );
+                    activePrompt = stripImageBlocks(activePrompt);
+                    promptForSession = stripImageBlocks(promptForSession);
+                    continue;
+                  }
+                }
                 const noBrowser = isNoBrowserAuthError(err);
                 const signedInNow = noBrowser
                   ? await antigravitySignedIn(dirs.home)
@@ -1980,7 +2054,9 @@ export function antigravityRuntime(
                       : ANTIGRAVITY_SIGN_IN_REQUIRED
                     : isSignInRequiredError(err)
                       ? ANTIGRAVITY_SIGN_IN_REQUIRED
-                      : "Antigravity failed this turn",
+                      : invalidImage
+                        ? ANTIGRAVITY_INVALID_IMAGE
+                        : "Antigravity failed this turn",
                 });
                 return;
               }
@@ -2079,7 +2155,10 @@ export function antigravityRuntime(
                         return;
                       }
                       if (signal.aborted || turn !== activeTurn) return;
-                      promptForSession = buildPrompt(true);
+                      promptForSession = buildPrompt(
+                        true,
+                        retriedWithoutImages,
+                      );
                       activePrompt = promptForSession;
                     } else {
                       activePrompt = [
