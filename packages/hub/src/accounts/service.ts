@@ -187,11 +187,15 @@ export function createAccounts(options: AccountsOptions) {
   }
 
   // ── Sessions ──────────────────────────────────────────────────────────────────
-  function startSession(userId: UserId, userAgent: string | null): string {
+  function startSession(
+    userId: UserId,
+    userAgent: string | null,
+    authAt?: number,
+  ): string {
     const token = randomBytes(32).toString("base64url");
     const t = now();
     db.query(
-      "INSERT INTO sessions (digest, user_id, created_at, last_seen_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO sessions (digest, user_id, created_at, last_seen_at, expires_at, user_agent, auth_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     ).run(
       digestOf(token),
       userId,
@@ -199,6 +203,7 @@ export function createAccounts(options: AccountsOptions) {
       t,
       t + SESSION_TTL_MS,
       userAgent?.slice(0, 256) ?? null,
+      authAt ?? null,
     );
     return token;
   }
@@ -337,6 +342,11 @@ export function createAccounts(options: AccountsOptions) {
 
   /** The session proved who it is within `REAUTH_MS` (at sign-in or by `reauth`). */
   function recentAuth(digest: string): boolean {
+    const authAt = sessionAuthTime(digest);
+    return authAt !== null && now() - authAt < REAUTH_MS;
+  }
+
+  function sessionAuthTime(digest: string): number | null {
     const row = db
       .query<
         {
@@ -350,9 +360,8 @@ export function createAccounts(options: AccountsOptions) {
         "SELECT created_at, auth_at, last_seen_at, expires_at FROM sessions WHERE digest = ?",
       )
       .get(digest);
-    const t = now();
-    if (!row || !isAlive(row, t)) return false;
-    return t - Math.max(row.created_at, row.auth_at ?? 0) < REAUTH_MS;
+    if (!row || !isAlive(row, now())) return null;
+    return row.auth_at ?? row.created_at;
   }
 
   /**
@@ -365,11 +374,10 @@ export function createAccounts(options: AccountsOptions) {
   }
 
   /** Only after the session's user proved who they are again (password or passkey). */
-  function markRecent(digest: string): void {
-    db.query("UPDATE sessions SET auth_at = ? WHERE digest = ?").run(
-      now(),
-      digest,
-    );
+  function markRecent(digest: string, authAt = now()): void {
+    db.query(
+      "UPDATE sessions SET auth_at = MAX(COALESCE(auth_at, created_at), ?) WHERE digest = ?",
+    ).run(authAt, digest);
   }
 
   /**
@@ -455,6 +463,7 @@ export function createAccounts(options: AccountsOptions) {
     digestOf,
     /** Only after a credential was verified for `userId` (the passkey routes). */
     startSession,
+    sessionAuthTime,
     sessionUser,
     endSession,
     endAllSessions,

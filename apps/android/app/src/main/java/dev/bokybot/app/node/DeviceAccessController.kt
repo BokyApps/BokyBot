@@ -26,6 +26,12 @@ interface DeviceAccessController {
 
   fun pairNow()
 
+  fun onPairingReauthenticated(hubId: String, userCode: String) = Unit
+
+  fun onApprovalPageOpened(url: String) = Unit
+
+  fun onAppResumed() = Unit
+
   fun reconnectNode()
 
   fun stopNode()

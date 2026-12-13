@@ -38,6 +38,18 @@ class LoginTest {
   }
 
   @Test
+  fun `reauth URL forces a passkey for the same state and challenge`() {
+    val challenge = Login.challenge(verifier)
+    val normal = Login.loginUrl("https://hub.example.com", state, challenge)
+    assertEquals(
+      "$normal&reauth=1",
+      Login.loginUrl("https://hub.example.com", state, challenge, reauth = true),
+    )
+    assertEquals(true, org.json.JSONObject(Login.exchangeBody(code, verifier, reauth = true)!!).getBoolean("reauth"))
+    assertNull(Login.loginUrl("https://hub.example.com", state, "short", reauth = true))
+  }
+
+  @Test
   fun `the login URL refuses a bad state, challenge or origin`() {
     val challenge = Login.challenge(verifier)
     assertNull(Login.loginUrl("https://hub.example.com", "short", challenge))

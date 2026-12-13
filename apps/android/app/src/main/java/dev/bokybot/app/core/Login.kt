@@ -67,6 +67,7 @@ object Login {
     state: String,
     challenge: String,
     allowLoopbackHttp: Boolean = true,
+    reauth: Boolean = false,
   ): String? {
     if (!STATE.matches(state) || !CHALLENGE.matches(challenge)) return null
     val base =
@@ -74,7 +75,8 @@ object Login {
         is HubUrl.Result.Invalid -> return null
         is HubUrl.Result.Valid -> parsed.origin
       }
-    return "$base/app/login?state=$state&challenge=$challenge&redirect=bokybot%3A%2F%2Fauth"
+    val url = "$base/app/login?state=$state&challenge=$challenge&redirect=bokybot%3A%2F%2Fauth"
+    return if (reauth) "$url&reauth=1" else url
   }
 
   /** Reads `bokybot://auth?code=…&state=…`, accepting it only for [expectedState]. */
@@ -108,9 +110,11 @@ object Login {
   }
 
   /** The exchange request body: the one-time code and the PKCE verifier. */
-  fun exchangeBody(code: String, verifier: String): String? {
+  fun exchangeBody(code: String, verifier: String, reauth: Boolean = false): String? {
     if (!CODE.matches(code) || !VERIFIER.matches(verifier)) return null
-    return JSONObject().put("code", code).put("verifier", verifier).toString()
+    val payload = JSONObject().put("code", code).put("verifier", verifier)
+    if (reauth) payload.put("reauth", true)
+    return payload.toString()
   }
 
   /** The `{ "token": … }` reply's token, or `null` when it is missing or malformed. */

@@ -5,6 +5,7 @@
  * `Node`); attackers speak raw frames.
  */
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,6 +48,7 @@ import {
 } from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
 import { RawPeer } from "./harness/index.ts";
+import { SoftAuthenticator } from "./harness/webauthn.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -305,6 +307,165 @@ test("approving needs a recent sign-in (step-up)", async () => {
     checkCode: await deviceCheckCode(joining.publicKey),
   });
   expect(stale.kind === "error" && stale.error.code).toBe(
+    ErrorCode.ReauthRequired,
+  );
+});
+
+test("app passkey step-up approves the same enrollment on an already authenticated socket", async () => {
+  const h = await hub();
+  const host = `localhost:${new URL(h.server.url).port}`;
+  const origin = `http://${host}`;
+  const state = "abcdefghijklmnop";
+  const verifier = "v".repeat(43);
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const post = (
+    path: string,
+    body: unknown,
+    headers: Record<string, string> = {},
+  ) =>
+    fetch(`${h.server.url}/api/auth/${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin, host, ...headers },
+      body: JSON.stringify(body),
+    });
+  const a = new SoftAuthenticator();
+  const options = async (path: string) =>
+    (await (await post(path, {}, { cookie: h.cookie })).json()) as {
+      ceremony: string;
+      options: { challenge: string };
+    };
+  const enrollment = await options("passkey/register/options");
+  expect(
+    (
+      await post(
+        "passkey/register/verify",
+        {
+          ceremony: enrollment.ceremony,
+          response: a.create(enrollment.options.challenge, "localhost", origin),
+        },
+        { cookie: h.cookie },
+      )
+    ).status,
+  ).toBe(201);
+
+  h.clock.t += REAUTH_MS + 1_000;
+  const joining = await register(h.nodeUrl, "Android phone");
+  const pairing = {
+    userCode: joining.userCode,
+    checkCode: await deviceCheckCode(joining.publicKey),
+  };
+
+  // A new native token from a stale browser cookie inherits the last real proof.
+  const bearerCode = async () => {
+    const response = await post(
+      "app/code",
+      { state, challenge },
+      { cookie: h.cookie },
+    );
+    expect(response.status).toBe(200);
+    return ((await response.json()) as { code: string }).code;
+  };
+  const bypass = await post("app/exchange", {
+    code: await bearerCode(),
+    verifier,
+    reauth: true,
+  });
+  expect(bypass.status).toBe(400);
+  const regular = await post("app/exchange", {
+    code: await bearerCode(),
+    verifier,
+  });
+  const { token } = (await regular.json()) as { token: string };
+  const mobile = await RawPeer.open(
+    `${h.server.url.replace(/^http/, "ws")}/ws/client`,
+  );
+  cleanups.push(() => mobile.close());
+  await mobile.clientHello();
+  expect(
+    (await mobile.callRaw("client.auth", { method: "session", token })).kind,
+  ).toBe("result");
+  const stale = await mobile.call(ClientToHub, "device.approve", pairing);
+  expect(stale.kind === "error" && stale.error.code).toBe(
+    ErrorCode.ReauthRequired,
+  );
+
+  const passkeyCode = async () => {
+    const login = await options("passkey/login/options");
+    const verified = await post(
+      "passkey/login/verify",
+      {
+        ceremony: login.ceremony,
+        response: a.get(login.options.challenge, "localhost", origin),
+        app: { state, challenge },
+      },
+      { cookie: h.cookie },
+    );
+    expect(verified.status).toBe(200);
+    expect(verified.headers.get("set-cookie")).toBeNull();
+    return ((await verified.json()) as { code: string }).code;
+  };
+  const withoutBearer = await post(
+    "app/exchange",
+    { code: await passkeyCode(), verifier, reauth: true },
+    { cookie: h.cookie },
+  );
+  expect(withoutBearer.status).toBe(401);
+
+  const { accounts } = h.assembled;
+  const owner = accounts.sessionUser(h.cookie.split("=")[1] ?? "");
+  if (!owner) throw new Error("could not authenticate the test owner");
+  const invite = accounts.createInvite(owner);
+  if (!invite.ok) throw new Error("could not create test invite");
+  const member = await accounts.acceptInvite({
+    token: invite.token,
+    loginName: "another-user",
+    password: PASSWORD,
+    ip: "192.0.2.1",
+    userAgent: null,
+  });
+  if (!member.ok) throw new Error("could not create a second test account");
+  const anotherAccount = await post(
+    "app/exchange",
+    { code: await passkeyCode(), verifier, reauth: true },
+    { authorization: `Bearer ${member.token}` },
+  );
+  expect(anotherAccount.status).toBe(401);
+
+  const code = await passkeyCode();
+  const exchange = { code, verifier, reauth: true };
+  const authorization = `Bearer ${token}`;
+  h.clock.t += 60_000;
+  const renewed = await post("app/exchange", exchange, { authorization });
+  expect(renewed.status).toBe(200);
+  expect(await renewed.json()).toEqual({ token });
+  expect((await post("app/exchange", exchange, { authorization })).status).toBe(
+    400,
+  );
+
+  const approved = await mobile.call(ClientToHub, "device.approve", pairing);
+  expect(approved.kind).toBe("result");
+  const receipt = await joining.peer.call(NodeToHub, "device.poll", {});
+  expect(receipt.kind === "result" && receipt.result).toMatchObject({
+    status: "approved",
+    deviceName: "Android phone",
+  });
+  const browser = await h.client();
+  const next = await register(h.nodeUrl);
+  const otherPair = {
+    userCode: next.userCode,
+    checkCode: await deviceCheckCode(next.publicKey),
+  };
+  const browserStillStale = await browser.call(
+    ClientToHub,
+    "device.approve",
+    otherPair,
+  );
+  expect(
+    browserStillStale.kind === "error" && browserStillStale.error.code,
+  ).toBe(ErrorCode.ReauthRequired);
+  h.clock.t += REAUTH_MS - 60_000;
+  const expired = await mobile.call(ClientToHub, "device.approve", otherPair);
+  expect(expired.kind === "error" && expired.error.code).toBe(
     ErrorCode.ReauthRequired,
   );
 });

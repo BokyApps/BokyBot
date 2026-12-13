@@ -23,18 +23,26 @@ import dev.bokybot.app.node.tools.AndroidGuiTools
 import dev.bokybot.app.node.tools.AndroidShellTool
 import dev.bokybot.app.node.tools.AndroidToolDispatcher
 import dev.bokybot.app.protocol.RpcFrameCodec
+import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.rpc.HubRpcClient
 import dev.bokybot.app.rpc.OkHttpWsTransport
+import dev.bokybot.app.security.AesGcmSecretCipher
+import dev.bokybot.app.security.AndroidKeyStoreSecretKeyProvider
 import dev.bokybot.app.security.HubSecretStore
+import dev.bokybot.app.security.StoredNodeIdentity
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import okhttp3.OkHttpClient
 
@@ -60,6 +68,7 @@ class FossDeviceAccessController(
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val transport = OkHttpWsTransport(baseHttpClient)
   private val pairingClient = NodePairingClient(transport, secretStore, allowLoopbackHttp)
+  private val pairingRequests = FossPairingRequests(prefs, AesGcmSecretCipher(AndroidKeyStoreSecretKeyProvider()))
 
   private val shizukuBridge =
     ShizukuBridge(
@@ -103,6 +112,8 @@ class FossDeviceAccessController(
   private var activeClient: HubRpcClient? = null
   private var nodeWsClient: NodeWsClient? = null
   private var pairingJob: Job? = null
+  private var pendingPairing: NodePairingClient.PendingPairing? = null
+  private var retryAfterPairingCheck = false
   private var fgsRunningState: Boolean = NodeForegroundService.isRunning
 
   init {
@@ -127,11 +138,14 @@ class FossDeviceAccessController(
     refreshReadiness()
   }
 
+  @Synchronized
   override fun onActiveHubChanged(hub: Hub?, client: HubRpcClient?) {
     val hubChanged = activeHub?.id != hub?.id
     if (hubChanged) {
       pairingJob?.cancel()
       pairingJob = null
+      retryAfterPairingCheck = false
+      pendingPairing = hub?.let { pairingRequests.load(it.id) }
       tearDownWsClient()
     }
     activeHub = hub
@@ -156,6 +170,9 @@ class FossDeviceAccessController(
     val audit = loadAudit(hub.id)
     val identity = secretStore.getNodeIdentity(hub.id)
     val hasToken = secretStore.getSessionToken(hub.id) != null
+    if (!hasToken || identity != null || pendingPairing?.let(pairingClient::isExpired) == true) {
+      clearPendingPairing(hub.id)
+    }
 
     _state.update { prev ->
       prev.copy(
@@ -164,6 +181,7 @@ class FossDeviceAccessController(
         activeHubName = hub.name,
         hasSessionToken = hasToken,
         selectedLevel = storedLevel,
+        connectionStatus = if (hubChanged) pendingPairing?.status() ?: NodeConnectionStatus.Stopped else prev.connectionStatus,
         safFolders = safFolders,
         allFilesToggleEnabled = allFiles,
         auditLog = audit,
@@ -176,10 +194,11 @@ class FossDeviceAccessController(
     reconcileNodeRuntime()
   }
 
+  @Synchronized
   override fun onHubSignedOut(hubId: String) {
+    clearPendingPairing(hubId)
     if (activeHub?.id != hubId) return
     saveSelectedLevel(hubId, DeviceAccessLevel.LEVEL_1_NONE)
-    pairingJob?.cancel()
     tearDownWsClient()
     NodeForegroundService.stop(context)
     _state.update {
@@ -192,7 +211,9 @@ class FossDeviceAccessController(
     reconcileNodeRuntime()
   }
 
+  @Synchronized
   override fun onHubRemoved(hubId: String) {
+    clearPendingPairing(hubId)
     prefs.put("$KEY_LEVEL_PREFIX$hubId", null)
     prefs.put("$KEY_SAF_PREFIX$hubId", null)
     prefs.put("$KEY_ALL_FILES_PREFIX$hubId", null)
@@ -240,6 +261,7 @@ class FossDeviceAccessController(
     }
   }
 
+  @Synchronized
   override fun selectLevel(level: DeviceAccessLevel): String? {
     val hub = activeHub ?: return "Select or add a Hub first."
     if (level == DeviceAccessLevel.LEVEL_4_FULL_ROOT) {
@@ -256,7 +278,7 @@ class FossDeviceAccessController(
     _state.update { it.copy(selectedLevel = level, lastActionError = null) }
 
     if (level == DeviceAccessLevel.LEVEL_1_NONE) {
-      pairingJob?.cancel()
+      clearPendingPairing(hub.id)
       tearDownWsClient()
       NodeForegroundService.stop(context)
       _state.update {
@@ -279,64 +301,154 @@ class FossDeviceAccessController(
     return null
   }
 
+  @Synchronized
   override fun pairNow() {
     val hub = activeHub ?: return
-    if (pairingJob?.isActive == true) return
-    if (secretStore.getSessionToken(hub.id) == null) {
-      _state.update {
-        it.copy(
-          connectionStatus = NodeConnectionStatus.Error("Sign in to the Hub first to pair"),
-        )
-      }
-      return
+    if (pairingJob?.isActive == true || secretStore.getNodeIdentity(hub.id) != null) return
+    if (pendingPairing?.let(pairingClient::isExpired) == true) clearPendingPairing(hub.id)
+    startPairing(hub, browserOnly = false)
+  }
+
+  @Synchronized
+  override fun onPairingReauthenticated(hubId: String, userCode: String) {
+    val pending = pendingPairing ?: return
+    if (!pending.matches(hubId, userCode)) return
+    // The browser receipt check may already be claiming a certificate on return.
+    // Let it finish before retrying approval with the renewed session.
+    if (pairingJob?.isActive == true) {
+      retryAfterPairingCheck = true
+    } else {
+      pairNow()
     }
+  }
+
+  @Synchronized
+  override fun onApprovalPageOpened(url: String) {
+    val pending = pendingPairing ?: return
+    if (pending.verificationUri == url) pairingRequests.openedApprovalPage(pending)
+  }
+
+  @Synchronized
+  override fun onAppResumed() {
+    val hub = activeHub ?: return
+    val pending = pendingPairing ?: return
+    if (pairingRequests.awaitsBrowserApproval(pending)) startPairing(hub, browserOnly = true)
+  }
+
+  /** Called with the controller lock held, so only one run can claim a certificate. */
+  private fun startPairing(hub: Hub, browserOnly: Boolean) {
+    if (pairingJob?.isActive == true) return
+    val client = activeClient ?: return
+    if (secretStore.getSessionToken(hub.id) == null) return
+    val pending = pendingPairing
     _state.update { it.copy(connectionStatus = NodeConnectionStatus.Pairing, lastActionError = null) }
-    pairingJob =
-      scope.launch {
-        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android" }
-        val plan = computePlan()
-        when (
-          val res =
-            pairingClient.autoPair(
-              hub = hub,
-              hubRpcClient = activeClient,
-              deviceName = deviceName,
-              activeTools = plan.activeTools,
-            )
-        ) {
-          is NodePairingClient.PairOutcome.Paired -> {
-            _state.update {
-              it.copy(
-                pairedDeviceId = res.identity.deviceId,
-                pairedDeviceName = res.identity.deviceName,
-                lastActionError = null,
-              )
-            }
-            reconcileNodeRuntime()
-          }
-          is NodePairingClient.PairOutcome.NeedsReauth -> {
-            _state.update {
-              it.copy(
-                connectionStatus =
-                  NodeConnectionStatus.PairingNeedsReauth(
-                    userCode = res.userCode,
-                    checkCode = res.checkCode,
-                    verificationUri = res.verificationUri,
-                  ),
-              )
-            }
-          }
-          is NodePairingClient.PairOutcome.Failed -> {
-            _state.update {
-              it.copy(
-                connectionStatus = NodeConnectionStatus.Error(res.message),
-                lastActionError = res.message,
-              )
-            }
+    val job = scope.launch(start = CoroutineStart.LAZY) {
+      val userId = withTimeoutOrNull(15_000L) {
+        client.connectionState.first {
+          it is ConnectionState.Syncing || it is ConnectionState.Live ||
+            it is ConnectionState.AuthRequired || it is ConnectionState.Closed ||
+            it is ConnectionState.HubKeyChanged || it is ConnectionState.UnsupportedProtocol
+        }.let { connection ->
+          if (connection is ConnectionState.Syncing || connection is ConnectionState.Live) {
+            client.hubState.value.user?.id
+          } else {
+            null
           }
         }
       }
+      val activeTools = computePlan().activeTools
+      val approve: suspend (NodePairingClient.PendingPairing) -> Unit = {
+        client.approveDevice(it.userCode, it.checkCode, it.deviceName)
+      }
+      val outcome =
+        when {
+          userId == null -> NodePairingClient.PairOutcome.Failed("Connect to the Hub to finish pairing", pending)
+          pending != null -> pairingClient.resume(hub, userId, pending, activeTools, approve.takeUnless { browserOnly })
+          else -> {
+            val name = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim()
+            pairingClient.autoPair(hub, userId, name, activeTools, approve)
+          }
+        }
+      synchronized(this@FossDeviceAccessController) {
+        if (pairingJob == coroutineContext.job) {
+          finishPairing(hub, pending, outcome)
+        }
+      }
+    }
+    pairingJob = job
+    job.start()
   }
+
+  private fun finishPairing(
+    hub: Hub,
+    previous: NodePairingClient.PendingPairing?,
+    outcome: NodePairingClient.PairOutcome,
+  ) {
+    pairingJob = null
+    val retry = retryAfterPairingCheck
+    retryAfterPairingCheck = false
+    when (outcome) {
+      is NodePairingClient.PairOutcome.Paired -> {
+        clearPendingPairing(hub.id)
+        savePairedIdentity(hub.id, outcome.identity)
+      }
+      is NodePairingClient.PairOutcome.NeedsReauth -> {
+        pendingPairing = outcome.pending
+        val saved = pairingRequests.save(outcome.pending)
+        _state.update {
+          it.copy(
+            connectionStatus = outcome.pending.status(),
+            lastActionError = if (saved) null else "Keep BokyBot open to finish this pairing",
+          )
+        }
+      }
+      is NodePairingClient.PairOutcome.Failed -> {
+        if (outcome.pending == null) {
+          clearPendingPairing(hub.id)
+        } else {
+          pendingPairing = outcome.pending
+          pairingRequests.save(outcome.pending)
+        }
+        val error = NodeConnectionStatus.Error(outcome.message)
+        _state.update {
+          it.copy(
+            connectionStatus = if (outcome.pending != null && previous != null) previous.status() else error,
+            lastActionError = outcome.message,
+          )
+        }
+      }
+    }
+    if (retry && pendingPairing != null) pairNow()
+  }
+
+  private fun savePairedIdentity(hubId: String, identity: StoredNodeIdentity) {
+    if (!secretStore.setNodeIdentity(hubId, identity)) {
+      val error = "Failed to persist encrypted node identity"
+      _state.update { it.copy(connectionStatus = NodeConnectionStatus.Error(error), lastActionError = error) }
+      return
+    }
+    _state.update {
+      it.copy(
+        pairedDeviceId = identity.deviceId,
+        pairedDeviceName = identity.deviceName,
+        connectionStatus = NodeConnectionStatus.Stopped,
+        lastActionError = null,
+      )
+    }
+    reconcileNodeRuntime()
+  }
+
+  private fun clearPendingPairing(hubId: String) {
+    pairingRequests.clear(hubId)
+    if (activeHub?.id != hubId) return
+    pairingJob?.cancel()
+    pairingJob = null
+    pendingPairing = null
+    retryAfterPairingCheck = false
+  }
+
+  private fun NodePairingClient.PendingPairing.status() =
+    NodeConnectionStatus.PairingNeedsReauth(userCode, checkCode, verificationUri)
 
   override fun reconnectNode() {
     if (_state.value.selectedLevel == DeviceAccessLevel.LEVEL_1_NONE) return
@@ -350,12 +462,13 @@ class FossDeviceAccessController(
     }
   }
 
+  @Synchronized
   override fun stopNode() {
     val hub = activeHub
     if (hub != null) {
       saveSelectedLevel(hub.id, DeviceAccessLevel.LEVEL_1_NONE)
+      clearPendingPairing(hub.id)
     }
-    pairingJob?.cancel()
     tearDownWsClient()
     fgsRunningState = false
     NodeForegroundService.stop(context)
@@ -370,9 +483,10 @@ class FossDeviceAccessController(
     reconcileNodeRuntime()
   }
 
+  @Synchronized
   override fun unpairDevice() {
     val hub = activeHub ?: return
-    pairingJob?.cancel()
+    clearPendingPairing(hub.id)
     tearDownWsClient()
     secretStore.clearNodeIdentity(hub.id)
     saveSelectedLevel(hub.id, DeviceAccessLevel.LEVEL_1_NONE)

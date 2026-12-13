@@ -1046,6 +1046,14 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
      this one route is exempt from the same-origin rule; the code in the body is the credential). Answers
      `{ token }`: a **session token**, which the app keeps in the platform's secure store and sends as
      `client.auth { method: "session", token }`. It is an ordinary session: it ends when the session ends.
+     The new session inherits the browser session's authentication time.
+  4. For Android Device Access step-up, `/app/login?…&reauth=1` starts a WebAuthn assertion even
+     when a browser session exists. The page sends `app: { state, challenge }` to
+     `/api/auth/passkey/login/verify`. A successful assertion returns a PKCE-bound code.
+     The app exchanges it with `{ code, verifier, reauth: true }` and its current bearer token.
+     The Hub requires the assertion and bearer to identify the same user and records the
+     assertion time on that existing session. The app can then retry `device.approve` on its live
+     socket and collect the certificate for the original request.
 - **Voice notes (U-21, H-32).** `POST /api/voice/transcribe`: the recorded clip (raw bytes, an `audio/*`
   content type, at most 512 KiB) goes up, the Hub transcribes it with the caller's own provider (the same
   key and the same address rule as every other provider call) and answers `{ text }`. The app then sends

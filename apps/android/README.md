@@ -40,6 +40,18 @@ widget targets, shortcut labels and deep-link fragments, and AA-06's share polic
 staged-share expiry. There is no emulator on homelab (no KVM), so `assemble`, `lint` plus
 these tests are the gate; AA-07 is the device check.
 
+## FOSS Device Access pairing
+
+When Device Access asks for fresh authentication, **Sign in with passkey** opens the Hub's
+passkey prompt in a Custom Tab. Returning to BokyBot resumes the same enrollment. The FOSS
+app encrypts the pending enrollment key with Android Keystore so it can also resume after
+process recreation. Pairing alone leaves the selected access level and foreground service
+under the user's control.
+
+**Open approval page** opens the original request on the configured Hub with the user and
+check codes prefilled. Approve with the same Hub account and return to BokyBot to collect the
+certificate. **Retry pairing** uses the pending request while it is valid.
+
 ## Push notifications
 
 Each Hub is one UnifiedPush *instance*: the instance name is the Hub's id, so every Hub has
