@@ -99,6 +99,8 @@ fun BokyNavHost(
     onConfirmed: () -> Unit,
   ) -> Unit,
   onTogglePush: (enable: Boolean) -> Unit,
+  onToggleAppNotifications: (Boolean) -> Unit,
+  onOpenNotificationSettings: () -> Unit,
   onActiveConversationChanged: (hubId: String?, conversationId: String?, composerKey: String?) -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -112,6 +114,8 @@ fun BokyNavHost(
   val pendingShare by viewModel.pendingShareForPicker.collectAsStateWithLifecycle()
   val pushEndpoint by viewModel.pushEndpoint.collectAsStateWithLifecycle()
   val pushBusy by viewModel.pushBusy.collectAsStateWithLifecycle()
+  val appNotificationsEnabled by viewModel.appNotificationsEnabled.collectAsStateWithLifecycle()
+  val pushDistributorAvailable by viewModel.pushDistributorAvailable.collectAsStateWithLifecycle()
   val composerTexts by viewModel.composerTexts.collectAsStateWithLifecycle()
   val uploadsByComposer by viewModel.uploadsByComposer.collectAsStateWithLifecycle()
 
@@ -440,6 +444,8 @@ fun BokyNavHost(
                   hasSessionToken = hasSessionToken,
                   pushEndpoint = pushEndpoint,
                   pushBusy = pushBusy,
+                  appNotificationsEnabled = appNotificationsEnabled,
+                  pushDistributorAvailable = pushDistributorAvailable,
                   themeMode = themeMode,
                   deviceAccess = deviceAccess,
                   deviceAccessActions =
@@ -486,6 +492,8 @@ fun BokyNavHost(
                     settingsRefreshNonce++
                   },
                   onTogglePush = onTogglePush,
+                  onToggleAppNotifications = onToggleAppNotifications,
+                  onOpenNotificationSettings = onOpenNotificationSettings,
                   onSetThemeMode = { mode -> viewModel.setThemeMode(mode) },
                   onShowToast = { msg -> viewModel.showMessage(msg) },
                 )

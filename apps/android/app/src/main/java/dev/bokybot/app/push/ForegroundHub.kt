@@ -5,8 +5,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Tracks which Hub (and optional active conversation) is currently foreground in
- * [MainActivity][dev.bokybot.app.MainActivity] (AA-04). Push notifications for a foreground
- * Hub stay suppressed because its live WebSocket already updates the screen.
+ * [MainActivity][dev.bokybot.app.MainActivity]. Both local and push delivery suppress the
+ * visible conversation; content-free wake-ups are suppressed for the whole foreground Hub.
  */
 object ForegroundHub {
   private val ids: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())

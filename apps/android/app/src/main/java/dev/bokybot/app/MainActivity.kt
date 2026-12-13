@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.font.FontFamily
@@ -101,6 +103,8 @@ class MainActivity : AppCompatActivity() {
     PushRegistry.PermissionPrompt { onResult ->
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         onResult(true)
+      } else if (pendingPermissionCallback != null) {
+        onResult(false)
       } else {
         pendingPermissionCallback = onResult
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -110,6 +114,7 @@ class MainActivity : AppCompatActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    viewModel.container.notifier.ensureChannels()
 
     if (savedInstanceState == null) {
       handleIntent(intent)
@@ -117,6 +122,13 @@ class MainActivity : AppCompatActivity() {
 
     setContent {
       val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+      val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
+      LaunchedEffect(activeHub?.id) {
+        if (activeHub != null && viewModel.container.prefs.get("notifications.prompted") != "true") {
+          viewModel.container.prefs.put("notifications.prompted", "true")
+          setAppNotifications(true)
+        }
+      }
       BokyBotTheme(themeMode = themeMode) {
         BokyNavHost(
           viewModel = viewModel,
@@ -149,6 +161,11 @@ class MainActivity : AppCompatActivity() {
             } else {
               viewModel.unregisterPush()
             }
+          },
+          onToggleAppNotifications = ::setAppNotifications,
+          onOpenNotificationSettings = {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+              .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
           },
           onActiveConversationChanged = { hubId, conversationId, composerKey ->
             updateForegroundTracking(hubId, conversationId, composerKey)
@@ -207,11 +224,32 @@ class MainActivity : AppCompatActivity() {
     super.onResume()
     isResumedState = true
     viewModel.refreshDeviceAccess()
+    viewModel.refreshNotificationSettings()
+    viewModel.container.activeClient.value?.reconnectNow()
     val hubId = currentActiveHubId ?: viewModel.activeHub.value?.id
     currentActiveHubId = hubId
     if (hubId != null) {
       ForegroundHub.enter(hubId, currentActiveConvId)
       viewModel.container.notifier.cancelActivity(hubId)
+      val hub = viewModel.hubs.value.firstOrNull { it.id == hubId }
+      if (hub != null && currentActiveConvId != null) {
+        viewModel.container.notifier.clearConversation(hub, currentActiveConvId)
+      }
+    }
+  }
+
+  private fun setAppNotifications(enabled: Boolean) {
+    if (!enabled) {
+      viewModel.container.notifier.setEnabled(false)
+      viewModel.refreshNotificationSettings()
+      return
+    }
+    permissionPrompt.request { granted ->
+      viewModel.container.notifier.setEnabled(granted)
+      viewModel.refreshNotificationSettings()
+      if (!viewModel.appNotificationsEnabled.value) {
+        viewModel.showMessage("Allow notifications in Android notification settings")
+      }
     }
   }
 

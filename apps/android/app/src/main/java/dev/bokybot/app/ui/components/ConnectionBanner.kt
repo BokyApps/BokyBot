@@ -29,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.rpc.ConnectionState
+import kotlinx.coroutines.delay
 
 @Composable
 fun ConnectionBanner(
@@ -52,6 +54,18 @@ fun ConnectionBanner(
   modifier: Modifier = Modifier,
 ) {
   var showTrustConfirm by remember { mutableStateOf(false) }
+  val recovering = state == ConnectionState.Connecting || state == ConnectionState.Authenticating ||
+    state is ConnectionState.Reconnecting || state is ConnectionState.Syncing
+  var showRecovery by remember { mutableStateOf(false) }
+  LaunchedEffect(recovering) {
+    showRecovery = false
+    if (recovering) {
+      delay(1_800L)
+      showRecovery = true
+    }
+  }
+  // Keep the grace period across connect/auth/sync transitions and retry attempts.
+  if (recovering && !showRecovery) return
 
   when (state) {
     ConnectionState.Live, ConnectionState.Disconnected -> Unit
@@ -71,6 +85,7 @@ fun ConnectionBanner(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          TextButton(onClick = onRetry) { Text("Retry") }
         }
       }
     }
@@ -90,6 +105,7 @@ fun ConnectionBanner(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          TextButton(onClick = onRetry) { Text("Retry") }
         }
       }
     }

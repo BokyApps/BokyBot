@@ -8,6 +8,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PushPayloadTest {
+  @Test fun `optional notification identity survives encrypted payload parsing`() {
+    val parsed = PushPayload.parse(payload(extra = { put("notificationId", "run:run_123") })) as PushPayload.Preview
+    assertEquals("run:run_123", parsed.notificationId)
+    assertNull((PushPayload.parse(payload()) as PushPayload.Preview).notificationId)
+    assertEquals(PushPayload.Wake, PushPayload.parse(payload(extra = { put("notificationId", "x".repeat(161)) })))
+  }
   private fun payload(
     v: Int = 1,
     kind: String = "message",

@@ -30,7 +30,8 @@ The APKs land in:
 Both flavours build the same code except for push: `foss` is the F-Droid build and `guardFoss`
 resolves its full runtime classpath (transitive dependencies included) and fails the build
 when a Google or FCM artifact is in it. `play` adds the FOSS embedded FCM distributor; `foss`
-ships no distributor and needs ntfy (or another UnifiedPush distributor) installed.
+ships no distributor. Local notifications work while connected; install ntfy (or another
+UnifiedPush distributor) for delivery when Android suspends or closes the app.
 
 The JVM unit tests (`app/src/test/java/dev/bokybot/app/`) cover the logic that needs no
 Android: Hub address validation, the origin lock, the Hub-list storage format, the
@@ -49,7 +50,7 @@ its own endpoint, Web Push keys and subscription, and removing one Hub unregiste
   Play Services is installed; an external distributor the person chose as the system default
   (ntfy, …) is used instead. Without Play Services the embedded one is not offered.
 - **foss** has no distributor of its own: ntfy (or another UnifiedPush distributor) must be
-  installed and picked. With none, `push.register` answers
+  installed and picked for background push. Local notifications do not require one. With none, `push.register` answers
   `{"type":"push.error","reason":"no_distributor"}`.
 
 `push.register` first asks for the notification permission on API 33+ (a refusal answers
@@ -64,14 +65,50 @@ notification per conversation, on the *Messages* channel. An approval goes to th
 high-importance *Approvals* channel as "<bot> needs approval: …", a routine to *Routines*, and
 a bot's proactive note to *Messages*. A v0 wake-up, a payload this build cannot parse, or a
 Hub without AA-03's preview change shows the content-free "New activity in <Hub>" notice on
-*Activity*. Nothing is shown while that Hub's page is in the foreground — its socket already
-shows the reply. Tapping opens the conversation (or the Hub page); the last five lines per
+*Activity*. Notifications for the conversation currently visible in the resumed activity are suppressed;
+other conversations can notify even while the app is open. Tapping opens the conversation (or the Hub page); the last five lines per
 conversation are kept so appends read as a thread, and cleared when that conversation is
 opened from a notification. Removing a Hub unregisters its instance and cancels its
 notifications.
 
 **The Hub needs AA-03** (`push.subscribe { content: "preview" }` and the v1 payload) for a
 preview; until then every notification is the content-free notice.
+
+### Native local delivery and reconnect recovery
+
+Acceptance criteria for the notification/reconnect fix:
+
+- **App notifications** requests Android 13+ `POST_NOTIFICATIONS` independently of a push
+  distributor, once after the first Hub is opened. Its Settings switch gates both local and
+  push alerts; Android notification settings remain available after denial or revocation.
+- While the active Hub's WebSocket is connected, committed `run.finished` events announce bot
+  replies and completed/failed tasks; final assistant messages without a run, pending approvals,
+  and pending secret requests also notify. Intermediate replies, delegated helpers without an
+  answer, cached snapshots and subscribe replay stay quiet. Notification text never includes
+  raw approval arguments, secret labels/purposes, or provider error messages.
+- **Background push via UnifiedPush** is a separate per-Hub switch with distributor detection.
+  Local delivery is best effort while the process/socket lives. It does not keep the app alive
+  or bypass Android Doze. A distributor is required for reliable delivery after suspension,
+  process death or disconnection. Only the active Hub has a live client socket.
+- Both delivery paths use one renderer and bounded persistent receipts (512 keys per Hub).
+  The Hub includes an optional `notificationId` in encrypted preview/summary payloads, based
+  on the committed run/message/approval/secret ID. Older deployed Hubs fall back to the shared
+  conversation, kind and event timestamp; simultaneous same-kind events can coalesce in this
+  compatibility path. Opening a conversation clears its displayed notification and transcript,
+  while retaining receipts so a delayed push cannot re-alert for something already seen.
+- Default-network callbacks wake recovery only when connectivity becomes validated after a
+  loss/unvalidated interval or a handover. Signal/bandwidth changes stay quiet. The activity
+  resumes an existing recovery loop without replacing a healthy socket. Manual Retry can close
+  a stalled socket. Normal backoff expiry and request timeouts continue the reconnect loop;
+  security/auth failures still stop it. A continuous 1.8-second grace period across reconnect,
+  authentication and sync hides brief recovery banners, with Retry shown if recovery stalls.
+
+Validation is recorded in `docs/implementation/android-notifications-reconnect.md`. Every
+Gradle invocation on Hilda must hold `/tmp/bokybot-gradle.lock`, including tests and releases:
+
+```sh
+flock -w 600 /tmp/bokybot-gradle.lock env JAVA_HOME="$HOME/.local/jdk-17" ANDROID_HOME="$HOME/Android/Sdk" apps/android/gradlew -p apps/android testFossDebugUnitTest guardFoss assembleFossRelease lintFossDebug --no-daemon --no-configuration-cache
+```
 
 ## Widget and shortcuts
 

@@ -15,10 +15,11 @@ import dev.bokybot.app.R
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.NotificationLineStore
 import dev.bokybot.app.core.NotificationText
+import dev.bokybot.app.core.NotificationDeduplicator
 import dev.bokybot.app.core.PushPayload
 
 /**
- * Shows a push (AA-04; the design's "Push payload" and "Decisions" 4).
+ * Shared renderer for local Hub events and UnifiedPush delivery.
  *
  * A preview becomes one `MessagingStyle` notification per conversation, with the bot as the
  * `Person` and earlier lines appended from [NotificationLineStore]. An approval asks on the
@@ -32,12 +33,38 @@ class Notifier(context: Context) {
   private val context = context.applicationContext
   private val manager = NotificationManagerCompat.from(this.context)
   private val lines = NotificationLineStore(PrefsKeyValue(this.context, "push"))
+  private val prefs = PrefsKeyValue(this.context, "push")
+  private val receipts = NotificationDeduplicator(prefs)
 
+  fun isEnabled(): Boolean = prefs.get("notifications.enabled") != "false"
+
+  fun setEnabled(enabled: Boolean) {
+    prefs.put("notifications.enabled", enabled.toString())
+    if (!enabled) {
+      try {
+        val channels = setOf(NotificationText.CHANNEL_MESSAGES, NotificationText.CHANNEL_APPROVALS,
+          NotificationText.CHANNEL_ROUTINES, NotificationText.CHANNEL_ACTIVITY)
+        context.getSystemService(NotificationManager::class.java)?.activeNotifications
+          ?.filter { it.tag != null && it.notification.channelId in channels }
+          ?.forEach { manager.cancel(it.tag, it.id) }
+      } catch (_: RuntimeException) {
+        // Keep the preference even if Android is tearing down its notification service.
+      }
+    }
+  }
+
+  @Synchronized
   fun show(hub: Hub, payload: PushPayload, multipleHubs: Boolean) {
+    if (!isEnabled() || !manager.areNotificationsEnabled()) return
     ensureChannels()
     when (payload) {
-      PushPayload.Wake -> showActivity(hub)
-      is PushPayload.Preview -> showPreview(hub, payload, multipleHubs)
+      PushPayload.Wake -> if (!ForegroundHub.isForeground(hub.id)) showActivity(hub)
+      is PushPayload.Preview -> {
+        if (!receipts.claim(hub.id, payload)) return
+        if (payload.conversationId != null &&
+          ForegroundHub.activeConversation(hub.id) == payload.conversationId) return
+        showPreview(hub, payload, multipleHubs)
+      }
     }
   }
 
@@ -93,8 +120,8 @@ class Notifier(context: Context) {
         .setWhen(line.at)
         .setShowWhen(true)
         .setNumber(kept.size)
-        // An appended line must not buzz again; the first line of a conversation does.
-        .setOnlyAlertOnce(kept.size > 1)
+        // Receipts suppress duplicate deliveries; each distinct event may alert normally.
+        .setOnlyAlertOnce(false)
         .setAutoCancel(true)
         .setCategory(if (approval) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_MESSAGE)
         .setPriority(if (approval) NotificationCompat.PRIORITY_HIGH else priority(preview.kind))
@@ -157,7 +184,7 @@ class Notifier(context: Context) {
     }
   }
 
-  private fun ensureChannels() {
+  fun ensureChannels() {
     val system = context.getSystemService(NotificationManager::class.java) ?: return
     create(system, NotificationText.CHANNEL_MESSAGES, R.string.push_channel_messages, R.string.push_channel_messages_body, NotificationManager.IMPORTANCE_DEFAULT)
     create(system, NotificationText.CHANNEL_APPROVALS, R.string.push_channel_approvals, R.string.push_channel_approvals_body, NotificationManager.IMPORTANCE_HIGH)

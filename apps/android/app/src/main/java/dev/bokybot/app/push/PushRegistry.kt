@@ -89,6 +89,9 @@ object PushRegistry {
 
   fun endpoint(context: Context, hubId: String): PushEndpointInfo? = store(context).get(hubId)
 
+  fun hasDistributor(context: Context): Boolean =
+    try { UnifiedPush.getDistributors(context).isNotEmpty() } catch (_: Exception) { false }
+
   fun clearEndpoint(context: Context, hubId: String) {
     store(context).clear(hubId)
   }

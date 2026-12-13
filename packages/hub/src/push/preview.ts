@@ -131,6 +131,8 @@ export interface PreviewInput {
   botId?: BotId;
   botName?: string;
   taskId?: TaskId;
+  /** Stable committed entity id shared with native live-event notifications. */
+  notificationId?: string;
 }
 
 interface PreviewPayload {
@@ -138,6 +140,7 @@ interface PreviewPayload {
   kind: PushPayloadKind;
   conversationId?: string;
   taskId?: string;
+  notificationId?: string;
   botId?: string;
   botName?: string;
   title: string;
@@ -174,6 +177,9 @@ export function buildPreview(
     const payload: PreviewPayload = {
       v: 1,
       kind: input.kind,
+      ...(input.notificationId === undefined
+        ? {}
+        : { notificationId: input.notificationId }),
       ...(input.conversationId === undefined
         ? {}
         : { conversationId: input.conversationId }),

@@ -20,29 +20,22 @@ class NetworkMonitor(
   @Volatile
   private var registered = false
 
-  @Volatile
-  private var sawFirstCallback = false
+  private val availability = NetworkAvailability<Network>()
 
   private val callback =
     object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        if (!sawFirstCallback) {
-          sawFirstCallback = true
-          return
-        }
-        onNetworkRestored()
+        availability.available(network)
       }
 
       override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-        if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+        val usable = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
           networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        ) {
-          if (sawFirstCallback) {
-            onNetworkRestored()
-          } else {
-            sawFirstCallback = true
-          }
-        }
+        if (availability.capabilities(network, usable)) onNetworkRestored()
+      }
+
+      override fun onLost(network: Network) {
+        availability.lost(network)
       }
     }
 
@@ -66,7 +59,39 @@ class NetworkMonitor(
       // Already unregistered.
     } finally {
       registered = false
-      sawFirstCallback = false
+      availability.reset()
     }
+  }
+}
+
+/** Ignores bandwidth/signal updates; wakes once on a validated handover or restoration. */
+internal class NetworkAvailability<T> {
+  private var current: T? = null
+  private var usable = false
+
+  @Synchronized fun available(network: T) {
+    if (current != network) {
+      current = network
+      usable = false
+    }
+  }
+
+  @Synchronized fun capabilities(network: T, isUsable: Boolean): Boolean {
+    if (network != current) return false
+    val restored = isUsable && !usable
+    usable = isUsable
+    return restored
+  }
+
+  @Synchronized fun lost(network: T) {
+    if (current == network) {
+      current = null
+      usable = false
+    }
+  }
+
+  @Synchronized fun reset() {
+    current = null
+    usable = false
   }
 }

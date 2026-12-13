@@ -13,6 +13,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -143,6 +149,91 @@ class HubRpcClientTest {
       },
     )
     put("primaryBotId", "bot_boss")
+  }
+
+  private fun respondHealthy(req: RpcInboundFrame.Request, socket: FakeSocket) {
+    val result = when (req.method) {
+      "client.hello" -> helloResult()
+      "client.auth" -> authOkResult
+      "bot.list" -> botListResult
+      "client.subscribe" -> buildJsonObject { put("headSeq", 0) }
+      "task.list" -> buildJsonObject { put("tasks", JsonArray(emptyList())) }
+      else -> JsonObject(emptyMap())
+    }
+    socket.pushResult(req.id, result)
+  }
+
+  @Test fun `backoff expiry keeps retrying until the Hub recovers`() = runTest {
+    val transport = ScriptedTransport { attempt, socket ->
+      if (attempt < 2) throw java.io.IOException("offline")
+      socket.onSend = ::respondHealthy
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler),
+      backoff = ReconnectBackoff(initialDelayMs = 10, maxDelayMs = 10, jitter = 0.0), clockMs = { currentTime })
+    try {
+      client.start()
+      runCurrent()
+      assertEquals(1, transport.attempts)
+      repeat(2) { advanceTimeBy(10); runCurrent() }
+      assertEquals(3, transport.attempts)
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      client.reconnectNow() // Network/lifecycle wake must preserve a healthy connection.
+      runCurrent()
+      assertEquals(3, transport.attempts)
+    } finally { client.close() }
+  }
+
+  @Test fun `handshake request timeout retries rather than cancelling recovery`() = runTest {
+    val transport = ScriptedTransport { attempt, socket ->
+      if (attempt > 0) socket.onSend = ::respondHealthy
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), requestTimeoutMs = 20,
+      backoff = ReconnectBackoff(initialDelayMs = 10, jitter = 0.0), clockMs = { currentTime })
+    try {
+      client.start()
+      runCurrent()
+      advanceTimeBy(20); runCurrent()
+      assertTrue(client.connectionState.value is ConnectionState.Reconnecting)
+      advanceTimeBy(10); runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals(2, transport.attempts)
+    } finally { client.close() }
+  }
+
+  @Test fun `live notifications exclude replay even when events precede subscribe response`() = runTest {
+    val delivered = mutableListOf<Long>()
+    fun message(id: String) = buildJsonObject {
+      putJsonObject("message") {
+        put("id", id); put("conversationId", "cnv_chat"); put("role", "assistant"); put("text", "Ready")
+      }
+    }
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        if (req.method == "client.subscribe") {
+          s.pushEvent(1, "message.created", message("msg_replay"))
+          s.pushEvent(2, "message.created", message("msg_live"))
+          backgroundScope.launch {
+            delay(5)
+            s.pushResult(req.id, buildJsonObject { put("headSeq", 1) })
+          }
+        } else respondHealthy(req, s)
+      }
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), eventBatchWindowMs = 0,
+      clockMs = { currentTime }, onLiveEvents = { events, _ -> delivered.addAll(events.map { it.seq }) })
+    try {
+      client.start(); runCurrent()
+      assertTrue(delivered.isEmpty())
+      advanceTimeBy(5); runCurrent()
+      assertEquals(listOf(2L), delivered)
+      transport.sockets.single().pushEvent(2, "message.created", message("msg_live"))
+      transport.sockets.single().pushEvent(3, "message.created", message("msg_next"))
+      runCurrent()
+      assertEquals(listOf(2L, 3L), delivered)
+    } finally { client.close() }
   }
 
   @Test

@@ -41,6 +41,7 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
@@ -49,6 +50,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -58,6 +60,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -133,6 +136,7 @@ class HubRpcClient(
   private val onAuthCleared: () -> Unit = {},
   private val bootstrapClient: HubBootstrapClient? = null,
   private val eventBatchWindowMs: Long = DEFAULT_EVENT_BATCH_WINDOW_MS,
+  private val onLiveEvents: (List<HubEvent>, HubState) -> Unit = { _, _ -> },
 ) {
   companion object {
     private const val CLOSE_HEARTBEAT_TIMEOUT = 4000
@@ -173,7 +177,7 @@ class HubRpcClient(
   private var started = false
   private var closed = false
   private var lifecycleJob: Job? = null
-  private var reconnectWakeup: CompletableDeferred<Unit>? = null
+  @Volatile private var reconnectWakeup: CompletableDeferred<Unit>? = null
   private var persistJob: Job? = null
   private var botRefreshJob: Job? = null
 
@@ -193,6 +197,10 @@ class HubRpcClient(
 
   @Volatile
   private var subscribeHeadSeq: Long? = null
+
+  // Events may arrive before the subscribe response. Hold their notification candidates
+  // until its head is known so historical replay never generates a notification storm.
+  private val pendingNotificationEvents = ArrayList<HubEvent>()
 
   @Volatile
   private var lastSyncedBotsVersion = 0L
@@ -276,7 +284,8 @@ class HubRpcClient(
   }
 
   /** Triggers an immediate reconnect (for example when connectivity changes or user retries). */
-  fun reconnectNow() {
+  @Synchronized
+  fun reconnectNow(force: Boolean = false) {
     if (closed) return
     val state = _connectionState.value
     if (state is ConnectionState.HubKeyChanged || state is ConnectionState.UnsupportedProtocol) {
@@ -289,6 +298,8 @@ class HubRpcClient(
     val wake = reconnectWakeup
     if (wake != null) {
       wake.complete(Unit)
+    } else if (force && activeSocket != null) {
+      activeSocket?.close(1001, "retry requested")
     } else if (lifecycleJob?.isActive != true) {
       lifecycleJob = scope.launch { runConnectionLoop() }
     }
@@ -749,6 +760,8 @@ class HubRpcClient(
           if (outcome.wasStable) attempt = 0
           val waitMs = backoff.delayMs(attempt, randomSample())
           val retryAt = clockMs() + waitMs
+          val wake = CompletableDeferred<Unit>()
+          reconnectWakeup = wake
           _connectionState.value =
             ConnectionState.Reconnecting(
               attempt = attempt + 1,
@@ -756,14 +769,9 @@ class HubRpcClient(
               message = outcome.message?.let { scrubToken(it, token) },
             )
           attempt++
-          val wake = CompletableDeferred<Unit>()
-          reconnectWakeup = wake
           try {
-            withTimeout(waitMs.coerceAtLeast(1L)) { wake.await() }
-          } catch (_: CancellationException) {
-            throw CancellationException("Client stopped")
-          } catch (_: Exception) {
-            // Delay elapsed normally or woken early.
+            // A normal backoff expiry is not cancellation of the connection loop.
+            withTimeoutOrNull(waitMs.coerceAtLeast(1L)) { wake.await() }
           } finally {
             if (reconnectWakeup === wake) reconnectWakeup = null
           }
@@ -785,16 +793,24 @@ class HubRpcClient(
     _connectionState.value = ConnectionState.Connecting
     activeAuthenticated = false
     activeMaxFrameBytes = ProtocolLimits.PRE_AUTH_FRAME_BYTES
-    subscribeHeadSeq = null
+    synchronized(stateLock) {
+      subscribeHeadSeq = null
+      pendingNotificationEvents.clear()
+    }
 
     val opened = CompletableDeferred<WsSocket>()
     val disconnected = CompletableDeferred<Pair<Int?, String?>>()
     var invalidFrames = 0
+    val sessionEnded = AtomicBoolean(false)
 
     lateinit var socketHandle: WsSocket
     val listener =
       object : WsListener {
         override fun onOpen(socket: WsSocket) {
+          if (sessionEnded.get() || closed) {
+            socket.close(1000, "stale session")
+            return
+          }
           socketHandle = socket
           activeSocket = socket
           activeLastSentAtMs = clockMs()
@@ -802,6 +818,7 @@ class HubRpcClient(
         }
 
         override fun onMessage(text: String) {
+          if (sessionEnded.get() || closed) return
           val frame =
             try {
               RpcFrameCodec.decode(text, activeMaxFrameBytes)
@@ -1075,7 +1092,11 @@ class HubRpcClient(
       val wasStable =
         authenticatedAtMs != null && (clockMs() - authenticatedAtMs >= backoff.stableAfterMs)
       return SessionOutcome.Retry(wasStable = wasStable, message = e.message)
+    } catch (e: TimeoutCancellationException) {
+      initialSocket.close(1001, "request timeout")
+      return SessionOutcome.Retry(wasStable = false, message = "Hub request timed out")
     } catch (e: CancellationException) {
+      initialSocket.close(1000, "session cancelled")
       throw e
     } catch (_: OutOfMemoryError) {
       initialSocket.close(CLOSE_BACKPRESSURE, "oom recovery")
@@ -1086,9 +1107,10 @@ class HubRpcClient(
         authenticatedAtMs != null && (clockMs() - authenticatedAtMs >= backoff.stableAfterMs)
       return SessionOutcome.Retry(wasStable = wasStable, message = e.message)
     } finally {
+      sessionEnded.set(true)
       heartbeatJob?.cancel()
       activeAuthenticated = false
-      if (activeSocket === initialSocket) activeSocket = null
+      activeSocket = null
       failAllPending(HubTransportException("connection lost"))
     }
   }
@@ -1220,6 +1242,9 @@ class HubRpcClient(
           _hubState.value = current
         }
         subscribeHeadSeq = sub.headSeq
+        val live = pendingNotificationEvents.filter { it.seq > sub.headSeq }
+        pendingNotificationEvents.clear()
+        notifyLiveEvents(live, current)
         _connectionState.value =
           if (current.lastSeq >= sub.headSeq) {
             ConnectionState.Live
@@ -1240,6 +1265,16 @@ class HubRpcClient(
       synchronized(stateLock) {
         val prev = _hubState.value
         val reduced = HubStateReducer.applyBatch(prev, events)
+        val fresh = events.filter { it.seq > prev.lastSeq }
+        val head = subscribeHeadSeq
+        if (head == null) {
+          pendingNotificationEvents.addAll(fresh.filter { it.isNotificationCandidate() })
+          if (pendingNotificationEvents.size > EVENT_CHANNEL_CAPACITY) {
+            pendingNotificationEvents.subList(0, pendingNotificationEvents.size - EVENT_CHANNEL_CAPACITY).clear()
+          }
+        } else {
+          notifyLiveEvents(fresh.filter { it.seq > head }, reduced.state)
+        }
         if (reduced.changed) {
           val next = reduced.state
           _hubState.value = next
@@ -1262,6 +1297,19 @@ class HubRpcClient(
       if (result.delta.hasChanges) {
         cache.applyDelta(hub.id, result.delta, result.state)
       }
+    }
+  }
+
+  private fun HubEvent.isNotificationCandidate(): Boolean =
+    this is HubEvent.MessageCreated || this is HubEvent.RunFinished ||
+      this is HubEvent.ApprovalRequested || this is HubEvent.SecretRequested
+
+  private fun notifyLiveEvents(events: List<HubEvent>, state: HubState) {
+    if (events.isEmpty() || closed) return
+    try {
+      onLiveEvents(events, state)
+    } catch (_: Exception) {
+      // Android notifications must never stop RPC sync or recovery.
     }
   }
 

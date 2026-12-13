@@ -267,6 +267,7 @@ describe("preview subscriptions (AA-03)", () => {
     await push.close();
     expect(payloadOf(sends[0])).toEqual({
       v: 1,
+      notificationId: `run:${owner.run.id}`,
       kind: "message",
       conversationId: owner.conversation.id,
       botId: owner.bot.id,
@@ -303,6 +304,7 @@ describe("preview subscriptions (AA-03)", () => {
     await push.close();
     const payload = payloadOf(sends[0]);
     expect(payload?.kind).toBe("approval");
+    expect(payload?.notificationId).toBe(`approval:${owner.approval.id}`);
     expect(payload?.body).toBe(
       `${owner.approval.tool} on ${owner.device.name}`,
     );
@@ -1236,6 +1238,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
 
     expect(payloadOf(ctx.sends[0])).toEqual({
       v: 1,
+      notificationId: `run:${msgRun.id}`,
       kind: "message",
       conversationId: main.id,
       botId: ctx.owner.bot.id,
@@ -1246,6 +1249,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[1])).toEqual({
       v: 1,
+      notificationId: `run:${routineRun.id}`,
       kind: "routine",
       conversationId: main.id,
       botId: ctx.owner.bot.id,
@@ -1282,6 +1286,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
 
     expect(payloadOf(ctx.sends[0])).toEqual({
       v: 1,
+      notificationId: `run:${run.id}`,
       kind: "message",
       conversationId: topic.id,
       botId: ctx.owner.bot.id,
@@ -1455,6 +1460,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
 
     expect(payloadOf(ctx.sends[0])).toEqual({
       v: 1,
+      notificationId: `approval:${mainApproval.data.approval.id}`,
       kind: "approval",
       conversationId: main.id,
       botId: ctx.owner.bot.id,
@@ -1465,6 +1471,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[1])).toEqual({
       v: 1,
+      notificationId: `approval:${topicApproval.data.approval.id}`,
       kind: "approval",
       conversationId: topic.id,
       botId: ctx.owner.bot.id,
@@ -1475,6 +1482,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[2])).toEqual({
       v: 1,
+      notificationId: `approval:${taskApproval.data.approval.id}`,
       kind: "approval",
       conversationId: taskConv.id,
       taskId: task.id,
@@ -1486,6 +1494,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[3])).toEqual({
       v: 1,
+      notificationId: `secret:${secretReq.data.request.id}`,
       kind: "approval",
       conversationId: taskConv.id,
       taskId: task.id,
@@ -1497,6 +1506,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[4])).toEqual({
       v: 1,
+      notificationId: `event:${browserHelpWaiting.seq}`,
       kind: "approval",
       conversationId: topic.id,
       botId: ctx.owner.bot.id,
@@ -1507,6 +1517,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[5])).toEqual({
       v: 1,
+      notificationId: `event:${desktopHelpWaiting.seq}`,
       kind: "approval",
       conversationId: main.id,
       botId: ctx.owner.bot.id,
@@ -1621,6 +1632,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
 
     expect(payloadOf(ctx.sends[0])).toEqual({
       v: 1,
+      notificationId: `run:${failedMain.id}`,
       kind: "error",
       conversationId: main.id,
       botId: ctx.owner.bot.id,
@@ -1631,6 +1643,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[1])).toEqual({
       v: 1,
+      notificationId: `run:${failedTopic.id}`,
       kind: "error",
       conversationId: topic.id,
       botId: ctx.owner.bot.id,
@@ -1641,6 +1654,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[2])).toEqual({
       v: 1,
+      notificationId: `run:${failedTaskMain.id}`,
       kind: "error",
       conversationId: taskConvA.id,
       taskId: taskA.id,
@@ -1652,6 +1666,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[3])).toEqual({
       v: 1,
+      notificationId: `run:${failedTaskTopic.id}`,
       kind: "error",
       conversationId: taskConvB.id,
       taskId: taskB.id,
@@ -1663,6 +1678,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[4])).toEqual({
       v: 1,
+      notificationId: `message:${hubNotice.data.message.id}`,
       kind: "error",
       conversationId: main.id,
       botId: ctx.owner.bot.id,
@@ -1673,6 +1689,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
     });
     expect(payloadOf(ctx.sends[5])).toEqual({
       v: 1,
+      notificationId: `event:${brokenRecipe.seq}`,
       kind: "error",
       title: "Error — BokyBot",
       body: "Recipe broken: Search web",
@@ -1747,6 +1764,7 @@ describe("summary subscriptions (detailed privacy-safe metadata)", () => {
 
     expect(payloadOf(ctx.sends[0])).toEqual({
       v: 1,
+      notificationId: `run:${runStandalone.id}`,
       kind: "task",
       conversationId: standalone.conv.id,
       taskId: standalone.task.id,
