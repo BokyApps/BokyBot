@@ -18,6 +18,7 @@ import type { ConnectionHandler } from "../handler.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { clientAddress } from "../net/client-address.ts";
+import { type AppCodes, appPasskeyBinding } from "./app.ts";
 import {
   clearedSessionCookie,
   readSessionCookie,
@@ -199,6 +200,8 @@ export function requireActiveSession(
 
 export interface AccountRoutesOptions {
   accounts: Accounts;
+  appCodes: AppCodes;
+  now: () => number;
   passkeys: Passkeys;
   logger: Logger;
   /** Add `Secure` to the cookie: the Hub is reached over TLS. */
@@ -657,6 +660,8 @@ export function accountRoutes(options: AccountRoutesOptions) {
       const rp = rpOf(c);
       if (!rp) return refuse(c, 400, "no_passkeys", NO_RP);
       const b = await body(c);
+      const app = appPasskeyBinding(b?.app);
+      if (b && "app" in b && !app) return refuse(c, 400, "invalid");
       const response = credentialOf<AuthenticationResponseJSON>(b?.response);
       const userId =
         b && response
@@ -665,6 +670,15 @@ export function accountRoutes(options: AccountRoutesOptions) {
       // A disabled member's passkey signs nobody in (H-11).
       if (!userId || accounts.roleOf(userId) === null) {
         return refuse(c, 401, "invalid");
+      }
+      if (app) {
+        const code = options.appCodes.issue({
+          ...app,
+          userId,
+          authAt: options.now(),
+          reauth: true,
+        });
+        return c.json({ code, state: app.state }, 200, NO_STORE);
       }
       return signedIn(c, accounts.startSession(userId, ua(c)));
     });

@@ -48,7 +48,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,7 +83,7 @@ data class DeviceAccessActions(
   val onOpenAccessibilitySettings: () -> Unit,
   val onOpenAppDetailsSettings: () -> Unit,
   val onClearAuditLog: () -> Unit,
-  val onSignInForReauth: () -> Unit = {},
+  val onSignInForReauth: (String?) -> Unit = {},
   val onOpenVerificationUri: (String) -> Unit = {},
 )
 
@@ -413,7 +416,7 @@ private fun DeviceAccessHeaderBlock(
         )
         Text(
           text = "Running tool: $runningTool",
-          style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+          style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onPrimaryContainer,
         )
       }
@@ -474,14 +477,20 @@ private fun DeviceAccessHeaderBlock(
           color = MaterialTheme.colorScheme.onErrorContainer,
         )
         Text(
-          text = "User code: ${reauthStatus.userCode}",
-          style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+          text = buildAnnotatedString {
+            append("User code: ")
+            withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(reauthStatus.userCode) }
+          },
+          style = MaterialTheme.typography.bodySmall,
           fontWeight = FontWeight.Bold,
           color = MaterialTheme.colorScheme.onErrorContainer,
         )
         Text(
-          text = "Check code: ${reauthStatus.checkCode}",
-          style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+          text = buildAnnotatedString {
+            append("Check code: ")
+            withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(reauthStatus.checkCode) }
+          },
+          style = MaterialTheme.typography.bodySmall,
           fontWeight = FontWeight.Bold,
           color = MaterialTheme.colorScheme.onErrorContainer,
         )
@@ -490,7 +499,7 @@ private fun DeviceAccessHeaderBlock(
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           if (snapshot.activeHubId != null) {
-            Button(onClick = actions.onSignInForReauth) {
+            Button(onClick = { actions.onSignInForReauth(reauthStatus.userCode) }) {
               Text("Sign in with passkey")
             }
           }
@@ -525,7 +534,7 @@ private fun DeviceAccessHeaderBlock(
   ) {
     if (snapshot.pairedDeviceId == null && reauthStatus == null) {
       if (snapshot.activeHubId != null && !snapshot.hasSessionToken) {
-        Button(onClick = actions.onSignInForReauth) {
+        Button(onClick = { actions.onSignInForReauth(null) }) {
           Text("Sign in to pair")
         }
       } else {
@@ -834,7 +843,7 @@ private fun SafFoldersSection(
                 )
                 Text(
                   text = "/${folder.slug}",
-                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                  style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
@@ -1167,7 +1176,7 @@ private fun ActiveToolsBlock(activeTools: List<String>) {
           ) {
             Text(
               text = toolLabel,
-              style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+              style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurface,
               modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             )
@@ -1250,12 +1259,12 @@ private fun AuditLogRow(entry: ToolAuditEntry) {
         ) {
           Text(
             text = formatAuditTime(entry.timestampMs),
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
           Text(
             text = entry.tool,
-            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+            style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1276,7 +1285,7 @@ private fun AuditLogRow(entry: ToolAuditEntry) {
           )
           Text(
             text = "${entry.durationMs}ms",
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }

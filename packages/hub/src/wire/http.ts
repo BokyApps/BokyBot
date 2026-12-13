@@ -14,6 +14,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import {
+  AppCodes,
   accountRoutes,
   appLoginRoutes,
   assertRecentAuth,
@@ -47,7 +48,7 @@ import { usageHandler } from "../runtimes/usage.ts";
 import type { HubUpdatesService } from "../updates/index.ts";
 import { voiceRoutes } from "../voice/routes.ts";
 import type { WireAgent } from "./agent.ts";
-import type { WireCapabilities, WireProviders } from "./capabilities.ts";
+import type { WireCapabilities } from "./capabilities.ts";
 import { clientBootstrapRoutes } from "./client-bootstrap.ts";
 import type { WireContext } from "./common.ts";
 import type { WireConnectors } from "./connectors.ts";
@@ -390,8 +391,11 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
   const { config, logger, now, accounts, capabilities } = deps;
   const { feature, storage, attachments } = deps.boot;
   return (app: HubApp) => {
+    const appCodes = new AppCodes(now);
     accountRoutes({
       accounts,
+      appCodes,
+      now,
       passkeys: createPasskeys({ db: storage.db, now }),
       logger,
       // Behind TLS (proxy, tunnel, private network) the cookie must be Secure; on plain
@@ -401,7 +405,7 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
     })(app);
     // U-21: the mobile app signs in through this Hub's own login page and exchanges
     // the one-time code it gets there for a session token.
-    appLoginRoutes({ accounts, logger, now })(app);
+    appLoginRoutes({ accounts, logger, codes: appCodes })(app);
     // CN-01b: where the browser comes back after an MCP server's consent page. It reads
     // the session cookie itself, consumes the single-use state, and answers a small page.
     app.get("/oauth/callback", (c) => deps.remoteMcp.callback(c.req.raw));

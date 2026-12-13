@@ -18,7 +18,11 @@
  * 3. `POST /api/auth/app/exchange` — the app posts the code and gets a **session token**,
  *    which it keeps in the platform's secure store. The token is a normal Hub session: it
  *    signs the app's WebSocket in (`client.auth { method: "session", token }`) and ends
- *    when the session ends.
+ *    when the session ends. It inherits the browser session's authentication time.
+ *
+ * A pairing step-up takes the same callback path, with a code issued only after a passkey
+ * assertion. Its exchange updates the existing native bearer session for the same account
+ * so a connected app can retry on its existing socket.
  *
  * The code is the only credential in step 3, so that route is the one place a request may
  * come from outside the Hub's own page (a native app sends no `Origin`); the cookie is
@@ -35,6 +39,7 @@ import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { readSessionCookie } from "./cookie.ts";
 import type { Accounts } from "./service.ts";
+import { authenticateSession } from "./session-auth.ts";
 
 /** The scheme the app comes back to. Pinned: the Hub never redirects anywhere else. */
 export const APP_CALLBACK_URL = "bokybot://auth";
@@ -49,27 +54,40 @@ const NO_STORE = { "cache-control": "no-store" };
 const STATE = /^[A-Za-z0-9_-]{16,128}$/;
 /** The one-time code the Hub mints. */
 const CODE = /^[A-Za-z0-9_-]{16,512}$/;
+const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
-export interface PendingCode {
+interface PendingCode {
   userId: UserId;
   state: string;
-  expiresAt: number;
   challenge?: string;
+  authAt: number;
+  reauth?: boolean;
+}
+
+/** Re-authentication always uses PKCE, even for callers that omit it on regular sign-in. */
+export function appPasskeyBinding(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const { state, challenge } = value as Record<string, unknown>;
+  return typeof state === "string" &&
+    STATE.test(state) &&
+    typeof challenge === "string" &&
+    CHALLENGE.test(challenge)
+    ? { state, challenge }
+    : null;
 }
 
 /**
  * The one-time codes waiting to be exchanged. In memory, single use, and short-lived.
  */
 export class AppCodes {
-  readonly #pending = new Map<string, PendingCode>();
+  readonly #pending = new Map<string, PendingCode & { expiresAt: number }>();
   readonly #now: () => number;
 
   constructor(now: () => number = Date.now) {
     this.#now = now;
   }
 
-  /** A fresh code for `userId`, bound to the `state` the app generated. */
-  issue(userId: UserId, state: string, challenge?: string): string {
+  issue(pending: PendingCode): string {
     while (this.#pending.size >= MAX_PENDING_CODES) {
       const oldest = this.#pending.keys().next();
       if (oldest.done) break;
@@ -77,9 +95,7 @@ export class AppCodes {
     }
     const code = randomBytes(32).toString("base64url");
     this.#pending.set(code, {
-      userId,
-      state,
-      ...(challenge ? { challenge } : {}),
+      ...pending,
       expiresAt: this.#now() + APP_CODE_TTL_MS,
     });
     return code;
@@ -103,16 +119,14 @@ export class AppCodes {
 export interface AppLoginRoutesOptions {
   accounts: Accounts;
   logger: Logger;
-  /** Injected in tests, so a code's life does not depend on the clock. */
-  now?: () => number;
+  codes: AppCodes;
   /** The app's callback scheme. Only this one is ever redirected to. */
   callbackUrl?: string;
 }
 
 /** `/app/login` and `/api/auth/app/*`. Mount with `startHub(config, { routes })`. */
 export function appLoginRoutes(options: AppLoginRoutesOptions) {
-  const { accounts, logger } = options;
-  const codes = new AppCodes(options.now);
+  const { accounts, codes, logger } = options;
   const callbackUrl = options.callbackUrl ?? APP_CALLBACK_URL;
 
   const body = async (
@@ -140,7 +154,13 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
       // cannot turn the Hub into a redirector to somewhere else.
       if (redirect !== callbackUrl)
         return c.text("this sign-in link is not for this app", 400, NO_STORE);
-      return c.html(loginPage(callbackUrl), 200, NO_STORE);
+      const reauth = c.req.query("reauth") === "1";
+      if (
+        reauth &&
+        !appPasskeyBinding({ state, challenge: c.req.query("challenge") })
+      )
+        return c.text("this passkey link is not valid", 400, NO_STORE);
+      return c.html(loginPage(callbackUrl, reauth), 200, NO_STORE);
     });
 
     app.get("/app/login.js", (c) =>
@@ -170,11 +190,20 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
       const challenge = b?.challenge;
       if (
         challenge !== undefined &&
-        (typeof challenge !== "string" ||
-          !/^[A-Za-z0-9_-]{43}$/.test(challenge))
+        (typeof challenge !== "string" || !CHALLENGE.test(challenge))
       )
         return c.json({ error: "invalid" }, 400, NO_STORE);
-      const code = codes.issue(userId, state, challenge as string | undefined);
+      const authAt = token
+        ? accounts.sessionAuthTime(accounts.digestOf(token))
+        : null;
+      if (authAt === null)
+        return c.json({ error: "signed_out" }, 401, NO_STORE);
+      const code = codes.issue({
+        userId,
+        state,
+        authAt,
+        ...(challenge ? { challenge } : {}),
+      });
       logger.info("the app asked for a sign-in code", { userId });
       return c.json({ code, state }, 200, NO_STORE);
     });
@@ -202,9 +231,27 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
         )
           return c.json({ error: "invalid" }, 400, NO_STORE);
       }
+      if (pending.reauth !== (b?.reauth === true ? true : undefined))
+        return c.json({ error: "invalid" }, 400, NO_STORE);
+      if (accounts.roleOf(pending.userId) === null)
+        return c.json({ error: "signed_out" }, 401, NO_STORE);
+      if (pending.reauth) {
+        const session = authenticateSession(
+          c.req.header("authorization"),
+          undefined,
+          (token) => (token ? accounts.sessionUser(token) : null),
+        );
+        if (!session.ok || session.userId !== pending.userId)
+          return c.json({ error: "invalid" }, 401, NO_STORE);
+        // The socket already authenticated with this session digest. Renew its proof
+        // at the assertion time so the next privileged RPC can use the same connection.
+        accounts.markRecent(accounts.digestOf(session.token), pending.authAt);
+        return c.json({ token: session.token }, 200, NO_STORE);
+      }
       const token = accounts.startSession(
         pending.userId,
         c.req.header("user-agent") ?? null,
+        pending.authAt,
       );
       logger.info("the app exchanged a sign-in code", {
         userId: pending.userId,
@@ -221,7 +268,7 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
  * The Hub's CSP allows no inline script and no inline style, so the page loads its script
  * and its stylesheet from the Hub itself.
  */
-function loginPage(callbackUrl: string): string {
+function loginPage(callbackUrl: string, reauth: boolean): string {
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -236,7 +283,11 @@ function loginPage(callbackUrl: string): string {
       <h1>BokyBot</h1>
       <p id="status">Checking…</p>
       <button id="passkey" type="button">Sign in with a passkey</button>
-      <form id="password">
+      <a id="return-to-app" hidden>Return to BokyBot</a>
+      ${
+        reauth
+          ? ""
+          : `<form id="password">
         <label for="login">Login name</label>
         <input id="login" name="login" autocomplete="username" />
         <label for="pass">Password</label>
@@ -244,7 +295,8 @@ function loginPage(callbackUrl: string): string {
         <label for="totp">Code (if you have one)</label>
         <input id="totp" name="totp" inputmode="numeric" autocomplete="one-time-code" />
         <button type="submit">Sign in</button>
-      </form>
+      </form>`
+      }
     </main>
     <script src="/app/login.js" type="module"></script>
   </body>
@@ -301,11 +353,13 @@ form {
 const LOGIN_JS = `const params = new URLSearchParams(location.search);
 const state = params.get("state") ?? "";
 const challenge = params.get("challenge") ?? undefined;
+const reauth = params.get("reauth") === "1";
 const meta = document.querySelector('meta[name="boky-callback"]');
 const callback = meta?.content ?? "bokybot://auth";
 const status = document.getElementById("status");
 const passkeyButton = document.getElementById("passkey");
 const form = document.getElementById("password");
+const returnLink = document.getElementById("return-to-app");
 
 function say(text) {
   if (status) status.textContent = text;
@@ -337,24 +391,27 @@ async function post(path, body) {
 }
 
 /** The app gets the code and goes back to it. */
-async function backToApp() {
-  const r = await post("/api/auth/app/code", { state, challenge });
-  if (!r.ok) {
-    say("the Hub refused to make a sign-in code (" + r.status + ")");
-    return;
-  }
-  const code = r.payload?.code;
+function returnToApp(code) {
   if (typeof code !== "string" || code === "") {
     say("the Hub sent no sign-in code");
     return;
   }
   const url = new URL(callback);
   url.searchParams.set("code", code);
-  url.searchParams.set(
-    "state",
-    typeof r.payload?.state === "string" ? r.payload.state : state,
-  );
+  url.searchParams.set("state", state);
+  returnLink.href = url.toString();
+  returnLink.hidden = false;
+  say("You can return to BokyBot.");
   location.replace(url.toString());
+}
+
+async function backToApp() {
+  const r = await post("/api/auth/app/code", { state, challenge });
+  if (!r.ok) {
+    say("the Hub refused to make a sign-in code (" + r.status + ")");
+    return;
+  }
+  returnToApp(r.payload?.code);
 }
 
 async function signInWithPasskey() {
@@ -394,6 +451,7 @@ async function signInWithPasskey() {
     rawId: bytesToBase64(credential.rawId),
     type: credential.type,
     authenticatorAttachment: credential.authenticatorAttachment ?? undefined,
+    clientExtensionResults: credential.getClientExtensionResults(),
     response: {
       clientDataJSON: bytesToBase64(credential.response.clientDataJSON),
       authenticatorData: bytesToBase64(credential.response.authenticatorData),
@@ -406,12 +464,14 @@ async function signInWithPasskey() {
   const verified = await post("/api/auth/passkey/login/verify", {
     ceremony,
     response,
+    ...(reauth ? { app: { state, challenge } } : {}),
   });
   if (!verified.ok) {
     say("the Hub refused the passkey (" + verified.status + ")");
     return;
   }
-  await backToApp();
+  if (reauth) returnToApp(verified.payload?.code);
+  else await backToApp();
 }
 
 async function signInWithPassword(event) {
@@ -440,14 +500,27 @@ async function signInWithPassword(event) {
   await backToApp();
 }
 
-passkeyButton?.addEventListener("click", () => {
-  void signInWithPasskey();
-});
+async function promptForPasskey() {
+  passkeyButton.disabled = true;
+  try {
+    await signInWithPasskey();
+  } catch {
+    say("Could not verify the passkey. Try again.");
+  } finally {
+    passkeyButton.disabled = false;
+  }
+}
+
+passkeyButton.addEventListener("click", promptForPasskey);
 form?.addEventListener("submit", (event) => {
   void signInWithPassword(event);
 });
 
 (async () => {
+  if (reauth) {
+    await promptForPasskey();
+    return;
+  }
   const r = await fetch("/api/auth/state", { credentials: "same-origin" });
   const s = await r.json().catch(() => ({}));
   if (s?.signedIn) {

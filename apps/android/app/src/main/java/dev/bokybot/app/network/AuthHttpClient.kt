@@ -41,17 +41,23 @@ class AuthHttpClient(
     origin: String,
     code: String,
     verifier: String,
+    reauthToken: String? = null,
   ): ExchangeResult =
     withContext(Dispatchers.IO) {
       val base =
         (HubUrl.parseHubOrigin(origin, allowLoopbackHttp) as? HubUrl.Result.Valid)?.origin
           ?: return@withContext ExchangeResult.Invalid
-      val payload = Login.exchangeBody(code, verifier) ?: return@withContext ExchangeResult.Invalid
+      val bearer = Login.bearerHeader(reauthToken)
+      if (reauthToken != null && bearer == null) return@withContext ExchangeResult.Invalid
+      val payload =
+        Login.exchangeBody(code, verifier, reauth = bearer != null)
+          ?: return@withContext ExchangeResult.Invalid
       val request =
         Request.Builder()
           .url(base + Login.EXCHANGE_PATH)
           .post(payload.toRequestBody(JSON_MEDIA_TYPE))
           .header("Accept", "application/json")
+          .apply { if (bearer != null) header("Authorization", bearer) }
           .build()
       try {
         client.newCall(request).execute().use { response ->
@@ -67,7 +73,11 @@ class AuthHttpClient(
           if (!source.request(MAX_EXCHANGE_BYTES + 1)) {
             val text = source.buffer.readUtf8()
             val token = Login.parseToken(text)
-            if (token != null) ExchangeResult.Success(token) else ExchangeResult.Invalid
+            if (token != null && (reauthToken == null || token == reauthToken)) {
+              ExchangeResult.Success(token)
+            } else {
+              ExchangeResult.Invalid
+            }
           } else {
             ExchangeResult.Invalid
           }

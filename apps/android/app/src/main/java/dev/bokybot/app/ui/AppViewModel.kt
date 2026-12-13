@@ -232,17 +232,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   fun startSignIn(
     hub: Hub,
     launchCustomTab: (String) -> Boolean,
+    pairingUserCode: String? = null,
   ) {
     val pending = PendingSignIn(container.appContext)
     val state = Login.newState()
     val verifier = Login.newVerifier()
     val challenge = Login.challenge(verifier)
-    val url = Login.loginUrl(hub.origin, state, challenge, BuildConfig.DEBUG)
+    val url = Login.loginUrl(hub.origin, state, challenge, BuildConfig.DEBUG, reauth = pairingUserCode != null)
     if (url == null) {
       showMessage(container.appContext.getString(R.string.hub_address_error))
       return
     }
-    pending.save(hub.id, state, verifier)
+    pending.save(hub.id, state, verifier, pairingUserCode = pairingUserCode)
     if (!launchCustomTab(url)) {
       pending.clear()
       showMessage(container.appContext.getString(R.string.signin_unavailable))
@@ -266,9 +267,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
       is Login.CallbackResult.Code -> {
         pending.clear()
         viewModelScope.launch {
-          when (val exchanged = container.authHttpClient.exchangeCode(hub.origin, parsed.code, attempt.verifier)) {
+          val pairingCode = attempt.pairingUserCode
+          val reauthToken = if (pairingCode != null) container.secretStore.getSessionToken(hub.id) else null
+          if (pairingCode != null && reauthToken == null) {
+            showMessage(ctx.getString(R.string.signin_refused))
+            return@launch
+          }
+          when (val exchanged = container.authHttpClient.exchangeCode(hub.origin, parsed.code, attempt.verifier, reauthToken)) {
             is AuthHttpClient.ExchangeResult.Success -> {
-              if (container.secretStore.setSessionToken(hub.id, exchanged.token)) {
+              if (pairingCode != null) {
+                if (container.secretStore.getSessionToken(hub.id) == reauthToken) {
+                  container.deviceAccess.onPairingReauthenticated(hub.id, pairingCode)
+                }
+              } else if (container.secretStore.setSessionToken(hub.id, exchanged.token)) {
                 container.onTokenSaved(hub.id)
                 showMessage(ctx.getString(R.string.signed_in))
                 if (onboardingAttemptInFlight) {
@@ -963,6 +974,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
   fun refreshDeviceAccess() {
     container.deviceAccess.refreshReadiness()
+  }
+
+  fun onDeviceApprovalPageOpened(url: String) {
+    container.deviceAccess.onApprovalPageOpened(url)
+  }
+
+  fun checkDeviceApprovalOnResume() {
+    container.deviceAccess.onAppResumed()
   }
 
   fun selectDeviceAccessLevel(level: DeviceAccessLevel) {

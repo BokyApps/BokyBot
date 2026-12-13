@@ -7,6 +7,7 @@ import dev.bokybot.app.protocol.ErrorCode
 import dev.bokybot.app.protocol.ProtocolLimits
 import dev.bokybot.app.protocol.RpcFrameCodec
 import dev.bokybot.app.protocol.RpcInboundFrame
+import dev.bokybot.app.rpc.RpcCallException
 import dev.bokybot.app.rpc.WsListener
 import dev.bokybot.app.rpc.WsSocket
 import dev.bokybot.app.rpc.WsTransport
@@ -26,7 +27,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -67,18 +67,43 @@ class NodeWsAndPairingClientTest {
   }
 
   @Test
-  fun `autoPair completes device register and poll and verifies Hub certificate`() =
-    runBlocking {
+  fun `a fresh session registers and claims a verified Hub certificate`() = checkPairing()
+
+  @Test
+  fun `after fresh auth pairing retries approval and signs a poll with the original key`() =
+    checkPairing(needsReauth = true)
+
+  @Test
+  fun `returning from browser approval claims the original request without a client approval`() =
+    checkPairing(needsReauth = true, browserApproval = true)
+
+  @Test
+  fun `a browser approval for a different account cannot pair the phone`() =
+    checkPairing(needsReauth = true, browserApproval = true, wrongAccount = true)
+
+  private fun checkPairing(
+    needsReauth: Boolean = false,
+    browserApproval: Boolean = false,
+    wrongAccount: Boolean = false,
+  ) = runBlocking {
       val hubKeys = Ed25519Crypto.generateKeyPair()
       val hubKeyId = Ed25519Crypto.keyFingerprint(hubKeys.publicKey)!!
-      val hubNonce = "hubNonce1234567890"
+      val owner = "usr_owner0001"
+      val approvingUser = if (wrongAccount) "usr_other0001" else owner
       var registeredPubKey: String? = null
+      var registeredOn: FakeWsTransport.FakeSocket? = null
+      var registrations = 0
+      var approvals = 0
+      var approved = false
+      val nonces = mutableMapOf<FakeWsTransport.FakeSocket, String>()
 
       val transport =
         FakeWsTransport { sock, text ->
           val req = RpcFrameCodec.decode(text, ProtocolLimits.FRAME_BYTES) as RpcInboundFrame.Request
           when (req.method) {
             "node.hello" -> {
+              val hubNonce = "hubNonce123456789${nonces.size}"
+              nonces[sock] = hubNonce
               sock.pushFromServer(
                 RpcFrameCodec.encodeResult(
                   req.id,
@@ -99,15 +124,17 @@ class NodeWsAndPairingClientTest {
               val name = req.params["name"]!!.jsonPrimitive.content
               val sig = req.params["sig"]!!.jsonPrimitive.content
               val input =
-                NodeProtocolSigning.deviceRegisterSigningInput(hubNonce, nodeNonce, hubKeyId, pub, name)
+                NodeProtocolSigning.deviceRegisterSigningInput(nonces.getValue(sock), nodeNonce, hubKeyId, pub, name)
               assertTrue(Ed25519Crypto.verify(pub, input, sig))
+              registrations++
+              registeredOn = sock
               registeredPubKey = pub
               sock.pushFromServer(
                 RpcFrameCodec.encodeResult(
                   req.id,
                   buildJsonObject {
                     put("userCode", "BDFG-HJKL")
-                    put("verificationUri", "https://hub.example/device")
+                    put("verificationUri", "https://wrong-origin.example/device")
                     put("expiresAt", System.currentTimeMillis() + 60_000L)
                     put("intervalMs", 1000L)
                     putJsonObject("hub") {
@@ -121,12 +148,23 @@ class NodeWsAndPairingClientTest {
             }
             "device.poll" -> {
               val pub = registeredPubKey!!
+              if (sock !== registeredOn) {
+                val proof = req.params["proof"] as JsonObject
+                assertEquals(pub, proof["publicKey"]?.jsonPrimitive?.content)
+                val nodeNonce = proof.getValue("nodeNonce").jsonPrimitive.content
+                val input = NodeProtocolSigning.devicePollSigningInput(nonces.getValue(sock), nodeNonce, hubKeyId, pub)
+                assertTrue(Ed25519Crypto.verify(pub, input, proof.getValue("sig").jsonPrimitive.content))
+              }
+              if (!approved) {
+                sock.pushFromServer(RpcFrameCodec.encodeResult(req.id, buildJsonObject { put("status", "pending") }))
+                return@FakeWsTransport
+              }
               val unsigned =
                 buildJsonObject {
                   put("v", 0)
                   put("serial", "0123456789abcdef0123456789abcdef")
                   put("deviceId", "dev_android99")
-                  put("userId", "usr_owner0001")
+                  put("userId", approvingUser)
                   put("publicKey", pub)
                   put("hubKeyId", hubKeyId)
                   put("issuedAt", 1700000000000L)
@@ -142,7 +180,7 @@ class NodeWsAndPairingClientTest {
                   buildJsonObject {
                     put("status", "approved")
                     put("deviceId", "dev_android99")
-                    put("userId", "usr_owner0001")
+                    put("userId", approvingUser)
                     put("deviceName", "Pixel 9")
                     putJsonObject("certificate") {
                       unsigned.forEach { (k, v) -> put(k, v) }
@@ -158,11 +196,38 @@ class NodeWsAndPairingClientTest {
       val store = InMemoryHubSecretStore()
       val client = NodePairingClient(transport, store)
       val hub = Hub("0123456789abcdef", "https://hub.example", "Test Hub")
-      val outcome = client.autoPair(hub, null, "Pixel 9", listOf("files_list"))
-      assertTrue(outcome is NodePairingClient.PairOutcome.Paired)
-      val id = (outcome as NodePairingClient.PairOutcome.Paired).identity
-      assertEquals("dev_android99", id.deviceId)
-      assertNotNull(store.getNodeIdentity(hub.id))
+      val tools = listOf("files_list")
+      val approve: suspend (NodePairingClient.PendingPairing) -> Unit = {
+        assertEquals("BDFG-HJKL", it.userCode)
+        assertEquals(NodeProtocolSigning.deviceCheckCode(registeredPubKey!!), it.checkCode)
+        approvals++
+        if (needsReauth && approvals == 1) throw RpcCallException(ErrorCode.REAUTH_REQUIRED, "stale")
+        approved = true
+      }
+      val initial = client.autoPair(hub, owner, "Pixel 9", tools, approve)
+      val outcome = if (needsReauth) {
+        val pending = (initial as NodePairingClient.PairOutcome.NeedsReauth).pending
+        assertTrue(transport.sockets.single().closed)
+        assertEquals("https://hub.example/device#code=BDFG-HJKL&check=${pending.checkCode}", pending.verificationUri)
+        if (browserApproval) approved = true
+        client.resume(hub, owner, pending, tools, approve.takeUnless { browserApproval })
+      } else {
+        initial
+      }
+      assertEquals(1, registrations)
+      assertEquals(if (needsReauth && !browserApproval) 2 else 1, approvals)
+      assertTrue(transport.sockets.all { it.closed })
+      if (wrongAccount) {
+        assertEquals(
+          NodePairingClient.PairOutcome.Failed("The browser approved pairing from a different Hub account"),
+          outcome,
+        )
+      } else {
+        val identity = (outcome as NodePairingClient.PairOutcome.Paired).identity
+        assertEquals("dev_android99", identity.deviceId)
+        assertEquals(owner, identity.userId)
+        assertEquals(registeredPubKey, identity.publicKey)
+      }
     }
 
   @Test

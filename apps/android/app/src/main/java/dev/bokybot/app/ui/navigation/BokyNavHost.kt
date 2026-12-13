@@ -460,8 +460,16 @@ fun BokyNavHost(
                       onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
                       onOpenAppDetailsSettings = { viewModel.openAppDetailsSettings() },
                       onClearAuditLog = { viewModel.clearDeviceAuditLog() },
-                      onSignInForReauth = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
-                      onOpenVerificationUri = onOpenExternalUrl,
+                      onSignInForReauth = { pairingCode ->
+                        activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab, pairingCode) }
+                      },
+                      onOpenVerificationUri = { url ->
+                        if (onLaunchCustomTab(url)) {
+                          viewModel.onDeviceApprovalPageOpened(url)
+                        } else {
+                          viewModel.showMessage("Could not open the pairing approval page")
+                        }
+                      },
                     ),
                   onSelectHub = { hubId -> viewModel.switchHub(hubId) },
                   onAddHub = { url, name, onError ->

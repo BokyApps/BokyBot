@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { ClientToHub } from "@bokybot/protocol";
 import { assembleHub } from "../assemble.ts";
 import { createLogger } from "../log.ts";
@@ -71,6 +72,88 @@ describe("the app's sign-in page", () => {
     // The Hub's CSP allows no inline script: the page loads its own.
     expect(html).toContain('<script src="/app/login.js"');
     expect(html).not.toContain("<script>");
+  });
+
+  test("reauth prompts for a passkey even with a signed-in browser and leaves a return link", async () => {
+    const { origin, cookie } = await hub();
+    const challenge = "v".repeat(43);
+    const url = `${origin}/app/login?redirect=bokybot%3A%2F%2Fauth&state=${STATE}&reauth=1`;
+    expect((await fetch(url, { headers: { cookie } })).status).toBe(400);
+    const page = await fetch(`${url}&challenge=${challenge}`, {
+      headers: { cookie },
+    });
+    expect(page.status).toBe(200);
+    expect(await page.text()).not.toContain('<form id="password">');
+
+    const script = await (await fetch(`${origin}/app/login.js`)).text();
+    const calls: string[] = [];
+    const returnLink = { hidden: true, href: "" };
+    const passkey = { disabled: false, addEventListener() {} };
+    const credentialBytes = Uint8Array.of(1).buffer;
+    const oneTimeCode = "issued-app-passkey-code";
+    let callback = "";
+    await runInNewContext(script, {
+      document: {
+        querySelector: () => ({ content: "bokybot://auth" }),
+        getElementById: (id: string) => {
+          if (id === "passkey") return passkey;
+          if (id === "return-to-app") return returnLink;
+          return null;
+        },
+      },
+      location: {
+        search: new URL(`${url}&challenge=${challenge}`).search,
+        replace: (target: string) => {
+          callback = target;
+        },
+      },
+      URL,
+      URLSearchParams,
+      atob,
+      btoa,
+      fetch: async (path: string, init: RequestInit) => {
+        calls.push(path);
+        if (path === "/api/auth/state")
+          return Response.json({ signedIn: true });
+        if (path === "/api/auth/passkey/login/options") {
+          return Response.json({
+            ceremony: "webauthn",
+            options: { challenge: "AQ" },
+          });
+        }
+        expect(path).toBe("/api/auth/passkey/login/verify");
+        expect(JSON.parse(init.body as string).app).toEqual({
+          state: STATE,
+          challenge,
+        });
+        return Response.json({ code: oneTimeCode });
+      },
+      navigator: {
+        credentials: {
+          get: async () => {
+            calls.push("WebAuthn");
+            return {
+              id: "credential",
+              rawId: credentialBytes,
+              type: "public-key",
+              getClientExtensionResults: () => ({}),
+              response: {
+                clientDataJSON: credentialBytes,
+                authenticatorData: credentialBytes,
+                signature: credentialBytes,
+              },
+            };
+          },
+        },
+      },
+    });
+    expect(calls).toEqual([
+      "/api/auth/passkey/login/options",
+      "WebAuthn",
+      "/api/auth/passkey/login/verify",
+    ]);
+    expect(callback).toBe(`bokybot://auth?code=${oneTimeCode}&state=${STATE}`);
+    expect(returnLink).toEqual({ hidden: false, href: callback });
   });
 
   test("is refused for any other app's callback", async () => {

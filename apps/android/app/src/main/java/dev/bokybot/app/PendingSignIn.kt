@@ -13,13 +13,20 @@ class PendingSignIn(context: Context) {
   private val prefs: SharedPreferences =
     context.applicationContext.getSharedPreferences("signin", Context.MODE_PRIVATE)
 
-  fun save(hubId: String, state: String, verifier: String, startedAt: Long = System.currentTimeMillis()) {
+  fun save(
+    hubId: String,
+    state: String,
+    verifier: String,
+    startedAt: Long = System.currentTimeMillis(),
+    pairingUserCode: String? = null,
+  ) {
     prefs
       .edit()
       .putString(KEY_HUB, hubId)
       .putString(KEY_STATE, state)
       .putString(KEY_VERIFIER, verifier)
       .putLong(KEY_STARTED, startedAt)
+      .putString(KEY_PAIRING_CODE, pairingUserCode)
       .apply()
   }
 
@@ -48,14 +55,15 @@ class PendingSignIn(context: Context) {
       clear()
       return null
     }
-    return Attempt(state, verifier, started)
+    return Attempt(state, verifier, started, prefs.getString(KEY_PAIRING_CODE, null))
   }
 
   fun clear() {
-    prefs.edit().remove(KEY_HUB).remove(KEY_STATE).remove(KEY_VERIFIER).remove(KEY_STARTED).apply()
+    prefs.edit().remove(KEY_HUB).remove(KEY_STATE).remove(KEY_VERIFIER).remove(KEY_STARTED)
+      .remove(KEY_PAIRING_CODE).apply()
   }
 
-  data class Attempt(val state: String, val verifier: String, val startedAt: Long)
+  data class Attempt(val state: String, val verifier: String, val startedAt: Long, val pairingUserCode: String?)
 
   companion object {
     /** Matches the Hub's `APP_CODE_TTL_MS`; a callback after this cannot be exchanged. */
@@ -65,5 +73,6 @@ class PendingSignIn(context: Context) {
     private const val KEY_STATE = "state"
     private const val KEY_VERIFIER = "verifier"
     private const val KEY_STARTED = "started"
+    private const val KEY_PAIRING_CODE = "pairing_code"
   }
 }

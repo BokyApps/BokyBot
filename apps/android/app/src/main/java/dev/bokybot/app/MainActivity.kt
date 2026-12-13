@@ -207,6 +207,7 @@ class MainActivity : AppCompatActivity() {
     super.onResume()
     isResumedState = true
     viewModel.refreshDeviceAccess()
+    viewModel.checkDeviceApprovalOnResume()
     val hubId = currentActiveHubId ?: viewModel.activeHub.value?.id
     currentActiveHubId = hubId
     if (hubId != null) {
