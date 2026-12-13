@@ -107,11 +107,13 @@ export function createHubMcp(options: {
 }): HubMcpEndpoint & {
   /** DF-64: the exposed tools, for the run's instructions. Names and summaries only. */
   catalog(): HubToolEntry[];
+  /** Updates the bridge expiration deadline (e.g. once session setup finishes). */
+  setExpiresAt(at: number): void;
 } {
   const now = options.now ?? Date.now;
   let closed = false;
-  const live = () =>
-    !closed && !options.signal.aborted && now() < options.expiresAt;
+  let expiresAt = options.expiresAt;
+  const live = () => !closed && !options.signal.aborted && now() < expiresAt;
   const aliases = options.specs.flatMap<
     (typeof options.specs)[number] & {
       target: string;
@@ -224,6 +226,9 @@ export function createHubMcp(options: {
 
   const endpoint: ReturnType<typeof createHubMcp> = {
     catalog: () => catalog.map((t) => ({ ...t })),
+    setExpiresAt: (at) => {
+      expiresAt = at;
+    },
     listTools: () => (live() ? discovery : []),
     async callTool(name, args) {
       if (!live()) return result("run_ended", true);

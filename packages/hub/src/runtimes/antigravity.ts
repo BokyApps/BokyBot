@@ -383,9 +383,9 @@ const TRANSPORT_ERROR =
   /\btransport error \(([A-Za-z_]{2,40}),\s*HTTP (\d{3})\)/;
 const STATUS_NAME = /^[A-Z][A-Z_]{1,39}$/;
 const ANTIGRAVITY_ERROR_CHUNK =
-  /^\s*(?:Error:(?:\s|$)|Agent execution terminated due to error\b|Your AI credits balance is too low\b)/;
+  /^\s*(?:Error:(?:\s|$)|Agent execution terminated due to error\b|Your AI credits balance is too low\b|There was a network issue connecting to the server\b|[Aa]gent executor error:(?:\s|$))/;
 const ANTIGRAVITY_ERROR_START = new RegExp(
-  `^\\s*(?:Error:(?:\\s|$)|Agent execution terminated due to error\\b|Your AI credits balance is too low\\b|API Error: \\d{3}\\b|transport error \\([A-Za-z_]{2,40},\\s*HTTP \\d{3}\\)|(?:${KNOWN_STATUS_NAMES.join("|")}|[A-Z_]{2,40}) \\(code \\d{3}\\):)`,
+  `^\\s*(?:Error:(?:\\s|$)|Agent execution terminated due to error\\b|Your AI credits balance is too low\\b|There was a network issue connecting to the server\\b|[Aa]gent executor error:(?:\\s|$)|API Error: \\d{3}\\b|transport error \\([A-Za-z_]{2,40},\\s*HTTP \\d{3}\\)|(?:${KNOWN_STATUS_NAMES.join("|")}|[A-Z_]{2,40}) \\(code \\d{3}\\):)`,
 );
 const MAX_ATTEMPT_TEXT_BYTES = 4_096;
 
@@ -424,9 +424,9 @@ const SQLITE_READONLY_OR_CORRUPT_ERROR =
 const MCP_STARTUP_ERROR =
   /\b(?:failed to preload[^\n]{0,120}mcp|preload(?:ing)?[^\n]{0,80}mcp servers?|mcp server[^\n]{0,80}(?:failed|deadline|timeout|closed|eof)|calling "tools\/list")\b/i;
 const TRANSIENT_TIMEOUT =
-  /\b(?:context deadline exceeded|TLS handshake timeout|ETIMEDOUT)\b/i;
+  /\b(?:context deadline exceeded|TLS handshake timeout|ETIMEDOUT|i\/o timeout)\b/i;
 const TRANSIENT_NETWORK =
-  /\b(?:connection reset(?: by peer)?|unexpected EOF|broken pipe|ECONNRESET|ECONNREFUSED|connection refused|socket hang up|client transport closed)\b/i;
+  /\b(?:connection reset(?: by peer)?|unexpected EOF|broken pipe|ECONNRESET|ECONNREFUSED|connection refused|socket hang up|client transport closed|dial tcp|lookup\b[^\n]{1,120}\bon|no such host|temporary failure in name resolution|server misbehaving|network is unreachable|There was a network issue connecting to the server)\b/i;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
 const NON_RETRYABLE_ERROR_HTTP = new Set(["401", "403", "404", "413", "422"]);
@@ -993,12 +993,38 @@ const outputOf = (call: ToolCall) => {
   }
 };
 
+const MAX_ACP_ERROR_DATA_CHARS = 512;
+
+function clipAcpErrorData(data: unknown): string | undefined {
+  if (data === null || data === undefined) return undefined;
+  let raw: string;
+  if (typeof data === "string") {
+    raw = data;
+  } else {
+    try {
+      raw = JSON.stringify(data);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .replace(/[\p{Cc}]+/gu, " ")
+    .trim()
+    .slice(0, MAX_ACP_ERROR_DATA_CHARS);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 class AntigravityAcpError extends Error {
+  readonly errorData?: string;
   constructor(
     readonly code: number,
     readonly errorMessage?: string,
+    rawErrorData?: unknown,
   ) {
     super("antigravity acp request failed");
+    const clipped = clipAcpErrorData(rawErrorData);
+    if (clipped !== undefined) this.errorData = clipped;
   }
 }
 
@@ -1021,7 +1047,8 @@ function isInvalidImagePromptError(err: unknown): err is AntigravityAcpError {
   return (
     err instanceof AntigravityAcpError &&
     err.code === INVALID_PARAMS &&
-    INVALID_IMAGE_ERROR_RE.test(err.errorMessage ?? "")
+    (INVALID_IMAGE_ERROR_RE.test(err.errorMessage ?? "") ||
+      INVALID_IMAGE_ERROR_RE.test(err.errorData ?? ""))
   );
 }
 
@@ -1090,7 +1117,11 @@ function connect(
           pending.delete(id);
           if (frame.error)
             waiter.reject(
-              new AntigravityAcpError(frame.error.code, frame.error.message),
+              new AntigravityAcpError(
+                frame.error.code,
+                frame.error.message,
+                frame.error.data,
+              ),
             );
           else waiter.resolve(frame.result ?? null);
         } else if (id !== undefined && id !== null) {
@@ -1203,8 +1234,10 @@ export function antigravityHandoff(handoff: string): string {
 }
 
 const DEFAULT_TRANSIENT_BACKOFF_MS = [1_500, 3_000] as const;
+const TASK_TRANSIENT_BACKOFF_MS = [5_000, 15_000] as const;
 const TASK_SETUP_BACKOFF_MS = [15_000, 45_000, 90_000] as const;
 const MAX_TURN_RETRY_BACKOFF_MS = 5_000;
+const MAX_TASK_TURN_RETRY_BACKOFF_MS = 30_000;
 const MAX_RETRY_BACKOFF_MS = 90_000;
 const TRANSIENT_CONTINUATION_PROMPT =
   "Continue from where the previous step stopped due to a temporary provider error.";
@@ -1212,7 +1245,7 @@ const RECOVERY_CONTINUATION_PROMPT =
   "Continue from where the previous step stopped.";
 
 /** Default simultaneous active Antigravity ACP processes per account. */
-export const DEFAULT_ANTIGRAVITY_MAX_CONCURRENT = 2;
+export const DEFAULT_ANTIGRAVITY_MAX_CONCURRENT = 3;
 export const MAX_ANTIGRAVITY_MAX_CONCURRENT = 16;
 /** Grace window before pruning an unreferenced conversation `.db` file. */
 export const DEFAULT_ANTIGRAVITY_PRUNE_GRACE_MS = 60_000;
@@ -1251,6 +1284,7 @@ function abortErrorFrom(signal: AbortSignal): Error {
 
 interface PriorityWaiter {
   readonly priority: number;
+  readonly isTaskRun?: boolean;
   grant(): void;
 }
 
@@ -1258,8 +1292,10 @@ interface PriorityWaiter {
  * Per-account coordinator shared across any callers targeting the same `antigravity-acp`
  * home directory:
  * 1. `acquireSlot`: bounds simultaneous active `agy acp` processes (`maxConcurrent`) with
- *    interactive priority (`priority 0` ahead of background tasks `priority 1`) and
- *    deadlock-free pass-through for synchronous child `isDelegation` turns.
+ *    at least one reserved slot for interactive runs (background tasks capped at
+ *    `max(1, maxConcurrent - 1)`), interactive priority (`priority 0` ahead of background
+ *    tasks `priority 1`), and deadlock-free pass-through for synchronous child
+ *    `isDelegation` turns.
  * 2. `withSessionOpenGate`: strictly serializes `prepareProfile + storageHygiene + spawn +
  *    initialize + authenticate + session/resume|session/new` (and `usage()` / `probeModels()`)
  *    so two `agy` processes never run `[Summaries] reconcile` or SQLite trajectory creation
@@ -1268,11 +1304,15 @@ interface PriorityWaiter {
  */
 interface AccountCoordinator {
   maxConcurrent: number;
+  maxTaskConcurrent: number;
   activeCount: number;
+  activeTaskCount: number;
+  pinCount: number;
   readonly protectedSessions: Map<string, number>;
   readonly slotWaiters: PriorityWaiter[];
   startupBusy: boolean;
   readonly startupWaiters: PriorityWaiter[];
+  pin(): () => void;
   retainSession(id: string): void;
   releaseSession(id: string): void;
   acquireSlot(
@@ -1308,6 +1348,8 @@ function getAccountCoordinator(home: string): AccountCoordinator {
   const evictIfIdle = () => {
     if (
       coordinator.activeCount === 0 &&
+      coordinator.activeTaskCount === 0 &&
+      coordinator.pinCount === 0 &&
       coordinator.slotWaiters.length === 0 &&
       !coordinator.startupBusy &&
       coordinator.startupWaiters.length === 0 &&
@@ -1317,19 +1359,29 @@ function getAccountCoordinator(home: string): AccountCoordinator {
     }
   };
 
-  const makeSlotRelease = (): (() => void) => {
+  const makeSlotRelease = (countedAsTask: boolean): (() => void) => {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       coordinator.activeCount = Math.max(0, coordinator.activeCount - 1);
-      while (
-        coordinator.activeCount < coordinator.maxConcurrent &&
-        coordinator.slotWaiters.length > 0
-      ) {
-        const next = coordinator.slotWaiters.shift();
+      if (countedAsTask) {
+        coordinator.activeTaskCount = Math.max(
+          0,
+          coordinator.activeTaskCount - 1,
+        );
+      }
+      while (coordinator.activeCount < coordinator.maxConcurrent) {
+        const nextIdx = coordinator.slotWaiters.findIndex(
+          (w) =>
+            !w.isTaskRun ||
+            coordinator.activeTaskCount < coordinator.maxTaskConcurrent,
+        );
+        if (nextIdx < 0) break;
+        const [next] = coordinator.slotWaiters.splice(nextIdx, 1);
         if (!next) break;
         coordinator.activeCount++;
+        if (next.isTaskRun) coordinator.activeTaskCount++;
         next.grant();
       }
       evictIfIdle();
@@ -1338,11 +1390,24 @@ function getAccountCoordinator(home: string): AccountCoordinator {
 
   const coordinator: AccountCoordinator = {
     maxConcurrent: DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
+    maxTaskConcurrent: Math.max(1, DEFAULT_ANTIGRAVITY_MAX_CONCURRENT - 1),
     activeCount: 0,
+    activeTaskCount: 0,
+    pinCount: 0,
     protectedSessions: new Map(),
     slotWaiters: [],
     startupBusy: false,
     startupWaiters: [],
+    pin() {
+      coordinator.pinCount++;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        coordinator.pinCount = Math.max(0, coordinator.pinCount - 1);
+        evictIfIdle();
+      };
+    },
     retainSession(id: string) {
       if (!id) return;
       coordinator.protectedSessions.set(
@@ -1361,13 +1426,21 @@ function getAccountCoordinator(home: string): AccountCoordinator {
     async acquireSlot(maxConcurrent, opts) {
       opts.signal?.throwIfAborted();
       coordinator.maxConcurrent = maxConcurrent;
-      if (
-        opts.isDelegation ||
-        (coordinator.activeCount < coordinator.maxConcurrent &&
-          coordinator.slotWaiters.length === 0)
-      ) {
+      coordinator.maxTaskConcurrent = Math.max(1, maxConcurrent - 1);
+      if (opts.isDelegation) {
         coordinator.activeCount++;
-        return makeSlotRelease();
+        return makeSlotRelease(false);
+      }
+      const canAcquireNow = opts.isTaskRun
+        ? coordinator.activeCount < coordinator.maxConcurrent &&
+          coordinator.activeTaskCount < coordinator.maxTaskConcurrent &&
+          coordinator.slotWaiters.length === 0
+        : coordinator.activeCount < coordinator.maxConcurrent &&
+          !coordinator.slotWaiters.some((w) => !w.isTaskRun);
+      if (canAcquireNow) {
+        coordinator.activeCount++;
+        if (opts.isTaskRun) coordinator.activeTaskCount++;
+        return makeSlotRelease(opts.isTaskRun);
       }
       const priority = opts.isTaskRun ? 1 : 0;
       await new Promise<void>((resolveWait, rejectWait) => {
@@ -1384,6 +1457,7 @@ function getAccountCoordinator(home: string): AccountCoordinator {
         };
         const waiter: PriorityWaiter = {
           priority,
+          isTaskRun: opts.isTaskRun,
           grant() {
             signal?.removeEventListener("abort", onAbort);
             resolveWait();
@@ -1392,7 +1466,7 @@ function getAccountCoordinator(home: string): AccountCoordinator {
         signal?.addEventListener("abort", onAbort, { once: true });
         enqueueByPriority(coordinator.slotWaiters, waiter);
       });
-      const release = makeSlotRelease();
+      const release = makeSlotRelease(opts.isTaskRun);
       if (opts.signal?.aborted) {
         release();
         throw abortErrorFrom(opts.signal);
@@ -1555,7 +1629,6 @@ export function antigravityRuntime(
 ): RuntimeAdapter {
   const spawn = options.spawn ?? acpSpawn;
   const setupMs = options.setupMs ?? SETUP_MS;
-  const retryBackoffMs = options.retryBackoffMs ?? DEFAULT_TRANSIENT_BACKOFF_MS;
   const retrySleep = options.retrySleep ?? sleepAbortable;
   const now = options.now ?? Date.now;
   const maxConcurrent = resolveAntigravityMaxConcurrent(
@@ -1913,16 +1986,31 @@ export function antigravityRuntime(
     const isTaskRun = spec.isTaskRun === true;
     const gatePriority = isTaskRun ? 1 : 0;
     const coordinator = getAccountCoordinator(dirs.home);
-    const releaseSlot = await coordinator.acquireSlot(maxConcurrent, {
+    const unpinCoordinator = coordinator.pin();
+    const slotOpts = {
       signal: spec.signal,
       isTaskRun,
       isDelegation: spec.isDelegation === true,
-    });
+    };
+    let releaseSlot: (() => void) | undefined;
+    try {
+      releaseSlot = await coordinator.acquireSlot(maxConcurrent, slotOpts);
+    } catch (err) {
+      unpinCoordinator();
+      throw err;
+    }
     const heldSessionIds = new Set<string>();
     const holdSessionId = (id: string | undefined) => {
       if (!id || heldSessionIds.has(id)) return;
       heldSessionIds.add(id);
       coordinator.retainSession(id);
+    };
+    const dropAttemptSessionIds = () => {
+      for (const id of [...heldSessionIds]) {
+        if (id === spec.resumeId) continue;
+        coordinator.releaseSession(id);
+        heldSessionIds.delete(id);
+      }
     };
     const dropAllHeldSessionIds = () => {
       for (const id of heldSessionIds) {
@@ -1958,7 +2046,9 @@ export function antigravityRuntime(
         await cleanupTransport();
       } finally {
         dropAllHeldSessionIds();
-        releaseSlot();
+        releaseSlot?.();
+        releaseSlot = undefined;
+        unpinCoordinator();
       }
     };
 
@@ -2142,6 +2232,12 @@ export function antigravityRuntime(
     const maxSetupBackoffMs = isTaskRun
       ? MAX_RETRY_BACKOFF_MS
       : MAX_TURN_RETRY_BACKOFF_MS;
+    const turnRetryBackoffMs =
+      options.retryBackoffMs ??
+      (isTaskRun ? TASK_TRANSIENT_BACKOFF_MS : DEFAULT_TRANSIENT_BACKOFF_MS);
+    const maxTurnRetryBackoffMs = isTaskRun
+      ? MAX_TASK_TURN_RETRY_BACKOFF_MS
+      : MAX_TURN_RETRY_BACKOFF_MS;
     try {
       for (
         let setupAttempt = 1;
@@ -2323,11 +2419,22 @@ export function antigravityRuntime(
                 Math.min(setupAttempt - 1, setupBackoffMs.length - 1)
               ] ?? 1_500,
             );
+            dropAttemptSessionIds();
+            releaseSlot?.();
+            releaseSlot = undefined;
             const slept = await retrySleep(
               backoffMs,
               spec.signal ?? new AbortController().signal,
             );
             if (!slept || spec.signal?.aborted) {
+              throw new Error("Antigravity did not open a session");
+            }
+            try {
+              releaseSlot = await coordinator.acquireSlot(
+                maxConcurrent,
+                slotOpts,
+              );
+            } catch {
               throw new Error("Antigravity did not open a session");
             }
             continue;
@@ -2502,6 +2609,23 @@ export function antigravityRuntime(
         const unreadableImageNote = (name?: string) =>
           `[An attached image "${name?.trim() || "attached image"}" could not be decoded by Antigravity because the file appears malformed or incomplete (e.g. missing JPEG end-of-image marker). Let the user know so they can re-save or re-send it as PNG.]`;
 
+        const trimValidJpeg = (bytes: Uint8Array): Uint8Array | null => {
+          let end = bytes.byteLength - 1;
+          while (end >= 2 && bytes[end] === 0x00) end--;
+          if (
+            end < 3 ||
+            bytes[0] !== 0xff ||
+            bytes[1] !== 0xd8 ||
+            bytes[end - 1] !== 0xff ||
+            bytes[end] !== 0xd9
+          ) {
+            return null;
+          }
+          return end === bytes.byteLength - 1
+            ? bytes
+            : bytes.subarray(0, end + 1);
+        };
+
         const buildPrompt = (
           includeHandoff: boolean,
           stripImages = false,
@@ -2518,7 +2642,11 @@ export function antigravityRuntime(
               takesImages &&
               SUPPORTED_IMAGE_MEDIA_TYPES.has(image.mediaType)
             ) {
-              if (stripImages) {
+              const payloadBytes =
+                image.mediaType === "image/jpeg"
+                  ? trimValidJpeg(image.bytes)
+                  : image.bytes;
+              if (stripImages || payloadBytes === null) {
                 items.push({
                   type: "text",
                   text: unreadableImageNote(image.name),
@@ -2527,7 +2655,7 @@ export function antigravityRuntime(
                 items.push({
                   type: "image",
                   mimeType: image.mediaType,
-                  data: Buffer.from(image.bytes).toString("base64"),
+                  data: Buffer.from(payloadBytes).toString("base64"),
                 });
               }
             } else {
@@ -2543,7 +2671,10 @@ export function antigravityRuntime(
         const stripImageBlocks = (items: PromptItem[]): PromptItem[] => {
           const sentImages = (input.images ?? []).filter(
             (img) =>
-              takesImages && SUPPORTED_IMAGE_MEDIA_TYPES.has(img.mediaType),
+              takesImages &&
+              SUPPORTED_IMAGE_MEDIA_TYPES.has(img.mediaType) &&
+              (img.mediaType !== "image/jpeg" ||
+                trimValidJpeg(img.bytes) !== null),
           );
           let imageIdx = 0;
           return items.map((item) => {
@@ -2587,7 +2718,10 @@ export function antigravityRuntime(
               } catch (err: unknown) {
                 if (signal.aborted || turn !== activeTurn) return;
                 const invalidImage = isInvalidImagePromptError(err);
-                if (invalidImage) {
+                const invalidParams =
+                  err instanceof AntigravityAcpError &&
+                  err.code === INVALID_PARAMS;
+                if (invalidImage || invalidParams) {
                   const imageCount = activePrompt.filter(
                     (item) => item.type === "image",
                   ).length;
@@ -2596,7 +2730,9 @@ export function antigravityRuntime(
                     options.logger.warn(
                       "antigravity rejected image payload; retrying turn without unreadable images",
                       {
-                        reason: "invalid_image",
+                        reason: invalidImage
+                          ? "invalid_image"
+                          : "acp_invalid_params",
                         code: err.code,
                         imageCount,
                         attempt,
@@ -2616,6 +2752,10 @@ export function antigravityRuntime(
                   reason: classifyAntigravityError(err),
                   ...(err instanceof AntigravityAcpError
                     ? { code: err.code }
+                    : {}),
+                  ...(err instanceof AntigravityAcpError &&
+                  err.errorData !== undefined
+                    ? { hasErrorData: true }
                     : {}),
                   ...(signedInNow !== undefined
                     ? { signedIn: signedInNow }
@@ -2718,15 +2858,15 @@ export function antigravityRuntime(
                   }
                   if (failure.kind === "transient") {
                     const baseDelay =
-                      retryBackoffMs[transientRetries] ??
-                      retryBackoffMs.at(-1) ??
+                      turnRetryBackoffMs[transientRetries] ??
+                      turnRetryBackoffMs.at(-1) ??
                       3_000;
                     const resetDelay =
                       failure.resetsAt !== undefined
                         ? Math.max(
                             0,
                             Math.min(
-                              MAX_TURN_RETRY_BACKOFF_MS,
+                              maxTurnRetryBackoffMs,
                               failure.resetsAt - now(),
                             ),
                           )
@@ -2766,7 +2906,9 @@ export function antigravityRuntime(
                   }
                   if (failure.kind === "error") {
                     const delayMs =
-                      retryBackoffMs[0] ?? retryBackoffMs.at(-1) ?? 1_500;
+                      turnRetryBackoffMs[0] ??
+                      turnRetryBackoffMs.at(-1) ??
+                      1_500;
                     const slept = await retrySleep(delayMs, signal);
                     if (!slept || signal.aborted || turn !== activeTurn) return;
                     try {

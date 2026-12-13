@@ -4168,7 +4168,7 @@ describe("antigravityRuntime bounded retry & recovery", () => {
           {
             name: "screenshot.jpg",
             mediaType: "image/jpeg",
-            bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00]),
+            bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00, 0xff, 0xd9]),
           },
         ],
       },
@@ -4183,7 +4183,9 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     expect(prompts[0]?.prompt[1]).toEqual({
       type: "image",
       mimeType: "image/jpeg",
-      data: Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00]).toString("base64"),
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00, 0xff, 0xd9]).toString(
+        "base64",
+      ),
     });
     expect(prompts[1]?.prompt).toEqual([
       { type: "text", text: "what is in this screenshot?" },
@@ -4277,7 +4279,7 @@ describe("antigravityRuntime bounded retry & recovery", () => {
             {
               name: "broken.jpg",
               mediaType: "image/jpeg",
-              bytes: new Uint8Array([0xff, 0xd8]),
+              bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00, 0xff, 0xd9]),
             },
           ],
         },
@@ -4378,95 +4380,187 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     }
   });
 
-  test("does not retry non-image -32602 errors as invalid_image", async () => {
+  test("retries generic -32602 once without images when image blocks are present, and fails as acp_error without retrying when no images exist", async () => {
     const dataDir = await tempDir();
     const cwd = await tempDir();
-    const { logs, logger } = makeWarnLogger();
-    let promptCalls = 0;
 
-    const { spawn } = makeFakeSpawn({
-      onFrame(frame, send) {
-        if (frame.method === "initialize") {
-          send({
-            jsonrpc: "2.0",
-            id: frame.id,
-            result: {
-              protocolVersion: 1,
-              agentCapabilities: { promptCapabilities: { image: true } },
+    // Case 1: with an image attached, retries once stripping images; if attempt 2 still fails
+    // with generic -32602, logs acp_error and emits the generic turn error (not invalid_image).
+    {
+      const { logs, logger } = makeWarnLogger();
+      let promptCalls = 0;
+
+      const { spawn } = makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: { promptCapabilities: { image: true } },
+              },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: "agy-non-image-32602" },
+            });
+          } else if (frame.method === "session/prompt") {
+            promptCalls++;
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32602,
+                message: "Invalid params: missing required field prompt",
+              },
+            });
+          }
+        },
+      });
+
+      const rt = antigravityRuntime({
+        dataDir,
+        env: { PATH: "/usr/bin" },
+        detect: async () => ({
+          status: "managed",
+          path: "/usr/bin/agy",
+          version: "1.5.27",
+        }),
+        enabled: () => true,
+        ownerOnly: () => true,
+        logger,
+        spawn,
+      });
+
+      const session = await rt.openSession(makeSpec(cwd));
+      const events: RuntimeEvent[] = [];
+      for await (const e of session.turn(
+        {
+          text: "look at this",
+          images: [
+            {
+              name: "photo.png",
+              mediaType: "image/png",
+              bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
             },
-          });
-        } else if (frame.method === "authenticate") {
-          send({ jsonrpc: "2.0", id: frame.id, result: {} });
-        } else if (frame.method === "session/new") {
-          send({
-            jsonrpc: "2.0",
-            id: frame.id,
-            result: { sessionId: "agy-non-image-32602" },
-          });
-        } else if (frame.method === "session/prompt") {
-          promptCalls++;
-          send({
-            jsonrpc: "2.0",
-            id: frame.id,
-            error: {
-              code: -32602,
-              message: "Invalid params: missing required field prompt",
-            },
-          });
-        }
-      },
-    });
+          ],
+        },
+        new AbortController().signal,
+      )) {
+        events.push(e);
+      }
 
-    const rt = antigravityRuntime({
-      dataDir,
-      env: { PATH: "/usr/bin" },
-      detect: async () => ({
-        status: "managed",
-        path: "/usr/bin/agy",
-        version: "1.5.27",
-      }),
-      enabled: () => true,
-      ownerOnly: () => true,
-      logger,
-      spawn,
-    });
-
-    const session = await rt.openSession(makeSpec(cwd));
-    const events: RuntimeEvent[] = [];
-    for await (const e of session.turn(
-      {
-        text: "look at this",
-        images: [
-          {
-            name: "photo.png",
-            mediaType: "image/png",
-            bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
-          },
-        ],
-      },
-      new AbortController().signal,
-    )) {
-      events.push(e);
+      expect(promptCalls).toBe(2);
+      expect(events).toEqual([
+        { type: "error", message: "Antigravity failed this turn" },
+      ]);
+      expect(logs).toContainEqual({
+        msg: "antigravity rejected image payload; retrying turn without unreadable images",
+        fields: {
+          reason: "acp_invalid_params",
+          code: -32602,
+          imageCount: 1,
+          attempt: 1,
+        },
+      });
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          msg: "antigravity prompt failed",
+          fields: expect.objectContaining({
+            reason: "acp_error",
+            code: -32602,
+            attempt: 2,
+          }),
+        }),
+      );
+      await session.close();
     }
 
-    expect(promptCalls).toBe(1);
-    expect(events).toEqual([
-      { type: "error", message: "Antigravity failed this turn" },
-    ]);
-    expect(logs).toContainEqual(
-      expect.objectContaining({
-        msg: "antigravity prompt failed",
-        fields: expect.objectContaining({
-          reason: "acp_error",
-          code: -32602,
-          attempt: 1,
+    // Case 2: without any images, generic -32602 does not retry.
+    {
+      const { logs, logger } = makeWarnLogger();
+      let promptCalls = 0;
+
+      const { spawn } = makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: { promptCapabilities: { image: true } },
+              },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: "agy-non-image-32602-no-img" },
+            });
+          } else if (frame.method === "session/prompt") {
+            promptCalls++;
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32602,
+                message: "Invalid params: missing required field prompt",
+              },
+            });
+          }
+        },
+      });
+
+      const rt = antigravityRuntime({
+        dataDir,
+        env: { PATH: "/usr/bin" },
+        detect: async () => ({
+          status: "managed",
+          path: "/usr/bin/agy",
+          version: "1.5.27",
         }),
-      }),
-    );
-    expect(logs.some((l) => l.msg.includes("rejected image payload"))).toBe(
-      false,
-    );
-    await session.close();
+        enabled: () => true,
+        ownerOnly: () => true,
+        logger,
+        spawn,
+      });
+
+      const session = await rt.openSession(makeSpec(cwd));
+      const events: RuntimeEvent[] = [];
+      for await (const e of session.turn(
+        { text: "plain text only" },
+        new AbortController().signal,
+      )) {
+        events.push(e);
+      }
+
+      expect(promptCalls).toBe(1);
+      expect(events).toEqual([
+        { type: "error", message: "Antigravity failed this turn" },
+      ]);
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          msg: "antigravity prompt failed",
+          fields: expect.objectContaining({
+            reason: "acp_error",
+            code: -32602,
+            attempt: 1,
+          }),
+        }),
+      );
+      expect(logs.some((l) => l.msg.includes("rejected image payload"))).toBe(
+        false,
+      );
+      await session.close();
+    }
   });
 
   test("resolveAntigravityMaxConcurrent parses explicit, env, and process.env overrides safely and never leaks env to child", () => {
@@ -4828,7 +4922,7 @@ describe("antigravityRuntime bounded retry & recovery", () => {
 
     const rt = antigravityRuntime({
       dataDir,
-      env: { BOKY_ANTIGRAVITY_MAX_CONCURRENT: "2", PATH: "/usr/bin" },
+      env: { BOKY_ANTIGRAVITY_MAX_CONCURRENT: "3", PATH: "/usr/bin" },
       detect: async () => ({
         status: "managed",
         path: "/usr/bin/agy",
@@ -4840,12 +4934,14 @@ describe("antigravityRuntime bounded retry & recovery", () => {
       spawn,
     });
 
-    // 1. Open 2 background tasks -> fills both concurrency slots.
+    // 1. Open 2 background tasks -> fills both task slots (maxTaskConcurrent = 2) while leaving
+    //    the 3rd slot reserved for interactive chat.
     const t1 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
     const t2 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
     expect(liveTransports).toBe(2);
 
-    // 2. Queue 3 more background tasks + 1 interactive chat while both slots are full.
+    // 2. Queue 3 more background tasks while both task slots are full -> they MUST queue even
+    //    though total cap is 3.
     const events: string[] = [];
     const abortT4 = new AbortController();
     const pT3 = rt.openSession(makeSpec(cwd, { isTaskRun: true })).then((s) => {
@@ -4859,48 +4955,66 @@ describe("antigravityRuntime bounded retry & recovery", () => {
       events.push("task-5");
       return s;
     });
+
+    await Bun.sleep(15);
+    expect(liveTransports).toBe(2);
+    expect(events).toEqual([]);
+
+    // 3. An arriving interactive chat enters the reserved 3rd slot immediately, bypassing queued tasks!
+    const c0 = await rt.openSession(
+      makeSpec(cwd, { isTaskRun: false, personTyped: true }),
+    );
+    expect(liveTransports).toBe(3);
+    expect(events).toEqual([]);
+
+    // 4. A second interactive chat queues while all 3/3 slots are occupied.
     const pChat = rt
       .openSession(makeSpec(cwd, { isTaskRun: false, personTyped: true }))
       .then((s) => {
         events.push("main-chat");
         return s;
       });
-
     await Bun.sleep(15);
-    // Still strictly capped at 2 spawned processes!
-    expect(liveTransports).toBe(2);
+    expect(liveTransports).toBe(3);
     expect(events).toEqual([]);
 
-    // 3. A synchronous child delegation (`isDelegation: true`) does NOT deadlock even while slots are full!
+    // 5. A synchronous child delegation (`isDelegation: true`) does NOT deadlock even while 3/3 slots are full!
     const childDelegation = await rt.openSession(
       makeSpec(cwd, { isDelegation: true, personTyped: false }),
     );
-    expect(childDelegation.resumeId).toBe("sid-3");
+    expect(childDelegation.resumeId).toBe("sid-4");
     await childDelegation.close();
-    // After childDelegation closes, activeCount goes 3 -> 2 (still at cap 2), so queued tasks stay queued.
+    // After childDelegation closes, activeCount goes 4 -> 3 (still at cap 3), so queued callers stay queued.
     await Bun.sleep(10);
     expect(events).toEqual([]);
 
-    // 4. Aborting queued task-4 rejects promptly without leaking a slot or blocking others.
+    // 6. Aborting queued task-4 rejects promptly without leaking a slot or blocking others.
     abortT4.abort(new Error("cancel task 4"));
     await expect(pT4).rejects.toThrow("cancel task 4");
 
-    // 5. Closing t1 (plus an extra idempotent close() call) wakes interactive `main-chat` FIRST ahead of task-3 and task-5!
-    await t1.close();
-    await t1.close();
+    // 7. Closing c0 (plus an extra idempotent close() call) wakes interactive `main-chat` FIRST ahead of task-3 and task-5!
+    await c0.close();
+    await c0.close();
     const sChat = await pChat;
     expect(events).toEqual(["main-chat"]);
-    expect(liveTransports).toBe(2);
+    expect(liveTransports).toBe(3);
 
-    // 6. Closing sChat and t2 drains task-3 and task-5 in FIFO order!
+    // 8. Closing sChat frees the reserved interactive slot (`liveTransports === 2`), so task-3 and
+    //    task-5 MUST remain queued (reserved interactive slot preserved!).
     await sChat.close();
+    await Bun.sleep(15);
+    expect(liveTransports).toBe(2);
+    expect(events).toEqual(["main-chat"]);
+
+    // 9. Closing t1 and t2 drains task-3 and task-5 in FIFO order!
+    await t1.close();
     const sT3 = await pT3;
     expect(events).toEqual(["main-chat", "task-3"]);
     await t2.close();
     const sT5 = await pT5;
     expect(events).toEqual(["main-chat", "task-3", "task-5"]);
 
-    // 7. Verify setup failure AND model setup failure both release their slots cleanly.
+    // 10. Verify setup failure AND model setup failure both release their slots cleanly.
     await sT3.close();
     failNextSetup = true;
     await expect(rt.openSession(makeSpec(cwd))).rejects.toThrow(
@@ -4914,13 +5028,13 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     ).rejects.toThrow("Antigravity did not take the selected model");
     failNextModel = false;
 
-    // Because both failures released their slots (only sT5 is still open = 1/2), a new session opens immediately!
+    // Because both failures released their slots (only sT5 is still open = 1/3), a new session opens immediately!
     const afterErrors = await rt.openSession(makeSpec(cwd));
     expect(liveTransports).toBe(2);
     await Promise.all([sT5.close(), afterErrors.close()]);
     expect(liveTransports).toBe(0);
-    // Peak was 3 only during the intentional `isDelegation` burst; normal runs never exceeded 2!
-    expect(peakLiveTransports).toBe(3);
+    // Peak was 4 only during the intentional `isDelegation` burst; normal runs never exceeded 3!
+    expect(peakLiveTransports).toBe(4);
   });
 
   test("storage hygiene repairs readonly DBs, deletes corrupt/unreferenced conversation DBs and probeModels DBs, preserves referenced & active sessions, and ignores symlinks", async () => {
@@ -5359,5 +5473,756 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     });
 
     await session.close();
+  });
+
+  test("classifies DNS/network errors as transient and recovers mid-turn task runs with widened task backoff and reset_text", async () => {
+    const NOW = 1_700_000_000_000;
+    const dnsTimeoutStep =
+      "There was a network issue connecting to the server, please try again. | agent executor error: dial tcp: lookup daily-upstream.example on 198.51.100.1:53: read udp 198.51.100.2:54321->198.51.100.1:53: i/o timeout";
+
+    // Unit checks on isAntigravityErrorChunk & parseAntigravityErrorStep.
+    expect(
+      isAntigravityErrorChunk(
+        "There was a network issue connecting to the server, please try again.",
+      ),
+    ).toBe(true);
+    expect(isAntigravityErrorChunk("agent executor error: dial tcp")).toBe(
+      true,
+    );
+    expect(isAntigravityErrorChunk("Agent executor error: dial tcp")).toBe(
+      true,
+    );
+    expect(
+      isAntigravityErrorChunk("Here is the status (code 503): all good."),
+    ).toBe(false);
+
+    const parsedTimeout = parseAntigravityErrorStep(
+      "end_turn",
+      dnsTimeoutStep,
+      NOW,
+    );
+    expect(parsedTimeout).toEqual({
+      kind: "transient",
+      reason: "upstream_timeout",
+      message:
+        "Antigravity timed out waiting for the upstream model. Try again shortly.",
+    });
+    expect(JSON.stringify(parsedTimeout)).not.toContain("upstream.example");
+    expect(JSON.stringify(parsedTimeout)).not.toContain("198.51.100.1");
+
+    for (const raw of [
+      "dial tcp: lookup daily-upstream.example on 198.51.100.1:53: no such host",
+      "lookup daily-upstream.example: temporary failure in name resolution",
+      "lookup daily-upstream.example on 198.51.100.1:53: server misbehaving",
+      "connect: network is unreachable",
+      "There was a network issue connecting to the server, please try again.",
+    ]) {
+      const parsed = parseAntigravityErrorStep("end_turn", raw, NOW);
+      expect(parsed).toEqual({
+        kind: "transient",
+        reason: "provider_unavailable",
+        message:
+          "Antigravity lost its connection to the upstream model. Try again shortly.",
+      });
+      expect(JSON.stringify(parsed)).not.toContain("upstream.example");
+      expect(JSON.stringify(parsed)).not.toContain("198.51.100.1");
+    }
+
+    // End-to-end isTaskRun mid-turn DNS recovery:
+    // Tool call runs -> streams network issue error text -> fails twice -> succeeds on attempt 3
+    // with default TASK_TRANSIENT_BACKOFF_MS ([5_000, 15_000]), reset_text, and continuation prompt.
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logs, logger } = makeWarnLogger();
+    const sleeps: number[] = [];
+    const seenPrompts: Array<Array<{ type: string; text?: string }>> = [];
+    let promptCalls = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "sess-dns-midturn" },
+          });
+        } else if (frame.method === "session/prompt") {
+          promptCalls++;
+          const params = frame.params as {
+            sessionId: string;
+            prompt: Array<{ type: string; text?: string }>;
+          };
+          seenPrompts.push(params.prompt);
+          if (promptCalls === 1) {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-dns-1",
+                  kind: "execute",
+                  status: "completed",
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: {
+                    type: "text",
+                    text: "There was a network issue connecting to the server, please try again.",
+                  },
+                },
+              },
+            });
+            void writeErrorStep(home, params.sessionId, 1, dnsTimeoutStep).then(
+              () => {
+                send({
+                  jsonrpc: "2.0",
+                  id: frame.id,
+                  result: { stopReason: "end_turn" },
+                });
+              },
+            );
+            return;
+          }
+          if (promptCalls === 2) {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: {
+                    type: "text",
+                    text: "agent executor error: lookup daily-upstream.example on 198.51.100.1:53: no such host",
+                  },
+                },
+              },
+            });
+            void writeErrorStep(
+              home,
+              params.sessionId,
+              2,
+              "agent executor error: lookup daily-upstream.example on 198.51.100.1:53: no such host",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+            return;
+          }
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Recovered cleanly." },
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+      retrySleep: async (ms) => {
+        sleeps.push(ms);
+        return true;
+      },
+    });
+
+    const session = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      { text: "run long task" },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+
+    expect(promptCalls).toBe(3);
+    expect(sleeps).toEqual([5_000, 15_000]);
+    expect(seenPrompts[1]).toEqual([
+      {
+        type: "text",
+        text: "Continue from where the previous step stopped due to a temporary provider error.",
+      },
+    ]);
+    expect(seenPrompts[2]).toEqual([
+      {
+        type: "text",
+        text: "Continue from where the previous step stopped due to a temporary provider error.",
+      },
+    ]);
+    expect(events.filter((e) => e.type === "reset_text")).toHaveLength(2);
+    expect(events.slice(-2)).toEqual([
+      { type: "text", text: "Recovered cleanly." },
+      { type: "done" },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain("upstream.example");
+    expect(JSON.stringify(logs)).not.toContain("198.51.100.1");
+    await session.close();
+  });
+
+  test("matches frame.error.data for invalid_image without leaking it, pre-checks JPEG EOI in buildPrompt, and keeps stripImageBlocks index-aligned", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+
+    // Case 1: generic message with invalid_image details in frame.error.data recovers via
+    // stripImageBlocks without ever logging secret data, and keeps index alignment when an
+    // earlier truncated JPEG was already degraded in buildPrompt.
+    {
+      const { logs, logger } = makeWarnLogger();
+      const prompts: Array<
+        Array<{ type: string; text?: string; mimeType?: string; data?: string }>
+      > = [];
+      let promptCalls = 0;
+
+      const { spawn } = makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: { promptCapabilities: { image: true } },
+              },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: "agy-err-data" },
+            });
+          } else if (frame.method === "session/prompt") {
+            promptCalls++;
+            const params = frame.params as {
+              sessionId: string;
+              prompt: Array<{
+                type: string;
+                text?: string;
+                mimeType?: string;
+                data?: string;
+              }>;
+            };
+            prompts.push(params.prompt);
+            if (promptCalls === 1) {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                error: {
+                  code: -32602,
+                  message: "Invalid params",
+                  data: { detail: "corrupt image/jpeg at /secret/path" },
+                },
+              });
+              return;
+            }
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Handled both images." },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        },
+      });
+
+      const rt = antigravityRuntime({
+        dataDir,
+        env: { PATH: "/usr/bin" },
+        detect: async () => ({
+          status: "managed",
+          path: "/usr/bin/agy",
+          version: "1.5.27",
+        }),
+        enabled: () => true,
+        ownerOnly: () => true,
+        logger,
+        spawn,
+      });
+
+      // Image 1: truncated JPEG with 362 trailing NULs and no EOI -> degraded in buildPrompt.
+      const truncatedWithNuls = new Uint8Array(4 + 362);
+      truncatedWithNuls.set([0xff, 0xd8, 0xff, 0xda], 0);
+      // Image 2: valid JPEG with trailing NULs after 0xFF 0xD9 -> trimmed to EOI and sent on attempt 1,
+      // then stripped on attempt 2 using its OWN name ("second-valid.jpg").
+      const paddedValidJpeg = new Uint8Array([
+        0xff, 0xd8, 0xff, 0xe0, 0x01, 0xff, 0xd9, 0x00, 0x00, 0x00,
+      ]);
+
+      const session = await rt.openSession(makeSpec(cwd));
+      const events: RuntimeEvent[] = [];
+      for await (const e of session.turn(
+        {
+          text: "inspect these",
+          images: [
+            {
+              name: "first-truncated.jpg",
+              mediaType: "image/jpeg",
+              bytes: truncatedWithNuls,
+            },
+            {
+              name: "second-valid.jpg",
+              mediaType: "image/jpeg",
+              bytes: paddedValidJpeg,
+            },
+          ],
+        },
+        new AbortController().signal,
+      )) {
+        events.push(e);
+      }
+
+      expect(promptCalls).toBe(2);
+      // Attempt 1 degraded first-truncated.jpg immediately and trimmed trailing NULs off second-valid.jpg.
+      expect(prompts[0]).toEqual([
+        { type: "text", text: "inspect these" },
+        {
+          type: "text",
+          text: '[An attached image "first-truncated.jpg" could not be decoded by Antigravity because the file appears malformed or incomplete (e.g. missing JPEG end-of-image marker). Let the user know so they can re-save or re-send it as PNG.]',
+        },
+        {
+          type: "image",
+          mimeType: "image/jpeg",
+          data: Buffer.from([
+            0xff, 0xd8, 0xff, 0xe0, 0x01, 0xff, 0xd9,
+          ]).toString("base64"),
+        },
+      ]);
+      // Attempt 2 stripped second-valid.jpg with its exact aligned filename!
+      expect(prompts[1]).toEqual([
+        { type: "text", text: "inspect these" },
+        {
+          type: "text",
+          text: '[An attached image "first-truncated.jpg" could not be decoded by Antigravity because the file appears malformed or incomplete (e.g. missing JPEG end-of-image marker). Let the user know so they can re-save or re-send it as PNG.]',
+        },
+        {
+          type: "text",
+          text: '[An attached image "second-valid.jpg" could not be decoded by Antigravity because the file appears malformed or incomplete (e.g. missing JPEG end-of-image marker). Let the user know so they can re-save or re-send it as PNG.]',
+        },
+      ]);
+      expect(events).toEqual([
+        { type: "text", text: "Handled both images." },
+        { type: "done" },
+      ]);
+      expect(logs).toContainEqual({
+        msg: "antigravity rejected image payload; retrying turn without unreadable images",
+        fields: {
+          reason: "invalid_image",
+          code: -32602,
+          imageCount: 1,
+          attempt: 1,
+        },
+      });
+      expect(JSON.stringify(logs)).not.toContain("/secret/path");
+      await session.close();
+    }
+
+    // Case 2: only a truncated JPEG -> degrades in buildPrompt on attempt 1 (promptCalls === 1, no RPC error).
+    {
+      const prompts: Array<Array<{ type: string; text?: string }>> = [];
+      let promptCalls = 0;
+      const { spawn } = makeFakeSpawn({
+        onFrame(frame, send) {
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: {
+                protocolVersion: 1,
+                agentCapabilities: { promptCapabilities: { image: true } },
+              },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: "agy-trunc-only" },
+            });
+          } else if (frame.method === "session/prompt") {
+            promptCalls++;
+            const params = frame.params as {
+              sessionId: string;
+              prompt: Array<{ type: string; text?: string }>;
+            };
+            prompts.push(params.prompt);
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Please resend as PNG." },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        },
+      });
+
+      const rt = antigravityRuntime({
+        dataDir,
+        env: { PATH: "/usr/bin" },
+        detect: async () => ({
+          status: "managed",
+          path: "/usr/bin/agy",
+          version: "1.5.27",
+        }),
+        enabled: () => true,
+        ownerOnly: () => true,
+        logger: silentLogger,
+        spawn,
+      });
+
+      const truncatedWithNuls = new Uint8Array(4 + 362);
+      truncatedWithNuls.set([0xff, 0xd8, 0xff, 0xda], 0);
+      const session = await rt.openSession(makeSpec(cwd));
+      const events: RuntimeEvent[] = [];
+      for await (const e of session.turn(
+        {
+          text: "read photo",
+          images: [
+            {
+              name: "cut.jpg",
+              mediaType: "image/jpeg",
+              bytes: truncatedWithNuls,
+            },
+          ],
+        },
+        new AbortController().signal,
+      )) {
+        events.push(e);
+      }
+
+      expect(promptCalls).toBe(1);
+      expect(prompts[0]?.some((item) => item.type === "image")).toBe(false);
+      expect(events).toEqual([
+        { type: "text", text: "Please resend as PNG." },
+        { type: "done" },
+      ]);
+      await session.close();
+    }
+  });
+
+  test("releases concurrency slot across setup backoff sleep while protecting spec.resumeId from storage pruning", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const acpDir = join(home, "antigravity-acp");
+    const convDir = join(acpDir, "conversations");
+    await mkdir(convDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(acpDir, "acp_token.json"), "{}", { mode: 0o600 });
+
+    // Create an old (past pruneGraceMs) valid conversation DB for taskA's resumeId.
+    const resumeId = "sess-protected-during-sleep";
+    const resumeDbPath = join(convDir, `${resumeId}.db`);
+    const db = new Database(resumeDbPath);
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+    );
+    db.close();
+    const oldTime = new Date(Date.now() - 120_000);
+    await utimes(resumeDbPath, oldTime, oldTime);
+
+    let spawnSeq = 0;
+    let sleepStarted!: () => void;
+    const waitSleepStarted = new Promise<void>((r) => {
+      sleepStarted = r;
+    });
+    let releaseSleep!: () => void;
+    const sleepGate = new Promise<void>((r) => {
+      releaseSleep = r;
+    });
+    const sleepMsSeen: number[] = [];
+
+    const spawn: AcpSpawn = () => {
+      const seq = ++spawnSeq;
+      const queue: string[] = [];
+      let wake: (() => void) | undefined;
+      let closed = false;
+      const send = (msg: object) => {
+        if (closed) return;
+        queue.push(JSON.stringify(msg));
+        wake?.();
+      };
+      return {
+        write(line: string) {
+          const frame = JSON.parse(line) as Record<string, unknown>;
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/resume") {
+            if (seq === 1) {
+              // Task A attempt 1 exits mid-setup -> triggers TASK_SETUP_BACKOFF_MS retry.
+              closed = true;
+              wake?.();
+              return;
+            }
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: `sess-taskb-${seq}` },
+            });
+          }
+        },
+        lines: {
+          async *[Symbol.asyncIterator]() {
+            for (;;) {
+              const next = queue.shift();
+              if (next !== undefined) yield next;
+              else if (closed) return;
+              else
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+            }
+          },
+        },
+        close() {
+          closed = true;
+          wake?.();
+        },
+      };
+    };
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { BOKY_ANTIGRAVITY_MAX_CONCURRENT: "2", PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      pruneGraceMs: 60_000,
+      referencedSessions: () => [],
+      logger: silentLogger,
+      spawn,
+      retrySleep: async (ms) => {
+        sleepMsSeen.push(ms);
+        sleepStarted();
+        await sleepGate;
+        return true;
+      },
+    });
+
+    // With maxConcurrent = 2, maxTaskConcurrent = 1.
+    // Start taskA (with resumeId): attempt 1 fails and sleeps in TASK_SETUP_BACKOFF_MS[0] (15_000).
+    const pTaskA = rt.openSession(makeSpec(cwd, { isTaskRun: true, resumeId }));
+    await waitSleepStarted;
+    expect(sleepMsSeen).toEqual([15_000]);
+
+    // While taskA is sleeping, taskB (also isTaskRun: true) MUST acquire the freed task slot,
+    // run storage hygiene (which must NOT prune taskA's resumeId DB!), open, and close.
+    const taskB = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    expect(taskB.resumeId).toBe("sess-taskb-2");
+    expect(existsSync(resumeDbPath)).toBe(true);
+    await taskB.close();
+
+    // Release taskA's backoff sleep -> taskA re-acquires the task slot and succeeds on attempt 2.
+    releaseSleep();
+    const taskA = await pTaskA;
+    expect(taskA.resumeId).toBe(resumeId);
+    expect(existsSync(resumeDbPath)).toBe(true);
+    await taskA.close();
+  });
+
+  test("keeps AccountCoordinator pinned for fresh taskA (no resumeId) across setup backoff sleep so waking while taskB is open still queues behind taskB", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let spawnSeq = 0;
+    let liveTransports = 0;
+    let peakLiveTransports = 0;
+    let sleepStarted!: () => void;
+    const waitSleepStarted = new Promise<void>((r) => {
+      sleepStarted = r;
+    });
+    let releaseSleep!: () => void;
+    const sleepGate = new Promise<void>((r) => {
+      releaseSleep = r;
+    });
+
+    const spawn: AcpSpawn = () => {
+      const seq = ++spawnSeq;
+      liveTransports++;
+      peakLiveTransports = Math.max(peakLiveTransports, liveTransports);
+      const queue: string[] = [];
+      let wake: (() => void) | undefined;
+      let closed = false;
+      const send = (msg: object) => {
+        if (closed) return;
+        queue.push(JSON.stringify(msg));
+        wake?.();
+      };
+      return {
+        write(line: string) {
+          const frame = JSON.parse(line) as Record<string, unknown>;
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            });
+          } else if (frame.method === "authenticate") {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            if (seq === 1) {
+              // Fresh taskA attempt 1 exits mid-setup -> sleeps in TASK_SETUP_BACKOFF_MS.
+              closed = true;
+              wake?.();
+              return;
+            }
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { sessionId: `sess-fresh-${seq}` },
+            });
+          }
+        },
+        lines: {
+          async *[Symbol.asyncIterator]() {
+            for (;;) {
+              const next = queue.shift();
+              if (next !== undefined) yield next;
+              else if (closed) return;
+              else
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+            }
+          },
+        },
+        close() {
+          if (!closed) {
+            closed = true;
+            liveTransports--;
+            wake?.();
+          } else if (seq === 1) {
+            // Attempt 1 ended its stream on exit; decrement liveTransports once on close().
+            liveTransports = Math.max(0, liveTransports - 1);
+          }
+        },
+      };
+    };
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { BOKY_ANTIGRAVITY_MAX_CONCURRENT: "2", PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      retrySleep: async () => {
+        sleepStarted();
+        await sleepGate;
+        return true;
+      },
+    });
+
+    // Fresh taskA (resumeId: undefined) fails attempt 1 and enters setup backoff sleep.
+    let taskASettled = false;
+    const pTaskA = rt
+      .openSession(makeSpec(cwd, { isTaskRun: true }))
+      .then((s) => {
+        taskASettled = true;
+        return s;
+      });
+    await waitSleepStarted;
+    expect(liveTransports).toBe(0);
+
+    // taskB acquires the single task slot (maxConcurrent: 2 -> maxTaskConcurrent = 1) and stays open.
+    const taskB = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    expect(taskB.resumeId).toBe("sess-fresh-2");
+    expect(liveTransports).toBe(1);
+
+    // Wake taskA WHILE taskB is still open: taskA must share the same coordinator and remain
+    // queued (NOT spawn a second concurrent task process).
+    releaseSleep();
+    await Bun.sleep(25);
+    expect(taskASettled).toBe(false);
+    expect(spawnSeq).toBe(2);
+    expect(liveTransports).toBe(1);
+
+    // Once taskB closes, taskA acquires the freed task slot and succeeds on attempt 2.
+    await taskB.close();
+    const taskA = await pTaskA;
+    expect(taskASettled).toBe(true);
+    expect(taskA.resumeId).toBe("sess-fresh-3");
+    expect(liveTransports).toBe(1);
+    expect(peakLiveTransports).toBe(1);
+    await taskA.close();
+    expect(liveTransports).toBe(0);
   });
 });
