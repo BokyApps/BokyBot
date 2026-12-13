@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { assembleHub } from "../assemble.ts";
 import { resolveConfig } from "../config/resolve.ts";
 import { createLogger } from "../log.ts";
@@ -255,5 +256,147 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
     expect(
       await bytes(await fetch(`${hub.url}/install/android/foss.apk`)),
     ).toBe("EXPLICIT-FOSS");
+  });
+
+  test("extracts android:versionName from a real APK manifest for Content-Disposition and rejects unsafe version strings", async () => {
+    const buildAxml = (versionName: string, utf8 = true): Buffer => {
+      const strs = ["versionName", "manifest", versionName];
+      const strData: Buffer[] = [];
+      const offsets: number[] = [];
+      let cur = 0;
+      for (const s of strs) {
+        offsets.push(cur);
+        if (utf8) {
+          const encoded = Buffer.from(s, "utf8");
+          const entry = Buffer.concat([
+            Buffer.from([s.length, encoded.length]),
+            encoded,
+            Buffer.from([0]),
+          ]);
+          strData.push(entry);
+          cur += entry.length;
+        } else {
+          const encoded = Buffer.from(s, "utf16le");
+          const hdr = Buffer.alloc(2);
+          hdr.writeUInt16LE(s.length, 0);
+          const entry = Buffer.concat([hdr, encoded, Buffer.from([0, 0])]);
+          strData.push(entry);
+          cur += entry.length;
+        }
+      }
+      const strBody = Buffer.concat(strData);
+      const pad = (4 - (strBody.length % 4)) % 4;
+      const strChunkSize = 28 + strs.length * 4 + strBody.length + pad;
+      const strChunk = Buffer.alloc(strChunkSize);
+      strChunk.writeUInt16LE(0x0001, 0);
+      strChunk.writeUInt16LE(28, 2);
+      strChunk.writeUInt32LE(strChunkSize, 4);
+      strChunk.writeUInt32LE(strs.length, 8);
+      strChunk.writeUInt32LE(utf8 ? 1 << 8 : 0, 16);
+      strChunk.writeUInt32LE(28 + strs.length * 4, 20);
+      for (let i = 0; i < offsets.length; i++) {
+        strChunk.writeUInt32LE(offsets[i] ?? 0, 28 + i * 4);
+      }
+      strBody.copy(strChunk, 28 + strs.length * 4);
+
+      const resChunk = Buffer.alloc(12);
+      resChunk.writeUInt16LE(0x0180, 0);
+      resChunk.writeUInt16LE(8, 2);
+      resChunk.writeUInt32LE(12, 4);
+      resChunk.writeUInt32LE(0x0101021c, 8);
+
+      // Start element: <manifest android:versionName="...">
+      const startChunk = Buffer.alloc(56);
+      startChunk.writeUInt16LE(0x0102, 0);
+      startChunk.writeUInt16LE(16, 2);
+      startChunk.writeUInt32LE(56, 4);
+      startChunk.writeInt32LE(-1, 16); // ns
+      startChunk.writeInt32LE(1, 20); // "manifest"
+      startChunk.writeUInt16LE(20, 24); // attrStart
+      startChunk.writeUInt16LE(20, 26); // attrSize
+      startChunk.writeUInt16LE(1, 28); // attrCount
+      // Attribute 0 at offset 36
+      startChunk.writeInt32LE(-1, 36); // ns
+      startChunk.writeInt32LE(0, 40); // "versionName"
+      startChunk.writeInt32LE(2, 44); // rawValue -> versionName
+      startChunk.writeUInt16LE(8, 48); // typedValue size
+      startChunk[51] = 0x03; // TYPE_STRING
+      startChunk.writeInt32LE(2, 52);
+
+      const body = Buffer.concat([strChunk, resChunk, startChunk]);
+      const root = Buffer.alloc(8);
+      root.writeUInt16LE(0x0003, 0);
+      root.writeUInt16LE(8, 2);
+      root.writeUInt32LE(8 + body.length, 4);
+      return Buffer.concat([root, body]);
+    };
+
+    const buildZipApk = (manifest: Buffer): Buffer => {
+      const name = Buffer.from("AndroidManifest.xml", "utf8");
+      const comp = deflateRawSync(manifest);
+      const local = Buffer.alloc(30 + name.length);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(8, 8);
+      local.writeUInt32LE(comp.length, 18);
+      local.writeUInt32LE(manifest.length, 22);
+      local.writeUInt16LE(name.length, 26);
+      name.copy(local, 30);
+
+      const cdOffset = local.length + comp.length;
+      const cd = Buffer.alloc(46 + name.length);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(8, 10);
+      cd.writeUInt32LE(comp.length, 20);
+      cd.writeUInt32LE(manifest.length, 24);
+      cd.writeUInt16LE(name.length, 28);
+      cd.writeUInt32LE(0, 42);
+      name.copy(cd, 46);
+
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(cd.length, 12);
+      eocd.writeUInt32LE(cdOffset, 16);
+
+      return Buffer.concat([local, comp, cd, eocd]);
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), "boky-android-ver-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(
+      join(dir, ANDROID_APPS.foss),
+      buildZipApk(buildAxml("0.3.0", true)),
+    );
+    writeFileSync(
+      join(dir, ANDROID_APPS.play),
+      buildZipApk(buildAxml("0.3.0-rc1", false)),
+    );
+
+    const hub = await routesHub(dir);
+    const rFoss = await fetch(`${hub.url}/install/android/foss.apk`);
+    expect(rFoss.status).toBe(200);
+    expect(rFoss.headers.get("content-disposition")).toBe(
+      'attachment; filename="bokybot-foss-0.3.0.apk"',
+    );
+    const rPlay = await fetch(`${hub.url}/install/android/play.apk`);
+    expect(rPlay.status).toBe(200);
+    expect(rPlay.headers.get("content-disposition")).toBe(
+      'attachment; filename="bokybot-play-0.3.0-rc1.apk"',
+    );
+
+    // Replacing the APK with an unsafe versionName falls back cleanly to unversioned filename.
+    writeFileSync(
+      join(dir, ANDROID_APPS.foss),
+      buildZipApk(buildAxml('0.4.0"; evil', true)),
+    );
+    const rUnsafe = await fetch(`${hub.url}/install/android/foss.apk`);
+    expect(rUnsafe.status).toBe(200);
+    expect(rUnsafe.headers.get("content-disposition")).toBe(
+      'attachment; filename="bokybot-foss.apk"',
+    );
   });
 });

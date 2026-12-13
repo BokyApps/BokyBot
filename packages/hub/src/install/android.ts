@@ -23,6 +23,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "hono";
 import type { HubApp, HubEnv } from "../http.ts";
+import { readApkVersionName } from "./apk-version.ts";
 
 /** The two builds, by the name they are served under. */
 export const ANDROID_APPS = {
@@ -51,30 +52,56 @@ export function isAndroidInstallPath(path: string): boolean {
 export function androidRoutes(options: AndroidRoutesOptions) {
   const notFound = (c: Context<HubEnv>) => c.json({ error: "not_found" }, 404);
 
-  /** The build, or null when it is missing, a symlink or anything but a regular file. */
-  const apk = (flavour: AndroidFlavour): Bun.BunFile | null => {
+  const versionCache = new Map<
+    AndroidFlavour,
+    { mtimeMs: number; size: number; version: string | null }
+  >();
+
+  /** The build and its download filename, or null when missing, a symlink, or not a regular file. */
+  const apk = (
+    flavour: AndroidFlavour,
+  ): { file: Bun.BunFile; downloadName: string } | null => {
     if (!options.androidDir) return null;
     const path = join(options.androidDir, ANDROID_APPS[flavour]);
+    let stat: ReturnType<typeof lstatSync>;
     try {
-      if (!lstatSync(path).isFile()) return null;
+      stat = lstatSync(path);
+      if (!stat.isFile()) return null;
     } catch {
       return null;
     }
-    return Bun.file(path);
+    const cached = versionCache.get(flavour);
+    let version: string | null;
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      version = cached.version;
+    } else {
+      version = readApkVersionName(path, stat.size);
+      versionCache.set(flavour, {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        version,
+      });
+    }
+    const downloadName = version
+      ? `bokybot-${flavour}-${version}.apk`
+      : ANDROID_APPS[flavour];
+    return { file: Bun.file(path), downloadName };
   };
 
-  const headers = (file: Bun.BunFile, flavour: AndroidFlavour) => ({
+  const headers = (file: Bun.BunFile, downloadName: string) => ({
     "content-type": APK_TYPE,
-    "content-disposition": `attachment; filename="${ANDROID_APPS[flavour]}"`,
+    "content-disposition": `attachment; filename="${downloadName}"`,
     "x-content-type-options": "nosniff",
     "cache-control": "no-cache",
     "content-length": String(file.size),
   });
 
   const serve = (flavour: AndroidFlavour) => (c: Context<HubEnv>) => {
-    const file = apk(flavour);
-    if (!file) return notFound(c);
-    return new Response(file, { headers: headers(file, flavour) });
+    const found = apk(flavour);
+    if (!found) return notFound(c);
+    return new Response(found.file, {
+      headers: headers(found.file, found.downloadName),
+    });
   };
 
   return (app: HubApp) => {
