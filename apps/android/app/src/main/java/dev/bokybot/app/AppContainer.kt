@@ -18,6 +18,7 @@ import dev.bokybot.app.node.PlatformDeviceAccessFactory
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.push.ForegroundHub
 import dev.bokybot.app.push.Notifier
+import dev.bokybot.app.push.LiveNotification
 import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.HubRpcClient
 import dev.bokybot.app.rpc.OkHttpWsTransport
@@ -247,6 +248,13 @@ class AppContainer(context: Context) {
           deviceAccess.onHubSignedOut(hub.id)
         },
         bootstrapClient = bootstrapHttpClient,
+        onLiveEvents = { events, state ->
+          if (secretStore.getSessionToken(hub.id) != null) {
+            events.forEach { event ->
+              LiveNotification.preview(event, state)?.let { notifier.show(hub, it, _hubs.value.size > 1) }
+            }
+          }
+        },
       )
     _activeClient.value = client
     client.start()

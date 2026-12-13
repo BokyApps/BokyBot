@@ -170,6 +170,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   private val _pushBusy = MutableStateFlow(false)
   val pushBusy: StateFlow<Boolean> = _pushBusy.asStateFlow()
 
+  private val _appNotificationsEnabled = MutableStateFlow(false)
+  val appNotificationsEnabled: StateFlow<Boolean> = _appNotificationsEnabled.asStateFlow()
+  private val _pushDistributorAvailable = MutableStateFlow(false)
+  val pushDistributorAvailable: StateFlow<Boolean> = _pushDistributorAvailable.asStateFlow()
+
+  fun refreshNotificationSettings() {
+    _appNotificationsEnabled.value = container.notifier.isEnabled() &&
+      androidx.core.app.NotificationManagerCompat.from(container.appContext).areNotificationsEnabled()
+    _pushDistributorAvailable.value = PushRegistry.hasDistributor(container.appContext)
+    _pushEndpoint.value = activeHub.value?.let { PushRegistry.endpoint(container.appContext, it.id) }
+  }
+
   private val uploadCalls = ConcurrentHashMap<String, Call>()
 
   private var onboardingAttemptInFlight = false
@@ -359,7 +371,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun reconnect() {
-    container.activeClient.value?.reconnectNow()
+    container.activeClient.value?.reconnectNow(force = true)
   }
 
   fun trustNewHubKey(offeredKeyId: String?) {

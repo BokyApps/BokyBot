@@ -72,6 +72,8 @@ fun SettingsScreen(
   hasSessionToken: Boolean,
   pushEndpoint: PushEndpointInfo?,
   pushBusy: Boolean,
+  appNotificationsEnabled: Boolean,
+  pushDistributorAvailable: Boolean,
   themeMode: ThemeMode,
   deviceAccess: DeviceAccessSnapshot,
   deviceAccessActions: DeviceAccessActions,
@@ -84,6 +86,8 @@ fun SettingsScreen(
   onReconnect: () -> Unit,
   onResetKeyPin: (String) -> Unit,
   onTogglePush: (enable: Boolean) -> Unit,
+  onToggleAppNotifications: (Boolean) -> Unit,
+  onOpenNotificationSettings: () -> Unit,
   onSetThemeMode: (ThemeMode) -> Unit,
   onShowToast: (String) -> Unit,
   modifier: Modifier = Modifier,
@@ -198,7 +202,23 @@ fun SettingsScreen(
 
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-          // Push Notifications
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("App notifications", style = MaterialTheme.typography.bodyMedium)
+              Text(
+                "Replies, approvals, secret requests and task results outside the open conversation. Works while connected to this Hub.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(checked = appNotificationsEnabled, onCheckedChange = onToggleAppNotifications)
+          }
+          TextButton(onClick = onOpenNotificationSettings) { Text("Android notification settings") }
+
+          // Push supplements local events when Android suspends or closes the app.
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -210,19 +230,20 @@ fun SettingsScreen(
             )
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-              Text("Push notifications", style = MaterialTheme.typography.bodyMedium)
+              Text("Background push via UnifiedPush", style = MaterialTheme.typography.bodyMedium)
               Text(
                 text =
-                  if (pushEndpoint != null) "UnifiedPush registered"
-                  else if (BuildConfig.FLAVOR == "foss") "Requires a UnifiedPush distributor (e.g. ntfy)"
-                  else "Receive replies when backgrounded",
+                  if (!pushDistributorAvailable) "No distributor detected. Install ntfy or another UnifiedPush distributor for delivery when the app is disconnected."
+                  else if (pushEndpoint != null) "Distributor detected · registered for this Hub"
+                  else "Distributor detected. Enable delivery when the app is disconnected.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
             Switch(
               checked = pushEndpoint != null,
-              enabled = !pushBusy && connectionState == ConnectionState.Live,
+              enabled = !pushBusy && (pushEndpoint != null ||
+                (pushDistributorAvailable && appNotificationsEnabled && connectionState == ConnectionState.Live)),
               onCheckedChange = onTogglePush,
             )
           }

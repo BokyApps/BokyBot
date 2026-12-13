@@ -27,6 +27,7 @@ sealed interface PushPayload {
     val title: String,
     val body: String,
     val at: Long,
+    val notificationId: String? = null,
   ) : PushPayload
 
   /** Content-free: a wake-up, or a payload this build cannot use. */
@@ -107,7 +108,8 @@ sealed interface PushPayload {
           else -> return null
         }
       if (at < 0) return null
-      return Preview(kind, conversationId, botId, botName, title, body, at)
+      val notificationId = optionalText(message, "notificationId", 160)
+      return Preview(kind, conversationId, botId, botName, title, body, at, notificationId)
     }
 
     /** An id, when the field is present; a present field of the wrong shape is [Bad]. */

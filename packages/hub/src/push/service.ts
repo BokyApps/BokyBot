@@ -169,6 +169,22 @@ function wakeFor(
   return null;
 }
 
+/** Shared by native live events and encrypted push; no message or secret text. */
+function notificationIdFor(event: Event): string {
+  switch (event.type) {
+    case "run.finished":
+      return `run:${event.data.run.id}`;
+    case "message.created":
+      return `message:${event.data.message.id}`;
+    case "approval.requested":
+      return `approval:${event.data.approval.id}`;
+    case "secret.requested":
+      return `secret:${event.data.request.id}`;
+    default:
+      return `event:${event.seq}`;
+  }
+}
+
 export function createPush(options: PushServiceOptions): PushService {
   const { db, logger } = options;
   const now = options.now ?? Date.now;
@@ -272,6 +288,7 @@ export function createPush(options: PushServiceOptions): PushService {
           : clipPreviewText(action, PREVIEW_BODY_MAX);
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "approval",
             title,
             body,
@@ -310,6 +327,7 @@ export function createPush(options: PushServiceOptions): PushService {
           : "Secret requested";
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "approval",
             title,
             body,
@@ -342,6 +360,7 @@ export function createPush(options: PushServiceOptions): PushService {
           : "Help needed";
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "approval",
             title,
             body,
@@ -365,6 +384,7 @@ export function createPush(options: PushServiceOptions): PushService {
           : "Recipe broken";
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "error",
             title: "Error — BokyBot",
             body,
@@ -399,6 +419,7 @@ export function createPush(options: PushServiceOptions): PushService {
             : "Something went wrong";
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "error",
             title,
             body,
@@ -467,6 +488,7 @@ export function createPush(options: PushServiceOptions): PushService {
           }
           return buildPreview(
             {
+              notificationId: notificationIdFor(event),
               kind: "error",
               title,
               body,
@@ -501,6 +523,7 @@ export function createPush(options: PushServiceOptions): PushService {
           }
           return buildPreview(
             {
+              notificationId: notificationIdFor(event),
               kind: "task",
               title,
               body,
@@ -536,6 +559,7 @@ export function createPush(options: PushServiceOptions): PushService {
               : "Run cancelled";
           return buildPreview(
             {
+              notificationId: notificationIdFor(event),
               kind: run.trigger === "routine" ? "routine" : "message",
               title,
               body,
@@ -553,6 +577,7 @@ export function createPush(options: PushServiceOptions): PushService {
           run.trigger === "routine" ? "Routine finished" : "New message";
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: run.trigger === "routine" ? "routine" : "message",
             title,
             body,
@@ -601,6 +626,7 @@ export function createPush(options: PushServiceOptions): PushService {
           : approval.tool;
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "approval",
             body,
             at: event.ts,
@@ -624,6 +650,7 @@ export function createPush(options: PushServiceOptions): PushService {
         );
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "approval",
             body: "Secret requested",
             at: event.ts,
@@ -646,6 +673,7 @@ export function createPush(options: PushServiceOptions): PushService {
         );
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "approval",
             body: "Help needed",
             at: event.ts,
@@ -668,6 +696,7 @@ export function createPush(options: PushServiceOptions): PushService {
           : "Recipe broken";
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "note",
             body,
             at: event.ts,
@@ -684,6 +713,7 @@ export function createPush(options: PushServiceOptions): PushService {
         );
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: "message",
             body: message.text.trim() === "" ? "Finished" : message.text,
             at: event.ts,
@@ -716,6 +746,7 @@ export function createPush(options: PushServiceOptions): PushService {
               : "Run failed";
           return buildPreview(
             {
+              notificationId: notificationIdFor(event),
               kind: run.trigger === "routine" ? "routine" : "message",
               body,
               at: event.ts,
@@ -748,6 +779,7 @@ export function createPush(options: PushServiceOptions): PushService {
                 : "Task finished";
           return buildPreview(
             {
+              notificationId: notificationIdFor(event),
               kind: "note",
               body,
               at: event.ts,
@@ -761,6 +793,7 @@ export function createPush(options: PushServiceOptions): PushService {
         }
         return buildPreview(
           {
+            notificationId: notificationIdFor(event),
             kind: run.trigger === "routine" ? "routine" : "message",
             body:
               answerText !== ""

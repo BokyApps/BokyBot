@@ -1,6 +1,7 @@
 package dev.bokybot.app.push
 
 import dev.bokybot.app.BuildConfig
+import dev.bokybot.app.BokyApp
 import dev.bokybot.app.PrefsKeyValue
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
@@ -47,13 +48,13 @@ class BokyPushService : PushService() {
 
   override fun onMessage(message: PushMessage, instance: String) {
     val hub = hub(instance) ?: return
-    // The active WebSocket connection already displays the reply while this Hub is foreground.
-    if (ForegroundHub.isForeground(hub.id)) return
+    val container = (application as BokyApp).container
+    if (container.secretStore.getSessionToken(hub.id) == null) return
     // Only the connector's decrypted plaintext may become a preview; a message it could not
     // decrypt falls back to the content-free notice rather than being parsed as if it were.
     val payload = if (message.decrypted) PushPayload.parse(message.content) else PushPayload.Wake
     val multipleHubs = hubs().size > 1
-    Notifier(this).show(hub, payload, multipleHubs)
+    container.notifier.show(hub, payload, multipleHubs)
   }
 
   private fun hub(instance: String): Hub? = hubs().firstOrNull { it.id == instance }
