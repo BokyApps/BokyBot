@@ -1,6 +1,7 @@
 package dev.bokybot.app.security
 
 import dev.bokybot.app.core.KeyValue
+import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.KeyGenerator
@@ -161,5 +162,71 @@ class EncryptedHubSecretStoreTest {
     assertFalse(store.setNodeIdentity(hubA, identity.copy(deviceId = "bad_id")))
     store.clearNodeIdentity(hubA)
     assertNull(store.getNodeIdentity(hubA))
+  }
+
+  @Test
+  fun `stale ciphertext from a rotated or wiped keystore key fails closed and purges safely`() {
+    val kv = MemoryKeyValue()
+    val oldStore = EncryptedHubSecretStore(kv, softwareCipher())
+    val pair = dev.bokybot.app.node.Ed25519Crypto.generateKeyPair()
+    val hubKeys = dev.bokybot.app.node.Ed25519Crypto.generateKeyPair()
+    val hubFp = dev.bokybot.app.node.Ed25519Crypto.keyFingerprint(hubKeys.publicKey)!!
+    val identity =
+      StoredNodeIdentity(
+        deviceId = "dev_android01",
+        deviceName = "Pixel 9",
+        userId = "usr_owner0001",
+        privateKeySeed = pair.privateKeySeed,
+        publicKey = pair.publicKey,
+        hubPublicKey = hubKeys.publicKey,
+        hubKeyId = hubFp,
+        certSerial = "0123456789abcdef0123456789abcdef",
+      )
+
+    assertTrue(oldStore.setSessionToken(hubA, validToken))
+    assertTrue(oldStore.setPinnedHubKeyId(hubA, validPin))
+    assertTrue(oldStore.setNodeIdentity(hubA, identity))
+
+    // Simulate a reinstall/restore where prefs survived but AndroidKeyStore generated a new key.
+    val newStore = EncryptedHubSecretStore(kv, softwareCipher())
+    assertNull(newStore.getSessionToken(hubA))
+    assertNull(newStore.getPinnedHubKeyId(hubA))
+    assertNull(newStore.getNodeIdentity(hubA))
+
+    // Permanently undecryptable stale entries must be purged so storage recovers cleanly.
+    assertNull(kv.map["token.$hubA"])
+    assertNull(kv.map["keypin.$hubA"])
+    assertNull(kv.map["nodeid.$hubA"])
+
+    // Writing fresh credentials with the new key must succeed immediately.
+    val freshToken = "fresh_session_token_0123456789abcdef"
+    assertTrue(newStore.setSessionToken(hubA, freshToken))
+    assertEquals(freshToken, newStore.getSessionToken(hubA))
+  }
+
+  @Test
+  fun `transient keystore failure fails closed without purging valid ciphertext`() {
+    val kv = MemoryKeyValue()
+    val gen = KeyGenerator.getInstance("AES")
+    gen.init(256, SecureRandom())
+    val key: SecretKey = gen.generateKey()
+    var failKeystore = false
+    val cipher =
+      AesGcmSecretCipher {
+        if (failKeystore) throw GeneralSecurityException("keystore temporarily unavailable")
+        key
+      }
+    val store = EncryptedHubSecretStore(kv, cipher)
+
+    assertTrue(store.setSessionToken(hubA, validToken))
+    val storedRaw = kv.map["token.$hubA"]
+
+    failKeystore = true
+    assertNull(store.getSessionToken(hubA))
+    // Valid ciphertext must remain intact across transient Keystore failures.
+    assertEquals(storedRaw, kv.map["token.$hubA"])
+
+    failKeystore = false
+    assertEquals(validToken, store.getSessionToken(hubA))
   }
 }
