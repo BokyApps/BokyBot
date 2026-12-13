@@ -256,4 +256,52 @@ describe("DF-32 runtime sessions", () => {
     expect(s.runtimeSessions.brainGeneration(alice.bot.id)).toBe(genA + 1);
     expect(s.runtimeSessions.brainGeneration(other.bot.id)).toBe(genB + 1);
   });
+
+  test("listResumeIds returns distinct stored resume ids for bare and scoped keys of that runtime only", () => {
+    const s = memoryStorage();
+    const alice = seedTenant(s, "alice", "owner");
+    const second = s.conversations.create(alice.user.id, {
+      id: newId("conversation"),
+      botId: alice.bot.id,
+      title: "task thread",
+      createdAt: T0 + 2,
+      updatedAt: T0 + 2,
+    });
+    s.runtimeSessions.put(
+      alice.user.id,
+      alice.conversation.id,
+      "antigravity" as RuntimeId,
+      "agy-legacy-1",
+    );
+    s.runtimeSessions.put(
+      alice.user.id,
+      alice.conversation.id,
+      `antigravity:default:${alice.bot.id}` as RuntimeId,
+      "agy-main-1",
+    );
+    s.runtimeSessions.put(
+      alice.user.id,
+      second.id,
+      `antigravity:default:${alice.bot.id}` as RuntimeId,
+      "agy-task-1",
+    );
+    s.runtimeSessions.put(
+      alice.user.id,
+      second.id,
+      `codex:default:${alice.bot.id}` as RuntimeId,
+      "codex-other",
+    );
+    s.runtimeSessions.put(
+      alice.user.id,
+      second.id,
+      `antigravity-extra:default:${alice.bot.id}` as RuntimeId,
+      "prefix-collision",
+    );
+
+    expect(s.runtimeSessions.listResumeIds("antigravity").sort()).toEqual([
+      "agy-legacy-1",
+      "agy-main-1",
+      "agy-task-1",
+    ]);
+  });
 });

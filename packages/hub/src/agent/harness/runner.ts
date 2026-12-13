@@ -453,6 +453,7 @@ export async function executeRuntime(
     expiresAt:
       maxRunMs === undefined ? Number.POSITIVE_INFINITY : now() + maxRunMs,
     now,
+    logger,
   });
   let sessionEnded = false;
   let session: Awaited<ReturnType<typeof adapter.openSession>>;
@@ -545,6 +546,7 @@ export async function executeRuntime(
       ...(ctx.taskContext !== undefined
         ? { isTaskRun: true, allowSwarm: ctx.taskContext.allowSwarm }
         : {}),
+      ...(delegation !== undefined ? { isDelegation: true } : {}),
       approvals: approvalsNow,
       ownerOnly: ownerUnshared,
       approve: async (req) => {

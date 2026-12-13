@@ -2,12 +2,14 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,10 +28,13 @@ import {
   antigravityRunRefusal,
   antigravityRuntime,
   antigravitySupported,
+  DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
   isAntigravityErrorChunk,
+  MAX_ANTIGRAVITY_MAX_CONCURRENT,
   parseAntigravityAuthorizationUrl,
   parseAntigravityErrorStep,
   prepareAntigravityProfile,
+  resolveAntigravityMaxConcurrent,
   watchAntigravityTurnOutcome,
 } from "./antigravity.ts";
 import {
@@ -4461,6 +4466,886 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     expect(logs.some((l) => l.msg.includes("rejected image payload"))).toBe(
       false,
     );
+    await session.close();
+  });
+
+  test("resolveAntigravityMaxConcurrent parses explicit, env, and process.env overrides safely and never leaks env to child", () => {
+    const saved = process.env.BOKY_ANTIGRAVITY_MAX_CONCURRENT;
+    try {
+      delete process.env.BOKY_ANTIGRAVITY_MAX_CONCURRENT;
+      expect(resolveAntigravityMaxConcurrent(undefined, {})).toBe(
+        DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
+      );
+      expect(resolveAntigravityMaxConcurrent(4, {})).toBe(4);
+      expect(resolveAntigravityMaxConcurrent(999, {})).toBe(
+        MAX_ANTIGRAVITY_MAX_CONCURRENT,
+      );
+      expect(resolveAntigravityMaxConcurrent(0, {})).toBe(
+        DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
+      );
+      expect(
+        resolveAntigravityMaxConcurrent(undefined, {
+          BOKY_ANTIGRAVITY_MAX_CONCURRENT: " 3 ",
+        }),
+      ).toBe(3);
+      expect(
+        resolveAntigravityMaxConcurrent(undefined, {
+          BOKY_ANTIGRAVITY_MAX_CONCURRENT: "invalid",
+        }),
+      ).toBe(DEFAULT_ANTIGRAVITY_MAX_CONCURRENT);
+      expect(
+        resolveAntigravityMaxConcurrent(undefined, {
+          BOKY_ANTIGRAVITY_MAX_CONCURRENT: "0",
+        }),
+      ).toBe(DEFAULT_ANTIGRAVITY_MAX_CONCURRENT);
+
+      process.env.BOKY_ANTIGRAVITY_MAX_CONCURRENT = "5";
+      expect(resolveAntigravityMaxConcurrent(undefined, {})).toBe(5);
+      expect(
+        resolveAntigravityMaxConcurrent(undefined, {
+          BOKY_ANTIGRAVITY_MAX_CONCURRENT: "2",
+        }),
+      ).toBe(2);
+
+      const childEnv = antigravityEnv("/tmp/agy-home", {
+        PATH: "/usr/bin",
+        BOKY_ANTIGRAVITY_MAX_CONCURRENT: "5",
+      });
+      expect(childEnv.BOKY_ANTIGRAVITY_MAX_CONCURRENT).toBeUndefined();
+    } finally {
+      if (saved === undefined)
+        delete process.env.BOKY_ANTIGRAVITY_MAX_CONCURRENT;
+      else process.env.BOKY_ANTIGRAVITY_MAX_CONCURRENT = saved;
+    }
+  });
+
+  test("sessionOpenGate strictly serializes the full spawn -> initialize -> authenticate -> session/new pipeline across processes and respects AbortSignal", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+
+    let inStartup = 0;
+    let maxInStartup = 0;
+    let spawnSeq = 0;
+    const timeline: string[] = [];
+    const startupGates = new Map<number, () => void>();
+    const startupEntered = new Map<number, () => void>();
+    const waitStartup = (n: number) =>
+      new Promise<void>((resolve) => {
+        startupEntered.set(n, resolve);
+      });
+
+    const spawn: AcpSpawn = () => {
+      const id = ++spawnSeq;
+      inStartup++;
+      maxInStartup = Math.max(maxInStartup, inStartup);
+      timeline.push(`spawn:${id}`);
+      const queue: string[] = [];
+      let wake: (() => void) | undefined;
+      let closed = false;
+      const send = (msg: object) => {
+        if (closed) return;
+        queue.push(JSON.stringify(msg));
+        wake?.();
+      };
+      return {
+        write(line: string) {
+          const frame = JSON.parse(line) as Record<string, unknown>;
+          if (frame.method === "initialize") {
+            timeline.push(`init:${id}`);
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            });
+          } else if (frame.method === "authenticate") {
+            timeline.push(`auth:${id}`);
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            timeline.push(`new:start:${id}`);
+            startupEntered.get(id)?.();
+            const finishNew = () => {
+              timeline.push(`new:end:${id}`);
+              inStartup--;
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { sessionId: `sess-serial-${id}` },
+              });
+            };
+            if (id === 1) {
+              startupGates.set(id, finishNew);
+            } else {
+              finishNew();
+            }
+          } else if (frame.method === "session/prompt") {
+            timeline.push(`prompt:${id}`);
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        },
+        lines: {
+          async *[Symbol.asyncIterator]() {
+            for (;;) {
+              const next = queue.shift();
+              if (next !== undefined) yield next;
+              else if (closed) return;
+              else
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+            }
+          },
+        },
+        close() {
+          closed = true;
+          wake?.();
+        },
+      };
+    };
+
+    const baseOpts = {
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed" as const,
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      maxConcurrent: 3,
+    };
+    // Two separate runtime instances targeting the same account dataDir must still share sessionOpenGate!
+    const rtA = antigravityRuntime(baseOpts);
+    const rtB = antigravityRuntime(baseOpts);
+
+    const started1 = waitStartup(1);
+    const p1 = rtA.openSession(makeSpec(cwd));
+    await started1;
+
+    // Queue a 2nd session that will be aborted while waiting on sessionOpenGate, and a 3rd behind it.
+    const abort2 = new AbortController();
+    const p2 = rtB.openSession(makeSpec(cwd, { signal: abort2.signal }));
+    const p3 = rtB.openSession(makeSpec(cwd));
+    await Bun.sleep(15);
+
+    // Neither p2 nor p3 may have spawned while p1 is still in session/new!
+    expect(spawnSeq).toBe(1);
+    expect(timeline).toEqual(["spawn:1", "init:1", "auth:1", "new:start:1"]);
+
+    // Aborting p2 rejects immediately without spawning and leaves p3 queued cleanly.
+    abort2.abort(new Error("user cancelled p2"));
+    await expect(p2).rejects.toThrow("user cancelled p2");
+    expect(spawnSeq).toBe(1);
+
+    // Release p1's session/new -> p1 finishes opening, and p3 now runs its full startup sequentially.
+    startupGates.get(1)?.();
+    const [s1, s3] = await Promise.all([p1, p3]);
+    expect(maxInStartup).toBe(1);
+    expect(spawnSeq).toBe(2);
+    expect(timeline).toEqual([
+      "spawn:1",
+      "init:1",
+      "auth:1",
+      "new:start:1",
+      "new:end:1",
+      "spawn:2",
+      "init:2",
+      "auth:2",
+      "new:start:2",
+      "new:end:2",
+    ]);
+    expect(s1.resumeId).toBe("sess-serial-1");
+    expect(s3.resumeId).toBe("sess-serial-2");
+    await Promise.all([s1.close(), s3.close()]);
+  });
+
+  test("sessionOpenGate releases before retrySleep backoff so another session can start while a failed session sleeps", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let spawnCount = 0;
+    let releaseRetrySleep!: () => void;
+    let notifySleeping!: () => void;
+    const enteredSleep = new Promise<void>((resolve) => {
+      notifySleeping = resolve;
+    });
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          spawnCount++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          if (spawnCount === 1) {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: {
+                code: -32603,
+                message: "No browser is available here",
+              },
+            });
+          } else {
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          }
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: `sess-backoff-${spawnCount}` },
+          });
+        }
+      },
+    });
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    await mkdir(join(home, "antigravity-acp"), { recursive: true });
+    await writeFile(join(home, "antigravity-acp", "acp_token.json"), "{}");
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+      maxConcurrent: 2,
+      retrySleep: async () => {
+        notifySleeping();
+        await new Promise<void>((resolve) => {
+          releaseRetrySleep = resolve;
+        });
+        return true;
+      },
+    });
+
+    const slowTask = rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    await enteredSleep;
+
+    // While slowTask sleeps in retry backoff, an interactive session opens immediately!
+    const fastChat = await rt.openSession(makeSpec(cwd));
+    expect(fastChat.resumeId).toBe("sess-backoff-2");
+
+    releaseRetrySleep();
+    const recoveredTask = await slowTask;
+    expect(recoveredTask.resumeId).toBe("sess-backoff-3");
+    await Promise.all([fastChat.close(), recoveredTask.close()]);
+  });
+
+  test("concurrency cap queues excess background tasks, prioritizes interactive chats, prevents delegation deadlock, and releases slots on close, error, and abort", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    let liveTransports = 0;
+    let peakLiveTransports = 0;
+    const openOrder: string[] = [];
+    let failNextSetup = false;
+    let failNextModel = false;
+
+    const spawn: AcpSpawn = () => {
+      liveTransports++;
+      peakLiveTransports = Math.max(peakLiveTransports, liveTransports);
+      const queue: string[] = [];
+      let wake: (() => void) | undefined;
+      let closed = false;
+      const send = (msg: object) => {
+        if (closed) return;
+        queue.push(JSON.stringify(msg));
+        wake?.();
+      };
+      return {
+        write(line: string) {
+          const frame = JSON.parse(line) as Record<string, unknown>;
+          if (frame.method === "initialize") {
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { protocolVersion: 1 },
+            });
+          } else if (frame.method === "authenticate") {
+            if (failNextSetup) {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                error: { code: -32000, message: "auth required" },
+              });
+              return;
+            }
+            send({ jsonrpc: "2.0", id: frame.id, result: {} });
+          } else if (frame.method === "session/new") {
+            const label = `sid-${openOrder.length + 1}`;
+            openOrder.push(label);
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: {
+                sessionId: label,
+                ...(failNextModel
+                  ? {
+                      models: {
+                        availableModels: [{ modelId: "only-other-model" }],
+                      },
+                    }
+                  : {}),
+              },
+            });
+          }
+        },
+        lines: {
+          async *[Symbol.asyncIterator]() {
+            for (;;) {
+              const next = queue.shift();
+              if (next !== undefined) yield next;
+              else if (closed) return;
+              else
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+            }
+          },
+        },
+        close() {
+          if (!closed) {
+            closed = true;
+            liveTransports--;
+            wake?.();
+          }
+        },
+      };
+    };
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { BOKY_ANTIGRAVITY_MAX_CONCURRENT: "2", PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    // 1. Open 2 background tasks -> fills both concurrency slots.
+    const t1 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    const t2 = await rt.openSession(makeSpec(cwd, { isTaskRun: true }));
+    expect(liveTransports).toBe(2);
+
+    // 2. Queue 3 more background tasks + 1 interactive chat while both slots are full.
+    const events: string[] = [];
+    const abortT4 = new AbortController();
+    const pT3 = rt.openSession(makeSpec(cwd, { isTaskRun: true })).then((s) => {
+      events.push("task-3");
+      return s;
+    });
+    const pT4 = rt.openSession(
+      makeSpec(cwd, { isTaskRun: true, signal: abortT4.signal }),
+    );
+    const pT5 = rt.openSession(makeSpec(cwd, { isTaskRun: true })).then((s) => {
+      events.push("task-5");
+      return s;
+    });
+    const pChat = rt
+      .openSession(makeSpec(cwd, { isTaskRun: false, personTyped: true }))
+      .then((s) => {
+        events.push("main-chat");
+        return s;
+      });
+
+    await Bun.sleep(15);
+    // Still strictly capped at 2 spawned processes!
+    expect(liveTransports).toBe(2);
+    expect(events).toEqual([]);
+
+    // 3. A synchronous child delegation (`isDelegation: true`) does NOT deadlock even while slots are full!
+    const childDelegation = await rt.openSession(
+      makeSpec(cwd, { isDelegation: true, personTyped: false }),
+    );
+    expect(childDelegation.resumeId).toBe("sid-3");
+    await childDelegation.close();
+    // After childDelegation closes, activeCount goes 3 -> 2 (still at cap 2), so queued tasks stay queued.
+    await Bun.sleep(10);
+    expect(events).toEqual([]);
+
+    // 4. Aborting queued task-4 rejects promptly without leaking a slot or blocking others.
+    abortT4.abort(new Error("cancel task 4"));
+    await expect(pT4).rejects.toThrow("cancel task 4");
+
+    // 5. Closing t1 (plus an extra idempotent close() call) wakes interactive `main-chat` FIRST ahead of task-3 and task-5!
+    await t1.close();
+    await t1.close();
+    const sChat = await pChat;
+    expect(events).toEqual(["main-chat"]);
+    expect(liveTransports).toBe(2);
+
+    // 6. Closing sChat and t2 drains task-3 and task-5 in FIFO order!
+    await sChat.close();
+    const sT3 = await pT3;
+    expect(events).toEqual(["main-chat", "task-3"]);
+    await t2.close();
+    const sT5 = await pT5;
+    expect(events).toEqual(["main-chat", "task-3", "task-5"]);
+
+    // 7. Verify setup failure AND model setup failure both release their slots cleanly.
+    await sT3.close();
+    failNextSetup = true;
+    await expect(rt.openSession(makeSpec(cwd))).rejects.toThrow(
+      ANTIGRAVITY_SIGN_IN_REQUIRED,
+    );
+    failNextSetup = false;
+
+    failNextModel = true;
+    await expect(
+      rt.openSession(makeSpec(cwd, { model: "wanted-model" })),
+    ).rejects.toThrow("Antigravity did not take the selected model");
+    failNextModel = false;
+
+    // Because both failures released their slots (only sT5 is still open = 1/2), a new session opens immediately!
+    const afterErrors = await rt.openSession(makeSpec(cwd));
+    expect(liveTransports).toBe(2);
+    await Promise.all([sT5.close(), afterErrors.close()]);
+    expect(liveTransports).toBe(0);
+    // Peak was 3 only during the intentional `isDelegation` burst; normal runs never exceeded 2!
+    expect(peakLiveTransports).toBe(3);
+  });
+
+  test("storage hygiene repairs readonly DBs, deletes corrupt/unreferenced conversation DBs and probeModels DBs, preserves referenced & active sessions, and ignores symlinks", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const acpDir = join(home, "antigravity-acp");
+    const convDir = join(acpDir, "conversations");
+    const tmpRoot = join(acpDir, "tmp");
+    await mkdir(convDir, { recursive: true, mode: 0o700 });
+    await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
+    await writeFile(join(acpDir, "acp_token.json"), "{}", { mode: 0o600 });
+
+    const makeValidDb = (filePath: string) => {
+      const db = new Database(filePath);
+      db.exec(
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+      );
+      db.close();
+    };
+
+    // 1. Corrupt 0-byte conversation_summaries.db + readonly sidecar
+    const summaryDb = join(acpDir, "conversation_summaries.db");
+    await writeFile(summaryDb, "");
+    await writeFile(`${summaryDb}-wal`, "stale-wal");
+    await chmod(`${summaryDb}-wal`, 0o400);
+
+    // 2. Referenced session DB that accidentally became readonly (0o400) -> must be repaired to 0o600 & KEPT!
+    const keptReferenced = join(convDir, "sess-referenced.db");
+    makeValidDb(keptReferenced);
+    await chmod(keptReferenced, 0o400);
+
+    // 3. Resume target DB -> must be KEPT!
+    const keptResume = join(convDir, "sess-resuming.db");
+    makeValidDb(keptResume);
+
+    // 4. Old unreferenced valid DB + sidecars -> must be PRUNED!
+    const oldUnreferenced = join(convDir, "sess-unreferenced-old.db");
+    makeValidDb(oldUnreferenced);
+    await writeFile(`${oldUnreferenced}-wal`, "wal");
+    await writeFile(`${oldUnreferenced}-shm`, "shm");
+    const oldTime = new Date(Date.now() - 120_000);
+    await utimes(oldUnreferenced, oldTime, oldTime);
+
+    // 5. Recent unreferenced valid DB within pruneGraceMs -> must be KEPT!
+    const recentUnreferenced = join(convDir, "sess-unreferenced-recent.db");
+    makeValidDb(recentUnreferenced);
+
+    // 6. Corrupt non-SQLite DB -> must be PRUNED even though recent!
+    const corruptDb = join(convDir, "sess-corrupt.db");
+    await writeFile(corruptDb, "not a valid sqlite header at all");
+    await writeFile(`${corruptDb}-shm`, "shm");
+
+    // 7. Orphaned sidecar with no parent .db -> must be PRUNED!
+    const orphanWal = join(convDir, "sess-ghost.db-wal");
+    await writeFile(orphanWal, "orphan");
+
+    // 8. Symlinked .db pointing to an outside target -> must NEVER be followed, chmodded, or deleted!
+    const outsideTarget = join(cwd, "outside.db");
+    await writeFile(outsideTarget, "outside-content", { mode: 0o400 });
+    await symlink(outsideTarget, join(convDir, "sess-symlink.db"));
+
+    // 9. Stale tmp folder (>1h old) vs fresh tmp folder
+    const staleTmp = join(tmpRoot, "s-crashed-old");
+    const freshTmp = join(tmpRoot, "s-recent");
+    await mkdir(staleTmp);
+    await mkdir(freshTmp);
+    const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000);
+    await utimes(staleTmp, twoHoursAgo, twoHoursAgo);
+
+    const { logs, logger } = makeWarnLogger();
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/resume") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          // Simulate probeModels creating its throwaway DB on disk.
+          const probeDb = join(convDir, "sess-probe-throwaway.db");
+          makeValidDb(probeDb);
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              sessionId: "sess-probe-throwaway",
+              models: {
+                availableModels: [{ modelId: "gemini-3-pro", name: "Pro" }],
+              },
+            },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      referencedSessions: () => ["sess-referenced"],
+      pruneGraceMs: 60_000,
+      logger,
+      spawn,
+    });
+
+    // probeModels cleans up its own throwaway conversation DB!
+    const models = await rt.models?.();
+    expect(models?.map((m) => m.id)).toEqual(["gemini-3-pro"]);
+    expect(existsSync(join(convDir, "sess-probe-throwaway.db"))).toBe(false);
+
+    const session = await rt.openSession(
+      makeSpec(cwd, { resumeId: "sess-resuming" }),
+    );
+    expect(session.resumeId).toBe("sess-resuming");
+
+    // Corrupt summary DB + its WAL removed
+    expect(existsSync(summaryDb)).toBe(false);
+    expect(existsSync(`${summaryDb}-wal`)).toBe(false);
+
+    // Referenced DB kept and repaired from 0o400 -> 0o600
+    expect(existsSync(keptReferenced)).toBe(true);
+    expect((await stat(keptReferenced)).mode & 0o600).toBe(0o600);
+
+    // Resuming DB and recent unreferenced DB kept
+    expect(existsSync(keptResume)).toBe(true);
+    expect(existsSync(recentUnreferenced)).toBe(true);
+
+    // Old unreferenced DB + sidecars, corrupt DB + sidecars, and orphaned WAL all pruned
+    expect(existsSync(oldUnreferenced)).toBe(false);
+    expect(existsSync(`${oldUnreferenced}-wal`)).toBe(false);
+    expect(existsSync(`${oldUnreferenced}-shm`)).toBe(false);
+    expect(existsSync(corruptDb)).toBe(false);
+    expect(existsSync(`${corruptDb}-shm`)).toBe(false);
+    expect(existsSync(orphanWal)).toBe(false);
+
+    // Symlink target untouched (still exists, still 0o400)
+    expect(existsSync(outsideTarget)).toBe(true);
+    expect((await stat(outsideTarget)).mode & 0o777).toBe(0o400);
+
+    // Stale tmp swept while fresh tmp preserved
+    expect(existsSync(staleTmp)).toBe(false);
+    expect(existsSync(freshTmp)).toBe(true);
+
+    expect(logs).toContainEqual({
+      msg: "antigravity removed corrupt summary database",
+      fields: {},
+    });
+    expect(logs).toContainEqual({
+      msg: "antigravity conversation storage hygiene",
+      fields: {
+        prunedCorrupt: 1,
+        prunedUnreferenced: 1,
+        repairedReadonly: 1,
+      },
+    });
+    await session.close();
+  });
+
+  test("diagnoses sqlite_busy, sqlite_readonly, mcp_startup, and retries early pre-output turn errors on a fresh session while refusing mid-turn unknown error retries", async () => {
+    const NOW = 1_700_000_000_000;
+
+    // 1. Unit classification checks (never leaking internal paths)
+    const busy = parseAntigravityErrorStep(
+      "end_turn",
+      "open backend /data/runtimes/antigravity/home/antigravity-acp/conversations/secret.db: database is locked",
+      NOW,
+    );
+    expect(busy).toEqual({
+      kind: "transient",
+      reason: "sqlite_busy",
+      message:
+        "Antigravity hit temporary local session storage contention. Try again shortly.",
+    });
+    expect(JSON.stringify(busy)).not.toContain("secret.db");
+
+    const readonlyErr = parseAntigravityErrorStep(
+      "end_turn",
+      "open backend /data/secret/uuid.db: attempt to write a readonly database",
+      NOW,
+    );
+    expect(readonlyErr).toEqual({
+      kind: "broken",
+      reason: "sqlite_readonly",
+      message:
+        "Antigravity's saved session database could not be written. The next message starts a fresh session.",
+    });
+    expect(JSON.stringify(readonlyErr)).not.toContain("secret");
+
+    const mcpTimeout = parseAntigravityErrorStep(
+      "end_turn",
+      "Failed to preload the session's MCP servers: context deadline exceeded (/tmp/boky-mcp-secret/bridge.sock)",
+      NOW,
+    );
+    expect(mcpTimeout).toEqual({
+      kind: "transient",
+      reason: "mcp_startup",
+      message:
+        "Antigravity timed out starting its tool bridge. Try again shortly.",
+    });
+    expect(JSON.stringify(mcpTimeout)).not.toContain("boky-mcp-secret");
+
+    // 2. End-to-end turn recovery:
+    // - Turn A: hits `mcp_startup` before any output -> opens fresh session and succeeds!
+    // - Turn B: hits unclassified early `step_type = 17` before any output/tools -> opens fresh session once and succeeds!
+    // - Turn C: hits unclassified `step_type = 17` AFTER a tool already ran -> logs `stage: "mid_turn", willRetry: false` and stops safely!
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const { logs, logger } = makeWarnLogger();
+    let newSeq = 0;
+    let mode: "mcp_startup" | "early_unknown" | "mid_turn_unknown" =
+      "mcp_startup";
+    let turnPrompts = 0;
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1 },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          newSeq++;
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: `sess-diag-${newSeq}` },
+          });
+        } else if (frame.method === "session/prompt") {
+          turnPrompts++;
+          const sid = (frame.params as { sessionId: string }).sessionId;
+          if (mode === "mcp_startup" && turnPrompts === 1) {
+            void writeErrorStep(
+              home,
+              sid,
+              1,
+              "Failed to preload the session's MCP servers: context deadline exceeded",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+            return;
+          }
+          if (mode === "early_unknown" && turnPrompts === 1) {
+            void writeErrorStep(
+              home,
+              sid,
+              1,
+              "cascade trajectory startup error: unexpected internal state",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+            return;
+          }
+          if (mode === "mid_turn_unknown") {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-ran",
+                  kind: "execute",
+                  status: "completed",
+                },
+              },
+            });
+            void writeErrorStep(
+              home,
+              sid,
+              1,
+              "unclassified post-tool failure",
+            ).then(() => {
+              send({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: { stopReason: "end_turn" },
+              });
+            });
+            return;
+          }
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: `ok on ${sid}` },
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger,
+      spawn,
+      retryBackoffMs: [0, 0],
+      retrySleep: async () => true,
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, { handoff: "user: context" }),
+    );
+    expect(session.resumeId).toBe("sess-diag-1");
+
+    // Turn A: mcp_startup -> fresh session sess-diag-2
+    const eventsA: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      { text: "turn A" },
+      new AbortController().signal,
+    )) {
+      eventsA.push(e);
+    }
+    expect(eventsA).toEqual([
+      { type: "text", text: "ok on sess-diag-2" },
+      { type: "done" },
+    ]);
+    expect(session.resumeId).toBe("sess-diag-2");
+    expect(logs).toContainEqual({
+      msg: "antigravity turn failed",
+      fields: {
+        kind: "transient",
+        reason: "mcp_startup",
+        stopReason: "end_turn",
+        attempt: 1,
+        willRetry: true,
+      },
+    });
+
+    // Turn B: early_unknown -> fresh session sess-diag-3
+    mode = "early_unknown";
+    turnPrompts = 0;
+    const eventsB: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      { text: "turn B" },
+      new AbortController().signal,
+    )) {
+      eventsB.push(e);
+    }
+    expect(eventsB).toEqual([
+      { type: "text", text: "ok on sess-diag-3" },
+      { type: "done" },
+    ]);
+    expect(session.resumeId).toBe("sess-diag-3");
+    expect(logs).toContainEqual({
+      msg: "antigravity turn failed",
+      fields: {
+        kind: "error",
+        stage: "early_turn",
+        ranTools: false,
+        emittedText: false,
+        stopReason: "end_turn",
+        attempt: 1,
+        willRetry: true,
+      },
+    });
+
+    // Turn C: mid_turn_unknown after tool call -> NOT retried!
+    mode = "mid_turn_unknown";
+    turnPrompts = 0;
+    const eventsC: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      { text: "turn C" },
+      new AbortController().signal,
+    )) {
+      eventsC.push(e);
+    }
+    expect(turnPrompts).toBe(1);
+    expect(eventsC.at(-1)).toEqual({
+      type: "error",
+      message: "Antigravity stopped this turn because of an error.",
+    });
+    expect(logs).toContainEqual({
+      msg: "antigravity turn failed",
+      fields: {
+        kind: "error",
+        stage: "mid_turn",
+        ranTools: true,
+        emittedText: false,
+        stopReason: "end_turn",
+        attempt: 1,
+        willRetry: false,
+      },
+    });
+
     await session.close();
   });
 });

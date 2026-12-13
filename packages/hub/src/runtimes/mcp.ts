@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LIMITS, llmParamsSchema, type ToolSpec } from "@bokybot/protocol";
 import { z } from "zod";
+import type { Logger } from "../log.ts";
 import { mcpSpecs } from "../nodes/mcp.ts";
 import { stripInvisible } from "../tools/types.ts";
 
@@ -102,6 +103,7 @@ export function createHubMcp(options: {
   expiresAt: number;
   now?: () => number;
   addSecret?: (value: string) => () => void;
+  logger?: Pick<Logger, "warn">;
 }): HubMcpEndpoint & {
   /** DF-64: the exposed tools, for the run's instructions. Names and summaries only. */
   catalog(): HubToolEntry[];
@@ -255,7 +257,11 @@ export function createHubMcp(options: {
             ...(target.action ? { action: target.action } : {}),
           }),
         );
-      } catch {
+      } catch (err) {
+        options.logger?.warn("runtime mcp tool call failed", {
+          mcpTool: name,
+          error: err instanceof Error ? err.name : "unknown",
+        });
         return result("tool_error", true);
       }
     },
@@ -267,20 +273,36 @@ export function createHubMcp(options: {
         bridge = Bun.serve({
           unix: join(dir, "bridge.sock"),
           maxRequestBodySize: LIMITS.frameBytes,
-          async fetch(req) {
+          async fetch(req, srv) {
+            srv.timeout(req, 0);
             const auth = req.headers.get("authorization") ?? "";
             const expected = `Bearer ${token}`;
+            const running = live();
             if (
-              !live() ||
+              !running ||
               Buffer.byteLength(auth) !== Buffer.byteLength(expected) ||
               !timingSafeEqual(Buffer.from(auth), Buffer.from(expected))
-            )
+            ) {
+              options.logger?.warn("runtime mcp bridge rejected request", {
+                reason: !running
+                  ? closed
+                    ? "closed"
+                    : options.signal.aborted
+                      ? "aborted"
+                      : "expired"
+                  : "unauthorized",
+              });
               return new Response("unauthorized", { status: 401 });
+            }
             const parsed = Request.safeParse(
               await req.json().catch(() => null),
             );
-            if (!parsed.success)
+            if (!parsed.success) {
+              options.logger?.warn("runtime mcp bridge rejected request", {
+                reason: "invalid_request",
+              });
               return new Response("invalid_request", { status: 400 });
+            }
             return Response.json(
               parsed.data.method === "tools/list"
                 ? { tools: endpoint.listTools() }

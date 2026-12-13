@@ -35,16 +35,18 @@ import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { BotId, Risk } from "@bokybot/protocol";
 import { z } from "zod";
 import { hubChildEnv } from "../child-env.ts";
@@ -415,12 +417,29 @@ const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const NO_CAPACITY_AVAILABLE = /\bNo capacity available\b/i;
 const UNSPECIFIED_STOP_REASON = /\bunspecified provider stop reason\b/i;
 const OUTPUT_RETRIES_EXHAUSTED = /\bOutput retries exhausted\b/i;
+const SQLITE_BUSY_ERROR =
+  /\b(?:database (?:is|table is) locked|SQLITE_BUSY)\b/i;
+const SQLITE_READONLY_OR_CORRUPT_ERROR =
+  /\b(?:attempt to write a readonly database|SQLITE_READONLY|database disk image is malformed|SQLITE_CORRUPT|file is not a database)\b/i;
+const MCP_STARTUP_ERROR =
+  /\b(?:failed to preload[^\n]{0,120}mcp|preload(?:ing)?[^\n]{0,80}mcp servers?|mcp server[^\n]{0,80}(?:failed|deadline|timeout|closed|eof)|calling "tools\/list")\b/i;
 const TRANSIENT_TIMEOUT =
   /\b(?:context deadline exceeded|TLS handshake timeout|ETIMEDOUT)\b/i;
 const TRANSIENT_NETWORK =
-  /\b(?:connection reset(?: by peer)?|unexpected EOF|broken pipe|ECONNRESET)\b/i;
+  /\b(?:connection reset(?: by peer)?|unexpected EOF|broken pipe|ECONNRESET|ECONNREFUSED|connection refused|socket hang up|client transport closed)\b/i;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
+const NON_RETRYABLE_ERROR_HTTP = new Set(["401", "403", "404", "413", "422"]);
+const NON_RETRYABLE_ERROR_STATUS = new Set([
+  "PERMISSION_DENIED",
+  "FORBIDDEN",
+  "UNAUTHENTICATED",
+  "UNAUTHORIZED",
+  "UNIMPLEMENTED",
+  "PAYLOAD_TOO_LARGE",
+  "NOT_FOUND",
+  "UNPROCESSABLE_ENTITY",
+]);
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s\]]+)/;
 const RESET_DELAY =
   /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]]|$)/;
@@ -444,7 +463,13 @@ export type AntigravityTransientReason =
   | "provider_unavailable"
   | "output_retries_exhausted"
   | "upstream_internal"
-  | "upstream_timeout";
+  | "upstream_timeout"
+  | "sqlite_busy"
+  | "mcp_startup";
+
+export type AntigravityBrokenReason =
+  | "invalid_thinking_signature"
+  | "sqlite_readonly";
 
 type AntigravityErrorMeta = {
   httpStatus?: string;
@@ -464,7 +489,11 @@ export type AntigravityTurnFailure =
       resetsAt?: number;
     } & AntigravityErrorMeta)
   | ({ kind: "invalid_argument"; message: string } & AntigravityErrorMeta)
-  | ({ kind: "broken"; message: string } & AntigravityErrorMeta)
+  | ({
+      kind: "broken";
+      reason?: AntigravityBrokenReason;
+      message: string;
+    } & AntigravityErrorMeta)
   | ({ kind: "error"; message: string } & AntigravityErrorMeta);
 
 function resetAtMsFrom(text: string, nowMs: number): number | undefined {
@@ -527,6 +556,33 @@ export function parseAntigravityErrorStep(
       kind: "broken",
       message:
         "Antigravity's saved session can no longer be resumed. The next message starts a fresh session.",
+      ...meta,
+    };
+  }
+  if (SQLITE_READONLY_OR_CORRUPT_ERROR.test(text)) {
+    return {
+      kind: "broken",
+      reason: "sqlite_readonly",
+      message:
+        "Antigravity's saved session database could not be written. The next message starts a fresh session.",
+      ...meta,
+    };
+  }
+  if (SQLITE_BUSY_ERROR.test(text)) {
+    return {
+      kind: "transient",
+      reason: "sqlite_busy",
+      message:
+        "Antigravity hit temporary local session storage contention. Try again shortly.",
+      ...meta,
+    };
+  }
+  if (MCP_STARTUP_ERROR.test(text)) {
+    return {
+      kind: "transient",
+      reason: "mcp_startup",
+      message:
+        "Antigravity timed out starting its tool bridge. Try again shortly.",
       ...meta,
     };
   }
@@ -1155,6 +1211,293 @@ const TRANSIENT_CONTINUATION_PROMPT =
 const RECOVERY_CONTINUATION_PROMPT =
   "Continue from where the previous step stopped.";
 
+/** Default simultaneous active Antigravity ACP processes per account. */
+export const DEFAULT_ANTIGRAVITY_MAX_CONCURRENT = 2;
+export const MAX_ANTIGRAVITY_MAX_CONCURRENT = 16;
+/** Grace window before pruning an unreferenced conversation `.db` file. */
+export const DEFAULT_ANTIGRAVITY_PRUNE_GRACE_MS = 60_000;
+/** Age after which leftover `antigravity-acp/tmp/*` folders from crashed runs are swept on idle. */
+const STALE_SESSION_TMP_MS = 60 * 60_000;
+/** Cap on unreferenced conversation `.db` files when no `referencedSessions` source is wired. */
+const MAX_STANDALONE_CONVERSATION_DBS = 32;
+
+export function resolveAntigravityMaxConcurrent(
+  explicit: number | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): number {
+  if (explicit !== undefined) {
+    if (Number.isInteger(explicit) && explicit >= 1) {
+      return Math.min(MAX_ANTIGRAVITY_MAX_CONCURRENT, explicit);
+    }
+    return DEFAULT_ANTIGRAVITY_MAX_CONCURRENT;
+  }
+  const raw = (
+    env.BOKY_ANTIGRAVITY_MAX_CONCURRENT ??
+    process.env.BOKY_ANTIGRAVITY_MAX_CONCURRENT
+  )?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_ANTIGRAVITY_MAX_CONCURRENT;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return DEFAULT_ANTIGRAVITY_MAX_CONCURRENT;
+  }
+  return Math.min(MAX_ANTIGRAVITY_MAX_CONCURRENT, parsed);
+}
+
+function abortErrorFrom(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Aborted", "AbortError");
+}
+
+interface PriorityWaiter {
+  readonly priority: number;
+  grant(): void;
+}
+
+/**
+ * Per-account coordinator shared across any callers targeting the same `antigravity-acp`
+ * home directory:
+ * 1. `acquireSlot`: bounds simultaneous active `agy acp` processes (`maxConcurrent`) with
+ *    interactive priority (`priority 0` ahead of background tasks `priority 1`) and
+ *    deadlock-free pass-through for synchronous child `isDelegation` turns.
+ * 2. `withSessionOpenGate`: strictly serializes `prepareProfile + storageHygiene + spawn +
+ *    initialize + authenticate + session/resume|session/new` (and `usage()` / `probeModels()`)
+ *    so two `agy` processes never run `[Summaries] reconcile` or SQLite trajectory creation
+ *    concurrently.
+ * Auto-evicts from `coordinatorsByHome` once idle so test temp dirs never accumulate.
+ */
+interface AccountCoordinator {
+  maxConcurrent: number;
+  activeCount: number;
+  readonly protectedSessions: Map<string, number>;
+  readonly slotWaiters: PriorityWaiter[];
+  startupBusy: boolean;
+  readonly startupWaiters: PriorityWaiter[];
+  retainSession(id: string): void;
+  releaseSession(id: string): void;
+  acquireSlot(
+    maxConcurrent: number,
+    opts: {
+      signal?: AbortSignal | undefined;
+      isTaskRun: boolean;
+      isDelegation: boolean;
+    },
+  ): Promise<() => void>;
+  withSessionOpenGate<T>(
+    fn: () => Promise<T>,
+    opts?: { signal?: AbortSignal | undefined; priority?: number },
+  ): Promise<T>;
+}
+
+const coordinatorsByHome = new Map<string, AccountCoordinator>();
+
+function enqueueByPriority(
+  queue: PriorityWaiter[],
+  waiter: PriorityWaiter,
+): void {
+  const idx = queue.findIndex((w) => w.priority > waiter.priority);
+  if (idx >= 0) queue.splice(idx, 0, waiter);
+  else queue.push(waiter);
+}
+
+function getAccountCoordinator(home: string): AccountCoordinator {
+  const key = resolve(home);
+  const existing = coordinatorsByHome.get(key);
+  if (existing) return existing;
+
+  const evictIfIdle = () => {
+    if (
+      coordinator.activeCount === 0 &&
+      coordinator.slotWaiters.length === 0 &&
+      !coordinator.startupBusy &&
+      coordinator.startupWaiters.length === 0 &&
+      coordinator.protectedSessions.size === 0
+    ) {
+      coordinatorsByHome.delete(key);
+    }
+  };
+
+  const makeSlotRelease = (): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      coordinator.activeCount = Math.max(0, coordinator.activeCount - 1);
+      while (
+        coordinator.activeCount < coordinator.maxConcurrent &&
+        coordinator.slotWaiters.length > 0
+      ) {
+        const next = coordinator.slotWaiters.shift();
+        if (!next) break;
+        coordinator.activeCount++;
+        next.grant();
+      }
+      evictIfIdle();
+    };
+  };
+
+  const coordinator: AccountCoordinator = {
+    maxConcurrent: DEFAULT_ANTIGRAVITY_MAX_CONCURRENT,
+    activeCount: 0,
+    protectedSessions: new Map(),
+    slotWaiters: [],
+    startupBusy: false,
+    startupWaiters: [],
+    retainSession(id: string) {
+      if (!id) return;
+      coordinator.protectedSessions.set(
+        id,
+        (coordinator.protectedSessions.get(id) ?? 0) + 1,
+      );
+    },
+    releaseSession(id: string) {
+      if (!id) return;
+      const cur = coordinator.protectedSessions.get(id);
+      if (cur === undefined) return;
+      if (cur <= 1) coordinator.protectedSessions.delete(id);
+      else coordinator.protectedSessions.set(id, cur - 1);
+      evictIfIdle();
+    },
+    async acquireSlot(maxConcurrent, opts) {
+      opts.signal?.throwIfAborted();
+      coordinator.maxConcurrent = maxConcurrent;
+      if (
+        opts.isDelegation ||
+        (coordinator.activeCount < coordinator.maxConcurrent &&
+          coordinator.slotWaiters.length === 0)
+      ) {
+        coordinator.activeCount++;
+        return makeSlotRelease();
+      }
+      const priority = opts.isTaskRun ? 1 : 0;
+      await new Promise<void>((resolveWait, rejectWait) => {
+        const signal = opts.signal;
+        if (signal?.aborted) {
+          rejectWait(abortErrorFrom(signal));
+          return;
+        }
+        const onAbort = () => {
+          const idx = coordinator.slotWaiters.indexOf(waiter);
+          if (idx >= 0) coordinator.slotWaiters.splice(idx, 1);
+          evictIfIdle();
+          rejectWait(abortErrorFrom(signal as AbortSignal));
+        };
+        const waiter: PriorityWaiter = {
+          priority,
+          grant() {
+            signal?.removeEventListener("abort", onAbort);
+            resolveWait();
+          },
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        enqueueByPriority(coordinator.slotWaiters, waiter);
+      });
+      const release = makeSlotRelease();
+      if (opts.signal?.aborted) {
+        release();
+        throw abortErrorFrom(opts.signal);
+      }
+      return release;
+    },
+    async withSessionOpenGate<T>(
+      fn: () => Promise<T>,
+      opts?: { signal?: AbortSignal | undefined; priority?: number },
+    ): Promise<T> {
+      const signal = opts?.signal;
+      signal?.throwIfAborted();
+      const priority = opts?.priority ?? 0;
+      if (coordinator.startupBusy || coordinator.startupWaiters.length > 0) {
+        await new Promise<void>((resolveWait, rejectWait) => {
+          if (signal?.aborted) {
+            rejectWait(abortErrorFrom(signal));
+            return;
+          }
+          const onAbort = () => {
+            const idx = coordinator.startupWaiters.indexOf(waiter);
+            if (idx >= 0) coordinator.startupWaiters.splice(idx, 1);
+            evictIfIdle();
+            rejectWait(abortErrorFrom(signal as AbortSignal));
+          };
+          const waiter: PriorityWaiter = {
+            priority,
+            grant() {
+              signal?.removeEventListener("abort", onAbort);
+              resolveWait();
+            },
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          enqueueByPriority(coordinator.startupWaiters, waiter);
+        });
+      } else {
+        coordinator.startupBusy = true;
+      }
+      try {
+        signal?.throwIfAborted();
+        return await fn();
+      } finally {
+        const next = coordinator.startupWaiters.shift();
+        if (next) {
+          next.grant();
+        } else {
+          coordinator.startupBusy = false;
+          evictIfIdle();
+        }
+      }
+    },
+  };
+
+  coordinatorsByHome.set(key, coordinator);
+  return coordinator;
+}
+
+const CONVERSATION_DB_FILE = /^([\w-]+)\.db$/;
+const CONVERSATION_SIDECAR_FILE = /^([\w-]+)\.db-(?:wal|shm|journal)$/;
+
+function isHealthySqliteDatabase(file: string): boolean {
+  let db: Database | undefined;
+  try {
+    db = new Database(file, { readonly: true });
+    db.exec("PRAGMA busy_timeout = 250");
+    db.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    // Transient lock contention on a live DB is NOT corruption.
+    if (/locked|busy/i.test(msg)) return true;
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
+async function unlinkRegularIfPresent(filePath: string): Promise<boolean> {
+  const st = await lstat(filePath).catch(() => undefined);
+  if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+  await rm(filePath, { force: true }).catch(() => {});
+  return true;
+}
+
+async function ensureOwnerReadWrite(filePath: string): Promise<boolean> {
+  const st = await lstat(filePath).catch(() => undefined);
+  if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+  if ((st.mode & 0o600) === 0o600) return false;
+  await chmod(filePath, 0o600).catch(() => {});
+  return true;
+}
+
+async function removeConversationDbBundle(
+  convDirPath: string,
+  sessionId: string,
+): Promise<boolean> {
+  if (!NATIVE_SESSION_ID.test(sessionId)) return false;
+  const base = join(convDirPath, `${sessionId}.db`);
+  const removedMain = await unlinkRegularIfPresent(base);
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    await unlinkRegularIfPresent(`${base}${suffix}`);
+  }
+  return removedMain;
+}
+
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
   if (ms <= 0) return Promise.resolve(true);
@@ -1181,6 +1524,9 @@ export interface AntigravityRuntimeOptions {
   spawn?: AcpSpawn;
   bwrap?: () => Promise<string | undefined>;
   setupMs?: number;
+  maxConcurrent?: number;
+  referencedSessions?: () => Iterable<string>;
+  pruneGraceMs?: number;
   retryBackoffMs?: readonly number[];
   retrySleep?: (ms: number, signal: AbortSignal) => Promise<boolean>;
   usageRun?: AntigravityUsageRun;
@@ -1212,59 +1558,196 @@ export function antigravityRuntime(
   const retryBackoffMs = options.retryBackoffMs ?? DEFAULT_TRANSIENT_BACKOFF_MS;
   const retrySleep = options.retrySleep ?? sleepAbortable;
   const now = options.now ?? Date.now;
+  const maxConcurrent = resolveAntigravityMaxConcurrent(
+    options.maxConcurrent,
+    options.env,
+  );
+  const pruneGraceMs =
+    options.pruneGraceMs ?? DEFAULT_ANTIGRAVITY_PRUNE_GRACE_MS;
   const catalogs = new Map<string, RuntimeModel[]>();
   const reasoningByModel = new Map<string, string[]>();
-  let authGate: Promise<void> = Promise.resolve();
 
-  const withAuthGate = async <T>(
-    fn: () => Promise<T>,
-    signal?: AbortSignal,
-  ): Promise<T> => {
-    signal?.throwIfAborted();
-    const prev = authGate;
-    let release!: () => void;
-    authGate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let acquired = false;
-    try {
-      if (signal) {
-        await new Promise<void>((resolve, reject) => {
-          if (signal.aborted) {
-            reject(
-              signal.reason instanceof Error
-                ? signal.reason
-                : new DOMException("Aborted", "AbortError"),
-            );
-            return;
-          }
-          const onAbort = () => {
-            reject(
-              signal.reason instanceof Error
-                ? signal.reason
-                : new DOMException("Aborted", "AbortError"),
-            );
-          };
-          signal.addEventListener("abort", onAbort, { once: true });
-          void prev.then(() => {
-            signal.removeEventListener("abort", onAbort);
-            resolve();
-          });
-        });
-      } else {
-        await prev;
-      }
-      acquired = true;
-      signal?.throwIfAborted();
-      return await fn();
-    } finally {
-      if (acquired) {
-        release();
-      } else {
-        void prev.finally(() => release());
+  /**
+   * Symlink-safe hygiene for `<home>/antigravity-acp`, ALWAYS executed inside
+   * `coordinator.withSessionOpenGate` before spawning `agy`:
+   * - Restores `0o600` on readonly `.db` / `-wal` / `-shm` files (`attempt to write a readonly database`).
+   * - Repairs a corrupt `conversation_summaries.db` when no other `agy` session is active.
+   * - Deletes 0-byte/corrupt `<id>.db` bundles and prunes unreferenced `<id>.db` files (not in
+   *   `referencedSessions()`, `protectedSessions`, or `extraProtectedId`, older than `pruneGraceMs`)
+   *   so `[Summaries] reconcile` never stalls scanning dozens of dead conversations.
+   * - Sweeps orphaned `.db-wal` / `.db-shm` sidecars and stale crashed `tmp/*` directories when idle.
+   */
+  async function maintainAntigravityStorage(
+    home: string,
+    coordinator: AccountCoordinator,
+    extraProtectedId?: string,
+  ): Promise<void> {
+    const root = await antigravityProfileRoot(home);
+    if (!root) return;
+    const acpDir = await antigravityManagedPath(
+      root,
+      ["antigravity-acp"],
+      "directory",
+    );
+    if (!acpDir) return;
+
+    const liveSessionIds = new Set<string>(
+      coordinator.protectedSessions.keys(),
+    );
+    if (extraProtectedId) liveSessionIds.add(extraProtectedId);
+    const noOtherLiveProcesses =
+      coordinator.protectedSessions.size === 0 ||
+      (coordinator.protectedSessions.size === 1 &&
+        extraProtectedId !== undefined &&
+        coordinator.protectedSessions.get(extraProtectedId) === 1);
+
+    const protectedIds = new Set<string>(liveSessionIds);
+    const hasReferenceSource = options.referencedSessions !== undefined;
+    if (options.referencedSessions) {
+      try {
+        for (const id of options.referencedSessions()) {
+          if (id) protectedIds.add(id);
+        }
+      } catch {
+        // If reading storage fails transiently, skip unreferenced pruning rather than risking data loss.
+        return;
       }
     }
-  };
+
+    const summaryBase = join(acpDir.path, "conversation_summaries.db");
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      await ensureOwnerReadWrite(`${summaryBase}${suffix}`);
+    }
+    if (noOtherLiveProcesses) {
+      const summarySt = await lstat(summaryBase).catch(() => undefined);
+      if (
+        summarySt &&
+        !summarySt.isSymbolicLink() &&
+        summarySt.isFile() &&
+        (summarySt.size === 0 || !isHealthySqliteDatabase(summaryBase))
+      ) {
+        for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+          await unlinkRegularIfPresent(`${summaryBase}${suffix}`);
+        }
+        options.logger.warn("antigravity removed corrupt summary database", {});
+      }
+    }
+
+    const convDir = await antigravityManagedPath(
+      root,
+      CONVERSATION_SEGMENTS,
+      "directory",
+    );
+    if (convDir) {
+      const entries = await readdir(convDir.path).catch(() => [] as string[]);
+      const nowMs = now();
+      let prunedUnreferenced = 0;
+      let prunedCorrupt = 0;
+      let repairedReadonly = 0;
+      const keptStandalone: { id: string; mtimeMs: number }[] = [];
+      const remainingDbs = new Set<string>();
+
+      for (const name of entries) {
+        if (CONVERSATION_SIDECAR_FILE.test(name)) {
+          if (await ensureOwnerReadWrite(join(convDir.path, name))) {
+            repairedReadonly++;
+          }
+          continue;
+        }
+        const match = CONVERSATION_DB_FILE.exec(name);
+        if (!match?.[1]) continue;
+        const id = match[1];
+        const filePath = join(convDir.path, name);
+        const st = await lstat(filePath).catch(() => undefined);
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+
+        if ((st.mode & 0o600) !== 0o600) {
+          await chmod(filePath, 0o600).catch(() => {});
+          repairedReadonly++;
+        }
+
+        const isActivelyOpen =
+          coordinator.protectedSessions.has(id) &&
+          !(noOtherLiveProcesses && id === extraProtectedId);
+
+        if (!isActivelyOpen) {
+          const checkHealth =
+            st.size === 0 || noOtherLiveProcesses || id === extraProtectedId;
+          if (
+            checkHealth &&
+            (st.size === 0 || !isHealthySqliteDatabase(filePath))
+          ) {
+            if (await removeConversationDbBundle(convDir.path, id)) {
+              prunedCorrupt++;
+            }
+            continue;
+          }
+        }
+
+        if (!protectedIds.has(id)) {
+          if (hasReferenceSource) {
+            if (nowMs - st.mtimeMs >= pruneGraceMs) {
+              if (await removeConversationDbBundle(convDir.path, id)) {
+                prunedUnreferenced++;
+              }
+              continue;
+            }
+          } else {
+            keptStandalone.push({ id, mtimeMs: st.mtimeMs });
+          }
+        }
+        remainingDbs.add(id);
+      }
+
+      if (
+        !hasReferenceSource &&
+        keptStandalone.length > MAX_STANDALONE_CONVERSATION_DBS
+      ) {
+        keptStandalone.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const excess = keptStandalone.length - MAX_STANDALONE_CONVERSATION_DBS;
+        for (const item of keptStandalone.slice(0, excess)) {
+          if (nowMs - item.mtimeMs < pruneGraceMs) continue;
+          if (await removeConversationDbBundle(convDir.path, item.id)) {
+            remainingDbs.delete(item.id);
+            prunedUnreferenced++;
+          }
+        }
+      }
+
+      for (const name of entries) {
+        const sidecar = CONVERSATION_SIDECAR_FILE.exec(name);
+        const id = sidecar?.[1];
+        if (!id || remainingDbs.has(id) || liveSessionIds.has(id)) continue;
+        await unlinkRegularIfPresent(join(convDir.path, name));
+      }
+
+      if (prunedCorrupt > 0 || prunedUnreferenced > 0 || repairedReadonly > 0) {
+        options.logger.warn("antigravity conversation storage hygiene", {
+          prunedCorrupt,
+          prunedUnreferenced,
+          repairedReadonly,
+        });
+      }
+    }
+
+    if (noOtherLiveProcesses) {
+      const tmpDir = await antigravityManagedPath(
+        root,
+        ["antigravity-acp", "tmp"],
+        "directory",
+      );
+      if (tmpDir) {
+        const entries = await readdir(tmpDir.path).catch(() => [] as string[]);
+        const cutoff = now() - STALE_SESSION_TMP_MS;
+        for (const name of entries) {
+          const entryPath = join(tmpDir.path, name);
+          const st = await lstat(entryPath).catch(() => undefined);
+          if (!st || st.isSymbolicLink() || st.mtimeMs > cutoff) continue;
+          await rm(entryPath, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
+  }
 
   async function makeSessionTemp(home: string): Promise<string> {
     const tmpRoot = join(home, "antigravity-acp", "tmp");
@@ -1302,64 +1785,82 @@ export function antigravityRuntime(
     if (accountId !== ANTIGRAVITY_ACCOUNT) return [];
     const dirs = accountDirs(options.dataDir, "antigravity", accountId);
     if (!(await antigravitySignedIn(dirs.home))) return [];
-    await withAuthGate(
-      () => prepareAntigravityProfile(dirs.home),
-      AbortSignal.timeout(setupMs),
-    );
-    const probeCwd = await mkdtemp(join(tmpdir(), "boky-agy-probe-"));
-    const tempDir = await makeSessionTemp(dirs.home);
-    let transport: AcpTransport | undefined;
+    const coordinator = getAccountCoordinator(dirs.home);
+    const probeSignal = AbortSignal.timeout(setupMs);
     try {
-      transport = await spawnAcp(install, dirs.home, probeCwd, tempDir);
-      const rpc = connect(transport, {
-        request: () => Promise.reject(new Error("unsupported")),
-        notify: () => {},
-      });
-      const init = Init.parse(
-        await rpc.request(
-          "initialize",
-          {
-            protocolVersion: PROTOCOL_VERSION,
-            clientCapabilities: {
-              fs: { readTextFile: false, writeTextFile: false },
-              terminal: false,
-            },
-            clientInfo: ANTIGRAVITY_CLIENT_INFO,
-          },
-          AbortSignal.timeout(setupMs),
-        ),
+      return await coordinator.withSessionOpenGate(
+        async () => {
+          await prepareAntigravityProfile(dirs.home);
+          const probeCwd = await mkdtemp(join(tmpdir(), "boky-agy-probe-"));
+          const tempDir = await makeSessionTemp(dirs.home);
+          let transport: AcpTransport | undefined;
+          let probeSessionId: string | undefined;
+          try {
+            transport = await spawnAcp(install, dirs.home, probeCwd, tempDir);
+            const rpc = connect(transport, {
+              request: () => Promise.reject(new Error("unsupported")),
+              notify: () => {},
+            });
+            const init = Init.parse(
+              await rpc.request(
+                "initialize",
+                {
+                  protocolVersion: PROTOCOL_VERSION,
+                  clientCapabilities: {
+                    fs: { readTextFile: false, writeTextFile: false },
+                    terminal: false,
+                  },
+                  clientInfo: ANTIGRAVITY_CLIENT_INFO,
+                },
+                AbortSignal.timeout(setupMs),
+              ),
+            );
+            if (init.protocolVersion !== PROTOCOL_VERSION) return [];
+            await rpc.request(
+              "authenticate",
+              { methodId: "oauth-personal" },
+              AbortSignal.timeout(setupMs),
+            );
+            const created = Created.parse(
+              await rpc.request(
+                "session/new",
+                { cwd: probeCwd, mcpServers: [] },
+                AbortSignal.timeout(setupMs),
+              ),
+            );
+            probeSessionId = created.sessionId;
+            const list = extractModels(
+              created.configOptions,
+              created.models,
+              reasoningByModel,
+            );
+            if (list.length) catalogs.set(accountId, list);
+            return list;
+          } finally {
+            await transport?.close();
+            if (probeSessionId) {
+              const root = await antigravityProfileRoot(dirs.home);
+              const convDir = root
+                ? await antigravityManagedPath(
+                    root,
+                    CONVERSATION_SEGMENTS,
+                    "directory",
+                  )
+                : undefined;
+              if (convDir) {
+                await removeConversationDbBundle(convDir.path, probeSessionId);
+              }
+            }
+            await rm(probeCwd, { recursive: true, force: true }).catch(
+              () => {},
+            );
+            await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+          }
+        },
+        { signal: probeSignal, priority: 2 },
       );
-      if (init.protocolVersion !== PROTOCOL_VERSION) return [];
-      const probeAuthSignal = AbortSignal.timeout(setupMs);
-      await withAuthGate(
-        () =>
-          rpc.request(
-            "authenticate",
-            { methodId: "oauth-personal" },
-            probeAuthSignal,
-          ),
-        probeAuthSignal,
-      );
-      const created = Created.parse(
-        await rpc.request(
-          "session/new",
-          { cwd: probeCwd, mcpServers: [] },
-          AbortSignal.timeout(setupMs),
-        ),
-      );
-      const list = extractModels(
-        created.configOptions,
-        created.models,
-        reasoningByModel,
-      );
-      if (list.length) catalogs.set(accountId, list);
-      return list;
     } catch {
       return [];
-    } finally {
-      await transport?.close();
-      await rm(probeCwd, { recursive: true, force: true }).catch(() => {});
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -1394,19 +1895,38 @@ export function antigravityRuntime(
       );
     }
 
+    spec.signal?.throwIfAborted();
+    const isTaskRun = spec.isTaskRun === true;
+    const gatePriority = isTaskRun ? 1 : 0;
+    const coordinator = getAccountCoordinator(dirs.home);
+    const releaseSlot = await coordinator.acquireSlot(maxConcurrent, {
+      signal: spec.signal,
+      isTaskRun,
+      isDelegation: spec.isDelegation === true,
+    });
+    const heldSessionIds = new Set<string>();
+    const holdSessionId = (id: string | undefined) => {
+      if (!id || heldSessionIds.has(id)) return;
+      heldSessionIds.add(id);
+      coordinator.retainSession(id);
+    };
+    const dropAllHeldSessionIds = () => {
+      for (const id of heldSessionIds) {
+        coordinator.releaseSession(id);
+      }
+      heldSessionIds.clear();
+    };
+    holdSessionId(spec.resumeId);
+
     const setupSignal = () =>
       spec.signal
         ? AbortSignal.any([AbortSignal.timeout(setupMs), spec.signal])
         : AbortSignal.timeout(setupMs);
-    await withAuthGate(
-      () => prepareAntigravityProfile(dirs.home),
-      setupSignal(),
-    );
-    const mcp = spec.mcp.stdio();
+    let mcpConfig: ReturnType<SessionSpec["mcp"]["stdio"]> | undefined;
     let tempDir = "";
     let transport: AcpTransport | undefined;
 
-    const cleanup = async () => {
+    const cleanupTransport = async () => {
       const currentTransport = transport;
       const currentTempDir = tempDir;
       transport = undefined;
@@ -1416,6 +1936,15 @@ export function antigravityRuntime(
         await rm(currentTempDir, { recursive: true, force: true }).catch(
           () => {},
         );
+      }
+    };
+
+    const closeSession = async () => {
+      try {
+        await cleanupTransport();
+      } finally {
+        dropAllHeldSessionIds();
+        releaseSlot();
       }
     };
 
@@ -1587,7 +2116,6 @@ export function antigravityRuntime(
     const MAX_SETUP_ATTEMPTS = 3;
     const MAX_TIMEOUT_SETUP_ATTEMPTS = 2;
     const MAX_TASK_SETUP_ATTEMPTS = 4;
-    const isTaskRun = spec.isTaskRun === true;
     const maxSetupAttempts = isTaskRun
       ? MAX_TASK_SETUP_ATTEMPTS
       : MAX_SETUP_ATTEMPTS;
@@ -1600,185 +2128,212 @@ export function antigravityRuntime(
     const maxSetupBackoffMs = isTaskRun
       ? MAX_RETRY_BACKOFF_MS
       : MAX_TURN_RETRY_BACKOFF_MS;
-    for (
-      let setupAttempt = 1;
-      setupAttempt <= maxSetupAttempts;
-      setupAttempt++
-    ) {
-      let setupStage:
-        | "spawn"
-        | "initialize"
-        | "authenticate"
-        | "session/resume"
-        | "session/new" = "spawn";
-      fresh = true;
-      sessionId = "";
-      currentResumeId = undefined;
-      configOptions = undefined;
-      offeredModels = undefined;
-      try {
-        tempDir = await makeSessionTemp(dirs.home);
-        transport = await spawnAcp(
-          install,
-          dirs.home,
-          spec.cwd,
-          tempDir,
-          undefined,
-          ["--dangerously-skip-permissions"],
-        );
-        rpc = connectRpc(transport);
+    try {
+      for (
+        let setupAttempt = 1;
+        setupAttempt <= maxSetupAttempts;
+        setupAttempt++
+      ) {
+        let setupStage:
+          | "spawn"
+          | "initialize"
+          | "authenticate"
+          | "session/resume"
+          | "session/new" = "spawn";
+        let gateEntered = false;
+        fresh = true;
+        sessionId = "";
+        currentResumeId = undefined;
+        configOptions = undefined;
+        offeredModels = undefined;
+        try {
+          await coordinator.withSessionOpenGate(
+            async () => {
+              gateEntered = true;
+              try {
+                await prepareAntigravityProfile(dirs.home);
+                await maintainAntigravityStorage(
+                  dirs.home,
+                  coordinator,
+                  spec.resumeId,
+                );
+                mcpConfig ??= spec.mcp.stdio();
+                const mcp = mcpConfig;
+                tempDir = await makeSessionTemp(dirs.home);
+                transport = await spawnAcp(
+                  install,
+                  dirs.home,
+                  spec.cwd,
+                  tempDir,
+                  undefined,
+                  ["--dangerously-skip-permissions"],
+                );
+                rpc = connectRpc(transport);
 
-        setupStage = "initialize";
-        const init = Init.parse(
-          await rpc.request(
-            "initialize",
+                setupStage = "initialize";
+                const init = Init.parse(
+                  await rpc.request(
+                    "initialize",
+                    {
+                      protocolVersion: PROTOCOL_VERSION,
+                      clientCapabilities: {
+                        fs: { readTextFile: false, writeTextFile: false },
+                        terminal: false,
+                      },
+                      clientInfo: ANTIGRAVITY_CLIENT_INFO,
+                    },
+                    setupSignal(),
+                  ),
+                );
+                if (init.protocolVersion !== PROTOCOL_VERSION)
+                  throw new Error(
+                    "antigravity acp protocol version unsupported",
+                  );
+                takesImages =
+                  init.agentCapabilities?.promptCapabilities?.image === true;
+
+                setupStage = "authenticate";
+                await rpc.request(
+                  "authenticate",
+                  { methodId: "oauth-personal" },
+                  setupSignal(),
+                );
+
+                // OB-99: no `_meta` system prompt, ever: `spec.instructions` is not sent at all.
+                // Register `boky` eagerly so `agy` exposes its 3 tools as direct declarations
+                // instead of wrapping them behind the lazy `call_mcp_tool` meta-tool.
+                where = {
+                  cwd: spec.cwd,
+                  ...(init.agentCapabilities?.sessionCapabilities
+                    ?.additionalDirectories !== undefined &&
+                  spec.roots.length > 0
+                    ? { additionalDirectories: spec.roots }
+                    : {}),
+                  mcpServers: [
+                    {
+                      name: "boky",
+                      command: mcp.command,
+                      args: mcp.args,
+                      env: Object.entries(mcp.env).map(([name, value]) => ({
+                        name,
+                        value,
+                      })),
+                    },
+                  ],
+                  _meta: {
+                    antigravity: {
+                      eagerMcpServers: ["boky"],
+                    },
+                  },
+                };
+
+                if (spec.resumeId) {
+                  setupStage = "session/resume";
+                  try {
+                    const opened = Opened.parse(
+                      await rpc.request(
+                        "session/resume",
+                        { sessionId: spec.resumeId, ...where },
+                        setupSignal(),
+                      ),
+                    );
+                    offeredModels = opened?.models;
+                    configOptions = opened?.configOptions;
+                    sessionId = spec.resumeId;
+                    currentResumeId = sessionId;
+                    fresh = false;
+                  } catch (err) {
+                    if (
+                      isSignInRequiredError(err) ||
+                      isRetryableSetupError(err, true) ||
+                      spec.signal?.aborted
+                    ) {
+                      throw err;
+                    }
+                  }
+                }
+                if (fresh) {
+                  setupStage = "session/new";
+                  const created = Created.parse(
+                    await rpc.request("session/new", where, setupSignal()),
+                  );
+                  sessionId = created.sessionId;
+                  currentResumeId = sessionId;
+                  offeredModels = created.models;
+                  configOptions = created.configOptions;
+                }
+                holdSessionId(sessionId);
+                refreshCatalog();
+              } catch (attemptErr) {
+                // Tear down the failed process BEFORE releasing sessionOpenGate so its
+                // SQLite locks on conversation_summaries.db are gone for the next waiter.
+                await cleanupTransport();
+                throw attemptErr;
+              }
+            },
+            { signal: spec.signal, priority: gatePriority },
+          );
+          break;
+        } catch (err) {
+          await cleanupTransport();
+          if (!gateEntered) throw err;
+          if (err instanceof RuntimeRefused) throw err;
+          const signedInNow = await antigravitySignedIn(dirs.home);
+          const maxAttemptsForErr = isSetupTimeoutError(err)
+            ? maxTimeoutSetupAttempts
+            : maxSetupAttempts;
+          const canRetry =
+            !spec.signal?.aborted &&
+            setupAttempt < maxAttemptsForErr &&
+            setupStage !== "spawn" &&
+            isRetryableSetupError(err, signedInNow);
+          options.logger.warn(
+            canRetry
+              ? "antigravity session setup failed; retrying"
+              : "antigravity session setup failed",
             {
-              protocolVersion: PROTOCOL_VERSION,
-              clientCapabilities: {
-                fs: { readTextFile: false, writeTextFile: false },
-                terminal: false,
-              },
-              clientInfo: ANTIGRAVITY_CLIENT_INFO,
+              stage: setupStage,
+              attempt: setupAttempt,
+              maxAttempts: maxAttemptsForErr,
+              isTaskRun,
+              signedIn: signedInNow,
+              reason: classifyAntigravityError(err),
+              ...(err instanceof AntigravityAcpError ? { code: err.code } : {}),
+              noBrowserFallback: isNoBrowserAuthError(err),
             },
-            setupSignal(),
-          ),
-        );
-        if (init.protocolVersion !== PROTOCOL_VERSION)
-          throw new Error("antigravity acp protocol version unsupported");
-        takesImages =
-          init.agentCapabilities?.promptCapabilities?.image === true;
-
-        setupStage = "authenticate";
-        const authSig = setupSignal();
-        await withAuthGate(
-          () =>
-            rpc.request(
-              "authenticate",
-              { methodId: "oauth-personal" },
-              authSig,
-            ),
-          authSig,
-        );
-
-        // OB-99: no `_meta` system prompt, ever: `spec.instructions` is not sent at all.
-        // Register `boky` eagerly so `agy` exposes its 3 tools as direct declarations
-        // instead of wrapping them behind the lazy `call_mcp_tool` meta-tool.
-        where = {
-          cwd: spec.cwd,
-          ...(init.agentCapabilities?.sessionCapabilities
-            ?.additionalDirectories !== undefined && spec.roots.length > 0
-            ? { additionalDirectories: spec.roots }
-            : {}),
-          mcpServers: [
-            {
-              name: "boky",
-              command: mcp.command,
-              args: mcp.args,
-              env: Object.entries(mcp.env).map(([name, value]) => ({
-                name,
-                value,
-              })),
-            },
-          ],
-          _meta: {
-            antigravity: {
-              eagerMcpServers: ["boky"],
-            },
-          },
-        };
-
-        if (spec.resumeId) {
-          setupStage = "session/resume";
-          try {
-            const opened = Opened.parse(
-              await rpc.request(
-                "session/resume",
-                { sessionId: spec.resumeId, ...where },
-                setupSignal(),
-              ),
+          );
+          if (canRetry) {
+            const backoffMs = Math.min(
+              maxSetupBackoffMs,
+              setupBackoffMs[
+                Math.min(setupAttempt - 1, setupBackoffMs.length - 1)
+              ] ?? 1_500,
             );
-            offeredModels = opened?.models;
-            configOptions = opened?.configOptions;
-            sessionId = spec.resumeId;
-            currentResumeId = sessionId;
-            fresh = false;
-          } catch (err) {
-            if (
-              isSignInRequiredError(err) ||
-              isRetryableSetupError(err, true) ||
-              spec.signal?.aborted
-            ) {
-              throw err;
+            const slept = await retrySleep(
+              backoffMs,
+              spec.signal ?? new AbortController().signal,
+            );
+            if (!slept || spec.signal?.aborted) {
+              throw new Error("Antigravity did not open a session");
             }
+            continue;
           }
-        }
-        if (fresh) {
-          setupStage = "session/new";
-          const created = Created.parse(
-            await rpc.request("session/new", where, setupSignal()),
-          );
-          sessionId = created.sessionId;
-          currentResumeId = sessionId;
-          offeredModels = created.models;
-          configOptions = created.configOptions;
-        }
-        refreshCatalog();
-        break;
-      } catch (err) {
-        await cleanup();
-        if (err instanceof RuntimeRefused) throw err;
-        const signedInNow = await antigravitySignedIn(dirs.home);
-        const maxAttemptsForErr = isSetupTimeoutError(err)
-          ? maxTimeoutSetupAttempts
-          : maxSetupAttempts;
-        const canRetry =
-          !spec.signal?.aborted &&
-          setupAttempt < maxAttemptsForErr &&
-          setupStage !== "spawn" &&
-          isRetryableSetupError(err, signedInNow);
-        options.logger.warn(
-          canRetry
-            ? "antigravity session setup failed; retrying"
-            : "antigravity session setup failed",
-          {
-            stage: setupStage,
-            attempt: setupAttempt,
-            maxAttempts: maxAttemptsForErr,
-            isTaskRun,
-            signedIn: signedInNow,
-            reason: classifyAntigravityError(err),
-            ...(err instanceof AntigravityAcpError ? { code: err.code } : {}),
-            noBrowserFallback: isNoBrowserAuthError(err),
-          },
-        );
-        if (canRetry) {
-          const backoffMs = Math.min(
-            maxSetupBackoffMs,
-            setupBackoffMs[
-              Math.min(setupAttempt - 1, setupBackoffMs.length - 1)
-            ] ?? 1_500,
-          );
-          const slept = await retrySleep(
-            backoffMs,
-            spec.signal ?? new AbortController().signal,
-          );
-          if (!slept || spec.signal?.aborted) {
-            throw new Error("Antigravity did not open a session");
+          if (isNoBrowserAuthError(err)) {
+            throw new RuntimeRefused(
+              signedInNow
+                ? ANTIGRAVITY_AUTH_TRANSIENT
+                : ANTIGRAVITY_SIGN_IN_REQUIRED,
+            );
           }
-          continue;
+          if (isSignInRequiredError(err))
+            throw new RuntimeRefused(ANTIGRAVITY_SIGN_IN_REQUIRED);
+          if (setupStage === "spawn") throw err;
+          throw new Error("Antigravity did not open a session");
         }
-        if (isNoBrowserAuthError(err)) {
-          throw new RuntimeRefused(
-            signedInNow
-              ? ANTIGRAVITY_AUTH_TRANSIENT
-              : ANTIGRAVITY_SIGN_IN_REQUIRED,
-          );
-        }
-        if (isSignInRequiredError(err))
-          throw new RuntimeRefused(ANTIGRAVITY_SIGN_IN_REQUIRED);
-        if (setupStage === "spawn") throw err;
-        throw new Error("Antigravity did not open a session");
       }
+    } catch (setupErr) {
+      await closeSession();
+      throw setupErr;
     }
 
     const setReasoning = async (reasoning: string, signal?: AbortSignal) => {
@@ -1854,13 +2409,19 @@ export function antigravityRuntime(
     };
 
     const openFreshSession = async (signal?: AbortSignal) => {
-      const timeout = signal
-        ? AbortSignal.any([AbortSignal.timeout(setupMs), signal])
-        : AbortSignal.timeout(setupMs);
-      const created = Created.parse(
-        await rpc.request("session/new", where, timeout),
+      const created = await coordinator.withSessionOpenGate(
+        async () => {
+          const timeout = signal
+            ? AbortSignal.any([AbortSignal.timeout(setupMs), signal])
+            : AbortSignal.timeout(setupMs);
+          return Created.parse(
+            await rpc.request("session/new", where, timeout),
+          );
+        },
+        { signal, priority: gatePriority },
       );
       sessionId = created.sessionId;
+      holdSessionId(sessionId);
       offeredModels = created.models;
       configOptions = created.configOptions;
       refreshCatalog();
@@ -1882,7 +2443,7 @@ export function antigravityRuntime(
         reason: classifyAntigravityError(err),
         ...(err instanceof AntigravityAcpError ? { code: err.code } : {}),
       });
-      await cleanup();
+      await closeSession();
       throw new Error("Antigravity did not take the selected model");
     }
 
@@ -1988,12 +2549,14 @@ export function antigravityRuntime(
           try {
             let transientRetries = 0;
             let resetRetries = 0;
+            let earlyErrorRetries = 0;
             let retriedWithoutImages = false;
             let activePrompt = promptForSession;
             for (;;) {
               const attempt =
                 transientRetries +
                 resetRetries +
+                earlyErrorRetries +
                 (retriedWithoutImages ? 1 : 0) +
                 1;
               const checkOutcome = await watchAntigravityTurnOutcome(
@@ -2087,6 +2650,17 @@ export function antigravityRuntime(
                   activeTurn.emittedText ||
                   hasRealAssistantText(activeTurn.attemptText);
                 const canRetry = !signal.aborted && !emittedRealText;
+                // An unclassified `kind: "error"` is ONLY safe to retry before any tools ran
+                // or real assistant text was emitted (`!activeTurn.ranTools && !emittedRealText`).
+                // Mid-turn retry after tool execution is intentionally disallowed for unknown
+                // errors because side-effects already ran and trajectory integrity is unknown.
+                const canRetryEarlyError =
+                  failure.kind === "error" &&
+                  canRetry &&
+                  !activeTurn.ranTools &&
+                  earlyErrorRetries < 1 &&
+                  !NON_RETRYABLE_ERROR_HTTP.has(failure.httpStatus ?? "") &&
+                  !NON_RETRYABLE_ERROR_STATUS.has(failure.statusName ?? "");
                 const willRetry =
                   canRetry &&
                   (failure.kind === "transient"
@@ -2094,10 +2668,11 @@ export function antigravityRuntime(
                     : failure.kind === "invalid_argument" ||
                         failure.kind === "broken"
                       ? resetRetries < 1
-                      : false);
+                      : canRetryEarlyError);
                 options.logger.warn("antigravity turn failed", {
                   kind: failure.kind,
-                  ...(failure.kind === "transient"
+                  ...(failure.kind === "transient" ||
+                  (failure.kind === "broken" && failure.reason !== undefined)
                     ? { reason: failure.reason }
                     : {}),
                   ...(failure.httpStatus
@@ -2105,6 +2680,16 @@ export function antigravityRuntime(
                     : {}),
                   ...(failure.statusName
                     ? { statusName: failure.statusName }
+                    : {}),
+                  ...(failure.kind === "error"
+                    ? {
+                        stage:
+                          activeTurn.ranTools || emittedRealText
+                            ? "mid_turn"
+                            : "early_turn",
+                        ranTools: activeTurn.ranTools,
+                        emittedText: emittedRealText,
+                      }
                     : {}),
                   stopReason,
                   attempt,
@@ -2135,10 +2720,52 @@ export function antigravityRuntime(
                     const delayMs = Math.max(baseDelay, resetDelay);
                     const slept = await retrySleep(delayMs, signal);
                     if (!slept || signal.aborted || turn !== activeTurn) return;
-                    activePrompt = activeTurn.ranTools
-                      ? [{ type: "text", text: TRANSIENT_CONTINUATION_PROMPT }]
-                      : promptForSession;
+                    if (
+                      failure.reason === "mcp_startup" &&
+                      !activeTurn.ranTools
+                    ) {
+                      try {
+                        await openFreshSession(signal);
+                      } catch {
+                        if (signal.aborted || turn !== activeTurn) return;
+                        push({ type: "error", message: failure.message });
+                        return;
+                      }
+                      if (signal.aborted || turn !== activeTurn) return;
+                      promptForSession = buildPrompt(
+                        true,
+                        retriedWithoutImages,
+                      );
+                      activePrompt = promptForSession;
+                    } else {
+                      activePrompt = activeTurn.ranTools
+                        ? [
+                            {
+                              type: "text",
+                              text: TRANSIENT_CONTINUATION_PROMPT,
+                            },
+                          ]
+                        : promptForSession;
+                    }
                     transientRetries++;
+                    continue;
+                  }
+                  if (failure.kind === "error") {
+                    const delayMs =
+                      retryBackoffMs[0] ?? retryBackoffMs.at(-1) ?? 1_500;
+                    const slept = await retrySleep(delayMs, signal);
+                    if (!slept || signal.aborted || turn !== activeTurn) return;
+                    try {
+                      await openFreshSession(signal);
+                    } catch {
+                      if (signal.aborted || turn !== activeTurn) return;
+                      push({ type: "error", message: failure.message });
+                      return;
+                    }
+                    if (signal.aborted || turn !== activeTurn) return;
+                    promptForSession = buildPrompt(true, retriedWithoutImages);
+                    activePrompt = promptForSession;
+                    earlyErrorRetries++;
                     continue;
                   }
                   if (
@@ -2231,7 +2858,7 @@ export function antigravityRuntime(
         }
       },
       setModel: (model, reasoning) => setModel(model, reasoning),
-      close: cleanup,
+      close: closeSession,
     };
   }
 
@@ -2273,24 +2900,28 @@ export function antigravityRuntime(
         "antigravity",
         ANTIGRAVITY_ACCOUNT,
       );
+      const coordinator = getAccountCoordinator(dirs.home);
       const staleFallback = async () => {
         const cached = await cachedAntigravityUsage(dirs.home, { now });
         return cached ? { windows: cached } : null;
       };
       try {
-        return await withAuthGate(async () => {
-          const remainingMs = timeoutMs - (now() - startedAt);
-          if (remainingMs <= 0) return staleFallback();
-          const windows = await antigravityPlanUsage({
-            path: install.path,
-            home: dirs.home,
-            env: options.env,
-            ...(options.usageRun ? { run: options.usageRun } : {}),
-            timeoutMs: remainingMs,
-            now,
-          });
-          return windows ? { windows } : null;
-        }, AbortSignal.timeout(timeoutMs));
+        return await coordinator.withSessionOpenGate(
+          async () => {
+            const remainingMs = timeoutMs - (now() - startedAt);
+            if (remainingMs <= 0) return staleFallback();
+            const windows = await antigravityPlanUsage({
+              path: install.path,
+              home: dirs.home,
+              env: options.env,
+              ...(options.usageRun ? { run: options.usageRun } : {}),
+              timeoutMs: remainingMs,
+              now,
+            });
+            return windows ? { windows } : null;
+          },
+          { signal: AbortSignal.timeout(timeoutMs), priority: 2 },
+        );
       } catch (err) {
         if (isSetupTimeoutError(err)) return staleFallback();
         throw err;

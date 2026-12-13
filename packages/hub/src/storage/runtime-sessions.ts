@@ -39,6 +39,22 @@ export function runtimeSessionsRepo(db: Database) {
     },
 
     /**
+     * Lists every stored native `resume_id` for `runtimeId` across both per-bot keys
+     * (`<runtimeId>:<accountId>:<botId>`) and pre-PR-355 bare `<runtimeId>` rows, so runtime
+     * profile hygiene never prunes a resumable session database.
+     */
+    listResumeIds(runtimeId: RuntimeId): string[] {
+      return db
+        .query<{ resume_id: string }, [string]>(
+          `SELECT DISTINCT resume_id FROM runtime_sessions
+           WHERE runtime_id = ?1
+              OR substr(runtime_id, 1, length(?1) + 1) = ?1 || ':'`,
+        )
+        .all(runtimeId)
+        .map((row) => row.resume_id);
+    },
+
+    /**
      * DF-51: before DF-50 a session was stored under `runtimeId` alone. It moves to the bot's
      * `key` only when it can have been no one else's: no other bot was ever a participant in
      * the conversation, and no other bot ever ran in it (a delegation runs a non-participant

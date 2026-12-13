@@ -475,6 +475,8 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     detect: () => runtimeManager.detect("antigravity"),
     enabled: () => storage.runtimeSettings.enabled("antigravity"),
     ownerOnly,
+    referencedSessions: () =>
+      storage.runtimeSessions.listResumeIds("antigravity"),
     logger,
     now,
   });

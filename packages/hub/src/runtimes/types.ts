@@ -162,6 +162,8 @@ export interface SessionSpec {
   servedProxy?: boolean;
   /** True when running inside a background Task thread. */
   isTaskRun?: boolean;
+  /** True when running inside a synchronous delegated helper turn whose parent run awaits it. */
+  isDelegation?: boolean;
   /** Whether background tasks on this brain may spawn a swarm of workers. */
   allowSwarm?: boolean;
   /**

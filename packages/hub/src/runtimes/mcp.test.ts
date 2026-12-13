@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LIMITS, llmParamsSchema, type ToolSpec } from "@bokybot/protocol";
 import { mcpSpecs } from "../nodes/mcp.ts";
+import { MAX_MCP_FRAME_BYTES } from "./boky-mcp.ts";
 import { createHubMcp, type HubMcpEndpoint } from "./mcp.ts";
 
 const endpoints: HubMcpEndpoint[] = [];
@@ -475,4 +476,198 @@ test("boky-mcp dispatches concurrently, ignores empty lines and id:null notifica
   ]);
   reader.releaseLock();
   expect(await child.exited).toBe(0);
+}, 10_000);
+
+test("boky-mcp stays zero-dependency with frame limit matching protocol, answers optional MCP list probes, and retries transient Unix socket errors safely", async () => {
+  expect(MAX_MCP_FRAME_BYTES).toBe(LIMITS.frameBytes);
+
+  // Verify bundled boky-mcp.js stays tiny (< 16 KiB) for instant eager MCP preloading.
+  const dir = await mkdtemp(join(tmpdir(), "boky-mcp-lite-"));
+  try {
+    const build = await Bun.build({
+      entrypoints: [join(import.meta.dir, "boky-mcp.ts")],
+      outdir: dir,
+      naming: "boky-mcp.js",
+      target: "bun",
+    });
+    expect(build.success).toBe(true);
+    expect(statSync(join(dir, "boky-mcp.js")).size).toBeLessThan(16 * 1024);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // Verify optional capability list probes + diagnostic warnings on bridge rejections/errors.
+  const warnings: { msg: string; fields?: Record<string, unknown> }[] = [];
+  const controller = new AbortController();
+  let now = 100;
+  let shouldThrow = false;
+  const endpoint = createHubMcp({
+    specs: [spec],
+    call: async () => {
+      if (shouldThrow) throw new TypeError("boom secret-arg");
+      return "ok-call";
+    },
+    signal: controller.signal,
+    expiresAt: 200,
+    now: () => now,
+    logger: {
+      warn(msg, fields) {
+        warnings.push(fields ? { msg, fields } : { msg });
+      },
+    },
+  });
+  endpoints.push(endpoint);
+
+  const config = endpoint.stdio();
+  const child = Bun.spawn([config.command, ...config.args], {
+    env: config.env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  child.stdin.write(
+    `${[
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/list" }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "resources/templates/list",
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "prompts/list" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, method: "unknown/method" }),
+    ].join("\n")}\n`,
+  );
+  child.stdin.end();
+  const out = (await new Response(child.stdout).text())
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  expect(await child.exited).toBe(0);
+  expect(await new Response(child.stderr).text()).toBe("");
+  expect(out).toEqual([
+    { jsonrpc: "2.0", id: 1, result: { resources: [] } },
+    { jsonrpc: "2.0", id: 2, result: { resourceTemplates: [] } },
+    { jsonrpc: "2.0", id: 3, result: { prompts: [] } },
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      error: { code: -32601, message: "method not found" },
+    },
+  ]);
+
+  // Tool exception logs safe error class without leaking message/secret.
+  shouldThrow = true;
+  const errRes = await endpoint.callTool("tool_call", {
+    name: "mcp_hub_files_read",
+    args: { path: "x" },
+  });
+  expect(errRes).toEqual({
+    content: [{ type: "text", text: "tool_error" }],
+    isError: true,
+  });
+  expect(warnings).toContainEqual({
+    msg: "runtime mcp tool call failed",
+    fields: { mcpTool: "tool_call", error: "TypeError" },
+  });
+
+  // Unauthorized and expired bridge requests log safe reasons.
+  expect((await request(config, "tools/list", "bad-token")).status).toBe(401);
+  now = 250;
+  expect((await request(config, "tools/list")).status).toBe(401);
+  expect(warnings).toContainEqual({
+    msg: "runtime mcp bridge rejected request",
+    fields: { reason: "unauthorized" },
+  });
+  expect(warnings).toContainEqual({
+    msg: "runtime mcp bridge rejected request",
+    fields: { reason: "expired" },
+  });
+  expect(JSON.stringify(warnings)).not.toContain("secret-arg");
+  expect(JSON.stringify(warnings)).not.toContain(
+    config.env.BOKY_MCP_TOKEN as string,
+  );
+}, 10_000);
+
+test("boky-mcp retries transient socket stalls for discovery and pre-accept EAGAIN without double-running mid-flight tool_call", async () => {
+  // Spawn a child helper driving `serveMcp` with an injected flaky fetchImpl to test retry policy deterministically.
+  const script = `
+    import { serveMcp } from ${JSON.stringify(join(import.meta.dir, "boky-mcp.ts"))};
+    const counts = new Map();
+    await serveMcp("/tmp/unused.sock", "tok", {
+      retryBackoffMs: [1, 2, 4],
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        const key = body.method === "tools/list" ? "list" : body.params?.name + ":" + (body.params?.arguments?.args?.mode ?? "");
+        const n = (counts.get(key) ?? 0) + 1;
+        counts.set(key, n);
+        if (key === "list" && n <= 2) {
+          throw Object.assign(new Error("The socket connection was closed unexpectedly"), { code: "ECONNRESET" });
+        }
+        if (key === "tool_search:" && n === 1) {
+          throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+        }
+        if (key === "tool_call:eagain" && n <= 2) {
+          throw Object.assign(new Error("resource temporarily unavailable"), { code: "EAGAIN" });
+        }
+        if (key === "tool_call:midflight" && n === 1) {
+          throw Object.assign(new Error("The socket connection was closed unexpectedly"), { code: "ECONNRESET" });
+        }
+        return Response.json({ ok: key, attempts: n });
+      }),
+    });
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  child.stdin.write(
+    `${[
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "tool_search", arguments: { query: "" } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "tool_call",
+          arguments: { name: "mcp_hub_files_read", args: { mode: "eagain" } },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "tool_call",
+          arguments: {
+            name: "mcp_hub_files_read",
+            args: { mode: "midflight" },
+          },
+        },
+      }),
+    ].join("\n")}\n`,
+  );
+  child.stdin.end();
+  const frames = (await new Response(child.stdout).text())
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l))
+    .sort((a, b) => Number(a.id) - Number(b.id));
+  expect(await child.exited).toBe(0);
+  expect(frames).toEqual([
+    { jsonrpc: "2.0", id: 1, result: { ok: "list", attempts: 3 } },
+    { jsonrpc: "2.0", id: 2, result: { ok: "tool_search:", attempts: 2 } },
+    { jsonrpc: "2.0", id: 3, result: { ok: "tool_call:eagain", attempts: 3 } },
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      error: { code: -32600, message: "request failed" },
+    },
+  ]);
 }, 10_000);
