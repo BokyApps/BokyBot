@@ -37,6 +37,7 @@ import dev.bokybot.app.core.HubUrl
 import dev.bokybot.app.core.SafeLinks
 import dev.bokybot.app.protocol.Approval
 import dev.bokybot.app.push.ForegroundHub
+import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.share.PendingShares
 import dev.bokybot.app.ui.AppViewModel
@@ -123,8 +124,14 @@ class MainActivity : AppCompatActivity() {
     setContent {
       val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
       val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
-      LaunchedEffect(activeHub?.id) {
-        if (activeHub != null && viewModel.container.prefs.get("notifications.prompted") != "true") {
+      val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+      LaunchedEffect(activeHub?.id, connectionState) {
+        if (
+          activeHub != null &&
+            connectionState == ConnectionState.Live &&
+            isResumedState &&
+            viewModel.container.prefs.get("notifications.prompted") != "true"
+        ) {
           viewModel.container.prefs.put("notifications.prompted", "true")
           setAppNotifications(true)
         }

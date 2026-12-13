@@ -61,6 +61,7 @@ import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.ui.AppViewModel
 import dev.bokybot.app.ui.NavEvent
 import dev.bokybot.app.ui.chat.ChatScreen
+import dev.bokybot.app.ui.chatComposerKey
 import dev.bokybot.app.ui.chats.ChatsScreen
 import dev.bokybot.app.ui.onboarding.OnboardingScreen
 import dev.bokybot.app.ui.settings.DeviceAccessActions
@@ -224,7 +225,7 @@ fun BokyNavHost(
     }
   val activeChatComposerKey =
     chatRouteArgs?.let { args ->
-      activeChatConversationId ?: "bot:${args.botId ?: "default"}"
+      chatComposerKey(args.conversationId, args.botId)
     }
   LaunchedEffect(activeHub?.id, activeChatConversationId, activeChatComposerKey) {
     onActiveConversationChanged(activeHub?.id, activeChatConversationId, activeChatComposerKey)

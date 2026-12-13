@@ -344,6 +344,7 @@ class HubRpcClient(
 
   /** Clears local cache and resets client state (used on explicit sign-out). */
   fun clearLocalStateOnSignOut() {
+    activeSession = null
     activeAuthenticated = false
     activeSocket?.close(1000, "signed out")
     activeSocket = null
@@ -980,25 +981,43 @@ class HubRpcClient(
         }
 
         override fun onFailure(error: Throwable?) {
-          if (activeSession !== session) return
+          if (activeSession !== session || sessionEnded.get() || closed) return
           if (!opened.isCompleted) {
             opened.completeExceptionally(
               error ?: HubTransportException("WebSocket connection failed"),
             )
           }
           activeAuthenticated = false
-          if (!closed) _connectionState.value = ConnectionState.Connecting
+          val current = _connectionState.value
+          if (
+            !closed &&
+              current !is ConnectionState.AuthRequired &&
+              current !is ConnectionState.HubKeyChanged &&
+              current !is ConnectionState.UnsupportedProtocol &&
+              current !is ConnectionState.Closed
+          ) {
+            _connectionState.value = ConnectionState.Connecting
+          }
           failAllPending(HubTransportException("connection lost"))
           disconnected.complete(null to error?.message)
         }
 
         override fun onClosed(code: Int, reason: String) {
-          if (activeSession !== session) return
+          if (activeSession !== session || sessionEnded.get() || closed) return
           if (!opened.isCompleted) {
             opened.completeExceptionally(HubTransportException("WebSocket closed ($code)"))
           }
           activeAuthenticated = false
-          if (!closed) _connectionState.value = ConnectionState.Connecting
+          val current = _connectionState.value
+          if (
+            !closed &&
+              current !is ConnectionState.AuthRequired &&
+              current !is ConnectionState.HubKeyChanged &&
+              current !is ConnectionState.UnsupportedProtocol &&
+              current !is ConnectionState.Closed
+          ) {
+            _connectionState.value = ConnectionState.Connecting
+          }
           failAllPending(HubTransportException("connection lost"))
           disconnected.complete(code to reason)
         }
@@ -1037,6 +1056,8 @@ class HubRpcClient(
       }
       val hello = callRaw(initialSocket, "client.hello", helloParams, HelloResult.serializer())
       if (hello.protocolVersion != ProtocolLimits.PROTOCOL_VERSION) {
+        sessionEnded.set(true)
+        if (activeSession === session) activeSession = null
         initialSocket.close(1008, "unsupported protocol")
         _connectionState.value =
           ConnectionState.UnsupportedProtocol("Unsupported Hub protocol version ${hello.protocolVersion}")
@@ -1050,12 +1071,16 @@ class HubRpcClient(
         HubKeyPinning.Result.NoKey,
         -> Unit
         is HubKeyPinning.Result.Mismatch -> {
+          sessionEnded.set(true)
+          if (activeSession === session) activeSession = null
           initialSocket.close(1008, "hub key mismatch")
           _connectionState.value =
             ConnectionState.HubKeyChanged(pinCheck.pinnedKeyId, pinCheck.offeredKeyId)
           return SessionOutcome.StopLoop
         }
         is HubKeyPinning.Result.InvalidOfferedKey -> {
+          sessionEnded.set(true)
+          if (activeSession === session) activeSession = null
           initialSocket.close(1008, "invalid hub key")
           _connectionState.value =
             ConnectionState.HubKeyChanged(
@@ -1135,6 +1160,8 @@ class HubRpcClient(
             // Older Hub: gracefully fall back to legacy WS replay sync.
           }
           is BootstrapOutcome.Unauthorized -> {
+            sessionEnded.set(true)
+            if (activeSession === session) activeSession = null
             initialSocket.close(CLOSE_SIGNED_OUT, "unauthorized")
             clearAuthAndNotify(boot.message)
             return SessionOutcome.StopLoop
@@ -1187,6 +1214,8 @@ class HubRpcClient(
       val wasStable = clockMs() - authenticatedAtMs >= backoff.stableAfterMs
       return SessionOutcome.Retry(wasStable = wasStable, message = closeReason)
     } catch (e: RpcCallException) {
+      sessionEnded.set(true)
+      if (activeSession === session) activeSession = null
       initialSocket.close(1008, "rpc failure")
       if (e.code == ErrorCode.UNAUTHENTICATED || e.code == ErrorCode.FORBIDDEN) {
         clearAuthAndNotify(e.message)

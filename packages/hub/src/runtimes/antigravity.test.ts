@@ -4957,13 +4957,24 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     const keptResume = join(convDir, "sess-resuming.db");
     makeValidDb(keptResume);
 
-    // 4. Old unreferenced valid DB + sidecars -> must be PRUNED!
+    // 4. Old unreferenced valid DB + old sidecars -> must be PRUNED!
     const oldUnreferenced = join(convDir, "sess-unreferenced-old.db");
     makeValidDb(oldUnreferenced);
     await writeFile(`${oldUnreferenced}-wal`, "wal");
     await writeFile(`${oldUnreferenced}-shm`, "shm");
     const oldTime = new Date(Date.now() - 120_000);
     await utimes(oldUnreferenced, oldTime, oldTime);
+    await utimes(`${oldUnreferenced}-wal`, oldTime, oldTime);
+    await utimes(`${oldUnreferenced}-shm`, oldTime, oldTime);
+
+    // 4b. Old unreferenced DB with a FRESH WAL sidecar (active WAL writes) -> must be KEPT!
+    const walActiveUnreferenced = join(
+      convDir,
+      "sess-unreferenced-wal-active.db",
+    );
+    makeValidDb(walActiveUnreferenced);
+    await utimes(walActiveUnreferenced, oldTime, oldTime);
+    await writeFile(`${walActiveUnreferenced}-wal`, "active-wal");
 
     // 5. Recent unreferenced valid DB within pruneGraceMs -> must be KEPT!
     const recentUnreferenced = join(convDir, "sess-unreferenced-recent.db");
@@ -5059,6 +5070,7 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     // Resuming DB and recent unreferenced DB kept
     expect(existsSync(keptResume)).toBe(true);
     expect(existsSync(recentUnreferenced)).toBe(true);
+    expect(existsSync(walActiveUnreferenced)).toBe(true);
 
     // Old unreferenced DB + sidecars, corrupt DB + sidecars, and orphaned WAL all pruned
     expect(existsSync(oldUnreferenced)).toBe(false);

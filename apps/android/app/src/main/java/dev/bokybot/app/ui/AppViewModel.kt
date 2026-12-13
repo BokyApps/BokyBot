@@ -204,6 +204,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       container.activeHub.collect { hub ->
         _pushEndpoint.value = hub?.let { PushRegistry.endpoint(container.appContext, it.id) }
+        _routines.value = emptyList()
+      }
+    }
+    viewModelScope.launch {
+      connectionState.collect { state ->
+        if (state is ConnectionState.AuthRequired || state is ConnectionState.Closed) {
+          _routines.value = emptyList()
+        }
       }
     }
   }
@@ -863,7 +871,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       try {
         runCatching { client.listTasks() }
-        _routines.value = runCatching { client.listRoutines().routines }.getOrDefault(_routines.value)
+        val routinesResult = runCatching { client.listRoutines().routines }
+        if (activeClient.value === client) {
+          routinesResult
+            .onSuccess { _routines.value = it }
+            .onFailure { err ->
+              val rpc = err as? dev.bokybot.app.rpc.RpcCallException
+              if (
+                rpc?.code == dev.bokybot.app.protocol.ErrorCode.FORBIDDEN ||
+                  rpc?.code == dev.bokybot.app.protocol.ErrorCode.UNAUTHENTICATED
+              ) {
+                _routines.value = emptyList()
+              }
+            }
+        }
       } finally {
         _tasksRefreshing.value = false
       }

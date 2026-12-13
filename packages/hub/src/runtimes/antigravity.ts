@@ -1670,9 +1670,20 @@ export function antigravityRuntime(
           coordinator.protectedSessions.has(id) &&
           !(noOtherLiveProcesses && id === extraProtectedId);
 
+        // Compute latest modification time across the main DB and its SQLite sidecars
+        // so active WAL-mode DBs (where writes touch -wal rather than .db) never appear stale.
+        let latestMtimeMs = st.mtimeMs;
+        for (const suffix of ["-wal", "-shm", "-journal"]) {
+          const sideSt = await lstat(`${filePath}${suffix}`).catch(
+            () => undefined,
+          );
+          if (sideSt && !sideSt.isSymbolicLink() && sideSt.isFile()) {
+            if (sideSt.mtimeMs > latestMtimeMs) latestMtimeMs = sideSt.mtimeMs;
+          }
+        }
+
         if (!isActivelyOpen) {
-          const checkHealth =
-            st.size === 0 || noOtherLiveProcesses || id === extraProtectedId;
+          const checkHealth = noOtherLiveProcesses || id === extraProtectedId;
           if (
             checkHealth &&
             (st.size === 0 || !isHealthySqliteDatabase(filePath))
@@ -1684,22 +1695,23 @@ export function antigravityRuntime(
           }
         }
 
-        if (!protectedIds.has(id)) {
+        if (noOtherLiveProcesses && !protectedIds.has(id)) {
           if (hasReferenceSource) {
-            if (nowMs - st.mtimeMs >= pruneGraceMs) {
+            if (nowMs - latestMtimeMs >= pruneGraceMs) {
               if (await removeConversationDbBundle(convDir.path, id)) {
                 prunedUnreferenced++;
               }
               continue;
             }
           } else {
-            keptStandalone.push({ id, mtimeMs: st.mtimeMs });
+            keptStandalone.push({ id, mtimeMs: latestMtimeMs });
           }
         }
         remainingDbs.add(id);
       }
 
       if (
+        noOtherLiveProcesses &&
         !hasReferenceSource &&
         keptStandalone.length > MAX_STANDALONE_CONVERSATION_DBS
       ) {
@@ -1714,11 +1726,13 @@ export function antigravityRuntime(
         }
       }
 
-      for (const name of entries) {
-        const sidecar = CONVERSATION_SIDECAR_FILE.exec(name);
-        const id = sidecar?.[1];
-        if (!id || remainingDbs.has(id) || liveSessionIds.has(id)) continue;
-        await unlinkRegularIfPresent(join(convDir.path, name));
+      if (noOtherLiveProcesses) {
+        for (const name of entries) {
+          const sidecar = CONVERSATION_SIDECAR_FILE.exec(name);
+          const id = sidecar?.[1];
+          if (!id || remainingDbs.has(id) || liveSessionIds.has(id)) continue;
+          await unlinkRegularIfPresent(join(convDir.path, name));
+        }
       }
 
       if (prunedCorrupt > 0 || prunedUnreferenced > 0 || repairedReadonly > 0) {

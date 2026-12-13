@@ -16,8 +16,8 @@ android {
     applicationId = "dev.bokybot.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 3
-    versionName = "0.3.0"
+    versionCode = 4
+    versionName = "0.4.0"
   }
 
   // AA-04: `foss` and `play` differ only in push. `play` embeds the FOSS FCM distributor as

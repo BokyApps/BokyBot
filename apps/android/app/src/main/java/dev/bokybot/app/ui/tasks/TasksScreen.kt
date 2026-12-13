@@ -108,7 +108,7 @@ fun TasksScreen(
   val orderedRoutines = remember(routines) { orderRoutines(routines) }
   val bots = hubState.bots
 
-  LaunchedEffect(Unit) { onRefresh() }
+  LaunchedEffect(hub?.id, connectionState == ConnectionState.Live) { if (connectionState == ConnectionState.Live) onRefresh() }
 
   Column(modifier = modifier.fillMaxSize()) {
     ConnectionBanner(
