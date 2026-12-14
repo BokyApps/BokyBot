@@ -756,9 +756,7 @@ function SshKeyFields({
         </>
       )}
       <Field
-        label={
-          mode === "password" ? "Username" : "Default username (optional)"
-        }
+        label={mode === "password" ? "Username" : "Default username (optional)"}
       >
         <input
           value={sshUsername}

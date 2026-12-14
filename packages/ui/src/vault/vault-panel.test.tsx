@@ -1041,7 +1041,9 @@ describe("SSH keys in Vault panel", () => {
     await until(() => s.hasRow("Router Console"), "the SSH password row");
     const rowScope = s.row("Router Console");
     expect(rowScope.getByText("Password")).toBeTruthy();
-    expect(rowScope.queryByRole("button", { name: "Copy public key" })).toBeNull();
+    expect(
+      rowScope.queryByRole("button", { name: "Copy public key" }),
+    ).toBeNull();
     expect(
       rowScope.queryByRole("button", { name: "Copy install command" }),
     ).toBeNull();

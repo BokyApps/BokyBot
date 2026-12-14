@@ -786,7 +786,9 @@ describe("SSH keys in Vault helpers", () => {
 
   test("builds prefilled authorized_keys one-liner and validates SSH password credentials", () => {
     expect(
-      sshInstallCommand("  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey prod@host\n"),
+      sshInstallCommand(
+        "  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey prod@host\n",
+      ),
     ).toBe(
       "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey prod@host' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
     );

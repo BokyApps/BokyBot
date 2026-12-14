@@ -777,10 +777,13 @@ if (args.includes("fail-now")) process.exit(42);
           (conn: ClientConnection, p: unknown) => unknown
         >
       )["vault.revoke"];
-      revokeFn?.({ identity: { userId: h.alice.user.id } } as ClientConnection, {
-        ids: [item.id],
-        revoked: true,
-      });
+      revokeFn?.(
+        { identity: { userId: h.alice.user.id } } as ClientConnection,
+        {
+          ids: [item.id],
+          revoked: true,
+        },
+      );
       expect(
         await h.runSsh(h.alice.user.id, h.alice.bot.id, {
           item: item.id,
