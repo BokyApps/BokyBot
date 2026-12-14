@@ -447,3 +447,11 @@ describe("copyText", () => {
     expect(await copyText("x", refusing)).toBe(false);
   });
 });
+
+describe("user markdown parity and distinct link classes", () => {
+  test("uppercase bare URL schemes autolink safely and Markdown sets distinct link classes", () => {
+    const markup = html("Visit HTTPS://example.com/Docs today");
+    expect(markup).toContain('href="https://example.com/Docs"');
+    expect(markup).toContain("[&amp;_a]:text-[var(--link)]");
+  });
+});

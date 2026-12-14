@@ -67,4 +67,29 @@ class MarkdownParserTest {
     val span = para.inlines.single() as MdInline.TextSpan
     assertEquals("<script>alert(1)</script>", span.text)
   }
+
+  @Test
+  fun `autolinks bare http and https urls cleanly while excluding punctuation, parens, and code`() {
+    val para = MarkdownParser.parse("Check https://example.com/docs?a=1#top. And (http://bokybot.dev/wiki/Foo_(bar)).").single() as MdBlock.ParagraphBlock
+    val links = para.inlines.filterIsInstance<MdInline.LinkSpan>()
+    assertEquals(
+      listOf("https://example.com/docs?a=1#top", "http://bokybot.dev/wiki/Foo_(bar)"),
+      links.map { it.url },
+    )
+    assertEquals(".", (para.inlines.last() as MdInline.TextSpan).text.takeLast(1))
+
+    val inlineCodePara = MarkdownParser.parse("Run `https://example.com/in-code` now").single() as MdBlock.ParagraphBlock
+    assertTrue(inlineCodePara.inlines.none { it is MdInline.LinkSpan })
+
+    val fencedCode = MarkdownParser.parse("```\nhttps://example.com/in-fence\n```").single() as MdBlock.CodeBlock
+    assertEquals("https://example.com/in-fence", fencedCode.code)
+
+    val existingLinkPara = MarkdownParser.parse("[https://label.example/a](https://target.example/b)").single() as MdBlock.ParagraphBlock
+    val singleLink = existingLinkPara.inlines.single() as MdInline.LinkSpan
+    assertEquals("https://target.example/b", singleLink.url)
+    assertTrue(singleLink.children.single() is MdInline.TextSpan)
+
+    val refusedPara = MarkdownParser.parse("Bad https://user:pass@example.com/ and foohttps://not-boundary.example").single() as MdBlock.ParagraphBlock
+    assertTrue(refusedPara.inlines.none { it is MdInline.LinkSpan })
+  }
 }

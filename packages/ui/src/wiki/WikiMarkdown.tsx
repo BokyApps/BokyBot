@@ -114,7 +114,7 @@ export function WikiMarkdown({
 }: WikiMarkdownProps) {
   const wiki: WikiLinkHandlers = { knownSlugs, onOpenPage, onCreatePage };
   return (
-    <div className="flex flex-col gap-2 break-words [overflow-wrap:anywhere] [&_a]:text-accent [&_a]:underline">
+    <div className="flex flex-col gap-2 break-words [overflow-wrap:anywhere] [&_a]:font-medium [&_a]:text-[var(--link)] [&_a]:underline [&_a]:underline-offset-2">
       {parseWikiBlocks(text).map((block) => (
         <WikiBlockView key={block.start} block={block} wiki={wiki} />
       ))}

@@ -84,6 +84,7 @@ import dev.bokybot.app.ui.components.BotAvatarView
 import dev.bokybot.app.ui.components.ConnectionBanner
 import dev.bokybot.app.ui.components.GroupBotsDialog
 import dev.bokybot.app.ui.markdown.MarkdownText
+import dev.bokybot.app.ui.markdown.resolveMarkdownLinkColor
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlin.math.PI
@@ -953,19 +954,25 @@ private fun MessageItemRow(
         }
 
         if (message.text.isNotBlank()) {
-          if (isUser) {
-            Text(
-              text = message.text,
-              style = MaterialTheme.typography.bodyMedium,
-              color = contentColor,
-            )
-          } else {
-            MarkdownText(
-              markdown = message.text,
-              onOpenExternalUrl = onOpenExternalUrl,
-              textColor = contentColor,
-            )
-          }
+          val linkColor = resolveMarkdownLinkColor(bubbleColor, isUserBubble = isUser)
+          MarkdownText(
+            markdown = message.text,
+            onOpenExternalUrl = onOpenExternalUrl,
+            textColor = contentColor,
+            linkColor = linkColor,
+            codeBackgroundColor =
+              if (isUser) contentColor.copy(alpha = 0.12f)
+              else MaterialTheme.colorScheme.surfaceContainerHigh,
+            quoteBorderColor =
+              if (isUser) contentColor.copy(alpha = 0.5f)
+              else linkColor.copy(alpha = 0.65f),
+            dividerColor =
+              if (isUser) contentColor.copy(alpha = 0.28f)
+              else MaterialTheme.colorScheme.outlineVariant,
+            tableHeaderBackground =
+              if (isUser) contentColor.copy(alpha = 0.10f)
+              else MaterialTheme.colorScheme.surfaceContainer,
+          )
         }
 
         if (isStreaming) {

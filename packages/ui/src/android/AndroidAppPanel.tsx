@@ -198,7 +198,7 @@ export function AndroidAppPanel({
             <a
               href="/install/android/play.apk"
               download
-              className="font-medium underline"
+              className="font-medium text-[var(--link)] underline underline-offset-2"
             >
               Download for Android
             </a>
@@ -213,7 +213,7 @@ export function AndroidAppPanel({
             <a
               href="/install/android/foss.apk"
               download
-              className="font-medium underline"
+              className="font-medium text-[var(--link)] underline underline-offset-2"
             >
               F-Droid build
             </a>

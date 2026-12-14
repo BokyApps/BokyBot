@@ -1339,3 +1339,20 @@ describe("OB-95: a resolved sudo card goes once the user writes again", () => {
     expect(html).toContain("Cancelled. Nothing was sent.");
   });
 });
+
+describe("user message markdown and link presentation", () => {
+  test("a user message renders markdown formatting and distinctly styled links", () => {
+    const richUser: Message = {
+      ...f.userMessage,
+      text: "Check **this** and `ls` on [docs](https://example.com/docs) or https://example.org",
+    };
+    const html = view({
+      messages: [richUser, f.answer],
+    });
+    expect(html).toContain("<strong>this</strong>");
+    expect(html).toContain("<code>ls</code>");
+    expect(html).toContain('href="https://example.com/docs"');
+    expect(html).toContain('href="https://example.org/"');
+    expect(html).toContain("[&amp;_a]:text-[var(--link)]");
+  });
+});

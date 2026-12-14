@@ -14,6 +14,7 @@
   --text-muted: #6b6b66;
   --accent: #5b5bd6;
   --accent-fg: #ffffff;
+  --link: #1d4ed8;
   --danger: #d1403a;
   --ok: #2f9e5f;
   --radius: 14px;
@@ -33,6 +34,7 @@
     --text-muted: #9a9a93;
     --accent: #8b8bf0;
     --accent-fg: #111110;
+    --link: #7ab8ff;
     --danger: #f0716b;
     --ok: #4cc084;
     --bubble-shadow: #34363e;
@@ -49,6 +51,7 @@
   --text-muted: #9a9a93;
   --accent: #8b8bf0;
   --accent-fg: #111110;
+  --link: #7ab8ff;
   --danger: #f0716b;
   --ok: #4cc084;
   --bubble-shadow: #34363e;
@@ -152,6 +155,7 @@ body {
   --surface-2: #eaf0f7;
   --border: #d3dbe5;
   --accent: #3b4fc4;
+  --link: #1d4ed8;
   --ink: #14161c;
   --sky: #8ec5f7;
   position: relative;
@@ -392,8 +396,23 @@ body {
   border-top: 1px solid var(--border);
   margin: 1rem 0;
 }
+.chat-markdown a,
 .wiki-prose a {
-  color: var(--accent);
+  color: var(--link);
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.chat-markdown a:hover,
+.wiki-prose a:hover {
+  text-decoration-thickness: 2px;
+  opacity: 0.85;
+}
+.chat-markdown a code,
+.wiki-prose a code {
+  color: inherit;
   text-decoration: underline;
 }
 .wiki-prose table {

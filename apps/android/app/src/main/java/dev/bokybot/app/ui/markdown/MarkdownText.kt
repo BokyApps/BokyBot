@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -53,6 +54,34 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
+internal fun resolveMarkdownLinkColor(
+  containerColor: Color,
+  isUserBubble: Boolean,
+): Color {
+  val darkContainer = containerColor.luminance() < 0.5f
+  return when {
+    darkContainer && isUserBubble -> Color(0xFF7CE0FF)
+    darkContainer -> Color(0xFF6BB5FF)
+    isUserBubble -> Color(0xFF0A47B5)
+    else -> Color(0xFF0B57D0)
+  }
+}
+
+internal fun buildMarkdownAnnotatedString(
+  inlines: List<MdInline>,
+  codeBackground: Color,
+  linkColor: Color,
+  onOpenExternalUrl: (String) -> Unit,
+): AnnotatedString =
+  buildAnnotatedString {
+    appendInlines(
+      inlines = inlines,
+      codeBackground = codeBackground,
+      linkColor = linkColor,
+      onOpenExternalUrl = onOpenExternalUrl,
+    )
+  }
+
 @Composable
 fun MarkdownText(
   markdown: String,
@@ -60,6 +89,11 @@ fun MarkdownText(
   modifier: Modifier = Modifier,
   textColor: Color = MaterialTheme.colorScheme.onSurface,
   baseStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+  linkColor: Color = resolveMarkdownLinkColor(MaterialTheme.colorScheme.surfaceContainerLow, isUserBubble = false),
+  codeBackgroundColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+  quoteBorderColor: Color = linkColor.copy(alpha = 0.65f),
+  dividerColor: Color = MaterialTheme.colorScheme.outlineVariant,
+  tableHeaderBackground: Color = MaterialTheme.colorScheme.surfaceContainer,
 ) {
   val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
   if (blocks.isEmpty()) return
@@ -72,6 +106,11 @@ fun MarkdownText(
           onOpenExternalUrl = onOpenExternalUrl,
           textColor = textColor,
           baseStyle = baseStyle,
+          linkColor = linkColor,
+          codeBackgroundColor = codeBackgroundColor,
+          quoteBorderColor = quoteBorderColor,
+          dividerColor = dividerColor,
+          tableHeaderBackground = tableHeaderBackground,
         )
       }
     }
@@ -84,6 +123,11 @@ private fun RenderBlock(
   onOpenExternalUrl: (String) -> Unit,
   textColor: Color,
   baseStyle: TextStyle,
+  linkColor: Color,
+  codeBackgroundColor: Color,
+  quoteBorderColor: Color,
+  dividerColor: Color,
+  tableHeaderBackground: Color,
 ) {
   when (block) {
     is MdBlock.HeadingBlock -> {
@@ -98,6 +142,8 @@ private fun RenderBlock(
         inlines = block.inlines,
         onOpenExternalUrl = onOpenExternalUrl,
         style = headingStyle.copy(color = textColor),
+        linkColor = linkColor,
+        codeBackgroundColor = codeBackgroundColor,
       )
     }
 
@@ -106,6 +152,8 @@ private fun RenderBlock(
         inlines = block.inlines,
         onOpenExternalUrl = onOpenExternalUrl,
         style = baseStyle.copy(color = textColor),
+        linkColor = linkColor,
+        codeBackgroundColor = codeBackgroundColor,
       )
     }
 
@@ -114,11 +162,9 @@ private fun RenderBlock(
     }
 
     is MdBlock.QuoteBlock -> {
-      val borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
       Row(
         modifier =
           Modifier
-            .fillMaxWidth()
             .height(IntrinsicSize.Min)
             .padding(vertical = 2.dp),
       ) {
@@ -127,16 +173,24 @@ private fun RenderBlock(
             Modifier
               .width(3.dp)
               .fillMaxHeight()
-              .background(borderColor, RoundedCornerShape(2.dp)),
+              .background(quoteBorderColor, RoundedCornerShape(2.dp)),
         )
         Spacer(Modifier.width(10.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+          modifier = Modifier.weight(1f, fill = false),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
           block.blocks.forEach { inner ->
             RenderBlock(
               block = inner,
               onOpenExternalUrl = onOpenExternalUrl,
               textColor = textColor.copy(alpha = 0.85f),
               baseStyle = baseStyle,
+              linkColor = linkColor,
+              codeBackgroundColor = codeBackgroundColor,
+              quoteBorderColor = quoteBorderColor,
+              dividerColor = dividerColor,
+              tableHeaderBackground = tableHeaderBackground,
             )
           }
         }
@@ -146,21 +200,28 @@ private fun RenderBlock(
     is MdBlock.BulletListBlock -> {
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         block.items.forEach { itemBlocks ->
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
-          ) {
+          Row(verticalAlignment = Alignment.Top) {
             Text(
               text = "•",
               style = baseStyle.copy(color = textColor, fontWeight = FontWeight.Bold),
               modifier = Modifier.padding(start = 4.dp, end = 8.dp),
             )
             Column(
-              modifier = Modifier.weight(1f),
+              modifier = Modifier.weight(1f, fill = false),
               verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
               itemBlocks.forEach { inner ->
-                RenderBlock(inner, onOpenExternalUrl, textColor, baseStyle)
+                RenderBlock(
+                  block = inner,
+                  onOpenExternalUrl = onOpenExternalUrl,
+                  textColor = textColor,
+                  baseStyle = baseStyle,
+                  linkColor = linkColor,
+                  codeBackgroundColor = codeBackgroundColor,
+                  quoteBorderColor = quoteBorderColor,
+                  dividerColor = dividerColor,
+                  tableHeaderBackground = tableHeaderBackground,
+                )
               }
             }
           }
@@ -171,21 +232,28 @@ private fun RenderBlock(
     is MdBlock.OrderedListBlock -> {
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         block.items.forEachIndexed { idx, itemBlocks ->
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
-          ) {
+          Row(verticalAlignment = Alignment.Top) {
             Text(
               text = "${block.startNumber + idx}.",
               style = baseStyle.copy(color = textColor, fontWeight = FontWeight.Medium),
               modifier = Modifier.padding(start = 2.dp, end = 8.dp),
             )
             Column(
-              modifier = Modifier.weight(1f),
+              modifier = Modifier.weight(1f, fill = false),
               verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
               itemBlocks.forEach { inner ->
-                RenderBlock(inner, onOpenExternalUrl, textColor, baseStyle)
+                RenderBlock(
+                  block = inner,
+                  onOpenExternalUrl = onOpenExternalUrl,
+                  textColor = textColor,
+                  baseStyle = baseStyle,
+                  linkColor = linkColor,
+                  codeBackgroundColor = codeBackgroundColor,
+                  quoteBorderColor = quoteBorderColor,
+                  dividerColor = dividerColor,
+                  tableHeaderBackground = tableHeaderBackground,
+                )
               }
             }
           }
@@ -199,13 +267,17 @@ private fun RenderBlock(
         onOpenExternalUrl = onOpenExternalUrl,
         textColor = textColor,
         baseStyle = baseStyle,
+        linkColor = linkColor,
+        codeBackgroundColor = codeBackgroundColor,
+        borderColor = dividerColor,
+        headerBackground = tableHeaderBackground,
       )
     }
 
     MdBlock.ThematicBreakBlock -> {
       HorizontalDivider(
         modifier = Modifier.padding(vertical = 4.dp),
-        color = MaterialTheme.colorScheme.outlineVariant,
+        color = dividerColor,
       )
     }
   }
@@ -216,19 +288,17 @@ private fun InlineText(
   inlines: List<MdInline>,
   onOpenExternalUrl: (String) -> Unit,
   style: TextStyle,
+  linkColor: Color,
+  codeBackgroundColor: Color,
 ) {
-  val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
-  val linkColor = MaterialTheme.colorScheme.primary
   val annotated =
-    remember(inlines, codeBg, linkColor) {
-      buildAnnotatedString {
-        appendInlines(
-          inlines = inlines,
-          codeBackground = codeBg,
-          linkColor = linkColor,
-          onOpenExternalUrl = onOpenExternalUrl,
-        )
-      }
+    remember(inlines, codeBackgroundColor, linkColor) {
+      buildMarkdownAnnotatedString(
+        inlines = inlines,
+        codeBackground = codeBackgroundColor,
+        linkColor = linkColor,
+        onOpenExternalUrl = onOpenExternalUrl,
+      )
     }
   Text(text = annotated, style = style)
 }
@@ -269,26 +339,33 @@ private fun AnnotatedString.Builder.appendInlines(
         }
       }
       is MdInline.LinkSpan -> {
+        val linkStyle =
+          SpanStyle(
+            color = linkColor,
+            textDecoration = TextDecoration.Underline,
+            fontWeight = FontWeight.Medium,
+          )
         val link =
           LinkAnnotation.Clickable(
             tag = "external_url",
             styles =
               TextLinkStyles(
-                style =
-                  SpanStyle(
-                    color = linkColor,
-                    textDecoration = TextDecoration.Underline,
-                    fontWeight = FontWeight.Medium,
-                  ),
+                style = linkStyle,
+                focusedStyle = linkStyle.copy(background = linkColor.copy(alpha = 0.14f)),
+                hoveredStyle = linkStyle.copy(background = linkColor.copy(alpha = 0.12f)),
+                pressedStyle = linkStyle.copy(background = linkColor.copy(alpha = 0.20f)),
               ),
             linkInteractionListener = { onOpenExternalUrl(inline.url) },
           )
         pushLink(link)
-        appendInlines(inline.children, codeBackground, linkColor, onOpenExternalUrl)
+        withStyle(linkStyle) {
+          appendInlines(inline.children, codeBackground, linkColor, onOpenExternalUrl)
+        }
         pop()
       }
-      MdInline.HardBreakSpan -> append('\n')
-      MdInline.SoftBreakSpan -> append(' ')
+      MdInline.HardBreakSpan,
+      MdInline.SoftBreakSpan,
+      -> append('\n')
     }
   }
 }
@@ -375,9 +452,11 @@ private fun MarkdownTableView(
   onOpenExternalUrl: (String) -> Unit,
   textColor: Color,
   baseStyle: TextStyle,
+  linkColor: Color,
+  codeBackgroundColor: Color,
+  borderColor: Color,
+  headerBackground: Color,
 ) {
-  val borderColor = MaterialTheme.colorScheme.outlineVariant
-  val headerBg = MaterialTheme.colorScheme.surfaceContainer
   val colCount =
     maxOf(
       table.headers.size,
@@ -395,7 +474,7 @@ private fun MarkdownTableView(
   ) {
     Column {
       if (table.headers.isNotEmpty()) {
-        Row(modifier = Modifier.background(headerBg)) {
+        Row(modifier = Modifier.background(headerBackground)) {
           for (c in 0 until colCount) {
             val cell = table.headers.getOrNull(c).orEmpty()
             Box(
@@ -408,6 +487,8 @@ private fun MarkdownTableView(
                 inlines = cell,
                 onOpenExternalUrl = onOpenExternalUrl,
                 style = baseStyle.copy(fontWeight = FontWeight.SemiBold, color = textColor),
+                linkColor = linkColor,
+                codeBackgroundColor = codeBackgroundColor,
               )
             }
           }
@@ -428,6 +509,8 @@ private fun MarkdownTableView(
                 inlines = cell,
                 onOpenExternalUrl = onOpenExternalUrl,
                 style = baseStyle.copy(color = textColor),
+                linkColor = linkColor,
+                codeBackgroundColor = codeBackgroundColor,
               )
             }
           }

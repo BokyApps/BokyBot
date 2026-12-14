@@ -189,18 +189,24 @@ object MarkdownParser {
     return cells
   }
 
-  private fun collectInlines(parent: Node): List<MdInline> {
+  private fun collectInlines(parent: Node, inLink: Boolean = false): List<MdInline> {
     val out = ArrayList<MdInline>()
     var child = parent.firstChild
     while (child != null) {
       when (child) {
-        is Text -> out.add(MdInline.TextSpan(child.literal))
-        is StrongEmphasis -> out.add(MdInline.StrongSpan(collectInlines(child)))
-        is Emphasis -> out.add(MdInline.EmphasisSpan(collectInlines(child)))
-        is Strikethrough -> out.add(MdInline.StrikethroughSpan(collectInlines(child)))
+        is Text -> {
+          if (inLink) {
+            out.add(MdInline.TextSpan(child.literal))
+          } else {
+            collectTextWithAutolinks(child.literal, out)
+          }
+        }
+        is StrongEmphasis -> out.add(MdInline.StrongSpan(collectInlines(child, inLink)))
+        is Emphasis -> out.add(MdInline.EmphasisSpan(collectInlines(child, inLink)))
+        is Strikethrough -> out.add(MdInline.StrikethroughSpan(collectInlines(child, inLink)))
         is Code -> out.add(MdInline.CodeSpan(child.literal))
         is Link -> {
-          val children = collectInlines(child)
+          val children = collectInlines(child, inLink = true)
           val safe = SafeLinks.parseSafeExternalUrl(child.destination)
           if (safe != null) {
             out.add(MdInline.LinkSpan(safe, children))
@@ -209,7 +215,7 @@ object MarkdownParser {
           }
         }
         is Image -> {
-          val alt = collectInlines(child)
+          val alt = collectInlines(child, inLink = true)
           val safe = SafeLinks.parseSafeExternalUrl(child.destination)
           if (safe != null) {
             out.add(MdInline.LinkSpan(safe, alt.ifEmpty { listOf(MdInline.TextSpan(safe)) }))
@@ -220,10 +226,68 @@ object MarkdownParser {
         is HtmlInline -> out.add(MdInline.TextSpan(child.literal))
         is HardLineBreak -> out.add(MdInline.HardBreakSpan)
         is SoftLineBreak -> out.add(MdInline.SoftBreakSpan)
-        else -> out.addAll(collectInlines(child))
+        else -> out.addAll(collectInlines(child, inLink))
       }
       child = child.next
     }
     return out
   }
+
+  private fun collectTextWithAutolinks(
+    text: String,
+    out: MutableList<MdInline>,
+  ) {
+    if (text.isEmpty()) return
+    val plain = StringBuilder()
+    var i = 0
+    while (i < text.length) {
+      val startsScheme =
+        (text.regionMatches(i, "https://", 0, 8, ignoreCase = true) ||
+          text.regionMatches(i, "http://", 0, 7, ignoreCase = true)) &&
+          (i == 0 || !text[i - 1].isLetterOrDigit())
+      if (startsScheme) {
+        var j = i
+        var openParens = 0
+        while (j < text.length && j - i < MAX_AUTOLINK_LENGTH) {
+          val ch = text[j]
+          if (ch.isWhitespace() || ch in AUTOLINK_STOP_CHARS) break
+          if (ch == '(') {
+            openParens += 1
+          } else if (ch == ')') {
+            if (openParens == 0) break
+            openParens -= 1
+          }
+          j += 1
+        }
+        var rawEnd = j
+        while (rawEnd > i && text[rawEnd - 1] in TRAILING_PUNCTUATION) {
+          rawEnd -= 1
+        }
+        val raw = text.substring(i, rawEnd)
+        val safe = SafeLinks.parseSafeExternalUrl(raw)
+        if (safe != null) {
+          if (plain.isNotEmpty()) {
+            out.add(MdInline.TextSpan(plain.toString()))
+            plain.setLength(0)
+          }
+          out.add(MdInline.LinkSpan(safe, listOf(MdInline.TextSpan(raw))))
+          i = rawEnd
+          continue
+        }
+        // Advance past the full scanned token so rejected URLs are never rescanned character by character.
+        plain.append(text, i, j)
+        i = j
+        continue
+      }
+      plain.append(text[i])
+      i += 1
+    }
+    if (plain.isNotEmpty()) {
+      out.add(MdInline.TextSpan(plain.toString()))
+    }
+  }
+
+  private const val MAX_AUTOLINK_LENGTH = 2048
+  private const val AUTOLINK_STOP_CHARS = "<>\"'`[]"
+  private const val TRAILING_PUNCTUATION = ".,;:!?"
 }

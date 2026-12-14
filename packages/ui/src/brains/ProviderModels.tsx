@@ -10,7 +10,10 @@ export function DisabledModelWarning() {
   return (
     <p role="status" className="text-sm text-amber-500">
       model disabled in provider settings.{" "}
-      <a href="#settings/brains" className="underline">
+      <a
+        href="#settings/brains"
+        className="font-medium text-[var(--link)] underline underline-offset-2"
+      >
         Re-enable in Brains
       </a>
     </p>

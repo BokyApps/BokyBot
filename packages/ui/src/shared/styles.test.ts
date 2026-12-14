@@ -46,6 +46,7 @@ describe("the pixel bubble's token overrides (live-testing fix 2)", () => {
       "--surface-2",
       "--border",
       "--accent",
+      "--link",
       "--ink",
       "--sky",
     ]) {
@@ -61,6 +62,7 @@ describe("bot chat font size tokens and rules", () => {
     const rootBlock = css.slice(rootStart, css.indexOf("}", rootStart));
     expect(rootBlock).toContain("--chat-font-size: 0.875rem;");
     expect(rootBlock).toContain("--chat-line-height: 1.45;");
+    expect(rootBlock).toContain("--link:");
 
     for (const [size, fontSize] of [
       ["xs", "0.75rem"],
@@ -87,6 +89,9 @@ describe("bot chat font size tokens and rules", () => {
     expect(css).toContain(".chat-markdown :not(pre) > code");
     expect(css).toContain(".chat-markdown pre");
     expect(css).toContain(".chat-markdown table");
+    expect(css).toContain(".chat-markdown a,");
+    expect(css).toContain("color: var(--link);");
+    expect(css).toContain("text-decoration: underline;");
 
     const composerAt = css.indexOf(".chat-composer-input {");
     expect(composerAt).toBeGreaterThan(-1);

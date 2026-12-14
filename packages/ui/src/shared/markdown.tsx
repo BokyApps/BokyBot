@@ -57,7 +57,7 @@ function findWithin(s: string, needle: string, from: number): number {
  * or URL is shown as the literal source, which is what a refused link is anyway.
  */
 const LINK = /\[([^\]\n]{1,256})\]\(([^)\s]{1,1024})\)/y;
-const BARE_URL = /https?:\/\/[^\s<>"'`()[\]]{1,2048}/y;
+const BARE_URL = /https?:\/\/[^\s<>"'`()[\]]{1,2048}/iy;
 /** OB-55: how much of the body a `[[…]]` wikilink may look at, so a run of `[[` stays cheap. */
 const WIKI_LINK_WINDOW = 300;
 
@@ -233,7 +233,7 @@ export function inline(
 
     if (
       !inLink &&
-      c === "h" &&
+      (c === "h" || c === "H") &&
       (i === 0 || !/[A-Za-z0-9]/.test(s.charAt(i - 1)))
     ) {
       BARE_URL.lastIndex = i;
@@ -902,7 +902,7 @@ export function Markdown({
   // The cap is per message, across paragraphs: a reply that pastes ten links gets four cards.
   let cardsLeft = MAX_X_POSTS_PER_MESSAGE;
   return (
-    <div className="chat-markdown space-y-2 break-words [overflow-wrap:anywhere] [&_a]:text-accent [&_a]:underline">
+    <div className="chat-markdown space-y-2 break-words [overflow-wrap:anywhere] [&_a]:font-medium [&_a]:text-[var(--link)] [&_a]:underline [&_a]:underline-offset-2">
       {parseBlocks(text).map((block) => {
         if (block.kind === "code") {
           return (

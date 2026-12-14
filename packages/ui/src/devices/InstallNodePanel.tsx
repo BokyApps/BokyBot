@@ -155,7 +155,7 @@ export function InstallNodePanel({
             <a
               href={`${origin}/install/${d.file}`}
               download
-              className="underline"
+              className="font-medium text-[var(--link)] underline underline-offset-2"
             >
               {d.label}
             </a>
