@@ -125,6 +125,7 @@ const hub = await startHub(effectiveConfig, {
 // H-30: routines run only in a Hub that is serving; tests drive `tick` themselves.
 if (assembled.storage.hubSettings.get("routines")) assembled.routines.start();
 if (assembled.storage.hubSettings.get("projects")) assembled.projects.start();
+assembled.proactive.start();
 // BE-01: the bot email listeners. They reconnect/poll and catch up on mail that arrived
 // while the Hub was down.
 assembled.purelymail.start();
@@ -225,6 +226,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     stopping = true;
     logger.info("shutting down", { signal });
     assembled.projects.stop();
+    assembled.proactive.stop();
     assembled.hubNode.stop();
     hub
       .stop()

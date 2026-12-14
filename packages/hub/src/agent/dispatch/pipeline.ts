@@ -98,6 +98,7 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   task_spawn: ["title", "prompt"],
   task_checkin: ["note"],
   task_handoff: ["note"],
+  remind_user: ["title", "prompt"],
 };
 
 /** A route refusal's wording is the Hub's own, but it is bounded and cleaned all the same. */

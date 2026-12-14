@@ -53,6 +53,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.bokybot.app.BuildConfig
+import dev.bokybot.app.background.BackgroundConnectionPolicy
+import dev.bokybot.app.background.BackgroundConnectionState
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.node.DeviceAccessSnapshot
 import dev.bokybot.app.push.PushEndpointInfo
@@ -74,6 +76,7 @@ fun SettingsScreen(
   pushBusy: Boolean,
   appNotificationsEnabled: Boolean,
   pushDistributorAvailable: Boolean,
+  backgroundConnection: BackgroundConnectionState,
   themeMode: ThemeMode,
   deviceAccess: DeviceAccessSnapshot,
   deviceAccessActions: DeviceAccessActions,
@@ -88,6 +91,8 @@ fun SettingsScreen(
   onTogglePush: (enable: Boolean) -> Unit,
   onToggleAppNotifications: (Boolean) -> Unit,
   onOpenNotificationSettings: () -> Unit,
+  onToggleBackgroundConnection: (Boolean) -> Unit,
+  onRequestBatteryOptimizationExemption: () -> Unit,
   onSetThemeMode: (ThemeMode) -> Unit,
   onShowToast: (String) -> Unit,
   modifier: Modifier = Modifier,
@@ -246,6 +251,54 @@ fun SettingsScreen(
                 (pushDistributorAvailable && appNotificationsEnabled && connectionState == ConnectionState.Live)),
               onCheckedChange = onTogglePush,
             )
+          }
+
+          if (backgroundConnection.supported) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text("Keep connected in background", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                  text =
+                    if (!backgroundConnection.enabled) {
+                      "Disabled. Closing the app disconnects real-time notifications unless UnifiedPush is enabled."
+                    } else {
+                      backgroundConnection.statusSummary.ifBlank {
+                        "Keeps the Hub connection alive in the background for instant notifications."
+                      }
+                    },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = backgroundConnection.enabled,
+                onCheckedChange = onToggleBackgroundConnection,
+              )
+            }
+            if (
+              BackgroundConnectionPolicy.shouldPromptBatteryOptimization(
+                supported = backgroundConnection.supported,
+                enabled = backgroundConnection.enabled,
+                batteryOptimizationIgnored = backgroundConnection.batteryOptimizationIgnored,
+              )
+            ) {
+              Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                  text = "Android battery optimization can stop the background connection while your phone sleeps.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                  onClick = onRequestBatteryOptimizationExemption,
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Text("Disable battery optimization")
+                }
+              }
+            }
           }
 
           // Sign in / Sign out

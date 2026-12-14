@@ -80,6 +80,7 @@ import {
   type Delegation,
   type HandoffContext,
   type LoopLimits,
+  type ProactiveRunContext,
   type TaskExecutionContext,
   type TaskRunContext,
 } from "./runs/types.ts";
@@ -110,6 +111,7 @@ export {
   type EmailRunContext,
   type HandoffContext,
   type OrderContext,
+  type ProactiveRunContext,
   type ResolvedModel,
   type RunOrigin,
   type SendParams,
@@ -204,6 +206,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     fromHandoff?: HandoffContext,
     automated = false,
     fromTask?: TaskRunContext,
+    fromProactive?: ProactiveRunContext,
   ): Promise<Run> {
     const signal = controller.signal;
     // OB-99: read by `executeTurnLoop` for this run's `personTyped`; gone when it ends.
@@ -239,6 +242,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         handoffDepth,
         fromHandoff,
         fromTask,
+        fromProactive,
       );
     } finally {
       if (deadline !== undefined) clearTimeout(deadline);
@@ -275,6 +279,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     handoffDepth = 0,
     fromHandoff?: HandoffContext,
     fromTask?: TaskRunContext,
+    fromProactive?: ProactiveRunContext,
   ): Promise<Run> {
     const { id: runId, conversationId } = run;
     /** Where a find in this run came from (H-64): the run's user owns it unless a device's owner does. */
@@ -460,6 +465,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           };
         }
       }
+    }
+    if (!delegation && !runtimeBrain && fromProactive) {
+      past.messages.push({ role: "user", content: fromProactive.prompt });
     }
     // H-44: one request carries at most `DEFAULT_MAX_IMAGES`, oldest dropped first.
     trimImages(past.messages, DEFAULT_MAX_IMAGES);
@@ -656,6 +664,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             state,
             ...(delegation ? { delegation } : {}),
             ...(taskContext ? { taskContext } : {}),
+            ...(fromProactive ? { proactivePrompt: fromProactive.prompt } : {}),
             specs: prepared.enabled,
             devices: prepared.handles,
             allowedDevices,

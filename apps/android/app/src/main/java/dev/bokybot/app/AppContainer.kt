@@ -2,6 +2,9 @@ package dev.bokybot.app
 
 import android.content.Context
 import coil3.ImageLoader
+import dev.bokybot.app.BokyApp
+import dev.bokybot.app.background.BackgroundConnectionController
+import dev.bokybot.app.background.PlatformBackgroundConnectionFactory
 import dev.bokybot.app.cache.HubCache
 import dev.bokybot.app.cache.RoomHubCache
 import dev.bokybot.app.core.BotInfo
@@ -20,6 +23,7 @@ import dev.bokybot.app.push.ForegroundHub
 import dev.bokybot.app.push.Notifier
 import dev.bokybot.app.push.LiveNotification
 import dev.bokybot.app.push.PushRegistry
+import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.rpc.HubRpcClient
 import dev.bokybot.app.rpc.OkHttpWsTransport
 import dev.bokybot.app.security.EncryptedHubSecretStore
@@ -35,6 +39,7 @@ import dev.bokybot.app.widget.WidgetStores
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -83,7 +88,12 @@ class AppContainer(context: Context) {
 
   val imageLoader: ImageLoader = HubImageLoader.create(appContext, authenticatedHttpClient)
 
-  private val wsTransport = OkHttpWsTransport(baseHttpClient)
+  private val wsTransport = OkHttpWsTransport(HubHttpClients.webSocketClient(baseHttpClient))
+
+  val backgroundConnection: BackgroundConnectionController =
+    PlatformBackgroundConnectionFactory.create(appContext, prefs)
+
+  private var connectionObserverJob: Job? = null
 
   val deviceAccess: DeviceAccessController =
     PlatformDeviceAccessFactory.create(
@@ -141,6 +151,7 @@ class AppContainer(context: Context) {
       current.reconnectNow()
       val hub = _activeHub.value?.takeIf { it.id == hubId } ?: current.hub
       deviceAccess.onActiveHubChanged(hub, current)
+      backgroundConnection.sync(hub.name, secretStore.getSessionToken(hub.id) != null, current.connectionState.value)
     } else {
       switchHub(hubId)
     }
@@ -154,6 +165,11 @@ class AppContainer(context: Context) {
     val updated = list.firstOrNull { it.id == hubId }
     if (updated != null && _activeHub.value?.id == hubId) {
       _activeHub.value = updated
+      backgroundConnection.sync(
+        updated.name,
+        secretStore.getSessionToken(updated.id) != null,
+        _activeClient.value?.connectionState?.value,
+      )
     }
     FavouriteBotWidget.updateAll(appContext)
     return true
@@ -176,10 +192,15 @@ class AppContainer(context: Context) {
     notifier.cancelHub(hub)
     FavouriteBotWidget.updateHub(appContext, hubId)
     deviceAccess.onHubSignedOut(hubId)
+    if (_activeHub.value?.id == hubId) {
+      backgroundConnection.sync(hub.name, false, _activeClient.value?.connectionState?.value)
+    }
   }
 
   fun removeHub(hub: Hub) {
     if (_activeClient.value?.hub?.id == hub.id) {
+      connectionObserverJob?.cancel()
+      connectionObserverJob = null
       _activeClient.value?.close()
       _activeClient.value = null
       _activeHub.value = null
@@ -205,6 +226,8 @@ class AppContainer(context: Context) {
     val next = remaining.firstOrNull()
     if (next != null) {
       connectHub(next)
+    } else {
+      backgroundConnection.sync(null, false, null)
     }
   }
 
@@ -218,15 +241,50 @@ class AppContainer(context: Context) {
     )
   }
 
+  fun ensureActiveHubConnectedForBackground(): Boolean {
+    val hub =
+      _activeHub.value
+        ?: run {
+          restoreInitialHub()
+          _activeHub.value
+        }
+        ?: return false
+    if (secretStore.getSessionToken(hub.id) == null) {
+      backgroundConnection.sync(hub.name, false, _activeClient.value?.connectionState?.value)
+      return false
+    }
+    val current = _activeClient.value
+    if (current == null || current.hub.id != hub.id) {
+      connectHub(hub)
+    } else {
+      current.reconnectNow()
+      backgroundConnection.sync(hub.name, true, current.connectionState.value)
+    }
+    return backgroundConnection.state.value.enabled
+  }
+
+  fun syncBackgroundConnectionFromBoot() {
+    val hub =
+      _activeHub.value
+        ?: _hubs.value.firstOrNull { it.id == hubStore.lastOpenedId() }
+        ?: _hubs.value.firstOrNull()
+    val hasToken = hub != null && secretStore.getSessionToken(hub.id) != null
+    backgroundConnection.sync(hub?.name, hasToken, _activeClient.value?.connectionState?.value)
+  }
+
   private fun restoreInitialHub() {
     val list = _hubs.value
-    if (list.isEmpty()) return
+    if (list.isEmpty()) {
+      backgroundConnection.sync(null, false, null)
+      return
+    }
     val lastId = hubStore.lastOpenedId()
     val target = list.firstOrNull { it.id == lastId } ?: list.first()
     connectHub(target)
   }
 
   private fun connectHub(hub: Hub) {
+    connectionObserverJob?.cancel()
     _activeClient.value?.close()
     hubStore.setLastOpened(hub.id)
     _activeHub.value = hub
@@ -246,6 +304,11 @@ class AppContainer(context: Context) {
           notifier.cancelHub(hub)
           FavouriteBotWidget.updateHub(appContext, hub.id)
           deviceAccess.onHubSignedOut(hub.id)
+          backgroundConnection.sync(
+            _activeHub.value?.takeIf { it.id == hub.id }?.name ?: hub.name,
+            false,
+            ConnectionState.AuthRequired("Signed out"),
+          )
         },
         bootstrapClient = bootstrapHttpClient,
         onLiveEvents = { events, state ->
@@ -259,6 +322,37 @@ class AppContainer(context: Context) {
     _activeClient.value = client
     client.start()
     deviceAccess.onActiveHubChanged(hub, client)
+    backgroundConnection.sync(
+      hub.name,
+      secretStore.getSessionToken(hub.id) != null,
+      client.connectionState.value,
+    )
+    connectionObserverJob =
+      appScope.launch {
+        var prevState: ConnectionState? = null
+        client.connectionState.collect { state ->
+          val currentHub = _activeHub.value?.takeIf { it.id == hub.id } ?: hub
+          backgroundConnection.sync(
+            currentHub.name,
+            secretStore.getSessionToken(hub.id) != null,
+            state,
+          )
+          if (state == ConnectionState.Live && prevState != ConnectionState.Live) {
+            val endpoint = PushRegistry.endpoint(appContext, hub.id)
+            if (endpoint != null) {
+              runCatching {
+                client.pushSubscribe(
+                  endpoint = endpoint.url,
+                  p256dh = endpoint.p256dh,
+                  auth = endpoint.auth,
+                  content = "preview",
+                )
+              }
+            }
+          }
+          prevState = state
+        }
+      }
   }
 
   private fun syncBotsToAndroid(hub: Hub, bots: List<Bot>) {

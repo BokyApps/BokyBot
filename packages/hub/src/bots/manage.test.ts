@@ -1211,3 +1211,90 @@ describe("git repo grants", () => {
     });
   });
 });
+
+describe("bot proactive settings", () => {
+  test("creates, updates, and clears proactive configuration", async () => {
+    const h = setup();
+    const { bot } = await h.a("bot.create", {
+      name: "CheckInBot",
+      proactive: {
+        mode: "proactive",
+        checkInIntervalMinutes: 120,
+        maxPerDay: 4,
+        quietHoursStart: "22:00",
+        quietHoursEnd: "07:00",
+        timezone: "Asia/Phnom_Penh",
+        guidance: "Only check in for urgent issues",
+      },
+    });
+    expect(bot.proactive).toEqual({
+      mode: "proactive",
+      checkInIntervalMinutes: 120,
+      maxPerDay: 4,
+      quietHoursStart: "22:00",
+      quietHoursEnd: "07:00",
+      timezone: "Asia/Phnom_Penh",
+      guidance: "Only check in for urgent issues",
+    });
+
+    const clearedByOff = await h.a("bot.update", {
+      botId: bot.id,
+      proactive: { mode: "off" },
+    });
+    expect(clearedByOff.bot.proactive).toBeUndefined();
+
+    const updated = await h.a("bot.update", {
+      botId: bot.id,
+      proactive: { mode: "follow_ups" },
+    });
+    expect(updated.bot.proactive).toEqual({ mode: "follow_ups" });
+
+    const clearedByNull = await h.a("bot.update", {
+      botId: bot.id,
+      proactive: null,
+    });
+    expect(clearedByNull.bot.proactive).toBeUndefined();
+  });
+
+  test("rejects invalid timezone, unpaired quiet hours, and control characters in guidance", async () => {
+    const h = setup();
+    expect(
+      await code(
+        h.a("bot.create", {
+          name: "BadTz",
+          proactive: { mode: "proactive", timezone: "Not/AZone" },
+        }),
+      ),
+    ).toBe(ErrorCode.InvalidParams);
+
+    expect(
+      await code(
+        h.a("bot.create", {
+          name: "StartOnly",
+          proactive: { mode: "proactive", quietHoursStart: "22:00" },
+        }),
+      ),
+    ).toBe(ErrorCode.InvalidParams);
+
+    expect(
+      await code(
+        h.a("bot.create", {
+          name: "EndOnly",
+          proactive: { mode: "proactive", quietHoursEnd: "07:00" },
+        }),
+      ),
+    ).toBe(ErrorCode.InvalidParams);
+
+    expect(
+      await code(
+        h.a("bot.create", {
+          name: "CtrlGuidance",
+          proactive: {
+            mode: "proactive",
+            guidance: "Hello\u0007World",
+          },
+        }),
+      ),
+    ).toBe(ErrorCode.InvalidParams);
+  });
+});

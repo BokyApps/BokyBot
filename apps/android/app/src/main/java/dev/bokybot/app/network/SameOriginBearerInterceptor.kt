@@ -60,4 +60,11 @@ object HubHttpClients {
       .followSslRedirects(false)
       .addInterceptor(SameOriginBearerInterceptor(hubOriginProvider, tokenProvider))
       .build()
+
+  /** Persistent WebSocket client with protocol-level keepalive pings for background longevity. */
+  fun webSocketClient(base: OkHttpClient): OkHttpClient =
+    base.newBuilder()
+      .readTimeout(0, TimeUnit.SECONDS)
+      .pingInterval(25, TimeUnit.SECONDS)
+      .build()
 }

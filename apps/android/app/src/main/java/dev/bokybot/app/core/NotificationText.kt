@@ -11,7 +11,7 @@ object NotificationText {
 
   const val CHANNEL_MESSAGES = "messages"
   const val CHANNEL_APPROVALS = "approvals"
-  const val CHANNEL_ROUTINES = "routines"
+  const val CHANNEL_ROUTINES = "routines_alerts"
   const val CHANNEL_ACTIVITY = "activity"
 
   /** One line of a conversation notification: who said it, what, and when. */

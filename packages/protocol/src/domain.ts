@@ -37,6 +37,7 @@ import {
 } from "./ids.ts";
 import { ModelFilter } from "./model-filter.ts";
 import { CertSerial } from "./pairing.ts";
+import { BotProactive } from "./proactive.ts";
 import { ReasoningEffort } from "./reasoning.ts";
 import { Ed25519PublicKey } from "./signing.ts";
 import { ArgsHash, ToolName } from "./tools.ts";
@@ -664,6 +665,8 @@ export const Bot = z.object({
    * renamed and re-avatared but not deleted. Its name is display only: code looks for this flag.
    */
   primary: z.literal(true).optional(),
+  /** Optional per-bot proactive follow-up and autonomous check-in configuration. */
+  proactive: BotProactive.optional(),
 });
 export type Bot = z.infer<typeof Bot>;
 
@@ -905,7 +908,15 @@ export const Run = z.object({
    * unasked) and can't change the owner's bots or settings.
    */
   trigger: z
-    .enum(["user", "routine", "delegation", "order", "email", "task"])
+    .enum([
+      "user",
+      "routine",
+      "delegation",
+      "order",
+      "email",
+      "task",
+      "proactive",
+    ])
     .default("user"),
   /** For delegated, subagent and ordered runs: the run that started this one. */
   parentRunId: RunId.optional(),

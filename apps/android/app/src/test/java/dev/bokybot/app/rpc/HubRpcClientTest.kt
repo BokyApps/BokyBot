@@ -98,13 +98,13 @@ class HubRpcClientTest {
       pushServerText(RpcFrameCodec.encodeError(id, code, message))
     }
 
-    fun pushEvent(seq: Long, type: String, data: JsonObject) {
+    fun pushEvent(seq: Long, type: String, data: JsonObject, ts: Long = seq * 100L) {
       val frame = buildJsonObject {
         put("jsonrpc", "2.0")
         put("method", "event")
         putJsonObject("params") {
           put("seq", seq)
-          put("ts", seq * 100L)
+          put("ts", ts)
           put("type", type)
           put("data", data)
         }
@@ -636,5 +636,76 @@ class HubRpcClientTest {
     assertEquals(50, client.hubState.value.messages["cnv_burst"]?.size)
 
     client.close()
+  }
+
+  @Test
+  fun `warm reconnect delivers bounded recent replay notifications while skipping stale and user events`() = runTest {
+    val now = 2_000_000L
+    val delivered = mutableListOf<Long>()
+    val cache = InMemoryHubCache().apply {
+      save(
+        hub.id,
+        HubSnapshot(
+          lastSeq = 10L,
+          conversations = listOf(Conversation(id = "cnv_chat", botId = "bot_boss", title = "Chat", kind = "main")),
+        ),
+      )
+    }
+    fun msg(id: String, role: String = "assistant") = buildJsonObject {
+      putJsonObject("message") {
+        put("id", id)
+        put("conversationId", "cnv_chat")
+        put("role", role)
+        put("text", id)
+        put("final", true)
+      }
+    }
+    val transport = ScriptedTransport { _, sock ->
+      sock.onSend = { req, s ->
+        when (req.method) {
+          "client.hello" -> s.pushResult(req.id, helloResult(key1))
+          "client.auth" -> s.pushResult(req.id, authOkResult)
+          "bot.list" -> s.pushResult(req.id, botListResult)
+          "client.subscribe" -> {
+            assertEquals(10L, req.params["cursor"]!!.jsonPrimitive.long)
+            s.pushEvent(11L, "message.created", msg("msg_stale"), ts = now - 16 * 60_000L)
+            s.pushEvent(12L, "message.created", msg("msg_user", role = "user"), ts = now - 60_000L)
+            s.pushEvent(13L, "message.created", msg("msg_recent_1"), ts = now - 60_000L)
+            backgroundScope.launch {
+              delay(5)
+              s.pushResult(req.id, buildJsonObject { put("headSeq", 18L) })
+              for (seq in 14L..18L) {
+                s.pushEvent(seq, "message.created", msg("msg_recent_$seq"), ts = now - 60_000L)
+              }
+            }
+          }
+          "task.list" -> s.pushResult(req.id, buildJsonObject { put("tasks", JsonArray(emptyList())) })
+        }
+      }
+    }
+    val client = HubRpcClient(
+      hub = hub,
+      secretStore = InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      cache = cache,
+      transport = transport,
+      dispatcher = StandardTestDispatcher(testScheduler),
+      eventBatchWindowMs = 0L,
+      clockMs = { now },
+      onLiveEvents = { events, _ -> delivered.addAll(events.map { it.seq }) },
+    )
+    try {
+      client.start()
+      runCurrent()
+      assertTrue(delivered.isEmpty())
+      advanceTimeBy(5)
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals(listOf(13L, 14L, 15L, 16L, 17L), delivered)
+      transport.sockets.single().pushEvent(19L, "message.created", msg("msg_live"), ts = now)
+      runCurrent()
+      assertEquals(listOf(13L, 14L, 15L, 16L, 17L, 19L), delivered)
+    } finally {
+      client.close()
+    }
   }
 }

@@ -1514,6 +1514,31 @@ const samples: Record<
       params: { routineId: f.ids.routine, limit: 10 },
       result: { runs: [f.routineRun] },
     },
+    "followup.list": {
+      params: { botId: f.ids.boss },
+      result: {
+        followups: [
+          {
+            id: "flw_000001",
+            userId: f.ids.owner,
+            botId: f.ids.boss,
+            conversationId: f.ids.conversation,
+            title: "Check deploy",
+            prompt: "Verify rollout status",
+            runAt: 1_791_003_600_000,
+            status: "pending",
+            tools: ["shell"],
+            createdInRunId: f.ids.run,
+            createdAt: 1_791_000_000_000,
+            updatedAt: 1_791_000_000_000,
+          },
+        ],
+      },
+    },
+    "followup.cancel": {
+      params: { followupId: "flw_000001" },
+      result: { cancelled: true },
+    },
     "registry.list": {
       params: {},
       result: {

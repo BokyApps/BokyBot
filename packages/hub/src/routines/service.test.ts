@@ -481,4 +481,24 @@ describe("the routines tool (H-30)", () => {
     expect(hidden.status).toBe("error");
     expect(h.routines.repo.count(h.owner.user.id)).toBe(1);
   });
+
+  test("deliverTo main_chat creates or reuses the bot's main conversation", async () => {
+    const h = setup();
+    const first = await h.routines.tool.run(
+      {
+        action: "create",
+        title: "Main check",
+        prompt: "Report status",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        deliverTo: "main_chat",
+      },
+      ctx(h),
+    );
+    expect(first.status).toBe("ok");
+    const [routine] = h.routines.repo.list(h.owner.user.id);
+    const main = h.storage.conversations.main(h.owner.user.id, h.owner.bot.id);
+    expect(main).not.toBeNull();
+    expect(routine?.conversationId).toBe(main?.id);
+  });
 });

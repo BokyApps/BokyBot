@@ -49,6 +49,10 @@ import { deviceFactsHubTool } from "../memory/index.ts";
 import { wikiTools } from "../memory/wiki/tools.ts";
 import { mcpToolsFor, type NodeService } from "../nodes/index.ts";
 import {
+  createProactiveService,
+  type ProactiveService,
+} from "../proactive/index.ts";
+import {
   createProjectService,
   createProjectTools,
   type ProjectService,
@@ -114,6 +118,7 @@ export interface WireAgentDeps extends WireContext {
 export interface WireAgent {
   agent: ReturnType<typeof createAgentLoop>;
   routines: ReturnType<typeof createRoutines>;
+  proactive: ProactiveService;
   projects: ProjectService;
   proxy: ReturnType<typeof createLlmProxy>;
   bots: ReturnType<typeof createBotManager>;
@@ -179,6 +184,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     cancel: (userId, runId) => agent.cancel(userId, runId),
     // DF-65: with routines off the scheduler idles; nothing fires and nothing changes.
     active: () => feature("routines"),
+    logger,
+    now,
+  });
+  const proactive = createProactiveService({
+    storage,
+    send: (userId, params, origin) => agent.send(userId, params, origin),
     logger,
     now,
   });
@@ -382,6 +393,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     ...wikiTools(wiki),
     deviceFactsHubTool(facts),
     featureTool(routines.tool, "routines", feature),
+    proactive.tool,
     secrets.tool,
     ...secretUses.tools,
     // SV-05: run a command with a vault key in its environment, after a person approves.
@@ -607,6 +619,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     // OB-66: deleting a bot stops what it was doing before its chats and rows go.
     beforeBotDelete: (bot, chats) => {
       routines.deleteForBot(bot.id);
+      proactive.deleteForBot(bot.id);
       projects.beforeBotDelete(bot.id);
       agent.stopBot(bot.id);
       for (const chat of chats) {
@@ -625,6 +638,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   return {
     agent,
     routines,
+    proactive,
     projects,
     proxy,
     bots,

@@ -169,8 +169,8 @@ class Notifier(context: Context) {
   private fun priority(kind: PushPayload.Kind): Int =
     when (kind) {
       PushPayload.Kind.APPROVAL -> NotificationCompat.PRIORITY_HIGH
-      PushPayload.Kind.ROUTINE -> NotificationCompat.PRIORITY_LOW
-      PushPayload.Kind.MESSAGE, PushPayload.Kind.NOTE -> NotificationCompat.PRIORITY_DEFAULT
+      PushPayload.Kind.ROUTINE, PushPayload.Kind.MESSAGE, PushPayload.Kind.NOTE ->
+        NotificationCompat.PRIORITY_DEFAULT
     }
 
   private fun post(tag: String, id: Int, notification: Notification) {
@@ -186,9 +186,10 @@ class Notifier(context: Context) {
 
   fun ensureChannels() {
     val system = context.getSystemService(NotificationManager::class.java) ?: return
+    system.deleteNotificationChannel("routines")
     create(system, NotificationText.CHANNEL_MESSAGES, R.string.push_channel_messages, R.string.push_channel_messages_body, NotificationManager.IMPORTANCE_DEFAULT)
     create(system, NotificationText.CHANNEL_APPROVALS, R.string.push_channel_approvals, R.string.push_channel_approvals_body, NotificationManager.IMPORTANCE_HIGH)
-    create(system, NotificationText.CHANNEL_ROUTINES, R.string.push_channel_routines, R.string.push_channel_routines_body, NotificationManager.IMPORTANCE_LOW)
+    create(system, NotificationText.CHANNEL_ROUTINES, R.string.push_channel_routines, R.string.push_channel_routines_body, NotificationManager.IMPORTANCE_DEFAULT)
     create(system, NotificationText.CHANNEL_ACTIVITY, R.string.push_channel_activity, R.string.push_channel_activity_body, NotificationManager.IMPORTANCE_LOW)
   }
 

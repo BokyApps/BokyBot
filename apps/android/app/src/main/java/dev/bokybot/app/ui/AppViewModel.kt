@@ -14,6 +14,7 @@ import dev.bokybot.app.BokyApp
 import dev.bokybot.app.BuildConfig
 import dev.bokybot.app.PendingSignIn
 import dev.bokybot.app.R
+import dev.bokybot.app.background.BackgroundConnectionState
 import dev.bokybot.app.core.AddResult
 import dev.bokybot.app.core.FileNames
 import dev.bokybot.app.core.Hub
@@ -111,6 +112,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   val activeClient: StateFlow<HubRpcClient?> = container.activeClient
   val themeMode: StateFlow<ThemeMode> = container.themeMode
   val deviceAccessState: StateFlow<DeviceAccessSnapshot> = container.deviceAccess.state
+  val backgroundConnectionState: StateFlow<BackgroundConnectionState> = container.backgroundConnection.state
 
   val connectionState: StateFlow<ConnectionState> =
     container.activeClient
@@ -1186,5 +1188,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
   fun clearDeviceAuditLog() {
     container.deviceAccess.clearAuditLog()
+  }
+
+  // ── Background Connection (FOSS) ──────────────────────────────────────────────
+
+  fun setBackgroundConnectionEnabled(enabled: Boolean) {
+    container.backgroundConnection.setEnabled(enabled)
+  }
+
+  fun refreshBackgroundConnection() {
+    container.backgroundConnection.refreshBatteryOptimizationState()
+  }
+
+  fun requestBatteryOptimizationExemption(activity: Activity) {
+    val intent = container.backgroundConnection.requestIgnoreBatteryOptimizationsIntent() ?: return
+    val started =
+      runCatching {
+        activity.startActivity(intent)
+        true
+      }.getOrDefault(false)
+    if (!started) {
+      val openedSettings =
+        runCatching {
+          activity.startActivity(
+            Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+          )
+          true
+        }.getOrDefault(false)
+      if (!openedSettings) {
+        showMessage("Open Android battery settings to allow unrestricted background usage")
+      }
+    }
   }
 }

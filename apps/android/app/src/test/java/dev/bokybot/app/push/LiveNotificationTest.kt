@@ -108,4 +108,32 @@ class LiveNotificationTest {
       }
     }
   }
+
+  @Test fun `proactive runs notify only when succeeded and answered`() {
+    val answered = LiveNotification.preview(
+      HubEvent.RunFinished(10, 500, run.copy(trigger = "proactive")),
+      state,
+    )!!
+    assertEquals(PushPayload.Kind.MESSAGE, answered.kind)
+    assertEquals("Reply ready", answered.body)
+
+    assertNull(
+      LiveNotification.preview(
+        HubEvent.RunFinished(11, 501, run.copy(trigger = "proactive", status = "succeeded")),
+        HubState(),
+      ),
+    )
+    assertNull(
+      LiveNotification.preview(
+        HubEvent.RunFinished(12, 502, run.copy(trigger = "proactive", status = "failed")),
+        HubState(),
+      ),
+    )
+    assertNull(
+      LiveNotification.preview(
+        HubEvent.RunFinished(13, 503, run.copy(trigger = "routine", status = "succeeded")),
+        HubState(),
+      ),
+    )
+  }
 }

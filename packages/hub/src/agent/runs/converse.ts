@@ -53,6 +53,7 @@ import { SUBAGENT_TOOL } from "../subagent.ts";
 import type { ConverseFn, DelegationHandlers } from "./delegation.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
 import {
+  isSilentReply,
   MESSAGE_TEXT,
   notFound,
   type TextSanitizers,
@@ -552,6 +553,12 @@ export async function executeApiConversation(
       // ── No tool calls: this is the answer ──
       if (calls.length === 0) {
         const answer = text.trim();
+        if (
+          (run.trigger === "proactive" || run.trigger === "routine") &&
+          isSilentReply(answer)
+        ) {
+          return { kind: "answer", text: "" };
+        }
         if (answer === "") {
           return {
             kind: "failed",
@@ -750,6 +757,22 @@ export async function executeApiConversation(
   }
   // H-64: the answer has already reached the provider; holding a credential in it keeps it
   // out of the chat and the history (it limits retention, not exposure).
+  if (
+    !delegation &&
+    (run.trigger === "proactive" || run.trigger === "routine") &&
+    isSilentReply(outcome.text)
+  ) {
+    return finish(
+      userId,
+      runId,
+      "succeeded",
+      undefined,
+      costTracker.usage,
+      undefined,
+      costTracker.sessionTokens(),
+      priced(),
+    );
+  }
   const heldText = held(
     outcome.text,
     foundIn({ kind: "message" }, { exposed: true }),

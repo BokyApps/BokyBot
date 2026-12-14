@@ -376,6 +376,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     /** OB-52: the owner's settings tools, for the loop and the assembled-Hub tests. */
     configTools: agentW.configTools,
     routines: agentW.routines,
+    proactive: agentW.proactive,
     projects: agentW.projects,
     push: boot.push,
     hubUpdates,
@@ -399,6 +400,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       hubUpdates.close();
       hubStatus.close();
       const routinesClosed = agentW.routines.close();
+      const proactiveClosed = agentW.proactive.close();
       nodeW.nodes.close();
       nodeW.browserHelp?.close();
       nodeW.desktopHelp?.close();
@@ -410,6 +412,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       rt.login.close();
       await rt.runtimeManager.close();
       await routinesClosed;
+      await proactiveClosed;
       await boot.push.close();
       await caps.learner.close();
       caps.curator.close();

@@ -355,6 +355,34 @@ function runtimeSkillsSection(
     : trimmed.replace("`skill_read`", `\`${exposed}\``);
 }
 
+/** Hub-managed proactive follow-ups and routine silence/delivery hints. */
+function proactiveSection(bot: Bot, tools: KnowledgeTools): string {
+  const lines: string[] = [];
+  const mode = bot.proactive?.mode;
+  if (mode === "follow_ups" || mode === "proactive") {
+    lines.push("## Proactive follow-ups");
+    if (tools.has("remind_user")) {
+      lines.push(
+        `When the user asks you to follow up later, check back in, or remind them about something once, schedule it with ${tools.name("remind_user")}. Scheduled follow-ups run in this conversation.`,
+      );
+    }
+    lines.push(
+      "During a scheduled follow-up or proactive check-in, reply with only `[[SILENT]]` if nothing needs the user's attention — that suppresses any message or notification.",
+    );
+    const guidance = bot.proactive?.guidance?.trim() ?? "";
+    if (guidance !== "") {
+      lines.push(`Proactive guidance: ${cleanUntrusted(guidance)}`);
+    }
+  }
+  if (tools.has("routines")) {
+    if (lines.length === 0) lines.push("## Routines");
+    lines.push(
+      `When creating a routine with ${tools.name("routines")}, you can set deliverTo: "main_chat" to post into this conversation instead of a separate routine thread, and instruct the routine to reply with only [[SILENT]] when nothing needs attention.`,
+    );
+  }
+  return lines.join("\n");
+}
+
 /** DF-34: keep rules stable for runtime caches, with changing context after them. */
 export function buildRuntimeInstructions(ctx: {
   bot: Bot;
@@ -386,16 +414,14 @@ export function buildRuntimeInstructions(ctx: {
   /** Background task execution context when running inside a task thread. */
   taskContext?: TaskExecutionContext;
 }): string {
+  const runtimeTools = runtimeKnowledgeTools(ctx.tools ?? []);
   return [
     STYLE,
     SAFETY,
-    tasksSection(runtimeKnowledgeTools(ctx.tools ?? []), ctx.taskContext),
-    knowledgeSection(runtimeKnowledgeTools(ctx.tools ?? [])),
-    settingsSection(
-      ctx.bot,
-      ctx.primaryBotName,
-      runtimeKnowledgeTools(ctx.tools ?? []),
-    ),
+    tasksSection(runtimeTools, ctx.taskContext),
+    knowledgeSection(runtimeTools),
+    proactiveSection(ctx.bot, runtimeTools),
+    settingsSection(ctx.bot, ctx.primaryBotName, runtimeTools),
     hubToolsSection(ctx.tools ?? [], ctx.bots ?? []),
     `Runtime: ${JSON.stringify(cleanUntrusted(ctx.runtime))}\nModel: ${JSON.stringify(cleanUntrusted(ctx.model ?? "runtime default"))}\nReasoning: ${JSON.stringify(cleanUntrusted(ctx.reasoning ?? "runtime default"))}`,
     cleanUntrusted(ctx.bot.instructions.trim()),
@@ -449,6 +475,7 @@ export function buildSystemPrompt(ctx: {
   taskContext?: TaskExecutionContext;
   now?: () => number;
 }): string {
+  const apiTools = apiKnowledgeTools(ctx.tools ?? []);
   const sections: string[] = [];
   const own = ctx.bot.instructions.trim();
   if (own !== "") sections.push(own);
@@ -457,10 +484,7 @@ export function buildSystemPrompt(ctx: {
   if (personality !== "") {
     sections.push(`Personality and tone:\n${personality}`);
   }
-  const tasks = tasksSection(
-    apiKnowledgeTools(ctx.tools ?? []),
-    ctx.taskContext,
-  );
+  const tasks = tasksSection(apiTools, ctx.taskContext);
   if (tasks) sections.push(tasks);
   // OB-52: only the primary bot can read and change the Hub's settings.
 
@@ -470,15 +494,11 @@ export function buildSystemPrompt(ctx: {
   if (ctx.skills?.trim()) sections.push(ctx.skills.trim());
   if (ctx.repos?.trim()) sections.push(ctx.repos.trim());
   // OB-51: stable rules, before the changing context (DF-34's cache order).
-  const knowledge = knowledgeSection(apiKnowledgeTools(ctx.tools ?? []));
+  const knowledge = knowledgeSection(apiTools);
   if (knowledge) sections.push(knowledge);
-  sections.push(
-    settingsSection(
-      ctx.bot,
-      ctx.primaryBotName,
-      apiKnowledgeTools(ctx.tools ?? []),
-    ),
-  );
+  const proactive = proactiveSection(ctx.bot, apiTools);
+  if (proactive) sections.push(proactive);
+  sections.push(settingsSection(ctx.bot, ctx.primaryBotName, apiTools));
   sections.push(STYLE, SAFETY);
 
   if (ctx.now) {

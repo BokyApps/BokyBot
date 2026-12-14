@@ -19,6 +19,7 @@ import type { HubClient } from "@bokybot/client";
 import {
   type Bot,
   type BotBrain,
+  type BotProactive,
   type BotRepoAccess,
   type BotSandbox,
   type CapabilitySelections,
@@ -28,6 +29,8 @@ import {
   type HarnessId,
   LIMITS,
   type ModelRef,
+  PROACTIVE_DEFAULT_INTERVAL_MINUTES,
+  PROACTIVE_DEFAULT_MAX_PER_DAY,
   type ProviderView,
   type SafetyPreset,
   type SkillCuratorEntry,
@@ -75,6 +78,7 @@ const wraps = "min-w-0 wrap-anywhere";
 export type BotSection =
   | "instructions"
   | "brain"
+  | "proactive"
   | "email"
   | "security"
   | "tools"
@@ -83,6 +87,7 @@ export type BotSection =
 const SECTIONS: readonly { id: BotSection; title: string }[] = [
   { id: "instructions", title: "Instructions and Personality" },
   { id: "brain", title: "Brain" },
+  { id: "proactive", title: "Proactive & Follow-ups" },
   { id: "email", title: "Email" },
   { id: "security", title: "Security" },
   { id: "tools", title: "Tools and Skills" },
@@ -175,6 +180,8 @@ export interface BotPatch {
   tools: string[];
   /** Granted GitHub / Forgejo repositories; sent only once touched on edit/create. */
   repos?: BotRepoAccess[];
+  /** Per-bot proactive follow-up / check-in settings; sent once touched or enabled on create. */
+  proactive?: BotProactive | null;
 }
 
 export interface BotConfigProps {
@@ -303,6 +310,38 @@ export function BotConfig({
   );
   const [repos, setRepos] = useState<BotRepoAccess[]>(() => bot?.repos ?? []);
   const [reposTouched, setReposTouched] = useState(false);
+  const browserTimeZone = () => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    } catch {
+      return "UTC";
+    }
+  };
+  const [proactiveTouched, setProactiveTouched] = useState(false);
+  const [proactiveMode, setProactiveMode] = useState<BotProactive["mode"]>(
+    () => bot?.proactive?.mode ?? "off",
+  );
+  const [proactiveInterval, setProactiveInterval] = useState<number>(
+    () =>
+      bot?.proactive?.checkInIntervalMinutes ??
+      PROACTIVE_DEFAULT_INTERVAL_MINUTES,
+  );
+  const [proactiveMaxPerDay, setProactiveMaxPerDay] = useState<number>(
+    () => bot?.proactive?.maxPerDay ?? PROACTIVE_DEFAULT_MAX_PER_DAY,
+  );
+  const [quietStart, setQuietStart] = useState<string>(
+    () => bot?.proactive?.quietHoursStart ?? "",
+  );
+  const [quietEnd, setQuietEnd] = useState<string>(
+    () => bot?.proactive?.quietHoursEnd ?? "",
+  );
+  const [proactiveTimezone, setProactiveTimezone] = useState<string>(
+    () => bot?.proactive?.timezone ?? browserTimeZone(),
+  );
+  const [proactiveGuidance, setProactiveGuidance] = useState<string>(
+    () => bot?.proactive?.guidance ?? "",
+  );
+  const [proactiveError, setProactiveError] = useState<string>();
   // The owner's own say-so, before the Hub's ask for a recent sign-in.
   const [asking, setAsking] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
@@ -356,6 +395,42 @@ export function BotConfig({
     });
   };
 
+  const nextProactive = (): BotProactive | null => {
+    if (proactiveMode === "off") return null;
+    const guidance = proactiveGuidance.trim();
+    if (proactiveMode === "follow_ups") {
+      return {
+        mode: "follow_ups",
+        ...(guidance ? { guidance } : {}),
+      };
+    }
+    const interval = Math.min(
+      1440,
+      Math.max(
+        30,
+        Math.round(proactiveInterval || PROACTIVE_DEFAULT_INTERVAL_MINUTES),
+      ),
+    );
+    const maxPerDay = Math.min(
+      12,
+      Math.max(
+        1,
+        Math.round(proactiveMaxPerDay || PROACTIVE_DEFAULT_MAX_PER_DAY),
+      ),
+    );
+    const timezone = proactiveTimezone.trim();
+    return {
+      mode: "proactive",
+      checkInIntervalMinutes: interval,
+      maxPerDay,
+      ...(quietStart && quietEnd
+        ? { quietHoursStart: quietStart, quietHoursEnd: quietEnd }
+        : {}),
+      ...(timezone ? { timezone } : {}),
+      ...(guidance ? { guidance } : {}),
+    };
+  };
+
   const patch = (): BotPatch => ({
     name,
     sharedWith,
@@ -377,6 +452,9 @@ export function BotConfig({
     // ones it stores are sent unchanged; the "Other tools" checklist still turns on and off.
     tools,
     ...(reposTouched ? { repos } : {}),
+    ...(proactiveTouched || (!bot && proactiveMode !== "off")
+      ? { proactive: nextProactive() }
+      : {}),
   });
 
   const submit = () => {
@@ -390,6 +468,17 @@ export function BotConfig({
       openOnly("brain");
       return;
     }
+    if (
+      proactiveMode === "proactive" &&
+      Boolean(quietStart) !== Boolean(quietEnd)
+    ) {
+      openOnly("proactive");
+      setProactiveError(
+        "Set both quiet hours start and end, or leave both empty.",
+      );
+      return;
+    }
+    setProactiveError(undefined);
     if (!confirmed && (widening.host || widening.folders.length > 0)) {
       openOnly("security");
       setAsking(true);
@@ -415,6 +504,15 @@ export function BotConfig({
       case "brain":
         // OB-41: the failover choice reads beside the main one.
         return `${brainLabel(brain)} · backup: ${backupBrain ? brainLabel(backupBrain) : "None"}`;
+      case "proactive": {
+        if (proactiveMode === "off") return "Off";
+        if (proactiveMode === "follow_ups") return "Follow-ups when asked";
+        const every =
+          proactiveInterval % 60 === 0
+            ? `${proactiveInterval / 60}h`
+            : `${proactiveInterval}m`;
+        return `Proactive · every ${every} (max ${proactiveMaxPerDay}/day)`;
+      }
       case "email":
         return bot ? "An email address of its own." : "Save the bot first.";
       case "security":
@@ -596,6 +694,170 @@ export function BotConfig({
                         </p>
                       ) : null}
                     </fieldset>
+                  </>
+                ) : null}
+                {id === "proactive" ? (
+                  <>
+                    <p className="text-xs text-muted">
+                      Let this bot schedule follow-ups when asked or proactively
+                      check in on your main chat.
+                    </p>
+                    <label className="flex flex-col gap-1 text-sm">
+                      <span className="text-muted">Mode</span>
+                      <select
+                        aria-label="Proactive mode"
+                        className={input}
+                        value={proactiveMode}
+                        disabled={busy}
+                        onChange={(e) => {
+                          setProactiveMode(
+                            e.currentTarget.value as BotProactive["mode"],
+                          );
+                          setProactiveTouched(true);
+                          setProactiveError(undefined);
+                        }}
+                      >
+                        <option value="off">Off</option>
+                        <option value="follow_ups">Follow-ups only</option>
+                        <option value="proactive">Proactive check-ins</option>
+                      </select>
+                    </label>
+                    {proactiveMode === "follow_ups" ? (
+                      <p className="text-xs text-muted">
+                        This bot can schedule one-shot reminders and follow-ups
+                        when you ask in chat, and stays quiet when you do not.
+                      </p>
+                    ) : null}
+                    {proactiveMode === "proactive" ? (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <label className="flex flex-col gap-1 text-sm">
+                          <span className="text-muted">Check-in interval</span>
+                          <select
+                            aria-label="Check-in interval"
+                            className={input}
+                            value={String(proactiveInterval)}
+                            disabled={busy}
+                            onChange={(e) => {
+                              setProactiveInterval(
+                                Number(e.currentTarget.value),
+                              );
+                              setProactiveTouched(true);
+                            }}
+                          >
+                            <option value="30">Every 30 minutes</option>
+                            <option value="60">Every hour</option>
+                            <option value="120">Every 2 hours</option>
+                            <option value="180">Every 3 hours</option>
+                            <option value="360">Every 6 hours</option>
+                            <option value="720">Every 12 hours</option>
+                            <option value="1440">Every 24 hours</option>
+                          </select>
+                        </label>
+                        <label className="flex flex-col gap-1 text-sm">
+                          <span className="text-muted">Max per day</span>
+                          <input
+                            type="number"
+                            aria-label="Max per day"
+                            className={input}
+                            min={1}
+                            max={12}
+                            value={proactiveMaxPerDay}
+                            disabled={busy}
+                            onChange={(e) => {
+                              const n = Number(e.currentTarget.value);
+                              if (!Number.isNaN(n)) {
+                                setProactiveMaxPerDay(n);
+                                setProactiveTouched(true);
+                              }
+                            }}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1 text-sm">
+                          <span className="text-muted">Quiet hours start</span>
+                          <input
+                            type="time"
+                            aria-label="Quiet hours start"
+                            className={input}
+                            value={quietStart}
+                            disabled={busy}
+                            onChange={(e) => {
+                              setQuietStart(e.currentTarget.value);
+                              setProactiveTouched(true);
+                              setProactiveError(undefined);
+                            }}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1 text-sm">
+                          <span className="text-muted">Quiet hours end</span>
+                          <input
+                            type="time"
+                            aria-label="Quiet hours end"
+                            className={input}
+                            value={quietEnd}
+                            disabled={busy}
+                            onChange={(e) => {
+                              setQuietEnd(e.currentTarget.value);
+                              setProactiveTouched(true);
+                              setProactiveError(undefined);
+                            }}
+                          />
+                        </label>
+                        {quietStart || quietEnd ? (
+                          <div className="sm:col-span-2">
+                            <button
+                              type="button"
+                              className={secondary}
+                              disabled={busy}
+                              onClick={() => {
+                                setQuietStart("");
+                                setQuietEnd("");
+                                setProactiveTouched(true);
+                                setProactiveError(undefined);
+                              }}
+                            >
+                              Clear quiet hours
+                            </button>
+                          </div>
+                        ) : null}
+                        <label className="flex flex-col gap-1 text-sm sm:col-span-2">
+                          <span className="text-muted">Timezone</span>
+                          <input
+                            type="text"
+                            aria-label="Proactive timezone"
+                            className={input}
+                            value={proactiveTimezone}
+                            placeholder="Asia/Phnom_Penh"
+                            disabled={busy}
+                            onChange={(e) => {
+                              setProactiveTimezone(e.currentTarget.value);
+                              setProactiveTouched(true);
+                            }}
+                          />
+                        </label>
+                      </div>
+                    ) : null}
+                    {proactiveMode !== "off" ? (
+                      <label className="flex flex-col gap-1 text-sm">
+                        <span className="text-muted">Guidance (optional)</span>
+                        <textarea
+                          aria-label="Proactive guidance"
+                          className="min-h-20 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg"
+                          value={proactiveGuidance}
+                          maxLength={500}
+                          placeholder="What should this bot check in on or stay quiet about?"
+                          disabled={busy}
+                          onChange={(e) => {
+                            setProactiveGuidance(e.currentTarget.value);
+                            setProactiveTouched(true);
+                          }}
+                        />
+                      </label>
+                    ) : null}
+                    {proactiveError ? (
+                      <p role="alert" className="text-sm text-danger">
+                        {proactiveError}
+                      </p>
+                    ) : null}
                   </>
                 ) : null}
                 {id === "email" ? (

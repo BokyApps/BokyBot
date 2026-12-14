@@ -174,6 +174,12 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
               .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
           },
+          onToggleBackgroundConnection = { enabled ->
+            viewModel.setBackgroundConnectionEnabled(enabled)
+          },
+          onRequestBatteryOptimizationExemption = {
+            viewModel.requestBatteryOptimizationExemption(this@MainActivity)
+          },
           onActiveConversationChanged = { hubId, conversationId, composerKey ->
             updateForegroundTracking(hubId, conversationId, composerKey)
           },
@@ -233,6 +239,7 @@ class MainActivity : AppCompatActivity() {
     viewModel.refreshDeviceAccess()
     viewModel.checkDeviceApprovalOnResume()
     viewModel.refreshNotificationSettings()
+    viewModel.refreshBackgroundConnection()
     viewModel.container.activeClient.value?.reconnectNow()
     val hubId = currentActiveHubId ?: viewModel.activeHub.value?.id
     currentActiveHubId = hubId

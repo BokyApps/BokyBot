@@ -5,4 +5,6 @@
     <string name="notification_listener_label">BokyBot Notifications</string>
     <string name="node_fgs_channel_name">Device node</string>
     <string name="node_fgs_channel_description">Active connection and local tool execution for your Hub</string>
+    <string name="bg_connection_channel_name">Background Hub connection</string>
+    <string name="bg_connection_channel_description">Keeps your BokyBot Hub connected in the background for instant notifications</string>
 </resources>

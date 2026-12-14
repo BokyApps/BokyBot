@@ -35,6 +35,7 @@ import {
   type BotBrain,
   type BotFields,
   type BotId,
+  type BotProactive,
   type BotRepoAccess,
   type BotSandbox,
   ClientToHub,
@@ -63,10 +64,32 @@ import { brainFieldsChanged, storeBrainBoundaries } from "../agent/boundary.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import { checkModel, checkModelPreset } from "../providers/manage.ts";
+import { isTimeZone } from "../routines/cron.ts";
 import type { Storage } from "../storage/index.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
 import { effectiveBrainId } from "./brain.ts";
 import { BOT_AUTHORING_TOOLS } from "./tools.ts";
+
+function normalizeProactive(
+  p: BotProactive | null | undefined,
+): BotProactive | null | undefined {
+  if (p === undefined) return undefined;
+  if (p === null || p.mode === "off") return null;
+  return {
+    mode: p.mode,
+    ...(p.checkInIntervalMinutes !== undefined
+      ? { checkInIntervalMinutes: p.checkInIntervalMinutes }
+      : {}),
+    ...(p.maxPerDay !== undefined ? { maxPerDay: p.maxPerDay } : {}),
+    ...(p.quietHoursStart !== undefined && p.quietHoursEnd !== undefined
+      ? { quietHoursStart: p.quietHoursStart, quietHoursEnd: p.quietHoursEnd }
+      : {}),
+    ...(p.timezone ? { timezone: p.timezone } : {}),
+    ...(p.guidance !== undefined && p.guidance.length > 0
+      ? { guidance: p.guidance }
+      : {}),
+  };
+}
 
 /** Bots one user may own, archived ones excluded. */
 export const MAX_BOTS = 64;
@@ -514,6 +537,25 @@ export function createBotManager(options: BotManagerOptions): {
     }
     if (f.sharedMemory === true && !willShare) {
       throw invalid("sharedMemory: only on a shared bot");
+    }
+    if (f.proactive !== undefined && f.proactive !== null) {
+      if (
+        (f.proactive.quietHoursStart !== undefined) !==
+        (f.proactive.quietHoursEnd !== undefined)
+      ) {
+        throw invalid(
+          "proactive: quietHoursStart and quietHoursEnd must be set together",
+        );
+      }
+      if (f.proactive.timezone && !isTimeZone(f.proactive.timezone)) {
+        throw invalid("proactive: not a known IANA timezone");
+      }
+      if (
+        f.proactive.guidance !== undefined &&
+        hasControlChars(f.proactive.guidance.replace(/[\t\n\r]/g, ""))
+      ) {
+        throw invalid("proactive: guidance may not contain control characters");
+      }
     }
   };
 
@@ -1352,6 +1394,7 @@ export function createBotManager(options: BotManagerOptions): {
           }
           const repos =
             p.repos !== undefined ? normalizeRepos(userId, p.repos) : undefined;
+          const proactive = normalizeProactive(p.proactive);
           const at = now();
           const bot = stream.commit((emit) => {
             const created = storage.bots.create(userId, {
@@ -1382,6 +1425,7 @@ export function createBotManager(options: BotManagerOptions): {
               ...(p.ownerCanRead ? { ownerReadSince: at } : {}),
               ...(p.sharedMemory ? { sharedMemory: true as const } : {}),
               ...(p.safetyPreset ? { safetyPreset: p.safetyPreset } : {}),
+              ...(proactive ? { proactive } : {}),
               sandbox: p.sandbox ?? HOST_SANDBOX,
               ...(choice?.brain.kind === "harness"
                 ? { brain: choice.brain }
@@ -1537,6 +1581,9 @@ export function createBotManager(options: BotManagerOptions): {
               patch.repos as BotRepoAccess[],
             );
           }
+          if (rest.proactive !== undefined) {
+            patch.proactive = normalizeProactive(rest.proactive);
+          }
           // OB-50/DF-58: a brain change (runtime, account or API provider, not a model or
           // a level) drops the bot's sessions, so its next turn starts from the hand-over
           // of the whole chat on the new brain.
@@ -1555,7 +1602,8 @@ export function createBotManager(options: BotManagerOptions): {
             patch.allowedDevices !== undefined ||
             patch.repos !== undefined ||
             patch.sandbox !== undefined ||
-            patch.safetyPreset !== undefined;
+            patch.safetyPreset !== undefined ||
+            patch.proactive !== undefined;
           // The widened bot and its cleared "always" approvals land together, or not at all.
           const bot = stream.commit((emit) => {
             if (sessionResetNeeded) {

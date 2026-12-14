@@ -44,6 +44,7 @@ import { buildRuntimeInstructions } from "../prompt.ts";
 import type { HistoryLoader } from "../runs/history.ts";
 import {
   createRunTraceWriters,
+  isSilentReply,
   MESSAGE_TEXT,
   type TextSanitizers,
   TRACE_TEXT,
@@ -231,6 +232,7 @@ export interface ExecuteRuntimeContext {
   skillsSection?: string;
   allowedDevices: Bot["allowedDevices"];
   taskContext?: TaskExecutionContext | undefined;
+  proactivePrompt?: string | undefined;
 }
 
 /**
@@ -352,12 +354,21 @@ export async function executeRuntime(
     : null;
   const baseInput = delegation
     ? delegation.task
-    : (turn?.content ?? past?.messages[lastUser]?.content ?? "");
+    : (ctx.proactivePrompt ??
+      turn?.content ??
+      past?.messages[lastUser]?.content ??
+      "");
   // DF-39: a runtime that can't resume (or a switched one) starts from this, not from nothing.
   const handoff =
-    past && lastUser > 0
-      ? scrub(cleanUntrusted(runtimeHandoff(past.messages.slice(0, lastUser))))
-      : "";
+    ctx.proactivePrompt !== undefined
+      ? past && past.messages.length > 0
+        ? scrub(cleanUntrusted(runtimeHandoff(past.messages)))
+        : ""
+      : past && lastUser > 0
+        ? scrub(
+            cleanUntrusted(runtimeHandoff(past.messages.slice(0, lastUser))),
+          )
+        : "";
 
   // PR-355: a session belongs to one bot, so a group's other runtime bot never resumes it.
   const sessionKey =
@@ -906,6 +917,13 @@ export async function executeRuntime(
   // DF-64b: a turn that handed the conversation on needs no answer of its own; the
   // peer's run answers.
   if (rawAnswer === "" && hasQueuedHandoff(runId)) {
+    return finish(userId, runId, "succeeded", undefined, usage);
+  }
+  if (
+    !delegation &&
+    (run.trigger === "proactive" || run.trigger === "routine") &&
+    isSilentReply(rawAnswer)
+  ) {
     return finish(userId, runId, "succeeded", undefined, usage);
   }
   const hasScheduledCheckin =

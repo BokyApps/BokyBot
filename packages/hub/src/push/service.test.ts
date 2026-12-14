@@ -2144,4 +2144,100 @@ describe("notification preferences", () => {
       "https://push.example/sub/other",
     ]);
   });
+
+  test("proactive runs wake with message kind only when succeeded and answered; silent proactive/routine and failed proactive stay quiet", async () => {
+    const ctx = setup();
+    ctx.call(ctx.owner.user.id, "s1", {
+      endpoint: "https://push.example/sub/summary",
+      keys: KEYS,
+      content: "summary",
+    });
+
+    const answeredProactive = ctx.storage.runs.create(ctx.owner.user.id, {
+      id: newId("run"),
+      conversationId: ctx.owner.conversation.id,
+      botId: ctx.owner.bot.id,
+      status: "running",
+      trigger: "proactive",
+      startedAt: T0 + 30,
+    });
+    ctx.storage.messages.create(ctx.owner.user.id, {
+      id: newId("message"),
+      conversationId: ctx.owner.conversation.id,
+      role: "assistant",
+      text: "Check-in update",
+      final: true,
+      runId: answeredProactive.id,
+      createdAt: T0 + 31,
+    });
+    const endedAnswered = ctx.storage.runs.update(
+      ctx.owner.user.id,
+      answeredProactive.id,
+      { status: "succeeded", finishedAt: T0 + 32 },
+    );
+
+    const silentProactive = ctx.storage.runs.update(
+      ctx.owner.user.id,
+      ctx.storage.runs.create(ctx.owner.user.id, {
+        id: newId("run"),
+        conversationId: ctx.owner.conversation.id,
+        botId: ctx.owner.bot.id,
+        status: "running",
+        trigger: "proactive",
+        startedAt: T0 + 40,
+      }).id,
+      { status: "succeeded", finishedAt: T0 + 41 },
+    );
+
+    const failedProactive = ctx.storage.runs.update(
+      ctx.owner.user.id,
+      ctx.storage.runs.create(ctx.owner.user.id, {
+        id: newId("run"),
+        conversationId: ctx.owner.conversation.id,
+        botId: ctx.owner.bot.id,
+        status: "running",
+        trigger: "proactive",
+        startedAt: T0 + 50,
+      }).id,
+      {
+        status: "failed",
+        error: { code: "provider_error", message: "boom" },
+        finishedAt: T0 + 51,
+      },
+    );
+
+    const silentRoutine = ctx.storage.runs.update(
+      ctx.owner.user.id,
+      ctx.storage.runs.create(ctx.owner.user.id, {
+        id: newId("run"),
+        conversationId: ctx.owner.conversation.id,
+        botId: ctx.owner.bot.id,
+        status: "running",
+        trigger: "routine",
+        startedAt: T0 + 60,
+      }).id,
+      { status: "succeeded", finishedAt: T0 + 61 },
+    );
+
+    if (
+      !endedAnswered ||
+      !silentProactive ||
+      !failedProactive ||
+      !silentRoutine
+    ) {
+      throw new Error("test run vanished");
+    }
+
+    ctx.push.notify(ctx.owner.user.id, [
+      ctx.runEvent(endedAnswered, 1),
+      ctx.runEvent(silentProactive, 2),
+      ctx.runEvent(failedProactive, 3),
+      ctx.runEvent(silentRoutine, 4),
+    ]);
+    await ctx.push.close();
+
+    expect(ctx.sends).toHaveLength(1);
+    expect(ctx.sends[0]?.topic).toBe("proactive");
+    expect(payloadOf(ctx.sends[0])?.kind).toBe("message");
+  });
 });

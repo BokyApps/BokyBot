@@ -156,6 +156,8 @@ class HubRpcClient(
     private const val EVENT_CHANNEL_CAPACITY = 512
     private const val EVENT_BATCH_MAX = 100
     const val DEFAULT_EVENT_BATCH_WINDOW_MS = 50L
+    private const val WARM_RECONNECT_WINDOW_MS = 15 * 60_000L
+    private const val WARM_RECONNECT_MAX_NOTIFICATIONS = 5
 
     private val secureRandom = SecureRandom()
 
@@ -209,6 +211,11 @@ class HubRpcClient(
 
   @Volatile
   private var subscribeHeadSeq: Long? = null
+
+  @Volatile
+  private var warmReconnectFromSeq: Long? = null
+
+  private var warmReconnectNotifiedCount = 0
 
   // Events may arrive before the subscribe response. Hold their notification candidates
   // until its head is known so historical replay never generates a notification storm.
@@ -893,6 +900,8 @@ class HubRpcClient(
     activeMaxFrameBytes = ProtocolLimits.PRE_AUTH_FRAME_BYTES
     synchronized(stateLock) {
       subscribeHeadSeq = null
+      warmReconnectFromSeq = null
+      warmReconnectNotifiedCount = 0
       pendingNotificationEvents.clear()
     }
 
@@ -1248,6 +1257,10 @@ class HubRpcClient(
       activeAuthenticated = false
       activeSocket = null
       if (activeSession === session) activeSession = null
+      synchronized(stateLock) {
+        warmReconnectFromSeq = null
+        warmReconnectNotifiedCount = 0
+      }
       failAllPending(HubTransportException("connection lost"))
     }
   }
@@ -1318,7 +1331,13 @@ class HubRpcClient(
     socket: WsSocket,
     token: String,
   ): SessionOutcome? {
-    val initialCursor = synchronized(stateLock) { _hubState.value.lastSeq.coerceAtLeast(0L) }
+    val initialCursor =
+      synchronized(stateLock) {
+        val cursor = _hubState.value.lastSeq.coerceAtLeast(0L)
+        warmReconnectFromSeq = if (cursor > 0L) cursor else null
+        warmReconnectNotifiedCount = 0
+        cursor
+      }
     val sub =
       try {
         subscribeWithTraceFilter(socket, initialCursor)
@@ -1329,6 +1348,8 @@ class HubRpcClient(
           cache.clear(hub.id)
           synchronized(stateLock) {
             subscribeHeadSeq = null
+            warmReconnectFromSeq = null
+            warmReconnectNotifiedCount = 0
             _hubState.update { prev ->
               HubState(
                 lastSeq = 0L,
@@ -1379,15 +1400,19 @@ class HubRpcClient(
           _hubState.value = current
         }
         subscribeHeadSeq = sub.headSeq
-        val live = pendingNotificationEvents.filter { it.seq > sub.headSeq }
+        val live =
+          pendingNotificationEvents.filter {
+            it.seq > sub.headSeq || shouldNotifyReplayEventLocked(it, sub.headSeq, current)
+          }
         pendingNotificationEvents.clear()
         notifyLiveEvents(live, current)
-        _connectionState.value =
-          if (current.lastSeq >= sub.headSeq) {
-            ConnectionState.Live
-          } else {
-            ConnectionState.Syncing(sub.headSeq)
-          }
+        if (current.lastSeq >= sub.headSeq) {
+          warmReconnectFromSeq = null
+          warmReconnectNotifiedCount = 0
+          _connectionState.value = ConnectionState.Live
+        } else {
+          _connectionState.value = ConnectionState.Syncing(sub.headSeq)
+        }
         current
       }
     if (prunedDevices.isNotEmpty()) {
@@ -1410,13 +1435,18 @@ class HubRpcClient(
             pendingNotificationEvents.subList(0, pendingNotificationEvents.size - EVENT_CHANNEL_CAPACITY).clear()
           }
         } else {
-          notifyLiveEvents(fresh.filter { it.seq > head }, reduced.state)
+          notifyLiveEvents(
+            fresh.filter { it.seq > head || shouldNotifyReplayEventLocked(it, head, reduced.state) },
+            reduced.state,
+          )
         }
         if (reduced.changed) {
           val next = reduced.state
           _hubState.value = next
           val targetHead = subscribeHeadSeq
           if (targetHead != null && _connectionState.value is ConnectionState.Syncing && next.lastSeq >= targetHead) {
+            warmReconnectFromSeq = null
+            warmReconnectNotifiedCount = 0
             _connectionState.value = ConnectionState.Live
           }
           if (next.botsVersion != lastSyncedBotsVersion) {
@@ -1440,6 +1470,50 @@ class HubRpcClient(
   private fun HubEvent.isNotificationCandidate(): Boolean =
     this is HubEvent.MessageCreated || this is HubEvent.RunFinished ||
       this is HubEvent.ApprovalRequested || this is HubEvent.SecretRequested
+
+  private fun HubEvent.isReplayNotifiableCandidate(state: HubState): Boolean =
+    when (this) {
+      is HubEvent.MessageCreated ->
+        message.role == "assistant" && message.final && message.boundary == null && message.runId == null
+      is HubEvent.RunFinished ->
+        when {
+          run.status != "succeeded" && run.status != "failed" -> false
+          run.trigger == "proactive" && run.status != "succeeded" -> false
+          else -> true
+        }
+      is HubEvent.ApprovalRequested ->
+        (state.approvals[approval.id] ?: approval).status == "pending"
+      is HubEvent.SecretRequested ->
+        (state.secretRequests[request.id] ?: request).status == "pending"
+      else -> false
+    }
+
+  private fun eventTimestampMs(event: HubEvent): Long {
+    if (event.ts > 0L) return event.ts
+    return when (event) {
+      is HubEvent.MessageCreated -> event.message.createdAt
+      is HubEvent.RunFinished -> event.run.finishedAt ?: event.run.startedAt
+      is HubEvent.ApprovalRequested -> event.approval.createdAt
+      is HubEvent.SecretRequested -> event.request.createdAt
+      else -> 0L
+    }
+  }
+
+  private fun shouldNotifyReplayEventLocked(
+    event: HubEvent,
+    head: Long,
+    state: HubState,
+  ): Boolean {
+    val fromSeq = warmReconnectFromSeq ?: return false
+    if (event.seq <= fromSeq || event.seq > head) return false
+    if (warmReconnectNotifiedCount >= WARM_RECONNECT_MAX_NOTIFICATIONS) return false
+    if (!event.isReplayNotifiableCandidate(state)) return false
+    val ts = eventTimestampMs(event)
+    if (ts <= 0L) return false
+    if (clockMs() - ts > WARM_RECONNECT_WINDOW_MS) return false
+    warmReconnectNotifiedCount += 1
+    return true
+  }
 
   private fun notifyLiveEvents(events: List<HubEvent>, state: HubState) {
     if (events.isEmpty() || closed) return

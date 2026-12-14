@@ -33,6 +33,7 @@ object LiveNotification {
         // A delegated helper reports through its parent; a handoff hop's parent succeeded.
         if (answer == null && run.trigger == "delegation" &&
           state.runs[run.parentRunId]?.status != "succeeded") return null
+        if (run.trigger == "proactive" && (run.status != "succeeded" || answer == null)) return null
         if (answer == null && task == null && run.status == "succeeded") return null
         conversationId = run.conversationId
         botId = run.botId

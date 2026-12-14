@@ -54,7 +54,18 @@ export const ALWAYS_OFFERED_TOOLS: ReadonlySet<string> = new Set([
   "vault_passkey_sign_in",
   "vault_fill_card",
   "vault_ssh",
+  "remind_user",
 ]);
+
+export const SILENT_TOKEN = "[[SILENT]]";
+
+const SILENT_PATTERN =
+  /^(?:\[\[SILENT\]\]|\[SILENT\]|SILENT|NO_NOTIFICATION)\.?$/i;
+
+export function isSilentReply(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed === "" || SILENT_PATTERN.test(trimmed);
+}
 
 export const notFound = (): RpcError =>
   new RpcError(ErrorCode.NotFound, "not found");
@@ -205,7 +216,7 @@ export function createRunTraceWriters(deps: {
 
 /** Ends a run, unless it already ended, and returns its final state. */
 export function createRunFinisher(deps: {
-  storage: Pick<Storage, "runs" | "messages">;
+  storage: Pick<Storage, "runs" | "messages" | "conversations">;
   stream: Pick<EventStream, "commit">;
   now: () => number;
   scrubFit: (cap?: number) => (text: string) => string;
@@ -239,6 +250,7 @@ export function createRunFinisher(deps: {
         return current;
       }
       if (answer) {
+        const answerAt = now();
         const requester = orderedBy.get(runId);
         const message = storage.messages.create(userId, {
           id: newId("message"),
@@ -251,9 +263,22 @@ export function createRunFinisher(deps: {
             ? { attachments: answer.attachments }
             : {}),
           ...(requester ? { requestedBy: requester } : {}),
-          createdAt: now(),
+          createdAt: answerAt,
         });
         emit(userId, { type: "message.created", data: { message } });
+        if (current.trigger === "proactive") {
+          const touched = storage.conversations.update(
+            userId,
+            answer.conversationId,
+            { updatedAt: answerAt },
+          );
+          if (touched) {
+            emit(userId, {
+              type: "conversation.updated",
+              data: { conversation: touched },
+            });
+          }
+        }
       }
       const ended = storage.runs.update(userId, runId, {
         status,

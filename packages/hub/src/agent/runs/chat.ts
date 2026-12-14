@@ -42,6 +42,7 @@ import {
   DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
   type FinishRunFn,
   type HandoffContext,
+  type ProactiveRunContext,
   type SendParams,
   type TaskRunContext,
   type WaitingMessage,
@@ -73,6 +74,7 @@ export interface ChatCoordinatorDeps {
     /** OB-99: a program, not a person, started it (`SendParams.automated`). */
     automated?: boolean,
     fromTask?: TaskRunContext,
+    fromProactive?: ProactiveRunContext,
   ) => Promise<Run>;
 }
 
@@ -379,6 +381,11 @@ export function createChatCoordinator(
     // Background task thread run (immediate, scheduled, or handed off).
     const fromTask =
       origin !== undefined && "task" in origin ? origin.task : undefined;
+    // Scheduled one-shot follow-up or autonomous proactive check-in.
+    const fromProactive =
+      origin !== undefined && "proactive" in origin
+        ? origin.proactive
+        : undefined;
     let bot: Bot | null;
     let conversationId: ConversationId;
     let created = false;
@@ -421,14 +428,17 @@ export function createChatCoordinator(
       fromTask !== undefined ||
       fromQueue?.isTask === true ||
       Boolean(options.taskForConversation?.(userId, conversationId));
-    // SEC-33: a routine run offers at most the tools its bot had when the routine was made,
-    // so an unattended job never silently gains a tool the bot was given later.
+    // SEC-33: a routine or scheduled follow-up run offers at most the tools its bot had when
+    // created, so an unattended job never silently gains a tool the bot was given later.
     if (
       origin !== undefined &&
       "routineId" in origin &&
       origin.tools !== undefined
     ) {
       const frozen = new Set(origin.tools);
+      bot = { ...bot, tools: bot.tools.filter((name) => frozen.has(name)) };
+    } else if (fromProactive?.tools !== undefined) {
+      const frozen = new Set(fromProactive.tools);
       bot = { ...bot, tools: bot.tools.filter((name) => frozen.has(name)) };
     }
     // H-51: the extra bots of a new group. Validated before anything is written, and only
@@ -614,7 +624,7 @@ export function createChatCoordinator(
           }
         }
       }
-      if (queuedMessage === null) {
+      if (queuedMessage === null && !fromProactive) {
         // H-51: a handoff's task is another model's words, not the user's and not the Hub's.
         // It is stored as a `system` message (the only non-user role the schema has, and one
         // the UI does not render), but `loadHistory` never lets it become a later run's system
@@ -680,49 +690,62 @@ export function createChatCoordinator(
           : ["model"]
         : [];
       const combinedTaskTaint = [...taskTaint, ...uploadTaint];
+      const proactiveTaint: TrustSource[] = fromProactive?.tainted
+        ? fromProactive.taintSources && fromProactive.taintSources.length > 0
+          ? [...fromProactive.taintSources]
+          : ["model"]
+        : [];
+      const combinedProactiveTaint = [...proactiveTaint, ...uploadTaint];
       const originDeviceId = params.originDeviceId ?? fromTask?.originDeviceId;
       const started = storage.runs.create(userId, {
         id: runId,
         conversationId,
         botId: (bot as Bot).id,
-        triggerMessageId: messageId,
+        ...(fromProactive ? {} : { triggerMessageId: messageId }),
         status: "running",
         startedAt: at,
         ...(origin && "routineId" in origin
           ? { trigger: "routine" as const, routineId: origin.routineId }
           : {}),
         ...(fromEmail ? emailRunFields(fromEmail) : {}),
-        ...(fromTask
+        ...(fromProactive
           ? {
-              trigger: "task" as const,
-              ...(fromTask.sourceRunId
-                ? { parentRunId: fromTask.sourceRunId }
-                : {}),
-              ...(combinedTaskTaint.length > 0
-                ? { tainted: true, taintSources: combinedTaskTaint }
+              trigger: "proactive" as const,
+              ...(combinedProactiveTaint.length > 0
+                ? { tainted: true, taintSources: combinedProactiveTaint }
                 : {}),
             }
-          : fromHandoff
+          : fromTask
             ? {
-                trigger: "delegation" as const,
-                parentRunId: fromHandoff.parentRunId,
-                tainted: fromHandoff.tainted || uploadTaint.length > 0,
-                taintSources: [...fromHandoff.taintSources, ...uploadTaint],
+                trigger: "task" as const,
+                ...(fromTask.sourceRunId
+                  ? { parentRunId: fromTask.sourceRunId }
+                  : {}),
+                ...(combinedTaskTaint.length > 0
+                  ? { tainted: true, taintSources: combinedTaskTaint }
+                  : {}),
               }
-            : fromOrder
+            : fromHandoff
               ? {
-                  trigger: "order" as const,
-                  parentRunId: fromOrder.parentRunId,
-                  tainted: fromOrder.tainted || uploadTaint.length > 0,
-                  taintSources: [...fromOrder.taintSources, ...uploadTaint],
+                  trigger: "delegation" as const,
+                  parentRunId: fromHandoff.parentRunId,
+                  tainted: fromHandoff.tainted || uploadTaint.length > 0,
+                  taintSources: [...fromHandoff.taintSources, ...uploadTaint],
                 }
-              : uploadTaint.length > 0
-                ? { tainted: true, taintSources: uploadTaint }
-                : {}),
+              : fromOrder
+                ? {
+                    trigger: "order" as const,
+                    parentRunId: fromOrder.parentRunId,
+                    tainted: fromOrder.tainted || uploadTaint.length > 0,
+                    taintSources: [...fromOrder.taintSources, ...uploadTaint],
+                  }
+                : uploadTaint.length > 0
+                  ? { tainted: true, taintSources: uploadTaint }
+                  : {}),
         ...(originDeviceId ? { originDeviceId } : {}),
       });
       emit(userId, { type: "run.started", data: { run: started } });
-      touch(emit);
+      if (!fromProactive) touch(emit);
       return { waiting: false as const, run: started };
     });
     // A stable id for the closures below (TS cannot keep the `let` narrowed).
@@ -789,6 +812,7 @@ export function createChatCoordinator(
             fromHandoff,
             params.automated === true,
             fromTask,
+            fromProactive,
           )
         : finish(userId, runId, "succeeded", undefined, undefined, {
             text: reply,

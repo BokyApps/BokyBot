@@ -43,6 +43,7 @@ import { v119NotificationPreferences } from "./v119_notification_preferences.ts"
 import { v120ComposioLinkAccounts } from "./v120_composio_link_accounts.ts";
 import { v121ConversationContextHandoff } from "./v121_conversation_context_handoff.ts";
 import { v122RemoveConversationContextHandoff } from "./v122_remove_conversation_context_handoff.ts";
+import { v123BotProactive } from "./v123_bot_proactive.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -75,6 +76,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v120ComposioLinkAccounts,
   v121ConversationContextHandoff,
   v122RemoveConversationContextHandoff,
+  v123BotProactive,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

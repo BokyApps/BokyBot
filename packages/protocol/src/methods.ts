@@ -154,6 +154,7 @@ import {
   DesktopHelpId,
   DeviceId,
   EmailAddressId,
+  FollowupId,
   GitAccountId,
   MemoryWriteId,
   MessageId,
@@ -185,6 +186,11 @@ import {
   NotificationPreferencesPatch,
 } from "./notifications.ts";
 import { DeviceCertificate, KeyCheckCode, UserCode } from "./pairing.ts";
+import {
+  BotFollowup,
+  BotProactive,
+  FOLLOWUP_MAX_PER_USER,
+} from "./proactive.ts";
 import {
   TASK_NOTE_MAX,
   TASK_PROMPT_MAX,
@@ -1241,6 +1247,8 @@ export const BotFields = z.object({
    * clients and ignored.
    */
   acceptUntrustedModel: z.boolean().optional(),
+  /** Per-bot proactive follow-up & autonomous check-in policy; null clears to off. */
+  proactive: BotProactive.nullable().optional(),
 });
 
 export const ProviderTestResult = z.object({
@@ -3195,6 +3203,20 @@ export const ClientToHub = {
       limit: z.number().int().min(1).max(100).optional(),
     }),
     z.object({ runs: z.array(Run).max(100) }),
+  ),
+  /**
+   * Lists the caller's scheduled one-shot bot follow-ups, soonest `runAt` first.
+   */
+  "followup.list": request(
+    z.object({ botId: BotId.optional() }),
+    z.object({ followups: z.array(BotFollowup).max(FOLLOWUP_MAX_PER_USER) }),
+  ),
+  /**
+   * Cancels a pending follow-up owned by the caller.
+   */
+  "followup.cancel": request(
+    z.object({ followupId: FollowupId }),
+    z.object({ cancelled: z.boolean() }),
   ),
   "registry.list": request(
     z.object({}),

@@ -45,6 +45,8 @@ export const ID_PREFIXES = {
   desktopHelp: "dhf",
   // GitHub / Forgejo account PAT connection for bot & project repository access.
   gitAccount: "git",
+  // One-shot bot follow-up reminder.
+  followup: "flw",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -121,6 +123,8 @@ export const DesktopHelpId = idSchema("desktopHelp");
 export type DesktopHelpId = z.infer<typeof DesktopHelpId>;
 export const GitAccountId = idSchema("gitAccount");
 export type GitAccountId = z.infer<typeof GitAccountId>;
+export const FollowupId = idSchema("followup");
+export type FollowupId = z.infer<typeof FollowupId>;
 
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lowercase
 

@@ -18,6 +18,7 @@ import type {
   DesktopHelpCall,
   DeviceId,
   ErrorInfo,
+  FollowupId,
   MessageEmail,
   MessageId,
   ProviderId,
@@ -598,6 +599,15 @@ export interface TaskExecutionContext {
   allowSwarm: boolean;
 }
 
+export interface ProactiveRunContext {
+  kind: "followup" | "checkin";
+  prompt: string;
+  followupId?: FollowupId;
+  tools?: readonly string[];
+  tainted?: boolean;
+  taintSources?: TrustSource[];
+}
+
 export interface TaskRunContext {
   taskId: TaskId;
   sourceRunId?: RunId;
@@ -640,6 +650,10 @@ export type RunOrigin =
   | {
       /** Background task thread run. */
       task: TaskRunContext;
+    }
+  | {
+      /** Scheduled one-shot follow-up or autonomous proactive check-in. */
+      proactive: ProactiveRunContext;
     };
 
 // ── Internal shared types across loop.ts, runs/*, harness/* ──

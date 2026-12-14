@@ -39,6 +39,10 @@ class FlavorManifestIsolationTest {
         "BIND_NOTIFICATION_LISTENER_SERVICE",
         "ShizukuProvider",
         "NodeForegroundService",
+        "HubConnectionService",
+        "HubBootReceiver",
+        "RECEIVE_BOOT_COMPLETED",
+        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
         "BokyAccessibilityService",
         "BokyNotificationListenerService",
       )
@@ -64,6 +68,8 @@ class FlavorManifestIsolationTest {
       }.toSet()
     assertTrue("android.permission.FOREGROUND_SERVICE" in perms)
     assertTrue("android.permission.FOREGROUND_SERVICE_SPECIAL_USE" in perms)
+    assertTrue("android.permission.RECEIVE_BOOT_COMPLETED" in perms)
+    assertTrue("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" in perms)
     assertTrue("android.permission.MANAGE_EXTERNAL_STORAGE" in perms)
     assertTrue("android.permission.QUERY_ALL_PACKAGES" in perms)
     assertTrue("android.permission.PACKAGE_USAGE_STATS" in perms)
@@ -78,6 +84,21 @@ class FlavorManifestIsolationTest {
       }
     assertTrue(fgs != null)
     assertTrue(fgs!!.attributes.getNamedItem("android:foregroundServiceType").nodeValue == "specialUse")
+    val bgFgs =
+      services.firstOrNull {
+        it.attributes.getNamedItem("android:name").nodeValue == ".background.HubConnectionService"
+      }
+    assertTrue(bgFgs != null)
+    assertTrue(bgFgs!!.attributes.getNamedItem("android:foregroundServiceType").nodeValue == "specialUse")
+    val receivers =
+      doc.getElementsByTagName("receiver").let { nodes ->
+        (0 until nodes.length).map { nodes.item(it) }
+      }
+    assertTrue(
+      receivers.any {
+        it.attributes.getNamedItem("android:name").nodeValue == ".background.HubBootReceiver"
+      },
+    )
     assertTrue(
       services.any {
         it.attributes.getNamedItem("android:name").nodeValue == ".node.accessibility.BokyAccessibilityService"

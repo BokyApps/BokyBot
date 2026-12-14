@@ -2097,3 +2097,78 @@ describe("OB-08b: Edit from Brains opens the bot's config in Bots", () => {
     expect(view.getByRole("heading", { name: "Edit Boss" })).toBeTruthy();
   });
 });
+
+describe("Proactive & Follow-ups section", () => {
+  afterEach(async () => {
+    await rtl.act(async () => rtl.cleanup());
+  });
+
+  test("configures proactive check-ins, validates paired quiet hours, and clears with off", async () => {
+    const b = bot();
+    const { q, updated, click, save } = panel({ bots: [b], editing: b.id });
+    const header = q.getByRole("button", { name: /Proactive & Follow-ups/ });
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(header.textContent).toContain("Off");
+
+    await click(/Proactive & Follow-ups/);
+    const mode = q.getByLabelText("Proactive mode") as HTMLSelectElement;
+    await rtl.act(async () => {
+      rtl.fireEvent.change(mode, { target: { value: "proactive" } });
+    });
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Check-in interval"), {
+        target: { value: "120" },
+      });
+      rtl.fireEvent.change(q.getByLabelText("Max per day"), {
+        target: { value: "5" },
+      });
+      rtl.fireEvent.change(q.getByLabelText("Quiet hours start"), {
+        target: { value: "22:00" },
+      });
+      rtl.fireEvent.change(q.getByLabelText("Proactive timezone"), {
+        target: { value: "Asia/Phnom_Penh" },
+      });
+      rtl.fireEvent.change(q.getByLabelText("Proactive guidance"), {
+        target: { value: "Notify only about failing checks" },
+      });
+    });
+
+    // Unpaired quiet hours should show validation alert and block save.
+    await save();
+    expect(q.getByRole("alert").textContent).toContain("quiet hours");
+    expect(updated).toHaveLength(0);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Quiet hours end"), {
+        target: { value: "07:00" },
+      });
+    });
+    await save();
+    expect(updated).toHaveLength(1);
+    expect(updated[0]?.proactive).toEqual({
+      mode: "proactive",
+      checkInIntervalMinutes: 120,
+      maxPerDay: 5,
+      quietHoursStart: "22:00",
+      quietHoursEnd: "07:00",
+      timezone: "Asia/Phnom_Penh",
+      guidance: "Notify only about failing checks",
+    });
+
+    // Re-open with saved proactive config and switch back to off -> sends null.
+    const b2 = bot({ proactive: updated[0]?.proactive ?? undefined });
+    const p2 = panel({
+      bots: [b2],
+      editing: b2.id,
+      open: ["proactive"],
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(p2.q.getByLabelText("Proactive mode"), {
+        target: { value: "off" },
+      });
+    });
+    await p2.save();
+    expect(p2.updated[0]?.proactive).toBeNull();
+  });
+});

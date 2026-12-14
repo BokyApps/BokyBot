@@ -358,6 +358,9 @@ export function BotsPanel({
           // RA-24/OB-41b: every enabled tool, device and other alike.
           tools: patch.tools,
           ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
+          ...(patch.proactive !== undefined
+            ? { proactive: patch.proactive }
+            : {}),
         };
         const r =
           editing === "new"

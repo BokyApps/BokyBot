@@ -51,6 +51,7 @@ interface BotRow {
   capabilities: string | null;
   brain: string | null;
   backup_brain: string | null;
+  proactive: string | null;
 }
 
 export type NewBot = Omit<Input<typeof Bot>, "id" | "userId"> & { id: BotId };
@@ -80,6 +81,7 @@ export type BotPatch = Patch<
   | "untrustedModelAck"
   | "brain"
   | "backupBrain"
+  | "proactive"
 >;
 const MUTABLE = [
   "name",
@@ -106,6 +108,7 @@ const MUTABLE = [
   "untrustedModelAck",
   "brain",
   "backupBrain",
+  "proactive",
 ];
 
 /**
@@ -192,6 +195,7 @@ export function botsRepo(
         // DF-57: a row from before the migration still reads as a `harness` brain.
         brain: legacyBrain(readJson(r.brain, "bot", r.id, "brain")),
         backupBrain: readJson(r.backup_brain, "bot", r.id, "backup_brain"),
+        proactive: readJson(r.proactive, "bot", r.id, "proactive"),
       }),
     );
 
@@ -200,7 +204,7 @@ export function botsRepo(
       .query<BotRow, [string, string]>(
         `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                 visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
+                sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
          FROM bots WHERE id = ? AND user_id = ?`,
       )
       .get(id, userId);
@@ -223,7 +227,7 @@ export function botsRepo(
          tools = ?, skills = ?,
          allowed_devices = ?, repos = ?, visibility = ?, shared_with = ?, updated_at = ?, archived_at = ?, owner_read_since = ?,
          shared_memory = ?, safety_preset = ?, sandbox = ?, sandbox_migrated = ?,
-         untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?, backup_brain = ?
+         untrusted_model_ack = ?, reasoning_effort = ?, capabilities = ?, brain = ?, backup_brain = ?, proactive = ?
        WHERE id = ? AND user_id = ?`,
     ).run(
       next.name,
@@ -250,6 +254,7 @@ export function botsRepo(
       jsonOrNull(next.capabilities),
       json(brainOf(next)),
       jsonOrNull(next.backupBrain),
+      jsonOrNull(next.proactive),
       id,
       userId,
     );
@@ -262,8 +267,8 @@ export function botsRepo(
       db.query(
         `INSERT INTO bots (id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                            visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                           sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                           sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         b.id,
         b.userId,
@@ -293,6 +298,7 @@ export function botsRepo(
         jsonOrNull(b.capabilities),
         json(brainOf(b)),
         jsonOrNull(b.backupBrain),
+        jsonOrNull(b.proactive),
       );
       return get(userId, b.id) as Bot;
     },
@@ -305,7 +311,7 @@ export function botsRepo(
         .query<BotRow, [string, number]>(
           `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                   visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
+                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
            FROM bots WHERE user_id = ? AND (? = 1 OR archived_at IS NULL)
            ORDER BY created_at, id`,
         )
@@ -325,7 +331,7 @@ export function botsRepo(
           .query<BotRow, [string, string]>(
             `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                     visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                    sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
+                    sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
              FROM bots
              WHERE instr(allowed_devices, ?) > 0 OR instr(sandbox, ?) > 0`,
           )
@@ -403,7 +409,7 @@ export function botsRepo(
         .query<BotRow, [string, string, number, string]>(
           `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                   visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
+                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
            FROM bots
            WHERE id = ? AND archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
              AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)
@@ -418,7 +424,7 @@ export function botsRepo(
         .query<BotRow, [string, number, string]>(
           `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos,
                   visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox,
-                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain
+                  sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive
            FROM bots
            WHERE archived_at IS NULL AND (user_id = ? OR (? = 1 AND visibility = 'shared'
              AND EXISTS (SELECT 1 FROM users u WHERE u.id = bots.user_id AND u.disabled = 0)

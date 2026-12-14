@@ -17,6 +17,7 @@ export * from "./mcp.ts";
 export * from "./methods.ts";
 export * from "./notifications.ts";
 export * from "./pairing.ts";
+export * from "./proactive.ts";
 export * from "./projects.ts";
 export * from "./provider-catalog.ts";
 export * from "./reasoning.ts";

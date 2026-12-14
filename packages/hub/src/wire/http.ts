@@ -239,6 +239,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     agent.bots.handler,
     agent.proxy.handler,
     agent.routines.handler,
+    agent.proactive.handler,
     agent.projects.handler,
     push.handler,
     secrets.secrets.handler,

@@ -148,6 +148,7 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     userId: UserId,
     fields: RoutineFields,
     createdInRunId?: RunId,
+    deliverTo: "routine_chat" | "main_chat" = "routine_chat",
   ): Routine {
     if (repo.count(userId) >= ROUTINE_MAX_PER_USER) {
       throw new RpcError(
@@ -176,15 +177,40 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
       // Its own conversation by default: a routine firing while the user chats elsewhere
       // with the bot never collides with that chat.
       if (conversationId === undefined) {
-        const conversation = storage.conversations.create(userId, {
-          id: newId("conversation"),
-          botId: bot.id,
-          title: clip(`Routine: ${fields.title}`, LIMITS.name),
-          createdAt: at,
-          updatedAt: at,
-        });
-        emit(userId, { type: "conversation.created", data: { conversation } });
-        conversationId = conversation.id;
+        if (deliverTo === "main_chat") {
+          const existing = storage.conversations.main(userId, bot.id);
+          if (existing) {
+            conversationId = existing.id;
+          } else {
+            const minted = newId("conversation");
+            const main = storage.conversations.getOrCreateMain(userId, {
+              id: minted,
+              botId: bot.id,
+              title: bot.name,
+              at,
+            });
+            if (main.id === minted) {
+              emit(userId, {
+                type: "conversation.created",
+                data: { conversation: main },
+              });
+            }
+            conversationId = main.id;
+          }
+        } else {
+          const conversation = storage.conversations.create(userId, {
+            id: newId("conversation"),
+            botId: bot.id,
+            title: clip(`Routine: ${fields.title}`, LIMITS.name),
+            createdAt: at,
+            updatedAt: at,
+          });
+          emit(userId, {
+            type: "conversation.created",
+            data: { conversation },
+          });
+          conversationId = conversation.id;
+        }
       }
       return repo.create(userId, {
         id: newId("routine"),
@@ -398,6 +424,7 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     cron: z.string().max(100).optional(),
     timezone: z.string().max(64).optional(),
     enabled: z.boolean().optional(),
+    deliverTo: z.enum(["routine_chat", "main_chat"]).optional(),
   });
 
   const toolDef = defineTool({
@@ -405,11 +432,12 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     description: [
       'Schedule a prompt to run by itself, as you, on a schedule: "every weekday at 7, check the VM\'s disk".',
       'action "create" needs title, prompt (what to do at each run, written as the user\'s request), cron and timezone;',
+      'optional deliverTo ("routine_chat" default, or "main_chat" to post into the bot\'s main chat);',
       '"list" shows this bot\'s routines; "update" changes one by routineId (enabled: false pauses it); "delete" removes one.',
       'cron is five fields, minute hour day-of-month month day-of-week, e.g. "0 7 * * MON-FRI" or "30 18 * * SUN";',
       'at most one run every 5 minutes. timezone is an IANA name like "Europe/Amsterdam": ask the user if you don\'t know it.',
-      "Each run's answer is posted to the routine's own conversation. Runs happen unattended, so anything needing approval is refused then.",
-      "Confirm the schedule with the user in plain words.",
+      "By default each run's answer is posted to the routine's own conversation; reply with only \"[[SILENT]]\" when nothing needs attention to suppress posting and notifications.",
+      "Runs happen unattended, so anything needing approval is refused then. Confirm the schedule with the user in plain words.",
     ].join(" "),
     params: ToolArgs,
     targetable: false,
@@ -497,7 +525,12 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
               `routines: ${field} is missing or invalid`,
             );
           }
-          const routine = create(ctx.userId, fields.data, ctx.runId);
+          const routine = create(
+            ctx.userId,
+            fields.data,
+            ctx.runId,
+            args.deliverTo ?? "routine_chat",
+          );
           return {
             status: "ok",
             output: `Created: ${describe(routine)}`,

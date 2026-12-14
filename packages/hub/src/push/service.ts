@@ -147,6 +147,12 @@ function wakeFor(
     // An H-41 helper's parent is still running and waiting for its report, so a failed
     // helper stays quiet; checking the parent's status, not just that it ended, also stops
     // a cancelled parent's helper from waking the user twice (review 90 #6).
+    if (run.trigger === "proactive") {
+      if (run.status === "succeeded" && answered(run)) {
+        return { urgency: "normal", topic: "proactive", category: "messages" };
+      }
+      return null;
+    }
     if (
       !answered(run) &&
       (run.status === "succeeded" ||
