@@ -33,9 +33,13 @@ import {
   VAULT_SSH_PUBLIC_KEY_ERROR,
   VAULT_SSH_PUTTY_ERROR,
   VAULT_SSH_RFC4716_ERROR,
+  VAULT_SSH_SUDO_PASSWORD_ERROR,
+  VAULT_SSH_SUDO_PASSWORD_MULTILINE_ERROR,
   VAULT_SSH_UNSUPPORTED_ERROR,
   VAULT_SUDO_DEVICE_ERROR,
   VAULT_SUDO_PASSWORD_ERROR,
+  VAULT_SUDO_SSH_PASSWORD_MULTILINE_ERROR,
+  VAULT_SUDO_SSH_TARGET_ERROR,
   type VaultApiKeyDraft,
   type VaultCardDraft,
   type VaultLoginDraft,
@@ -874,5 +878,251 @@ describe("SSH keys in Vault helpers", () => {
     };
     expect(vaultSubtitle(pwItem)).toBe("Password");
     expect(vaultMatchesQuery(pwItem, "password")).toBe(true);
+  });
+
+  test("validates SSH-enabled sudo payloads, ssh_key remote sudo options, error mappings, and subtitles", () => {
+    // 1. Sudo targeting SSH hosts + username
+    expect(
+      vaultPayload(
+        "sudo",
+        {
+          name: "Prod Box Sudo",
+          bots: "all",
+          expiry: DEFAULT_EXPIRY,
+          target: "ssh",
+          device: "",
+          hosts: "198.51.100.10:22",
+          sshUsername: "ubuntu",
+          password: "sudo-ssh-login-pw",
+        },
+        NOW,
+      ),
+    ).toEqual({
+      ok: true,
+      type: "sudo",
+      fields: {
+        name: "Prod Box Sudo",
+        bots: "all",
+        hosts: ["198.51.100.10:22"],
+        sshUsername: "ubuntu",
+      },
+      values: { type: "sudo", password: "sudo-ssh-login-pw" },
+      expiresIn: null,
+    });
+
+    // 2. Sudo targeting device + linked SSH credential
+    expect(
+      vaultPayload(
+        "sudo",
+        {
+          name: "Both Target Sudo",
+          bots: "all",
+          expiry: DEFAULT_EXPIRY,
+          target: "device",
+          alsoSsh: true,
+          device: f.pc.id,
+          sshItem: f.vaultSshKey.id,
+          password: "combined-sudo-pw",
+        },
+        NOW,
+      ),
+    ).toEqual({
+      ok: true,
+      type: "sudo",
+      fields: {
+        name: "Both Target Sudo",
+        bots: "all",
+        device: f.pc.id,
+        sshItem: f.vaultSshKey.id,
+      },
+      values: { type: "sudo", password: "combined-sudo-pw" },
+      expiresIn: null,
+    });
+
+    // Rejects SSH sudo with missing target or multiline password
+    expect(
+      vaultPayload(
+        "sudo",
+        {
+          name: "Missing SSH Target",
+          bots: "all",
+          expiry: DEFAULT_EXPIRY,
+          target: "ssh",
+          device: "",
+          hosts: "",
+          sshItem: "",
+          password: "pw",
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: VAULT_SUDO_SSH_TARGET_ERROR });
+
+    expect(
+      vaultPayload(
+        "sudo",
+        {
+          name: "Multiline SSH Sudo",
+          bots: "all",
+          expiry: DEFAULT_EXPIRY,
+          target: "ssh",
+          device: "",
+          hosts: "198.51.100.10",
+          password: "line1\nline2",
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: VAULT_SUDO_SSH_PASSWORD_MULTILINE_ERROR });
+
+    // 3. SSH password item reusing password vs separate sudoPassword, plus key & generate with sudoPassword
+    expect(
+      vaultPayload(
+        "ssh_key",
+        {
+          ...sshDraft({ sshUsername: "ubuntu" }),
+          auth: "password",
+          password: "ssh-pw",
+          sudoUsesSshPassword: true,
+          sudoPassword: "ignored-when-reusing",
+        },
+        NOW,
+      ),
+    ).toEqual({
+      ok: true,
+      type: "ssh_key",
+      fields: {
+        name: "Prod Server",
+        bots: "all",
+        sshUsername: "ubuntu",
+        hosts: ["203.0.113.10", "prod.example.com:2222"],
+        sudoUsesSshPassword: true,
+      },
+      values: { type: "ssh_key", password: "ssh-pw" },
+      expiresIn: null,
+    });
+
+    expect(
+      vaultPayload(
+        "ssh_key",
+        {
+          ...sshDraft({ sshUsername: "ubuntu" }),
+          auth: "password",
+          password: "ssh-pw",
+          sudoUsesSshPassword: false,
+          sudoPassword: "separate-sudo-pw",
+        },
+        NOW,
+      ),
+    ).toEqual({
+      ok: true,
+      type: "ssh_key",
+      fields: {
+        name: "Prod Server",
+        bots: "all",
+        sshUsername: "ubuntu",
+        hosts: ["203.0.113.10", "prod.example.com:2222"],
+      },
+      values: {
+        type: "ssh_key",
+        password: "ssh-pw",
+        sudoPassword: "separate-sudo-pw",
+      },
+      expiresIn: null,
+    });
+
+    expect(
+      vaultPayload(
+        "ssh_key",
+        {
+          ...sshDraft(),
+          sudoPassword: "line1\nline2",
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: VAULT_SSH_SUDO_PASSWORD_MULTILINE_ERROR });
+
+    expect(
+      vaultSshGeneratePayload(
+        {
+          name: "Gen Sudo",
+          bots: "all",
+          expiry: DEFAULT_EXPIRY,
+          sudoPassword: "gen-sudo-pw",
+          sshUsername: "deploy",
+          hosts: "203.0.113.10",
+          note: "",
+        },
+        NOW,
+      ),
+    ).toEqual({
+      ok: true,
+      params: {
+        name: "Gen Sudo",
+        bots: "all",
+        sshUsername: "deploy",
+        hosts: ["203.0.113.10"],
+        sudoPassword: "gen-sudo-pw",
+      },
+    });
+
+    // 4. Sudo subtitles for SSH-targeted & combined items
+    const sshKeyRef: VaultItem = { ...f.vaultSshKey, name: "Prod Key" };
+    expect(
+      vaultSubtitle(
+        {
+          ...f.vaultCard,
+          type: "sudo",
+          sshItem: sshKeyRef.id,
+        },
+        [f.pc],
+        [sshKeyRef],
+      ),
+    ).toBe("Sudo for Prod Key");
+    expect(
+      vaultSubtitle(
+        {
+          ...f.vaultCard,
+          type: "sudo",
+          hosts: ["198.51.100.10"],
+          sshUsername: "ubuntu",
+        },
+        [f.pc],
+        [],
+      ),
+    ).toBe("SSH & sudo · ubuntu@198.51.100.10");
+    expect(
+      vaultSubtitle(
+        {
+          ...f.vaultCard,
+          type: "sudo",
+          device: f.pc.id,
+          hosts: ["198.51.100.10"],
+        },
+        [f.pc],
+        [],
+      ),
+    ).toBe(`Sudo on ${f.pc.name} · SSH & sudo · 198.51.100.10`);
+
+    // 5. Server error mappings never echo secret values
+    expect(
+      vaultErrorText(
+        new RpcError(
+          ErrorCode.InvalidParams,
+          "values.sudoPassword: must be a single-line password",
+        ),
+      ),
+    ).toBe(VAULT_SSH_SUDO_PASSWORD_MULTILINE_ERROR);
+    expect(
+      vaultErrorText(
+        new RpcError(
+          ErrorCode.InvalidParams,
+          "values.password: must be a single-line password for SSH",
+        ),
+      ),
+    ).toBe(VAULT_SUDO_SSH_PASSWORD_MULTILINE_ERROR);
+    expect(
+      vaultErrorText(
+        new RpcError(ErrorCode.InvalidParams, "values.sudoPassword: invalid"),
+      ),
+    ).toBe(VAULT_SSH_SUDO_PASSWORD_ERROR);
   });
 });

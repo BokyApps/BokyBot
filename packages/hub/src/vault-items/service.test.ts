@@ -12,6 +12,7 @@ import {
 import { memoryStorage, seedTenant, T0 } from "@bokybot/hub/testing";
 import {
   type BotId,
+  type DeviceId,
   ErrorCode,
   type Event,
   RpcError,
@@ -20,6 +21,8 @@ import {
   type VaultItem,
 } from "@bokybot/protocol";
 import { secretsRepo } from "../secrets/repo.ts";
+
+const TEST_DEVICE = "dev_00000000000000000000000001" as DeviceId;
 
 /**
  * SV-02's Hub side: the `vault.*` methods, the expiry sweep, the derived metadata and the
@@ -69,6 +72,7 @@ function setup() {
     audit: storage.audit,
     quarantine,
     logger,
+    ownsDevice: (uid, did) => uid === alice.user.id && did === TEST_DEVICE,
     now,
   });
   // biome-ignore lint/suspicious/noExplicitAny: test-only dispatch across method types
@@ -1137,5 +1141,147 @@ describe("vault ssh_key items", () => {
     expect(backToPassword.publicKey).toBeUndefined();
     expect(backToPassword.fingerprint).toBeUndefined();
     expect(backToPassword.keyType).toBeUndefined();
+  });
+
+  test("vault.ssh.generate with sudoPassword, ssh_key sudoUsesSshPassword toggle, SSH-enabled sudo CRUD, and sshSudoForBot priority", async () => {
+    const h = setup();
+
+    // Generate key with optional sudoPassword -> sets hasSudoPassword without exposing password
+    const generated = h.call(h.alice.user.id, "vault.ssh.generate", {
+      name: "Gen + Sudo",
+      sshUsername: "deploy",
+      hosts: ["203.0.113.50:22"],
+      sudoPassword: "gen-sudo-secret ",
+    }).item as VaultItem;
+    expect(generated.hasSudoPassword).toBe(true);
+    expect(JSON.stringify(generated)).not.toContain("gen-sudo-secret");
+    const genRevealed = h.call(h.alice.user.id, "vault.reveal", {
+      id: generated.id,
+    });
+    expect(genRevealed.values.sudoPassword).toBe("gen-sudo-secret ");
+
+    // Password ssh_key with sudoUsesSshPassword toggle in metadata update
+    const pwSsh = h.add(h.alice.user.id, {
+      type: "ssh_key",
+      fields: {
+        name: "PW Reused Sudo",
+        sshUsername: "ubuntu",
+        hosts: ["203.0.113.51"],
+        sudoUsesSshPassword: true,
+        bots: [h.alice.bot.id],
+      },
+      values: { type: "ssh_key", password: "ssh-login-pw" },
+    }) as VaultItem;
+    expect(pwSsh.sudoUsesSshPassword).toBe(true);
+    expect(pwSsh.hasSudoPassword).toBe(true);
+
+    const toggledOff = h.call(h.alice.user.id, "vault.update", {
+      id: pwSsh.id,
+      fields: { sudoUsesSshPassword: null },
+    }).item as VaultItem;
+    expect(toggledOff.sudoUsesSshPassword).toBeUndefined();
+    expect(toggledOff.hasSudoPassword).toBe(false);
+
+    // Standalone sudo items: rejects Bob's sshItem, rejects multiline password for SSH target, allows SSH-only & combined targets
+    const bobSsh = h.call(h.bob.user.id, "vault.ssh.generate", {
+      name: "Bob SSH",
+      sshUsername: "bob",
+    }).item as VaultItem;
+    expect(() =>
+      h.add(h.alice.user.id, {
+        type: "sudo",
+        fields: { name: "Steal Bob SSH", sshItem: bobSsh.id, bots: "all" },
+        values: { type: "sudo", password: "pw" },
+      }),
+    ).toThrow(/fields\.sshItem/);
+
+    expect(() =>
+      h.add(h.alice.user.id, {
+        type: "sudo",
+        fields: {
+          name: "Multiline SSH Sudo",
+          hosts: ["203.0.113.55"],
+          bots: "all",
+        },
+        values: { type: "sudo", password: "line1\nline2" },
+      }),
+    ).toThrow(/values\.password/);
+
+    const hostSudo = h.add(h.alice.user.id, {
+      type: "sudo",
+      fields: {
+        name: "Host Sudo",
+        hosts: ["203.0.113.50"],
+        sshUsername: "ops",
+        bots: [h.alice.bot.id],
+      },
+      values: { type: "sudo", password: "host-sudo-pw" },
+    }) as VaultItem;
+    h.advance(10);
+    const linkedSudo = h.add(h.alice.user.id, {
+      type: "sudo",
+      fields: {
+        name: "Linked Sudo",
+        sshItem: generated.id,
+        bots: [h.alice.bot.id],
+      },
+      values: { type: "sudo", password: "linked-sudo-pw" },
+    }) as VaultItem;
+    h.advance(10);
+    // Device-only sudo item must never be returned by sshSudoForBot
+    const deviceSudo = h.add(h.alice.user.id, {
+      type: "sudo",
+      fields: {
+        name: "Device Sudo",
+        device: TEST_DEVICE,
+        bots: [h.alice.bot.id],
+      },
+      values: { type: "sudo", password: "device-only-pw" },
+    }) as VaultItem;
+    expect(deviceSudo.device).toBe(TEST_DEVICE);
+
+    // Priority: linked sshItem wins over host-matched sudo
+    const match1 = h.items.sshSudoForBot(
+      { userId: h.alice.user.id, bot: h.alice.bot },
+      { sshItemId: generated.id, hostname: "203.0.113.50", port: 22 },
+    );
+    expect(match1?.item.id).toBe(linkedSudo.id);
+    expect(match1?.password).toBe("linked-sudo-pw");
+
+    // Different sshItem falls back to host match
+    const match2 = h.items.sshSudoForBot(
+      { userId: h.alice.user.id, bot: h.alice.bot },
+      { sshItemId: pwSsh.id, hostname: "203.0.113.50", port: 22 },
+    );
+    expect(match2?.item.id).toBe(hostSudo.id);
+    expect(match2?.password).toBe("host-sudo-pw");
+
+    // Unmatched host returns null (never returns deviceSudo)
+    expect(
+      h.items.sshSudoForBot(
+        { userId: h.alice.user.id, bot: h.alice.bot },
+        { sshItemId: pwSsh.id, hostname: "10.9.9.9", port: 22 },
+      ),
+    ).toBeNull();
+
+    // Update clears device & moves to SSH hosts cleanly, and vault_list exposes metadata without secrets
+    h.advance(10);
+    const movedToSsh = h.call(h.alice.user.id, "vault.update", {
+      id: deviceSudo.id,
+      fields: { device: null, hosts: ["10.9.9.9"], sshUsername: "admin" },
+    }).item as VaultItem;
+    expect(movedToSsh.device).toBeUndefined();
+    expect(movedToSsh.hosts).toEqual(["10.9.9.9"]);
+    expect(movedToSsh.sshUsername).toBe("admin");
+
+    const listed = await h.runTool(h.alice.user.id, h.alice.bot.id, {
+      type: "ssh_key",
+    });
+    expect(listed.output).not.toContain("gen-sudo-secret");
+    expect(JSON.parse(listed.output)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: generated.id, hasSudoPassword: true }),
+      ]),
+    );
   });
 });

@@ -191,10 +191,71 @@ describe("item values", () => {
       ...f.vaultSshKey,
       sshAuth: "password",
       hasPassword: true,
+      hasSudoPassword: true,
+      sudoUsesSshPassword: true,
       password: "top-secret-ssh-password",
+      sudoPassword: "top-secret-sudo-password",
     });
     expect(stripped.sshAuth).toBe("password");
+    expect(stripped.hasSudoPassword).toBe(true);
+    expect(stripped.sudoUsesSshPassword).toBe(true);
     expect(JSON.stringify(stripped)).not.toContain("top-secret-ssh-password");
+    expect(JSON.stringify(stripped)).not.toContain("top-secret-sudo-password");
+  });
+
+  test("an ssh_key accepts single-line sudoPassword with either key or password auth and rejects multiline", () => {
+    const withKey = VaultValues.parse({
+      type: "ssh_key",
+      privateKey:
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+      sudoPassword: "sudo-pw ",
+    });
+    expect(withKey).toMatchObject({
+      type: "ssh_key",
+      sudoPassword: "sudo-pw ",
+    });
+
+    const withPw = VaultValues.parse({
+      type: "ssh_key",
+      password: "ssh-pw",
+      sudoPassword: "sudo-pw",
+    });
+    expect(withPw).toMatchObject({
+      type: "ssh_key",
+      password: "ssh-pw",
+      sudoPassword: "sudo-pw",
+    });
+
+    expect(
+      VaultValues.safeParse({
+        type: "ssh_key",
+        password: "ssh-pw",
+        sudoPassword: "line1\nline2",
+      }).success,
+    ).toBe(false);
+    expect(
+      VaultValues.safeParse({
+        type: "ssh_key",
+        password: "ssh-pw",
+        sudoPassword: "line1\rline2",
+      }).success,
+    ).toBe(false);
+  });
+
+  test("sudo VaultItem supports optional sshItem, hosts, and sshUsername without device", () => {
+    const sshSudo = VaultItem.parse({
+      ...f.vaultCard,
+      type: "sudo",
+      name: "Prod SSH Sudo",
+      sshItem: f.vaultSshKey.id,
+      hosts: ["198.51.100.10:22"],
+      sshUsername: "ubuntu",
+      hasPassword: true,
+    });
+    expect(sshSudo.device).toBeUndefined();
+    expect(sshSudo.sshItem).toBe(f.vaultSshKey.id);
+    expect(sshSudo.hosts).toEqual(["198.51.100.10:22"]);
+    expect(sshSudo.sshUsername).toBe("ubuntu");
   });
 
   test("SshUsername rejects leading hyphens and shell characters", () => {

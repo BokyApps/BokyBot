@@ -26,7 +26,7 @@ import {
 
 describe("no raw secrets in the contract (PR-34)", () => {
   const SECRET_NAME =
-    /^(token|secret|password|passphrase|api_?key|private_?key|access_?token|refresh_?token|session_?token|cookie|pairing_?code)$/i;
+    /^(token|secret|password|sudo_?password|passphrase|api_?key|private_?key|access_?token|refresh_?token|session_?token|cookie|pairing_?code)$/i;
   // The only places a raw credential may cross the wire: the auth handshakes, and a user
   // handing the Hub a provider key (H-16) or a secret a bot asked for (P-08), which go
   // straight into the vault and are never sent back (ProviderView has `hasKey` only, a
@@ -52,6 +52,11 @@ describe("no raw secrets in the contract (PR-34)", () => {
     "ClientToHub vault.add params .password",
     "ClientToHub vault.update params .password",
     "ClientToHub vault.reveal result .password",
+    "ClientToHub secret.submit params .sudoPassword",
+    "ClientToHub vault.add params .sudoPassword",
+    "ClientToHub vault.update params .sudoPassword",
+    "ClientToHub vault.reveal result .sudoPassword",
+    "ClientToHub vault.ssh.generate params .sudoPassword",
     "ClientToHub secret.submit params .privateKey",
     "ClientToHub secret.submit params .passphrase",
     "ClientToHub vault.add params .privateKey",

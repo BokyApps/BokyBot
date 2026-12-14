@@ -59,6 +59,7 @@ export {
   sshHostAllowed,
   type VaultSsh,
   type VaultSshOptions,
+  wrapRemoteSudoCommand,
 } from "./ssh.ts";
 export {
   decodeBase32,

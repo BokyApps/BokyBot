@@ -1280,4 +1280,192 @@ describe("SSH keys in Vault panel", () => {
     expect(editTextarea.className).toContain("text-base");
     expect(editTextarea.className).toContain("sm:text-xs");
   });
+
+  test("adds, reveals, and edits SSH-targeted sudo items and SSH credentials with remote sudo", async () => {
+    const s = await open({
+      entries: [
+        {
+          item: {
+            ...f.vaultSshKey,
+            name: "Bastion Key",
+            sshUsername: "deploy",
+            hosts: ["198.51.100.10"],
+          },
+          values: {
+            type: "ssh_key",
+            privateKey:
+              "-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----\n",
+            publicKey: f.vaultSshKey.publicKey,
+          },
+        },
+      ],
+    });
+    await until(() => s.hasRow("Bastion Key"), "existing SSH row");
+    s.hub.emit({ type: "device.updated", data: { device: f.pc } });
+    await until(
+      () => s.client.store.getState().devices[f.pc.id],
+      "device loaded",
+    );
+
+    // 1. Add SSH-targeted sudo item (hosts + optional SSH username)
+    await s.click("Add");
+    await s.click("Sudo password");
+    await s.input("Name", "Prod SSH Sudo");
+    await s.click("SSH host / credential");
+    await s.input("SSH hosts", "198.51.100.10");
+    await s.input("SSH username (optional)", "ubuntu");
+    await s.input(/^Sudo password$/, "ssh-sudo-pw ");
+    await s.click("Add item");
+
+    await until(() => s.hasRow("Prod SSH Sudo"), "SSH sudo row");
+    const sudoRow = s.row("Prod SSH Sudo");
+    expect(sudoRow.getByText("SSH & sudo · ubuntu@198.51.100.10")).toBeTruthy();
+
+    // Reveal shows SSH username + Sudo password
+    await s.act(() =>
+      rtl.fireEvent.click(sudoRow.getByRole("button", { name: "Show" })),
+    );
+    const sudoRevealed = await until(
+      () => sudoRow.queryByLabelText("Revealed values"),
+      "revealed SSH sudo values",
+    );
+    expect(sudoRevealed.textContent).toContain("SSH username");
+    expect(sudoRevealed.textContent).toContain("ubuntu");
+    expect(sudoRevealed.textContent).toContain("ssh-sudo-pw");
+
+    // Edit and switch to Paired device + Also use for SSH linked to Bastion Key
+    await s.act(() =>
+      rtl.fireEvent.click(sudoRow.getByRole("button", { name: "Edit" })),
+    );
+    const editHeading = await until(
+      () => s.q.queryByText("Edit Prod SSH Sudo"),
+      "edit SSH sudo form",
+    );
+    const editForm = rtl.within(editHeading.closest("form") as HTMLFormElement);
+    await s.act(() =>
+      rtl.fireEvent.click(
+        editForm.getByRole("button", { name: "Paired device" }),
+      ),
+    );
+    await s.act(() =>
+      rtl.fireEvent.change(editForm.getByLabelText("Device"), {
+        target: { value: f.pc.id },
+      }),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(editForm.getByLabelText("Also use for SSH")),
+    );
+    await s.act(() =>
+      rtl.fireEvent.change(
+        editForm.getByLabelText("SSH credential (optional)"),
+        { target: { value: f.vaultSshKey.id } },
+      ),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        editForm.getByRole("button", { name: "Save changes" }),
+      ),
+    );
+    await until(
+      () => s.q.queryByText("Edit Prod SSH Sudo") === null,
+      "sudo edit closed",
+    );
+    const updatedSudo = s.updates.at(-1);
+    expect(updatedSudo?.fields).toMatchObject({
+      device: f.pc.id,
+      sshItem: f.vaultSshKey.id,
+      hosts: ["198.51.100.10"],
+      sshUsername: "ubuntu",
+    });
+
+    // 2. Add SSH generated key with optional sudo password -> Sudo pill badge + Reveal
+    await s.click("Add");
+    await s.click("SSH credential");
+    await s.click("Generate Ed25519 key");
+    await s.input("Name", "Gen Key With Sudo");
+    await s.input("Default username (optional)", "deploy");
+    await s.input("Sudo password (optional)", "gen-sudo-secret");
+    await s.click("Generate key");
+
+    await until(() => s.hasRow("Gen Key With Sudo"), "generated SSH row");
+    const genRow = s.row("Gen Key With Sudo");
+    expect(genRow.getByText("Sudo")).toBeTruthy();
+    await s.act(() =>
+      rtl.fireEvent.click(genRow.getByRole("button", { name: "Show" })),
+    );
+    const genRevealed = await until(
+      () => genRow.queryByLabelText("Revealed values"),
+      "revealed generated SSH + sudo",
+    );
+    expect(genRevealed.textContent).toContain("gen-sudo-secret");
+
+    // 3. Add SSH username & password with separate sudo password (unchecking reuse)
+    await s.click("Add");
+    await s.click("SSH credential");
+    await s.click("Username & password");
+    await s.input("Name", "Pass + Separate Sudo");
+    await s.input("Username", "ops");
+    await s.act(() =>
+      rtl.fireEvent.input(s.q.getByLabelText(/^Password$/), {
+        target: { value: "ssh-pw-only" },
+      }),
+    );
+    const reuseBox = s.q.getByLabelText(
+      "Also use this password for sudo",
+    ) as HTMLInputElement;
+    expect(reuseBox.checked).toBe(true);
+    await s.act(() => rtl.fireEvent.click(reuseBox));
+    expect(reuseBox.checked).toBe(false);
+    await s.input("Sudo password (optional)", "sep-sudo-secret");
+    await s.click("Add item");
+
+    await until(
+      () => s.hasRow("Pass + Separate Sudo"),
+      "SSH password + separate sudo row",
+    );
+    const sepRow = s.row("Pass + Separate Sudo");
+    expect(sepRow.getByText("Sudo")).toBeTruthy();
+    await s.act(() =>
+      rtl.fireEvent.click(sepRow.getByRole("button", { name: "Show" })),
+    );
+    const sepRevealed = await until(
+      () => sepRow.queryByLabelText("Revealed values"),
+      "revealed separate sudo values",
+    );
+    expect(sepRevealed.textContent).toContain("ssh-pw-only");
+    expect(sepRevealed.textContent).toContain("sep-sudo-secret");
+
+    // Edit that password item back to "Also use this password for sudo"
+    await s.act(() =>
+      rtl.fireEvent.click(sepRow.getByRole("button", { name: "Edit" })),
+    );
+    const sepEditHeading = await until(
+      () => s.q.queryByText("Edit Pass + Separate Sudo"),
+      "edit separate sudo form",
+    );
+    const sepEditForm = rtl.within(
+      sepEditHeading.closest("form") as HTMLFormElement,
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        sepEditForm.getByLabelText("Also use this password for sudo"),
+      ),
+    );
+    await s.act(() =>
+      rtl.fireEvent.click(
+        sepEditForm.getByRole("button", { name: "Save changes" }),
+      ),
+    );
+    await until(
+      () => s.q.queryByText("Edit Pass + Separate Sudo") === null,
+      "separate sudo edit saved",
+    );
+    expect(s.updates.at(-1)?.fields).toMatchObject({
+      sudoUsesSshPassword: true,
+    });
+    expect(s.updates.at(-1)?.values).toEqual({
+      type: "ssh_key",
+      password: "ssh-pw-only",
+    });
+  });
 });

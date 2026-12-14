@@ -36,12 +36,14 @@ section).
   it once. Never use `use: "file"` for a sudo password. Sudo only, on a Linux device the
   person owns. See [[bokybot-devices-and-remote-agent]].
 - **From Settings.** Secret Vault → Add, per type. An API key asks for a name and a key too.
-  **Sudo password** asks for a name, which of the person's own devices it is for, and the
-  password; the row then reads "Sudo on <device>", and the Sudo chip filters to these. Only
-  the person can add one; a bot can't ask for one to be saved. Bots that may use it are the
-  item's bots, and only when they run with Full access on that device; each root command
-  still follows the device's approval rules. To stop using it, revoke or delete the item.
-  A Bitwarden JSON import (logins, cards and passkeys) is planned, but not built yet.
+  **Sudo password** can target a **Paired device** (`device`) and/or **SSH hosts / an SSH
+  credential** (`sshItem`, `hosts`, and optional `sshUsername`). Device-targeted rows work
+  only when a bot runs with Full access on that paired device (and each root command still
+  follows the device's approval rules); SSH-targeted rows supply remote `sudo` (and, when
+  both `hosts` and `sshUsername` are set, direct SSH password login) via `vault_ssh`. Only
+  the person can add a sudo password; a bot can't ask for one to be saved. To stop using
+  it, revoke or delete the item. A Bitwarden JSON import (logins, cards and passkeys) is
+  planned, but not built yet.
 - An item can **expire** (10 minutes to a date); after that it is gone.
 - An API key is **a name and a key**. BokyBot recognises the service from the key's prefix
   (`sk-ant-`, `tvly-`, …) or a word in the name ("NanoGPT", "grok", …) and knows where that
@@ -113,14 +115,17 @@ section).
   Never ask for a card number in chat: offer to save it with `secret_request` instead.
 - **SSH credentials:** an `ssh_key` item holds either an OpenSSH or PEM private key
   (and optional passphrase) or an SSH username and password (`sshAuth`: `"key"` or
-  `"password"`), plus optional `hosts` allowlist and derived non-secret metadata
-  (`publicKey`, SHA-256 `fingerprint`, `keyType` for keys; `hasPassword` for passwords).
-  Owners can paste/upload an existing key, generate a fresh Ed25519 keypair on the Hub
-  with a ready-to-paste `authorized_keys` install one-liner, or save an SSH username +
-  password in **Settings → Secret Vault**. Allowed bots run remote commands over SSH
-  directly from the Hub using `vault_ssh` (pass `item`, `host`, optional `user`, optional
-  `port`, and `command`); private keys, passphrases, and passwords stay sealed inside the
-  Hub and are scrubbed from output.
+  `"password"`), plus optional `hosts` allowlist, optional `sudoPassword` (or
+  `sudoUsesSshPassword` for password logins), and derived non-secret metadata
+  (`publicKey`, SHA-256 `fingerprint`, `keyType` for keys; `hasPassword`,
+  `hasSudoPassword`). Owners can paste/upload an existing key, generate a fresh Ed25519
+  keypair on the Hub with a ready-to-paste `authorized_keys` install one-liner, or save an
+  SSH username + password in **Settings → Secret Vault**. Allowed bots run remote
+  commands over SSH directly from the Hub using `vault_ssh` (pass `item`, `host`, optional
+  `user`, optional `port`, optional `sudoItem`, and `command`): `item` may be an `ssh_key`
+  or an SSH-enabled `sudo` item (with `hosts` and `sshUsername`), and when `command` runs
+  `sudo`, the Hub automatically supplies the configured remote sudo password via stdin and
+  `SUDO_ASKPASS` (`sudo -A`) without exposing secrets in shell arguments or output.
 
 ## What to say when someone asks
 

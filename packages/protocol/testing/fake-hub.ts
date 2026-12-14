@@ -2830,6 +2830,9 @@ export class FakeHub {
         type: "ssh_key",
         privateKey,
         publicKey,
+        ...(params.sudoPassword !== undefined
+          ? { sudoPassword: params.sudoPassword }
+          : {}),
         ...(params.note !== undefined ? { note: params.note } : {}),
       },
       ...(params.expiresIn !== undefined
@@ -2868,13 +2871,23 @@ export class FakeHub {
       merged.sites = keep(patch.sites, current.sites);
     if (keep(patch.useFor, current.useFor) !== undefined)
       merged.useFor = keep(patch.useFor, current.useFor);
-    if (keep(patch.device, current.device) !== undefined)
-      merged.device = keep(patch.device, current.device);
+    const nextDevice =
+      patch.device === null ? undefined : keep(patch.device, current.device);
+    if (nextDevice !== undefined) merged.device = nextDevice;
+    const nextSshItem =
+      patch.sshItem === null ? undefined : keep(patch.sshItem, current.sshItem);
+    if (nextSshItem !== undefined) merged.sshItem = nextSshItem;
     const nextSshUsername =
       patch.sshUsername === null
         ? undefined
         : keep(patch.sshUsername, current.sshUsername);
     if (nextSshUsername !== undefined) merged.sshUsername = nextSshUsername;
+    const nextSudoUsesSshPassword =
+      patch.sudoUsesSshPassword === null
+        ? undefined
+        : keep(patch.sudoUsesSshPassword, current.sudoUsesSshPassword);
+    if (nextSudoUsesSshPassword !== undefined)
+      merged.sudoUsesSshPassword = nextSudoUsesSshPassword;
     const fields = VaultItemFields.parse(merged);
     const values =
       params.values === undefined
@@ -3052,13 +3065,52 @@ export class FakeHub {
         break;
       }
       case "sudo": {
-        // SV-12: as the Hub, the device must be one of the user's own.
-        const device = this.devices.find(
-          (d) => d.id === fields.device && d.userId === this.user.id,
-        );
-        if (device === undefined)
-          throw invalid("fields.device: must be a device you own");
-        derived = { device: device.id, hasPassword: true };
+        let deviceId: DeviceId | undefined;
+        if (fields.device !== undefined) {
+          const device = this.devices.find(
+            (d) => d.id === fields.device && d.userId === this.user.id,
+          );
+          if (device === undefined)
+            throw invalid("fields.device: must be a device you own");
+          deviceId = device.id;
+        }
+        let sshItemId: SecretHandle | undefined;
+        if (fields.sshItem !== undefined) {
+          const entry = this.vault.get(fields.sshItem);
+          if (
+            !entry ||
+            this.vaultExpired(entry.item) ||
+            entry.item.type !== "ssh_key"
+          ) {
+            throw invalid(
+              "fields.sshItem: must be one of your SSH credentials",
+            );
+          }
+          sshItemId = entry.item.id;
+        }
+        const hasHosts = fields.hosts !== undefined && fields.hosts.length > 0;
+        if (deviceId === undefined && sshItemId === undefined && !hasHosts) {
+          throw invalid(
+            "fields.device: a sudo password needs a device, an SSH credential, or SSH hosts",
+          );
+        }
+        if (
+          (sshItemId !== undefined || hasHosts) &&
+          /[\r\n]/.test(values.password)
+        ) {
+          throw invalid(
+            "values.password: must be a single-line password for SSH",
+          );
+        }
+        derived = {
+          ...(deviceId !== undefined ? { device: deviceId } : {}),
+          ...(sshItemId !== undefined ? { sshItem: sshItemId } : {}),
+          ...(hasHosts ? { hosts: fields.hosts } : {}),
+          ...(fields.sshUsername !== undefined
+            ? { sshUsername: fields.sshUsername }
+            : {}),
+          hasPassword: true,
+        };
         break;
       }
       case "ssh_key": {
@@ -3071,9 +3123,15 @@ export class FakeHub {
           derived = {
             sshUsername: fields.sshUsername,
             ...(fields.hosts !== undefined ? { hosts: fields.hosts } : {}),
+            ...(fields.sudoUsesSshPassword === true
+              ? { sudoUsesSshPassword: true }
+              : {}),
             sshAuth: "password",
             hasPassword: true,
             hasPassphrase: false,
+            hasSudoPassword:
+              values.sudoPassword !== undefined ||
+              fields.sudoUsesSshPassword === true,
           };
         } else {
           derived = {
@@ -3089,6 +3147,7 @@ export class FakeHub {
             fingerprint: "SHA256:fakehubfingerprint00000000000000000000000000",
             keyType: "ed25519",
             hasPassphrase: values.passphrase !== undefined,
+            hasSudoPassword: values.sudoPassword !== undefined,
           };
         }
         break;

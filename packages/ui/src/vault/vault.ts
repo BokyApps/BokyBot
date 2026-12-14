@@ -15,10 +15,13 @@ import {
   type BotId,
   type CapabilitySlot,
   type Device,
+  type DeviceId,
   DeviceId as DeviceIdSchema,
   ErrorCode,
   MAX_TERMINAL_SECRET_CHARS,
   SECRET_VALUE_MAX,
+  type SecretHandle,
+  SecretHandle as SecretHandleSchema,
   SecretHost,
   SshUsername as SshUsernameSchema,
   type VaultBots,
@@ -91,6 +94,7 @@ export function sshInstallCommand(publicKey: string): string {
 export function vaultSubtitle(
   item: VaultItem,
   devices: readonly Pick<Device, "id" | "name">[] = [],
+  items: readonly Pick<VaultItem, "id" | "name">[] = [],
 ): string {
   switch (item.type) {
     case "api_key": {
@@ -120,10 +124,33 @@ export function vaultSubtitle(
         ? `${item.brand} •••• ${item.last4}`
         : "Card";
     case "sudo": {
-      const device = devices.find((d) => d.id === item.device);
-      return device !== undefined
-        ? `Sudo on ${device.name}`
-        : "Sudo on a device that is no longer paired";
+      const parts: string[] = [];
+      if (item.device !== undefined) {
+        const device = devices.find((d) => d.id === item.device);
+        parts.push(
+          device !== undefined
+            ? `Sudo on ${device.name}`
+            : "Sudo on a device that is no longer paired",
+        );
+      }
+      if (item.sshItem !== undefined) {
+        const linked = items.find((i) => i.id === item.sshItem);
+        const sshLabel = linked ? linked.name : "SSH credential";
+        const hostSuffix =
+          item.hosts && item.hosts.length > 0
+            ? ` (${item.hosts.join(", ")})`
+            : "";
+        parts.push(`Sudo for ${sshLabel}${hostSuffix}`);
+      } else if (item.hosts !== undefined && item.hosts.length > 0) {
+        const target = item.hosts.join(", ");
+        parts.push(
+          item.sshUsername !== undefined
+            ? `SSH & sudo · ${item.sshUsername}@${target}`
+            : `SSH & sudo · ${target}`,
+        );
+      }
+      if (parts.length > 0) return parts.join(" · ");
+      return "Sudo password";
     }
     case "ssh_key": {
       if (item.sshAuth === "password" || item.hasPassword) return "Password";
@@ -344,10 +371,20 @@ export interface VaultCardDraft extends VaultFormBase {
   note: string;
 }
 
-/** SV-12: a device's sudo password. */
+/** SV-12 + SSH: a device or SSH host/credential sudo password. */
 export interface VaultSudoDraft extends VaultFormBase {
-  /** The device's id, or "" before one is chosen. */
+  /** Target mode in the form (`device` default when unspecified). */
+  target?: "device" | "ssh";
+  /** When targeting a paired device, also enable this sudo password over SSH. */
+  alsoSsh?: boolean;
+  /** The device's id, or "" when none. */
   device: string;
+  /** Optional linked `ssh_key` handle. */
+  sshItem?: string;
+  /** Comma/whitespace-separated SSH hosts allowlist. */
+  hosts?: string;
+  /** Optional SSH login username (enables direct SSH login via `vault_ssh`). */
+  sshUsername?: string;
   password: string;
 }
 
@@ -356,6 +393,8 @@ export interface VaultSshKeyDraft extends VaultFormBase {
   privateKey: string;
   passphrase: string;
   password?: string;
+  sudoPassword?: string;
+  sudoUsesSshPassword?: boolean;
   sshUsername: string;
   hosts: string;
   note: string;
@@ -396,6 +435,10 @@ export const VAULT_CARD_EXPIRY_ERROR =
 export const VAULT_CARD_CODE_ERROR = "Enter a 3- or 4-digit CVC.";
 export const VAULT_SUDO_DEVICE_ERROR = "Choose the device.";
 export const VAULT_SUDO_PASSWORD_ERROR = "Enter the sudo password.";
+export const VAULT_SUDO_SSH_TARGET_ERROR =
+  "Choose an SSH credential or enter at least one SSH host.";
+export const VAULT_SUDO_SSH_PASSWORD_MULTILINE_ERROR =
+  "Sudo password: passwords used over SSH must be a single line (no line breaks).";
 export const VAULT_SSH_KEY_ERROR =
   "Private key: paste or load a complete OpenSSH or PEM private key (including -----BEGIN and -----END lines, up to 16 KB).";
 export const VAULT_SSH_PUTTY_ERROR =
@@ -426,6 +469,10 @@ export const VAULT_SSH_PASSWORD_ERROR =
   "Password: enter an SSH password (up to 16,383 characters, single line).";
 export const VAULT_SSH_PASSWORD_MULTILINE_ERROR =
   "Password: SSH passwords must be a single line (no line breaks).";
+export const VAULT_SSH_SUDO_PASSWORD_ERROR =
+  "Sudo password must be 16,383 characters or fewer.";
+export const VAULT_SSH_SUDO_PASSWORD_MULTILINE_ERROR =
+  "Sudo password: must be a single line (no line breaks).";
 export const VAULT_SSH_HOSTS_ERROR =
   "Enter up to 16 valid hosts (like 203.0.113.10 or prod.example.com:2222), or leave empty.";
 export const VAULT_NOTE_ERROR =
@@ -590,20 +637,74 @@ export function vaultPayload(
     }
     case "sudo": {
       const d = draft as VaultSudoDraft;
-      const device = DeviceIdSchema.safeParse(d.device);
-      if (!device.success) return { ok: false, error: VAULT_SUDO_DEVICE_ERROR };
-      if (d.password === "" || d.password.length > MAX_TERMINAL_SECRET_CHARS)
+      const useDevice = d.target === undefined || d.target === "device";
+      const useSsh = d.target === "ssh" || d.alsoSsh === true;
+
+      let device: DeviceId | undefined;
+      if (useDevice) {
+        const parsedDevice = DeviceIdSchema.safeParse(d.device);
+        if (!parsedDevice.success) {
+          return { ok: false, error: VAULT_SUDO_DEVICE_ERROR };
+        }
+        device = parsedDevice.data;
+      }
+
+      let sshItem: SecretHandle | undefined;
+      let hosts: string[] | undefined;
+      let sshUsername: string | undefined;
+      if (useSsh) {
+        const rawSshItem = (d.sshItem ?? "").trim();
+        if (rawSshItem !== "") {
+          const parsedHandle = SecretHandleSchema.safeParse(rawSshItem);
+          if (!parsedHandle.success) {
+            return { ok: false, error: VAULT_SUDO_SSH_TARGET_ERROR };
+          }
+          sshItem = parsedHandle.data;
+        }
+        const parsedHosts = splitHosts(d.hosts ?? "");
+        if (
+          parsedHosts.length > 16 ||
+          parsedHosts.some((h) => !SecretHost.safeParse(h).success)
+        ) {
+          return { ok: false, error: VAULT_SSH_HOSTS_ERROR };
+        }
+        if (parsedHosts.length > 0) hosts = parsedHosts;
+        const rawUser = (d.sshUsername ?? "").trim();
+        if (rawUser !== "") {
+          const parsedUser = SshUsernameSchema.safeParse(rawUser);
+          if (!parsedUser.success) {
+            return { ok: false, error: VAULT_SSH_USERNAME_ERROR };
+          }
+          sshUsername = parsedUser.data;
+        }
+        if (sshItem === undefined && hosts === undefined) {
+          return { ok: false, error: VAULT_SUDO_SSH_TARGET_ERROR };
+        }
+      }
+
+      if (d.password === "" || d.password.length > MAX_TERMINAL_SECRET_CHARS) {
         return { ok: false, error: VAULT_SUDO_PASSWORD_ERROR };
+      }
+      if (useSsh && /[\r\n]/.test(d.password)) {
+        return { ok: false, error: VAULT_SUDO_SSH_PASSWORD_MULTILINE_ERROR };
+      }
       const values = VaultValuesSchema.safeParse({
         type: "sudo",
         password: d.password,
       });
-      if (!values.success)
+      if (!values.success) {
         return { ok: false, error: VAULT_SUDO_PASSWORD_ERROR };
+      }
       return {
         ok: true,
         type,
-        fields: { ...base.fields, device: device.data },
+        fields: {
+          ...base.fields,
+          ...(device !== undefined ? { device } : {}),
+          ...(sshItem !== undefined ? { sshItem } : {}),
+          ...(hosts !== undefined ? { hosts } : {}),
+          ...(sshUsername !== undefined ? { sshUsername } : {}),
+        },
         values: values.data,
         expiresIn: expiry.value,
       };
@@ -612,6 +713,15 @@ export function vaultPayload(
       const d = draft as VaultSshKeyDraft;
       const meta = sshMetaFields(d);
       if (!meta.ok) return meta;
+      const rawSudoPw = d.sudoPassword ?? "";
+      if (rawSudoPw !== "") {
+        if (/[\r\n]/.test(rawSudoPw)) {
+          return { ok: false, error: VAULT_SSH_SUDO_PASSWORD_MULTILINE_ERROR };
+        }
+        if (rawSudoPw.length > MAX_TERMINAL_SECRET_CHARS) {
+          return { ok: false, error: VAULT_SSH_SUDO_PASSWORD_ERROR };
+        }
+      }
       if (d.auth === "password") {
         if (meta.sshUsername === undefined) {
           return { ok: false, error: VAULT_SSH_PASSWORD_USERNAME_ERROR };
@@ -623,9 +733,13 @@ export function vaultPayload(
         if (pw === "" || pw.length > MAX_TERMINAL_SECRET_CHARS) {
           return { ok: false, error: VAULT_SSH_PASSWORD_ERROR };
         }
+        const sudoUsesSshPassword = d.sudoUsesSshPassword === true;
         const values = VaultValuesSchema.safeParse({
           type: "ssh_key",
           password: pw,
+          ...(!sudoUsesSshPassword && rawSudoPw !== ""
+            ? { sudoPassword: rawSudoPw }
+            : {}),
           ...(meta.note !== undefined ? { note: meta.note } : {}),
         });
         if (!values.success) {
@@ -638,6 +752,7 @@ export function vaultPayload(
             ...base.fields,
             sshUsername: meta.sshUsername,
             ...(meta.hosts !== undefined ? { hosts: meta.hosts } : {}),
+            ...(sudoUsesSshPassword ? { sudoUsesSshPassword: true } : {}),
           },
           values: values.data,
           expiresIn: expiry.value,
@@ -686,6 +801,7 @@ export function vaultPayload(
         type: "ssh_key",
         privateKey: `${rawKey}\n`,
         ...(d.passphrase !== "" ? { passphrase: d.passphrase } : {}),
+        ...(rawSudoPw !== "" ? { sudoPassword: rawSudoPw } : {}),
         ...(meta.note !== undefined ? { note: meta.note } : {}),
       });
       if (!values.success) return { ok: false, error: VAULT_SSH_KEY_ERROR };
@@ -749,6 +865,7 @@ export type VaultSshGenerateResult =
         hosts?: string[];
         bots: VaultBots;
         expiresIn?: number;
+        sudoPassword?: string;
         note?: string;
       };
     }
@@ -756,7 +873,10 @@ export type VaultSshGenerateResult =
 
 /** Validates inputs for 1-click Ed25519 SSH key generation on the Hub. */
 export function vaultSshGeneratePayload(
-  draft: Omit<VaultSshKeyDraft, "privateKey" | "passphrase">,
+  draft: Omit<
+    VaultSshKeyDraft,
+    "privateKey" | "passphrase" | "password" | "sudoUsesSshPassword"
+  >,
   now: number,
 ): VaultSshGenerateResult {
   const base = nameAndBots(draft);
@@ -765,6 +885,15 @@ export function vaultSshGeneratePayload(
   if (!expiry.ok) return expiry;
   const meta = sshMetaFields(draft);
   if (!meta.ok) return meta;
+  const rawSudoPw = draft.sudoPassword ?? "";
+  if (rawSudoPw !== "") {
+    if (/[\r\n]/.test(rawSudoPw)) {
+      return { ok: false, error: VAULT_SSH_SUDO_PASSWORD_MULTILINE_ERROR };
+    }
+    if (rawSudoPw.length > MAX_TERMINAL_SECRET_CHARS) {
+      return { ok: false, error: VAULT_SSH_SUDO_PASSWORD_ERROR };
+    }
+  }
   return {
     ok: true,
     params: {
@@ -777,6 +906,7 @@ export function vaultSshGeneratePayload(
       ...(expiry.value !== null && expiry.value !== undefined
         ? { expiresIn: expiry.value }
         : {}),
+      ...(rawSudoPw !== "" ? { sudoPassword: rawSudoPw } : {}),
       ...(meta.note !== undefined ? { note: meta.note } : {}),
     },
   };
@@ -974,7 +1104,13 @@ function invalidParamsText(error: {
 }): string {
   const msg =
     typeof error.message === "string" ? error.message.toLowerCase() : "";
+  if (msg.startsWith("values.sudopassword:")) {
+    if (msg.includes("single-line"))
+      return VAULT_SSH_SUDO_PASSWORD_MULTILINE_ERROR;
+    return VAULT_SSH_SUDO_PASSWORD_ERROR;
+  }
   if (msg.startsWith("values.password:")) {
+    if (msg.includes("for ssh")) return VAULT_SUDO_SSH_PASSWORD_MULTILINE_ERROR;
     if (msg.includes("single-line")) return VAULT_SSH_PASSWORD_MULTILINE_ERROR;
     return VAULT_SSH_PASSWORD_ERROR;
   }
@@ -1002,9 +1138,13 @@ function invalidParamsText(error: {
     if (msg.includes("password")) return VAULT_SSH_PASSWORD_USERNAME_ERROR;
     return VAULT_SSH_USERNAME_ERROR;
   }
+  if (msg.startsWith("fields.sshitem:")) {
+    return "SSH credential: choose one of your SSH credentials.";
+  }
   if (msg.startsWith("fields.hosts:")) return VAULT_SSH_HOSTS_ERROR;
   if (msg.startsWith("fields.sites:")) return VAULT_SITES_ERROR;
   if (msg.startsWith("fields.device:")) {
+    if (msg.includes("ssh")) return VAULT_SUDO_SSH_TARGET_ERROR;
     return "Device: choose a device that belongs to you.";
   }
 
@@ -1023,6 +1163,9 @@ function invalidParamsText(error: {
         case "fields.bots":
         case "bots":
           return VAULT_BOTS_ERROR;
+        case "fields.sshItem":
+        case "sshItem":
+          return "SSH credential: choose one of your SSH credentials.";
         case "fields.sshUsername":
         case "sshUsername":
           return VAULT_SSH_USERNAME_ERROR;
@@ -1041,6 +1184,9 @@ function invalidParamsText(error: {
           return VAULT_SSH_PASSPHRASE_ERROR;
         case "values.password":
           return VAULT_SSH_PASSWORD_ERROR;
+        case "values.sudoPassword":
+        case "sudoPassword":
+          return VAULT_SSH_SUDO_PASSWORD_ERROR;
         case "values.note":
         case "note":
           return VAULT_NOTE_ERROR;
@@ -1078,13 +1224,13 @@ export const VAULT_CARD_WARNING =
   "A bot that can use a card can be tricked into spending. Every payment asks you first, but only add a card you're prepared to lose, ideally a virtual or limited one.";
 
 export const VAULT_SUDO_HELP =
-  "Bots with Full access on this device use it when sudo asks, instead of asking you for it in chat. You still approve root commands as the device's approval rules say, and a bot never sees the password.";
+  "Use for a paired Linux device (auto-typed into local sudo), for SSH hosts or an SSH credential (remote sudo & optional SSH login via vault_ssh), or both. A bot never sees the password.";
 
 export const VAULT_PASSKEY_HELP =
   "Bots create passkeys when they sign up on a site. You can also import one from a Bitwarden JSON export.";
 
 export const VAULT_SSH_HELP =
-  "Stored encrypted on the Hub. Bots run SSH commands via vault_ssh without seeing your private key, passphrase, or password.";
+  "Stored encrypted on the Hub. Bots run SSH commands (and remote sudo when configured) via vault_ssh without seeing your private key, passphrase, or passwords.";
 
 export interface ClipboardLike {
   writeText(text: string): Promise<void>;

@@ -1835,6 +1835,12 @@ export const ClientToHub = {
       hosts: z.array(SecretHost).min(1).max(16).optional(),
       bots: VaultBots.optional(),
       expiresIn: VaultExpiresIn.optional(),
+      sudoPassword: z
+        .string()
+        .min(1)
+        .max(MAX_TERMINAL_SECRET_CHARS)
+        .refine((p) => !/[\r\n]/.test(p), "must be a single-line password")
+        .optional(),
       note: z.string().min(1).max(SECRET_VALUE_MAX).optional(),
     }),
     z.object({ item: VaultItem }),

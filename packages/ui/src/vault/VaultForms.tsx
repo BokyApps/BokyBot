@@ -578,53 +578,184 @@ function CardFields({
  * silently move the password to another device.
  */
 function SudoFields({
+  target,
+  alsoSsh,
   device,
+  sshItem,
+  hosts,
+  sshUsername,
   password,
   devices,
+  sshItems,
+  onTarget,
+  onAlsoSsh,
   onDevice,
+  onSshItem,
+  onHosts,
+  onSshUsername,
   onPassword,
   disabled,
 }: {
+  target: "device" | "ssh";
+  alsoSsh: boolean;
   device: string;
+  sshItem: string;
+  hosts: string;
+  sshUsername: string;
   password: string;
   devices: readonly Device[];
+  sshItems: readonly VaultItem[];
+  onTarget: (target: "device" | "ssh") => void;
+  onAlsoSsh: (value: boolean) => void;
   onDevice: (device: string) => void;
+  onSshItem: (sshItem: string) => void;
+  onHosts: (hosts: string) => void;
+  onSshUsername: (sshUsername: string) => void;
   onPassword: (password: string) => void;
   disabled: boolean;
 }): ReactElement {
   const deviceId = useId();
-  const known = devices.some((d) => d.id === device);
+  const sshItemId = useId();
+  const alsoSshId = useId();
+  const knownDevice = devices.some((d) => d.id === device);
+  const knownSsh = sshItems.some((i) => i.id === sshItem);
+  const showSsh = target === "ssh" || alsoSsh;
   return (
     <>
       <p className="text-sm text-muted">{VAULT_SUDO_HELP}</p>
-      <div className="flex flex-col gap-1 text-sm text-fg">
-        <label htmlFor={deviceId} className="text-xs text-muted">
-          Device
-        </label>
-        {devices.length === 0 && device === "" ? (
-          <p className="text-sm text-muted">
-            You have no devices yet. Add one in Devices first.
-          </p>
-        ) : (
-          <select
-            id={deviceId}
-            value={device}
-            disabled={disabled}
-            onChange={(e) => onDevice(e.currentTarget.value)}
-            className={inputClass}
+      <fieldset
+        className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2"
+        aria-label="Sudo target"
+      >
+        <button
+          type="button"
+          disabled={disabled}
+          aria-pressed={target === "device"}
+          onClick={() => onTarget("device")}
+          className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
+            target === "device"
+              ? "border-accent bg-accent/10 font-semibold text-fg"
+              : "border-border text-muted"
+          }`}
+        >
+          Paired device
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          aria-pressed={target === "ssh"}
+          onClick={() => onTarget("ssh")}
+          className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
+            target === "ssh"
+              ? "border-accent bg-accent/10 font-semibold text-fg"
+              : "border-border text-muted"
+          }`}
+        >
+          SSH host / credential
+        </button>
+      </fieldset>
+      {target === "device" ? (
+        <>
+          <div className="flex flex-col gap-1 text-sm text-fg">
+            <label htmlFor={deviceId} className="text-xs text-muted">
+              Device
+            </label>
+            {devices.length === 0 && device === "" ? (
+              <p className="text-sm text-muted">
+                You have no devices yet. Add one in Devices first, or switch to
+                SSH host / credential above.
+              </p>
+            ) : (
+              <select
+                id={deviceId}
+                value={device}
+                disabled={disabled}
+                onChange={(e) => onDevice(e.currentTarget.value)}
+                className={inputClass}
+              >
+                {device === "" ? (
+                  <option value="">Choose a device</option>
+                ) : null}
+                {device !== "" && !knownDevice ? (
+                  <option value={device}>
+                    A device that is no longer paired
+                  </option>
+                ) : null}
+                {devices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <label
+            htmlFor={alsoSshId}
+            className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-fg"
           >
-            {device === "" ? <option value="">Choose a device</option> : null}
-            {device !== "" && !known ? (
-              <option value={device}>A device that is no longer paired</option>
-            ) : null}
-            {devices.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
+            <input
+              id={alsoSshId}
+              type="checkbox"
+              checked={alsoSsh}
+              disabled={disabled}
+              onChange={(e) => onAlsoSsh(e.currentTarget.checked)}
+              className="size-4 shrink-0"
+            />
+            Also use for SSH
+          </label>
+        </>
+      ) : null}
+      {showSsh ? (
+        <>
+          <div className="flex flex-col gap-1 text-sm text-fg">
+            <label htmlFor={sshItemId} className="text-xs text-muted">
+              SSH credential (optional)
+            </label>
+            <select
+              id={sshItemId}
+              value={sshItem}
+              disabled={disabled}
+              onChange={(e) => onSshItem(e.currentTarget.value)}
+              className={inputClass}
+            >
+              <option value="">None — match by hosts</option>
+              {sshItem !== "" && !knownSsh ? (
+                <option value={sshItem}>
+                  SSH credential that no longer exists
+                </option>
+              ) : null}
+              {sshItems.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <Field label="SSH hosts">
+            <input
+              value={hosts}
+              disabled={disabled}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="e.g. 203.0.113.10, prod.example.com:2222"
+              onChange={(e) => onHosts(e.currentTarget.value)}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="SSH username (optional)">
+            <input
+              value={sshUsername}
+              disabled={disabled}
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              placeholder="e.g. ubuntu or root (enables SSH login too)"
+              onChange={(e) => onSshUsername(e.currentTarget.value)}
+              className={inputClass}
+            />
+          </Field>
+        </>
+      ) : null}
       <SecretInput
         label="Sudo password"
         value={password}
@@ -640,12 +771,16 @@ function SshKeyFields({
   privateKey,
   passphrase,
   password,
+  sudoPassword,
+  sudoUsesSshPassword,
   sshUsername,
   hosts,
   note,
   onPrivateKey,
   onPassphrase,
   onPassword,
+  onSudoPassword,
+  onSudoUsesSshPassword,
   onSshUsername,
   onHosts,
   onNote,
@@ -655,12 +790,16 @@ function SshKeyFields({
   privateKey: string;
   passphrase: string;
   password: string;
+  sudoPassword: string;
+  sudoUsesSshPassword: boolean;
   sshUsername: string;
   hosts: string;
   note: string;
   onPrivateKey: (value: string) => void;
   onPassphrase: (value: string) => void;
   onPassword: (value: string) => void;
+  onSudoPassword: (value: string) => void;
+  onSudoUsesSshPassword: (value: boolean) => void;
   onSshUsername: (value: string) => void;
   onHosts: (value: string) => void;
   onNote: (value: string) => void;
@@ -668,6 +807,7 @@ function SshKeyFields({
 }): ReactElement {
   const keyId = useId();
   const fileId = useId();
+  const reuseId = useId();
   const [shown, setShown] = useState(false);
   return (
     <>
@@ -770,13 +910,44 @@ function SshKeyFields({
         />
       </Field>
       {mode === "password" ? (
+        <>
+          <SecretInput
+            label="Password"
+            value={password}
+            disabled={disabled}
+            onChange={onPassword}
+          />
+          <label
+            htmlFor={reuseId}
+            className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-fg"
+          >
+            <input
+              id={reuseId}
+              type="checkbox"
+              checked={sudoUsesSshPassword}
+              disabled={disabled}
+              onChange={(e) => onSudoUsesSshPassword(e.currentTarget.checked)}
+              className="size-4 shrink-0"
+            />
+            Also use this password for sudo
+          </label>
+          {!sudoUsesSshPassword ? (
+            <SecretInput
+              label="Sudo password (optional)"
+              value={sudoPassword}
+              disabled={disabled}
+              onChange={onSudoPassword}
+            />
+          ) : null}
+        </>
+      ) : (
         <SecretInput
-          label="Password"
-          value={password}
+          label="Sudo password (optional)"
+          value={sudoPassword}
           disabled={disabled}
-          onChange={onPassword}
+          onChange={onSudoPassword}
         />
-      ) : null}
+      )}
       <Field label="Allowed hosts (optional)">
         <input
           value={hosts}
@@ -821,6 +992,7 @@ export function VaultAddForm({
   client,
   bots,
   devices = [],
+  sshItems = [],
   now,
   onDone,
   onCancel,
@@ -831,6 +1003,8 @@ export function VaultAddForm({
   bots: readonly Bot[];
   /** SV-12: the user's own devices, for a sudo password. */
   devices?: readonly Device[];
+  /** Existing SSH credentials selectable from SSH-targeted sudo items. */
+  sshItems?: readonly VaultItem[];
   now: () => number;
   onDone: () => void;
   onCancel: () => void;
@@ -856,16 +1030,23 @@ export function VaultAddForm({
   const [expMonth, setExpMonth] = useState("01");
   const [expYear, setExpYear] = useState("2030");
   const [code, setCode] = useState("");
-  // Sudo (SV-12): one device preselected when there is only one.
+  // Sudo (SV-12 + SSH): device target defaults when user has paired devices; otherwise SSH.
+  const [sudoTarget, setSudoTarget] = useState<"device" | "ssh">(
+    devices.length > 0 ? "device" : "ssh",
+  );
+  const [alsoSsh, setAlsoSsh] = useState(false);
   const [device, setDevice] = useState<string>(
     devices.length === 1 ? (devices[0]?.id ?? "") : "",
   );
+  const [sudoSshItem, setSudoSshItem] = useState("");
   // SSH credentials
   const [sshMode, setSshMode] = useState<"import" | "generate" | "password">(
     "import",
   );
   const [privateKey, setPrivateKey] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const [sudoPassword, setSudoPassword] = useState("");
+  const [sudoUsesSshPassword, setSudoUsesSshPassword] = useState(true);
   const [sshUsername, setSshUsername] = useState("");
   const [hosts, setHosts] = useState("");
   // A failed add keeps the form open; the secrets stay only as long as the form does.
@@ -878,6 +1059,7 @@ export function VaultAddForm({
     setCode("");
     setPrivateKey("");
     setPassphrase("");
+    setSudoPassword("");
   };
   const canGenerateSsh = client.vaultSshGenerate !== undefined;
   const effectiveSshMode =
@@ -894,6 +1076,7 @@ export function VaultAddForm({
           name,
           bots: botsValue,
           expiry,
+          sudoPassword,
           sshUsername,
           hosts,
           note,
@@ -921,7 +1104,18 @@ export function VaultAddForm({
       | VaultSudoDraft
       | VaultSshKeyDraft =
       type === "sudo"
-        ? { name, bots: botsValue, expiry, device, password }
+        ? {
+            name,
+            bots: botsValue,
+            expiry,
+            target: sudoTarget,
+            alsoSsh,
+            device,
+            sshItem: sudoSshItem,
+            hosts,
+            sshUsername,
+            password,
+          }
         : type === "ssh_key"
           ? {
               name,
@@ -931,6 +1125,8 @@ export function VaultAddForm({
               privateKey,
               passphrase,
               password,
+              sudoPassword,
+              sudoUsesSshPassword,
               sshUsername,
               hosts,
               note,
@@ -1075,10 +1271,27 @@ export function VaultAddForm({
       </Field>
       {type === "sudo" ? (
         <SudoFields
+          target={sudoTarget}
+          alsoSsh={alsoSsh}
           device={device}
+          sshItem={sudoSshItem}
+          hosts={hosts}
+          sshUsername={sshUsername}
           password={password}
           devices={devices}
+          sshItems={sshItems}
+          onTarget={(next) => {
+            setSudoTarget(next);
+            setFieldError(undefined);
+          }}
+          onAlsoSsh={(checked) => {
+            setAlsoSsh(checked);
+            setFieldError(undefined);
+          }}
           onDevice={setDevice}
+          onSshItem={setSudoSshItem}
+          onHosts={setHosts}
+          onSshUsername={setSshUsername}
           onPassword={setPassword}
           disabled={busy}
         />
@@ -1088,12 +1301,16 @@ export function VaultAddForm({
           privateKey={privateKey}
           passphrase={passphrase}
           password={password}
+          sudoPassword={sudoPassword}
+          sudoUsesSshPassword={sudoUsesSshPassword}
           sshUsername={sshUsername}
           hosts={hosts}
           note={note}
           onPrivateKey={setPrivateKey}
           onPassphrase={setPassphrase}
           onPassword={setPassword}
+          onSudoPassword={setSudoPassword}
+          onSudoUsesSshPassword={setSudoUsesSshPassword}
           onSshUsername={setSshUsername}
           onHosts={setHosts}
           onNote={setNote}
@@ -1272,6 +1489,7 @@ export function VaultEditForm({
   client,
   bots,
   devices = [],
+  sshItems = [],
   now,
   onDone,
   onCancel,
@@ -1283,6 +1501,8 @@ export function VaultEditForm({
   bots: readonly Bot[];
   /** SV-12: the user's own devices, for a sudo password. */
   devices?: readonly Device[];
+  /** Existing SSH credentials selectable from SSH-targeted sudo items. */
+  sshItems?: readonly VaultItem[];
   now: () => number;
   onDone: () => void;
   onCancel: () => void;
@@ -1314,8 +1534,18 @@ export function VaultEditForm({
         ? (values.password ?? "")
         : "",
   );
-  // Sudo (SV-12)
+  // Sudo (SV-12 + SSH)
+  const itemHasSsh =
+    item.sshItem !== undefined ||
+    (item.hosts !== undefined && item.hosts.length > 0);
+  const [sudoTarget, setSudoTarget] = useState<"device" | "ssh">(
+    item.device !== undefined ? "device" : itemHasSsh ? "ssh" : "device",
+  );
+  const [alsoSsh, setAlsoSsh] = useState(
+    item.device !== undefined && itemHasSsh,
+  );
   const [device, setDevice] = useState<string>(item.device ?? "");
+  const [sudoSshItem, setSudoSshItem] = useState<string>(item.sshItem ?? "");
   const [totp, setTotp] = useState(
     values.type === "login" ? (values.totp ?? "") : "",
   );
@@ -1347,6 +1577,12 @@ export function VaultEditForm({
   const [passphrase, setPassphrase] = useState(
     values.type === "ssh_key" ? (values.passphrase ?? "") : "",
   );
+  const [sudoPassword, setSudoPassword] = useState(
+    values.type === "ssh_key" ? (values.sudoPassword ?? "") : "",
+  );
+  const [sudoUsesSshPassword, setSudoUsesSshPassword] = useState(
+    item.sudoUsesSshPassword === true,
+  );
   const [sshUsername, setSshUsername] = useState(item.sshUsername ?? "");
   const [hosts, setHosts] = useState((item.hosts ?? []).join(", "));
   const [note, setNote] = useState(values.note ?? "");
@@ -1360,6 +1596,7 @@ export function VaultEditForm({
     setCode("");
     setPrivateKey("");
     setPassphrase("");
+    setSudoPassword("");
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -1370,7 +1607,18 @@ export function VaultEditForm({
       | VaultSudoDraft
       | VaultSshKeyDraft =
       item.type === "sudo"
-        ? { name, bots: botsValue, expiry: expiryValue, device, password }
+        ? {
+            name,
+            bots: botsValue,
+            expiry: expiryValue,
+            target: sudoTarget,
+            alsoSsh,
+            device,
+            sshItem: sudoSshItem,
+            hosts,
+            sshUsername,
+            password,
+          }
         : item.type === "ssh_key"
           ? {
               name,
@@ -1380,6 +1628,8 @@ export function VaultEditForm({
               privateKey,
               passphrase,
               password,
+              sudoPassword,
+              sudoUsesSshPassword,
               sshUsername,
               hosts,
               note,
@@ -1427,13 +1677,22 @@ export function VaultEditForm({
       return;
     }
     const fields =
-      item.type === "ssh_key"
+      item.type === "sudo"
         ? {
             ...payload.fields,
-            sshUsername: payload.fields.sshUsername ?? null,
+            device: payload.fields.device ?? null,
+            sshItem: payload.fields.sshItem ?? null,
             hosts: payload.fields.hosts ?? null,
+            sshUsername: payload.fields.sshUsername ?? null,
           }
-        : payload.fields;
+        : item.type === "ssh_key"
+          ? {
+              ...payload.fields,
+              sshUsername: payload.fields.sshUsername ?? null,
+              hosts: payload.fields.hosts ?? null,
+              sudoUsesSshPassword: payload.fields.sudoUsesSshPassword ?? null,
+            }
+          : payload.fields;
     setFieldError(undefined);
     void run(clearSecrets, () =>
       client.vaultUpdate({
@@ -1463,10 +1722,27 @@ export function VaultEditForm({
       </Field>
       {item.type === "sudo" ? (
         <SudoFields
+          target={sudoTarget}
+          alsoSsh={alsoSsh}
           device={device}
+          sshItem={sudoSshItem}
+          hosts={hosts}
+          sshUsername={sshUsername}
           password={password}
           devices={devices}
+          sshItems={sshItems}
+          onTarget={(next) => {
+            setSudoTarget(next);
+            setFieldError(undefined);
+          }}
+          onAlsoSsh={(checked) => {
+            setAlsoSsh(checked);
+            setFieldError(undefined);
+          }}
           onDevice={setDevice}
+          onSshItem={setSudoSshItem}
+          onHosts={setHosts}
+          onSshUsername={setSshUsername}
           onPassword={setPassword}
           disabled={busy}
         />
@@ -1514,12 +1790,16 @@ export function VaultEditForm({
             privateKey={privateKey}
             passphrase={passphrase}
             password={password}
+            sudoPassword={sudoPassword}
+            sudoUsesSshPassword={sudoUsesSshPassword}
             sshUsername={sshUsername}
             hosts={hosts}
             note={note}
             onPrivateKey={setPrivateKey}
             onPassphrase={setPassphrase}
             onPassword={setPassword}
+            onSudoPassword={setSudoPassword}
+            onSudoUsesSshPassword={setSudoUsesSshPassword}
             onSshUsername={setSshUsername}
             onHosts={setHosts}
             onNote={setNote}

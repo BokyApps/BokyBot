@@ -14,10 +14,12 @@ import {
   ErrorCode,
   hashArgs,
   LIMITS,
+  mentionsSudo,
   RpcError,
   SecretHandle,
   SecretHost,
   SshUsername,
+  type VaultItem,
 } from "@bokybot/protocol";
 import { z } from "zod";
 import type { Logger } from "../log.ts";
@@ -30,7 +32,7 @@ import {
   toolError,
 } from "../tools/types.ts";
 import { VAULT_SSH_TOOL } from "./names.ts";
-import type { VaultItems } from "./service.ts";
+import type { VaultItems, VaultUse } from "./service.ts";
 
 export { VAULT_SSH_TOOL };
 
@@ -397,6 +399,7 @@ function sshSecretNeedles(values: {
   privateKey?: string | undefined;
   passphrase?: string | undefined;
   password?: string | undefined;
+  sudoPassword?: string | undefined;
 }): string[] {
   const keyLines =
     values.privateKey !== undefined
@@ -414,10 +417,11 @@ function sshSecretNeedles(values: {
     ...keyLines,
     ...(values.passphrase !== undefined ? [values.passphrase] : []),
     ...(values.password !== undefined ? [values.password] : []),
+    ...(values.sudoPassword !== undefined ? [values.sudoPassword] : []),
   ];
 }
 
-/** Scrub private key material (full key, body lines, encodings), passphrase, and password. */
+/** Scrub private key material (full key, body lines, encodings), passphrase, password, and sudo password. */
 export function scrubSshText(
   logger: Logger,
   text: string,
@@ -425,13 +429,105 @@ export function scrubSshText(
     privateKey?: string | undefined;
     passphrase?: string | undefined;
     password?: string | undefined;
+    sudoPassword?: string | undefined;
   },
 ): string {
   return scrubValues(logger, text, ...sshSecretNeedles(values));
 }
 
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+// Keep zero single-quote characters in this script body because `wrapRemoteSudoCommand` embeds it inside `'...'`.
+const REMOTE_SUDO_WRAPPER_SCRIPT = [
+  '_boky_d=""',
+  'for _boky_base in "${TMPDIR:-/tmp}" "${HOME:-.}"; do',
+  '  _boky_cand="$(mktemp -d "$_boky_base/boky-sudo.XXXXXX" 2>/dev/null)" || continue',
+  '  chmod 700 "$_boky_cand" 2>/dev/null || { rm -rf "$_boky_cand"; continue; }',
+  '  printf "%s\\n" "#!/bin/sh" "exit 0" > "$_boky_cand/probe" 2>/dev/null &&',
+  '    chmod 700 "$_boky_cand/probe" 2>/dev/null &&',
+  '    "$_boky_cand/probe" >/dev/null 2>&1 &&',
+  '    { rm -f "$_boky_cand/probe"; _boky_d="$_boky_cand"; break; }',
+  '  rm -rf "$_boky_cand"',
+  "done",
+  '[ -n "$_boky_d" ] || exit 1',
+  '_boky_cleanup() { [ -n "$_boky_d" ] && rm -rf "$_boky_d"; }',
+  "trap _boky_cleanup EXIT INT TERM HUP",
+  "umask 077",
+  'IFS= read -r _boky_pw || { echo "bokybot: failed reading sudo password" >&2; exit 1; }',
+  'printf "%s\\n" "$_boky_pw" > "$_boky_d/p"',
+  "unset _boky_pw",
+  'cat <<\\EOF > "$_boky_d/askpass"',
+  "#!/bin/sh",
+  'cat -- "$(dirname "$0")/p"',
+  "EOF",
+  'cat <<\\EOF > "$_boky_d/sudo"',
+  "#!/bin/sh",
+  '_self="$(dirname "$0")"',
+  '_old_ifs="$IFS"',
+  "IFS=:",
+  '_real=""',
+  "for _dir in $PATH; do",
+  '  [ "$_dir" = "$_self" ] && continue',
+  '  [ -x "$_dir/sudo" ] && [ ! -d "$_dir/sudo" ] && { _real="$_dir/sudo"; break; }',
+  "done",
+  'IFS="$_old_ifs"',
+  '[ -n "$_real" ] || _real="/usr/bin/sudo"',
+  "_has_flag=0",
+  "_skip_next=0",
+  'for _arg in "$@"; do',
+  '  if [ "$_skip_next" -eq 1 ]; then',
+  "    _skip_next=0",
+  "    continue",
+  "  fi",
+  '  case "$_arg" in',
+  "    --) break ;;",
+  "    -A|-S|-n|-V|-K|--askpass|--stdin|--non-interactive|--help|--version|--remove-timestamp)",
+  "      _has_flag=1",
+  "      ;;",
+  "    -[ughpCDRTUrtac]|--user|--group|--host|--prompt|--close-from|--chdir|--chroot|--command-timeout|--other-user|--role|--type|--auth-type|--login-class)",
+  "      _skip_next=1",
+  "      ;;",
+  "    -[ughpCDRTUrtac]*)",
+  "      ;;",
+  "    -*)",
+  '      case "$_arg" in',
+  "        --*) ;;",
+  "        *[ASn]*) _has_flag=1 ;;",
+  "      esac",
+  "      ;;",
+  "    *) break ;;",
+  "  esac",
+  "done",
+  'if [ "$_has_flag" -eq 1 ]; then',
+  '  exec "$_real" "$@"',
+  "else",
+  '  exec "$_real" -A "$@"',
+  "fi",
+  "EOF",
+  'chmod 700 "$_boky_d/askpass" "$_boky_d/sudo"',
+  'export SUDO_ASKPASS="$_boky_d/askpass"',
+  'export PATH="$_boky_d:$PATH"',
+  '_boky_sh="${SHELL:-/bin/sh}"',
+  '[ -x "$_boky_sh" ] || _boky_sh=/bin/sh',
+  '"$_boky_sh" -c "$1" </dev/null',
+  "_boky_rc=$?",
+  "_boky_cleanup",
+  'exit "$_boky_rc"',
+].join("\n");
+
+/**
+ * Wrap a remote command so `sudo` reads a single-line password from stdin via an ephemeral
+ * `SUDO_ASKPASS` helper (`sudo -A`), never embedding the password in shell arguments or argv.
+ */
+export function wrapRemoteSudoCommand(command: string): string {
+  return `sh -c ${shellSingleQuote(REMOTE_SUDO_WRAPPER_SCRIPT)} _ ${shellSingleQuote(command)}`;
+}
+
 export interface VaultSshOptions {
-  items: Pick<VaultItems, "resolveForBot">;
+  items: Pick<VaultItems, "resolveForBot"> &
+    Partial<Pick<VaultItems, "sshSudoForBot">>;
   audit: Pick<AuditRepo, "open" | "close">;
   dataDir: string;
   knownHostsPath?: string | undefined;
@@ -452,6 +548,7 @@ export function createVaultSsh(options: VaultSshOptions) {
       host: SecretHost,
       user: SshUsername.optional(),
       port: z.number().int().min(1).max(65_535).optional(),
+      sudoItem: SecretHandle.optional(),
       command: z.string().min(1).max(MAX_SSH_COMMAND_CHARS),
       timeoutMs: z.number().int().min(1_000).max(MAX_SSH_TIMEOUT_MS).optional(),
     })
@@ -461,13 +558,14 @@ export function createVaultSsh(options: VaultSshOptions) {
     def: defineTool({
       name: VAULT_SSH_TOOL,
       description: [
-        "Run a remote shell command over SSH from the Hub using an `ssh_key` item in the",
-        "user's Secret Vault (either an SSH private key or SSH username + password",
-        "credential), without revealing the key, passphrase, or password. Find the",
-        "credential's `vlt_…` handle with `vault_list` (type: `ssh_key`). Pass `item`,",
-        "`host` (optional `:port`), optional `user` (defaults to the item's `sshUsername`),",
-        "optional `port` (default 22), and `command`. Enforces the item's bot allowlist",
-        "and optional `hosts` restriction; outputs are scrubbed of any secret material.",
+        "Run a remote shell command over SSH from the Hub using an `ssh_key` item or an",
+        "SSH-enabled `sudo` item in the user's Secret Vault (private key or username +",
+        "password), without revealing keys, passphrases, or passwords. Find handles with",
+        "`vault_list`. Pass `item`, `host` (optional `:port`), optional `user` (defaults",
+        "to the item's `sshUsername`), optional `port` (default 22), optional `sudoItem`",
+        "(another `sudo` handle if not attached to `item` or auto-matched by host), and",
+        "`command`. When `command` runs `sudo`, the Hub injects the configured remote sudo",
+        "password cleanly via `SUDO_ASKPASS`; all outputs are scrubbed of secrets.",
       ].join(" "),
       params,
       targetable: false,
@@ -488,6 +586,7 @@ export function createVaultSsh(options: VaultSshOptions) {
         host,
         user,
         port,
+        sudoItem,
         command,
         timeoutMs,
       } = parsed.data;
@@ -504,11 +603,22 @@ export function createVaultSsh(options: VaultSshOptions) {
       }
       const effectivePort = port ?? target.port ?? 22;
 
-      const resolved = options.items.resolveForBot(
-        { userId: ctx.userId, bot: ctx.bot },
-        handle,
-        { type: "ssh_key", tool: VAULT_SSH_TOOL, record: false },
-      );
+      let resolved: VaultUse<"ssh_key"> | VaultUse<"sudo"> =
+        options.items.resolveForBot(
+          { userId: ctx.userId, bot: ctx.bot },
+          handle,
+          { type: "ssh_key", tool: VAULT_SSH_TOOL, record: false },
+        );
+      if (
+        "error" in resolved &&
+        resolved.error === "that vault item is not an ssh_key item"
+      ) {
+        resolved = options.items.resolveForBot(
+          { userId: ctx.userId, bot: ctx.bot },
+          handle,
+          { type: "sudo", tool: VAULT_SSH_TOOL, record: false },
+        );
+      }
       if ("error" in resolved) {
         return toolError(
           "unknown_handle",
@@ -517,11 +627,32 @@ export function createVaultSsh(options: VaultSshOptions) {
       }
       const { item, values } = resolved;
 
-      if (!sshHostAllowed(item.hosts, target.hostname, effectivePort)) {
-        return toolError(
-          "denied",
-          `${VAULT_SSH_TOOL}: that SSH credential is restricted to its allowed hosts`,
-        );
+      if (values.type === "sudo") {
+        if (!item.hosts || item.hosts.length === 0) {
+          return toolError(
+            "denied",
+            `${VAULT_SSH_TOOL}: that sudo password is not enabled for SSH (configure SSH hosts in Secret Vault first)`,
+          );
+        }
+        if (!sshHostAllowed(item.hosts, target.hostname, effectivePort)) {
+          return toolError(
+            "denied",
+            `${VAULT_SSH_TOOL}: that SSH credential is restricted to its allowed hosts`,
+          );
+        }
+        if (/[\r\n]/.test(values.password)) {
+          return toolError(
+            "ssh_failed",
+            `${VAULT_SSH_TOOL}: sudo password must be a single line for SSH`,
+          );
+        }
+      } else {
+        if (!sshHostAllowed(item.hosts, target.hostname, effectivePort)) {
+          return toolError(
+            "denied",
+            `${VAULT_SSH_TOOL}: that SSH credential is restricted to its allowed hosts`,
+          );
+        }
       }
 
       const effectiveUser = user ?? item.sshUsername;
@@ -532,19 +663,59 @@ export function createVaultSsh(options: VaultSshOptions) {
         );
       }
 
-      const isPasswordAuth = values.password !== undefined;
-      if (!isPasswordAuth && values.privateKey === undefined) {
+      const loginPassword = values.password;
+      const isPasswordAuth = loginPassword !== undefined;
+      if (
+        !isPasswordAuth &&
+        values.type === "ssh_key" &&
+        values.privateKey === undefined
+      ) {
         return toolError(
           "ssh_failed",
           `${VAULT_SSH_TOOL}: SSH credential has no private key or password`,
         );
       }
 
+      let explicitSudo: { item: VaultItem; password: string } | undefined;
+      if (sudoItem !== undefined) {
+        const sr = options.items.resolveForBot(
+          { userId: ctx.userId, bot: ctx.bot },
+          sudoItem,
+          { type: "sudo", tool: VAULT_SSH_TOOL, record: false },
+        );
+        if ("error" in sr) {
+          return toolError("unknown_handle", `${VAULT_SSH_TOOL}: ${sr.error}`);
+        }
+        const sItem = sr.item;
+        const linkedAllowed =
+          sItem.sshItem === handle &&
+          (!sItem.hosts ||
+            sItem.hosts.length === 0 ||
+            sshHostAllowed(sItem.hosts, target.hostname, effectivePort));
+        const hostAllowed =
+          sItem.hosts !== undefined &&
+          sItem.hosts.length > 0 &&
+          sshHostAllowed(sItem.hosts, target.hostname, effectivePort);
+        if (!linkedAllowed && !hostAllowed) {
+          return toolError(
+            "denied",
+            `${VAULT_SSH_TOOL}: that sudo password is not allowed for this SSH target`,
+          );
+        }
+        if (/[\r\n]/.test(sr.values.password)) {
+          return toolError(
+            "ssh_failed",
+            `${VAULT_SSH_TOOL}: sudo password must be a single line for SSH`,
+          );
+        }
+        explicitSudo = { item: sItem, password: sr.values.password };
+      }
+
       // Now that preflight checks passed, record `lastUsedAt` and `vault.used`.
       const recorded = options.items.resolveForBot(
         { userId: ctx.userId, bot: ctx.bot },
         handle,
-        { type: "ssh_key", tool: VAULT_SSH_TOOL },
+        { type: values.type, tool: VAULT_SSH_TOOL },
       );
       if ("error" in recorded) {
         return toolError(
@@ -557,6 +728,66 @@ export function createVaultSsh(options: VaultSshOptions) {
         return toolError("aborted", `${VAULT_SSH_TOOL}: aborted`);
       }
 
+      let sudoPassword: string | undefined;
+      let sudoHandle: string | undefined;
+      if (mentionsSudo(command)) {
+        if (explicitSudo !== undefined) {
+          if (explicitSudo.item.id !== handle) {
+            const srRec = options.items.resolveForBot(
+              { userId: ctx.userId, bot: ctx.bot },
+              explicitSudo.item.id,
+              { type: "sudo", tool: VAULT_SSH_TOOL },
+            );
+            if ("error" in srRec) {
+              return toolError(
+                "unknown_handle",
+                `${VAULT_SSH_TOOL}: ${srRec.error}`,
+              );
+            }
+            sudoPassword = srRec.values.password;
+            sudoHandle = srRec.item.id;
+          } else {
+            sudoPassword = explicitSudo.password;
+            sudoHandle = explicitSudo.item.id;
+          }
+        } else if (values.type === "sudo") {
+          sudoPassword = values.password;
+          sudoHandle = item.id;
+        } else if (values.sudoPassword !== undefined) {
+          sudoPassword = values.sudoPassword;
+        } else if (
+          values.password !== undefined &&
+          item.sudoUsesSshPassword === true
+        ) {
+          sudoPassword = values.password;
+        } else if (options.items.sshSudoForBot) {
+          const auto = options.items.sshSudoForBot(
+            { userId: ctx.userId, bot: ctx.bot },
+            {
+              sshItemId: item.id,
+              hostname: target.hostname,
+              port: effectivePort,
+            },
+          );
+          if (auto && !/[\r\n]/.test(auto.password)) {
+            sudoPassword = auto.password;
+            sudoHandle = auto.item.id;
+          }
+        }
+      }
+
+      const secretValues = {
+        ...(values.type === "ssh_key" && values.privateKey !== undefined
+          ? { privateKey: values.privateKey }
+          : {}),
+        ...(values.type === "ssh_key" && values.passphrase !== undefined
+          ? { passphrase: values.passphrase }
+          : {}),
+        ...(loginPassword !== undefined ? { password: loginPassword } : {}),
+        ...(sudoPassword !== undefined ? { sudoPassword } : {}),
+      };
+      const secretNeedles = sshSecretNeedles(secretValues);
+
       mkdirSync(dirname(knownHostsPath), { recursive: true, mode: 0o700 });
 
       const argsHash = await hashArgs({
@@ -564,6 +795,7 @@ export function createVaultSsh(options: VaultSshOptions) {
         host: target.hostname,
         port: effectivePort,
         user: effectiveUser,
+        ...(sudoItem !== undefined ? { sudoItem } : {}),
         command,
       });
       const auditId = options.audit.open({
@@ -578,8 +810,11 @@ export function createVaultSsh(options: VaultSshOptions) {
         kind: "vault.ssh",
         detail: {
           handle,
+          itemType: item.type,
           name: item.name,
           auth: isPasswordAuth ? "password" : "key",
+          sudo: sudoPassword !== undefined,
+          ...(sudoHandle !== undefined ? { sudoHandle } : {}),
           host: target.hostname,
           port: effectivePort,
           user: effectiveUser,
@@ -588,6 +823,8 @@ export function createVaultSsh(options: VaultSshOptions) {
         },
       });
 
+      const remoteCommand =
+        sudoPassword !== undefined ? wrapRemoteSudoCommand(command) : command;
       const tmpDir = mkdtempSync(join(tmpdir(), "boky-ssh-run-"));
       let timedOut = false;
       let aborted = false;
@@ -600,11 +837,8 @@ export function createVaultSsh(options: VaultSshOptions) {
         delete env.SSH_AUTH_SOCK;
 
         let sshArgs: string[];
-        if (isPasswordAuth) {
-          const { askpassFile } = writeAskpassFiles(
-            tmpDir,
-            values.password as string,
-          );
+        if (loginPassword !== undefined) {
+          const { askpassFile } = writeAskpassFiles(tmpDir, loginPassword);
           env.DISPLAY = "none";
           env.SSH_ASKPASS = askpassFile;
           env.SSH_ASKPASS_REQUIRE = "force";
@@ -635,17 +869,23 @@ export function createVaultSsh(options: VaultSshOptions) {
             String(effectivePort),
             "--",
             `${effectiveUser}@${target.hostname}`,
-            command,
+            remoteCommand,
           ];
         } else {
+          if (values.type !== "ssh_key" || values.privateKey === undefined) {
+            options.audit.close(ctx.userId, auditId, {
+              status: "error",
+              closedAt: now(),
+            });
+            return toolError(
+              "ssh_failed",
+              `${VAULT_SSH_TOOL}: SSH credential has no private key or password`,
+            );
+          }
           const keyFile = join(tmpDir, "id_key");
-          writeFileSync(
-            keyFile,
-            normalizeSshPrivateKey(values.privateKey as string),
-            {
-              mode: 0o600,
-            },
-          );
+          writeFileSync(keyFile, normalizeSshPrivateKey(values.privateKey), {
+            mode: 0o600,
+          });
           if (values.passphrase !== undefined) {
             const { askpassFile } = writeAskpassFiles(
               tmpDir,
@@ -678,12 +918,15 @@ export function createVaultSsh(options: VaultSshOptions) {
             String(effectivePort),
             "--",
             `${effectiveUser}@${target.hostname}`,
-            command,
+            remoteCommand,
           ];
         }
 
         const proc = Bun.spawn([sshBin, ...sshArgs], {
-          stdin: "ignore",
+          stdin:
+            sudoPassword !== undefined
+              ? new TextEncoder().encode(`${sudoPassword}\n`)
+              : "ignore",
           stdout: "pipe",
           stderr: "pipe",
           env,
@@ -722,8 +965,7 @@ export function createVaultSsh(options: VaultSshOptions) {
           stdout.length > 0 && stderr.length > 0
             ? `${stdout.replace(/\n$/, "")}\n${stderr}`
             : stdout || stderr;
-        const scrubbed = scrubSshText(options.logger, combined, values);
-        const secretNeedles = sshSecretNeedles(values);
+        const scrubbed = scrubSshText(options.logger, combined, secretValues);
 
         if (timedOut) {
           options.audit.close(ctx.userId, auditId, {
@@ -792,7 +1034,7 @@ export function createVaultSsh(options: VaultSshOptions) {
             : `${VAULT_SSH_TOOL}: could not run ssh`;
         return toolError(
           "ssh_failed",
-          scrubSshText(options.logger, msg, values),
+          scrubSshText(options.logger, msg, secretValues),
         );
       } finally {
         if (timer !== undefined) clearTimeout(timer);

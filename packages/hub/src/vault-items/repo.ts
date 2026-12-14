@@ -97,12 +97,15 @@ const plainFields = (item: VaultItem) =>
       sites: item.sites,
       useFor: item.useFor,
       device: item.device,
+      sshItem: item.sshItem,
       sshUsername: item.sshUsername,
+      sudoUsesSshPassword: item.sudoUsesSshPassword,
       sshAuth: item.sshAuth,
       publicKey: item.publicKey,
       fingerprint: item.fingerprint,
       keyType: item.keyType,
       hasPassphrase: item.hasPassphrase,
+      hasSudoPassword: item.hasSudoPassword,
     }),
   );
 

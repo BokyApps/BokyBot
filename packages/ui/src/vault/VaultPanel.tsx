@@ -195,6 +195,7 @@ function RevealedValues({
   totp,
   now,
   sshUsername,
+  sudoUsesSshPassword,
   onCopy,
   onCopyPublic,
   onCopyInstall,
@@ -204,6 +205,7 @@ function RevealedValues({
   totp: VaultTotpCode | undefined;
   now: number;
   sshUsername?: string | undefined;
+  sudoUsesSshPassword?: boolean | undefined;
   onCopy: (value: string) => void;
   onCopyPublic?: (value: string) => void;
   onCopyInstall?: (value: string) => void;
@@ -276,11 +278,20 @@ function RevealedValues({
         </>
       ) : null}
       {values.type === "sudo" ? (
-        <RevealedField
-          label="Sudo password"
-          value={values.password}
-          onCopy={onCopy}
-        />
+        <>
+          {sshUsername !== undefined ? (
+            <RevealedField
+              label="SSH username"
+              value={sshUsername}
+              onCopy={onCopy}
+            />
+          ) : null}
+          <RevealedField
+            label="Sudo password"
+            value={values.password}
+            onCopy={onCopy}
+          />
+        </>
       ) : null}
       {values.type === "ssh_key" ? (
         values.password !== undefined ? (
@@ -297,6 +308,18 @@ function RevealedValues({
               value={values.password}
               onCopy={onCopy}
             />
+            {values.sudoPassword !== undefined ? (
+              <RevealedField
+                label="Sudo password"
+                value={values.sudoPassword}
+                onCopy={onCopy}
+              />
+            ) : sudoUsesSshPassword ? (
+              <div className="flex min-w-0 flex-col gap-1">
+                <dt className="text-xs font-medium text-muted">Sudo</dt>
+                <dd className="text-sm text-fg">Uses SSH password</dd>
+              </div>
+            ) : null}
           </>
         ) : (
           <>
@@ -327,6 +350,13 @@ function RevealedValues({
               <RevealedField
                 label="Passphrase"
                 value={values.passphrase}
+                onCopy={onCopy}
+              />
+            ) : null}
+            {values.sudoPassword !== undefined ? (
+              <RevealedField
+                label="Sudo password"
+                value={values.sudoPassword}
                 onCopy={onCopy}
               />
             ) : null}
@@ -978,6 +1008,7 @@ export function VaultPanel({
               client={client}
               bots={bots}
               devices={devices}
+              sshItems={items.filter((i) => i.type === "ssh_key")}
               now={clock}
               onDone={() => setAddType(null)}
               onCancel={() => setAddType(null)}
@@ -994,6 +1025,7 @@ export function VaultPanel({
             item={edit.item}
             values={edit.values}
             devices={devices}
+            sshItems={items.filter((i) => i.type === "ssh_key")}
             client={client}
             bots={bots}
             now={clock}
@@ -1116,6 +1148,11 @@ export function VaultPanel({
                         <span className="break-words [overflow-wrap:anywhere] font-medium text-fg">
                           {visible(item.name)}
                         </span>
+                        {item.type === "ssh_key" && item.hasSudoPassword ? (
+                          <span className="rounded-card border border-border px-2 py-0.5 text-xs text-muted">
+                            Sudo
+                          </span>
+                        ) : null}
                         {item.status === "revoked" ? (
                           <span className="rounded-card border border-border px-2 py-0.5 text-xs text-muted">
                             Revoked
@@ -1123,7 +1160,7 @@ export function VaultPanel({
                         ) : null}
                       </p>
                       <p className="break-words [overflow-wrap:anywhere] text-sm text-muted">
-                        {visible(vaultSubtitle(item, devices))}
+                        {visible(vaultSubtitle(item, devices, items))}
                       </p>
                       <p className="break-words [overflow-wrap:anywhere] text-xs text-muted">
                         {vaultBotsText(item, bots)}
@@ -1207,6 +1244,7 @@ export function VaultPanel({
                     totp={revealed.totp}
                     now={clock()}
                     sshUsername={item.sshUsername}
+                    sudoUsesSshPassword={item.sudoUsesSshPassword}
                     onCopy={(value) => void copy(value)}
                     onCopyPublic={(value) =>
                       void copyPublicText(value, "Copied public key.")

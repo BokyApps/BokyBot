@@ -28,6 +28,7 @@ import {
   LIMITS,
   presetHost,
   RpcError,
+  type SecretHandle,
   SecretHost,
   type UserId,
   type UserSecret,
@@ -56,11 +57,13 @@ import {
 } from "../tools/types.ts";
 import { type Vault, VaultError } from "../vault/index.ts";
 import { deriveEnvName, detectService } from "./detect.ts";
+import { VAULT_SSH_TOOL } from "./names.ts";
 import { vaultItemsRepo } from "./repo.ts";
 import {
   fingerprintOfPublicKey,
   generateSshKeypair,
   inspectSshPrivateKey,
+  sshHostAllowed,
 } from "./ssh.ts";
 import { totpAt } from "./totp.ts";
 
@@ -148,7 +151,9 @@ interface PlainFields {
   sites?: VaultSite[] | undefined;
   useFor?: VaultItemFields["useFor"];
   device?: DeviceId | undefined;
+  sshItem?: SecretHandle | undefined;
   sshUsername?: string | undefined;
+  sudoUsesSshPassword?: boolean | undefined;
 }
 
 /** What the values say about an item, stored once so lists never decrypt. */
@@ -165,6 +170,7 @@ interface Derived {
   fingerprint?: string;
   keyType?: string;
   hasPassphrase?: boolean;
+  hasSudoPassword?: boolean;
 }
 
 const notFound = () => new RpcError(ErrorCode.NotFound, "not found");
@@ -208,7 +214,10 @@ function normalizeValues(values: VaultValues, logger?: Logger): VaultValues {
   return values;
 }
 
-function derive(values: VaultValues): Derived {
+function derive(
+  values: VaultValues,
+  fields?: Pick<PlainFields, "sudoUsesSshPassword">,
+): Derived {
   const login = values.type === "login" ? values : undefined;
   const ssh =
     values.type === "ssh_key"
@@ -216,6 +225,9 @@ function derive(values: VaultValues): Derived {
         ? {
             sshAuth: "password" as const,
             hasPassphrase: false,
+            hasSudoPassword:
+              values.sudoPassword !== undefined ||
+              fields?.sudoUsesSshPassword === true,
           }
         : values.privateKey !== undefined
           ? (() => {
@@ -231,6 +243,7 @@ function derive(values: VaultValues): Derived {
                 fingerprint: info.fingerprint,
                 keyType: info.keyType,
                 hasPassphrase: values.passphrase !== undefined,
+                hasSudoPassword: values.sudoPassword !== undefined,
               };
             })()
           : undefined
@@ -273,6 +286,10 @@ interface ResolveOptions {
   sshAuth?: "key" | "password" | undefined;
   /** SV-12: whether the user owns the device a sudo item names. */
   ownsDevice?: ((deviceId: DeviceId) => boolean) | undefined;
+  /** Whether the user owns an active `ssh_key` item named by `sudo.fields.sshItem`. */
+  ownsSshItem?: ((id: SecretHandle) => boolean) | undefined;
+  /** True when a `sudo` password contains `\r` or `\n` (disallowed for SSH-enabled items). */
+  sudoPasswordMultiline?: boolean | undefined;
 }
 
 function resolveFields(
@@ -341,15 +358,49 @@ function resolveFields(
     case "card":
       return base;
     case "sudo": {
-      // SV-12: the Hub types it into this device's sudo only, so the device must be the
-      // user's own, now; a shared device's sudo is its owner's.
-      if (fields.device === undefined) {
-        throw invalid("fields.device", "a sudo password needs its device");
-      }
-      if (options.ownsDevice?.(fields.device) !== true) {
+      // SV-12: when naming a device, the Hub only types into one the user owns; when
+      // targeting SSH, validate sshItem ownership and forbid multiline passwords.
+      if (
+        fields.device !== undefined &&
+        options.ownsDevice?.(fields.device) !== true
+      ) {
         throw invalid("fields.device", "must be a device you own");
       }
-      return { ...base, device: fields.device };
+      if (
+        fields.sshItem !== undefined &&
+        options.ownsSshItem?.(fields.sshItem) !== true
+      ) {
+        throw invalid("fields.sshItem", "must be one of your SSH credentials");
+      }
+      const hasHosts = fields.hosts !== undefined && fields.hosts.length > 0;
+      if (
+        fields.device === undefined &&
+        fields.sshItem === undefined &&
+        !hasHosts
+      ) {
+        throw invalid(
+          "fields.device",
+          "a sudo password needs a device, an SSH credential, or SSH hosts",
+        );
+      }
+      if (
+        (fields.sshItem !== undefined || hasHosts) &&
+        options.sudoPasswordMultiline === true
+      ) {
+        throw invalid(
+          "values.password",
+          "must be a single-line password for SSH",
+        );
+      }
+      return {
+        ...base,
+        ...(fields.device !== undefined ? { device: fields.device } : {}),
+        ...(fields.sshItem !== undefined ? { sshItem: fields.sshItem } : {}),
+        ...(hasHosts ? { hosts: fields.hosts } : {}),
+        ...(fields.sshUsername !== undefined
+          ? { sshUsername: fields.sshUsername }
+          : {}),
+      };
     }
     case "ssh_key": {
       if (options.sshAuth === "password" && fields.sshUsername === undefined) {
@@ -365,6 +416,10 @@ function resolveFields(
           : {}),
         ...(fields.hosts !== undefined && fields.hosts.length > 0
           ? { hosts: fields.hosts }
+          : {}),
+        ...(options.sshAuth === "password" &&
+        fields.sudoUsesSshPassword === true
+          ? { sudoUsesSshPassword: true }
           : {}),
       };
     }
@@ -537,6 +592,9 @@ export function createVaultAdd(options: VaultAddOptions) {
     const fields = resolveFields(input.type, input.fields, {
       ...(values.type === "api_key" ? { key: values.key } : {}),
       ...(values.type === "passkey" ? { passkeyRpId: values.rpId } : {}),
+      ...(values.type === "sudo"
+        ? { sudoPasswordMultiline: /[\r\n]/.test(values.password) }
+        : {}),
       ...(values.type === "ssh_key"
         ? {
             sshAuth:
@@ -547,8 +605,12 @@ export function createVaultAdd(options: VaultAddOptions) {
         : {}),
       takenEnvNames,
       ownsDevice: (deviceId) => options.ownsDevice?.(userId, deviceId) === true,
+      ownsSshItem: (sshItemId) => {
+        const target = repo.get(userId, sshItemId, at);
+        return target !== null && target.type === "ssh_key";
+      },
     });
-    const derived = derive(values);
+    const derived = derive(values, fields);
     const expiresAt =
       input.expiresIn === undefined ? undefined : at + input.expiresIn * 1000;
     // The vault itself registers every field of the JSON blob for redaction
@@ -876,17 +938,75 @@ export function createVaultItems(options: VaultItemsOptions) {
     return null;
   };
 
+  /**
+   * SV-12 + SSH: the saved SSH-enabled sudo password matching `sshItemId` and/or `(hostname,
+   * port)` that this bot may use, newest first. Never returns a device-only sudo item.
+   */
+  const sshSudoForBot = (
+    ctx: VaultUseContext,
+    target: { sshItemId?: string | undefined; hostname: string; port: number },
+  ): { item: VaultItem; password: string } | null => {
+    if (ctx.bot.userId !== ctx.userId) return null;
+    const at = now();
+    const candidates = repo
+      .list(ctx.userId, at, LIMITS.list)
+      .filter(
+        (item) =>
+          item.type === "sudo" &&
+          item.status === "active" &&
+          (item.bots === "all" || item.bots.includes(ctx.bot.id)),
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const linked =
+      target.sshItemId !== undefined
+        ? candidates.filter(
+            (item) =>
+              item.sshItem === target.sshItemId &&
+              (!item.hosts ||
+                item.hosts.length === 0 ||
+                sshHostAllowed(item.hosts, target.hostname, target.port)),
+          )
+        : [];
+    const byHost = candidates.filter(
+      (item) =>
+        item.sshItem === undefined &&
+        item.hosts !== undefined &&
+        item.hosts.length > 0 &&
+        sshHostAllowed(item.hosts, target.hostname, target.port),
+    );
+    for (const candidate of [...linked, ...byHost]) {
+      const checked = resolveForBot(ctx, candidate.id, {
+        type: "sudo",
+        tool: VAULT_SSH_TOOL,
+        record: false,
+      });
+      if (!("item" in checked) || /[\r\n]/.test(checked.values.password)) {
+        continue;
+      }
+      const recorded = resolveForBot(ctx, candidate.id, {
+        type: "sudo",
+        tool: VAULT_SSH_TOOL,
+      });
+      if ("item" in recorded) {
+        return { item: recorded.item, password: recorded.values.password };
+      }
+    }
+    return null;
+  };
+
   const toolDef = defineTool({
     name: "vault_list",
     description: [
       "List the Secret Vault items you may use for this user. Each one has a handle",
       "(vlt_…) that the secret tools take in place of a value: an API key, a website login,",
       "a passkey, a card, or an SSH credential (`ssh_key`, holding either an SSH private",
-      "key or an SSH username + password, used with `vault_ssh`). A `sudo` item is a",
-      "device's saved sudo password: you never use its handle; secret_request with",
-      'use: { kind: "sudo", device } picks it up by itself.',
+      "key or an SSH username + password, optionally paired with a remote sudo password,",
+      "used with `vault_ssh`). A `sudo` item can hold a paired device's sudo password (used",
+      'automatically by `secret_request` with `use: { kind: "sudo", device }`) and/or an SSH',
+      "remote sudo/login password (with `hosts`, `sshItem`, or `sshUsername`, usable with",
+      "`vault_ssh`).",
       "You only ever see names, types, services, sites, hosts, SSH auth modes/public keys/fingerprints,",
-      "the handle and whether each has a username, password, passphrase or MFA, never a value.",
+      "the handle and whether each has a username, password, passphrase, sudo password, or MFA, never a value.",
       "Filter by `type`, or search with `query` over the name, service, sites, hosts,",
       "SSH username or fingerprint. An item the user added from a chat card",
       "(`secret_request` with `item`) is listed here too: after it is saved, list it to find",
@@ -916,12 +1036,15 @@ export function createVaultItems(options: VaultItemsOptions) {
       envName: item.envName,
       sites: item.sites,
       device: item.device,
+      sshItem: item.sshItem,
       sshUsername: item.sshUsername,
+      sudoUsesSshPassword: item.sudoUsesSshPassword,
       sshAuth: item.sshAuth,
       publicKey: item.publicKey,
       fingerprint: item.fingerprint,
       keyType: item.keyType,
       hasPassphrase: item.hasPassphrase,
+      hasSudoPassword: item.hasSudoPassword,
       hasUsername: item.hasUsername ?? false,
       hasPassword: item.hasPassword ?? false,
       hasTotp: item.hasTotp ?? false,
@@ -1018,10 +1141,22 @@ export function createVaultItems(options: VaultItemsOptions) {
       const rawPatch = p.fields ?? {};
       const nextHosts =
         rawPatch.hosts === null ? undefined : (rawPatch.hosts ?? current.hosts);
+      const nextDevice =
+        rawPatch.device === null
+          ? undefined
+          : (rawPatch.device ?? current.device);
+      const nextSshItem =
+        rawPatch.sshItem === null
+          ? undefined
+          : (rawPatch.sshItem ?? current.sshItem);
       const nextSshUsername =
         rawPatch.sshUsername === null
           ? undefined
           : (rawPatch.sshUsername ?? current.sshUsername);
+      const nextSudoUsesSshPassword =
+        rawPatch.sudoUsesSshPassword === null
+          ? undefined
+          : (rawPatch.sudoUsesSshPassword ?? current.sudoUsesSshPassword);
       const patch: Partial<PlainFields> = {
         ...(rawPatch.name !== undefined ? { name: rawPatch.name } : {}),
         ...(rawPatch.bots !== undefined ? { bots: rawPatch.bots } : {}),
@@ -1036,9 +1171,18 @@ export function createVaultItems(options: VaultItemsOptions) {
           : {}),
         ...(rawPatch.sites !== undefined ? { sites: rawPatch.sites } : {}),
         ...(rawPatch.useFor !== undefined ? { useFor: rawPatch.useFor } : {}),
-        ...(rawPatch.device !== undefined ? { device: rawPatch.device } : {}),
+        ...(rawPatch.device !== undefined && rawPatch.device !== null
+          ? { device: rawPatch.device }
+          : {}),
+        ...(rawPatch.sshItem !== undefined && rawPatch.sshItem !== null
+          ? { sshItem: rawPatch.sshItem }
+          : {}),
         ...(rawPatch.sshUsername !== undefined && rawPatch.sshUsername !== null
           ? { sshUsername: rawPatch.sshUsername }
+          : {}),
+        ...(rawPatch.sudoUsesSshPassword !== undefined &&
+        rawPatch.sudoUsesSshPassword !== null
+          ? { sudoUsesSshPassword: rawPatch.sudoUsesSshPassword }
           : {}),
       };
       // `fields.bots` has no default (SV-01, #452): absent leaves the item's bots alone,
@@ -1059,11 +1203,13 @@ export function createVaultItems(options: VaultItemsOptions) {
         ...((patch.useFor ?? current.useFor)
           ? { useFor: patch.useFor ?? current.useFor }
           : {}),
-        ...((patch.device ?? current.device)
-          ? { device: patch.device ?? current.device }
-          : {}),
+        ...(nextDevice !== undefined ? { device: nextDevice } : {}),
+        ...(nextSshItem !== undefined ? { sshItem: nextSshItem } : {}),
         ...(nextSshUsername !== undefined
           ? { sshUsername: nextSshUsername }
+          : {}),
+        ...(nextSudoUsesSshPassword !== undefined
+          ? { sudoUsesSshPassword: nextSudoUsesSshPassword }
           : {}),
       };
 
@@ -1071,10 +1217,17 @@ export function createVaultItems(options: VaultItemsOptions) {
         p.values === undefined
           ? undefined
           : valuesForAdd(current.type, p.values, options.logger);
-      const stored =
-        current.type === "api_key" && values !== undefined
-          ? storedValuesOf(userId, current.id)
-          : undefined;
+      const needStored =
+        values !== undefined
+          ? current.type === "api_key"
+          : (current.type === "sudo" &&
+              (nextSshItem !== undefined ||
+                (nextHosts !== undefined && nextHosts.length > 0))) ||
+            (current.type === "ssh_key" &&
+              rawPatch.sudoUsesSshPassword !== undefined);
+      const stored = needStored
+        ? storedValuesOf(userId, current.id)
+        : undefined;
       let nextValues = values;
       if (
         values?.type === "api_key" &&
@@ -1109,9 +1262,20 @@ export function createVaultItems(options: VaultItemsOptions) {
               keyUpdate.key,
               stored,
             );
+      const sudoPwForCheck =
+        current.type === "sudo"
+          ? nextValues?.type === "sudo"
+            ? nextValues.password
+            : stored?.type === "sudo"
+              ? stored.password
+              : undefined
+          : undefined;
       const fields = resolveFields(current.type, plain, {
         ...(nextValues?.type === "passkey"
           ? { passkeyRpId: nextValues.rpId }
+          : {}),
+        ...(sudoPwForCheck !== undefined
+          ? { sudoPasswordMultiline: /[\r\n]/.test(sudoPwForCheck) }
           : {}),
         ...(current.type === "ssh_key"
           ? {
@@ -1131,8 +1295,13 @@ export function createVaultItems(options: VaultItemsOptions) {
           : { key: keyUpdate.key, takenEnvNames }),
         ownsDevice: (deviceId) =>
           options.ownsDevice?.(userId, deviceId) === true,
+        ownsSshItem: (sshItemId) => {
+          const target = repo.get(userId, sshItemId, at);
+          return target !== null && target.type === "ssh_key";
+        },
       });
-      const derived = nextValues === undefined ? undefined : derive(nextValues);
+      const derived =
+        nextValues === undefined ? undefined : derive(nextValues, fields);
       let expiresAt = current.expiresAt;
       if (p.expiresIn === null) expiresAt = undefined;
       else if (p.expiresIn !== undefined) expiresAt = at + p.expiresIn * 1000;
@@ -1173,6 +1342,18 @@ export function createVaultItems(options: VaultItemsOptions) {
             ...(current.hasPassphrase !== undefined
               ? { hasPassphrase: current.hasPassphrase }
               : {}),
+            ...(current.type === "ssh_key"
+              ? {
+                  hasSudoPassword:
+                    rawPatch.sudoUsesSshPassword !== undefined
+                      ? (stored?.type === "ssh_key" &&
+                          stored.sudoPassword !== undefined) ||
+                        fields.sudoUsesSshPassword === true
+                      : current.hasSudoPassword,
+                }
+              : current.hasSudoPassword !== undefined
+                ? { hasSudoPassword: current.hasSudoPassword }
+                : {}),
           }),
           id: current.id,
           type: current.type,
@@ -1324,6 +1505,9 @@ export function createVaultItems(options: VaultItemsOptions) {
             type: "ssh_key",
             privateKey: generated.privateKey,
             publicKey: generated.publicKey,
+            ...(p.sudoPassword !== undefined
+              ? { sudoPassword: p.sudoPassword }
+              : {}),
             ...(p.note !== undefined ? { note: p.note } : {}),
           },
           source: "settings",
@@ -1372,6 +1556,7 @@ export function createVaultItems(options: VaultItemsOptions) {
     /** SV-05: the one way a bot uses an item, by handle, with every rule applied. */
     resolveForBot,
     sudoForBot,
+    sshSudoForBot,
     /** OB-69: the owner's own key use, without a bot (capability test and Hub-level use). */
     resolveForOwner,
     /** SV-05: the API keys `web_search` can use, newest first. */

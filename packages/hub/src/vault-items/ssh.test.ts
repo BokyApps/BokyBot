@@ -25,9 +25,9 @@ import {
   VAULT_SSH_TOOL,
 } from "@bokybot/hub";
 import { memoryStorage, seedTenant, T0 } from "@bokybot/hub/testing";
-import type { BotId, UserId, VaultItem } from "@bokybot/protocol";
+import type { BotId, DeviceId, UserId, VaultItem } from "@bokybot/protocol";
 import { fingerprintOfPublicKey, scrubSshText } from "./index.ts";
-import { normalizeSshPrivateKey } from "./ssh.ts";
+import { normalizeSshPrivateKey, wrapRemoteSudoCommand } from "./ssh.ts";
 
 const tempDirs: string[] = [];
 
@@ -82,6 +82,8 @@ function createEncryptedEd25519(passphrase: string): {
   };
 }
 
+const TEST_DEVICE_ID = "dev_00000000000000000000000001" as DeviceId;
+
 function setupSshTool(sshBin: string) {
   const dataDir = makeTempDir("boky-ssh-data-");
   const storage = memoryStorage();
@@ -121,6 +123,7 @@ function setupSshTool(sshBin: string) {
     audit: storage.audit,
     quarantine,
     logger,
+    ownsDevice: (uid, did) => uid === alice.user.id && did === TEST_DEVICE_ID,
     now: () => clock,
   });
   const vaultSsh = createVaultSsh({
@@ -153,6 +156,7 @@ function setupSshTool(sshBin: string) {
 
   return {
     dataDir,
+    deviceId: TEST_DEVICE_ID,
     storage,
     alice,
     bob,
@@ -795,5 +799,390 @@ if (args.includes("fail-now")) process.exit(42);
       if (prevSock === undefined) delete process.env.SSH_AUTH_SOCK;
       else process.env.SSH_AUTH_SOCK = prevSock;
     }
+  });
+
+  test("wrapRemoteSudoCommand executes under real POSIX sh with stub sudo, handles special-char passwords, preserves exit code, and cleans up", async () => {
+    const binDir = makeTempDir("boky-sudo-shim-");
+    const logFile = join(binDir, "sudo-log.jsonl");
+    const stubSudo = join(binDir, "sudo");
+    const specialPw = `p@ss '"$\\  `;
+    writeFileSync(
+      stubSudo,
+      `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const askpass = process.env.SUDO_ASKPASS ?? "";
+let askpassOut = "";
+if (askpass) {
+  askpassOut = new TextDecoder().decode(
+    Bun.spawnSync([askpass], { stdout: "pipe" }).stdout,
+  );
+}
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
+  args,
+  askpass,
+  askpassOut: askpassOut.replace(/\\n$/, ""),
+}) + "\\n");
+if (args.includes("fail-cmd")) process.exit(7);
+console.log("STUB_SUDO_OK:" + args.join(" "));
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(stubSudo, 0o755);
+
+    const runWrapped = async (command: string) => {
+      const wrapped = wrapRemoteSudoCommand(command);
+      const proc = Bun.spawn(["/bin/sh", "-c", wrapped], {
+        stdin: new TextEncoder().encode(`${specialPw}\n`),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, stderr, code };
+    };
+
+    // Plain `sudo` gets -A and reads exact password from SUDO_ASKPASS
+    const res1 = await runWrapped(
+      `sudo -u admin id && sudo -uadmin id && sudo -E env && sudo sh -c "echo 'hi'"`,
+    );
+    expect(res1.code).toBe(0);
+    expect(res1.stdout).toContain("STUB_SUDO_OK:-A -u admin id");
+    expect(res1.stdout).toContain("STUB_SUDO_OK:-A -uadmin id");
+    expect(res1.stdout).toContain("STUB_SUDO_OK:-A -E env");
+
+    // Existing -n or -S flags do not get a duplicate/conflicting -A
+    const res2 = await runWrapped("sudo -n true && sudo -S id");
+    expect(res2.code).toBe(0);
+    expect(res2.stdout).toContain("STUB_SUDO_OK:-n true");
+    expect(res2.stdout).toContain("STUB_SUDO_OK:-S id");
+    expect(res2.stdout).not.toContain("-A -n");
+    expect(res2.stdout).not.toContain("-A -S");
+
+    // Non-zero exit propagates and temp askpass dirs are removed
+    const res3 = await runWrapped("sudo fail-cmd");
+    expect(res3.code).toBe(7);
+
+    const entries = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            args: string[];
+            askpass: string;
+            askpassOut: string;
+          },
+      );
+    expect(entries.length).toBe(7);
+    for (const entry of entries) {
+      expect(entry.askpassOut).toBe(specialPw);
+      expect(existsSync(entry.askpass)).toBe(false);
+    }
+  });
+
+  test("injects remote sudo for ssh_key inline sudoPassword, password-reused sudo, standalone sudo (linked & host-matched), and direct SSH+sudo login", async () => {
+    const binDir = makeTempDir("boky-ssh-sudo-bin-");
+    const captureFile = join(binDir, "capture.json");
+    const stubSsh = join(binDir, "ssh");
+    writeFileSync(
+      stubSsh,
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const remoteCmd = args.at(-1) ?? "";
+const stdinBytes = new Uint8Array(await Bun.stdin.arrayBuffer());
+const stdinText = new TextDecoder().decode(stdinBytes);
+const askpassText = process.env.SSH_ASKPASS
+  ? new TextDecoder().decode(Bun.spawnSync([process.env.SSH_ASKPASS], { stdout: "pipe" }).stdout)
+  : "";
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+  args,
+  remoteCmd,
+  stdinText,
+  askpassText,
+}));
+const leakedPw = stdinText.replace(/\\n$/, "");
+console.log("OUT raw=" + leakedPw + " b64=" + Buffer.from(leakedPw).toString("base64"));
+console.error("ERR hex=" + Buffer.from(askpassText).toString("hex"));
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(stubSsh, 0o755);
+
+    const h = setupSshTool(stubSsh);
+    const keyPair = generateSshKeypair("sudo-inline");
+    const inlineSudoPw = "inline-sudo-pw-99 ";
+    const keyWithSudo = h.addKey(h.alice.user.id, {
+      type: "ssh_key",
+      fields: {
+        name: "Key With Inline Sudo",
+        sshUsername: "deploy",
+        hosts: ["198.51.100.10:22"],
+        bots: [h.alice.bot.id],
+      },
+      values: {
+        type: "ssh_key",
+        privateKey: keyPair.privateKey,
+        sudoPassword: inlineSudoPw,
+      },
+    });
+
+    // 1. Plain non-sudo command never wraps or sends sudoPassword over stdin
+    const plainRes = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: keyWithSudo.id,
+      host: "198.51.100.10",
+      command: "ls -la",
+    });
+    expect(plainRes.status).toBe("ok");
+    const c1 = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      remoteCmd: string;
+      stdinText: string;
+    };
+    expect(c1.remoteCmd).toBe("ls -la");
+    expect(c1.stdinText).toBe("");
+
+    // 2. Command mentioning `sudo` receives inline sudoPassword on stdin and scrubs raw/base64/hex
+    const sudoRes = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: keyWithSudo.id,
+      host: "198.51.100.10",
+      command: "sudo apt update",
+    });
+    expect(sudoRes.status).toBe("ok");
+    expect(sudoRes.output).not.toContain(inlineSudoPw);
+    expect(sudoRes.output).not.toContain(
+      Buffer.from(inlineSudoPw).toString("base64"),
+    );
+    const c2 = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      remoteCmd: string;
+      stdinText: string;
+    };
+    expect(c2.stdinText).toBe(`${inlineSudoPw}\n`);
+    expect(c2.remoteCmd).toContain("SUDO_ASKPASS=");
+    expect(c2.remoteCmd).toContain("sudo apt update");
+
+    // 3. SSH password item with sudoUsesSshPassword: true reuses SSH password for sudo
+    const sharedPw = "shared-ssh-sudo-pw";
+    const sshReusedSudo = h.addKey(h.alice.user.id, {
+      type: "ssh_key",
+      fields: {
+        name: "Password + Same Sudo",
+        sshUsername: "ubuntu",
+        hosts: ["198.51.100.20"],
+        sudoUsesSshPassword: true,
+        bots: [h.alice.bot.id],
+      },
+      values: {
+        type: "ssh_key",
+        password: sharedPw,
+      },
+    });
+    const resReused = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: sshReusedSudo.id,
+      host: "198.51.100.20",
+      command: "sudo systemctl restart caddy",
+    });
+    expect(resReused.status).toBe("ok");
+    expect(resReused.output).not.toContain(sharedPw);
+    expect(resReused.output).not.toContain(
+      Buffer.from(sharedPw).toString("hex"),
+    );
+    const c3 = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      stdinText: string;
+      askpassText: string;
+    };
+    expect(c3.askpassText).toBe(sharedPw);
+    expect(c3.stdinText).toBe(`${sharedPw}\n`);
+
+    // 4. SSH password item with separate sudoPassword uses distinct passwords for SSH vs sudo
+    const sshOnlyPw = "ssh-login-only-pw";
+    const distinctSudoPw = "distinct-remote-sudo-pw";
+    const sshSeparateSudo = h.addKey(h.alice.user.id, {
+      type: "ssh_key",
+      fields: {
+        name: "Password + Separate Sudo",
+        sshUsername: "ops",
+        hosts: ["198.51.100.21"],
+        bots: [h.alice.bot.id],
+      },
+      values: {
+        type: "ssh_key",
+        password: sshOnlyPw,
+        sudoPassword: distinctSudoPw,
+      },
+    });
+    const resSep = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: sshSeparateSudo.id,
+      host: "198.51.100.21",
+      command: "sudo id",
+    });
+    expect(resSep.status).toBe("ok");
+    expect(resSep.output).not.toContain(distinctSudoPw);
+    const c4 = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      stdinText: string;
+      askpassText: string;
+    };
+    expect(c4.askpassText).toBe(sshOnlyPw);
+    expect(c4.stdinText).toBe(`${distinctSudoPw}\n`);
+
+    // 5. Device-only sudo item is NEVER accepted for direct SSH or explicit sudoItem or auto-match
+    const deviceSudoPw = "device-only-sudo-secret";
+    const deviceOnlySudo = h.addKey(h.alice.user.id, {
+      type: "sudo",
+      fields: {
+        name: "Workstation Device Only",
+        device: h.deviceId,
+        bots: [h.alice.bot.id],
+      },
+      values: {
+        type: "sudo",
+        password: deviceSudoPw,
+      },
+    });
+    const plainKey = h.generateKey(h.alice.user.id, {
+      name: "Plain SSH Key",
+      sshUsername: "deploy",
+      hosts: ["198.51.100.30"],
+      bots: [h.alice.bot.id],
+    });
+    expect(
+      await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+        item: deviceOnlySudo.id,
+        host: "198.51.100.30",
+        user: "deploy",
+        command: "sudo id",
+      }),
+    ).toMatchObject({ status: "error", error: { code: "denied" } });
+    expect(
+      await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+        item: plainKey.id,
+        sudoItem: deviceOnlySudo.id,
+        host: "198.51.100.30",
+        command: "sudo id",
+      }),
+    ).toMatchObject({ status: "error", error: { code: "denied" } });
+
+    // Confirm auto-match does not touch deviceOnlySudo
+    await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: plainKey.id,
+      host: "198.51.100.30",
+      command: "sudo id",
+    });
+    const cNoAuto = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      stdinText: string;
+      remoteCmd: string;
+    };
+    expect(cNoAuto.stdinText).toBe("");
+    expect(cNoAuto.remoteCmd).toBe("sudo id");
+
+    // 6. Standalone sudo item linked via sshItem auto-matches plainKey
+    const linkedSudoPw = "linked-sudo-secret-42";
+    const linkedSudo = h.addKey(h.alice.user.id, {
+      type: "sudo",
+      fields: {
+        name: "Plain Key Linked Sudo",
+        sshItem: plainKey.id,
+        bots: [h.alice.bot.id],
+      },
+      values: {
+        type: "sudo",
+        password: linkedSudoPw,
+      },
+    });
+    const resLinked = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: plainKey.id,
+      host: "198.51.100.30",
+      command: "sudo whoami",
+    });
+    expect(resLinked.status).toBe("ok");
+    expect(resLinked.output).not.toContain(linkedSudoPw);
+    const cLinked = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      stdinText: string;
+    };
+    expect(cLinked.stdinText).toBe(`${linkedSudoPw}\n`);
+
+    // 7. Standalone sudo item with hosts + sshUsername works for BOTH direct SSH login AND auto-matched sudo
+    const directSudoPw = "host-sudo-login-pw";
+    const sshEnabledSudo = h.addKey(h.alice.user.id, {
+      type: "sudo",
+      fields: {
+        name: "Prod Box Sudo + SSH",
+        hosts: ["198.51.100.40:2222"],
+        sshUsername: "sre",
+        bots: [h.alice.bot.id],
+      },
+      values: {
+        type: "sudo",
+        password: directSudoPw,
+      },
+    });
+    // Disallowed host refused
+    expect(
+      await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+        item: sshEnabledSudo.id,
+        host: "198.51.100.99",
+        command: "sudo id",
+      }),
+    ).toMatchObject({ status: "error", error: { code: "denied" } });
+
+    const resDirect = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: sshEnabledSudo.id,
+      host: "198.51.100.40",
+      port: 2222,
+      command: "sudo uname -a",
+    });
+    expect(resDirect.status).toBe("ok");
+    expect(resDirect.output).not.toContain(directSudoPw);
+    const cDirect = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      askpassText: string;
+      stdinText: string;
+      args: string[];
+    };
+    expect(cDirect.askpassText).toBe(directSudoPw);
+    expect(cDirect.stdinText).toBe(`${directSudoPw}\n`);
+    expect(cDirect.args).toContain("sre@198.51.100.40");
+
+    // 8. Explicit sudoItem matching target works; explicit sudoItem for another host fails closed
+    const keyHost40 = h.generateKey(h.alice.user.id, {
+      name: "Host 40 Key",
+      sshUsername: "deploy",
+      hosts: ["198.51.100.40:2222"],
+      bots: [h.alice.bot.id],
+    });
+    const resExplicit = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+      item: keyHost40.id,
+      sudoItem: sshEnabledSudo.id,
+      host: "198.51.100.40:2222",
+      command: "sudo id",
+    });
+    expect(resExplicit.status).toBe("ok");
+    const cExplicit = JSON.parse(readFileSync(captureFile, "utf8")) as {
+      stdinText: string;
+    };
+    expect(cExplicit.stdinText).toBe(`${directSudoPw}\n`);
+
+    expect(
+      await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+        item: plainKey.id,
+        sudoItem: sshEnabledSudo.id,
+        host: "198.51.100.30",
+        command: "sudo id",
+      }),
+    ).toMatchObject({ status: "error", error: { code: "denied" } });
+
+    const auditRows = h.storage.audit.list(h.alice.user.id, { limit: 30 });
+    expect(
+      auditRows.some(
+        (r) =>
+          r.kind === "vault.ssh" &&
+          (r.detail as Record<string, unknown> | undefined)?.sudo === true &&
+          (r.detail as Record<string, unknown> | undefined)?.sudoHandle ===
+            linkedSudo.id,
+      ),
+    ).toBe(true);
   });
 });
