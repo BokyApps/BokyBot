@@ -160,6 +160,7 @@ interface Derived {
   rpId?: string;
   brand?: string;
   last4?: string;
+  sshAuth?: "key" | "password";
   publicKey?: string;
   fingerprint?: string;
   keyType?: string;
@@ -191,7 +192,7 @@ function normalizeValues(values: VaultValues, logger?: Logger): VaultValues {
   if (values.type === "card") {
     return { ...values, number: digitsOnly(values.number) };
   }
-  if (values.type === "ssh_key") {
+  if (values.type === "ssh_key" && values.privateKey !== undefined) {
     const inspected = inspectSshPrivateKey(
       values.privateKey,
       values.passphrase,
@@ -211,21 +212,35 @@ function derive(values: VaultValues): Derived {
   const login = values.type === "login" ? values : undefined;
   const ssh =
     values.type === "ssh_key"
-      ? (() => {
-          const info = values.publicKey
-            ? fingerprintOfPublicKey(values.publicKey)
-            : inspectSshPrivateKey(values.privateKey, values.passphrase);
-          return {
-            publicKey: info.publicKey,
-            fingerprint: info.fingerprint,
-            keyType: info.keyType,
-            hasPassphrase: values.passphrase !== undefined,
-          };
-        })()
+      ? values.password !== undefined
+        ? {
+            sshAuth: "password" as const,
+            hasPassphrase: false,
+          }
+        : values.privateKey !== undefined
+          ? (() => {
+              const info = values.publicKey
+                ? fingerprintOfPublicKey(values.publicKey)
+                : inspectSshPrivateKey(
+                    values.privateKey as string,
+                    values.passphrase,
+                  );
+              return {
+                sshAuth: "key" as const,
+                publicKey: info.publicKey,
+                fingerprint: info.fingerprint,
+                keyType: info.keyType,
+                hasPassphrase: values.passphrase !== undefined,
+              };
+            })()
+          : undefined
       : undefined;
   return {
     hasUsername: login?.username !== undefined,
-    hasPassword: login?.password !== undefined || values.type === "sudo",
+    hasPassword:
+      login?.password !== undefined ||
+      values.type === "sudo" ||
+      (values.type === "ssh_key" && values.password !== undefined),
     hasTotp: login?.totp !== undefined,
     hasNote: values.note !== undefined,
     ...(values.type === "passkey" ? { rpId: values.rpId } : {}),
@@ -254,6 +269,8 @@ interface ResolveOptions {
   takenEnvNames?: readonly string[] | undefined;
   /** A replaced passkey's `rpId`. */
   passkeyRpId?: string | undefined;
+  /** The auth kind for an `ssh_key` item (`password` requires `fields.sshUsername`). */
+  sshAuth?: "key" | "password" | undefined;
   /** SV-12: whether the user owns the device a sudo item names. */
   ownsDevice?: ((deviceId: DeviceId) => boolean) | undefined;
 }
@@ -335,6 +352,12 @@ function resolveFields(
       return { ...base, device: fields.device };
     }
     case "ssh_key": {
+      if (options.sshAuth === "password" && fields.sshUsername === undefined) {
+        throw invalid(
+          "fields.sshUsername",
+          "an SSH password credential needs a username",
+        );
+      }
       return {
         ...base,
         ...(fields.sshUsername !== undefined
@@ -514,6 +537,14 @@ export function createVaultAdd(options: VaultAddOptions) {
     const fields = resolveFields(input.type, input.fields, {
       ...(values.type === "api_key" ? { key: values.key } : {}),
       ...(values.type === "passkey" ? { passkeyRpId: values.rpId } : {}),
+      ...(values.type === "ssh_key"
+        ? {
+            sshAuth:
+              values.password !== undefined
+                ? ("password" as const)
+                : ("key" as const),
+          }
+        : {}),
       takenEnvNames,
       ownsDevice: (deviceId) => options.ownsDevice?.(userId, deviceId) === true,
     });
@@ -850,10 +881,11 @@ export function createVaultItems(options: VaultItemsOptions) {
     description: [
       "List the Secret Vault items you may use for this user. Each one has a handle",
       "(vlt_…) that the secret tools take in place of a value: an API key, a website login,",
-      "a passkey, a card, or an SSH key (`ssh_key`, used with `vault_ssh`). A `sudo` item is a",
+      "a passkey, a card, or an SSH credential (`ssh_key`, holding either an SSH private",
+      "key or an SSH username + password, used with `vault_ssh`). A `sudo` item is a",
       "device's saved sudo password: you never use its handle; secret_request with",
       'use: { kind: "sudo", device } picks it up by itself.',
-      "You only ever see names, types, services, sites, hosts, SSH public keys/fingerprints,",
+      "You only ever see names, types, services, sites, hosts, SSH auth modes/public keys/fingerprints,",
       "the handle and whether each has a username, password, passphrase or MFA, never a value.",
       "Filter by `type`, or search with `query` over the name, service, sites, hosts,",
       "SSH username or fingerprint. An item the user added from a chat card",
@@ -885,6 +917,7 @@ export function createVaultItems(options: VaultItemsOptions) {
       sites: item.sites,
       device: item.device,
       sshUsername: item.sshUsername,
+      sshAuth: item.sshAuth,
       publicKey: item.publicKey,
       fingerprint: item.fingerprint,
       keyType: item.keyType,
@@ -905,6 +938,7 @@ export function createVaultItems(options: VaultItemsOptions) {
       ...(item.sites ?? []).map((s) => s.host),
       ...(item.hosts ?? []),
       item.sshUsername ?? "",
+      item.sshAuth ?? "",
       item.fingerprint ?? "",
       item.keyType ?? "",
     ]
@@ -1079,6 +1113,19 @@ export function createVaultItems(options: VaultItemsOptions) {
         ...(nextValues?.type === "passkey"
           ? { passkeyRpId: nextValues.rpId }
           : {}),
+        ...(current.type === "ssh_key"
+          ? {
+              sshAuth:
+                nextValues?.type === "ssh_key"
+                  ? nextValues.password !== undefined
+                    ? ("password" as const)
+                    : ("key" as const)
+                  : (current.sshAuth ??
+                    (current.hasPassword
+                      ? ("password" as const)
+                      : ("key" as const))),
+            }
+          : {}),
         ...(keyUpdate === undefined
           ? {}
           : { key: keyUpdate.key, takenEnvNames }),
@@ -1111,6 +1158,9 @@ export function createVaultItems(options: VaultItemsOptions) {
             ...(current.rpId !== undefined ? { rpId: current.rpId } : {}),
             ...(current.brand !== undefined ? { brand: current.brand } : {}),
             ...(current.last4 !== undefined ? { last4: current.last4 } : {}),
+            ...(current.sshAuth !== undefined
+              ? { sshAuth: current.sshAuth }
+              : {}),
             ...(current.publicKey !== undefined
               ? { publicKey: current.publicKey }
               : {}),

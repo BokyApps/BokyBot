@@ -351,7 +351,7 @@ export const VaultItemFields = z.object({
   name: ItemName,
   /** `api_key`: a `VAULT_SERVICES` id. */
   service: VaultServiceId.optional(),
-  /** `api_key` / `ssh_key`: where the credential may go. Required for `custom` API keys; optional allowlist for `ssh_key`. */
+  /** `api_key` / `ssh_key`: where the credential may go. Required for `custom` API keys; optional allowlist for `ssh_key` (keys and SSH passwords). */
   hosts: z.array(SecretHost).min(1).max(16).optional(),
   /** `api_key`: the env name for use as is. Defaults to the service's. */
   envName: VaultEnvName.optional(),
@@ -366,7 +366,7 @@ export const VaultItemFields = z.object({
   useFor: z.array(CapabilitySlot).max(8).optional(),
   /** `sudo`: the device whose sudo it unlocks. One of the user's own (SV-12). */
   device: DeviceId.optional(),
-  /** `ssh_key`: optional default SSH username for `vault_ssh`. */
+  /** `ssh_key`: optional default SSH username for key items; required username for SSH password items used by `vault_ssh`. */
   sshUsername: SshUsername.optional(),
 });
 export type VaultItemFields = z.infer<typeof VaultItemFields>;
@@ -402,7 +402,8 @@ export const VaultItem = VaultItemFields.extend({
     .string()
     .regex(/^[0-9]{4}$/)
     .optional(),
-  /** `ssh_key`: public key, SHA-256 fingerprint, algorithm, and passphrase presence. Not secret. */
+  /** `ssh_key`: authentication method, public key, SHA-256 fingerprint, algorithm, and passphrase presence. Not secret. */
+  sshAuth: z.enum(["key", "password"]).optional(),
   publicKey: z.string().max(2048).optional(),
   fingerprint: z.string().max(128).optional(),
   keyType: z.string().max(32).optional(),
@@ -472,14 +473,31 @@ export const VaultValues = z.discriminatedUnion("type", [
     password: Value(MAX_TERMINAL_SECRET_CHARS),
     note: Note,
   }),
-  /** SSH private key (OpenSSH / PEM) and optional passphrase, used by `vault_ssh`. */
-  z.object({
-    type: z.literal("ssh_key"),
-    privateKey: Value(SECRET_VALUE_MAX),
-    passphrase: Value(1024).optional(),
-    publicKey: Value(2048).optional(),
-    note: Note,
-  }),
+  /**
+   * SSH credential used by `vault_ssh`: either an OpenSSH / PEM private key (with
+   * optional passphrase) or a single-line SSH password (paired with `fields.sshUsername`).
+   */
+  z
+    .object({
+      type: z.literal("ssh_key"),
+      privateKey: Value(SECRET_VALUE_MAX).optional(),
+      passphrase: Value(1024).optional(),
+      publicKey: Value(2048).optional(),
+      password: Value(MAX_TERMINAL_SECRET_CHARS)
+        .refine((p) => !/[\r\n]/.test(p), "must be a single-line password")
+        .optional(),
+      note: Note,
+    })
+    .refine(
+      (v) => (v.privateKey !== undefined) !== (v.password !== undefined),
+      "either a private key or a password",
+    )
+    .refine(
+      (v) =>
+        v.password === undefined ||
+        (v.passphrase === undefined && v.publicKey === undefined),
+      "a password SSH credential cannot include a passphrase or public key",
+    ),
   /** Bitwarden's `fido2Credential`: ES256 (ECDSA P-256) only, the key as PKCS#8. */
   z.object({
     type: z.literal("passkey"),

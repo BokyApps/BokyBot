@@ -40,7 +40,7 @@ export const VAULT_TYPE_TEXT: Record<VaultItemType, string> = {
   passkey: "Passkey",
   card: "Card",
   sudo: "Sudo password",
-  ssh_key: "SSH key",
+  ssh_key: "SSH",
 };
 
 export const VAULT_TYPE_ICON: Record<VaultItemType, string> = {
@@ -60,6 +60,29 @@ export const VAULT_POWER_LABELS: Record<CapabilitySlot, string> = {
   x_search: "X search",
   web_search: "Web search",
 };
+
+/**
+ * Builds a copy-pasteable one-line shell command that appends a public key to
+ * `~/.ssh/authorized_keys` with strict permissions (`0700` dir, `0600` file).
+ */
+export function sshInstallCommand(publicKey: string): string {
+  const line =
+    publicKey
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((part) =>
+        Array.from(part)
+          .filter((ch) => {
+            const code = ch.charCodeAt(0);
+            return code >= 0x20 && code !== 0x7f;
+          })
+          .join("")
+          .trim(),
+      )
+      .find((part) => part.length > 0) ?? "";
+  const escaped = line.replace(/'/g, "'\\''");
+  return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '${escaped}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+}
 
 /**
  * The row's secondary line: what the Hub worked out, the sites, the passkey's site, the
@@ -103,6 +126,7 @@ export function vaultSubtitle(
         : "Sudo on a device that is no longer paired";
     }
     case "ssh_key": {
+      if (item.sshAuth === "password" || item.hasPassword) return "Password";
       return item.keyType ? item.keyType.toUpperCase() : "SSH key";
     }
   }
@@ -160,6 +184,7 @@ export function vaultMatchesQuery(item: VaultItem, query: string): boolean {
     service,
     item.rpId,
     item.sshUsername,
+    item.sshAuth,
     item.fingerprint,
     item.keyType,
     ...(item.sites ?? []).map((s) => s.host),
@@ -327,8 +352,10 @@ export interface VaultSudoDraft extends VaultFormBase {
 }
 
 export interface VaultSshKeyDraft extends VaultFormBase {
+  auth?: "key" | "password";
   privateKey: string;
   passphrase: string;
+  password?: string;
   sshUsername: string;
   hosts: string;
   note: string;
@@ -341,7 +368,7 @@ export type VaultDraft =
   | VaultSudoDraft
   | VaultSshKeyDraft;
 
-/** The types a person types into the Vault's own form: a chat card's, sudo, plus SSH keys. */
+/** The types a person types into the Vault's own form: a chat card's, sudo, plus SSH credentials. */
 export type VaultFormType = VaultTypedItemType | "sudo" | "ssh_key";
 
 export type VaultPayloadResult =
@@ -393,6 +420,12 @@ export const VAULT_SSH_KEY_TOO_LONG_ERROR =
   "Private key: key is too large (maximum 16 KB).";
 export const VAULT_SSH_USERNAME_ERROR =
   "Enter a valid SSH username (letters, digits, ., _, -; cannot start with -).";
+export const VAULT_SSH_PASSWORD_USERNAME_ERROR =
+  "Username: enter an SSH username (letters, digits, ., _, -; cannot start with -).";
+export const VAULT_SSH_PASSWORD_ERROR =
+  "Password: enter an SSH password (up to 16,383 characters, single line).";
+export const VAULT_SSH_PASSWORD_MULTILINE_ERROR =
+  "Password: SSH passwords must be a single line (no line breaks).";
 export const VAULT_SSH_HOSTS_ERROR =
   "Enter up to 16 valid hosts (like 203.0.113.10 or prod.example.com:2222), or leave empty.";
 export const VAULT_NOTE_ERROR =
@@ -579,6 +612,37 @@ export function vaultPayload(
       const d = draft as VaultSshKeyDraft;
       const meta = sshMetaFields(d);
       if (!meta.ok) return meta;
+      if (d.auth === "password") {
+        if (meta.sshUsername === undefined) {
+          return { ok: false, error: VAULT_SSH_PASSWORD_USERNAME_ERROR };
+        }
+        const pw = d.password ?? "";
+        if (/[\r\n]/.test(pw)) {
+          return { ok: false, error: VAULT_SSH_PASSWORD_MULTILINE_ERROR };
+        }
+        if (pw === "" || pw.length > MAX_TERMINAL_SECRET_CHARS) {
+          return { ok: false, error: VAULT_SSH_PASSWORD_ERROR };
+        }
+        const values = VaultValuesSchema.safeParse({
+          type: "ssh_key",
+          password: pw,
+          ...(meta.note !== undefined ? { note: meta.note } : {}),
+        });
+        if (!values.success) {
+          return { ok: false, error: VAULT_SSH_PASSWORD_ERROR };
+        }
+        return {
+          ok: true,
+          type,
+          fields: {
+            ...base.fields,
+            sshUsername: meta.sshUsername,
+            ...(meta.hosts !== undefined ? { hosts: meta.hosts } : {}),
+          },
+          values: values.data,
+          expiresIn: expiry.value,
+        };
+      }
       const rawKey = d.privateKey
         .replace(/\uFEFF|[\u200B-\u200D]/g, "")
         .replace(/\r\n?/g, "\n")
@@ -910,6 +974,10 @@ function invalidParamsText(error: {
 }): string {
   const msg =
     typeof error.message === "string" ? error.message.toLowerCase() : "";
+  if (msg.startsWith("values.password:")) {
+    if (msg.includes("single-line")) return VAULT_SSH_PASSWORD_MULTILINE_ERROR;
+    return VAULT_SSH_PASSWORD_ERROR;
+  }
   if (msg.startsWith("values.passphrase:")) {
     if (msg.includes("requires")) return VAULT_SSH_PASSPHRASE_REQUIRED_ERROR;
     if (msg.includes("incorrect")) return VAULT_SSH_PASSPHRASE_INCORRECT_ERROR;
@@ -930,7 +998,10 @@ function invalidParamsText(error: {
   }
   if (msg.startsWith("fields.name:")) return VAULT_NAME_ERROR;
   if (msg.startsWith("fields.bots:")) return VAULT_BOTS_ERROR;
-  if (msg.startsWith("fields.sshusername:")) return VAULT_SSH_USERNAME_ERROR;
+  if (msg.startsWith("fields.sshusername:")) {
+    if (msg.includes("password")) return VAULT_SSH_PASSWORD_USERNAME_ERROR;
+    return VAULT_SSH_USERNAME_ERROR;
+  }
   if (msg.startsWith("fields.hosts:")) return VAULT_SSH_HOSTS_ERROR;
   if (msg.startsWith("fields.sites:")) return VAULT_SITES_ERROR;
   if (msg.startsWith("fields.device:")) {
@@ -968,6 +1039,8 @@ function invalidParamsText(error: {
           return VAULT_SSH_KEY_ERROR;
         case "values.passphrase":
           return VAULT_SSH_PASSPHRASE_ERROR;
+        case "values.password":
+          return VAULT_SSH_PASSWORD_ERROR;
         case "values.note":
         case "note":
           return VAULT_NOTE_ERROR;
@@ -1011,7 +1084,7 @@ export const VAULT_PASSKEY_HELP =
   "Bots create passkeys when they sign up on a site. You can also import one from a Bitwarden JSON export.";
 
 export const VAULT_SSH_HELP =
-  "Stored encrypted on the Hub. Bots run SSH commands via vault_ssh without seeing your private key or passphrase.";
+  "Stored encrypted on the Hub. Bots run SSH commands via vault_ssh without seeing your private key, passphrase, or password.";
 
 export interface ClipboardLike {
   writeText(text: string): Promise<void>;

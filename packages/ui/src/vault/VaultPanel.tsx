@@ -40,6 +40,7 @@ import {
 } from "./VaultForms.tsx";
 import {
   copyWithClear,
+  sshInstallCommand,
   totpSecondsLeft,
   VAULT_CARD_WARNING,
   VAULT_EDIT_REAUTH_REASON,
@@ -81,7 +82,7 @@ const TYPE_CHIPS: readonly { id: VaultTypeFilter; label: string }[] = [
   { id: "passkey", label: "Passkeys" },
   { id: "card", label: "Cards" },
   { id: "sudo", label: "Sudo" },
-  { id: "ssh_key", label: "SSH keys" },
+  { id: "ssh_key", label: "SSH" },
 ];
 
 const STATUS_OPTIONS: readonly { id: VaultStatusFilter; label: string }[] = [
@@ -99,7 +100,7 @@ const ADD_TYPES: readonly {
   { type: "login", label: "Login" },
   { type: "card", label: "Card" },
   { type: "sudo", label: "Sudo password" },
-  { type: "ssh_key", label: "SSH key" },
+  { type: "ssh_key", label: "SSH credential" },
   { type: "passkey", label: "Passkey" },
 ];
 
@@ -193,13 +194,19 @@ function RevealedValues({
   values,
   totp,
   now,
+  sshUsername,
   onCopy,
+  onCopyPublic,
+  onCopyInstall,
   onRenew,
 }: {
   values: VaultValues;
   totp: VaultTotpCode | undefined;
   now: number;
+  sshUsername?: string | undefined;
   onCopy: (value: string) => void;
+  onCopyPublic?: (value: string) => void;
+  onCopyInstall?: (value: string) => void;
   onRenew: () => void;
 }) {
   return (
@@ -276,28 +283,55 @@ function RevealedValues({
         />
       ) : null}
       {values.type === "ssh_key" ? (
-        <>
-          {values.publicKey !== undefined ? (
+        values.password !== undefined ? (
+          <>
+            {sshUsername !== undefined ? (
+              <RevealedField
+                label="Username"
+                value={sshUsername}
+                onCopy={onCopy}
+              />
+            ) : null}
             <RevealedField
-              label="Public key"
-              value={values.publicKey}
+              label="Password"
+              value={values.password}
               onCopy={onCopy}
             />
-          ) : null}
-          <RevealedField
-            label="Private key"
-            value={values.privateKey}
-            onCopy={onCopy}
-            multiline
-          />
-          {values.passphrase !== undefined ? (
-            <RevealedField
-              label="Passphrase"
-              value={values.passphrase}
-              onCopy={onCopy}
-            />
-          ) : null}
-        </>
+          </>
+        ) : (
+          <>
+            {values.publicKey !== undefined ? (
+              <>
+                <RevealedField
+                  label="Public key"
+                  value={values.publicKey}
+                  onCopy={onCopyPublic ?? onCopy}
+                />
+                <RevealedField
+                  label="Install command"
+                  value={sshInstallCommand(values.publicKey)}
+                  onCopy={onCopyInstall ?? onCopyPublic ?? onCopy}
+                  multiline
+                />
+              </>
+            ) : null}
+            {values.privateKey !== undefined ? (
+              <RevealedField
+                label="Private key"
+                value={values.privateKey}
+                onCopy={onCopy}
+                multiline
+              />
+            ) : null}
+            {values.passphrase !== undefined ? (
+              <RevealedField
+                label="Passphrase"
+                value={values.passphrase}
+                onCopy={onCopy}
+              />
+            ) : null}
+          </>
+        )
       ) : null}
       {values.type === "card" ? (
         <>
@@ -539,6 +573,7 @@ export function VaultPanel({
     initialReveal,
   );
   const [edit, setEdit] = useState<EditState>();
+  const [generatedSsh, setGeneratedSsh] = useState<VaultItem>();
   const [stepUp, setStepUp] = useState<StepUpState>();
   // A save-triggered step-up: the edit form parks its call here and retries it once.
   const [formReauth, setFormReauth] = useState<{
@@ -649,7 +684,7 @@ export function VaultPanel({
     );
   };
 
-  const copyPublicKey = async (value: string) => {
+  const copyPublicText = async (value: string, successMessage: string) => {
     const clipboard =
       typeof navigator !== "undefined" ? navigator.clipboard : undefined;
     if (!clipboard) {
@@ -658,7 +693,7 @@ export function VaultPanel({
     }
     try {
       await clipboard.writeText(value);
-      setMessage("Copied public key.");
+      setMessage(successMessage);
     } catch {
       setMessage("Couldn't copy: this browser didn't allow it.");
     }
@@ -700,6 +735,8 @@ export function VaultPanel({
       setSelectMode(false);
       if (revealed && action.ids.includes(revealed.id)) setRevealed(undefined);
       if (edit && action.ids.includes(edit.item.id)) setEdit(undefined);
+      if (generatedSsh && action.ids.includes(generatedSsh.id))
+        setGeneratedSsh(undefined);
     } catch (e) {
       setError(vaultErrorText(e));
     }
@@ -711,6 +748,7 @@ export function VaultPanel({
       setPurgeOpen(false);
       setRevealed(undefined);
       setEdit(undefined);
+      setGeneratedSsh(undefined);
       setSelected(new Set<string>());
       setMessage(`${deleted} deleted.`);
     } catch (e) {
@@ -943,6 +981,7 @@ export function VaultPanel({
               now={clock}
               onDone={() => setAddType(null)}
               onCancel={() => setAddType(null)}
+              onSshGenerated={(item) => setGeneratedSsh(item)}
             />
           )}
         </div>
@@ -965,6 +1004,61 @@ export function VaultPanel({
               : {})}
           />
         </div>
+      ) : null}
+
+      {generatedSsh?.publicKey ? (
+        <section
+          aria-label="Install SSH public key"
+          className="flex min-w-0 flex-col gap-2.5 rounded-card border border-accent bg-surface p-3"
+        >
+          <h3 className="break-words text-sm font-semibold text-fg">
+            Install public key for {visible(generatedSsh.name)}
+          </h3>
+          <p className="text-xs text-muted">
+            Copy and paste this one-liner on your target device (for example in
+            JuiceSSH or any terminal) to authorize this key:
+          </p>
+          <pre className="w-full min-w-0 overflow-x-auto whitespace-pre-wrap break-all select-all rounded-card border border-border bg-bg p-2.5 font-mono text-xs text-fg">
+            {sshInstallCommand(generatedSsh.publicKey)}
+          </pre>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (generatedSsh.publicKey) {
+                  void copyPublicText(
+                    sshInstallCommand(generatedSsh.publicKey),
+                    "Copied install command.",
+                  );
+                }
+              }}
+              className="min-h-11 rounded-card bg-accent px-4 text-sm font-semibold text-accent-fg"
+            >
+              Copy install command
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (generatedSsh.publicKey) {
+                  void copyPublicText(
+                    generatedSsh.publicKey,
+                    "Copied public key.",
+                  );
+                }
+              }}
+              className="min-h-11 rounded-card border border-border px-3 text-sm text-fg"
+            >
+              Copy public key
+            </button>
+            <button
+              type="button"
+              onClick={() => setGeneratedSsh(undefined)}
+              className="min-h-11 rounded-card border border-border px-3 text-sm text-fg"
+            >
+              Done
+            </button>
+          </div>
+        </section>
       ) : null}
 
       <div>
@@ -1040,18 +1134,38 @@ export function VaultPanel({
                   </div>
                   <div className="flex w-full min-w-0 flex-wrap gap-2 sm:w-auto sm:justify-end">
                     {item.type === "ssh_key" && item.publicKey ? (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          if (item.publicKey) {
-                            void copyPublicKey(item.publicKey);
-                          }
-                        }}
-                        className="min-h-10 rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50"
-                      >
-                        Copy public key
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            if (item.publicKey) {
+                              void copyPublicText(
+                                sshInstallCommand(item.publicKey),
+                                "Copied install command.",
+                              );
+                            }
+                          }}
+                          className="min-h-10 rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50"
+                        >
+                          Copy install command
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            if (item.publicKey) {
+                              void copyPublicText(
+                                item.publicKey,
+                                "Copied public key.",
+                              );
+                            }
+                          }}
+                          className="min-h-10 rounded-card border border-border px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50"
+                        >
+                          Copy public key
+                        </button>
+                      </>
                     ) : null}
                     <button
                       type="button"
@@ -1092,7 +1206,14 @@ export function VaultPanel({
                     values={revealed.values}
                     totp={revealed.totp}
                     now={clock()}
+                    sshUsername={item.sshUsername}
                     onCopy={(value) => void copy(value)}
+                    onCopyPublic={(value) =>
+                      void copyPublicText(value, "Copied public key.")
+                    }
+                    onCopyInstall={(value) =>
+                      void copyPublicText(value, "Copied install command.")
+                    }
                     onRenew={() => void revealFor(item, "reveal")}
                   />
                 ) : null}

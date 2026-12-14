@@ -12,6 +12,7 @@ import {
   copyWithClear,
   DEFAULT_EXPIRY,
   splitHosts,
+  sshInstallCommand,
   totpSecondsLeft,
   VAULT_CARD_NUMBER_ERROR,
   VAULT_EXPIRY_OPTIONS,
@@ -26,6 +27,9 @@ import {
   VAULT_SSH_PARSE_ERROR,
   VAULT_SSH_PASSPHRASE_INCORRECT_ERROR,
   VAULT_SSH_PASSPHRASE_REQUIRED_ERROR,
+  VAULT_SSH_PASSWORD_ERROR,
+  VAULT_SSH_PASSWORD_MULTILINE_ERROR,
+  VAULT_SSH_PASSWORD_USERNAME_ERROR,
   VAULT_SSH_PUBLIC_KEY_ERROR,
   VAULT_SSH_PUTTY_ERROR,
   VAULT_SSH_RFC4716_ERROR,
@@ -761,5 +765,112 @@ describe("SSH keys in Vault helpers", () => {
         new RpcError(ErrorCode.InvalidParams, "unknown secret-abc-123 failure"),
       ),
     ).toBe("The Hub refused one of those fields. Check them and try again.");
+
+    expect(
+      vaultErrorText(
+        new RpcError(
+          ErrorCode.InvalidParams,
+          "values.password: must be a single-line password",
+        ),
+      ),
+    ).toBe(VAULT_SSH_PASSWORD_MULTILINE_ERROR);
+
+    expect(
+      vaultErrorText(
+        new RpcError(ErrorCode.InvalidParams, "invalid params", [
+          { path: "values.password", message: "too long" },
+        ]),
+      ),
+    ).toBe(VAULT_SSH_PASSWORD_ERROR);
+  });
+
+  test("builds prefilled authorized_keys one-liner and validates SSH password credentials", () => {
+    expect(
+      sshInstallCommand("  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey prod@host\n"),
+    ).toBe(
+      "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey prod@host' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
+    );
+
+    expect(
+      sshInstallCommand("ssh-ed25519 AAAAC3 user's\u0007-key\nignored-second"),
+    ).toBe(
+      "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'ssh-ed25519 AAAAC3 user'\\''s-key' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
+    );
+
+    const pwPayload = vaultPayload(
+      "ssh_key",
+      {
+        name: "VPS Password",
+        bots: "all",
+        expiry: DEFAULT_EXPIRY,
+        auth: "password",
+        privateKey: "",
+        passphrase: "",
+        password: "secret-password ",
+        sshUsername: "ubuntu",
+        hosts: "203.0.113.10:22",
+        note: "",
+      },
+      NOW,
+    );
+    expect(pwPayload).toEqual({
+      ok: true,
+      type: "ssh_key",
+      fields: {
+        name: "VPS Password",
+        bots: "all",
+        sshUsername: "ubuntu",
+        hosts: ["203.0.113.10:22"],
+      },
+      values: {
+        type: "ssh_key",
+        password: "secret-password ",
+      },
+      expiresIn: null,
+    });
+
+    expect(
+      vaultPayload(
+        "ssh_key",
+        {
+          ...sshDraft({ sshUsername: "" }),
+          auth: "password",
+          password: "secret",
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: VAULT_SSH_PASSWORD_USERNAME_ERROR });
+
+    expect(
+      vaultPayload(
+        "ssh_key",
+        {
+          ...sshDraft({ sshUsername: "ubuntu" }),
+          auth: "password",
+          password: "",
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: VAULT_SSH_PASSWORD_ERROR });
+
+    expect(
+      vaultPayload(
+        "ssh_key",
+        {
+          ...sshDraft({ sshUsername: "ubuntu" }),
+          auth: "password",
+          password: "line1\nline2",
+        },
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: VAULT_SSH_PASSWORD_MULTILINE_ERROR });
+
+    const pwItem: VaultItem = {
+      ...f.vaultSshKey,
+      sshAuth: "password",
+      hasPassword: true,
+    };
+    expect(vaultSubtitle(pwItem)).toBe("Password");
+    expect(vaultMatchesQuery(pwItem, "password")).toBe(true);
   });
 });

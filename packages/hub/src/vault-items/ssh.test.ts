@@ -638,4 +638,159 @@ console.error("ERR_OUT pass=" + askpassText);
     expect(resTimeout.status).toBe("error");
     expect(resTimeout.error?.code).toBe("timeout");
   });
+
+  test("executes stubbed ssh with password auth via SSH_ASKPASS, disables pubkey/agent, scrubs stdout/stderr/error, records audit, and enforces access rules", async () => {
+    const binDir = makeTempDir("boky-ssh-bin-pass-");
+    const captureFile = join(binDir, "capture.json");
+    const stubSsh = join(binDir, "ssh");
+    const secretPw = `p@ss'w"d $HOME \`id\` `;
+    const secretB64 = Buffer.from(secretPw).toString("base64");
+    const secretHex = Buffer.from(secretPw).toString("hex");
+    writeFileSync(
+      stubSsh,
+      `#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const askpassPath = process.env.SSH_ASKPASS ?? "";
+const askpassOut = askpassPath ? Bun.spawnSync([askpassPath], { stdout: "pipe" }).stdout : new Uint8Array();
+const askpassText = new TextDecoder().decode(askpassOut);
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+  args,
+  askpassPath,
+  hasAuthSock: "SSH_AUTH_SOCK" in process.env,
+  display: process.env.DISPLAY,
+  askpassReq: process.env.SSH_ASKPASS_REQUIRE,
+  askpassText,
+}));
+console.log("OK_PW raw=" + askpassText + " b64=" + Buffer.from(askpassText).toString("base64"));
+console.error("ERR_PW hex=" + Buffer.from(askpassText).toString("hex"));
+if (args.includes("fail-now")) process.exit(42);
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(stubSsh, 0o755);
+
+    const prevSock = process.env.SSH_AUTH_SOCK;
+    process.env.SSH_AUTH_SOCK = "/tmp/fake-agent.sock";
+    try {
+      const h = setupSshTool(stubSsh);
+      const item = h.addKey(h.alice.user.id, {
+        type: "ssh_key",
+        fields: {
+          name: "VPS Password Login",
+          sshUsername: "deploy",
+          hosts: ["203.0.113.10:2222"],
+          bots: [h.alice.bot.id],
+        },
+        values: {
+          type: "ssh_key",
+          password: secretPw,
+        },
+      });
+
+      const resOk = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+        item: item.id,
+        host: "203.0.113.10",
+        port: 2222,
+        command: "uname -a",
+      });
+      expect(resOk.status).toBe("ok");
+      expect(resOk.output).toContain("OK_PW");
+      expect(resOk.output).not.toContain(secretPw);
+      expect(resOk.output).not.toContain(secretB64);
+      expect(resOk.output).not.toContain(secretHex);
+
+      const captured = JSON.parse(readFileSync(captureFile, "utf8")) as {
+        args: string[];
+        askpassPath: string;
+        hasAuthSock: boolean;
+        display: string;
+        askpassReq: string;
+        askpassText: string;
+      };
+      expect(captured.hasAuthSock).toBe(false);
+      expect(captured.display).toBe("none");
+      expect(captured.askpassReq).toBe("force");
+      expect(captured.askpassText).toBe(secretPw);
+      expect(captured.args).not.toContain("-i");
+      expect(captured.args).toContain("PubkeyAuthentication=no");
+      expect(captured.args).toContain("PasswordAuthentication=yes");
+      expect(captured.args).toContain("KbdInteractiveAuthentication=yes");
+      expect(captured.args).toContain(
+        "PreferredAuthentications=password,keyboard-interactive",
+      );
+      expect(captured.args).toContain("NumberOfPasswordPrompts=1");
+      expect(captured.args).toContain("StrictHostKeyChecking=accept-new");
+      expect(captured.args).toContain("BatchMode=no");
+      expect(captured.args).toContain("deploy@203.0.113.10");
+      expect(existsSync(captured.askpassPath)).toBe(false);
+
+      // Non-zero exit still scrubs stdout/stderr and error output cleanly
+      const resFail = await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+        item: item.id,
+        host: "203.0.113.10:2222",
+        command: "fail-now",
+      });
+      expect(resFail.status).toBe("error");
+      expect(resFail.error?.code).toBe("exit_nonzero");
+      expect(resFail.output).not.toContain(secretPw);
+      expect(resFail.output).not.toContain(secretB64);
+      expect(resFail.output).not.toContain(secretHex);
+
+      // Audit row records password auth mode without secret leakage
+      const auditRows = h.storage.audit.list(h.alice.user.id, { limit: 20 });
+      const sshAudit = auditRows.find((r) => r.kind === "vault.ssh");
+      expect(sshAudit?.detail).toMatchObject({ auth: "password" });
+      expect(JSON.stringify(auditRows)).not.toContain(secretPw);
+      expect(JSON.stringify(auditRows)).not.toContain(secretB64);
+
+      // Enforces host restriction, bot allowlist, owner isolation, and revoked status
+      expect(
+        await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+          item: item.id,
+          host: "10.0.0.99",
+          command: "id",
+        }),
+      ).toMatchObject({ status: "error", error: { code: "denied" } });
+
+      const otherBot = "bot_00000000000000000000000009" as BotId;
+      expect(
+        await h.runSsh(h.alice.user.id, otherBot, {
+          item: item.id,
+          host: "203.0.113.10:2222",
+          command: "id",
+        }),
+      ).toMatchObject({ status: "error", error: { code: "unknown_handle" } });
+
+      expect(
+        await h.runSsh(
+          h.alice.user.id,
+          h.bob.bot.id,
+          { item: item.id, host: "203.0.113.10:2222", command: "id" },
+          h.bob.user.id,
+        ),
+      ).toMatchObject({ status: "error", error: { code: "unknown_handle" } });
+
+      const revokeFn = (
+        h.vaultItems.handler.client.methods as Record<
+          string,
+          (conn: ClientConnection, p: unknown) => unknown
+        >
+      )["vault.revoke"];
+      revokeFn?.({ identity: { userId: h.alice.user.id } } as ClientConnection, {
+        ids: [item.id],
+        revoked: true,
+      });
+      expect(
+        await h.runSsh(h.alice.user.id, h.alice.bot.id, {
+          item: item.id,
+          host: "203.0.113.10:2222",
+          command: "id",
+        }),
+      ).toMatchObject({ status: "error", error: { code: "unknown_handle" } });
+    } finally {
+      if (prevSock === undefined) delete process.env.SSH_AUTH_SOCK;
+      else process.env.SSH_AUTH_SOCK = prevSock;
+    }
+  });
 });

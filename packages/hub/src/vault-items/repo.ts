@@ -98,6 +98,7 @@ const plainFields = (item: VaultItem) =>
       useFor: item.useFor,
       device: item.device,
       sshUsername: item.sshUsername,
+      sshAuth: item.sshAuth,
       publicKey: item.publicKey,
       fingerprint: item.fingerprint,
       keyType: item.keyType,

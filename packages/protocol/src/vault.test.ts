@@ -148,6 +148,55 @@ describe("item values", () => {
     expect(JSON.stringify(item)).not.toContain("should-be-stripped");
   });
 
+  test("an ssh_key accepts single-line password (preserving trailing space) or key, not both or neither", () => {
+    const pw = VaultValues.parse({
+      type: "ssh_key",
+      password: "pa ss ",
+    });
+    expect(pw).toEqual({ type: "ssh_key", password: "pa ss " });
+
+    expect(VaultValues.safeParse({ type: "ssh_key" }).success).toBe(false);
+    expect(
+      VaultValues.safeParse({
+        type: "ssh_key",
+        privateKey:
+          "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+        password: "secret",
+      }).success,
+    ).toBe(false);
+    expect(
+      VaultValues.safeParse({ type: "ssh_key", password: "line1\nline2" })
+        .success,
+    ).toBe(false);
+    expect(
+      VaultValues.safeParse({ type: "ssh_key", password: "line1\rline2" })
+        .success,
+    ).toBe(false);
+    expect(
+      VaultValues.safeParse({
+        type: "ssh_key",
+        password: "secret",
+        passphrase: "nope",
+      }).success,
+    ).toBe(false);
+    expect(
+      VaultValues.safeParse({
+        type: "ssh_key",
+        password: "secret",
+        publicKey: "ssh-ed25519 AAAA",
+      }).success,
+    ).toBe(false);
+
+    const stripped = VaultItem.parse({
+      ...f.vaultSshKey,
+      sshAuth: "password",
+      hasPassword: true,
+      password: "top-secret-ssh-password",
+    });
+    expect(stripped.sshAuth).toBe("password");
+    expect(JSON.stringify(stripped)).not.toContain("top-secret-ssh-password");
+  });
+
   test("SshUsername rejects leading hyphens and shell characters", () => {
     expect(SshUsername.safeParse("deploy").success).toBe(true);
     expect(SshUsername.safeParse("deploy_bot-1").success).toBe(true);

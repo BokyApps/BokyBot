@@ -393,24 +393,41 @@ export function sshHostAllowed(
   });
 }
 
-/** Scrub private key material (full key, body lines, encodings) and passphrase. */
+function sshSecretNeedles(values: {
+  privateKey?: string | undefined;
+  passphrase?: string | undefined;
+  password?: string | undefined;
+}): string[] {
+  const keyLines =
+    values.privateKey !== undefined
+      ? [
+          values.privateKey,
+          values.privateKey.replace(/\n$/, ""),
+          ...values.privateKey
+            .replace(/\r\n?/g, "\n")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length >= 12 && !l.startsWith("-----")),
+        ]
+      : [];
+  return [
+    ...keyLines,
+    ...(values.passphrase !== undefined ? [values.passphrase] : []),
+    ...(values.password !== undefined ? [values.password] : []),
+  ];
+}
+
+/** Scrub private key material (full key, body lines, encodings), passphrase, and password. */
 export function scrubSshText(
   logger: Logger,
   text: string,
-  values: { privateKey: string; passphrase?: string | undefined },
+  values: {
+    privateKey?: string | undefined;
+    passphrase?: string | undefined;
+    password?: string | undefined;
+  },
 ): string {
-  const lines = values.privateKey
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.length >= 12 && !l.startsWith("-----"));
-  const needles = [
-    values.privateKey,
-    values.privateKey.replace(/\n$/, ""),
-    ...lines,
-    ...(values.passphrase !== undefined ? [values.passphrase] : []),
-  ];
-  return scrubValues(logger, text, ...needles);
+  return scrubValues(logger, text, ...sshSecretNeedles(values));
 }
 
 export interface VaultSshOptions {
@@ -445,11 +462,12 @@ export function createVaultSsh(options: VaultSshOptions) {
       name: VAULT_SSH_TOOL,
       description: [
         "Run a remote shell command over SSH from the Hub using an `ssh_key` item in the",
-        "user's Secret Vault, without revealing the private key or passphrase. Find the key's",
-        "`vlt_…` handle with `vault_list` (type: `ssh_key`). Pass `item`, `host` (optional",
-        "`:port`), optional `user` (defaults to the item's `sshUsername`), optional `port`",
-        "(default 22), and `command`. Enforces the item's bot allowlist and optional `hosts`",
-        "restriction; outputs are scrubbed of any key material.",
+        "user's Secret Vault (either an SSH private key or SSH username + password",
+        "credential), without revealing the key, passphrase, or password. Find the",
+        "credential's `vlt_…` handle with `vault_list` (type: `ssh_key`). Pass `item`,",
+        "`host` (optional `:port`), optional `user` (defaults to the item's `sshUsername`),",
+        "optional `port` (default 22), and `command`. Enforces the item's bot allowlist",
+        "and optional `hosts` restriction; outputs are scrubbed of any secret material.",
       ].join(" "),
       params,
       targetable: false,
@@ -502,7 +520,7 @@ export function createVaultSsh(options: VaultSshOptions) {
       if (!sshHostAllowed(item.hosts, target.hostname, effectivePort)) {
         return toolError(
           "denied",
-          `${VAULT_SSH_TOOL}: that SSH key is restricted to its allowed hosts`,
+          `${VAULT_SSH_TOOL}: that SSH credential is restricted to its allowed hosts`,
         );
       }
 
@@ -510,7 +528,15 @@ export function createVaultSsh(options: VaultSshOptions) {
       if (!effectiveUser) {
         return toolError(
           "invalid_args",
-          `${VAULT_SSH_TOOL}: user is required because this SSH key has no default username`,
+          `${VAULT_SSH_TOOL}: user is required because this SSH credential has no default username`,
+        );
+      }
+
+      const isPasswordAuth = values.password !== undefined;
+      if (!isPasswordAuth && values.privateKey === undefined) {
+        return toolError(
+          "ssh_failed",
+          `${VAULT_SSH_TOOL}: SSH credential has no private key or password`,
         );
       }
 
@@ -553,6 +579,7 @@ export function createVaultSsh(options: VaultSshOptions) {
         detail: {
           handle,
           name: item.name,
+          auth: isPasswordAuth ? "password" : "key",
           host: target.hostname,
           port: effectivePort,
           user: effectiveUser,
@@ -569,44 +596,91 @@ export function createVaultSsh(options: VaultSshOptions) {
 
       try {
         chmodSync(tmpDir, 0o700);
-        const keyFile = join(tmpDir, "id_key");
-        writeFileSync(keyFile, normalizeSshPrivateKey(values.privateKey), {
-          mode: 0o600,
-        });
-
         const env: Record<string, string | undefined> = { ...process.env };
-        if (values.passphrase !== undefined) {
-          const { askpassFile } = writeAskpassFiles(tmpDir, values.passphrase);
+        delete env.SSH_AUTH_SOCK;
+
+        let sshArgs: string[];
+        if (isPasswordAuth) {
+          const { askpassFile } = writeAskpassFiles(
+            tmpDir,
+            values.password as string,
+          );
           env.DISPLAY = "none";
           env.SSH_ASKPASS = askpassFile;
           env.SSH_ASKPASS_REQUIRE = "force";
+          sshArgs = [
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "PasswordAuthentication=yes",
+            "-o",
+            "KbdInteractiveAuthentication=yes",
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "NumberOfPasswordPrompts=1",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            `UserKnownHostsFile=${knownHostsPath}`,
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "BatchMode=no",
+            "-p",
+            String(effectivePort),
+            "--",
+            `${effectiveUser}@${target.hostname}`,
+            command,
+          ];
+        } else {
+          const keyFile = join(tmpDir, "id_key");
+          writeFileSync(
+            keyFile,
+            normalizeSshPrivateKey(values.privateKey as string),
+            {
+              mode: 0o600,
+            },
+          );
+          if (values.passphrase !== undefined) {
+            const { askpassFile } = writeAskpassFiles(
+              tmpDir,
+              values.passphrase,
+            );
+            env.DISPLAY = "none";
+            env.SSH_ASKPASS = askpassFile;
+            env.SSH_ASKPASS_REQUIRE = "force";
+          }
+          sshArgs = [
+            "-i",
+            keyFile,
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "PreferredAuthentications=publickey",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            `UserKnownHostsFile=${knownHostsPath}`,
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            values.passphrase !== undefined ? "BatchMode=no" : "BatchMode=yes",
+            "-p",
+            String(effectivePort),
+            "--",
+            `${effectiveUser}@${target.hostname}`,
+            command,
+          ];
         }
-
-        const sshArgs = [
-          "-i",
-          keyFile,
-          "-o",
-          "IdentitiesOnly=yes",
-          "-o",
-          "PreferredAuthentications=publickey",
-          "-o",
-          "StrictHostKeyChecking=accept-new",
-          "-o",
-          `UserKnownHostsFile=${knownHostsPath}`,
-          "-o",
-          "ConnectTimeout=15",
-          "-o",
-          "ServerAliveInterval=30",
-          "-o",
-          "ServerAliveCountMax=3",
-          "-o",
-          values.passphrase !== undefined ? "BatchMode=no" : "BatchMode=yes",
-          "-p",
-          String(effectivePort),
-          "--",
-          `${effectiveUser}@${target.hostname}`,
-          command,
-        ];
 
         const proc = Bun.spawn([sshBin, ...sshArgs], {
           stdin: "ignore",
@@ -649,6 +723,7 @@ export function createVaultSsh(options: VaultSshOptions) {
             ? `${stdout.replace(/\n$/, "")}\n${stderr}`
             : stdout || stderr;
         const scrubbed = scrubSshText(options.logger, combined, values);
+        const secretNeedles = sshSecretNeedles(values);
 
         if (timedOut) {
           options.audit.close(ctx.userId, auditId, {
@@ -665,8 +740,7 @@ export function createVaultSsh(options: VaultSshOptions) {
                 code: "timeout",
                 message: `${VAULT_SSH_TOOL}: command timed out after ${timeout}ms`,
               },
-              values.privateKey,
-              ...(values.passphrase !== undefined ? [values.passphrase] : []),
+              ...secretNeedles,
             ),
           };
         }
@@ -694,8 +768,7 @@ export function createVaultSsh(options: VaultSshOptions) {
                 code: "exit_nonzero",
                 message: `${VAULT_SSH_TOOL}: ssh exited with code ${exitCode}`,
               },
-              values.privateKey,
-              ...(values.passphrase !== undefined ? [values.passphrase] : []),
+              ...secretNeedles,
             ),
           };
         }

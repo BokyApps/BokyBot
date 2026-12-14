@@ -1034,11 +1034,108 @@ describe("vault ssh_key items", () => {
       expect.objectContaining({
         id: added.id,
         type: "ssh_key",
+        sshAuth: "key",
         sshUsername: "deploy",
         publicKey: pair.publicKey,
         fingerprint: pair.fingerprint,
         keyType: "ed25519",
       }),
     ]);
+  });
+
+  test("ssh_key password credentials require sshUsername, reveal password, list sshAuth without secrets, and switch cleanly between password and key", async () => {
+    const h = setup();
+    const { generateSshKeypair } = await import("./ssh.ts");
+
+    // Missing sshUsername is rejected for SSH password credentials
+    expect(() =>
+      h.add(h.alice.user.id, {
+        type: "ssh_key",
+        fields: { name: "Missing User SSH", bots: "all" },
+        values: { type: "ssh_key", password: "secret-password " },
+      }),
+    ).toThrow(/username/i);
+
+    const created = h.add(h.alice.user.id, {
+      type: "ssh_key",
+      fields: {
+        name: "VPS Root Password",
+        sshUsername: "root",
+        hosts: ["198.51.100.5"],
+        bots: [h.alice.bot.id],
+      },
+      values: {
+        type: "ssh_key",
+        password: "ssh-pw-trailing ",
+      },
+    }) as VaultItem;
+    expect(created.type).toBe("ssh_key");
+    expect(created.sshAuth).toBe("password");
+    expect(created.sshUsername).toBe("root");
+    expect(created.hasPassword).toBe(true);
+    expect(created.hasPassphrase).toBe(false);
+    expect(created.publicKey).toBeUndefined();
+    expect(created.fingerprint).toBeUndefined();
+    expect(created.keyType).toBeUndefined();
+
+    // Reveal returns exact password (including trailing space)
+    const revealed = h.call(h.alice.user.id, "vault.reveal", {
+      id: created.id,
+    });
+    expect(revealed.values).toEqual({
+      type: "ssh_key",
+      password: "ssh-pw-trailing ",
+    });
+
+    // vault_list exposes sshAuth: "password" & hasPassword: true without secret text
+    const listed = await h.runTool(h.alice.user.id, h.alice.bot.id, {
+      type: "ssh_key",
+      query: "password",
+    });
+    expect(listed.status).toBe("ok");
+    expect(listed.output).not.toContain("ssh-pw-trailing");
+    expect(JSON.parse(listed.output)).toEqual([
+      expect.objectContaining({
+        id: created.id,
+        type: "ssh_key",
+        sshAuth: "password",
+        sshUsername: "root",
+        hasPassword: true,
+      }),
+    ]);
+
+    // Clearing sshUsername on a password SSH item is rejected
+    expect(() =>
+      h.call(h.alice.user.id, "vault.update", {
+        id: created.id,
+        fields: { sshUsername: null },
+      }),
+    ).toThrow(/username/i);
+
+    // Switching password -> key populates key metadata & clears hasPassword
+    const pair = generateSshKeypair("switched-key");
+    const asKey = h.call(h.alice.user.id, "vault.update", {
+      id: created.id,
+      fields: { name: "VPS Switched Key", hosts: null },
+      values: { type: "ssh_key", privateKey: pair.privateKey },
+    }).item as VaultItem;
+    expect(asKey.sshAuth).toBe("key");
+    expect(asKey.hasPassword).toBe(false);
+    expect(asKey.publicKey).toBe(pair.publicKey);
+    expect(asKey.fingerprint).toBe(pair.fingerprint);
+    expect(asKey.keyType).toBe("ed25519");
+
+    // Switching key -> password clears stale publicKey, fingerprint, and keyType
+    const backToPassword = h.call(h.alice.user.id, "vault.update", {
+      id: created.id,
+      fields: { name: "VPS Back To Password", sshUsername: "ubuntu" },
+      values: { type: "ssh_key", password: "new-secret-password" },
+    }).item as VaultItem;
+    expect(backToPassword.sshAuth).toBe("password");
+    expect(backToPassword.sshUsername).toBe("ubuntu");
+    expect(backToPassword.hasPassword).toBe(true);
+    expect(backToPassword.publicKey).toBeUndefined();
+    expect(backToPassword.fingerprint).toBeUndefined();
+    expect(backToPassword.keyType).toBeUndefined();
   });
 });

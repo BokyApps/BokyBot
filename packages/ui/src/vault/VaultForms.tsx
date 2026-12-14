@@ -220,12 +220,17 @@ function ExpiryPicker({
 function useSubmit(onDone: () => void, requestStepUp?: () => Promise<boolean>) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const run = async (clear: () => void, call: () => Promise<unknown>) => {
+  const run = async <T,>(
+    clear: () => void,
+    call: () => Promise<T>,
+    onResult?: (result: T) => void,
+  ) => {
     setBusy(true);
     setError(undefined);
     try {
+      let result: T;
       try {
-        await call();
+        result = await call();
       } catch (e) {
         // The step-up can expire while the person is editing. Park the call, ask for the
         // sign-in and retry it once; the draft stays as it was either way.
@@ -234,11 +239,12 @@ function useSubmit(onDone: () => void, requestStepUp?: () => Promise<boolean>) {
           (e as { code?: unknown }).code === ErrorCode.ReauthRequired &&
           (await requestStepUp())
         ) {
-          await call();
+          result = await call();
         } else {
           throw e;
         }
       }
+      onResult?.(result);
       clear();
       onDone();
     } catch (e) {
@@ -633,24 +639,28 @@ function SshKeyFields({
   mode,
   privateKey,
   passphrase,
+  password,
   sshUsername,
   hosts,
   note,
   onPrivateKey,
   onPassphrase,
+  onPassword,
   onSshUsername,
   onHosts,
   onNote,
   disabled,
 }: {
-  mode: "import" | "generate";
+  mode: "import" | "generate" | "password";
   privateKey: string;
   passphrase: string;
+  password: string;
   sshUsername: string;
   hosts: string;
   note: string;
   onPrivateKey: (value: string) => void;
   onPassphrase: (value: string) => void;
+  onPassword: (value: string) => void;
   onSshUsername: (value: string) => void;
   onHosts: (value: string) => void;
   onNote: (value: string) => void;
@@ -664,8 +674,14 @@ function SshKeyFields({
       <p className="text-sm text-muted">{VAULT_SSH_HELP}</p>
       {mode === "generate" ? (
         <p className="rounded-card border border-border bg-bg px-3 py-2 text-xs text-muted">
-          Generates a fresh Ed25519 keypair on the Hub. Copy its public key
-          directly from the Vault row right after saving.
+          Generates a fresh Ed25519 keypair on the Hub. You&apos;ll get a
+          ready-to-paste install command for your target device right after
+          saving.
+        </p>
+      ) : mode === "password" ? (
+        <p className="rounded-card border border-border bg-bg px-3 py-2 text-xs text-muted">
+          Authenticates over SSH with username and password directly from the
+          Hub. Bots never see the password.
         </p>
       ) : (
         <>
@@ -739,17 +755,30 @@ function SshKeyFields({
           />
         </>
       )}
-      <Field label="Default username (optional)">
+      <Field
+        label={
+          mode === "password" ? "Username" : "Default username (optional)"
+        }
+      >
         <input
           value={sshUsername}
           disabled={disabled}
           autoComplete="off"
+          autoCapitalize="off"
           spellCheck={false}
           placeholder="e.g. ubuntu or root"
           onChange={(e) => onSshUsername(e.currentTarget.value)}
           className={inputClass}
         />
       </Field>
+      {mode === "password" ? (
+        <SecretInput
+          label="Password"
+          value={password}
+          disabled={disabled}
+          onChange={onPassword}
+        />
+      ) : null}
       <Field label="Allowed hosts (optional)">
         <input
           value={hosts}
@@ -797,6 +826,7 @@ export function VaultAddForm({
   now,
   onDone,
   onCancel,
+  onSshGenerated,
 }: {
   type: VaultFormType;
   client: VaultFormClient;
@@ -806,6 +836,7 @@ export function VaultAddForm({
   now: () => number;
   onDone: () => void;
   onCancel: () => void;
+  onSshGenerated?: (item: VaultItem) => void;
 }): ReactElement {
   const base = baseDraft(undefined);
   const [name, setName] = useState("");
@@ -831,8 +862,10 @@ export function VaultAddForm({
   const [device, setDevice] = useState<string>(
     devices.length === 1 ? (devices[0]?.id ?? "") : "",
   );
-  // SSH key
-  const [sshMode, setSshMode] = useState<"import" | "generate">("import");
+  // SSH credentials
+  const [sshMode, setSshMode] = useState<"import" | "generate" | "password">(
+    "import",
+  );
   const [privateKey, setPrivateKey] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [sshUsername, setSshUsername] = useState("");
@@ -850,7 +883,7 @@ export function VaultAddForm({
   };
   const canGenerateSsh = client.vaultSshGenerate !== undefined;
   const effectiveSshMode =
-    sshMode === "generate" && canGenerateSsh ? "generate" : "import";
+    sshMode === "generate" && !canGenerateSsh ? "import" : sshMode;
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (
@@ -879,6 +912,7 @@ export function VaultAddForm({
         () =>
           client.vaultSshGenerate?.(generated.params) ??
           Promise.reject(new Error("missing vaultSshGenerate")),
+        (res) => onSshGenerated?.(res.item),
       );
       return;
     }
@@ -895,8 +929,10 @@ export function VaultAddForm({
               name,
               bots: botsValue,
               expiry,
+              auth: effectiveSshMode === "password" ? "password" : "key",
               privateKey,
               passphrase,
+              password,
               sshUsername,
               hosts,
               note,
@@ -959,13 +995,15 @@ export function VaultAddForm({
             : type === "sudo"
               ? "a sudo password"
               : type === "ssh_key"
-                ? "an SSH key"
+                ? "SSH credentials"
                 : "a card"}
       </h3>
-      {type === "ssh_key" && canGenerateSsh ? (
+      {type === "ssh_key" ? (
         <fieldset
-          className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2"
-          aria-label="SSH key source"
+          className={`grid min-w-0 grid-cols-1 gap-2 ${
+            canGenerateSsh ? "sm:grid-cols-3" : "sm:grid-cols-2"
+          }`}
+          aria-label="SSH authentication method"
         >
           <button
             type="button"
@@ -983,21 +1021,39 @@ export function VaultAddForm({
           >
             Paste / upload key
           </button>
+          {canGenerateSsh ? (
+            <button
+              type="button"
+              disabled={busy}
+              aria-pressed={effectiveSshMode === "generate"}
+              onClick={() => {
+                setSshMode("generate");
+                setFieldError(undefined);
+              }}
+              className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
+                effectiveSshMode === "generate"
+                  ? "border-accent bg-accent/10 font-semibold text-fg"
+                  : "border-border text-muted"
+              }`}
+            >
+              Generate Ed25519 key
+            </button>
+          ) : null}
           <button
             type="button"
             disabled={busy}
-            aria-pressed={effectiveSshMode === "generate"}
+            aria-pressed={effectiveSshMode === "password"}
             onClick={() => {
-              setSshMode("generate");
+              setSshMode("password");
               setFieldError(undefined);
             }}
             className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
-              effectiveSshMode === "generate"
+              effectiveSshMode === "password"
                 ? "border-accent bg-accent/10 font-semibold text-fg"
                 : "border-border text-muted"
             }`}
           >
-            Generate Ed25519 key
+            Username &amp; password
           </button>
         </fieldset>
       ) : null}
@@ -1033,11 +1089,13 @@ export function VaultAddForm({
           mode={effectiveSshMode}
           privateKey={privateKey}
           passphrase={passphrase}
+          password={password}
           sshUsername={sshUsername}
           hosts={hosts}
           note={note}
           onPrivateKey={setPrivateKey}
           onPassphrase={setPassphrase}
+          onPassword={setPassword}
           onSshUsername={setSshUsername}
           onHosts={setHosts}
           onNote={setNote}
@@ -1254,8 +1312,8 @@ export function VaultEditForm({
   const [password, setPassword] = useState(
     values.type === "login"
       ? (values.password ?? "")
-      : values.type === "sudo"
-        ? values.password
+      : values.type === "sudo" || values.type === "ssh_key"
+        ? (values.password ?? "")
         : "",
   );
   // Sudo (SV-12)
@@ -1279,9 +1337,14 @@ export function VaultEditForm({
   const [code, setCode] = useState(
     values.type === "card" ? (values.code ?? "") : "",
   );
-  // SSH key
+  // SSH credentials
+  const [sshEditMode, setSshEditMode] = useState<"import" | "password">(
+    values.type === "ssh_key" && values.password !== undefined
+      ? "password"
+      : "import",
+  );
   const [privateKey, setPrivateKey] = useState(
-    values.type === "ssh_key" ? values.privateKey : "",
+    values.type === "ssh_key" ? (values.privateKey ?? "") : "",
   );
   const [passphrase, setPassphrase] = useState(
     values.type === "ssh_key" ? (values.passphrase ?? "") : "",
@@ -1315,8 +1378,10 @@ export function VaultEditForm({
               name,
               bots: botsValue,
               expiry: expiryValue,
+              auth: sshEditMode === "password" ? "password" : "key",
               privateKey,
               passphrase,
+              password,
               sshUsername,
               hosts,
               note,
@@ -1408,20 +1473,61 @@ export function VaultEditForm({
           disabled={busy}
         />
       ) : item.type === "ssh_key" ? (
-        <SshKeyFields
-          mode="import"
-          privateKey={privateKey}
-          passphrase={passphrase}
-          sshUsername={sshUsername}
-          hosts={hosts}
-          note={note}
-          onPrivateKey={setPrivateKey}
-          onPassphrase={setPassphrase}
-          onSshUsername={setSshUsername}
-          onHosts={setHosts}
-          onNote={setNote}
-          disabled={busy}
-        />
+        <>
+          <fieldset
+            className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2"
+            aria-label="SSH authentication method"
+          >
+            <button
+              type="button"
+              disabled={busy}
+              aria-pressed={sshEditMode === "import"}
+              onClick={() => {
+                setSshEditMode("import");
+                setFieldError(undefined);
+              }}
+              className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
+                sshEditMode === "import"
+                  ? "border-accent bg-accent/10 font-semibold text-fg"
+                  : "border-border text-muted"
+              }`}
+            >
+              Private key
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              aria-pressed={sshEditMode === "password"}
+              onClick={() => {
+                setSshEditMode("password");
+                setFieldError(undefined);
+              }}
+              className={`min-h-11 w-full rounded-card border px-3 py-2 text-sm ${
+                sshEditMode === "password"
+                  ? "border-accent bg-accent/10 font-semibold text-fg"
+                  : "border-border text-muted"
+              }`}
+            >
+              Username &amp; password
+            </button>
+          </fieldset>
+          <SshKeyFields
+            mode={sshEditMode}
+            privateKey={privateKey}
+            passphrase={passphrase}
+            password={password}
+            sshUsername={sshUsername}
+            hosts={hosts}
+            note={note}
+            onPrivateKey={setPrivateKey}
+            onPassphrase={setPassphrase}
+            onPassword={setPassword}
+            onSshUsername={setSshUsername}
+            onHosts={setHosts}
+            onNote={setNote}
+            disabled={busy}
+          />
+        </>
       ) : item.type === "api_key" ? (
         <ApiKeyFields
           draft={{

@@ -3062,18 +3062,35 @@ export class FakeHub {
         break;
       }
       case "ssh_key": {
-        derived = {
-          ...(fields.sshUsername !== undefined
-            ? { sshUsername: fields.sshUsername }
-            : {}),
-          ...(fields.hosts !== undefined ? { hosts: fields.hosts } : {}),
-          publicKey:
-            values.publicKey ??
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeHubPublicKeyForTestingOnly00000000000000",
-          fingerprint: "SHA256:fakehubfingerprint00000000000000000000000000",
-          keyType: "ed25519",
-          hasPassphrase: values.passphrase !== undefined,
-        };
+        if (values.password !== undefined) {
+          if (fields.sshUsername === undefined) {
+            throw invalid(
+              "fields.sshUsername: an SSH password credential needs a username",
+            );
+          }
+          derived = {
+            sshUsername: fields.sshUsername,
+            ...(fields.hosts !== undefined ? { hosts: fields.hosts } : {}),
+            sshAuth: "password",
+            hasPassword: true,
+            hasPassphrase: false,
+          };
+        } else {
+          derived = {
+            ...(fields.sshUsername !== undefined
+              ? { sshUsername: fields.sshUsername }
+              : {}),
+            ...(fields.hosts !== undefined ? { hosts: fields.hosts } : {}),
+            sshAuth: "key",
+            hasPassword: false,
+            publicKey:
+              values.publicKey ??
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeHubPublicKeyForTestingOnly00000000000000",
+            fingerprint: "SHA256:fakehubfingerprint00000000000000000000000000",
+            keyType: "ed25519",
+            hasPassphrase: values.passphrase !== undefined,
+          };
+        }
         break;
       }
     }

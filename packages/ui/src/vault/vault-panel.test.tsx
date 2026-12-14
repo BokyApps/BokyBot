@@ -857,13 +857,13 @@ describe("SV-03: bulk actions, purge and the danger zone", () => {
 });
 
 describe("SSH keys in Vault panel", () => {
-  test("adds via paste/file, generates Ed25519, filters by SSH keys chip, copies public key without step-up, reveals and edits/clears", async () => {
+  test("adds via paste/file, generates Ed25519 with prefilled install one-liner, filters by SSH chip, copies without step-up, reveals and edits/clears", async () => {
     const s = await open();
     await until(() => s.q.queryByText("Facebook"), "the list");
 
     // 1. Add pasted SSH key with username and hosts
     await s.click("Add");
-    await s.click("SSH key");
+    await s.click("SSH credential");
     await s.input("Name", "Prod Bastion");
     await s.input(
       "Private key",
@@ -883,9 +883,9 @@ describe("SSH keys in Vault panel", () => {
     expect(s.view.container.textContent).not.toContain("Passphrase");
     expect(s.view.container.textContent).not.toContain("abc123");
 
-    // 2. Generate Ed25519 key via hub RPC
+    // 2. Generate Ed25519 key via hub RPC and render prefilled install one-liner immediately
     await s.click("Add");
-    await s.click("SSH key");
+    await s.click("SSH credential");
     await s.click("Generate Ed25519 key");
     await s.input("Name", "Prod Deploy");
     await s.input("Default username (optional)", "deploy");
@@ -902,24 +902,76 @@ describe("SSH keys in Vault panel", () => {
       bots: "all",
     });
 
-    // 3. Filter chip shows only SSH keys
-    await s.click("SSH keys");
+    const installRegion = await until(
+      () => s.q.queryByRole("region", { name: "Install SSH public key" }),
+      "post-generate install SSH command banner",
+    );
+    expect(installRegion.textContent).toContain("Prod Deploy");
+    expect(installRegion.textContent).toContain(
+      "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'ssh-ed25519 ",
+    );
+    expect(installRegion.textContent).toContain(
+      "' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
+    );
+
+    // 3. Filter chip shows only SSH credentials
+    await s.click("SSH");
     expect(s.hasRow("Prod Bastion")).toBe(true);
     expect(s.hasRow("Prod Deploy")).toBe(true);
     expect(s.hasRow("Facebook")).toBe(false);
 
-    // 4. Copy public key works with zero step-up
+    // 4. Copy install command (banner & row) and Copy public key work with zero step-up
     const prevDesc = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    let copied = "";
+    const writes: string[] = [];
     Object.defineProperty(navigator, "clipboard", {
       value: {
         writeText: async (text: string) => {
-          copied = text;
+          writes.push(text);
         },
       },
       configurable: true,
     });
     try {
+      await s.act(() =>
+        rtl.fireEvent.click(
+          rtl
+            .within(installRegion)
+            .getByRole("button", { name: "Copy install command" }),
+        ),
+      );
+      await until(
+        () => s.q.queryByText("Copied install command."),
+        "copied install command status from banner",
+      );
+      expect(writes.at(-1)).toMatch(
+        /^mkdir -p ~\/\.ssh && chmod 700 ~\/\.ssh && echo 'ssh-ed25519 .+?' >> ~\/\.ssh\/authorized_keys && chmod 600 ~\/\.ssh\/authorized_keys$/,
+      );
+      expect(s.reauths()).toBe(0);
+
+      await s.act(() =>
+        rtl.fireEvent.click(
+          rtl.within(installRegion).getByRole("button", { name: "Done" }),
+        ),
+      );
+      expect(
+        s.q.queryByRole("region", { name: "Install SSH public key" }),
+      ).toBeNull();
+
+      await s.act(() =>
+        rtl.fireEvent.click(
+          s
+            .row("Prod Deploy")
+            .getByRole("button", { name: "Copy install command" }),
+        ),
+      );
+      await until(
+        () => s.q.queryByText("Copied install command."),
+        "copied install command status from row",
+      );
+      expect(writes.at(-1)).toMatch(
+        /^mkdir -p ~\/\.ssh && chmod 700 ~\/\.ssh && echo 'ssh-ed25519 .+?' >> ~\/\.ssh\/authorized_keys && chmod 600 ~\/\.ssh\/authorized_keys$/,
+      );
+
       await s.act(() =>
         rtl.fireEvent.click(
           s.row("Prod Deploy").getByRole("button", { name: "Copy public key" }),
@@ -929,13 +981,13 @@ describe("SSH keys in Vault panel", () => {
         () => s.q.queryByText("Copied public key."),
         "copied public key status",
       );
-      expect(copied).toMatch(/^ssh-ed25519 /);
+      expect(writes.at(-1)).toMatch(/^ssh-ed25519 /);
       expect(s.reauths()).toBe(0);
     } finally {
       if (prevDesc) Object.defineProperty(navigator, "clipboard", prevDesc);
     }
 
-    // 5. Reveal shows private key & public key
+    // 5. Reveal shows private key, public key, and prefilled install command
     await s.act(() =>
       rtl.fireEvent.click(
         s.row("Prod Deploy").getByRole("button", { name: "Show" }),
@@ -945,9 +997,11 @@ describe("SSH keys in Vault panel", () => {
       () => s.row("Prod Deploy").queryByLabelText("Revealed values"),
       "revealed ssh values",
     );
-    expect(
-      s.row("Prod Deploy").getByLabelText("Revealed values").textContent,
-    ).toContain("-----BEGIN OPENSSH PRIVATE KEY-----");
+    const revealedBox = s.row("Prod Deploy").getByLabelText("Revealed values");
+    expect(revealedBox.textContent).toContain(
+      "-----BEGIN OPENSSH PRIVATE KEY-----",
+    );
+    expect(revealedBox.textContent).toContain("mkdir -p ~/.ssh && chmod 700");
 
     // 6. Edit clears optional sshUsername & hosts cleanly
     await s.act(() =>
@@ -971,6 +1025,80 @@ describe("SSH keys in Vault panel", () => {
     });
   });
 
+  test("adds, filters, reveals, and edits SSH username & password credentials", async () => {
+    const s = await open();
+    await until(() => s.q.queryByText("Facebook"), "the list");
+
+    await s.click("Add");
+    await s.click("SSH credential");
+    await s.click("Username & password");
+    await s.input("Name", "Router Console");
+    await s.input("Username", "admin");
+    await s.input("Password", "s3cr3t-ssh-pw ");
+    await s.input("Allowed hosts (optional)", "192.0.2.1:22");
+    await s.click("Add item");
+
+    await until(() => s.hasRow("Router Console"), "the SSH password row");
+    const rowScope = s.row("Router Console");
+    expect(rowScope.getByText("Password")).toBeTruthy();
+    expect(rowScope.queryByRole("button", { name: "Copy public key" })).toBeNull();
+    expect(
+      rowScope.queryByRole("button", { name: "Copy install command" }),
+    ).toBeNull();
+    expect(s.view.container.textContent).not.toContain("s3cr3t-ssh-pw");
+
+    await s.click("SSH");
+    expect(s.hasRow("Router Console")).toBe(true);
+    expect(s.hasRow("Facebook")).toBe(false);
+
+    // Reveal shows Username and Password
+    await s.act(() =>
+      rtl.fireEvent.click(rowScope.getByRole("button", { name: "Show" })),
+    );
+    const revealed = await until(
+      () => rowScope.queryByLabelText("Revealed values"),
+      "revealed SSH password values",
+    );
+    expect(revealed.textContent).toContain("admin");
+    expect(revealed.textContent).toContain("s3cr3t-ssh-pw");
+
+    // Edit pre-selects Username & password and updates credentials
+    await s.act(() =>
+      rtl.fireEvent.click(rowScope.getByRole("button", { name: "Edit" })),
+    );
+    const editHeading = await until(
+      () => s.q.queryByText("Edit Router Console"),
+      "edit SSH password form",
+    );
+    const editForm = rtl.within(editHeading.closest("form") as HTMLFormElement);
+    expect(
+      (editForm.getByLabelText("Username") as HTMLInputElement).value,
+    ).toBe("admin");
+    expect(
+      (editForm.getByLabelText("Password") as HTMLInputElement).value,
+    ).toBe("s3cr3t-ssh-pw ");
+    await s.act(() =>
+      rtl.fireEvent.input(editForm.getByLabelText("Password"), {
+        target: { value: "updated-ssh-pw" },
+      }),
+    );
+    await s.click("Save changes");
+    await until(
+      () => s.q.queryByText("Edit Router Console") === null,
+      "SSH password edit saved",
+    );
+    const lastUpdate = s.updates.at(-1);
+    expect(lastUpdate?.fields).toMatchObject({
+      name: "Router Console",
+      sshUsername: "admin",
+      hosts: ["192.0.2.1:22"],
+    });
+    expect(lastUpdate?.values).toEqual({
+      type: "ssh_key",
+      password: "updated-ssh-pw",
+    });
+  });
+
   test("clears stale client validation errors and surfaces field-specific Hub rejections", async () => {
     const s = await open({
       items: [f.vaultItem],
@@ -978,7 +1106,7 @@ describe("SSH keys in Vault panel", () => {
     await until(() => s.q.queryByText("Facebook"), "the list");
 
     await s.click("Add");
-    await s.click("SSH key");
+    await s.click("SSH credential");
     await s.input("Name", "Prod Server");
     await s.input(
       "Private key",
@@ -1050,7 +1178,13 @@ describe("SSH keys in Vault panel", () => {
     const actionsDiv = showBtn.parentElement as HTMLElement;
     expect(actionsDiv.className).not.toContain("shrink-0");
     expect(actionsDiv.className).toContain("flex-wrap");
-    for (const label of ["Copy public key", "Show", "Edit", "Delete"]) {
+    for (const label of [
+      "Copy install command",
+      "Copy public key",
+      "Show",
+      "Edit",
+      "Delete",
+    ]) {
       const btn = rowScope.getByRole("button", { name: label });
       expect(btn.className).toContain("min-h-10");
     }
@@ -1070,6 +1204,7 @@ describe("SSH keys in Vault panel", () => {
     expect(pre?.className).toContain("break-all");
     for (const copyLabel of [
       "Copy public key",
+      "Copy install command",
       "Copy private key",
       "Copy passphrase",
     ]) {
@@ -1079,15 +1214,20 @@ describe("SSH keys in Vault panel", () => {
 
     // Add SSH form: responsive source selector, touch-sized file/show controls, text-base textarea.
     await s.click("Add");
-    await s.click("SSH key");
-    const sourceFieldset = s.q.getByRole("group", { name: "SSH key source" });
+    await s.click("SSH credential");
+    const sourceFieldset = s.q.getByRole("group", {
+      name: "SSH authentication method",
+    });
     expect(sourceFieldset.className).toContain("grid-cols-1");
-    expect(sourceFieldset.className).toContain("sm:grid-cols-2");
+    expect(sourceFieldset.className).toContain("sm:grid-cols-3");
     expect(
       s.q.getByRole("button", { name: "Paste / upload key" }).className,
     ).toContain("min-h-11");
     expect(
       s.q.getByRole("button", { name: "Generate Ed25519 key" }).className,
+    ).toContain("min-h-11");
+    expect(
+      s.q.getByRole("button", { name: "Username & password" }).className,
     ).toContain("min-h-11");
 
     const textarea = s.q.getByLabelText("Private key") as HTMLTextAreaElement;
