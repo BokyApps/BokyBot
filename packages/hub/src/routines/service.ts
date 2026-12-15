@@ -49,6 +49,10 @@ export const ROUTINE_TICK_MS = 30_000;
 export const ROUTINE_MIN_GAP_MS = 5 * 60_000;
 /** Later than this past its time, a run is missed rather than started (the Hub was down). */
 export const ROUTINE_MISSED_AFTER_MS = 10 * 60_000;
+/** Initial backoff when a due routine hits transient Conflict / RateLimited. */
+export const ROUTINE_BUSY_RETRY_BASE_MS = 30_000;
+/** Maximum backoff step for transient Conflict / RateLimited routine retries. */
+export const ROUTINE_BUSY_RETRY_MAX_MS = 2 * 60_000;
 
 export interface RoutineServiceOptions {
   storage: Pick<Storage, "db" | "bots" | "conversations" | "runs" | "users">;
@@ -134,6 +138,11 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
    * hadn't returned yet). `fire` picks it up and stops the run once it has an id (SEC-33).
    */
   const killed = new Set<RoutineId>();
+  /** Transient Conflict / RateLimited retry tracking per routine within ROUTINE_MISSED_AFTER_MS. */
+  const busyRetries = new Map<
+    RoutineId,
+    { dueAt: number; attempts: number; cronNextAt: number | null }
+  >();
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
 
@@ -266,6 +275,7 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
       nextRunAt: enabled ? next : null,
     });
     if (!updated) throw notFound();
+    busyRetries.delete(id);
     // Pausing is the kill switch: a run already going for it stops now (SEC-33).
     if (current.enabled && !enabled) stop(userId, id);
     return updated;
@@ -277,7 +287,10 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
    */
   function remove(userId: UserId, id: RoutineId): boolean {
     const deleted = repo.delete(userId, id);
-    if (deleted) stop(userId, id);
+    if (deleted) {
+      busyRetries.delete(id);
+      stop(userId, id);
+    }
     return deleted;
   }
 
@@ -295,16 +308,77 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     let gone = 0;
     for (const row of rows) {
       if (!repo.delete(row.user_id as UserId, row.id as RoutineId)) continue;
+      busyRetries.delete(row.id as RoutineId);
       stop(row.user_id as UserId, row.id as RoutineId);
       gone++;
     }
     return gone;
   }
 
-  /** Runs one routine once; records the start, then how it ended. */
-  async function fire(routine: Routine, at: number): Promise<void> {
+  function observeSentRun(
+    routine: Routine,
+    sent: Awaited<ReturnType<AgentLoop["send"]>>,
+    at: number,
+  ): Promise<void> {
     const { userId } = routine;
-    let runId: RunId | undefined;
+    const runId = sent.runId;
+    running.set(routine.id, runId);
+    if (killed.delete(routine.id)) options.cancel(userId, runId);
+    repo.update(userId, routine.id, {
+      lastRunAt: at,
+      lastRunId: runId,
+      lastStatus: null,
+    });
+    const bg = (async () => {
+      try {
+        const run = await sent.done;
+        const status: RoutineRunStatus =
+          run.status === "succeeded" || run.status === "cancelled"
+            ? run.status
+            : "failed";
+        repo.recordResult(userId, routine.id, run.id, status);
+        try {
+          options.onResult?.(
+            userId,
+            repo.get(userId, routine.id) ?? routine,
+            run,
+          );
+        } catch (e) {
+          logger.warn("a routine result listener failed", {
+            routineId: routine.id,
+            error: e instanceof Error ? e.name : "unknown",
+          });
+        }
+      } catch {
+        repo.recordResult(userId, routine.id, runId, "failed");
+      } finally {
+        if (running.get(routine.id) === runId) {
+          running.delete(routine.id);
+        }
+        firing.delete(routine.id);
+        killed.delete(routine.id);
+      }
+    })();
+    pending.add(bg);
+    void bg.finally(() => pending.delete(bg));
+    return bg;
+  }
+
+  /** Starts one immediate run of `id` without advancing its cron `nextRunAt`. */
+  async function runNow(
+    userId: UserId,
+    id: RoutineId,
+  ): Promise<{ runId: RunId; conversationId: ConversationId }> {
+    const routine = repo.get(userId, id);
+    if (!routine) throw notFound();
+    const user = storage.users.get(userId);
+    if (!user || user.disabled) {
+      throw new RpcError(ErrorCode.Forbidden, "account is disabled");
+    }
+    if (firing.has(routine.id) || running.has(routine.id)) {
+      throw new RpcError(ErrorCode.Conflict, "routine is already running");
+    }
+    const at = now();
     firing.add(routine.id);
     try {
       const sent = await options.send(
@@ -315,45 +389,76 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
           ...(routine.tools ? { tools: routine.tools } : {}),
         },
       );
-      runId = sent.runId;
-      // Tracked before the result is recorded, so pausing or deleting now cancels it (SEC-33).
-      running.set(routine.id, runId);
-      // A pause or delete that landed while the run was starting had nothing to cancel: the
-      // run is tracked only from here. It stops the run now, so "off" means off (SEC-33).
-      if (killed.delete(routine.id)) options.cancel(userId, runId);
-      repo.update(userId, routine.id, {
-        lastRunAt: at,
-        lastRunId: sent.runId,
-        lastStatus: null,
-      });
-      const run = await sent.done;
-      const status: RoutineRunStatus =
-        run.status === "succeeded" || run.status === "cancelled"
-          ? run.status
-          : "failed";
-      repo.recordResult(userId, routine.id, run.id, status);
-      try {
-        options.onResult?.(
-          userId,
-          repo.get(userId, routine.id) ?? routine,
-          run,
-        );
-      } catch (e) {
-        logger.warn("a routine result listener failed", {
-          routineId: routine.id,
-          error: e instanceof Error ? e.name : "unknown",
-        });
-      }
+      observeSentRun(routine, sent, at);
+      return { runId: sent.runId, conversationId: sent.conversationId };
     } catch (e) {
-      if (runId !== undefined) {
-        repo.recordResult(userId, routine.id, runId, "failed");
-        return;
-      }
+      firing.delete(routine.id);
+      killed.delete(routine.id);
+      throw e;
+    }
+  }
+
+  /** Runs one scheduled routine once; retries with backoff on transient Conflict / RateLimited. */
+  async function fire(
+    routine: Routine,
+    at: number,
+    scheduleMeta: {
+      dueAt: number;
+      attempts: number;
+      cronNextAt: number | null;
+    },
+  ): Promise<void> {
+    const { userId } = routine;
+    firing.add(routine.id);
+    try {
+      const sent = await options.send(
+        userId,
+        { conversationId: routine.conversationId, text: routine.prompt },
+        {
+          routineId: routine.id,
+          ...(routine.tools ? { tools: routine.tools } : {}),
+        },
+      );
+      busyRetries.delete(routine.id);
+      await observeSentRun(routine, sent, at);
+    } catch (e) {
+      firing.delete(routine.id);
+      killed.delete(routine.id);
       // Busy (a run already going in its conversation, or too many of the user's at once)
-      // is a skip; anything else (its bot or conversation gone) is a failure.
+      // retries with exponential backoff within ROUTINE_MISSED_AFTER_MS before dropping the cycle.
       const busy =
         e instanceof RpcError &&
         (e.code === ErrorCode.Conflict || e.code === ErrorCode.RateLimited);
+      if (busy) {
+        const delayMs = Math.min(
+          ROUTINE_BUSY_RETRY_BASE_MS * 2 ** scheduleMeta.attempts,
+          ROUTINE_BUSY_RETRY_MAX_MS,
+        );
+        const retryAt = now() + delayMs;
+        const withinWindow =
+          !closed &&
+          retryAt - scheduleMeta.dueAt <= ROUTINE_MISSED_AFTER_MS &&
+          (scheduleMeta.cronNextAt === null ||
+            retryAt < scheduleMeta.cronNextAt);
+        const current = repo.get(userId, routine.id);
+        if (withinWindow && current?.enabled) {
+          busyRetries.set(routine.id, {
+            dueAt: scheduleMeta.dueAt,
+            attempts: scheduleMeta.attempts + 1,
+            cronNextAt: scheduleMeta.cronNextAt,
+          });
+          repo.update(userId, routine.id, {
+            lastRunAt: at,
+            lastRunId: null,
+            lastStatus: "skipped",
+            nextRunAt: retryAt,
+          });
+          return;
+        }
+        busyRetries.delete(routine.id);
+      } else {
+        busyRetries.delete(routine.id);
+      }
       repo.update(userId, routine.id, {
         lastRunAt: at,
         lastRunId: null,
@@ -365,13 +470,6 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
           error: e instanceof RpcError ? e.code : "internal",
         });
       }
-    } finally {
-      if (runId !== undefined && running.get(routine.id) === runId) {
-        running.delete(routine.id);
-      }
-      firing.delete(routine.id);
-      // Never leave a stale kill for the next run, even if the send threw before it applied.
-      killed.delete(routine.id);
     }
   }
 
@@ -379,25 +477,36 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     if (closed || options.active?.() === false) return;
     const at = now();
     for (const due of repo.due(at)) {
+      if (firing.has(due.id)) continue;
       const routine = repo.get(due.userId, due.id);
       if (!routine?.enabled || routine.nextRunAt === undefined) continue;
+      const retryState = busyRetries.get(routine.id);
+      const dueAt = retryState?.dueAt ?? routine.nextRunAt;
       const parsed = parseCron(routine.cron);
-      const next =
+      const computedNext =
         parsed.ok && isTimeZone(routine.timezone)
           ? nextRun(parsed.schedule, routine.timezone, at)
           : null;
+      const next =
+        retryState &&
+        retryState.cronNextAt !== null &&
+        retryState.cronNextAt > at
+          ? retryState.cronNextAt
+          : computedNext;
       // The next time is set before anything starts, so a slow start never runs it twice;
       // a schedule with no next time (or one this runtime can't read any more) pauses.
       const advance = { enabled: next !== null, nextRunAt: next };
-      if (at - routine.nextRunAt > ROUTINE_MISSED_AFTER_MS) {
+      if (at - dueAt > ROUTINE_MISSED_AFTER_MS) {
+        busyRetries.delete(routine.id);
         repo.update(routine.userId, routine.id, {
           ...advance,
-          lastStatus: "missed",
+          lastStatus: retryState ? "skipped" : "missed",
         });
         continue;
       }
       const user = storage.users.get(routine.userId);
       if (!user || user.disabled) {
+        busyRetries.delete(routine.id);
         repo.update(routine.userId, routine.id, {
           ...advance,
           lastStatus: "skipped",
@@ -405,7 +514,11 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
         continue;
       }
       repo.update(routine.userId, routine.id, advance);
-      const p = fire(routine, at).catch((e: unknown) => {
+      const p = fire(routine, at, {
+        dueAt,
+        attempts: retryState?.attempts ?? 0,
+        cronNextAt: next,
+      }).catch((e: unknown) => {
         logger.error("a routine run failed to record", {
           routineId: routine.id,
           error: e instanceof Error ? e.name : "unknown",
@@ -600,6 +713,8 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
           "routine.delete": (conn, params) => ({
             deleted: remove(conn.identity.userId, params.routineId),
           }),
+          "routine.runNow": (conn, params) =>
+            runNow(conn.identity.userId, params.routineId),
           "routine.runs": (conn, params) => {
             const userId = conn.identity.userId;
             if (!repo.get(userId, params.routineId)) throw notFound();
@@ -629,6 +744,7 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
       closed = true;
       if (timer) clearInterval(timer);
       timer = undefined;
+      busyRetries.clear();
       return Promise.allSettled([...pending]).then(() => undefined);
     },
   };

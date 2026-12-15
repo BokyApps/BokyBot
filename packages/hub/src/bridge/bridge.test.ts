@@ -1045,7 +1045,35 @@ describe("security review hardening", () => {
       // Nor the owner's vault, which every owner chat is offered unasked.
       expect(ownerTools).toContain("vault_list");
       expect(appTools.filter((n) => n.startsWith("vault_"))).toEqual([]);
+      // Private memory/wiki/files tools are also hidden unless explicitly granted in readScopes.
+      expect(
+        appTools.filter(
+          (n) =>
+            n.startsWith("memory_") ||
+            n.startsWith("wiki_") ||
+            n.startsWith("files_"),
+        ),
+      ).toEqual([]);
       expect(appTools.length).toBeGreaterThan(0);
+
+      // Granting readScopes: ["memory"] exposes memory read tools while keeping vault/files hidden.
+      await h.socket.call(ClientToHub, "bridge.update", {
+        id: h.app.id as never,
+        readScopes: ["memory"],
+      });
+      await h.call("/bots/alfred/messages", { body: { text: "app asks" } });
+      const scopedTools =
+        h.llm.requests.at(-1)?.tools?.map((t) => t.name) ?? [];
+      expect(
+        scopedTools.some(
+          (n) => n.startsWith("memory_") || n.startsWith("wiki_"),
+        ),
+      ).toBe(
+        ownerTools.some(
+          (n) => n.startsWith("memory_") || n.startsWith("wiki_"),
+        ),
+      );
+      expect(scopedTools.filter((n) => n.startsWith("vault_"))).toEqual([]);
     },
     T,
   );

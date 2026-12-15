@@ -45,6 +45,8 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
         owner: e.data.run.userId,
         conversationId: e.data.run.conversationId,
       };
+    case "run.text":
+      return { conversationId: e.data.conversationId };
     case "trace.step":
       return {
         owner: e.data.step.userId,

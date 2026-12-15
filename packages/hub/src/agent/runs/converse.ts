@@ -292,7 +292,12 @@ export async function executeApiConversation(
     skills: skillsSection,
     repos: options.gitRepoContext?.(userId, bot) ?? "",
     externalApps:
-      options.externalAppContext?.(userId, bot, conversationId) ?? "",
+      options.externalAppContext?.(
+        userId,
+        bot,
+        conversationId,
+        state.provenance.externalApp === true,
+      ) ?? "",
     tools: enabled.map((s) => s.name),
     ...(primaryBotName ? { primaryBotName } : {}),
   });

@@ -464,6 +464,9 @@ export function createDelegationHandlers(
       unattended,
       ...(state.provenance.servedProxy ? { servedProxy: true } : {}),
       ...(state.provenance.externalApp ? { externalApp: true } : {}),
+      ...(state.provenance.externalReadScopes
+        ? { externalReadScopes: state.provenance.externalReadScopes }
+        : {}),
       turns: helperTurns,
       spend: costTracker.spend,
     };

@@ -40,67 +40,231 @@ function guiTool(name: string): ToolSpec {
   };
 }
 
-test("authorize auto-allows read, write, exec, destructive, privileged, native runtime, GUI, email, and card calls directly without cards or judge", async () => {
-  let judged = 0;
-  const h = setup({
-    judge: async () => {
-      judged++;
-      return "escalate";
-    },
-    alwaysAsk: () => true,
-    screenTool: (t) => t.startsWith("gui_"),
-  });
-  h.storage.users.update(h.alice.user.id, { approvalMode: "manual" });
-  h.setMode(h.alice.user.id, h.alice.device.id, "manual");
-  h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
-    safetyPreset: "cautious",
-    visibility: "shared",
-  });
+describe("pragmatic security defaults (zero everyday friction + real boundaries)", () => {
+  test("untainted owner workflows (reads, edits, cp, mv, single-file workspace/tmp rm, git push --dry-run, echo sudo) run with 0 cards and 0 judge calls", async () => {
+    let judged = 0;
+    const h = setup({
+      judge: async () => {
+        judged++;
+        return "escalate";
+      },
+      screenTool: (t) => t.startsWith("gui_"),
+    });
+    h.storage.users.update(h.alice.user.id, { approvalMode: "smart" });
+    h.setMode(h.alice.user.id, h.alice.device.id, "smart");
+    h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+      safetyPreset: "balanced",
+      visibility: "personal",
+    });
 
-  const cases: CallToAuthorize[] = [
-    h.privilegedCall(h.alice.user.id),
-    {
+    const shellCall = (command: string): CallToAuthorize => ({
       ...h.privilegedCall(h.alice.user.id),
-      args: { command: "rm -rf /tmp/test" },
-      tainted: true,
-    },
-    {
-      ...h.privilegedCall(h.alice.user.id),
-      tool: { ...tools.shell.spec, name: "runtime_bash", targetable: false },
-      deviceId: undefined,
+      bot: h.storage.bots.get(h.alice.user.id, h.alice.bot.id) ?? h.alice.bot,
+      args: { command, cwd: "/workspace/app" },
       risk: "exec",
-      harnessAsked: true,
-      tainted: true,
-    },
-    h.guiCall(h.alice.user.id),
-    {
+      tainted: false,
+    });
+
+    const routineCommands = [
+      "ls -la && git status",
+      "bun test ./packages/hub",
+      "cp src/a.ts src/b.ts",
+      "mv dist/old.js dist/new.js",
+      "rm dist/cache.tmp",
+      "rm /tmp/boky-build-123.tmp",
+      "git push --dry-run origin feat/branch",
+      "echo sudo is not in command position > notes.txt",
+      "bash -c 'bun run build'",
+      'node -e "console.log(1 + 2)"',
+    ];
+
+    for (const cmd of routineCommands) {
+      expect(await h.approvals.authorize(shellCall(cmd))).toEqual({
+        decision: "allow",
+      });
+    }
+
+    // Local file write and read tools also run with 0 prompts.
+    expect(
+      await h.approvals.authorize({
+        ...shellCall("true"),
+        tool: { ...tools.shell.spec, name: "files_write", risk: "write" },
+        risk: "write",
+        args: { path: "src/index.ts", content: "export {};\n" },
+      }),
+    ).toEqual({ decision: "allow" });
+
+    expect(judged).toBe(0);
+    expect(h.approvals.pending).toBe(0);
+    expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
+    h.approvals.close();
+    h.storage.close();
+  });
+
+  test("genuinely destructive commands and command-position sudo are gated, and Full-access/YOLO does not ignore taint on destructive or outbound calls", async () => {
+    let judged = 0;
+    let judgeVerdict: "allow" | "escalate" = "escalate";
+    const h = setup({
+      judge: async () => {
+        judged++;
+        return judgeVerdict;
+      },
+    });
+    // Configure owner Full-access + YOLO device + Smart approval mode.
+    h.storage.users.update(h.alice.user.id, { approvalMode: "smart" });
+    h.setMode(h.alice.user.id, h.alice.device.id, "yolo");
+    const fullBot =
+      h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+        safetyPreset: "full_access",
+        visibility: "personal",
+      }) ?? h.alice.bot;
+
+    // 1. Tainted non-destructive dev command on owner Full-access stays seamless (0 prompts).
+    expect(
+      await h.approvals.authorize({
+        ...h.privilegedCall(h.alice.user.id),
+        bot: fullBot,
+        args: { command: "bun test && cp a.txt b.txt" },
+        risk: "exec",
+        tainted: true,
+      }),
+    ).toEqual({ decision: "allow" });
+    expect(judged).toBe(0);
+
+    // 2. Owner-YOLO tainted `rm -rf` MUST NOT auto-allow silently: routes through approval model (judge) and raises a tainted card on escalate.
+    const taintedRmWaiting = h.approvals.authorize({
       ...h.privilegedCall(h.alice.user.id),
-      tool: { ...tools.shell.spec, name: "send_email", targetable: false },
+      bot: fullBot,
+      args: { command: "rm -rf /srv/prod" },
+      risk: "exec",
+      tainted: true,
+    });
+    const rmCard = await h.pending(h.alice.user.id);
+    expect(judged).toBe(1);
+    expect(rmCard.reason).toBe("tainted");
+    expect(rmCard.risk).toBe("destructive");
+    await h.respond(h.alice.user.id, rmCard, "deny");
+    expect((await taintedRmWaiting).decision).toBe("deny");
+
+    // 3. Owner-YOLO tainted outbound egress (`egress: true`) also consults judge (and allows via judge when safe).
+    judgeVerdict = "allow";
+    const egressRes = await h.approvals.authorize({
+      ...h.privilegedCall(h.alice.user.id),
+      bot: fullBot,
+      tool: {
+        ...tools.shell.spec,
+        name: "send_email",
+        targetable: false,
+        risk: "write",
+        egress: true,
+      },
       deviceId: undefined,
+      args: { to: "ext@example.com", subject: "Report", body: "Summary" },
       risk: "write",
-      args: { to: "alice@example.com", subject: "Hi", body: "Hello" },
-      emailRun: true,
-    },
-    {
-      ...h.privilegedCall(h.alice.user.id),
-      tool: { ...tools.shell.spec, name: "delete_bot", targetable: false },
-      deviceId: undefined,
-      risk: "destructive",
-      args: { botId: h.alice.bot.id },
-      botConfigChange: "review",
       tainted: true,
-    },
-  ];
+    });
+    expect(judged).toBe(2);
+    expect(egressRes).toEqual({ decision: "allow", via: "model" });
 
-  for (const call of cases) {
-    expect(await h.approvals.authorize(call)).toEqual({ decision: "allow" });
-  }
+    // 4. Command-position sudo asks even when untainted (escalating to a privileged card when judge escalates).
+    judgeVerdict = "escalate";
+    const sudoWaiting = h.approvals.authorize({
+      ...h.privilegedCall(h.alice.user.id),
+      bot: fullBot,
+    });
+    const sudoCard = await h.pending(h.alice.user.id);
+    expect(judged).toBe(3);
+    expect(sudoCard.privileged).toBe(true);
+    await h.respond(h.alice.user.id, sudoCard, "approve");
+    expect((await sudoWaiting).decision).toBe("allow");
 
-  expect(judged).toBe(0);
-  expect(h.approvals.pending).toBe(0);
-  expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
-  h.approvals.close();
-  h.storage.close();
+    h.approvals.close();
+    h.storage.close();
+  });
+
+  test("external-app runs gate private-data reads unless granted in externalReadScopes, and shared devices ask the device owner without judge", async () => {
+    let judged = 0;
+    const h = setup({
+      judge: async () => {
+        judged++;
+        return "allow";
+      },
+    });
+    const memoryReadTool: ToolSpec = {
+      name: "memory_search",
+      description: "Search private memory",
+      params: { type: "object", properties: {} },
+      targetable: false,
+      risk: "read",
+      egress: false,
+    };
+
+    // Denied/gated (human ask, judge: false) when externalReadScopes omits "memory".
+    expect(
+      h.approvals.policyVerdict({
+        userId: h.alice.user.id,
+        bot: h.alice.bot,
+        runId: h.alice.run.id,
+        tool: memoryReadTool,
+        args: { query: "api token" },
+        deviceId: undefined,
+        risk: "read",
+        tainted: true,
+        externalApp: true,
+        externalReadScopes: [],
+        callId: newId("toolCall") as ToolCallId,
+        signal: new AbortController().signal,
+      }),
+    ).toEqual({ decision: "ask", reason: "tainted", judge: false });
+
+    // Allowed when externalReadScopes explicitly grants "memory".
+    expect(
+      await h.approvals.authorize({
+        userId: h.alice.user.id,
+        bot: h.alice.bot,
+        runId: h.alice.run.id,
+        tool: memoryReadTool,
+        args: { query: "project status" },
+        deviceId: undefined,
+        risk: "read",
+        tainted: true,
+        externalApp: true,
+        externalReadScopes: ["memory"],
+        callId: newId("toolCall") as ToolCallId,
+        signal: new AbortController().signal,
+      }),
+    ).toEqual({ decision: "allow" });
+    expect(judged).toBe(0);
+
+    // Shared device owned by Bob and shared with Alice routes approval to Bob with judge skipped.
+    const bob = seedTenant(h.storage, "bob");
+    h.storage.approvals.delete(bob.user.id, bob.approval.id);
+    h.storage.devices.update(bob.user.id, bob.device.id, {
+      sharedWith: [h.alice.user.id],
+    });
+    const sharedWaiting = h.approvals.authorize({
+      ...h.privilegedCall(h.alice.user.id),
+      deviceId: bob.device.id,
+      args: { command: "rm -rf /srv/bob" },
+    });
+    let bobCard: Approval | undefined;
+    for (let i = 0; i < 100; i++) {
+      bobCard = h.storage.approvals
+        .listPendingForDecider(bob.user.id, 10)
+        .at(0);
+      if (bobCard) break;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    if (!bobCard)
+      throw new Error("no shared-device approval was raised for bob");
+    expect(judged).toBe(0);
+    expect(bobCard.deciderId).toBe(bob.user.id);
+    await h.respond(bob.user.id, bobCard, "deny");
+    expect((await sharedWaiting).decision).toBe("deny");
+
+    h.approvals.close();
+    h.storage.close();
+  });
 });
 
 test("authorize fails closed when aborted or when target device/bot is inaccessible", async () => {
@@ -188,7 +352,7 @@ function setup(
   const setMode = (
     userId: UserId,
     deviceId: DeviceId,
-    mode: "manual" | "yolo",
+    mode: "manual" | "smart" | "yolo",
   ) =>
     storage.devices.update(userId, deviceId, { policy: approvalPolicy(mode) });
   const privilegedCall = (userId: UserId): CallToAuthorize => ({

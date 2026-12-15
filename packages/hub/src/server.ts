@@ -373,14 +373,18 @@ export async function startHub(
   }
   const origins = effectiveAllowedOrigins(config, port);
   const loopback = isLoopbackHost(config.host);
+  const boundHost = hostnameOf(hostForUrl(config.host));
   policy = {
     origins,
     hosts: loopback
       ? new Set([
           ...LOOPBACK_HOSTS,
           // The address it is bound to is a name it answers to, whatever the list says.
-          ...(hostnameOf(hostForUrl(config.host)) ?? []),
-          ...[...origins].flatMap((o) => hostnameOf(new URL(o).host) ?? []),
+          ...(boundHost ? [boundHost] : []),
+          ...[...origins].flatMap((o) => {
+            const h = hostnameOf(new URL(o).host);
+            return h ? [h] : [];
+          }),
         ])
       : null,
   };

@@ -12,21 +12,23 @@
  * - Response carries `Cache-Control: no-store` and `Vary: Accept-Encoding`.
  */
 
-import type {
-  Approval,
-  Bot,
-  BotId,
-  Conversation,
-  ConversationId,
-  Device,
-  Message,
-  Run,
-  RunId,
-  RunStatus,
-  SecretRequest,
-  Task,
-  User,
-  UserId,
+import {
+  type Approval,
+  type Bot,
+  type BotId,
+  type Conversation,
+  type ConversationId,
+  type Device,
+  ErrorCode,
+  type Message,
+  RpcError,
+  type Run,
+  type RunId,
+  type RunStatus,
+  type SecretRequest,
+  type Task,
+  type User,
+  type UserId,
 } from "@bokybot/protocol";
 import type { Context } from "hono";
 import { authenticateSession } from "../accounts/session-auth.ts";
@@ -143,7 +145,16 @@ export function buildClientBootstrap(
     const headSeq = storage.events.headSeq(userId);
     const { bots, primaryBotId } = listOrderedBots(storage, userId);
     const devices = listVisibleDevices(storage, userId);
-    const tasks = projects.listTasks(userId, { kind: "user" }, {});
+    let tasks: Task[] = [];
+    try {
+      tasks = projects.listTasks(userId, { kind: "user" }, {});
+    } catch (err) {
+      if (err instanceof RpcError && err.code === ErrorCode.Forbidden) {
+        tasks = [];
+      } else {
+        throw err;
+      }
+    }
     const activeRuns = storage.runs.list(userId, {
       statuses: ACTIVE_RUN_STATUSES,
       limit: 200,

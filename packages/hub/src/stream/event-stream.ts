@@ -342,6 +342,8 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       case "run.updated":
       case "run.finished":
         return event.data.run.conversationId;
+      case "run.text":
+        return event.data.conversationId;
       case "trace.step":
         return event.data.step.conversationId;
       case "approval.requested":

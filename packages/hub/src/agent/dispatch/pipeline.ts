@@ -35,6 +35,7 @@ import {
   type UserId,
   validateArgs,
 } from "@bokybot/protocol";
+import { isExternalPrivateReadDenied } from "../../approvals/external-scopes.ts";
 import { effectiveCommandRisk } from "../../approvals/shell-risk.ts";
 import type { Logger } from "../../log.ts";
 import type { DeviceDirectory } from "../../nodes/index.ts";
@@ -631,17 +632,25 @@ export function createToolExecutionPipeline(
       !spec.targetable &&
       !provenance.externalApp &&
       (ctx.runTools.get(spec.name)?.ownWiki === true ||
-        ctx.runTools.get(spec.name)?.ownProjects === true);
+        (ctx.runTools.get(spec.name)?.ownProjects === true && !state.tainted));
     // External Bot Bridge: on a run an external app started, every call beyond a read
-    // (device tools included) goes to the owner on a card, whatever the mode, never to the
-    // approval model: the app's words are not the owner's say-so.
+    // (device tools included) AND every ungranted private-data read goes to the owner on a
+    // card, whatever the mode, never to the approval model.
+    const externalPrivateReadBlocked =
+      provenance.externalApp === true &&
+      isExternalPrivateReadDenied(
+        spec.name,
+        provenance.externalReadScopes,
+        spec,
+      );
     const toolRequiresApproval =
       !askPerson &&
-      (risk !== "read" || declaredRisk !== "read") &&
-      (provenance.externalApp === true ||
-        (!spec.targetable &&
-          !ownHubStore &&
-          ctx.runTools.get(spec.name)?.askOnWrite === true));
+      (externalPrivateReadBlocked ||
+        ((risk !== "read" || declaredRisk !== "read") &&
+          (provenance.externalApp === true ||
+            (!spec.targetable &&
+              !ownHubStore &&
+              ctx.runTools.get(spec.name)?.askOnWrite === true))));
     let decision: Authorization;
     if (ownHubStore) {
       decision = { decision: "allow" };
@@ -670,6 +679,9 @@ export function createToolExecutionPipeline(
             : {}),
           ...(provenance.emailRun ? { emailRun: true } : {}),
           ...(provenance.externalApp ? { externalApp: true } : {}),
+          ...(provenance.externalReadScopes
+            ? { externalReadScopes: provenance.externalReadScopes }
+            : {}),
           callId,
           signal,
         });
@@ -762,6 +774,26 @@ export function createToolExecutionPipeline(
       // and the tool's own checks, so text later refused or denied leaves a pending hold;
       // see logs/fix-93-notes.md.
       const keep = KEPT_TEXT_ARGS[spec.name];
+      const scrubNestedStrings = (val: unknown): unknown => {
+        if (typeof val === "string") {
+          return logger.scrub(
+            ctx.held(
+              val,
+              ctx.foundIn({ kind: "tool", tool: spec.name }, { exposed: true }),
+            ),
+          );
+        }
+        if (Array.isArray(val)) return val.map(scrubNestedStrings);
+        if (val && typeof val === "object") {
+          return Object.fromEntries(
+            Object.entries(val as Record<string, unknown>).map(([k, v]) => [
+              k,
+              scrubNestedStrings(v),
+            ]),
+          );
+        }
+        return val;
+      };
       const args =
         keep === undefined
           ? valid.args
@@ -770,15 +802,29 @@ export function createToolExecutionPipeline(
                 keep.includes(key) && typeof value === "string"
                   ? [
                       key,
-                      ctx.held(
-                        value,
-                        ctx.foundIn(
-                          { kind: "tool", tool: spec.name },
-                          { exposed: true },
-                        ),
-                      ),
+                      spec.name === "external_app_send"
+                        ? logger.scrub(
+                            ctx.held(
+                              value,
+                              ctx.foundIn(
+                                { kind: "tool", tool: spec.name },
+                                { exposed: true },
+                              ),
+                            ),
+                          )
+                        : ctx.held(
+                            value,
+                            ctx.foundIn(
+                              { kind: "tool", tool: spec.name },
+                              { exposed: true },
+                            ),
+                          ),
                     ]
-                  : [key, value],
+                  : spec.name === "external_app_send" &&
+                      key === "metadata" &&
+                      value !== undefined
+                    ? [key, scrubNestedStrings(value)]
+                    : [key, value],
               ),
             );
       return runHubTool(tool, args, auditBase, callId, risk, emittedBy);

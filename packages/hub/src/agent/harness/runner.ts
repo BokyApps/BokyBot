@@ -630,7 +630,8 @@ export async function executeRuntime(
         capabilities: options.capabilityContext?.(bot) ?? "",
         repos: options.gitRepoContext?.(userId, bot) ?? "",
         externalApps:
-          options.externalAppContext?.(userId, bot, conversationId) ?? "",
+          options.externalAppContext?.(userId, bot, conversationId, external) ??
+          "",
         ...(ctx.skillsSection ? { skills: ctx.skillsSection } : {}),
         tools: mcp.catalog(),
         bots: ctx.roster,

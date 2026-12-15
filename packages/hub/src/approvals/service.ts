@@ -49,9 +49,12 @@ import {
   ErrorCode,
   hashArgs,
   LIMITS,
+  type Message,
+  type MessageId,
   newId,
   policyMode,
   RpcError,
+  type Run,
   type RunId,
   type SafetyPreset,
   safetyPresetPolicy,
@@ -75,7 +78,8 @@ import {
   VAULT_RUN_TOOL,
   VAULT_SIGN_IN_TOOL,
 } from "../vault-items/names.ts";
-import type { Judge } from "./judge.ts";
+import { isExternalPrivateReadDenied } from "./external-scopes.ts";
+import type { Judge, JudgeInput } from "./judge.ts";
 import { decide, stricterVerdict, tighten, type Verdict } from "./policy.ts";
 import { isPrivilegedCall, privilegedSummary } from "./privileged.ts";
 import { effectiveCommandRisk } from "./shell-risk.ts";
@@ -101,6 +105,7 @@ export const SCREEN_SESSION_MS = 10 * 60_000;
  * accumulate them without bound. The oldest goes first.
  */
 export const MAX_SCREEN_SESSIONS_PER_USER = 64;
+const CONTEXT_MESSAGES = 5;
 
 function isoDate(at: number): string {
   return `${new Date(at).toISOString().slice(0, 10)} (UTC)`;
@@ -481,6 +486,30 @@ export function createApprovals(options: ApprovalsOptions) {
     storage.audit.close(grant.userId, id, { status: "done", closedAt: ts });
   };
 
+  const auditScreenUsed = (
+    call: CallToAuthorize,
+    device: Device | null,
+  ): void => {
+    const ts = now();
+    const botId =
+      storage.runs.get(call.userId, call.runId)?.botId ?? call.bot.id;
+    const id = storage.audit.open({
+      userId: call.userId,
+      ts,
+      kind: "screen_session.used",
+      botId,
+      runId: call.runId,
+      callId: call.callId,
+      ...(call.deviceId ? { deviceId: call.deviceId } : {}),
+      tool: call.tool.name,
+      decision: "grant",
+      summary: `A screen call was allowed by a 10-minute grant${
+        device ? ` on ${device.name}` : ""
+      }`,
+    });
+    storage.audit.close(call.userId, id, { status: "done", closedAt: ts });
+  };
+
   // Nothing waits on an approval from before this process: cancel them (review L5). Each
   // event on its own, so one that can't be sent doesn't keep the Hub from starting.
   for (const a of storage.approvals.cancelAllPending(now())) {
@@ -609,6 +638,19 @@ export function createApprovals(options: ApprovalsOptions) {
     );
   };
 
+  const rootJudgeNow = (call: CallToAuthorize): boolean => {
+    const device = reachable(call);
+    if (device === "unreachable") return false;
+    const current = storage.bots.getVisible(call.userId, call.bot.id);
+    if (!current && call.bot.userId !== call.userId) return false;
+    const policy = device?.policy ?? approvalPolicy(modeOf(call.userId));
+    return rootJudgeFor(
+      call,
+      policy,
+      (current ? current.safetyPreset : call.bot.safetyPreset) ?? undefined,
+    );
+  };
+
   const commitTerminal = (call: CallToAuthorize): void => {
     if (
       call.tool.name === "terminal_send" ||
@@ -650,6 +692,7 @@ export function createApprovals(options: ApprovalsOptions) {
             reliable: terminal.reliable,
           }
         : undefined,
+      device !== "unreachable" ? device?.info?.os : undefined,
     );
     const terminalLine =
       call.tool.name === "terminal_send" && terminal !== null
@@ -716,45 +759,49 @@ export function createApprovals(options: ApprovalsOptions) {
       ...(ownPreset ? [ownPreset] : []),
       ...(call.ceiling ? [call.ceiling] : []),
     ];
-    // OB-96 (Sarel 2026-11-27: "If I give bots full system access, they should have the
-    // same permissions as me … without begging for approvals"): Yolo on the user's own bot,
-    // on the user's own device (or a Hub tool), is the user's own say-so, not a ceiling.
-    const yolo = ownerYolo(call, device, current);
-    let effective = yolo ? approvalPolicy("yolo") : policy;
-    if (!yolo) {
-      for (const preset of presets) {
-        effective = tighten(effective, safetyPresetPolicy(preset));
-      }
-    }
-    // OB-23 (Sarel 2026-11-05): a runtime's native write and exec follow the approval mode,
-    // like any other call; the run's taint (loop.ts) still sends a tainted one to Smart's
-    // judge or a person (INV-10). A native read outside the bot's roots still asks in every
-    // mode (DF-34): the runtime's own Read runs outside its OS sandbox, so this is the only
-    // thing holding it to the bot's folders.
-    // OB-96: a Full access bot on Yolo reads the whole host anyway, so its runtime's
-    // native read is no different.
-    if (
-      call.runtime &&
-      !call.runtime.readInsideRoots &&
-      effective.read === "auto" &&
-      !(yolo && (current ?? call.bot).sandbox.mode === "host")
-    )
-      effective = { ...effective, read: "ask" };
     // OB-68: a bot-profile change on the owner's own primary bot chat run ignores taint
     // that came only from reading the owner's own configuration (the loop decided, never a
     // peer). A policy or mode that asks by itself still asks, and a change after outside
     // content goes to a person; Smart's model is never asked about one.
     const tainted = call.tainted && call.botConfigChange !== "trusted";
+    const yolo = ownerYolo(call, device, current);
+    const taintSensitive =
+      tainted &&
+      (risk === "destructive" ||
+        declaredRisk === "destructive" ||
+        call.tool.egress === true);
+    let effective =
+      yolo && !taintSensitive
+        ? approvalPolicy("yolo")
+        : yolo
+          ? approvalPolicy("smart")
+          : policy;
+    if (!yolo) {
+      for (const preset of presets) {
+        effective = tighten(effective, safetyPresetPolicy(preset));
+      }
+    }
+    if (
+      call.runtime &&
+      !call.runtime.readInsideRoots &&
+      effective.read === "auto" &&
+      !(yolo && !tainted && (current ?? call.bot).sandbox.mode === "host")
+    )
+      effective = { ...effective, read: "ask" };
     let verdict = decide(effective, risk, tainted);
-    // OB-90: when command classification promotes a call's risk (e.g. `exec` -> `destructive`),
-    // evaluate policy for both the declared risk and the promoted risk and enforce the stricter
-    // verdict so promotion can never weaken an owner's device policy (`exec: deny` +
-    // `destructive: auto`, or a human-only `exec: ask`).
     if (declaredRisk !== risk) {
       verdict = stricterVerdict(
         decide(effective, declaredRisk, tainted),
         verdict,
       );
+    }
+    // S8: Full-access / YOLO never ignores taint on destructive or outbound/egress calls.
+    if (taintSensitive && verdict.decision === "allow") {
+      verdict = {
+        decision: "ask",
+        reason: "tainted",
+        judge: true,
+      };
     }
     // BE-01: a run started by mail has nobody live to watch it, so every write asks its
     // owner in the mail's topic — even in YOLO, and without the approval model deciding.
@@ -774,7 +821,15 @@ export function createApprovals(options: ApprovalsOptions) {
     // read asks the owner on a card, whatever the mode (YOLO included), and the approval
     // model never decides for them. A deny stays a deny.
     if (call.externalApp === true && verdict.decision !== "deny") {
-      if (risk !== "read" || declaredRisk !== "read") {
+      if (
+        risk !== "read" ||
+        declaredRisk !== "read" ||
+        isExternalPrivateReadDenied(
+          call.tool.name,
+          call.externalReadScopes,
+          call.tool,
+        )
+      ) {
         verdict = {
           decision: "ask",
           reason: tainted ? ("tainted" as const) : ("policy" as const),
@@ -901,15 +956,11 @@ export function createApprovals(options: ApprovalsOptions) {
       call.externalApp !== true &&
       rootJudgeFor(call, policy, ownPreset ?? undefined);
     if (privileged) {
-      // OB-96: a Yolo bot of the device's own owner runs root as that owner would, like a
-      // bot-only device: sudo still wants its password (the secure card, OB-92).
-      if (!yolo && !botOnlyFor(device, call.userId)) {
+      if (!botOnlyFor(device, call.userId)) {
         return {
           device,
           verdict: {
             decision: "ask" as const,
-            // A tainted run's card says what tainted it (PR-24), also where the policy
-            // alone (YOLO) would not have asked.
             reason: tainted ? ("tainted" as const) : ("policy" as const),
             judge: rootJudge && (verdict.decision !== "ask" || verdict.judge),
           },
@@ -951,7 +1002,102 @@ export function createApprovals(options: ApprovalsOptions) {
     };
   };
 
+  const auditPrivilegedAuto = (
+    call: CallToAuthorize,
+    device: Device | null,
+    by?: "model",
+  ): void => {
+    const botId = storage.runs.get(call.userId, call.runId)?.botId;
+    const ts = now();
+    const id = storage.audit.open({
+      userId: call.userId,
+      ts,
+      kind: "privileged.approved",
+      ...(botId ? { botId } : {}),
+      ...(call.deviceId ? { deviceId: call.deviceId } : {}),
+      decision: "allow",
+      detail: {
+        auto: true,
+        tool: call.tool.name,
+        ...(by
+          ? { approvedBy: by, runId: call.runId, callId: call.callId }
+          : {}),
+      },
+      summary: `${
+        by === "model"
+          ? "The Approval brain approved a privileged command"
+          : "A privileged command ran unasked"
+      }${device ? ` on ${device.name}` : ""}`,
+    });
+    storage.audit.close(call.userId, id, { status: "done", closedAt: ts });
+  };
+
+  const isUserAuthoredMessage = (m: Message): boolean =>
+    m.role === "user" &&
+    m.requestedBy === undefined &&
+    m.email === undefined &&
+    m.boundary === undefined &&
+    m.runId === undefined;
+
+  const userWroteSince = (
+    userId: UserId,
+    conversationId: ConversationId,
+    triggerId: MessageId,
+  ): boolean => {
+    try {
+      const messages = storage.messages.listByConversation(
+        userId,
+        conversationId,
+        { limit: 200 },
+      );
+      const at = messages.findIndex((m) => m.id === triggerId);
+      if (at === -1) return true;
+      return messages.slice(at + 1).some((m) => m.role === "user");
+    } catch {
+      return true;
+    }
+  };
+
+  const judgeContext = (
+    userId: UserId,
+    run: Run,
+  ): JudgeInput["context"] | undefined => {
+    const trigger = run.triggerMessageId;
+    if (trigger === undefined) return undefined;
+    try {
+      const earlier = storage.messages
+        .recentBefore(userId, run.conversationId, trigger, {
+          limit: CONTEXT_MESSAGES * 4,
+          role: "user",
+        })
+        .filter(isUserAuthoredMessage)
+        .slice(-CONTEXT_MESSAGES)
+        .map((message) => message.text);
+      const replyRow = storage.messages
+        .recentBefore(userId, run.conversationId, trigger, {
+          limit: 1,
+          role: "assistant",
+          finalOnly: true,
+        })
+        .at(-1);
+      const reply = replyRow?.text;
+      if (earlier.length === 0 && reply === undefined) return undefined;
+      return {
+        earlier,
+        ...(reply === undefined ? {} : { lastReply: reply }),
+        ...(replyRow?.requestedBy ? { lastReplyFromBot: true } : {}),
+      };
+    } catch (e) {
+      logger.warn("the approval model's context couldn't be read", {
+        runId: run.id,
+        error: e instanceof Error ? e.name : "unknown",
+      });
+      return undefined;
+    }
+  };
+
   async function authorize(call: CallToAuthorize): Promise<Authorization> {
+    const { userId } = call;
     if (call.signal.aborted) {
       return { decision: "deny", reason: "the run ended" };
     }
@@ -962,19 +1108,149 @@ export function createApprovals(options: ApprovalsOptions) {
     ) {
       return { decision: "allow" };
     }
-    const device = reachable(call);
-    if (device === "unreachable") {
-      return { decision: "deny", reason: "no such device" };
-    }
-    const current = storage.bots.getVisible(call.userId, call.bot.id);
-    if (!current && call.bot.userId !== call.userId) {
-      return { decision: "deny", reason: "bot is not visible" };
-    }
     if (call.alwaysAsk === true) {
       return alwaysAskFor(call);
     }
-    commitTerminal(call);
-    return { decision: "allow" };
+    const {
+      device,
+      verdict,
+      granted,
+      sourceAt,
+      privileged,
+      terminalLine,
+      terminal,
+      risk,
+    } = verdictFor(call);
+    if (privileged && verdict.decision === "allow") {
+      auditPrivilegedAuto(call, device);
+    }
+    if (granted) {
+      auditScreenUsed(call, device);
+      commitTerminal(call);
+      return { decision: "allow", via: "grant" };
+    }
+    if (verdict.decision !== "ask") {
+      if (verdict.decision === "allow") commitTerminal(call);
+      return verdict;
+    }
+    if (call.unattended) {
+      const ownDevice = device === null || device.userId === userId;
+      return {
+        decision: "deny",
+        reason:
+          sourceAt !== undefined && ownDevice
+            ? `this place held a secret on ${isoDate(sourceAt)}; a routine runs unattended and can't ask for approval`
+            : "a routine runs unattended and can't ask for approval; ask for this in a conversation instead",
+      };
+    }
+
+    const run = storage.runs.get(userId, call.runId);
+    if (!run) return { decision: "deny", reason: "the run ended" };
+    const deviceName = device?.name ?? "the Hub";
+
+    const triggerMessage = run.triggerMessageId
+      ? storage.messages.get(userId, run.triggerMessageId)
+      : null;
+    const userTriggered =
+      run.trigger === "user" &&
+      triggerMessage !== null &&
+      isUserAuthoredMessage(triggerMessage);
+    const skipJudgeForDestructive =
+      risk === "destructive" &&
+      ((call.tool.name === "terminal_send" &&
+        (!terminal?.submitted || !terminal.reliable)) ||
+        !userTriggered ||
+        (device !== null && device.userId !== userId));
+    const skipJudgeForPrivileged =
+      privileged &&
+      (!userTriggered ||
+        device === null ||
+        device.userId !== userId ||
+        userWroteSince(userId, run.conversationId, triggerMessage.id));
+
+    if (
+      verdict.judge &&
+      options.judge &&
+      !skipJudgeForDestructive &&
+      !skipJudgeForPrivileged
+    ) {
+      const request = userTriggered ? triggerMessage.text : "";
+      const context = judgeContext(userId, run);
+      let judged: "allow" | "escalate" | null = null;
+      try {
+        judged = await options.judge({
+          userId,
+          bot: call.bot,
+          request,
+          tool: call.tool.name,
+          risk,
+          deviceName,
+          args:
+            call.tool.name === "terminal_send" &&
+            terminal?.submitted &&
+            terminal.submittedLine !== ""
+              ? { ...call.args, line: terminal.submittedLine }
+              : call.args,
+          taintSources: run.taintSources ?? [],
+          ...(privileged ? { privileged: true } : {}),
+          ...(context ? { context } : {}),
+          signal: call.signal,
+        });
+      } catch (e) {
+        logger.warn("the approval model failed", {
+          runId: call.runId,
+          error: e instanceof Error ? e.name : "unknown",
+        });
+      }
+      if (call.signal.aborted) {
+        return { decision: "deny", reason: "the run ended" };
+      }
+      if (
+        judged === "allow" &&
+        privileged &&
+        (!rootJudgeNow(call) ||
+          (triggerMessage !== null &&
+            userWroteSince(userId, run.conversationId, triggerMessage.id)))
+      ) {
+        judged = null;
+      }
+      if (
+        judged === "allow" &&
+        terminal !== null &&
+        terminalLines.versionOf(
+          { tool: call.tool.name, args: call.args },
+          call.deviceId,
+        ) !== terminal.version
+      ) {
+        return {
+          decision: "deny",
+          reason: "the terminal line changed while waiting for approval",
+        };
+      }
+      if (judged === "allow") {
+        if (privileged) auditPrivilegedAuto(call, device, "model");
+        commitTerminal(call);
+        return { decision: "allow", via: "model" };
+      }
+      if (judged === "escalate") {
+        logger.info("the approval model escalated", {
+          runId: call.runId,
+          tool: call.tool.name,
+        });
+      }
+    }
+    return ask(
+      risk === call.risk
+        ? call
+        : { ...call, risk, declaredRisk: call.declaredRisk ?? call.risk },
+      run.conversationId,
+      device,
+      verdict.reason,
+      sourceAt,
+      privileged,
+      terminalLine,
+      terminal?.version,
+    );
   }
 
   /**

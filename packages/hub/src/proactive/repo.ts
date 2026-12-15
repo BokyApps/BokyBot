@@ -201,14 +201,26 @@ export function createProactiveRepo(storage: Pick<Storage, "db" | "bots">) {
     dueFollowups(atMs: number): BotFollowup[] {
       return db
         .query<FollowupRow, [number]>(
-          `SELECT id, user_id, bot_id, conversation_id, title, prompt, run_at, status,
-                  tools, created_in_run_id, fired_run_id, created_at, updated_at
-           FROM bot_followups
-           WHERE status = 'pending' AND run_at <= ?
-           ORDER BY run_at ASC, rowid ASC`,
+          `SELECT f.id, f.user_id, f.bot_id, f.conversation_id, f.title, f.prompt, f.run_at, f.status,
+                  f.tools, f.created_in_run_id, f.fired_run_id, f.created_at, f.updated_at
+           FROM bot_followups f
+           JOIN users u ON u.id = f.user_id
+           WHERE f.status = 'pending'
+             AND f.run_at <= ?
+             AND u.disabled = 0
+           ORDER BY f.run_at ASC, f.rowid ASC`,
         )
         .all(atMs)
         .map(fromFollowupRow);
+    },
+
+    isUserActive(userId: UserId): boolean {
+      const row = db
+        .query<{ disabled: number }, [string]>(
+          "SELECT disabled FROM users WHERE id = ?",
+        )
+        .get(userId);
+      return row !== null && row.disabled === 0;
     },
 
     updateFollowupStatus(
