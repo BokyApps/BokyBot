@@ -371,6 +371,10 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
         const inTaskConversation =
           ctx.conversationId !== undefined &&
           ctx.conversationId === existing.conversationId;
+        const taintSources = (ctx.taintSources ?? [])
+          .map((s) => TrustSource.safeParse(s))
+          .filter((r): r is { success: true; data: TrustSource } => r.success)
+          .map((r) => r.data);
         const updated = await service.handoffTask(
           ctx.userId,
           actor,
@@ -385,6 +389,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
             ...(ctx.originDeviceId
               ? { originDeviceId: ctx.originDeviceId }
               : {}),
+            ...(ctx.tainted ? { tainted: true, taintSources } : {}),
           },
         );
         return okOutput(

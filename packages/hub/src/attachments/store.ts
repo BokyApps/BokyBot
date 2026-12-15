@@ -76,6 +76,9 @@ const ISO_BMFF_IMAGE_BRANDS = new Set([
   "jxl ",
 ]);
 
+/** ISO-BMFF major brands dedicated to audio-only M4A/AAC containers. */
+const ISO_BMFF_AUDIO_BRANDS = new Set(["M4A ", "M4B ", "M4P ", "f4a ", "f4b "]);
+
 /**
  * The first bytes each allowed media type must have (U-23 review 7). The label on the wire is
  * a claim; this is what makes the Hub's "the media type the Hub validated" true.
@@ -97,6 +100,15 @@ const MAGIC: Record<AttachmentMediaType, (bytes: Buffer) => boolean> = {
   "video/webm": (b) =>
     b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])),
   "video/mp4": (b) => {
+    if (b.length < 12 || b.subarray(4, 8).toString("latin1") !== "ftyp") {
+      return false;
+    }
+    const brand = b.subarray(8, 12).toString("latin1");
+    return (
+      !ISO_BMFF_IMAGE_BRANDS.has(brand) && !ISO_BMFF_AUDIO_BRANDS.has(brand)
+    );
+  },
+  "audio/mp4": (b) => {
     if (b.length < 12 || b.subarray(4, 8).toString("latin1") !== "ftyp") {
       return false;
     }

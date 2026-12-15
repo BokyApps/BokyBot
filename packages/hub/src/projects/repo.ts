@@ -29,16 +29,26 @@ interface TaskRow {
   created_by_kind: string;
   created_by_bot_id: string | null;
   handed_off_from_bot_id: string | null;
+  tainted: number;
+  taint_sources: string | null;
   created_at: number;
   updated_at: number;
   settled_at: number | null;
 }
 
-const TASK_COLUMNS = `id, user_id, bot_id, conversation_id, source_conversation_id,
-                title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
-                checkin_count, stall_recoveries, last_run_id, last_run_status,
-                created_by_kind, created_by_bot_id, handed_off_from_bot_id,
-                created_at, updated_at, settled_at`;
+function parseTaintSources(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const list = parsed.filter(
+      (s): s is string => typeof s === "string" && s.length > 0,
+    );
+    return list.length > 0 ? list : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function toAuthor(kind: string, botId: string | null): TaskAuthor {
   return kind === "bot"
@@ -72,6 +82,8 @@ function rowToTask(r: TaskRow): Task {
       lastRunStatus: r.last_run_status,
       createdBy: toAuthor(r.created_by_kind, r.created_by_bot_id),
       handedOffFromBotId: r.handed_off_from_bot_id,
+      tainted: r.tainted === 1 ? true : undefined,
+      taintSources: parseTaintSources(r.taint_sources),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
       settledAt: r.settled_at,
@@ -87,7 +99,11 @@ export function tasksRepo(db: Database) {
   const get = (userId: UserId, taskId: TaskId): Task | null => {
     const row = db
       .query<TaskRow, [string, string]>(
-        `SELECT ${TASK_COLUMNS}
+        `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                checkin_count, stall_recoveries, last_run_id, last_run_status,
+                created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                tainted, taint_sources, created_at, updated_at, settled_at
          FROM tasks
          WHERE id = ? AND user_id = ?`,
       )
@@ -104,7 +120,11 @@ export function tasksRepo(db: Database) {
       const botId = filter?.botId ?? null;
       return db
         .query<TaskRow, [string, string | null, string | null]>(
-          `SELECT ${TASK_COLUMNS}
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
            FROM tasks
            WHERE user_id = ?1
              AND (?2 IS NULL OR state = ?2)
@@ -133,7 +153,11 @@ export function tasksRepo(db: Database) {
     ): Task | null {
       const row = db
         .query<TaskRow, [string, string]>(
-          `SELECT ${TASK_COLUMNS}
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
            FROM tasks
            WHERE conversation_id = ? AND user_id = ?`,
         )
@@ -143,14 +167,19 @@ export function tasksRepo(db: Database) {
 
     insert(task: Task): Task {
       const t = parseInput(Task, "task", task);
+      const isTainted = t.tainted === true || (t.taintSources?.length ?? 0) > 0;
+      const taintSourcesJson =
+        t.taintSources && t.taintSources.length > 0
+          ? JSON.stringify(t.taintSources)
+          : null;
       db.query(
         `INSERT INTO tasks
            (id, user_id, bot_id, conversation_id, source_conversation_id,
             title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
             checkin_count, stall_recoveries, last_run_id, last_run_status,
             created_by_kind, created_by_bot_id, handed_off_from_bot_id,
-            created_at, updated_at, settled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            tainted, taint_sources, created_at, updated_at, settled_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         t.id,
         t.userId,
@@ -170,6 +199,8 @@ export function tasksRepo(db: Database) {
         t.createdBy.kind,
         t.createdBy.kind === "bot" ? t.createdBy.botId : null,
         t.handedOffFromBotId ?? null,
+        isTainted ? 1 : 0,
+        taintSourcesJson,
         t.createdAt,
         t.updatedAt,
         t.settledAt ?? null,
@@ -179,12 +210,19 @@ export function tasksRepo(db: Database) {
 
     update(userId: UserId, task: Task): Task | null {
       const t = parseInput(Task, "task", task);
+      const isTainted = t.tainted === true || (t.taintSources?.length ?? 0) > 0;
+      const taintSourcesJson =
+        t.taintSources && t.taintSources.length > 0
+          ? JSON.stringify(t.taintSources)
+          : null;
       const result = db
         .query(
           `UPDATE tasks
            SET bot_id = ?, title = ?, prompt = ?, state = ?, scheduled_at = ?,
                checkin_at = ?, checkin_prompt = ?, checkin_count = ?, stall_recoveries = ?,
                last_run_id = ?, last_run_status = ?, handed_off_from_bot_id = ?,
+               tainted = CASE WHEN tainted = 1 OR ? = 1 THEN 1 ELSE 0 END,
+               taint_sources = COALESCE(?, taint_sources),
                updated_at = ?, settled_at = ?
            WHERE id = ? AND user_id = ?`,
         )
@@ -201,6 +239,8 @@ export function tasksRepo(db: Database) {
           t.lastRunId ?? null,
           t.lastRunStatus ?? null,
           t.handedOffFromBotId ?? null,
+          isTainted ? 1 : 0,
+          taintSourcesJson,
           t.updatedAt,
           t.settledAt ?? null,
           t.id,
@@ -221,7 +261,11 @@ export function tasksRepo(db: Database) {
     listByBot(botId: BotId): Task[] {
       return db
         .query<TaskRow, [string]>(
-          `SELECT ${TASK_COLUMNS}
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
            FROM tasks
            WHERE bot_id = ?
            ORDER BY updated_at DESC, created_at DESC, id ASC`,
@@ -234,7 +278,11 @@ export function tasksRepo(db: Database) {
     dueScheduled(at: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(
-          `SELECT ${TASK_COLUMNS}
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
            FROM tasks
            WHERE scheduled_at IS NOT NULL
              AND last_run_id IS NULL
@@ -251,7 +299,11 @@ export function tasksRepo(db: Database) {
     dueCheckins(at: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(
-          `SELECT ${TASK_COLUMNS}
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
            FROM tasks
            WHERE checkin_at IS NOT NULL
              AND state = 'working'
@@ -273,8 +325,9 @@ export function tasksRepo(db: Database) {
         .query<TaskRow, [number, number]>(
           `SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id,
                   t.title, t.prompt, t.state, t.scheduled_at, t.last_run_id, t.last_run_status,
-                  t.checkin_at, t.checkin_prompt, t.checkin_count,
+                  t.checkin_at, t.checkin_prompt, t.checkin_count, t.stall_recoveries,
                   t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id,
+                  t.tainted, t.taint_sources,
                   t.created_at, t.updated_at, t.settled_at
            FROM tasks t
            WHERE t.state = 'settled'

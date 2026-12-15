@@ -41,7 +41,7 @@ describe("privilegedHelper", () => {
     }
   });
 
-  test("a helper anywhere in the line asks, so no shell grammar hides one", () => {
+  test("a helper in any command position asks, while non-command argument mentions do not", () => {
     for (const line of [
       "ls && sudo rm -rf x",
       "cat f | sudo tee out",
@@ -57,13 +57,22 @@ describe("privilegedHelper", () => {
       "find . -exec sudo rm {} +",
       'bash -lc "sudo id"',
       "sh -c 'sudo id'",
-      "echo {sudo,id}",
+      "{sudo,id} whoami",
       "ls\nsudo id",
     ]) {
       expect(privilegedHelper(line)).toBe("sudo");
     }
-    // The price: a helper's name as an argument asks too. One question, never root.
-    expect(privilegedHelper("grep sudo /var/log/auth.log")).toBe("sudo");
+    for (const nonCommand of [
+      "echo sudo",
+      "echo 'sudo rm -rf /'",
+      'echo "sudo id"',
+      "grep sudo /var/log/auth.log",
+      "git commit -m 'fix sudo prompt'",
+      "echo {sudo,id}",
+      "sh -c 'echo sudo'",
+    ]) {
+      expect(privilegedHelper(nonCommand)).toBeNull();
+    }
   });
 });
 

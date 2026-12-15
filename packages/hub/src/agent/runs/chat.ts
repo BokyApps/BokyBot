@@ -77,6 +77,7 @@ export interface ChatCoordinatorDeps {
     fromProactive?: ProactiveRunContext,
     /** External Bot Bridge: an external app started it (`SendParams.external`). */
     external?: boolean,
+    externalReadScopes?: readonly import("@bokybot/protocol").BridgeReadScope[],
   ) => Promise<Run>;
 }
 
@@ -837,6 +838,7 @@ export function createChatCoordinator(
             fromTask,
             fromProactive,
             params.external === true,
+            params.externalReadScopes,
           )
         : finish(userId, runId, "succeeded", undefined, undefined, {
             text: reply,
@@ -986,6 +988,7 @@ export function createChatCoordinator(
             automated: _wire,
             external: _external,
             externalApp: _externalApp,
+            externalReadScopes: _externalReadScopes,
             ...typed
           } = params as SendParams;
           const sent = await send(conn.identity.userId, typed);

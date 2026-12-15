@@ -26,16 +26,21 @@ type Dialect = "posix" | "powershell" | "cmd";
 const wordSet = (s: string): ReadonlySet<string> =>
   new Set(s.trim().split(/\s+/));
 
-/** Direct deletions, overwrites, disk/wipe tools, and nested shells/evaluators. */
+/** Direct irreversible deletions, disk/wipe tools, and opaque evaluators. */
 const DIRECT_DESTRUCTIVE = wordSet(`
-  rm rmdir unlink shred srm wipe dd mkfs mke2fs mkswap wipefs blkdiscard
-  fdisk sfdisk parted gdisk sgdisk truncate trash trash-put cp mv install
-  del erase rd ri remove-item clear-content clc set-content sc out-file
-  move-item mi copy-item ci cpi rename-item rni rnp clear-item cli
-  move copy xcopy robocopy ren rename replace format diskpart forfiles
-  eval sh bash zsh dash ash ksh mksh csh tcsh fish busybox pwsh powershell cmd
+  rmdir shred srm wipe dd mkfs mke2fs mkswap wipefs blkdiscard
+  fdisk sfdisk parted gdisk sgdisk truncate trash trash-put
+  rd clear-content clc set-content sc out-file clear-item cli
+  xcopy robocopy replace format diskpart forfiles
+  eval pwsh powershell cmd
   source . su iex invoke-expression invoke-command icm watch parallel
 `);
+
+const POSIX_SHELLS = wordSet("sh bash zsh dash ash ksh mksh");
+const REMOVE_CMDS = wordSet("rm unlink remove-item ri del erase");
+const COPY_MOVE_CMDS = wordSet(
+  "cp mv install copy-item ci cpi copy move-item mi move rename-item rni rnp ren rename",
+);
 
 /** Commands where `--help` / `--version` must never short-circuit to `exec`. */
 const NO_HELP_SHORTCUT = wordSet(
@@ -425,6 +430,86 @@ function lexCommand(command: string, dialect: Dialect): Token[] | null {
   return tokens;
 }
 
+const PROTECTED_ROOT_DIRS = wordSet(
+  "etc boot usr bin sbin lib lib32 lib64 sys proc root",
+);
+const SECRET_DOT_DIRS = wordSet(".ssh .gnupg .aws .kube .config");
+const SAFE_DEV_TARGETS = wordSet(
+  "/dev/null /dev/stdout /dev/stderr /dev/fd/1 /dev/fd/2",
+);
+
+function normalizePathText(word: Word): string {
+  return (word.posix || word.raw).replace(/\\/g, "/").trim();
+}
+
+/** True when `word` names a concrete path inside the current workspace (no `..`) or `/tmp`. */
+function isWorkspaceOrTmpPath(word: Word): boolean {
+  if (word.hasGlob || word.hasBrace) return false;
+  let norm = normalizePathText(word);
+  if (norm === "" || norm === "." || norm === ".." || norm === "/")
+    return false;
+  if (word.hasVar) {
+    if (/^\$\{?TMPDIR\}?\/[^/]+/.test(norm)) {
+      norm = norm.replace(/^\$\{?TMPDIR\}?\//, "/tmp/");
+    } else {
+      return false;
+    }
+  }
+  if (norm === "~" || norm.startsWith("~/") || /^[A-Za-z]:/.test(norm)) {
+    return false;
+  }
+  const parts = norm.split("/").filter((p) => p.length > 0 && p !== ".");
+  if (parts.length === 0 || parts.includes("..")) return false;
+  if (norm.startsWith("/")) {
+    if (norm.startsWith("/tmp/") && parts.length >= 2 && parts[0] === "tmp") {
+      return true;
+    }
+    if (
+      (norm.startsWith("/var/tmp/") || norm.startsWith("/private/tmp/")) &&
+      parts.length >= 3
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (SECRET_DOT_DIRS.has(parts[0]?.toLowerCase() ?? "")) return false;
+  return true;
+}
+
+/** True when `word` points at a protected OS directory, raw device, or credential dot-dir. */
+function isProtectedSystemOrSecretPath(word: Word): boolean {
+  if (word.hasBrace) return true;
+  const norm = normalizePathText(word);
+  if (norm === "" || norm === "/") return true;
+  if (SAFE_DEV_TARGETS.has(norm)) return false;
+  const lower = norm.toLowerCase();
+  if (
+    lower === "~" ||
+    /^(\$\{?home\}?|~)\/\.(ssh|gnupg|aws)(\/|$)/.test(lower)
+  ) {
+    return true;
+  }
+  if (/^[a-z]:\/(windows|program files|system32)\b/.test(lower)) return true;
+  const parts = lower.split("/").filter((p) => p.length > 0 && p !== ".");
+  if (parts.some((p) => SECRET_DOT_DIRS.has(p))) {
+    // Allow `.config` inside relative project paths only if not under `~` or `$HOME`;
+    // keep `.ssh`, `.gnupg`, `.aws`, `.kube` always protected.
+    if (
+      parts.some(
+        (p) => p === ".ssh" || p === ".gnupg" || p === ".aws" || p === ".kube",
+      )
+    ) {
+      return true;
+    }
+  }
+  if (norm.startsWith("/")) {
+    const root = parts[0] ?? "";
+    if (PROTECTED_ROOT_DIRS.has(root)) return true;
+    if (root === "dev") return true;
+  }
+  return false;
+}
+
 function isDestructiveRedirect(
   op: string,
   target: Word,
@@ -441,13 +526,24 @@ function isDestructiveRedirect(
   ) {
     return false;
   }
-  if (baseOp === "<>") return true;
+  if (baseOp === "<>" || baseOp === ">|") {
+    if (
+      !target.hasVar &&
+      (target.posix === "/dev/null" || target.raw === "/dev/null")
+    ) {
+      return false;
+    }
+    return true;
+  }
   if (baseOp === ">&") {
-    return !(
+    if (
       !target.hasVar &&
       !target.quoted &&
       (/^[0-9]+$/.test(target.posix) || target.posix === "-")
-    );
+    ) {
+      return false;
+    }
+    return !isWorkspaceOrTmpPath(target);
   }
   if (
     !target.hasVar &&
@@ -470,7 +566,7 @@ function isDestructiveRedirect(
   ) {
     return false;
   }
-  return true;
+  return !isWorkspaceOrTmpPath(target);
 }
 
 /** All candidate lowercase basenames under both POSIX escape and Windows path rules. */
@@ -723,6 +819,53 @@ function classifyGit(args: readonly Word[]): "exec" | "destructive" {
       return "destructive";
     }
   }
+  if (subName === "push") {
+    let dryRun = false;
+    let forceOrDelete = false;
+    let endFlags = false;
+    for (const a of tail) {
+      if (a.hasVar) return "destructive";
+      const p = a.posix;
+      if (!endFlags && p === "--") {
+        endFlags = true;
+        continue;
+      }
+      if (!endFlags && p.startsWith("-")) {
+        if (p === "--dry-run" || shortClusterHas(p, "n")) dryRun = true;
+        if (
+          p === "--force" ||
+          p === "--force-with-lease" ||
+          p.startsWith("--force-with-lease=") ||
+          p === "--force-if-includes" ||
+          p === "--delete" ||
+          p === "--mirror" ||
+          p === "--prune" ||
+          shortClusterHas(p, "fd")
+        ) {
+          forceOrDelete = true;
+        }
+        continue;
+      }
+      if (p.startsWith("+") || (p.startsWith(":") && p.length > 1)) {
+        forceOrDelete = true;
+      }
+    }
+    return forceOrDelete && !dryRun ? "destructive" : "exec";
+  }
+  if (subName === "branch") {
+    return tail.some(
+      (a) =>
+        a.hasVar ||
+        a.posix === "-D" ||
+        (a.posix === "--delete" &&
+          tail.some(
+            (b) => b.posix === "--force" || shortClusterHas(b.posix, "f"),
+          )) ||
+        shortClusterHas(a.posix, "D"),
+    )
+      ? "destructive"
+      : "exec";
+  }
   return "exec";
 }
 
@@ -786,11 +929,13 @@ function classifyTee(args: readonly Word[]): "exec" | "destructive" {
     targets.push(w);
   }
   if (append || targets.length === 0) return "exec";
-  return targets.some(
-    (t) => t.hasVar || (t.posix !== "/dev/null" && t.raw !== "/dev/null"),
+  return targets.every(
+    (t) =>
+      (!t.hasVar && (t.posix === "/dev/null" || t.raw === "/dev/null")) ||
+      isWorkspaceOrTmpPath(t),
   )
-    ? "destructive"
-    : "exec";
+    ? "exec"
+    : "destructive";
 }
 
 /** Scans a single short-flag cluster (e.g. `-pi.bak`) for any `danger` flag before `valFlags`. */
@@ -806,13 +951,188 @@ function shortClusterHas(word: string, danger: string, valFlags = ""): boolean {
   return false;
 }
 
+const SAFE_POSIX_SH_OPTS = wordSet(
+  "errexit nounset pipefail xtrace verbose noglob noclobber allexport",
+);
+
+const UNSAFE_JS_INLINE_RE =
+  /\b(child_process|spawn|spawnSync|exec|execSync|execFile|execFileSync|fork|rmSync|rm|rmdir|rmdirSync|unlink|unlinkSync|writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|truncate|truncateSync|rename|renameSync|copyFile|copyFileSync|cp|cpSync|chmod|chmodSync|chown|chownSync|mkdtemp|mkdtempSync|eval|Function|fetch|XMLHttpRequest|WebSocket)\b|\b(Bun\s*\.\s*(spawn|spawnSync|write)|Deno\s*\.\s*(remove|removeSync|writeFile|writeTextFile|Command|run)|process\s*\.\s*(kill|binding|dlopen)|require\s*\(\s*['"](node:)?(child_process|http|https|net|tls|dgram|cluster|worker_threads)['"]|import\s*\(\s*['"](node:)?(child_process|http|https|net|tls|dgram)['"])/;
+
+const UNSAFE_PYTHON_INLINE_RE =
+  /\b(subprocess|shutil|pty|ctypes|socket|urllib|requests|httpx|aiohttp|ftplib|smtplib|telnetlib|eval|exec|compile|__import__|getattr|setattr|delattr|globals|locals|vars|breakpoint)\b|\bos\s*\.\s*(system|popen|spawn\w*|exec\w*|remove|unlink|rmdir|removedirs|rename|renames|replace|chmod|chown|lchown|kill|killpg|truncate|open|write|fork\w*)\b|\.(unlink|rmdir|write_text|write_bytes|rename|replace|chmod)\s*\(|\bopen\s*\([^)]*,\s*['"][^'"]*[wax+]/;
+
+function isSafeJsInline(word: Word | undefined): boolean {
+  if (
+    !word ||
+    word.hasVar ||
+    word.posix.trim() === "" ||
+    word.posix.length > 4000
+  ) {
+    return false;
+  }
+  return !UNSAFE_JS_INLINE_RE.test(word.posix);
+}
+
+function isSafePythonInline(word: Word | undefined): boolean {
+  if (
+    !word ||
+    word.hasVar ||
+    word.posix.trim() === "" ||
+    word.posix.length > 4000
+  ) {
+    return false;
+  }
+  return !UNSAFE_PYTHON_INLINE_RE.test(word.posix);
+}
+
+function classifyRemove(
+  name: string,
+  cmdQuoted: boolean,
+  rest: readonly Word[],
+  _dialect: Dialect,
+): "exec" | "destructive" {
+  // Obfuscated command names (`\rm`, `r\m`, `"rm"`, `r''m`), Windows/PowerShell delete
+  // aliases (`del`, `erase`, `Remove-Item`, `ri`), or missing args stay `destructive`.
+  if (cmdQuoted) return "destructive";
+  if (name !== "rm" && name !== "unlink") return "destructive";
+  let endFlags = false;
+  const targets: Word[] = [];
+  for (const w of rest) {
+    if (!endFlags && w.posix === "--") {
+      endFlags = true;
+      continue;
+    }
+    if (!endFlags && w.posix.startsWith("-") && w.posix.length > 1) {
+      if (w.hasVar) return "destructive";
+      if (name === "unlink") return "destructive";
+      if (w.posix.startsWith("--")) {
+        if (w.posix !== "--force" && w.posix !== "--verbose") {
+          return "destructive";
+        }
+        continue;
+      }
+      for (let i = 1; i < w.posix.length; i++) {
+        const ch = w.posix[i];
+        if (ch !== "f" && ch !== "v") return "destructive";
+      }
+      continue;
+    }
+    targets.push(w);
+  }
+  // Single-file non-recursive rm inside workspace or /tmp only.
+  if (targets.length !== 1) return "destructive";
+  const only = targets[0];
+  if (!only || only.posix.endsWith("/") || !isWorkspaceOrTmpPath(only)) {
+    return "destructive";
+  }
+  return "exec";
+}
+
+function classifyCopyMove(
+  cmdQuoted: boolean,
+  rest: readonly Word[],
+): "exec" | "destructive" {
+  if (cmdQuoted) return "destructive";
+  let endFlags = false;
+  const targets: Word[] = [];
+  for (const w of rest) {
+    if (!endFlags && w.posix === "--") {
+      endFlags = true;
+      continue;
+    }
+    if (!endFlags && w.posix.startsWith("-") && w.posix.length > 1) {
+      if (w.hasVar) return "destructive";
+      continue;
+    }
+    targets.push(w);
+  }
+  if (targets.length < 2) return "destructive";
+  for (const t of targets) {
+    if (t.hasVar && !/^\$\{?TMPDIR\}?\//.test(t.posix)) return "destructive";
+    if (isProtectedSystemOrSecretPath(t)) return "destructive";
+  }
+  return "exec";
+}
+
+function classifyPosixShell(
+  shellName: string,
+  cmdQuoted: boolean,
+  rest: readonly Word[],
+  depth: number,
+): "exec" | "destructive" {
+  if (cmdQuoted) return "destructive";
+  let i = 0;
+  while (i < rest.length) {
+    const w = rest[i];
+    if (!w) return "destructive";
+    if (w.hasVar) return "destructive";
+    const p = w.posix;
+    if (p === "--") return "destructive";
+    if (p === "--login") {
+      i++;
+      continue;
+    }
+    if (p === "-o" || p === "+o") {
+      const opt = rest[i + 1];
+      if (!opt || opt.hasVar || !SAFE_POSIX_SH_OPTS.has(opt.posix)) {
+        return "destructive";
+      }
+      i += 2;
+      continue;
+    }
+    if (p.startsWith("-") && !p.startsWith("--") && p.length > 1) {
+      let sawC = false;
+      for (let j = 1; j < p.length; j++) {
+        const ch = p[j];
+        if (ch === "c") {
+          if (j !== p.length - 1) return "destructive";
+          sawC = true;
+        } else if (!"leuxfC".includes(ch ?? "")) {
+          return "destructive";
+        }
+      }
+      if (sawC) {
+        const script = rest[i + 1];
+        if (!script || script.hasVar) return "destructive";
+        // Any extra `$0` / positional arguments must not contain variables or globs.
+        for (let k = i + 2; k < rest.length; k++) {
+          if (rest[k]?.hasVar || rest[k]?.hasGlob) return "destructive";
+        }
+        return classifyShellCommandAtDepth(
+          script.posix,
+          { shell: shellName },
+          depth + 1,
+        );
+      }
+      i++;
+      continue;
+    }
+    // Script file (`bash script.sh`) or unknown arg stays destructive.
+    return "destructive";
+  }
+  // Bare `sh` / `bash` (e.g. `curl ... | sh`) stays destructive.
+  return "destructive";
+}
+
 function classifyByName(
   name: string,
+  cmdQuoted: boolean,
   rest: readonly Word[],
   dialect: Dialect,
   depth: number,
 ): "exec" | "destructive" {
   if (DIRECT_DESTRUCTIVE.has(name) || name.startsWith("mkfs."))
+    return "destructive";
+  if (REMOVE_CMDS.has(name))
+    return classifyRemove(name, cmdQuoted, rest, dialect);
+  if (COPY_MOVE_CMDS.has(name)) return classifyCopyMove(cmdQuoted, rest);
+  if (POSIX_SHELLS.has(name))
+    return classifyPosixShell(name, cmdQuoted, rest, depth);
+  if (name === "busybox") {
+    if (cmdQuoted || rest.length === 0) return "destructive";
+    return classifySimpleCommand(rest, dialect, depth + 1);
+  }
+  if (name === "csh" || name === "tcsh" || name === "fish")
     return "destructive";
   if (dialect === "powershell" && PS_UNSUPPORTED_KW.has(name))
     return "destructive";
@@ -908,11 +1228,20 @@ function classifyByName(
   if (!isPython && !isJs && !isPerl && !isRuby && !isPhp && !isSed)
     return "exec";
 
-  for (const w of rest) {
+  for (let idx = 0; idx < rest.length; idx++) {
+    const w = rest[idx];
+    if (!w) break;
     if (w.posix === "--") break;
     const p = w.posix;
     if (w.hasVar && p.startsWith("-")) return "destructive";
-    if (isPython && shortClusterHas(p, "c", "WXmQ")) return "destructive";
+    if (isPython && shortClusterHas(p, "c", "WXmQ")) {
+      const cPos = p.indexOf("c");
+      const inlineWord: Word | undefined =
+        cPos !== -1 && cPos < p.length - 1
+          ? { ...w, posix: p.slice(cPos + 1), raw: p.slice(cPos + 1) }
+          : rest[idx + 1];
+      return isSafePythonInline(inlineWord) ? "exec" : "destructive";
+    }
     if (
       isJs &&
       (p === "-e" ||
@@ -922,7 +1251,12 @@ function classifyByName(
         p === "--print" ||
         p.startsWith("--print="))
     ) {
-      return "destructive";
+      const eq = p.indexOf("=");
+      const inlineWord: Word | undefined =
+        eq !== -1
+          ? { ...w, posix: p.slice(eq + 1), raw: p.slice(eq + 1) }
+          : rest[idx + 1];
+      return isSafeJsInline(inlineWord) ? "exec" : "destructive";
     }
     if (isPerl && shortClusterHas(p, "eEi", "IMmdVxC0Fl")) return "destructive";
     if (isRuby && shortClusterHas(p, "e", "ICrFK")) return "destructive";
@@ -997,22 +1331,21 @@ function classifySimpleCommand(
   }
 
   for (const name of names) {
-    if (classifyByName(name, rest, dialect, depth) === "destructive")
+    if (
+      classifyByName(name, cmd.quoted, rest, dialect, depth) === "destructive"
+    )
       return "destructive";
   }
   return "exec";
 }
 
-/**
- * Classifies a shell command line conservatively as `"exec"` or `"destructive"` (OB-90).
- * Anything outside the dialect's grammar, obfuscated, or potentially file-destroying
- * fails closed to `"destructive"`.
- */
-export function classifyShellCommand(
+function classifyShellCommandAtDepth(
   command: string,
-  options?: { shell?: string },
+  options: { shell?: string } | undefined,
+  depth: number,
 ): "exec" | "destructive" {
   if (
+    depth > 16 ||
     command.length > MAX_COMMAND_CHARS ||
     SUSPICIOUS_CHARS.test(command) ||
     BARE_CR.test(command) ||
@@ -1035,7 +1368,7 @@ export function classifyShellCommand(
     if (currentWords.length === 0) return "exec";
     const words = currentWords;
     currentWords = [];
-    return classifySimpleCommand(words, dialect, 0);
+    return classifySimpleCommand(words, dialect, depth);
   };
 
   for (let i = 0; i < tokens.length; i++) {
@@ -1119,6 +1452,19 @@ export function classifyShellCommand(
 }
 
 /**
+ * Classifies a shell command line pragmatically as `"exec"` or `"destructive"`.
+ * Routine dev commands (`cp`, `mv`, single-file `rm` inside workspace/tmp, `>` inside
+ * workspace/tmp, `bash -c` / `node -e` / `python -c` safe commands, `git push --dry-run`)
+ * stay `"exec"`; genuinely destructive or obfuscated commands fail closed to `"destructive"`.
+ */
+export function classifyShellCommand(
+  command: string,
+  options?: { shell?: string },
+): "exec" | "destructive" {
+  return classifyShellCommandAtDepth(command, options, 0);
+}
+
+/**
  * Classifies a direct argv invocation (no shell interpretation: `app_open` command or
  * validated `card_git` args before Hub adds fixed `-c` flags).
  */
@@ -1160,6 +1506,7 @@ export function effectiveCommandRisk(
   call: { tool: string; args: Record<string, unknown> },
   baseRisk: Risk,
   terminal?: TerminalCommandInput,
+  deviceOs?: string,
 ): Risk {
   if (baseRisk === "destructive") return "destructive";
   switch (call.tool) {
@@ -1169,15 +1516,18 @@ export function effectiveCommandRisk(
         return "destructive";
       const shell =
         typeof call.args.shell === "string" ? call.args.shell : undefined;
-      // With no shell named the node picks one by its own OS (PowerShell on Windows, a
-      // POSIX shell elsewhere), which the Hub doesn't know: the stricter of both readings
-      // (Sol's re-check of #558).
+      const knownPosixOs =
+        deviceOs !== undefined &&
+        deviceOs.toLowerCase() !== "windows" &&
+        deviceOs.toLowerCase() !== "win32";
       const destructive =
         shell !== undefined
           ? classifyShellCommand(command, { shell }) === "destructive"
-          : classifyShellCommand(command) === "destructive" ||
-            classifyShellCommand(command, { shell: "powershell" }) ===
-              "destructive";
+          : knownPosixOs
+            ? classifyShellCommand(command) === "destructive"
+            : classifyShellCommand(command) === "destructive" ||
+              classifyShellCommand(command, { shell: "powershell" }) ===
+                "destructive";
       return destructive ? "destructive" : baseRisk;
     }
     case "terminal_open": {

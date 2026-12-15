@@ -99,6 +99,9 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
         events: readonly import("@bokybot/protocol").Event[],
       ) => void)
     | undefined;
+  let bridgeRevokeUser:
+    | ((userId: import("@bokybot/protocol").UserId) => void)
+    | undefined;
   let clearRunSudo:
     | ((
         userId: import("@bokybot/protocol").UserId,
@@ -185,6 +188,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     nodes: nodeW.nodes,
     cancelAllFor: (userId) =>
       wired(agentLoop, "the agent loop").cancelAllFor(userId),
+    revokeExternalFor: (userId) => bridgeRevokeUser?.(userId),
   });
   accounts = accountsW.accounts;
   const sweeps = wireSweeps({ ...ctx, boot, quarantine: sec.quarantine });
@@ -281,6 +285,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   // External Bot Bridge: an app's message runs through the same loop, as its owner.
   connW.bridge.bindAgent(agentW.agent);
   bridgeEvents = connW.bridge.onEvents;
+  bridgeRevokeUser = connW.bridge.revokeUser;
 
   // 10. The Hub's own liveness (H-85).
   const hubStatus = createHubStatus({

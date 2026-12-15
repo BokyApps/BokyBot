@@ -415,4 +415,151 @@ class NodeWsAndPairingClientTest {
 
       client.stop()
     }
+
+  @Test
+  fun `NodeWsClient keeps in-flight tool execution alive across transient disconnect and flushes queued result after reconnect`() =
+    runBlocking {
+      val hubKeys = Ed25519Crypto.generateKeyPair()
+      val devKeys = Ed25519Crypto.generateKeyPair()
+      val hubKeyId = Ed25519Crypto.keyFingerprint(hubKeys.publicKey)!!
+      val hub = Hub("0123456789abcdef", "https://hub.example", "Test Hub")
+      val store =
+        InMemoryHubSecretStore().apply {
+          setPinnedHubKeyId(hub.id, hubKeyId)
+        }
+      val identity =
+        StoredNodeIdentity(
+          deviceId = "dev_android88",
+          deviceName = "Pixel 9",
+          userId = "usr_owner0001",
+          privateKeySeed = devKeys.privateKeySeed,
+          publicKey = devKeys.publicKey,
+          hubPublicKey = hubKeys.publicKey,
+          hubKeyId = hubKeyId,
+        )
+
+      var firstSessionId: String? = null
+      var authCount = 0
+      val firstConnected = CompletableDeferred<Unit>()
+      val secondConnected = CompletableDeferred<Unit>()
+      val toolStarted = CompletableDeferred<Unit>()
+      val allowToolFinish = CompletableDeferred<Unit>()
+      val flushedResult = CompletableDeferred<JsonObject>()
+      lateinit var sock1: FakeWsTransport.FakeSocket
+
+      val transport =
+        FakeWsTransport { sock, text ->
+          val frame = RpcFrameCodec.decode(text, ProtocolLimits.FRAME_BYTES)
+          if (frame is RpcInboundFrame.Request) {
+            when (frame.method) {
+              "node.hello" -> {
+                val hubNonce = "hubNonceReconnect12345_${authCount}"
+                sock.pushFromServer(
+                  RpcFrameCodec.encodeResult(
+                    frame.id,
+                    buildJsonObject {
+                      put("protocolVersion", 0)
+                      put("hubVersion", "test")
+                      put("nonce", hubNonce)
+                      put("heartbeatMs", 30_000L)
+                      put("maxFrameBytes", ProtocolLimits.FRAME_BYTES)
+                      put("hubKeyId", hubKeyId)
+                    },
+                  ),
+                )
+              }
+              "node.auth" -> {
+                val hubNonce = "hubNonceReconnect12345_${authCount}"
+                val nodeNonce = frame.params["nodeNonce"]!!.jsonPrimitive.content
+                authCount++
+                if (authCount == 1) {
+                  sock1 = sock
+                  firstSessionId = NodeProtocolSigning.deriveSessionId(hubNonce, nodeNonce)
+                }
+                sock.pushFromServer(
+                  RpcFrameCodec.encodeResult(
+                    frame.id,
+                    buildJsonObject {
+                      put("deviceId", identity.deviceId)
+                      put("userId", identity.userId)
+                      put("deviceName", identity.deviceName)
+                    },
+                  ),
+                )
+              }
+              "tool.result" -> {
+                sock.pushFromServer(
+                  RpcFrameCodec.encodeResult(
+                    frame.id,
+                    buildJsonObject { put("ok", true) },
+                  ),
+                )
+                flushedResult.complete(frame.params)
+              }
+            }
+          }
+        }
+
+      val client =
+        NodeWsClient(
+          hub = hub,
+          identity = identity,
+          secretStore = store,
+          transport = transport,
+          initialTools = listOf("device_diagnostics"),
+          onStatusChanged = { st ->
+            if (st == NodeConnectionStatus.Connected) {
+              if (!firstConnected.isCompleted) firstConnected.complete(Unit)
+              else if (!secondConnected.isCompleted) secondConnected.complete(Unit)
+            }
+          },
+          onExecuteCall = {
+            toolStarted.complete(Unit)
+            allowToolFinish.await()
+            AndroidToolResult(status = "ok", output = "survived disconnect")
+          },
+          backoff = dev.bokybot.app.rpc.ReconnectBackoff(initialDelayMs = 60L, maxDelayMs = 120L, jitter = 0.0),
+          dispatcher = Dispatchers.IO,
+        )
+
+      client.start()
+      withTimeout(5000) { firstConnected.await() }
+
+      val now = System.currentTimeMillis()
+      val signedBase =
+        buildJsonObject {
+          put("callId", "call_reconnect_1")
+          put("deviceId", identity.deviceId)
+          put("tool", "device_diagnostics")
+          putJsonObject("args") {}
+          put("risk", "read")
+          put("issuedAt", now)
+          put("expiresAt", now + 60_000L)
+          put("timeoutMs", 10_000L)
+        }
+      val sig =
+        Ed25519Crypto.sign(
+          hubKeys.privateKeySeed,
+          NodeProtocolSigning.toolCallSigningInput(signedBase, firstSessionId!!)!!,
+        )!!
+      val signedParams =
+        buildJsonObject {
+          signedBase.forEach { (k, v) -> put(k, v) }
+          put("sig", sig)
+        }
+      sock1.pushFromServer(RpcFrameCodec.encodeRequest(990L, "tool.call", signedParams))
+      withTimeout(5000) { toolStarted.await() }
+
+      // Drop socket 1 while tool is running, complete tool while disconnected, then verify flush on socket 2!
+      sock1.close(1006, "network drop")
+      allowToolFinish.complete(Unit)
+
+      withTimeout(5000) { secondConnected.await() }
+      val delivered = withTimeout(5000) { flushedResult.await() }
+      assertEquals("call_reconnect_1", delivered["callId"]!!.jsonPrimitive.content)
+      assertEquals("ok", delivered["status"]!!.jsonPrimitive.content)
+      assertEquals("survived disconnect", delivered["output"]!!.jsonPrimitive.content)
+
+      client.stop()
+    }
 }

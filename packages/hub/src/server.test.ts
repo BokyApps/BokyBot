@@ -442,13 +442,17 @@ describe("the real built UI", () => {
 });
 
 describe("abuse: Host header (DNS rebinding)", () => {
-  test("a loopback hub refuses a Host it doesn't know", async () => {
-    const hub = await start();
+  test("a loopback hub refuses a Host it doesn't know (including single-character spread substrings)", async () => {
+    const hub = await start({ allowedOrigins: ["https://hub.example.com"] });
     for (const host of [
       "evil.example",
       "evil.example:8080",
       "127.0.0.1.evil.example",
       "localhost@evil.example",
+      "1",
+      "2",
+      "l",
+      "h",
       "",
     ]) {
       const res = await rawGet(hub.port, "/healthz", { Host: host });

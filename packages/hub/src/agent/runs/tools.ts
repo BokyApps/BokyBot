@@ -9,12 +9,14 @@
 
 import {
   type Bot,
+  type BridgeReadScope,
   type ConversationId,
   type HarnessBrain,
   llmParamsSchema,
   type ToolSpec,
   type UserId,
 } from "@bokybot/protocol";
+import { isExternalPrivateReadDenied } from "../../approvals/external-scopes.ts";
 import { BOSS_CONFIG_TOOLS } from "../../bots/config-tools.ts";
 import { BOT_AUTHORING_TOOLS } from "../../bots/tools.ts";
 import { BOSS_RECIPE_TOOLS } from "../../capabilities/recipes/boss.ts";
@@ -226,6 +228,7 @@ export function prepareRunTools(params: {
    * stepped around through another bot or a background task.
    */
   external?: boolean;
+  externalReadScopes?: readonly BridgeReadScope[] | undefined;
 }): PreparedRunTools {
   const {
     options,
@@ -243,6 +246,7 @@ export function prepareRunTools(params: {
     runtimeBrain,
     taskContext,
     external = false,
+    externalReadScopes,
   } = params;
   const { storage } = options;
   const { hubTools, catalogue, presetTools, actsOn } = tools;
@@ -260,6 +264,15 @@ export function prepareRunTools(params: {
   // (bounded by `maxHandoffs`), but starts no subagents and delegates nothing.
   const permitted = (name: string): boolean => {
     if (external && externalDenied(name)) return false;
+    if (external) {
+      const spec = catalogue.get(name) ?? runHubTools.get(name)?.def.spec;
+      if (
+        spec?.risk === "read" &&
+        isExternalPrivateReadDenied(name, externalReadScopes, spec)
+      ) {
+        return false;
+      }
+    }
     // OB-52: the settings tools belong to the owner's primary bot on an attended chat
     // run and nowhere else. A stored copy on another bot, a routine's run (unattended or
     // descended from one) and a delegated child get nothing, even if the list says so.
@@ -332,7 +345,11 @@ export function prepareRunTools(params: {
   // adding it here would hand a job a capability its snapshot never had (Sol, #463).
   // External Bot Bridge: nor in a run an external app started. The vault is the owner's,
   // and another program's request gets only the tools the owner enabled on this bot.
-  if (!unattended && !fromRoutine && !external) {
+  if (
+    !unattended &&
+    !fromRoutine &&
+    (!external || (externalReadScopes ?? []).includes("vault"))
+  ) {
     for (const name of ALWAYS_OFFERED_TOOLS) {
       if (enabled.some((s) => s.name === name)) continue;
       const spec = catalogue.get(name);

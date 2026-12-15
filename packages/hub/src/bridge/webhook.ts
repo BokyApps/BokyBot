@@ -30,6 +30,44 @@ export interface WebhookDelivery {
   latencyMs: number;
   /** Plain words, never the response body. */
   error?: string;
+  /** Whether a background retry should be scheduled for this failure. */
+  retryable?: boolean;
+  /** Optional Retry-After hint in milliseconds (clamped to 10 minutes). */
+  retryAfterMs?: number;
+}
+
+const MAX_RETRY_AFTER_MS = 10 * 60_000;
+
+export function parseRetryAfterMs(
+  raw: string | null | undefined,
+  nowMs: number,
+): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs)) {
+      return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, secs * 1000));
+    }
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) {
+    return Math.min(
+      MAX_RETRY_AFTER_MS,
+      Math.max(0, Math.round(parsed - nowMs)),
+    );
+  }
+  return undefined;
+}
+
+export function isRetryableWebhookStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
 }
 
 export interface WebhookSenderOptions {
@@ -81,7 +119,11 @@ export function createWebhookSender(
       latencyMs: Math.max(0, Math.round(now() - started)),
     });
     if (!webhookUrlShapeOk(raw)) {
-      return done({ ok: false, error: "the webhook URL is not http(s)" });
+      return done({
+        ok: false,
+        retryable: false,
+        error: "the webhook URL is not http(s)",
+      });
     }
     const url = new URL(raw);
     const controller = new AbortController();
@@ -89,12 +131,17 @@ export function createWebhookSender(
     try {
       const addresses = await resolveHost(url.hostname, lookup);
       if (addresses === null) {
-        return done({ ok: false, error: "the webhook host did not resolve" });
+        return done({
+          ok: false,
+          retryable: true,
+          error: "the webhook host did not resolve",
+        });
       }
       const policy = allowPrivate ? withPrivate : publicOnly;
       if (policy.check(addresses) !== "ok") {
         return done({
           ok: false,
+          retryable: false,
           error: allowPrivate
             ? "the webhook host is not reachable under the Hub's egress rules"
             : "the webhook host is private; allow private webhooks for this app to use it",
@@ -117,18 +164,27 @@ export function createWebhookSender(
         },
         addresses,
       );
+      const retryAfterMs = parseRetryAfterMs(
+        response.headers.get("retry-after"),
+        now(),
+      );
       // The status is all that matters; never buffer the receiver's answer.
       void response.body?.cancel().catch(() => {});
-      return response.status >= 200 && response.status < 300
-        ? done({ ok: true, status: response.status })
-        : done({
-            ok: false,
-            status: response.status,
-            error: `the webhook answered ${response.status}`,
-          });
+      if (response.status >= 200 && response.status < 300) {
+        return done({ ok: true, status: response.status });
+      }
+      const retryable = isRetryableWebhookStatus(response.status);
+      return done({
+        ok: false,
+        status: response.status,
+        retryable,
+        ...(retryable && retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        error: `the webhook answered ${response.status}`,
+      });
     } catch {
       return done({
         ok: false,
+        retryable: true,
         error: controller.signal.aborted
           ? "the webhook timed out"
           : "the webhook could not be reached",

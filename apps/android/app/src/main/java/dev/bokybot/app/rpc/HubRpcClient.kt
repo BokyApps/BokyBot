@@ -27,6 +27,7 @@ import dev.bokybot.app.protocol.PushUnsubscribeResult
 import dev.bokybot.app.protocol.RoutineDeleteResult
 import dev.bokybot.app.protocol.RoutineListResult
 import dev.bokybot.app.protocol.RoutineResult
+import dev.bokybot.app.protocol.RoutineRunNowResult
 import dev.bokybot.app.protocol.RpcFrameCodec
 import dev.bokybot.app.protocol.RpcInboundFrame
 import dev.bokybot.app.protocol.RunCancelResult
@@ -397,20 +398,41 @@ class HubRpcClient(
       botId?.let { put("botId", it) }
     }
     val res = call("task.list", params, TaskListResult.serializer())
-    val (updated, removedIds) =
+    val (updated, upserted, removedIds) =
       synchronized(stateLock) {
         val prev = _hubState.value
-        val map = LinkedHashMap<String, dev.bokybot.app.protocol.Task>(res.tasks.size)
-        for (t in res.tasks) map[t.id] = t
-        val removed = prev.tasks.keys - map.keys
-        val next = prev.copy(tasks = map)
+        val matchesQuery: (dev.bokybot.app.protocol.Task) -> Boolean = { task ->
+          (stateFilter == null || task.state == stateFilter) &&
+            (botId == null || task.botId == botId)
+        }
+        val fetchedIds = HashSet<String>(res.tasks.size)
+        val merged = LinkedHashMap<String, dev.bokybot.app.protocol.Task>(prev.tasks)
+        val actuallyUpserted = ArrayList<dev.bokybot.app.protocol.Task>(res.tasks.size)
+        for (t in res.tasks) {
+          fetchedIds.add(t.id)
+          val existing = prev.tasks[t.id]
+          if (existing == null || t.updatedAt >= existing.updatedAt) {
+            merged[t.id] = t
+            actuallyUpserted.add(t)
+          }
+        }
+        val removed = HashSet<String>()
+        for ((id, existing) in prev.tasks) {
+          if (id !in fetchedIds && matchesQuery(existing)) {
+            merged.remove(id)
+            removed.add(id)
+          }
+        }
+        val next = prev.copy(tasks = merged)
         _hubState.value = next
-        next to removed
+        Triple(next, actuallyUpserted, removed)
       }
-    scheduleDeltaPersist(
-      HubCacheDelta(upsertedTasks = res.tasks, deletedTaskIds = removedIds),
-      updated,
-    )
+    if (upserted.isNotEmpty() || removedIds.isNotEmpty()) {
+      scheduleDeltaPersist(
+        HubCacheDelta(upsertedTasks = upserted, deletedTaskIds = removedIds),
+        updated,
+      )
+    }
     return res
   }
 
@@ -486,6 +508,13 @@ class HubRpcClient(
       "routine.delete",
       buildJsonObject { put("routineId", routineId) },
       RoutineDeleteResult.serializer(),
+    )
+
+  suspend fun runRoutineNow(routineId: String): RoutineRunNowResult =
+    call(
+      "routine.runNow",
+      buildJsonObject { put("routineId", routineId) },
+      RoutineRunNowResult.serializer(),
     )
 
   /**

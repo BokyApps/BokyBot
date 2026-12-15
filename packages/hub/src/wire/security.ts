@@ -252,6 +252,8 @@ export interface WireAccountsDeps extends WireContext {
    * loop wires after this step, so the accounts service reads it through this hook.
    */
   cancelAllFor: (userId: UserId) => void;
+  /** Ends active External Bot Bridge streams, waits, and webhook retries for a disabled user. */
+  revokeExternalFor?: (userId: UserId) => void;
 }
 
 export interface WireAccounts {
@@ -281,6 +283,7 @@ export function wireAccounts(deps: WireAccountsDeps): WireAccounts {
     onUserDisabled: (userId) => {
       // Their runs stop now, not when they time out (H-11 review LOW 1).
       deps.cancelAllFor(userId);
+      deps.revokeExternalFor?.(userId);
       // Sessions are ended by the accounts service; their devices' connections go here.
       for (const node of nodes.registry.list()) {
         if (node.userId === userId) {

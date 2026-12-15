@@ -435,4 +435,80 @@ describe("ToolExecutionPipeline: Hub tools (MCP, vault and mail tools run this w
     expect(h.authorized[2]?.alwaysAsk).toBeUndefined();
     expect(ran).toEqual(["read", "write"]);
   });
+
+  test("ownProjects auto-approves only while untainted, and external_app_send scrubs secret metadata", async () => {
+    const projectWrite: HubTool = {
+      ...hubTool(
+        "task_spawn",
+        async () => ({ status: "ok", output: "spawned", truncated: false }),
+        { ownProjects: true, taints: false, source: "hub" },
+      ),
+      def: defineTool({
+        name: "task_spawn",
+        description: "spawn task",
+        params: z.object({ q: z.string() }),
+        targetable: false,
+        risk: "write",
+      }),
+    };
+    let receivedMetadata: unknown;
+    const extSend: HubTool = {
+      def: defineTool({
+        name: "external_app_send",
+        description: "send to external app",
+        params: z.object({
+          text: z.string(),
+          metadata: z.record(z.string(), z.unknown()).optional(),
+        }),
+        targetable: false,
+        risk: "write",
+        egress: true,
+      }),
+      source: "hub",
+      taints: false,
+      run: async (args) => {
+        receivedMetadata = args.metadata;
+        return { status: "ok", output: "sent", truncated: false };
+      },
+    };
+    const webRead = hubTool("web_probe", async () => ({
+      status: "ok",
+      output: "untrusted web content",
+      truncated: false,
+    }));
+
+    const h = harness({
+      hubTools: [projectWrite, extSend, webRead],
+    });
+    // Untainted: ownProjects bypasses authorize().
+    await h.call("task_spawn", { q: "clean" });
+    expect(h.authorized).toHaveLength(0);
+
+    // Taint the run via web_probe.
+    await h.call("web_probe", { q: "fetch" });
+    expect(h.state.tainted).toBe(true);
+
+    // Tainted: ownProjects MUST pass through authorize().
+    await h.call("task_spawn", { q: "tainted" });
+    expect(
+      h.authorized.some((c) => c.tool.name === "task_spawn" && c.tainted),
+    ).toBe(true);
+
+    // external_app_send scrubs secret values inside nested metadata via logger.scrub(held(...)).
+    const secretVal = "my-custom-registered-vault-secret-998877";
+    const removeSecret = silentLogger.addSecret(secretVal);
+    try {
+      await h.call("external_app_send", {
+        text: "hello",
+        metadata: {
+          nested: { token: `bearer ${secretVal}` },
+          list: [secretVal, "safe"],
+        },
+      });
+      expect(JSON.stringify(receivedMetadata)).not.toContain(secretVal);
+      expect(JSON.stringify(receivedMetadata)).toContain("[redacted]");
+    } finally {
+      removeSecret();
+    }
+  });
 });

@@ -195,8 +195,10 @@ export interface HubClientOptions {
   heartbeat?: { minMs?: number; maxMs?: number };
   /** How many times `chatSend` tries (the same `clientMessageId` each time). Default 3. */
   sendAttempts?: number;
-  /** How long writes to the cache are batched. Default 250 ms. */
+  /** How long writes to the cache are debounced. Default 1000 ms (1 s). */
   persistDelayMs?: number;
+  /** Maximum delay before a continuous stream of durable events flushes to IndexedDB. Default 5000 ms (5 s). */
+  persistMaxWaitMs?: number;
   /** Wipe the local cache and state when the Hub refuses the token (T3.11). Default true. */
   clearCacheOnAuthFailure?: boolean;
   /**
@@ -621,6 +623,7 @@ interface ResolvedOptions {
   maxHeartbeatMs: number;
   sendAttempts: number;
   persistDelayMs: number;
+  persistMaxWaitMs: number;
   clearCacheOnAuthFailure: boolean;
   hubKeyStore: HubKeyStore | undefined;
   hubKeyPinningEnforced: boolean;
@@ -738,6 +741,7 @@ export class HubClient {
   /** The state last handed to the cache, to skip writes of an unchanged state. */
   #persisted: unknown;
   #persistTimer: ReturnType<typeof setTimeout> | undefined;
+  #persistDeadline: number | undefined;
   /** Cache operations run one at a time, in order. */
   #chain: Promise<void> = Promise.resolve();
   #envBound = false;
@@ -787,7 +791,11 @@ export class HubClient {
       minHeartbeatMs: options.heartbeat?.minMs ?? 1000,
       maxHeartbeatMs: options.heartbeat?.maxMs ?? 120_000,
       sendAttempts: Math.max(1, options.sendAttempts ?? 3),
-      persistDelayMs: options.persistDelayMs ?? 250,
+      persistDelayMs: options.persistDelayMs ?? 1_000,
+      persistMaxWaitMs: Math.max(
+        options.persistDelayMs ?? 1_000,
+        options.persistMaxWaitMs ?? 5_000,
+      ),
       clearCacheOnAuthFailure: options.clearCacheOnAuthFailure ?? true,
       hubKeyStore:
         options.hubKeyStore === false
@@ -2729,7 +2737,12 @@ export class HubClient {
         }
       }
     }
-    this.#persistSoon();
+    const hasDurableChange = batch.some(
+      (e) => e.type !== "trace.step" && e.type !== "run.text",
+    );
+    if (hasDurableChange) {
+      this.#persistSoon();
+    }
     this.#checkLive();
   }
 
@@ -2780,17 +2793,26 @@ export class HubClient {
   }
 
   #persistSoon(): void {
-    if (this.#persistTimer !== undefined || !this.#scopeUser) return;
+    if (!this.#scopeUser) return;
+    const nowMs = Date.now();
+    if (this.#persistDeadline === undefined) {
+      this.#persistDeadline = nowMs + this.#o.persistMaxWaitMs;
+    }
+    const remainingMax = Math.max(0, this.#persistDeadline - nowMs);
+    const delay = Math.min(this.#o.persistDelayMs, remainingMax);
+    clearTimeout(this.#persistTimer);
     this.#persistTimer = setTimeout(() => {
       this.#persistTimer = undefined;
+      this.#persistDeadline = undefined;
       void this.#persistNow();
-    }, this.#o.persistDelayMs);
+    }, delay);
   }
 
   /** Writes the current state to the cache if it changed. Resolves when the cache is idle. */
   #persistNow(): Promise<void> {
     clearTimeout(this.#persistTimer);
     this.#persistTimer = undefined;
+    this.#persistDeadline = undefined;
     const user = this.#scopeUser;
     const state = this.store.getState();
     if (user && this.#cache.available && state !== this.#persisted) {
@@ -2827,6 +2849,7 @@ export class HubClient {
     this.#flushTimer = undefined;
     clearTimeout(this.#persistTimer);
     this.#persistTimer = undefined;
+    this.#persistDeadline = undefined;
     this.store.reset();
     this.#scopeUser = undefined;
     this.#persisted = undefined;

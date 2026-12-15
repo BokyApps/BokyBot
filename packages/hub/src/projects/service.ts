@@ -178,6 +178,78 @@ export interface HandoffCallerMeta {
   inTaskConversation?: boolean | undefined;
   runId?: RunId | undefined;
   originDeviceId?: DeviceId | undefined;
+  tainted?: boolean | undefined;
+  taintSources?: readonly TrustSource[] | undefined;
+}
+
+/** Initial backoff delay when a scheduled task or check-in hits Conflict / RateLimited. */
+export const TASK_DISPATCH_RETRY_BASE_MS = 30_000;
+/** Maximum backoff cap for transient Conflict / RateLimited task retries (15 minutes). */
+export const TASK_DISPATCH_RETRY_MAX_MS = 15 * 60_000;
+/** Maximum transient Conflict / RateLimited dispatch retries before failing a scheduled task/check-in. */
+export const MAX_TASK_DISPATCH_RETRIES = 8;
+
+function isTransientDispatchError(err: unknown): boolean {
+  return (
+    err instanceof RpcError &&
+    (err.code === ErrorCode.Conflict || err.code === ErrorCode.RateLimited)
+  );
+}
+
+function dispatchRetryDelayMs(attempt: number): number {
+  return Math.min(
+    TASK_DISPATCH_RETRY_BASE_MS * 2 ** attempt,
+    TASK_DISPATCH_RETRY_MAX_MS,
+  );
+}
+
+const VALID_TRUST_SOURCES = new Set<string>([
+  "owner",
+  "user",
+  "web",
+  "email",
+  "file",
+  "mcp",
+  "shell",
+  "screen",
+  "node_info",
+  "model",
+  "external",
+]);
+
+function normalizeTrustSources(
+  sources?: readonly string[] | undefined,
+): TrustSource[] {
+  if (!sources || sources.length === 0) return [];
+  const seen = new Set<TrustSource>();
+  for (const s of sources) {
+    if (VALID_TRUST_SOURCES.has(s)) {
+      seen.add(s as TrustSource);
+    }
+  }
+  return [...seen];
+}
+
+function mergeTaskTaint(
+  base?: {
+    tainted?: boolean | undefined;
+    taintSources?: readonly string[] | undefined;
+  },
+  incoming?: {
+    tainted?: boolean | undefined;
+    taintSources?: readonly string[] | undefined;
+  },
+): { tainted: boolean; taintSources: TrustSource[] } {
+  const sources = normalizeTrustSources([
+    ...(base?.taintSources ?? []),
+    ...(incoming?.taintSources ?? []),
+  ]);
+  const tainted =
+    base?.tainted === true || incoming?.tainted === true || sources.length > 0;
+  return {
+    tainted,
+    taintSources: tainted && sources.length === 0 ? ["model"] : sources,
+  };
 }
 
 export interface UpdateTaskCallerMeta {
@@ -340,6 +412,8 @@ export function createProjectService(options: TaskServiceOptions) {
   const pendingCheckinStarts = new Map<TaskId, { note?: string | undefined }>();
   const checkinRuns = new Map<RunId, CheckinRunMeta>();
   const checkinTransientRetries = new Map<TaskId, number>();
+  const scheduledBusyRetries = new Map<TaskId, number>();
+  const checkinBusyRetries = new Map<TaskId, number>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
   const conversationWaiters = new Map<ConversationId, Set<() => void>>();
   const reportedRuns = new Set<RunId>();
@@ -363,6 +437,7 @@ export function createProjectService(options: TaskServiceOptions) {
   const clearCheckinTrackingForTask = (taskId: TaskId): void => {
     pendingCheckinStarts.delete(taskId);
     checkinTransientRetries.delete(taskId);
+    checkinBusyRetries.delete(taskId);
     for (const [runId, meta] of checkinRuns) {
       if (meta.taskId === taskId) {
         checkinRuns.delete(runId);
@@ -441,7 +516,12 @@ export function createProjectService(options: TaskServiceOptions) {
     text: string,
     runMeta?: TaskRunMeta,
     clearScheduleOnFail = false,
+    retryContext?:
+      | { kind: "scheduled" }
+      | { kind: "checkin"; note?: string | undefined },
   ): Promise<Task> => {
+    const persisted = repo.get(userId, task.id) ?? task;
+    const mergedTaint = mergeTaskTaint(persisted, runMeta);
     try {
       const sent = await options.send(
         userId,
@@ -458,12 +538,10 @@ export function createProjectService(options: TaskServiceOptions) {
             ...(runMeta?.sourceRunId
               ? { sourceRunId: runMeta.sourceRunId }
               : {}),
-            ...(runMeta?.tainted
+            ...(mergedTaint.tainted
               ? {
                   tainted: true,
-                  taintSources: runMeta.taintSources?.length
-                    ? [...runMeta.taintSources]
-                    : ["model"],
+                  taintSources: mergedTaint.taintSources,
                 }
               : {}),
             ...(runMeta?.originDeviceId
@@ -472,6 +550,8 @@ export function createProjectService(options: TaskServiceOptions) {
           },
         },
       );
+      scheduledBusyRetries.delete(task.id);
+      checkinBusyRetries.delete(task.id);
       const pendingCheckin = pendingCheckinStarts.get(task.id);
       if (pendingCheckin) {
         pendingCheckinStarts.delete(task.id);
@@ -506,6 +586,58 @@ export function createProjectService(options: TaskServiceOptions) {
       return latest ?? task;
     } catch (err) {
       pendingCheckinStarts.delete(task.id);
+      if (retryContext && isTransientDispatchError(err)) {
+        const retryMap =
+          retryContext.kind === "scheduled"
+            ? scheduledBusyRetries
+            : checkinBusyRetries;
+        const attempt = retryMap.get(task.id) ?? 0;
+        if (attempt < MAX_TASK_DISPATCH_RETRIES) {
+          retryMap.set(task.id, attempt + 1);
+          const delayMs = dispatchRetryDelayMs(attempt);
+          const deferred = options.stream.commit((emit) => {
+            const cur = repo.get(userId, task.id);
+            if (cur?.state !== "working") return cur;
+            const at = now();
+            const next: Task = {
+              ...cur,
+              updatedAt: at,
+            };
+            if (retryContext.kind === "scheduled") {
+              next.scheduledAt = at + delayMs;
+            } else {
+              next.checkinAt = at + delayMs;
+              if (retryContext.note !== undefined) {
+                next.checkinPrompt = retryContext.note;
+              } else {
+                delete next.checkinPrompt;
+              }
+              const rolledBack = Math.max(0, (cur.checkinCount ?? 1) - 1);
+              if (rolledBack > 0) {
+                next.checkinCount = rolledBack;
+              } else {
+                delete next.checkinCount;
+              }
+            }
+            const saved = repo.update(userId, next);
+            if (saved) {
+              emit(userId, { type: "task.updated", data: { task: saved } });
+            }
+            return saved;
+          });
+          options.logger?.warn(
+            "deferring task run after transient busy error",
+            {
+              taskId: task.id,
+              kind: retryContext.kind,
+              attempt: attempt + 1,
+              delayMs,
+            },
+          );
+          return deferred ?? task;
+        }
+        retryMap.delete(task.id);
+      }
       options.logger?.warn("a task run could not start", {
         taskId: task.id,
         error: err instanceof Error ? err.name : "unknown",
@@ -614,6 +746,7 @@ export function createProjectService(options: TaskServiceOptions) {
         data: { conversation },
       });
 
+      const initialTaint = mergeTaskTaint(undefined, runMeta);
       const task = repo.insert({
         id: newId("task"),
         userId,
@@ -626,6 +759,9 @@ export function createProjectService(options: TaskServiceOptions) {
         prompt,
         state: "working",
         ...(scheduledAt !== undefined ? { scheduledAt } : {}),
+        ...(initialTaint.tainted
+          ? { tainted: true, taintSources: initialTaint.taintSources }
+          : {}),
         createdBy: actor,
         createdAt: at,
         updatedAt: at,
@@ -796,11 +932,15 @@ export function createProjectService(options: TaskServiceOptions) {
         createdAt: at,
       });
 
+      const mergedTaint = mergeTaskTaint(current, callerMeta);
       const next: Task = {
         ...current,
         botId: targetBot.id,
         handedOffFromBotId: current.botId,
         state: "working",
+        ...(mergedTaint.tainted
+          ? { tainted: true, taintSources: mergedTaint.taintSources }
+          : {}),
         updatedAt: at,
       };
       delete next.settledAt;
@@ -1008,6 +1148,7 @@ export function createProjectService(options: TaskServiceOptions) {
     }
     clearKeepOpenForTask(current.id);
     clearCheckinTrackingForTask(current.id);
+    scheduledBusyRetries.delete(current.id);
     options.stopConversation(current.userId, current.conversationId);
     for (const notify of [
       ...(conversationWaiters.get(current.conversationId) ?? []),
@@ -1129,10 +1270,18 @@ export function createProjectService(options: TaskServiceOptions) {
         : shouldAutoSettle(current)
           ? "settled"
           : current.state;
+    const nextTaint = mergeTaskTaint(current, run);
+    const prevSources = current.taintSources ?? [];
+    const taintChanged =
+      Boolean(current.tainted) !== nextTaint.tainted ||
+      (nextTaint.tainted &&
+        (prevSources.length !== nextTaint.taintSources.length ||
+          nextTaint.taintSources.some((s, idx) => prevSources[idx] !== s)));
     const changed =
       current.lastRunId !== run.id ||
       current.lastRunStatus !== run.status ||
-      current.state !== nextState;
+      current.state !== nextState ||
+      taintChanged;
     if (!changed) return;
 
     let reportedRunId: RunId | undefined;
@@ -1150,11 +1299,15 @@ export function createProjectService(options: TaskServiceOptions) {
         event.type === "run.started" && latest.state === "settled";
       const autoSettled = shouldAutoSettle(latest);
       const settledAt = now();
+      const mergedTaint = mergeTaskTaint(latest, run);
       const next: Task = {
         ...latest,
         lastRunId: run.id,
         lastRunStatus: run.status,
         state: reopened ? "working" : autoSettled ? "settled" : latest.state,
+        ...(mergedTaint.tainted
+          ? { tainted: true, taintSources: mergedTaint.taintSources }
+          : {}),
         updatedAt: settledAt,
       };
       if (reopened) {
@@ -1438,7 +1591,9 @@ export function createProjectService(options: TaskServiceOptions) {
       const bot = options.bots.get(task.userId, task.botId);
       if (!bot || bot.archivedAt !== undefined) continue;
       firing.add(task.id);
-      const p = startTaskRun(task.userId, task, task.prompt, undefined, true)
+      const p = startTaskRun(task.userId, task, task.prompt, undefined, true, {
+        kind: "scheduled",
+      })
         .then(() => undefined)
         .finally(() => {
           firing.delete(task.id);
@@ -1493,6 +1648,7 @@ export function createProjectService(options: TaskServiceOptions) {
         dispatchPrompt,
         undefined,
         false,
+        { kind: "checkin", note: checkinNote },
       )
         .then(() => undefined)
         .finally(() => {
@@ -1574,6 +1730,8 @@ export function createProjectService(options: TaskServiceOptions) {
     pendingCheckinStarts.clear();
     checkinRuns.clear();
     checkinTransientRetries.clear();
+    scheduledBusyRetries.clear();
+    checkinBusyRetries.clear();
     return Promise.allSettled([...pending]).then(() => undefined);
   };
 

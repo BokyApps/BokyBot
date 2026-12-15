@@ -8,7 +8,12 @@
  * there is no method that removes one. OB-68's outside-taint flag is the same: once a mark
  * came from outside the owner's own configuration, the run stays outside.
  */
-import type { Attachment, Run, TrustSource } from "@bokybot/protocol";
+import type {
+  Attachment,
+  BridgeReadScope,
+  Run,
+  TrustSource,
+} from "@bokybot/protocol";
 
 /**
  * Where a run came from, fixed at its start. The policy hook and the config-change
@@ -41,6 +46,7 @@ export interface TurnProvenance {
    * Every non-read call asks the owner, never the approval model. Absent means false.
    */
   readonly externalApp?: boolean;
+  readonly externalReadScopes?: readonly BridgeReadScope[] | undefined;
 }
 
 /** How the policy (or a refusal before it) settled one call, for the run's tally. */

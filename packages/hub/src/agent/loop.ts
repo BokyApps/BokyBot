@@ -164,7 +164,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   /** OB-99: chat runs a program started (`SendParams.automated`), while they run. */
   const automatedRuns = new Set<RunId>();
   /** External Bot Bridge: chat runs an external app started (`SendParams.external`). */
-  const externalRuns = new Set<RunId>();
+  const externalRuns = new Map<
+    RunId,
+    readonly import("@bokybot/protocol").BridgeReadScope[]
+  >();
 
   const cost = createCostAccounting({
     storage,
@@ -210,11 +213,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     fromTask?: TaskRunContext,
     fromProactive?: ProactiveRunContext,
     external = false,
+    externalReadScopes?: readonly import("@bokybot/protocol").BridgeReadScope[],
   ): Promise<Run> {
     const signal = controller.signal;
     // OB-99: read by `executeTurnLoop` for this run's `personTyped`; gone when it ends.
     if (automated) automatedRuns.add(run.id);
-    if (external) externalRuns.add(run.id);
+    if (external) externalRuns.set(run.id, externalReadScopes ?? []);
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       // DF-38: the wait comes before the run's clock starts, so a reset hours away isn't a
@@ -350,6 +354,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           automatedRuns.has(runId) || delegation?.servedProxy === true,
         externalApp:
           externalRuns.has(runId) || delegation?.externalApp === true,
+        ...(externalRuns.get(runId) !== undefined
+          ? { externalReadScopes: externalRuns.get(runId) }
+          : delegation?.externalReadScopes !== undefined
+            ? { externalReadScopes: delegation.externalReadScopes }
+            : {}),
       },
       onTaint: (sources) => {
         stream.commit((emit) => {
@@ -435,6 +444,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       runtimeBrain,
       taskContext,
       external: state.provenance.externalApp === true,
+      ...(state.provenance.externalReadScopes
+        ? { externalReadScopes: state.provenance.externalReadScopes }
+        : {}),
     });
 
     // A delegated bot sees its task, never the conversation it was delegated from.

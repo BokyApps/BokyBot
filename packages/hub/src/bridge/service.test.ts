@@ -26,6 +26,7 @@ import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { openVault } from "../vault/index.ts";
+import { bridgeRoutes, streamRun } from "./routes.ts";
 import {
   BRIDGE_MAX_STREAMS_PER_APP,
   BridgeError,
@@ -113,6 +114,7 @@ function setup() {
     logger,
     now: () => now,
     webhook,
+    webhookRetryDelaysMs: [10, 20, 40],
   });
 
   const rpc = (userId: UserId) => {
@@ -150,6 +152,8 @@ function setup() {
 
   return {
     storage,
+    stream,
+    logger,
     bridge,
     alice,
     bob,
@@ -897,6 +901,8 @@ describe("security review hardening", () => {
         webhook_url: null,
         webhook_secret_enc: null,
         allow_private_webhook: 0,
+        read_scopes: null,
+        forward_owner_replies: 0,
         created_at: T0,
         updated_at: T0,
         last_seen_at: null,
@@ -954,5 +960,386 @@ describe("security review hardening", () => {
     expect(updates().slice(seen)).toEqual(["Hermes Two"]);
     await alice("bridge.delete", { id: app.id });
     expect(updates().slice(seen)).toEqual(["Hermes Two", null]);
+  });
+
+  test("logger.scrub redacts registered Hub secrets across getRun, readMessages, streamRun deltas, and outbound metadata", async () => {
+    const h = setup();
+    const secret = "custom-hub-registered-secret-value-424242";
+    const removeSecret = h.logger.addSecret(secret);
+    try {
+      const { app, token } = await h.rpc(h.alice.user.id)("bridge.create", {
+        name: "Hermes",
+        botIds: [h.alfred.id],
+      });
+      const authed = h.bridge.authenticate(auth(token));
+      if (!authed.ok) throw new Error("auth failed");
+
+      // Create dedicated thread via outbound send carrying secret in text and metadata.
+      const out = JSON.parse(
+        (
+          await h.tool("external_app_send").run(
+            {
+              app: app.id,
+              text: `Result contains ${secret}`,
+              metadata: { nested: { key: `token=${secret}` } },
+            },
+            h.ctx(h.alfred),
+          )
+        ).output,
+      );
+      const items = h.bridge.inbox(authed.app, {
+        since: 0,
+        limit: 10,
+        unackedOnly: true,
+      });
+      expect(JSON.stringify(items)).not.toContain(secret);
+      expect(items[0]?.text).toContain("[redacted]");
+
+      // Seed a completed run in the dedicated thread whose stored message & error contain the secret.
+      const run = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: out.conversationId,
+        botId: h.alfred.id,
+        status: "failed",
+        trigger: "user",
+        error: { code: "runtime_error", message: ` crashed with ${secret}` },
+        startedAt: now,
+        finishedAt: now + 10,
+      });
+      h.storage.messages.create(h.alice.user.id, {
+        id: newId("message"),
+        conversationId: out.conversationId,
+        role: "assistant",
+        text: `Partial answer ${secret}`,
+        runId: run.id,
+        final: true,
+        createdAt: now + 5,
+      });
+
+      const runView = h.bridge.getRun(authed.app, run.id);
+      expect(JSON.stringify(runView)).not.toContain(secret);
+      expect(runView?.reply).toContain("[redacted]");
+      expect(runView?.error).toContain("[redacted]");
+
+      const readView = h.bridge.readMessages(authed.app, h.alfred, 20);
+      expect(JSON.stringify(readView)).not.toContain(secret);
+
+      // streamRun scrubs secrets even when split across streaming chunks, and handles rejected done cleanly.
+      let listener: ((m: { text: string }) => void) | undefined;
+      let resolveDone!: (v: NonNullable<typeof runView>) => void;
+      const donePromise = new Promise<NonNullable<typeof runView>>((res) => {
+        resolveDone = res;
+      });
+      const res = streamRun(
+        {
+          watchRun: (_id, fn) => {
+            listener = fn as unknown as (m: { text: string }) => void;
+            return () => {};
+          },
+          scrub: h.bridge.scrub,
+        },
+        {
+          conversationId: out.conversationId,
+          runId: run.id,
+          messageId: newId("message"),
+          done: donePromise,
+        },
+        5_000,
+        60_000,
+        () => null,
+      );
+      const half1 = secret.slice(0, 18);
+      listener?.({ text: `Prefix before secret: ${half1}` });
+      listener?.({ text: `Prefix before secret: ${secret} and suffix.` });
+      resolveDone({
+        ok: true,
+        status: "completed",
+        conversationId: out.conversationId,
+        runId: run.id,
+        messageId: null,
+        replyMessageId: null,
+        reply: `Prefix before secret: ${secret} and suffix.`,
+      });
+      const sseBody = await res.text();
+      expect(sseBody).not.toContain(secret);
+      expect(sseBody).not.toContain(half1);
+      expect(sseBody).toContain("[redacted]");
+    } finally {
+      removeSecret();
+      h.bridge.close();
+    }
+  });
+
+  test("owner step-in framing distinguishes external vs owner turns, and forwardOwnerReplies is opt-in (default false)", async () => {
+    const h = setup();
+    const alice = h.rpc(h.alice.user.id);
+    const { app, token } = await alice("bridge.create", {
+      name: "Hermes",
+      botIds: [h.alfred.id],
+    });
+    expect(app.forwardOwnerReplies).toBe(false);
+    const authed = h.bridge.authenticate(auth(token));
+    if (!authed.ok) throw new Error("auth failed");
+
+    const out = JSON.parse(
+      (
+        await h
+          .tool("external_app_send")
+          .run({ app: app.id, text: "hello" }, h.ctx(h.alfred))
+      ).output,
+    );
+    const convId = out.conversationId;
+    h.bridge.ack(authed.app, { upToSeq: out.seq });
+
+    const extPrompt = h.bridge.promptContext(
+      h.alice.user.id,
+      h.alfred,
+      convId,
+      true,
+    );
+    const ownerPrompt = h.bridge.promptContext(
+      h.alice.user.id,
+      h.alfred,
+      convId,
+      false,
+    );
+    expect(extPrompt).toContain("goes back to that app");
+    expect(ownerPrompt).toContain("typed directly by your owner");
+    expect(ownerPrompt).toContain("stays in BokyBot");
+
+    // 1. Default (forwardOwnerReplies = false): owner run finishes -> NOT queued into app outbox.
+    const emitOwnerRun = (replyText: string) => {
+      const userMsg = h.storage.messages.create(h.alice.user.id, {
+        id: newId("message"),
+        conversationId: convId,
+        role: "user",
+        text: "owner question",
+        final: true,
+        createdAt: now,
+      });
+      const ownerRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: convId,
+        botId: h.alfred.id,
+        trigger: "user",
+        triggerMessageId: userMsg.id,
+        status: "succeeded",
+        startedAt: now,
+        finishedAt: now + 10,
+      });
+      h.storage.messages.create(h.alice.user.id, {
+        id: newId("message"),
+        conversationId: convId,
+        role: "assistant",
+        text: replyText,
+        runId: ownerRun.id,
+        final: true,
+        createdAt: now + 5,
+      });
+      h.bridge.onEvents(h.alice.user.id, [
+        {
+          seq: 1,
+          ts: now + 10,
+          type: "run.finished",
+          data: { run: ownerRun },
+        },
+      ]);
+    };
+
+    emitOwnerRun("Private owner reply");
+    expect(
+      h.bridge.inbox(authed.app, { since: 0, limit: 10, unackedOnly: true }),
+    ).toHaveLength(0);
+
+    // 2. Opt in to forwardOwnerReplies = true -> owner run reply forwards to app outbox.
+    const updated = await alice("bridge.update", {
+      id: app.id,
+      forwardOwnerReplies: true,
+    });
+    expect(updated.app.forwardOwnerReplies).toBe(true);
+    expect(
+      h.bridge.promptContext(h.alice.user.id, h.alfred, convId, false),
+    ).toContain("forwarded to that external app");
+
+    emitOwnerRun("Shared owner step-in reply");
+    const forwarded = h.bridge.inbox(authed.app, {
+      since: 0,
+      limit: 10,
+      unackedOnly: true,
+    });
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]?.text).toBe("Shared owner step-in reply");
+    expect(forwarded[0]?.metadata).toMatchObject({ source: "owner" });
+    h.bridge.close();
+  });
+
+  test("outbound webhooks retry transient 5xx failures with backoff and succeed on 3rd attempt, while 4xx fails terminally", async () => {
+    const h = setup();
+    const alice = h.rpc(h.alice.user.id);
+    const { app, webhookSecret } = await alice("bridge.create", {
+      name: "Hermes",
+      botIds: [h.alfred.id],
+      webhookUrl: "https://hooks.example.com/boky",
+      generateWebhookSecret: true,
+    });
+
+    // Fail twice (503, then 500), then succeed (200) on 3rd attempt.
+    let attemptNum = 0;
+    const statuses = [503, 503, 500, 200];
+    // Wrap setAnswer sequence via deliveries observer (push runs right before Response reads answerStatus):
+    h.setAnswer(statuses[0] ?? 503);
+    const origPush = h.deliveries.push.bind(h.deliveries);
+    h.deliveries.push = (...items) => {
+      const len = origPush(...items);
+      attemptNum++;
+      h.setAnswer(statuses[attemptNum] ?? 200);
+      now += 1_000;
+      return len;
+    };
+
+    const firstOut = JSON.parse(
+      (
+        await h
+          .tool("external_app_send")
+          .run({ app: app.id, text: "retry me" }, h.ctx(h.alfred))
+      ).output,
+    );
+    expect(firstOut.delivered).toBe(false);
+
+    // Wait for bounded background retries ([10ms, 20ms]) to complete 3rd attempt.
+    for (let i = 0; i < 40 && h.deliveries.length < 3; i++) {
+      now += 50;
+      h.bridge.processDueRetries();
+      await h.bridge.idle();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(h.deliveries).toHaveLength(3);
+    // Stable deliveryId across all 3 attempts + valid HMAC signature on 3rd attempt.
+    expect(
+      new Set(h.deliveries.map((d) => d.headers["x-bokybot-delivery"])).size,
+    ).toBe(1);
+    const third = h.deliveries[2];
+    if (!third) throw new Error("missing 3rd delivery");
+    const ts3 = third.headers["x-bokybot-timestamp"];
+    expect(third.headers["x-bokybot-signature"]).toBe(
+      `sha256=${createHmac("sha256", webhookSecret as string)
+        .update(`${ts3}.${third.body}`)
+        .digest("hex")}`,
+    );
+
+    const outboxRow = h.storage.db
+      .query<
+        {
+          delivered_at: number | null;
+          delivery_attempts: number;
+          next_attempt_at: string | null;
+        },
+        [string]
+      >(
+        "SELECT delivered_at, delivery_attempts, next_attempt_at FROM external_app_outbox WHERE id = ?",
+      )
+      .get(firstOut.deliveryId);
+    expect(outboxRow?.delivery_attempts).toBe(3);
+    expect(outboxRow?.delivered_at).not.toBeNull();
+    expect(outboxRow?.next_attempt_at).toBeNull();
+
+    // Non-retryable 404 does NOT schedule next_attempt_at.
+    h.deliveries.push = origPush;
+    h.setAnswer(404);
+    const notFoundOut = JSON.parse(
+      (
+        await h
+          .tool("external_app_send")
+          .run({ app: app.id, text: "terminal 404" }, h.ctx(h.alfred))
+      ).output,
+    );
+    const row404 = h.storage.db
+      .query<
+        { delivery_attempts: number; next_attempt_at: string | null },
+        [string]
+      >(
+        "SELECT delivery_attempts, next_attempt_at FROM external_app_outbox WHERE id = ?",
+      )
+      .get(notFoundOut.deliveryId);
+    expect(row404).toEqual({ delivery_attempts: 1, next_attempt_at: null });
+    h.bridge.close();
+  });
+
+  test("already-aborted /events requests do not leak subscriber slots, streamRun handles rejected done, and revokeUser tears down streams and retries", async () => {
+    const h = setup();
+    const { Hono } = await import("hono");
+    const app = new Hono();
+    bridgeRoutes({ bridge: h.bridge, logger: h.logger, heartbeatMs: 25 })(
+      app as never,
+    );
+
+    const { app: created, token } = await h.rpc(h.alice.user.id)(
+      "bridge.create",
+      {
+        name: "Hermes",
+        botIds: [h.alfred.id],
+        webhookUrl: "https://hooks.example.com/boky",
+      },
+    );
+
+    // 1. Send more than BRIDGE_MAX_STREAMS_PER_APP already-aborted /events requests: none may leak a slot.
+    for (let i = 0; i < BRIDGE_MAX_STREAMS_PER_APP + 3; i++) {
+      const ac = new AbortController();
+      ac.abort();
+      const req = new Request("http://localhost/api/bridge/v1/events", {
+        headers: { authorization: auth(token) },
+        signal: ac.signal,
+      });
+      const res = await app.fetch(req);
+      expect(res.status).toBe(200);
+    }
+
+    // Live /events stream still succeeds (proving 0 leaked slots).
+    const liveAc = new AbortController();
+    const liveRes = await app.fetch(
+      new Request("http://localhost/api/bridge/v1/events", {
+        headers: { authorization: auth(token) },
+        signal: liveAc.signal,
+      }),
+    );
+    expect(liveRes.status).toBe(200);
+
+    // 2. streamRun handles a rejecting sent.done without unhandled rejection and emits error frame.
+    const rejRes = streamRun(
+      h.bridge,
+      {
+        conversationId: newId("conversation"),
+        runId: newId("run"),
+        messageId: newId("message"),
+        done: Promise.reject(new Error("boom")),
+      },
+      5_000,
+      60_000,
+      () => null,
+    );
+    const rejText = await rejRes.text();
+    expect(rejText).toContain("event: error");
+
+    // 3. Queue a failing 503 webhook retry, then revokeUser(alice) -> closes live stream & clears retry.
+    h.setAnswer(503);
+    const queued = JSON.parse(
+      (
+        await h
+          .tool("external_app_send")
+          .run({ app: created.id, text: "before disable" }, h.ctx(h.alfred))
+      ).output,
+    );
+    h.bridge.revokeUser(h.alice.user.id);
+    const clearedRow = h.storage.db
+      .query<{ next_attempt_at: string | null }, [string]>(
+        "SELECT next_attempt_at FROM external_app_outbox WHERE id = ?",
+      )
+      .get(queued.deliveryId);
+    expect(clearedRow?.next_attempt_at).toBeNull();
+    // Live stream closes cleanly after revokeUser.
+    const drained = await liveRes.text();
+    expect(drained).toContain("retry: 3000");
+    liveAc.abort();
+    h.bridge.close();
   });
 });

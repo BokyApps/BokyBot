@@ -56,6 +56,8 @@ export const TaskAuthor = z.discriminatedUnion("kind", [
 export type TaskAuthor = z.infer<typeof TaskAuthor>;
 
 export const Task = z.object({
+  tainted: z.boolean().optional(),
+  taintSources: z.array(z.string()).optional(),
   id: TaskId,
   userId: UserId,
   botId: BotId,

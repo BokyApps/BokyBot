@@ -98,6 +98,17 @@ async function jsonBody(c: Context<HubEnv>): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
+/** Backpressure ceiling (64 KiB) before dropping a stalled SSE consumer. */
+const SSE_MAX_BACKPRESSURE_BYTES = -65_536;
+/** Holdback window so secrets split across chunk boundaries are scrubbed before emitting deltas. */
+const STREAM_SCRUB_LOOKAHEAD = 128;
+
+function clampSurrogateBoundary(text: string, idx: number): number {
+  if (idx <= 0 || idx >= text.length) return idx;
+  const prev = text.charCodeAt(idx - 1);
+  return prev >= 0xd800 && prev <= 0xdbff ? idx - 1 : idx;
+}
+
 /**
  * A run's answer as an SSE stream: `start`, then `delta`s as the answer grows, then `done`
  * (or `error` when the run failed). A stream that outlasts `timeoutMs` ends with `done` and
@@ -107,7 +118,8 @@ async function jsonBody(c: Context<HubEnv>): Promise<Record<string, unknown>> {
  * every listener is detached when the client goes away (`requestSignal`).
  */
 export function streamRun(
-  bridge: Pick<BridgeService, "watchRun">,
+  bridge: Pick<BridgeService, "watchRun"> &
+    Partial<Pick<BridgeService, "scrub">>,
   sent: SentMessage,
   timeoutMs: number,
   heartbeatMs: number,
@@ -118,6 +130,7 @@ export function streamRun(
 ): Response {
   let closed = false;
   let sentText = "";
+  const scrub = (s: string) => (bridge.scrub ? bridge.scrub(s) : s);
   const cleanups: (() => void)[] = [];
   const close = () => {
     if (closed) return;
@@ -126,89 +139,139 @@ export function streamRun(
   };
   const body = new ReadableStream<Uint8Array>({
     start(ctrl) {
-      const push = (chunk: Uint8Array) => {
-        if (closed) return;
-        try {
-          ctrl.enqueue(chunk);
-        } catch {
+      try {
+        const push = (chunk: Uint8Array) => {
+          if (closed) return;
+          try {
+            ctrl.enqueue(chunk);
+          } catch {
+            close();
+          }
+        };
+        const growTo = (rawText: string, isFinal = false) => {
+          const scrubbed = scrub(rawText);
+          if (!scrubbed.startsWith(sentText)) return;
+          const targetLen = isFinal
+            ? scrubbed.length
+            : clampSurrogateBoundary(
+                scrubbed,
+                Math.max(
+                  sentText.length,
+                  scrubbed.length - STREAM_SCRUB_LOOKAHEAD,
+                ),
+              );
+          if (targetLen > sentText.length) {
+            const nextPrefix = scrubbed.slice(0, targetLen);
+            push(
+              sseFrame("delta", { text: nextPrefix.slice(sentText.length) }),
+            );
+            sentText = nextPrefix;
+          }
+        };
+        const finish = (rawView: BridgeRunView) => {
+          if (closed) return;
+          const view: BridgeRunView = {
+            ...rawView,
+            reply: rawView.reply !== null ? scrub(rawView.reply) : null,
+            ...(rawView.error !== undefined
+              ? { error: scrub(rawView.error) }
+              : {}),
+          };
+          if (view.reply !== null) growTo(view.reply, true);
+          push(sseFrame(view.status === "failed" ? "error" : "done", view));
           close();
+          try {
+            ctrl.close();
+          } catch {
+            // Already cancelled by the client.
+          }
+        };
+        push(
+          sseFrame("start", {
+            conversationId: sent.conversationId,
+            runId: sent.runId,
+            messageId: sent.messageId,
+          }),
+        );
+        cleanups.push(
+          bridge.watchRun(sent.runId, (message) => growTo(message.text, false)),
+        );
+        const beat = setInterval(() => {
+          if (closed) return;
+          if ((ctrl.desiredSize ?? 0) < SSE_MAX_BACKPRESSURE_BYTES) {
+            close();
+            try {
+              ctrl.close();
+            } catch {
+              // Already closed.
+            }
+            return;
+          }
+          push(encoder.encode(": keep-alive\n\n"));
+        }, heartbeatMs);
+        cleanups.push(() => clearInterval(beat));
+        const timer = setTimeout(() => {
+          const view = current();
+          finish(
+            view ?? {
+              ok: true,
+              status: "running",
+              conversationId: sent.conversationId,
+              runId: sent.runId,
+              messageId: sent.messageId,
+              replyMessageId: null,
+              reply: null,
+            },
+          );
+        }, timeoutMs);
+        cleanups.push(() => clearTimeout(timer));
+        const onRevoked = () => {
+          if (closed) return;
+          push(
+            sseFrame("error", {
+              ok: false,
+              error: { code: "revoked", message: "this app's access changed" },
+            }),
+          );
+          close();
+          try {
+            ctrl.close();
+          } catch {
+            // Already cancelled by the client.
+          }
+        };
+        const onGone = () => close();
+        signals.revoked.addEventListener("abort", onRevoked, { once: true });
+        cleanups.push(() =>
+          signals.revoked.removeEventListener("abort", onRevoked),
+        );
+        if (signals.request) {
+          const request = signals.request;
+          request.addEventListener("abort", onGone, { once: true });
+          cleanups.push(() => request.removeEventListener("abort", onGone));
         }
-      };
-      const growTo = (text: string) => {
-        if (text.length > sentText.length && text.startsWith(sentText)) {
-          push(sseFrame("delta", { text: text.slice(sentText.length) }));
-          sentText = text;
-        }
-      };
-      const finish = (view: BridgeRunView) => {
-        if (closed) return;
-        if (view.reply !== null) growTo(view.reply);
-        push(sseFrame(view.status === "failed" ? "error" : "done", view));
-        close();
-        try {
-          ctrl.close();
-        } catch {
-          // Already cancelled by the client.
-        }
-      };
-      push(
-        sseFrame("start", {
-          conversationId: sent.conversationId,
-          runId: sent.runId,
-          messageId: sent.messageId,
-        }),
-      );
-      cleanups.push(
-        bridge.watchRun(sent.runId, (message) => growTo(message.text)),
-      );
-      const beat = setInterval(
-        () => push(encoder.encode(": keep-alive\n\n")),
-        heartbeatMs,
-      );
-      cleanups.push(() => clearInterval(beat));
-      const timer = setTimeout(() => {
-        const view = current();
-        finish(
-          view ?? {
+        if (signals.revoked.aborted) onRevoked();
+        else if (signals.request?.aborted) onGone();
+        void sent.done.then(finish, () =>
+          finish({
             ok: true,
-            status: "running",
+            status: "failed",
             conversationId: sent.conversationId,
             runId: sent.runId,
             messageId: sent.messageId,
             replyMessageId: null,
             reply: null,
-          },
-        );
-      }, timeoutMs);
-      cleanups.push(() => clearTimeout(timer));
-      const onRevoked = () => {
-        if (closed) return;
-        push(
-          sseFrame("error", {
-            ok: false,
-            error: { code: "revoked", message: "this app's access changed" },
+            error: "the run did not finish",
           }),
         );
+      } catch {
         close();
         try {
           ctrl.close();
         } catch {
-          // Already cancelled by the client.
+          // Ignore.
         }
-      };
-      const onGone = () => close();
-      signals.revoked.addEventListener("abort", onRevoked, { once: true });
-      cleanups.push(() =>
-        signals.revoked.removeEventListener("abort", onRevoked),
-      );
-      if (signals.request) {
-        const request = signals.request;
-        request.addEventListener("abort", onGone, { once: true });
-        cleanups.push(() => request.removeEventListener("abort", onGone));
       }
-      if (signals.revoked.aborted) onRevoked();
-      else if (signals.request?.aborted) onGone();
-      void sent.done.then(finish);
     },
     cancel() {
       close();
@@ -450,68 +513,125 @@ export function bridgeRoutes(
         function close() {
           if (closed) return;
           closed = true;
+          c.req.raw.signal.removeEventListener("abort", close);
           unsubscribe();
-          if (beat !== undefined) clearInterval(beat);
+          if (beat !== undefined) {
+            clearInterval(beat);
+            beat = undefined;
+          }
+        }
+        c.req.raw.signal.addEventListener("abort", close, { once: true });
+        if (c.req.raw.signal.aborted) {
+          close();
         }
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
-            ctrl = controller;
-            if (closed) {
-              controller.close();
-              return;
-            }
-            push(encoder.encode("retry: 3000\n\n"));
-            let more = false;
-            if (since >= 0) {
-              // Everything after `since` the app hasn't acknowledged, in pages, up to a
-              // bound. Without `since` or `Last-Event-ID` the stream is live only.
-              for (let sent = 0; ; ) {
-                if (sent >= BRIDGE_REPLAY_MAX) {
-                  more = true;
-                  break;
+            try {
+              ctrl = controller;
+              if (closed) {
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore.
                 }
-                const page = bridge.inbox(app, {
-                  since: last < 0 ? 0 : last,
-                  limit: BRIDGE_REPLAY_PAGE,
-                  unackedOnly: true,
-                });
-                for (const item of page) {
-                  if (item.seq > last) {
-                    last = item.seq;
-                    send(item);
-                    sent++;
+                return;
+              }
+              push(encoder.encode("retry: 3000\n\n"));
+              let more = false;
+              if (since >= 0) {
+                // Everything after `since` the app hasn't acknowledged, in pages, up to a
+                // bound. Without `since` or `Last-Event-ID` the stream is live only.
+                for (let sent = 0; ; ) {
+                  if (sent >= BRIDGE_REPLAY_MAX) {
+                    more = true;
+                    break;
                   }
+                  const page = bridge.inbox(app, {
+                    since: last < 0 ? 0 : last,
+                    limit: BRIDGE_REPLAY_PAGE,
+                    unackedOnly: true,
+                  });
+                  for (const item of page) {
+                    if (item.seq > last) {
+                      last = item.seq;
+                      send(item);
+                      sent++;
+                    }
+                  }
+                  if (page.length < BRIDGE_REPLAY_PAGE) break;
                 }
-                if (page.length < BRIDGE_REPLAY_PAGE) break;
+              } else {
+                last = bridge.latestSeq(app);
               }
-            } else {
-              last = bridge.latestSeq(app);
-            }
-            if (more) {
-              // Live items would skip what is left, so this connection ends here instead.
-              push(sseFrame("ready", { since: last, more: true }));
+              if (more) {
+                // Live items would skip what is left, so this connection ends here instead.
+                push(sseFrame("ready", { since: last, more: true }));
+                close();
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore.
+                }
+                return;
+              }
+              replaying = false;
+              for (const item of queued.splice(0)) {
+                if (item.seq > last) {
+                  last = item.seq;
+                  send(item);
+                }
+              }
+              push(sseFrame("ready", { since: last }));
+              if (closed) return;
+              beat = setInterval(() => {
+                if (closed) return;
+                if (
+                  (controller.desiredSize ?? 0) < SSE_MAX_BACKPRESSURE_BYTES
+                ) {
+                  close();
+                  try {
+                    controller.close();
+                  } catch {
+                    // Ignore.
+                  }
+                  return;
+                }
+                try {
+                  bridge.recheck(app);
+                } catch {
+                  push(
+                    sseFrame("error", {
+                      ok: false,
+                      error: {
+                        code: "revoked",
+                        message: "this app's access changed",
+                      },
+                    }),
+                  );
+                  close();
+                  try {
+                    controller.close();
+                  } catch {
+                    // Ignore.
+                  }
+                  return;
+                }
+                push(encoder.encode(": keep-alive\n\n"));
+              }, heartbeatMs);
+            } catch (err) {
               close();
-              controller.close();
-              return;
-            }
-            replaying = false;
-            for (const item of queued.splice(0)) {
-              if (item.seq > last) {
-                last = item.seq;
-                send(item);
+              try {
+                controller.close();
+              } catch {
+                // Ignore.
               }
+              throw err;
             }
-            push(sseFrame("ready", { since: last }));
-            beat = setInterval(
-              () => push(encoder.encode(": keep-alive\n\n")),
-              heartbeatMs,
-            );
           },
           cancel() {
             close();
           },
         });
-        c.req.raw.signal.addEventListener("abort", close, { once: true });
         return new Response(body, { status: 200, headers: SSE_HEADERS });
       }),
     );

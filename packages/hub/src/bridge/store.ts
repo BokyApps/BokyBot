@@ -29,6 +29,8 @@ export interface AppRow {
   webhook_url: string | null;
   webhook_secret_enc: string | null;
   allow_private_webhook: number;
+  read_scopes: string | null;
+  forward_owner_replies: number;
   created_at: number;
   updated_at: number;
   last_seen_at: number | null;
@@ -51,11 +53,17 @@ export interface OutboxRow {
   acked_at: number | null;
   delivery_attempts: number;
   last_error: string | null;
+  next_attempt_at: string | null;
 }
 
 export type NewOutbox = Omit<
   OutboxRow,
-  "seq" | "delivered_at" | "acked_at" | "delivery_attempts" | "last_error"
+  | "seq"
+  | "delivered_at"
+  | "acked_at"
+  | "delivery_attempts"
+  | "last_error"
+  | "next_attempt_at"
 > & {
   /** A run's reply: at most one per (app, run), by the table's unique index. */
   run_id: RunId | null;
@@ -66,10 +74,21 @@ export function bridgeStore(db: Database) {
     db
       .query<AppRow, [string, string]>(
         `SELECT id, user_id, name, slug, token_hash, token_prefix, enabled, webhook_url,
-           webhook_secret_enc, allow_private_webhook, created_at, updated_at, last_seen_at
+           webhook_secret_enc, allow_private_webhook, read_scopes, forward_owner_replies,
+           created_at, updated_at, last_seen_at
          FROM external_apps WHERE id = ? AND user_id = ?`,
       )
       .get(id, userId);
+
+  const getAppById = (id: ExternalAppId): AppRow | null =>
+    db
+      .query<AppRow, [string]>(
+        `SELECT id, user_id, name, slug, token_hash, token_prefix, enabled, webhook_url,
+           webhook_secret_enc, allow_private_webhook, read_scopes, forward_owner_replies,
+           created_at, updated_at, last_seen_at
+         FROM external_apps WHERE id = ?`,
+      )
+      .get(id);
 
   const appBots = (appId: ExternalAppId): BotId[] =>
     db
@@ -81,13 +100,15 @@ export function bridgeStore(db: Database) {
 
   return {
     getApp,
+    getAppById,
     appBots,
 
     listApps(userId: UserId): AppRow[] {
       return db
         .query<AppRow, [string]>(
           `SELECT id, user_id, name, slug, token_hash, token_prefix, enabled, webhook_url,
-             webhook_secret_enc, allow_private_webhook, created_at, updated_at, last_seen_at
+             webhook_secret_enc, allow_private_webhook, read_scopes, forward_owner_replies,
+             created_at, updated_at, last_seen_at
            FROM external_apps WHERE user_id = ? ORDER BY created_at, id`,
         )
         .all(userId);
@@ -118,7 +139,8 @@ export function bridgeStore(db: Database) {
       return db
         .query<AppRow, [string]>(
           `SELECT id, user_id, name, slug, token_hash, token_prefix, enabled, webhook_url,
-             webhook_secret_enc, allow_private_webhook, created_at, updated_at, last_seen_at
+             webhook_secret_enc, allow_private_webhook, read_scopes, forward_owner_replies,
+             created_at, updated_at, last_seen_at
            FROM external_apps WHERE token_hash = ?`,
         )
         .get(hash);
@@ -128,9 +150,9 @@ export function bridgeStore(db: Database) {
       atomically(db, () => {
         db.query(
           `INSERT INTO external_apps (id, user_id, name, slug, token_hash, token_prefix,
-             enabled, webhook_url, webhook_secret_enc, allow_private_webhook, created_at,
-             updated_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             enabled, webhook_url, webhook_secret_enc, allow_private_webhook, read_scopes,
+             forward_owner_replies, created_at, updated_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           row.id,
           row.user_id,
@@ -142,6 +164,8 @@ export function bridgeStore(db: Database) {
           row.webhook_url,
           row.webhook_secret_enc,
           row.allow_private_webhook,
+          row.read_scopes,
+          row.forward_owner_replies,
           row.created_at,
           row.updated_at,
           row.last_seen_at,
@@ -160,7 +184,7 @@ export function bridgeStore(db: Database) {
           .query(
             `UPDATE external_apps SET name = ?, token_hash = ?, token_prefix = ?, enabled = ?,
                webhook_url = ?, webhook_secret_enc = ?, allow_private_webhook = ?,
-               updated_at = ?
+               read_scopes = ?, forward_owner_replies = ?, updated_at = ?
              WHERE id = ? AND user_id = ?`,
           )
           .run(
@@ -171,6 +195,8 @@ export function bridgeStore(db: Database) {
             row.webhook_url,
             row.webhook_secret_enc,
             row.allow_private_webhook,
+            row.read_scopes,
+            row.forward_owner_replies,
             row.updated_at,
             row.id,
             row.user_id,
@@ -219,8 +245,8 @@ export function bridgeStore(db: Database) {
       return db
         .query<AppRow, [string, string]>(
           `SELECT a.id, a.user_id, a.name, a.slug, a.token_hash, a.token_prefix, a.enabled,
-             a.webhook_url, a.webhook_secret_enc, a.allow_private_webhook, a.created_at,
-             a.updated_at, a.last_seen_at
+             a.webhook_url, a.webhook_secret_enc, a.allow_private_webhook, a.read_scopes,
+             a.forward_owner_replies, a.created_at, a.updated_at, a.last_seen_at
            FROM external_apps a
            JOIN external_app_bots b ON b.app_id = a.id
            WHERE a.user_id = ? AND b.bot_id = ? AND a.enabled = 1
@@ -301,12 +327,24 @@ export function bridgeStore(db: Database) {
       const stored = db
         .query<OutboxRow, [string]>(
           `SELECT seq, id, app_id, bot_id, conversation_id, message_id, direction, text,
-             metadata_json, created_at, delivered_at, acked_at, delivery_attempts, last_error
+             metadata_json, created_at, delivered_at, acked_at, delivery_attempts, last_error,
+             next_attempt_at
            FROM external_app_outbox WHERE id = ?`,
         )
         .get(row.id);
       if (!stored) throw new Error("outbox row vanished");
       return stored;
+    },
+
+    getOutbox(id: ExternalBridgeMessageId): OutboxRow | null {
+      return db
+        .query<OutboxRow, [string]>(
+          `SELECT seq, id, app_id, bot_id, conversation_id, message_id, direction, text,
+             metadata_json, created_at, delivered_at, acked_at, delivery_attempts, last_error,
+             next_attempt_at
+           FROM external_app_outbox WHERE id = ?`,
+        )
+        .get(id);
     },
 
     /**
@@ -320,7 +358,8 @@ export function bridgeStore(db: Database) {
       return db
         .query<OutboxRow, [string, number, number, string, number]>(
           `SELECT seq, id, app_id, bot_id, conversation_id, message_id, direction, text,
-             metadata_json, created_at, delivered_at, acked_at, delivery_attempts, last_error
+             metadata_json, created_at, delivered_at, acked_at, delivery_attempts, last_error,
+             next_attempt_at
            FROM external_app_outbox
            WHERE app_id = ?1 AND seq > ?2 AND (?3 = 0 OR acked_at IS NULL)
              AND bot_id IN (SELECT bot_id FROM external_app_bots WHERE app_id = ?4)
@@ -362,7 +401,7 @@ export function bridgeStore(db: Database) {
     ): number {
       return db
         .query(
-          `UPDATE external_app_outbox SET acked_at = ?1
+          `UPDATE external_app_outbox SET acked_at = ?1, next_attempt_at = NULL
            WHERE app_id = ?2 AND acked_at IS NULL
              AND bot_id IN (SELECT bot_id FROM external_app_bots WHERE app_id = ?2)
              AND ((?3 IS NOT NULL AND seq <= ?3)
@@ -376,7 +415,7 @@ export function bridgeStore(db: Database) {
       db.query(
         `UPDATE external_app_outbox
          SET delivered_at = COALESCE(delivered_at, ?), delivery_attempts = delivery_attempts + 1,
-           last_error = NULL
+           last_error = NULL, next_attempt_at = NULL
          WHERE id = ?`,
       ).run(at, id);
     },
@@ -387,12 +426,59 @@ export function bridgeStore(db: Database) {
       ).run(at, id);
     },
 
-    markFailed(id: ExternalBridgeMessageId, error: string): void {
+    markFailed(
+      id: ExternalBridgeMessageId,
+      error: string,
+      nextAttemptAt: string | null = null,
+    ): void {
       db.query(
         `UPDATE external_app_outbox
-         SET delivery_attempts = delivery_attempts + 1, last_error = ?
+         SET delivery_attempts = delivery_attempts + 1, last_error = ?, next_attempt_at = ?
          WHERE id = ?`,
-      ).run(error, id);
+      ).run(error, nextAttemptAt, id);
+    },
+
+    dueRetries(nowIso: string, limit: number): OutboxRow[] {
+      return db
+        .query<OutboxRow, [string, number]>(
+          `SELECT seq, id, app_id, bot_id, conversation_id, message_id, direction, text,
+             metadata_json, created_at, delivered_at, acked_at, delivery_attempts, last_error,
+             next_attempt_at
+           FROM external_app_outbox
+           WHERE next_attempt_at IS NOT NULL
+             AND next_attempt_at <= ?
+             AND delivered_at IS NULL
+             AND acked_at IS NULL
+           ORDER BY next_attempt_at, seq
+           LIMIT ?`,
+        )
+        .all(nowIso, limit);
+    },
+
+    nextRetryAt(): string | null {
+      return (
+        db
+          .query<{ next_at: string | null }, []>(
+            `SELECT MIN(next_attempt_at) AS next_at
+             FROM external_app_outbox
+             WHERE next_attempt_at IS NOT NULL
+               AND delivered_at IS NULL
+               AND acked_at IS NULL`,
+          )
+          .get()?.next_at ?? null
+      );
+    },
+
+    clearRetry(id: ExternalBridgeMessageId): void {
+      db.query(
+        "UPDATE external_app_outbox SET next_attempt_at = NULL WHERE id = ?",
+      ).run(id);
+    },
+
+    clearRetries(appId: ExternalAppId): void {
+      db.query(
+        "UPDATE external_app_outbox SET next_attempt_at = NULL WHERE app_id = ? AND next_attempt_at IS NOT NULL",
+      ).run(appId);
     },
 
     /**

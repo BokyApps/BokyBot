@@ -89,9 +89,11 @@ export const RunTextEvent = z.object({
   data: z.object({
     runId: RunId,
     conversationId: ConversationId,
-    text: z.string().max(LIMITS.messageText),
+    text: modelText(LIMITS.messageText),
   }),
 });
+/** Alias matching C0 schema exports. */
+export const RunText = RunTextEvent;
 export const RunFinished = event("run.finished", z.object({ run: Run }));
 /** An upsert keyed by step id: a step is sent again when it ends. */
 export const TraceStepEvent = event(
