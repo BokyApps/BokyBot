@@ -51,6 +51,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import dev.bokybot.app.ui.settings.ChatFontScale
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -135,6 +139,7 @@ fun ChatScreen(
   onBack: () -> Unit,
   onLoadOlderMessages: (conversationId: String) -> Unit = {},
   onLoadTraceSteps: (runId: String) -> Unit = {},
+  chatFontScale: ChatFontScale = ChatFontScale.DEFAULT,
   modifier: Modifier = Modifier,
 ) {
   var resolvedConversationId by remember(initialConversationId, initialBotId) {
@@ -553,6 +558,7 @@ fun ChatScreen(
             Column {
               MessageItemRow(
                 message = msg,
+                chatFontScale = chatFontScale,
                 run = run,
                 steps = steps,
                 isLoadingSteps = isLoadingSteps,
@@ -862,6 +868,7 @@ private fun PulsingDotsIndicator(
 
 @Composable
 private fun MessageItemRow(
+  chatFontScale: ChatFontScale,
   message: Message,
   run: Run?,
   steps: List<TraceStep>,
@@ -955,24 +962,31 @@ private fun MessageItemRow(
 
         if (message.text.isNotBlank()) {
           val linkColor = resolveMarkdownLinkColor(bubbleColor, isUserBubble = isUser)
-          MarkdownText(
-            markdown = message.text,
-            onOpenExternalUrl = onOpenExternalUrl,
-            textColor = contentColor,
-            linkColor = linkColor,
-            codeBackgroundColor =
-              if (isUser) contentColor.copy(alpha = 0.12f)
-              else MaterialTheme.colorScheme.surfaceContainerHigh,
-            quoteBorderColor =
-              if (isUser) contentColor.copy(alpha = 0.5f)
-              else linkColor.copy(alpha = 0.65f),
-            dividerColor =
-              if (isUser) contentColor.copy(alpha = 0.28f)
-              else MaterialTheme.colorScheme.outlineVariant,
-            tableHeaderBackground =
-              if (isUser) contentColor.copy(alpha = 0.10f)
-              else MaterialTheme.colorScheme.surfaceContainer,
-          )
+          // Scope the multiplier to Markdown, including headings, code and tables.
+          val density = LocalDensity.current
+          val messageDensity = remember(density, chatFontScale) {
+            Density(density.density, density.fontScale * chatFontScale.scale)
+          }
+          CompositionLocalProvider(LocalDensity provides messageDensity) {
+            MarkdownText(
+              markdown = message.text,
+              onOpenExternalUrl = onOpenExternalUrl,
+              textColor = contentColor,
+              linkColor = linkColor,
+              codeBackgroundColor =
+                if (isUser) contentColor.copy(alpha = 0.12f)
+                else MaterialTheme.colorScheme.surfaceContainerHigh,
+              quoteBorderColor =
+                if (isUser) contentColor.copy(alpha = 0.5f)
+                else linkColor.copy(alpha = 0.65f),
+              dividerColor =
+                if (isUser) contentColor.copy(alpha = 0.28f)
+                else MaterialTheme.colorScheme.outlineVariant,
+              tableHeaderBackground =
+                if (isUser) contentColor.copy(alpha = 0.10f)
+                else MaterialTheme.colorScheme.surfaceContainer,
+            )
+          }
         }
 
         if (isStreaming) {
