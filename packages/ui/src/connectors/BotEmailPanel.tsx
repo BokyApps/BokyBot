@@ -601,9 +601,12 @@ function PurelymailForm({
       <button
         type="button"
         className="self-start text-xs text-muted underline"
+        aria-expanded={advanced}
         onClick={() => setAdvanced((v) => !v)}
       >
-        Advanced server settings
+        {advanced
+          ? "Hide advanced server settings"
+          : "Advanced server settings (SMTP / IMAP / POP3)"}
       </button>
 
       {advanced ? (

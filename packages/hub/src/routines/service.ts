@@ -316,34 +316,7 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
         },
       );
       runId = sent.runId;
-      // Tracked before the result is recorded, so pausing or deleting now cancels it (SEC-33).
-      running.set(routine.id, runId);
-      // A pause or delete that landed while the run was starting had nothing to cancel: the
-      // run is tracked only from here. It stops the run now, so "off" means off (SEC-33).
-      if (killed.delete(routine.id)) options.cancel(userId, runId);
-      repo.update(userId, routine.id, {
-        lastRunAt: at,
-        lastRunId: sent.runId,
-        lastStatus: null,
-      });
-      const run = await sent.done;
-      const status: RoutineRunStatus =
-        run.status === "succeeded" || run.status === "cancelled"
-          ? run.status
-          : "failed";
-      repo.recordResult(userId, routine.id, run.id, status);
-      try {
-        options.onResult?.(
-          userId,
-          repo.get(userId, routine.id) ?? routine,
-          run,
-        );
-      } catch (e) {
-        logger.warn("a routine result listener failed", {
-          routineId: routine.id,
-          error: e instanceof Error ? e.name : "unknown",
-        });
-      }
+      await finishFiredRun(routine, at, sent);
     } catch (e) {
       if (runId !== undefined) {
         repo.recordResult(userId, routine.id, runId, "failed");
@@ -373,6 +346,82 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
       // Never leave a stale kill for the next run, even if the send threw before it applied.
       killed.delete(routine.id);
     }
+  }
+
+  /** Tracks a started routine run through completion and records its final status. */
+  async function finishFiredRun(
+    routine: Routine,
+    at: number,
+    sent: { runId: RunId; done: Promise<Run> },
+  ): Promise<void> {
+    const { userId } = routine;
+    const runId = sent.runId;
+    // Tracked before the result is recorded, so pausing or deleting now cancels it (SEC-33).
+    running.set(routine.id, runId);
+    // A pause or delete that landed while the run was starting had nothing to cancel: the
+    // run is tracked only from here. It stops the run now, so "off" means off (SEC-33).
+    if (killed.delete(routine.id)) options.cancel(userId, runId);
+    repo.update(userId, routine.id, {
+      lastRunAt: at,
+      lastRunId: runId,
+      lastStatus: null,
+    });
+    const run = await sent.done;
+    const status: RoutineRunStatus =
+      run.status === "succeeded" || run.status === "cancelled"
+        ? run.status
+        : "failed";
+    repo.recordResult(userId, routine.id, run.id, status);
+    try {
+      options.onResult?.(userId, repo.get(userId, routine.id) ?? routine, run);
+    } catch (e) {
+      logger.warn("a routine result listener failed", {
+        routineId: routine.id,
+        error: e instanceof Error ? e.name : "unknown",
+      });
+    }
+  }
+
+  /** Starts a routine immediately on user request without advancing its scheduled `nextRunAt`. */
+  async function runNow(
+    userId: UserId,
+    id: RoutineId,
+  ): Promise<{ runId: RunId; conversationId: ConversationId }> {
+    const routine = repo.get(userId, id);
+    if (!routine) throw notFound();
+    if (firing.has(routine.id) || running.has(routine.id)) {
+      throw new RpcError(ErrorCode.Conflict, "this routine is already running");
+    }
+    const at = now();
+    firing.add(routine.id);
+    let sent: { runId: RunId; done: Promise<Run> };
+    try {
+      sent = await options.send(
+        userId,
+        { conversationId: routine.conversationId, text: routine.prompt },
+        {
+          routineId: routine.id,
+          ...(routine.tools ? { tools: routine.tools } : {}),
+        },
+      );
+    } catch (e) {
+      firing.delete(routine.id);
+      killed.delete(routine.id);
+      throw e;
+    }
+    const runId = sent.runId;
+    const tracking = finishFiredRun(routine, at, sent)
+      .catch(() => {
+        repo.recordResult(userId, routine.id, runId, "failed");
+      })
+      .finally(() => {
+        if (running.get(routine.id) === runId) running.delete(routine.id);
+        firing.delete(routine.id);
+        killed.delete(routine.id);
+      });
+    pending.add(tracking);
+    void tracking.finally(() => pending.delete(tracking));
+    return { runId, conversationId: routine.conversationId };
   }
 
   function tick(): void {
@@ -610,6 +659,8 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
               }),
             };
           },
+          "routine.runNow": (conn, params) =>
+            runNow(conn.identity.userId, params.routineId),
         },
       },
     },

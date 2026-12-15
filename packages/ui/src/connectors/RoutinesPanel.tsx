@@ -25,6 +25,7 @@ import {
 } from "@bokybot/protocol";
 import { useEffect, useState } from "react";
 import { useInlineEditor } from "../shared/inline-editor.ts";
+import { localTimezone, timezoneOptions } from "../shared/timezone.ts";
 
 const input =
   "min-h-11 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
@@ -122,7 +123,12 @@ function lastOutcome(routine: Routine): string {
 
 export interface RoutinesPanelProps {
   client: Pick<HubClient, "routineList" | "routineRuns" | "routineUpdate"> &
-    Partial<Pick<HubClient, "routineCreate" | "routineDelete" | "botList">>;
+    Partial<
+      Pick<
+        HubClient,
+        "routineCreate" | "routineDelete" | "routineRunNow" | "botList"
+      >
+    >;
   /** The list to start with, so a static render (a test, the proof) already has rows. */
   initialRoutines?: readonly Routine[] | undefined;
   /** A routine whose edit form starts open, like `initialRoutines`. */
@@ -302,6 +308,34 @@ export function RoutinesPanel({
     }
   };
 
+  const runNow = async (routine: Routine) => {
+    if (!client.routineRunNow) {
+      setMessage(
+        "Running a routine on demand isn't available on this Hub version yet.",
+      );
+      return;
+    }
+    setBusy(`run:${routine.id}`);
+    setMessage(undefined);
+    try {
+      await client.routineRunNow(routine.id);
+      setMessage(`Started "${routine.title}". Check its chat for the answer.`);
+      const refreshed = await client.routineList().catch(() => undefined);
+      if (refreshed) setRoutines(refreshed.routines);
+    } catch (e) {
+      const code = codeOf(e);
+      if (code === ErrorCode.Conflict || code === ErrorCode.RateLimited) {
+        setMessage("This routine is already running. Try again in a moment.");
+      } else {
+        setMessage(
+          "Couldn't start this routine right now. Check your connection and try again.",
+        );
+      }
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
   return (
     <section className="flex flex-col gap-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -357,7 +391,7 @@ export function RoutinesPanel({
               </div>
 
               <p className={`text-xs text-muted ${wraps}`} dir="auto">
-                {routine.cron} · {routine.timezone}
+                {describeSchedule(routine.cron)} · {routine.timezone}
               </p>
 
               <p className="text-sm">
@@ -381,6 +415,16 @@ export function RoutinesPanel({
               <p className="text-xs text-muted">{lastOutcome(routine)}</p>
 
               <div className="flex flex-wrap gap-2">
+                {client.routineRunNow ? (
+                  <button
+                    type="button"
+                    className={primary}
+                    disabled={busy !== undefined}
+                    onClick={() => void runNow(routine)}
+                  >
+                    {busy === `run:${routine.id}` ? "Starting…" : "Run now"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className={secondary}
@@ -502,18 +546,23 @@ type SchedulePreset =
   | { kind: "hourly" }
   | { kind: "daily"; time: string }
   | { kind: "weekdays"; time: string }
-  | { kind: "weekly"; time: string; day: string }
+  | { kind: "weekly"; time: string; days: readonly string[] }
+  | { kind: "monthly"; time: string; dayOfMonth: number }
   | { kind: "custom" };
 
 const WEEKDAYS = [
-  { value: "MON", label: "Monday" },
-  { value: "TUE", label: "Tuesday" },
-  { value: "WED", label: "Wednesday" },
-  { value: "THU", label: "Thursday" },
-  { value: "FRI", label: "Friday" },
-  { value: "SAT", label: "Saturday" },
-  { value: "SUN", label: "Sunday" },
+  { value: "MON", short: "Mon", label: "Monday" },
+  { value: "TUE", short: "Tue", label: "Tuesday" },
+  { value: "WED", short: "Wed", label: "Wednesday" },
+  { value: "THU", short: "Thu", label: "Thursday" },
+  { value: "FRI", short: "Fri", label: "Friday" },
+  { value: "SAT", short: "Sat", label: "Saturday" },
+  { value: "SUN", short: "Sun", label: "Sunday" },
 ] as const;
+
+const WEEKDAY_ORDER = new Map<string, number>(
+  WEEKDAYS.map((d, i) => [d.value, i]),
+);
 
 const DOW_MAP: Record<string, string> = {
   "0": "SUN",
@@ -533,38 +582,17 @@ const DOW_MAP: Record<string, string> = {
   SUN: "SUN",
 };
 
-const COMMON_TIMEZONES = [
-  "UTC",
-  "America/New_York",
-  "America/Chicago",
-  "America/Denver",
-  "America/Los_Angeles",
-  "Europe/London",
-  "Europe/Paris",
-  "Europe/Berlin",
-  "Africa/Johannesburg",
-  "Asia/Dubai",
-  "Asia/Kolkata",
-  "Asia/Singapore",
-  "Asia/Tokyo",
-  "Australia/Sydney",
-  "Pacific/Auckland",
-] as const;
-
-function localTimezone(): string {
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return typeof tz === "string" && tz.length > 0 ? tz : "UTC";
-  } catch {
-    return "UTC";
-  }
-}
-
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
-function parseSchedule(cron: string): SchedulePreset {
+function sortDays(days: readonly string[]): string[] {
+  return [...new Set(days)].sort(
+    (a, b) => (WEEKDAY_ORDER.get(a) ?? 99) - (WEEKDAY_ORDER.get(b) ?? 99),
+  );
+}
+
+export function parseSchedule(cron: string): SchedulePreset {
   const parts = cron.trim().split(/\s+/);
   if (parts.length !== 5) return { kind: "custom" };
   const [minS, hourS, dom, mon, dowRaw] = parts;
@@ -583,26 +611,36 @@ function parseSchedule(cron: string): SchedulePreset {
   }
   const min = Number(minS);
   const hour = Number(hourS);
-  if (
-    min < 0 ||
-    min > 59 ||
-    hour < 0 ||
-    hour > 23 ||
-    dom !== "*" ||
-    mon !== "*"
-  ) {
+  if (min < 0 || min > 59 || hour < 0 || hour > 23 || mon !== "*") {
     return { kind: "custom" };
   }
   const time = `${pad2(hour)}:${pad2(min)}`;
+  if (/^\d{1,2}$/.test(dom) && dowRaw === "*") {
+    const dayOfMonth = Number(dom);
+    if (dayOfMonth >= 1 && dayOfMonth <= 28) {
+      return { kind: "monthly", time, dayOfMonth };
+    }
+    return { kind: "custom" };
+  }
+  if (dom !== "*") return { kind: "custom" };
   const dow = dowRaw.toUpperCase();
   if (dow === "*") return { kind: "daily", time };
   if (dow === "MON-FRI" || dow === "1-5") return { kind: "weekdays", time };
-  const mapped = DOW_MAP[dow];
-  if (mapped) return { kind: "weekly", time, day: mapped };
+  const dowTokens = dow.split(",").filter(Boolean);
+  if (
+    dowTokens.length > 0 &&
+    dowTokens.every((t) => DOW_MAP[t] !== undefined)
+  ) {
+    const days = sortDays(dowTokens.map((t) => DOW_MAP[t] as string));
+    return { kind: "weekly", time, days };
+  }
   return { kind: "custom" };
 }
 
-function buildSchedule(preset: SchedulePreset, currentCron: string): string {
+export function buildSchedule(
+  preset: SchedulePreset,
+  currentCron: string,
+): string {
   if (preset.kind === "hourly") return "0 * * * *";
   if (preset.kind === "custom") return currentCron;
   const [hStr, mStr] = preset.time.split(":");
@@ -619,14 +657,42 @@ function buildSchedule(preset: SchedulePreset, currentCron: string): string {
   const m = validTime ? min : 0;
   if (preset.kind === "daily") return `${m} ${h} * * *`;
   if (preset.kind === "weekdays") return `${m} ${h} * * MON-FRI`;
-  return `${m} ${h} * * ${preset.day}`;
+  if (preset.kind === "monthly") {
+    const d = Math.min(28, Math.max(1, Math.trunc(preset.dayOfMonth) || 1));
+    return `${m} ${h} ${d} * *`;
+  }
+  const days = preset.days.length > 0 ? sortDays(preset.days) : ["MON"];
+  return `${m} ${h} * * ${days.join(",")}`;
+}
+
+/** Plain-English summary of a routine schedule so non-tech users never have to decode cron. */
+export function describeSchedule(cron: string): string {
+  const p = parseSchedule(cron);
+  switch (p.kind) {
+    case "hourly":
+      return "Every hour";
+    case "daily":
+      return `Every day at ${p.time}`;
+    case "weekdays":
+      return `Weekdays (Mon–Fri) at ${p.time}`;
+    case "weekly": {
+      const names = p.days.map(
+        (d) => WEEKDAYS.find((w) => w.value === d)?.label ?? d,
+      );
+      return `Every ${names.join(", ")} at ${p.time}`;
+    }
+    case "monthly":
+      return `Monthly on day ${p.dayOfMonth} at ${p.time}`;
+    case "custom":
+      return `Custom schedule (${cron})`;
+  }
 }
 
 /** A field left blank, said once: the Hub would read it as a bad schedule. */
 const BLANK =
-  "Fill in the name, what it does at each run, the cron and the timezone first.";
+  "Fill in the name, what it does at each run, the schedule and the timezone first.";
 
-/** Create or edit a routine: plain schedule picker synced bidirectionally with cron. */
+/** Create or edit a routine: plain-English schedule picker synced with cron. */
 function RoutineForm({
   mode,
   routine,
@@ -657,14 +723,12 @@ function RoutineForm({
   const [timezone, setTimezone] = useState(initialTz);
   const [enabled, setEnabled] = useState(routine?.enabled ?? true);
 
-  const timezones: string[] = [];
-  for (const tz of [detectedTz, initialTz, ...COMMON_TIMEZONES]) {
-    if (tz && !timezones.includes(tz)) timezones.push(tz);
-  }
+  const timezones = timezoneOptions(initialTz);
 
   const switchPresetKind = (kind: SchedulePreset["kind"]) => {
     const time = "time" in preset ? preset.time : "09:00";
-    const day = "day" in preset ? preset.day : "MON";
+    const days = "days" in preset ? preset.days : ["MON"];
+    const dayOfMonth = "dayOfMonth" in preset ? preset.dayOfMonth : 1;
     const next: SchedulePreset =
       kind === "hourly"
         ? { kind: "hourly" }
@@ -673,8 +737,10 @@ function RoutineForm({
           : kind === "weekdays"
             ? { kind: "weekdays", time }
             : kind === "weekly"
-              ? { kind: "weekly", time, day }
-              : { kind: "custom" };
+              ? { kind: "weekly", time, days }
+              : kind === "monthly"
+                ? { kind: "monthly", time, dayOfMonth }
+                : { kind: "custom" };
     setPreset(next);
     if (next.kind !== "custom") {
       setCron(buildSchedule(next, cron));
@@ -708,7 +774,7 @@ function RoutineForm({
       </h3>
       {mode === "create" && bots && bots.length > 0 ? (
         <label className="flex flex-col gap-1 text-sm">
-          <span className="text-muted">Bot</span>
+          <span className="text-muted">Assistant</span>
           <select
             className={input}
             value={botId ?? bots[0]?.id ?? ""}
@@ -744,24 +810,27 @@ function RoutineForm({
       </label>
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <label className="flex flex-col gap-1 text-sm">
-          <span className="text-muted">Schedule</span>
+          <span className="text-muted">How often</span>
           <select
+            aria-label="Schedule"
             className={input}
             value={preset.kind}
             onChange={(e) =>
               switchPresetKind(e.target.value as SchedulePreset["kind"])
             }
           >
-            <option value="hourly">Every hour</option>
             <option value="daily">Every day</option>
-            <option value="weekdays">Weekdays</option>
-            <option value="weekly">Every week</option>
-            <option value="custom">Custom</option>
+            <option value="weekdays">Weekdays (Mon–Fri)</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+            <option value="hourly">Every hour</option>
+            <option value="custom">Custom (advanced)</option>
           </select>
         </label>
         {preset.kind === "daily" ||
         preset.kind === "weekdays" ||
-        preset.kind === "weekly" ? (
+        preset.kind === "weekly" ||
+        preset.kind === "monthly" ? (
           <label className="flex flex-col gap-1 text-sm">
             <span className="text-muted">Time</span>
             <input
@@ -775,36 +844,74 @@ function RoutineForm({
           </label>
         ) : null}
         {preset.kind === "weekly" ? (
+          <fieldset className="flex flex-col gap-1.5 text-sm md:col-span-2">
+            <legend className="text-muted">Days of the week</legend>
+            <div className="flex flex-wrap gap-1.5">
+              {WEEKDAYS.map((d) => {
+                const checked = preset.days.includes(d.value);
+                return (
+                  <label
+                    key={d.value}
+                    className={`flex min-h-10 cursor-pointer items-center gap-1.5 rounded-card border px-2.5 py-1 text-xs font-medium ${
+                      checked
+                        ? "border-accent bg-accent/15 text-accent"
+                        : "border-border bg-bg text-fg"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label={d.label}
+                      checked={checked}
+                      onChange={() => {
+                        const nextDays = checked
+                          ? preset.days.filter((x) => x !== d.value)
+                          : [...preset.days, d.value];
+                        if (nextDays.length === 0) return;
+                        updatePreset({ ...preset, days: sortDays(nextDays) });
+                      }}
+                    />
+                    <span>{d.short}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        ) : null}
+        {preset.kind === "monthly" ? (
           <label className="flex flex-col gap-1 text-sm">
-            <span className="text-muted">Day</span>
+            <span className="text-muted">Day of month</span>
             <select
+              aria-label="Day of month"
               className={input}
-              value={preset.day}
-              onChange={(e) => updatePreset({ ...preset, day: e.target.value })}
+              value={preset.dayOfMonth}
+              onChange={(e) =>
+                updatePreset({
+                  ...preset,
+                  dayOfMonth: Number(e.target.value) || 1,
+                })
+              }
             >
-              {WEEKDAYS.map((d) => (
-                <option key={d.value} value={d.value}>
-                  {d.label}
+              {Array.from({ length: 28 }, (_, i) => i + 1).map((day) => (
+                <option key={day} value={day}>
+                  Day {day}
                 </option>
               ))}
             </select>
           </label>
         ) : null}
-        <label className="flex flex-col gap-1 text-sm">
-          <span className="text-muted">Schedule (cron)</span>
-          <input
-            className={input}
-            value={cron}
-            onChange={(e) => {
-              const next = e.target.value;
-              setCron(next);
-              setPreset(parseSchedule(next));
-            }}
-            maxLength={CRON_MAX}
-            placeholder="0 7 * * MON-FRI"
-            required
-          />
-        </label>
+        {preset.kind === "custom" ? (
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="text-muted">Schedule (cron)</span>
+            <input
+              className={input}
+              value={cron}
+              onChange={(e) => setCron(e.target.value)}
+              maxLength={CRON_MAX}
+              placeholder="0 7 * * MON-FRI"
+              required
+            />
+          </label>
+        ) : null}
         <label className="flex flex-col gap-1 text-sm">
           <span className="text-muted">Timezone</span>
           <select
@@ -820,6 +927,11 @@ function RoutineForm({
           </select>
         </label>
       </div>
+      <p className="text-xs text-muted">
+        Runs:{" "}
+        <span className="font-medium text-fg">{describeSchedule(cron)}</span> (
+        {timezone})
+      </p>
       <label className="flex items-center gap-2 text-sm">
         <input
           type="checkbox"

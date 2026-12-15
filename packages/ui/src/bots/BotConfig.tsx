@@ -51,6 +51,7 @@ import {
 } from "../connectors/BotEmailPanel.tsx";
 import type { Member } from "../settings/auth-api";
 import { useFeature } from "../shared/features.tsx";
+import { localTimezone } from "../shared/timezone.ts";
 import { AvatarBuilder } from "./AvatarBuilder.tsx";
 import {
   ACCESS_LABEL,
@@ -310,13 +311,6 @@ export function BotConfig({
   );
   const [repos, setRepos] = useState<BotRepoAccess[]>(() => bot?.repos ?? []);
   const [reposTouched, setReposTouched] = useState(false);
-  const browserTimeZone = () => {
-    try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-    } catch {
-      return "UTC";
-    }
-  };
   const [proactiveTouched, setProactiveTouched] = useState(false);
   const [proactiveMode, setProactiveMode] = useState<BotProactive["mode"]>(
     () => bot?.proactive?.mode ?? "off",
@@ -336,7 +330,7 @@ export function BotConfig({
     () => bot?.proactive?.quietHoursEnd ?? "",
   );
   const [proactiveTimezone, setProactiveTimezone] = useState<string>(
-    () => bot?.proactive?.timezone ?? browserTimeZone(),
+    () => bot?.proactive?.timezone ?? localTimezone(),
   );
   const [proactiveGuidance, setProactiveGuidance] = useState<string>(
     () => bot?.proactive?.guidance ?? "",
@@ -826,7 +820,7 @@ export function BotConfig({
                             aria-label="Proactive timezone"
                             className={input}
                             value={proactiveTimezone}
-                            placeholder="Asia/Phnom_Penh"
+                            placeholder={localTimezone()}
                             disabled={busy}
                             onChange={(e) => {
                               setProactiveTimezone(e.currentTarget.value);
@@ -1296,7 +1290,7 @@ export function BotConfig({
         );
       })}
 
-      <div className="flex flex-wrap gap-2">
+      <div className="sticky bottom-0 z-10 -mx-3 flex flex-wrap gap-2 border-t border-border bg-surface/95 px-3 py-3 backdrop-blur">
         <button type="submit" className={primary} disabled={busy}>
           {busy ? "Saving…" : "Save"}
         </button>

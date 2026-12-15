@@ -101,6 +101,16 @@ function Command({
   );
 }
 
+/** Best-effort browser OS detection so we highlight the one installer that matches this computer. */
+function detectBrowserOs(): "macos" | "windows" | "linux" {
+  if (typeof navigator === "undefined") return "macos";
+  const ua =
+    `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+  if (ua.includes("win")) return "windows";
+  if (ua.includes("mac") || ua.includes("darwin")) return "macos";
+  return "linux";
+}
+
 export function InstallNodePanel({
   origin = globalThis.location?.origin ?? "",
   copy = async (text) => {
@@ -121,18 +131,28 @@ export function InstallNodePanel({
   if (!origin && desktop === null) return null;
 
   const c = installCommands(origin);
+  const os = detectBrowserOs();
+  const osLabel =
+    os === "macos" ? "macOS" : os === "windows" ? "Windows" : "Linux";
+  const primaryCommand =
+    os === "macos" ? c.macos : os === "windows" ? c.windows : c.linux;
+  const primaryDownload =
+    os === "macos"
+      ? NODE_DOWNLOADS.find((d) => d.file === "bokybot-node-darwin-arm64")
+      : os === "windows"
+        ? NODE_DOWNLOADS.find((d) => d.file === "bokybot-node-windows-x64.exe")
+        : NODE_DOWNLOADS.find((d) => d.file === "bokybot-node-linux-x64");
+
   const oneLiners = origin ? (
     <>
       <p className="text-sm text-muted">
-        Run one line on the device, as yourself (no root or administrator
-        needed). It downloads the node from this Hub, checks it, and prints a
-        link: open it in a browser, sign in, and tap “Add this device”. It then
-        keeps running, and starts again when you sign in.
+        Run one command on your computer (no administrator password needed). It
+        connects to this Hub and prints a link you approve in your browser.
       </p>
       {devicesOn ? null : (
         <p role="status" className="text-sm">
-          Devices are turned off for now, so this Hub won't hand out the
-          installer. Turn Devices on under Advanced → Features first.
+          Devices are turned off right now, so this Hub won&apos;t hand out the
+          installer until Devices are enabled in Settings.
         </p>
       )}
       {originIsSafe(origin) ? null : (
@@ -170,9 +190,9 @@ export function InstallNodePanel({
       </ul>
       <p className="text-muted">
         Then join this Hub from the folder you saved it in (on ARM64, use that
-        file's name). Run it again without <code>login</code> to start it;
-        unlike the one-liners, a manual download doesn't start by itself when
-        you sign in.
+        file&apos;s name). Run it again without <code>login</code> to start it;
+        unlike the installer above, a manual download doesn&apos;t start by
+        itself when you sign in.
       </p>
       <Command label="Linux" command={c.linuxManual} copy={copy} />
       <Command label="macOS" command={c.macosManual} copy={copy} />
@@ -212,14 +232,74 @@ export function InstallNodePanel({
 
   return (
     <section aria-label="Add a device" className="flex min-w-0 flex-col gap-3">
-      <h2 className="text-lg font-semibold">Add a device</h2>
-      {oneLiners}
-      {/* RA-18: open, so the plain downloads are seen without hunting for them. */}
-      <details open className="min-w-0 text-sm">
+      <h2 className="text-lg font-semibold">Connect a computer</h2>
+      <p className="text-sm text-muted">
+        Let your assistant help with files, apps, and tasks on your own
+        computer. Nothing connects until you click Approve in your browser.
+      </p>
+      {devicesOn ? null : (
+        <p role="status" className="text-sm">
+          Devices are turned off right now, so this Hub won&apos;t hand out the
+          installer until Devices are enabled in Settings.
+        </p>
+      )}
+      {originIsSafe(origin) ? null : (
+        <p role="status" className="text-sm">
+          This page is open over plain http, so these downloads would be too.
+          Open the Hub at its https address to connect other devices.
+        </p>
+      )}
+      <div className="flex min-w-0 flex-col gap-3 rounded-card border border-border bg-surface p-4 text-sm">
+        <h3 className="font-medium">Quick setup for {osLabel}</h3>
+        <ol className="list-decimal space-y-1 pl-5 text-xs text-muted">
+          <li>Download the helper or copy the setup command below.</li>
+          <li>Run it on the computer you want to connect.</li>
+          <li>
+            Open the link it shows and click &ldquo;Add this device&rdquo;.
+          </li>
+        </ol>
+        {primaryDownload ? (
+          <div className="flex flex-wrap items-center gap-3">
+            <a
+              href={`${origin}/install/${primaryDownload.file}`}
+              download
+              className="inline-flex min-h-11 items-center rounded-card bg-accent px-4 py-2 text-sm font-medium text-accent-fg"
+            >
+              Download for {primaryDownload.label}
+            </a>
+          </div>
+        ) : null}
+        <details className="min-w-0 rounded-card border border-border bg-bg px-3 py-2 text-sm">
+          <summary className="min-h-10 cursor-pointer py-1.5 font-medium">
+            Install from a terminal ({osLabel} &amp; other systems)
+          </summary>
+          <div className="flex min-w-0 flex-col gap-3 pt-2">
+            <Command
+              label={`${osLabel} (recommended)`}
+              command={primaryCommand}
+              copy={copy}
+            />
+            {os !== "linux" ? (
+              <Command label="Linux (terminal)" command={c.linux} copy={copy} />
+            ) : null}
+            {os !== "macos" ? (
+              <Command label="macOS (Terminal)" command={c.macos} copy={copy} />
+            ) : null}
+            {os !== "windows" ? (
+              <Command
+                label="Windows (PowerShell)"
+                command={c.windows}
+                copy={copy}
+              />
+            ) : null}
+          </div>
+        </details>
+      </div>
+      <details className="min-w-0 rounded-card border border-border px-3 py-2 text-sm">
         <summary className="min-h-11 cursor-pointer py-2 font-medium">
-          Download it yourself
+          All downloads &amp; manual setup (advanced)
         </summary>
-        {manualDownloads}
+        <div className="pt-2">{manualDownloads}</div>
       </details>
     </section>
   );

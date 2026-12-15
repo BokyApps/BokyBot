@@ -218,7 +218,7 @@ export function FeaturesPanel({
           <span>
             {FEATURE_LABELS[f]}
             {settings.features[f] ? null : (
-              <span className="text-muted"> · {SCOPE_CUT_NOTE}</span>
+              <span className="text-muted"> · Off</span>
             )}
           </span>
         </label>

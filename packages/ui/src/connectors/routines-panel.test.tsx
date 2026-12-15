@@ -87,10 +87,10 @@ const markup = (routines: readonly Routine[], client: Panel = stub().client) =>
   renderToStaticMarkup(panel(client, { routines }));
 
 describe("the routines list", () => {
-  test("shows each routine's schedule, and when it next runs in its own timezone", () => {
+  test("shows each routine's schedule in plain English, and when it next runs in its own timezone", () => {
     const html = markup([f.routine]);
     expect(html).toContain("Morning VM check");
-    expect(html).toContain("0 7 * * MON-FRI");
+    expect(html).toContain("Weekdays (Mon–Fri) at 07:00");
     expect(html).toContain("Africa/Johannesburg");
     // The next run is an absolute time read in the routine's zone, not the browser's.
     expect(html).toContain("Next run:");
@@ -225,14 +225,15 @@ describe("a routine's history", () => {
 describe("editing a routine", () => {
   afterEach(() => rtl.cleanup());
 
-  test("the form starts on the routine's own schedule, and stops at the schema's lengths", () => {
+  test("the form starts on the routine's own schedule without raw cron, and stops at the schema's lengths", () => {
     const html = renderToStaticMarkup(
       panel(stub().client, { routines: [f.routine], editing: f.routine.id }),
     );
     expect(html).toContain("Edit &quot;Morning VM check&quot;");
     expect(html).toContain(`maxLength="${LIMITS.name}"`);
     expect(html).toContain(`maxLength="${ROUTINE_PROMPT_MAX}"`);
-    expect(html).toContain("0 7 * * MON-FRI");
+    expect(html).toContain("Weekdays (Mon–Fri) at 07:00");
+    expect(html).not.toContain("Schedule (cron)");
     expect(html).toContain("Africa/Johannesburg");
     expect(html).toContain("Running on its schedule");
   });
@@ -244,8 +245,11 @@ describe("editing a routine", () => {
     );
     const q = rtl.within(view.container);
     await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText("Schedule (cron)"), {
-        target: { value: "30 6 * * *" },
+      rtl.fireEvent.change(q.getByLabelText("Schedule"), {
+        target: { value: "daily" },
+      });
+      rtl.fireEvent.change(q.getByLabelText("Time"), {
+        target: { value: "06:30" },
       });
     });
     await rtl.act(async () => {
@@ -258,7 +262,9 @@ describe("editing a routine", () => {
       cron: "30 6 * * *",
     });
     // The saved record is what the row now reads, not a guess and not a second read.
-    expect(q.getByText("30 6 * * * · Africa/Johannesburg")).toBeTruthy();
+    expect(
+      q.getByText("Every day at 06:30 · Africa/Johannesburg"),
+    ).toBeTruthy();
     // Only the list read that happens when the screen opens.
     expect(calls.filter((c) => c.method === "routine.list")).toHaveLength(1);
   });
@@ -299,7 +305,7 @@ describe("editing a routine", () => {
     });
     const status = q.getByRole("status");
     expect(status.textContent).toContain("Fill in the name");
-    expect(status.textContent).toContain("the cron and the timezone");
+    expect(status.textContent).toContain("the schedule and the timezone");
     // Nothing was sent, so a blank prompt never comes back as a schedule to fix.
     expect(calls.filter((c) => c.method === "routine.update")).toHaveLength(0);
     expect(q.getByRole("button", { name: "Save" })).toBeTruthy();
@@ -314,8 +320,11 @@ describe("editing a routine", () => {
     // The bot's `routines` tool renamed it while this form sat open on the old title.
     setList([{ ...f.routine, title: "VM check, now with swap" }]);
     await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText("Schedule (cron)"), {
-        target: { value: "30 6 * * *" },
+      rtl.fireEvent.change(q.getByLabelText("Schedule"), {
+        target: { value: "daily" },
+      });
+      rtl.fireEvent.change(q.getByLabelText("Time"), {
+        target: { value: "06:30" },
       });
     });
     await rtl.act(async () => {
@@ -328,7 +337,9 @@ describe("editing a routine", () => {
       "routineId",
     ]);
     expect(q.getByText("VM check, now with swap")).toBeTruthy();
-    expect(q.getByText("30 6 * * * · Africa/Johannesburg")).toBeTruthy();
+    expect(
+      q.getByText("Every day at 06:30 · Africa/Johannesburg"),
+    ).toBeTruthy();
   });
 
   test("a schedule the Hub refuses is reported in one sentence, without quoting it", async () => {
@@ -471,10 +482,25 @@ describe("the history button", () => {
 describe("schedule picker, timezone selector, create and delete", () => {
   afterEach(() => rtl.cleanup());
 
-  test("schedule picker syncs bidirectionally with Schedule (cron) and Timezone renders as a select", async () => {
+  test("friendly schedule picker supports weekly checkboxes, monthly, custom cron, and Run now", async () => {
     const { client, calls } = stub();
+    const runNowCalls: RoutineId[] = [];
+    const clientWithRunNow = {
+      ...client,
+      routineRunNow: async (routineId: RoutineId) => {
+        runNowCalls.push(routineId);
+        return {
+          runId: "run_manual0001" as RunId,
+          conversationId: f.routine.conversationId,
+        };
+      },
+    };
     const view = rtl.render(
-      panel(client, { routines: [f.routine], editing: f.routine.id }),
+      <RoutinesPanel
+        client={clientWithRunNow}
+        initialRoutines={[f.routine]}
+        initialEditing={f.routine.id}
+      />,
     );
     const q = rtl.within(view.container);
 
@@ -483,20 +509,40 @@ describe("schedule picker, timezone selector, create and delete", () => {
     expect(tz.value).toBe("Africa/Johannesburg");
 
     const schedule = q.getByLabelText("Schedule") as HTMLSelectElement;
-    const cron = q.getByLabelText("Schedule (cron)") as HTMLInputElement;
     expect(schedule.value).toBe("weekdays");
+    // Raw cron input is hidden for friendly presets.
+    expect(q.queryByLabelText("Schedule (cron)")).toBeNull();
 
+    // Weekly multi-day checkboxes.
     await rtl.act(async () => {
       rtl.fireEvent.change(schedule, { target: { value: "weekly" } });
     });
-    expect(cron.value).toBe("0 7 * * MON");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByLabelText("Wednesday"));
+    });
+    expect(view.container.textContent).toContain(
+      "Every Monday, Wednesday at 07:00",
+    );
 
+    // Monthly preset.
+    await rtl.act(async () => {
+      rtl.fireEvent.change(schedule, { target: { value: "monthly" } });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Day of month"), {
+        target: { value: "15" },
+      });
+    });
+    expect(view.container.textContent).toContain("Monthly on day 15 at 07:00");
+
+    // Custom reveals raw cron input.
+    await rtl.act(async () => {
+      rtl.fireEvent.change(schedule, { target: { value: "custom" } });
+    });
+    const cron = q.getByLabelText("Schedule (cron)") as HTMLInputElement;
     await rtl.act(async () => {
       rtl.fireEvent.change(cron, { target: { value: "0 14 * * *" } });
     });
-    expect(schedule.value).toBe("daily");
-    expect((q.getByLabelText("Time") as HTMLInputElement).value).toBe("14:00");
-
     await rtl.act(async () => {
       rtl.fireEvent.change(tz, { target: { value: "UTC" } });
     });
@@ -508,6 +554,13 @@ describe("schedule picker, timezone selector, create and delete", () => {
       cron: "0 14 * * *",
       timezone: "UTC",
     });
+
+    // Run now triggers routineRunNow without altering schedule.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Run now" }));
+    });
+    expect(runNowCalls).toEqual([f.routine.id]);
+    expect(q.getByRole("status").textContent).toContain("Started");
   });
 
   test("+ New routine creates a routine and Delete removes one after inline confirmation", async () => {

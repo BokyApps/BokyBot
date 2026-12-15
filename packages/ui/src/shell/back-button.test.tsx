@@ -246,7 +246,9 @@ describe("Back goes to the previous screen (OB-81)", () => {
     const length = window.history.length;
 
     await rtl.act(async () => {
-      rtl.fireEvent.click(view.getByRole("button", { name: /Brains/ }));
+      rtl.fireEvent.click(
+        view.getByRole("button", { name: /AI Accounts|Brains/ }),
+      );
     });
     expect(view.getByText("the brains panel")).toBeTruthy();
     expect(window.location.hash).toBe("#settings/brains");
