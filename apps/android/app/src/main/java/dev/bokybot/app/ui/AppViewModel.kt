@@ -38,11 +38,16 @@ import dev.bokybot.app.push.PushRegistrationResult
 import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.rpc.HubRpcClient
+import dev.bokybot.app.rpc.HubSettingsRpcClient
 import dev.bokybot.app.rpc.RpcCallException
 import dev.bokybot.app.share.PendingShares
 import dev.bokybot.app.share.StagedShare
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.state.HubState
+import dev.bokybot.app.ui.settings.ChatFontScale
+import dev.bokybot.app.ui.settings.SettingsController
+import dev.bokybot.app.ui.settings.StepUpCoordinator
+import dev.bokybot.app.ui.settings.StepUpPromptState
 import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.update.AppUpdateState
 import dev.bokybot.app.widget.FavouriteBotWidget
@@ -53,6 +58,7 @@ import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -131,6 +137,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     container.activeClient
       .flatMapLatest { client -> client?.hubState ?: flowOf(HubState()) }
       .stateIn(viewModelScope, SharingStarted.Eagerly, HubState())
+
+  // ── Settings layer (Pass 2 Compose screens build on these) ─────────────────────
+
+  val chatFontScale: StateFlow<ChatFontScale> = container.chatFontScale
+
+  /** Typed Settings RPC client for the active Hub session; null when no Hub is active. */
+  val settingsRpc: StateFlow<HubSettingsRpcClient?> = container.settingsRpc
+
+  /** The Account/People HTTP client (Bearer, no redirects, bounded replies). */
+  val authHttpClient: AuthHttpClient get() = container.authHttpClient
+
+  /** Whether the signed-in user owns this Hub (from `client.auth`); gates owner-only sections. */
+  val isOwner: StateFlow<Boolean> =
+    hubState
+      .map { it.user?.role == "owner" }
+      .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+  private val stepUp =
+    StepUpCoordinator(
+      scope = viewModelScope,
+      reauthWithPassword = { password, totp -> container.accountApi.reauth(password, totp) },
+      hasTotp = { container.accountApi.state().totp },
+    )
+
+  /** The "Confirm it's you" prompt; null when no step-up is pending. */
+  val stepUpPrompt: StateFlow<StepUpPromptState?> = stepUp.prompt
+
+  /** RPC + Account API + step-up for Settings screens. */
+  val settings: SettingsController =
+    SettingsController(
+      rpcProvider = { container.activeSettingsRpc() },
+      account = container.accountApi,
+      stepUp = stepUp,
+    )
 
   private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
   val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -252,6 +292,60 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     container.setThemeMode(mode)
   }
 
+  fun setChatFontScale(scale: ChatFontScale) {
+    container.setChatFontScale(scale)
+  }
+
+  // ── Step-up re-authentication (Settings) ────────────────────────────────────────
+
+  /**
+   * Runs a Settings action; if the Hub asks for a recent sign-in, shows [stepUpPrompt] and
+   * retries the action once after the person confirms. Failures arrive as plain words.
+   */
+  fun <T> runWithStepUp(
+    reason: String,
+    block: suspend () -> T,
+    onSuccess: (T) -> Unit,
+    onError: (String) -> Unit,
+  ): Job = stepUp.runWithStepUp(reason, block, onSuccess, onError)
+
+  /** Confirms the pending step-up with the password (+ TOTP) via `POST /api/auth/reauth`. */
+  fun submitStepUpPassword(password: String, totp: String?) {
+    stepUp.submitPassword(password, totp)
+  }
+
+  /**
+   * Confirms the pending step-up with a passkey: opens the Hub's `/app/login?reauth=1` in a
+   * Custom Tab; [handleAuthCallback] exchanges the code with the current token and retries.
+   */
+  fun startStepUpPasskey(onLaunchCustomTab: (String) -> Boolean) {
+    if (stepUp.prompt.value == null) return
+    val hub = activeHub.value
+    if (hub == null || container.secretStore.getSessionToken(hub.id) == null) {
+      stepUp.onPasskeyFailed(container.appContext.getString(R.string.signin_refused))
+      return
+    }
+    val pending = PendingSignIn(container.appContext)
+    val state = Login.newState()
+    val verifier = Login.newVerifier()
+    val challenge = Login.challenge(verifier)
+    val url = Login.loginUrl(hub.origin, state, challenge, BuildConfig.DEBUG, reauth = true)
+    if (url == null) {
+      stepUp.onPasskeyFailed(container.appContext.getString(R.string.hub_address_error))
+      return
+    }
+    pending.save(hub.id, state, verifier, stepUp = true)
+    if (!onLaunchCustomTab(url)) {
+      pending.clear()
+      stepUp.onPasskeyFailed(container.appContext.getString(R.string.signin_unavailable))
+    }
+  }
+
+  /** Dismisses the step-up prompt; every parked action reports "Cancelled.". */
+  fun cancelStepUp() {
+    stepUp.cancel()
+  }
+
   // ── Hub Management & Auth ─────────────────────────────────────────────────────
 
   fun addHubAndSignIn(
@@ -344,15 +438,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
       Login.CallbackResult.Ignored -> Unit
       is Login.CallbackResult.HubError -> {
         pending.clear()
-        showMessage(ctx.getString(R.string.signin_failed, parsed.code.ifEmpty { "refused" }))
+        val text = ctx.getString(R.string.signin_failed, parsed.code.ifEmpty { "refused" })
+        if (attempt.stepUp) stepUp.onPasskeyFailed(text) else showMessage(text)
       }
       is Login.CallbackResult.Code -> {
         pending.clear()
         viewModelScope.launch {
           val pairingCode = attempt.pairingUserCode
-          val reauthToken = if (pairingCode != null) container.secretStore.getSessionToken(hub.id) else null
-          if (pairingCode != null && reauthToken == null) {
-            showMessage(ctx.getString(R.string.signin_refused))
+          val isStepUp = attempt.stepUp
+          val reauthToken = if (attempt.isReauth) container.secretStore.getSessionToken(hub.id) else null
+          if (attempt.isReauth && reauthToken == null) {
+            if (isStepUp) stepUp.onPasskeyFailed(ctx.getString(R.string.signin_refused))
+            else showMessage(ctx.getString(R.string.signin_refused))
             return@launch
           }
           when (val exchanged = container.authHttpClient.exchangeCode(hub.origin, parsed.code, attempt.verifier, reauthToken)) {
@@ -360,6 +457,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
               if (pairingCode != null) {
                 if (container.secretStore.getSessionToken(hub.id) == reauthToken) {
                   container.deviceAccess.onPairingReauthenticated(hub.id, pairingCode)
+                }
+              } else if (isStepUp) {
+                // The Hub renewed this session's recent proof: retry the parked Settings actions.
+                if (container.secretStore.getSessionToken(hub.id) == reauthToken) {
+                  stepUp.onPasskeyConfirmed()
+                } else {
+                  stepUp.onPasskeyFailed(ctx.getString(R.string.signin_refused))
                 }
               } else if (container.secretStore.setSessionToken(hub.id, exchanged.token)) {
                 container.onTokenSaved(hub.id)
@@ -373,10 +477,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
               }
             }
             AuthHttpClient.ExchangeResult.Invalid -> {
-              showMessage(ctx.getString(R.string.signin_refused))
+              val text = ctx.getString(R.string.signin_refused)
+              if (isStepUp) stepUp.onPasskeyFailed(text) else showMessage(text)
             }
             is AuthHttpClient.ExchangeResult.Network -> {
-              showMessage(ctx.getString(R.string.signin_failed, exchanged.message ?: "network"))
+              val text = ctx.getString(R.string.signin_failed, exchanged.message ?: "network")
+              if (isStepUp) stepUp.onPasskeyFailed(text) else showMessage(text)
             }
           }
         }

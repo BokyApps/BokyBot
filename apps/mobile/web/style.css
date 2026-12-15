@@ -35,7 +35,7 @@ label {
 
 header {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: 0.5rem;
   padding: 0.75rem;
@@ -166,5 +166,143 @@ main {
   }
   .message[data-role="user"] {
     background: #e1edff;
+  }
+}
+
+/* Settings: a full-screen drawer over the chat, scrolling on its own. */
+#settings {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  overflow-y: auto;
+  background: #101418;
+  padding: 0.75rem;
+  padding-bottom: 3rem;
+}
+#settings[hidden] {
+  display: none;
+}
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.settings-head h2 {
+  margin: 0;
+}
+#settings-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin: 0.75rem 0;
+}
+#settings-nav button[aria-current="page"] {
+  background: #23303f;
+  font-weight: 600;
+}
+#settings-status {
+  min-height: 1.4em;
+  color: #9aa4b2;
+}
+#settings-reauth,
+.notice,
+.settings-block {
+  border: 1px solid #2a2f36;
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+#settings-reauth[hidden] {
+  display: none;
+}
+.settings-block h3,
+.notice h3 {
+  margin-top: 0;
+}
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+#settings .settings-form input:not([type="checkbox"]),
+#settings .settings-form textarea,
+#settings select,
+#settings-reauth input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 44px;
+  font: inherit;
+}
+.settings-form button[type="submit"] {
+  align-self: flex-start;
+}
+label.check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+}
+.settings-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.settings-list li {
+  border-bottom: 1px solid #2a2f36;
+  padding: 0.5rem 0;
+}
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  overflow-wrap: anywhere;
+}
+.settings-row .title {
+  font-weight: 600;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+.muted {
+  color: #9aa4b2;
+  font-size: 0.9rem;
+}
+.error {
+  color: #ff8a80;
+}
+.secret code,
+[data-revealed] code {
+  display: block;
+  padding: 0.5rem;
+  border-radius: 0.25rem;
+  background: #1d232b;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+fieldset {
+  border: 1px solid #2a2f36;
+  border-radius: 0.5rem;
+}
+@media (prefers-color-scheme: light) {
+  #settings {
+    background: #fff;
+  }
+  #settings-nav button[aria-current="page"],
+  .secret code,
+  [data-revealed] code {
+    background: #e1edff;
+  }
+  .muted,
+  #settings-status {
+    color: #465466;
+  }
+  .error {
+    color: #b3261e;
   }
 }

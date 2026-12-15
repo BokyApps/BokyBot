@@ -51,6 +51,21 @@ data class Bot(
   val updatedAt: Long = 0L,
   val archivedAt: Long? = null,
   val primary: Boolean = false,
+  // Settings parity (domain.ts `Bot`): appended with defaults so cached rows and older Hubs
+  // still decode, and existing constructor call sites stay source-compatible.
+  val brain: BotBrain? = null,
+  val backupBrain: BotBrain? = null,
+  val capabilities: CapabilitySelections? = null,
+  val allowedDevices: AllOrList? = null,
+  val repos: List<BotRepoAccess>? = null,
+  val sharedWith: List<String>? = null,
+  val ownerReadSince: Long? = null,
+  val sharedMemory: Boolean? = null,
+  val safetyPreset: String? = null,
+  val sandbox: BotSandbox? = null,
+  val sandboxMigrated: Boolean? = null,
+  val untrustedModelAck: String? = null,
+  val proactive: BotProactive? = null,
 )
 
 @Serializable
