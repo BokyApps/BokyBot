@@ -19,6 +19,7 @@ import {
 import {
   type ClipboardEvent,
   type FormEvent,
+  type ReactNode,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -82,6 +83,7 @@ export function Composer({
   onShareApplied,
   steering = false,
   steerTo,
+  brainSlot,
 }: {
   voice: ChatVoice | undefined;
   enabled: boolean;
@@ -102,6 +104,8 @@ export function Composer({
   steering?: boolean;
   /** OB-63: whose name the placeholder and tooltip use while steering. */
   steerTo?: string | undefined;
+  /** Optional inline model/effort/brain switcher pill rendered in the composer bar. */
+  brainSlot?: ReactNode | undefined;
 }) {
   const getNow = clock ?? Date.now;
   const { size: chatFontSize } = useChatFontSize();
@@ -463,10 +467,18 @@ export function Composer({
     !blocked &&
     (textToSend(draft) !== undefined || items.length > 0);
 
-  const submit = async () => {
-    const next = composerSubmit(draft, canSend, items.length);
+  const submit = async (overrideDraft?: string) => {
+    const candidateDraft = overrideDraft ?? draft;
+    const candidateCanSend =
+      overrideDraft !== undefined
+        ? enabled &&
+          !sending &&
+          !blocked &&
+          (textToSend(candidateDraft) !== undefined || items.length > 0)
+        : canSend;
+    const next = composerSubmit(candidateDraft, candidateCanSend, items.length);
     if (!next) return;
-    const sentDraft = draft;
+    const sentDraft = candidateDraft;
     const sentItems = items;
     setSending(true);
     setFailed(false);
@@ -676,6 +688,11 @@ export function Composer({
           addFiles(picked, false);
         }}
       />
+      {brainSlot ? (
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          {brainSlot}
+        </div>
+      ) : null}
       <div className="flex items-end gap-2">
         <button
           type="button"
@@ -790,13 +807,18 @@ export function Composer({
           botId={voice.botId}
           disabled={!enabled}
           onBusy={setVoiceBusy}
-          onTranscript={(text) => {
+          onTranscript={(text, opts) => {
             const next = draft ? `${draft}\n${text}` : text;
             if (next.length > LIMITS.messageText)
               throw new Error("message too long");
             shiftTokens(draft, next);
             setDraft(next);
-            box.current?.focus();
+            draftNow.current = next;
+            if (opts?.autoSend) {
+              void submit(next);
+            } else {
+              box.current?.focus();
+            }
           }}
         />
       ) : null}

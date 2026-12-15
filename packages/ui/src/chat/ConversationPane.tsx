@@ -46,12 +46,14 @@ import { desktopHelpMinutesLeft } from "../devices/DesktopHelpCard.tsx";
 import { screenSessionMinutesLeft } from "../devices/ScreenSessionNotice.tsx";
 import { isPending } from "../quarantine/quarantine.ts";
 import { useNav } from "../shell/nav-history.ts";
+import { usePowerUser } from "../shell/power-user-context.tsx";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
 import { attachmentUrl } from "./AttachmentList.tsx";
 import { brainLabel } from "./brain-label.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
+import { ComposerBrainPill } from "./ComposerBrainPill.tsx";
 import { ContextDivider } from "./ContextDivider.tsx";
 import { ExternalAppBadge } from "./ExternalAppBadge.tsx";
 import { FlowCards } from "./FlowCards.tsx";
@@ -64,6 +66,7 @@ import {
 } from "./header-parts.tsx";
 import { useHistoryLightbox } from "./history-lightbox.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
+import { LiveSupervisionBar } from "./LiveSupervisionBar.tsx";
 import { MessageRow } from "./MessageRow.tsx";
 import { visibleMessages } from "./messages.ts";
 import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
@@ -265,6 +268,7 @@ export function ConversationPane({
   // OB-81: the header menu and an image both open as history entries, so Back closes them
   // before it leaves the chat. Undefined outside the app (a bare `ChatView` in a test).
   const nav = useNav();
+  const powerUser = usePowerUser();
   const shown = visibleMessages(messages);
   const dayDividers = messageDayLabels(shown, now);
   // OB-95: a resolved sudo card goes once the user writes again.
@@ -1077,6 +1081,18 @@ export function ConversationPane({
         )}
       </div>
 
+      {bubble && activeRun ? (
+        <LiveSupervisionBar
+          run={activeRun}
+          steps={stepsByRun[activeRun.id] ?? []}
+          devices={devices}
+          stopping={stoppingRunId === activeRun.id}
+          onStopRun={onStopRun}
+          onOpenTrace={onOpenTrace}
+          onOpenSplitPane={powerUser?.openSupervision}
+        />
+      ) : null}
+
       {missingModel ? (
         // BUG-02: hide the composer so a send can't vanish into a failed run, and say
         // what to do about it. The Hub refuses the run anyway; this is the visible half.
@@ -1113,6 +1129,20 @@ export function ConversationPane({
           onShareApplied={onShareApplied}
           steering={running}
           steerTo={bot?.name}
+          brainSlot={
+            bot && canChangeBrain ? (
+              <ComposerBrainPill
+                bot={bot}
+                editable={canChangeBrain}
+                conversationId={selected?.id}
+                isTopical={selected?.kind === "topic"}
+                lastRun={lastRun}
+                providers={providers}
+                brainClient={brainClient}
+                onChangeBrain={onChangeBrain}
+              />
+            ) : undefined
+          }
         />
       )}
       {trace && onOpenTrace ? (
