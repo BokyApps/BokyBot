@@ -1,17 +1,21 @@
 package dev.bokybot.app.update
 
+import android.Manifest
 import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import dev.bokybot.app.MainActivity
@@ -516,6 +520,14 @@ class AppUpdateManager(
     val lastNotified = prefs.get(PREF_NOTIFIED_CODE)?.toIntOrNull() ?: 0
     if (release.versionCode <= lastNotified) return
 
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) !=
+        PackageManager.PERMISSION_GRANTED
+    ) {
+      return
+    }
+
     ensureUpdateChannel()
     val openIntent =
       Intent(appContext, MainActivity::class.java).apply {
@@ -541,9 +553,10 @@ class AppUpdateManager(
         .setContentIntent(openPending)
         .build()
 
-    runCatching {
+    try {
       compat.notify("boky_app_update", NOTIFICATION_ID, notification)
       prefs.put(PREF_NOTIFIED_CODE, release.versionCode.toString())
+    } catch (_: SecurityException) {
     }
   }
 
