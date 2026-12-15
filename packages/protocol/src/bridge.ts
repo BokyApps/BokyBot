@@ -79,6 +79,29 @@ export const ConversationExternalApp = z.object({
 });
 export type ConversationExternalApp = z.infer<typeof ConversationExternalApp>;
 
+/** Explicit private read grants. Omitting the list grants no private reads. */
+export const BridgeReadScope = z.enum([
+  "email",
+  "calendar",
+  "memory",
+  "wiki",
+  "vault",
+  "files",
+  "mcp",
+  "composio",
+  "repo",
+  "device",
+  "chat",
+]);
+export type BridgeReadScope = z.infer<typeof BridgeReadScope>;
+const appPermissions = {
+  readScopes: z
+    .array(BridgeReadScope)
+    .max(BridgeReadScope.options.length)
+    .optional(),
+  forwardOwnerReplies: z.boolean().optional(),
+};
+
 /** One external app as its owner's Settings sees it. Never a token or a secret. */
 export const ExternalAppSummary = z.object({
   id: ExternalAppId,
@@ -92,6 +115,7 @@ export const ExternalAppSummary = z.object({
   webhookUrl: z.string().max(BRIDGE_WEBHOOK_URL_MAX).nullable(),
   hasWebhookSecret: z.boolean(),
   /** Owner's opt-in: the webhook may resolve to a private (LAN, Tailscale, loopback) host. */
+  ...appPermissions,
   allowPrivateWebhook: z.boolean(),
   /** Outbox items the app has not acknowledged yet. */
   pendingOutboxCount: z.number().int().nonnegative(),
@@ -112,6 +136,7 @@ export const BridgeCreateParams = z.object({
   botIds: BridgeBotIds,
   webhookUrl: BridgeWebhookUrl.nullable().optional(),
   generateWebhookSecret: z.boolean().optional(),
+  ...appPermissions,
   allowPrivateWebhook: z.boolean().optional(),
 });
 export type BridgeCreateParams = z.infer<typeof BridgeCreateParams>;
@@ -121,6 +146,7 @@ export const BridgeUpdateParams = z.object({
   name: BridgeAppName.optional(),
   botIds: BridgeBotIds.optional(),
   webhookUrl: BridgeWebhookUrl.nullable().optional(),
+  ...appPermissions,
   allowPrivateWebhook: z.boolean().optional(),
   enabled: z.boolean().optional(),
 });

@@ -15,7 +15,14 @@ import {
   TraceStep,
 } from "./domain.ts";
 import { HubSettings } from "./hub-settings.ts";
-import { BotId, ConversationId, DeviceId, TaskId, UserId } from "./ids.ts";
+import {
+  BotId,
+  ConversationId,
+  DeviceId,
+  RunId,
+  TaskId,
+  UserId,
+} from "./ids.ts";
 import { Task } from "./projects.ts";
 import { RecipeView } from "./recipe.ts";
 import { RuntimeLogin } from "./runtimes.ts";
@@ -67,6 +74,15 @@ export const MessageUpdated = event(
 export const RunStarted = event("run.started", z.object({ run: Run }));
 /** Status changes mid-run, e.g. to `awaiting_approval` and back. */
 export const RunUpdated = event("run.updated", z.object({ run: Run }));
+/** Live cumulative answer text. The final assistant message is authoritative. */
+export const RunText = event(
+  "run.text",
+  z.object({
+    runId: RunId,
+    conversationId: ConversationId,
+    text: modelText(LIMITS.messageText),
+  }),
+);
 export const RunFinished = event("run.finished", z.object({ run: Run }));
 /** An upsert keyed by step id: a step is sent again when it ends. */
 export const TraceStepEvent = event(
@@ -286,6 +302,7 @@ export const Event = z.discriminatedUnion("type", [
   RunStarted,
   RunUpdated,
   RunFinished,
+  RunText,
   TraceStepEvent,
   ApprovalRequested,
   ApprovalResolved,

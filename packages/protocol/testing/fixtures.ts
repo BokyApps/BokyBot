@@ -916,4 +916,14 @@ export const events: Event[] = [
     type: "device.deleted",
     data: { deviceId: ids.phone },
   },
+  {
+    seq: 43,
+    ts: T0 + 111_000,
+    type: "run.text",
+    data: {
+      runId: run.id,
+      conversationId: ids.conversation,
+      text: "Your VM home has",
+    },
+  },
 ];

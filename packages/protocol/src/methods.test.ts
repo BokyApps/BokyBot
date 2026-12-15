@@ -1510,6 +1510,13 @@ const samples: Record<
       params: { routineId: f.ids.routine },
       result: { deleted: true },
     },
+    "routine.runNow": {
+      params: { routineId: f.ids.routine },
+      result: {
+        runId: f.routineRun.id,
+        conversationId: f.routine.conversationId,
+      },
+    },
     "routine.runs": {
       params: { routineId: f.ids.routine, limit: 10 },
       result: { runs: [f.routineRun] },

@@ -3251,6 +3251,11 @@ export const ClientToHub = {
     z.object({ routineId: RoutineId }),
     z.object({ deleted: z.boolean() }),
   ),
+  /** Start one run without advancing its cron schedule. */
+  "routine.runNow": request(
+    z.object({ routineId: RoutineId }),
+    z.object({ runId: RunId, conversationId: ConversationId }),
+  ),
   /** A routine's history: its latest runs, newest first. NotFound for someone else's. */
   "routine.runs": request(
     z.object({
