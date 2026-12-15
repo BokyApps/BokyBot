@@ -473,40 +473,6 @@ export function createRoutines(options: RoutineServiceOptions): RoutineService {
     }
   }
 
-  /** Tracks a started routine run through completion and records its final status. */
-  async function finishFiredRun(
-    routine: Routine,
-    at: number,
-    sent: { runId: RunId; done: Promise<Run> },
-  ): Promise<void> {
-    const { userId } = routine;
-    const runId = sent.runId;
-    // Tracked before the result is recorded, so pausing or deleting now cancels it (SEC-33).
-    running.set(routine.id, runId);
-    // A pause or delete that landed while the run was starting had nothing to cancel: the
-    // run is tracked only from here. It stops the run now, so "off" means off (SEC-33).
-    if (killed.delete(routine.id)) options.cancel(userId, runId);
-    repo.update(userId, routine.id, {
-      lastRunAt: at,
-      lastRunId: runId,
-      lastStatus: null,
-    });
-    const run = await sent.done;
-    const status: RoutineRunStatus =
-      run.status === "succeeded" || run.status === "cancelled"
-        ? run.status
-        : "failed";
-    repo.recordResult(userId, routine.id, run.id, status);
-    try {
-      options.onResult?.(userId, repo.get(userId, routine.id) ?? routine, run);
-    } catch (e) {
-      logger.warn("a routine result listener failed", {
-        routineId: routine.id,
-        error: e instanceof Error ? e.name : "unknown",
-      });
-    }
-  }
-
   function tick(): void {
     if (closed || options.active?.() === false) return;
     const at = now();
