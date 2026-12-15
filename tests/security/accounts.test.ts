@@ -523,24 +523,17 @@ test("Bearer auth on /api/auth/state, /api/auth/reauth, and /api/auth/logout obe
     }
   }
 
-  // All other state-changing /api/auth/* and /api/setup/* routes STILL enforce Origin even when valid Bearer is sent.
+  // Sign-in, setup, invite acceptance and the WebAuthn ceremonies STILL enforce Origin even
+  // when a valid Bearer is sent (the signed-in Settings routes take Bearer: bearer-routes.test.ts).
   const nonBearerAuthPosts = [
     "/api/setup/admin",
     "/api/auth/login",
-    "/api/auth/logout-everywhere",
-    "/api/auth/invites",
-    "/api/auth/invites/revoke",
     "/api/auth/invite/accept",
-    "/api/auth/members/disable",
     "/api/auth/reauth/passkey",
-    "/api/auth/totp/begin",
-    "/api/auth/totp/enable",
     "/api/auth/passkey/register/options",
     "/api/auth/passkey/register/verify",
     "/api/auth/passkey/login/options",
     "/api/auth/passkey/login/verify",
-    "/api/auth/passkey/remove",
-    "/api/auth/password",
   ];
   for (const path of nonBearerAuthPosts) {
     for (const extra of [
