@@ -19,6 +19,7 @@ class PendingSignIn(context: Context) {
     verifier: String,
     startedAt: Long = System.currentTimeMillis(),
     pairingUserCode: String? = null,
+    stepUp: Boolean = false,
   ) {
     prefs
       .edit()
@@ -27,6 +28,7 @@ class PendingSignIn(context: Context) {
       .putString(KEY_VERIFIER, verifier)
       .putLong(KEY_STARTED, startedAt)
       .putString(KEY_PAIRING_CODE, pairingUserCode)
+      .putBoolean(KEY_STEP_UP, stepUp)
       .apply()
   }
 
@@ -55,15 +57,34 @@ class PendingSignIn(context: Context) {
       clear()
       return null
     }
-    return Attempt(state, verifier, started, prefs.getString(KEY_PAIRING_CODE, null))
+    return Attempt(
+      state,
+      verifier,
+      started,
+      prefs.getString(KEY_PAIRING_CODE, null),
+      stepUp = prefs.getBoolean(KEY_STEP_UP, false),
+    )
   }
 
   fun clear() {
     prefs.edit().remove(KEY_HUB).remove(KEY_STATE).remove(KEY_VERIFIER).remove(KEY_STARTED)
-      .remove(KEY_PAIRING_CODE).apply()
+      .remove(KEY_PAIRING_CODE).remove(KEY_STEP_UP).apply()
   }
 
-  data class Attempt(val state: String, val verifier: String, val startedAt: Long, val pairingUserCode: String?)
+  /**
+   * [pairingUserCode]: a device-pairing re-auth to resume. [stepUp]: a Settings step-up
+   * (passkey) re-auth to confirm. Either way the code is exchanged with the current token
+   * (`reauth: true`) instead of starting a new session.
+   */
+  data class Attempt(
+    val state: String,
+    val verifier: String,
+    val startedAt: Long,
+    val pairingUserCode: String?,
+    val stepUp: Boolean = false,
+  ) {
+    val isReauth: Boolean get() = pairingUserCode != null || stepUp
+  }
 
   companion object {
     /** Matches the Hub's `APP_CODE_TTL_MS`; a callback after this cannot be exchanged. */
@@ -74,5 +95,6 @@ class PendingSignIn(context: Context) {
     private const val KEY_VERIFIER = "verifier"
     private const val KEY_STARTED = "started"
     private const val KEY_PAIRING_CODE = "pairing_code"
+    private const val KEY_STEP_UP = "step_up"
   }
 }

@@ -25,12 +25,16 @@ import dev.bokybot.app.push.LiveNotification
 import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.rpc.HubRpcClient
+import dev.bokybot.app.rpc.HubSettingsRpcClient
 import dev.bokybot.app.rpc.OkHttpWsTransport
 import dev.bokybot.app.security.EncryptedHubSecretStore
 import dev.bokybot.app.security.HubSecrets
 import dev.bokybot.app.share.PendingShares
 import dev.bokybot.app.share.ShareFiles
 import dev.bokybot.app.ui.components.PixelAvatarRenderer
+import dev.bokybot.app.ui.settings.ChatFontPreferenceStore
+import dev.bokybot.app.ui.settings.ChatFontScale
+import dev.bokybot.app.ui.settings.SettingsAccountApi
 import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.ui.theme.ThemePreferenceStore
 import dev.bokybot.app.update.AppUpdateManager
@@ -43,8 +47,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
@@ -55,6 +62,7 @@ class AppContainer(context: Context) {
   val hubStore = HubStore(prefs, BuildConfig.DEBUG)
   val secretStore: EncryptedHubSecretStore = HubSecrets.get(appContext)
   val themeStore = ThemePreferenceStore(prefs)
+  val chatFontStore = ChatFontPreferenceStore(prefs)
 
   val baseHttpClient = HubHttpClients.baseClient()
   val authHttpClient = AuthHttpClient(baseHttpClient, BuildConfig.DEBUG)
@@ -81,6 +89,9 @@ class AppContainer(context: Context) {
   private val _themeMode = MutableStateFlow(themeStore.get())
   val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+  private val _chatFontScale = MutableStateFlow(chatFontStore.get())
+  val chatFontScale: StateFlow<ChatFontScale> = _chatFontScale.asStateFlow()
+
   private val _hubs = MutableStateFlow(hubStore.list())
   val hubs: StateFlow<List<Hub>> = _hubs.asStateFlow()
 
@@ -89,6 +100,23 @@ class AppContainer(context: Context) {
 
   private val _activeClient = MutableStateFlow<HubRpcClient?>(null)
   val activeClient: StateFlow<HubRpcClient?> = _activeClient.asStateFlow()
+
+  /** Typed Settings RPC client for the active Hub session (null when no Hub is active). */
+  val settingsRpc: StateFlow<HubSettingsRpcClient?> =
+    _activeClient
+      .map { client -> client?.let { HubSettingsRpcClient.forClient(it) } }
+      .stateIn(appScope, SharingStarted.Eagerly, null)
+
+  /** The settings client for the active Hub right now (no flow lag after a Hub switch). */
+  fun activeSettingsRpc(): HubSettingsRpcClient? = _activeClient.value?.let { HubSettingsRpcClient.forClient(it) }
+
+  /** Account & People HTTP calls bound to the active Hub's origin and session token. */
+  val accountApi =
+    SettingsAccountApi(
+      http = authHttpClient,
+      activeHub = { _activeHub.value },
+      tokenFor = { hubId -> secretStore.getSessionToken(hubId) },
+    )
 
   val authenticatedHttpClient =
     HubHttpClients.authenticatedClient(
@@ -133,6 +161,11 @@ class AppContainer(context: Context) {
   fun setThemeMode(mode: ThemeMode) {
     themeStore.set(mode)
     _themeMode.value = mode
+  }
+
+  fun setChatFontScale(scale: ChatFontScale) {
+    chatFontStore.set(scale)
+    _chatFontScale.value = scale
   }
 
   fun reloadHubs() {
