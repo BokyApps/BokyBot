@@ -839,6 +839,29 @@ class HubRpcClient(
       PushUnsubscribeResult.serializer(),
     )
 
+  // ── Settings RPC surface (used by HubSettingsRpcClient) ──────────────────────
+
+  /**
+   * Calls [method] on the live, authenticated session and decodes its result with
+   * [serializer]. Same transport, timeout and error semantics as the built-in calls:
+   * [RpcCallException] for Hub errors (e.g. `ErrorCode.REAUTH_REQUIRED`), and
+   * [HubTransportException] when not connected or the socket fails.
+   */
+  internal suspend fun <T> callSettings(
+    method: String,
+    params: JsonObject,
+    serializer: KSerializer<T>,
+  ): T = call(method, params, serializer)
+
+  /**
+   * Like [callSettings] but returns the raw `result` object, so the caller decodes it (and
+   * can keep secret-bearing payloads out of exception messages).
+   */
+  internal suspend fun callRaw(
+    method: String,
+    params: JsonObject,
+  ): JsonObject = call(method, params, JsonObject.serializer())
+
   // ── Internal Connection Loop & Framing ────────────────────────────────────────
 
   private suspend fun runConnectionLoop() {

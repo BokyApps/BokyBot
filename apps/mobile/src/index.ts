@@ -7,5 +7,6 @@ export * from "./native.ts";
 export * from "./push.ts";
 export * from "./rpc.ts";
 export * from "./session-store.ts";
+export * from "./settings.ts";
 export * from "./share.ts";
 export * from "./voice.ts";

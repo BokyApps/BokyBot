@@ -5,6 +5,12 @@
  * Every state-changing route takes JSON only and only from a page on this Hub (its `Origin`
  * must name the `Host` it was sent to): with the `SameSite=Strict` cookie, that is the CSRF
  * defence (T1.04). Responses are never cached.
+ *
+ * The signed-in Settings management routes (`BEARER_AUTH_POST_PATHS`, and the signed-in GETs)
+ * also take `Authorization: Bearer <session token>` from native clients, which send no
+ * `Origin`. A browser never attaches that header on its own, so it needs no CSRF check; and a
+ * request that carries one is authenticated by it alone — an invalid token is refused with 401
+ * and never falls back to a cookie sent beside it.
  */
 import { ErrorCode, RpcError, type User, type UserId } from "@bokybot/protocol";
 import type {
@@ -42,10 +48,67 @@ export * from "./step-up.ts";
 export * from "./totp.ts";
 
 const NO_STORE = { "cache-control": "no-store" } as const;
+/**
+ * Signed-in POST routes a native client may call with a Bearer session token and no `Origin`.
+ * Sign-in, setup, invite acceptance and the WebAuthn ceremonies are not here: the first three
+ * have no session to present, and a passkey ceremony needs the page's `Origin` as its RP ID.
+ */
 const BEARER_AUTH_POST_PATHS: ReadonlySet<string> = new Set([
   "/api/auth/logout",
   "/api/auth/reauth",
+  "/api/auth/logout-everywhere",
+  "/api/auth/invites",
+  "/api/auth/invites/revoke",
+  "/api/auth/members/disable",
+  "/api/auth/totp/begin",
+  "/api/auth/totp/enable",
+  "/api/auth/passkey/remove",
+  "/api/auth/password",
+  "/api/auth/passkey/skip",
 ]);
+
+/** A `Host` header value we are willing to echo into a link: a name or address, and a port. */
+const HOST_RE =
+  /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+
+/**
+ * The scheme and host a link to this Hub should use when the request named no `Origin` (a
+ * native client). Behind `hops` trusted proxies the scheme is the one our outermost proxy wrote
+ * in `X-Forwarded-Proto`; otherwise it is the scheme Bun saw. An unusable `Host` gives "".
+ */
+export function hubBaseUrl(
+  requestUrl: string,
+  host: string | null | undefined,
+  forwardedProto: string | null | undefined,
+  hops: number,
+): string {
+  const h = (host ?? "").trim();
+  if (h.length === 0 || h.length > 255 || !HOST_RE.test(h)) return "";
+  let proto = "";
+  if (hops > 0 && forwardedProto) {
+    const chain = forwardedProto
+      .split(",")
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    const p = chain[Math.max(0, chain.length - hops)];
+    if (p === "http" || p === "https") proto = p;
+  }
+  if (!proto) {
+    try {
+      const p = new URL(requestUrl).protocol.replace(/:$/, "");
+      if (p === "http" || p === "https") proto = p;
+    } catch {
+      // Falls through to "".
+    }
+  }
+  if (!proto) return "";
+  try {
+    const u = new URL(`${proto}://${h}`);
+    return u.origin === "null" ? "" : u.origin;
+  } catch {
+    return "";
+  }
+}
 
 /**
  * Sessions for clients, device signatures for nodes (H-12), and the bootstrap token for
@@ -260,12 +323,6 @@ export function accountRoutes(options: AccountRoutesOptions) {
     error: string,
     message?: string,
   ) => c.json({ error, ...(message ? { message } : {}) }, status, NO_STORE);
-  /** The signed-in user of a request, from its cookie. */
-  const sessionOf = (c: Context<HubEnv>) => {
-    const { sessionCookie: token } = readSessionCookie(c.req.header("cookie"));
-    const userId = token ? accounts.sessionUser(token) : null;
-    return token && userId ? { token, userId } : null;
-  };
   const bearerRouteAuth = new WeakMap<Request, SessionAuthResult>();
   const resolveBearerRouteAuth = (c: Context<HubEnv>): SessionAuthResult => {
     const cached = bearerRouteAuth.get(c.req.raw);
@@ -278,6 +335,32 @@ export function accountRoutes(options: AccountRoutesOptions) {
     bearerRouteAuth.set(c.req.raw, auth);
     return auth;
   };
+  /**
+   * The signed-in user of a request. With any `Authorization: Bearer` header it is that token's
+   * session or nobody (never the cookie's); otherwise it is the session cookie's. `bearer` says
+   * which, so a route answers a native client without touching its (absent) cookie.
+   */
+  const sessionOf = (
+    c: Context<HubEnv>,
+  ): { token: string; userId: UserId; bearer: boolean } | null => {
+    if (hasBearerAuthorization(c.req.header("authorization"))) {
+      const auth = resolveBearerRouteAuth(c);
+      return auth.ok && auth.source === "bearer"
+        ? { token: auth.token, userId: auth.userId, bearer: true }
+        : null;
+    }
+    const { sessionCookie: token } = readSessionCookie(c.req.header("cookie"));
+    const userId = token ? accounts.sessionUser(token) : null;
+    return token && userId ? { token, userId, bearer: false } : null;
+  };
+  /** A signed-out answer: cleared cookie for a browser, nothing to clear for a Bearer client. */
+  const signedOut = (c: Context<HubEnv>, bearer: boolean) =>
+    bearer
+      ? c.json({ ok: true }, 200, NO_STORE)
+      : c.json({ ok: true }, 200, {
+          ...NO_STORE,
+          "set-cookie": clearedSessionCookie(secureCookies),
+        });
   /**
    * Adding a sign-in method or changing one needs a recent proof (step-up, T1.02): a stolen
    * or left-open session alone can't plant its own passkey or TOTP seed.
@@ -464,10 +547,7 @@ export function accountRoutes(options: AccountRoutesOptions) {
       const s = sessionOf(c);
       if (!s) return refuse(c, 401, "signed_out");
       accounts.endAllSessions(s.userId);
-      return c.json({ ok: true }, 200, {
-        ...NO_STORE,
-        "set-cookie": clearedSessionCookie(secureCookies),
-      });
+      return signedOut(c, s.bearer);
     });
 
     // ── Invites and members (H-11) ────────────────────────────────────────────────
@@ -478,7 +558,16 @@ export function accountRoutes(options: AccountRoutesOptions) {
       const r = accounts.createInvite(g.session.userId);
       if (!r.ok) return refuse(c, 409, "limit", r.message);
       // The token rides in the fragment, which never reaches a server log (PR-28).
-      const origin = c.req.header("origin") ?? "";
+      // A browser's `Origin` was matched to `Host` by the middleware; a native Bearer client
+      // sends none (or one nobody checked), so the link is built from the request itself.
+      const origin = sameOrigin(c)
+        ? (c.req.header("origin") ?? "")
+        : hubBaseUrl(
+            c.req.url,
+            c.req.header("host"),
+            c.req.header("x-forwarded-proto"),
+            hops,
+          );
       return c.json(
         {
           inviteId: r.inviteId,
@@ -740,10 +829,8 @@ export function accountRoutes(options: AccountRoutesOptions) {
           r.message,
         );
       }
-      return c.json({ ok: true }, 200, {
-        ...NO_STORE,
-        "set-cookie": clearedSessionCookie(secureCookies),
-      });
+      // Every session of the account, this one included, has just been ended.
+      return signedOut(c, s.bearer);
     });
   };
 }
