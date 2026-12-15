@@ -143,9 +143,12 @@ test("the owner's feature toggles restore the bar icons and settings stream chan
   );
   await rtl.act(async () => {});
   const q = rtl.within(view.container);
+  // FeaturesPanel lives inside Settings → Features & labs, so it shows "Off" rather than
+  // pointing back to Settings → Advanced.
+  expect(q.getAllByText(/· Off/)).toHaveLength(4);
   expect(
-    q.getAllByText(new RegExp(SCOPE_CUT_NOTE.replace(/[()]/g, "\\$&"))),
-  ).toHaveLength(4);
+    q.queryByText(new RegExp(SCOPE_CUT_NOTE.replace(/[()]/g, "\\$&"))),
+  ).toBeNull();
   for (const name of ["Routines", "Tasks"]) {
     await rtl.act(async () =>
       rtl.fireEvent.click(

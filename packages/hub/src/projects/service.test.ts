@@ -3317,4 +3317,224 @@ describe("createProjectService", () => {
     ).toBeNull();
     expect(s.emitted).toHaveLength(0);
   });
+
+  test("task taint persists monotonically across scheduled spawn, handoff, check-ins, and mid-run tainting", async () => {
+    const s = setup();
+    // 1. Spawn a future scheduled task from a tainted run -> persisted tainted & starts tainted on tick.
+    const scheduled = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      {
+        title: "Tainted scheduled",
+        prompt: "Summarize web report",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 60_000,
+      },
+      {
+        tainted: true,
+        taintSources: ["web"],
+      },
+    );
+    expect(scheduled.tainted).toBe(true);
+    expect(scheduled.taintSources).toEqual(["web"]);
+    expect(s.sent).toHaveLength(0);
+
+    s.advance(60_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(s.sent).toHaveLength(1);
+    expect(s.sent[0]?.origin).toMatchObject({
+      task: {
+        taskId: scheduled.id,
+        tainted: true,
+        taintSources: ["web"],
+      },
+    });
+
+    // 2. Hand off to helperBot from a run that also added "email" taint -> union of taintSources persists and launches tainted.
+    const handed = await s.service.handoffTask(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: scheduled.id, botId: s.helperBot.id, note: "Continue safely" },
+      { tainted: true, taintSources: ["email"] },
+    );
+    expect(handed.tainted).toBe(true);
+    expect(handed.taintSources).toEqual(["web", "email"]);
+    expect(s.sent).toHaveLength(2);
+    expect(s.sent[1]?.origin).toMatchObject({
+      task: {
+        taskId: scheduled.id,
+        tainted: true,
+        taintSources: ["web", "email"],
+      },
+    });
+
+    // 3. Untainted task becomes tainted mid-run via onRunEvent -> check-in run preserves taint.
+    const cleanTask = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Starts clean",
+        prompt: "Monitor build",
+        botId: s.owner.bot.id,
+      },
+    );
+    expect(cleanTask.tainted).toBeUndefined();
+    const run1Id = must(cleanTask.lastRunId, "cleanTask.lastRunId");
+    s.service.scheduleCheckin(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: cleanTask.id, delayMs: 60_000, note: "Check build" },
+    );
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: run1Id,
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: cleanTask.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: true,
+          taintSources: ["mcp"],
+          startedAt: T0,
+          finishedAt: T0 + 1_000,
+        },
+      },
+    });
+    const afterFinish = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      cleanTask.id,
+    );
+    expect(afterFinish.tainted).toBe(true);
+    expect(afterFinish.taintSources).toEqual(["mcp"]);
+
+    s.advance(60_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(s.sent.at(-1)?.origin).toMatchObject({
+      task: {
+        taskId: cleanTask.id,
+        tainted: true,
+        taintSources: ["mcp"],
+      },
+    });
+    await s.service.close();
+  });
+
+  test("scheduled tasks and check-ins retry with backoff on transient Conflict/RateLimited instead of dropping schedule", async () => {
+    let failCount = 2;
+    const s = setup({
+      sendBehavior: async (userId, params) => {
+        if (failCount > 0) {
+          failCount -= 1;
+          throw new RpcError(
+            failCount === 1 ? ErrorCode.Conflict : ErrorCode.RateLimited,
+            "temporarily busy",
+          );
+        }
+        const convId = must(params.conversationId, "conversationId");
+        const runId = newId("run");
+        const messageId = newId("message");
+        const run = s.storage.runs.create(userId, {
+          id: runId,
+          botId: s.owner.bot.id,
+          conversationId: convId,
+          trigger: "task",
+          status: "running",
+          startedAt: T0,
+        });
+        return {
+          conversationId: convId,
+          messageId,
+          runId,
+          delivery: "started" as const,
+          done: Promise.resolve(run),
+        };
+      },
+    });
+
+    // 1. Scheduled task hits Conflict then RateLimited, retains scheduledAt with backoff, and succeeds on 3rd tick.
+    const scheduled = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Busy scheduled",
+        prompt: "Run when free",
+        botId: s.owner.bot.id,
+        scheduledAt: T0 + 10_000,
+      },
+    );
+    s.advance(10_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    let cur = s.service.getTask(
+      s.owner.user.id,
+      { kind: "user" },
+      scheduled.id,
+    );
+    expect(cur.state).toBe("working");
+    expect(cur.lastRunStatus).toBeUndefined();
+    const firstRetryAt = must(cur.scheduledAt, "firstRetryAt");
+    expect(firstRetryAt).toBeGreaterThanOrEqual(T0 + 40_000);
+
+    s.advance(30_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    cur = s.service.getTask(s.owner.user.id, { kind: "user" }, scheduled.id);
+    expect(cur.scheduledAt).toBe(firstRetryAt + 60_000);
+
+    s.advance(60_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    cur = s.service.getTask(s.owner.user.id, { kind: "user" }, scheduled.id);
+    expect(cur.scheduledAt).toBeUndefined();
+    expect(cur.lastRunStatus).toBe("running");
+
+    // Finish first run, schedule a check-in, and verify transient Conflict preserves checkinAt, checkinPrompt, and checkinCount.
+    s.service.scheduleCheckin(
+      s.owner.user.id,
+      { kind: "bot", botId: s.owner.bot.id },
+      { taskId: scheduled.id, delayMs: 60_000, note: "Verify deployment" },
+    );
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: {
+        run: {
+          id: must(cur.lastRunId, "cur.lastRunId"),
+          userId: s.owner.user.id,
+          botId: s.owner.bot.id,
+          conversationId: scheduled.conversationId,
+          trigger: "task",
+          status: "succeeded",
+          tainted: false,
+          taintSources: [],
+          startedAt: T0,
+          finishedAt: T0 + 100_000,
+        },
+      },
+    });
+
+    failCount = 1;
+    s.advance(60_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    cur = s.service.getTask(s.owner.user.id, { kind: "user" }, scheduled.id);
+    expect(cur.checkinAt).toBeDefined();
+    expect(cur.checkinPrompt).toBe("Verify deployment");
+    expect(cur.checkinCount).toBeUndefined();
+    expect(cur.lastRunStatus).toBe("succeeded");
+
+    s.advance(30_000);
+    s.service.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    cur = s.service.getTask(s.owner.user.id, { kind: "user" }, scheduled.id);
+    expect(cur.checkinAt).toBeUndefined();
+    expect(cur.checkinCount).toBe(1);
+    expect(cur.lastRunStatus).toBe("running");
+
+    await s.service.close();
+  });
 });

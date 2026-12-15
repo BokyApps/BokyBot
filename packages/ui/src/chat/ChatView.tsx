@@ -17,6 +17,7 @@ import {
   useIsDesktop,
 } from "../shared/ResizableColumn.tsx";
 import { useNav } from "../shell/nav-history.ts";
+import { usePowerUser } from "../shell/power-user-context.tsx";
 import { avatarState, dominantState } from "./activity.ts";
 import { BotList } from "./BotList.tsx";
 import { ConversationPane } from "./ConversationPane.tsx";
@@ -57,6 +58,9 @@ export function ChatView({
   xPosts,
   note,
   activeRun,
+  liveText,
+  headerExtras,
+  composerAccessory,
   failedRuns = [],
   lastRun,
   approvals = [],
@@ -161,6 +165,7 @@ export function ChatView({
   // open bot's chats under its row. OB-81: opening it pushes a history entry, so Back
   // closes it before it leaves the chat.
   const nav = useNav();
+  const powerUser = usePowerUser();
   const [drawerOpen, setDrawerOpen] = useState(initialChatsOpen ?? false);
   const chatsOpen = nav ? nav.state.overlay === "chats" : drawerOpen;
   const openChats = () => {
@@ -277,11 +282,61 @@ export function ChatView({
             className="size-7"
           />
           {botsRail ? null : (
-            <span className="truncate font-semibold tracking-tight">
-              BokyBot
-            </span>
+            <>
+              <span className="flex-1 truncate font-semibold tracking-tight">
+                BokyBot
+              </span>
+              {powerUser ? (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={powerUser.openPalette}
+                    aria-label="Open command palette"
+                    title="Command palette (⌘K / Ctrl+K)"
+                    className="rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:border-accent/50 hover:text-fg"
+                  >
+                    ⌘K
+                  </button>
+                  <button
+                    type="button"
+                    onClick={powerUser.toggleSplitPane}
+                    aria-label="Toggle split supervision pane"
+                    aria-pressed={powerUser.splitOpen}
+                    title="Toggle desktop split-pane (Supervision, Needs You, Worktree Diff)"
+                    className={`hidden rounded border px-1.5 py-0.5 font-mono text-[11px] lg:inline-block ${
+                      powerUser.splitOpen
+                        ? "border-accent bg-accent/15 text-accent"
+                        : "border-border bg-surface-2 text-muted hover:border-accent/50 hover:text-fg"
+                    }`}
+                  >
+                    ◫
+                  </button>
+                </div>
+              ) : null}
+            </>
           )}
         </div>
+        {powerUser && powerUser.needsYouCount > 0 ? (
+          <div className="shrink-0 border-b border-border px-2 py-1.5">
+            <button
+              type="button"
+              data-testid="sidebar-needs-you"
+              onClick={powerUser.openNeedsYou}
+              aria-label={`Needs You (${powerUser.needsYouCount})`}
+              title={`Needs You (${powerUser.needsYouCount} pending)`}
+              className={`flex w-full items-center rounded-card border border-amber-500/40 bg-amber-500/12 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300 ${
+                botsRail
+                  ? "justify-center px-1 py-1.5"
+                  : "justify-between px-2.5 py-1.5"
+              }`}
+            >
+              {botsRail ? null : <span>Needs You</span>}
+              <span className="rounded-full bg-amber-500/25 px-1.5 py-0.5 font-mono text-[11px] font-semibold">
+                {powerUser.needsYouCount}
+              </span>
+            </button>
+          </div>
+        ) : null}
         {chatsOpen && open ? (
           // OB-86: the phone's Chats screen is this list with the open bot's chats under
           // it; the way back to the chat it came from.
@@ -461,6 +516,9 @@ export function ChatView({
             upload={upload}
             initialComposer={initialComposer}
             activeRun={activeRun}
+            liveText={liveText}
+            headerExtras={headerExtras}
+            composerAccessory={composerAccessory}
             failedRuns={failedRuns}
             lastRun={lastRun}
             approvals={approvals}

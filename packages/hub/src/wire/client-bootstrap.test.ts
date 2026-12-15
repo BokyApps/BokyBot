@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { hashArgs, newId, type Task } from "@bokybot/protocol";
+import {
+  ErrorCode,
+  hashArgs,
+  newId,
+  RpcError,
+  type Task,
+} from "@bokybot/protocol";
 import { Hono } from "hono";
+import { turnedOff } from "../features.ts";
 import type { HubEnv } from "../http.ts";
 import { secretsRepo } from "../secrets/repo.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
@@ -194,6 +201,54 @@ describe("GET /api/client/bootstrap", () => {
       expect(body.conversations.map((c) => c.id)).not.toContain(
         bob.conversation.id,
       );
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("returns HTTP 200 with tasks: [] when projects.listTasks throws Forbidden (member user or disabled projects feature)", async () => {
+    const storage = memoryStorage();
+    try {
+      const alice = seedTenant(storage, "alice", "owner");
+      const bob = seedTenant(storage, "bob", "member");
+      const tokens = new Map<string, typeof alice.user.id>([
+        ["alice-token-1234567890", alice.user.id],
+        ["bob-token-1234567890ab", bob.user.id],
+      ]);
+      let projectsEnabled = true;
+      const app = new Hono<HubEnv>();
+      clientBootstrapRoutes({
+        sessionUser: (t) => (t ? (tokens.get(t) ?? null) : null),
+        storage,
+        projects: {
+          listTasks: (userId) => {
+            if (userId !== alice.user.id) {
+              throw new RpcError(ErrorCode.Forbidden, "owner only");
+            }
+            if (!projectsEnabled) {
+              throw turnedOff("projects");
+            }
+            return [];
+          },
+        },
+      })(app);
+
+      const memberRes = await app.request("/api/client/bootstrap", {
+        headers: { authorization: "Bearer bob-token-1234567890ab" },
+      });
+      expect(memberRes.status).toBe(200);
+      const memberBody = (await memberRes.json()) as ClientBootstrapPayload;
+      expect(memberBody.user.id).toBe(bob.user.id);
+      expect(memberBody.tasks).toEqual([]);
+
+      projectsEnabled = false;
+      const disabledRes = await app.request("/api/client/bootstrap", {
+        headers: { authorization: "Bearer alice-token-1234567890" },
+      });
+      expect(disabledRes.status).toBe(200);
+      const disabledBody = (await disabledRes.json()) as ClientBootstrapPayload;
+      expect(disabledBody.user.id).toBe(alice.user.id);
+      expect(disabledBody.tasks).toEqual([]);
     } finally {
       storage.close();
     }

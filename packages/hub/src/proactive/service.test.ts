@@ -468,4 +468,113 @@ describe("proactive scheduler", () => {
       h.proactive.repo.getState(h.owner.user.id, h.owner.bot.id),
     ).toBeNull();
   });
+
+  test("a 10-minute check-in on one bot does not block proactive ticks for other bots, and disabled users are skipped in SQL and before send", async () => {
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((res) => {
+      releaseSlow = res;
+    });
+    const h = setup([
+      async () => {
+        await slowGate;
+        return reply({ text: "Slow bot finished" });
+      },
+      reply({ text: "Fast bot check-in!" }),
+    ]);
+
+    // Configure Bot 1 (slow) and Bot 2 (fast) for proactive check-ins.
+    h.storage.bots.update(h.owner.user.id, h.owner.bot.id, {
+      proactive: { mode: "proactive", checkInIntervalMinutes: 30 },
+    });
+    const main1 = h.storage.conversations.getOrCreateMain(h.owner.user.id, {
+      id: newId("conversation"),
+      botId: h.owner.bot.id,
+      title: h.owner.bot.name,
+      at: NOON_UTC,
+    });
+    h.storage.messages.create(h.owner.user.id, {
+      id: newId("message"),
+      conversationId: main1.id,
+      role: "user",
+      text: "Hello bot 1",
+      final: true,
+      createdAt: NOON_UTC,
+    });
+
+    const fastBot = h.storage.bots.create(h.owner.user.id, {
+      id: newId("bot"),
+      name: "FastBot",
+      avatar: "preset:worker",
+      instructions: "Fast.",
+      allowedDevices: "all",
+      proactive: { mode: "proactive", checkInIntervalMinutes: 30 },
+      createdAt: NOON_UTC + 1,
+      updatedAt: NOON_UTC + 1,
+    });
+    const main2 = h.storage.conversations.getOrCreateMain(h.owner.user.id, {
+      id: newId("conversation"),
+      botId: fastBot.id,
+      title: fastBot.name,
+      at: NOON_UTC,
+    });
+    h.storage.messages.create(h.owner.user.id, {
+      id: newId("message"),
+      conversationId: main2.id,
+      role: "user",
+      text: "Hello bot 2",
+      final: true,
+      createdAt: NOON_UTC + 10 * 60_000,
+    });
+
+    // Disabled user with a due follow-up -> skipped in dueFollowups SQL & never fires.
+    const disabledTenant = seedTenant(h.storage, "DisabledMember", "member");
+    h.storage.bots.update(disabledTenant.user.id, disabledTenant.bot.id, {
+      proactive: { mode: "proactive", checkInIntervalMinutes: 30 },
+    });
+    const disabledFollowup = h.proactive.repo.createFollowup(
+      disabledTenant.user.id,
+      {
+        id: newId("followup"),
+        botId: disabledTenant.bot.id,
+        conversationId: disabledTenant.conversation.id,
+        title: "Should not run",
+        prompt: "Never send",
+        runAt: NOON_UTC + 5 * 60_000,
+        createdAt: NOON_UTC,
+        updatedAt: NOON_UTC,
+      },
+    );
+    h.storage.users.update(disabledTenant.user.id, { disabled: true });
+    expect(
+      h.proactive.repo
+        .dueFollowups(NOON_UTC + 20 * 60_000)
+        .some((f) => f.id === disabledFollowup.id),
+    ).toBe(false);
+
+    // At T + 20m: Bot 1 is idle enough (20m >= 15m), Bot 2 is NOT idle enough yet (10m < 15m).
+    // Tick 1 starts Bot 1's slow check-in and MUST resolve promptly without waiting for slowGate!
+    h.setClock(NOON_UTC + 20 * 60_000);
+    const t0 = Date.now();
+    await h.proactive.tick();
+    expect(Date.now() - t0).toBeLessThan(500);
+
+    // At T + 30m: Bot 1 is still running its 10-minute check-in, while Bot 2 is now idle (20m >= 15m).
+    // Tick 2 MUST NOT be blocked by Bot 1 and MUST fire Bot 2 without double-firing Bot 1!
+    h.setClock(NOON_UTC + 30 * 60_000);
+    await h.proactive.tick();
+    const bot2Msgs = h.storage.messages.listByConversation(
+      h.owner.user.id,
+      main2.id,
+    );
+    expect(bot2Msgs.some((m) => m.text === "Fast bot check-in!")).toBe(true);
+    expect(
+      h.storage.runs.list(disabledTenant.user.id, {
+        trigger: "proactive",
+      } as never),
+    ).toHaveLength(1); // Only the initial seeded non-proactive run exists on disabledTenant
+
+    releaseSlow();
+    await h.proactive.close();
+    await h.agent.close();
+  });
 });

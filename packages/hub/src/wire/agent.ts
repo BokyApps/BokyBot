@@ -506,8 +506,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         .map((t) => t.def.spec.name),
     capabilityContext: capabilities.context,
     gitRepoContext: (userId, bot) => gitRepos.promptContext(userId, bot),
-    externalAppContext: (userId, bot, conversationId) =>
-      bridge.promptContext(userId, bot, conversationId),
+    externalAppContext: (userId, bot, conversationId, externalTurn) =>
+      bridge.promptContext(userId, bot, conversationId, externalTurn),
     prepareRepos: (userId, bot, signal) =>
       gitRepos.prepareBotRepos(userId, bot, signal),
     // SB-03b: the node's own ceiling (SB-04, OQ-09) caps the run before it is dispatched.

@@ -42,6 +42,7 @@ import {
   useEffect,
   useMemo,
   useReducer,
+  useRef,
   useState,
 } from "react";
 import { BrainCards } from "../brains/BrainCards";
@@ -172,9 +173,24 @@ export function OnboardingWizard({
   const [brain, setBrain] = useState<BotBrain | undefined>(() =>
     readSavedBrain(),
   );
+  const stepContainerRef = useRef<HTMLDivElement>(null);
   const advance = () => setStep(nextStep(step));
+  useEffect(() => {
+    if (!step) return;
+    try {
+      window.scrollTo?.({ top: 0, behavior: "instant" as ScrollBehavior });
+    } catch {
+      window.scrollTo?.(0, 0);
+    }
+    stepContainerRef.current?.scrollTo?.({ top: 0 });
+    const heading = stepContainerRef.current?.querySelector<HTMLElement>("h2");
+    if (heading) {
+      heading.setAttribute("tabindex", "-1");
+      heading.focus?.({ preventScroll: true });
+    }
+  }, [step]);
   return (
-    <WizardPage step={step}>
+    <WizardPage step={step} contentRef={stepContainerRef}>
       {step === "passkey" ? (
         <PasskeyStep api={api} totp={totp} onNext={advance} />
       ) : null}
@@ -214,10 +230,12 @@ export function OnboardingWizard({
 export function WizardPage({
   step,
   footer = null,
+  contentRef,
   children,
 }: {
   step: Step;
   footer?: ReactNode;
+  contentRef?: React.RefObject<HTMLDivElement | null>;
   children: ReactNode;
 }) {
   // W-07: the passkey comes after the admin account is made, so it is named, not counted as
@@ -236,7 +254,9 @@ export function WizardPage({
             : "Passkey"}
       </p>
       <Progress current={step} />
-      <div className="mt-6">{children}</div>
+      <div ref={contentRef} className="mt-6">
+        {children}
+      </div>
       {footer}
     </Frame>
   );
@@ -383,7 +403,7 @@ function Frame({
  * passkey the admin account is done and no step is current yet.
  */
 function Progress({ current }: { current: Step }) {
-  const steps = ["Admin account", "Connect a brain", "Finish setup"];
+  const steps = ["Admin account", "Pick your AI", "Finish setup"];
   const at = current === "brain" ? 1 : current === "bots" ? 2 : -1;
   const done = Math.max(at, 1);
   return (
@@ -414,7 +434,7 @@ function StepNote({ children }: { children: ReactNode }) {
 
 function StepFooter({ children }: { children: ReactNode }) {
   return (
-    <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
+    <div className="sticky bottom-0 z-10 -mx-5 mt-6 flex flex-col gap-2 border-t border-border bg-surface/95 px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur sm:flex-row sm:justify-end">
       {children}
     </div>
   );
@@ -743,10 +763,12 @@ function BrainStep({
 
   return (
     <section>
-      <h2 className="text-lg font-semibold">Connect a brain</h2>
+      <h2 className="text-lg font-semibold">
+        Which AI do you already pay for?
+      </h2>
       <StepNote>
-        Your bots think with an AI agent on this Hub. Pick one you have, or
-        install one.
+        Sign in with an AI subscription you already have (ChatGPT Plus/Pro,
+        Claude Pro/Max, Gemini, or Grok), or use an API key below.
       </StepNote>
       <div className="mt-4">
         <BrainCards
@@ -757,27 +779,36 @@ function BrainStep({
           onChoose={setChosen}
         />
       </div>
-      {/* DF-57: an API key is a brain like the harnesses, so it is a peer card. */}
+      {/* Collapsed by default for non-technical owners; opens automatically when API providers exist. */}
       <section
         aria-labelledby="brain-api-key"
-        className="mt-3 min-w-0 rounded-card border border-border p-3 text-sm"
+        className="mt-4 min-w-0 rounded-card border border-border bg-surface-2/40 p-3 text-sm"
       >
-        <h3 id="brain-api-key" className="font-semibold">
-          Use an API key
-        </h3>
-        <p className="text-muted">DeepSeek, OpenRouter, NanoGPT and others</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 id="brain-api-key" className="font-semibold">
+              More options · Use an API key
+            </h3>
+            <p className="text-xs text-muted">
+              None yet, or have a key for OpenAI, Anthropic, DeepSeek,
+              OpenRouter, NanoGPT, or another provider
+            </p>
+          </div>
+          <button
+            type="button"
+            className={secondary}
+            aria-expanded={apiKey}
+            aria-describedby="brain-api-key"
+            onClick={() => setApiKey(!apiKey)}
+          >
+            {apiKey ? "Hide API key options" : "Add an API key"}
+          </button>
+        </div>
         {chosenApi ? (
-          <p className="mt-1 font-medium">✓ Your bots' brain</p>
+          <p className="mt-2 font-medium text-accent">
+            ✓ Selected for your assistant
+          </p>
         ) : null}
-        <button
-          type="button"
-          className={`${secondary} mt-2`}
-          aria-expanded={apiKey}
-          aria-describedby="brain-api-key"
-          onClick={() => setApiKey(!apiKey)}
-        >
-          {apiKey ? "Hide the API key form" : "Add an API key"}
-        </button>
       </section>
       {apiKey ? (
         <div className="mt-2 border-t border-border pt-4">

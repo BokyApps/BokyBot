@@ -33,6 +33,7 @@ import {
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { visible } from "../shared/text.ts";
+import { useUiMode } from "../shared/ui-mode.tsx";
 import { openWiki } from "../wiki/open-wiki.ts";
 import {
   type GitAccountsClient,
@@ -285,6 +286,53 @@ const EMPTY_EMAIL: EmailDraft = {
   smtpPort: "465",
 };
 
+const EMAIL_PROVIDER_TILES = [
+  {
+    id: "gmail",
+    label: "Gmail",
+    hint: "Use a Google App Password (requires 2-Step Verification). We set up the mail server automatically.",
+    helpUrl: "https://myaccount.google.com/apppasswords",
+    placeholder: "you@gmail.com",
+  },
+  {
+    id: "outlook",
+    label: "Outlook",
+    hint: "Outlook, Hotmail, or Microsoft 365 account. We set up the mail server automatically.",
+    helpUrl: "https://account.live.com/proofs/AppPassword",
+    placeholder: "you@outlook.com",
+  },
+  {
+    id: "icloud",
+    label: "iCloud",
+    hint: "Create an app-specific password in your Apple Account settings. We set up the mail server automatically.",
+    helpUrl: "https://account.apple.com/",
+    placeholder: "you@icloud.com",
+  },
+  {
+    id: "fastmail",
+    label: "Fastmail",
+    hint: "Generate an app password under Settings → Privacy & Security → Integrations.",
+    helpUrl: "https://app.fastmail.com/settings/security/tokens",
+    placeholder: "you@fastmail.com",
+  },
+  {
+    id: "yahoo",
+    label: "Yahoo",
+    hint: "Create a Yahoo app password under Account Security. We set up the mail server automatically.",
+    helpUrl: "https://login.yahoo.com/myaccount/security/",
+    placeholder: "you@yahoo.com",
+  },
+  {
+    id: "other",
+    label: "Other",
+    hint: "Any other email provider. We try to find the server automatically, or you can enter server settings below.",
+    helpUrl: undefined,
+    placeholder: "you@example.com",
+  },
+] as const;
+
+type EmailTileId = (typeof EMAIL_PROVIDER_TILES)[number]["id"];
+
 function EmailForm({
   catalogue,
   busy,
@@ -308,10 +356,14 @@ function EmailForm({
     advanced: false,
     ...(initialEmail !== undefined ? { email: initialEmail } : {}),
   });
+  const [selectedTile, setSelectedTile] = useState<EmailTileId | undefined>(
+    undefined,
+  );
   const provider = hintProvider ?? providerFor(catalogue, draft.email);
   const unavailable = provider?.unavailable;
-  const helpUrl = externalUrl(provider?.helpUrl);
-  const advanced = draft.advanced || advancedNeeded;
+  const tileMeta = EMAIL_PROVIDER_TILES.find((t) => t.id === selectedTile);
+  const helpUrl = externalUrl(provider?.helpUrl ?? tileMeta?.helpUrl);
+  const advanced = draft.advanced || advancedNeeded || selectedTile === "other";
 
   return (
     <form
@@ -321,12 +373,48 @@ function EmailForm({
         if (unavailable === undefined) onConnect(draft);
       }}
     >
+      <fieldset className="flex flex-col gap-1.5">
+        <legend className="text-xs font-medium text-muted">
+          1. Which email do you use?
+        </legend>
+        <div className="flex flex-wrap gap-1.5">
+          {EMAIL_PROVIDER_TILES.map((tile) => {
+            const active = selectedTile === tile.id;
+            return (
+              <button
+                key={tile.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  setSelectedTile(tile.id);
+                  setDraft((d) => ({
+                    ...d,
+                    advanced: tile.id === "other",
+                  }));
+                }}
+                className={`min-h-10 rounded-card border px-3 py-1.5 text-xs font-medium ${
+                  active
+                    ? "border-accent bg-accent/15 text-accent"
+                    : "border-border bg-bg text-fg hover:bg-surface-2"
+                }`}
+              >
+                {tile.label}
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+      <p className="text-xs text-muted">
+        2. Enter your email and an app password — we configure the mail server
+        automatically.
+      </p>
       <label className={labelClass}>
         <span className="text-xs text-muted">Email address</span>
         <input
           type="email"
           required
           value={draft.email}
+          placeholder={tileMeta?.placeholder ?? "you@example.com"}
           autoComplete="username"
           onChange={(e) => {
             const value = e.currentTarget.value;
@@ -359,9 +447,11 @@ function EmailForm({
         <p role="alert" className="text-sm text-danger">
           {visible(provider.unavailable)}
         </p>
-      ) : provider?.help !== undefined ? (
+      ) : provider?.help !== undefined || tileMeta !== undefined ? (
         <p className="text-xs text-muted">
-          {visible(provider.help)}{" "}
+          {provider?.help !== undefined
+            ? visible(provider.help)
+            : tileMeta?.hint}{" "}
           {helpUrl !== undefined ? (
             <a
               href={helpUrl}
@@ -377,9 +467,12 @@ function EmailForm({
       <button
         type="button"
         className="self-start text-xs text-muted underline"
+        aria-expanded={advanced}
         onClick={() => setDraft((d) => ({ ...d, advanced: !advanced }))}
       >
-        Server settings
+        {advanced
+          ? "Hide advanced server settings"
+          : "Server settings (advanced)"}
       </button>
       {advanced ? (
         <div className="grid gap-2 rounded-card border border-border p-3 sm:grid-cols-2">
@@ -2522,11 +2615,11 @@ function McpServers({
                 {busy
                   ? "Connecting…"
                   : wants === "client_id"
-                    ? "Sign in"
+                    ? "Continue to sign in"
                     : tokenPath
                       ? "Connect with token"
-                      : entry.id === "bokydo"
-                        ? "Sign in"
+                      : entry.signIn === true
+                        ? "Continue to sign in"
                         : "Connect"}
               </button>
               <button
@@ -2582,7 +2675,7 @@ function McpServers({
             }}
             className={`${primaryClass} mt-3 self-start`}
           >
-            {entry.signIn === true ? "Sign in" : "Connect"}
+            Connect
           </button>
         )}
         {waiting && form === null ? (
@@ -2666,6 +2759,7 @@ export function ConnectorsSection({
   /** CN-01a: a static render opens this MCP form. */
   initialMcpForm?: "bokydo" | "custom";
 }) {
+  const { isAdvanced, setMode } = useUiMode();
   const [data, setData] = useState<ConnectorsData | null>(initial ?? null);
   const [loadError, setLoadError] = useState<string>();
   const [bots, setBots] = useState<readonly Bot[]>();
@@ -3077,22 +3171,45 @@ export function ConnectorsSection({
             : {})}
         />
       </div>
-      {gitClient ? <GitAccountsSection client={gitClient} /> : null}
-      <McpServers
-        client={client}
-        {...(initialMcp !== undefined ? { initial: initialMcp } : {})}
-        {...(initialMcpForm !== undefined
-          ? { initialForm: initialMcpForm }
-          : {})}
-        {...(bots !== undefined ? { bots } : {})}
-        {...(togglingBot !== undefined ? { togglingKey: togglingBot } : {})}
-        {...(client.botUpdate
-          ? {
-              onToggleBotTools: (b: Bot, t: readonly string[], en: boolean) =>
-                void toggleBotTools(b, t, en),
-            }
-          : {})}
-      />
+      {isAdvanced ||
+      initialMcp !== undefined ||
+      initialMcpForm !== undefined ? (
+        <>
+          {gitClient ? <GitAccountsSection client={gitClient} /> : null}
+          <McpServers
+            client={client}
+            {...(initialMcp !== undefined ? { initial: initialMcp } : {})}
+            {...(initialMcpForm !== undefined
+              ? { initialForm: initialMcpForm }
+              : {})}
+            {...(bots !== undefined ? { bots } : {})}
+            {...(togglingBot !== undefined ? { togglingKey: togglingBot } : {})}
+            {...(client.botUpdate
+              ? {
+                  onToggleBotTools: (
+                    b: Bot,
+                    t: readonly string[],
+                    en: boolean,
+                  ) => void toggleBotTools(b, t, en),
+                }
+              : {})}
+          />
+        </>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface-2/40 px-3 py-2 text-xs text-muted">
+          <span>
+            Developer tools (MCP servers, Git accounts, External Bot Bridge) are
+            hidden in Basic mode.
+          </span>
+          <button
+            type="button"
+            onClick={() => setMode("advanced")}
+            className="font-medium text-accent underline"
+          >
+            Show Advanced
+          </button>
+        </div>
+      )}
       <button
         type="button"
         onClick={() => openWiki()}

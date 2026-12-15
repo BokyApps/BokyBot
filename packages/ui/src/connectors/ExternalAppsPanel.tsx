@@ -27,7 +27,14 @@ import {
   type ExternalAppId,
   type ExternalAppSummary,
 } from "@bokybot/protocol";
-import { type FormEvent, useCallback, useEffect, useId, useState } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { relativeActivity } from "../chat/topics.ts";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
@@ -1002,9 +1009,15 @@ function AppForm({
     });
   };
 
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    formRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, []);
+
   const title = mode === "create" ? "New external app" : `Edit ${app?.name}`;
   return (
     <form
+      ref={formRef}
       aria-label={visible(title)}
       onSubmit={save}
       className="flex min-w-0 flex-col gap-4 rounded-card border border-border bg-surface p-4"
@@ -1137,7 +1150,7 @@ function AppForm({
           {problem}
         </p>
       ) : null}
-      <div className="flex flex-wrap gap-2">
+      <div className="sticky bottom-0 z-10 -mx-4 flex flex-wrap gap-2 border-t border-border bg-surface/95 px-4 py-3 backdrop-blur">
         <button type="submit" className={primaryClass} disabled={busy}>
           {busy
             ? mode === "create"

@@ -1510,6 +1510,13 @@ const samples: Record<
       params: { routineId: f.ids.routine },
       result: { deleted: true },
     },
+    "routine.runNow": {
+      params: { routineId: f.ids.routine },
+      result: {
+        runId: f.routineRun.id,
+        conversationId: f.routine.conversationId,
+      },
+    },
     "routine.runs": {
       params: { routineId: f.ids.routine, limit: 10 },
       result: { runs: [f.routineRun] },
@@ -1996,6 +2003,27 @@ const samples: Record<
             defaultBranch: "main",
             localPath:
               "/data/bots/bot_0123456789abcdefghjkmnpqrs/workspace/repos/git.example.com/acme/web-app",
+          },
+        ],
+      },
+    },
+    "git.workspace.diff": {
+      params: {
+        botId: "bot_0123456789abcdefghjkmnpqrs",
+      },
+      result: {
+        entries: [
+          {
+            label: "acme/web-app",
+            owner: "acme",
+            name: "web-app",
+            branch: "feat/power-user",
+            headSha: "abcdef123456",
+            dirty: true,
+            changedFiles: 1,
+            untrackedFiles: [],
+            diff: "diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1,2 @@\n export const ok = true;\n+export const live = true;\n",
+            truncated: false,
           },
         ],
       },

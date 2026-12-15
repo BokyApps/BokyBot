@@ -135,6 +135,12 @@ export interface ChatViewProps {
   note?: string | undefined;
   /** The conversation's run in progress, if any. Drives the thought bubble (U-04). */
   activeRun?: Run | undefined;
+  /** Live incremental reply text streaming for `activeRun` (from `run.text` live events). */
+  liveText?: string | undefined;
+  /** Optional extra controls rendered in the conversation header (extension slot). */
+  headerExtras?: ReactNode | undefined;
+  /** Optional accessory rendered inside the composer toolbar (extension slot). */
+  composerAccessory?: ReactNode | undefined;
   /** The conversation's failed runs (F1): each says why under the message that started it. */
   failedRuns?: readonly Run[];
   /** The conversation's newest run: its reasoning level goes in the header (DF-12). */

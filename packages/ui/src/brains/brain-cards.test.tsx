@@ -550,11 +550,14 @@ describe("each card has exactly one state and at most one button", () => {
     h.state.claude = claude;
     await h.login({ state: "signed-in", account: "owner@example.com" });
     await settle();
+    const readyCard = card(q, "Claude Code");
     expect(
-      c.getByText("Ready · Subscription (owner@example.com)"),
+      readyCard.getByText("Ready · Subscription (owner@example.com)"),
     ).toBeTruthy();
-    expect(c.queryByRole("link")).toBeNull();
-    expect(c.getByRole("button", { name: "Use for my bots" })).toBeTruthy();
+    expect(readyCard.queryByRole("link")).toBeNull();
+    expect(
+      readyCard.getByRole("button", { name: "Use for my bots" }),
+    ).toBeTruthy();
   });
 
   test("Command Code sign-in relays the CLI auth URL, masks the key input, and displays Hub-authored errors", async () => {
@@ -691,7 +694,7 @@ describe("each card has exactly one state and at most one button", () => {
     });
     await settle();
     const cChosen = card(qChosen, "Claude Code");
-    expect(cChosen.getByText("✓ Your bots' brain")).toBeTruthy();
+    expect(cChosen.getByText("✓ Selected for your assistant")).toBeTruthy();
     expect(cChosen.queryByRole("button")).toBeNull();
   });
 
@@ -925,7 +928,9 @@ describe("step 2: Connect a brain", () => {
     const sent: unknown[] = [];
     const q = wizard(wizardClient(h, sent));
     await settle();
-    expect(q.getByRole("heading", { name: "Connect a brain" })).toBeTruthy();
+    expect(
+      q.getByRole("heading", { name: "Which AI do you already pay for?" }),
+    ).toBeTruthy();
     expect(q.queryByLabelText("API key")).toBeNull();
     expect(continueDisabled(q)).toBe(true);
     // Ready but not chosen is not enough.
@@ -936,15 +941,15 @@ describe("step 2: Connect a brain", () => {
     await h.login({ state: "signed-in", account: "owner@example.com" });
     await settle();
     expect(continueDisabled(q)).toBe(false);
-    expect(card(q, "Claude Code").getByText("✓ Your bots' brain")).toBeTruthy();
+    expect(
+      card(q, "Claude Code").getByText("✓ Selected for your assistant"),
+    ).toBeTruthy();
     await click(q.getByRole("button", { name: "Continue" }));
 
     expect(
-      q.getByRole("heading", { name: "Pick your starter bots" }),
+      q.getByRole("heading", { name: "Meet your assistant" }),
     ).toBeTruthy();
-    expect(
-      q.getByText("They think with Claude Code, the brain you picked."),
-    ).toBeTruthy();
+    expect(q.getByText("Powered by Claude Code.")).toBeTruthy();
     expect(q.queryByLabelText(/Model for/)).toBeNull();
     await click(q.getByRole("button", { name: "Finish" }));
     const bots = (sent[0] as { bots: Record<string, unknown>[] }).bots;
@@ -1100,9 +1105,7 @@ describe("step 2: Connect a brain", () => {
         }),
       );
       await click(q.getByRole("button", { name: "Continue" }));
-      expect(
-        q.getByText("They think with Claude Code, the brain you picked."),
-      ).toBeTruthy();
+      expect(q.getByText("Powered by Claude Code.")).toBeTruthy();
       await click(q.getByRole("button", { name: "Finish" }));
       expect(bots(sent).length).toBeGreaterThan(0);
       for (const b of bots(sent)) {
@@ -1127,20 +1130,18 @@ describe("step 2: Connect a brain", () => {
         }),
       );
       expect(
-        card(q, "Claude Code").getByText("✓ Your bots' brain"),
+        card(q, "Claude Code").getByText("✓ Selected for your assistant"),
       ).toBeTruthy();
       const apiCard = rtl.within(
-        q.getByRole("region", { name: "Use an API key" }),
+        q.getByRole("region", { name: "More options · Use an API key" }),
       );
-      expect(
-        apiCard.getByText("DeepSeek, OpenRouter, NanoGPT and others"),
-      ).toBeTruthy();
+      expect(apiCard.getByText(/DeepSeek, OpenRouter, NanoGPT/)).toBeTruthy();
       // Picking a tested model replaces the harness choice and marks the API key card.
       await pickModel(q);
       await settle();
-      expect(apiCard.getByText("✓ Your bots' brain")).toBeTruthy();
+      expect(apiCard.getByText("✓ Selected for your assistant")).toBeTruthy();
       expect(
-        card(q, "Claude Code").queryByText("✓ Your bots' brain"),
+        card(q, "Claude Code").queryByText("✓ Selected for your assistant"),
       ).toBeNull();
       await click(q.getByRole("button", { name: "Continue" }));
       await click(q.getByRole("button", { name: "Finish" }));
@@ -1159,9 +1160,9 @@ describe("step 2: Connect a brain", () => {
       await settle();
       await pickModel(q);
       const apiCard = rtl.within(
-        q.getByRole("region", { name: "Use an API key" }),
+        q.getByRole("region", { name: "More options · Use an API key" }),
       );
-      expect(apiCard.getByText("✓ Your bots' brain")).toBeTruthy();
+      expect(apiCard.getByText("✓ Selected for your assistant")).toBeTruthy();
       const offered = () =>
         q
           .queryAllByRole("button", { name: "Use for my bots" })
@@ -1173,16 +1174,16 @@ describe("step 2: Connect a brain", () => {
         }),
       );
       expect(
-        card(q, "Claude Code").getByText("✓ Your bots' brain"),
+        card(q, "Claude Code").getByText("✓ Selected for your assistant"),
       ).toBeTruthy();
       // Switching to a harness opens the API section's Use for my bots button again.
       const apiButton = offered();
       if (!apiButton) throw new Error("no API Use for my bots button");
       await click(apiButton);
       await settle();
-      expect(apiCard.getByText("✓ Your bots' brain")).toBeTruthy();
+      expect(apiCard.getByText("✓ Selected for your assistant")).toBeTruthy();
       expect(
-        card(q, "Claude Code").queryByText("✓ Your bots' brain"),
+        card(q, "Claude Code").queryByText("✓ Selected for your assistant"),
       ).toBeNull();
       await click(q.getByRole("button", { name: "Continue" }));
       await click(q.getByRole("button", { name: "Finish" }));
@@ -1226,7 +1227,7 @@ test("OB-89: a starter step without a picked brain disables Finish and asks to p
   await settle();
   const q = rtl.within(view.container);
   expect((q.getByText("Finish") as HTMLButtonElement).disabled).toBe(true);
-  expect(q.getByRole("alert").textContent).toContain("Pick a brain");
+  expect(q.getByRole("alert").textContent).toContain("Pick an AI");
 });
 
 test("a reload after setup on a runtime brain does not reopen the wizard, though the Hub has no provider", () => {

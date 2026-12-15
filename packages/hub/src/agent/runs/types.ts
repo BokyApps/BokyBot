@@ -12,6 +12,7 @@ import type {
   AttachmentId,
   Bot,
   BotId,
+  BridgeReadScope,
   BrowserHelpCall,
   ClientToHub,
   ConversationExternalApp,
@@ -121,6 +122,8 @@ export interface CallToAuthorize {
    * approval model decides for them: every write, exec and destructive call asks the owner.
    */
   externalApp?: boolean;
+  /** External Bot Bridge: explicit private-data read grants on the originating app. */
+  externalReadScopes?: readonly BridgeReadScope[];
   /**
    * The run has nobody to answer an approval: a routine's (H-30). An `ask` must be refused,
    * never sent to a person or the approval model (SEC-33).
@@ -215,7 +218,7 @@ export interface AgentLoopOptions {
    * The event log. `deleteConversation` is the only way a `conversation.deleted` tombstone is
    * written (OB-66's chat deletion), so the same object carries it.
    */
-  stream: Pick<EventStream, "commit" | "deleteConversation">;
+  stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
   router: Pick<ToolRouter, "call">;
   /** The user's devices and handles, taken once per run (H-06). */
   devices: (userId: UserId) => DeviceDirectory;
@@ -249,6 +252,7 @@ export interface AgentLoopOptions {
     userId: UserId,
     bot: Bot,
     conversationId: ConversationId,
+    externalTurn?: boolean,
   ) => string;
   prepareRepos?: (
     userId: UserId,
@@ -572,6 +576,8 @@ export interface SendParams {
    * only read with `external`.
    */
   externalApp?: ConversationExternalApp | undefined;
+  /** Hub-internal: private-data read scopes explicitly granted to the external app. */
+  externalReadScopes?: readonly BridgeReadScope[] | undefined;
 }
 
 /**
@@ -747,6 +753,7 @@ export interface Delegation {
   servedProxy?: boolean;
   /** External Bot Bridge: descended from a run an external app started. */
   externalApp?: boolean;
+  externalReadScopes?: readonly BridgeReadScope[];
   /** Model turns all of the parent's helpers share (H-40 review M1). */
   turns: { used: number };
   /** The parent run's session spend and its children's, so all share one budget (H-41 review 1). */

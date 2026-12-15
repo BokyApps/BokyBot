@@ -18,7 +18,9 @@ import {
   fromSnapshot,
   type HubState,
   initialState,
+  MAX_FINISHED_TRACE_RUNS,
   MAX_RESOLVED_QUARANTINES,
+  MAX_STEPS_PER_RUN,
   MAX_TOMBSTONES,
   NO_TASKS,
   reduce,
@@ -1005,11 +1007,13 @@ describe("snapshots", () => {
         data: { conversationId: "cnv_gone00001" as Conversation["id"] },
       }),
     );
-    const restored = fromSnapshot(toSnapshot(s));
-    expect(restored).toEqual(s);
+    const snap = toSnapshot(s);
+    expect(snap.steps).toEqual([]);
+    const restored = fromSnapshot(snap);
+    expect(restored).toEqual({ ...s, steps: {} });
     expect(restored.lastSeq).toBe(18);
     // A snapshot is plain data: it survives structured cloning (what IndexedDB does).
-    expect(fromSnapshot(structuredClone(toSnapshot(s)))).toEqual(s);
+    expect(fromSnapshot(structuredClone(snap))).toEqual({ ...s, steps: {} });
   });
 
   test("an empty snapshot is the empty state", () => {
@@ -1170,6 +1174,119 @@ describe("createStore", () => {
     subscribe(() => seen++);
     store.hydrate(toSnapshot(source.getState()));
     expect(seen).toBe(1);
-    expect(getState()).toEqual(source.getState());
+    expect(getState()).toEqual({ ...source.getState(), steps: {} });
+  });
+
+  test("caps in-memory trace storage to 12 finished runs LRU (never evicting active runs) and 500 steps per run", () => {
+    const baseStep = fixtures.traceSteps[0];
+    if (!baseStep) throw new Error("missing fixture traceStep");
+    let seq = 1;
+    const events: Event[] = [conversationCreated(seq++, conversation)];
+
+    // 2 active runs that MUST NOT be evicted even when 16 finished runs follow.
+    for (let a = 1; a <= 2; a++) {
+      const activeId = `run_active00${a}` as Run["id"];
+      events.push(
+        ev(seq++, {
+          type: "run.started",
+          data: {
+            run: {
+              ...fixtures.run,
+              id: activeId,
+              status: "running",
+            },
+          },
+        }),
+        ev(seq++, {
+          type: "trace.step",
+          data: {
+            step: {
+              ...baseStep,
+              id: `stp_act${a}0000` as TraceStep["id"],
+              runId: activeId,
+              index: 0,
+            },
+          },
+        }),
+      );
+    }
+
+    // 16 finished runs -> only the 12 most recent finished runs stay in state.steps.
+    const finishedIds: Run["id"][] = [];
+    for (let i = 1; i <= 16; i++) {
+      const rId = `run_finish${String(i).padStart(3, "0")}` as Run["id"];
+      finishedIds.push(rId);
+      events.push(
+        ev(seq++, {
+          type: "run.started",
+          data: { run: { ...fixtures.run, id: rId, status: "running" } },
+        }),
+        ev(seq++, {
+          type: "trace.step",
+          data: {
+            step: {
+              ...baseStep,
+              id: `stp_fin${String(i).padStart(3, "0")}` as TraceStep["id"],
+              runId: rId,
+              index: 0,
+            },
+          },
+        }),
+        ev(seq++, {
+          type: "run.finished",
+          data: {
+            run: {
+              ...fixtures.run,
+              id: rId,
+              status: "succeeded",
+              finishedAt: T0 + i * 1000,
+            },
+          },
+        }),
+      );
+    }
+
+    let state = apply(...events);
+    expect(selectTrace(state, "run_active001")).toHaveLength(1);
+    expect(selectTrace(state, "run_active002")).toHaveLength(1);
+    for (const evicted of finishedIds.slice(0, 4)) {
+      expect(selectTrace(state, evicted)).toHaveLength(0);
+    }
+    for (const kept of finishedIds.slice(4)) {
+      expect(selectTrace(state, kept)).toHaveLength(1);
+    }
+    expect(
+      Object.keys(state.steps).filter((id) => id.startsWith("run_finish")),
+    ).toHaveLength(MAX_FINISHED_TRACE_RUNS);
+
+    // 520 steps on one run -> capped at MAX_STEPS_PER_RUN (500), keeping newest 500.
+    const bigRunId = "run_bigsteps01" as Run["id"];
+    const stepEvents: Event[] = [
+      ev(seq++, {
+        type: "run.started",
+        data: { run: { ...fixtures.run, id: bigRunId, status: "running" } },
+      }),
+    ];
+    for (let idx = 0; idx < MAX_STEPS_PER_RUN + 20; idx++) {
+      stepEvents.push(
+        ev(seq++, {
+          type: "trace.step",
+          data: {
+            step: {
+              ...baseStep,
+              id: `stp_big${String(idx).padStart(4, "0")}` as TraceStep["id"],
+              runId: bigRunId,
+              index: idx,
+            },
+          },
+        }),
+      );
+    }
+    state = applyEvents(state, stepEvents);
+    const bigTrace = selectTrace(state, bigRunId);
+    expect(bigTrace).toHaveLength(MAX_STEPS_PER_RUN);
+    expect(bigTrace[0]?.index).toBe(20);
+    expect(bigTrace.at(-1)?.index).toBe(MAX_STEPS_PER_RUN + 19);
+    expect(toSnapshot(state).steps).toEqual([]);
   });
 });

@@ -98,8 +98,8 @@ function AddressRow({
       </div>
       {address.verified ? (
         <p className="text-xs text-muted">
-          Mail from this address counts as your instruction when its DMARC check
-          also passes. Even then, a bot's writes ask you first.
+          Verified emails from this address can ask your assistant to do things.
+          Important actions still ask for your approval first.
         </p>
       ) : (
         <div className="flex min-w-0 flex-wrap items-end gap-2">
@@ -221,10 +221,20 @@ export function EmailAddressesPanel({
       <div>
         <h2 className="text-base font-semibold">Your email addresses</h2>
         <p className="text-xs text-muted">
-          Only these addresses may give a bot an instruction by email — and only
-          when the mail's DMARC check also passes. Add one, then type the code
-          it receives.
+          Only emails verified as coming from your address can ask your
+          assistant to do things. Add an address below, then type the 6-digit
+          code it receives.
         </p>
+        <details className="mt-1 text-xs text-muted">
+          <summary className="cursor-pointer underline">
+            How email verification protects you
+          </summary>
+          <p className="mt-1">
+            BokyBot checks sender authenticity (SPF, DKIM, and DMARC) so spoofed
+            emails cannot impersonate you, and actions that change things still
+            ask for your approval.
+          </p>
+        </details>
       </div>
       {error !== undefined ? (
         <p role="alert" className="text-sm text-danger">

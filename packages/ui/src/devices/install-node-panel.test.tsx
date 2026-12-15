@@ -83,7 +83,9 @@ describe("InstallNodePanel (browser mode)", () => {
     expect(html).toContain(c.linux);
     expect(html).toContain(c.macos);
     expect(html).toContain(c.windows);
-    expect(html).toMatch(/<details open=""/);
+    // Terminal one-liners and manual downloads start collapsed so non-tech users aren't
+    // greeted with a wall of shell commands.
+    expect(html).not.toMatch(/<details open/);
     // No token rides in a command: approval happens in the signed-in browser (H-12).
     expect(html).not.toMatch(/token/i);
   });

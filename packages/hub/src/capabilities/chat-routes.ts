@@ -1,7 +1,6 @@
 /** DF-28: explicit human voice actions, scoped to the session and visible bot. */
 import {
   type Attachment,
-  AttachmentMediaType,
   BotId,
   LIMITS,
   MessageId,
@@ -14,7 +13,7 @@ import { authenticateSession } from "../accounts/session-auth.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import {
   type AttachmentStore,
-  attachmentMediaType,
+  validateVoiceAudioBytes,
 } from "../attachments/store.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
@@ -126,14 +125,14 @@ export function chatVoiceRoutes(options: {
         const resolved = capabilities.resolve("stt", bot);
         if ("error" in resolved)
           return c.json({ error: "unavailable" }, 503, NO_STORE);
-        const type = AttachmentMediaType.safeParse(
-          c.req.header("content-type")?.split(";")[0]?.trim(),
-        );
-        if (!type.success || !type.data.startsWith("audio/"))
+        const rawContentType = c.req.header("content-type");
+        const baseType = rawContentType?.split(";")[0]?.trim().toLowerCase();
+        if (!baseType?.startsWith("audio/"))
           return c.json({ error: "invalid_audio" }, 400, NO_STORE);
         try {
           const bytes = new Uint8Array(await c.req.arrayBuffer());
-          if (bytes.length === 0 || attachmentMediaType(bytes) !== type.data)
+          const audioMime = validateVoiceAudioBytes(rawContentType, bytes);
+          if (!audioMime)
             return c.json({ error: "invalid_audio" }, 400, NO_STORE);
           // OB-69: the same resolved source a bot uses: a provider, a brain or a vault key.
           const result = await capabilities.run(
@@ -147,7 +146,7 @@ export function chatVoiceRoutes(options: {
                 c.req.raw.signal,
                 AbortSignal.timeout(30_000),
               ]),
-              attachment: new Blob([bytes], { type: type.data }),
+              attachment: new Blob([bytes], { type: audioMime }),
             },
           );
           if (result.status !== "ok")

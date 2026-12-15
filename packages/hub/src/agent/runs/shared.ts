@@ -214,6 +214,101 @@ export function createRunTraceWriters(deps: {
   return { putStep, note };
 }
 
+/** Live-only incremental reply streamer (never writes to SQLite). */
+export interface ReplyStreamer {
+  /** Appends a raw text delta from the model/runtime and schedules a throttled `run.text`. */
+  append(delta: string): void;
+  /** Clears buffered partial text (e.g. when text moves to narration before a tool call). */
+  reset(): void;
+  /** Flushes any un-emitted buffered text immediately and cancels pending timers. */
+  flush(): void;
+}
+
+const DEFAULT_REPLY_FLUSH_MS = 80;
+
+/**
+ * Throttles live `run.text` deltas during an active run while scrubbing every byte through
+ * `scrub(cleanUntrusted(...))` so secrets and control characters never leak mid-stream.
+ */
+export function createReplyStreamer(deps: {
+  stream: Pick<EventStream, "emitLive">;
+  scrub: (text: string) => string;
+  now: () => number;
+  userId: UserId;
+  runId: RunId;
+  conversationId: ConversationId;
+  flushMs?: number;
+}): ReplyStreamer {
+  const {
+    stream,
+    scrub,
+    now,
+    userId,
+    runId,
+    conversationId,
+    flushMs = DEFAULT_REPLY_FLUSH_MS,
+  } = deps;
+  let raw = "";
+  let lastSentAt = 0;
+  let lastSentText = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
+  const emitNow = (text: string) => {
+    clearTimer();
+    const clean =
+      text === "" ? "" : clip(scrub(cleanUntrusted(text)), MESSAGE_TEXT);
+    // Avoid flashing a raw [[SILENT]] marker before the run finishes silently.
+    if (clean !== "" && isSilentReply(clean)) return;
+    if (clean === lastSentText) return;
+    lastSentAt = now();
+    lastSentText = clean;
+    stream.emitLive?.(userId, {
+      type: "run.text",
+      data: { runId, conversationId, text: clean },
+    });
+  };
+
+  return {
+    append(delta) {
+      if (!delta) return;
+      raw += delta;
+      const elapsed = now() - lastSentAt;
+      if (lastSentAt === 0 || elapsed >= flushMs) {
+        emitNow(raw);
+        return;
+      }
+      if (timer === undefined) {
+        timer = setTimeout(
+          () => {
+            timer = undefined;
+            emitNow(raw);
+          },
+          Math.max(1, flushMs - elapsed),
+        );
+        timer.unref?.();
+      }
+    },
+    reset() {
+      clearTimer();
+      raw = "";
+      if (lastSentText !== "") {
+        emitNow("");
+      }
+    },
+    flush() {
+      clearTimer();
+      if (raw !== "") emitNow(raw);
+    },
+  };
+}
+
 /** Ends a run, unless it already ended, and returns its final state. */
 export function createRunFinisher(deps: {
   storage: Pick<Storage, "runs" | "messages" | "conversations">;

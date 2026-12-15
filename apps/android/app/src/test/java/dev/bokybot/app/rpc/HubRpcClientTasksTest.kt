@@ -237,4 +237,95 @@ class HubRpcClientTasksTest {
 
     client.close()
   }
+
+  @Test
+  fun `filtered listTasks merges matching tasks without wiping settled or other bots tasks`() = runBlocking {
+    var nextListResponse: JsonArray =
+      buildJsonArray {
+        add(
+          buildJsonObject {
+            put("id", "tsk_work_a")
+            put("botId", "bot_a")
+            put("conversationId", "cnv_1")
+            put("title", "Working A")
+            put("state", "working")
+            put("createdAt", 1L)
+            put("updatedAt", 10L)
+          },
+        )
+        add(
+          buildJsonObject {
+            put("id", "tsk_settled_a")
+            put("botId", "bot_a")
+            put("conversationId", "cnv_2")
+            put("title", "Settled A")
+            put("state", "settled")
+            put("createdAt", 1L)
+            put("updatedAt", 10L)
+          },
+        )
+        add(
+          buildJsonObject {
+            put("id", "tsk_work_b")
+            put("botId", "bot_b")
+            put("conversationId", "cnv_3")
+            put("title", "Working B")
+            put("state", "working")
+            put("createdAt", 1L)
+            put("updatedAt", 10L)
+          },
+        )
+      }
+
+    val transport =
+      ScriptedTransport { _, sock ->
+        sock.onSend = { req, s ->
+          when (req.method) {
+            "client.hello" -> s.pushResult(req.id, helloResult)
+            "client.auth" -> s.pushResult(req.id, authOkResult)
+            "bot.list" ->
+              s.pushResult(
+                req.id,
+                buildJsonObject {
+                  put("bots", JsonArray(emptyList()))
+                  put("primaryBotId", "bot_a")
+                },
+              )
+            "client.subscribe" -> s.pushResult(req.id, buildJsonObject { put("headSeq", 0L) })
+            "task.list" -> s.pushResult(req.id, buildJsonObject { put("tasks", nextListResponse) })
+          }
+        }
+      }
+
+    val client = connectClient(transport)
+    // 1. Seed all 3 tasks via unfiltered listTasks.
+    client.listTasks()
+    assertEquals(setOf("tsk_work_a", "tsk_settled_a", "tsk_work_b"), client.hubState.value.tasks.keys)
+
+    // 2. Filtered query for working tasks on bot_a returns updated tsk_work_a -> settled & bot_b tasks MUST remain!
+    nextListResponse =
+      buildJsonArray {
+        add(
+          buildJsonObject {
+            put("id", "tsk_work_a")
+            put("botId", "bot_a")
+            put("conversationId", "cnv_1")
+            put("title", "Working A v2")
+            put("state", "working")
+            put("createdAt", 1L)
+            put("updatedAt", 20L)
+          },
+        )
+      }
+    client.listTasks(stateFilter = "working", botId = "bot_a")
+    assertEquals(setOf("tsk_work_a", "tsk_settled_a", "tsk_work_b"), client.hubState.value.tasks.keys)
+    assertEquals("Working A v2", client.hubState.value.tasks["tsk_work_a"]?.title)
+
+    // 3. Filtered query returning empty for working tasks on bot_a removes only tsk_work_a, keeping settled & bot_b!
+    nextListResponse = buildJsonArray {}
+    client.listTasks(stateFilter = "working", botId = "bot_a")
+    assertEquals(setOf("tsk_settled_a", "tsk_work_b"), client.hubState.value.tasks.keys)
+
+    client.close()
+  }
 }

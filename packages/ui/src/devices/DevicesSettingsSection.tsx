@@ -12,6 +12,7 @@ import {
 } from "../android/AndroidAppPanel.tsx";
 import type { AuthApi } from "../settings/auth-api";
 import { WhenFeature } from "../shared/features.tsx";
+import { WhenAdvanced } from "../shared/ui-mode.tsx";
 import { DevicesTab } from "../shell/DevicesTab.tsx";
 import { FolderRootsPanel } from "./FolderRootsPanel.tsx";
 
@@ -44,7 +45,9 @@ export function DevicesSettingsSection({
         {...(loadAndroid !== undefined ? { load: loadAndroid } : {})}
       />
       {owner ? (
-        <FolderRootsPanel client={client} api={api} totp={totp} />
+        <WhenAdvanced>
+          <FolderRootsPanel client={client} api={api} totp={totp} />
+        </WhenAdvanced>
       ) : null}
     </div>
   );

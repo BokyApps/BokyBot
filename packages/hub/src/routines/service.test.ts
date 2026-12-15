@@ -501,4 +501,77 @@ describe("the routines tool (H-30)", () => {
     expect(main).not.toBeNull();
     expect(routine?.conversationId).toBe(main?.id);
   });
+
+  test("main_chat routine hitting transient Conflict retries with backoff and runs once free, and routine.runNow executes without advancing cron schedule", async () => {
+    let releaseChat!: () => void;
+    const chatGate = new Promise<void>((res) => {
+      releaseChat = res;
+    });
+    const h = setup([
+      async () => {
+        await chatGate;
+        return reply({ text: "User chat finished" });
+      },
+      reply({ text: "Morning digest ran after retry!" }),
+      reply({ text: "Manual runNow reply!" }),
+    ]);
+
+    // Create a main_chat routine.
+    await h.routines.tool.run(
+      {
+        action: "create",
+        title: "Daily digest",
+        prompt: "Summarize overnight alerts",
+        cron: "0 10 * * *",
+        timezone: "Africa/Johannesburg",
+        deliverTo: "main_chat",
+      },
+      ctx(h),
+    );
+    const [routine] = h.routines.repo.list(h.owner.user.id);
+    if (!routine || routine.nextRunAt === undefined)
+      throw new Error("no routine");
+    const dueAt = routine.nextRunAt;
+    h.setClock(dueAt + 5_000);
+
+    // Block main_chat with an active user message.
+    const activeSend = await h.agent.send(h.owner.user.id, {
+      conversationId: routine.conversationId,
+      text: "working in main chat",
+    });
+
+    // Tick while busy -> sets lastStatus = "skipped" and schedules backoff retry (not tomorrow!).
+    h.routines.tick();
+    await new Promise((r) => setTimeout(r, 20));
+    const afterBusy = h.routines.repo.get(h.owner.user.id, routine.id);
+    expect(afterBusy?.lastStatus).toBe("skipped");
+    expect(afterBusy?.nextRunAt).toBe(dueAt + 5_000 + 30_000);
+
+    // Finish the user chat, advance 30s to retry time, and tick again -> routine runs and advances to tomorrow!
+    releaseChat();
+    await activeSend.done;
+    h.setClock(dueAt + 35_000);
+    h.routines.tick();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const afterRetry = h.routines.repo.get(h.owner.user.id, routine.id);
+    expect(afterRetry?.lastStatus).toBe("succeeded");
+    expect(afterRetry?.nextRunAt).toBe(dueAt + 86_400_000);
+
+    // routine.runNow starts an immediate run without advancing nextRunAt, and scopes to owner.
+    await expect(
+      h.call(h.other.user.id, "routine.runNow", { routineId: routine.id }),
+    ).rejects.toThrow(RpcError);
+
+    const ranNow = await h.call(h.owner.user.id, "routine.runNow", {
+      routineId: routine.id,
+    });
+    expect(ranNow.conversationId).toBe(routine.conversationId);
+    expect(typeof ranNow.runId).toBe("string");
+    await h.settle();
+    const afterRunNow = h.routines.repo.get(h.owner.user.id, routine.id);
+    expect(afterRunNow?.lastRunId).toBe(ranNow.runId);
+    expect(afterRunNow?.nextRunAt).toBe(dueAt + 86_400_000);
+    await h.agent.close();
+  });
 });

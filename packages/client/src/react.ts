@@ -199,6 +199,17 @@ export function useActiveRun(
   );
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+
+/** Live incremental reply text streaming for `runId` (never persisted to IndexedDB). */
+export function useLiveText(runId: string | null | undefined): string {
+  const client = useHubClient();
+  const store = client.liveText;
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
+  const get = () => (store && runId ? store.getForRun(runId) : "");
+  return useSyncExternalStore(subscribe, get, get);
+}
+
 /** Known devices with their status, online ones first. */
 export function useDevices(): readonly Device[] {
   return useHubSelector(selectDevices);

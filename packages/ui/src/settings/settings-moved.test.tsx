@@ -91,6 +91,11 @@ describe("what moved into Settings", () => {
     const nav = rtl.within(
       q.getByRole("navigation", { name: "Settings sections" }),
     );
+    // Basic mode hides Registry until switched to Advanced.
+    expect(nav.queryByRole("button", { name: /Registry/ })).toBeNull();
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Advanced" }));
+    });
     for (const name of ["Devices", "Registry", "You & people"])
       expect(nav.getByRole("button", { name: new RegExp(name) })).toBeTruthy();
 

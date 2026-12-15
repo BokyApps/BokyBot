@@ -53,6 +53,7 @@ import { SUBAGENT_TOOL } from "../subagent.ts";
 import type { ConverseFn, DelegationHandlers } from "./delegation.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
 import {
+  createReplyStreamer,
   isSilentReply,
   MESSAGE_TEXT,
   notFound,
@@ -292,7 +293,12 @@ export async function executeApiConversation(
     skills: skillsSection,
     repos: options.gitRepoContext?.(userId, bot) ?? "",
     externalApps:
-      options.externalAppContext?.(userId, bot, conversationId) ?? "",
+      options.externalAppContext?.(
+        userId,
+        bot,
+        conversationId,
+        state.provenance.externalApp === true,
+      ) ?? "",
     tools: enabled.map((s) => s.name),
     ...(primaryBotName ? { primaryBotName } : {}),
   });
@@ -475,6 +481,17 @@ export async function executeApiConversation(
           once: true,
         });
       });
+      const replyStreamer =
+        o.depth === 0 && !delegation
+          ? createReplyStreamer({
+              stream: options.stream,
+              scrub: sanitizers.scrub,
+              now,
+              userId,
+              runId,
+              conversationId,
+            })
+          : undefined;
       for (;;) {
         let next: IteratorResult<LlmEvent> | "aborted";
         try {
@@ -500,7 +517,9 @@ export async function executeApiConversation(
           flushReasoning(false);
         } else if (event.type === "text") {
           text += event.text;
+          replyStreamer?.append(event.text);
         } else if (event.type === "tool_call") {
+          replyStreamer?.reset();
           const model = llm.modelOf(event);
           if (model !== undefined) emittedBy.set(event, model);
           calls.push(event);
@@ -518,6 +537,16 @@ export async function executeApiConversation(
       }
       void Promise.resolve(iterator.return?.()).catch(() => {});
       flushReasoning(true);
+      if (
+        calls.length > 0 ||
+        signal.aborted ||
+        broken ||
+        terminal?.type === "error"
+      ) {
+        replyStreamer?.reset();
+      } else {
+        replyStreamer?.flush();
+      }
 
       if (signal.aborted) return { kind: "stopped" };
       if (!terminal || broken) {

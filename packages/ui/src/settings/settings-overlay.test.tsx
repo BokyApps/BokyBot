@@ -211,7 +211,9 @@ describe("deep links still open the right section", () => {
   test("a #settings/brains link opens the dialog on Brains", () => {
     const view = app({ hash: "#settings/brains", initialTab: "settings" });
     expect(dialog(view)).toBeTruthy();
-    expect(view.getByRole("region", { name: "Brains" })).toBeTruthy();
+    expect(
+      view.getByRole("region", { name: /AI Accounts|Brains/ }),
+    ).toBeTruthy();
     expect(view.queryByText("the bots panel")).toBeNull();
   });
 
@@ -224,7 +226,9 @@ describe("deep links still open the right section", () => {
       window.dispatchEvent(new window.Event("hashchange"));
     });
     expect(dialog(view)).toBeTruthy();
-    expect(view.getByRole("region", { name: "Brains" })).toBeTruthy();
+    expect(
+      view.getByRole("region", { name: /AI Accounts|Brains/ }),
+    ).toBeTruthy();
   });
 
   test("an old #devices link opens the Devices section in the dialog", () => {

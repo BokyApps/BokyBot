@@ -76,6 +76,9 @@ const ISO_BMFF_IMAGE_BRANDS = new Set([
   "jxl ",
 ]);
 
+/** ISO-BMFF major brands dedicated to audio-only M4A/AAC containers. */
+const ISO_BMFF_AUDIO_BRANDS = new Set(["M4A ", "M4B ", "M4P ", "f4a ", "f4b "]);
+
 /**
  * The first bytes each allowed media type must have (U-23 review 7). The label on the wire is
  * a claim; this is what makes the Hub's "the media type the Hub validated" true.
@@ -97,6 +100,15 @@ const MAGIC: Record<AttachmentMediaType, (bytes: Buffer) => boolean> = {
   "video/webm": (b) =>
     b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])),
   "video/mp4": (b) => {
+    if (b.length < 12 || b.subarray(4, 8).toString("latin1") !== "ftyp") {
+      return false;
+    }
+    const brand = b.subarray(8, 12).toString("latin1");
+    return (
+      !ISO_BMFF_IMAGE_BRANDS.has(brand) && !ISO_BMFF_AUDIO_BRANDS.has(brand)
+    );
+  },
+  "audio/mp4": (b) => {
     if (b.length < 12 || b.subarray(4, 8).toString("latin1") !== "ftyp") {
       return false;
     }
@@ -144,6 +156,114 @@ export function hasValidJpegEoi(bytes: Uint8Array): boolean {
     bytes[end - 1] === 0xff &&
     bytes[end] === 0xd9
   );
+}
+
+/**
+ * Checks whether `bytes` begins with a non-image ISO-BMFF `ftyp` container header
+ * (used by MP4 video and Safari/iOS `.m4a` / `audio/mp4` voice recordings).
+ */
+export function isIsoBmffMediaContainer(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 12) return false;
+  const ftyp = String.fromCharCode(
+    bytes[4] ?? 0,
+    bytes[5] ?? 0,
+    bytes[6] ?? 0,
+    bytes[7] ?? 0,
+  );
+  if (ftyp !== "ftyp") return false;
+  const brand = String.fromCharCode(
+    bytes[8] ?? 0,
+    bytes[9] ?? 0,
+    bytes[10] ?? 0,
+    bytes[11] ?? 0,
+  );
+  return !ISO_BMFF_IMAGE_BRANDS.has(brand);
+}
+
+/** Checks whether `bytes` begins with an ADTS AAC frame sync header (`0xFFFx`, layer `00`). */
+export function isAdtsAacBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 2 &&
+    bytes[0] === 0xff &&
+    ((bytes[1] ?? 0) & 0xf6) === 0xf0
+  );
+}
+
+export type VoiceAudioMime =
+  | "audio/webm"
+  | "audio/ogg"
+  | "audio/mpeg"
+  | "audio/wav"
+  | "audio/mp4"
+  | "audio/aac";
+
+/**
+ * Validates a voice recording's declared `Content-Type` against its magic bytes,
+ * supporting Safari/iOS `audio/mp4` (`audio/x-m4a`, `audio/m4a`) and `audio/aac`
+ * without altering the wire `AttachmentMediaType` enum.
+ */
+export function validateVoiceAudioBytes(
+  declaredContentType: string | undefined,
+  bytes: Uint8Array,
+): VoiceAudioMime | undefined {
+  if (bytes.byteLength === 0 || !declaredContentType) return undefined;
+  const base = declaredContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  const buf = Buffer.from(bytes);
+  switch (base) {
+    case "audio/webm":
+      return MAGIC["audio/webm"](buf) ? "audio/webm" : undefined;
+    case "audio/ogg":
+      return MAGIC["audio/ogg"](buf) ? "audio/ogg" : undefined;
+    case "audio/mpeg":
+    case "audio/mp3":
+      return MAGIC["audio/mpeg"](buf) ? "audio/mpeg" : undefined;
+    case "audio/wav":
+    case "audio/wave":
+    case "audio/x-wav":
+      return MAGIC["audio/wav"](buf) ? "audio/wav" : undefined;
+    case "audio/mp4":
+    case "audio/x-m4a":
+    case "audio/m4a":
+      return isIsoBmffMediaContainer(bytes) ? "audio/mp4" : undefined;
+    case "audio/aac":
+    case "audio/x-aac":
+      if (isAdtsAacBytes(bytes)) return "audio/aac";
+      if (isIsoBmffMediaContainer(bytes)) return "audio/mp4";
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Returns a clean filename with the right extension for Whisper / OpenAI / Groq / xAI
+ * multipart transcription endpoints (which reject extensionless `"audio"` or mismatched `.webm`).
+ */
+export function audioFilenameForMime(
+  mimeType: string | undefined,
+  stem = "audio",
+): string {
+  const base = mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  switch (base) {
+    case "audio/mp4":
+    case "audio/x-m4a":
+    case "audio/m4a":
+      return `${stem}.m4a`;
+    case "audio/aac":
+    case "audio/x-aac":
+      return `${stem}.aac`;
+    case "audio/ogg":
+      return `${stem}.ogg`;
+    case "audio/mpeg":
+    case "audio/mp3":
+      return `${stem}.mp3`;
+    case "audio/wav":
+    case "audio/wave":
+    case "audio/x-wav":
+      return `${stem}.wav`;
+    default:
+      return `${stem}.webm`;
+  }
 }
 
 /** The media type the bytes are, or undefined: never the catch-all. */

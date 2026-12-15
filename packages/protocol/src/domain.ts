@@ -696,6 +696,7 @@ export const AttachmentMediaType = z.enum([
   "audio/wav",
   "audio/ogg",
   "audio/webm",
+  "audio/mp4",
   "video/mp4",
   "video/webm",
   "application/pdf",

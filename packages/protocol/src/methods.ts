@@ -144,6 +144,7 @@ import {
   GitAccountView,
   GitRepoSummary,
   GitRepoSyncEntry,
+  GitWorkspaceDiffEntry,
 } from "./git.ts";
 import {
   ConfigSettingValue,
@@ -1998,6 +1999,17 @@ export const ClientToHub = {
       results: z.array(GitRepoSyncEntry).max(LIMITS.list),
     }),
   ),
+  /** Read-only unified git diff across a bot's workspace and cloned repositories. */
+  "git.workspace.diff": request(
+    z.object({
+      botId: BotId,
+      owner: z.string().max(128).optional(),
+      name: z.string().max(128).optional(),
+    }),
+    z.object({
+      entries: z.array(GitWorkspaceDiffEntry).max(LIMITS.list),
+    }),
+  ),
   /**
    * CN-09: the caller's optional Composio account and the apps linked through it.
    * `refresh` asks the Hub to check pending or revoked links with Composio first; it is
@@ -2641,6 +2653,8 @@ export const ClientToHub = {
             brain: BotBrain.optional(),
             /** D-05: the look picked in setup; the preset's own when absent. */
             avatar: BotFields.shape.avatar,
+            /** Optional proactive follow-up settings (e.g. follow-ups ON in user's local timezone). */
+            proactive: BotProactive.optional(),
           }),
         )
         .min(1)
@@ -3250,6 +3264,11 @@ export const ClientToHub = {
   "routine.delete": request(
     z.object({ routineId: RoutineId }),
     z.object({ deleted: z.boolean() }),
+  ),
+  /** Start one run without advancing its cron schedule. */
+  "routine.runNow": request(
+    z.object({ routineId: RoutineId }),
+    z.object({ runId: RunId, conversationId: ConversationId }),
   ),
   /** A routine's history: its latest runs, newest first. NotFound for someone else's. */
   "routine.runs": request(

@@ -7,6 +7,7 @@ import {
   type Provider,
 } from "@bokybot/protocol";
 import { z } from "zod";
+import { audioFilenameForMime } from "../attachments/store.ts";
 import { egressPolicy, type PinnedFetch, pinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup, resolveHost } from "../providers/hosts.ts";
 import type { FetchLike } from "../providers/types.ts";
@@ -228,7 +229,11 @@ export function xaiAdapters(options: {
           form.set("model", ctx.selection.model);
           if (ctx.selection.options?.language)
             form.set("language", ctx.selection.options.language);
-          form.set("file", ctx.attachment, "audio");
+          form.set(
+            "file",
+            ctx.attachment,
+            audioFilenameForMime(ctx.attachment.type),
+          );
           const response = await request("/stt", form);
           if (!(response instanceof Response)) return response;
           const data = z

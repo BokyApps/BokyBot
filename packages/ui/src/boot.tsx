@@ -58,6 +58,7 @@ import {
   safeStorage,
 } from "./shared/hub-config";
 import { browserPushEnv, syncBrowserPushSubscription } from "./shared/push.ts";
+import { UiModeProvider, WhenAdvanced } from "./shared/ui-mode.tsx";
 import {
   fragmentDeepLink,
   fragmentTab,
@@ -451,11 +452,13 @@ function Root() {
                   connectors: phase.client ? (
                     <>
                       <ConnectorsSection client={phase.client} />
-                      <ExternalAppsPanel
-                        client={phase.client}
-                        api={api}
-                        totp={phase.totp}
-                      />
+                      <WhenAdvanced>
+                        <ExternalAppsPanel
+                          client={phase.client}
+                          api={api}
+                          totp={phase.totp}
+                        />
+                      </WhenAdvanced>
                     </>
                   ) : null,
                   // OB-59: profile memory moved into the wiki, so Settings → Memory is the
@@ -577,10 +580,12 @@ const androidBridge = detectAndroidBridge();
 const desktopBridge = createDesktopBridge();
 createRoot(root).render(
   <StrictMode>
-    <AndroidBridgeProvider value={androidBridge}>
-      <DesktopBridgeProvider value={desktopBridge}>
-        <Root />
-      </DesktopBridgeProvider>
-    </AndroidBridgeProvider>
+    <UiModeProvider>
+      <AndroidBridgeProvider value={androidBridge}>
+        <DesktopBridgeProvider value={desktopBridge}>
+          <Root />
+        </DesktopBridgeProvider>
+      </AndroidBridgeProvider>
+    </UiModeProvider>
   </StrictMode>,
 );

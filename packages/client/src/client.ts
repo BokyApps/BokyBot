@@ -56,6 +56,7 @@ import type {
   User,
 } from "@bokybot/protocol";
 import {
+  CLIENT_FEATURE_RUN_TEXT,
   CLIENT_FEATURE_SECRET_SUDO,
   CLIENT_FEATURE_SECRET_TERMINAL,
   ClientToHub,
@@ -82,6 +83,7 @@ import {
   hubKeyStoreKey,
   isPinnedFingerprint,
 } from "./hub-key.ts";
+import { createLiveTextStore, type LiveTextStore } from "./live-text.ts";
 import { createStore, type HubStore, toSnapshot } from "./store.ts";
 import { normalizeHubUrl } from "./url.ts";
 
@@ -193,8 +195,10 @@ export interface HubClientOptions {
   heartbeat?: { minMs?: number; maxMs?: number };
   /** How many times `chatSend` tries (the same `clientMessageId` each time). Default 3. */
   sendAttempts?: number;
-  /** How long writes to the cache are batched. Default 250 ms. */
+  /** How long writes to the cache are debounced. Default 1000 ms (1 s). */
   persistDelayMs?: number;
+  /** Maximum delay before a continuous stream of durable events flushes to IndexedDB. Default 5000 ms (5 s). */
+  persistMaxWaitMs?: number;
   /** Wipe the local cache and state when the Hub refuses the token (T3.11). Default true. */
   clearCacheOnAuthFailure?: boolean;
   /**
@@ -619,6 +623,7 @@ interface ResolvedOptions {
   maxHeartbeatMs: number;
   sendAttempts: number;
   persistDelayMs: number;
+  persistMaxWaitMs: number;
   clearCacheOnAuthFailure: boolean;
   hubKeyStore: HubKeyStore | undefined;
   hubKeyPinningEnforced: boolean;
@@ -684,6 +689,8 @@ interface Waiter {
 export class HubClient {
   /** The local state. Subscribe to it, or use the React hooks. */
   readonly store: HubStore;
+  /** Non-persisted buffer of live incremental reply text from `run.text` events. */
+  readonly liveText: LiveTextStore;
   /** The normalized Hub URL. */
   readonly url: string;
 
@@ -734,6 +741,7 @@ export class HubClient {
   /** The state last handed to the cache, to skip writes of an unchanged state. */
   #persisted: unknown;
   #persistTimer: ReturnType<typeof setTimeout> | undefined;
+  #persistDeadline: number | undefined;
   /** Cache operations run one at a time, in order. */
   #chain: Promise<void> = Promise.resolve();
   #envBound = false;
@@ -783,7 +791,11 @@ export class HubClient {
       minHeartbeatMs: options.heartbeat?.minMs ?? 1000,
       maxHeartbeatMs: options.heartbeat?.maxMs ?? 120_000,
       sendAttempts: Math.max(1, options.sendAttempts ?? 3),
-      persistDelayMs: options.persistDelayMs ?? 250,
+      persistDelayMs: options.persistDelayMs ?? 1_000,
+      persistMaxWaitMs: Math.max(
+        options.persistDelayMs ?? 1_000,
+        options.persistMaxWaitMs ?? 5_000,
+      ),
       clearCacheOnAuthFailure: options.clearCacheOnAuthFailure ?? true,
       hubKeyStore:
         options.hubKeyStore === false
@@ -811,6 +823,7 @@ export class HubClient {
             ...(options.indexedDB ? { indexedDB: options.indexedDB } : {}),
           }));
     this.store = createStore();
+    this.liveText = createLiveTextStore();
   }
 
   // ── Connection state ──────────────────────────────────────────────────────────
@@ -1326,6 +1339,13 @@ export class HubClient {
     input: ParamsIn<typeof ClientToHub, "git.bot.sync">,
   ): Promise<ResultOf<typeof ClientToHub, "git.bot.sync">> {
     return this.#request("git.bot.sync", input);
+  }
+
+  /** Reads unified git diffs for the repositories and workspace of an owned bot. */
+  gitWorkspaceDiff(
+    input: ParamsIn<typeof ClientToHub, "git.workspace.diff">,
+  ): Promise<ResultOf<typeof ClientToHub, "git.workspace.diff">> {
+    return this.#request("git.workspace.diff", input);
   }
 
   // CN-09: Composio, the optional "lots of apps" connector. Its status never carries the
@@ -2088,6 +2108,13 @@ export class HubClient {
     return this.#request("routine.runs", { routineId });
   }
 
+  /** Runs one of the caller's routines right now without moving its next scheduled time. */
+  routineRunNow(
+    routineId: RoutineId,
+  ): Promise<ResultOf<typeof ClientToHub, "routine.runNow">> {
+    return this.#request("routine.runNow", { routineId });
+  }
+
   /** Edits, pauses (`enabled: false`) or resumes one of the caller's routines. */
   routineUpdate(
     params: ParamsIn<typeof ClientToHub, "routine.update">,
@@ -2394,8 +2421,13 @@ export class HubClient {
       {
         protocolVersion: PROTOCOL_VERSION,
         client: this.#o.clientInfo,
-        // OB-92: this client shows a terminal password card (`SecretUse` `terminal`).
-        features: [CLIENT_FEATURE_SECRET_TERMINAL, CLIENT_FEATURE_SECRET_SUDO],
+        // OB-92: this client shows a terminal password card (`SecretUse` `terminal`),
+        // and renders live incremental `run.text` streaming updates.
+        features: [
+          CLIENT_FEATURE_SECRET_TERMINAL,
+          CLIENT_FEATURE_SECRET_SUDO,
+          CLIENT_FEATURE_RUN_TEXT,
+        ],
       },
       timeout,
     );
@@ -2591,6 +2623,7 @@ export class HubClient {
       return;
     }
     this.#session = undefined;
+    this.liveText.clearAll();
     this.#invalidateReadCache();
     this.#readPending.clear();
     this.#flush();
@@ -2656,6 +2689,14 @@ export class HubClient {
 
   #onEvent(s: Session, event: Event): void {
     if (s !== this.#session) return;
+    if (event.type === "run.text") {
+      this.liveText.set(
+        event.data.runId,
+        event.data.conversationId,
+        event.data.text,
+      );
+      return;
+    }
     this.#queue.push(event);
     if (this.#queue.length >= MAX_BATCH) this.#flush();
     else this.#flushTimer ??= setTimeout(() => this.#flush(), 0);
@@ -2668,6 +2709,13 @@ export class HubClient {
     if (this.#queue.length === 0) return;
     const batch = this.#queue;
     this.#queue = [];
+    for (const e of batch) {
+      if (e.type === "run.finished") {
+        this.liveText.clearRun(e.data.run.id);
+      } else if (e.type === "conversation.deleted") {
+        this.liveText.clearConversation(e.data.conversationId);
+      }
+    }
     this.store.applyEvents(batch);
     if (
       batch.some(
@@ -2689,7 +2737,12 @@ export class HubClient {
         }
       }
     }
-    this.#persistSoon();
+    const hasDurableChange = batch.some(
+      (e) => e.type !== "trace.step" && e.type !== "run.text",
+    );
+    if (hasDurableChange) {
+      this.#persistSoon();
+    }
     this.#checkLive();
   }
 
@@ -2740,17 +2793,26 @@ export class HubClient {
   }
 
   #persistSoon(): void {
-    if (this.#persistTimer !== undefined || !this.#scopeUser) return;
+    if (!this.#scopeUser) return;
+    const nowMs = Date.now();
+    if (this.#persistDeadline === undefined) {
+      this.#persistDeadline = nowMs + this.#o.persistMaxWaitMs;
+    }
+    const remainingMax = Math.max(0, this.#persistDeadline - nowMs);
+    const delay = Math.min(this.#o.persistDelayMs, remainingMax);
+    clearTimeout(this.#persistTimer);
     this.#persistTimer = setTimeout(() => {
       this.#persistTimer = undefined;
+      this.#persistDeadline = undefined;
       void this.#persistNow();
-    }, this.#o.persistDelayMs);
+    }, delay);
   }
 
   /** Writes the current state to the cache if it changed. Resolves when the cache is idle. */
   #persistNow(): Promise<void> {
     clearTimeout(this.#persistTimer);
     this.#persistTimer = undefined;
+    this.#persistDeadline = undefined;
     const user = this.#scopeUser;
     const state = this.store.getState();
     if (user && this.#cache.available && state !== this.#persisted) {
@@ -2787,6 +2849,7 @@ export class HubClient {
     this.#flushTimer = undefined;
     clearTimeout(this.#persistTimer);
     this.#persistTimer = undefined;
+    this.#persistDeadline = undefined;
     this.store.reset();
     this.#scopeUser = undefined;
     this.#persisted = undefined;
