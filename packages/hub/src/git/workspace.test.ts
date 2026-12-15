@@ -9,8 +9,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { silentLogger } from "../log.ts";
+import { createLogger, silentLogger } from "../log.ts";
 import {
+  diffRepoClone,
   GitPermissionError,
   GitWorkspaceError,
   isSafeGitBranch,
@@ -198,5 +199,59 @@ describe("git/workspace", () => {
     expect(runCmd(["git", "log", "-1", "--pretty=%s", "main"], seedDir)).toBe(
       "bot commit on main",
     );
+  });
+
+  test("diffRepoClone inspects clean and dirty worktrees, scrubs registered secrets, and caps oversized diffs", async () => {
+    const missing = await diffRepoClone({
+      targetDir: join(root, "not-a-repo"),
+      logger: silentLogger,
+    });
+    expect(missing).toBeNull();
+
+    const clean = await diffRepoClone({
+      targetDir: seedDir,
+      logger: silentLogger,
+    });
+    expect(clean).toMatchObject({
+      branch: "main",
+      dirty: false,
+      changedFiles: 0,
+      untrackedFiles: [],
+      diff: "",
+      truncated: false,
+    });
+    expect(clean?.headSha.length).toBeGreaterThanOrEqual(7);
+
+    const logger = createLogger({ level: "silent" });
+    const secretVal = "sk_super_secret_worktree_token_999";
+    const release = logger.addSecret(secretVal);
+    try {
+      writeFileSync(
+        join(seedDir, "README.md"),
+        `initial\nupdated=${secretVal}\n`,
+      );
+      writeFileSync(join(seedDir, "NEW_NOTE.txt"), "untracked note\n");
+
+      const dirty = await diffRepoClone({
+        targetDir: seedDir,
+        logger,
+      });
+      expect(dirty?.dirty).toBe(true);
+      expect(dirty?.changedFiles).toBe(2);
+      expect(dirty?.untrackedFiles).toEqual(["NEW_NOTE.txt"]);
+      expect(dirty?.diff).toContain("diff --git a/README.md b/README.md");
+      expect(dirty?.diff).not.toContain(secretVal);
+      expect(dirty?.truncated).toBe(false);
+
+      const capped = await diffRepoClone({
+        targetDir: seedDir,
+        maxBytes: 40,
+        logger,
+      });
+      expect(capped?.truncated).toBe(true);
+      expect((capped?.diff.length ?? 0) <= 40).toBe(true);
+    } finally {
+      release();
+    }
   });
 });

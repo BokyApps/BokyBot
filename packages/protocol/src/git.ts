@@ -101,3 +101,17 @@ export const GitRepoSyncEntry = z.object({
   error: z.string().max(1000).optional(),
 });
 export type GitRepoSyncEntry = z.infer<typeof GitRepoSyncEntry>;
+
+export const GitWorkspaceDiffEntry = z.object({
+  label: z.string().min(1).max(260),
+  owner: GitRepoSegment.optional(),
+  name: GitRepoSegment.optional(),
+  branch: z.string().max(256),
+  headSha: z.string().max(64),
+  dirty: z.boolean(),
+  changedFiles: z.number().int().nonnegative(),
+  untrackedFiles: z.array(z.string().max(512)).max(100),
+  diff: z.string().max(250_000),
+  truncated: z.boolean(),
+});
+export type GitWorkspaceDiffEntry = z.infer<typeof GitWorkspaceDiffEntry>;

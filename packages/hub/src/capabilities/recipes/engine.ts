@@ -33,7 +33,10 @@ import {
   type RecipeRequest,
 } from "@bokybot/protocol";
 import { cleanUntrusted } from "../../agent/untrusted.ts";
-import { attachmentMediaType } from "../../attachments/store.ts";
+import {
+  attachmentMediaType,
+  audioFilenameForMime,
+} from "../../attachments/store.ts";
 import {
   type EgressPolicy,
   egressPolicy,
@@ -345,7 +348,7 @@ function buildMultipart(
           "recipe_input",
           "This recipe needs an audio file for this request.",
         );
-      form.set(key, attachment, "audio");
+      form.set(key, attachment, audioFilenameForMime(attachment.type));
       continue;
     }
     const text = scalarText(value, values);

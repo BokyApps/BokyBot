@@ -18,6 +18,7 @@ import type { UserId } from "@bokybot/protocol";
 import type { Context } from "hono";
 import type { Accounts } from "../accounts/service.ts";
 import { authenticateSession } from "../accounts/session-auth.ts";
+import { audioFilenameForMime } from "../attachments/store.ts";
 import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { OpenAiTranscriber } from "./voice.ts";
@@ -89,7 +90,7 @@ export function voiceRoutes(options: VoiceRoutesOptions) {
       }
       const result = await transcriber.transcribe({
         audio,
-        filename: "voice-note.webm",
+        filename: audioFilenameForMime(contentType, "voice-note"),
       });
       if (!result.ok) {
         logger.info("a voice note could not be transcribed", {

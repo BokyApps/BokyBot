@@ -4,7 +4,10 @@ import {
   LIMITS,
   type Provider,
 } from "@bokybot/protocol";
-import { attachmentMediaType } from "../attachments/store.ts";
+import {
+  attachmentMediaType,
+  audioFilenameForMime,
+} from "../attachments/store.ts";
 import { egressPolicy, type PinnedFetch, pinnedFetch } from "../net/egress.ts";
 import { type Lookup, resolveHost } from "../providers/hosts.ts";
 import type { FetchLike } from "../providers/types.ts";
@@ -149,7 +152,11 @@ export function openAiCapabilityAdapters(options: {
               );
             const form = new FormData();
             form.set("model", model);
-            form.set("file", ctx.attachment, "audio");
+            form.set(
+              "file",
+              ctx.attachment,
+              audioFilenameForMime(ctx.attachment.type),
+            );
             const response = await withAbort(
               fetch(`${baseUrl}/audio/transcriptions`, {
                 method: "POST",

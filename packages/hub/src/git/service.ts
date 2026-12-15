@@ -13,6 +13,8 @@ import {
   type GitProviderKind,
   type GitRepoSummary,
   type GitRepoSyncEntry,
+  type GitWorkspaceDiffEntry,
+  LIMITS,
   newId,
   RpcError,
   type UserId,
@@ -31,6 +33,7 @@ import { createGitApi, type GitApi } from "./api.ts";
 import { gitRepoTools } from "./tools.ts";
 import { cloneUrlOf, normalizeGitBaseUrl, repoLocalDir } from "./url.ts";
 import {
+  diffRepoClone,
   GitPermissionError,
   pushRepoClone,
   syncRepoClone,
@@ -64,6 +67,7 @@ export interface GitServiceOptions {
   api?: GitApi;
   syncClone?: typeof syncRepoClone;
   pushClone?: typeof pushRepoClone;
+  diffClone?: typeof diffRepoClone;
   onChange?: () => void;
   now?: () => number;
 }
@@ -194,6 +198,7 @@ export function createGitService(options: GitServiceOptions) {
   const api = options.api ?? createGitApi();
   const syncClone = options.syncClone ?? syncRepoClone;
   const pushClone = options.pushClone ?? pushRepoClone;
+  const diffClone = options.diffClone ?? diffRepoClone;
   const repo = createGitAccountsRepo(storage.db);
   const lastSyncedAt = new Map<string, number>();
 
@@ -816,6 +821,90 @@ export function createGitService(options: GitServiceOptions) {
         force: true,
       });
       return { results };
+    },
+
+    "git.workspace.diff": async (conn, params) => {
+      const userId = conn.identity.userId;
+      const bot = storage.bots.get(userId, params.botId);
+      if (!bot) {
+        throw new RpcError(ErrorCode.NotFound, "no bot by that id");
+      }
+      const wsRoot = resolve(botWorkspace(dataDir, bot.id));
+      const seenDirs = new Set<string>();
+      const targets: {
+        dir: string;
+        label: string;
+        owner?: string;
+        name?: string;
+      }[] = [];
+
+      const ownerFilter = params.owner?.trim().toLowerCase();
+      const nameFilter = params.name?.trim().toLowerCase();
+
+      for (const access of bot.repos ?? []) {
+        if (ownerFilter && access.owner.toLowerCase() !== ownerFilter) continue;
+        if (nameFilter && access.name.toLowerCase() !== nameFilter) continue;
+        const dir = resolve(localPathOf(bot.id, access));
+        if (!dir.startsWith(`${wsRoot}${sep}`) && dir !== wsRoot) continue;
+        if (seenDirs.has(dir)) continue;
+        seenDirs.add(dir);
+        targets.push({
+          dir,
+          label: `${access.owner}/${access.name}`,
+          owner: access.owner,
+          name: access.name,
+        });
+      }
+
+      if (!ownerFilter && !nameFilter) {
+        if (!seenDirs.has(wsRoot) && existsSync(join(wsRoot, ".git"))) {
+          seenDirs.add(wsRoot);
+          targets.push({ dir: wsRoot, label: `${bot.name} workspace` });
+        }
+        try {
+          for (const dirent of readdirSync(wsRoot, { withFileTypes: true })) {
+            if (
+              !dirent.isDirectory() ||
+              dirent.isSymbolicLink() ||
+              dirent.name === "repos" ||
+              dirent.name.startsWith(".")
+            ) {
+              continue;
+            }
+            const sub = resolve(wsRoot, dirent.name);
+            if (!sub.startsWith(`${wsRoot}${sep}`) || seenDirs.has(sub)) {
+              continue;
+            }
+            if (existsSync(join(sub, ".git"))) {
+              seenDirs.add(sub);
+              targets.push({ dir: sub, label: dirent.name });
+            }
+          }
+        } catch {
+          // workspace unreadable or empty
+        }
+      }
+
+      const entries: GitWorkspaceDiffEntry[] = [];
+      for (const target of targets.slice(0, LIMITS.list)) {
+        const res = await diffClone({ targetDir: target.dir, logger });
+        if (!res) continue;
+        entries.push({
+          label: cleanUntrusted(target.label).slice(0, 260) || "workspace",
+          ...(target.owner ? { owner: target.owner } : {}),
+          ...(target.name ? { name: target.name } : {}),
+          branch: cleanUntrusted(res.branch).slice(0, 256),
+          headSha: cleanUntrusted(res.headSha).slice(0, 64),
+          dirty: res.dirty,
+          changedFiles: res.changedFiles,
+          untrackedFiles: res.untrackedFiles.map((f) =>
+            cleanUntrusted(f).slice(0, 512),
+          ),
+          diff: cleanUntrusted(res.diff),
+          truncated: res.truncated,
+        });
+      }
+      return { entries };
     },
   };
 
