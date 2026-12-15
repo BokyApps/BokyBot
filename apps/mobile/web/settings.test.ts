@@ -639,35 +639,22 @@ describe("the screen", () => {
     const pendingReveal = new Promise((resolve) => {
       releaseReveal = resolve;
     });
-    const s = setup({
-      rpc: (method) => {
-        if (method === "vault.list") {
-          return {
-            items: [
-              {
-                id: "vlt_late",
-                name: "Late key",
-                kind: "api_key",
-                createdAt: 1,
-                updatedAt: 1,
-              },
-            ],
-          };
-        }
-        if (method === "secret.list") return { secrets: [] };
-        if (method === "vault.reveal") return pendingReveal;
-        return {};
-      },
+    const hub = fakeHub({
+      "vault.reveal": () => pendingReveal,
     });
-    await s.drawer.open("vault");
-    await until(() => Boolean($('[data-action="reveal"]')));
-    ($('[data-action="reveal"]') as HTMLButtonElement).click();
-    s.drawer.close();
-    releaseReveal({ values: { key: "never-render-after-close" } });
+    const s = setup("owner", { hub });
+    await openAt(s, "vault");
+    (
+      s.root.querySelector('[data-action="reveal"]') as HTMLButtonElement
+    ).click();
+    s.screen.close();
+    releaseReveal({
+      values: { type: "api_key", key: "never-render-after-close" },
+    });
     await Bun.sleep(20);
     expect($("#settings")?.textContent ?? "").not.toContain(
       "never-render-after-close",
     );
-    expect($('[data-secret=""]')).toBeNull();
+    expect($("[data-revealed]")).toBeNull();
   });
 });
