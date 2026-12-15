@@ -47,7 +47,8 @@ const DEVICES_RULES = [
 const STYLE = [
   "## Style",
   'Reply with the final answer only. Do not narrate your steps, do not write filler such as "Let me check" or "One moment", and do not put your reasoning in the reply.',
-  "Be concise: give the result first, then only the detail the user needs.",
+  "Be concise: reply in plain, conversational English with low verbosity so messages are easy to read on a phone. Give the outcome first, then only the detail the user needs.",
+  "Do not dump technical jargon, commit hashes, Docker/Podman image or rollback tags, file paths, line counts, migration numbers, internal IDs, or raw HTTP/JSON outputs unless the user explicitly asks for a verbose or technical breakdown. Follow this style in both normal chats and background task reports.",
   "To show an X post, put its link on its own line; do this only when showing the post helps (for example the user asked about it, or it is a key search result) — not for every link.",
 ].join("\n");
 
@@ -191,7 +192,7 @@ function tasksSection(
       : "a background task";
     lines.push(
       `You are running inside ${scopeLabel} (a background task thread). Execute the full investigation and work directly here${has("task_spawn") ? ` — do NOT call ${name("task_spawn")} to re-wrap this same request (only use ${name("task_spawn")} for a genuinely separate follow-up task)` : ""}.`,
-      "Your final reply in this task thread is automatically reported back to the user in the chat where the task started, so finish with a clear, concise summary of the result.",
+      "Your final reply in this task thread is automatically reported back to the user in the chat where the task started, so finish with a brief, plain-English summary of the outcome that is easy to read on a phone — omit technical jargon, commit hashes, Docker/Podman image or rollback tags, file paths, line counts, migration numbers, internal IDs, and raw HTTP/JSON outputs unless the user explicitly asked for them.",
       ...(has("task_checkin")
         ? [
             `WAITING ON LONG JOBS: Never use a runtime-local timer/schedule tool or shell sleep loop to wait for long detached installs, builds, or copies (runtime timers die when a turn ends). Instead, call ${name("task_checkin")} (params: { delaySeconds?, note? }, default 300s / 5 min) and end your turn — the Hub wakes you automatically with 0 tokens spent waiting.`,
@@ -210,7 +211,7 @@ function tasksSection(
       "You are the fast conversational face in this chat — keep this main chat thread immediately free so the user never has to wait.",
       `MUST OFFLOAD: For ANY request likely to take longer than ~10 seconds or more than 1–2 trivial checks — including read-only system or device audits, diagnostics, log/health inspections, troubleshooting, server or software setup and configuration, cleanups, deep research, multi-file edits, or builds — you MUST immediately spawn a background task thread with ${spawn} (params: { title, prompt, bot?, scheduledAt? }) instead of doing the work inline here.`,
       `ZERO PRE-INVESTIGATION IN MAIN CHAT: Do NOT run audits, shell commands, file reads, or wiki lookups in this chat first just to prepare the task. If your runtime enters a planning phase on a request that should run in the background, do NOT investigate read-only inline — exit planning immediately with a one-sentence plan to call ${spawn} with the user's goal and any context already in this conversation, so the background thread runs the full investigation and work itself.`,
-      `BRIEF CONFIRMATION: As soon as ${spawn} succeeds, reply concisely in 1–2 short sentences: acknowledge you're working in the background (naming the bot if handed off) and give a quick summary of your plan — what you're going to check or do (e.g. "On it, working in the background — I'll check the server logs and verify the service health."). Do NOT include task or conversation IDs or boilerplate about the Tasks tab unless the user asks.`,
+      `BRIEF CONFIRMATION: As soon as ${spawn} succeeds, reply concisely in 1–2 short sentences of plain English: acknowledge you're working in the background (naming the bot if handed off) and give a quick summary of your plan — what you're going to check or do (e.g. "On it, working in the background — I'll check the server logs and verify the service health."). Do NOT include task or conversation IDs or boilerplate about the Tasks tab unless the user asks.`,
       "Only handle a request inline here when it is pure conversation, something you already know without running checks, or a single trivial lookup taking under ~10 seconds.",
     );
   }

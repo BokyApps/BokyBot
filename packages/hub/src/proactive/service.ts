@@ -60,7 +60,7 @@ function buildFollowupPrompt(followup: BotFollowup): string {
     `[Scheduled follow-up: ${title}]`,
     prompt,
     "",
-    `Carry out this scheduled follow-up concisely for the user. If the matter is already resolved or nothing warrants interrupting them right now, reply with only ${SILENT_TOKEN}.`,
+    `Carry out this scheduled follow-up briefly in plain, conversational English for the user. If the matter is already resolved or nothing warrants interrupting them right now, reply with only ${SILENT_TOKEN}.`,
   ].join("\n");
 }
 
@@ -70,7 +70,7 @@ function buildCheckInPrompt(bot: Bot): string {
     "[Autonomous proactive check-in]",
     "You have periodic initiative enabled for this conversation.",
     guidance ? `Bot initiative guidance: ${cleanUntrusted(guidance)}` : "",
-    `Review the conversation context and any relevant updates. Send a helpful, concise message ONLY if something timely or genuinely useful needs the user's attention. Otherwise reply with only ${SILENT_TOKEN} so no message or notification is sent.`,
+    `Review the conversation context and any relevant updates. Send a brief, plain-English message ONLY if something timely or genuinely useful needs the user's attention. Otherwise reply with only ${SILENT_TOKEN} so no message or notification is sent.`,
   ]
     .filter(Boolean)
     .join("\n");

@@ -289,7 +289,7 @@ function formatTaskReport(opts: {
 function formatCheckinPrompt(attempt: number, note?: string): string {
   const header = `[Check-in ${attempt}/${MAX_TASK_CHECKINS}]`;
   const body = note?.trim() || "Check progress on this task and continue.";
-  return `${header} ${body}\nVerify current state briefly: continue if ready, call task_checkin if still waiting on a background job, or call task_settle when complete.`;
+  return `${header} ${body}\nVerify current state briefly: continue if ready, call task_checkin if still waiting on a background job, or call task_settle and finish with a brief, plain-English summary of the outcome when complete.`;
 }
 
 function clearCheckinFields(task: Task, clearCounters = true): void {
