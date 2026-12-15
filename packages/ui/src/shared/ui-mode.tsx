@@ -25,7 +25,9 @@ let cachedMode: UiMode | undefined;
 function readStoredMode(): UiMode {
   try {
     if (typeof localStorage === "undefined") return "basic";
-    const raw = localStorage.getItem(UI_MODE_STORAGE_KEY);
+    const raw =
+      localStorage.getItem("bokybot:ui-mode") ??
+      localStorage.getItem(UI_MODE_STORAGE_KEY);
     return raw === "advanced" ? "advanced" : "basic";
   } catch {
     return "basic";
@@ -58,6 +60,7 @@ export function setUiMode(next: UiMode): void {
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(UI_MODE_STORAGE_KEY, next);
+      localStorage.setItem("bokybot:ui-mode", next);
     }
   } catch {
     // Ignore storage failures (private browsing, opaque origins, tests).
@@ -107,8 +110,20 @@ export function UiModeProvider({
         syncUiModeFromStorage();
       }
     };
+    const onCustomMode = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mode?: string }>).detail;
+      const next: UiMode = detail?.mode === "advanced" ? "advanced" : "basic";
+      if (cachedMode !== next) {
+        cachedMode = next;
+        notify();
+      }
+    };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener("bokybot:ui-mode", onCustomMode);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("bokybot:ui-mode", onCustomMode);
+    };
   }, []);
 
   const mode = storeMode;

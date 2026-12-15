@@ -1333,6 +1333,13 @@ export class HubClient {
     return this.#request("git.bot.sync", input);
   }
 
+  /** Reads unified git diffs for the repositories and workspace of an owned bot. */
+  gitWorkspaceDiff(
+    input: ParamsIn<typeof ClientToHub, "git.workspace.diff">,
+  ): Promise<ResultOf<typeof ClientToHub, "git.workspace.diff">> {
+    return this.#request("git.workspace.diff", input);
+  }
+
   // CN-09: Composio, the optional "lots of apps" connector. Its status never carries the
   // key; connecting is the only call that sends one.
 

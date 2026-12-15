@@ -30,7 +30,8 @@ type GitMethod =
   | "git.account.remove"
   | "git.account.test"
   | "git.repos"
-  | "git.bot.sync";
+  | "git.bot.sync"
+  | "git.workspace.diff";
 
 function mockGitApi(): {
   api: GitApi;
@@ -641,5 +642,41 @@ describe("git/service", () => {
     expect(tested.account.status).toBe("connected");
     expect(tested.account.username).toBe("forge-admin");
     expect(h.apiMock.calls.some((c) => c.startsWith("whoami:"))).toBe(true);
+  });
+
+  test("git.workspace.diff returns read-only unified diffs for the owner's bot workspace and denies other users", async () => {
+    const h = setupService();
+    const wsRepoDir = join(
+      h.dataDir,
+      "bots",
+      h.alice.bot.id,
+      "workspace",
+      "project-alpha",
+    );
+    mkdirSync(wsRepoDir, { recursive: true });
+    Bun.spawnSync(["git", "init", "-b", "main"], { cwd: wsRepoDir });
+    Bun.spawnSync(["git", "config", "user.name", "Alice"], { cwd: wsRepoDir });
+    Bun.spawnSync(["git", "config", "user.email", "alice@example.com"], {
+      cwd: wsRepoDir,
+    });
+    writeFileSync(join(wsRepoDir, "app.ts"), "export const v = 1;\n");
+    Bun.spawnSync(["git", "add", "app.ts"], { cwd: wsRepoDir });
+    Bun.spawnSync(["git", "commit", "-m", "init"], { cwd: wsRepoDir });
+    writeFileSync(
+      join(wsRepoDir, "app.ts"),
+      "export const v = 2;\nexport const power = true;\n",
+    );
+
+    const diffRes = await h.a("git.workspace.diff", { botId: h.alice.bot.id });
+    expect(diffRes.entries).toHaveLength(1);
+    expect(diffRes.entries[0]?.label).toBe("project-alpha");
+    expect(diffRes.entries[0]?.branch).toBe("main");
+    expect(diffRes.entries[0]?.dirty).toBe(true);
+    expect(diffRes.entries[0]?.diff).toContain("+export const power = true;");
+
+    // Non-owner Bob cannot read Alice's bot workspace diff
+    await expect(
+      h.b("git.workspace.diff", { botId: h.alice.bot.id }),
+    ).rejects.toThrow(/no bot by that id/);
   });
 });

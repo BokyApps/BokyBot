@@ -144,6 +144,7 @@ import {
   GitAccountView,
   GitRepoSummary,
   GitRepoSyncEntry,
+  GitWorkspaceDiffEntry,
 } from "./git.ts";
 import {
   ConfigSettingValue,
@@ -1996,6 +1997,17 @@ export const ClientToHub = {
     }),
     z.object({
       results: z.array(GitRepoSyncEntry).max(LIMITS.list),
+    }),
+  ),
+  /** Read-only unified git diff across a bot's workspace and cloned repositories. */
+  "git.workspace.diff": request(
+    z.object({
+      botId: BotId,
+      owner: z.string().max(128).optional(),
+      name: z.string().max(128).optional(),
+    }),
+    z.object({
+      entries: z.array(GitWorkspaceDiffEntry).max(LIMITS.list),
     }),
   ),
   /**

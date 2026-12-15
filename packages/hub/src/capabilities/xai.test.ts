@@ -18,7 +18,7 @@ const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const fn of cleanup.splice(0).reverse()) fn();
 });
-const jpeg = new Uint8Array([255, 216, 255, 0]);
+const jpeg = new Uint8Array([255, 216, 255, 0, 255, 217]);
 const provider: Provider = {
   ...fixtures.provider,
   baseUrl: "https://api.x.ai/v1",

@@ -56,6 +56,26 @@ export interface PushRepoResult {
   output: string;
 }
 
+export interface DiffRepoCloneOptions {
+  targetDir: string;
+  maxBytes?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  logger: Logger;
+}
+
+export interface DiffRepoResult {
+  branch: string;
+  headSha: string;
+  dirty: boolean;
+  changedFiles: number;
+  untrackedFiles: string[];
+  diff: string;
+  truncated: boolean;
+}
+
+const DEFAULT_MAX_DIFF_BYTES = 200_000;
+
 const VALID_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 
 export function isSafeGitBranch(branch: string): boolean {
@@ -433,5 +453,94 @@ export async function pushRepoClone(
     branch: targetBranch,
     headSha: info.headSha,
     output: (pushed.stderr || pushed.stdout || "pushed").trim().slice(0, 600),
+  };
+}
+
+/**
+ * Read-only inspection of a local Git working tree: returns current branch, HEAD SHA,
+ * changed file count, untracked paths, and a unified diff (`--no-ext-diff --no-color`)
+ * scrubbed by `opts.logger.scrub` and bounded to `maxBytes`.
+ */
+export async function diffRepoClone(
+  opts: DiffRepoCloneOptions,
+): Promise<DiffRepoResult | null> {
+  const { targetDir, logger } = opts;
+  if (!existsSync(join(targetDir, ".git"))) {
+    return null;
+  }
+  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_DIFF_BYTES;
+  const common = {
+    cwd: targetDir,
+    timeoutMs: opts.timeoutMs ?? 10_000,
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    logger,
+  };
+
+  const [br, sha, status] = await Promise.all([
+    runGit(["rev-parse", "--abbrev-ref", "HEAD"], {
+      ...common,
+      timeoutMs: 5_000,
+    }),
+    runGit(["rev-parse", "--short=12", "HEAD"], {
+      ...common,
+      timeoutMs: 5_000,
+    }),
+    runGit(["status", "--porcelain", "-uall"], {
+      ...common,
+      timeoutMs: 5_000,
+    }),
+  ]);
+
+  const statusLines =
+    status.code === 0
+      ? status.stdout
+          .split("\n")
+          .map((line) => line.replace(/\r$/, ""))
+          .filter((line) => line.length > 0)
+      : [];
+  const untrackedFiles = statusLines
+    .filter((line) => line.startsWith("?? "))
+    .map((line) => line.slice(3).trim())
+    .filter((p) => p.length > 0)
+    .slice(0, 100);
+
+  const hasHead = sha.code === 0 && sha.stdout.trim().length > 0;
+  let rawDiff = "";
+  if (hasHead) {
+    const headDiff = await runGit(
+      ["diff", "--no-ext-diff", "--no-color", "HEAD"],
+      common,
+    );
+    rawDiff = headDiff.code === 0 ? headDiff.stdout : "";
+  } else {
+    const [staged, unstaged] = await Promise.all([
+      runGit(["diff", "--no-ext-diff", "--no-color", "--cached"], common),
+      runGit(["diff", "--no-ext-diff", "--no-color"], common),
+    ]);
+    rawDiff = [
+      staged.code === 0 ? staged.stdout : "",
+      unstaged.code === 0 ? unstaged.stdout : "",
+    ]
+      .filter((s) => s.length > 0)
+      .join("\n");
+  }
+
+  const scrubbed = logger.scrub(rawDiff);
+  let diff = scrubbed;
+  let truncated = false;
+  if (diff.length > maxBytes) {
+    const cutAt = diff.lastIndexOf("\n", maxBytes);
+    diff = cutAt > 0 ? diff.slice(0, cutAt + 1) : diff.slice(0, maxBytes);
+    truncated = true;
+  }
+
+  return {
+    branch: br.code === 0 ? br.stdout.trim() : "",
+    headSha: hasHead ? sha.stdout.trim() : "",
+    dirty: statusLines.length > 0,
+    changedFiles: statusLines.length,
+    untrackedFiles,
+    diff,
+    truncated,
   };
 }

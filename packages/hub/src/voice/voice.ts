@@ -497,7 +497,7 @@ export class LocalWhisperTranscriber implements Transcriber {
       cleanup: () => Promise<void>;
     };
     try {
-      staged = await stageAudio(input.audio, this.#tempDir);
+      staged = await stageAudio(input.audio, this.#tempDir, input.filename);
     } catch {
       return {
         ok: false,
@@ -571,16 +571,21 @@ export class LocalWhisperTranscriber implements Transcriber {
   }
 }
 
+const SAFE_AUDIO_EXT = /\.(webm|ogg|mp3|wav|m4a|mp4|aac)$/i;
+
 async function stageAudio(
   audio: Uint8Array,
   tempDir: string | undefined,
+  filename?: string | undefined,
 ): Promise<{
   audioFile: string;
   workDir: string;
   cleanup: () => Promise<void>;
 }> {
   const workDir = await mkdtemp(join(tempDir ?? tmpdir(), "boky-voice-"));
-  const audioFile = join(workDir, "audio.webm");
+  const extMatch = filename ? SAFE_AUDIO_EXT.exec(filename) : null;
+  const ext = extMatch ? extMatch[1]?.toLowerCase() : "webm";
+  const audioFile = join(workDir, `audio.${ext}`);
   await writeFile(audioFile, audio);
   return {
     audioFile,

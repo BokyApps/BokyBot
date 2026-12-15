@@ -24,6 +24,7 @@ import {
 } from "../devices/LiveView.tsx";
 import { approvalOutcome } from "./ApprovalCard.tsx";
 import { AttachmentList } from "./AttachmentList.tsx";
+import { extractToolStepDiffs, UnifiedDiffView } from "./UnifiedDiffView.tsx";
 
 /** A run the panel is showing: its record (may not have arrived yet) and its steps. */
 export interface TraceView {
@@ -324,7 +325,10 @@ function StepBody({
           summary="Show full reasoning"
         />
       );
-    case "tool_call":
+    case "tool_call": {
+      const editDiffs = extractToolStepDiffs(step.tool, step.args, undefined, {
+        includeWrites: false,
+      });
       return (
         <>
           <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -332,6 +336,12 @@ function StepBody({
             <DeviceChipView chip={deviceChip(devices, step.deviceId)} />
           </div>
           <p className="text-xs text-muted">Risk: {step.risk}</p>
+          {editDiffs.length > 0 ? (
+            <UnifiedDiffView
+              files={editDiffs}
+              collapsible={editDiffs.length > 1}
+            />
+          ) : null}
           <LongText
             text={prettyArgs(step.args)}
             lineLimit={OUTPUT_LINE_LIMIT}
@@ -339,7 +349,12 @@ function StepBody({
           />
         </>
       );
-    case "tool_result":
+    }
+    case "tool_result": {
+      const outputDiffs =
+        step.output !== ""
+          ? extractToolStepDiffs(undefined, undefined, step.output)
+          : [];
       return (
         <>
           <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -354,7 +369,12 @@ function StepBody({
           ) : null}
           {/* U-23: a tool's images, as typed references the client fetches by id. */}
           <AttachmentList attachments={step.attachments ?? []} />
-          {step.output === "" ? (
+          {outputDiffs.length > 0 ? (
+            <UnifiedDiffView
+              files={outputDiffs}
+              collapsible={isLong(step.output, OUTPUT_LINE_LIMIT)}
+            />
+          ) : step.output === "" ? (
             <p className="text-sm text-muted">(no output)</p>
           ) : (
             <LongText
@@ -370,6 +390,7 @@ function StepBody({
           ) : null}
         </>
       );
+    }
     case "note":
       return (
         <p className="text-sm">

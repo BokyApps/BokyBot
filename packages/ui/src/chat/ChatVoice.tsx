@@ -14,6 +14,116 @@ export interface ChatVoice {
   tts: boolean;
 }
 
+export const VOICE_AUTOSEND_STORAGE_KEY = "bokybot:voice-autosend";
+
+/**
+ * Candidate `MediaRecorder` MIME types probed in priority order:
+ * Opus WebM/Ogg on Chromium & Firefox, followed by MP4/AAC on Safari & iOS WebKit.
+ */
+export const VOICE_MIME_CANDIDATES = [
+  "audio/webm;codecs=opus",
+  "audio/webm",
+  "audio/ogg;codecs=opus",
+  "audio/ogg",
+  "audio/mp4;codecs=mp4a.40.2",
+  "audio/mp4",
+  "audio/aac",
+] as const;
+
+export interface NegotiatedAudioFormat {
+  /** Exact MIME string to pass to `new MediaRecorder(stream, { mimeType })`, or `undefined` to let WebKit pick its default. */
+  readonly recorderMimeType: string | undefined;
+  /** Normalized base `Content-Type` sent to `/transcribe` (`audio/webm`, `audio/ogg`, `audio/mp4`, `audio/aac`). */
+  readonly contentType: string;
+  /** Matching file extension (`.webm`, `.ogg`, `.m4a`, `.aac`). */
+  readonly extension: ".webm" | ".ogg" | ".m4a" | ".aac";
+}
+
+export function normalizeRecordedAudioMime(
+  rawMimeType: string | undefined,
+): Pick<NegotiatedAudioFormat, "contentType" | "extension"> {
+  const base = rawMimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (base === "audio/mp4" || base === "audio/x-m4a" || base === "audio/m4a") {
+    return { contentType: "audio/mp4", extension: ".m4a" };
+  }
+  if (base === "audio/aac" || base === "audio/x-aac") {
+    return { contentType: "audio/aac", extension: ".aac" };
+  }
+  if (base === "audio/ogg") {
+    return { contentType: "audio/ogg", extension: ".ogg" };
+  }
+  if (base === "audio/webm") {
+    return { contentType: "audio/webm", extension: ".webm" };
+  }
+  // Safari/iOS WebKit defaults `MediaRecorder` to MP4/AAC when `mimeType` is empty.
+  return { contentType: "audio/mp4", extension: ".m4a" };
+}
+
+/**
+ * Pure `MediaRecorder` MIME negotiation with graceful Safari/iOS `audio/mp4` fallback.
+ */
+export function negotiateVoiceRecordingFormat(
+  isTypeSupported?: ((mimeType: string) => boolean) | undefined,
+): NegotiatedAudioFormat {
+  if (typeof isTypeSupported === "function") {
+    for (const candidate of VOICE_MIME_CANDIDATES) {
+      try {
+        if (isTypeSupported(candidate)) {
+          return {
+            recorderMimeType: candidate,
+            ...normalizeRecordedAudioMime(candidate),
+          };
+        }
+      } catch {
+        // Ignore non-standard browser throws on unknown codec strings.
+      }
+    }
+  }
+  // Fallback for Safari/iOS versions where `isTypeSupported` is absent or rejects explicit strings
+  // while default `new MediaRecorder(stream)` records native `audio/mp4`.
+  return {
+    recorderMimeType: undefined,
+    contentType: "audio/mp4",
+    extension: ".m4a",
+  };
+}
+
+function voiceStorage(): Pick<Storage, "getItem" | "setItem"> | undefined {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage;
+    }
+    return typeof globalThis.localStorage === "undefined"
+      ? undefined
+      : globalThis.localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+function readAutoSendPreference(): boolean {
+  try {
+    return voiceStorage()?.getItem(VOICE_AUTOSEND_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeAutoSendPreference(enabled: boolean): void {
+  try {
+    voiceStorage()?.setItem(VOICE_AUTOSEND_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignore private-mode storage errors.
+  }
+}
+
+function formatSeconds(sec: number): string {
+  const clamped = Math.max(0, Math.floor(sec));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 export function useChatVoice(botId: BotId | undefined, connected: boolean) {
   const [voice, setVoice] = useState<ChatVoice>();
   useEffect(() => {
@@ -40,6 +150,8 @@ const BUTTON =
   "min-h-11 shrink-0 rounded-card border border-border px-3 text-sm text-accent disabled:opacity-40";
 // Matches the existing voice route's cap; 60 seconds at 48 kbit/s fits beneath it.
 const MAX_AUDIO = 512 * 1024;
+const MAX_RECORDING_SECONDS = 60;
+const PTT_HOLD_THRESHOLD_MS = 350;
 
 export function VoiceInput({
   botId,
@@ -49,33 +161,61 @@ export function VoiceInput({
 }: {
   botId: BotId;
   disabled: boolean;
-  onTranscript(text: string): void;
+  onTranscript(text: string, options?: { autoSend?: boolean }): void;
   onBusy(busy: boolean): void;
 }) {
   const [state, setState] = useState<
     "idle" | "permission" | "recording" | "transcribing"
   >("idle");
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [autoSend, setAutoSend] = useState<boolean>(readAutoSendPreference);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const recording = useRef<MediaRecorder | undefined>(undefined);
   const stream = useRef<MediaStream | undefined>(undefined);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const tickInterval = useRef<ReturnType<typeof setInterval> | undefined>(
+    undefined,
+  );
+  const startedAtRef = useRef<number>(0);
+  const holdStartedAtRef = useRef<number | undefined>(undefined);
+  const ignoreNextClickRef = useRef(false);
   const request = useRef<AbortController | undefined>(undefined);
   const transcript = useRef(onTranscript);
   transcript.current = onTranscript;
+  const autoSendRef = useRef(autoSend);
+  autoSendRef.current = autoSend;
+
   useEffect(() => {
     onBusy(state !== "idle");
     return () => onBusy(false);
   }, [state, onBusy]);
+
   const cancel = useCallback(() => {
     request.current?.abort();
     clearTimeout(timer.current);
+    clearInterval(tickInterval.current);
     if (recording.current?.state === "recording") recording.current.stop();
     stream.current?.getTracks().forEach((track) => {
       track.stop();
     });
   }, []);
+
   useEffect(() => () => cancel(), [cancel]);
+
+  // Escape cancels an active recording immediately.
+  useEffect(() => {
+    if (state !== "recording" && state !== "permission") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        cancel();
+        setState("idle");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [cancel, state]);
 
   const start = async () => {
     setError("");
@@ -87,16 +227,13 @@ export function VoiceInput({
       setError("Recording is unavailable. Use a supported browser over HTTPS.");
       return;
     }
-    const mimeType = [
-      "audio/webm;codecs=opus",
-      "audio/ogg;codecs=opus",
-      "audio/webm",
-      "audio/ogg",
-    ].find((type) => MediaRecorder.isTypeSupported(type));
-    if (!mimeType) {
-      setError("This browser cannot record a supported audio format.");
-      return;
-    }
+
+    const negotiated = negotiateVoiceRecordingFormat(
+      typeof MediaRecorder.isTypeSupported === "function"
+        ? (t) => MediaRecorder.isTypeSupported(t)
+        : undefined,
+    );
+
     const controller = new AbortController();
     request.current = controller;
     setState("permission");
@@ -109,11 +246,24 @@ export function VoiceInput({
         return;
       }
       stream.current = source;
-      const recorder = new MediaRecorder(source, {
-        mimeType,
-        audioBitsPerSecond: 48000,
-      });
+      let recorder: MediaRecorder;
+      try {
+        recorder = negotiated.recorderMimeType
+          ? new MediaRecorder(source, {
+              mimeType: negotiated.recorderMimeType,
+              audioBitsPerSecond: 48000,
+            })
+          : new MediaRecorder(source, { audioBitsPerSecond: 48000 });
+      } catch {
+        // Ultimate Safari/WebKit fallback when options bag is rejected.
+        recorder = new MediaRecorder(source);
+      }
       recording.current = recorder;
+
+      const resolvedFormat = normalizeRecordedAudioMime(
+        recorder.mimeType || negotiated.recorderMimeType,
+      );
+
       const chunks: Blob[] = [];
       let size = 0;
       let tooLarge = false;
@@ -122,7 +272,9 @@ export function VoiceInput({
         if (size > MAX_AUDIO) {
           tooLarge = true;
           if (recorder.state === "recording") recorder.stop();
-        } else chunks.push(event.data);
+        } else if (event.data.size > 0) {
+          chunks.push(event.data);
+        }
       };
       recorder.onerror = () => {
         if (controller.signal.aborted) return;
@@ -131,7 +283,10 @@ export function VoiceInput({
         setError("Recording failed. Try again.");
       };
       recorder.onstop = async () => {
-        if (request.current === controller) clearTimeout(timer.current);
+        if (request.current === controller) {
+          clearTimeout(timer.current);
+          clearInterval(tickInterval.current);
+        }
         source.getTracks().forEach((track) => {
           track.stop();
         });
@@ -149,7 +304,8 @@ export function VoiceInput({
         try {
           const response = await fetch(`/api/chat/voice/${botId}/transcribe`, {
             method: "POST",
-            body: new Blob(chunks, { type: mimeType }),
+            headers: { "content-type": resolvedFormat.contentType },
+            body: new Blob(chunks, { type: resolvedFormat.contentType }),
             signal: AbortSignal.any([
               controller.signal,
               AbortSignal.timeout(35_000),
@@ -164,8 +320,13 @@ export function VoiceInput({
           )
             throw new Error("invalid transcript");
           if (controller.signal.aborted) return;
-          transcript.current(result.text);
-          setNotice("Transcribed. Edit your message before sending.");
+          const sendImmediately = autoSendRef.current;
+          transcript.current(result.text, { autoSend: sendImmediately });
+          setNotice(
+            sendImmediately
+              ? "Transcribed and sent."
+              : "Transcribed. Edit your message before sending.",
+          );
         } catch {
           if (!controller.signal.aborted)
             setError(
@@ -176,9 +337,15 @@ export function VoiceInput({
         }
       };
       recorder.start(250);
+      startedAtRef.current = Date.now();
+      setElapsedSec(0);
+      clearInterval(tickInterval.current);
+      tickInterval.current = setInterval(() => {
+        setElapsedSec(Math.floor((Date.now() - startedAtRef.current) / 1000));
+      }, 250);
       timer.current = setTimeout(() => {
         if (recorder.state === "recording") recorder.stop();
-      }, 60_000);
+      }, MAX_RECORDING_SECONDS * 1000);
       setState("recording");
     } catch (failure) {
       if (controller.signal.aborted) return;
@@ -191,11 +358,16 @@ export function VoiceInput({
       );
     }
   };
+
   return (
     <div className="mt-2 flex flex-wrap items-center gap-2">
       <button
         type="button"
-        className={BUTTON}
+        className={
+          state === "recording"
+            ? "min-h-11 shrink-0 rounded-card border border-danger/60 bg-danger/10 px-3 text-sm font-medium text-danger"
+            : BUTTON
+        }
         disabled={
           disabled || state === "permission" || state === "transcribing"
         }
@@ -203,24 +375,59 @@ export function VoiceInput({
           state === "recording" ? "Stop recording" : "Record voice message"
         }
         aria-pressed={state === "recording"}
-        onClick={() =>
-          state === "recording" ? recording.current?.stop() : void start()
-        }
+        title="Tap to toggle recording, or press and hold to talk"
+        onPointerDown={() => {
+          if (disabled || state !== "idle") return;
+          holdStartedAtRef.current = Date.now();
+        }}
+        onPointerUp={() => {
+          const started = holdStartedAtRef.current;
+          holdStartedAtRef.current = undefined;
+          if (
+            started !== undefined &&
+            state === "recording" &&
+            Date.now() - started >= PTT_HOLD_THRESHOLD_MS
+          ) {
+            ignoreNextClickRef.current = true;
+            recording.current?.stop();
+          }
+        }}
+        onClick={() => {
+          if (ignoreNextClickRef.current) {
+            ignoreNextClickRef.current = false;
+            return;
+          }
+          if (state === "recording") recording.current?.stop();
+          else void start();
+        }}
       >
         {state === "recording" ? "■ Stop" : "● Mic"}
       </button>
+
       {state !== "idle" ? (
         <>
-          <span role="status" className="text-sm text-muted">
+          {state === "recording" ? (
+            <span
+              aria-hidden="true"
+              data-testid="voice-waveform"
+              className="bot-speaking-bars"
+            >
+              <span />
+              <span />
+              <span />
+              <span />
+            </span>
+          ) : null}
+          <span role="status" className="font-mono text-xs text-muted">
             {state === "permission"
-              ? "Allow microphone access in your browser…"
+              ? "Allow microphone access…"
               : state === "recording"
-                ? "Recording… (up to 60 seconds)"
+                ? `Listening ${formatSeconds(elapsedSec)} / ${formatSeconds(MAX_RECORDING_SECONDS)}`
                 : "Transcribing…"}
           </span>
           <button
             type="button"
-            className={BUTTON}
+            className="min-h-9 rounded-card border border-border px-2.5 text-xs text-muted hover:bg-surface-2 hover:text-fg"
             onClick={() => {
               cancel();
               setState("idle");
@@ -230,6 +437,24 @@ export function VoiceInput({
           </button>
         </>
       ) : null}
+
+      <label
+        title="Automatically send voice messages as soon as transcription completes"
+        className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-full border border-border bg-surface-2/60 px-2.5 py-1 text-xs text-muted hover:text-fg"
+      >
+        <input
+          type="checkbox"
+          checked={autoSend}
+          onChange={(e) => {
+            const next = e.target.checked;
+            setAutoSend(next);
+            writeAutoSendPreference(next);
+          }}
+          className="accent-accent"
+        />
+        <span>Auto-send</span>
+      </label>
+
       {error ? (
         <p role="alert" className="text-sm text-danger">
           {error}

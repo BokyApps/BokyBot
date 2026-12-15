@@ -43,6 +43,7 @@ import {
   type NavScreen,
   useNavHistory,
 } from "./shell/nav-history.ts";
+import { PowerUserShell } from "./shell/PowerUserShell.tsx";
 import { ShellFrame } from "./shell/ShellFrame.tsx";
 import { NO_TABS, ShellOwner } from "./shell/ShellOwner.tsx";
 import { TasksTab } from "./shell/TasksTab.tsx";
@@ -394,12 +395,16 @@ export function App({
   // on the same conversation) but is inert while the dialog is up.
   const settingsOpen = client !== undefined && nav.state.overlay === "settings";
 
-  const frame = (off: ReadonlySet<Tab> = NO_TABS) => (
+  const frame = (
+    off: ReadonlySet<Tab> = NO_TABS,
+    splitPane?: ReactNode | undefined,
+  ) => (
     <ShellFrame
       tab={tab}
       fills={fills}
       off={off}
       body={body}
+      splitPane={splitPane}
       settingsOpen={settingsOpen}
       {...(settings === undefined ? {} : { settings })}
       onCloseSettings={closeSettings}
@@ -446,17 +451,28 @@ export function App({
     <HubProvider client={client}>
       <HubKeyGuard>
         <HubSettingsProvider>
-          <ShellOwner
-            render={frame}
-            tab={screen}
-            onTabOff={() =>
-              nav.replace({
-                screen: "chats",
-                overlay: undefined,
-                page: undefined,
-              })
-            }
-          />
+          <PowerUserShell
+            auth={auth}
+            clock={clock}
+            initialBots={initialBots}
+            initialProviders={initialProviders}
+            initialRoutines={initialRoutines}
+            onRequestOpen={requestOpen}
+          >
+            {({ splitPane }) => (
+              <ShellOwner
+                render={(off) => frame(off, splitPane)}
+                tab={screen}
+                onTabOff={() =>
+                  nav.replace({
+                    screen: "chats",
+                    overlay: undefined,
+                    page: undefined,
+                  })
+                }
+              />
+            )}
+          </PowerUserShell>
         </HubSettingsProvider>
       </HubKeyGuard>
     </HubProvider>

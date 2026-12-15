@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { SettingsOverlay } from "../settings/SettingsOverlay.tsx";
 import { BokyLogo } from "../shared/BokyLogo.tsx";
 import { SettingsNeedsAccount } from "./hub-notice.tsx";
+import { usePowerUser } from "./power-user-context.tsx";
 import type { Tab } from "./tabs";
 
 /**
@@ -13,6 +14,7 @@ export function ShellFrame({
   fills,
   off,
   body,
+  splitPane,
   settingsOpen,
   settings,
   onCloseSettings,
@@ -25,6 +27,8 @@ export function ShellFrame({
   /** DF-65: the owner's switched-off areas have no screen: a link to one lands on the chats. */
   off: ReadonlySet<Tab>;
   body: ReactNode;
+  /** Desktop (`lg+`) right-hand supervision / Needs You / worktree diff split pane. */
+  splitPane?: ReactNode | undefined;
   /** OB-77: Settings is a dialog over the app. The chat below stays mounted (so closing
    * lands on the same conversation) but is inert while the dialog is up. */
   settingsOpen: boolean;
@@ -32,6 +36,7 @@ export function ShellFrame({
   settings?: ReactNode;
   onCloseSettings: () => void;
 }) {
+  const powerUser = usePowerUser();
   return (
     // D-08: the shell is exactly the viewport and clips, so the page itself never scrolls; the
     // sidebar and the panes scroll inside it. A sidebar taller than a short window used to
@@ -51,17 +56,42 @@ export function ShellFrame({
         {/* A phone's brand line; the bar itself is the chat list under it. */}
         <header className="flex items-center gap-2 border-b border-border bg-surface px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] md:hidden">
           <BokyLogo className="size-7" />
-          <span className="font-semibold">BokyBot</span>
+          <span className="flex-1 truncate font-semibold">BokyBot</span>
+          {powerUser ? (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {powerUser.needsYouCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={powerUser.openNeedsYou}
+                  aria-label={`Needs You (${powerUser.needsYouCount})`}
+                  className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400"
+                >
+                  Needs You · {powerUser.needsYouCount}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={powerUser.openPalette}
+                aria-label="Open command palette"
+                className="rounded-card border border-border bg-surface-2 px-2 py-1 font-mono text-xs text-muted hover:text-fg"
+              >
+                ⌘K
+              </button>
+            </div>
+          ) : null}
         </header>
-        <section
-          className={
-            fills
-              ? "flex min-h-0 flex-1 flex-col"
-              : "flex-1 overflow-y-auto p-4"
-          }
-        >
-          {off.has(tab) ? null : body}
-        </section>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-row">
+          <section
+            className={
+              fills
+                ? "flex min-h-0 min-w-0 flex-1 flex-col"
+                : "min-w-0 flex-1 overflow-y-auto p-4"
+            }
+          >
+            {off.has(tab) ? null : body}
+          </section>
+          {splitPane}
+        </div>
       </main>
       {settingsOpen ? (
         <SettingsOverlay onClose={onCloseSettings}>

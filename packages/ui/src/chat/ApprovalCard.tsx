@@ -33,6 +33,36 @@ import { visible } from "../shared/text.ts";
 export type ApprovalDecision = "approve" | "deny" | "self_entry";
 
 /**
+ * Pure keyboard shortcut mapper for a focused `ApprovalCard`:
+ * - `y` -> Allow once (`approve` / `once`)
+ * - `a` -> Always for this device (`approve` / `always_device`) when allowed,
+ *          or 10-min screen session (`approve` / `screen_session`) for GUI tools
+ * - `d` or `n` -> Deny (`deny` / `once`)
+ */
+export function approvalShortcutAction(
+  approval: Approval,
+  event: {
+    key: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+  },
+): { decision: ApprovalDecision; scope: ApprovalScope } | undefined {
+  if (approval.status !== "pending") return undefined;
+  if (event.metaKey || event.ctrlKey || event.altKey) return undefined;
+  const k = event.key.toLowerCase();
+  if (k === "y") return { decision: "approve", scope: "once" };
+  if (k === "d" || k === "n") return { decision: "deny", scope: "once" };
+  if (k === "a") {
+    if (canAlways(approval))
+      return { decision: "approve", scope: "always_device" };
+    if (canScreenSession(approval))
+      return { decision: "approve", scope: "screen_session" };
+  }
+  return undefined;
+}
+
+/**
  * The `approval.respond` params the card produces. The `argsHash` is the approval's own,
  * copied through: a decision can only ever apply to the arguments the card showed.
  */
@@ -368,7 +398,18 @@ export function ApprovalCard({
     <section
       aria-label="Approval needed"
       aria-busy={busy ? true : undefined}
-      className="min-w-0 rounded-card border border-accent bg-surface px-3 py-2"
+      tabIndex={onRespond ? 0 : undefined}
+      onKeyDown={
+        onRespond
+          ? (event) => {
+              const shortcut = approvalShortcutAction(approval, event);
+              if (!shortcut) return;
+              event.preventDefault();
+              act(shortcut.decision, shortcut.scope);
+            }
+          : undefined
+      }
+      className="min-w-0 rounded-card border border-accent bg-surface px-3 py-2 focus:outline-none focus:ring-2 focus:ring-accent/40"
     >
       <header className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">{headline}</h2>
@@ -498,7 +539,19 @@ export function ApprovalCard({
             <p role="status" className="mt-2 text-xs text-muted">
               Sending your decision…
             </p>
-          ) : null}
+          ) : (
+            <p className="mt-2 text-[11px] text-muted">
+              Shortcuts: <kbd className="font-mono">Y</kbd> approve
+              {canAlways(approval) || canScreenSession(approval) ? (
+                <>
+                  {" · "}
+                  <kbd className="font-mono">A</kbd> always
+                </>
+              ) : null}
+              {" · "}
+              <kbd className="font-mono">D</kbd> deny
+            </p>
+          )}
         </>
       ) : null}
     </section>
