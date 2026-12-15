@@ -57,6 +57,9 @@ export function ChatView({
   xPosts,
   note,
   activeRun,
+  liveText,
+  headerExtras,
+  composerAccessory,
   failedRuns = [],
   lastRun,
   approvals = [],
@@ -461,6 +464,9 @@ export function ChatView({
             upload={upload}
             initialComposer={initialComposer}
             activeRun={activeRun}
+            liveText={liveText}
+            headerExtras={headerExtras}
+            composerAccessory={composerAccessory}
             failedRuns={failedRuns}
             lastRun={lastRun}
             approvals={approvals}

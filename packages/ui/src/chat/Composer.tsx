@@ -19,6 +19,7 @@ import {
 import {
   type ClipboardEvent,
   type FormEvent,
+  type ReactNode,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -82,6 +83,9 @@ export function Composer({
   onShareApplied,
   steering = false,
   steerTo,
+  onStop,
+  stopping = false,
+  composerAccessory,
 }: {
   voice: ChatVoice | undefined;
   enabled: boolean;
@@ -102,6 +106,12 @@ export function Composer({
   steering?: boolean;
   /** OB-63: whose name the placeholder and tooltip use while steering. */
   steerTo?: string | undefined;
+  /** Cancels the active run when clicked or when Escape is pressed. */
+  onStop?: (() => void) | undefined;
+  /** True while a stop request is in flight. */
+  stopping?: boolean | undefined;
+  /** Optional accessory slot in the composer toolbar (used by Branch 3). */
+  composerAccessory?: ReactNode | undefined;
 }) {
   const getNow = clock ?? Date.now;
   const { size: chatFontSize } = useChatFontSize();
@@ -724,9 +734,16 @@ export function Composer({
                 if (first) accept(first);
                 return;
               }
-              if (event.key === "Escape" && query !== undefined) {
-                setDismissed(query);
-                return;
+              if (event.key === "Escape") {
+                if (query !== undefined) {
+                  setDismissed(query);
+                  return;
+                }
+                if (steering && onStop && !stopping) {
+                  event.preventDefault();
+                  onStop();
+                  return;
+                }
               }
               const verdict = keyVerdict({
                 key: event.key,
@@ -770,6 +787,23 @@ export function Composer({
             </p>
           ) : null}
         </div>
+        {steering && onStop ? (
+          <button
+            type="button"
+            data-testid="composer-stop"
+            aria-label={stopping ? "Stopping" : "Stop"}
+            title="Stop this reply (Esc)"
+            disabled={stopping}
+            onClick={onStop}
+            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-3 text-sm font-medium text-danger hover:bg-danger/20 disabled:opacity-50"
+          >
+            <span
+              aria-hidden="true"
+              className="inline-block size-2.5 rounded-[2px] bg-current"
+            />
+            {stopping ? "Stopping…" : "Stop"}
+          </button>
+        ) : null}
         <button
           type="submit"
           disabled={!canSend}
@@ -785,6 +819,11 @@ export function Composer({
               : "Send"}
         </button>
       </div>
+      {composerAccessory ? (
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          {composerAccessory}
+        </div>
+      ) : null}
       {voice?.stt ? (
         <VoiceInput
           botId={voice.botId}

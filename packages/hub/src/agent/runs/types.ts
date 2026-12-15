@@ -215,7 +215,7 @@ export interface AgentLoopOptions {
    * The event log. `deleteConversation` is the only way a `conversation.deleted` tombstone is
    * written (OB-66's chat deletion), so the same object carries it.
    */
-  stream: Pick<EventStream, "commit" | "deleteConversation">;
+  stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
   router: Pick<ToolRouter, "call">;
   /** The user's devices and handles, taken once per run (H-06). */
   devices: (userId: UserId) => DeviceDirectory;

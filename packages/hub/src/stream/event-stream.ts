@@ -1,4 +1,5 @@
 import {
+  CLIENT_FEATURE_RUN_TEXT,
   CLIENT_FEATURE_SECRET_SUDO,
   CLIENT_FEATURE_SECRET_TERMINAL,
   type ConversationId,
@@ -100,6 +101,11 @@ export interface EventStream {
   commit<T>(fn: (emit: Emit) => T): T;
   /** `commit` with a single event. Returns it with its `seq`. */
   publish(userId: UserId, event: EventInput): Event;
+  /**
+   * Fans out a live-only ephemeral event (like `run.text` streaming deltas) directly to
+   * live subscribers without persisting to SQLite or advancing the user's `seq`.
+   */
+  emitLive?(userId: UserId, event: EventInput): void;
   /**
    * Deletes a conversation the user owns, purges its events and appends the tombstone.
    * False if there is no such conversation for this user.
@@ -562,6 +568,25 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       const out = committed.get(userId)?.[0];
       if (!out) throw new StorageError("invariant", "published event missing");
       return out;
+    },
+    emitLive(userId, input) {
+      const subs = byUser.get(userId);
+      if (!subs || subs.size === 0) return;
+      const event = { ...input, seq: 0, ts: input.ts ?? now() } as Event;
+      const frame = encode(event);
+      if (frame === null) return;
+      for (const sub of [...subs]) {
+        if (sub.replaying) continue;
+        if (
+          input.type === "run.text" &&
+          !sub.conn.hello?.features?.includes(CLIENT_FEATURE_RUN_TEXT)
+        ) {
+          continue;
+        }
+        // Best-effort: drop live streaming frames if the socket is backpressured.
+        if (sub.conn.backpressured()) continue;
+        sub.conn.sendEncoded(frame);
+      }
     },
     deleteConversation(userId, conversationId) {
       return run((_emit, unchecked) => {

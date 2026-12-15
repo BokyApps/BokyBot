@@ -25,8 +25,10 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "cross-origin-embedder-policy": "require-corp",
   "cross-origin-resource-policy": "same-origin",
   // Powerful features off, except the microphone for voice input (H-32), and only here.
+  // Keep strictly to standard cross-browser directives so browsers don't log unrecognized
+  // Permissions-Policy feature warnings (like `bluetooth` / `serial` / `usb`) on first load.
   "permissions-policy":
-    "camera=(), geolocation=(), microphone=(self), payment=(), usb=(), serial=(), bluetooth=(), display-capture=()",
+    "camera=(), geolocation=(), microphone=(self), payment=(), display-capture=()",
 };
 
 /**

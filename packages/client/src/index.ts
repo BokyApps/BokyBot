@@ -52,6 +52,11 @@ export {
   HUB_KEY_PINNING_ENFORCED,
   hubKeyStoreKey,
 } from "./hub-key.ts";
+export {
+  createLiveTextStore,
+  type LiveTextEntry,
+  type LiveTextStore,
+} from "./live-text.ts";
 export type {
   ConversationMessages,
   HubState,

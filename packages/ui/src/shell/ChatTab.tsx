@@ -18,6 +18,7 @@ import {
   useDevices,
   useHubClient,
   useHubSelector,
+  useLiveText,
   useMessages,
   useRun,
   useTasks,
@@ -192,6 +193,7 @@ export function ChatTab({
   const selected = useConversation(openId);
   const messages = useMessages(selected?.id);
   const activeRun = useActiveRun(selected?.id);
+  const liveText = useLiveText(activeRun?.id);
   // F1: failed runs say why, live and after a reload (the store caches runs too).
   const runIds = useHubSelector((s) =>
     selected ? s.runIds[selected.id] : undefined,
@@ -1045,6 +1047,7 @@ export function ChatTab({
         )}
         note={CONNECTION_NOTE[connection]}
         activeRun={activeRun}
+        liveText={liveText}
         failedRuns={failedRuns}
         lastRun={lastRun}
         approvals={approvals}

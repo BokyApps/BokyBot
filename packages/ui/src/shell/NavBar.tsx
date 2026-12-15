@@ -19,6 +19,7 @@ export function BarFooter({
   projectsOn,
   workingTaskCount = 0,
   taskNeedsAttention = false,
+  navBadges,
   auth,
   onOpenWiki,
   onOpenRoutines,
@@ -35,6 +36,8 @@ export function BarFooter({
   projectsOn: boolean;
   workingTaskCount?: number;
   taskNeedsAttention?: boolean;
+  /** Optional badge counts keyed by nav id (`wiki`, `routines`, `tasks`, `settings`, etc.). */
+  navBadges?: Readonly<Record<string, number>> | undefined;
   auth?: ShellAuth | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
@@ -69,9 +72,7 @@ export function BarFooter({
       <DesktopNodePrompt rail={rail} />
       <div
         className={
-          rail
-            ? "flex flex-col items-center gap-1"
-            : "flex flex-wrap items-center gap-1"
+          rail ? "flex flex-col items-center gap-1" : "grid grid-cols-2 gap-1"
         }
       >
         <BarButton
@@ -80,6 +81,13 @@ export function BarFooter({
           active={activeTab === "wiki"}
           onClick={onOpenWiki}
           icon={<WikiIcon />}
+          badge={
+            !rail && (navBadges?.wiki ?? 0) > 0 ? (
+              <span className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent">
+                {navBadges?.wiki}
+              </span>
+            ) : undefined
+          }
         />
         {routinesOn ? (
           <BarButton
@@ -88,6 +96,13 @@ export function BarFooter({
             active={activeTab === "routines"}
             onClick={onOpenRoutines}
             icon={<RoutinesIcon />}
+            badge={
+              !rail && (navBadges?.routines ?? 0) > 0 ? (
+                <span className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent">
+                  {navBadges?.routines}
+                </span>
+              ) : undefined
+            }
           />
         ) : null}
         {projectsOn && isOwner ? (
@@ -116,12 +131,12 @@ export function BarFooter({
               </span>
             }
             badge={
-              !rail && workingTaskCount > 0 ? (
+              !rail && (navBadges?.tasks ?? workingTaskCount) > 0 ? (
                 <span
                   data-testid="tasks-working-badge"
                   className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent"
                 >
-                  {workingTaskCount}
+                  {navBadges?.tasks ?? workingTaskCount}
                 </span>
               ) : undefined
             }
@@ -133,14 +148,19 @@ export function BarFooter({
           aria-label="Settings"
           title="Settings"
           aria-current={activeTab === "settings" ? "page" : undefined}
-          className={`flex min-h-11 items-center gap-2 rounded-card px-2 text-sm ${
+          className={`flex min-h-11 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
             activeTab === "settings"
               ? "bg-surface-2 text-accent"
               : "text-muted hover:bg-surface-2"
           }`}
         >
           <GearIcon />
-          {rail ? null : "Settings"}
+          {rail ? null : <span className="truncate">Settings</span>}
+          {!rail && (navBadges?.settings ?? 0) > 0 ? (
+            <span className="rounded-full bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium leading-none text-accent">
+              {navBadges?.settings}
+            </span>
+          ) : null}
         </button>
       </div>
     </div>
@@ -175,12 +195,12 @@ function BarButton({
       aria-label={label}
       title={title ?? label}
       aria-current={active ? "page" : undefined}
-      className={`flex min-h-11 items-center gap-1.5 rounded-card px-2 text-sm ${
+      className={`flex min-h-11 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
         active ? "bg-surface-2 text-accent" : "text-muted hover:bg-surface-2"
       }`}
     >
       {icon}
-      {rail ? null : <span>{label}</span>}
+      {rail ? null : <span className="truncate">{label}</span>}
       {rail ? null : badge}
     </button>
   );

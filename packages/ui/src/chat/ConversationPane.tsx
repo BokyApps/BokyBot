@@ -27,6 +27,7 @@ import type {
 import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -45,6 +46,7 @@ import { browserHelpMinutesLeft } from "../devices/BrowserHelpCard.tsx";
 import { desktopHelpMinutesLeft } from "../devices/DesktopHelpCard.tsx";
 import { screenSessionMinutesLeft } from "../devices/ScreenSessionNotice.tsx";
 import { isPending } from "../quarantine/quarantine.ts";
+import { Markdown } from "../shared/markdown.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
 import { attachmentUrl } from "./AttachmentList.tsx";
@@ -89,6 +91,9 @@ export function ConversationPane({
   upload,
   initialComposer,
   activeRun,
+  liveText,
+  headerExtras,
+  composerAccessory,
   failedRuns,
   lastRun,
   approvals,
@@ -261,6 +266,12 @@ export function ConversationPane({
   /** The clock the held-secret card reads (U-34). */
   now: number;
   onTyping: (typing: boolean) => void;
+  /** Live incremental reply text streaming for `activeRun`. */
+  liveText?: string | undefined;
+  /** Optional extra controls rendered in the conversation header (extension slot). */
+  headerExtras?: ReactNode | undefined;
+  /** Optional accessory rendered inside the composer toolbar (extension slot). */
+  composerAccessory?: ReactNode | undefined;
 }) {
   // OB-81: the header menu and an image both open as history entries, so Back closes them
   // before it leaves the chat. Undefined outside the app (a bare `ChatView` in a test).
@@ -663,14 +674,33 @@ export function ConversationPane({
     />
   );
 
-  // Start at the newest message, and follow new ones when the count grows or the bubble appears.
+  const liveLen = liveText?.length ?? 0;
+  const hasLiveText = Boolean(bubble && activeRun && liveLen > 0);
+
+  // Start at the newest message, and follow new ones when the count grows, streaming text
+  // arrives (while near the bottom), or the bubble appears.
   const counted = useRef(0);
   useEffect(() => {
-    if (shown.length === counted.current && !bubble && asking === 0) return;
+    if (
+      shown.length === counted.current &&
+      !bubble &&
+      asking === 0 &&
+      liveLen === 0
+    ) {
+      return;
+    }
+    const countChanged = shown.length !== counted.current;
     counted.current = shown.length;
     const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [shown.length, bubble, asking]);
+    if (!el) return;
+    if (
+      countChanged ||
+      !hasLiveText ||
+      el.scrollHeight - el.scrollTop - el.clientHeight < 160
+    ) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [shown.length, bubble, asking, hasLiveText, liveLen]);
 
   return (
     <>
@@ -701,26 +731,59 @@ export function ConversationPane({
             </button>
           )}
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-2">
-              <h1 className="truncate text-base font-semibold" dir="auto">
-                {/* OB-57: who you are talking to; the conversation's title is in the list. */}
-                {headerFor?.name ??
-                  (selected
-                    ? selected.title || "Untitled conversation"
-                    : (starting ?? headerBot)?.name)}
-              </h1>
-              {/* External Bot Bridge: this chat is an external app's thread, not the
-                  owner's own, so the header says so where the eye lands first. */}
-              {selected?.externalApp ? (
-                <ExternalAppBadge app={selected.externalApp} />
-              ) : null}
-            </div>
-            {/* OB-57: the visible line is the bot; a screen reader still hears which chat. */}
-            <p data-testid="chat-conversation" className="sr-only">
-              {selected
+            {(() => {
+              const headingText =
+                headerFor?.name ??
+                (selected
+                  ? selected.title || "Untitled conversation"
+                  : ((starting ?? headerBot)?.name ?? "New chat"));
+              const convText = selected
                 ? selected.title || "Untitled conversation"
-                : "New chat"}
-            </p>
+                : "New chat";
+              const isTopic = selected?.kind === "topic";
+              const distinctTitle = convText !== headingText;
+              return (
+                <>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <h1
+                      data-testid={
+                        !isTopic && !distinctTitle
+                          ? "chat-conversation"
+                          : undefined
+                      }
+                      className="truncate text-base font-semibold"
+                      dir="auto"
+                    >
+                      {headingText}
+                    </h1>
+                    {isTopic ? (
+                      <>
+                        <span aria-hidden="true" className="text-sm text-muted">
+                          ·
+                        </span>
+                        <span
+                          data-testid="chat-conversation"
+                          className="truncate text-sm text-muted"
+                          dir="auto"
+                        >
+                          {convText}
+                        </span>
+                      </>
+                    ) : null}
+                    {/* External Bot Bridge: this chat is an external app's thread, not the
+                        owner's own, so the header says so where the eye lands first. */}
+                    {selected?.externalApp ? (
+                      <ExternalAppBadge app={selected.externalApp} />
+                    ) : null}
+                  </div>
+                  {!isTopic && distinctTitle ? (
+                    <p data-testid="chat-conversation" className="sr-only">
+                      {convText}
+                    </p>
+                  ) : null}
+                </>
+              );
+            })()}
             {modelMeta !== "" ? (
               <p
                 data-testid="chat-model-meta"
@@ -732,8 +795,9 @@ export function ConversationPane({
               </p>
             ) : null}
           </div>
-          {headerFor && (widget || bot) ? (
-            <div className="flex shrink-0 gap-1">
+          {headerExtras || (headerFor && (widget || bot)) ? (
+            <div className="flex shrink-0 items-center gap-1">
+              {headerExtras}
               {bot && onNewTopic ? (
                 <HeaderButton
                   label="New chat"
@@ -1053,22 +1117,55 @@ export function ConversationPane({
             })}
             {failuresAt(undefined)}
             {bubble && activeRun ? (
-              // U-12: the bot is at work, so its avatar is in the run's state.
-              <li className="flex items-center gap-2">
-                {bot ? (
-                  <BotAvatar
-                    avatar={bot.avatar}
-                    state={live}
-                    {...(doneAnimationRunId
-                      ? {
-                          doneRunId: doneAnimationRunId,
-                          onDone: onDoneAnimationComplete,
-                        }
-                      : {})}
-                  />
-                ) : null}
-                <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
-              </li>
+              hasLiveText && liveText ? (
+                <li
+                  data-testid="live-streaming-reply"
+                  className="flex min-w-0 items-end gap-2 justify-start"
+                >
+                  {bot ? (
+                    <BotAvatar
+                      avatar={bot.avatar}
+                      state={live}
+                      {...(doneAnimationRunId
+                        ? {
+                            doneRunId: doneAnimationRunId,
+                            onDone: onDoneAnimationComplete,
+                          }
+                        : {})}
+                    />
+                  ) : null}
+                  <div className="pixel-bubble pixel-bubble-bot min-w-0 max-w-[calc(100%-4rem)] px-3.5 py-2.5 md:max-w-[72%]">
+                    <span className="sr-only">Assistant: </span>
+                    <div
+                      dir="auto"
+                      className="min-w-0 break-words text-sm leading-relaxed"
+                    >
+                      <Markdown text={liveText} />
+                      <span
+                        aria-hidden="true"
+                        className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-current align-middle opacity-60"
+                      />
+                    </div>
+                  </div>
+                </li>
+              ) : (
+                // U-12: the bot is at work, so its avatar is in the run's state.
+                <li className="flex items-center gap-2">
+                  {bot ? (
+                    <BotAvatar
+                      avatar={bot.avatar}
+                      state={live}
+                      {...(doneAnimationRunId
+                        ? {
+                            doneRunId: doneAnimationRunId,
+                            onDone: onDoneAnimationComplete,
+                          }
+                        : {})}
+                    />
+                  ) : null}
+                  <ThoughtBubble onOpen={() => onOpenTrace?.(activeRun.id)} />
+                </li>
+              )
             ) : null}
             {/* The cards that ask in the flow (U-14, RD-01, RA-25, U-33, U-34, U-36),
                 oldest first, after the messages and the thought bubble. */}
@@ -1113,6 +1210,11 @@ export function ConversationPane({
           onShareApplied={onShareApplied}
           steering={running}
           steerTo={bot?.name}
+          onStop={
+            activeRun && onStopRun ? () => onStopRun(activeRun.id) : undefined
+          }
+          stopping={activeRun !== undefined && stoppingRunId === activeRun.id}
+          composerAccessory={composerAccessory}
         />
       )}
       {trace && onOpenTrace ? (

@@ -51,6 +51,7 @@ import type { RosterEntry } from "../list-bots.ts";
 import { buildRuntimeInstructions } from "../prompt.ts";
 import type { HistoryLoader } from "../runs/history.ts";
 import {
+  createReplyStreamer,
   createRunTraceWriters,
   isSilentReply,
   MESSAGE_TEXT,
@@ -857,6 +858,16 @@ export async function executeRuntime(
       once: true,
     });
   });
+  const replyStreamer = !delegation
+    ? createReplyStreamer({
+        stream: options.stream,
+        scrub: sanitizers.scrub,
+        now,
+        userId,
+        runId,
+        conversationId,
+      })
+    : undefined;
   try {
     for (;;) {
       let next: IteratorResult<RuntimeEvent> | "aborted";
@@ -872,13 +883,16 @@ export async function executeRuntime(
       if (event.type !== "reasoning") endReasoning();
       if (event.type === "text") {
         text += event.text;
+        replyStreamer?.append(event.text);
       } else if (event.type === "reset_text") {
         // Adapter discarded buffered text from a failed attempt before retrying.
         text = "";
+        replyStreamer?.reset();
       } else if (event.type === "narration") {
         // Not the answer (INV-06): the trace's, with any text before it.
         if (text.trim() !== "") note("info", text.trim());
         text = "";
+        replyStreamer?.reset();
         if (event.text.trim() !== "") note("info", event.text.trim());
       } else if (event.type === "reasoning") {
         reasoning ??= {
@@ -899,6 +913,7 @@ export async function executeRuntime(
         // Text before a tool call is narration: the trace's, never the answer.
         if (text.trim() !== "") note("info", text.trim());
         text = "";
+        replyStreamer?.reset();
         const callId = newId("toolCall") as ToolCallId;
         const tool = runtimeToolName(event.tool);
         const ownFiles = false;
@@ -995,6 +1010,7 @@ export async function executeRuntime(
       }
     }
   } finally {
+    replyStreamer?.flush();
     if (stallTimer) clearInterval(stallTimer);
     void Promise.resolve(iterator.return?.()).catch(() => {});
     try {

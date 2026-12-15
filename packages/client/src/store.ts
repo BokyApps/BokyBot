@@ -263,6 +263,7 @@ class Draft {
   }
 
   apply(e: Event): void {
+    if (e.type === "run.text") return;
     if (e.seq <= this.s.lastSeq) return;
     this.s.lastSeq = e.seq;
     this.changed = true;
