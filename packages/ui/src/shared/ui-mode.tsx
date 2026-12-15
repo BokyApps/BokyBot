@@ -65,6 +65,23 @@ export function setUiMode(next: UiMode): void {
   } catch {
     // Ignore storage failures (private browsing, opaque origins, tests).
   }
+  if (
+    typeof window !== "undefined" &&
+    typeof window.dispatchEvent === "function"
+  ) {
+    try {
+      const EventCtor =
+        (window as unknown as { CustomEvent?: typeof CustomEvent })
+          .CustomEvent ?? globalThis.CustomEvent;
+      if (typeof EventCtor === "function") {
+        window.dispatchEvent(
+          new EventCtor("bokybot:ui-mode", { detail: { mode: next } }),
+        );
+      }
+    } catch {
+      // Ignore synthetic event errors in minimal test environments.
+    }
+  }
   notify();
 }
 
@@ -106,7 +123,11 @@ export function UiModeProvider({
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === UI_MODE_STORAGE_KEY) {
+      if (
+        event.key === null ||
+        event.key === UI_MODE_STORAGE_KEY ||
+        event.key === "bokybot:ui-mode"
+      ) {
         syncUiModeFromStorage();
       }
     };

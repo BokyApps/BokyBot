@@ -67,6 +67,7 @@ export function writeUiMode(
     storage === undefined ? defaultStorage() : (storage ?? undefined);
   try {
     store?.setItem(UI_MODE_STORAGE_KEY, mode);
+    store?.setItem("boky.ui.mode", mode);
   } catch {
     // Ignore storage quota / private-mode write errors.
   }

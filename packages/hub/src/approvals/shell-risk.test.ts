@@ -625,4 +625,18 @@ describe("effectiveCommandRisk (OB-90)", () => {
       ),
     ).toBe("exec");
   });
+
+  test("multi-flag node/bun -e inspects every eval argument (does not short-circuit on first safe -e)", () => {
+    expect(
+      classifyShellCommand(
+        "node -e \"1\" -e \"require('fs').rmSync('/tmp/a')\"",
+      ),
+    ).toBe("destructive");
+    expect(
+      classifyShellCommand("bun -e \"1\" -e \"Bun.spawn(['rm','-rf','/'])\""),
+    ).toBe("destructive");
+    expect(classifyShellCommand('node -e "1" -e "console.log(2)"')).toBe(
+      "exec",
+    );
+  });
 });

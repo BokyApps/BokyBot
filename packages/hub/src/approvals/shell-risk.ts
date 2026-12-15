@@ -1256,7 +1256,9 @@ function classifyByName(
         eq !== -1
           ? { ...w, posix: p.slice(eq + 1), raw: p.slice(eq + 1) }
           : rest[idx + 1];
-      return isSafeJsInline(inlineWord) ? "exec" : "destructive";
+      if (!isSafeJsInline(inlineWord)) return "destructive";
+      if (eq === -1) idx++;
+      continue;
     }
     if (isPerl && shortClusterHas(p, "eEi", "IMmdVxC0Fl")) return "destructive";
     if (isRuby && shortClusterHas(p, "e", "ICrFK")) return "destructive";

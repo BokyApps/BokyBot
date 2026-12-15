@@ -648,6 +648,10 @@ class NodeWsClient(
     val caller = activeCallHub
     if (caller == null || !tryDeliverResult(entry, caller)) {
       enqueuePendingResult(entry)
+      val current = activeCallHub
+      if (current != null && current !== caller) {
+        scope.launch { flushPendingResults(current) }
+      }
     }
   }
 
