@@ -66,6 +66,7 @@ import dev.bokybot.app.ui.chats.ChatsScreen
 import dev.bokybot.app.ui.onboarding.OnboardingScreen
 import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.settings.SettingsScreen
+import dev.bokybot.app.ui.settings.StepUpReauthDialog
 import dev.bokybot.app.ui.tasks.TasksScreen
 import kotlinx.serialization.Serializable
 
@@ -112,6 +113,9 @@ fun BokyNavHost(
   modifier: Modifier = Modifier,
 ) {
   val navController = rememberNavController()
+  val isOwner by viewModel.isOwner.collectAsStateWithLifecycle()
+  val stepUpPrompt by viewModel.stepUpPrompt.collectAsStateWithLifecycle()
+  val chatFontScale by viewModel.chatFontScale.collectAsStateWithLifecycle()
   val hubs by viewModel.hubs.collectAsStateWithLifecycle()
   val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
   val hubState by viewModel.hubState.collectAsStateWithLifecycle()
@@ -468,6 +472,23 @@ fun BokyNavHost(
               }
               HomeTab.SETTINGS -> {
                 SettingsScreen(
+                  settings = viewModel.settings,
+                  isOwner = isOwner,
+                  authenticatedClient = viewModel.container.authenticatedHttpClient,
+                  chatFontScale = chatFontScale,
+                  onSetChatFontScale = viewModel::setChatFontScale,
+                  onOpenExternalUrl = onOpenExternalUrl,
+                  onRefreshBots = {
+                    val client = viewModel.activeClient.value
+                    if (client != null) {
+                      viewModel.settings.run(
+                        "Refresh bots",
+                        { client.listBots() },
+                        onSuccess = {},
+                        onError = { viewModel.showMessage(it) },
+                      )
+                    }
+                  },
                   hubs = hubs,
                   activeHub = activeHub,
                   hubState = hubState,
@@ -555,6 +576,7 @@ fun BokyNavHost(
       composable<ChatRoute> { backStackEntry ->
         val route = backStackEntry.toRoute<ChatRoute>()
         ChatScreen(
+          chatFontScale = chatFontScale,
           hub = activeHub,
           hubState = hubState,
           connectionState = connectionState,
@@ -630,6 +652,15 @@ fun BokyNavHost(
           onLoadTraceSteps = { runId -> viewModel.loadRunTraceSteps(runId) },
         )
       }
+    }
+
+    stepUpPrompt?.let { prompt ->
+      StepUpReauthDialog(
+        prompt = prompt,
+        submitStepUpPassword = viewModel::submitStepUpPassword,
+        startStepUpPasskey = { viewModel.startStepUpPasskey(onLaunchCustomTab) },
+        cancelStepUp = viewModel::cancelStepUp,
+      )
     }
 
     SnackbarHost(
