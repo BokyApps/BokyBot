@@ -1223,6 +1223,22 @@ const NO_TARGET: Record<string, string> = {
     "another user's accountId is NotFound; swept in git/service.test.ts",
   "git.bot.sync":
     "only syncs bots owned by the caller; swept in git/service.test.ts",
+  // External Bot Bridge: every RPC is scoped by the connection's identity; another user's
+  // app id is NotFound and their bots can't be linked. Swept in hub/src/bridge/service.test.ts.
+  "bridge.list":
+    "the caller's own external apps only; swept in bridge/service.test.ts",
+  "bridge.create":
+    "creates under the caller's own user, with only their own bots; swept in bridge/service.test.ts",
+  "bridge.update":
+    "another user's id is NotFound, and another user's bot is refused; swept in bridge/service.test.ts",
+  "bridge.rotateToken":
+    "another user's id is NotFound; swept in bridge/service.test.ts",
+  "bridge.rotateWebhookSecret":
+    "another user's id is NotFound; swept in bridge/service.test.ts",
+  "bridge.delete":
+    "another user's id is NotFound and deletes nothing; swept in bridge/service.test.ts",
+  "bridge.testWebhook":
+    "another user's id is NotFound before any request; swept in bridge/service.test.ts",
   // CN-09: the optional Composio connector. Everything is scoped by the authenticated
   // connection's identity and the RPCs take no user id; another user's status is empty
   // and their unlink/renameAccount against Alice's accountId fails without calling upstream.

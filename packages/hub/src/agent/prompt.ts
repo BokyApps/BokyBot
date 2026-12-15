@@ -399,6 +399,8 @@ export function buildRuntimeInstructions(ctx: {
   rules?: string;
   capabilities: string;
   repos?: string;
+  /** External Bot Bridge: the connected external apps section; empty for none. */
+  externalApps?: string;
   /** The bot's enabled skills as `skillsPrompt` renders them (K-01); empty for none. */
   skills?: string;
   /** DF-64: the run's Hub tools as the bridge exposes them. */
@@ -443,6 +445,7 @@ export function buildRuntimeInstructions(ctx: {
     ctx.devices?.reach.trim() ?? "",
     ctx.capabilities,
     ctx.repos?.trim() ?? "",
+    ctx.externalApps?.trim() ?? "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -468,6 +471,8 @@ export function buildSystemPrompt(ctx: {
   skills?: string;
   /** Granted GitHub/Forgejo repositories section; empty for none. */
   repos?: string;
+  /** External Bot Bridge: the connected external apps section; empty for none. */
+  externalApps?: string;
   /** OB-51: the Hub names this run offers, so the knowledge rule names only real tools. */
   tools?: readonly string[];
   /** OB-51: the user's primary bot's name, from storage. Absent: none (or unknown). */
@@ -494,6 +499,7 @@ export function buildSystemPrompt(ctx: {
   if (ctx.reach?.trim()) sections.push(ctx.reach.trim());
   if (ctx.skills?.trim()) sections.push(ctx.skills.trim());
   if (ctx.repos?.trim()) sections.push(ctx.repos.trim());
+  if (ctx.externalApps?.trim()) sections.push(ctx.externalApps.trim());
   // OB-51: stable rules, before the changing context (DF-34's cache order).
   const knowledge = knowledgeSection(apiTools);
   if (knowledge) sections.push(knowledge);

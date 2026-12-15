@@ -1,4 +1,5 @@
 export * from "./bot-presets.ts";
+export * from "./bridge.ts";
 export * from "./browser-help.ts";
 export * from "./capabilities.ts";
 export * from "./common.ts";

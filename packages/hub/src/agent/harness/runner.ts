@@ -511,6 +511,8 @@ export async function executeRuntime(
         ...(brain.reasoning ? { reasoning: brain.reasoning } : {}),
         capabilities: options.capabilityContext?.(bot) ?? "",
         repos: options.gitRepoContext?.(userId, bot) ?? "",
+        externalApps:
+          options.externalAppContext?.(userId, bot, conversationId) ?? "",
         ...(ctx.skillsSection ? { skills: ctx.skillsSection } : {}),
         tools: mcp.catalog(),
         bots: ctx.roster,

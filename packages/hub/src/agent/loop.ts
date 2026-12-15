@@ -163,6 +163,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const orderedBy = new Map<RunId, { botId: BotId; name: string }>();
   /** OB-99: chat runs a program started (`SendParams.automated`), while they run. */
   const automatedRuns = new Set<RunId>();
+  /** External Bot Bridge: chat runs an external app started (`SendParams.external`). */
+  const externalRuns = new Set<RunId>();
 
   const cost = createCostAccounting({
     storage,
@@ -207,10 +209,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     automated = false,
     fromTask?: TaskRunContext,
     fromProactive?: ProactiveRunContext,
+    external = false,
   ): Promise<Run> {
     const signal = controller.signal;
     // OB-99: read by `executeTurnLoop` for this run's `personTyped`; gone when it ends.
     if (automated) automatedRuns.add(run.id);
+    if (external) externalRuns.add(run.id);
     // DF-38: the wait comes before the run's clock starts, so a reset hours away isn't a timeout.
     const heldRun = await waitForRuntimeLimit({
       storage,
@@ -250,6 +254,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       // (H-40 review 1).
       controller.abort();
       automatedRuns.delete(run.id);
+      externalRuns.delete(run.id);
     }
   }
 
@@ -325,7 +330,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       !fromRoutine &&
       delegation === undefined &&
       fromHandoff === undefined &&
-      !automatedRuns.has(runId);
+      !automatedRuns.has(runId) &&
+      !externalRuns.has(runId);
 
     const state = new TurnState({
       taintSources: run.taintSources,
@@ -340,6 +346,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         personTyped,
         servedProxy:
           automatedRuns.has(runId) || delegation?.servedProxy === true,
+        externalApp:
+          externalRuns.has(runId) || delegation?.externalApp === true,
       },
       onTaint: (sources) => {
         stream.commit((emit) => {

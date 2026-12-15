@@ -86,6 +86,10 @@ describe("no raw secrets in the contract (PR-34)", () => {
     // Secret Vault and never returned on views or events.
     "ClientToHub git.account.add params .token",
     "ClientToHub git.account.update params .token",
+    // External Bot Bridge: the app's bearer token, shown to its owner once when made or
+    // rotated. The Hub stores only its SHA-256; no view, event or log carries it again.
+    "ClientToHub bridge.create result .token",
+    "ClientToHub bridge.rotateToken result .token",
   ]);
 
   function walk(schema: unknown, at: string, out: string[]) {

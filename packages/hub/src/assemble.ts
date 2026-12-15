@@ -92,6 +92,13 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   let projects: ReturnType<typeof wireAgent>["projects"] | undefined;
   let configStepUpCall: ConfigStepUpCall | undefined;
   let invalidateHarnesses: (() => void) | undefined;
+  // External Bot Bridge: committed events feed its streamed answers (bound after step 9).
+  let bridgeEvents:
+    | ((
+        userId: import("@bokybot/protocol").UserId,
+        events: readonly import("@bokybot/protocol").Event[],
+      ) => void)
+    | undefined;
   let clearRunSudo:
     | ((
         userId: import("@bokybot/protocol").UserId,
@@ -122,6 +129,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       }
     },
     observe: (userId, events) => {
+      bridgeEvents?.(userId, events);
       for (const e of events) {
         if (e.type === "run.finished") {
           clearRunSudo?.(userId, e.data.run.id);
@@ -270,6 +278,9 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   connW.bindWake((userId, params, origin) =>
     agentW.agent.send(userId, params, origin),
   );
+  // External Bot Bridge: an app's message runs through the same loop, as its owner.
+  connW.bridge.bindAgent(agentW.agent);
+  bridgeEvents = connW.bridge.onEvents;
 
   // 10. The Hub's own liveness (H-85).
   const hubStatus = createHubStatus({
@@ -322,6 +333,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     providers: prov.providers,
     desktop: nodeW.desktop,
     remoteMcp: connW.remoteMcp,
+    bridge: connW.bridge,
     proxy: agentW.proxy,
     agent: agentW.agent,
     projects: agentW.projects,
@@ -391,6 +403,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       nodeW.hubNode.stop();
       connW.purelymail.close();
       connW.agentMail.close();
+      connW.bridge.close();
       clearInterval(accountsW.sweep);
       clearInterval(sweeps.quarantineSweep);
       clearInterval(sweeps.uploadSweep);

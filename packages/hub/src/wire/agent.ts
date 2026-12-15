@@ -42,6 +42,7 @@ import {
 } from "../bots/config-tools.ts";
 import { createBotManager } from "../bots/index.ts";
 import { botTools } from "../bots/tools.ts";
+import { bridgeTools } from "../bridge/index.ts";
 import { BOSS_RECIPE_TOOLS } from "../capabilities/recipes/boss.ts";
 import { featureTool } from "../features.ts";
 import { sendFileTool } from "../files/send.ts";
@@ -67,7 +68,6 @@ import {
   botWorkspace,
   hubRuntimeFolders,
   hubSendFolders,
-  projectWorkspace,
 } from "../runtimes/folders.ts";
 import { runtimeLimits } from "../runtimes/limits.ts";
 import { skillReadTool } from "../skills/index.ts";
@@ -137,8 +137,7 @@ export interface WireAgent {
 }
 
 export function wireAgent(deps: WireAgentDeps): WireAgent {
-  const { config, options, logger, now, modelFor, approvals, quarantine } =
-    deps;
+  const { config, logger, now, modelFor, approvals, quarantine } = deps;
   const { feature, storage, stream, facts, skills, attachments } = deps.boot;
   const {
     accounts,
@@ -164,6 +163,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   const remoteMcp = deps.connectors.remoteMcp;
   const agentMail = deps.connectors.agentMail;
   const gitRepos = deps.connectors.gitRepos;
+  const bridge = deps.connectors.bridge;
+  // External Bot Bridge: offered to a bot only while an enabled app has it on its allowlist.
+  const externalAppTools = bridgeTools(bridge);
   const connectorHubTools = deps.connectors.connectorHubTools;
   const bossRecipes = deps.capabilities.bossRecipes;
   const capabilityTools = deps.capabilities.capabilityTools;
@@ -378,6 +380,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     // BE-02: send and reply by email from the bot's own AgentMail address.
     ...agentMail.tools,
     ...gitRepos.tools,
+    ...externalAppTools,
     // DA-06: a scratchpad to reason in, and a plan for the conversation. Both are the
     // model's own text, so neither taints the run (see `HubTool.taints`).
     thinkTool,
@@ -498,11 +501,13 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       ...remoteMcp.toolsFor(userId, bot),
     ],
     capabilityTools: (userId, bot) =>
-      [...capabilityTools, ...gitRepos.tools]
+      [...capabilityTools, ...gitRepos.tools, ...externalAppTools]
         .filter((t) => t.offeredTo?.(userId, bot))
         .map((t) => t.def.spec.name),
     capabilityContext: capabilities.context,
     gitRepoContext: (userId, bot) => gitRepos.promptContext(userId, bot),
+    externalAppContext: (userId, bot, conversationId) =>
+      bridge.promptContext(userId, bot, conversationId),
     prepareRepos: (userId, bot, signal) =>
       gitRepos.prepareBotRepos(userId, bot, signal),
     // SB-03b: the node's own ceiling (SB-04, OQ-09) caps the run before it is dispatched.

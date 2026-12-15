@@ -243,6 +243,7 @@ export function createHandoffCoordinator(
       allowedDevices,
       unattended,
       ...(state.provenance.servedProxy ? { servedProxy: true } : {}),
+      ...(state.provenance.externalApp ? { externalApp: true } : {}),
       remainingTurns: Math.max(0, stepBudget - state.turnsUsed),
     });
     note("info", `handing this conversation to ${clip(target.name, 80)}`);
@@ -306,6 +307,8 @@ export function createHandoffCoordinator(
           ? { originDeviceId: ended.originDeviceId }
           : {}),
         ...(pending.servedProxy ? { automated: true as const } : {}),
+        // External Bot Bridge: the peer answers the same external app's request.
+        ...(pending.externalApp ? { external: true as const } : {}),
       },
       { handoff },
     ).catch((e: unknown) => {

@@ -240,6 +240,11 @@ describe("no secrets in the schema", () => {
     // discovery read and every request is checked against.
     "mcp_connectors.oauth_token_endpoint",
     "mcp_oauth_pending.token_endpoint",
+    // External Bot Bridge: the bearer token's SHA-256 digest and its first characters for
+    // display (neither authenticates), and a vault ref to the sealed webhook secret.
+    "external_apps.token_hash",
+    "external_apps.token_prefix",
+    "external_apps.webhook_secret_enc",
   ]);
 
   test("no column of any table can hold a raw secret", () => {
@@ -749,6 +754,7 @@ describe("SQL is never built from strings", () => {
     import.meta.dir,
     join(import.meta.dir, "..", "memory"),
     join(import.meta.dir, "..", "projects"),
+    join(import.meta.dir, "..", "bridge"),
   ];
   const files = dirs.flatMap((dir) =>
     readdirSync(dir)

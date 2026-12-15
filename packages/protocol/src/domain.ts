@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ConversationExternalApp } from "./bridge.ts";
 import { CapabilitySelections } from "./capabilities.ts";
 import {
   ErrorInfo,
@@ -760,6 +761,12 @@ export const Conversation = z.object({
    * as the default (`DEFAULT_TOPIC_EXPIRY_DAYS`); a main chat has none.
    */
   expiryDays: z.number().int().positive().max(3650).nullable().optional(),
+  /**
+   * External Bot Bridge: this conversation is the dedicated thread between one external app
+   * and `botId`. Read from the Hub's own link, never from a client. Absent for every other
+   * conversation, so clients that don't know the bridge see an ordinary topical chat.
+   */
+  externalApp: ConversationExternalApp.optional(),
 });
 export type Conversation = z.infer<typeof Conversation>;
 

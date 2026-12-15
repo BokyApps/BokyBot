@@ -115,6 +115,12 @@ export interface CallToAuthorize {
    */
   ceiling?: SafetyPreset;
   /**
+   * External Bot Bridge: the run answers (or descends from) a message an external app sent
+   * through the bridge. Its owner did not type it, so no non-read call runs unasked and no
+   * approval model decides for them: every write, exec and destructive call asks the owner.
+   */
+  externalApp?: boolean;
+  /**
    * The run has nobody to answer an approval: a routine's (H-30). An `ask` must be refused,
    * never sent to a person or the approval model (SEC-33).
    */
@@ -234,6 +240,15 @@ export interface AgentLoopOptions {
   capabilityTools?: (userId: UserId, bot: Bot) => readonly string[];
   capabilityContext?: (bot: Bot) => string;
   gitRepoContext?: (userId: UserId, bot: Bot) => string;
+  /**
+   * External Bot Bridge: a prompt section naming the external apps this bot may message,
+   * and, in an app's dedicated thread, who is speaking. Empty for none.
+   */
+  externalAppContext?: (
+    userId: UserId,
+    bot: Bot,
+    conversationId: ConversationId,
+  ) => string;
   prepareRepos?: (
     userId: UserId,
     bot: Bot,
@@ -272,6 +287,8 @@ export interface AgentLoopOptions {
     access: string;
     skills: string;
     repos?: string;
+    /** External Bot Bridge: `externalAppContext`'s section; empty for none. */
+    externalApps?: string;
     /** OB-51: the Hub tools this run has, by name. */
     tools?: readonly string[];
     /** OB-51: the user's primary bot's name, from storage. */
@@ -542,6 +559,12 @@ export interface SendParams {
    * `chat.send` handler drops it, so the wire can never claim or clear it.
    */
   automated?: true | undefined;
+  /**
+   * External Bot Bridge: an external app sent this into its dedicated thread. Hub-internal
+   * like `automated`: `chat.send` drops it, so the wire can never claim or clear it. The run
+   * starts tainted (`model`), never takes a steer, and every non-read call asks its owner.
+   */
+  external?: true | undefined;
 }
 
 /**
@@ -715,6 +738,8 @@ export interface Delegation {
   unattended: boolean;
   /** True when descended from a served proxy (automated) run. */
   servedProxy?: boolean;
+  /** External Bot Bridge: descended from a run an external app started. */
+  externalApp?: boolean;
   /** Model turns all of the parent's helpers share (H-40 review M1). */
   turns: { used: number };
   /** The parent run's session spend and its children's, so all share one budget (H-41 review 1). */
@@ -731,6 +756,8 @@ export interface QueuedHandoff {
   allowedDevices: Bot["allowedDevices"];
   unattended: boolean;
   servedProxy?: boolean;
+  /** External Bot Bridge: the handing run was started by an external app. */
+  externalApp?: boolean;
   remainingTurns: number;
 }
 

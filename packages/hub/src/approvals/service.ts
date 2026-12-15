@@ -770,6 +770,20 @@ export function createApprovals(options: ApprovalsOptions) {
         judge: false,
       };
     }
+    // External Bot Bridge: an external app's message is not its owner's. Any call beyond a
+    // read asks the owner on a card, whatever the mode (YOLO included), and the approval
+    // model never decides for them. A deny stays a deny.
+    if (call.externalApp === true && verdict.decision !== "deny") {
+      if (risk !== "read" || declaredRisk !== "read") {
+        verdict = {
+          decision: "ask",
+          reason: tainted ? ("tainted" as const) : ("policy" as const),
+          judge: false,
+        };
+      } else if (verdict.decision === "ask") {
+        verdict = { ...verdict, judge: false };
+      }
+    }
     if (call.botConfigChange === "review" && verdict.decision === "ask") {
       verdict = { ...verdict, judge: false };
     }
@@ -830,6 +844,8 @@ export function createApprovals(options: ApprovalsOptions) {
         options.screenTool?.(call.tool.name) === true &&
         options.alwaysAsk?.(device.id, call.tool.name) === true &&
         call.unattended !== true &&
+        // External Bot Bridge: an external app's turn never rides on the owner's grant.
+        call.externalApp !== true &&
         run !== null &&
         run.trigger !== "routine" &&
         run.routineId === undefined &&
@@ -880,7 +896,10 @@ export function createApprovals(options: ApprovalsOptions) {
     // Smart or YOLO. There the Approval brain may approve the root command, one call at a
     // time, and only for the user's own request on their own device (`authorize`).
     // Anything it doubts, and every other bot, still asks a person.
-    const rootJudge = rootJudgeFor(call, policy, ownPreset ?? undefined);
+    // External Bot Bridge: the approval model never decides an external app's root call.
+    const rootJudge =
+      call.externalApp !== true &&
+      rootJudgeFor(call, policy, ownPreset ?? undefined);
     if (privileged) {
       // OB-96: a Yolo bot of the device's own owner runs root as that owner would, like a
       // bot-only device: sudo still wants its password (the secure card, OB-92).

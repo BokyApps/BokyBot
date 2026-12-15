@@ -36,6 +36,11 @@ export interface TurnProvenance {
    * (`SendParams.automated`). Absent means false.
    */
   readonly servedProxy?: boolean;
+  /**
+   * External Bot Bridge: the run answers an external app's message (or descends from one).
+   * Every non-read call asks the owner, never the approval model. Absent means false.
+   */
+  readonly externalApp?: boolean;
 }
 
 /** How the policy (or a refusal before it) settled one call, for the run's tally. */

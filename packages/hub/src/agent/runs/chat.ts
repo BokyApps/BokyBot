@@ -75,6 +75,8 @@ export interface ChatCoordinatorDeps {
     automated?: boolean,
     fromTask?: TaskRunContext,
     fromProactive?: ProactiveRunContext,
+    /** External Bot Bridge: an external app started it (`SendParams.external`). */
+    external?: boolean,
   ) => Promise<Run>;
 }
 
@@ -473,7 +475,12 @@ export function createChatCoordinator(
       if (run.conversationId !== conversationId) continue;
       if (steerRun === undefined) steerRun = id;
     }
-    if (origin !== undefined && steerRun !== undefined) {
+    // External Bot Bridge: an external app's message never steers a run that is going (it
+    // could be the owner's own, untainted one); the bridge answers "busy" instead.
+    if (
+      (origin !== undefined || params.external === true) &&
+      steerRun !== undefined
+    ) {
       throw new RpcError(
         ErrorCode.Conflict,
         "a run is already going in this conversation",
@@ -696,6 +703,11 @@ export function createChatCoordinator(
           : ["model"]
         : [];
       const combinedProactiveTaint = [...proactiveTaint, ...uploadTaint];
+      // External Bot Bridge: another program's words, so the run is tainted from its start
+      // (INV-10). `model` is the closest existing source; a new value would break every
+      // deployed client's `TrustSource` parser.
+      const externalTaint: TrustSource[] =
+        params.external === true ? ["model"] : [];
       const originDeviceId = params.originDeviceId ?? fromTask?.originDeviceId;
       const started = storage.runs.create(userId, {
         id: runId,
@@ -739,8 +751,11 @@ export function createChatCoordinator(
                     tainted: fromOrder.tainted || uploadTaint.length > 0,
                     taintSources: [...fromOrder.taintSources, ...uploadTaint],
                   }
-                : uploadTaint.length > 0
-                  ? { tainted: true, taintSources: uploadTaint }
+                : externalTaint.length + uploadTaint.length > 0
+                  ? {
+                      tainted: true,
+                      taintSources: [...externalTaint, ...uploadTaint],
+                    }
                   : {}),
         ...(originDeviceId ? { originDeviceId } : {}),
       });
@@ -813,6 +828,7 @@ export function createChatCoordinator(
             params.automated === true,
             fromTask,
             fromProactive,
+            params.external === true,
           )
         : finish(userId, runId, "succeeded", undefined, undefined, {
             text: reply,
@@ -958,7 +974,11 @@ export function createChatCoordinator(
         "chat.send": async (conn, params) => {
           // No origin: a run from the wire is always the user's own (H-30). OB-99: nor may
           // the wire mark itself automated (or not); only the Hub's own callers set that.
-          const { automated: _wire, ...typed } = params as SendParams;
+          const {
+            automated: _wire,
+            external: _external,
+            ...typed
+          } = params as SendParams;
           const sent = await send(conn.identity.userId, typed);
           return {
             conversationId: sent.conversationId,

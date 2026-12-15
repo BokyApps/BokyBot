@@ -6,6 +6,7 @@
  */
 
 import type { Accounts } from "../accounts/index.ts";
+import { type BridgeService, createBridgeService } from "../bridge/index.ts";
 import { hubPublicOrigin } from "../config.ts";
 import {
   connectorTools,
@@ -41,6 +42,11 @@ export interface WireConnectors {
    * was built before the loop, so it gets the send function once that loop exists.
    */
   bindWake: (wake: WakeRun) => void;
+  /**
+   * External Bot Bridge: external apps (GrokBot, Hermes, scripts) talking to their owner's
+   * bots. Its inbound sends go through the agent loop, bound by `assembleHub` once it exists.
+   */
+  bridge: BridgeService;
 }
 
 export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
@@ -131,6 +137,13 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     purelymail,
     send: sendWake,
   });
+  const bridge = createBridgeService({
+    storage,
+    stream,
+    vault,
+    logger,
+    now,
+  });
   return {
     connectors,
     connectorHubTools,
@@ -139,6 +152,7 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     purelymail,
     agentMail,
     gitRepos,
+    bridge,
     bindWake: (bound) => {
       wake = bound;
     },
