@@ -205,8 +205,8 @@ class AuthApiException(val failure: AuthApiResult.Failure) : IOException(failure
 /**
  * Native HTTP auth client: PKCE code exchange (`POST /api/auth/app/exchange`), Bearer
  * sign-out (`POST /api/auth/logout`), and the Account & People routes Settings needs
- * (`/api/auth/state`, `reauth`, `logout-everywhere`, `password`, `totp/*`, `passkeys`,
- * `passkey/remove`, `invites*`, `members*`).
+ * (`/api/auth/state`, `reauth`, `logout-everywhere`, `password`, `totp/begin`, `totp/enable`,
+ * `passkeys`, `passkey/remove`, `invites`, `members`).
  *
  * Every request: validates the Hub origin (honouring [allowLoopbackHttp]), never follows a
  * redirect (so the Bearer header can't hop hosts), sends no cookies, bounds the reply body,
