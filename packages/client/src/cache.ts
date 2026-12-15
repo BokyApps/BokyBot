@@ -100,7 +100,7 @@ export function parseSnapshot(raw: unknown): PersistedSnapshot | undefined {
   const conversations = parseList(r.conversations, Conversation);
   const messages = parseList(r.messages, Message);
   const runs = parseList(r.runs, Run);
-  const steps = parseList(r.steps, TraceStep);
+  const steps = r.steps === undefined ? [] : parseList(r.steps, TraceStep);
   const approvals = parseList(r.approvals, Approval);
   const secretRequests = parseList(r.secretRequests, SecretRequest);
   const quarantines = parseList(r.quarantines, SecretQuarantine);

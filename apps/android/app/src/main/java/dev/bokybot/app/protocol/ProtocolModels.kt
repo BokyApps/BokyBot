@@ -430,6 +430,8 @@ data class Task(
   val lastRunId: String? = null,
   val lastRunStatus: String? = null,
   val handedOffFromBotId: String? = null,
+  val tainted: Boolean? = null,
+  val taintSources: List<String>? = null,
   val createdAt: Long = 0L,
   val updatedAt: Long = 0L,
   val settledAt: Long? = null,
@@ -559,6 +561,12 @@ data class RoutineResult(
 @Serializable
 data class RoutineDeleteResult(
   val deleted: Boolean = false,
+)
+
+@Serializable
+data class RoutineRunNowResult(
+  val runId: String,
+  val conversationId: String,
 )
 
 @Serializable

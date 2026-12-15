@@ -158,6 +158,12 @@ export interface PersistedSnapshot {
 /** How many deleted-conversation tombstones are kept. */
 export const MAX_TOMBSTONES = 1000;
 
+/** Maximum number of finished runs whose trace steps are kept in memory (LRU). Active runs are never evicted. */
+export const MAX_FINISHED_TRACE_RUNS = 12;
+
+/** Maximum number of trace steps retained in memory for a single run. */
+export const MAX_STEPS_PER_RUN = 500;
+
 /**
  * How many resolved (kept, discarded, expired) holds are kept. A pending hold is kept until
  * its expiry, after which it is pruned like a resolved one (U-34 review #5).
@@ -243,6 +249,7 @@ class Draft {
   changed = false;
   readonly #fresh = new WeakSet<object>();
   readonly #finalDirty = new Set<string>();
+  #traceDirty = false;
   /** The newest event `ts` applied, the clock the quarantine prune uses (review #5). */
   #latestTs = 0;
 
@@ -283,6 +290,8 @@ class Draft {
       case "run.updated":
       case "run.finished":
         this.putRun(e.data.run);
+        break;
+      case "run.text":
         break;
       case "trace.step":
         this.putStep(e.data.step);
@@ -475,6 +484,14 @@ class Draft {
     const isNew = !own(this.s.runs, r.id);
     this.s.runs = this.#w(this.s.runs);
     (this.s.runs as Record<string, Run>)[r.id] = r;
+    const existingSteps = own(this.s.steps, r.id);
+    if (existingSteps !== undefined) {
+      this.s.steps = this.#w(this.s.steps);
+      const rec = this.s.steps as Record<string, readonly TraceStep[]>;
+      delete rec[r.id];
+      rec[r.id] = existingSteps;
+      this.#traceDirty = true;
+    }
     if (!isNew) return;
     this.s.runIds = this.#w(this.s.runIds);
     const prev = own(this.s.runIds, r.conversationId);
@@ -487,11 +504,39 @@ class Draft {
   putStep(step: TraceStep): void {
     if (this.#gone(step.conversationId)) return;
     this.changed = true;
+    this.#traceDirty = true;
     this.s.steps = this.#w(this.s.steps);
     const prev = own(this.s.steps, step.runId);
     const steps = prev ? this.#w(prev as TraceStep[]) : [];
     upsertSorted(steps, step, (x) => x.index);
-    (this.s.steps as Record<string, readonly TraceStep[]>)[step.runId] = steps;
+    if (steps.length > MAX_STEPS_PER_RUN) {
+      steps.splice(0, steps.length - MAX_STEPS_PER_RUN);
+    }
+    const rec = this.s.steps as Record<string, readonly TraceStep[]>;
+    delete rec[step.runId];
+    rec[step.runId] = steps;
+  }
+
+  #pruneTraces(): void {
+    if (!this.#traceDirty) return;
+    const keys = Object.keys(this.s.steps);
+    if (keys.length <= MAX_FINISHED_TRACE_RUNS) return;
+    const evictable: string[] = [];
+    for (const runId of keys) {
+      const run = own(this.s.runs, runId);
+      const isActive =
+        run !== undefined && !TERMINAL_RUN_STATUSES.includes(run.status);
+      if (!isActive) {
+        evictable.push(runId);
+      }
+    }
+    if (evictable.length <= MAX_FINISHED_TRACE_RUNS) return;
+    this.s.steps = this.#w(this.s.steps);
+    const rec = this.s.steps as Record<string, readonly TraceStep[]>;
+    const dropCount = evictable.length - MAX_FINISHED_TRACE_RUNS;
+    for (let i = 0; i < dropCount; i++) {
+      delete rec[evictable[i] as string];
+    }
   }
 
   putApproval(a: Approval): void {
@@ -616,6 +661,7 @@ class Draft {
   finish(prev: HubState): HubState {
     if (!this.changed) return prev;
     this.#pruneQuarantines();
+    this.#pruneTraces();
     for (const cid of this.#finalDirty) {
       const cm = own(this.s.messages, cid);
       if (!cm) continue;
@@ -648,14 +694,14 @@ export function reduce(state: HubState, event: Event): HubState {
   return applyEvents(state, [event]);
 }
 
-/** The state as flat entity lists (for the cache). */
+/** The state as flat entity lists (for the cache). Trace steps are fetched on demand via `run.traceSteps` and never serialized into IndexedDB. */
 export function toSnapshot(state: HubState): PersistedSnapshot {
   return {
     lastSeq: state.lastSeq,
     conversations: Object.values(state.conversations),
     messages: Object.values(state.messages).flatMap((m) => m.all),
     runs: Object.values(state.runs),
-    steps: Object.values(state.steps).flat(),
+    steps: [],
     approvals: Object.values(state.approvals),
     secretRequests: Object.values(state.secretRequests),
     quarantines: Object.values(state.quarantines),
