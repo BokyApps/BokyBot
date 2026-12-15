@@ -8,6 +8,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.bokybot.app.network.CreateInviteResult
 import dev.bokybot.app.network.TotpBeginResult
 import dev.bokybot.app.protocol.ApprovalModeValues
@@ -152,6 +154,8 @@ private fun AccountSecurity(
   val actions = rememberActions(settings, toast)
   var password by remember { mutableStateOf(false) }
   var setup by remember { mutableStateOf<TotpBeginResult?>(null) }
+  DisposableEffect(Unit) { onDispose { setup = null } }
+  LifecycleEventEffect(Lifecycle.Event.ON_STOP) { setup = null }
   SettingsPanel("Account security") {
     OutlinedButton(onClick = { password = true }) { Text("Change password") }
     auth.Show { state ->
@@ -290,6 +294,8 @@ private fun People(settings: SettingsController, self: String?, toast: (String) 
   val invites = rememberPanel { account.invites() }
   val actions = rememberActions(settings, toast)
   var created by remember { mutableStateOf<CreateInviteResult?>(null) }
+  DisposableEffect(Unit) { onDispose { created = null } }
+  LifecycleEventEffect(Lifecycle.Event.ON_STOP) { created = null }
   SettingsPanel("People") {
     members.Show { people ->
       people.forEach { member ->

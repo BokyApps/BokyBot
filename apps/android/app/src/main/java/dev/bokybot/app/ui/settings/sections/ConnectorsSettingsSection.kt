@@ -6,6 +6,8 @@ import android.os.PersistableBundle
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.bokybot.app.protocol.*
 import dev.bokybot.app.ui.settings.SettingsController
 import java.net.URLEncoder
@@ -61,6 +63,7 @@ private fun ExternalApps(actions: AgentActions, bots: List<Bot>, origin: String?
   var current by remember { mutableStateOf<ExternalAppSummary?>(null) }
   var setup by remember { mutableStateOf<OneTimeSetup?>(null) }
   DisposableEffect(Unit) { onDispose { setup = null } }
+  LifecycleEventEffect(Lifecycle.Event.ON_STOP) { setup = null }
   val names = bots.associate { it.id to it.name }
   AgentData(actions, load = { listBridgeApps().apps }) { apps ->
     Button({ current = null; editing = true }, enabled = apps.size < BridgeLimits.MAX_APPS && !actions.busy) {

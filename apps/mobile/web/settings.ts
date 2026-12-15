@@ -335,6 +335,10 @@ export function mountSettings(options: SettingsOptions): SettingsScreen {
   /** Shows a card above the section; `onHide` runs when it goes, however it goes. */
   function notice(node: Node, onHide?: () => void): () => void {
     clearNotice();
+    if (!isOpen) {
+      onHide?.();
+      return () => {};
+    }
     const card = h(
       "div",
       { class: "notice", attrs: { role: "region", "aria-label": "Notice" } },
@@ -375,22 +379,24 @@ export function mountSettings(options: SettingsOptions): SettingsScreen {
     work: () => Promise<unknown>,
     done?: string,
   ): Promise<void> {
-    if (busy) return;
+    if (busy || !isOpen) return;
+    const openedSection = current;
     busy = true;
     panel.setAttribute("aria-busy", "true");
     say("Working…");
     try {
       await work();
+      if (!isOpen) return;
       // `work` may have said something itself (a test result); keep it unless told otherwise.
       if (done) say(done);
       else if (status.textContent === "Working…") say("");
     } catch (e) {
-      say(settingsErrorText(e));
+      if (isOpen) say(settingsErrorText(e));
     } finally {
       busy = false;
       panel.removeAttribute("aria-busy");
     }
-    if (isOpen && current) await render(current);
+    if (isOpen && current && current === openedSection) await render(current);
   }
 
   /** A titled block whose load can fail on its own without blanking the section. */

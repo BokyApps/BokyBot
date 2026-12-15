@@ -633,4 +633,41 @@ describe("the screen", () => {
     expect($("#settings")?.hidden).toBe(true);
     expect(open?.disabled).toBe(true);
   });
+
+  test("late vault.reveal response after closing Settings does not render the secret", async () => {
+    let releaseReveal!: (value: unknown) => void;
+    const pendingReveal = new Promise((resolve) => {
+      releaseReveal = resolve;
+    });
+    const s = setup({
+      rpc: (method) => {
+        if (method === "vault.list") {
+          return {
+            items: [
+              {
+                id: "vlt_late",
+                name: "Late key",
+                kind: "api_key",
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ],
+          };
+        }
+        if (method === "secret.list") return { secrets: [] };
+        if (method === "vault.reveal") return pendingReveal;
+        return {};
+      },
+    });
+    await s.drawer.open("vault");
+    await until(() => Boolean($('[data-action="reveal"]')));
+    ($('[data-action="reveal"]') as HTMLButtonElement).click();
+    s.drawer.close();
+    releaseReveal({ values: { key: "never-render-after-close" } });
+    await Bun.sleep(20);
+    expect($("#settings")?.textContent ?? "").not.toContain(
+      "never-render-after-close",
+    );
+    expect($('[data-secret=""]')).toBeNull();
+  });
 });
