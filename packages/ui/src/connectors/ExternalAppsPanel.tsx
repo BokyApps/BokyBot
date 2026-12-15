@@ -77,9 +77,10 @@ export interface BridgeSetup {
 // ── Pure helpers (tested without a DOM) ────────────────────────────────────────
 
 /**
- * The Hub's HTTP origin from the client's WebSocket URL (`wss://hub/ws/client` →
+ * The Hub's HTTP base from the client's WebSocket URL (`wss://hub/ws/client` →
  * `https://hub`), so the snippets point at the Hub even when the page is served elsewhere
- * (the phone app). Falls back to the page's origin.
+ * (the phone app). A Hub behind a path prefix (`wss://proxy/boky/ws/client`) keeps it
+ * (`https://proxy/boky`). Falls back to the page's origin.
  */
 export function hubHttpOrigin(
   clientUrl: string | undefined,
@@ -88,10 +89,13 @@ export function hubHttpOrigin(
   if (clientUrl) {
     try {
       const url = new URL(clientUrl);
+      const prefix = url.pathname.endsWith("/ws/client")
+        ? url.pathname.slice(0, -"/ws/client".length)
+        : "";
       if (url.protocol === "wss:" || url.protocol === "https:")
-        return `https://${url.host}`;
+        return `https://${url.host}${prefix}`;
       if (url.protocol === "ws:" || url.protocol === "http:")
-        return `http://${url.host}`;
+        return `http://${url.host}${prefix}`;
     } catch {
       // Not a URL: use the page's own origin below.
     }
@@ -129,16 +133,20 @@ export function mcpConfigSnippet(
 /** A shell-safe single-quoted word (the token and URLs never hold a quote, but be sure). */
 const sq = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
-/** A `curl` that sends one message to a bot and waits for its reply. */
+/**
+ * A `curl` that sends one message to a bot and waits for its reply. `bot` is the bot's id
+ * (unambiguous even when two bots share a name); without one, a `<bot>` placeholder.
+ */
 export function curlMessageSnippet(
   origin: string,
-  bot: string,
+  bot: BotId | undefined,
   token: string,
   appName: string,
 ): string {
   const body = JSON.stringify({ text: `Hello from ${appName}`, wait: true });
+  const path = bot === undefined ? "<bot>" : encodeURIComponent(bot);
   return [
-    `curl -sS -X POST ${sq(`${bridgeBase(origin)}/bots/${encodeURIComponent(bot)}/messages`)} \\`,
+    `curl -sS -X POST ${sq(`${bridgeBase(origin)}/bots/${path}/messages`)} \\`,
     `  -H ${sq(`Authorization: Bearer ${token}`)} \\`,
     `  -H 'Content-Type: application/json' \\`,
     `  -d ${sq(body)}`,
@@ -187,6 +195,13 @@ const hostOf = (raw: string) => {
 
 type FormState = { mode: "create" } | { mode: "edit"; id: ExternalAppId };
 
+/** The row actions that ask before they act. */
+type Confirm = "delete" | "token" | "secret";
+
+/** Why a create or rotate button waits: one secret on screen at a time. */
+const SETUP_OPEN =
+  "Close the Quick setup card first, once its secrets are saved.";
+
 type Pending = {
   /** Why the Hub asks, shown in the dialog. */
   reason: string;
@@ -224,6 +239,7 @@ export function ExternalAppsPanel({
     initialApps ? [...initialApps] : undefined,
   );
   const [bots, setBots] = useState<readonly Bot[] | undefined>(initialBots);
+  const [botsError, setBotsError] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const [form, setForm] = useState<FormState | null>(null);
   const [busy, setBusy] = useState<string>();
@@ -235,7 +251,7 @@ export function ExternalAppsPanel({
   >({});
   const [confirming, setConfirming] = useState<{
     id: ExternalAppId;
-    what: "delete" | "token";
+    what: Confirm;
   }>();
   const [pending, setPending] = useState<Pending>();
 
@@ -278,7 +294,7 @@ export function ExternalAppsPanel({
         );
       },
       () => {
-        if (live) setBots([]);
+        if (live) setBotsError(true);
       },
     );
     return () => {
@@ -286,13 +302,21 @@ export function ExternalAppsPanel({
     };
   }, [client, initialBots]);
 
-  const put = (app: ExternalAppSummary) =>
+  const put = (app: ExternalAppSummary) => {
+    // A webhook test speaks of the URL it reached; a new or removed URL makes it stale.
+    const before = apps?.find((x) => x.id === app.id);
+    if (before && before.webhookUrl !== app.webhookUrl)
+      setTests((t) => {
+        const { [app.id]: _gone, ...rest } = t;
+        return rest;
+      });
     setApps((xs) => {
       const list = xs ?? [];
       return list.some((x) => x.id === app.id)
         ? list.map((x) => (x.id === app.id ? app : x))
         : [...list, app];
     });
+  };
 
   /**
    * Runs one call; a `ReauthRequired` parks it behind the sign-in dialog and runs it once
@@ -391,7 +415,9 @@ export function ExternalAppsPanel({
   const toggle = (app: ExternalAppSummary) =>
     run(
       `toggle:${app.id}`,
-      "Turning an external app on gives it access to your bots again, so the Hub asks again.",
+      app.enabled
+        ? "Turning an external app off changes its access, so the Hub asks again."
+        : "Turning an external app on gives it access to your bots again, so the Hub asks again.",
       async () => {
         const r = await client.bridgeUpdate({
           id: app.id,
@@ -427,6 +453,7 @@ export function ExternalAppsPanel({
       async () => {
         const r = await client.bridgeRotateWebhookSecret(app.id);
         put(r.app);
+        setConfirming(undefined);
         setSetup({
           app: r.app,
           webhookSecret: r.webhookSecret,
@@ -483,9 +510,10 @@ export function ExternalAppsPanel({
         <QuickSetup
           setup={setup}
           origin={hubOrigin}
-          firstBot={
+          firstBot={setup.app.botIds[0]}
+          firstBotName={
             setup.app.botIds[0] !== undefined
-              ? (botName(setup.app.botIds[0]) ?? setup.app.botIds[0])
+              ? botName(setup.app.botIds[0])
               : undefined
           }
           {...(clipboard ? { clipboard } : {})}
@@ -527,6 +555,7 @@ export function ExternalAppsPanel({
                     mode="edit"
                     app={app}
                     bots={bots}
+                    botsError={botsError}
                     busy={busy === `edit:${app.id}`}
                     onSubmit={(d) => void submit(d)}
                     onCancel={() => {
@@ -543,6 +572,7 @@ export function ExternalAppsPanel({
                     busy={busy}
                     now={clock()}
                     test={tests[app.id]}
+                    setupOpen={setup !== undefined}
                     confirming={
                       confirming?.id === app.id ? confirming.what : undefined
                     }
@@ -557,6 +587,9 @@ export function ExternalAppsPanel({
                       setConfirming({ id: app.id, what: "token" })
                     }
                     onRotateToken={() => void rotateToken(app)}
+                    onAskSecret={() =>
+                      setConfirming({ id: app.id, what: "secret" })
+                    }
                     onRotateSecret={() => void rotateSecret(app)}
                     onAskDelete={() =>
                       setConfirming({ id: app.id, what: "delete" })
@@ -572,6 +605,7 @@ export function ExternalAppsPanel({
             <AppForm
               mode="create"
               bots={bots}
+              botsError={botsError}
               busy={busy === "create"}
               onSubmit={(d) => void submit(d)}
               onCancel={() => {
@@ -583,7 +617,8 @@ export function ExternalAppsPanel({
             <button
               type="button"
               className={`${primaryClass} self-start`}
-              disabled={busy !== undefined}
+              disabled={busy !== undefined || setup !== undefined}
+              title={setup !== undefined ? SETUP_OPEN : undefined}
               onClick={() => {
                 setForm({ mode: "create" });
                 setError(undefined);
@@ -624,12 +659,14 @@ function AppCard({
   busy,
   now,
   test,
+  setupOpen,
   confirming,
   onEdit,
   onToggle,
   onTest,
   onAskToken,
   onRotateToken,
+  onAskSecret,
   onRotateSecret,
   onAskDelete,
   onDelete,
@@ -640,12 +677,15 @@ function AppCard({
   busy: string | undefined;
   now: number;
   test: BridgeTestWebhookResult | undefined;
-  confirming: "delete" | "token" | undefined;
+  /** A Quick setup card is on screen: no new secret may replace it yet. */
+  setupOpen: boolean;
+  confirming: Confirm | undefined;
   onEdit: () => void;
   onToggle: () => void;
   onTest: () => void;
   onAskToken: () => void;
   onRotateToken: () => void;
+  onAskSecret: () => void;
   onRotateSecret: () => void;
   onAskDelete: () => void;
   onDelete: () => void;
@@ -803,6 +843,31 @@ function AppCard({
             </button>
           </div>
         </div>
+      ) : confirming === "secret" ? (
+        <div className="flex flex-col gap-2 rounded-card border border-border bg-bg p-3">
+          <p className="text-sm text-fg">
+            Make a new signing secret for {name}? Webhooks are signed with the
+            new one at once, so the app must check with it.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={primaryClass}
+              disabled={anyBusy}
+              onClick={onRotateSecret}
+            >
+              {busy === `secret:${app.id}` ? "Making…" : "Yes, new secret"}
+            </button>
+            <button
+              type="button"
+              className={quietClass}
+              disabled={anyBusy}
+              onClick={onKeep}
+            >
+              Keep the old one
+            </button>
+          </div>
+        </div>
       ) : (
         <div className="flex flex-wrap gap-2">
           <button
@@ -829,7 +894,8 @@ function AppCard({
             type="button"
             className={quietClass}
             aria-label={`Rotate token of ${name}`}
-            disabled={anyBusy}
+            disabled={anyBusy || setupOpen}
+            title={setupOpen ? SETUP_OPEN : undefined}
             onClick={onAskToken}
           >
             Rotate token
@@ -839,10 +905,11 @@ function AppCard({
               type="button"
               className={quietClass}
               aria-label={`Rotate webhook secret of ${name}`}
-              disabled={anyBusy}
-              onClick={onRotateSecret}
+              disabled={anyBusy || setupOpen}
+              title={setupOpen ? SETUP_OPEN : undefined}
+              onClick={onAskSecret}
             >
-              {busy === `secret:${app.id}` ? "Rotating…" : "Rotate secret"}
+              Rotate secret
             </button>
           ) : null}
           <button
@@ -874,6 +941,7 @@ function AppForm({
   mode,
   app,
   bots,
+  botsError,
   busy,
   onSubmit,
   onCancel,
@@ -881,6 +949,8 @@ function AppForm({
   mode: "create" | "edit";
   app?: ExternalAppSummary;
   bots: readonly Bot[] | undefined;
+  /** The bot list couldn't be read: the allowlist is left as it is. */
+  botsError: boolean;
   busy: boolean;
   onSubmit: (draft: AppDraft) => void;
   onCancel: () => void;
@@ -897,14 +967,12 @@ function AppForm({
   const [problem, setProblem] = useState<string>();
   const hasUrl = webhookUrl.trim() !== "";
   const generateSecret = secretChoice ?? hasUrl;
-  // A bot that is linked but no longer offered (archived) stays listed, so saving the form
-  // doesn't silently unlink it.
-  const offered: { id: BotId; name: string }[] = [
-    ...(bots ?? []).map((b) => ({ id: b.id, name: b.name })),
-    ...botIds
-      .filter((id) => !(bots ?? []).some((b) => b.id === id))
-      .map((id) => ({ id, name: "Unknown bot" })),
-  ];
+  // A linked bot that is no longer offered (archived, or no longer the user's) can't be
+  // linked again: the Hub would refuse the whole save. It is dropped on save, and said so.
+  const known = bots !== undefined && !botsError;
+  const gone = known
+    ? botIds.filter((id) => !bots.some((b) => b.id === id))
+    : [];
 
   const save = (event: FormEvent) => {
     event.preventDefault();
@@ -927,7 +995,7 @@ function AppForm({
     setProblem(undefined);
     onSubmit({
       name: trimmed,
-      botIds,
+      botIds: known ? botIds.filter((id) => !gone.includes(id)) : botIds,
       webhookUrl: url,
       allowPrivateWebhook: hasUrl ? allowPrivate : false,
       generateWebhookSecret: hasUrl && generateSecret,
@@ -959,15 +1027,20 @@ function AppForm({
         <p className="text-xs text-muted">
           Only the bots you check. Any other bot is invisible to the app.
         </p>
-        {bots === undefined ? (
+        {botsError ? (
+          <p role="alert" className="text-xs text-danger">
+            Your bots couldn't be read, so the bots it can talk to stay as they
+            are. Reopen Settings to try again.
+          </p>
+        ) : bots === undefined ? (
           <p className="text-xs text-muted">Reading your bots…</p>
-        ) : offered.length === 0 ? (
+        ) : bots.length === 0 ? (
           <p className="text-xs text-muted">
             You have no bots of your own yet.
           </p>
         ) : (
           <div className="grid min-w-0 gap-2 sm:grid-cols-2">
-            {offered.map((b) => {
+            {bots.map((b) => {
               const checked = botIds.includes(b.id);
               return (
                 <label
@@ -995,6 +1068,13 @@ function AppForm({
             })}
           </div>
         )}
+        {gone.length > 0 ? (
+          <p role="note" className="text-xs text-muted">
+            {gone.length === 1
+              ? "1 linked bot was archived or is no longer yours. It is unlinked when you save."
+              : `${gone.length} linked bots were archived or are no longer yours. They are unlinked when you save.`}
+          </p>
+        ) : null}
       </fieldset>
 
       <div className="flex min-w-0 flex-col gap-2">
@@ -1042,6 +1122,11 @@ function AppForm({
                 />
                 Sign webhooks with a secret (HMAC-SHA256)
               </label>
+            ) : app && !app.hasWebhookSecret ? (
+              <p role="note" className="text-xs text-muted">
+                Webhooks to this app are unsigned. After saving, use Rotate
+                secret on its card to sign them.
+              </p>
             ) : null}
           </>
         ) : null}
@@ -1081,12 +1166,15 @@ function QuickSetup({
   setup,
   origin,
   firstBot,
+  firstBotName,
   clipboard,
   onClose,
 }: {
   setup: BridgeSetup;
   origin: string;
-  firstBot: string | undefined;
+  /** The first allow-listed bot's id, which the curl test addresses. */
+  firstBot: BotId | undefined;
+  firstBotName: string | undefined;
   clipboard?: ClipboardWriter;
   onClose: () => void;
 }) {
@@ -1125,12 +1213,12 @@ function QuickSetup({
             label="HTTP quick test"
             hint={
               firstBot
-                ? `Sends one message to ${visible(firstBot)} and waits for the reply.`
-                : "Replace <bot> with one of the app's bots."
+                ? `Sends one message to ${visible(firstBotName ?? "the first bot")} and waits for the reply.`
+                : "Replace <bot> with the id or name of one of the app's bots."
             }
             value={curlMessageSnippet(
               origin,
-              firstBot ?? "<bot>",
+              firstBot,
               setup.token,
               setup.app.name,
             )}

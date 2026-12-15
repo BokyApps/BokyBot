@@ -126,18 +126,25 @@ mounted under `ConnectorsSection` in `boot.tsx`; client calls `HubClient.bridge*
 - **List:** one card per app with name, slug, Active/Disabled switch (`bridge.update { enabled }`),
   pills for the allow-listed bots, token prefix, webhook host (signed/unsigned, local allowed),
   pending outbox count (when > 0) and last seen. Actions: Edit, Test webhook (status + latency or
-  error), Rotate token (asks first: the old token dies at once), Rotate secret, Delete (asks first).
+  error), Rotate token and Rotate secret (each asks first: the old one stops working at once),
+  Delete (asks first). While a Quick setup card is open, Add and both Rotate buttons wait, so a
+  second secret can't replace one not yet copied. A changed or removed webhook clears its last
+  test result.
 - **Form:** name, one checkbox per bot the user **owns** (shared bots owned by someone else are
   not offered, since the Hub refuses them), optional webhook URL (validated with
   `BridgeWebhookUrl` before sending), "Allow local / Tailscale webhook URL", and on create "Sign
-  webhooks with a secret" (checked by default once a URL is typed). Edit sends only changed fields.
+  webhooks with a secret" (checked by default once a URL is typed); on edit, an unsigned app is
+  pointed at Rotate secret. Edit sends only changed fields. A linked bot that is no longer
+  offered (archived, not the user's) is dropped on save with a note, since the Hub would refuse
+  the whole list; if the bot list can't be read, the allowlist is left untouched.
 - **Quick setup card:** after `bridge.create`, `bridge.rotateToken` or
   `bridge.rotateWebhookSecret`, a one-time card with Copy buttons for the bearer token, an MCP
   config (`mcpServers.bokybot-<slug>` → `type: "http"`, `<hub>/api/bridge/v1/mcp`, bearer
-  header), a `curl` message test against the first allowed bot, the SSE `curl -N …/events` line,
+  header), a `curl` message test against the first allowed bot (by id), the SSE `curl -N …/events` line,
   and the webhook secret. The secrets live only in that card's React state and are dropped on
-  "Done". The Hub origin is derived from the client's WebSocket URL (`wss://` → `https://`), so
-  the snippets are right inside the phone app too.
+  "Done". The Hub origin is derived from the client's WebSocket URL (`wss://` → `https://`,
+  keeping any path prefix before `/ws/client`), so the snippets are right inside the phone app
+  and behind a reverse proxy too.
 - **Step-up:** any `ReauthRequired` opens the shared `Reauth` dialog over the panel (the form
   keeps its input) and the call is retried once after a successful sign-in.
 - **Chat badge:** a conversation with `externalApp` gets a "Bridge" badge

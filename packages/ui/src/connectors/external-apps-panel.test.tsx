@@ -194,6 +194,10 @@ describe("the snippets and lines the panel builds", () => {
     expect(hubHttpOrigin("not a url", "https://page.example")).toBe(
       "https://page.example",
     );
+    // A Hub behind a path prefix keeps it, so the snippets reach it through the proxy.
+    expect(hubHttpOrigin("wss://proxy.example.com/boky/ws/client", "x")).toBe(
+      "https://proxy.example.com/boky",
+    );
   });
 
   test("the MCP config points at the bridge's MCP endpoint with the bearer header", () => {
@@ -210,14 +214,18 @@ describe("the snippets and lines the panel builds", () => {
   });
 
   test("the curl snippets post to a bot's messages and stream the events", () => {
-    const post = curlMessageSnippet(ORIGIN, "Alfred", TOKEN, "Hermes");
+    const post = curlMessageSnippet(ORIGIN, alfred.id, TOKEN, "Hermes");
     expect(post).toContain(
-      "'https://hub.example.com/api/bridge/v1/bots/Alfred/messages'",
+      `'https://hub.example.com/api/bridge/v1/bots/${alfred.id}/messages'`,
+    );
+    // Without a bot, the placeholder is left as typed for the person to replace.
+    expect(curlMessageSnippet(ORIGIN, undefined, TOKEN, "Hermes")).toContain(
+      "/api/bridge/v1/bots/<bot>/messages'",
     );
     expect(post).toContain(`'Authorization: Bearer ${TOKEN}'`);
     expect(post).toContain(`'{"text":"Hello from Hermes","wait":true}'`);
     // A quote in the app's name can't break out of the shell word.
-    expect(curlMessageSnippet(ORIGIN, "Alfred", TOKEN, "O'Neil")).toContain(
+    expect(curlMessageSnippet(ORIGIN, alfred.id, TOKEN, "O'Neil")).toContain(
       `'{"text":"Hello from O'\\''Neil","wait":true}'`,
     );
     expect(curlEventsSnippet(ORIGIN, TOKEN)).toBe(
@@ -376,7 +384,10 @@ describe("creating an app", () => {
     );
     const curl = (card.getByLabelText("HTTP quick test") as HTMLTextAreaElement)
       .value;
-    expect(curl).toContain(`${ORIGIN}/api/bridge/v1/bots/Alfred/messages`);
+    expect(curl).toContain(
+      `${ORIGIN}/api/bridge/v1/bots/${alfred.id}/messages`,
+    );
+    expect(card.getByText(/Sends one message to Alfred/)).toBeTruthy();
     expect(
       (card.getByLabelText("SSE events") as HTMLTextAreaElement).value,
     ).toContain(`${ORIGIN}/api/bridge/v1/events`);
@@ -431,7 +442,7 @@ describe("creating an app", () => {
     expect(card.queryByLabelText("Webhook signing secret")).toBeNull();
     expect(
       (card.getByLabelText("HTTP quick test") as HTMLTextAreaElement).value,
-    ).toContain("/bots/Chuck/messages");
+    ).toContain(`/bots/${chuck.id}/messages`);
   });
 
   test("a step-up answer asks the person to confirm it's them, then creates the app without retyping", async () => {
@@ -606,6 +617,10 @@ describe("a row's actions", () => {
     await click(
       q.getByRole("button", { name: "Rotate webhook secret of Hermes" }),
     );
+    // It asks first: the receiver's signature check breaks at once.
+    expect(q.getByText(/Make a new signing secret for Hermes\?/)).toBeTruthy();
+    expect(calls.some(([m]) => m === "rotateWebhookSecret")).toBe(false);
+    await click(q.getByRole("button", { name: "Yes, new secret" }));
     expect(calls.filter(([m]) => m === "rotateWebhookSecret")).toEqual([
       ["rotateWebhookSecret", "ext_hermes01"],
     ]);
@@ -677,5 +692,111 @@ describe("a row's actions", () => {
     expect(q.getByRole("alert").textContent).toBe("no such app");
     expect(lists).toBe(2);
     expect(q.queryByRole("article", { name: "Hermes" })).toBeNull();
+  });
+});
+
+describe("the review's fixes", () => {
+  test("while a Quick setup card is open, nothing can replace its secrets", async () => {
+    const { client } = fakeClient([app()]);
+    const { q } = await renderPanel(client);
+    await click(q.getByRole("button", { name: "Rotate token of Hermes" }));
+    await click(q.getByRole("button", { name: "Yes, new token" }));
+    q.getByRole("region", { name: "Quick setup for Hermes" });
+
+    for (const name of [
+      "Add external app",
+      "Rotate token of Hermes",
+      "Rotate webhook secret of Hermes",
+    ]) {
+      const button = q.getByRole("button", { name }) as HTMLButtonElement;
+      expect(`${name}: ${button.disabled}`).toBe(`${name}: true`);
+      expect(button.title).toContain("Close the Quick setup card first");
+    }
+    await click(q.getByRole("button", { name: "Done, I've saved it" }));
+    expect(
+      (q.getByRole("button", { name: "Add external app" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+
+  test("a linked bot that was archived is unlinked on save, and the form says so", async () => {
+    const archived = "bot_gone000001" as typeof alfred.id;
+    const { client, calls } = fakeClient([
+      app({ botIds: [alfred.id, archived] }),
+    ]);
+    const { q } = await renderPanel(client);
+    await click(q.getByRole("button", { name: "Edit Hermes" }));
+    const form = rtl.within(q.getByRole("form", { name: "Edit Hermes" }));
+    expect(form.getByRole("note").textContent).toContain(
+      "1 linked bot was archived",
+    );
+    await click(form.getByRole("checkbox", { name: "Chuck" }));
+    await click(form.getByRole("button", { name: "Save" }));
+    expect(calls.filter(([m]) => m === "update")).toEqual([
+      ["update", { id: "ext_hermes01", botIds: [alfred.id, chuck.id] }],
+    ]);
+  });
+
+  test("a bot list that can't be read says so, and leaves the allowlist alone", async () => {
+    const { client, calls } = fakeClient([app()], {
+      botList: (async () => {
+        throw new Error("offline");
+      }) as never,
+    });
+    const { q } = await renderPanel(client);
+    await click(q.getByRole("button", { name: "Edit Hermes" }));
+    const form = rtl.within(q.getByRole("form", { name: "Edit Hermes" }));
+    expect(form.getByRole("alert").textContent).toContain(
+      "Your bots couldn't be read",
+    );
+    expect(form.queryByText(/no bots of your own/)).toBeNull();
+    await type(form.getByLabelText("App name"), "Hermes 2");
+    await click(form.getByRole("button", { name: "Save" }));
+    expect(calls.filter(([m]) => m === "update")).toEqual([
+      ["update", { id: "ext_hermes01", name: "Hermes 2" }],
+    ]);
+  });
+
+  test("a webhook test result goes when the webhook changes", async () => {
+    const { client } = fakeClient([app()]);
+    const { q } = await renderPanel(client);
+    await click(q.getByRole("button", { name: "Test webhook of Hermes" }));
+    expect(q.getByText("Webhook answered HTTP 204 in 42 ms.")).toBeTruthy();
+    await click(q.getByRole("button", { name: "Edit Hermes" }));
+    await type(
+      q.getByLabelText("Outbound webhook URL (optional)"),
+      "https://other.example.com/hook",
+    );
+    await click(q.getByRole("button", { name: "Save" }));
+    expect(q.queryByText(/Webhook answered/)).toBeNull();
+  });
+
+  test("adding a webhook to an unsigned app points at Rotate secret", async () => {
+    const { client } = fakeClient([
+      app({ webhookUrl: null, hasWebhookSecret: false }),
+    ]);
+    const { q } = await renderPanel(client);
+    await click(q.getByRole("button", { name: "Edit Hermes" }));
+    const form = rtl.within(q.getByRole("form", { name: "Edit Hermes" }));
+    expect(form.queryByText(/unsigned/)).toBeNull();
+    await type(
+      form.getByLabelText("Outbound webhook URL (optional)"),
+      "https://hermes.example.com/hook",
+    );
+    expect(form.getByText(/Webhooks to this app are unsigned/)).toBeTruthy();
+  });
+
+  test("turning an app off explains the step-up as a change, not as giving access", async () => {
+    const { client } = fakeClient([app()], {
+      bridgeUpdate: async () => {
+        throw reauthError();
+      },
+    });
+    const { q } = await renderPanel(client);
+    await click(q.getByRole("switch", { name: "Hermes active" }));
+    const dialog = rtl.within(
+      await q.findByRole("dialog", { name: "Confirm it's you" }),
+    );
+    expect(dialog.getByText(/Turning an external app off/)).toBeTruthy();
   });
 });
