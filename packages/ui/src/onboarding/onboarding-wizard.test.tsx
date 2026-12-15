@@ -97,7 +97,7 @@ describe("the steps", () => {
     const items = bar.getAllByRole("listitem");
     expect(items.map((li) => li.textContent)).toEqual([
       "✓ Admin account",
-      "Connect a brain",
+      "Pick your AI",
       "Finish setup",
     ]);
     // No step is current: the account is done and the providers have not started.
@@ -111,7 +111,7 @@ describe("the steps", () => {
     const html = wizard("brain");
     expect(html).toContain("Step 2 of 3");
     expect(html).toContain("✓ Admin account");
-    expect(html).toMatch(/aria-current="step"[^>]*>.*?Connect a brain/s);
+    expect(html).toMatch(/aria-current="step"[^>]*>.*?Pick your AI/s);
     expect(html).not.toContain(">Passkey<");
   });
 
@@ -126,8 +126,8 @@ describe("the steps", () => {
     const headings: Record<Step, string> = {
       claim: "",
       passkey: "Add a passkey",
-      brain: "Connect a brain",
-      bots: "Pick your starter bots",
+      brain: "Which AI do you already pay for?",
+      bots: "Meet your assistant",
     };
     for (const s of order) expect(wizard(s)).toContain(headings[s]);
   });
@@ -411,7 +411,7 @@ describe("choosing the model during setup (BUG-01)", () => {
     });
 
     expect(updates).toEqual([]);
-    expect(q.getByText("Pick your starter bots")).toBeTruthy();
+    expect(q.getByText("Meet your assistant")).toBeTruthy();
   });
 });
 
@@ -522,7 +522,7 @@ describe("a reload before a model is picked (BUG-07)", () => {
 
       // A pre-W-03 Hub's Boss has no model: it gets the default, so setup can finish.
       expect(updates).toEqual([{ botId: boss.id, model: "claude-sonnet-4-5" }]);
-      expect(q.getByText("Pick your starter bots")).toBeTruthy();
+      expect(q.getByText("Meet your assistant")).toBeTruthy();
     });
   }
 
@@ -593,7 +593,7 @@ describe("a reload before a model is picked (BUG-07)", () => {
     expect(
       rtl
         .within(view.container)
-        .queryByRole("heading", { name: "Connect a brain" }),
+        .queryByRole("heading", { name: "Which AI do you already pay for?" }),
     ).toBeNull();
   });
 
@@ -621,7 +621,9 @@ describe("a reload before a model is picked (BUG-07)", () => {
     );
     const q = rtl.within(view.container);
     await rtl.waitFor(() =>
-      expect(q.getByRole("heading", { name: "Connect a brain" })).toBeTruthy(),
+      expect(
+        q.getByRole("heading", { name: "Which AI do you already pay for?" }),
+      ).toBeTruthy(),
     );
     expect(q.getByText("Step 2 of 3")).toBeTruthy();
     expect(notNeeded).toBe(false);
@@ -681,7 +683,9 @@ describe("a reload after skipping the passkey (BUG-04)", () => {
       rtl.fireEvent.click(q1.getByRole("button", { name: "Skip for now" }));
     });
     await rtl.waitFor(() =>
-      expect(q1.getByRole("heading", { name: "Connect a brain" })).toBeTruthy(),
+      expect(
+        q1.getByRole("heading", { name: "Which AI do you already pay for?" }),
+      ).toBeTruthy(),
     );
     // Let the brain step's own reads settle before the page is torn down.
     await rtl.act(async () => {
@@ -695,7 +699,9 @@ describe("a reload after skipping the passkey (BUG-04)", () => {
     const second = open();
     const q2 = rtl.within(second.container);
     await rtl.waitFor(() =>
-      expect(q2.getByRole("heading", { name: "Connect a brain" })).toBeTruthy(),
+      expect(
+        q2.getByRole("heading", { name: "Which AI do you already pay for?" }),
+      ).toBeTruthy(),
     );
     expect(q2.queryByRole("heading", { name: "Add a passkey" })).toBeNull();
     expect(q2.queryByText("Step 1 of 3")).toBeNull();
@@ -711,7 +717,9 @@ describe("a reload after skipping the passkey (BUG-04)", () => {
     const view = open({ ...resumeApi, passkeysAvailable: false });
     const q = rtl.within(view.container);
     await rtl.waitFor(() =>
-      expect(q.getByRole("heading", { name: "Connect a brain" })).toBeTruthy(),
+      expect(
+        q.getByRole("heading", { name: "Which AI do you already pay for?" }),
+      ).toBeTruthy(),
     );
     expect(q.queryByRole("heading", { name: "Add a passkey" })).toBeNull();
     await rtl.act(async () => {
@@ -1009,17 +1017,19 @@ describe("W-02 providers and the default model", () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Continue" }));
     });
     expect(
-      q.getByRole("heading", { name: "Pick your starter bots" }),
+      q.getByRole("heading", { name: "Meet your assistant" }),
     ).toBeTruthy();
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Back" }));
     });
-    expect(q.getByRole("heading", { name: "Connect a brain" })).toBeTruthy();
+    expect(
+      q.getByRole("heading", { name: "Which AI do you already pay for?" }),
+    ).toBeTruthy();
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Continue" }));
     });
     expect(
-      q.getByRole("heading", { name: "Pick your starter bots" }),
+      q.getByRole("heading", { name: "Meet your assistant" }),
     ).toBeTruthy();
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Finish" }));
@@ -1120,7 +1130,9 @@ describe("W-05 setup check failures", () => {
     await rtl.act(async () =>
       rtl.fireEvent.click(q.getByRole("button", { name: "Skip for now" })),
     );
-    expect(q.getByRole("heading", { name: "Connect a brain" })).toBeTruthy();
+    expect(
+      q.getByRole("heading", { name: "Which AI do you already pay for?" }),
+    ).toBeTruthy();
   });
 });
 
@@ -1380,7 +1392,7 @@ describe("a large catalog in the wizard (DF-40)", () => {
     });
     expect(provider.modelFilter).toEqual({ mode: "only", ids: ["model-07"] });
     expect(
-      q.getByRole("heading", { name: "Pick your starter bots" }),
+      q.getByRole("heading", { name: "Meet your assistant" }),
     ).toBeTruthy();
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Finish" }));

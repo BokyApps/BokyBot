@@ -10,6 +10,7 @@ import {
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { avatarParts, encode } from "../bots/pixel-avatar.ts";
 import { authApi } from "../settings/auth-api.ts";
+import { localTimezone } from "../shared/timezone.ts";
 import { FirstRun, type WizardClient } from "./OnboardingWizard.tsx";
 import { StarterBotsStep } from "./StarterBotsStep.tsx";
 
@@ -55,7 +56,10 @@ test("avatar edits stay with each starter, survive closing and deselecting, and 
   ).toBeTruthy();
   await click("Done with Boss's avatar");
 
-  const coder = q.getByRole("checkbox", { name: "Coder (recommended)" });
+  // Specialists start collapsed and unchecked; opt in to Coder and edit its avatar.
+  const coder = q.getByRole("checkbox", { name: /^Coder/ });
+  expect((coder as HTMLInputElement).checked).toBe(false);
+  await rtl.act(async () => rtl.fireEvent.click(coder));
   expect((coder as HTMLInputElement).checked).toBe(true);
   await click("Change avatar for Coder");
   expect(
@@ -83,31 +87,35 @@ test("avatar edits stay with each starter, survive closing and deselecting, and 
   await click("Done with Boss's avatar");
 
   const researcher = q.getByRole("checkbox", {
-    name: "Researcher (recommended)",
+    name: /^Researcher/,
   });
+  await rtl.act(async () => rtl.fireEvent.click(researcher));
   await click("Change avatar for Researcher");
   await click("Load preset SysAdmin");
-  // Deselecting Researcher drops it from Finish; SysAdmin stays checked by default.
+  // Deselecting Researcher drops it from Finish.
   await rtl.act(async () => rtl.fireEvent.click(researcher));
   expect(calls).toEqual([]);
   await click("Finish");
   expect(calls).toEqual([
     {
       bots: [
-        { preset: "boss", brain, avatar: `preset:${bossCode}` },
+        {
+          preset: "boss",
+          brain,
+          avatar: `preset:${bossCode}`,
+          proactive: { mode: "follow_ups", timezone: localTimezone() },
+        },
         {
           preset: "coder",
           brain,
           avatar: `preset:${encode(avatarParts("preset:researcher"))}`,
         },
-        { preset: "sysadmin", brain },
-        { preset: "assistant", brain },
       ],
     },
   ]);
 });
 
-test("Boss is required, the five starters are preselected, an unknown model is not warned about, and Finish sends only picked bots with their own brain or model in one call", async () => {
+test("Boss is required and preselected alone with follow-up reminders ON; optional specialists can be added and given their own model", async () => {
   const model: ModelRef = { providerId: f.provider.id, model: "first" };
   const brain: BotBrain = { kind: "api", ...model };
   const calls: unknown[] = [];
@@ -147,25 +155,27 @@ test("Boss is required, the five starters are preselected, an unknown model is n
     />,
   );
   const q = rtl.within(view.container);
-  await rtl.waitFor(() =>
-    expect(q.getAllByRole("combobox", { name: "Model" })).toHaveLength(5),
-  );
   const checkbox = (name: RegExp) =>
     q.getByRole("checkbox", { name }) as HTMLInputElement;
   expect(checkbox(/Boss/).checked).toBe(true);
   expect(checkbox(/Boss/).disabled).toBe(true);
-  expect(checkbox(/Coder/).checked).toBe(true);
-  expect(checkbox(/Researcher/).checked).toBe(true);
-  expect(checkbox(/SysAdmin/).checked).toBe(true);
-  expect(checkbox(/Personal assistant/).checked).toBe(true);
-  expect(q.getAllByRole("checkbox")).toHaveLength(7);
-  expect(q.getByText(/can't read your email/)).toBeTruthy();
+  expect(checkbox(/Follow-up reminders/).checked).toBe(true);
+  expect(checkbox(/Coder/).checked).toBe(false);
+  expect(checkbox(/Researcher/).checked).toBe(false);
+  expect(checkbox(/SysAdmin/).checked).toBe(false);
+  expect(checkbox(/Personal assistant/).checked).toBe(false);
   // D-02: "first" is a model the Hub doesn't know, and the step no longer warns about it.
   expect(view.container.textContent).not.toContain("Untrusted");
-  for (const name of [/Personal assistant/, /Researcher/, /SysAdmin/]) {
-    await rtl.act(async () => rtl.fireEvent.click(checkbox(name)));
-  }
-  expect(q.getAllByRole("combobox", { name: "Model" })).toHaveLength(2);
+  // Opt in to Coder and pick a custom model for it.
+  await rtl.act(async () => rtl.fireEvent.click(checkbox(/Coder/)));
+  await rtl.act(async () =>
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Choose a different AI for Coder" }),
+    ),
+  );
+  await rtl.waitFor(() =>
+    expect(q.getByRole("group", { name: "Model for Coder" })).toBeTruthy(),
+  );
   const coder = rtl.within(q.getByRole("group", { name: "Model for Coder" }));
   await rtl.act(async () =>
     rtl.fireEvent.change(coder.getByLabelText("Model"), {
@@ -174,7 +184,11 @@ test("Boss is required, the five starters are preselected, an unknown model is n
   );
   const expected = {
     bots: [
-      { preset: "boss", brain },
+      {
+        preset: "boss",
+        brain,
+        proactive: { mode: "follow_ups", timezone: localTimezone() },
+      },
       { preset: "coder", model: { ...model, model: "second" } },
     ],
   };
@@ -312,7 +326,7 @@ test("without a picked brain, Finish stays disabled and alerts the owner", async
     <StarterBotsStep client={client} onNext={() => {}} />,
   );
   const q = rtl.within(view.container);
-  expect(q.getByRole("alert").textContent).toContain("Pick a brain");
+  expect(q.getByRole("alert").textContent).toContain("Pick an AI");
   expect(
     (
       q.getByRole("button", {
@@ -351,7 +365,7 @@ test("OB-89: reloading with no Boss resumes on Connect a brain even with stale b
     expect(
       rtl
         .within(view.container)
-        .getByRole("heading", { name: "Connect a brain" }),
+        .getByRole("heading", { name: "Which AI do you already pay for?" }),
     ).toBeTruthy(),
   );
 });
@@ -424,6 +438,11 @@ test("renders Back button when onBack is provided and per-bot BrainPicker when f
   const q = rtl.within(view.container);
   rtl.fireEvent.click(q.getByRole("button", { name: "Back" }));
   expect(backClicks).toBe(1);
+  await rtl.act(async () =>
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Choose a different AI for Boss" }),
+    ),
+  );
   await rtl.waitFor(() =>
     expect(
       q.getAllByRole("combobox", { name: "Brain" }).length,
@@ -431,7 +450,7 @@ test("renders Back button when onBack is provided and per-bot BrainPicker when f
   );
 });
 
-test("starters list their default skills, and one without any shows no empty line", async () => {
+test("starters hide raw skill slugs from non-technical onboarding cards", async () => {
   let view!: ReturnType<typeof rtl.render>;
   await rtl.act(async () => {
     view = rtl.render(
@@ -450,15 +469,10 @@ test("starters list their default skills, and one without any shows no empty lin
       />,
     );
   });
-  const card = (name: RegExp) => {
-    const box = rtl.within(view.container).getByRole("checkbox", { name });
-    const starter = box.closest("label")?.parentElement;
-    if (!starter) throw new Error("starter card not found");
-    return starter;
-  };
-  expect(card(/^Boss/).textContent).toContain("Default skills: grill-me");
-  expect(card(/^Coder/).textContent).toContain(
-    "Default skills: grill-me, deslop, create-verification-skill, better-interface",
+  expect(view.container.textContent).not.toContain("grill-me");
+  expect(view.container.textContent).not.toContain("deslop");
+  expect(view.container.textContent).not.toContain("better-interface");
+  expect(view.container.textContent).toContain(
+    "Add specialist assistants (optional)",
   );
-  expect(card(/^Researcher/).textContent).not.toContain("Default skills:");
 });

@@ -1275,8 +1275,37 @@ export function createBotManager(options: BotManagerOptions): {
                 if (!preset) throw invalid("bots: unknown preset");
                 const choice = choices[i];
                 const avatar = pick.avatar ?? preset.avatar;
+                const proactive: BotProactive | undefined =
+                  pick.proactive ??
+                  ("proactive" in preset ? preset.proactive : undefined);
+                if (proactive) {
+                  if (
+                    (proactive.quietHoursStart !== undefined) !==
+                    (proactive.quietHoursEnd !== undefined)
+                  ) {
+                    throw invalid(
+                      "proactive: quietHoursStart and quietHoursEnd must be set together",
+                    );
+                  }
+                  if (proactive.timezone && !isTimeZone(proactive.timezone)) {
+                    throw invalid("proactive: not a known IANA timezone");
+                  }
+                  if (
+                    proactive.guidance !== undefined &&
+                    hasControlChars(proactive.guidance.replace(/[\t\n\r]/g, ""))
+                  ) {
+                    throw invalid(
+                      "proactive: guidance may not contain control characters",
+                    );
+                  }
+                }
                 if (choice?.brain.kind === "harness")
-                  return { preset, brain: choice.brain, avatar };
+                  return {
+                    preset,
+                    brain: choice.brain,
+                    avatar,
+                    ...(proactive ? { proactive } : {}),
+                  };
                 const model = choice?.model ?? pick.model;
                 if (!model) throw invalid("brain: choose a brain for each bot");
                 check(userId, { model });
@@ -1287,6 +1316,7 @@ export function createBotManager(options: BotManagerOptions): {
                     ? { reasoningEffort: choice.reasoningEffort }
                     : {}),
                   avatar,
+                  ...(proactive ? { proactive } : {}),
                 };
               })
               .sort(
@@ -1326,6 +1356,7 @@ export function createBotManager(options: BotManagerOptions): {
                 allowedDevices: "all",
                 sandbox,
                 ...(safetyPreset ? { safetyPreset } : {}),
+                ...(pick.proactive ? { proactive: pick.proactive } : {}),
                 createdAt: at + i,
                 updatedAt: at + i,
               });

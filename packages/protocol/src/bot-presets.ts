@@ -52,9 +52,11 @@ export const STARTER_BOT_PRESETS = [
     id: "boss",
     name: "Boss",
     avatar: "preset:boss",
-    description: "Your primary assistant. Always included.",
+    description:
+      "Your everyday assistant — answers questions, helps with tasks, and sends follow-up reminders.",
     required: true,
     recommended: false,
+    proactive: { mode: "follow_ups" as const },
     defaultSkills: ["grill-me"],
     suggestedSkills: [],
     instructions: [

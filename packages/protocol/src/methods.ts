@@ -2641,6 +2641,8 @@ export const ClientToHub = {
             brain: BotBrain.optional(),
             /** D-05: the look picked in setup; the preset's own when absent. */
             avatar: BotFields.shape.avatar,
+            /** Optional proactive follow-up settings (e.g. follow-ups ON in user's local timezone). */
+            proactive: BotProactive.optional(),
           }),
         )
         .min(1)
@@ -3258,6 +3260,16 @@ export const ClientToHub = {
       limit: z.number().int().min(1).max(100).optional(),
     }),
     z.object({ runs: z.array(Run).max(100) }),
+  ),
+  /** Runs one of the caller's routines right now without changing its next scheduled time. */
+  "routine.runNow": request(
+    z.object({
+      routineId: RoutineId,
+    }),
+    z.object({
+      runId: RunId,
+      conversationId: ConversationId,
+    }),
   ),
   /**
    * Lists the caller's scheduled one-shot bot follow-ups, soonest `runAt` first.
