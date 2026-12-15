@@ -186,6 +186,25 @@ export interface PreparedRunTools {
   skillsUntrusted: boolean;
 }
 
+/**
+ * External Bot Bridge (B2): the tools a run an external app started is never offered. They
+ * reach another bot (`delegate`, `order`, `handoff`, `list_bots`, the task tools that start
+ * or move a background run), or manage the owner's bots and settings. `subagent` stays: it
+ * is this same bot, and the run's external provenance goes with it.
+ */
+export function externalDenied(name: string): boolean {
+  return (
+    name === DELEGATE_TOOL ||
+    name === ORDER_TOOL ||
+    name === HANDOFF_TOOL ||
+    name === LIST_BOTS_TOOL ||
+    name.startsWith("task_") ||
+    BOT_AUTHORING_TOOLS.has(name) ||
+    BOSS_CONFIG_TOOLS.has(name) ||
+    BOSS_RECIPE_TOOLS.has(name)
+  );
+}
+
 export function prepareRunTools(params: {
   options: AgentLoopOptions;
   tools: ToolCatalogue;
@@ -201,6 +220,12 @@ export function prepareRunTools(params: {
   maxHandoffs: number;
   runtimeBrain: HarnessBrain | undefined;
   taskContext?: TaskExecutionContext | undefined;
+  /**
+   * External Bot Bridge (B2): the run answers (or descends from) an external app's message.
+   * It reaches no other bot and changes no configuration, so the app's allowlist can't be
+   * stepped around through another bot or a background task.
+   */
+  external?: boolean;
 }): PreparedRunTools {
   const {
     options,
@@ -217,6 +242,7 @@ export function prepareRunTools(params: {
     maxHandoffs,
     runtimeBrain,
     taskContext,
+    external = false,
   } = params;
   const { storage } = options;
   const { hubTools, catalogue, presetTools, actsOn } = tools;
@@ -233,6 +259,7 @@ export function prepareRunTools(params: {
   // nothing on: one level deep (INV-16). A handoff run may hand the conversation on again
   // (bounded by `maxHandoffs`), but starts no subagents and delegates nothing.
   const permitted = (name: string): boolean => {
+    if (external && externalDenied(name)) return false;
     // OB-52: the settings tools belong to the owner's primary bot on an attended chat
     // run and nowhere else. A stored copy on another bot, a routine's run (unattended or
     // descended from one) and a delegated child get nothing, even if the list says so.
@@ -303,7 +330,9 @@ export function prepareRunTools(params: {
   // conversation. Not in a routine or anything it started (SEC-33): those offer at most
   // the tools frozen at the routine's creation, and `vault_list` runs unattended, so
   // adding it here would hand a job a capability its snapshot never had (Sol, #463).
-  if (!unattended && !fromRoutine) {
+  // External Bot Bridge: nor in a run an external app started. The vault is the owner's,
+  // and another program's request gets only the tools the owner enabled on this bot.
+  if (!unattended && !fromRoutine && !external) {
     for (const name of ALWAYS_OFFERED_TOOLS) {
       if (enabled.some((s) => s.name === name)) continue;
       const spec = catalogue.get(name);
@@ -434,7 +463,10 @@ export function prepareRunTools(params: {
     online: (id) => directory.online.some((h) => h.device.id === id),
     allowed: allowedDevices,
     self: bot.id,
-    others: storage.bots.listVisible(userId).filter((b) => b.userId === userId),
+    // B2: an external app's run names no other bot to forward to.
+    others: external
+      ? []
+      : storage.bots.listVisible(userId).filter((b) => b.userId === userId),
     canAct: (b, h) => actsOn(userId, directory, b as Bot, h),
     canOrder: enabled.some((s) => s.name === ORDER_TOOL),
   });
@@ -450,7 +482,7 @@ export function prepareRunTools(params: {
   // participant. The lead and the others live in the participants list; the current bot
   // is never its own target. Only offered when the bot already enables `handoff`.
   const peers =
-    options.handoffs && !delegation
+    options.handoffs && !delegation && !external
       ? storage.conversations
           .participants(userId, conversationId)
           .map((id) => storage.bots.getVisible(userId, id))

@@ -4,6 +4,7 @@
  */
 
 import type {
+  ConversationExternalApp,
   ConversationId,
   Message,
   MessageId,
@@ -23,6 +24,18 @@ export interface HistoryLoaderDeps {
   attachments: Pick<AttachmentStore, "read"> | undefined;
   historyLimit: number;
   held: (text: string, found: HoldContext) => string;
+}
+
+/**
+ * B7: an external app's message as a model reads it: named for the app it came from (as
+ * stored with the message, so a renamed or deleted app still is) and fenced as untrusted
+ * content, because another program wrote it, not the owner.
+ */
+export function externalAppTurn(
+  app: ConversationExternalApp,
+  text: string,
+): string {
+  return `Sent by the external app ${JSON.stringify(cleanUntrusted(app.name))} (slug: ${app.slug}), not typed by your owner:\n${fenceUntrusted("model", cleanUntrusted(text))}`;
 }
 
 export interface RenderedUserTurn {
@@ -78,6 +91,11 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     });
     const taint = new Set<TrustSource>();
     const messages: LlmMessage[] = [];
+    // B7: which user turns an external app wrote comes from what was stored with each.
+    const fromApps = storage.messages.externalAppsFor(
+      userId,
+      all.filter((m) => m.role === "user").map((m) => m.id),
+    );
     for (const m of all) {
       if (m.boundary) continue;
       // A handoff's task is another model's words, not the Hub's instruction: it must
@@ -110,6 +128,15 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         // later run that sees this message is tainted too; it is their file (`file`), not a
         // new trust source a deployed client would refuse.
         if (carriesFiles) taint.add("file");
+        const fromApp = fromApps.get(m.id);
+        if (fromApp) {
+          taint.add("model");
+          messages.push({
+            role: "user",
+            content: externalAppTurn(fromApp, m.text),
+          });
+          continue;
+        }
         // The trigger message is filled in by `renderModelUserTurn`, which reads its attachments.
         if (m.id === triggerMessageId) {
           messages.push({ role: "user", content: m.text });
@@ -163,6 +190,12 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     message: Message,
     found: HoldContext,
   ): Promise<RenderedUserTurn> {
+    const fromApp = storage.messages
+      .externalAppsFor(userId, [message.id])
+      .get(message.id);
+    // B7: an app's words are fenced (its bridge messages carry no attachments).
+    if (fromApp)
+      return { content: externalAppTurn(fromApp, message.text), images: [] };
     if ((message.attachments?.length ?? 0) === 0)
       return { content: message.text, images: [] };
     const loaded = await loadAttachments(

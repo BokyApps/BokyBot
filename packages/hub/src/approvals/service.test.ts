@@ -513,6 +513,29 @@ describe("authorize with alwaysAsk: true", () => {
   });
 });
 
+describe("B6: an external app's always-ask keeps the full evaluated context", () => {
+  test("a sudo command from an external run raises a privileged card that names it", async () => {
+    const h = setup();
+    const call: CallToAuthorize = {
+      ...h.privilegedCall(h.alice.user.id),
+      alwaysAsk: true,
+      externalApp: true,
+      tainted: true,
+    };
+    const waiting = h.approvals.authorize(call);
+    const card = await h.pending(h.alice.user.id);
+    expect(card.tool).toBe("shell");
+    // SB-05: a privileged card, one at a time, naming the exact command.
+    expect(card.privileged).toBe(true);
+    expect(card.summary).toContain(COMMAND);
+    expect(card.reason).toBe("tainted");
+    await h.respond(h.alice.user.id, card, "deny");
+    expect((await waiting).decision).toBe("deny");
+    h.approvals.close();
+    h.storage.close();
+  });
+});
+
 describe("device_diagnostics policyVerdict and screen tool trust/names", () => {
   test("device_diagnostics asks on root requests even in YOLO mode on non-botOnly devices, and allows non-root", () => {
     const h = setup();

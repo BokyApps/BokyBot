@@ -770,6 +770,20 @@ export function createApprovals(options: ApprovalsOptions) {
         judge: false,
       };
     }
+    // External Bot Bridge: an external app's message is not its owner's. Any call beyond a
+    // read asks the owner on a card, whatever the mode (YOLO included), and the approval
+    // model never decides for them. A deny stays a deny.
+    if (call.externalApp === true && verdict.decision !== "deny") {
+      if (risk !== "read" || declaredRisk !== "read") {
+        verdict = {
+          decision: "ask",
+          reason: tainted ? ("tainted" as const) : ("policy" as const),
+          judge: false,
+        };
+      } else if (verdict.decision === "ask") {
+        verdict = { ...verdict, judge: false };
+      }
+    }
     if (call.botConfigChange === "review" && verdict.decision === "ask") {
       verdict = { ...verdict, judge: false };
     }
@@ -830,6 +844,8 @@ export function createApprovals(options: ApprovalsOptions) {
         options.screenTool?.(call.tool.name) === true &&
         options.alwaysAsk?.(device.id, call.tool.name) === true &&
         call.unattended !== true &&
+        // External Bot Bridge: an external app's turn never rides on the owner's grant.
+        call.externalApp !== true &&
         run !== null &&
         run.trigger !== "routine" &&
         run.routineId === undefined &&
@@ -880,7 +896,10 @@ export function createApprovals(options: ApprovalsOptions) {
     // Smart or YOLO. There the Approval brain may approve the root command, one call at a
     // time, and only for the user's own request on their own device (`authorize`).
     // Anything it doubts, and every other bot, still asks a person.
-    const rootJudge = rootJudgeFor(call, policy, ownPreset ?? undefined);
+    // External Bot Bridge: the approval model never decides an external app's root call.
+    const rootJudge =
+      call.externalApp !== true &&
+      rootJudgeFor(call, policy, ownPreset ?? undefined);
     if (privileged) {
       // OB-96: a Yolo bot of the device's own owner runs root as that owner would, like a
       // bot-only device: sudo still wants its password (the secure card, OB-92).
@@ -970,7 +989,11 @@ export function createApprovals(options: ApprovalsOptions) {
     if (call.signal.aborted) {
       return { decision: "deny", reason: "the run ended" };
     }
-    const { device, verdict } = verdictFor(call);
+    // B6: the whole evaluated context, not only the verdict: the card must show the risk the
+    // Hub worked out (never a lower declared one), say when a command asks for root, and stay
+    // bound to the terminal line state it was inspected against.
+    const evaluated = verdictFor(call);
+    const { device, verdict } = evaluated;
     if (verdict.decision === "deny") return verdict;
     // A Hub tool that carries a credential to a host has no device (SV-11). Its card is
     // still a person's to answer; with a device, `verdictFor` already refused one the run
@@ -990,10 +1013,14 @@ export function createApprovals(options: ApprovalsOptions) {
     // A tainted run's card says so (PR-24): the secret leaves the Hub on a run that read
     // something untrusted, and the person approving must see which.
     return ask(
-      call,
+      evaluated.risk === call.risk ? call : { ...call, risk: evaluated.risk },
       run.conversationId,
       device,
       call.tainted ? "tainted" : "policy",
+      evaluated.sourceAt,
+      evaluated.privileged,
+      evaluated.terminalLine,
+      evaluated.terminal?.version,
     );
   }
 

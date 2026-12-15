@@ -25,6 +25,7 @@ import {
 } from "../accounts/index.ts";
 import { attachmentRoutes } from "../attachments/routes.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
+import { bridgeRoutes } from "../bridge/index.ts";
 import { chatVoiceRoutes } from "../capabilities/chat-routes.ts";
 import { hubConfigHandler, hubPageOrigin } from "../config.ts";
 import type { ClientConnection } from "../connection.ts";
@@ -251,6 +252,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     connectors.composio.handler,
     connectors.remoteMcp.handler,
     connectors.gitRepos.handler,
+    connectors.bridge.handler,
     desktop.handler,
     xEmbeds.handler,
     sweeps.storedSweep.handler,
@@ -379,6 +381,8 @@ export interface WireRoutesDeps extends WireContext {
   providers: ProviderService;
   desktop: WireNodes["desktop"];
   remoteMcp: WireConnectors["remoteMcp"];
+  /** External Bot Bridge: the `/api/bridge/v1` API, authenticated by app token. */
+  bridge: WireConnectors["bridge"];
   proxy: WireAgent["proxy"];
   /** AA-09: the widget chat endpoints send through the agent loop's own `send`. */
   agent: WireAgent["agent"];
@@ -447,6 +451,8 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
     })(app);
     // H-18: the OpenAI-compatible endpoint for programs on devices.
     deps.proxy.routes(app);
+    // External Bot Bridge: external apps message their owner's bots (REST, SSE, MCP).
+    bridgeRoutes({ bridge: deps.bridge, logger })(app);
     // RD-02: the cookie mint and the box's own HTTP + WebSocket tunnel.
     desktopRoutes({
       desktop: deps.desktop,

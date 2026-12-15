@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
 import {
   type AttachmentId,
+  type ConversationExternalApp,
   type ConversationId,
+  type ExternalAppId,
   Message,
   type MessageId,
   type MessageRole,
@@ -431,6 +433,55 @@ export function messagesRepo(db: Database) {
         userId,
       );
       return get(userId, id);
+    },
+
+    /**
+     * External Bot Bridge (B7): records, once and for good, that an external app posted this
+     * message. Kept apart from the app (no foreign key), so history still attributes and
+     * fences the app's words after the app is deleted. Only the message's own user's rows.
+     */
+    setExternalApp(
+      userId: UserId,
+      id: MessageId,
+      app: ConversationExternalApp,
+      at: number,
+    ): void {
+      db.query(
+        `INSERT INTO external_app_messages (message_id, user_id, app_id, app_name, app_slug, created_at)
+         SELECT id, user_id, ?, ?, ?, ? FROM messages WHERE id = ? AND user_id = ?
+         ON CONFLICT DO NOTHING`,
+      ).run(app.id, app.name, app.slug, at, id, userId);
+    },
+
+    /** B7: the external app each of these messages came from, for those that did. */
+    externalAppsFor(
+      userId: UserId,
+      ids: readonly MessageId[],
+    ): Map<MessageId, ConversationExternalApp> {
+      const out = new Map<MessageId, ConversationExternalApp>();
+      if (ids.length === 0) return out;
+      const rows = db
+        .query<
+          {
+            message_id: string;
+            app_id: string;
+            app_name: string;
+            app_slug: string;
+          },
+          [string, string]
+        >(
+          `SELECT message_id, app_id, app_name, app_slug FROM external_app_messages
+           WHERE user_id = ? AND message_id IN (SELECT value FROM json_each(?))`,
+        )
+        .all(userId, JSON.stringify(ids));
+      for (const r of rows) {
+        out.set(r.message_id as MessageId, {
+          id: r.app_id as ExternalAppId,
+          name: r.app_name,
+          slug: r.app_slug,
+        });
+      }
+      return out;
     },
 
     delete(userId: UserId, id: MessageId): boolean {

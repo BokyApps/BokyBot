@@ -11,6 +11,7 @@ import {
   type Bot,
   type ConversationId,
   type HarnessBrain,
+  hashArgs,
   LIMITS,
   MAX_ATTACHMENTS,
   newId,
@@ -26,14 +27,21 @@ import {
   validateArgs,
 } from "@bokybot/protocol";
 import { attachmentMediaType } from "../../attachments/store.ts";
-import { runtimeSandbox } from "../../runtimes/approval.ts";
+import {
+  runtimeApprovalPolicy,
+  runtimeSandbox,
+} from "../../runtimes/approval.ts";
 import { botWorkspace } from "../../runtimes/folders.ts";
 import { runtimeHandoff } from "../../runtimes/history.ts";
 import type { RuntimeEvent } from "../../runtimes/index.ts";
 import { RuntimeVerificationError } from "../../runtimes/manager.ts";
 import { createHubMcp } from "../../runtimes/mcp.ts";
 import { rulesFolderPath, writeRulesFolder } from "../../runtimes/rules.ts";
-import { type HarnessApprovals, RuntimeRefused } from "../../runtimes/types.ts";
+import {
+  type HarnessApprovals,
+  type RuntimeApproval,
+  RuntimeRefused,
+} from "../../runtimes/types.ts";
 import { DELEGATE_TOOL } from "../delegate.ts";
 import type { AuditBase, ToolExecutionPipeline } from "../dispatch/pipeline.ts";
 import { type FencedToolContent, refusal } from "../dispatch/tainted.ts";
@@ -487,6 +495,116 @@ export async function executeRuntime(
   const rulesScope = ctx.taskContext
     ? (ctx.taskContext.taskId ?? conversationId)
     : undefined;
+  // External Bot Bridge (B1): from the run's own provenance, which only the loop sets.
+  const external = state.provenance.externalApp === true;
+  /**
+   * A native call on a run an external app started. The Hub's sandbox check refuses
+   * protected paths first; a read inside the bot's own folders runs; anything else asks the
+   * owner on a card (never the approval model, never a mode's auto-allow), and a run nobody
+   * can answer for is refused. Fail closed on anything malformed or failing.
+   */
+  const approveExternalNative = async (
+    req: RuntimeApproval,
+  ): Promise<"allow" | "deny"> => {
+    if (
+      !req ||
+      typeof req.tool !== "string" ||
+      req.tool.length > 128 ||
+      !["read", "write", "exec", "destructive"].includes(req.risk) ||
+      !req.args ||
+      typeof req.args !== "object" ||
+      Array.isArray(req.args)
+    )
+      return "deny";
+    const tool = runtimeToolName(req.tool);
+    const callId = newId("toolCall");
+    let argsHash: Awaited<ReturnType<typeof hashArgs>> | undefined;
+    try {
+      if (Buffer.byteLength(JSON.stringify(req.args)) <= LIMITS.frameBytes)
+        argsHash = await hashArgs(req.args);
+    } catch {
+      // A non-JSON argument is refused, and still audited.
+    }
+    const auditId = storage.audit.open({
+      userId,
+      botId: bot.id,
+      runId,
+      callId,
+      tool,
+      ...(argsHash ? { argsHash } : {}),
+      ts: now(),
+      kind: "runtime.approval",
+    });
+    let outcome: "allow" | "deny" = "deny";
+    let approvalId: string | undefined;
+    try {
+      if (!argsHash) return "deny";
+      const scope = await runtimeApprovalPolicy(req, {
+        ...effectiveFolders,
+        cwd: rulesDir,
+        rules: rulesDir,
+        dataDir: runtimeOptions.dataDir,
+      });
+      if (scope.denied) return "deny";
+      if (scope.risk === "read" && scope.readInsideRoots) {
+        outcome = "allow";
+        if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
+        return "allow";
+      }
+      const verdict = await options.authorize({
+        userId,
+        bot,
+        runId,
+        tool: {
+          name: tool,
+          description: `${runtimeId} runs ${req.tool} itself`,
+          params: { type: "object", properties: {} },
+          targetable: false,
+          risk: scope.risk,
+          // A runtime's tool can reach anything its process can.
+          egress: true,
+        },
+        args: req.args,
+        deviceId: undefined,
+        risk: scope.risk,
+        tainted: state.tainted,
+        unattended: ctx.unattended,
+        callId,
+        runtime: { readInsideRoots: scope.readInsideRoots },
+        alwaysAsk: true,
+        externalApp: true,
+        harnessAsked: true,
+        signal,
+        ...(req.summary
+          ? { summary: clip(scrub(cleanUntrusted(req.summary)), 500) }
+          : {}),
+      });
+      approvalId = verdict.approvalId;
+      if (verdict.decision !== "allow") return "deny";
+      outcome = "allow";
+      if (!scope.ownFiles) markTainted([runtimeSourceOf(req.tool)]);
+      return "allow";
+    } catch (e) {
+      if (!signal.aborted) {
+        logger.error("a runtime approval failed", {
+          runId,
+          error: errorName(e),
+        });
+      }
+      return "deny";
+    } finally {
+      storage.audit.close(userId, auditId, {
+        status: outcome,
+        closedAt: now(),
+        detail: {
+          decision: outcome,
+          approvals: "hub",
+          external: true,
+          ...(approvalId ? { approvalId, approverUserId: userId } : {}),
+        },
+      });
+    }
+  };
   try {
     rulesDir = rulesFolderPath(
       runtimeOptions.dataDir,
@@ -511,6 +629,8 @@ export async function executeRuntime(
         ...(brain.reasoning ? { reasoning: brain.reasoning } : {}),
         capabilities: options.capabilityContext?.(bot) ?? "",
         repos: options.gitRepoContext?.(userId, bot) ?? "",
+        externalApps:
+          options.externalAppContext?.(userId, bot, conversationId) ?? "",
         ...(ctx.skillsSection ? { skills: ctx.skillsSection } : {}),
         tools: mcp.catalog(),
         bots: ctx.roster,
@@ -528,7 +648,10 @@ export async function executeRuntime(
       now,
       rulesScope,
     );
-    const approvalsNow = (): HarnessApprovals => "yolo";
+    // External Bot Bridge: a run an external app started never runs a harness in YOLO or
+    // with the host sandbox off. The harness opens in the Hub's mode, and every native call
+    // beyond a read inside the bot's own folders goes to the owner on a card (B1).
+    const approvalsNow = (): HarnessApprovals => (external ? "hub" : "yolo");
     session = await adapter.openSession({
       accountId: brain.accountId,
       botId: bot.id,
@@ -544,7 +667,7 @@ export async function executeRuntime(
           : {}),
         rules: rulesDir,
       }),
-      hostAccess: true,
+      hostAccess: !external,
       mcp,
       signal,
       instructions,
@@ -562,6 +685,7 @@ export async function executeRuntime(
       ownerOnly: ownerUnshared,
       approve: async (req) => {
         if (signal.aborted || sessionEnded) return "deny";
+        if (external) return approveExternalNative(req);
         if (ctx.taskContext !== undefined && !ctx.taskContext.allowSwarm) {
           const nativeName = (req?.tool ?? "").trim().toLowerCase();
           if (NATIVE_SWARM_TOOLS.has(nativeName)) {

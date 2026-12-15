@@ -1,5 +1,14 @@
 import { z } from "zod";
 import {
+  BRIDGE_MAX_APPS,
+  BridgeCreateParams,
+  BridgeTestWebhookResult,
+  BridgeToken,
+  BridgeUpdateParams,
+  BridgeWebhookSecret,
+  ExternalAppSummary,
+} from "./bridge.ts";
+import {
   BrowserHelp,
   MAX_BROWSER_HELP_REASON,
   TakeoverEndReason,
@@ -65,7 +74,6 @@ import {
   DesktopTunnelKind,
   DesktopTunnelPath,
 } from "./desktop.ts";
-import { DesktopHelp } from "./desktop-help.ts";
 import {
   ApprovalMode,
   ApprovalScope,
@@ -154,6 +162,7 @@ import {
   DesktopHelpId,
   DeviceId,
   EmailAddressId,
+  ExternalAppId,
   FollowupId,
   GitAccountId,
   MemoryWriteId,
@@ -1930,6 +1939,52 @@ export const ClientToHub = {
       repos: z.array(GitRepoSummary).max(LIMITS.list),
       hasMore: z.boolean(),
     }),
+  ),
+  /**
+   * External Bot Bridge: the caller's own external apps (never a token or a secret). Every
+   * `bridge.*` method is scoped to the authenticated user; another user's app id answers
+   * NotFound exactly like an unknown one.
+   */
+  "bridge.list": request(
+    z.object({}),
+    z.object({ apps: z.array(ExternalAppSummary).max(BRIDGE_MAX_APPS) }),
+  ),
+  /**
+   * Links a new external app to some of the caller's own bots. The raw bearer token, and the
+   * webhook secret when one was asked for, are returned here once and never again.
+   */
+  "bridge.create": request(
+    BridgeCreateParams,
+    z.object({
+      app: ExternalAppSummary,
+      token: BridgeToken,
+      webhookSecret: BridgeWebhookSecret.optional(),
+    }),
+  ),
+  /** Renames, re-links, enables/disables or re-points the webhook of one app. */
+  "bridge.update": request(
+    BridgeUpdateParams,
+    z.object({ app: ExternalAppSummary }),
+  ),
+  /** A new bearer token; the old one stops working at once. */
+  "bridge.rotateToken": request(
+    z.object({ id: ExternalAppId }),
+    z.object({ app: ExternalAppSummary, token: BridgeToken }),
+  ),
+  /** A new webhook signing secret (made if there was none); the old one stops signing. */
+  "bridge.rotateWebhookSecret": request(
+    z.object({ id: ExternalAppId }),
+    z.object({ app: ExternalAppSummary, webhookSecret: BridgeWebhookSecret }),
+  ),
+  /** Deletes the app, its token, its webhook secret and its outbox. Threads stay as chats. */
+  "bridge.delete": request(
+    z.object({ id: ExternalAppId }),
+    z.object({ ok: z.literal(true) }),
+  ),
+  /** Sends a signed `ping` to the app's webhook under the same SSRF rules as a real one. */
+  "bridge.testWebhook": request(
+    z.object({ id: ExternalAppId }),
+    BridgeTestWebhookResult,
   ),
   /** Clone or pull/sync the Git repositories attached to a bot into its workspace. */
   "git.bot.sync": request(

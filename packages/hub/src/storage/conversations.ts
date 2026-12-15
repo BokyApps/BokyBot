@@ -2,7 +2,9 @@ import type { Database } from "bun:sqlite";
 import {
   type BotId,
   Conversation,
+  type ConversationExternalApp,
   type ConversationId,
+  type ExternalAppId,
   type UserId,
 } from "@bokybot/protocol";
 import {
@@ -106,11 +108,48 @@ export function conversationsRepo(
     return out;
   };
 
+  /**
+   * External Bot Bridge: the external app each conversation is the dedicated thread of, in
+   * one query for a page. Only an app of the conversation's own user counts, so a thread
+   * row can never attach another user's app to a chat.
+   */
+  const externalAppsFor = (
+    ids: readonly string[],
+  ): Map<string, ConversationExternalApp> => {
+    const out = new Map<string, ConversationExternalApp>();
+    if (ids.length === 0) return out;
+    const rows = db
+      .query<
+        { conversation_id: string; id: string; name: string; slug: string },
+        [string]
+      >(
+        `SELECT t.conversation_id, a.id, a.name, a.slug
+         FROM external_app_threads t
+         JOIN external_apps a ON a.id = t.app_id
+         JOIN conversations c ON c.id = t.conversation_id AND c.user_id = a.user_id
+         WHERE t.conversation_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(json(ids));
+    for (const r of rows) {
+      out.set(r.conversation_id, {
+        id: r.id as ExternalAppId,
+        name: r.name,
+        slug: r.slug,
+      });
+    }
+    return out;
+  };
+
   const fromRow = (
     r: ConversationRow,
     participants?: BotId[],
+    external?: ConversationExternalApp | null,
   ): Conversation => {
     const ids = participants ?? participantsOf(r.user_id, r.id);
+    const externalApp =
+      external === undefined
+        ? (externalAppsFor([r.id]).get(r.id) ?? null)
+        : external;
     const kind =
       r.kind === "main"
         ? ("main" as const)
@@ -129,6 +168,7 @@ export function conversationsRepo(
       ...(ids.length > 0 ? { participantBotIds: ids } : {}),
       ...(kind !== undefined ? { kind } : {}),
       ...(r.expiry_days !== null ? { expiryDays: r.expiry_days } : {}),
+      ...(externalApp !== null ? { externalApp } : {}),
     });
     // OB-61: a topic's `null` is "never", not the absent field's 7-day default: `compact`
     // drops nulls, so it is put back after it.
@@ -308,7 +348,10 @@ export function conversationsRepo(
         )
         .all(userId, opts.includeArchived ? 1 : 0, pageSize(opts.limit));
       const byId = participantsFor(rows.map((r) => r.id));
-      return rows.map((r) => fromRow(r, byId.get(r.id) ?? []));
+      const external = externalAppsFor(rows.map((r) => r.id));
+      return rows.map((r) =>
+        fromRow(r, byId.get(r.id) ?? [], external.get(r.id) ?? null),
+      );
     },
 
     update(
@@ -434,7 +477,10 @@ export function conversationsRepo(
         )
         .all(botId);
       const byId = participantsFor(rows.map((r) => r.id));
-      return rows.map((r) => fromRow(r, byId.get(r.id) ?? []));
+      const external = externalAppsFor(rows.map((r) => r.id));
+      return rows.map((r) =>
+        fromRow(r, byId.get(r.id) ?? [], external.get(r.id) ?? null),
+      );
     },
 
     /**
@@ -496,7 +542,10 @@ export function conversationsRepo(
         .all(botId, ownerId, since, pageSize(limit, 200, 200));
       // One participants query for the page, not one per row (review 90 #8).
       const byId = participantsFor(rows.map((r) => r.id));
-      return rows.map((r) => fromRow(r, byId.get(r.id) ?? []));
+      const external = externalAppsFor(rows.map((r) => r.id));
+      return rows.map((r) =>
+        fromRow(r, byId.get(r.id) ?? [], external.get(r.id) ?? null),
+      );
     },
 
     /** One of those conversations by id, or null (same checks as `listOthersWithBot`). */

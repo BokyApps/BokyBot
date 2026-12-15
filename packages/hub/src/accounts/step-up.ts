@@ -86,6 +86,12 @@ export const STEP_UP_METHODS = [
   "hub.config.set",
   // 1-click Hub update trigger: owner only + strict step-up.
   "hub.update.apply",
+  // External Bot Bridge: a bridge token is lasting access to bots, and a webhook URL sends
+  // their messages somewhere new. Listing, testing and deleting only read or remove.
+  "bridge.create",
+  "bridge.update",
+  "bridge.rotateToken",
+  "bridge.rotateWebhookSecret",
 ] as const;
 
 /**
@@ -115,6 +121,9 @@ export const STRICT_STEP_UP: readonly string[] = [
   "vault.reveal",
   "hub.config.set",
   "hub.update.apply",
+  "bridge.create",
+  "bridge.update",
+  "bridge.rotateToken",
 ];
 
 /**

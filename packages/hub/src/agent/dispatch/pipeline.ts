@@ -99,6 +99,8 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   task_checkin: ["note"],
   task_handoff: ["note"],
   remind_user: ["title", "prompt"],
+  // External Bot Bridge (B8): a message a bot sends an app leaves the Hub.
+  external_app_send: ["text"],
 };
 
 /** A route refusal's wording is the Hub's own, but it is bounded and cleaned all the same. */
@@ -606,6 +608,8 @@ export function createToolExecutionPipeline(
       !provenance.unattended &&
       !provenance.delegated &&
       !provenance.fromHandoff &&
+      // External Bot Bridge: an external app's request is never the owner's own say-so.
+      !provenance.externalApp &&
       depth === 0 &&
       run.trigger === "user" &&
       bot.primary === true &&
@@ -622,16 +626,22 @@ export function createToolExecutionPipeline(
     }
     // OB-97: a bot keeps its user's wiki and agent project todo lists without asking.
     // Only a Hub tool can say so; a node tool of the same name never reaches `runTools`.
+    // External Bot Bridge: not on a run an external app started; its writes ask the owner.
     const ownHubStore =
       !spec.targetable &&
+      !provenance.externalApp &&
       (ctx.runTools.get(spec.name)?.ownWiki === true ||
         ctx.runTools.get(spec.name)?.ownProjects === true);
+    // External Bot Bridge: on a run an external app started, every call beyond a read
+    // (device tools included) goes to the owner on a card, whatever the mode, never to the
+    // approval model: the app's words are not the owner's say-so.
     const toolRequiresApproval =
-      !spec.targetable &&
-      !ownHubStore &&
-      ctx.runTools.get(spec.name)?.askOnWrite === true &&
       !askPerson &&
-      (risk !== "read" || declaredRisk !== "read");
+      (risk !== "read" || declaredRisk !== "read") &&
+      (provenance.externalApp === true ||
+        (!spec.targetable &&
+          !ownHubStore &&
+          ctx.runTools.get(spec.name)?.askOnWrite === true));
     let decision: Authorization;
     if (ownHubStore) {
       decision = { decision: "allow" };
@@ -659,6 +669,7 @@ export function createToolExecutionPipeline(
             ? { unattended: true }
             : {}),
           ...(provenance.emailRun ? { emailRun: true } : {}),
+          ...(provenance.externalApp ? { externalApp: true } : {}),
           callId,
           signal,
         });

@@ -47,6 +47,10 @@ export const ID_PREFIXES = {
   gitAccount: "git",
   // One-shot bot follow-up reminder.
   followup: "flw",
+  // External Bot Bridge: one external program (GrokBot, Hermes, a script) linked to bots.
+  externalApp: "ext",
+  // External Bot Bridge: one outbox item (a bot's outbound message or a run's reply).
+  externalBridgeMessage: "ebm",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -125,6 +129,10 @@ export const GitAccountId = idSchema("gitAccount");
 export type GitAccountId = z.infer<typeof GitAccountId>;
 export const FollowupId = idSchema("followup");
 export type FollowupId = z.infer<typeof FollowupId>;
+export const ExternalAppId = idSchema("externalApp");
+export type ExternalAppId = z.infer<typeof ExternalAppId>;
+export const ExternalBridgeMessageId = idSchema("externalBridgeMessage");
+export type ExternalBridgeMessageId = z.infer<typeof ExternalBridgeMessageId>;
 
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"; // Crockford base32, lowercase
 

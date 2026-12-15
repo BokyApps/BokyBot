@@ -871,6 +871,10 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
     "vault.reveal": { kind: "strict" },
     "hub.config.set": { kind: "strict" },
     "hub.update.apply": { kind: "strict" },
+    // External Bot Bridge: a token is lasting access; a webhook URL sends data somewhere new.
+    "bridge.create": { kind: "strict" },
+    "bridge.update": { kind: "strict" },
+    "bridge.rotateToken": { kind: "strict" },
 
     // 9 directional methods (widening strict, narrowing everyday, ambiguous {} fails closed).
     "brain.swarm.set": {
@@ -962,6 +966,7 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
     "runtime.account.rename": { kind: "everyday" },
     "runtime.login.cancel": { kind: "everyday" },
     "runtime.login.signOut": { kind: "everyday" },
+    "bridge.rotateWebhookSecret": { kind: "everyday" },
 
     // Conditional gate (`STEP_UP_WHEN`).
     "approval.respond": {

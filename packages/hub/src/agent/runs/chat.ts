@@ -75,6 +75,8 @@ export interface ChatCoordinatorDeps {
     automated?: boolean,
     fromTask?: TaskRunContext,
     fromProactive?: ProactiveRunContext,
+    /** External Bot Bridge: an external app started it (`SendParams.external`). */
+    external?: boolean,
   ) => Promise<Run>;
 }
 
@@ -473,7 +475,12 @@ export function createChatCoordinator(
       if (run.conversationId !== conversationId) continue;
       if (steerRun === undefined) steerRun = id;
     }
-    if (origin !== undefined && steerRun !== undefined) {
+    // External Bot Bridge: an external app's message never steers a run that is going (it
+    // could be the owner's own, untainted one); the bridge answers "busy" instead.
+    if (
+      (origin !== undefined || params.external === true) &&
+      steerRun !== undefined
+    ) {
       throw new RpcError(
         ErrorCode.Conflict,
         "a run is already going in this conversation",
@@ -655,6 +662,14 @@ export function createChatCoordinator(
               : {}),
           createdAt: at,
         });
+        // B7: an external app's message keeps who sent it, whatever later happens to the app.
+        if (params.external === true && params.externalApp !== undefined)
+          storage.messages.setExternalApp(
+            userId,
+            message.id,
+            params.externalApp,
+            at,
+          );
         // OB-63: a message that waits for the going run says so in its event, so every
         // client shows it at once with its "Waiting for …" label. The flag is not stored:
         // the list is in memory, and taking the message (or restarting the Hub) clears it.
@@ -696,6 +711,11 @@ export function createChatCoordinator(
           : ["model"]
         : [];
       const combinedProactiveTaint = [...proactiveTaint, ...uploadTaint];
+      // External Bot Bridge: another program's words, so the run is tainted from its start
+      // (INV-10). `model` is the closest existing source; a new value would break every
+      // deployed client's `TrustSource` parser.
+      const externalTaint: TrustSource[] =
+        params.external === true ? ["model"] : [];
       const originDeviceId = params.originDeviceId ?? fromTask?.originDeviceId;
       const started = storage.runs.create(userId, {
         id: runId,
@@ -739,8 +759,11 @@ export function createChatCoordinator(
                     tainted: fromOrder.tainted || uploadTaint.length > 0,
                     taintSources: [...fromOrder.taintSources, ...uploadTaint],
                   }
-                : uploadTaint.length > 0
-                  ? { tainted: true, taintSources: uploadTaint }
+                : externalTaint.length + uploadTaint.length > 0
+                  ? {
+                      tainted: true,
+                      taintSources: [...externalTaint, ...uploadTaint],
+                    }
                   : {}),
         ...(originDeviceId ? { originDeviceId } : {}),
       });
@@ -813,6 +836,7 @@ export function createChatCoordinator(
             params.automated === true,
             fromTask,
             fromProactive,
+            params.external === true,
           )
         : finish(userId, runId, "succeeded", undefined, undefined, {
             text: reply,
@@ -958,7 +982,12 @@ export function createChatCoordinator(
         "chat.send": async (conn, params) => {
           // No origin: a run from the wire is always the user's own (H-30). OB-99: nor may
           // the wire mark itself automated (or not); only the Hub's own callers set that.
-          const { automated: _wire, ...typed } = params as SendParams;
+          const {
+            automated: _wire,
+            external: _external,
+            externalApp: _externalApp,
+            ...typed
+          } = params as SendParams;
           const sent = await send(conn.identity.userId, typed);
           return {
             conversationId: sent.conversationId,
@@ -1161,6 +1190,15 @@ export function createChatCoordinator(
             throw new RpcError(
               ErrorCode.InvalidParams,
               "a main chat has one bot; start a topical chat for a group",
+            );
+          }
+          // External Bot Bridge: an app's dedicated thread is one bot's, the one the app was
+          // allowed. Another participant would answer the app without being on its allowlist.
+          if (conversation.externalApp !== undefined && botIds.length > 0) {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "an external app's thread has one bot",
+              { reason: "external_app_thread" },
             );
           }
           if (botIds.length + 1 > MAX_GROUP_BOTS) {
