@@ -40,6 +40,21 @@ publication remain D-12/D-13; a debug APK is not a signed project release.
   or a project relay. A wake-up displays fixed, content-free text and opens the app. Resume
   reconnects and replays events. Sign-out unregisters the native endpoint.
 
+- **Settings** opens a full-screen drawer with the Web Settings sections: Account & Profile,
+  Notifications, Bots, Brains & Providers, Devices, Secret Vault, Connectors (External Bot
+  Bridge, MCP servers, Git accounts, Composio, mail and calendars), Memory & Registry, People
+  and Advanced. Brains & Providers, People and Advanced are the owner's only, as on the web.
+  Sections use the client's RPCs over the socket; account and people use the Hub's
+  `/api/auth/*` routes with the browser cookie, or the session token as
+  `Authorization: Bearer` on a device. A sensitive change asks for the password (step-up)
+  and retries. A revealed vault value hides after 30 seconds; a bridge token, webhook secret,
+  invite link or TOTP key is shown once and goes when dismissed or when Settings closes.
+  Everything is built with `textContent`, never parsed HTML. On the Capacitor build, the
+  native transport (`MobileTransport.java`) still allows only `/api/auth/app/exchange` and
+  `/api/voice/transcribe` over HTTP, so the account, people and step-up calls answer
+  "could not be reached" there until that allowlist (POST-only today) is widened and
+  re-verified with `android:check`; the socket-backed sections work on both builds.
+
 Native dependencies are limited to the UnifiedPush connector (registration, Web Push keys,
 decryption and distributor identity checks), its play-only embedded FCM distributor, and
 OkHttp (TLS WebSockets, absent from Android's Java standard library). The native transport
