@@ -218,6 +218,7 @@ describe("K-02 bundled starter skills", () => {
       "migrate-oxlint-config",
       "research-report-writing",
       "systemd-service-debugging",
+      "t3code-orchestrator",
       "thermo-nuclear-code-quality-review",
     ]);
     const seeded = await seedBundledSkills(root);
@@ -248,6 +249,17 @@ describe("K-02 bundled starter skills", () => {
           expect(reviewSkillDraft(fileRes.text)).toEqual([]);
         }
       }
+    }
+    const t3 = scanned.skills.find((s) => s.name === "t3code-orchestrator");
+    expect(t3?.bundledVerified).toBe(true);
+    if (!t3) throw new Error("expected t3code-orchestrator to load");
+    for (const ref of [
+      "references/t3code-cli.md",
+      "references/orchestration-patterns.md",
+      "references/bokybot-integration.md",
+    ]) {
+      const fileRes = await readSkillFile(t3, ref);
+      expect(fileRes.ok).toBe(true);
     }
   });
 
