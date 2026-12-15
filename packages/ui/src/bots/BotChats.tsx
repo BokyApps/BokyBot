@@ -11,6 +11,10 @@
 import type { Bot, Conversation, ConversationId } from "@bokybot/protocol";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
+  ExternalAppBadge,
+  externalAppLabel,
+} from "../chat/ExternalAppBadge.tsx";
+import {
   DEFAULT_TOPIC_DAYS,
   expiryNote,
   relativeActivity,
@@ -252,6 +256,9 @@ export function BotChats({
             const current = conversation.id === selectedId;
             const state = stateOf?.(conversation.id) ?? "idle";
             const stateText = state === "idle" ? "" : stateLabel(state);
+            const bridge = conversation.externalApp
+              ? externalAppLabel(conversation.externalApp)
+              : "";
             if (editing === conversation.id) {
               return (
                 <li key={conversation.id}>
@@ -317,8 +324,8 @@ export function BotChats({
                   type="button"
                   onClick={() => onSelect(conversation.id)}
                   aria-current={current ? "page" : undefined}
-                  aria-label={`${name}${stateText ? `, ${stateText}` : ""}, ${when}, ${expiry}`}
-                  title={`${name}${stateText ? ` · ${stateText}` : ""} · ${when} · ${expiry}`}
+                  aria-label={`${name}${bridge ? `, ${bridge}` : ""}${stateText ? `, ${stateText}` : ""}, ${when}, ${expiry}`}
+                  title={`${name}${bridge ? ` · ${bridge}` : ""}${stateText ? ` · ${stateText}` : ""} · ${when} · ${expiry}`}
                   className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-card px-2 text-left text-sm text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2 aria-[current=page]:font-semibold md:h-9"
                 >
                   <span
@@ -329,6 +336,9 @@ export function BotChats({
                   <span className="min-w-0 flex-1 truncate" dir="auto">
                     {name}
                   </span>
+                  {conversation.externalApp ? (
+                    <ExternalAppBadge app={conversation.externalApp} />
+                  ) : null}
                   <StateBadge
                     state={state}
                     {...(current && doneRunId ? { doneRunId, onDone } : {})}
@@ -436,6 +446,9 @@ export function BotChatsRail({
             const state = stateOf?.(conversation.id) ?? "idle";
             const stateText = state === "idle" ? "" : stateLabel(state);
             const name = topicTitle(conversation);
+            const bridge = conversation.externalApp
+              ? externalAppLabel(conversation.externalApp)
+              : "";
             return (
               <li key={conversation.id} className="shrink-0">
                 <button
@@ -444,12 +457,13 @@ export function BotChatsRail({
                   aria-current={
                     conversation.id === selectedId ? "page" : undefined
                   }
-                  aria-label={`${name}${stateText ? `, ${stateText}` : ""}, ${relativeActivity(
+                  aria-label={`${name}${bridge ? `, ${bridge}` : ""}${stateText ? `, ${stateText}` : ""}, ${relativeActivity(
                     conversation.updatedAt,
                     now,
                   )}`}
-                  title={`${name}${stateText ? ` · ${stateText}` : ""}`}
-                  className="relative grid size-9 place-items-center rounded-card text-sm font-semibold text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2"
+                  title={`${name}${bridge ? ` · ${bridge}` : ""}${stateText ? ` · ${stateText}` : ""}`}
+                  data-external-app={bridge ? "true" : undefined}
+                  className={`relative grid size-9 place-items-center rounded-card text-sm font-semibold text-fg hover:bg-surface-2 aria-[current=page]:bg-surface-2 ${bridge ? "border border-dashed border-border" : ""}`}
                 >
                   {Array.from(name)[0]?.toUpperCase()}
                   <span

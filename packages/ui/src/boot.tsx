@@ -21,6 +21,7 @@ import { clearAllDrafts } from "./chat/drafts.ts";
 import { CapabilitiesPanel } from "./connectors/CapabilitiesPanel";
 import { ConnectorsSection } from "./connectors/ConnectorsPanel";
 import { EmailAddressesPanel } from "./connectors/EmailAddressesPanel.tsx";
+import { ExternalAppsPanel } from "./connectors/ExternalAppsPanel.tsx";
 import { MemorySection } from "./connectors/KnowledgePanel";
 import { SkillsPanel } from "./connectors/SkillsPanel";
 import {
@@ -445,8 +446,17 @@ function Root() {
                     ) : null,
                   // CN-04a: mail accounts and calendar feeds. A connector's secret goes to
                   // the vault; the tile shows only the account and where it goes.
+                  // External Bot Bridge: other programs linked to some of the user's
+                  // own bots, under the connectors; its token is shown once.
                   connectors: phase.client ? (
-                    <ConnectorsSection client={phase.client} />
+                    <>
+                      <ConnectorsSection client={phase.client} />
+                      <ExternalAppsPanel
+                        client={phase.client}
+                        api={api}
+                        totp={phase.totp}
+                      />
+                    </>
                   ) : null,
                   // OB-59: profile memory moved into the wiki, so Settings → Memory is the
                   // pointer to the Wiki tab and long-term memory. U-13's USER.md/MEMORY.md

@@ -53,6 +53,7 @@ import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
 import { ContextDivider } from "./ContextDivider.tsx";
+import { ExternalAppBadge } from "./ExternalAppBadge.tsx";
 import { FlowCards } from "./FlowCards.tsx";
 import {
   brainSummary,
@@ -700,13 +701,20 @@ export function ConversationPane({
             </button>
           )}
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-base font-semibold" dir="auto">
-              {/* OB-57: who you are talking to; the conversation's title is in the list. */}
-              {headerFor?.name ??
-                (selected
-                  ? selected.title || "Untitled conversation"
-                  : (starting ?? headerBot)?.name)}
-            </h1>
+            <div className="flex min-w-0 items-center gap-2">
+              <h1 className="truncate text-base font-semibold" dir="auto">
+                {/* OB-57: who you are talking to; the conversation's title is in the list. */}
+                {headerFor?.name ??
+                  (selected
+                    ? selected.title || "Untitled conversation"
+                    : (starting ?? headerBot)?.name)}
+              </h1>
+              {/* External Bot Bridge: this chat is an external app's thread, not the
+                  owner's own, so the header says so where the eye lands first. */}
+              {selected?.externalApp ? (
+                <ExternalAppBadge app={selected.externalApp} />
+              ) : null}
+            </div>
             {/* OB-57: the visible line is the bot; a screen reader still hears which chat. */}
             <p data-testid="chat-conversation" className="sr-only">
               {selected

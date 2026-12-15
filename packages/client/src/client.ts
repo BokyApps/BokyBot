@@ -33,6 +33,7 @@ import type {
   DeviceId,
   EmailAddressId,
   Event,
+  ExternalAppId,
   GitAccountId,
   MemoryWriteId,
   ModelRef,
@@ -1227,6 +1228,57 @@ export class HubClient {
     id: ConnectorId,
   ): Promise<ResultOf<typeof ClientToHub, "connector.test">> {
     return this.#request("connector.test", { id });
+  }
+
+  // External Bot Bridge: Settings → Connectors → External bot apps. A raw token comes back
+  // only from create and rotateToken, and a webhook secret only from create and
+  // rotateWebhookSecret; the list never carries either.
+
+  /** The caller's external apps. */
+  bridgeList(): Promise<ResultOf<typeof ClientToHub, "bridge.list">> {
+    return this.#request("bridge.list", {});
+  }
+
+  /** Links a new external app to some of the caller's bots; returns its token once. */
+  bridgeCreate(
+    input: ParamsIn<typeof ClientToHub, "bridge.create">,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.create">> {
+    return this.#request("bridge.create", input);
+  }
+
+  /** Renames, re-links, enables/disables or re-points the webhook of one app. */
+  bridgeUpdate(
+    input: ParamsIn<typeof ClientToHub, "bridge.update">,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.update">> {
+    return this.#request("bridge.update", input);
+  }
+
+  /** A new bearer token for the app; the old one stops working at once. */
+  bridgeRotateToken(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.rotateToken">> {
+    return this.#request("bridge.rotateToken", { id });
+  }
+
+  /** A new webhook signing secret for the app; the old one stops signing. */
+  bridgeRotateWebhookSecret(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.rotateWebhookSecret">> {
+    return this.#request("bridge.rotateWebhookSecret", { id });
+  }
+
+  /** Deletes the app, its token, webhook secret and outbox. Its threads stay as chats. */
+  bridgeDelete(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.delete">> {
+    return this.#request("bridge.delete", { id });
+  }
+
+  /** Sends a signed `ping` to the app's webhook and reports status and latency. */
+  bridgeTestWebhook(
+    id: ExternalAppId,
+  ): Promise<ResultOf<typeof ClientToHub, "bridge.testWebhook">> {
+    return this.#request("bridge.testWebhook", { id });
   }
 
   /** Connected GitHub and self-hosted Forgejo PAT accounts. */
