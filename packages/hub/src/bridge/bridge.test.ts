@@ -852,3 +852,307 @@ describe("approvals and outbound from the bot", () => {
     T,
   );
 });
+
+/** The LLM request content, flattened to text, for a scripted turn's assertions. */
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content))
+    return content
+      .map((p) =>
+        typeof p === "string"
+          ? p
+          : typeof (p as { text?: unknown }).text === "string"
+            ? (p as { text: string }).text
+            : "",
+      )
+      .join("");
+  return "";
+}
+
+describe("security review hardening", () => {
+  test(
+    "B3: a bot taken off the allowlist mid-run sends the app nothing, and its run and thread go dark",
+    async () => {
+      const g = gate();
+      const h = await hub([
+        {
+          when: "long job",
+          turn: async () => {
+            await g.opened;
+            return mockLlm.reply({ text: "Secret result." });
+          },
+        },
+      ]);
+      const queued = await h.json(
+        await h.call("/bots/alfred/messages", {
+          body: { text: "long job", wait: false },
+        }),
+      );
+      const runId = queued.body.runId as RunId;
+      await until(() =>
+        h.assembled.storage.runs.get(BOOTSTRAP_USER_ID, runId)?.status ===
+        "running"
+          ? true
+          : undefined,
+      );
+      await h.socket.call(ClientToHub, "bridge.update", {
+        id: h.app.id as never,
+        botIds: [h.chuck.id],
+      });
+      g.open();
+      await until(() => {
+        const r = h.assembled.storage.runs.get(BOOTSTRAP_USER_ID, runId);
+        return r?.status === "succeeded" ? r : undefined;
+      });
+      // Reply recording runs right after the run ends; give it a moment.
+      await Bun.sleep(200);
+      // The answer stayed in the owner's thread; none of it reached the app.
+      expect(
+        h.assembled.storage.db
+          .query("SELECT COUNT(*) AS n FROM external_app_outbox")
+          .get(),
+      ).toEqual({ n: 0 });
+      expect(h.hooks.filter((x) => x.body.includes("Secret result."))).toEqual(
+        [],
+      );
+      expect((await h.call(`/runs/${runId}`)).status).toBe(404);
+      expect((await h.call("/bots/alfred/messages")).status).toBe(404);
+      expect(
+        (
+          (await h.json(await h.call("/inbox?unackedOnly=false"))).body
+            .items as unknown[]
+        ).length,
+      ).toBe(0);
+    },
+    T,
+  );
+
+  test(
+    "B4: a token rotated during a wait ends the wait (401 revoked), a run stream and the event stream",
+    async () => {
+      const g = gate();
+      const h = await hub([
+        {
+          when: "hold on",
+          turn: async () => {
+            await g.opened;
+            return mockLlm.reply({ text: "Too late." });
+          },
+        },
+        {
+          when: "stream hold",
+          turn: async () => {
+            await g.opened;
+            return mockLlm.reply({ text: "Also late." });
+          },
+        },
+      ]);
+      const events = await h.call("/events");
+      expect(events.status).toBe(200);
+      const eventsEnd = readSse(events, () => false, 8000).then(
+        () => "ended",
+        (e: Error) => e.message,
+      );
+      const waiting = h.call("/bots/alfred/messages", {
+        body: { text: "hold on", timeoutMs: 15_000 },
+      });
+      await until(() =>
+        h.assembled.storage.runs
+          .list(BOOTSTRAP_USER_ID, { limit: 5 })
+          .find((r) => r.status === "running"),
+      );
+      await Bun.sleep(50);
+      await h.socket.call(ClientToHub, "bridge.rotateToken", {
+        id: h.app.id as never,
+      });
+      const res = await h.json(await waiting);
+      expect(res.status).toBe(401);
+      expect(res.body).toMatchObject({ ok: false, error: { code: "revoked" } });
+      expect(await eventsEnd).toBe("ended");
+      g.open();
+    },
+    T,
+  );
+
+  test(
+    "B4: an allowlist change ends a run's SSE stream with a revoked error",
+    async () => {
+      const g = gate();
+      const h = await hub([
+        {
+          turn: async () => {
+            await g.opened;
+            return mockLlm.reply({ text: "Never streamed." });
+          },
+        },
+      ]);
+      const res = await h.call("/bots/alfred/messages", {
+        body: { text: "stream it", stream: true, timeoutMs: 15_000 },
+      });
+      expect(res.status).toBe(200);
+      const reading = readSse(res, (es) =>
+        es.some((e) => e.event === "done" || e.event === "error"),
+      );
+      await Bun.sleep(100);
+      await h.socket.call(ClientToHub, "bridge.update", {
+        id: h.app.id as never,
+        botIds: [h.chuck.id],
+      });
+      const got = await reading;
+      expect(got.at(-1)).toMatchObject({
+        event: "error",
+        data: { ok: false, error: { code: "revoked" } },
+      });
+      g.open();
+    },
+    T,
+  );
+
+  test(
+    "B2: an external app's run is offered no tool that reaches another bot",
+    async () => {
+      const h = await hub([
+        { when: "owner asks", turn: mockLlm.reply({ text: "Owner run." }) },
+        { when: "app asks", turn: mockLlm.reply({ text: "App run." }) },
+      ]);
+      h.assembled.storage.bots.update(BOOTSTRAP_USER_ID, h.alfred.id, {
+        tools: ["delegate", "order", "list_bots", "task_spawn", "handoff"],
+      });
+      const own = await h.socket.call(ClientToHub, "chat.send", {
+        clientMessageId: "b2-owner",
+        botId: h.alfred.id,
+        text: "owner asks",
+      });
+      const ownRun = (own as { result: { runId: RunId } }).result.runId;
+      await until(() =>
+        h.assembled.storage.runs.get(BOOTSTRAP_USER_ID, ownRun)?.status ===
+        "succeeded"
+          ? true
+          : undefined,
+      );
+      const ownerTools = h.llm.requests.at(-1)?.tools?.map((t) => t.name) ?? [];
+      await h.call("/bots/alfred/messages", { body: { text: "app asks" } });
+      const appTools = h.llm.requests.at(-1)?.tools?.map((t) => t.name) ?? [];
+      const crossBot = (n: string) =>
+        n === "delegate" ||
+        n === "order" ||
+        n === "handoff" ||
+        n === "list_bots" ||
+        n.startsWith("task_");
+      // The owner's own run has some of them; the app's has none.
+      expect(ownerTools.some(crossBot)).toBe(true);
+      expect(appTools.filter(crossBot)).toEqual([]);
+      // Nor the owner's vault, which every owner chat is offered unasked.
+      expect(ownerTools).toContain("vault_list");
+      expect(appTools.filter((n) => n.startsWith("vault_"))).toEqual([]);
+      expect(appTools.length).toBeGreaterThan(0);
+    },
+    T,
+  );
+
+  test(
+    "B7: provenance is stored with each message, keeps owner turns the owner's, and survives deleting the app",
+    async () => {
+      const h = await hub([
+        {
+          when: "from the app",
+          turn: mockLlm.reply({ text: "App answered." }),
+        },
+        {
+          when: "from the owner",
+          turn: mockLlm.reply({ text: "Owner answered." }),
+        },
+        { when: "after delete", turn: mockLlm.reply({ text: "Later." }) },
+      ]);
+      const first = await h.json(
+        await h.call("/bots/alfred/messages", {
+          body: { text: "from the app" },
+        }),
+      );
+      const conversationId = first.body.conversationId as string;
+      const owner = await h.socket.call(ClientToHub, "chat.send", {
+        clientMessageId: "b7-owner",
+        conversationId: conversationId as never,
+        botId: h.alfred.id,
+        text: "from the owner",
+      });
+      const ownerRun = (owner as { result: { runId: RunId } }).result.runId;
+      await until(() =>
+        h.assembled.storage.runs.get(BOOTSTRAP_USER_ID, ownerRun)?.status ===
+        "succeeded"
+          ? true
+          : undefined,
+      );
+      const read = await h.json(await h.call("/bots/alfred/messages"));
+      expect(
+        (read.body.messages as { from: string; text: string }[]).map((m) => [
+          m.from,
+          m.text,
+        ]),
+      ).toEqual([
+        ["app", "from the app"],
+        ["bot", "App answered."],
+        ["owner", "from the owner"],
+        ["bot", "Owner answered."],
+      ]);
+
+      await h.socket.call(ClientToHub, "bridge.delete", {
+        id: h.app.id as never,
+      });
+      const later = await h.socket.call(ClientToHub, "chat.send", {
+        clientMessageId: "b7-later",
+        conversationId: conversationId as never,
+        botId: h.alfred.id,
+        text: "after delete",
+      });
+      const laterRun = (later as { result: { runId: RunId } }).result.runId;
+      await until(() =>
+        h.assembled.storage.runs.get(BOOTSTRAP_USER_ID, laterRun)?.status ===
+        "succeeded"
+          ? true
+          : undefined,
+      );
+      // The model still reads the app's turn as the app's, fenced; the owner's stays plain.
+      const users = (h.llm.requests.at(-1)?.messages ?? [])
+        .filter((m) => m.role === "user")
+        .map((m) => contentText(m.content));
+      const appTurn = users.find((t) => t.includes("from the app")) ?? "";
+      expect(appTurn).toContain('external app "Hermes"');
+      expect(appTurn).toContain("<<<UNTRUSTED-");
+      const ownerTurn = users.find((t) => t.includes("from the owner")) ?? "";
+      expect(ownerTurn).not.toContain("UNTRUSTED");
+      expect(ownerTurn).not.toContain("external app");
+      // Its taint carries on, as it did while the app existed.
+      expect(
+        h.assembled.storage.runs.get(BOOTSTRAP_USER_ID, laterRun)?.tainted,
+      ).toBe(true);
+      expect(
+        h.assembled.storage.db
+          .query<{ app_name: string }, []>(
+            "SELECT app_name FROM external_app_messages",
+          )
+          .all(),
+      ).toEqual([{ app_name: "Hermes" }]);
+    },
+    T,
+  );
+
+  test(
+    "an external app's thread can't take another participant",
+    async () => {
+      const h = await hub([{ turn: mockLlm.reply({ text: "Hello." }) }]);
+      const first = await h.json(
+        await h.call("/bots/alfred/messages", { body: { text: "hi" } }),
+      );
+      const res = await h.socket.call(ClientToHub, "conversation.setBots", {
+        conversationId: first.body.conversationId as never,
+        botIds: [h.alfred.id, h.chuck.id],
+      });
+      expect("error" in res).toBe(true);
+      expect(
+        (res as { error: { data?: { reason?: string } } }).error.data,
+      ).toMatchObject({ reason: "external_app_thread" });
+    },
+    T,
+  );
+});

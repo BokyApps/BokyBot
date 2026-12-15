@@ -354,12 +354,17 @@ export async function mcpHandler(
     }
     const out: JsonRpcResponse[] = [];
     for (const m of body) {
+      // B4: each item runs only while the app's access stands; a change mid-batch ends it
+      // (the route answers 401/403 for the whole request).
+      bridge.recheck(app);
       const r = await handleOne(bridge, app, m);
       if (r) out.push(r);
     }
     if (out.length === 0) return c.body(null, 202, headers);
     return c.json(out, 200, headers);
   }
+  // B4: the body took time to arrive; the token may have been rotated meanwhile.
+  bridge.recheck(app);
   const r = await handleOne(bridge, app, body);
   if (!r) return c.body(null, 202, headers);
   return c.json(r, 200, headers);

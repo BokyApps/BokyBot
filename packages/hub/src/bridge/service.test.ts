@@ -20,13 +20,18 @@ import {
 } from "@bokybot/protocol";
 import type { z } from "zod";
 import type { ClientConnection } from "../connection.ts";
-import { createLogger } from "../log.ts";
+import { createLogger, scrubCredentials } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
 import { createEventStream } from "../stream/index.ts";
 import type { HubToolContext } from "../tools/types.ts";
 import { openVault } from "../vault/index.ts";
-import { createBridgeService } from "./service.ts";
+import {
+  BRIDGE_MAX_STREAMS_PER_APP,
+  BridgeError,
+  createBridgeService,
+} from "./service.ts";
+import { bridgeStore } from "./store.ts";
 import { hashToken } from "./tokens.ts";
 import { bridgeTools } from "./tools.ts";
 import { createWebhookSender } from "./webhook.ts";
@@ -654,5 +659,300 @@ describe("webhook delivery", () => {
         }).success,
       ).toBe(false);
     }
+  });
+});
+
+/** The BridgeError `fn` throws (its status and code), or a failure. */
+function bridgeErrorOf(fn: () => unknown): { status: number; code: string } {
+  try {
+    fn();
+  } catch (e) {
+    if (e instanceof BridgeError) return { status: e.status, code: e.code };
+    throw e;
+  }
+  throw new Error("expected a BridgeError");
+}
+
+describe("security review hardening", () => {
+  test("B4: rotating, disabling, deleting or changing the allowlist revokes what an authenticated app holds", async () => {
+    const h = setup();
+    const alice = h.rpc(h.alice.user.id);
+    const { app, token } = await alice("bridge.create", {
+      name: "Hermes",
+      botIds: [h.alfred.id, h.chuck.id],
+    });
+    const authed = () => {
+      const a = h.bridge.authenticate(auth(token));
+      if (!a.ok) throw new Error("not authenticated");
+      return a.app;
+    };
+
+    // A token rotated while a request is in flight fails that request's next step.
+    const before = authed();
+    const signal = h.bridge.revocationSignal(before);
+    let closed = 0;
+    h.bridge.subscribe(before, { push() {}, close: () => closed++ });
+    const rotated = await alice("bridge.rotateToken", { id: app.id });
+    expect(signal.aborted).toBe(true);
+    expect(closed).toBe(1);
+    expect(bridgeErrorOf(() => h.bridge.listBots(before))).toEqual({
+      status: 401,
+      code: "revoked",
+    });
+    expect(
+      bridgeErrorOf(() =>
+        h.bridge.inbox(before, { since: 0, limit: 10, unackedOnly: true }),
+      ).code,
+    ).toBe("revoked");
+    expect(bridgeErrorOf(() => h.bridge.ack(before, { upToSeq: 1 })).code).toBe(
+      "revoked",
+    );
+    expect(
+      bridgeErrorOf(() => h.bridge.resolveBot(before, "alfred")).code,
+    ).toBe("revoked");
+    expect(h.bridge.revocationSignal(before).aborted).toBe(true);
+
+    // An allowlist change revokes too, even with the same token.
+    const fresh = h.bridge.authenticate(auth(rotated.token));
+    if (!fresh.ok) throw new Error("rotated token refused");
+    expect(h.bridge.listBots(fresh.app).map((b) => b.name)).toEqual([
+      "Alfred",
+      "Chuck",
+    ]);
+    await alice("bridge.update", { id: app.id, botIds: [h.chuck.id] });
+    expect(bridgeErrorOf(() => h.bridge.listBots(fresh.app)).code).toBe(
+      "revoked",
+    );
+    // ...and the next request sees the new list only.
+    const after = h.bridge.authenticate(auth(rotated.token));
+    if (!after.ok) throw new Error("token refused after allowlist change");
+    expect(h.bridge.listBots(after.app).map((b) => b.name)).toEqual(["Chuck"]);
+    expect(h.bridge.resolveBot(after.app, "alfred")).toBeNull();
+
+    // A rename is not a revocation; disabling is.
+    await alice("bridge.update", { id: app.id, name: "Hermes 2" });
+    expect(h.bridge.listBots(after.app)).toHaveLength(1);
+    await alice("bridge.update", { id: app.id, enabled: false });
+    expect(bridgeErrorOf(() => h.bridge.listBots(after.app)).code).toBe(
+      "revoked",
+    );
+    await alice("bridge.update", { id: app.id, enabled: true });
+    const live = h.bridge.authenticate(auth(rotated.token));
+    if (!live.ok) throw new Error("re-enabled app refused");
+    await alice("bridge.delete", { id: app.id });
+    expect(bridgeErrorOf(() => h.bridge.listBots(live.app)).code).toBe(
+      "revoked",
+    );
+  });
+
+  test("B4: at most a few event streams per app", async () => {
+    const h = setup();
+    const alice = h.rpc(h.alice.user.id);
+    const { token } = await alice("bridge.create", {
+      name: "Hermes",
+      botIds: [h.alfred.id],
+    });
+    const a = h.bridge.authenticate(auth(token));
+    if (!a.ok) throw new Error("refused");
+    const subs = Array.from({ length: BRIDGE_MAX_STREAMS_PER_APP }, () =>
+      h.bridge.subscribe(a.app, { push() {}, close() {} }),
+    );
+    expect(
+      bridgeErrorOf(() => h.bridge.subscribe(a.app, { push() {}, close() {} })),
+    ).toEqual({ status: 429, code: "too_many_streams" });
+    subs[0]?.();
+    expect(() =>
+      h.bridge.subscribe(a.app, { push() {}, close() {} }),
+    ).not.toThrow();
+  });
+
+  test("B5: only the Hub's owner may allow a private webhook, and delivery re-checks it", async () => {
+    const h = setup();
+    const bob = h.rpc(h.bob.user.id);
+    for (const attempt of [
+      () =>
+        bob("bridge.create", {
+          name: "Lan",
+          botIds: [h.bobBot.id],
+          webhookUrl: "http://lan.example.com/hook",
+          allowPrivateWebhook: true,
+        }),
+    ]) {
+      try {
+        await attempt();
+        throw new Error("expected a refusal");
+      } catch (e) {
+        expect(e).toBeInstanceOf(RpcError);
+        expect((e as RpcError).code).toBe(ErrorCode.InvalidParams);
+        expect((e as RpcError).data).toMatchObject({ reason: "owner_only" });
+      }
+    }
+    const { app } = await bob("bridge.create", {
+      name: "Lan",
+      botIds: [h.bobBot.id],
+      webhookUrl: "http://lan.example.com/hook",
+    });
+    expect(
+      await rpcError(
+        bob("bridge.update", { id: app.id, allowPrivateWebhook: true }),
+      ),
+    ).toBe(ErrorCode.InvalidParams);
+    // `false` is always fine.
+    await bob("bridge.update", { id: app.id, allowPrivateWebhook: false });
+
+    // A row that says "private allowed" for a member (written before a demotion, say)
+    // still never reaches a private address: delivery and the test ping re-check.
+    h.storage.db
+      .query("UPDATE external_apps SET allow_private_webhook = 1 WHERE id = ?")
+      .run(app.id);
+    const sent = JSON.parse(
+      (
+        await h
+          .tool("external_app_send")
+          .run({ app: "lan", text: "hi" }, h.ctx(h.bobBot))
+      ).output,
+    );
+    expect(sent.delivered).toBe(false);
+    expect(sent.error).toContain("private");
+    expect((await bob("bridge.testWebhook", { id: app.id })).ok).toBe(false);
+    expect(h.deliveries).toHaveLength(0);
+
+    // The owner may; and a demoted owner loses it at the next delivery.
+    const alice = h.rpc(h.alice.user.id);
+    const own = await alice("bridge.create", {
+      name: "Mine",
+      botIds: [h.alfred.id],
+      webhookUrl: "http://lan.example.com/hook",
+      allowPrivateWebhook: true,
+    });
+    expect((await alice("bridge.testWebhook", { id: own.app.id })).ok).toBe(
+      true,
+    );
+    expect(h.deliveries).toHaveLength(1);
+    h.storage.users.update(h.alice.user.id, { role: "member" });
+    expect((await alice("bridge.testWebhook", { id: own.app.id })).ok).toBe(
+      false,
+    );
+    expect(h.deliveries).toHaveLength(1);
+  });
+
+  test("B8: bridge tokens are redacted, and outbound text and nested metadata are scrubbed", async () => {
+    const leaked = `boky_ext_${"Ab1-_".repeat(9)}`;
+    expect(scrubCredentials(`token=${leaked} ok`)).not.toContain(leaked);
+    expect(scrubCredentials("boky_ext_short")).toBe("boky_ext_short");
+
+    const h = setup();
+    const alice = h.rpc(h.alice.user.id);
+    await alice("bridge.create", { name: "Hermes", botIds: [h.alfred.id] });
+    const out = JSON.parse(
+      (
+        await h.tool("external_app_send").run(
+          {
+            app: "hermes",
+            text: `use ${leaked} please`,
+            metadata: { nested: { deep: [`key ${leaked}`] } },
+          },
+          h.ctx(h.alfred),
+        )
+      ).output,
+    );
+    const rows = h.storage.db
+      .query<{ text: string; metadata_json: string | null }, []>(
+        "SELECT text, metadata_json FROM external_app_outbox",
+      )
+      .all();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.text).not.toContain(leaked);
+    expect(rows[0]?.metadata_json ?? "").not.toContain(leaked);
+    expect(rows[0]?.metadata_json ?? "").toContain("deep");
+    const thread = h.storage.messages.listByConversation(
+      h.alice.user.id,
+      out.conversationId,
+      { limit: 10 },
+    );
+    expect(thread.map((m) => m.text).join("\n")).not.toContain(leaked);
+  });
+
+  test("a run's reply is queued once per app (database uniqueness on run_id)", () => {
+    const h = setup();
+    const store = bridgeStore(h.storage.db);
+    const appId = newId("externalApp");
+    const convId = newId("conversation");
+    h.storage.conversations.create(h.alice.user.id, {
+      id: convId,
+      botId: h.alfred.id,
+      title: "Hermes",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    store.insertApp(
+      {
+        id: appId,
+        user_id: h.alice.user.id,
+        name: "Hermes",
+        slug: "hermes",
+        token_hash: "f".repeat(64),
+        token_prefix: "boky_ext_ffff",
+        enabled: 1,
+        webhook_url: null,
+        webhook_secret_enc: null,
+        allow_private_webhook: 0,
+        created_at: T0,
+        updated_at: T0,
+        last_seen_at: null,
+      },
+      [h.alfred.id],
+    );
+    const runId = newId("run");
+    const row = () => ({
+      id: newId("externalBridgeMessage"),
+      app_id: appId,
+      bot_id: h.alfred.id,
+      conversation_id: convId,
+      message_id: null,
+      run_id: runId,
+      direction: "reply" as const,
+      text: "done",
+      metadata_json: null,
+      created_at: T0,
+    });
+    expect(store.insertOutbox(row())).not.toBeNull();
+    expect(store.insertOutbox(row())).toBeNull();
+    expect(store.insertOutbox({ ...row(), run_id: null })).not.toBeNull();
+  });
+
+  test("renaming or deleting an app tells clients its threads changed", async () => {
+    const h = setup();
+    const alice = h.rpc(h.alice.user.id);
+    const { app } = await alice("bridge.create", {
+      name: "Hermes",
+      botIds: [h.alfred.id],
+    });
+    const out = JSON.parse(
+      (
+        await h
+          .tool("external_app_send")
+          .run({ app: "hermes", text: "hi" }, h.ctx(h.alfred))
+      ).output,
+    );
+    const updates = () =>
+      h.storage.events
+        .list(h.alice.user.id, { after: 0, limit: 500 })
+        .filter(
+          (e) =>
+            e.type === "conversation.updated" &&
+            (e.data as { conversation: { id: string } }).conversation.id ===
+              out.conversationId,
+        )
+        .map(
+          (e) =>
+            (e.data as { conversation: { externalApp?: { name: string } } })
+              .conversation.externalApp?.name ?? null,
+        );
+    const seen = updates().length;
+    await alice("bridge.update", { id: app.id, name: "Hermes Two" });
+    expect(updates().slice(seen)).toEqual(["Hermes Two"]);
+    await alice("bridge.delete", { id: app.id });
+    expect(updates().slice(seen)).toEqual(["Hermes Two", null]);
   });
 });

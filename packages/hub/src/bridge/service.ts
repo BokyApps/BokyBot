@@ -42,7 +42,7 @@ import type { AgentLoop } from "../agent/runs/types.ts";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler, PeerHandler } from "../handler.ts";
-import type { Logger } from "../log.ts";
+import { type Logger, scrubCredentials, scrubDeep } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
 import type { EventStream } from "../stream/index.ts";
 import type { Vault } from "../vault/index.ts";
@@ -81,6 +81,8 @@ const ACKED_RETENTION_MS = 7 * 86_400_000;
 const RETENTION_MS = 30 * 86_400_000;
 /** `last_seen_at` is written at most this often per app. */
 const SEEN_THROTTLE_MS = 30_000;
+/** At most this many live `/events` streams per app (B9). */
+export const BRIDGE_MAX_STREAMS_PER_APP = 4;
 /** The vault kind the webhook secret is sealed under. */
 const SECRET_KIND = "external_app_webhook_secret";
 
@@ -104,7 +106,24 @@ export interface AuthedApp {
   userId: UserId;
   name: string;
   slug: string;
+  /**
+   * B4: the app's revocation generation when this request authenticated. Rotating the
+   * token, disabling or deleting the app, or changing its allowlist bumps it, and every
+   * later step of the request (after its body, per MCP batch item, during a wait or a
+   * stream) re-checks it, so a revoked request stops where it is.
+   */
+  generation: number;
+  /** The digest the request authenticated with (a rotated token no longer matches). */
+  tokenHash: string;
 }
+
+/** The refusal for a request whose credentials or allowlist changed under it. */
+export const revokedError = () =>
+  new BridgeError(
+    401,
+    "revoked",
+    "this app's access changed while the request ran; authenticate again",
+  );
 
 export type BridgeRunStatus = "completed" | "running" | "failed";
 
@@ -283,6 +302,17 @@ export function createBridgeService(options: BridgeServiceOptions) {
   /** When each app's `last_seen_at` was last written. */
   const seenAt = new Map<ExternalAppId, number>();
   let closed = false;
+  /** B4: each app's revocation generation (in memory: a restart ends every request anyway). */
+  const generations = new Map<ExternalAppId, number>();
+  /** B4: aborted when the app's generation moves, for waits and run streams in flight. */
+  const revocations = new Map<ExternalAppId, AbortController>();
+  const generationOf = (id: ExternalAppId): number => generations.get(id) ?? 0;
+
+  /** B5: the user may let an app reach a private network (the Hub's owner only). */
+  const ownerMayUsePrivate = (userId: UserId): boolean => {
+    const user = storage.users.get(userId);
+    return user?.role === "owner" && !user.disabled;
+  };
 
   const track = <T>(p: Promise<T>): Promise<T> => {
     pending.add(p);
@@ -342,11 +372,46 @@ export function createBridgeService(options: BridgeServiceOptions) {
       .filter((b): b is Bot => b !== null);
 
   /**
+   * B3/B4: the app as it stands now, or a refusal. Run at every step of a request, not only
+   * when it authenticated: a token rotated, an app disabled or deleted, an allowlist changed
+   * or an owner disabled since then stops it.
+   */
+  const recheck = (app: AuthedApp): AppRow => {
+    const row = store.getApp(app.userId, app.id);
+    if (
+      !row ||
+      !digestsEqual(row.token_hash, app.tokenHash) ||
+      generationOf(app.id) !== app.generation
+    )
+      throw revokedError();
+    const owner = storage.users.get(row.user_id);
+    if (row.enabled !== 1 || !owner || owner.disabled)
+      throw new BridgeError(403, "disabled", "this external app is disabled");
+    return row;
+  };
+
+  /** B3: `botId` as the app may reach it now: on its allowlist, its owner's, live. */
+  const allowedBot = (app: Pick<AuthedApp, "id" | "userId">, botId: BotId) =>
+    store.allows(app.id, botId) ? ownBot(app.userId, botId) : null;
+
+  /** B4: aborts when the app's access changes; already aborted if it has since `app`. */
+  const revocationSignal = (app: AuthedApp): AbortSignal => {
+    if (generationOf(app.id) !== app.generation) return AbortSignal.abort();
+    let controller = revocations.get(app.id);
+    if (!controller) {
+      controller = new AbortController();
+      revocations.set(app.id, controller);
+    }
+    return controller.signal;
+  };
+
+  /**
    * The bot `ref` names, by id or by case-insensitive exact name, **within the app's
    * allowlist only**. Anything else — another bot of the owner's, another user's bot, an
    * archived one — is null, so the answer never tells which.
    */
   const resolveBot = (app: AuthedApp, ref: string): Bot | null => {
+    recheck(app);
     const wanted = ref.trim();
     if (wanted === "") return null;
     const bots = allowedBots(app);
@@ -391,12 +456,6 @@ export function createBridgeService(options: BridgeServiceOptions) {
       });
       return conversation;
     });
-
-  /** Whether a conversation is one of this app's threads (for run and message reads). */
-  const isAppThread = (
-    app: AuthedApp,
-    conversationId: ConversationId,
-  ): boolean => store.threadOf(conversationId)?.appId === app.id;
 
   // ── Outbox and delivery ────────────────────────────────────────────────────
 
@@ -443,7 +502,9 @@ export function createBridgeService(options: BridgeServiceOptions) {
     }
     return sendWebhook({
       url: row.webhook_url,
-      allowPrivate: row.allow_private_webhook === 1,
+      // B5: re-checked at every delivery: a private webhook is the Hub owner's alone.
+      allowPrivate:
+        row.allow_private_webhook === 1 && ownerMayUsePrivate(row.user_id),
       headers,
       body,
     });
@@ -459,25 +520,38 @@ export function createBridgeService(options: BridgeServiceOptions) {
       botId: BotId;
       conversationId: ConversationId;
       messageId: MessageId | null;
+      runId?: RunId;
       direction: OutboxDirection;
       text: string;
       metadata: Record<string, unknown> | null;
     },
-  ): { row: OutboxRow; webhook: Promise<WebhookDelivery | null> } => {
+  ): { row: OutboxRow; webhook: Promise<WebhookDelivery | null> } | null => {
+    // B3: only to an enabled app that still lists the bot, checked at the moment it goes.
+    if (
+      app.enabled !== 1 ||
+      !allowedBot({ id: app.id, userId: app.user_id }, item.botId)
+    )
+      return null;
     const at = now();
     store.prune(app.id, at - ACKED_RETENTION_MS, at - RETENTION_MS);
+    // B8: nothing that looks like a credential leaves the Hub in a message or its metadata.
     const row = store.insertOutbox({
       id: newId("externalBridgeMessage"),
       app_id: app.id,
       bot_id: item.botId,
       conversation_id: item.conversationId,
       message_id: item.messageId,
+      run_id: item.runId ?? null,
       direction: item.direction,
-      text: item.text,
+      text: scrubCredentials(item.text),
       metadata_json:
-        item.metadata === null ? null : JSON.stringify(item.metadata),
+        item.metadata === null
+          ? null
+          : JSON.stringify(scrubDeep(item.metadata, scrubCredentials)),
       created_at: at,
     });
+    // A run's reply already queued (DB uniqueness on `run_id`): nothing more to send.
+    if (row === null) return null;
     const view = itemOf(app.user_id, row);
     const live = subscribers.get(app.id);
     if (live && live.size > 0) {
@@ -541,8 +615,11 @@ export function createBridgeService(options: BridgeServiceOptions) {
     };
   };
 
-  /** The run's reply joins the outbox (exactly once per run). */
-  const recorded = new Set<RunId>();
+  /**
+   * The run's reply joins the outbox, once per (app, run) by the table's unique index. A
+   * deleted or disabled app, or one that no longer lists the bot, gets nothing (B3); the
+   * run still answered in the thread, where the owner sees it.
+   */
   const recordReply = (
     app: AuthedApp,
     botId: BotId,
@@ -550,16 +627,14 @@ export function createBridgeService(options: BridgeServiceOptions) {
     request: Record<string, unknown> | null,
   ): BridgeRunView => {
     const view = viewOfRun(app.userId, run);
-    if (recorded.has(run.id)) return view;
-    recorded.add(run.id);
     const row = store.getApp(app.userId, app.id);
-    // A deleted or disabled app gets nothing more; its run still answered in the thread.
-    if (row?.enabled !== 1) return view;
+    if (!row) return view;
     try {
       enqueue(row, {
         botId,
         conversationId: run.conversationId,
         messageId: view.replyMessageId,
+        runId: run.id,
         direction: "reply",
         text: view.reply ?? "",
         metadata: {
@@ -586,6 +661,10 @@ export function createBridgeService(options: BridgeServiceOptions) {
   ): Promise<SentMessage> => {
     if (!agent)
       throw new BridgeError(503, "unavailable", "the Hub is starting");
+    // B3/B4: after the body was read, and right before the run: still this app, still listed.
+    recheck(app);
+    if (!allowedBot(app, bot.id))
+      throw new BridgeError(404, "bot_not_found", "no such bot");
     const text = cleanText(input.text);
     const metadata = cleanMetadata(input.metadata);
     const conversation = ensureThread(app, bot);
@@ -607,8 +686,10 @@ export function createBridgeService(options: BridgeServiceOptions) {
       sent = await agent.send(app.userId, {
         conversationId: conversation.id,
         text,
-        // An external app's words: tainted, never a steer, not the owner typing.
+        // An external app's words: tainted, never a steer, not the owner typing. B7: the
+        // message records which app posted it, for good.
         external: true,
+        externalApp: { id: app.id, name: app.name, slug: app.slug },
       });
     } catch (e) {
       if (e instanceof RpcError) {
@@ -671,8 +752,18 @@ export function createBridgeService(options: BridgeServiceOptions) {
     const timeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), timeoutMs);
     });
+    // B4: a wait ends the moment the app's access changes (token, enabled, allowlist).
+    const revoked = revocationSignal(app);
+    let onRevoke: (() => void) | undefined;
+    const revokedWait = new Promise<"revoked">((resolve) => {
+      onRevoke = () => resolve("revoked");
+      if (revoked.aborted) resolve("revoked");
+      else revoked.addEventListener("abort", onRevoke, { once: true });
+    });
     try {
-      const view = await Promise.race([sent.done, timeout]);
+      const view = await Promise.race([sent.done, timeout, revokedWait]);
+      if (view === "revoked") throw revokedError();
+      recheck(app);
       if (view) return view;
       const run = storage.runs.get(app.userId, sent.runId);
       return run
@@ -688,26 +779,35 @@ export function createBridgeService(options: BridgeServiceOptions) {
           };
     } finally {
       clearTimeout(timer);
+      if (onRevoke) revoked.removeEventListener("abort", onRevoke);
     }
   };
 
-  /** A run of this app's, or null (another app's, the owner's elsewhere, unknown). */
+  /**
+   * A run of this app's, or null: another app's, the owner's elsewhere, unknown, or one in a
+   * thread whose bot is no longer on the app's allowlist (B3).
+   */
   const getRun = (app: AuthedApp, runId: string): BridgeRunView | null => {
+    recheck(app);
     if (!/^run_[A-Za-z0-9]{6,64}$/.test(runId)) return null;
     const run = storage.runs.get(app.userId, runId as RunId);
-    if (!run || !isAppThread(app, run.conversationId)) return null;
+    if (!run) return null;
+    const thread = store.threadOf(run.conversationId);
+    if (thread?.appId !== app.id || !allowedBot(app, thread.botId)) return null;
     return viewOfRun(app.userId, run);
   };
 
   // ── Reads for the app ──────────────────────────────────────────────────────
 
-  const listBots = (app: AuthedApp): BridgeBotView[] =>
-    allowedBots(app).map((b) => ({
+  const listBots = (app: AuthedApp): BridgeBotView[] => {
+    recheck(app);
+    return allowedBots(app).map((b) => ({
       id: b.id,
       name: b.name,
       description: store.botDescription(b.id),
       conversationId: store.thread(app.id, b.id),
     }));
+  };
 
   const readMessages = (
     app: AuthedApp,
@@ -717,18 +817,13 @@ export function createBridgeService(options: BridgeServiceOptions) {
     conversationId: ConversationId | null;
     messages: BridgeMessageView[];
   } => {
+    recheck(app);
+    if (!allowedBot(app, bot.id))
+      throw new BridgeError(404, "bot_not_found", "no such bot");
     const conversationId = store.thread(app.id, bot.id);
     if (conversationId === null) return { conversationId: null, messages: [] };
     const capped = Math.min(200, Math.max(1, Math.floor(limit)));
-    // Triggers of runs the app started are the app's; any other user turn is the owner's.
-    const appMessages = new Set<string>();
-    for (const run of storage.runs.list(app.userId, {
-      conversationId,
-      limit: 500,
-    })) {
-      if (run.triggerMessageId) appMessages.add(run.triggerMessageId);
-    }
-    const messages = storage.messages
+    const shown = storage.messages
       .listByConversation(app.userId, conversationId, { limit: capped * 2 })
       .filter(
         (m) =>
@@ -736,36 +831,43 @@ export function createBridgeService(options: BridgeServiceOptions) {
           m.boundary === undefined &&
           m.final,
       )
-      .slice(-capped)
-      .map(
-        (m): BridgeMessageView => ({
-          id: m.id,
-          role: m.role as "user" | "assistant",
-          from:
-            m.role === "assistant"
-              ? "bot"
-              : appMessages.has(m.id)
-                ? "app"
-                : "owner",
-          text: m.text,
-          runId: m.runId ?? null,
-          createdAt: m.createdAt,
-        }),
-      );
+      .slice(-capped);
+    // B7: who wrote a user turn comes from its persisted provenance, never from guesses.
+    const fromApp = storage.messages.externalAppsFor(
+      app.userId,
+      shown.filter((m) => m.role === "user").map((m) => m.id),
+    );
+    const messages = shown.map(
+      (m): BridgeMessageView => ({
+        id: m.id,
+        role: m.role as "user" | "assistant",
+        from:
+          m.role === "assistant"
+            ? "bot"
+            : fromApp.get(m.id)?.id === app.id
+              ? "app"
+              : "owner",
+        text: m.text,
+        runId: m.runId ?? null,
+        createdAt: m.createdAt,
+      }),
+    );
     return { conversationId, messages };
   };
 
   const inbox = (
     app: AuthedApp,
     opts: { since: number; limit: number; unackedOnly: boolean },
-  ): OutboxItemView[] =>
-    store
+  ): OutboxItemView[] => {
+    recheck(app);
+    return store
       .outbox(app.id, {
         since: Math.max(0, Math.floor(opts.since)),
         limit: Math.min(500, Math.max(1, Math.floor(opts.limit))),
         unackedOnly: opts.unackedOnly,
       })
       .map((row) => itemOf(app.userId, row));
+  };
 
   const ack = (
     app: AuthedApp,
@@ -791,12 +893,22 @@ export function createBridgeService(options: BridgeServiceOptions) {
     if (upToSeq === null && ids === null) {
       throw new BridgeError(400, "invalid", "give upToSeq or ids");
     }
+    recheck(app);
+    // Scoped to the app, and to the bots it still lists (store.ack).
     return store.ack(app.id, upToSeq, ids, now());
   };
 
   /** Live outbox items for an app's SSE stream. Returns the unsubscribe. */
   const subscribe = (app: AuthedApp, sub: Subscriber): (() => void) => {
+    recheck(app);
     let set = subscribers.get(app.id);
+    if (set && set.size >= BRIDGE_MAX_STREAMS_PER_APP) {
+      throw new BridgeError(
+        429,
+        "too_many_streams",
+        `at most ${BRIDGE_MAX_STREAMS_PER_APP} event streams per app`,
+      );
+    }
     if (!set) {
       set = new Set();
       subscribers.set(app.id, set);
@@ -820,6 +932,19 @@ export function createBridgeService(options: BridgeServiceOptions) {
         // Already gone.
       }
     }
+  };
+
+  /**
+   * B4: the app's access changed (token rotated, disabled, deleted, allowlist changed).
+   * Every request still in flight fails its next check, waits and run streams stop now, and
+   * live event streams close.
+   */
+  const revoke = (appId: ExternalAppId): void => {
+    generations.set(appId, generationOf(appId) + 1);
+    const controller = revocations.get(appId);
+    revocations.delete(appId);
+    controller?.abort();
+    closeStreams(appId);
   };
 
   /** A run's growing answer, for `stream: true`. Returns the unsubscribe. */
@@ -910,7 +1035,14 @@ export function createBridgeService(options: BridgeServiceOptions) {
     }
     return {
       ok: true,
-      app: { id: row.id, userId: row.user_id, name: row.name, slug: row.slug },
+      app: {
+        id: row.id,
+        userId: row.user_id,
+        name: row.name,
+        slug: row.slug,
+        generation: generationOf(row.id),
+        tokenHash: row.token_hash,
+      },
     };
   };
 
@@ -953,13 +1085,18 @@ export function createBridgeService(options: BridgeServiceOptions) {
         "no enabled external app by that name is connected to this bot",
       );
     }
-    const text = cleanText(args.text);
-    const metadata = cleanMetadata(args.metadata);
+    // B8: the owner's thread copy and what the app gets are scrubbed alike.
+    const text = scrubCredentials(cleanText(args.text));
+    const rawMetadata = cleanMetadata(args.metadata);
+    const metadata =
+      rawMetadata === null ? null : scrubDeep(rawMetadata, scrubCredentials);
     const app: AuthedApp = {
       id: row.id,
       userId: row.user_id,
       name: row.name,
       slug: row.slug,
+      generation: generationOf(row.id),
+      tokenHash: row.token_hash,
     };
     const conversation = ensureThread(app, ctx.bot);
     const message = stream.commit((emit) => {
@@ -988,7 +1125,7 @@ export function createBridgeService(options: BridgeServiceOptions) {
       }
       return created;
     });
-    const { row: queued, webhook } = enqueue(row, {
+    const queuedItem = enqueue(row, {
       botId: ctx.bot.id,
       conversationId: conversation.id,
       messageId: message.id,
@@ -996,6 +1133,14 @@ export function createBridgeService(options: BridgeServiceOptions) {
       text,
       metadata,
     });
+    if (queuedItem === null) {
+      throw new BridgeError(
+        404,
+        "app_not_found",
+        "no enabled external app by that name is connected to this bot",
+      );
+    }
+    const { row: queued, webhook } = queuedItem;
     logger.info("a bot messaged an external app", {
       audit: "bridge.outbound",
       appId: row.id,
@@ -1081,6 +1226,35 @@ export function createBridgeService(options: BridgeServiceOptions) {
     }
   };
 
+  /** B5: only the Hub's owner may let an app's webhook reach private addresses. */
+  const checkPrivateWebhook = (userId: UserId, wanted: boolean | undefined) => {
+    if (wanted === true && !ownerMayUsePrivate(userId)) {
+      throw new RpcError(
+        ErrorCode.InvalidParams,
+        "allowPrivateWebhook: only the Hub's owner may allow private webhooks",
+        { reason: "owner_only" },
+      );
+    }
+  };
+
+  /** The app's threads changed how they show (renamed, unlinked): tell every client. */
+  const refreshThreads = (
+    userId: UserId,
+    conversationIds: readonly ConversationId[],
+  ): void => {
+    if (conversationIds.length === 0) return;
+    stream.commit((emit) => {
+      for (const id of conversationIds) {
+        const conversation = storage.conversations.get(userId, id);
+        if (conversation)
+          emit(userId, {
+            type: "conversation.updated",
+            data: { conversation },
+          });
+      }
+    });
+  };
+
   const ownApp = (userId: UserId, id: ExternalAppId): AppRow => {
     const row = store.getApp(userId, id);
     if (!row) throw notFound();
@@ -1103,6 +1277,7 @@ export function createBridgeService(options: BridgeServiceOptions) {
         );
       }
       checkBots(userId, params.botIds);
+      checkPrivateWebhook(userId, params.allowPrivateWebhook);
       let slug: string;
       if (params.slug !== undefined) {
         if (store.slugTaken(userId, params.slug)) {
@@ -1164,6 +1339,7 @@ export function createBridgeService(options: BridgeServiceOptions) {
       const userId = conn.identity.userId;
       const current = ownApp(userId, params.id);
       if (params.botIds !== undefined) checkBots(userId, params.botIds);
+      checkPrivateWebhook(userId, params.allowPrivateWebhook);
       const next: AppRow = {
         ...current,
         ...(params.name !== undefined ? { name: params.name } : {}),
@@ -1178,12 +1354,21 @@ export function createBridgeService(options: BridgeServiceOptions) {
           : {}),
         updated_at: now(),
       };
+      const before = store.appBots(current.id);
       stream.commit(() => {
         store.saveApp(next);
         if (params.botIds !== undefined)
           store.setAppBots(next.id, params.botIds);
       });
-      if (next.enabled !== 1) closeStreams(next.id);
+      // B3/B4: disabling it, or any allowlist change, ends what is in flight. A bot taken
+      // off mid-run gets no reply out (enqueue checks again), and its waits end now.
+      const listChanged =
+        params.botIds !== undefined &&
+        (params.botIds.length !== before.length ||
+          params.botIds.some((id, i) => id !== before[i]));
+      if (next.enabled !== 1 || listChanged) revoke(next.id);
+      if (next.name !== current.name)
+        refreshThreads(userId, store.threadsOf(next.id));
       logger.info("an external app was changed", {
         audit: "bridge.updated",
         appId: next.id,
@@ -1203,8 +1388,8 @@ export function createBridgeService(options: BridgeServiceOptions) {
         updated_at: now(),
       };
       store.saveApp(next);
-      // Streams opened with the old token end now.
-      closeStreams(next.id);
+      // B4: requests, waits and streams that came in with the old token end now.
+      revoke(next.id);
       logger.info("an external app's token was rotated", {
         audit: "bridge.token_rotated",
         appId: next.id,
@@ -1237,10 +1422,13 @@ export function createBridgeService(options: BridgeServiceOptions) {
     "bridge.delete": (conn, params) => {
       const userId = conn.identity.userId;
       const current = ownApp(userId, params.id);
+      const threads = store.threadsOf(current.id);
       if (!store.deleteApp(userId, current.id)) throw notFound();
       dropSecret(userId, current.webhook_secret_enc);
-      closeStreams(current.id);
+      revoke(current.id);
       seenAt.delete(current.id);
+      // The threads stay (they are the owner's history), now as plain conversations.
+      refreshThreads(userId, threads);
       logger.info("an external app was deleted", {
         audit: "bridge.deleted",
         appId: current.id,
@@ -1249,6 +1437,7 @@ export function createBridgeService(options: BridgeServiceOptions) {
     },
 
     "bridge.testWebhook": async (conn, params) => {
+      // deliverWebhook re-checks, now, that a private target is still the Hub owner's.
       const row = ownApp(conn.identity.userId, params.id);
       const result = await deliverWebhook(
         row,
@@ -1285,6 +1474,8 @@ export function createBridgeService(options: BridgeServiceOptions) {
     subscribe,
     watchRun,
     onEvents,
+    recheck,
+    revocationSignal,
     sendOutbound,
     appsForBot,
     promptContext,

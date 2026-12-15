@@ -99,6 +99,8 @@ const KEPT_TEXT_ARGS: Record<string, readonly string[]> = {
   task_checkin: ["note"],
   task_handoff: ["note"],
   remind_user: ["title", "prompt"],
+  // External Bot Bridge (B8): a message a bot sends an app leaves the Hub.
+  external_app_send: ["text"],
 };
 
 /** A route refusal's wording is the Hub's own, but it is bounded and cleaned all the same. */

@@ -35,6 +35,13 @@ export const BRIDGE_PREFIX = "/api/bridge/v1";
 export const BRIDGE_BODY_BYTES = BRIDGE_MAX_TEXT_CHARS * 4 + 16 * 1024;
 /** A comment line on every SSE stream this often, so proxies keep it open. */
 export const BRIDGE_HEARTBEAT_MS = 25_000;
+/** `/events` replays unacknowledged items in pages this size... */
+export const BRIDGE_REPLAY_PAGE = 200;
+/**
+ * ...and at most this many per connection. Past it the stream sends `ready` with
+ * `more: true` and ends, so the client reconnects (`Last-Event-ID`) for the next batch.
+ */
+export const BRIDGE_REPLAY_MAX = 1_000;
 
 const NO_STORE = { "cache-control": "no-store" };
 const SSE_HEADERS = {
@@ -95,6 +102,9 @@ async function jsonBody(c: Context<HubEnv>): Promise<Record<string, unknown>> {
  * A run's answer as an SSE stream: `start`, then `delta`s as the answer grows, then `done`
  * (or `error` when the run failed). A stream that outlasts `timeoutMs` ends with `done` and
  * status `running`; the app reads the rest from `/runs/:runId` or its inbox.
+ *
+ * B4: the stream ends with `error` (`revoked`) the moment the app's access changes, and
+ * every listener is detached when the client goes away (`requestSignal`).
  */
 export function streamRun(
   bridge: Pick<BridgeService, "watchRun">,
@@ -102,6 +112,9 @@ export function streamRun(
   timeoutMs: number,
   heartbeatMs: number,
   current: () => BridgeRunView | null,
+  signals: { revoked: AbortSignal; request?: AbortSignal } = {
+    revoked: new AbortController().signal,
+  },
 ): Response {
   let closed = false;
   let sentText = "";
@@ -168,6 +181,33 @@ export function streamRun(
         );
       }, timeoutMs);
       cleanups.push(() => clearTimeout(timer));
+      const onRevoked = () => {
+        if (closed) return;
+        push(
+          sseFrame("error", {
+            ok: false,
+            error: { code: "revoked", message: "this app's access changed" },
+          }),
+        );
+        close();
+        try {
+          ctrl.close();
+        } catch {
+          // Already cancelled by the client.
+        }
+      };
+      const onGone = () => close();
+      signals.revoked.addEventListener("abort", onRevoked, { once: true });
+      cleanups.push(() =>
+        signals.revoked.removeEventListener("abort", onRevoked),
+      );
+      if (signals.request) {
+        const request = signals.request;
+        request.addEventListener("abort", onGone, { once: true });
+        cleanups.push(() => request.removeEventListener("abort", onGone));
+      }
+      if (signals.revoked.aborted) onRevoked();
+      else if (signals.request?.aborted) onGone();
       void sent.done.then(finish);
     },
     cancel() {
@@ -253,8 +293,22 @@ export function bridgeRoutes(
           metadata: body.metadata,
         });
         if (stream) {
-          return streamRun(bridge, sent, timeoutMs, heartbeatMs, () =>
-            bridge.getRun(app, sent.runId),
+          return streamRun(
+            bridge,
+            sent,
+            timeoutMs,
+            heartbeatMs,
+            () => {
+              try {
+                return bridge.getRun(app, sent.runId);
+              } catch {
+                return null;
+              }
+            },
+            {
+              revoked: bridge.revocationSignal(app),
+              request: c.req.raw.signal,
+            },
           );
         }
         if (!wait) {
@@ -357,69 +411,88 @@ export function bridgeRoutes(
             : c.req.query("since"),
           -1,
         );
-        let unsubscribe: (() => void) | undefined;
         let beat: ReturnType<typeof setInterval> | undefined;
         let closed = false;
-        const close = () => {
+        let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+        let last = since;
+        // Subscribe first (and before the response, so a refusal such as too many streams
+        // is a plain error), then replay, so nothing committed in between is lost; anything
+        // replayed is skipped when it also arrives live.
+        const queued: OutboxItemView[] = [];
+        let replaying = true;
+        const push = (chunk: Uint8Array) => {
+          if (closed || !ctrl) return;
+          try {
+            ctrl.enqueue(chunk);
+          } catch {
+            close();
+          }
+        };
+        const send = (item: OutboxItemView) =>
+          push(sseFrame("message", item, item.seq));
+        const unsubscribe = bridge.subscribe(app, {
+          push(item) {
+            if (replaying) queued.push(item);
+            else if (item.seq > last) {
+              last = item.seq;
+              send(item);
+            }
+          },
+          close() {
+            close();
+            try {
+              ctrl?.close();
+            } catch {
+              // Already closed.
+            }
+          },
+        });
+        function close() {
           if (closed) return;
           closed = true;
-          unsubscribe?.();
+          unsubscribe();
           if (beat !== undefined) clearInterval(beat);
-        };
+        }
         const body = new ReadableStream<Uint8Array>({
-          start(ctrl) {
-            const push = (chunk: Uint8Array) => {
-              if (closed) return;
-              try {
-                ctrl.enqueue(chunk);
-              } catch {
-                close();
-              }
-            };
-            const send = (item: OutboxItemView) =>
-              push(sseFrame("message", item, item.seq));
-            let last = since;
-            // Subscribe first, then replay, so nothing committed in between is lost;
-            // anything replayed is skipped when it also arrives live.
-            const queued: OutboxItemView[] = [];
-            let replaying = true;
-            unsubscribe = bridge.subscribe(app, {
-              push(item) {
-                if (replaying) queued.push(item);
-                else if (item.seq > last) {
-                  last = item.seq;
-                  send(item);
-                }
-              },
-              close() {
-                close();
-                try {
-                  ctrl.close();
-                } catch {
-                  // Already closed.
-                }
-              },
-            });
+          start(controller) {
+            ctrl = controller;
+            if (closed) {
+              controller.close();
+              return;
+            }
             push(encoder.encode("retry: 3000\n\n"));
+            let more = false;
             if (since >= 0) {
-              // Everything after `since` the app hasn't acknowledged, in pages. Without
-              // `since` or `Last-Event-ID` the stream is live only.
-              for (;;) {
+              // Everything after `since` the app hasn't acknowledged, in pages, up to a
+              // bound. Without `since` or `Last-Event-ID` the stream is live only.
+              for (let sent = 0; ; ) {
+                if (sent >= BRIDGE_REPLAY_MAX) {
+                  more = true;
+                  break;
+                }
                 const page = bridge.inbox(app, {
                   since: last < 0 ? 0 : last,
-                  limit: 500,
+                  limit: BRIDGE_REPLAY_PAGE,
                   unackedOnly: true,
                 });
                 for (const item of page) {
                   if (item.seq > last) {
                     last = item.seq;
                     send(item);
+                    sent++;
                   }
                 }
-                if (page.length < 500) break;
+                if (page.length < BRIDGE_REPLAY_PAGE) break;
               }
             } else {
               last = bridge.latestSeq(app);
+            }
+            if (more) {
+              // Live items would skip what is left, so this connection ends here instead.
+              push(sseFrame("ready", { since: last, more: true }));
+              close();
+              controller.close();
+              return;
             }
             replaying = false;
             for (const item of queued.splice(0)) {

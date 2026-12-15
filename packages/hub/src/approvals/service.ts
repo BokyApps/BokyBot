@@ -989,7 +989,11 @@ export function createApprovals(options: ApprovalsOptions) {
     if (call.signal.aborted) {
       return { decision: "deny", reason: "the run ended" };
     }
-    const { device, verdict } = verdictFor(call);
+    // B6: the whole evaluated context, not only the verdict: the card must show the risk the
+    // Hub worked out (never a lower declared one), say when a command asks for root, and stay
+    // bound to the terminal line state it was inspected against.
+    const evaluated = verdictFor(call);
+    const { device, verdict } = evaluated;
     if (verdict.decision === "deny") return verdict;
     // A Hub tool that carries a credential to a host has no device (SV-11). Its card is
     // still a person's to answer; with a device, `verdictFor` already refused one the run
@@ -1009,10 +1013,14 @@ export function createApprovals(options: ApprovalsOptions) {
     // A tainted run's card says so (PR-24): the secret leaves the Hub on a run that read
     // something untrusted, and the person approving must see which.
     return ask(
-      call,
+      evaluated.risk === call.risk ? call : { ...call, risk: evaluated.risk },
       run.conversationId,
       device,
       call.tainted ? "tainted" : "policy",
+      evaluated.sourceAt,
+      evaluated.privileged,
+      evaluated.terminalLine,
+      evaluated.terminal?.version,
     );
   }
 

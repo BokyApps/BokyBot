@@ -20,14 +20,26 @@ through the `bridge.*` RPCs.
   monotonically increasing `seq` used by `/inbox`, `/events` and acks. Acknowledged items are
   pruned after 7 days, all items after 30 days.
 
+- Every message an app sends is stored with its **provenance** (`external_app_messages`: app
+  id, name and slug at the time). History, read-back (`from: app | owner`) and the model's
+  fencing come from that row, so an owner's own turn in the thread stays the owner's and an
+  app's stays attributed and fenced after the app is renamed or deleted.
+
 Storage: migration v124 (`external_apps`, `external_app_bots`, `external_app_threads`,
-`external_app_outbox`), code in `packages/hub/src/bridge/`.
+`external_app_outbox` with a unique `(app_id, run_id)` so a run's reply is queued once,
+`external_app_messages`), code in `packages/hub/src/bridge/`.
 
 ## Credentials
 
 - Token: `boky_ext_<43 base64url chars>` (32 random bytes), shown **once** on create/rotate.
   Only its SHA-256 (hex) is stored, plus a display prefix; lookup is by digest and compared in
-  constant time. Rotating revokes the old token immediately and closes its live SSE streams.
+  constant time.
+- **Revocation is immediate, not only at the next login.** Each app has an in-memory
+  generation, bumped by token rotation, disabling, deletion and any allowlist change. Every
+  step of a request re-checks the app (row, token hash, generation, enabled, owner): after the
+  body arrives, before each MCP batch item, before reading a run or thread, and before acks.
+  Waits (`wait: true`) end with `401 revoked`, run streams end with an `error` event
+  (`revoked`), and `/events` streams close.
 - Webhook secret: 43 base64url chars, shown once, sealed in the Hub vault
   (`webhook_secret_enc` holds a `vlt_…` reference only).
 - Requests authenticate with `Authorization: Bearer boky_ext_…` only. No cookies, so no CSRF.
@@ -48,12 +60,28 @@ Storage: migration v124 (`external_apps`, `external_app_bots`, `external_app_thr
   no bot-config exemption, no screen grant and no root judge, and **every non-read call asks
   the owner on a card** whatever the approval mode (YOLO included), never the approval model.
   This propagates into delegations and handoffs.
-- **Limitation:** a harness (runtime brain) run's *native* tools follow the harness's own
-  approval mode (HA-01); Hub tools it calls still get the rule above.
+- **Harness (runtime brain) runs ask too.** An external run's harness session gets
+  `approvals: "hub"` and no host access, whatever the bot's sandbox mode; every native call
+  except a read inside its roots goes to the owner's card (`alwaysAsk`), never YOLO or
+  auto-allow.
+- **No cross-bot routes.** An external run is never offered `delegate`, `order`, `handoff`,
+  `list_bots`, the `task_*` tools, bot authoring or Boss config tools, nor the vault tools an
+  owner chat gets unasked (the bot keeps only the tools its owner enabled). A dedicated thread
+  can't take another participant (`conversation.setBots` → `external_app_thread`).
+- **Mid-run changes hold.** A reply is queued only if, when it is ready, the app is still
+  enabled and still lists the bot; a bot taken off the allowlist mid-run sends the app nothing
+  (the answer stays in the owner's thread), and its runs and thread read as 404.
+- **Approval cards keep their full context.** An external call's card carries the risk the
+  Hub evaluated, the privileged (root) marking and the terminal line/version, exactly as a
+  policy card would.
+- **No credentials out.** Outbound text and nested metadata (`external_app_send` and replies)
+  are scrubbed with the shared credential detector, which also knows `boky_ext_` tokens.
 - **Webhooks are an SSRF channel.** http/https only, no URL credentials; the host is resolved
   once and every address checked (public only, unless the owner sets
   `allowPrivateWebhook`, which admits RFC 1918, CGNAT/Tailscale, ULA and loopback — never
-  link-local/metadata); the connection is pinned to the checked addresses, redirects are not
+  link-local/metadata). Only the Hub's `owner` may set it (`InvalidParams`, `reason:
+  owner_only` otherwise), and every delivery and `testWebhook` re-checks that the app's user is
+  still the owner; the connection is pinned to the checked addresses, redirects are not
   followed, 10 s timeout, the response body is never read.
 - Text is cleaned of invisible characters; `text` ≤ 16 000 chars, `metadata` ≤ 8 KiB JSON
   object, request bodies ≤ ~80 KiB.
@@ -68,14 +96,14 @@ Storage: migration v124 (`external_apps`, `external_app_bots`, `external_app_thr
 | `GET /runs/:runId` | A run of this app's threads: `{ status, reply, … }` |
 | `GET /inbox?since=0&limit=50&unackedOnly=true` | Outbox items after `since` |
 | `POST /inbox/ack` | `{ upToSeq }` or `{ ids: [...] }` |
-| `GET /events` | SSE of new outbox items (`event: message`, `id: <seq>`); resume with `Last-Event-ID` or `?since=` (replays unacknowledged items); without either, live only. Heartbeat comment every 25 s |
+| `GET /events` | SSE of new outbox items (`event: message`, `id: <seq>`); resume with `Last-Event-ID` or `?since=` (replays unacknowledged items, at most 1 000 per connection: past that, `ready` has `more: true` and the stream ends so the client reconnects for the next batch); without either, live only. Heartbeat comment every 25 s. At most 4 streams per app (`429 too_many_streams`) |
 | `POST /mcp` | MCP server (below) |
 
 `POST /bots/:bot/messages` answers:
 
 - `wait: true` → `200 { ok, status: "completed" | "running" | "failed", conversationId, runId, messageId, reply, error? }` (`running` when `timeoutMs` passed first; follow with `/runs/:runId` or the inbox);
 - `wait: false` → `202 { ok, status: "queued", conversationId, runId }`;
-- `stream: true` → SSE: `start` `{ conversationId, runId, messageId }`, `delta` `{ text }`…, then `done` (or `error` when the run failed) with the run view.
+- `stream: true` → SSE: `start` `{ conversationId, runId, messageId }`, `delta` `{ text }`…, then `done` (or `error` when the run failed) with the run view; `error` `{ ok: false, error: { code: "revoked" } }` if the app's access changes meanwhile. Listeners are detached when the client disconnects.
 
 Every reply is also put in the outbox, pushed to live `/events` streams and, if set, POSTed to
 the webhook. Errors are `{ ok: false, error: { code, message } }`.
@@ -117,3 +145,5 @@ Results are `{ content: [{ type: "text", text: <JSON> }], isError? }`.
 `bridge.list`, `bridge.create`, `bridge.update`, `bridge.rotateToken`,
 `bridge.rotateWebhookSecret`, `bridge.delete`, `bridge.testWebhook` — all scoped to the
 caller; another user's app id is `NotFound`, and only the caller's own bots can be linked.
+Renaming or deleting an app emits `conversation.updated` for its threads (a deleted app's
+threads stay as plain conversations).

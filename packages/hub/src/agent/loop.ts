@@ -215,27 +215,29 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // OB-99: read by `executeTurnLoop` for this run's `personTyped`; gone when it ends.
     if (automated) automatedRuns.add(run.id);
     if (external) externalRuns.add(run.id);
-    // DF-38: the wait comes before the run's clock starts, so a reset hours away isn't a timeout.
-    const heldRun = await waitForRuntimeLimit({
-      storage,
-      stream,
-      limits: options.runtimes?.limits,
-      userId,
-      bot,
-      run,
-      signal,
-    });
-    if (signal.aborted) return finish(userId, run.id, "cancelled");
-    let timedOut = false;
-    // OB-102: no deadline unless one is configured; `setTimeout` can't wait forever.
-    const deadline =
-      limits.maxRunMs === undefined
-        ? undefined
-        : setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-          }, limits.maxRunMs);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
+      // DF-38: the wait comes before the run's clock starts, so a reset hours away isn't a
+      // timeout. Inside the `try`, so a run cancelled while it waits still drops its marks.
+      const heldRun = await waitForRuntimeLimit({
+        storage,
+        stream,
+        limits: options.runtimes?.limits,
+        userId,
+        bot,
+        run,
+        signal,
+      });
+      if (signal.aborted) return finish(userId, run.id, "cancelled");
+      let timedOut = false;
+      // OB-102: no deadline unless one is configured; `setTimeout` can't wait forever.
+      deadline =
+        limits.maxRunMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+            }, limits.maxRunMs);
       return await executeTurnLoop(
         userId,
         bot,
@@ -432,6 +434,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       maxHandoffs: limits.maxHandoffs,
       runtimeBrain,
       taskContext,
+      external: state.provenance.externalApp === true,
     });
 
     // A delegated bot sees its task, never the conversation it was delegated from.

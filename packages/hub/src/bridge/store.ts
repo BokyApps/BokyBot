@@ -13,6 +13,7 @@ import type {
   ExternalAppId,
   ExternalBridgeMessageId,
   MessageId,
+  RunId,
   UserId,
 } from "@bokybot/protocol";
 import { atomically } from "../storage/util.ts";
@@ -55,7 +56,10 @@ export interface OutboxRow {
 export type NewOutbox = Omit<
   OutboxRow,
   "seq" | "delivered_at" | "acked_at" | "delivery_attempts" | "last_error"
->;
+> & {
+  /** A run's reply: at most one per (app, run), by the table's unique index. */
+  run_id: RunId | null;
+};
 
 export function bridgeStore(db: Database) {
   const getApp = (userId: UserId, id: ExternalAppId): AppRow | null =>
@@ -247,6 +251,16 @@ export function bridgeStore(db: Database) {
       ).run(appId, botId, conversationId);
     },
 
+    /** Every dedicated thread an app has, one per bot it has talked with. */
+    threadsOf(appId: ExternalAppId): ConversationId[] {
+      return db
+        .query<{ conversation_id: string }, [string]>(
+          "SELECT conversation_id FROM external_app_threads WHERE app_id = ? ORDER BY conversation_id",
+        )
+        .all(appId)
+        .map((r) => r.conversation_id as ConversationId);
+    },
+
     /** The (app, bot) a conversation is the dedicated thread of, or null. */
     threadOf(
       conversationId: ConversationId,
@@ -261,23 +275,29 @@ export function bridgeStore(db: Database) {
         : null;
     },
 
-    insertOutbox(row: NewOutbox): OutboxRow {
-      db.query(
-        `INSERT INTO external_app_outbox (id, app_id, bot_id, conversation_id, message_id,
-           direction, text, metadata_json, created_at, delivered_at, acked_at,
-           delivery_attempts, last_error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL)`,
-      ).run(
-        row.id,
-        row.app_id,
-        row.bot_id,
-        row.conversation_id,
-        row.message_id,
-        row.direction,
-        row.text,
-        row.metadata_json,
-        row.created_at,
-      );
+    /** The stored row, or null when this run's reply is already queued for the app. */
+    insertOutbox(row: NewOutbox): OutboxRow | null {
+      const inserted = db
+        .query(
+          `INSERT INTO external_app_outbox (id, app_id, bot_id, conversation_id, message_id,
+             run_id, direction, text, metadata_json, created_at, delivered_at, acked_at,
+             delivery_attempts, last_error)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL)
+           ON CONFLICT DO NOTHING`,
+        )
+        .run(
+          row.id,
+          row.app_id,
+          row.bot_id,
+          row.conversation_id,
+          row.message_id,
+          row.run_id,
+          row.direction,
+          row.text,
+          row.metadata_json,
+          row.created_at,
+        );
+      if (inserted.changes === 0) return null;
       const stored = db
         .query<OutboxRow, [string]>(
           `SELECT seq, id, app_id, bot_id, conversation_id, message_id, direction, text,
@@ -344,6 +364,7 @@ export function bridgeStore(db: Database) {
         .query(
           `UPDATE external_app_outbox SET acked_at = ?1
            WHERE app_id = ?2 AND acked_at IS NULL
+             AND bot_id IN (SELECT bot_id FROM external_app_bots WHERE app_id = ?2)
              AND ((?3 IS NOT NULL AND seq <= ?3)
                OR (?4 IS NOT NULL AND id IN (SELECT value FROM json_each(?4))))`,
         )

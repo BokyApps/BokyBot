@@ -4449,8 +4449,55 @@ describe("v124_external_apps", () => {
       ),
     ).toThrow(/CHECK/);
 
-    // Deleting the thread's conversation drops the thread link, not the app.
+    // A run's reply is queued at most once per app (the dedupe the service relies on).
+    const insertReply = db.query(
+      "INSERT INTO external_app_outbox (id, app_id, bot_id, conversation_id, message_id, run_id, direction, text, metadata_json, created_at, delivered_at, acked_at, delivery_attempts, last_error) VALUES (?, ?, ?, ?, NULL, ?, 'reply', 'done', NULL, 2, NULL, NULL, 0, NULL)",
+    );
+    const runId = newId("run");
+    insertReply.run(
+      newId("externalBridgeMessage"),
+      appId,
+      botId,
+      convId,
+      runId,
+    );
+    expect(() =>
+      insertReply.run(
+        newId("externalBridgeMessage"),
+        appId,
+        botId,
+        convId,
+        runId,
+      ),
+    ).toThrow(/UNIQUE/);
+
+    // B7: a message's external-app provenance is its own row, kept when the app goes.
+    const messageId = newId("message");
+    db.query(
+      "INSERT INTO messages (id, user_id, conversation_id, role, text, is_final, created_at) VALUES (?, ?, ?, 'user', 'from the app', 1, 3)",
+    ).run(messageId, userId, convId);
+    db.query(
+      "INSERT INTO external_app_messages (message_id, user_id, app_id, app_name, app_slug, created_at) VALUES (?, ?, ?, 'Hermes', 'hermes', 3)",
+    ).run(messageId, userId, appId);
+    db.query("DELETE FROM external_apps WHERE id = ?").run(appId);
+    expect(
+      db
+        .query(
+          "SELECT app_id, app_name, app_slug FROM external_app_messages WHERE message_id = ?",
+        )
+        .get(messageId),
+    ).toEqual({ app_id: appId, app_name: "Hermes", app_slug: "hermes" });
+    insertApp.run(appId, userId, "hermes", "a".repeat(64), 1);
+    db.query(
+      "INSERT INTO external_app_bots (app_id, bot_id) VALUES (?, ?)",
+    ).run(appId, botId);
+
+    // Deleting the thread's conversation drops the thread link, not the app (and its
+    // messages' provenance goes with the messages).
     db.query("DELETE FROM conversations WHERE id = ?").run(convId);
+    expect(
+      db.query("SELECT COUNT(*) AS n FROM external_app_messages").get(),
+    ).toEqual({ n: 0 });
     expect(
       db.query("SELECT COUNT(*) AS n FROM external_app_threads").get(),
     ).toEqual({ n: 0 });

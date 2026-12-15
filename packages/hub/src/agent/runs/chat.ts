@@ -662,6 +662,14 @@ export function createChatCoordinator(
               : {}),
           createdAt: at,
         });
+        // B7: an external app's message keeps who sent it, whatever later happens to the app.
+        if (params.external === true && params.externalApp !== undefined)
+          storage.messages.setExternalApp(
+            userId,
+            message.id,
+            params.externalApp,
+            at,
+          );
         // OB-63: a message that waits for the going run says so in its event, so every
         // client shows it at once with its "Waiting for …" label. The flag is not stored:
         // the list is in memory, and taking the message (or restarting the Hub) clears it.
@@ -977,6 +985,7 @@ export function createChatCoordinator(
           const {
             automated: _wire,
             external: _external,
+            externalApp: _externalApp,
             ...typed
           } = params as SendParams;
           const sent = await send(conn.identity.userId, typed);
@@ -1181,6 +1190,15 @@ export function createChatCoordinator(
             throw new RpcError(
               ErrorCode.InvalidParams,
               "a main chat has one bot; start a topical chat for a group",
+            );
+          }
+          // External Bot Bridge: an app's dedicated thread is one bot's, the one the app was
+          // allowed. Another participant would answer the app without being on its allowlist.
+          if (conversation.externalApp !== undefined && botIds.length > 0) {
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "an external app's thread has one bot",
+              { reason: "external_app_thread" },
             );
           }
           if (botIds.length + 1 > MAX_GROUP_BOTS) {

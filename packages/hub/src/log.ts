@@ -152,6 +152,13 @@ export const CREDENTIAL_RULES: readonly CredentialRule[] = [
     label: "Hub proxy token",
     pattern: PROXY_TOKEN_PATTERN,
   },
+  // External Bot Bridge: an external app's bearer token (B8), standalone, not only after
+  // "Bearer". The lookbehind keeps it from starting mid-word.
+  {
+    kind: "token",
+    label: "BokyBot bridge token",
+    pattern: /(?<![A-Za-z0-9])boky_ext_[A-Za-z0-9_-]{20,}/g,
+  },
 ];
 
 /**

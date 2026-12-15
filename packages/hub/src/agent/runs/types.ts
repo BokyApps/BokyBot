@@ -14,6 +14,7 @@ import type {
   BotId,
   BrowserHelpCall,
   ClientToHub,
+  ConversationExternalApp,
   ConversationId,
   DesktopHelpCall,
   DeviceId,
@@ -565,6 +566,12 @@ export interface SendParams {
    * starts tainted (`model`), never takes a steer, and every non-read call asks its owner.
    */
   external?: true | undefined;
+  /**
+   * B7: which app sent it, stored with the message for good (`external_app_messages`), so
+   * history keeps naming and fencing it after the app is renamed or deleted. Hub-internal,
+   * only read with `external`.
+   */
+  externalApp?: ConversationExternalApp | undefined;
 }
 
 /**
