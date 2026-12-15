@@ -91,7 +91,7 @@ data class RootStatus(
 )
 
 data class DeviceAccessSnapshot(
-  val isSupportedFlavor: Boolean = false,
+  val isSupportedFlavor: Boolean = true,
   val activeHubId: String? = null,
   val activeHubName: String? = null,
   val hasSessionToken: Boolean = false,

@@ -17,6 +17,8 @@ interface BackgroundConnectionController {
 
   fun refreshBatteryOptimizationState()
 
+  fun onAppForegrounded()
+
   fun requestIgnoreBatteryOptimizationsIntent(): Intent?
 
   fun onServiceRunningChanged(running: Boolean)

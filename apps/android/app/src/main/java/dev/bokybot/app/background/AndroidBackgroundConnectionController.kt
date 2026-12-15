@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-class FossBackgroundConnectionController(
+class AndroidBackgroundConnectionController(
   context: Context,
   private val prefs: KeyValue,
 ) : BackgroundConnectionController {
@@ -73,6 +73,11 @@ class FossBackgroundConnectionController(
     }
   }
 
+  override fun onAppForegrounded() {
+    refreshBatteryOptimizationState()
+    applyServiceState()
+  }
+
   @SuppressLint("BatteryLife")
   override fun requestIgnoreBatteryOptimizationsIntent(): Intent {
     val packageName = appContext.packageName
@@ -87,11 +92,18 @@ class FossBackgroundConnectionController(
 
   private fun applyServiceState() {
     val current = _state.value
+    val hasSignedInActiveHub = lastHubName != null && lastHasToken
+    if (hasSignedInActiveHub) {
+      HubWatchdogJobService.schedule(appContext)
+    } else {
+      HubWatchdogJobService.cancel(appContext)
+    }
+
     val shouldRun =
       BackgroundConnectionPolicy.shouldRun(
         supported = true,
         enabled = current.enabled,
-        hasSignedInActiveHub = lastHubName != null && lastHasToken,
+        hasSignedInActiveHub = hasSignedInActiveHub,
       )
     if (shouldRun) {
       val title = lastHubName ?: "BokyBot"

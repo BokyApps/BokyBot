@@ -85,13 +85,13 @@ RUN bun build --compile --root packages/node/src/files --outfile=/tmp/grep-probe
       rm -f "$out"; \
     done
 
-# Optional pre-built Android APKs (AA-07a): release builds may drop bokybot-play.apk and
-# bokybot-foss.apk into deploy/android/. When none are present (dev builds), /app/android
-# is an empty directory so builds succeed and /install/android.json reports false.
+# Optional pre-built Android APKs (AA-07a): release builds may drop bokybot.apk (or legacy
+# bokybot-play.apk / bokybot-foss.apk) into deploy/android/. When none are present (dev builds),
+# /app/android is an empty directory so builds succeed and /install/android.json reports unavailable.
 FROM oven/bun:1.4.2-alpine AS android
 COPY deploy/android /tmp/android-src
 RUN mkdir -p /app/android \
- && for apk in bokybot-play.apk bokybot-foss.apk; do \
+ && for apk in bokybot.apk bokybot-play.apk bokybot-foss.apk; do \
       if [ -f "/tmp/android-src/$apk" ] && [ ! -L "/tmp/android-src/$apk" ]; then \
         cp "/tmp/android-src/$apk" "/app/android/$apk"; \
       fi; \

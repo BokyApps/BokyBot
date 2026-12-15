@@ -89,11 +89,95 @@ object PushRegistry {
 
   fun endpoint(context: Context, hubId: String): PushEndpointInfo? = store(context).get(hubId)
 
-  fun hasDistributor(context: Context): Boolean =
-    try { UnifiedPush.getDistributors(context).isNotEmpty() } catch (_: Exception) { false }
+  data class DistributorStatus(
+    val available: Boolean = false,
+    val builtInFcm: Boolean = false,
+    val externalAvailable: Boolean = false,
+    val activeLabel: String? = null,
+  )
+
+  fun isGmsAvailable(context: Context): Boolean =
+    runCatching {
+      @Suppress("DEPRECATION")
+      context.packageManager.getPackageInfo("com.google.android.gms", 0)
+      true
+    }.getOrDefault(false)
+
+  fun distributorStatus(context: Context): DistributorStatus {
+    val distributors =
+      try {
+        UnifiedPush.getDistributors(context)
+      } catch (_: Exception) {
+        emptyList()
+      }
+    val external = distributors.filter { it != context.packageName }
+    val builtInFcm = context.packageName in distributors && isGmsAvailable(context)
+    val available = external.isNotEmpty() || builtInFcm
+    val current =
+      runCatching { UnifiedPush.getAckDistributor(context) }.getOrNull()
+        ?: runCatching { UnifiedPush.getSavedDistributor(context) }.getOrNull()
+    val activeLabel =
+      when {
+        current == context.packageName && builtInFcm -> "Built-in Google push"
+        current != null && current in external -> {
+          runCatching {
+            val info = context.packageManager.getApplicationInfo(current, 0)
+            context.packageManager.getApplicationLabel(info).toString()
+          }.getOrNull() ?: current
+        }
+        else -> null
+      }
+    return DistributorStatus(
+      available = available,
+      builtInFcm = builtInFcm,
+      externalAvailable = external.isNotEmpty(),
+      activeLabel = activeLabel,
+    )
+  }
+
+  fun hasDistributor(context: Context): Boolean = distributorStatus(context).available
 
   fun clearEndpoint(context: Context, hubId: String) {
     store(context).clear(hubId)
+  }
+
+  /**
+   * Registers silently without prompting when notification permission is granted and the
+   * distributor choice is unambiguous (either already saved or built-in FCM is the sole option).
+   */
+  fun registerSilentIfUnambiguous(
+    context: Context,
+    hub: Hub,
+    vapidKey: String,
+  ): Boolean {
+    if (!VapidKey.isValid(vapidKey)) return false
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+        PackageManager.PERMISSION_GRANTED
+    ) {
+      return false
+    }
+    val distributors =
+      try {
+        UnifiedPush.getDistributors(context)
+      } catch (_: Exception) {
+        return false
+      }
+    val external = distributors.filter { it != context.packageName }
+    val builtInFcm = context.packageName in distributors && isGmsAvailable(context)
+    val saved = runCatching { UnifiedPush.getSavedDistributor(context) }.getOrNull()
+    val target =
+      when {
+        saved != null && ((saved == context.packageName && builtInFcm) || saved in external) -> saved
+        external.isEmpty() && builtInFcm -> context.packageName
+        else -> return false
+      }
+    return runCatching {
+      UnifiedPush.saveDistributor(context, target)
+      UnifiedPush.register(context, hub.id, hub.name, vapidKey)
+      true
+    }.getOrDefault(false)
   }
 
   private fun useDistributor(

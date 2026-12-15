@@ -3,8 +3,8 @@ package dev.bokybot.app
 import android.content.Context
 import coil3.ImageLoader
 import dev.bokybot.app.BokyApp
+import dev.bokybot.app.background.AndroidBackgroundConnectionController
 import dev.bokybot.app.background.BackgroundConnectionController
-import dev.bokybot.app.background.PlatformBackgroundConnectionFactory
 import dev.bokybot.app.cache.HubCache
 import dev.bokybot.app.cache.RoomHubCache
 import dev.bokybot.app.core.BotInfo
@@ -16,8 +16,8 @@ import dev.bokybot.app.network.HubHttpClients
 import dev.bokybot.app.network.HubImageLoader
 import dev.bokybot.app.network.NetworkMonitor
 import dev.bokybot.app.network.UploadClient
+import dev.bokybot.app.node.AndroidDeviceAccessController
 import dev.bokybot.app.node.DeviceAccessController
-import dev.bokybot.app.node.PlatformDeviceAccessFactory
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.push.ForegroundHub
 import dev.bokybot.app.push.Notifier
@@ -33,6 +33,7 @@ import dev.bokybot.app.share.ShareFiles
 import dev.bokybot.app.ui.components.PixelAvatarRenderer
 import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.ui.theme.ThemePreferenceStore
+import dev.bokybot.app.update.AppUpdateManager
 import dev.bokybot.app.widget.BotShortcuts
 import dev.bokybot.app.widget.FavouriteBotWidget
 import dev.bokybot.app.widget.WidgetStores
@@ -67,6 +68,16 @@ class AppContainer(context: Context) {
   val botShortcuts = BotShortcuts(appContext)
   val notifier = Notifier(appContext)
 
+  val appUpdater =
+    AppUpdateManager(
+      context = appContext,
+      prefs = prefs,
+      baseHttpClient = baseHttpClient,
+      currentVersionCode = BuildConfig.VERSION_CODE,
+      allowLoopbackHttp = BuildConfig.DEBUG,
+      notificationsEnabledProvider = { notifier.isEnabled() },
+    )
+
   private val _themeMode = MutableStateFlow(themeStore.get())
   val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
@@ -91,12 +102,12 @@ class AppContainer(context: Context) {
   private val wsTransport = OkHttpWsTransport(HubHttpClients.webSocketClient(baseHttpClient))
 
   val backgroundConnection: BackgroundConnectionController =
-    PlatformBackgroundConnectionFactory.create(appContext, prefs)
+    AndroidBackgroundConnectionController(appContext, prefs)
 
   private var connectionObserverJob: Job? = null
 
   val deviceAccess: DeviceAccessController =
-    PlatformDeviceAccessFactory.create(
+    AndroidDeviceAccessController(
       context = appContext,
       prefs = prefs,
       hubStore = hubStore,
@@ -227,6 +238,7 @@ class AppContainer(context: Context) {
     if (next != null) {
       connectHub(next)
     } else {
+      appUpdater.onActiveHubChanged(null)
       backgroundConnection.sync(null, false, null)
     }
   }
@@ -322,6 +334,7 @@ class AppContainer(context: Context) {
     _activeClient.value = client
     client.start()
     deviceAccess.onActiveHubChanged(hub, client)
+    appUpdater.onActiveHubChanged(hub)
     backgroundConnection.sync(
       hub.name,
       secretStore.getSessionToken(hub.id) != null,
@@ -349,6 +362,7 @@ class AppContainer(context: Context) {
                 )
               }
             }
+            appUpdater.checkIfDue(currentHub)
           }
           prevState = state
         }

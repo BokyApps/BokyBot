@@ -93,4 +93,15 @@
         <item quantity="one">Skipped %1$d file: too large or empty</item>
         <item quantity="other">Skipped %1$d files: too large or empty</item>
     </plurals>
+
+    <!-- Unified Device Access, background connection, and self-updater -->
+    <string name="accessibility_service_label">BokyBot UI Control</string>
+    <string name="accessibility_service_description">Allows the BokyBot device node (Level 4) to inspect windows, take screenshots, and perform tap, scroll, and typing actions at your request. Protected password managers, authenticators, and banking apps are always blocked.</string>
+    <string name="notification_listener_label">BokyBot Notifications</string>
+    <string name="node_fgs_channel_name">Device node</string>
+    <string name="node_fgs_channel_description">Active connection and local tool execution for your Hub</string>
+    <string name="bg_connection_channel_name">Background Hub connection</string>
+    <string name="bg_connection_channel_description">Keeps your BokyBot Hub connected in the background for instant notifications</string>
+    <string name="update_channel_name">App updates</string>
+    <string name="update_channel_description">Notifications when a newer BokyBot Android build is ready on your Hub</string>
 </resources>

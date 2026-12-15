@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +33,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -58,11 +61,13 @@ import dev.bokybot.app.background.BackgroundConnectionState
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.node.DeviceAccessSnapshot
 import dev.bokybot.app.push.PushEndpointInfo
+import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubState
 import dev.bokybot.app.ui.components.AddHubDialog
 import dev.bokybot.app.ui.components.RenameHubDialog
 import dev.bokybot.app.ui.theme.ThemeMode
+import dev.bokybot.app.update.AppUpdateState
 
 @Composable
 fun SettingsScreen(
@@ -76,7 +81,10 @@ fun SettingsScreen(
   pushBusy: Boolean,
   appNotificationsEnabled: Boolean,
   pushDistributorAvailable: Boolean,
+  pushDistributorStatus: PushRegistry.DistributorStatus,
   backgroundConnection: BackgroundConnectionState,
+  updateState: AppUpdateState,
+  autoDownloadOnWifi: Boolean,
   themeMode: ThemeMode,
   deviceAccess: DeviceAccessSnapshot,
   deviceAccessActions: DeviceAccessActions,
@@ -93,6 +101,9 @@ fun SettingsScreen(
   onOpenNotificationSettings: () -> Unit,
   onToggleBackgroundConnection: (Boolean) -> Unit,
   onRequestBatteryOptimizationExemption: () -> Unit,
+  onCheckForUpdates: () -> Unit,
+  onInstallOrDownloadUpdate: () -> Unit,
+  onSetAutoDownloadOnWifi: (Boolean) -> Unit,
   onSetThemeMode: (ThemeMode) -> Unit,
   onShowToast: (String) -> Unit,
   modifier: Modifier = Modifier,
@@ -223,51 +234,21 @@ fun SettingsScreen(
           }
           TextButton(onClick = onOpenNotificationSettings) { Text("Android notification settings") }
 
-          // Push supplements local events when Android suspends or closes the app.
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Icon(
-              Icons.Outlined.NotificationsActive,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-              Text("Background push via UnifiedPush", style = MaterialTheme.typography.bodyMedium)
-              Text(
-                text =
-                  if (!pushDistributorAvailable) "No distributor detected. Install ntfy or another UnifiedPush distributor for delivery when the app is disconnected."
-                  else if (pushEndpoint != null) "Distributor detected · registered for this Hub"
-                  else "Distributor detected. Enable delivery when the app is disconnected.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-            Switch(
-              checked = pushEndpoint != null,
-              enabled = !pushBusy && (pushEndpoint != null ||
-                (pushDistributorAvailable && appNotificationsEnabled && connectionState == ConnectionState.Live)),
-              onCheckedChange = onTogglePush,
-            )
-          }
-
           if (backgroundConnection.supported) {
             Row(
               modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Column(modifier = Modifier.weight(1f)) {
-                Text("Keep connected in background", style = MaterialTheme.typography.bodyMedium)
+                Text("Built-in background notifications", style = MaterialTheme.typography.bodyMedium)
                 Text(
                   text =
                     if (!backgroundConnection.enabled) {
-                      "Disabled. Closing the app disconnects real-time notifications unless UnifiedPush is enabled."
+                      "Disabled. Closing the app disconnects real-time notifications unless push wake-ups are enabled."
                     } else {
-                      backgroundConnection.statusSummary.ifBlank {
-                        "Keeps the Hub connection alive in the background for instant notifications."
-                      }
+                      val status =
+                        backgroundConnection.statusSummary.ifBlank { "Waiting for connection…" }
+                      "Keeps a direct connection to this Hub in the background for instant notifications — works without Google or extra apps.\n$status"
                     },
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -299,6 +280,47 @@ fun SettingsScreen(
                 }
               }
             }
+          }
+
+          // Optional battery-friendly wake-ups via built-in Google push (FCM) or an external UnifiedPush app.
+          val pushAvailable = pushDistributorStatus.available || pushDistributorAvailable
+          val pushDescription =
+            when {
+              pushEndpoint != null && pushDistributorStatus.activeLabel != null ->
+                "${pushDistributorStatus.activeLabel} active · end-to-end encrypted"
+              pushEndpoint != null ->
+                "Push wake-ups active for this Hub · end-to-end encrypted"
+              pushDistributorStatus.builtInFcm ->
+                "Built-in Google push available for battery-friendly wake-ups while asleep."
+              pushDistributorStatus.externalAvailable ->
+                "External UnifiedPush distributor detected. Enable for battery-friendly wake-ups."
+              else ->
+                "Optional: install a UnifiedPush app (such as ntfy) if you prefer push wake-ups over the built-in connection."
+            }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+              Icons.Outlined.NotificationsActive,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Instant push wake-ups (FCM / UnifiedPush)", style = MaterialTheme.typography.bodyMedium)
+              Text(
+                text = pushDescription,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = pushEndpoint != null,
+              enabled = !pushBusy && (pushEndpoint != null ||
+                (pushAvailable && appNotificationsEnabled && connectionState == ConnectionState.Live)),
+              onCheckedChange = onTogglePush,
+            )
           }
 
           // Sign in / Sign out
@@ -467,7 +489,7 @@ fun SettingsScreen(
       }
     }
 
-    // About
+    // About & Updates
     Surface(
       shape = RoundedCornerShape(16.dp),
       color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -475,19 +497,113 @@ fun SettingsScreen(
     ) {
       Column(
         modifier = Modifier.padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Text(
-          text = "About",
+          text = "About & Updates",
           style = MaterialTheme.typography.labelLarge,
           color = MaterialTheme.colorScheme.primary,
         )
-        Text("BokyBot Native (${BuildConfig.FLAVOR})", style = MaterialTheme.typography.bodyMedium)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Text("BokyBot Android", style = MaterialTheme.typography.bodyMedium)
+          Text(
+            text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
+        val statusText =
+          when (val s = updateState) {
+            AppUpdateState.Idle -> "Updates are checked automatically from your active Hub."
+            AppUpdateState.Checking -> "Checking Hub for updates…"
+            is AppUpdateState.UpToDate -> "You're on the latest version hosted on this Hub."
+            is AppUpdateState.Available -> "Update available: v${s.release.versionName}"
+            is AppUpdateState.Downloading -> {
+              val pct =
+                if (s.totalBytes > 0L) ((s.bytesDownloaded * 100L) / s.totalBytes).toInt().coerceIn(0, 100)
+                else 0
+              "Downloading v${s.release.versionName} ($pct%)…"
+            }
+            is AppUpdateState.ReadyToInstall -> "Ready to install: v${s.release.versionName}"
+            is AppUpdateState.PermissionRequired ->
+              "Allow installs from BokyBot in Android settings to finish updating to v${s.release.versionName}."
+            is AppUpdateState.Error -> s.message
+          }
+
         Text(
-          text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+          text = statusText,
           style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          color =
+            if (updateState is AppUpdateState.Error) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        when (val s = updateState) {
+          AppUpdateState.Checking -> {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          }
+          is AppUpdateState.Downloading -> {
+            val fraction =
+              if (s.totalBytes > 0L) (s.bytesDownloaded.toFloat() / s.totalBytes.toFloat()).coerceIn(0f, 1f)
+              else 0f
+            LinearProgressIndicator(
+              progress = { fraction },
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
+          else -> Unit
+        }
+
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          val primaryLabel =
+            when (val s = updateState) {
+              is AppUpdateState.Available -> "Download & install"
+              is AppUpdateState.ReadyToInstall -> "Install update"
+              is AppUpdateState.PermissionRequired -> "Allow installs"
+              is AppUpdateState.Error -> if (s.release != null) "Retry update" else null
+              else -> null
+            }
+          if (primaryLabel != null) {
+            Button(onClick = onInstallOrDownloadUpdate) {
+              Text(primaryLabel)
+            }
+          }
+          val canCheck =
+            activeHub != null &&
+              updateState !is AppUpdateState.Checking &&
+              updateState !is AppUpdateState.Downloading
+          OutlinedButton(
+            onClick = onCheckForUpdates,
+            enabled = canCheck,
+          ) {
+            Text("Check for updates")
+          }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text("Auto-download updates on Wi-Fi", style = MaterialTheme.typography.bodyMedium)
+            Text(
+              text = "Pre-downloads verified updates from your Hub on unmetered networks.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Switch(
+            checked = autoDownloadOnWifi,
+            onCheckedChange = onSetAutoDownloadOnWifi,
+          )
+        }
       }
     }
   }

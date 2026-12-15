@@ -9,7 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The persisted portion of the FOSS controller's browser handoff. */
+/** The persisted portion of the Android device access controller's browser handoff. */
 class FossDeviceAccessPairingTest {
   private val values = mutableMapOf<String, String?>()
   private val prefs = object : KeyValue {
@@ -30,11 +30,11 @@ class FossDeviceAccessPairingTest {
 
   @Test
   fun `process recreation restores only the pending enrollment for the callback Hub and code`() {
-    val store = FossPairingRequests(prefs, cipher)
+    val store = AndroidPairingRequests(prefs, cipher)
     assertTrue(store.save(request))
     assertFalse(values.values.filterNotNull().any { keyPair.privateKeySeed in it })
 
-    val recreated = FossPairingRequests(prefs, cipher)
+    val recreated = AndroidPairingRequests(prefs, cipher)
     val restored = requireNotNull(recreated.load(hubId))
     assertTrue(restored.matches(hubId, request.userCode))
     assertFalse(restored.matches(otherHub, request.userCode))
@@ -45,12 +45,12 @@ class FossDeviceAccessPairingTest {
 
   @Test
   fun `browser return resumes the opened request and clearing it prevents late resumption`() {
-    val store = FossPairingRequests(prefs, cipher)
+    val store = AndroidPairingRequests(prefs, cipher)
     store.save(request)
     assertFalse(store.awaitsBrowserApproval(request))
     store.openedApprovalPage(request)
 
-    val recreated = FossPairingRequests(prefs, cipher)
+    val recreated = AndroidPairingRequests(prefs, cipher)
     assertTrue(recreated.awaitsBrowserApproval(requireNotNull(recreated.load(hubId))))
     assertFalse(recreated.awaitsBrowserApproval(makeRequest("QRST-VWXZ")))
     recreated.clear(hubId)

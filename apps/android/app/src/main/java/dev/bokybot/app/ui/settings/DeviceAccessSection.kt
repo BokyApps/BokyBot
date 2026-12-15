@@ -102,69 +102,9 @@ fun DeviceAccessSection(
       modifier = Modifier.padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      if (!snapshot.isSupportedFlavor) {
-        PlayFlavorDeviceAccessContent()
-      } else {
-        SupportedDeviceAccessContent(
-          snapshot = snapshot,
-          actions = actions,
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun PlayFlavorDeviceAccessContent() {
-  Row(
-    modifier = Modifier.fillMaxWidth(),
-    verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.SpaceBetween,
-  ) {
-    Text(
-      text = "Device Access",
-      style = MaterialTheme.typography.labelLarge,
-      color = MaterialTheme.colorScheme.primary,
-    )
-    StatusBadge(
-      label = "Level 1",
-      containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-      contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-  }
-
-  AccessLevelOptionCard(
-    level = DeviceAccessLevel.LEVEL_1_NONE,
-    selected = true,
-    isDefault = true,
-    warningText = null,
-    hintText = null,
-    onClick = {},
-  )
-
-  Surface(
-    shape = RoundedCornerShape(12.dp),
-    color = MaterialTheme.colorScheme.surfaceContainer,
-    modifier = Modifier.fillMaxWidth(),
-  ) {
-    Row(
-      modifier = Modifier.padding(12.dp),
-      verticalAlignment = Alignment.Top,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      Icon(
-        imageVector = Icons.Outlined.Security,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(18.dp),
-      )
-      Text(
-        text =
-          "Device Access Levels 2–4 (local file access, diagnostics, Shizuku UID 2000 shell, " +
-            "Accessibility UI control, and root) are available in the direct-download FOSS APK " +
-            "(bokybot-foss.apk).",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      SupportedDeviceAccessContent(
+        snapshot = snapshot,
+        actions = actions,
       )
     }
   }

@@ -10,4 +10,7 @@
     <cache-path
         name="shared_images"
         path="shared_images/" />
+    <cache-path
+        name="app_updates"
+        path="updates/" />
 </paths>

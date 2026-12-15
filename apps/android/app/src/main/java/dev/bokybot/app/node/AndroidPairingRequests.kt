@@ -5,7 +5,7 @@ import dev.bokybot.app.protocol.RpcFrameCodec
 import dev.bokybot.app.security.AesGcmSecretCipher
 
 /** Keeps the pending proof key available if Android reclaims the process in the browser. */
-internal class FossPairingRequests(
+internal class AndroidPairingRequests(
   private val prefs: KeyValue,
   private val cipher: AesGcmSecretCipher,
 ) {

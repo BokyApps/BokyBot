@@ -126,14 +126,16 @@ class MainActivity : AppCompatActivity() {
       val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
       val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
       LaunchedEffect(activeHub?.id, connectionState) {
-        if (
-          activeHub != null &&
-            connectionState == ConnectionState.Live &&
+        if (activeHub != null && connectionState == ConnectionState.Live) {
+          if (
             isResumedState &&
-            viewModel.container.prefs.get("notifications.prompted") != "true"
-        ) {
-          viewModel.container.prefs.put("notifications.prompted", "true")
-          setAppNotifications(true)
+              viewModel.container.prefs.get("notifications.prompted") != "true"
+          ) {
+            viewModel.container.prefs.put("notifications.prompted", "true")
+            setAppNotifications(true)
+          } else {
+            viewModel.maybeAutoRegisterPush()
+          }
         }
       }
       BokyBotTheme(themeMode = themeMode) {
@@ -180,6 +182,10 @@ class MainActivity : AppCompatActivity() {
           onRequestBatteryOptimizationExemption = {
             viewModel.requestBatteryOptimizationExemption(this@MainActivity)
           },
+          onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+          onInstallOrDownloadUpdate = { viewModel.installOrDownloadUpdate(this@MainActivity) },
+          onSetAutoDownloadOnWifi = { enabled -> viewModel.setAutoDownloadOnWifi(enabled) },
+          onDismissUpdateBanner = { versionCode -> viewModel.dismissUpdateBanner(versionCode) },
           onActiveConversationChanged = { hubId, conversationId, composerKey ->
             updateForegroundTracking(hubId, conversationId, composerKey)
           },
@@ -239,7 +245,7 @@ class MainActivity : AppCompatActivity() {
     viewModel.refreshDeviceAccess()
     viewModel.checkDeviceApprovalOnResume()
     viewModel.refreshNotificationSettings()
-    viewModel.refreshBackgroundConnection()
+    viewModel.onAppForegrounded(this)
     viewModel.container.activeClient.value?.reconnectNow()
     val hubId = currentActiveHubId ?: viewModel.activeHub.value?.id
     currentActiveHubId = hubId
@@ -262,7 +268,9 @@ class MainActivity : AppCompatActivity() {
     permissionPrompt.request { granted ->
       viewModel.container.notifier.setEnabled(granted)
       viewModel.refreshNotificationSettings()
-      if (!viewModel.appNotificationsEnabled.value) {
+      if (granted && viewModel.appNotificationsEnabled.value) {
+        viewModel.maybeAutoRegisterPush()
+      } else if (!viewModel.appNotificationsEnabled.value) {
         viewModel.showMessage("Allow notifications in Android notification settings")
       }
     }

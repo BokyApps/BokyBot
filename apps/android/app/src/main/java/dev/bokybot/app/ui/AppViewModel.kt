@@ -44,6 +44,7 @@ import dev.bokybot.app.share.StagedShare
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.state.HubState
 import dev.bokybot.app.ui.theme.ThemeMode
+import dev.bokybot.app.update.AppUpdateState
 import dev.bokybot.app.widget.FavouriteBotWidget
 import dev.bokybot.app.widget.WidgetPinReceiver
 import java.io.File
@@ -105,6 +106,10 @@ sealed interface NavEvent {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppViewModel(application: Application) : AndroidViewModel(application) {
+  companion object {
+    private const val PREF_PUSH_USER_DISABLED_PREFIX = "push.user_disabled."
+  }
+
   val container = (application as BokyApp).container
 
   val hubs: StateFlow<List<Hub>> = container.hubs
@@ -113,6 +118,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   val themeMode: StateFlow<ThemeMode> = container.themeMode
   val deviceAccessState: StateFlow<DeviceAccessSnapshot> = container.deviceAccess.state
   val backgroundConnectionState: StateFlow<BackgroundConnectionState> = container.backgroundConnection.state
+  val updateState: StateFlow<AppUpdateState> = container.appUpdater.state
+  val autoDownloadOnWifi: StateFlow<Boolean> = container.appUpdater.autoDownloadOnWifi
+  val dismissedUpdateVersionCode: StateFlow<Int> = container.appUpdater.dismissedVersionCode
 
   val connectionState: StateFlow<ConnectionState> =
     container.activeClient
@@ -175,13 +183,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
   private val _appNotificationsEnabled = MutableStateFlow(false)
   val appNotificationsEnabled: StateFlow<Boolean> = _appNotificationsEnabled.asStateFlow()
-  private val _pushDistributorAvailable = MutableStateFlow(false)
+  private val _pushDistributorStatus =
+    MutableStateFlow(PushRegistry.distributorStatus(container.appContext))
+  val pushDistributorStatus: StateFlow<PushRegistry.DistributorStatus> =
+    _pushDistributorStatus.asStateFlow()
+  private val _pushDistributorAvailable = MutableStateFlow(_pushDistributorStatus.value.available)
   val pushDistributorAvailable: StateFlow<Boolean> = _pushDistributorAvailable.asStateFlow()
+
+  private val autoPushAttemptedHubs = ConcurrentHashMap.newKeySet<String>()
 
   fun refreshNotificationSettings() {
     _appNotificationsEnabled.value = container.notifier.isEnabled() &&
       androidx.core.app.NotificationManagerCompat.from(container.appContext).areNotificationsEnabled()
-    _pushDistributorAvailable.value = PushRegistry.hasDistributor(container.appContext)
+    val distStatus = PushRegistry.distributorStatus(container.appContext)
+    _pushDistributorStatus.value = distStatus
+    _pushDistributorAvailable.value = distStatus.available
     _pushEndpoint.value = activeHub.value?.let { PushRegistry.endpoint(container.appContext, it.id) }
   }
 
@@ -1029,6 +1045,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
   ) {
     val hub = activeHub.value ?: return
     val client = activeClient.value ?: return
+    container.prefs.put("$PREF_PUSH_USER_DISABLED_PREFIX${hub.id}", null)
     _pushBusy.value = true
     viewModelScope.launch {
       try {
@@ -1045,6 +1062,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     content = "preview",
                   )
                   _pushEndpoint.value = result.info
+                  val distStatus = PushRegistry.distributorStatus(container.appContext)
+                  _pushDistributorStatus.value = distStatus
+                  _pushDistributorAvailable.value = distStatus.available
                   showMessage("Push notifications enabled")
                 } catch (_: Exception) {
                   showMessage("Could not subscribe push endpoint on Hub")
@@ -1075,7 +1095,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val msg =
               when (failure) {
                 PushRegistry.Failure.NO_DISTRIBUTOR ->
-                  "No UnifiedPush distributor found (install ntfy or another distributor)"
+                  "No distributor available (built-in background notifications remain active)"
                 PushRegistry.Failure.PERMISSION_DENIED ->
                   "Notification permission denied"
                 PushRegistry.Failure.FAILED ->
@@ -1095,6 +1115,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val hub = activeHub.value ?: return
     val client = activeClient.value
     val existing = PushRegistry.endpoint(container.appContext, hub.id)
+    container.prefs.put("$PREF_PUSH_USER_DISABLED_PREFIX${hub.id}", "true")
     _pushBusy.value = true
     viewModelScope.launch {
       if (existing != null && client != null) {
@@ -1102,8 +1123,61 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
       }
       PushRegistry.unregister(container.appContext, hub)
       _pushEndpoint.value = null
+      val distStatus = PushRegistry.distributorStatus(container.appContext)
+      _pushDistributorStatus.value = distStatus
+      _pushDistributorAvailable.value = distStatus.available
       _pushBusy.value = false
       showMessage("Push notifications disabled")
+    }
+  }
+
+  /**
+   * Silently activates built-in Google push / saved UnifiedPush distributor once per Hub session
+   * when notification permission is granted and the user has not explicitly turned it off.
+   * Failures stay silent because built-in background Hub notifications remain active.
+   */
+  fun maybeAutoRegisterPush() {
+    val hub = activeHub.value ?: return
+    val client = activeClient.value?.takeIf { it.hub.id == hub.id } ?: return
+    if (connectionState.value != ConnectionState.Live) return
+    if (!container.notifier.isEnabled()) return
+    if (!androidx.core.app.NotificationManagerCompat.from(container.appContext).areNotificationsEnabled()) return
+    if (container.prefs.get("$PREF_PUSH_USER_DISABLED_PREFIX${hub.id}") == "true") return
+    if (_pushBusy.value || PushBridge.hasPending(hub.id)) return
+    if (PushRegistry.endpoint(container.appContext, hub.id) != null) return
+    if (!autoPushAttemptedHubs.add(hub.id)) return
+
+    viewModelScope.launch {
+      try {
+        val vapid = client.pushConfig().publicKey
+        PushBridge.expect(hub.id) { result ->
+          when (result) {
+            is PushRegistrationResult.Endpoint -> {
+              viewModelScope.launch {
+                runCatching {
+                  client.pushSubscribe(
+                    endpoint = result.info.url,
+                    p256dh = result.info.p256dh,
+                    auth = result.info.auth,
+                    content = "preview",
+                  )
+                  _pushEndpoint.value = result.info
+                  val distStatus = PushRegistry.distributorStatus(container.appContext)
+                  _pushDistributorStatus.value = distStatus
+                  _pushDistributorAvailable.value = distStatus.available
+                }
+              }
+            }
+            PushRegistrationResult.Failed, PushRegistrationResult.Unregistered -> Unit
+          }
+        }
+        val started = PushRegistry.registerSilentIfUnambiguous(container.appContext, hub, vapid)
+        if (!started) {
+          PushBridge.clear(hub.id)
+        }
+      } catch (_: Exception) {
+        PushBridge.clear(hub.id)
+      }
     }
   }
 
@@ -1190,7 +1264,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     container.deviceAccess.clearAuditLog()
   }
 
-  // ── Background Connection (FOSS) ──────────────────────────────────────────────
+  // ── Background Connection & In-App Self-Updates ──────────────────────────────
 
   fun setBackgroundConnectionEnabled(enabled: Boolean) {
     container.backgroundConnection.setEnabled(enabled)
@@ -1198,6 +1272,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
   fun refreshBackgroundConnection() {
     container.backgroundConnection.refreshBatteryOptimizationState()
+  }
+
+  fun onAppForegrounded(activity: Activity) {
+    container.backgroundConnection.onAppForegrounded()
+    container.appUpdater.onActivityResumed(activity)
+    activeHub.value?.let { container.appUpdater.checkIfDue(it) }
+  }
+
+  fun checkForUpdates(manual: Boolean = true) {
+    val hub = activeHub.value ?: run {
+      if (manual) showMessage("Select or add a Hub first")
+      return
+    }
+    container.appUpdater.checkForUpdates(hub, manual = manual)
+  }
+
+  fun installOrDownloadUpdate(activity: Activity) {
+    when (val current = updateState.value) {
+      is AppUpdateState.ReadyToInstall ->
+        container.appUpdater.installReadyApk(activity, current.release, current.apkPath)
+      is AppUpdateState.PermissionRequired ->
+        container.appUpdater.installReadyApk(activity, current.release, current.apkPath)
+      is AppUpdateState.Available ->
+        container.appUpdater.downloadAndInstall(activity, current.release)
+      is AppUpdateState.Error ->
+        current.release?.let { container.appUpdater.downloadAndInstall(activity, it) }
+          ?: checkForUpdates(manual = true)
+      AppUpdateState.Checking, is AppUpdateState.Downloading -> Unit
+      AppUpdateState.Idle, is AppUpdateState.UpToDate -> checkForUpdates(manual = true)
+    }
+  }
+
+  fun setAutoDownloadOnWifi(enabled: Boolean) {
+    container.appUpdater.setAutoDownloadOnWifi(enabled)
+  }
+
+  fun dismissUpdateBanner(versionCode: Int) {
+    container.appUpdater.dismissBanner(versionCode)
   }
 
   fun requestBatteryOptimizationExemption(activity: Activity) {

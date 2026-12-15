@@ -164,7 +164,9 @@ describe("the Dockerfile", () => {
   test("bundles optional Android APKs cleanly into /app/android with BOKY_ANDROID_DIR default", () => {
     expect(existsSync(join(root, "deploy", "android", ".gitkeep"))).toBe(true);
     expect(dockerfile).toContain("COPY deploy/android /tmp/android-src");
-    expect(dockerfile).toContain("bokybot-play.apk bokybot-foss.apk");
+    expect(dockerfile).toContain(
+      "bokybot.apk bokybot-play.apk bokybot-foss.apk",
+    );
     expect(dockerfile).toContain("! -L");
     expect(runtime).toContain("BOKY_ANDROID_DIR=/app/android");
     expect(runtime).toContain("COPY --from=android /app/android /app/android");

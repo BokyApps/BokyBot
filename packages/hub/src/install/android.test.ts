@@ -5,6 +5,7 @@
  * phone app while it still hides the node installer.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -20,21 +21,33 @@ import { resolveConfig } from "../config/resolve.ts";
 import { createLogger } from "../log.ts";
 import { startHub } from "../server.ts";
 import { rawGet, startTestHub, testConfig } from "../testing.ts";
-import { ANDROID_APPS, androidRoutes } from "./android.ts";
+import { ANDROID_APPS, androidRoutes, UNIFIED_ANDROID_APK } from "./android.ts";
 import { installRoutes } from "./routes.ts";
 
+const UNIFIED = "PK fake unified apk";
 const PLAY = "PK fake play apk";
 const FOSS = "PK fake foss apk";
 const APK_TYPE = "application/vnd.android.package-archive";
+
+function sha256Of(textOrBuf: string | Buffer): string {
+  return createHash("sha256").update(textOrBuf).digest("hex");
+}
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-/** A directory holding the builds the given flavours say, cleaned up after the test. */
-function apkDir(files: Partial<Record<keyof typeof ANDROID_APPS, string>>) {
+/** A directory holding the requested APK files, cleaned up after the test. */
+function apkDir(
+  files: Partial<
+    Record<keyof typeof ANDROID_APPS | "unified", string | Buffer>
+  >,
+) {
   const dir = mkdtempSync(join(tmpdir(), "boky-android-"));
+  if (files.unified !== undefined) {
+    writeFileSync(join(dir, UNIFIED_ANDROID_APK), files.unified);
+  }
   for (const [flavour, name] of Object.entries(ANDROID_APPS)) {
     const body = files[flavour as keyof typeof ANDROID_APPS];
     if (body !== undefined) writeFileSync(join(dir, name), body);
@@ -66,6 +79,7 @@ describe("the Android app's downloads (AA-07a)", () => {
   test("without BOKY_ANDROID_DIR the download routes answer 404 and say nothing", async () => {
     const hub = await routesHub(undefined);
     for (const path of [
+      "/install/android/bokybot.apk",
       "/install/android/play.apk",
       "/install/android/foss.apk",
     ]) {
@@ -73,14 +87,22 @@ describe("the Android app's downloads (AA-07a)", () => {
       expect(r.status).toBe(404);
       expect(await r.text()).toBe('{"error":"not_found"}');
     }
-    // The json still answers: nothing exists, so Settings shows nothing.
     const list = await fetch(`${hub.url}/install/android.json`);
     expect(list.status).toBe(200);
-    expect(await list.json()).toEqual({ play: false, foss: false });
+    expect(await list.json()).toEqual({
+      available: false,
+      versionName: null,
+      versionCode: null,
+      sha256: null,
+      sizeBytes: null,
+      downloadPath: null,
+      play: false,
+      foss: false,
+    });
   });
 
   test("a build that is a symlink is a 404 and never serves the file it points at", async () => {
-    // Sol's AA-07a review: Bun.file followed the link and served an outside file.
+    // Legacy symlink check
     const dir = apkDir({ foss: FOSS });
     const outside = mkdtempSync(join(tmpdir(), "boky-android-outside-"));
     cleanups.push(() => rmSync(outside, { recursive: true, force: true }));
@@ -92,10 +114,76 @@ describe("the Android app's downloads (AA-07a)", () => {
     expect(r.status).toBe(404);
     expect(await r.text()).not.toContain("CANARY");
     const list = await fetch(`${hub.url}/install/android.json`);
-    expect(await list.json()).toEqual({ play: false, foss: true });
+    expect(await list.json()).toMatchObject({
+      available: true,
+      play: false,
+      foss: true,
+      downloadPath: "/install/android/bokybot.apk",
+    });
+
+    // Unified bokybot.apk symlink check
+    const unifiedSymlinkDir = apkDir({});
+    symlinkSync(canary, join(unifiedSymlinkDir, UNIFIED_ANDROID_APK));
+    const unifiedHub = await routesHub(unifiedSymlinkDir);
+    for (const path of [
+      "/install/android/bokybot.apk",
+      "/install/android/play.apk",
+      "/install/android/foss.apk",
+    ]) {
+      const res = await fetch(`${unifiedHub.url}${path}`);
+      expect(res.status).toBe(404);
+      expect(await res.text()).not.toContain("CANARY");
+    }
+    const unifiedList = await fetch(`${unifiedHub.url}/install/android.json`);
+    expect(await unifiedList.json()).toEqual({
+      available: false,
+      versionName: null,
+      versionCode: null,
+      sha256: null,
+      sizeBytes: null,
+      downloadPath: null,
+      play: false,
+      foss: false,
+    });
   });
 
-  test("each flavour comes with the download headers and exactly the file's bytes", async () => {
+  test("unified bokybot.apk is served canonically and aliased on play.apk and foss.apk with sha256 etag", async () => {
+    const hub = await routesHub(
+      apkDir({ unified: UNIFIED, play: PLAY, foss: FOSS }),
+    );
+    const expectedSha = sha256Of(UNIFIED);
+    for (const path of [
+      "/install/android/bokybot.apk",
+      "/install/android/play.apk",
+      "/install/android/foss.apk",
+    ]) {
+      const r = await fetch(`${hub.url}${path}`);
+      expect(r.status).toBe(200);
+      expect(r.headers.get("content-type")).toBe(APK_TYPE);
+      expect(r.headers.get("content-disposition")).toBe(
+        'attachment; filename="bokybot.apk"',
+      );
+      expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(r.headers.get("cache-control")).toBe("no-cache");
+      expect(r.headers.get("content-length")).toBe(String(UNIFIED.length));
+      expect(r.headers.get("etag")).toBe(`"${expectedSha}"`);
+      expect(await bytes(r)).toBe(UNIFIED);
+    }
+
+    const meta = await (await fetch(`${hub.url}/install/android.json`)).json();
+    expect(meta).toEqual({
+      available: true,
+      versionName: null,
+      versionCode: null,
+      sha256: expectedSha,
+      sizeBytes: UNIFIED.length,
+      downloadPath: "/install/android/bokybot.apk",
+      play: true,
+      foss: true,
+    });
+  });
+
+  test("legacy flavours still work with the download headers when unified bokybot.apk is absent", async () => {
     const hub = await routesHub(apkDir({ play: PLAY, foss: FOSS }));
     for (const [flavour, body] of [
       ["play", PLAY],
@@ -110,6 +198,7 @@ describe("the Android app's downloads (AA-07a)", () => {
       expect(r.headers.get("x-content-type-options")).toBe("nosniff");
       expect(r.headers.get("cache-control")).toBe("no-cache");
       expect(r.headers.get("content-length")).toBe(String(body.length));
+      expect(r.headers.get("etag")).toBe(`"${sha256Of(body)}"`);
       expect(await bytes(r)).toBe(body);
     }
   });
@@ -125,17 +214,16 @@ describe("the Android app's downloads (AA-07a)", () => {
   });
 
   test("no request path reaches a file: other names and traversals are 404", async () => {
-    // `outer/apk` holds the builds; `outer/hub.env` is what a traversal would be after.
     const outer = mkdtempSync(join(tmpdir(), "boky-android-outer-"));
     const dir = join(outer, "apk");
     mkdirSync(dir);
-    writeFileSync(join(dir, ANDROID_APPS.play), PLAY);
-    writeFileSync(join(dir, ANDROID_APPS.foss), FOSS);
+    writeFileSync(join(dir, UNIFIED_ANDROID_APK), UNIFIED);
     writeFileSync(join(outer, "hub.env"), "TOP-SECRET");
     cleanups.push(() => rmSync(outer, { recursive: true, force: true }));
     const hub = await routesHub(dir);
     for (const target of [
       "/install/android/x.apk",
+      "/install/android/bokybot.apk/extra",
       "/install/android/play.apk/extra",
       "/install/android/../hub.env",
       "/install/android/%2e%2e%2Fhub.env",
@@ -149,41 +237,65 @@ describe("the Android app's downloads (AA-07a)", () => {
   });
 
   test("HEAD answers with the file's headers and no body", async () => {
-    const hub = await routesHub(apkDir({ play: PLAY }));
-    const r = await fetch(`${hub.url}/install/android/play.apk`, {
+    const hub = await routesHub(apkDir({ unified: UNIFIED }));
+    const r = await fetch(`${hub.url}/install/android/bokybot.apk`, {
       method: "HEAD",
     });
     expect(r.status).toBe(200);
     expect(r.headers.get("content-type")).toBe(APK_TYPE);
-    expect(r.headers.get("content-length")).toBe(String(PLAY.length));
+    expect(r.headers.get("content-length")).toBe(String(UNIFIED.length));
+    expect(r.headers.get("etag")).toBe(`"${sha256Of(UNIFIED)}"`);
     expect(await r.text()).toBe("");
-    const missing = await fetch(`${hub.url}/install/android/foss.apk`, {
-      method: "HEAD",
-    });
-    expect(missing.status).toBe(404);
   });
 
-  test("the json says which builds exist, and is never cached", async () => {
+  test("the json reports legacy builds accurately and is never cached", async () => {
     const both = await routesHub(apkDir({ play: PLAY, foss: FOSS }));
     const all = await fetch(`${both.url}/install/android.json`);
-    expect(await all.json()).toEqual({ play: true, foss: true });
+    expect(await all.json()).toEqual({
+      available: true,
+      versionName: null,
+      versionCode: null,
+      sha256: sha256Of(FOSS),
+      sizeBytes: FOSS.length,
+      downloadPath: "/install/android/bokybot.apk",
+      play: true,
+      foss: true,
+    });
     expect(all.headers.get("cache-control")).toBe("no-store");
 
     const only = await routesHub(apkDir({ foss: FOSS }));
     expect(
       await (await fetch(`${only.url}/install/android.json`)).json(),
-    ).toEqual({ play: false, foss: true });
+    ).toEqual({
+      available: true,
+      versionName: null,
+      versionCode: null,
+      sha256: sha256Of(FOSS),
+      sizeBytes: FOSS.length,
+      downloadPath: "/install/android/bokybot.apk",
+      play: false,
+      foss: true,
+    });
 
     const none = await routesHub(apkDir({}));
     expect(
       await (await fetch(`${none.url}/install/android.json`)).json(),
-    ).toEqual({ play: false, foss: false });
+    ).toEqual({
+      available: false,
+      versionName: null,
+      versionCode: null,
+      sha256: null,
+      sizeBytes: null,
+      downloadPath: null,
+      play: false,
+      foss: false,
+    });
   });
 });
 
 describe("the Android app and the Devices switch (AA-07a)", () => {
   test("Devices off does not block the phone app, while it still blocks the node installer", async () => {
-    const dir = apkDir({ play: PLAY, foss: FOSS });
+    const dir = apkDir({ unified: UNIFIED });
     const nodeDir = mkdtempSync(join(tmpdir(), "boky-android-node-"));
     writeFileSync(join(nodeDir, "bokybot-node-linux-x64"), "fake node");
     const dataDir = mkdtempSync(join(tmpdir(), "boky-android-data-"));
@@ -210,6 +322,9 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
 
     // With Devices turned off, the phone app stays available while the node installer is refused.
     assembled.storage.hubSettings.set("devices", false);
+    expect(
+      (await fetch(`${server.url}/install/android/bokybot.apk`)).status,
+    ).toBe(200);
     expect((await fetch(`${server.url}/install/android/play.apk`)).status).toBe(
       200,
     );
@@ -225,9 +340,9 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
     expect(
       (await fetch(`${server.url}/install/bokybot-node-linux-x64`)).status,
     ).toBe(200);
-    expect((await fetch(`${server.url}/install/android/foss.apk`)).status).toBe(
-      200,
-    );
+    expect(
+      (await fetch(`${server.url}/install/android/bokybot.apk`)).status,
+    ).toBe(200);
   });
 
   test("empty bundled directory reports unavailable, and explicit BOKY_ANDROID_DIR overrides bundled APKs", async () => {
@@ -235,13 +350,22 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
     const emptyHub = await routesHub(emptyBundled);
     expect(
       await (await fetch(`${emptyHub.url}/install/android.json`)).json(),
-    ).toEqual({ play: false, foss: false });
+    ).toEqual({
+      available: false,
+      versionName: null,
+      versionCode: null,
+      sha256: null,
+      sizeBytes: null,
+      downloadPath: null,
+      play: false,
+      foss: false,
+    });
     expect(
-      (await fetch(`${emptyHub.url}/install/android/play.apk`)).status,
+      (await fetch(`${emptyHub.url}/install/android/bokybot.apk`)).status,
     ).toBe(404);
 
     const bundled = apkDir({ play: "BUNDLED-PLAY" });
-    const explicit = apkDir({ foss: "EXPLICIT-FOSS" });
+    const explicit = apkDir({ unified: "EXPLICIT-UNIFIED" });
     const resolved = resolveConfig({
       env: { BOKY_ANDROID_DIR: explicit },
       bundledAndroidDir: bundled,
@@ -249,18 +373,24 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
     const hub = await routesHub(resolved.config.androidDir);
     expect(
       await (await fetch(`${hub.url}/install/android.json`)).json(),
-    ).toEqual({ play: false, foss: true });
-    expect((await fetch(`${hub.url}/install/android/play.apk`)).status).toBe(
-      404,
-    );
+    ).toMatchObject({
+      available: true,
+      play: true,
+      foss: true,
+      downloadPath: "/install/android/bokybot.apk",
+    });
     expect(
-      await bytes(await fetch(`${hub.url}/install/android/foss.apk`)),
-    ).toBe("EXPLICIT-FOSS");
+      await bytes(await fetch(`${hub.url}/install/android/bokybot.apk`)),
+    ).toBe("EXPLICIT-UNIFIED");
   });
 
-  test("extracts android:versionName from a real APK manifest for Content-Disposition and rejects unsafe version strings", async () => {
-    const buildAxml = (versionName: string, utf8 = true): Buffer => {
-      const strs = ["versionName", "manifest", versionName];
+  test("extracts android:versionName and android:versionCode from APK manifest and rejects unsafe versions", async () => {
+    const buildAxml = (
+      versionName: string,
+      versionCode: number | null = null,
+      utf8 = true,
+    ): Buffer => {
+      const strs = ["versionName", "versionCode", "manifest", versionName];
       const strData: Buffer[] = [];
       const offsets: number[] = [];
       let cur = 0;
@@ -299,29 +429,42 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
       }
       strBody.copy(strChunk, 28 + strs.length * 4);
 
-      const resChunk = Buffer.alloc(12);
+      const resChunk = Buffer.alloc(16);
       resChunk.writeUInt16LE(0x0180, 0);
       resChunk.writeUInt16LE(8, 2);
-      resChunk.writeUInt32LE(12, 4);
-      resChunk.writeUInt32LE(0x0101021c, 8);
+      resChunk.writeUInt32LE(16, 4);
+      resChunk.writeUInt32LE(0x0101021c, 8); // versionName
+      resChunk.writeUInt32LE(0x0101021b, 12); // versionCode
 
-      // Start element: <manifest android:versionName="...">
-      const startChunk = Buffer.alloc(56);
+      const attrCount = versionCode !== null ? 2 : 1;
+      const startSize = 36 + attrCount * 20;
+      const startChunk = Buffer.alloc(startSize);
       startChunk.writeUInt16LE(0x0102, 0);
       startChunk.writeUInt16LE(16, 2);
-      startChunk.writeUInt32LE(56, 4);
+      startChunk.writeUInt32LE(startSize, 4);
       startChunk.writeInt32LE(-1, 16); // ns
-      startChunk.writeInt32LE(1, 20); // "manifest"
+      startChunk.writeInt32LE(2, 20); // "manifest"
       startChunk.writeUInt16LE(20, 24); // attrStart
       startChunk.writeUInt16LE(20, 26); // attrSize
-      startChunk.writeUInt16LE(1, 28); // attrCount
-      // Attribute 0 at offset 36
+      startChunk.writeUInt16LE(attrCount, 28); // attrCount
+
+      // Attribute 0: android:versionName
       startChunk.writeInt32LE(-1, 36); // ns
       startChunk.writeInt32LE(0, 40); // "versionName"
-      startChunk.writeInt32LE(2, 44); // rawValue -> versionName
+      startChunk.writeInt32LE(3, 44); // rawValue -> versionName
       startChunk.writeUInt16LE(8, 48); // typedValue size
       startChunk[51] = 0x03; // TYPE_STRING
-      startChunk.writeInt32LE(2, 52);
+      startChunk.writeInt32LE(3, 52);
+
+      if (versionCode !== null) {
+        const off = 56;
+        startChunk.writeInt32LE(-1, off); // ns
+        startChunk.writeInt32LE(1, off + 4); // "versionCode"
+        startChunk.writeInt32LE(-1, off + 8); // rawValue
+        startChunk.writeUInt16LE(8, off + 12); // typedValue size
+        startChunk[off + 15] = 0x10; // TYPE_INT_DEC
+        startChunk.writeInt32LE(versionCode, off + 16);
+      }
 
       const body = Buffer.concat([strChunk, resChunk, startChunk]);
       const root = Buffer.alloc(8);
@@ -367,36 +510,58 @@ describe("the Android app and the Devices switch (AA-07a)", () => {
 
     const dir = mkdtempSync(join(tmpdir(), "boky-android-ver-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(
-      join(dir, ANDROID_APPS.foss),
-      buildZipApk(buildAxml("0.3.0", true)),
-    );
-    writeFileSync(
-      join(dir, ANDROID_APPS.play),
-      buildZipApk(buildAxml("0.3.0-rc1", false)),
-    );
+    const unifiedApk = buildZipApk(buildAxml("0.6.0", 7, true));
+    writeFileSync(join(dir, UNIFIED_ANDROID_APK), unifiedApk);
 
     const hub = await routesHub(dir);
-    const rFoss = await fetch(`${hub.url}/install/android/foss.apk`);
-    expect(rFoss.status).toBe(200);
-    expect(rFoss.headers.get("content-disposition")).toBe(
-      'attachment; filename="bokybot-foss-0.3.0.apk"',
+    const rUnified = await fetch(`${hub.url}/install/android/bokybot.apk`);
+    expect(rUnified.status).toBe(200);
+    expect(rUnified.headers.get("content-disposition")).toBe(
+      'attachment; filename="bokybot-0.6.0.apk"',
+    );
+    const meta = await (await fetch(`${hub.url}/install/android.json`)).json();
+    expect(meta).toEqual({
+      available: true,
+      versionName: "0.6.0",
+      versionCode: 7,
+      sha256: sha256Of(unifiedApk),
+      sizeBytes: unifiedApk.length,
+      downloadPath: "/install/android/bokybot.apk",
+      play: true,
+      foss: true,
+    });
+
+    // Legacy play APK UTF-16LE fallback when bokybot.apk is removed
+    rmSync(join(dir, UNIFIED_ANDROID_APK));
+    writeFileSync(
+      join(dir, ANDROID_APPS.play),
+      buildZipApk(buildAxml("0.3.0-rc1", 3, false)),
     );
     const rPlay = await fetch(`${hub.url}/install/android/play.apk`);
     expect(rPlay.status).toBe(200);
     expect(rPlay.headers.get("content-disposition")).toBe(
       'attachment; filename="bokybot-play-0.3.0-rc1.apk"',
     );
+    const legacyMeta = await (
+      await fetch(`${hub.url}/install/android.json`)
+    ).json();
+    expect(legacyMeta.versionName).toBe("0.3.0-rc1");
+    expect(legacyMeta.versionCode).toBe(3);
 
-    // Replacing the APK with an unsafe versionName falls back cleanly to unversioned filename.
+    // Unsafe versionName + non-positive versionCode are rejected safely.
     writeFileSync(
       join(dir, ANDROID_APPS.foss),
-      buildZipApk(buildAxml('0.4.0"; evil', true)),
+      buildZipApk(buildAxml('0.4.0"; evil', 0, true)),
     );
     const rUnsafe = await fetch(`${hub.url}/install/android/foss.apk`);
     expect(rUnsafe.status).toBe(200);
     expect(rUnsafe.headers.get("content-disposition")).toBe(
       'attachment; filename="bokybot-foss.apk"',
     );
+    const unsafeMeta = await (
+      await fetch(`${hub.url}/install/android.json`)
+    ).json();
+    expect(unsafeMeta.versionName).toBeNull();
+    expect(unsafeMeta.versionCode).toBeNull();
   });
 });

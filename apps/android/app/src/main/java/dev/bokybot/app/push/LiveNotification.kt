@@ -75,6 +75,24 @@ object LiveNotification {
         body = "Secret requested — open the conversation to respond"
         id = "secret:${event.request.id}"
       }
+      is HubEvent.BrowserHelpChanged -> {
+        val current = state.browserHelps[event.help.id] ?: event.help
+        if (current.status != "waiting") return null
+        conversationId = current.conversationId
+        botId = current.botId
+        kind = PushPayload.Kind.APPROVAL
+        body = "Browser help needed — open the conversation"
+        id = "browser_help:${event.help.id}"
+      }
+      is HubEvent.DesktopHelpChanged -> {
+        val current = state.desktopHelps[event.help.id] ?: event.help
+        if (current.status != "waiting") return null
+        conversationId = current.conversationId
+        botId = current.botId
+        kind = PushPayload.Kind.APPROVAL
+        body = "Desktop help needed — open the conversation"
+        id = "desktop_help:${event.help.id}"
+      }
       else -> return null
     }
     botId = botId ?: state.conversations[conversationId]?.botId

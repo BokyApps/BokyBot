@@ -3,10 +3,12 @@
 The native Android app (AA-01): a Kotlin shell around the Hub's own page. It is **not** a
 second UI. Each Hub is a WebView on that Hub's origin, so chat, settings, bots, files and
 voice are the Hub's UI, with its session cookie and CSP. Everything native is plain Android
-(WebView, `androidx.webkit`, Custom Tabs, UnifiedPush); there is no Capacitor. The `foss`
-flavour uses no Google Play Services at all; `play` only adds the embedded FCM distributor as
-its default UnifiedPush distributor. This replaces the Capacitor client in `apps/mobile`,
-which AA-08 retires.
+(WebView, `androidx.webkit`, Custom Tabs, UnifiedPush, Shizuku, Accessibility, SAF); there is
+no Capacitor. BokyBot ships a **single unified APK** (`bokybot.apk`, package `dev.bokybot.app`)
+containing full **Device Access (Levels 1–4)**, hardened **built-in background Hub notifications**,
+optional **UnifiedPush / embedded FCM** wake-ups (Apache-2.0 only, zero proprietary Google blobs),
+and a **built-in self-updater** (`About & Updates`). This replaces the old `foss`/`play` flavor split
+and the retired Capacitor client in `apps/mobile`.
 
 ## Build
 
@@ -21,31 +23,39 @@ export ANDROID_HOME=$HOME/Android/Sdk
 bun run --cwd apps/android check
 ```
 
-That runs `assembleFossDebug assemblePlayDebug testFossDebugUnitTest guardFoss lintFossDebug`.
-The APKs land in:
+That runs `testDebugUnitTest guardFoss assembleDebug lintDebug`.
+The unified APKs land in:
 
-- `app/build/outputs/apk/foss/debug/app-foss-debug.apk`
-- `app/build/outputs/apk/play/debug/app-play-debug.apk`
+- `app/build/outputs/apk/debug/app-debug.apk`
+- `app/build/outputs/apk/release/app-release.apk`
 
-Both flavours build the same code except for push: `foss` is the F-Droid build and `guardFoss`
-resolves its full runtime classpath (transitive dependencies included) and fails the build
-when a Google or FCM artifact is in it. `play` adds the FOSS embedded FCM distributor; `foss`
-ships no distributor. Local notifications work while connected; install ntfy (or another
-UnifiedPush distributor) for delivery when Android suspends or closes the app.
+`guardFoss` resolves the full runtime classpath (`debugRuntimeClasspath` and
+`releaseRuntimeClasspath`, transitive dependencies included) and fails the build when any
+proprietary Google or Firebase artifact (`com.google.android.gms`, `com.google.firebase`) is
+present. The Apache-2.0 `embedded-fcm-distributor` is permitted so Google Play Services users can
+optionally enable battery-friendly FCM wake-ups without bundling any proprietary Google SDKs.
 
 The JVM unit tests (`app/src/test/java/dev/bokybot/app/`) cover the logic that needs no
 Android: Hub address validation, the origin lock, the Hub-list storage format, the
 `BokyAndroid` bridge message parsing, the PKCE sign-in, the push payload and VAPID key
 validation, the notification text/ids and the last-five-lines store, AA-05's bot cache,
-widget targets, shortcut labels and deep-link fragments, and AA-06's share policy and
-staged-share expiry. There is no emulator on homelab (no KVM), so `assemble`, `lint` plus
-these tests are the gate; AA-07 is the device check.
+widget targets, shortcut labels and deep-link fragments, AA-06's share policy and
+staged-share expiry, Device Access pairing/routing, and self-updater policy/hash/identity checks.
+There is no emulator on homelab (no KVM), so `assemble`, `lint`, `guardFoss`, plus these unit
+tests are the gate.
 
-## FOSS Device Access pairing
+## Device Access (Levels 1–4) and pairing
+
+Every unified BokyBot APK includes full Device Access (Levels 1–4):
+
+- **Level 1**: SAF workspace/file access (`READ_ONLY` / scoped folders).
+- **Level 2**: All-files management (`MANAGE_EXTERNAL_STORAGE`) where granted.
+- **Level 3**: Shizuku privileged shell / inspection (`IShizukuShellService`).
+- **Level 4**: Accessibility UI observation & assisted automation (`BokyAccessibilityService`).
 
 When Device Access asks for fresh authentication, **Sign in with passkey** opens the Hub's
-passkey prompt in a Custom Tab. Returning to BokyBot resumes the same enrollment. The FOSS
-app encrypts the pending enrollment key with Android Keystore so it can also resume after
+passkey prompt in a Custom Tab. Returning to BokyBot resumes the same enrollment. The app
+encrypts the pending enrollment key with Android Keystore so it can also resume after
 process recreation. Pairing alone leaves the selected access level and foreground service
 under the user's control.
 
@@ -53,17 +63,22 @@ under the user's control.
 check codes prefilled. Approve with the same Hub account and return to BokyBot to collect the
 certificate. **Retry pairing** uses the pending request while it is valid.
 
-## Push notifications
+## Notifications (Built-in background Hub + optional UnifiedPush / FCM)
 
-Each Hub is one UnifiedPush *instance*: the instance name is the Hub's id, so every Hub has
-its own endpoint, Web Push keys and subscription, and removing one Hub unregisters only it.
+Each Hub can receive notifications in two complementary ways:
 
-- **play** embeds the FOSS FCM distributor, so push works with no separate app when Google
-  Play Services is installed; an external distributor the person chose as the system default
-  (ntfy, …) is used instead. Without Play Services the embedded one is not offered.
-- **foss** has no distributor of its own: ntfy (or another UnifiedPush distributor) must be
-  installed and picked for background push. Local notifications do not require one. With none, `push.register` answers
-  `{"type":"push.error","reason":"no_distributor"}`.
+- **Built-in background Hub connection** (`HubConnectionService` + `HubWatchdogJobService`):
+  maintains a persistent WebSocket to the active Hub when enabled in Settings, automatically
+  resumes/reconciles on foregrounding, schedules a watchdog job if swiped away (`onTaskRemoved`),
+  and delivers real-time messages, approvals, routines, `browser.help`, and `desktop.help`
+  notifications with zero external push server required. Updates status notifications in place
+  without redundant foreground service restarts.
+- **Optional UnifiedPush / Embedded FCM**: each Hub is one UnifiedPush *instance* keyed by Hub
+  ID with its own endpoint, Web Push keys and subscription, and removing one Hub unregisters only
+  it. When GMS is available, the embedded Apache-2.0 FCM distributor can deliver wake-ups automatically;
+  otherwise external distributors (such as ntfy) are detected automatically, or `push.register` answers
+  `{"type":"push.error","reason":"no_distributor"}` while built-in background notifications remain
+  available.
 
 `push.register` first asks for the notification permission on API 33+ (a refusal answers
 `permission_denied`), then registers with the Hub's VAPID key from `push.config` and answers
@@ -83,43 +98,37 @@ conversation are kept so appends read as a thread, and cleared when that convers
 opened from a notification. Removing a Hub unregisters its instance and cancels its
 notifications.
 
-**The Hub needs AA-03** (`push.subscribe { content: "preview" }` and the v1 payload) for a
-preview; until then every notification is the content-free notice.
-
-### Native local delivery and reconnect recovery
-
-Acceptance criteria for the notification/reconnect fix:
+### Native local delivery, reconnect recovery & self-updates
 
 - **App notifications** requests Android 13+ `POST_NOTIFICATIONS` independently of a push
-  distributor, once after the first Hub is opened. Its Settings switch gates both local and
-  push alerts; Android notification settings remain available after denial or revocation.
-- While the active Hub's WebSocket is connected, committed `run.finished` events announce bot
-  replies and completed/failed tasks; final assistant messages without a run, pending approvals,
-  and pending secret requests also notify. Intermediate replies, delegated helpers without an
-  answer, cached snapshots and subscribe replay stay quiet. Notification text never includes
-  raw approval arguments, secret labels/purposes, or provider error messages.
-- **Background push via UnifiedPush** is a separate per-Hub switch with distributor detection.
-  Local delivery is best effort while the process/socket lives. It does not keep the app alive
-  or bypass Android Doze. A distributor is required for reliable delivery after suspension,
-  process death or disconnection. Only the active Hub has a live client socket.
+  distributor, once after the first Hub is opened. Its Settings switch gates local, background
+  Hub, and push alerts; Android notification settings remain available after denial or revocation.
+- While the active Hub's WebSocket is connected (foreground or via `HubConnectionService`),
+  committed `run.finished` events announce bot replies and completed/failed tasks; final
+  assistant messages without a run, pending approvals, pending secret requests, and waiting
+  `browser.help` / `desktop.help` prompts also notify. Intermediate replies, delegated helpers
+  without an answer, cached snapshots and subscribe replay stay quiet. Notification text never
+  includes raw approval arguments, secret labels/purposes, or provider error messages.
+- **Built-in Self-Updater (`About & Updates`)** checks `/install/android.json` on the active Hub,
+  compares `versionCode`, optionally pre-downloads updates on unmetered Wi-Fi, verifies the full
+  SHA-256 digest, byte size, and `dev.bokybot.app` package identity before caching under
+  `cacheDir/updates/`, prompts cleanly for `REQUEST_INSTALL_PACKAGES` if needed (resuming
+  automatically on return), and launches the system package installer via `FileProvider`.
 - Both delivery paths use one renderer and bounded persistent receipts (512 keys per Hub).
   The Hub includes an optional `notificationId` in encrypted preview/summary payloads, based
-  on the committed run/message/approval/secret ID. Older deployed Hubs fall back to the shared
-  conversation, kind and event timestamp; simultaneous same-kind events can coalesce in this
-  compatibility path. Opening a conversation clears its displayed notification and transcript,
-  while retaining receipts so a delayed push cannot re-alert for something already seen.
+  on the committed run/message/approval/secret ID. Opening a conversation clears its displayed
+  notification and transcript, while retaining receipts so a delayed push cannot re-alert for
+  something already seen.
 - Default-network callbacks wake recovery only when connectivity becomes validated after a
-  loss/unvalidated interval or a handover. Signal/bandwidth changes stay quiet. The activity
-  resumes an existing recovery loop without replacing a healthy socket. Manual Retry can close
-  a stalled socket. Normal backoff expiry and request timeouts continue the reconnect loop;
-  security/auth failures still stop it. A continuous 1.8-second grace period across reconnect,
-  authentication and sync hides brief recovery banners, with Retry shown if recovery stalls.
+  loss/unvalidated interval or a handover. Signal/bandwidth changes stay quiet. A continuous
+  1.8-second grace period across reconnect, authentication and sync hides brief recovery
+  banners, with Retry shown if recovery stalls.
 
 Validation is recorded in `docs/implementation/android-notifications-reconnect.md`. Every
 Gradle invocation on Hilda must hold `/tmp/bokybot-gradle.lock`, including tests and releases:
 
 ```sh
-flock -w 600 /tmp/bokybot-gradle.lock env JAVA_HOME="$HOME/.local/jdk-17" ANDROID_HOME="$HOME/Android/Sdk" apps/android/gradlew -p apps/android testFossDebugUnitTest guardFoss assembleFossRelease lintFossDebug --no-daemon --no-configuration-cache
+flock -w 600 /tmp/bokybot-gradle.lock env JAVA_HOME="$HOME/.local/jdk-17" ANDROID_HOME="$HOME/Android/Sdk" apps/android/gradlew -p apps/android testDebugUnitTest guardFoss assembleDebug lintDebug --no-daemon --no-configuration-cache
 ```
 
 ## Widget and shortcuts

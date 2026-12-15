@@ -1,17 +1,19 @@
 ---
 title: "Android app"
-summary: "What the Android app does, what is built, and what is still landing"
-updated: "2026-11-23"
+summary: "Unified BokyBot Android app: built-in Hub notifications, Device Access (Levels 1-4), optional UnifiedPush/FCM, widgets, and self-updates"
+updated: "2026-12-15"
 sources: []
 ---
 # Android app
 
-The Android app is a native Kotlin shell around the Hub's own web UI, so chat, bots, settings,
-files and voice come from the Hub and there is no second UI to keep in step. It is in
-progress: the shell is built, but it has not been checked on a phone or released yet. **For
-now, open the Hub in your phone's browser**; that is the same web app.
+The Android app is a unified native Kotlin APK (`bokybot.apk`, `dev.bokybot.app`) around the
+Hub's own web UI, so chat, bots, settings, files and voice come from the Hub with no second UI
+to keep in step. Every install now carries **built-in background Hub notifications**, full
+**Device Access (Levels 1–4)**, optional **UnifiedPush / embedded Apache-2.0 FCM** wake-ups,
+and a **built-in self-updater** checking `/install/android.json` — replacing the old `foss` /
+`play` flavor split.
 
-## What the app will do
+## What the app does
 
 - **Several Hubs.** Keep a list of Hub addresses; each Hub gets its own web session, push
   registration, widgets and notifications. Two Hubs may not share a host name (cookies ignore
@@ -19,20 +21,30 @@ now, open the Hub in your phone's browser**; that is the same web app.
 - **Sign in.** Passwords work in the app's WebView. A passkey uses a Custom Tab and returns
   through the Hub's own app login, writing the Hub's `boky_session` cookie; the session token
   is never exposed to the page.
-- **Notifications when the app is closed.** UnifiedPush on the free build, with an embedded
-  distributor fallback on the Play build. A subscription can ask for a **preview**: the bot's
-  name and a cleaned 160-character preview, end-to-end encrypted to the device. Without it,
-  the wake-up carries no content, as before. Channels: Messages, Approvals (high) and
-  Routines (low). Nothing is shown while that Hub's page is in the foreground.
+- **Built-in background Hub notifications + optional UnifiedPush/FCM.** Every build includes a
+  persistent `HubConnectionService` (backed by a `HubWatchdogJobService`) so messages, approvals,
+  routines, `browser.help`, and `desktop.help` arrive even with the UI closed and without needing
+  Google Play or external apps. Optional battery-friendly UnifiedPush wake-ups are also included
+  via external distributors (such as ntfy) or the embedded Apache-2.0 FCM distributor when Play
+  Services is present. A subscription can ask for a **preview**: the bot's name and a cleaned
+  160-character preview, end-to-end encrypted to the device. Channels: Messages, Approvals (high),
+  Routines (low), and Activity. Nothing is shown while that conversation is in the foreground.
+- **Device Access (Levels 1–4).** Every build supports SAF folder access (Level 1), all-files
+  access (Level 2), Shizuku privileged shell/inspection (Level 3), and Accessibility automation
+  (Level 4), with Keystore-backed pairing resume.
+- **Built-in self-updater.** Checks the active Hub's `/install/android.json`, verifies SHA-256,
+  byte size, and package identity (`dev.bokybot.app`), optionally pre-downloads over unmetered
+  Wi-Fi, prompts cleanly for unknown-app install permission if missing, and launches Android's
+  package installer via `FileProvider`.
 - **A favourite-bot widget** (1×1 to 4×1: avatar, bot name, Hub name) and launcher shortcuts
   for the four most recent bots.
-- **Chat from the home screen** (new): at a chat size (about 4×3 cells) the widget shows the
-  bot's newest messages, a Refresh button that updates the transcript in place, and a
-  "Message <Bot>…" pill that opens a small floating chat card over the home screen — type
-  there and the reply lands on the widget itself, without opening the app. Smaller sizes
-  stay the avatar (1×1) and the avatar+name chip.
+- **Chat from the home screen**: at a chat size (about 4×3 cells) the widget shows the bot's
+  newest messages, a Refresh button that updates the transcript in place, and a "Message <Bot>…"
+  pill that opens a small floating chat card over the home screen — type there and the reply lands
+  on the widget itself, without opening the app. Smaller sizes stay the avatar (1×1) and the
+  avatar+name chip.
 - **Share into the app**: text and files from other apps go into the chat composer, and the
-  person still presses Send. BokyBot now appears reliably in Android's Sharesheet (a static
+  person still presses Send. BokyBot appears reliably in Android's Sharesheet (a static
   share target, one MIME type per manifest filter, and the bot shortcuts tagged with the
   share category), on Android 10 through 16.
 - **Send and receive files**: the page's file picker for sending; the app's own downloader
@@ -41,31 +53,17 @@ now, open the Hub in your phone's browser**; that is the same web app.
   browser, other schemes are refused, and the page/native bridge is offered only to that Hub's
   origin.
 
-## What is built
+## Architecture highlights
 
-- The native shell (AA-01): the Hub list, one WebView per Hub, origin lock, file chooser,
-  downloads, Back behaviour and the Custom Tab passkey sign-in. It builds both variants and
-  has JVM tests; the device check is still open.
-- The Hub-side push previews (AA-03): an additive `content: "preview"` subscription with the
-  bot name, a cleaned body, ids and a kind, capped at 2 KiB. Content-free remains the default.
-- Android push (AA-04): a UnifiedPush instance per Hub, the preview shown as a notification
-  per conversation, three channels, tap opens the conversation, and nothing while that Hub's
-  page is in the foreground.
-- The favourite-bot widget and launcher shortcuts (AA-05): a widget from 1×1 to 4×1 with the
-  avatar, bot name and Hub name, plus shortcuts for the most recent bots.
-- The home-screen chat (AA-09): the widget's chat panel and floating composer card, backed by
-  the Hub's own session-authenticated `/api/widget/chat` endpoints — the POST is the same
-  agent-loop send a browser's `chat.send` uses, so approvals, tainting, the audit log and
-  push notifications all behave exactly as in the app.
-
-Still to land:
-
-- **AA-02** — the UI side of the bridge: deep links, push registration from the page, the
-  widget pin, bot avatars, passkey sign-in through `signin`, and `open`/`share`.
-- **AA-06** — share into the app: text and files from other apps, with a Hub picker.
-- **AA-07** — the device check and a downloadable APK (a stable debug key, the APK served to
-  a phone, every feature checked on the device).
-- **AA-08** — retire the old Capacitor shell (`apps/mobile`).
+- **Unified APK & Hub hosting**: `/install/android/bokybot.apk` serves the canonical APK
+  (`/install/android/play.apk` and `/install/android/foss.apk` remain as compatibility aliases),
+  and `/install/android.json` exposes `versionName`, `versionCode`, `sha256`, `sizeBytes`, and
+  `downloadPath`.
+- **Zero proprietary Google SDKs**: `guardFoss` verifies that neither `debugRuntimeClasspath` nor
+  `releaseRuntimeClasspath` includes proprietary `com.google.android.gms` or `com.google.firebase`
+  artifacts while permitting the Apache-2.0 `embedded-fcm-distributor`.
+- **Live event parity & deduplication**: foreground WebView, `HubConnectionService`, and
+  UnifiedPush share bounded persistent receipt deduplication (`512` keys per Hub).
 
 ## Related
 

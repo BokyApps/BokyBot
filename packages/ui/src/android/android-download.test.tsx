@@ -12,7 +12,7 @@ import { DevicesSettingsSection } from "../devices/DevicesSettingsSection.tsx";
 import { authApi } from "../settings/auth-api.ts";
 import { SettingsPage } from "../settings/SettingsPage.tsx";
 import { DEFAULT_SETTINGS, HubSettingsProvider } from "../shared/features.tsx";
-import { AndroidAppPanel } from "./AndroidAppPanel.tsx";
+import { AndroidAppPanel, loadAndroidApp } from "./AndroidAppPanel.tsx";
 import {
   AndroidBridgeProvider,
   type AndroidNative,
@@ -35,6 +35,60 @@ function bridge() {
   return value;
 }
 
+describe("loadAndroidApp metadata loader", () => {
+  test("parses unified release metadata", async () => {
+    const res = await loadAndroidApp((async () =>
+      Response.json({
+        available: true,
+        versionName: "0.6.0",
+        versionCode: 7,
+        downloadPath: "/install/android/bokybot.apk",
+        play: true,
+        foss: true,
+      })) as unknown as typeof fetch);
+    expect(res).toEqual({
+      available: true,
+      versionName: "0.6.0",
+      versionCode: 7,
+      downloadPath: "/install/android/bokybot.apk",
+      play: true,
+      foss: true,
+    });
+  });
+
+  test("stays compatible with legacy { play, foss } Hub responses and rejects invalid paths", async () => {
+    const legacy = await loadAndroidApp((async () =>
+      Response.json({
+        play: true,
+        foss: false,
+      })) as unknown as typeof fetch);
+    expect(legacy).toEqual({
+      available: true,
+      versionName: null,
+      versionCode: null,
+      downloadPath: "/install/android/play.apk",
+      play: true,
+      foss: false,
+    });
+
+    const rejectedPath = await loadAndroidApp((async () =>
+      Response.json({
+        available: true,
+        downloadPath: "/install/android/../secret",
+      })) as unknown as typeof fetch);
+    expect(rejectedPath?.downloadPath).toBe("/install/android/bokybot.apk");
+
+    expect(
+      await loadAndroidApp((async () =>
+        Response.json({
+          available: false,
+          play: false,
+          foss: false,
+        })) as unknown as typeof fetch),
+    ).toBeNull();
+  });
+});
+
 describe("the Android app section (AA-07a)", () => {
   test("with no builds on the Hub, the section is not there", async () => {
     const view = rtl.render(
@@ -44,11 +98,16 @@ describe("the Android app section (AA-07a)", () => {
     expect(view.container.textContent).toBe("");
   });
 
-  test("both builds are linked with their copy, and the play build has a QR code", async () => {
+  test("unified build is linked with version label and QR code", async () => {
     const view = rtl.render(
       <AndroidAppPanel
         origin={HUB}
-        load={async () => ({ play: true, foss: true })}
+        load={async () => ({
+          available: true,
+          versionName: "0.6.0",
+          versionCode: 7,
+          downloadPath: "/install/android/bokybot.apk",
+        })}
       />,
     );
     await settle();
@@ -56,18 +115,14 @@ describe("the Android app section (AA-07a)", () => {
     expect(
       q.getByRole("heading", { name: "Get the Android app" }),
     ).toBeTruthy();
-    const play = q.getByRole("link", { name: "Download for Android" });
-    expect(play.getAttribute("href")).toBe("/install/android/play.apk");
-    expect(play.hasAttribute("download")).toBe(true);
-    const foss = q.getByRole("link", { name: "F-Droid build" });
-    expect(foss.getAttribute("href")).toBe("/install/android/foss.apk");
+    const link = q.getByRole("link", {
+      name: "Download for Android (v0.6.0)",
+    });
+    expect(link.getAttribute("href")).toBe("/install/android/bokybot.apk");
+    expect(link.hasAttribute("download")).toBe(true);
     expect(view.container.textContent).toContain(
-      "Works out of the box; notifications use Google's push service, end-to-end encrypted",
+      "Direct APK with built-in notifications, Device Access (Levels 1–4), and automatic updates from this Hub.",
     );
-    expect(view.container.textContent).toContain(
-      "No Google code; needs a UnifiedPush app such as ntfy for notifications",
-    );
-    // The QR code is the play build's absolute address, so a phone can scan it.
     const qr = q.getByRole("img", { name: "Scan with your phone" });
     expect(qr.tagName.toLowerCase()).toBe("svg");
     expect(view.container.textContent).toContain("Scan with your phone");
@@ -76,26 +131,15 @@ describe("the Android app section (AA-07a)", () => {
     );
   });
 
-  test("with only the F-Droid build there is that link and no QR code", async () => {
-    const view = rtl.render(
-      <AndroidAppPanel
-        origin={HUB}
-        load={async () => ({ play: false, foss: true })}
-      />,
-    );
-    await settle();
-    const q = rtl.within(view.container);
-    expect(q.queryByRole("link", { name: "Download for Android" })).toBeNull();
-    expect(q.getByRole("link", { name: "F-Droid build" })).toBeTruthy();
-    expect(q.queryByRole("img", { name: "Scan with your phone" })).toBeNull();
-  });
-
   test("inside the Android app the section is hidden: there is nothing to install", async () => {
     const view = rtl.render(
       <AndroidBridgeProvider value={bridge()}>
         <AndroidAppPanel
           origin={HUB}
-          load={async () => ({ play: true, foss: true })}
+          load={async () => ({
+            available: true,
+            downloadPath: "/install/android/bokybot.apk",
+          })}
         />
       </AndroidBridgeProvider>,
     );
@@ -103,13 +147,18 @@ describe("the Android app section (AA-07a)", () => {
     expect(view.container.textContent).toBe("");
   });
 
-  test("card variant in Settings > Devices renders download buttons, Hub address pairing hint, and responsive QR", async () => {
+  test("card variant in Settings > Devices renders download button, Hub address pairing hint, and responsive QR", async () => {
     const view = rtl.render(
       <AndroidAppPanel
         origin={HUB}
         variant="card"
         showWhenUnavailable
-        load={async () => ({ play: true, foss: true })}
+        load={async () => ({
+          available: true,
+          versionName: "0.6.0",
+          versionCode: 7,
+          downloadPath: "/install/android/bokybot.apk",
+        })}
       />,
     );
     await settle();
@@ -124,15 +173,13 @@ describe("the Android app section (AA-07a)", () => {
     expect(layoutRow.className).toContain("flex-col");
     expect(layoutRow.className).toContain("sm:flex-row");
 
-    const play = q.getByRole("link", { name: "Download for Android" });
-    expect(play.getAttribute("href")).toBe("/install/android/play.apk");
-    expect(play.hasAttribute("download")).toBe(true);
-    expect(play.className).toContain("bg-accent");
-    expect(play.className).toContain("min-h-11");
-
-    const foss = q.getByRole("link", { name: "F-Droid build" });
-    expect(foss.getAttribute("href")).toBe("/install/android/foss.apk");
-    expect(foss.hasAttribute("download")).toBe(true);
+    const download = q.getByRole("link", {
+      name: "Download for Android (v0.6.0)",
+    });
+    expect(download.getAttribute("href")).toBe("/install/android/bokybot.apk");
+    expect(download.hasAttribute("download")).toBe(true);
+    expect(download.className).toContain("bg-accent");
+    expect(download.className).toContain("min-h-11");
 
     expect(section.textContent).toContain(HUB);
     expect(section.textContent).toContain(
@@ -141,8 +188,8 @@ describe("the Android app section (AA-07a)", () => {
     expect(q.getByRole("img", { name: "Scan with your phone" })).toBeTruthy();
   });
 
-  test("card variant with showWhenUnavailable explains setup when Hub hosts no APKs yet", async () => {
-    for (const answer of [null, { play: false, foss: false }] as const) {
+  test("card variant with showWhenUnavailable explains setup referencing bokybot.apk when Hub hosts no APKs yet", async () => {
+    for (const answer of [null, { available: false }] as const) {
       const view = rtl.render(
         <AndroidAppPanel
           origin={HUB}
@@ -155,8 +202,7 @@ describe("the Android app section (AA-07a)", () => {
       const q = rtl.within(view.container);
       const section = q.getByRole("region", { name: "Get the Android app" });
       expect(section.textContent).toContain("Add to Home Screen");
-      expect(section.textContent).toContain("bokybot-play.apk");
-      expect(section.textContent).toContain("bokybot-foss.apk");
+      expect(section.textContent).toContain("bokybot.apk");
       expect(section.textContent).toContain("BOKY_ANDROID_DIR");
       expect(section.textContent).toContain(HUB);
       await rtl.act(async () => rtl.cleanup());
@@ -215,7 +261,10 @@ describe("the Android app section (AA-07a)", () => {
                   totp={false}
                   owner={true}
                   androidOrigin={HUB}
-                  loadAndroid={async () => ({ play: true, foss: false })}
+                  loadAndroid={async () => ({
+                    available: true,
+                    downloadPath: "/install/android/bokybot.apk",
+                  })}
                 />
               ),
             }}
@@ -248,7 +297,10 @@ describe("the Android app section (AA-07a)", () => {
                     totp={false}
                     owner={true}
                     androidOrigin={HUB}
-                    loadAndroid={async () => ({ play: true, foss: false })}
+                    loadAndroid={async () => ({
+                      available: true,
+                      downloadPath: "/install/android/bokybot.apk",
+                    })}
                   />
                 ),
               }}

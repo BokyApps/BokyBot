@@ -47,9 +47,9 @@ class ManifestBackupExclusionTest {
   }
 
   @Test
-  fun `debug and flavor manifests never re-enable backup or override exclusion rules`() {
+  fun `debug and release manifests never re-enable backup or override exclusion rules`() {
     val srcDir = file("src/main/AndroidManifest.xml").parentFile.parentFile
-    for (variant in listOf("debug", "foss", "play", "release")) {
+    for (variant in listOf("debug", "release")) {
       val manifestFile = File(srcDir, "$variant/AndroidManifest.xml")
       if (!manifestFile.isFile) continue
       val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(manifestFile)

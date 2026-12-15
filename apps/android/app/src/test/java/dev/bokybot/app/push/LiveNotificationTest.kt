@@ -8,6 +8,8 @@ import dev.bokybot.app.protocol.Message
 import dev.bokybot.app.protocol.Run
 import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.protocol.Approval
+import dev.bokybot.app.protocol.BrowserHelp
+import dev.bokybot.app.protocol.DesktopHelp
 import dev.bokybot.app.protocol.SecretRequest
 import dev.bokybot.app.protocol.SecretUse
 import dev.bokybot.app.protocol.Bot
@@ -133,6 +135,51 @@ class LiveNotificationTest {
       LiveNotification.preview(
         HubEvent.RunFinished(13, 503, run.copy(trigger = "routine", status = "succeeded")),
         HubState(),
+      ),
+    )
+  }
+
+  @Test fun `waiting browser and desktop help requests notify without exposing reason or host`() {
+    val browser = BrowserHelp(
+      id = "bhp_1",
+      runId = run.id,
+      conversationId = run.conversationId,
+      botId = run.botId,
+      deviceId = "dev_1",
+      host = "internal.example",
+      reason = "secret login prompt",
+      status = "waiting",
+    )
+    val browserPreview = LiveNotification.preview(HubEvent.BrowserHelpChanged(14, 600, browser), HubState())!!
+    assertEquals(PushPayload.Kind.APPROVAL, browserPreview.kind)
+    assertEquals("browser_help:bhp_1", browserPreview.notificationId)
+    assertFalse(browserPreview.body.contains("internal.example"))
+    assertFalse(browserPreview.body.contains("secret"))
+    assertNull(
+      LiveNotification.preview(
+        HubEvent.BrowserHelpChanged(15, 601, browser.copy(status = "done")),
+        HubState(),
+      ),
+    )
+
+    val desktop = DesktopHelp(
+      id = "dhp_1",
+      runId = run.id,
+      conversationId = run.conversationId,
+      botId = run.botId,
+      deviceId = "dev_1",
+      boxId = "box_1",
+      reason = "sensitive window",
+      status = "waiting",
+    )
+    val desktopPreview = LiveNotification.preview(HubEvent.DesktopHelpChanged(16, 602, desktop), HubState())!!
+    assertEquals(PushPayload.Kind.APPROVAL, desktopPreview.kind)
+    assertEquals("desktop_help:dhp_1", desktopPreview.notificationId)
+    assertFalse(desktopPreview.body.contains("sensitive"))
+    assertNull(
+      LiveNotification.preview(
+        HubEvent.DesktopHelpChanged(17, 603, desktop.copy(status = "done")),
+        HubState(desktopHelps = mapOf(desktop.id to desktop.copy(status = "done"))),
       ),
     )
   }

@@ -47,9 +47,9 @@ import kotlinx.serialization.builtins.ListSerializer
 import okhttp3.OkHttpClient
 
 /**
- * Full 4-level Android Device Access controller (FOSS flavor).
+ * Full 4-level Android Device Access controller.
  */
-class FossDeviceAccessController(
+class AndroidDeviceAccessController(
   private val context: Context,
   private val prefs: KeyValue,
   @Suppress("UNUSED_PARAMETER") private val hubStore: HubStore,
@@ -68,7 +68,7 @@ class FossDeviceAccessController(
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val transport = OkHttpWsTransport(baseHttpClient)
   private val pairingClient = NodePairingClient(transport, secretStore, allowLoopbackHttp)
-  private val pairingRequests = FossPairingRequests(prefs, AesGcmSecretCipher(AndroidKeyStoreSecretKeyProvider()))
+  private val pairingRequests = AndroidPairingRequests(prefs, AesGcmSecretCipher(AndroidKeyStoreSecretKeyProvider()))
 
   private val shizukuBridge =
     ShizukuBridge(
@@ -369,7 +369,7 @@ class FossDeviceAccessController(
             pairingClient.autoPair(hub, userId, name, activeTools, approve)
           }
         }
-      synchronized(this@FossDeviceAccessController) {
+      synchronized(this@AndroidDeviceAccessController) {
         if (pairingJob == coroutineContext.job) {
           finishPairing(hub, pending, outcome)
         }

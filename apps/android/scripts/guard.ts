@@ -5,18 +5,15 @@
  * `apps/mobile/src` to import from. AA-08 retires the old app; until then the two copies
  * must not drift apart without a reason.
  *
- * The `play` flavour uses FCM; the F-Droid flavour uses UnifiedPush only. Keeping them apart
- * is a build concern, but the check belongs here, runnable against a resolved dependency list
- * so it fails the build the moment an FCM/Play artifact leaks into `foss`. It targets
- * proprietary Google artifacts specifically: Apache-2.0 libraries published by Google (Guava,
- * Gson) are legitimate and must not be flagged.
+ * The unified Android app ships zero proprietary Google/Firebase SDK blobs (`guardFoss` checks
+ * every resolved runtime dependency). Apache-2.0 libraries published by Google (Guava, Gson) and
+ * the Apache-2.0 `org.unifiedpush.android:embedded-fcm-distributor` IPC adapter are permitted.
  *
- * This is a denylist of known offenders. An unknown proprietary library still passes until the
- * allowlist of every artifact in the `foss` closure (D-13) exists.
+ * This is a denylist of known proprietary offenders.
  */
 
 /**
- * Artifact ids that must never appear in the `foss` build.
+ * Proprietary artifact ids that must never appear in the Android build.
  *
  * The Maven patterns are `group:artifact:version` coordinates, so a marker is a whole group or
  * artifact name; a `.` boundary would also match an unrelated group like
@@ -34,7 +31,6 @@ export const FORBIDDEN_DEPENDENCIES: readonly RegExp[] = [
   /(?<![\w.-])firebase-(core|messaging|iid|analytics|installations)(?![a-z0-9])/i,
   /@capacitor\/push-notifications/i,
   /@capacitor-community\/fcm/i,
-  /org\.unifiedpush\.android:embedded-fcm-distributor/i,
 ];
 
 /** The distinct entries that match a forbidden pattern, in the order they were seen. */

@@ -16,17 +16,8 @@ android {
     applicationId = "dev.bokybot.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 6
-    versionName = "0.5.1"
-  }
-
-  // AA-04: `foss` and `play` differ only in push. `play` embeds the FOSS FCM distributor as
-  // its default UnifiedPush distributor; `foss` ships none, and `guardFoss` fails the build if
-  // a Google or FCM artifact leaks into its closure.
-  flavorDimensions += "distribution"
-  productFlavors {
-    create("foss") { dimension = "distribution" }
-    create("play") { dimension = "distribution" }
+    versionCode = 7
+    versionName = "0.6.0"
   }
 
   buildTypes {
@@ -98,38 +89,37 @@ dependencies {
 
   debugImplementation(libs.androidx.compose.ui.tooling)
 
-  // AA-04: one UnifiedPush instance per Hub. The connector generates this device's Web Push
-  // keys and decrypts RFC 8291 messages; the FCM distributor is the play default only.
+  // AA-04: UnifiedPush connector + Apache-2.0 embedded FCM fallback distributor (no proprietary
+  // Google blobs) complement the built-in persistent Hub connection.
   implementation(libs.unifiedpush.connector)
-  // Kotlin DSL cannot see the generated flavour configuration, so it goes through the name.
-  "playImplementation"(libs.unifiedpush.embedded.fcm)
+  implementation(libs.unifiedpush.embedded.fcm)
 
-  // Device Access node capabilities (FOSS-only): SAF DocumentFile + Shizuku UID 2000 SDK.
-  "fossImplementation"(libs.androidx.documentfile)
-  "fossImplementation"(libs.shizuku.api)
-  "fossImplementation"(libs.shizuku.provider)
+  // Device Access node capabilities (Levels 1–4): SAF DocumentFile + Shizuku UID 2000 SDK.
+  implementation(libs.androidx.documentfile)
+  implementation(libs.shizuku.api)
+  implementation(libs.shizuku.provider)
 
   testImplementation(libs.junit)
   testImplementation(libs.org.json)
   testImplementation(libs.kotlinx.coroutines.test)
 }
 
-// AA-01: the `foss` build must resolve no Google/FCM artifact. The check runs over the
-// resolved closure (so a transitive one counts too), using the guard U-21 wrote; see
-// scripts/guard-foss.ts. `guardFoss` has no inputs of its own, so it always runs.
+// AA-01: fails when the unified build resolves any proprietary Google or Firebase/FCM artifact
+// (`scripts/guard-foss.ts`). Apache-2.0 `embedded-fcm-distributor` uses standard Android IPC
+// without proprietary SDK blobs and is permitted.
 val guardFoss =
   tasks.register("guardFoss") {
     group = "verification"
-    description = "Fails when the foss build resolves a Google or FCM artifact (AA-01)."
+    description = "Fails when the app resolves a proprietary Google or Firebase artifact."
     doLast {
-      val classpaths = listOf("fossDebugRuntimeClasspath", "fossReleaseRuntimeClasspath")
+      val classpaths = listOf("debugRuntimeClasspath", "releaseRuntimeClasspath")
       val coordinates =
         classpaths
           .flatMap { name ->
             val graph = project.configurations.getByName(name).incoming.resolutionResult
             graph.allDependencies.forEach { dependency ->
               if (dependency is org.gradle.api.artifacts.result.UnresolvedDependencyResult) {
-                throw GradleException("FOSS dependency resolution failed", dependency.failure)
+                throw GradleException("dependency resolution failed", dependency.failure)
               }
             }
             graph.allComponents.mapNotNull { component ->
@@ -159,13 +149,13 @@ val guardFoss =
       val exit = process.waitFor()
       if (output.isNotBlank()) logger.lifecycle(output.trimEnd())
       if (exit != 0) {
-        throw GradleException("the FOSS guard refused the foss dependency closure")
+        throw GradleException("the dependency guard refused the dependency closure")
       }
     }
   }
 
 tasks.matching {
-  it.name == "preFossDebugBuild" || it.name == "preFossReleaseBuild" || it.name == "check"
+  it.name == "preDebugBuild" || it.name == "preReleaseBuild" || it.name == "check"
 }.configureEach {
   dependsOn(guardFoss)
 }

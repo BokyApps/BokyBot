@@ -17,8 +17,8 @@ import dev.bokybot.app.MainActivity
 import dev.bokybot.app.R
 
 /**
- * Persistent `specialUse` foreground service for the FOSS build that keeps the active Hub
- * WebSocket connected in the background when Google Play FCM push is unavailable.
+ * Persistent `specialUse` foreground service that keeps the active Hub WebSocket connected in
+ * the background so notifications arrive reliably without relying on third-party apps.
  */
 class HubConnectionService : Service() {
   companion object {
@@ -33,6 +33,9 @@ class HubConnectionService : Service() {
     @Volatile
     var isRunning: Boolean = false
       private set
+
+    @Volatile
+    private var activeInstance: HubConnectionService? = null
 
     @Volatile
     private var lastTitle: String = "BokyBot"
@@ -53,6 +56,11 @@ class HubConnectionService : Service() {
     ) {
       lastTitle = title
       lastBody = body
+      val existing = activeInstance
+      if (isRunning && existing != null) {
+        existing.updateNotificationInPlace(title, body)
+        return
+      }
       val appCtx = context.applicationContext
       val intent =
         Intent(appCtx, HubConnectionService::class.java).apply {
@@ -65,6 +73,7 @@ class HubConnectionService : Service() {
 
     fun stop(context: Context) {
       isRunning = false
+      activeInstance = null
       onServiceStateChanged?.invoke(false)
       val appCtx = context.applicationContext
       runCatching {
@@ -77,12 +86,15 @@ class HubConnectionService : Service() {
 
   override fun onCreate() {
     super.onCreate()
+    activeInstance = this
     ensureChannel()
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    activeInstance = this
     if (intent?.action == ACTION_DISCONNECT) {
       isRunning = false
+      activeInstance = null
       onServiceStateChanged?.invoke(false)
       onDisconnectRequested?.invoke()
       stopForeground(STOP_FOREGROUND_REMOVE)
@@ -111,6 +123,7 @@ class HubConnectionService : Service() {
       val shouldStayRunning = container.ensureActiveHubConnectedForBackground()
       if (!shouldStayRunning) {
         isRunning = false
+        activeInstance = null
         onServiceStateChanged?.invoke(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -120,10 +133,29 @@ class HubConnectionService : Service() {
     return START_STICKY
   }
 
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    val container = (applicationContext as? BokyApp)?.container
+    if (container != null && container.backgroundConnection.state.value.enabled) {
+      HubWatchdogJobService.schedule(applicationContext)
+    }
+    super.onTaskRemoved(rootIntent)
+  }
+
   override fun onDestroy() {
     isRunning = false
+    if (activeInstance === this) {
+      activeInstance = null
+    }
     onServiceStateChanged?.invoke(false)
     super.onDestroy()
+  }
+
+  private fun updateNotificationInPlace(title: String, body: String) {
+    ensureChannel()
+    val nm = getSystemService(NotificationManager::class.java) ?: return
+    runCatching {
+      nm.notify(NOTIFICATION_ID, buildNotification(title, body))
+    }
   }
 
   private fun buildNotification(

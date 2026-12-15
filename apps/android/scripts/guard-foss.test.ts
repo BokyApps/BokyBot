@@ -103,3 +103,26 @@ test("empty JSON closures and blank coordinates fail instead of passing the nati
     expect(() => parseDependencyFile(manifest)).toThrow(ManifestError);
   }
 });
+
+test("permits Apache-2.0 embedded-fcm-distributor while continuing to reject proprietary Google/Firebase deps", () => {
+  expect(
+    checkFossDependencies([
+      "org.unifiedpush.android:connector:3.3.5",
+      "org.unifiedpush.android:embedded-fcm-distributor:3.1.0",
+    ]),
+  ).toEqual({ ok: true, forbidden: [] });
+
+  expect(
+    checkFossDependencies([
+      "org.unifiedpush.android:embedded-fcm-distributor:3.1.0",
+      "com.google.firebase:firebase-messaging:24.1.0",
+      "com.google.android.gms:play-services-base:18.3.0",
+    ]),
+  ).toEqual({
+    ok: false,
+    forbidden: [
+      "com.google.firebase:firebase-messaging:24.1.0",
+      "com.google.android.gms:play-services-base:18.3.0",
+    ],
+  });
+});

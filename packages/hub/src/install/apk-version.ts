@@ -22,9 +22,17 @@ const RES_XML_RESOURCE_MAP_TYPE = 0x0180;
 const RES_XML_START_ELEMENT_TYPE = 0x0102;
 const UTF8_FLAG = 1 << 8;
 const ATTR_TYPE_STRING = 0x03;
+const ATTR_TYPE_INT_DEC = 0x10;
+const ATTR_TYPE_INT_HEX = 0x11;
+const ANDROID_VERSION_CODE_RES_ID = 0x0101021b;
 const ANDROID_VERSION_NAME_RES_ID = 0x0101021c;
 
 const SAFE_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
+
+export interface ApkManifestMeta {
+  versionName: string | null;
+  versionCode: number | null;
+}
 
 function readSlice(fd: number, offset: number, length: number): Buffer {
   const buf = Buffer.allocUnsafe(length);
@@ -172,12 +180,13 @@ function parseStringPool(
   return out;
 }
 
-/** Parses `android:versionName` from a decoded Android binary XML (`AndroidManifest.xml`). */
-export function parseVersionNameFromManifest(buf: Buffer): string | null {
-  if (buf.length < 8) return null;
-  if (buf.readUInt16LE(0) !== RES_XML_TYPE) return null;
+/** Parses `android:versionName` and `android:versionCode` from a decoded Android binary XML (`AndroidManifest.xml`). */
+export function parseApkManifestMeta(buf: Buffer): ApkManifestMeta {
+  const empty: ApkManifestMeta = { versionName: null, versionCode: null };
+  if (buf.length < 8) return empty;
+  if (buf.readUInt16LE(0) !== RES_XML_TYPE) return empty;
   const rootHdr = buf.readUInt16LE(2);
-  if (rootHdr < 8 || rootHdr > buf.length) return null;
+  if (rootHdr < 8 || rootHdr > buf.length) return empty;
 
   let strings: string[] = [];
   let resIds: number[] = [];
@@ -204,6 +213,8 @@ export function parseVersionNameFromManifest(buf: Buffer): string | null {
       const nameIdx = buf.readInt32LE(pos + 20);
       const tagName = nameIdx >= 0 ? strings[nameIdx] : undefined;
       if (tagName === "manifest") {
+        let versionName: string | null = null;
+        let versionCode: number | null = null;
         const attrStart = buf.readUInt16LE(pos + 24);
         const attrSize = buf.readUInt16LE(pos + 26);
         const attrCount = buf.readUInt16LE(pos + 28);
@@ -215,33 +226,85 @@ export function parseVersionNameFromManifest(buf: Buffer): string | null {
           for (let i = 0; i < attrCount; i++) {
             const a = attrsBase + i * attrSize;
             const attrNameIdx = buf.readInt32LE(a + 4);
-            const isVersionName =
-              (attrNameIdx >= 0 &&
-                resIds[attrNameIdx] === ANDROID_VERSION_NAME_RES_ID) ||
-              (attrNameIdx >= 0 && strings[attrNameIdx] === "versionName");
-            if (!isVersionName) continue;
+            const attrResId =
+              attrNameIdx >= 0 ? resIds[attrNameIdx] : undefined;
+            const attrNameStr =
+              attrNameIdx >= 0 ? strings[attrNameIdx] : undefined;
             const rawValIdx = buf.readInt32LE(a + 8);
             const valueType = buf[a + 15] ?? 0;
             const valueData = buf.readInt32LE(a + 16);
-            const raw =
-              rawValIdx >= 0 && rawValIdx < strings.length
-                ? strings[rawValIdx]
-                : valueType === ATTR_TYPE_STRING &&
-                    valueData >= 0 &&
-                    valueData < strings.length
-                  ? strings[valueData]
-                  : null;
-            if (raw && SAFE_VERSION_RE.test(raw)) return raw;
-            return null;
+
+            const isVersionName =
+              attrResId === ANDROID_VERSION_NAME_RES_ID ||
+              attrNameStr === "versionName";
+            if (isVersionName && versionName === null) {
+              const raw =
+                rawValIdx >= 0 && rawValIdx < strings.length
+                  ? strings[rawValIdx]
+                  : valueType === ATTR_TYPE_STRING &&
+                      valueData >= 0 &&
+                      valueData < strings.length
+                    ? strings[valueData]
+                    : null;
+              if (raw && SAFE_VERSION_RE.test(raw)) {
+                versionName = raw;
+              }
+              continue;
+            }
+
+            const isVersionCode =
+              attrResId === ANDROID_VERSION_CODE_RES_ID ||
+              attrNameStr === "versionCode";
+            if (isVersionCode && versionCode === null) {
+              if (
+                (valueType === ATTR_TYPE_INT_DEC ||
+                  valueType === ATTR_TYPE_INT_HEX) &&
+                valueData > 0
+              ) {
+                versionCode = valueData;
+              }
+            }
           }
         }
-        return null;
+        return { versionName, versionCode };
       }
     }
 
     pos += chunkSize;
   }
-  return null;
+  return empty;
+}
+
+/** Parses `android:versionName` from a decoded Android binary XML (`AndroidManifest.xml`). */
+export function parseVersionNameFromManifest(buf: Buffer): string | null {
+  return parseApkManifestMeta(buf).versionName;
+}
+
+/**
+ * Reads `android:versionName` and `android:versionCode` from an APK file on disk,
+ * returning nulls if the file is not a valid APK or carries no safe version metadata.
+ */
+export function readApkManifestMeta(
+  apkPath: string,
+  fileSize: number,
+): ApkManifestMeta {
+  let fd: number | undefined;
+  try {
+    fd = openSync(apkPath, "r");
+    const manifest = extractManifestFromApkFd(fd, fileSize);
+    if (!manifest) return { versionName: null, versionCode: null };
+    return parseApkManifestMeta(manifest);
+  } catch {
+    return { versionName: null, versionCode: null };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
 }
 
 /**
@@ -252,21 +315,5 @@ export function readApkVersionName(
   apkPath: string,
   fileSize: number,
 ): string | null {
-  let fd: number | undefined;
-  try {
-    fd = openSync(apkPath, "r");
-    const manifest = extractManifestFromApkFd(fd, fileSize);
-    if (!manifest) return null;
-    return parseVersionNameFromManifest(manifest);
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close errors
-      }
-    }
-  }
+  return readApkManifestMeta(apkPath, fileSize).versionName;
 }

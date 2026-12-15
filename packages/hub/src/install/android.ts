@@ -19,13 +19,17 @@
  * - The file is streamed through `Bun.file`, not read into memory (an APK is tens of MiB),
  *   which also keeps the `content-length` an Android download shows its progress with.
  */
-import { lstatSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "hono";
 import type { HubApp, HubEnv } from "../http.ts";
-import { readApkVersionName } from "./apk-version.ts";
+import { readApkManifestMeta } from "./apk-version.ts";
 
-/** The two builds, by the name they are served under. */
+/** Canonical unified Android APK filename on disk (`BOKY_ANDROID_DIR/bokybot.apk`). */
+export const UNIFIED_ANDROID_APK = "bokybot.apk";
+
+/** Legacy flavour APK filenames supported as fallbacks alongside `bokybot.apk`. */
 export const ANDROID_APPS = {
   play: "bokybot-play.apk",
   foss: "bokybot-foss.apk",
@@ -33,6 +37,7 @@ export const ANDROID_APPS = {
 export type AndroidFlavour = keyof typeof ANDROID_APPS;
 
 const APK_TYPE = "application/vnd.android.package-archive";
+const SHA256_CHUNK_BYTES = 256 * 1024;
 
 export interface AndroidRoutesOptions {
   /** Where the APKs are (`BOKY_ANDROID_DIR`). Unset: the downloads answer 404. */
@@ -49,79 +54,204 @@ export function isAndroidInstallPath(path: string): boolean {
   );
 }
 
+interface CachedApkMeta {
+  mtimeMs: number;
+  sizeBytes: number;
+  versionName: string | null;
+  versionCode: number | null;
+  sha256: string;
+}
+
+function sha256FileChunked(filePath: string): string {
+  const hash = createHash("sha256");
+  const buf = Buffer.allocUnsafe(SHA256_CHUNK_BYTES);
+  const fd = openSync(filePath, "r");
+  try {
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+function statRegularApk(
+  path: string,
+):
+  | { status: "ok"; stat: Stats }
+  | { status: "missing" }
+  | { status: "invalid" } {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() ? { status: "ok", stat } : { status: "invalid" };
+  } catch {
+    return { status: "missing" };
+  }
+}
+
 export function androidRoutes(options: AndroidRoutesOptions) {
   const notFound = (c: Context<HubEnv>) => c.json({ error: "not_found" }, 404);
 
-  const versionCache = new Map<
-    AndroidFlavour,
-    { mtimeMs: number; size: number; version: string | null }
-  >();
+  const metaCache = new Map<string, CachedApkMeta>();
 
-  /** The build and its download filename, or null when missing, a symlink, or not a regular file. */
-  const apk = (
-    flavour: AndroidFlavour,
-  ): { file: Bun.BunFile; downloadName: string } | null => {
-    if (!options.androidDir) return null;
-    const path = join(options.androidDir, ANDROID_APPS[flavour]);
-    let stat: ReturnType<typeof lstatSync>;
-    try {
-      stat = lstatSync(path);
-      if (!stat.isFile()) return null;
-    } catch {
-      return null;
-    }
-    const cached = versionCache.get(flavour);
-    let version: string | null;
+  const readMeta = (path: string, stat: Stats): CachedApkMeta => {
+    const cached = metaCache.get(path);
     if (
       cached &&
       cached.mtimeMs === stat.mtimeMs &&
-      cached.size === stat.size
+      cached.sizeBytes === stat.size
     ) {
-      version = cached.version;
-    } else {
-      version = readApkVersionName(path, stat.size);
-      versionCache.set(flavour, {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        version,
-      });
+      return cached;
     }
-    const downloadName = version
-      ? `bokybot-${flavour}-${version}.apk`
-      : ANDROID_APPS[flavour];
-    return { file: Bun.file(path), downloadName };
+    const manifest = readApkManifestMeta(path, stat.size);
+    const sha256 = sha256FileChunked(path);
+    const entry: CachedApkMeta = {
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+      versionName: manifest.versionName,
+      versionCode: manifest.versionCode,
+      sha256,
+    };
+    metaCache.set(path, entry);
+    return entry;
   };
 
-  const headers = (file: Bun.BunFile, downloadName: string) => ({
+  interface ResolvedApk {
+    file: Bun.BunFile;
+    downloadName: string;
+    meta: CachedApkMeta;
+    isUnified: boolean;
+  }
+
+  const buildResolved = (
+    path: string,
+    stat: Stats,
+    flavourLabel: string | null,
+    isUnified: boolean,
+  ): ResolvedApk => {
+    const meta = readMeta(path, stat);
+    const downloadName =
+      flavourLabel === null
+        ? meta.versionName
+          ? `bokybot-${meta.versionName}.apk`
+          : UNIFIED_ANDROID_APK
+        : meta.versionName
+          ? `bokybot-${flavourLabel}-${meta.versionName}.apk`
+          : `bokybot-${flavourLabel}.apk`;
+    return {
+      file: Bun.file(path),
+      downloadName,
+      meta,
+      isUnified,
+    };
+  };
+
+  const resolveUnifiedApk = (): ResolvedApk | null => {
+    if (!options.androidDir) return null;
+    const unifiedPath = join(options.androidDir, UNIFIED_ANDROID_APK);
+    const unified = statRegularApk(unifiedPath);
+    if (unified.status === "invalid") return null;
+    if (unified.status === "ok") {
+      return buildResolved(unifiedPath, unified.stat, null, true);
+    }
+    for (const flavour of ["foss", "play"] as const) {
+      const legacyPath = join(options.androidDir, ANDROID_APPS[flavour]);
+      const res = statRegularApk(legacyPath);
+      if (res.status === "ok") {
+        return buildResolved(legacyPath, res.stat, flavour, false);
+      }
+    }
+    return null;
+  };
+
+  const resolveRouteApk = (
+    route: "bokybot" | AndroidFlavour,
+  ): ResolvedApk | null => {
+    if (!options.androidDir) return null;
+    if (route === "bokybot") {
+      return resolveUnifiedApk();
+    }
+    const unifiedPath = join(options.androidDir, UNIFIED_ANDROID_APK);
+    const unified = statRegularApk(unifiedPath);
+    if (unified.status === "invalid") return null;
+    if (unified.status === "ok") {
+      return buildResolved(unifiedPath, unified.stat, null, true);
+    }
+    const legacyPath = join(options.androidDir, ANDROID_APPS[route]);
+    const legacy = statRegularApk(legacyPath);
+    if (legacy.status !== "ok") return null;
+    return buildResolved(legacyPath, legacy.stat, route, false);
+  };
+
+  const headers = (resolved: ResolvedApk) => ({
     "content-type": APK_TYPE,
-    "content-disposition": `attachment; filename="${downloadName}"`,
+    "content-disposition": `attachment; filename="${resolved.downloadName}"`,
     "x-content-type-options": "nosniff",
     "cache-control": "no-cache",
-    "content-length": String(file.size),
+    "content-length": String(resolved.meta.sizeBytes),
+    etag: `"${resolved.meta.sha256}"`,
   });
 
-  const serve = (flavour: AndroidFlavour) => (c: Context<HubEnv>) => {
-    const found = apk(flavour);
+  const serve = (route: "bokybot" | AndroidFlavour) => (c: Context<HubEnv>) => {
+    const found = resolveRouteApk(route);
     if (!found) return notFound(c);
     return new Response(found.file, {
-      headers: headers(found.file, found.downloadName),
+      headers: headers(found),
     });
   };
 
   return (app: HubApp) => {
     // Hono answers a HEAD from the GET route and drops the body (`hono-base`), so the
-    // headers, the content-length included, still describe the file.
+    // headers, the content-length and etag included, still describe the file.
+    app.get("/install/android/bokybot.apk", serve("bokybot"));
     for (const flavour of Object.keys(ANDROID_APPS) as AndroidFlavour[]) {
       app.get(`/install/android/${flavour}.apk`, serve(flavour));
     }
-    // Which builds this Hub has, so Settings shows only the links that work.
+    // Metadata for the Web UI download card and the Android app's built-in self-updater.
     app.get("/install/android.json", (c: Context<HubEnv>) => {
+      const resolved = resolveUnifiedApk();
+      if (!resolved) {
+        return c.json(
+          {
+            available: false,
+            versionName: null,
+            versionCode: null,
+            sha256: null,
+            sizeBytes: null,
+            downloadPath: null,
+            play: false,
+            foss: false,
+          },
+          200,
+          { "cache-control": "no-store" },
+        );
+      }
+      const playAvailable =
+        resolved.isUnified ||
+        (options.androidDir !== undefined &&
+          statRegularApk(join(options.androidDir, ANDROID_APPS.play)).status ===
+            "ok");
+      const fossAvailable =
+        resolved.isUnified ||
+        (options.androidDir !== undefined &&
+          statRegularApk(join(options.androidDir, ANDROID_APPS.foss)).status ===
+            "ok");
       return c.json(
-        { play: apk("play") !== null, foss: apk("foss") !== null },
-        200,
         {
-          "cache-control": "no-store",
+          available: true,
+          versionName: resolved.meta.versionName,
+          versionCode: resolved.meta.versionCode,
+          sha256: resolved.meta.sha256,
+          sizeBytes: resolved.meta.sizeBytes,
+          downloadPath: "/install/android/bokybot.apk",
+          play: playAvailable,
+          foss: fossAvailable,
         },
+        200,
+        { "cache-control": "no-store" },
       );
     });
     // Every other name under here is a 404, never a file and never the web app.

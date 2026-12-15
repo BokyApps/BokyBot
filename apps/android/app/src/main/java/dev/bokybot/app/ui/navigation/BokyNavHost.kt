@@ -104,6 +104,10 @@ fun BokyNavHost(
   onOpenNotificationSettings: () -> Unit,
   onToggleBackgroundConnection: (Boolean) -> Unit,
   onRequestBatteryOptimizationExemption: () -> Unit,
+  onCheckForUpdates: () -> Unit,
+  onInstallOrDownloadUpdate: () -> Unit,
+  onSetAutoDownloadOnWifi: (Boolean) -> Unit,
+  onDismissUpdateBanner: (Int) -> Unit,
   onActiveConversationChanged: (hubId: String?, conversationId: String?, composerKey: String?) -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -121,6 +125,10 @@ fun BokyNavHost(
   val pendingMessages by viewModel.pendingMessages.collectAsStateWithLifecycle()
   val appNotificationsEnabled by viewModel.appNotificationsEnabled.collectAsStateWithLifecycle()
   val pushDistributorAvailable by viewModel.pushDistributorAvailable.collectAsStateWithLifecycle()
+  val pushDistributorStatus by viewModel.pushDistributorStatus.collectAsStateWithLifecycle()
+  val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+  val autoDownloadOnWifi by viewModel.autoDownloadOnWifi.collectAsStateWithLifecycle()
+  val dismissedUpdateVersionCode by viewModel.dismissedUpdateVersionCode.collectAsStateWithLifecycle()
   val composerTexts by viewModel.composerTexts.collectAsStateWithLifecycle()
   val uploadsByComposer by viewModel.uploadsByComposer.collectAsStateWithLifecycle()
   val routines by viewModel.routines.collectAsStateWithLifecycle()
@@ -386,7 +394,12 @@ fun BokyNavHost(
             }
           },
         ) { innerPadding ->
-          Box(
+          HomeTabContentWithUpdateBanner(
+            showBannerArea = selectedTab != HomeTab.SETTINGS,
+            updateState = updateState,
+            dismissedVersionCode = dismissedUpdateVersionCode,
+            onInstallOrDownloadUpdate = onInstallOrDownloadUpdate,
+            onDismissUpdateBanner = onDismissUpdateBanner,
             modifier =
               Modifier
                 .fillMaxSize()
@@ -465,7 +478,10 @@ fun BokyNavHost(
                   pushBusy = pushBusy,
                   appNotificationsEnabled = appNotificationsEnabled,
                   pushDistributorAvailable = pushDistributorAvailable,
+                  pushDistributorStatus = pushDistributorStatus,
                   backgroundConnection = backgroundConnection,
+                  updateState = updateState,
+                  autoDownloadOnWifi = autoDownloadOnWifi,
                   themeMode = themeMode,
                   deviceAccess = deviceAccess,
                   deviceAccessActions =
@@ -524,6 +540,9 @@ fun BokyNavHost(
                   onOpenNotificationSettings = onOpenNotificationSettings,
                   onToggleBackgroundConnection = onToggleBackgroundConnection,
                   onRequestBatteryOptimizationExemption = onRequestBatteryOptimizationExemption,
+                  onCheckForUpdates = onCheckForUpdates,
+                  onInstallOrDownloadUpdate = onInstallOrDownloadUpdate,
+                  onSetAutoDownloadOnWifi = onSetAutoDownloadOnWifi,
                   onSetThemeMode = { mode -> viewModel.setThemeMode(mode) },
                   onShowToast = { msg -> viewModel.showMessage(msg) },
                 )
