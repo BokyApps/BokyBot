@@ -5,7 +5,9 @@ import type { NativeBridge } from "../src/bridge.ts";
 import { parseDeepLink } from "../src/deeplink.ts";
 import { validateHubBase } from "../src/login.ts";
 import { currentBridge, nativeFetch, nativeSocket } from "../src/native.ts";
+import { SettingsService } from "../src/settings.ts";
 import { buildShareDraft } from "../src/share.ts";
+import { mountSettings } from "./settings.ts";
 
 /** The native shell and the Hub-served page use the same screen and client logic. */
 export function mountScreen(
@@ -29,6 +31,8 @@ export function mountScreen(
   const voice = el<HTMLButtonElement>("voice");
   const push = el<HTMLButtonElement>("push");
   const send = el<HTMLButtonElement>("send");
+  const settingsOpen = el<HTMLButtonElement>("settings-open");
+  const settingsRoot = el<HTMLElement>("settings");
   const native = bridge.platform !== "web";
   let app: MobileApp | undefined;
   let offStore: (() => void) | undefined;
@@ -45,6 +49,7 @@ export function mountScreen(
     send.disabled = busy || !connected;
     voice.disabled = busy || !connected;
     push.disabled = busy || !connected;
+    settingsOpen.disabled = busy || !connected;
   }
   function render(): void {
     conversations.replaceChildren(
@@ -132,12 +137,39 @@ export function mountScreen(
       watch();
     }, "Sign-in failed. Check the Hub address and try again. If its key changed, verify the Hub before resetting app storage.");
   });
+  /** Local sign-out: the token, the connection, the draft and an open Settings all go. */
+  async function signOutHere(): Promise<void> {
+    settings.close();
+    await app?.signOut();
+    offStore?.();
+    offStore = undefined;
+    draft.value = "";
+  }
+  const settings = mountSettings({
+    root: settingsRoot,
+    opener: settingsOpen,
+    service: (prompt) => {
+      const client = app?.client;
+      if (!app || !client) return undefined;
+      return new SettingsService({
+        client,
+        auth: app.settingsAuth(),
+        prompt,
+      });
+    },
+    enablePush: async () => {
+      await app?.enablePush();
+    },
+    // Sign out everywhere or a new password ended this session on the Hub too.
+    onSignedOut: async () => {
+      await signOutHere();
+      render();
+      say("Signed out. Sign in again.");
+    },
+  });
   signout.addEventListener("click", () => {
     void action(async () => {
-      await app?.signOut();
-      offStore?.();
-      offStore = undefined;
-      draft.value = "";
+      await signOutHere();
       say("Signed out");
     }, "Sign-out failed. Try again.");
   });
