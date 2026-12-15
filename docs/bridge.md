@@ -4,8 +4,8 @@ The bridge lets an external program — another bot (GrokBot, Hermes, OpenClaw),
 MCP-capable agent — exchange messages with some of its owner's BokyBots, in both directions.
 
 This document covers the backend and protocol foundation (branch
-`feat/external-bot-bridge-core`). The settings UI is a later step; until then apps are managed
-through the `bridge.*` RPCs.
+`feat/external-bot-bridge-core`) and the Web UI (branch `feat/external-bot-bridge-ui`, see
+[Settings UI](#settings-ui) below).
 
 ## Model
 
@@ -117,3 +117,30 @@ Results are `{ content: [{ type: "text", text: <JSON> }], isError? }`.
 `bridge.list`, `bridge.create`, `bridge.update`, `bridge.rotateToken`,
 `bridge.rotateWebhookSecret`, `bridge.delete`, `bridge.testWebhook` — all scoped to the
 caller; another user's app id is `NotFound`, and only the caller's own bots can be linked.
+
+## Settings UI
+
+Settings → Connectors → **External bot apps** (`packages/ui/src/connectors/ExternalAppsPanel.tsx`,
+mounted under `ConnectorsSection` in `boot.tsx`; client calls `HubClient.bridge*`).
+
+- **List:** one card per app with name, slug, Active/Disabled switch (`bridge.update { enabled }`),
+  pills for the allow-listed bots, token prefix, webhook host (signed/unsigned, local allowed),
+  pending outbox count (when > 0) and last seen. Actions: Edit, Test webhook (status + latency or
+  error), Rotate token (asks first: the old token dies at once), Rotate secret, Delete (asks first).
+- **Form:** name, one checkbox per bot the user **owns** (shared bots owned by someone else are
+  not offered, since the Hub refuses them), optional webhook URL (validated with
+  `BridgeWebhookUrl` before sending), "Allow local / Tailscale webhook URL", and on create "Sign
+  webhooks with a secret" (checked by default once a URL is typed). Edit sends only changed fields.
+- **Quick setup card:** after `bridge.create`, `bridge.rotateToken` or
+  `bridge.rotateWebhookSecret`, a one-time card with Copy buttons for the bearer token, an MCP
+  config (`mcpServers.bokybot-<slug>` → `type: "http"`, `<hub>/api/bridge/v1/mcp`, bearer
+  header), a `curl` message test against the first allowed bot, the SSE `curl -N …/events` line,
+  and the webhook secret. The secrets live only in that card's React state and are dropped on
+  "Done". The Hub origin is derived from the client's WebSocket URL (`wss://` → `https://`), so
+  the snippets are right inside the phone app too.
+- **Step-up:** any `ReauthRequired` opens the shared `Reauth` dialog over the panel (the form
+  keeps its input) and the call is retried once after a successful sign-in.
+- **Chat badge:** a conversation with `externalApp` gets a "Bridge" badge
+  (`chat/ExternalAppBadge.tsx`) in the bot's topic list and the chat header, and "bridge thread
+  with <app>" in the row's accessible name and tooltip (the rail too). The client store and cache
+  keep `externalApp` as sent (`client-bridge.test.ts`).
