@@ -35,6 +35,7 @@ import {
   USER_STOPPED_ERROR_CODE,
 } from "../agent/runs/shared.ts";
 import type { AgentLoop, RunOrigin, SendParams } from "../agent/runs/types.ts";
+import type { Approvals } from "../approvals/service.ts";
 import { effectiveBrainId } from "../bots/brain.ts";
 import { turnedOff } from "../features.ts";
 import type { ConnectionHandler } from "../handler.ts";
@@ -160,7 +161,8 @@ export interface TaskServiceOptions {
     params: SendParams,
     origin?: RunOrigin,
   ) => ReturnType<AgentLoop["send"]>;
-  stopConversation: (userId: UserId, conversationId: ConversationId) => number;
+  stopConversation: AgentLoop["stopConversation"];
+  cancelApprovalsForConversation?: Approvals["cancelForConversation"];
   isOwner: (userId: UserId) => boolean;
   isFeatureEnabled?: () => boolean;
   settledSweepMs?: number | undefined;
@@ -188,6 +190,13 @@ export interface UpdateTaskInput {
   title?: string | undefined;
   state?: TaskState | undefined;
   scheduledAt?: number | null | undefined;
+}
+
+export interface CancelTaskResult {
+  task: Task;
+  cancelledRun: boolean;
+  cancelledApprovals: number;
+  cancelledCheckins: number;
 }
 
 export interface HandoffTaskInput {
@@ -479,7 +488,10 @@ export function createProjectService(options: TaskServiceOptions) {
   const scheduledBusyRetries = new Map<TaskId, number>();
   const checkinBusyRetries = new Map<TaskId, number>();
   const pendingTimers = new Map<RunId, ReturnType<typeof setTimeout>>();
-  const conversationWaiters = new Map<ConversationId, Set<() => void>>();
+  const conversationWaiters = new Map<
+    ConversationId,
+    Set<(cancelled?: boolean) => void>
+  >();
   const reportedRuns = new Set<RunId>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let pruneTimer: ReturnType<typeof setInterval> | undefined;
@@ -594,7 +606,11 @@ export function createProjectService(options: TaskServiceOptions) {
       | { kind: "scheduled" }
       | { kind: "checkin"; note?: string | undefined },
   ): Promise<Task> => {
-    const persisted = repo.get(userId, task.id) ?? task;
+    const persisted = repo.get(userId, task.id);
+    if (!persisted || persisted.state === "settled") {
+      pendingCheckinStarts.delete(task.id);
+      return persisted ?? task;
+    }
     const mergedTaint = mergeTaskTaint(persisted, runMeta);
     try {
       const sent = await options.send(
@@ -624,6 +640,8 @@ export function createProjectService(options: TaskServiceOptions) {
           },
         },
       );
+      const latest = repo.get(userId, task.id);
+      if (!latest || latest.state === "settled") return latest ?? task;
       scheduledBusyRetries.delete(task.id);
       checkinBusyRetries.delete(task.id);
       const pendingCheckin = pendingCheckinStarts.get(task.id);
@@ -636,8 +654,7 @@ export function createProjectService(options: TaskServiceOptions) {
             : {}),
         });
       }
-      const latest = repo.get(userId, task.id);
-      if (latest && latest.lastRunId !== sent.runId) {
+      if (latest.lastRunId !== sent.runId) {
         return (
           options.stream.commit((emit) => {
             const cur = repo.get(userId, task.id);
@@ -657,9 +674,11 @@ export function createProjectService(options: TaskServiceOptions) {
           }) ?? latest
         );
       }
-      return latest ?? task;
+      return latest;
     } catch (err) {
       pendingCheckinStarts.delete(task.id);
+      const latest = repo.get(userId, task.id);
+      if (!latest || latest.state === "settled") return latest ?? task;
       if (retryContext && isTransientDispatchError(err)) {
         const retryMap =
           retryContext.kind === "scheduled"
@@ -720,22 +739,22 @@ export function createProjectService(options: TaskServiceOptions) {
     }
   };
 
-  const stopAndAwaitConversation = async (
+  const stopAndAwaitConversation = (
     userId: UserId,
     conversationId: ConversationId,
-  ): Promise<void> => {
+  ): Promise<void> | undefined => {
     const stopped = options.stopConversation(userId, conversationId);
     if (stopped <= 0) return;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
+    return new Promise<void>((resolve, reject) => {
+      const done = (cancelled = false) => {
         clearTimeout(timeout);
-        conversationWaiters.get(conversationId)?.delete(done);
-        resolve();
+        const waiters = conversationWaiters.get(conversationId);
+        waiters?.delete(done);
+        if (!waiters?.size) conversationWaiters.delete(conversationId);
+        if (cancelled) reject(new RpcError(ErrorCode.Conflict, "Task stopped"));
+        else resolve();
       };
-      const timeout = setTimeout(done, 2_000);
+      const timeout = setTimeout(() => done(), 2_000);
       timeout.unref?.();
       let set = conversationWaiters.get(conversationId);
       if (!set) {
@@ -850,12 +869,62 @@ export function createProjectService(options: TaskServiceOptions) {
     return saved;
   };
 
-  const updateTask = (
+  const stopTaskWork = (
+    current: Task,
+    callerMeta?: UpdateTaskCallerMeta,
+  ): Omit<CancelTaskResult, "task"> => {
+    const { userId, conversationId } = current;
+    const hadCheckin =
+      current.checkinAt !== undefined || pendingCheckinStarts.has(current.id);
+    const callerRunId = callerMeta?.runId;
+    const isSelfRun =
+      callerRunId !== undefined &&
+      callerMeta?.conversationId === conversationId;
+    const exclusion = isSelfRun ? { excludeRunId: callerRunId } : undefined;
+
+    // Count real approval transitions before abort listeners can close them. Abort
+    // synchronously, before any unblocked authorize() continuation can resume.
+    const cancelledApprovals =
+      options.cancelApprovalsForConversation?.(
+        userId,
+        conversationId,
+        exclusion,
+      ) ?? 0;
+    const stoppedRuns = options.stopConversation(userId, conversationId, {
+      dropWaiting: true,
+      ...exclusion,
+    });
+    for (const [runId, entry] of pendingHandoffStarts) {
+      if (entry.taskId === current.id) {
+        pendingHandoffStarts.delete(runId);
+        const t = pendingTimers.get(runId);
+        if (t) {
+          clearTimeout(t);
+          pendingTimers.delete(runId);
+        }
+      }
+    }
+    clearKeepOpenForTask(current.id);
+    clearCheckinTrackingForTask(current.id);
+    scheduledBusyRetries.delete(current.id);
+    for (const notify of [
+      ...(conversationWaiters.get(current.conversationId) ?? []),
+    ]) {
+      notify(true);
+    }
+    return {
+      cancelledRun: stoppedRuns > 0,
+      cancelledApprovals,
+      cancelledCheckins: hadCheckin ? 1 : 0,
+    };
+  };
+
+  const updateTaskWithResult = (
     userId: UserId,
     actor: TaskAuthor,
     input: UpdateTaskInput,
     callerMeta?: UpdateTaskCallerMeta,
-  ): Task => {
+  ): CancelTaskResult => {
     assertAuthorizedActor(userId, actor);
     const nextTitle =
       input.title === undefined
@@ -870,7 +939,7 @@ export function createProjectService(options: TaskServiceOptions) {
         ? input.scheduledAt
         : parseField(Timestamp, input.scheduledAt, "scheduledAt");
 
-    const saved = options.stream.commit((emit) => {
+    const { current, saved } = options.stream.commit((emit) => {
       const current = repo.get(userId, input.taskId);
       if (!current) throw new RpcError(ErrorCode.NotFound, "Task not found");
       if (
@@ -900,7 +969,7 @@ export function createProjectService(options: TaskServiceOptions) {
       } else {
         delete next.settledAt;
       }
-      if (nextScheduledAt === null) {
+      if (nextState === "settled" || nextScheduledAt === null) {
         delete next.scheduledAt;
       } else if (nextScheduledAt !== undefined) {
         next.scheduledAt = nextScheduledAt;
@@ -923,21 +992,39 @@ export function createProjectService(options: TaskServiceOptions) {
       const persisted = repo.update(userId, next);
       if (!persisted) throw new RpcError(ErrorCode.NotFound, "Task not found");
       emit(userId, { type: "task.updated", data: { task: persisted } });
-      return persisted;
+      return { current, saved: persisted };
     });
-    if (saved.state === "working") {
-      if (
-        callerMeta?.runId !== undefined &&
-        callerMeta.conversationId === saved.conversationId
-      ) {
-        keepOpenRuns.set(callerMeta.runId, saved.id);
-      }
-    } else if (saved.state === "settled") {
-      clearKeepOpenForTask(saved.id);
-      clearCheckinTrackingForTask(saved.id);
+    if (nextState === "settled") {
+      return { task: saved, ...stopTaskWork(current, callerMeta) };
     }
-    return saved;
+    if (
+      saved.state === "working" &&
+      callerMeta?.runId !== undefined &&
+      callerMeta.conversationId === saved.conversationId
+    ) {
+      keepOpenRuns.set(callerMeta.runId, saved.id);
+    }
+    return {
+      task: saved,
+      cancelledRun: false,
+      cancelledApprovals: 0,
+      cancelledCheckins: 0,
+    };
   };
+
+  const updateTask = (
+    userId: UserId,
+    actor: TaskAuthor,
+    input: UpdateTaskInput,
+    callerMeta?: UpdateTaskCallerMeta,
+  ): Task => updateTaskWithResult(userId, actor, input, callerMeta).task;
+
+  const cancelTask = (
+    userId: UserId,
+    actor: TaskAuthor,
+    taskId: TaskId,
+  ): CancelTaskResult =>
+    updateTaskWithResult(userId, actor, { taskId, state: "settled" });
 
   const handoffTask = async (
     userId: UserId,
@@ -964,7 +1051,8 @@ export function createProjectService(options: TaskServiceOptions) {
     }
 
     if (!inTaskThread) {
-      await stopAndAwaitConversation(userId, preCheck.conversationId);
+      const wait = stopAndAwaitConversation(userId, preCheck.conversationId);
+      if (wait) await wait;
       if (closed) {
         throw new RpcError(ErrorCode.Conflict, "hub is stopping");
       }
@@ -1081,7 +1169,8 @@ export function createProjectService(options: TaskServiceOptions) {
     if (!preCheck) throw new RpcError(ErrorCode.NotFound, "Task not found");
     requireValidBot(userId, preCheck.botId);
 
-    await stopAndAwaitConversation(userId, preCheck.conversationId);
+    const wait = stopAndAwaitConversation(userId, preCheck.conversationId);
+    if (wait) await wait;
     if (closed) {
       throw new RpcError(ErrorCode.Conflict, "hub is stopping");
     }
@@ -1216,26 +1305,7 @@ export function createProjectService(options: TaskServiceOptions) {
   };
 
   const removeTask = (current: Task): boolean => {
-    for (const [runId, entry] of pendingHandoffStarts) {
-      if (entry.taskId === current.id) {
-        pendingHandoffStarts.delete(runId);
-        const t = pendingTimers.get(runId);
-        if (t) {
-          clearTimeout(t);
-          pendingTimers.delete(runId);
-        }
-      }
-    }
-    clearKeepOpenForTask(current.id);
-    clearCheckinTrackingForTask(current.id);
-    scheduledBusyRetries.delete(current.id);
-    options.stopConversation(current.userId, current.conversationId);
-    for (const notify of [
-      ...(conversationWaiters.get(current.conversationId) ?? []),
-    ]) {
-      notify();
-    }
-    conversationWaiters.delete(current.conversationId);
+    stopTaskWork(current);
     const deleted = options.stream.deleteConversation(
       current.userId,
       current.conversationId,
@@ -2168,7 +2238,7 @@ export function createProjectService(options: TaskServiceOptions) {
 
   const beforeBotDelete = (botId: BotId): void => {
     for (const task of repo.listByBot(botId)) {
-      options.stopConversation(task.userId, task.conversationId);
+      stopTaskWork(task);
     }
   };
 
@@ -2208,6 +2278,8 @@ export function createProjectService(options: TaskServiceOptions) {
     getTask,
     createTask,
     updateTask,
+    updateTaskWithResult,
+    cancelTask,
     handoffTask,
     runTaskNow,
     scheduleCheckin,

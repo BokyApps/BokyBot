@@ -23,12 +23,13 @@ import {
   wikiWriteDef,
 } from "../memory/wiki/tools.ts";
 import {
+  taskCancelDef,
   taskCheckinDef,
   taskHandoffDef,
   taskListDef,
   taskSettleDef,
   taskSpawnDef,
-} from "../projects/index.ts";
+} from "../projects/tools.ts";
 import { listBundled } from "../skills/install.ts";
 import { skillReadDef } from "../skills/tool.ts";
 import { memoryStorage, seedTenant, T0 } from "../storage/testing.ts";
@@ -395,6 +396,7 @@ const HUB_TOOLS = new Set([
     taskCheckinDef,
     taskHandoffDef,
     taskSettleDef,
+    taskCancelDef,
   ].map((d) => d.spec.name),
   SUBAGENT_TOOL,
   DELEGATE_TOOL,
@@ -837,6 +839,7 @@ describe("tasksSection in system prompt and runtime instructions", () => {
         "task_list",
         "task_handoff",
         "task_settle",
+        "task_cancel",
       ],
     });
     expect(chatPrompt).toContain("## Background tasks");
@@ -856,6 +859,12 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(chatPrompt).toContain("task_list");
     expect(chatPrompt).toContain("task_handoff");
     expect(chatPrompt).toContain("task_settle");
+    expect(chatPrompt).toContain(
+      "paused for approval, call task_cancel with { taskId }",
+    );
+    expect(chatPrompt).toContain(
+      "Settling stops active runs, pending approvals and check-ins",
+    );
     expect(chatPrompt).toContain('defaults to "settled"');
     expect(chatPrompt).toContain("10 seconds");
     expect(chatPrompt).not.toContain("Swarm mode is enabled");
@@ -940,6 +949,11 @@ describe("tasksSection in system prompt and runtime instructions", () => {
           summary: "Hand off.",
         },
         {
+          name: "mcp_hub_task_cancel",
+          target: "task_cancel",
+          summary: "Cancel.",
+        },
+        {
           name: "mcp_hub_task_settle",
           target: "task_settle",
           summary: "Settle.",
@@ -957,6 +971,8 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(singleRuntime).toContain("call mcp_hub_task_checkin");
     expect(singleRuntime).toContain("mcp_hub_task_handoff");
     expect(singleRuntime).toContain("mcp_hub_task_settle");
+    expect(singleRuntime).toContain("call mcp_hub_task_cancel with { taskId }");
+    expect(singleRuntime).not.toMatch(/\btask_cancel\b/);
     expect(singleRuntime).toContain(
       "Finishing this turn with your final reply automatically settles the task",
     );

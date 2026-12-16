@@ -9,8 +9,8 @@
  * - Feature-off gating across all 7 `task.*` RPCs and all 4 Hub tools.
  * - Bot tool authorization (`isOwner` + `bot.userId === userId`) across owner's bots,
  *   members (including shared bots), and foreign bots.
- * - Unattended refusal (`refused_unattended`) on `task_spawn`, `task_handoff`, and
- *   `task_settle`.
+ * - Unattended refusal (`refused_unattended`) on `task_spawn`, `task_checkin`,
+ *   `task_handoff`, `task_settle`, and `task_cancel`.
  * - Control, bidi override, and zero-width character rejection across task `title`,
  *   `prompt`, and handoff `note`.
  * - Taint semantics & propagation (`task_list` marks `source: "memory"`, mutating tools
@@ -65,6 +65,7 @@ const TASK_TOOL_NAMES = [
   "task_checkin",
   "task_handoff",
   "task_settle",
+  "task_cancel",
 ] as const;
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -392,7 +393,7 @@ describe("Background Tasks & Brain Swarm security invariants", () => {
     }
   });
 
-  test("unattended runs refuse mutating task tools (task_spawn, task_checkin, task_handoff, task_settle)", async () => {
+  test("unattended runs refuse mutating task tools (task_spawn, task_checkin, task_handoff, task_settle, task_cancel)", async () => {
     const h = setup(true);
     const task = await h.service.createTask(
       h.sarel.user.id,
@@ -410,6 +411,7 @@ describe("Background Tasks & Brain Swarm security invariants", () => {
       ["task_checkin", { taskId: task.id, delaySeconds: 60 }],
       ["task_handoff", { taskId: task.id, bot: h.worker.id }],
       ["task_settle", { taskId: task.id, state: "settled" }],
+      ["task_cancel", { taskId: task.id }],
     ] as const) {
       const tool = h.byName.get(name);
       if (!tool) throw new Error(`Missing tool ${name}`);
@@ -506,6 +508,7 @@ describe("Background Tasks & Brain Swarm security invariants", () => {
       "task_checkin",
       "task_handoff",
       "task_settle",
+      "task_cancel",
     ]) {
       const tool = h.byName.get(writeName);
       if (!tool) throw new Error(`Missing tool ${writeName}`);

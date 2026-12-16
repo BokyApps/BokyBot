@@ -583,8 +583,8 @@ export function createApprovals(options: ApprovalsOptions) {
     userId: UserId,
     id: ApprovalId,
     status: "expired" | "cancelled",
-  ) => {
-    stream.commit((emit) => {
+  ): boolean => {
+    const transitioned = stream.commit((emit) => {
       const settled = storage.approvals.resolve(userId, id, {
         status,
         decidedAt: now(),
@@ -595,8 +595,26 @@ export function createApprovals(options: ApprovalsOptions) {
           data: { approval: settled },
         });
       }
+      return settled !== null;
     });
     for (const w of [...(waiters.get(id) ?? [])]) w.settle(status);
+    return transitioned;
+  };
+
+  const cancelForConversation = (
+    userId: UserId,
+    conversationId: ConversationId,
+    opts?: { excludeRunId?: RunId },
+  ): number => {
+    let cancelled = 0;
+    for (const approval of storage.approvals.listPendingForConversation(
+      userId,
+      conversationId,
+    )) {
+      if (approval.runId === opts?.excludeRunId) continue;
+      if (close(userId, approval.id, "cancelled")) cancelled++;
+    }
+    return cancelled;
   };
 
   /** The device a call targets, if this user may reach it and this bot may use it. */
@@ -2053,6 +2071,7 @@ export function createApprovals(options: ApprovalsOptions) {
 
   return {
     authorize,
+    cancelForConversation,
     /**
      * OB-92: what the policy says about a call right now, asking no one: the same verdict
      * `authorize` starts from (the device's or user's policy, tightened by the bot's live

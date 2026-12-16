@@ -1,5 +1,6 @@
 export { hasPendingInteractive, type TasksRepo, tasksRepo } from "./repo.ts";
 export {
+  type CancelTaskResult,
   type CreateTaskInput,
   createProjectService,
   createTaskService,
@@ -41,6 +42,7 @@ export {
   createTaskTools,
   type ProjectToolsOptions,
   type TaskToolsOptions,
+  taskCancelDef,
   taskCheckinDef,
   taskHandoffDef,
   taskListDef,
