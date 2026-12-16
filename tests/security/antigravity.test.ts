@@ -324,6 +324,7 @@ describe("settings: one account, own unshared bots, never routines, approvals or
       scan: async () => [readyRow()],
       login: {
         start: used,
+        active: () => undefined,
         submit: used,
         cancel: used,
         signOut: used,

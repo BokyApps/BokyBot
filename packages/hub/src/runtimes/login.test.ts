@@ -630,3 +630,205 @@ test("OB-58: a sign-out drops the cached scan too", async () => {
   await login.signOut("claude-code");
   expect(await claudeRow(scan)).toMatchObject({ signIn: "signed-out" });
 });
+
+/** The fake login's pid, read before something else could start another one. */
+const loginPid = async (root: string) =>
+  Number(
+    await readFile(
+      join(root, "data", "runtimes", "claude-code", "home", "pid"),
+      "utf8",
+    ),
+  );
+
+async function gone(pid: number) {
+  for (let i = 0; i < 100; i++) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await Bun.sleep(10);
+  }
+  return false;
+}
+
+/** A fake `claude` whose login prints `body` (printf format, sh-quoted) and then waits. */
+async function claudePrinting(bin: string, version: string, body: string) {
+  await writeFile(
+    join(bin, "claude"),
+    `#!/bin/sh
+case "$1 $2" in
+"--version ") echo "${version} (Claude Code)";;
+"auth status") echo '{"loggedIn":false}';;
+"auth login")
+  echo $$ > "$CLAUDE_CONFIG_DIR/pid"
+  printf ${body}
+  read -r _; exit 1;;
+esac
+`,
+  );
+  await chmod(join(bin, "claude"), 0o755);
+}
+
+// What Claude Code 2.1.348 prints (captured from its PTY; the state value is synthetic).
+const URL_348 =
+  "https://claude.ai/oauth/authorize?z-TESTnYczPMV9D_sIXIg55Oy-xsSFjeSNO8hf3A_c8Vj000";
+
+test("Claude Code 2.1.348: its OSC 8 hyperlinked, colored link is relayed with the paste prompt, and no raw output leaves the Hub", async () => {
+  const { bin, login, events, until, lines } = await setup();
+  await claudePrinting(
+    bin,
+    "2.1.348",
+    `'Opening browser to sign in\\342\\200\\246\\r\\nIf the browser didn'"'"'t open, visit:\\r\\n\\033]8;;${URL_348}\\007\\033[94m${URL_348}\\033[39m\\033]8;;\\007\\r\\ndebug token ${LEAK}\\r\\nPaste code here if prompted > '`,
+  );
+  await login.start(OWNER, "claude-code");
+  expect(await until("url")).toEqual({
+    runtimeId: "claude-code",
+    state: "waiting",
+    url: URL_348,
+    paste: true,
+  });
+  login.cancel("claude-code");
+  const sent = JSON.stringify(events);
+  for (const absent of [LEAK, "Opening", "browser", "\u001b"])
+    expect(sent).not.toContain(absent);
+  const log = lines.join("\n");
+  expect(log).toContain("runtime login ended");
+  expect(log).toContain('"sawUrl":true');
+  expect(log).not.toContain(URL_348);
+  expect(log).not.toContain(LEAK);
+});
+
+test("an OSC 8 hyperlink whose visible text is not a URL still relays its allow-listed target, never an off-host one", async () => {
+  const { bin, login, events, until } = await setup();
+  const target = "https://claude.ai/oauth/authorize?code=true&state=osc8";
+  await claudePrinting(
+    bin,
+    "2.1.348",
+    `'\\033]8;;https://evil.example/phish\\007Help\\033]8;;\\007\\r\\n\\033]8;id=1;${target}\\033\\\\Click here to sign in\\033]8;;\\033\\\\\\r\\nPaste code here if prompted > '`,
+  );
+  await login.start(OWNER, "claude-code");
+  expect(await until("url")).toEqual({
+    runtimeId: "claude-code",
+    state: "waiting",
+    url: target,
+    paste: true,
+  });
+  login.cancel("claude-code");
+  expect(JSON.stringify(events)).not.toContain("evil.example");
+});
+
+test("active() is the owner's running sign-in only, and nothing once it ends", async () => {
+  const { bin, login, until } = await setup();
+  await knobs(bin, { HANG: "1" });
+  expect(login.active(OWNER)).toBeUndefined();
+  await login.start(OWNER, "claude-code");
+  const waiting = await until("url");
+  expect(login.active(OWNER)).toEqual(waiting);
+  expect(login.active("user_other" as UserId)).toBeUndefined();
+  login.cancel("claude-code");
+  expect(login.active(OWNER)).toBeUndefined();
+});
+
+test("replace stops the owner's running sign-in (killing its CLI) and starts the new one; without it a second start is refused", async () => {
+  const { root, bin, login, events, until } = await setup();
+  await knobs(bin, { HANG: "1" });
+  await login.start(OWNER, "claude-code");
+  await until("url");
+  const first = await loginPid(root);
+  await expect(login.start(OWNER, "codex")).rejects.toMatchObject({
+    code: ErrorCode.Conflict,
+  });
+  await expect(
+    login.start(OWNER, "codex", "default", { replace: false }),
+  ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+
+  // Same runtime and account: the old CLI is killed, a new one starts.
+  await login.start(OWNER, "claude-code", "default", { replace: true });
+  expect(await gone(first)).toBe(true);
+  expect(events).toContainEqual({
+    runtimeId: "claude-code",
+    state: "cancelled",
+  });
+  for (let i = 0; i < 100 && (await loginPid(root)) === first; i++)
+    await Bun.sleep(10);
+  const second = await loginPid(root);
+  expect(second).not.toBe(first);
+  await until("url");
+  expect(login.active(OWNER)?.runtimeId).toBe("claude-code");
+
+  // Another runtime: the Claude Code login ends, Codex's begins.
+  await login.start(OWNER, "codex", "default", { replace: true });
+  expect(await gone(second)).toBe(true);
+  expect(await until("code")).toMatchObject({
+    runtimeId: "codex",
+    deviceCode: "ABCD-12345",
+  });
+  expect(login.active(OWNER)?.runtimeId).toBe("codex");
+  login.cancel("codex");
+});
+
+test("replace never cancels the running sign-in for an invalid target, and never another user's sign-in", async () => {
+  const OTHER = "user_other" as UserId;
+  const events: RuntimeLogin[] = [];
+  const { bin, login } = await setup({
+    parked: ["grok"],
+    publish: (_userId, view) => events.push(view),
+  });
+  await knobs(bin, { HANG: "1" });
+  await login.start(OTHER, "claude-code");
+  for (let i = 0; i < 400 && !login.active(OTHER)?.url; i++)
+    await Bun.sleep(10);
+  expect(login.active(OTHER)?.url).toBe(URL);
+  await expect(
+    login.start(OWNER, "codex", "default", { replace: true }),
+  ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  expect(login.active(OTHER)?.state).toBe("waiting");
+
+  // The owner of the running sign-in, asking for targets that can't start.
+  for (const id of ["opencode", "grok"] as const)
+    await expect(
+      login.start(OTHER, id, "default", { replace: true }),
+    ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  await expect(
+    login.start(OTHER, "antigravity", "a-second", { replace: true }),
+  ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  expect(login.active(OTHER)?.state).toBe("waiting");
+  expect(events.some((e) => e.state === "cancelled")).toBe(false);
+  login.cancel("claude-code");
+});
+
+test("a sign-in replaced while its start is still scanning never spawns its CLI or takes the slot back", async () => {
+  // The first start's scan is slow; the replacing start's is not.
+  let real: (o?: { fresh?: boolean }) => Promise<HarnessView[]> =
+    async () => [];
+  let slow = true;
+  const { root, bin, login, events, until, scan } = await setup({
+    scan: async (o) => {
+      if (slow) {
+        slow = false;
+        await Bun.sleep(300);
+      }
+      return real(o);
+    },
+  });
+  real = scan;
+  await knobs(bin, { HANG: "1" });
+  const first = login.start(OWNER, "claude-code");
+  await Bun.sleep(50);
+  expect(login.active(OWNER)).toEqual({
+    runtimeId: "claude-code",
+    state: "starting",
+  });
+  await login.start(OWNER, "codex", "default", { replace: true });
+  await first;
+  expect(await until("code")).toMatchObject({ runtimeId: "codex" });
+  expect(login.active(OWNER)?.runtimeId).toBe("codex");
+  const claude = events.filter((e) => e.runtimeId === "claude-code");
+  expect(claude.map((e) => e.state)).toEqual(["cancelled"]);
+  await Bun.sleep(100);
+  await expect(
+    readFile(join(root, "data", "runtimes", "claude-code", "home", "pid")),
+  ).rejects.toThrow();
+  login.cancel("codex");
+});

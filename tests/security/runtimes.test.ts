@@ -67,6 +67,11 @@ test("every runtime operation rejects members, and every runtime change rejects 
   };
   const login: NonNullable<Parameters<typeof runtimeHandler>[4]> = {
     start: used,
+    // The scan's running sign-in is the owner's alone too: a refused caller never reads it.
+    active: () => {
+      executions++;
+      return undefined;
+    },
     submit: used,
     cancel: used,
     signOut: used,

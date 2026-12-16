@@ -266,3 +266,26 @@ test("ApiBrainCard shows Swarm chip and toggles brain.swarm.set through reauth r
     q.getByRole("button", { name: "Allow swarm" }).getAttribute("aria-pressed"),
   ).toBe("true");
 });
+
+test("a card opens when defaultOpen turns true after its first render, and can still be closed", async () => {
+  const card = (defaultOpen: boolean) => (
+    <ul>
+      <BrainCard
+        id="late"
+        logo={<span>logo</span>}
+        title="Late Brain"
+        defaultOpen={defaultOpen}
+      >
+        <p>Actions</p>
+      </BrainCard>
+    </ul>
+  );
+  const view = rtl.render(card(false));
+  const header = () =>
+    rtl.within(view.container).getByRole("button", { name: /Late Brain/ });
+  expect(header().getAttribute("aria-expanded")).toBe("false");
+  await rtl.act(async () => view.rerender(card(true)));
+  expect(header().getAttribute("aria-expanded")).toBe("true");
+  await rtl.act(async () => rtl.fireEvent.click(header()));
+  expect(header().getAttribute("aria-expanded")).toBe("false");
+});

@@ -17,6 +17,7 @@ import {
   type ProviderView,
   RpcError,
   type RuntimeAccountView,
+  type RuntimeLogin,
   type RuntimeView,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
@@ -226,6 +227,10 @@ function hub() {
     reauthApprovalOnce: false,
     reauthSwarmOnce: false,
     approvalFail: undefined as RpcError | undefined,
+    /** The owner's sign-in `runtime.scan` reports running (another tab, a device, a reload). */
+    activeLogin: undefined as RuntimeLogin | undefined,
+    /** `runtime.login.start` refuses with this while set. */
+    loginStartFail: undefined as RpcError | undefined,
     fail: new Set<string>(),
     testOK: true,
     moveFails: false,
@@ -239,7 +244,13 @@ function hub() {
     if (state.fail.has(method)) throw new Error("disconnected");
     switch (method) {
       case "runtime.scan":
-        return { harnesses: structuredClone(state.harnesses) };
+        return {
+          harnesses: structuredClone(state.harnesses),
+          ...(state.activeLogin ? { activeLogin: state.activeLogin } : {}),
+        };
+      case "runtime.login.start":
+        if (state.loginStartFail) throw state.loginStartFail;
+        return { ok: true };
       case "runtime.list":
         return { runtimes: structuredClone(state.runtimes) };
       case "brain.approval.get":
@@ -1468,4 +1479,83 @@ test("Allow swarm toggles per-brain swarm permission on harness and API cards, b
       .getByRole("button", { name: "Allow swarm" })
       .getAttribute("aria-pressed"),
   ).toBe("true");
+});
+
+test("a sign-in already running for an account (another device, a reload) opens that card with its link, Copy link and paste box", async () => {
+  const h = hub();
+  h.state.activeLogin = {
+    runtimeId: "claude-code",
+    accountId: "a-out",
+    state: "waiting",
+    url: "https://claude.ai/oauth/authorize?code=true&state=elsewhere",
+    paste: true,
+  };
+  const q = await h.open();
+  await rtl.act(async () => {});
+  const r = row(q, "Claude Code – Offline");
+  expect(
+    r
+      .getByRole("button", { name: /^Claude Code – Offline/ })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  expect(
+    r
+      .getByRole("link", { name: "Open the Claude Code sign-in page" })
+      .getAttribute("href"),
+  ).toBe("https://claude.ai/oauth/authorize?code=true&state=elsewhere");
+  expect(r.getByRole("button", { name: "Copy link" })).toBeTruthy();
+  expect(r.getByLabelText("Paste the code the page shows")).toBeTruthy();
+  // Only that account's card follows it.
+  const other = await open(row(q, "Claude Code – Refused login"));
+  expect(other.queryByLabelText("Paste the code the page shows")).toBeNull();
+  rtl.fireEvent.change(r.getByLabelText("Paste the code the page shows"), {
+    target: { value: "fixture-code" },
+  });
+  await click(r, "Submit code");
+  expect(h.state.calls).toContainEqual([
+    "runtime.login.submit",
+    { runtimeId: "claude-code", accountId: "a-out", code: "fixture-code" },
+  ]);
+  expect(h.state.calls.some(([m]) => m === "runtime.login.start")).toBe(false);
+});
+
+test("a sign-in refused because another one runs says so on the card and Restart sign-in replaces it", async () => {
+  const h = hub();
+  h.state.loginStartFail = new RpcError(
+    ErrorCode.Conflict,
+    "a sign-in is already running",
+  );
+  const q = await h.open();
+  const r = await open(row(q, "Claude Code – Offline"));
+  await click(r, "Sign in");
+  const alert = r.getByRole("alert").textContent ?? "";
+  expect(alert).toContain("Another sign-in is already in progress");
+  expect(q.queryByText("Couldn't start account sign-in.")).toBeNull();
+  h.state.loginStartFail = undefined;
+  await click(r, "Restart sign-in");
+  expect(h.state.calls.filter(([m]) => m === "runtime.login.start")).toEqual([
+    ["runtime.login.start", { runtimeId: "claude-code", accountId: "a-out" }],
+    [
+      "runtime.login.start",
+      { runtimeId: "claude-code", accountId: "a-out", replace: true },
+    ],
+  ]);
+  expect(r.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+  expect(r.queryByRole("alert")).toBeNull();
+  expect(r.getByRole("status").textContent).toContain("Starting");
+});
+
+test("a sign-in start refused for a missing account says what to do, not the generic line", async () => {
+  const h = hub();
+  h.state.loginStartFail = new RpcError(
+    ErrorCode.NotFound,
+    "account not found",
+  );
+  const q = await h.open();
+  const r = await open(row(q, "Claude Code – Offline"));
+  await click(r, "Sign in");
+  expect(q.getByRole("alert").textContent).toBe(
+    "That account wasn't found. Refresh and try again.",
+  );
+  expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
 });

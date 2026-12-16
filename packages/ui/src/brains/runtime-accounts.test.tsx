@@ -288,3 +288,55 @@ test("Edit bot lists each harness account as a separate brain and disables refus
     accountId: "a-second",
   });
 });
+
+test("an account's sign-in already running on the Hub shows on that account's row only, with its link and paste box", async () => {
+  const h = state();
+  const offline = h.accounts.find((a) => a.id === "a-second");
+  if (offline) Object.assign(offline, { ready: false, signIn: "signed-out" });
+  const request = h.client.request;
+  (h.client as { request: unknown }).request = async (
+    method: string,
+    p: Record<string, unknown>,
+  ) => {
+    const r = await (request as (m: string, p: unknown) => Promise<unknown>)(
+      method,
+      p,
+    );
+    return method === "runtime.scan"
+      ? {
+          ...(r as object),
+          activeLogin: {
+            runtimeId: "claude-code",
+            accountId: "a-second",
+            state: "waiting",
+            url: "https://claude.ai/oauth/authorize?code=true&state=row",
+            paste: true,
+          },
+        }
+      : r;
+  };
+  const view = rtl.render(
+    <BrainCards client={h.client} api={api} totp={false} />,
+  );
+  await rtl.act(async () => {});
+  const list = rtl.within(view.container).getByRole("list", {
+    name: "Claude Code accounts",
+  });
+  const row = rtl.within(list).getByText("b@example.com").closest("li");
+  const first = rtl.within(list).getByText("a@example.com").closest("li");
+  if (!row || !first) throw new Error("missing account row");
+  expect(
+    rtl
+      .within(row)
+      .getByRole("link", { name: "Open the Claude Code sign-in page" })
+      .getAttribute("href"),
+  ).toBe("https://claude.ai/oauth/authorize?code=true&state=row");
+  expect(
+    rtl.within(row).getByRole("button", { name: "Copy link" }),
+  ).toBeTruthy();
+  expect(
+    rtl.within(row).getByLabelText("Paste the code the page shows"),
+  ).toBeTruthy();
+  expect(rtl.within(first).queryByRole("link")).toBeNull();
+  expect(h.calls.some(([m]) => m === "runtime.login.start")).toBe(false);
+});

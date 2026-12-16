@@ -79,6 +79,20 @@ const FLOWS: Partial<Record<ManagedRuntimeId, LoginFlow>> = {
 const OUTPUT_LIMIT = 64 * 1024;
 // Only a URL followed by whitespace is complete: a chunk may end in the middle of one.
 const URL_PATTERN = /https:\/\/[^\s"'<>]+(?=\s)/g;
+/**
+ * An OSC 8 hyperlink's target (Claude Code 2.1.348 wraps its sign-in link in one). Only a
+ * terminated sequence matches, so its URL is complete even if the visible text is shortened
+ * or wrapped. Every candidate still passes the URL schema and the flow's host allow-list.
+ */
+const OSC8_URL =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the escape sequence is the point
+  /\x1b\]8;[^;\x07\x1b]*;(https:\/\/[^\x07\x1b\s"'<>]+)(?:\x07|\x1b\\)/g;
+
+/** The URLs a CLI printed: OSC 8 hyperlink targets first, then the visible ones. */
+function* urlCandidates(raw: string, text: string): Generator<string> {
+  for (const m of raw.matchAll(OSC8_URL)) if (m[1]) yield m[1];
+  for (const [m] of text.matchAll(URL_PATTERN)) yield m;
+}
 
 /**
  * Rewrites Command Code's `/studio/auth/cli` URL by dropping `mode=redirect` so remote
@@ -231,6 +245,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
   const stop = (r: Running, state: "cancelled" | "timed-out" | "failed") => {
     if (r.done) return;
     r.done = true;
+    const sawUrl = Boolean(r.view.url);
     clearTimers(r);
     kill(r.child);
     r.release?.();
@@ -239,7 +254,11 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       ...(r.accountId !== "default" ? { accountId: r.accountId } : {}),
       state,
     });
-    options.logger.info("runtime login ended", { runtimeId: r.id, state });
+    options.logger.info("runtime login ended", {
+      runtimeId: r.id,
+      state,
+      sawUrl,
+    });
     if (current === r) current = null;
   };
 
@@ -247,6 +266,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
   const exited = async (r: Running, path: string, code: number) => {
     if (r.done) return;
     r.done = true;
+    const sawUrl = Boolean(r.view.url);
     clearTimers(r);
     r.release?.();
     let view: RuntimeLogin = { runtimeId: r.id, state: "failed" };
@@ -292,6 +312,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       runtimeId: r.id,
       state: view.state,
       code,
+      sawUrl,
     });
     if (current === r) current = null;
   };
@@ -300,6 +321,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     userId: UserId,
     id: ManagedRuntimeId,
     accountId = "default",
+    startOptions: { replace?: boolean } = {},
   ) {
     // OB-99: one Antigravity account per Hub, and no rotation: only the default slot.
     // Before `validate`, so the refusal says why rather than "no such account".
@@ -311,14 +333,22 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     await validate(id, accountId);
     if (parked.has(id))
       throw new RpcError(ErrorCode.Conflict, "sign-in is not available yet");
-    if (current)
-      throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
     const flow = FLOWS[id];
     if (!flow)
       throw new RpcError(
         ErrorCode.Conflict,
         "this brain has no sign-in: its free models need no account",
       );
+    // A sign-in left running (another tab or device, a reload) holds the one slot. The
+    // owner who started it may replace it; only a valid target gets this far, so an
+    // invalid request never cancels it. Another user's sign-in is never touched.
+    if (current && !current.done) {
+      if (startOptions.replace !== true || current.userId !== userId)
+        throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
+      stop(current, "cancelled");
+    }
+    if (current)
+      throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
     const r: Running = {
       userId,
       id,
@@ -360,8 +390,11 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
           accountDirs(options.dataDir, id, accountId).home,
         );
     } finally {
-      if (!path) current = null;
+      // Only this sign-in's own claim: a replacement may hold the slot by now.
+      if (!path && current === r) current = null;
     }
+    // Cancelled or replaced while the scan ran: it already said so, and nothing is spawned.
+    if (r.done) return;
     if (!path)
       throw new RpcError(ErrorCode.Conflict, "runtime is not installed");
     publish(r, r.view);
@@ -382,7 +415,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       const text = plain(raw);
       const next: RuntimeLogin = { ...r.view, state: "waiting" };
       if (!next.url)
-        for (const [match] of text.matchAll(URL_PATTERN)) {
+        for (const match of urlCandidates(raw, text)) {
           if (id === "antigravity") {
             const parsed = parseAntigravityAuthorizationUrl(match);
             const url = parsed
@@ -536,6 +569,13 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     r.child.terminal.write(`${toWrite}\r`);
   }
 
+  /** The owner's sign-in still running, so a reloaded page or another device can show it. */
+  function active(userId: UserId): RuntimeLogin | undefined {
+    return current && !current.done && current.userId === userId
+      ? current.view
+      : undefined;
+  }
+
   function cancel(id: ManagedRuntimeId, accountId = "default") {
     if (current?.id === id && current.accountId === accountId)
       stop(current, "cancelled");
@@ -566,6 +606,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
 
   return {
     start,
+    active,
     submit,
     cancel,
     signOut,

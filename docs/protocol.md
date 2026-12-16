@@ -1954,8 +1954,10 @@ with an atomic pointer rename after artifact, file and version verification.
 `runtime.install` refuses them. OpenCode has no sign-in (`runtime.login.start` refuses
 it): its free models need no account, so a found OpenCode scans as `signed-in`.
 
-`runtime.scan` (`{}` → `{harnesses}`, DF-47) is owner-only; as a read it needs
-no recent sign-in (DF-55).
+`runtime.scan` (`{}` → `{harnesses, activeLogin?}`, DF-47) is owner-only; as a read it needs
+no recent sign-in (DF-55). `activeLogin` is the caller's own guided sign-in still
+running (the last `runtime.login` view), so a reloaded page or another device can
+show its link and paste box instead of a dead Sign in button.
 It returns one row per agent CLI the Hub knows (`claude-code`, `codex`, `grok`,
 `antigravity`, `opencode`, `gemini`, `pi`, `commandcode`): `found` (`managed` for the DF-33 copy, else
 `system` from `PATH`, `~/.local/bin` or `/usr/local/bin`, else `none`), optional
@@ -2113,8 +2115,13 @@ and reports progress to the caller as `runtime.login` events (`{login}`):
 `cancelled`, `timed-out`), and while waiting only the sign-in `url` (https, on
 the CLI's own sign-in hosts), a `deviceCode`, and `paste: true` when the CLI asks
 for the code the page shows; `submit` writes that code to the CLI's stdin. All
-other CLI output is discarded; only the outcome is logged (DF-58). One login runs at a time (a second
-`start` is `conflict`); it is killed after 10 minutes or on `cancel`. When the
+other CLI output is discarded; only the outcome is logged (DF-58). The `url` is
+taken from an OSC 8 hyperlink's target (Claude Code 2.1.348 prints one) or the
+visible text, and either must pass the https schema and the host allow-list. One
+login runs at a time (a second `start` is `conflict`, "a sign-in is already
+running"); `start` with `replace: true` first stops the caller's own running login
+(its CLI is killed and a `cancelled` event sent) once the new target is known to be
+valid, and never another user's. A login is killed after 10 minutes or on `cancel`. When the
 CLI exits the Hub re-scans (`runtime.scan`): an account on the deny list is
 signed out again and reported `refused` with its `account`. Codex (DF-36) runs
 `codex login --device-auth` under the Hub's `CODEX_HOME`: the relayed `url` is
