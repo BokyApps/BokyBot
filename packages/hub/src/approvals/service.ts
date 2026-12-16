@@ -401,7 +401,11 @@ export function createApprovals(options: ApprovalsOptions) {
   /** One audit row for a change to what runs unasked or who can reach a device (INV-20). */
   const auditChange = (
     userId: UserId,
-    kind: "policy.changed" | "device.shared" | "mode.changed",
+    kind:
+      | "policy.changed"
+      | "device.shared"
+      | "device.renamed"
+      | "mode.changed",
     fields: {
       deviceId?: DeviceId;
       botId?: BotId;
@@ -1473,7 +1477,8 @@ export function createApprovals(options: ApprovalsOptions) {
         ? [device.userId, ...device.sharedWith]
         : [device.userId];
     for (const u of to) {
-      emit(u, { type: "device.updated", data: { device } });
+      const view = u === device.userId ? device : { ...device, sharedWith: [] };
+      emit(u, { type: "device.updated", data: { device: view } });
     }
   };
 
@@ -1858,6 +1863,39 @@ export function createApprovals(options: ApprovalsOptions) {
             }
           }
           return { ended: ended.length };
+        },
+
+        "device.rename": (conn: ClientConnection, p) => {
+          const userId = conn.identity.userId;
+          const current = storage.devices.get(userId, p.deviceId);
+          if (!current || current.revokedAt !== undefined) throw notFound();
+          const updated = stream.commit((emit) => {
+            let nextName: string;
+            let nextDefaultName: string | null;
+            if (p.name === null) {
+              // Strictly idempotent: restores the original defaultName captured on first
+              // rename and never substitutes a changing OS hostname that would alter handles.
+              nextName = current.defaultName ?? current.name;
+              nextDefaultName = null;
+            } else {
+              const originalDefault = current.defaultName ?? current.name;
+              nextName = p.name;
+              nextDefaultName =
+                nextName === originalDefault ? null : originalDefault;
+            }
+            const d = storage.devices.update(userId, current.id, {
+              name: nextName,
+              defaultName: nextDefaultName,
+            });
+            if (!d) throw notFound();
+            emitDevice(emit, d);
+            auditChange(userId, "device.renamed", {
+              deviceId: d.id,
+              detail: { via: "device.rename", reset: p.name === null },
+            });
+            return d;
+          });
+          return { device: updated };
         },
 
         "device.setPolicy": (conn: ClientConnection, p) => {
