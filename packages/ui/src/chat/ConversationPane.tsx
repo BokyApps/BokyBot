@@ -1034,7 +1034,10 @@ export function ConversationPane({
             : " Your memory stays private."}
         </p>
       ) : null}
-      <div ref={scroller} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4">
+      <div
+        ref={scroller}
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4"
+      >
         {!selected && starting ? (
           <div className="flex flex-col gap-3">
             <p className="text-sm text-muted wrap-anywhere" dir="auto">

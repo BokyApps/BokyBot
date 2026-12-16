@@ -798,7 +798,9 @@ export function WikiScreen({
 
   return (
     <section className="flex min-w-0 flex-col gap-3" aria-label="Wiki">
-      <div className={`${pane.kind === "empty" ? "flex" : "hidden"} min-w-0 flex-wrap items-start justify-between gap-2 md:flex`}>
+      <div
+        className={`${pane.kind === "empty" ? "flex" : "hidden"} min-w-0 flex-wrap items-start justify-between gap-2 md:flex`}
+      >
         <div className="min-w-0">
           <h1 className="text-xl font-semibold">Wiki</h1>
           <p className="text-sm text-muted">

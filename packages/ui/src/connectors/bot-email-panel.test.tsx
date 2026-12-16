@@ -488,7 +488,9 @@ test("Purelymail: default view shows Purelymail setup, POP3/IMAP toggles delete-
 
   await rtl.act(async () => {
     rtl.fireEvent.click(
-      q.getByRole("button", { name: "Advanced server settings (SMTP / IMAP / POP3)" }),
+      q.getByRole("button", {
+        name: "Advanced server settings (SMTP / IMAP / POP3)",
+      }),
     );
   });
   expect((q.getByLabelText("Inbound host") as HTMLInputElement).value).toBe(

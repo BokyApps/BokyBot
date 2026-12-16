@@ -200,14 +200,32 @@ for (const user of [f.owner, f.member]) {
       const client = await connect(user);
       const view = rtl.render(<App client={client} initialTab="chats" />);
       await until(() => client.connection.state === "live", "live connection");
-      const nav = view.getByRole("navigation", {name:"Primary"});
+      const nav = view.getByRole("navigation", { name: "Primary" });
       const owner = user.role === "owner";
-      if (owner) await until(() => nav.textContent?.includes("Tasks"), "the Tasks feature");
-      expect(rtl.within(nav).getAllByRole("button").map((b) => b.textContent)).toEqual(owner ? ["Chats","Wiki","Tasks","Settings"] : ["Chats","Wiki","Settings"]);
+      if (owner)
+        await until(
+          () => nav.textContent?.includes("Tasks"),
+          "the Tasks feature",
+        );
+      expect(
+        rtl
+          .within(nav)
+          .getAllByRole("button")
+          .map((b) => b.textContent),
+      ).toEqual(
+        owner
+          ? ["Chats", "Wiki", "Tasks", "Settings"]
+          : ["Chats", "Wiki", "Settings"],
+      );
       const foot = rtl.within(bar(view));
-      expect(foot.queryByRole("button", {name:/^(Wiki|Tasks|Settings)$/})).toBeNull();
-      if (owner) expect(await foot.findByRole("button", {name:"Usage"})).toBeTruthy();
-      else expect(foot.queryByRole("button",{name:"Usage"})).toBeNull();
-    } finally { restore(); }
+      expect(
+        foot.queryByRole("button", { name: /^(Wiki|Tasks|Settings)$/ }),
+      ).toBeNull();
+      if (owner)
+        expect(await foot.findByRole("button", { name: "Usage" })).toBeTruthy();
+      else expect(foot.queryByRole("button", { name: "Usage" })).toBeNull();
+    } finally {
+      restore();
+    }
   });
 }

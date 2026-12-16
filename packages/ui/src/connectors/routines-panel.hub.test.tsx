@@ -169,7 +169,9 @@ describe("the routines screen on a real Hub", () => {
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Save" }));
     });
-    expect(await q.findByText("Every day at 06:30 · Africa/Johannesburg")).toBeTruthy();
+    expect(
+      await q.findByText("Every day at 06:30 · Africa/Johannesburg"),
+    ).toBeTruthy();
     const listed = await client.routineList();
     expect(listed.routines[0]?.cron).toBe("30 6 * * *");
 

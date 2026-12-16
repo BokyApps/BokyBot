@@ -124,7 +124,8 @@ describe("SecurityApprovalsPanel", () => {
     });
     // Terry on Devbox and Hilda; Chuck only on Hilda; Sol (scoped) has no controls.
     expect(groups).toHaveLength(3);
-    for (const group of groups) expect(group.classList.contains("grid-cols-2")).toBe(true);
+    for (const group of groups)
+      expect(group.classList.contains("grid-cols-2")).toBe(true);
     expect(checked(groups[0] as HTMLElement)).toEqual(["Yolo"]);
     expect(checked(groups[1] as HTMLElement)).toEqual(["Default (Auto)"]);
     expect(q.getAllByText(/^Effective: /).map((e) => e.textContent)).toEqual([

@@ -526,7 +526,9 @@ describe("Phone navigation", () => {
       expect(primary()).toBeTruthy();
       await back();
       expect(primary()).toBeNull();
-    } finally { restore(); }
+    } finally {
+      restore();
+    }
   });
 
   test("Settings has one tab bar inside the dialog, Back walks detail, index, chat list", async () => {
@@ -534,21 +536,31 @@ describe("Phone navigation", () => {
     try {
       const view = app();
       const primary = () => view.getByRole("navigation", { name: "Primary" });
-      rtl.fireEvent.click(rtl.within(primary()).getByRole("button", {name:"Settings"}));
+      rtl.fireEvent.click(
+        rtl.within(primary()).getByRole("button", { name: "Settings" }),
+      );
       expect(view.getByRole("dialog").contains(primary())).toBe(true);
-      expect(primary().querySelector('[aria-current="page"]')?.textContent).toBe("Settings");
+      expect(
+        primary().querySelector('[aria-current="page"]')?.textContent,
+      ).toBe("Settings");
       expect(view.queryByText("the bots panel")).toBeNull();
-      rtl.fireEvent.click(view.getByRole("button",{name:/AI Accounts|Brains/}));
+      rtl.fireEvent.click(
+        view.getByRole("button", { name: /AI Accounts|Brains/ }),
+      );
       expect(window.location.hash).toBe("#settings/brains");
-      expect(view.queryByRole("navigation",{name:"Primary"})).toBeNull();
+      expect(view.queryByRole("navigation", { name: "Primary" })).toBeNull();
       expect(view.getByText("the brains panel")).toBeTruthy();
       await back();
       expect(window.location.hash).toBe("#settings");
-      expect(view.getByRole("navigation",{name:"Settings sections"})).toBeTruthy();
+      expect(
+        view.getByRole("navigation", { name: "Settings sections" }),
+      ).toBeTruthy();
       await back();
       expect(view.queryByRole("dialog")).toBeNull();
       expect(window.location.hash).toBe("#chats");
-    } finally { restore(); }
+    } finally {
+      restore();
+    }
   });
 
   test("a Settings deep link opens directly and the back row returns to the index", () => {
@@ -556,10 +568,16 @@ describe("Phone navigation", () => {
     try {
       const view = app({ hash: "#settings/brains", initialTab: "settings" });
       expect(view.getByText("the brains panel")).toBeTruthy();
-      rtl.fireEvent.click(view.getByRole("button", {name:"Back to Settings"}));
+      rtl.fireEvent.click(
+        view.getByRole("button", { name: "Back to Settings" }),
+      );
       expect(window.location.hash).toBe("#settings");
       expect(window.history.state.index).toBe(0);
-      expect(view.getByRole("navigation", {name:"Settings sections"})).toBeTruthy();
-    } finally { restore(); }
+      expect(
+        view.getByRole("navigation", { name: "Settings sections" }),
+      ).toBeTruthy();
+    } finally {
+      restore();
+    }
   });
 });

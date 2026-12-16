@@ -160,10 +160,13 @@ export function SettingsPage({
 }) {
   const nav = useNav();
   const desktop = useIsDesktop();
-  const [drilled, setDrilled] = useState(() =>
-    typeof window !== "undefined" && settingsSectionFromHash(window.location.hash) !== undefined,
+  const [drilled, setDrilled] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      settingsSectionFromHash(window.location.hash) !== undefined,
   );
-  const atIndex = !desktop && (nav ? nav.state.section === undefined : !drilled);
+  const atIndex =
+    !desktop && (nav ? nav.state.section === undefined : !drilled);
   const enteredFromIndex = useRef(false);
   const backButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -268,59 +271,59 @@ export function SettingsPage({
   const blurbOf = (s: (typeof SETTINGS_SECTIONS)[number]) =>
     isAdvanced ? s.blurb : (s.basicBlurb ?? s.blurb);
   const modeToggle = (
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        {title ? <h1 className="text-xl font-semibold">Settings</h1> : <span />}
-        <fieldset
-          aria-label="Settings mode"
-          className="inline-flex rounded-card border border-border bg-surface p-0.5 text-xs"
+    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      {title ? <h1 className="text-xl font-semibold">Settings</h1> : <span />}
+      <fieldset
+        aria-label="Settings mode"
+        className="inline-flex rounded-card border border-border bg-surface p-0.5 text-xs"
+      >
+        <button
+          type="button"
+          aria-pressed={mode === "basic"}
+          onClick={() => setMode("basic")}
+          className={`min-h-11 md:min-h-9 rounded-card px-3 py-1 font-medium ${
+            mode === "basic"
+              ? "bg-accent text-accent-fg"
+              : "text-muted hover:text-fg"
+          }`}
         >
-          <button
-            type="button"
-            aria-pressed={mode === "basic"}
-            onClick={() => setMode("basic")}
-            className={`min-h-11 md:min-h-9 rounded-card px-3 py-1 font-medium ${
-              mode === "basic"
-                ? "bg-accent text-accent-fg"
-                : "text-muted hover:text-fg"
-            }`}
-          >
-            Basic
-          </button>
-          <button
-            type="button"
-            aria-pressed={mode === "advanced"}
-            onClick={() => setMode("advanced")}
-            className={`min-h-11 md:min-h-9 rounded-card px-3 py-1 font-medium ${
-              mode === "advanced"
-                ? "bg-accent text-accent-fg"
-                : "text-muted hover:text-fg"
-            }`}
-          >
-            Advanced
-          </button>
-        </fieldset>
-      </div>
+          Basic
+        </button>
+        <button
+          type="button"
+          aria-pressed={mode === "advanced"}
+          onClick={() => setMode("advanced")}
+          className={`min-h-11 md:min-h-9 rounded-card px-3 py-1 font-medium ${
+            mode === "advanced"
+              ? "bg-accent text-accent-fg"
+              : "text-muted hover:text-fg"
+          }`}
+        >
+          Advanced
+        </button>
+      </fieldset>
+    </div>
   );
   const panel = current ? (
-          <section
-            aria-label={labelOf(current)}
-            className="flex min-w-0 flex-1 flex-col gap-8 md:p-4"
+    <section
+      aria-label={labelOf(current)}
+      className="flex min-w-0 flex-1 flex-col gap-8 md:p-4"
+    >
+      {current.advancedOnly && !isAdvanced ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface-2 px-3 py-2 text-xs text-muted">
+          <span>This is an Advanced setting, hidden in Basic mode.</span>
+          <button
+            type="button"
+            onClick={() => setMode("advanced")}
+            className="font-medium text-accent underline"
           >
-            {current.advancedOnly && !isAdvanced ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface-2 px-3 py-2 text-xs text-muted">
-                <span>This is an Advanced setting, hidden in Basic mode.</span>
-                <button
-                  type="button"
-                  onClick={() => setMode("advanced")}
-                  className="font-medium text-accent underline"
-                >
-                  Switch to Advanced
-                </button>
-              </div>
-            ) : null}
-            <p className="text-sm text-muted">{blurbOf(current)}</p>
-            {sections[current.id]}
-          </section>
+            Switch to Advanced
+          </button>
+        </div>
+      ) : null}
+      <p className="text-sm text-muted">{blurbOf(current)}</p>
+      {sections[current.id]}
+    </section>
   ) : null;
 
   if (atIndex) {
@@ -328,19 +331,37 @@ export function SettingsPage({
       <div className="min-w-0">
         {modeToggle}
         <PhoneControlsEntry />
-        <nav aria-label="Settings sections" className="mt-3 rounded-card border border-border bg-surface">
+        <nav
+          aria-label="Settings sections"
+          className="mt-3 rounded-card border border-border bg-surface"
+        >
           <ul className="divide-y divide-border">
             {shown.map((s) => (
               <li key={s.id}>
-                <button type="button" aria-label={labelOf(s)} aria-describedby={`settings-description-${s.id}`}
+                <button
+                  type="button"
+                  aria-label={labelOf(s)}
+                  aria-describedby={`settings-description-${s.id}`}
                   className="flex min-h-14 w-full items-center gap-3 px-3 py-2 text-left hover:bg-surface-2"
-                  onClick={() => open(s.id)}>
-                  <span aria-hidden="true" className="w-6 text-center">{s.icon}</span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium">{labelOf(s)}</span>
-                    <span id={`settings-description-${s.id}`} className="block truncate text-xs text-muted">{blurbOf(s)}</span>
+                  onClick={() => open(s.id)}
+                >
+                  <span aria-hidden="true" className="w-6 text-center">
+                    {s.icon}
                   </span>
-                  <span aria-hidden="true" className="text-xl text-muted">›</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium">
+                      {labelOf(s)}
+                    </span>
+                    <span
+                      id={`settings-description-${s.id}`}
+                      className="block truncate text-xs text-muted"
+                    >
+                      {blurbOf(s)}
+                    </span>
+                  </span>
+                  <span aria-hidden="true" className="text-xl text-muted">
+                    ›
+                  </span>
                 </button>
               </li>
             ))}
@@ -353,8 +374,18 @@ export function SettingsPage({
     return (
       <div className="min-w-0">
         <div className="sticky -top-3 z-10 mb-3 flex items-center gap-3 border-b border-border bg-bg py-1">
-          <button ref={backButton} type="button" aria-label="Back to Settings" className="min-h-11 shrink-0 rounded-card px-2 text-sm text-accent" onClick={backToIndex}>‹ Settings</button>
-          <h2 className="min-w-0 font-semibold">{current && labelOf(current)}</h2>
+          <button
+            ref={backButton}
+            type="button"
+            aria-label="Back to Settings"
+            className="min-h-11 shrink-0 rounded-card px-2 text-sm text-accent"
+            onClick={backToIndex}
+          >
+            ‹ Settings
+          </button>
+          <h2 className="min-w-0 font-semibold">
+            {current && labelOf(current)}
+          </h2>
         </div>
         {panel}
       </div>

@@ -659,11 +659,24 @@ dialog::backdrop {
 
 @media (max-width: 767px) {
   /* Include controls in nested dialogs and panels. Keep prose links inline. */
-  :where(main, [role="dialog"], dialog) :where(button, summary, [role="button"], [role="radio"], [role="switch"], a:not(p a, .wiki-prose a, .chat-markdown a)) {
+  :where(main, [role="dialog"], dialog)
+  :where(
+    button,
+    summary,
+    [role="button"],
+    [role="radio"],
+    [role="switch"],
+    a:not(p a, .wiki-prose a, .chat-markdown a)
+  ) {
     min-height: 44px;
     min-width: 44px;
   }
-  :where(main, [role="dialog"], dialog) :where(select, input:not([type="radio"], [type="checkbox"], [type="file"]), textarea) {
+  :where(main, [role="dialog"], dialog)
+    :where(
+      select,
+      input:not([type="radio"], [type="checkbox"], [type="file"]),
+      textarea
+    ) {
     max-width: 100%;
   }
   :where([role="dialog"], dialog, main) {

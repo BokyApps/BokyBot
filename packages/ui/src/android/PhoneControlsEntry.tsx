@@ -1,7 +1,15 @@
 import { useState } from "react";
-import { canOpenPhoneControls, openPhoneControls, useAndroidBridge } from "./android-bridge.ts";
+import {
+  canOpenPhoneControls,
+  openPhoneControls,
+  useAndroidBridge,
+} from "./android-bridge.ts";
 
-export function PhoneControlsEntry({ variant = "row" }: { variant?: "row" | "card" }) {
+export function PhoneControlsEntry({
+  variant = "row",
+}: {
+  variant?: "row" | "card";
+}) {
   const handle = useAndroidBridge();
   const [failed, setFailed] = useState(false);
   if (!canOpenPhoneControls(handle)) return null;
@@ -14,12 +22,25 @@ export function PhoneControlsEntry({ variant = "row" }: { variant?: "row" | "car
         onClick={() => setFailed(!openPhoneControls(handle))}
       >
         <span className="min-w-0 flex-1">
-          <span className="block font-medium text-accent">Phone Controls &amp; Notifications</span>
-          {variant === "card" ? <span className="mt-1 block text-xs text-muted">Manage notifications, background connection, battery and device access on this phone.</span> : null}
+          <span className="block font-medium text-accent">
+            Phone Controls &amp; Notifications
+          </span>
+          {variant === "card" ? (
+            <span className="mt-1 block text-xs text-muted">
+              Manage notifications, background connection, battery and device
+              access on this phone.
+            </span>
+          ) : null}
         </span>
-        <span aria-hidden="true" className="text-accent">↗</span>
+        <span aria-hidden="true" className="text-accent">
+          ↗
+        </span>
       </button>
-      {failed ? <p role="status" className="px-3 pb-3 text-sm text-danger">Couldn't open Phone Controls. Update the BokyBot app.</p> : null}
+      {failed ? (
+        <p role="status" className="px-3 pb-3 text-sm text-danger">
+          Couldn't open Phone Controls. Update the BokyBot app.
+        </p>
+      ) : null}
     </div>
   );
 }

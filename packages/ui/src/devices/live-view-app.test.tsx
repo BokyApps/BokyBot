@@ -117,7 +117,11 @@ describe("U-30: stopping a run from its live view", () => {
       return { cancelled: true };
     });
     await rtl.act(async () => {
-      rtl.fireEvent.click(rtl.within(view.getByRole("region", { name: "Live view" })).getByRole("button", { name: "Stop" }));
+      rtl.fireEvent.click(
+        rtl
+          .within(view.getByRole("region", { name: "Live view" }))
+          .getByRole("button", { name: "Stop" }),
+      );
     });
     expect(cancelled).toEqual([f.run.id]);
   });
@@ -129,7 +133,11 @@ describe("U-30: stopping a run from its live view", () => {
       ),
     );
     await rtl.act(async () => {
-      rtl.fireEvent.click(rtl.within(view.getByRole("region", { name: "Live view" })).getByRole("button", { name: "Stop" }));
+      rtl.fireEvent.click(
+        rtl
+          .within(view.getByRole("region", { name: "Live view" }))
+          .getByRole("button", { name: "Stop" }),
+      );
     });
     const alert = view.getByRole("alert");
     expect(alert.textContent).toBe(
@@ -145,7 +153,11 @@ describe("U-30: stopping a run from its live view", () => {
       return { cancelled: true };
     }, "not-a-run-id");
     await rtl.act(async () => {
-      rtl.fireEvent.click(rtl.within(view.getByRole("region", { name: "Live view" })).getByRole("button", { name: "Stop" }));
+      rtl.fireEvent.click(
+        rtl
+          .within(view.getByRole("region", { name: "Live view" }))
+          .getByRole("button", { name: "Stop" }),
+      );
     });
     // The bad id never reaches the Hub, and the fixed sentence is shown, not a crash.
     expect(called).toBe(false);
@@ -153,6 +165,10 @@ describe("U-30: stopping a run from its live view", () => {
       "Could not stop the run. It may have already finished.",
     );
     // The wait cleared even though `RunId.parse` threw before the request: Stop is usable again.
-    expect(rtl.within(view.getByRole("region", { name: "Live view" })).getByRole("button", { name: "Stop" })).toBeTruthy();
+    expect(
+      rtl
+        .within(view.getByRole("region", { name: "Live view" }))
+        .getByRole("button", { name: "Stop" }),
+    ).toBeTruthy();
   });
 });

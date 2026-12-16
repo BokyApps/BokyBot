@@ -2,10 +2,16 @@
 export function phoneViewport() {
   const original = window.matchMedia;
   window.matchMedia = ((media: string) => ({
-    media, matches: false, onchange: null,
-    addEventListener() {}, removeEventListener() {},
-    addListener() {}, removeListener() {},
+    media,
+    matches: false,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
-  return () => { window.matchMedia = original; };
+  return () => {
+    window.matchMedia = original;
+  };
 }

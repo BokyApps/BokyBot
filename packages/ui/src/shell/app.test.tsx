@@ -123,7 +123,9 @@ describe("Devices, in Settings", () => {
       );
       // Quick setup is followed by the expandable manual downloads.
       expect(html).toContain("Connect a computer");
-      expect(html).toMatch(/<summary[^>]*>All downloads &amp; manual setup \(advanced\)<\/summary>/);
+      expect(html).toMatch(
+        /<summary[^>]*>All downloads &amp; manual setup \(advanced\)<\/summary>/,
+      );
       // One installer region, with the pairing code form still available.
       expect(html.match(/aria-label="Add a device"/g)?.length).toBe(1);
       expect(html).toContain('aria-label="Device code"');

@@ -422,21 +422,24 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
                   aria-describedby={descId}
                   disabled={prefsLoading || savingKey !== null}
                   onClick={() => void toggleCategory(item.key)}
-                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60">
-                  <span aria-hidden="true" className={`inline-flex h-6 w-11 items-center rounded-full border transition-colors ${
-                    checked
-                      ? "border-accent bg-accent"
-                      : "border-border bg-surface-2"
-                  }`}
+                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60"
                 >
                   <span
                     aria-hidden="true"
-                    className={`inline-block size-4 rounded-full transition-transform ${
+                    className={`inline-flex h-6 w-11 items-center rounded-full border transition-colors ${
                       checked
-                        ? "translate-x-[22px] bg-accent-fg"
-                        : "translate-x-1 bg-muted"
+                        ? "border-accent bg-accent"
+                        : "border-border bg-surface-2"
                     }`}
-                  />
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block size-4 rounded-full transition-transform ${
+                        checked
+                          ? "translate-x-[22px] bg-accent-fg"
+                          : "translate-x-1 bg-muted"
+                      }`}
+                    />
                   </span>
                 </button>
               </div>

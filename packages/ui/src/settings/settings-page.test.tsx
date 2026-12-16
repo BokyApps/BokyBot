@@ -233,18 +233,32 @@ test("the phone index describes each row and opens only the requested panel", ()
   const restore = phoneViewport();
   try {
     const urls: string[] = [];
-    const q = rtl.render(<SettingsPage sections={{bots:"bots panel", security:"approval panel", registry:"registry panel"}} replaceUrl={(url) => urls.push(url)} />);
+    const q = rtl.render(
+      <SettingsPage
+        sections={{
+          bots: "bots panel",
+          security: "approval panel",
+          registry: "registry panel",
+        }}
+        replaceUrl={(url) => urls.push(url)}
+      />,
+    );
     expect(q.queryByText("bots panel")).toBeNull();
-    expect(q.queryByRole("button", {name:"Registry"})).toBeNull();
-    rtl.fireEvent.click(q.getByRole("button", {name:"Advanced"}));
-    expect(q.getByRole("button", {name:"Registry"})).toBeTruthy();
-    const row = q.getByRole("button",{name:"Security and Approvals"});
+    expect(q.queryByRole("button", { name: "Registry" })).toBeNull();
+    rtl.fireEvent.click(q.getByRole("button", { name: "Advanced" }));
+    expect(q.getByRole("button", { name: "Registry" })).toBeTruthy();
+    const row = q.getByRole("button", { name: "Security and Approvals" });
     expect(row.className).toContain("min-h-14");
-    expect(document.getElementById(row.getAttribute("aria-describedby") ?? "")?.textContent).toContain("approval mode");
+    expect(
+      document.getElementById(row.getAttribute("aria-describedby") ?? "")
+        ?.textContent,
+    ).toContain("approval mode");
     rtl.fireEvent.click(row);
     expect(q.getByText("approval panel")).toBeTruthy();
-    expect(q.queryByRole("group",{name:"Settings mode"})).toBeNull();
-    rtl.fireEvent.click(q.getByRole("button",{name:"Back to Settings"}));
-    expect(urls).toEqual(["#settings/security","#settings"]);
-  } finally { restore(); }
+    expect(q.queryByRole("group", { name: "Settings mode" })).toBeNull();
+    rtl.fireEvent.click(q.getByRole("button", { name: "Back to Settings" }));
+    expect(urls).toEqual(["#settings/security", "#settings"]);
+  } finally {
+    restore();
+  }
 });

@@ -12,6 +12,7 @@ const DIST = join(import.meta.dir, "..", "dist");
 // The slice of playwright-core this script uses, typed locally so the file type-checks without it.
 interface Locator {
   click(): Promise<void>;
+  first(): Locator;
   focus(): Promise<void>;
   waitFor(options?: { timeout?: number }): Promise<void>;
 }
@@ -19,15 +20,12 @@ interface Page {
   locator(selector: string): Locator;
   goBack(): Promise<unknown>;
   keyboard: { press(key: string): Promise<void> };
-  setDefaultTimeout(ms:number): void;
+  setDefaultTimeout(ms: number): void;
   goto(url: string): Promise<unknown>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   screenshot(options: { path: string }): Promise<unknown>;
   evaluate<T>(expression: string): Promise<T>;
-  getByRole(
-    role: string,
-    options?: { name?: string | RegExp },
-  ): Locator;
+  getByRole(role: string, options?: { name?: string | RegExp }): Locator;
   mouse: {
     move(x: number, y: number): Promise<void>;
     wheel(deltaX: number, deltaY: number): Promise<void>;
@@ -47,7 +45,9 @@ interface Context {
 }
 interface Browser {
   newContext(options: {
-    viewport: { width: number; height: number }; isMobile:boolean; hasTouch:boolean;
+    viewport: { width: number; height: number };
+    isMobile: boolean;
+    hasTouch: boolean;
   }): Promise<Context>;
   close(): Promise<void>;
 }
@@ -97,10 +97,11 @@ async function relayClientSocket(
       const frame = JSON.parse(text);
       // The loopback server provides a signed-in Settings session. Only the
       // in-memory FakeHub needs its matching test credential on the wire.
-      if (frame.method === "client.auth") frame.params = { method: "session", token: hub.clientToken };
+      if (frame.method === "client.auth")
+        frame.params = { method: "session", token: hub.clientToken };
       const result = replies[frame.method];
       if (result) {
-        route.send(JSON.stringify({jsonrpc:"2.0", id:frame.id, result}));
+        route.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result }));
         return;
       }
       const encoded = JSON.stringify(frame);
@@ -111,25 +112,71 @@ async function relayClientSocket(
   });
 }
 
-const wiki = {slug:"layout",title:"Layout example",summary:"Wide content",updated:"2026-11-10"};
-const replies: Record<string,unknown> = {
-  "bot.list": {bots:[fixtures.boss]},
-  "wiki.list": {pages:[wiki]},
-  "wiki.pending": {writes:[]},
-  "wiki.read": {page:{...wiki,sources:[],body:[
-    "| First | Second | Third | Fourth | Fifth | Sixth |",
-    "| --- | --- | --- | --- | --- | --- |",
-    "| Monday | Tuesday | Wednesday | Thursday | Friday | Saturday |",
-    "", "```", "long-example-line".repeat(20), "```",
-  ].join("\n")},revision:"sha256:"+"a".repeat(64)},
-  "approval.settings.get": {defaultMode:"paranoid",overrides:[],
-    bots:[{id:fixtures.boss.id,name:"Mobile assistant",avatar:"preset:boss",sandboxMode:"host",allowedDevices:"all"}],
-    devices:[{id:fixtures.pc.id,name:"Long device name for a small screen",status:"online"}]},
-  "usage.subscriptions":{subscriptions:[{id:"commandcode",checkedAt:1,accounts:[{label:"Example",windows:[{name:"Weekly",usedPercent:40}]}]}]},
+const wiki = {
+  slug: "layout",
+  title: "Layout example",
+  summary: "Wide content",
+  updated: "2026-11-10",
+};
+const replies: Record<string, unknown> = {
+  "bot.list": { bots: [fixtures.boss], primaryBotId: fixtures.boss.id },
+  "wiki.list": { pages: [wiki] },
+  "wiki.pending": { writes: [] },
+  "wiki.read": {
+    page: {
+      ...wiki,
+      sources: [],
+      body: [
+        "| First | Second | Third | Fourth | Fifth | Sixth |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| Monday | Tuesday | Wednesday | Thursday | Friday | Saturday |",
+        "",
+        "```",
+        "long-example-line".repeat(20),
+        "```",
+      ].join("\n"),
+    },
+    revision: "sha256:" + "a".repeat(64),
+  },
+  "approval.settings.get": {
+    defaultMode: "paranoid",
+    overrides: [],
+    bots: [
+      {
+        id: fixtures.boss.id,
+        name: "Mobile assistant",
+        avatar: "preset:boss",
+        sandboxMode: "host",
+        allowedDevices: "all",
+      },
+    ],
+    devices: [
+      {
+        id: fixtures.pc.id,
+        name: "Long device name for a small screen",
+        status: "online",
+      },
+    ],
+  },
+  "usage.subscriptions": {
+    subscriptions: [
+      {
+        id: "commandcode",
+        checkedAt: 1,
+        accounts: [
+          { label: "Example", windows: [{ name: "Weekly", usedPercent: 40 }] },
+        ],
+      },
+    ],
+  },
 };
 const viewports = [
-  {width:360,height:800},{width:390,height:844},{width:412,height:915},
-  {width:390,height:360},{width:1280,height:800},{width:1280,height:300},
+  { width: 360, height: 800 },
+  { width: 390, height: 844 },
+  { width: 412, height: 915 },
+  { width: 390, height: 360 },
+  { width: 1280, height: 800 },
+  { width: 1280, height: 300 },
 ];
 const primary = 'nav[aria-label="Primary"]';
 const indexRows = 'nav[aria-label="Settings sections"] button';
@@ -163,96 +210,142 @@ const metrics = `(() => {
     active:nav?.querySelector('[aria-current="page"]')?.textContent, bad:[...bad]};
 })()`;
 
-async function exercise(page:Page,width:number,height:number) {
-  const phone=width<768;
-  const click = async (name:string,container="") => {
-    await page.locator(container+' button:visible:text-is("'+name+'")').click();
+async function exercise(page: Page, width: number, height: number) {
+  const phone = width < 768;
+  const click = async (name: string, container = "") => {
+    await page
+      .locator(`${container} button:has-text("${name}") >> visible=true`.trim())
+      .first()
+      .click();
   };
-  const check = async (screen:string,active?:string) => {
+  const check = async (screen: string, active?: string) => {
     await page.waitForTimeout(100);
-    const m = await page.evaluate<{width:number;height:number;scrollWidth:number;scrollHeight:number;scrollTop:number;navBottom?:number;gap?:number;active?:string;bad:string[]}>(metrics);
-    const at = width+"x"+height+" "+screen;
-    if(process.env.PROOF_DIR) await page.screenshot({path:join(process.env.PROOF_DIR, at+".png")});
-    assert(m.width===width && m.scrollWidth<=width && m.scrollTop===0 && m.scrollHeight<=m.height, at+" document "+JSON.stringify(m));
-    assert(!m.bad.length,at+" "+m.bad.join(", "));
-    if(phone && active){
-      assert(m.active?.endsWith(active) && m.navBottom===m.height && Math.abs(m.gap??Infinity)<1,at+" navigation "+JSON.stringify(m));
-    }else assert(m.navBottom===undefined,at+" unexpected mobile navigation");
-    console.log("ok - "+at);
+    const m = await page.evaluate<{
+      width: number;
+      height: number;
+      scrollWidth: number;
+      scrollHeight: number;
+      scrollTop: number;
+      navBottom?: number;
+      gap?: number;
+      active?: string;
+      bad: string[];
+    }>(metrics);
+    const at = width + "x" + height + " " + screen;
+    if (process.env.PROOF_DIR)
+      await page.screenshot({ path: join(process.env.PROOF_DIR, at + ".png") });
+    assert(
+      m.width === width &&
+        m.scrollWidth <= width &&
+        m.scrollTop === 0 &&
+        m.scrollHeight <= m.height,
+      at + " document " + JSON.stringify(m),
+    );
+    assert(!m.bad.length, at + " " + m.bad.join(", "));
+    if (phone && active) {
+      assert(
+        m.active?.endsWith(active) &&
+          m.navBottom === m.height &&
+          Math.abs(m.gap ?? Infinity) < 1,
+        at + " navigation " + JSON.stringify(m),
+      );
+    } else
+      assert(m.navBottom === undefined, at + " unexpected mobile navigation");
+    console.log("ok - " + at);
   };
-  const keyboard = async (field:string,action:string,flush=false) => {
+  const keyboard = async (field: string, action: string, flush = false) => {
     await page.locator(field).focus();
-    await page.setViewportSize({width,height:height-300});
+    await page.setViewportSize({ width, height: height - 300 });
     await page.waitForTimeout(120);
-    const r=await page.evaluate<{top:number;bottom:number}>(`document.querySelector(${JSON.stringify(action)}).getBoundingClientRect().toJSON()`);
-    assert(r.top>=0 && r.bottom<=height-300+1 && (!flush || Math.abs(r.bottom-height+300)<1),action+" unreachable at "+width+"px "+JSON.stringify(r));
-    await page.setViewportSize({width,height});
+    const r = await page.evaluate<{ top: number; bottom: number }>(
+      `document.querySelector(${JSON.stringify(action)}).getBoundingClientRect().toJSON()`,
+    );
+    assert(
+      r.top >= 0 &&
+        r.bottom <= height - 300 + 1 &&
+        (!flush || Math.abs(r.bottom - height + 300) < 1),
+      action + " unreachable at " + width + "px " + JSON.stringify(r),
+    );
+    await page.setViewportSize({ width, height });
   };
   await page.locator('main aside [aria-label="Bots"] button:visible').waitFor();
-  await check("list","Chats");
-  await page.mouse.move(100,Math.min(180,height-60));
-  await page.mouse.wheel(0,3000);
-  await check("scrolled list","Chats");
-  if(!phone) {
-    for(const target of ["Wiki","Tasks","Settings"]) {
-      await click(target,"main aside");
+  await check("list", "Chats");
+  await page.mouse.move(100, Math.min(180, height - 60));
+  await page.mouse.wheel(0, 3000);
+  await check("scrolled list", "Chats");
+  if (!phone) {
+    for (const target of ["Wiki", "Tasks", "Settings"]) {
+      await click(target, "main aside");
       await check(target);
     }
     return;
   }
-  if(width===412) {
+  if (width === 412) {
     await page.evaluate('document.documentElement.style.height="859px"');
-    await page.setViewportSize({width,height:859});
-    await page.setViewportSize({width,height});
-    await check("address bar collapsed","Chats");
+    await page.setViewportSize({ width, height: 859 });
+    await page.setViewportSize({ width, height });
+    await check("address bar collapsed", "Chats");
   }
-  if(height<500 || width===412) return;
+  if (height < 500 || width === 412) return;
   await page.locator('main aside [aria-label="Bots"] button:visible').click();
   await page.locator(composer).waitFor();
   await check("conversation");
-  await keyboard('textarea[aria-label="Message"]',composer,true);
+  await keyboard('textarea[aria-label="Message"]', composer, true);
   await page.locator('header button[aria-label="Chats"]:visible').click();
-  await check("drawer","Chats");
-  await click("Wiki",primary);
-  await check("wiki tree","Wiki");
-  await click("Layout example",'[aria-label="Wiki folders"]');
+  await check("drawer", "Chats");
+  await click("Wiki", primary);
+  await check("wiki tree", "Wiki");
+  await click("Layout example", '[aria-label="Wiki folders"]');
   await page.locator('[aria-label="Wiki page"] pre').waitFor();
-  await check("wiki page","Wiki");
-  await click("Edit",'[aria-label="Wiki page"]');
+  await check("wiki page", "Wiki");
+  await click("Edit", '[aria-label="Wiki page"]');
   await click("Markdown");
-  await check("wiki editor","Wiki");
-  await keyboard('textarea[aria-label="Page"]','form[aria-label="Edit page"] button[type=submit]');
-  await click("Cancel",'form[aria-label="Edit page"]');
-  await click("Tasks",primary);
+  await check("wiki editor", "Wiki");
+  await keyboard(
+    'textarea[aria-label="Page"]',
+    'form[aria-label="Edit page"] button[type=submit]',
+  );
+  await click("Cancel", 'form[aria-label="Edit page"]');
+  await click("Tasks", primary);
   await page.locator('[aria-label="Working tasks"]').waitFor();
-  await check("task list","Tasks");
+  await check("task list", "Tasks");
   await click("+ New task");
-  await check("new task","Tasks");
-  await keyboard('dialog[open] textarea','dialog[open] button[type=submit]');
+  await check("new task", "Tasks");
+  await keyboard("dialog[open] textarea", "dialog[open] button[type=submit]");
   await page.keyboard.press("Escape");
-  await page.locator('[aria-label="Working tasks"] li:first-child button:first-child').click();
+  await page
+    .locator('[aria-label="Working tasks"] li:first-child button:first-child')
+    .click();
   await page.locator('[aria-label="Back to tasks"]').waitFor();
-  await check("task thread","Tasks");
+  await check("task thread", "Tasks");
   await page.goBack();
   await page.locator('[aria-label="Tasks list"]:visible').waitFor();
-  await click("Settings",primary);
-  for(const mode of ["Basic","Advanced"]){
-    await click(mode,'[aria-label="Settings mode"]');
-    await check(mode+" index","Settings");
-    const rows = await page.evaluate<string[]>(`Array.from(document.querySelectorAll('${indexRows}'),el=>el.getAttribute('aria-label'))`);
-    assert(rows.length===(mode==="Basic"?8:10),"missing Settings sections "+rows.length);
-    for(const name of rows){
-      await page.locator(indexRows+'[aria-label="'+name+'"]').click();
+  await click("Settings", primary);
+  for (const mode of ["Basic", "Advanced"]) {
+    await click(mode, '[aria-label="Settings mode"]');
+    await check(mode + " index", "Settings");
+    const rows = await page.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('${indexRows}'),el=>el.getAttribute('aria-label'))`,
+    );
+    assert(
+      rows.length === (mode === "Basic" ? 8 : 10),
+      "missing Settings sections " + rows.length,
+    );
+    for (const name of rows) {
+      await page.locator(indexRows + '[aria-label="' + name + '"]').click();
       await page.locator('[aria-label="Back to Settings"]').waitFor();
-      if(name==="Security and Approvals") await page.locator('[aria-label^="Approval mode on"]').waitFor();
-      await check(mode+" "+name);
-      await page.evaluate(`for(const el of document.querySelectorAll('[role="dialog"] *')) if(getComputedStyle(el).overflowY==="auto") el.scrollTop=el.scrollHeight`);
+      if (name === "Security and Approvals")
+        await page.locator('[aria-label^="Approval mode on"]').waitFor();
+      await check(mode + " " + name);
+      await page.evaluate(
+        `for(const el of document.querySelectorAll('[role="dialog"] *')) if(getComputedStyle(el).overflowY==="auto") el.scrollTop=el.scrollHeight`,
+      );
       await page.goBack();
       await page.locator(primary).waitFor();
     }
   }
   await page.goBack();
-  await check("returned to tasks","Tasks");
+  await check("returned to tasks", "Tasks");
 }
 
 async function main(): Promise<void> {
@@ -262,9 +355,12 @@ async function main(): Promise<void> {
   );
   const pw = await loadPlaywright();
 
-  const initialEvents:NewEvent[]=[
-    {type:"conversation.created",data:{conversation:fixtures.conversation}},
-    {type:"task.updated",data:{task:fixtures.taskWorking}},
+  const initialEvents: NewEvent[] = [
+    {
+      type: "conversation.created",
+      data: { conversation: fixtures.conversation },
+    },
+    { type: "task.updated", data: { task: fixtures.taskWorking } },
   ];
   const hub = await FakeHub.start({ initialEvents, scripts: { default: [] } });
   const server = Bun.serve({
@@ -277,7 +373,10 @@ async function main(): Promise<void> {
       } catch {
         return new Response("bad request", { status: 400 });
       }
-      if (pathname === "/api/auth/state") return Response.json({claimed:true,signedIn:true,role:"owner"});
+      if (pathname === "/api/auth/state")
+        return Response.json({ claimed: true, signedIn: true, role: "owner" });
+      if (pathname === "/api/auth/passkey/setup")
+        return Response.json({ passkeys: 1, skipped: false });
       const file = normalize(
         join(DIST, pathname === "/" ? "index.html" : pathname.slice(1)),
       );
@@ -294,14 +393,18 @@ async function main(): Promise<void> {
     executablePath: process.env.CHROMIUM_PATH || undefined,
   });
   try {
-    for (const {width,height} of viewports) {
+    for (const { width, height } of viewports) {
       if (width >= 768 && process.argv.includes("--mobile-only")) continue;
-      const context = await browser.newContext({viewport:{width,height},isMobile:width<768,hasTouch:width<768});
-      await relayClientSocket(context,hub);
+      const context = await browser.newContext({
+        viewport: { width, height },
+        isMobile: width < 768,
+        hasTouch: width < 768,
+      });
+      await relayClientSocket(context, hub);
       const page = await context.newPage();
       page.setDefaultTimeout(5000);
       await page.goto(`${origin}/#chats`);
-      await exercise(page,width,height);
+      await exercise(page, width, height);
       await context.close();
     }
   } finally {
@@ -309,7 +412,6 @@ async function main(): Promise<void> {
     server.stop(true);
     await hub.stop();
   }
-
 }
 
 main().then(
