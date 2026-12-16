@@ -299,21 +299,26 @@ export function TasksIcon() {
   );
 }
 
-/** Mobile overhaul: two speech bubbles, for the phone tab bar's Chats. */
+/** Minimalist single-color pixel-art home icon matching `.icon-home` in styles.css. */
 export function ChatsIcon() {
   return (
     <svg
       aria-hidden="true"
-      viewBox="0 0 24 24"
-      width="16"
-      height="16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
+      viewBox="0 0 13 13"
+      width="20"
+      height="20"
+      fill="currentColor"
+      shapeRendering="crispEdges"
     >
-      <path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.6A8 8 0 1 1 21 12z" />
+      <rect x="6" y="1" width="1" height="1" />
+      <rect x="5" y="2" width="3" height="1" />
+      <rect x="4" y="3" width="5" height="1" />
+      <rect x="3" y="4" width="7" height="1" />
+      <rect x="2" y="5" width="9" height="1" />
+      <rect x="1" y="6" width="11" height="1" />
+      <rect x="2" y="7" width="9" height="1" />
+      <rect x="2" y="8" width="3" height="4" />
+      <rect x="8" y="8" width="3" height="4" />
     </svg>
   );
 }

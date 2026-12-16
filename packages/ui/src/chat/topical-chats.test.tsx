@@ -306,9 +306,18 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     expect(document.activeElement).toBe(more);
   });
 
-  test("the phone header has one Chats button and no second back button", () => {
+  test("the phone header has one Chats home-icon button and no second back button", () => {
     const { q } = renderChat();
-    expect(q.getAllByRole("button", { name: "Chats" })).toHaveLength(1);
+    const chatsButtons = q.getAllByRole("button", { name: "Chats" });
+    expect(chatsButtons).toHaveLength(1);
+    const chatsBtn = chatsButtons[0];
+    expect(chatsBtn?.textContent?.trim()).toBe("");
+    expect(chatsBtn?.className).toContain("min-h-11");
+    expect(chatsBtn?.className).toContain("min-w-11");
+    const icon = chatsBtn?.querySelector(".icon-mask.icon-home");
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute("aria-hidden")).toBe("true");
+    expect(chatsBtn?.querySelector("svg")).toBeNull();
     expect(
       q.queryByRole("button", { name: "Back to conversations" }),
     ).toBeNull();

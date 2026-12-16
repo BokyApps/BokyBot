@@ -505,9 +505,13 @@ export function ChatView({
                   type="button"
                   onClick={onClosePane}
                   aria-label="Back to chats"
-                  className="min-h-11 rounded-card px-2 text-sm text-accent"
+                  title="Back to chats"
+                  className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-card text-accent hover:bg-surface-2"
                 >
-                  ‹ Chats
+                  <span
+                    aria-hidden="true"
+                    className="icon-mask icon-home size-5"
+                  />
                 </button>
               </div>
             ) : null}
