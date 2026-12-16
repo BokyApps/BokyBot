@@ -150,7 +150,7 @@ describe("the routines screen on a real Hub", () => {
     // Johannesburg, not the 08:00 UTC it is at the same moment.
     expect(await q.findByText("Morning disk check")).toBeTruthy();
     expect(view.container.textContent).toContain(
-      "0 10 * * * · Africa/Johannesburg",
+      "Every day at 10:00 · Africa/Johannesburg",
     );
     expect(view.container.textContent).toContain(
       "Next run: Saturday, 10 October 2026 at 10:00",
@@ -162,14 +162,14 @@ describe("the routines screen on a real Hub", () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Edit" }));
     });
     await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText("Schedule (cron)"), {
-        target: { value: "30 6 * * *" },
+      rtl.fireEvent.change(q.getByLabelText("Time"), {
+        target: { value: "06:30" },
       });
     });
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Save" }));
     });
-    expect(await q.findByText("30 6 * * * · Africa/Johannesburg")).toBeTruthy();
+    expect(await q.findByText("Every day at 06:30 · Africa/Johannesburg")).toBeTruthy();
     const listed = await client.routineList();
     expect(listed.routines[0]?.cron).toBe("30 6 * * *");
 

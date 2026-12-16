@@ -1,6 +1,7 @@
 /** OB-08b: Settings in prototype (A)'s layout, with the working panels in its sections. */
 import { afterEach, expect, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
+import { phoneViewport } from "../../testing/phone.ts";
 import { setUiMode } from "../shared/ui-mode.tsx";
 import { fragmentTab, TABS } from "../shell/tabs.ts";
 import {
@@ -203,7 +204,7 @@ test("SettingsPage outer container does not clip dropdown menus with overflow-hi
   const nav = q.getByRole("navigation", { name: "Settings sections" });
   const outer = nav.parentElement as HTMLElement;
   expect(outer.className).not.toContain("overflow-hidden");
-  expect(nav.className).toContain("rounded-t-card");
+  expect(nav.className).toContain("rounded-l-card");
 });
 
 test("Security and Approvals is a section in Basic and Advanced, and #settings/security opens it", () => {
@@ -226,4 +227,24 @@ test("Security and Approvals is a section in Basic and Advanced, and #settings/s
     q.getByRole("region", { name: "Security and Approvals" }).textContent,
   ).toContain("approvals panel");
   window.location.hash = "";
+});
+
+test("the phone index describes each row and opens only the requested panel", () => {
+  const restore = phoneViewport();
+  try {
+    const urls: string[] = [];
+    const q = rtl.render(<SettingsPage sections={{bots:"bots panel", security:"approval panel", registry:"registry panel"}} replaceUrl={(url) => urls.push(url)} />);
+    expect(q.queryByText("bots panel")).toBeNull();
+    expect(q.queryByRole("button", {name:"Registry"})).toBeNull();
+    rtl.fireEvent.click(q.getByRole("button", {name:"Advanced"}));
+    expect(q.getByRole("button", {name:"Registry"})).toBeTruthy();
+    const row = q.getByRole("button",{name:"Security and Approvals"});
+    expect(row.className).toContain("min-h-14");
+    expect(document.getElementById(row.getAttribute("aria-describedby") ?? "")?.textContent).toContain("approval mode");
+    rtl.fireEvent.click(row);
+    expect(q.getByText("approval panel")).toBeTruthy();
+    expect(q.queryByRole("group",{name:"Settings mode"})).toBeNull();
+    rtl.fireEvent.click(q.getByRole("button",{name:"Back to Settings"}));
+    expect(urls).toEqual(["#settings/security","#settings"]);
+  } finally { restore(); }
 });

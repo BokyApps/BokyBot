@@ -326,7 +326,7 @@ export function ChatView({
             </>
           )}
         </div>
-        {powerUser && powerUser.needsYouCount > 0 ? (
+        {desktop && powerUser && powerUser.needsYouCount > 0 ? (
           <div className="shrink-0 border-b border-border px-2 py-1.5">
             <button
               type="button"

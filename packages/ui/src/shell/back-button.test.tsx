@@ -23,6 +23,7 @@ import {
   ConversationId,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
+import { phoneViewport } from "../../testing/phone.ts";
 import { App } from "../App.tsx";
 import { SettingsPage } from "../settings/SettingsPage.tsx";
 import type { Tab } from "./tabs.ts";
@@ -509,5 +510,56 @@ describe("Back goes to the previous screen (OB-81)", () => {
     });
     expect(window.history.length).toBe(length);
     expect(window.history.state).toEqual(entry);
+  });
+});
+
+describe("Phone navigation", () => {
+  test("the tab bar yields to a conversation and returns with the drawer", async () => {
+    const restore = phoneViewport();
+    try {
+      const view = app();
+      const primary = () => view.queryByRole("navigation", { name: "Primary" });
+      expect(primary()).toBeTruthy();
+      rtl.fireEvent.click(view.getByRole("button", { name: /^Boss,/ }));
+      expect(primary()).toBeNull();
+      rtl.fireEvent.click(view.getByRole("button", { name: "Chats" }));
+      expect(primary()).toBeTruthy();
+      await back();
+      expect(primary()).toBeNull();
+    } finally { restore(); }
+  });
+
+  test("Settings has one tab bar inside the dialog, Back walks detail, index, chat list", async () => {
+    const restore = phoneViewport();
+    try {
+      const view = app();
+      const primary = () => view.getByRole("navigation", { name: "Primary" });
+      rtl.fireEvent.click(rtl.within(primary()).getByRole("button", {name:"Settings"}));
+      expect(view.getByRole("dialog").contains(primary())).toBe(true);
+      expect(primary().querySelector('[aria-current="page"]')?.textContent).toBe("Settings");
+      expect(view.queryByText("the bots panel")).toBeNull();
+      rtl.fireEvent.click(view.getByRole("button",{name:/AI Accounts|Brains/}));
+      expect(window.location.hash).toBe("#settings/brains");
+      expect(view.queryByRole("navigation",{name:"Primary"})).toBeNull();
+      expect(view.getByText("the brains panel")).toBeTruthy();
+      await back();
+      expect(window.location.hash).toBe("#settings");
+      expect(view.getByRole("navigation",{name:"Settings sections"})).toBeTruthy();
+      await back();
+      expect(view.queryByRole("dialog")).toBeNull();
+      expect(window.location.hash).toBe("#chats");
+    } finally { restore(); }
+  });
+
+  test("a Settings deep link opens directly and the back row returns to the index", () => {
+    const restore = phoneViewport();
+    try {
+      const view = app({ hash: "#settings/brains", initialTab: "settings" });
+      expect(view.getByText("the brains panel")).toBeTruthy();
+      rtl.fireEvent.click(view.getByRole("button", {name:"Back to Settings"}));
+      expect(window.location.hash).toBe("#settings");
+      expect(window.history.state.index).toBe(0);
+      expect(view.getByRole("navigation", {name:"Settings sections"})).toBeTruthy();
+    } finally { restore(); }
   });
 });

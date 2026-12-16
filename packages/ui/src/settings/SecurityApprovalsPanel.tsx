@@ -302,7 +302,7 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
               return (
                 <li
                   key={bot.id}
-                  className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface p-3"
+                  className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface p-2.5 sm:p-3"
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <BotAvatar avatar={bot.avatar} className="size-8" />
@@ -423,7 +423,7 @@ function DeviceRow({
       <div
         role="radiogroup"
         aria-label={`Approval mode on ${deviceName}`}
-        className="grid grid-cols-4 gap-1 rounded-card border border-border bg-bg p-1"
+        className="grid grid-cols-2 gap-1 sm:grid-cols-4 rounded-card border border-border bg-bg p-1"
       >
         {choices.map((c) => (
           // biome-ignore lint/a11y/useSemanticElements: a pill segmented control, not native radios
