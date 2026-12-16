@@ -673,7 +673,9 @@ describe("never losing (or inventing) a dictation", () => {
   });
 
   test("starting a new recording clears a stale failed clip banner", async () => {
-    const env = fakeEnv({ failOnce: true });
+    const env = fakeEnv({
+      replies: [{ status: 502, body: { error: "rate_limited" } }],
+    });
     const s = renderComposer(env);
     await shortcut();
     await settle();

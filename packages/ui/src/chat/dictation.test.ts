@@ -213,6 +213,9 @@ describe("voice dictation: hold gestures", () => {
     expect(releaseAction({ ...hold, locked: true })).toBe("handsfree");
     // Still waiting on the permission prompt: nothing to stop yet.
     expect(releaseAction({ ...hold, recording: false })).toBe("handsfree");
+    expect(
+      releaseAction({ ...hold, recording: false, cancelArmed: true }),
+    ).toBe("cancel");
   });
 });
 
