@@ -73,6 +73,16 @@ function world() {
   };
   const services: ProjectService[] = [];
 
+  /** Every `warn` any "process" logged, by message. */
+  const warnings: string[] = [];
+  const logger = {
+    info: () => {},
+    error: () => {},
+    warn: (msg: string) => {
+      warnings.push(msg);
+    },
+  };
+
   const boot = (opts: { hasActiveRun?: boolean } = {}): ProjectService => {
     const service = createProjectService({
       db: storage.db,
@@ -85,6 +95,7 @@ function world() {
       users: storage.users,
       isOwner: (userId) => storage.users.get(userId)?.role === "owner",
       now: () => nowMs,
+      logger,
       stopConversation: () => 0,
       ...(opts.hasActiveRun === false
         ? {}
@@ -245,6 +256,7 @@ function world() {
     addSecretRequest,
     recoveryRuns,
     services,
+    warnings,
     now: () => nowMs,
     advance: (ms: number) => {
       nowMs += ms;
@@ -552,14 +564,20 @@ describe("task recovery after a Hub restart", () => {
     await w.gracefulRestart(svc);
     const pausedRunId = must(w.task(task.id).lastRunId, "last run");
     const notices = () => w.notices(pausedRunId, task.conversationId);
+    const pauseWarnings = () =>
+      w.warnings.filter((m) => m.includes("repeated Hub restarts"));
 
     for (let restart = 0; restart < 3; restart += 1) {
       svc = w.boot();
       svc.start();
-      w.advance(GRACE * 10);
-      svc.tick();
-      svc.tick();
+      // Many scheduler ticks past the grace period: the watchdog sees the paused task
+      // every time, and must neither re-announce nor re-log it.
+      for (let t = 0; t < 5; t += 1) {
+        w.advance(GRACE * 2);
+        svc.tick();
+      }
       await Bun.sleep(0);
+      expect(pauseWarnings()).toHaveLength(1);
       expect(w.task(task.id).checkinAt).toBeUndefined();
       expect(w.recoveryRuns()).toHaveLength(MAX_TASK_RESTART_RECOVERIES);
       expect(notices()).toHaveLength(1);

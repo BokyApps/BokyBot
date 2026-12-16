@@ -1730,6 +1730,8 @@ export function createProjectService(options: TaskServiceOptions) {
     // Assigned inside the commit callback, so TypeScript can't follow it.
     let outcome = "skipped" as "scheduled" | "paused" | "skipped";
     let noticeRunId: RunId | undefined;
+    /** True only when this call posted the notice: the first time the task is paused. */
+    let noticePosted = false as boolean;
     options.stream.commit((emit) => {
       const cur = repo.get(task.userId, task.id);
       if (
@@ -1816,6 +1818,7 @@ export function createProjectService(options: TaskServiceOptions) {
         });
       }
       noticeRunId = runId;
+      noticePosted = true;
     });
     if (noticeRunId !== undefined) rememberReported(noticeRunId);
     if (outcome === "scheduled") {
@@ -1824,7 +1827,8 @@ export function createProjectService(options: TaskServiceOptions) {
         runId: task.lastRunId,
         checkinAt,
       });
-    } else if (outcome === "paused") {
+    } else if (outcome === "paused" && noticePosted) {
+      // Once per pause: a task already paused is seen again on every tick and restart.
       options.logger?.warn(
         "not resuming a task again after repeated Hub restarts",
         { taskId: task.id, runId: task.lastRunId },
@@ -1955,6 +1959,8 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       } else if (
         task.lastRunStatus !== "cancelled" ||
+        // Already paused and announced: nothing left to do for this run.
+        reportedRuns.has(lastRunId) ||
         !lastRunInterruptedByRestart(task)
       ) {
         continue;

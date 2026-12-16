@@ -9,6 +9,7 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
+import { HUB_RESTART_ERROR_CODE } from "../agent/runs/shared.ts";
 import { bridgeStore } from "../bridge/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import { tasksRepo } from "../projects/repo.ts";
@@ -247,6 +248,113 @@ describe("which events wake a user", () => {
     ]);
     await push.close();
     expect(sends.map((s) => s.topic)).toEqual(["error"]);
+  });
+
+  describe("a Hub restart's cancellations", () => {
+    const cancelledRun = (
+      ctx: ReturnType<typeof setup>,
+      conversationId: Run["conversationId"],
+      opts: { trigger?: Run["trigger"]; hubRestart: boolean },
+    ): Run => {
+      const id = newId("run");
+      ctx.storage.runs.create(ctx.owner.user.id, {
+        id,
+        conversationId,
+        botId: ctx.owner.bot.id,
+        status: "running",
+        trigger: opts.trigger ?? "user",
+        startedAt: T0 + 20,
+      });
+      const ended = ctx.storage.runs.update(ctx.owner.user.id, id, {
+        status: "cancelled",
+        finishedAt: T0 + 22,
+        ...(opts.hubRestart
+          ? { error: { code: HUB_RESTART_ERROR_CODE, message: "restart" } }
+          : {}),
+      });
+      if (!ended) throw new Error("run vanished");
+      return ended;
+    };
+    /** Subscribed with the `tasks` category on (it is off by default). */
+    const subscribeWithTasks = (ctx: ReturnType<typeof setup>) => {
+      ctx.call(ctx.owner.user.id, "s1", { endpoint: ENDPOINT, keys: KEYS });
+      ctx.methods["push.preferences.set"]?.(ctx.conn(ctx.owner.user.id, "s1"), {
+        tasks: true,
+      });
+    };
+    const taskConversation = (ctx: ReturnType<typeof setup>) => {
+      const conv = ctx.storage.conversations.create(ctx.owner.user.id, {
+        id: newId("conversation"),
+        botId: ctx.owner.bot.id,
+        title: "Long job",
+        kind: "topic",
+        createdAt: T0 + 10,
+        updatedAt: T0 + 10,
+      });
+      tasksRepo(ctx.storage.db).insert({
+        id: newId("task"),
+        userId: ctx.owner.user.id,
+        botId: ctx.owner.bot.id,
+        conversationId: conv.id,
+        title: "Long job",
+        prompt: "Do the work",
+        state: "working",
+        createdBy: { kind: "user" },
+        createdAt: T0 + 10,
+        updatedAt: T0 + 10,
+      });
+      return conv;
+    };
+
+    test("a background task run interrupted by a Hub restart stays quiet", async () => {
+      const ctx = setup();
+      subscribeWithTasks(ctx);
+      const conv = taskConversation(ctx);
+      ctx.push.notify(ctx.owner.user.id, [
+        ctx.runEvent(
+          cancelledRun(ctx, conv.id, { trigger: "task", hubRestart: true }),
+        ),
+        // Recognised by its trigger alone too, e.g. a task already deleted.
+        ctx.runEvent(
+          cancelledRun(ctx, ctx.owner.conversation.id, {
+            trigger: "task",
+            hubRestart: true,
+          }),
+          2,
+        ),
+        // ...and by its conversation, whatever started the run.
+        ctx.runEvent(cancelledRun(ctx, conv.id, { hubRestart: true }), 3),
+      ]);
+      await ctx.push.close();
+      expect(ctx.sends).toHaveLength(0);
+    });
+
+    test("a task run a person stopped still wakes the user as before", async () => {
+      const ctx = setup();
+      subscribeWithTasks(ctx);
+      const conv = taskConversation(ctx);
+      ctx.push.notify(ctx.owner.user.id, [
+        ctx.runEvent(
+          cancelledRun(ctx, conv.id, { trigger: "task", hubRestart: false }),
+        ),
+      ]);
+      await ctx.push.close();
+      expect(ctx.sends).toHaveLength(1);
+      expect(ctx.sends[0]?.topic).toBe("task");
+    });
+
+    test("an ordinary chat run a Hub restart interrupted still wakes the user", async () => {
+      const ctx = setup();
+      subscribeWithTasks(ctx);
+      ctx.push.notify(ctx.owner.user.id, [
+        ctx.runEvent(
+          cancelledRun(ctx, ctx.owner.conversation.id, { hubRestart: true }),
+        ),
+      ]);
+      await ctx.push.close();
+      expect(ctx.sends).toHaveLength(1);
+      expect(ctx.sends[0]?.topic).toBe("run");
+    });
   });
 });
 
