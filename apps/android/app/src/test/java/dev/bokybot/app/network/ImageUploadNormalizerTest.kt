@@ -206,4 +206,21 @@ class ImageUploadNormalizerTest {
     val emptySecond = jpeg(tail = intArrayOf(0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0, 0, 0))
     assertArrayEquals(jpeg(), JpegInspector.repairLossless(emptySecond))
   }
+
+  @Test
+  fun `blank-white and all-filler-gray decodes are flagged so re-encode never emits a blank JPEG`() {
+    val blankWhite = IntArray(64 * 64) { 0xFFFFFFFF.toInt() }
+    assertTrue(AndroidBitmapJpegReencoder.isLikelyBlankOrFiller(blankWhite))
+
+    val fillerGray = IntArray(64 * 64) { 0xFF808080.toInt() }
+    assertTrue(AndroidBitmapJpegReencoder.isLikelyBlankOrFiller(fillerGray))
+
+    assertTrue(AndroidBitmapJpegReencoder.isLikelyBlankOrFiller(IntArray(0)))
+
+    val realScreenshot =
+      IntArray(64 * 64) { i ->
+        if (i < 512) 0xFF235FD2.toInt() else 0xFF16181E.toInt()
+      }
+    assertFalse(AndroidBitmapJpegReencoder.isLikelyBlankOrFiller(realScreenshot))
+  }
 }

@@ -470,16 +470,10 @@ describe("client-side JPEG EOI repair", () => {
     expect(needsJpegRepair(missingEoi)).toBe(true);
   });
 
-  test("normalizeJpegArrayBuffer trims trailing metadata losslessly before canvas fallback", async () => {
-    const untouched = await normalizeJpegArrayBuffer(
-      VALID_JPEG.slice().buffer,
-      async () => {
-        throw new Error("should not reencode valid JPEG");
-      },
-    );
+  test("normalizeJpegArrayBuffer trims trailing metadata losslessly", async () => {
+    const untouched = await normalizeJpegArrayBuffer(VALID_JPEG.slice().buffer);
     expect(new Uint8Array(untouched)).toEqual(VALID_JPEG);
 
-    let reencodeCalls = 0;
     const withTrailer = new Uint8Array([
       ...VALID_JPEG,
       0x58,
@@ -488,14 +482,7 @@ describe("client-side JPEG EOI repair", () => {
       0x01,
       0x02,
     ]);
-    const trimmedBuf = await normalizeJpegArrayBuffer(
-      withTrailer.buffer,
-      async () => {
-        reencodeCalls++;
-        return VALID_JPEG;
-      },
-    );
-    expect(reencodeCalls).toBe(0);
+    const trimmedBuf = await normalizeJpegArrayBuffer(withTrailer.buffer);
     expect(new Uint8Array(trimmedBuf)).toEqual(VALID_JPEG);
   });
 
@@ -648,18 +635,11 @@ describe("client-side JPEG EOI repair", () => {
       0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x04, 0x01, 0x01, 0xaa, 0xbb,
     ]);
     expect(repairJpegLossless(badSos)).toBeNull();
-    // A known-empty scan must NOT fall through to tolerant browser re-encode (which could
-    // produce a flat gray image).
-    let reencodeCalls = 0;
+    // A known-empty scan returns the original buffer unchanged so the Hub refuses it.
     const headersPlusZeros = jpeg([], new Array(128).fill(0));
     const untouched = await normalizeJpegArrayBuffer(
       headersPlusZeros.slice().buffer,
-      async () => {
-        reencodeCalls++;
-        return VALID_JPEG;
-      },
     );
-    expect(reencodeCalls).toBe(0);
     expect(new Uint8Array(untouched)).toEqual(headersPlusZeros);
     // A later empty scan after one with data is cut off; the first scan is kept.
     const emptySecond = jpeg(
@@ -669,88 +649,34 @@ describe("client-side JPEG EOI repair", () => {
     expect(repairJpegLossless(emptySecond)).toEqual(jpeg(ENTROPY));
   });
 
-  test("a missing-EOI JPEG is repaired losslessly: no canvas re-encode, so no blank white image", async () => {
-    let reencodeCalls = 0;
-    const reencode = async () => {
-      reencodeCalls++;
-      return VALID_JPEG;
-    };
+  test("a missing-EOI JPEG is repaired losslessly without touching its scan bytes", async () => {
     const missingEoi = VALID_JPEG.slice(0, -2);
     expect(
-      new Uint8Array(
-        await normalizeJpegArrayBuffer(missingEoi.slice().buffer, reencode),
-      ),
+      new Uint8Array(await normalizeJpegArrayBuffer(missingEoi.slice().buffer)),
     ).toEqual(VALID_JPEG);
     const zeroPadded = new Uint8Array([
       ...missingEoi,
       ...new Array(32).fill(0),
     ]);
     expect(
-      new Uint8Array(
-        await normalizeJpegArrayBuffer(zeroPadded.slice().buffer, reencode),
-      ),
+      new Uint8Array(await normalizeJpegArrayBuffer(zeroPadded.slice().buffer)),
     ).toEqual(new Uint8Array([...zeroPadded, 0xff, 0xd9]));
-    expect(reencodeCalls).toBe(0);
   });
 
-  test("normalizeJpegArrayBuffer re-encodes from clean lossless bytes when appending EOI exceeds LIMITS.attachmentBytes", async () => {
-    const header = VALID_JPEG.slice(0, -2);
-    const padLen = 5 * 1024 * 1024 - header.byteLength;
-    const rightAtCap = new Uint8Array(header.byteLength + padLen);
-    rightAtCap.set(header);
-    rightAtCap.fill(0x55, header.byteLength);
-    let seenInput: Uint8Array | undefined;
-    const out = await normalizeJpegArrayBuffer(
-      rightAtCap.slice().buffer,
-      async (input) => {
-        seenInput = input;
-        return VALID_JPEG;
-      },
-    );
-    expect(seenInput?.byteLength).toBe(5 * 1024 * 1024 + 2);
-    expect(seenInput?.at(-2)).toBe(0xff);
-    expect(seenInput?.at(-1)).toBe(0xd9);
-    expect(new Uint8Array(out)).toEqual(VALID_JPEG);
-  });
-
-  test("normalizeJpegArrayBuffer re-encodes only an unfollowable JPEG, and falls back to the original on failure", async () => {
-    const repairedBuf = await normalizeJpegArrayBuffer(
-      UNFOLLOWABLE.slice().buffer,
-      async () => VALID_JPEG,
-    );
-    expect(new Uint8Array(repairedBuf)).toEqual(VALID_JPEG);
-
-    const fallbackNull = await normalizeJpegArrayBuffer(
-      UNFOLLOWABLE.slice().buffer,
-      async () => null,
-    );
-    expect(new Uint8Array(fallbackNull)).toEqual(UNFOLLOWABLE);
-
-    const fallbackInvalid = await normalizeJpegArrayBuffer(
-      UNFOLLOWABLE.slice().buffer,
-      async () => PNG_BYTES,
-    );
-    expect(new Uint8Array(fallbackInvalid)).toEqual(UNFOLLOWABLE);
-
-    const fallbackThrow = await normalizeJpegArrayBuffer(
-      UNFOLLOWABLE.slice().buffer,
-      async () => {
-        throw new Error("canvas boom");
-      },
-    );
-    expect(new Uint8Array(fallbackThrow)).toEqual(UNFOLLOWABLE);
+  test("normalizeJpegArrayBuffer passes unfollowable JPEGs through unchanged to the Hub (no browser canvas re-encode)", async () => {
+    const buf = UNFOLLOWABLE.slice().buffer;
+    const out = await normalizeJpegArrayBuffer(buf);
+    expect(out).toBe(buf);
+    expect(new Uint8Array(out)).toEqual(UNFOLLOWABLE);
   });
 
   test("PNG, WebP and valid JPEG uploads pass through byte-for-byte", async () => {
     const webp = new Uint8Array([
       0x52, 0x49, 0x46, 0x46, 0x04, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
     ]);
-    const never = async () => {
-      throw new Error("must not re-encode");
-    };
     for (const bytes of [PNG_BYTES, webp, VALID_JPEG, jpeg(ENTROPY)]) {
       const buf = bytes.slice().buffer;
-      expect(await normalizeJpegArrayBuffer(buf, never)).toBe(buf);
+      expect(await normalizeJpegArrayBuffer(buf)).toBe(buf);
     }
   });
 
@@ -770,15 +696,9 @@ describe("client-side JPEG EOI repair", () => {
       [new Uint8Array([...VALID_JPEG, 0x45, 0x44, 0x49, 0x54])],
       { type: "image/jpeg" },
     );
-    let reencodeCount = 0;
     await uploadFile(trailerJpeg, "Screenshot-edit.jpg", {
       fetch: fetchImpl,
-      reencodeJpeg: async () => {
-        reencodeCount++;
-        return VALID_JPEG;
-      },
     });
-    expect(reencodeCount).toBe(0);
     expect(uploadedBodies[0]).toEqual(VALID_JPEG);
 
     const missingEoiJpeg = new Blob([VALID_JPEG.slice(0, -2)], {
@@ -786,13 +706,8 @@ describe("client-side JPEG EOI repair", () => {
     });
     await uploadFile(missingEoiJpeg, "Screenshot-edit.jpg", {
       fetch: fetchImpl,
-      reencodeJpeg: async () => {
-        reencodeCount++;
-        return VALID_JPEG;
-      },
     });
     // Repaired by appending FF D9: the image data is the original's, not a re-encode.
-    expect(reencodeCount).toBe(0);
     expect(uploadedBodies[1]).toEqual(VALID_JPEG);
   });
 });
