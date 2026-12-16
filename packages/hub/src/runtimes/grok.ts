@@ -49,6 +49,34 @@ import {
   type SessionSpec,
 } from "./types.ts";
 
+/** Tools search and approval runs must never get: everything that writes, reads or runs a command. */
+export const GROK_ACTING_TOOLS = [
+  "run_terminal_cmd",
+  "run_terminal_command",
+  "write",
+  "search_replace",
+  "read_file",
+  "list_dir",
+  "grep",
+  "web_fetch",
+  "task",
+  "spawn_subagent",
+  "Agent",
+  "image_gen",
+  "image_edit",
+  "GenerateImage",
+  "GenerateVideo",
+  "image_to_video",
+  "reference_to_video",
+  "create_goal",
+  "update_goal",
+  "monitor",
+  "scheduler_create",
+  "scheduler_update",
+  "scheduler_delete",
+  "scheduler_list",
+].join(",");
+
 /** What Grok must ask about: everything that changes or reaches outside the sandbox. */
 export const GROK_ASK_ALL = {
   permissions: { ask: ["Bash", "Edit", "Write", "WebFetch", "MCPTool"] },

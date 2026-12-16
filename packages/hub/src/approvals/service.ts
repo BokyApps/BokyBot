@@ -41,6 +41,7 @@
  *   reply, from that user's conversation only, clipped and fenced.
  */
 import {
+  APPROVAL_NEEDS_CHECK_LEAD,
   type Approval,
   type ApprovalId,
   type ApprovalMode,
@@ -54,7 +55,6 @@ import {
   ErrorCode,
   hashArgs,
   LIMITS,
-  type Message,
   newId,
   RpcError,
   type Run,
@@ -90,6 +90,11 @@ import {
   type JudgeInput,
   type JudgeVerdict,
 } from "./judge.ts";
+import {
+  isTaskPrompt,
+  isUserAuthoredMessage,
+  originRequest,
+} from "./judge-origin.ts";
 import {
   approvalTier,
   decide,
@@ -987,13 +992,6 @@ export function createApprovals(options: ApprovalsOptions) {
     storage.audit.close(call.userId, id, { status: "done", closedAt: ts });
   };
 
-  const isUserAuthoredMessage = (m: Message): boolean =>
-    m.role === "user" &&
-    m.requestedBy === undefined &&
-    m.email === undefined &&
-    m.boundary === undefined &&
-    m.runId === undefined;
-
   const judgeContext = (
     userId: UserId,
     run: Run,
@@ -1109,7 +1107,7 @@ export function createApprovals(options: ApprovalsOptions) {
       decision: "deny",
       reason:
         bossReason !== undefined
-          ? `Boss didn't approve this, and a routine runs unattended and can't ask for approval: ${bossReason}`
+          ? `This wasn't approved automatically, and a routine runs unattended and can't ask for approval: ${bossReason}`
           : sourceAt !== undefined && ownDevice
             ? `this place held a secret on ${isoDate(sourceAt)}; a routine runs unattended and can't ask for approval`
             : "a routine runs unattended and can't ask for approval; ask for this in a conversation instead",
@@ -1128,32 +1126,35 @@ export function createApprovals(options: ApprovalsOptions) {
       run.trigger === "user" &&
       triggerMessage !== null &&
       isUserAuthoredMessage(triggerMessage);
-    // A background task (routine, task, proactive check-in) is judged against the prompt
-    // its user set up; a run another bot or a mail started has no user request at all.
+    const delegated = run.trigger === "delegation" || run.trigger === "order";
     const taskPrompt =
-      !userTriggered &&
-      triggerMessage !== null &&
-      (run.trigger === "routine" ||
-        run.trigger === "task" ||
-        run.trigger === "proactive") &&
-      triggerMessage.requestedBy === undefined &&
-      triggerMessage.email === undefined
+      triggerMessage &&
+      triggerMessage.email === undefined &&
+      (delegated || isTaskPrompt(run, triggerMessage))
         ? triggerMessage.text
         : "";
 
     let bossReason =
       verdict.judge && bossCannotReview
         ? sharedDevice
-          ? "Boss cannot approve this high-impact action for the owner of a shared device. Check the command and its target before allowing it."
-          : "Boss cannot reliably verify the full command or its target. Check it before allowing it."
+          ? `${APPROVAL_NEEDS_CHECK_LEAD}. The Approval brain cannot approve this high-impact action for the owner of a shared device. Check the command and its target before allowing it.`
+          : `${APPROVAL_NEEDS_CHECK_LEAD}. The Approval brain cannot reliably verify the full command or its target. Check it before allowing it.`
         : undefined;
     if (bossReviews && options.judge) {
       const context = judgeContext(userId, run);
+      const origin = !userTriggered && originRequest(storage, userId, run);
       const judgeInput: JudgeInput = {
         userId,
         bot: call.bot,
         request: userTriggered ? triggerMessage.text : taskPrompt,
-        ...(userTriggered ? {} : { requestSource: "task" as const }),
+        ...(userTriggered
+          ? {}
+          : {
+              requestSource: delegated
+                ? ("delegated" as const)
+                : ("task" as const),
+            }),
+        ...(origin ? { originRequest: origin } : {}),
         tool: call.tool.name,
         risk,
         deviceName,
@@ -1163,7 +1164,11 @@ export function createApprovals(options: ApprovalsOptions) {
           terminal.submittedLine !== ""
             ? { ...call.args, line: terminal.submittedLine }
             : call.args,
-        taintSources: run.taintSources ?? [],
+        // A tainted call can precede persistence of its first source. Never fail open in that gap.
+        taintSources:
+          call.tainted && !run.taintSources?.length
+            ? ["unknown"]
+            : (run.taintSources ?? []),
         ...(privileged ? { privileged: true } : {}),
         ...(sourceAt !== undefined ? { secretPlaceAt: sourceAt } : {}),
         ...(context ? { context } : {}),
@@ -1205,7 +1210,7 @@ export function createApprovals(options: ApprovalsOptions) {
       if (judged.verdict === "escalate") {
         bossReason =
           judged.reason ??
-          "Boss could not confirm that this action matches your request. Check it before allowing it.";
+          "The Approval brain could not confirm that this action matches your request. Check it before allowing it.";
         logger.info("the approval model escalated", {
           runId: call.runId,
           tool: call.tool.name,

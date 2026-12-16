@@ -33,7 +33,11 @@ import { join, sep } from "node:path";
 import { type AttachmentMediaType, LIMITS } from "@bokybot/protocol";
 import { attachmentMediaType } from "../attachments/store.ts";
 import { accountDirs } from "../runtimes/account-home.ts";
-import { GROK_NO_CREDITS, grokOutOfCredits } from "../runtimes/grok.ts";
+import {
+  GROK_ACTING_TOOLS as DENIED,
+  GROK_NO_CREDITS,
+  grokOutOfCredits,
+} from "../runtimes/grok.ts";
 import { harnessEnv, run } from "../runtimes/scan.ts";
 import type { RuntimeInstall } from "../runtimes/types.ts";
 import {
@@ -42,33 +46,6 @@ import {
   type GrokMediaRunInput,
   type GrokRunInput,
 } from "./sources.ts";
-
-/** Tools a search run must never get: everything that writes, reads or runs a command. */
-const DENIED = [
-  "run_terminal_cmd",
-  "run_terminal_command",
-  "write",
-  "search_replace",
-  "read_file",
-  "list_dir",
-  "grep",
-  "web_fetch",
-  "task",
-  "spawn_subagent",
-  "Agent",
-  "image_gen",
-  "image_edit",
-  "GenerateImage",
-  "GenerateVideo",
-  "image_to_video",
-  "create_goal",
-  "update_goal",
-  "monitor",
-  "scheduler_create",
-  "scheduler_update",
-  "scheduler_delete",
-  "scheduler_list",
-].join(",");
 
 /**
  * OB-69c: the one built-in tool an image run uses (measured on Grok 1.0.77; the bundled

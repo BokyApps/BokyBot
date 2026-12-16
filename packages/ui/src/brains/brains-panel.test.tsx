@@ -1224,11 +1224,24 @@ test("only one brain judges approvals: picking another harness or an API brain m
   expect(approvalCards(q)).toEqual([]);
 });
 
-test("Use for approvals is offered only on ready Claude Code and Codex accounts and enabled API brains", async () => {
+test("Antigravity explains the Terms of Service risk and never offers approval review", async () => {
+  const h = hub();
+  const grok = h.state.harnesses.find((x) => x.id === "grok");
+  if (!grok) throw new Error("missing fixture");
+  h.state.harnesses.push({ ...grok, id: "antigravity" });
+  const card = await open(row(await h.open(), "Antigravity – default"));
+  expect(
+    card.getByText(
+      "Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead.",
+    ),
+  ).toBeTruthy();
+  expect(card.queryByRole("button", { name: "Use for approvals" })).toBeNull();
+});
+
+test("Use for approvals is offered only on ready Claude Code, Grok and Codex accounts and enabled API brains", async () => {
   const h = hub();
   const q = await h.open();
   for (const title of [
-    "Grok – default",
     "OpenCode – default",
     "Command Code – default",
     // Not installed, signed out, refused and broken accounts cannot judge either.
@@ -1243,7 +1256,11 @@ test("Use for approvals is offered only on ready Claude Code and Codex accounts 
       card.queryByRole("button", { name: "Use for approvals" }),
     ).toBeNull();
   }
-  for (const title of ["Claude Code – Personal", "DeepSeek"]) {
+  for (const title of [
+    "Grok – default",
+    "Claude Code – Personal",
+    "DeepSeek",
+  ]) {
     const card = await open(row(q, title));
     expect(approvalToggle(card)).toBeTruthy();
   }
@@ -1371,7 +1388,7 @@ test("OB-88: a deleted API Approval brain shows as unavailable until cleared", a
   expect(card.getByText("Unavailable")).toBeTruthy();
   expect(
     card.getByText(
-      "This Approval brain is unavailable. Until you pick another brain or clear it, Boss's own brain reviews Auto-mode approvals.",
+      "This Approval brain is unavailable. Auto will try your other eligible brains.",
     ),
   ).toBeTruthy();
   await click(card, "Clear approval brain");
@@ -1408,7 +1425,7 @@ test("OB-88: an unready harness Approval brain shows as unavailable on its card"
   expect(card.getByText("Unavailable")).toBeTruthy();
   expect(
     card.getByText(
-      "This Approval brain is unavailable. Until it is ready or you pick another brain, Boss's own brain reviews Auto-mode approvals.",
+      "This Approval brain is unavailable. Auto will try your other eligible brains.",
     ),
   ).toBeTruthy();
 });

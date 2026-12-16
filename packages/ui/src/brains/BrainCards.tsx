@@ -58,6 +58,7 @@ export type BrainSettings = {
 export const APPROVAL_RUNTIMES: ReadonlySet<string> = new Set([
   "claude-code",
   "codex",
+  "grok",
 ]);
 
 export const HARNESS_NAMES: Record<HarnessId, string> = {
