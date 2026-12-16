@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -198,8 +199,37 @@ fun ApprovalCard(
   }
 }
 
-/** The heading of the callout that shows Boss's reason (matches the web card). */
-internal const val BOSS_REASON_HEADING = "Why Boss thinks you should deny this"
+/** Mirror protocol/boss-review.ts, including reasons persisted before the copy change. */
+internal const val BOSS_REASON_HEADING = "Why the Approval brain thinks you should deny this"
+
+internal enum class ApprovalReviewKind(val heading: String, vararg val leads: String) {
+  UNAVAILABLE(
+    "The Approval brain couldn't check this one",
+    "The Approval brain wasn't available to review this automatically",
+    "Boss couldn't review this high-impact action right now",
+    "Boss wasn't available to review this automatically",
+  ),
+  NEEDS_CHECK(
+    "The Approval brain leaves this one to you",
+    "The Approval brain leaves this one to you",
+    "Boss cannot approve this high-impact action",
+    "Boss cannot reliably verify",
+    "Boss leaves this one to you",
+  ),
+  UNCLEAR(
+    "The Approval brain's answer was unclear",
+    "The Approval brain's reply was unclear or incomplete",
+    "Boss gave an unclear",
+    "Boss's reply was unclear or incomplete",
+  ),
+  DENY(BOSS_REASON_HEADING),
+}
+
+internal fun approvalReviewKind(reason: String): ApprovalReviewKind {
+  val text = reason.trimStart()
+  return ApprovalReviewKind.entries.firstOrNull { kind -> kind.leads.any { text.startsWith(it) } }
+    ?: ApprovalReviewKind.DENY
+}
 
 /**
  * Auto mode: Boss's plain-English reason for denying [approval], ready to show, or null when Boss
@@ -236,35 +266,40 @@ private fun hidesText(cp: Int): Boolean {
 
 @Composable
 private fun BossWarning(reason: String) {
+  val kind = approvalReviewKind(reason)
+  val deny = kind == ApprovalReviewKind.DENY
+  val colors = MaterialTheme.colorScheme
+  val accent = if (deny) colors.error else colors.secondary
+  val content = if (deny) colors.onErrorContainer else colors.onSecondaryContainer
   Surface(
     shape = RoundedCornerShape(8.dp),
-    color = MaterialTheme.colorScheme.errorContainer,
+    color = if (deny) colors.errorContainer else colors.secondaryContainer,
     modifier =
       Modifier
         .fillMaxWidth()
-        .border(2.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(8.dp))
+        .border(2.dp, accent, RoundedCornerShape(8.dp))
         .semantics(mergeDescendants = true) {},
   ) {
     Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.Top) {
       Icon(
-        imageVector = Icons.Outlined.WarningAmber,
+        imageVector = if (deny) Icons.Outlined.WarningAmber else Icons.Outlined.Info,
         contentDescription = null,
-        tint = MaterialTheme.colorScheme.error,
+        tint = accent,
         modifier = Modifier.size(18.dp),
       )
       Spacer(Modifier.width(8.dp))
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-          text = BOSS_REASON_HEADING,
+          text = kind.heading,
           style = MaterialTheme.typography.labelLarge,
           fontWeight = FontWeight.Bold,
-          color = MaterialTheme.colorScheme.onErrorContainer,
+          color = content,
           modifier = Modifier.semantics { heading() },
         )
         Text(
           text = reason,
           style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onErrorContainer,
+          color = content,
         )
       }
     }

@@ -7,6 +7,16 @@ import org.junit.Test
 
 class AgentSectionsUiHelpersTest {
   @Test
+  fun `only ready API and supported harness brains may review approvals`() {
+    fun harness(id: String) = BrainView(id, BrainRef.harness(id, "default"), ready = true)
+    for (id in listOf("claude-code", "codex", "grok")) assertTrue(harness(id).canReviewApprovals())
+    for (id in listOf("antigravity", "opencode", "unknown")) assertFalse(harness(id).canReviewApprovals())
+    assertFalse(harness("grok").copy(ready = false).canReviewApprovals())
+    assertTrue(BrainView("api", BrainRef.api("test"), ready = true).canReviewApprovals())
+    assertTrue(APPROVAL_BRAIN_NOTE.contains("Google's Terms of Service"))
+  }
+
+  @Test
   fun `reordering uses visible ids and cannot move past either end`() {
     val bots = listOf("a", "b", "c").map { Bot(it, name = it) }
     assertEquals(listOf("b", "a", "c"), botOrder(bots, 0, 1))
@@ -137,7 +147,7 @@ class AgentSectionsUiHelpersTest {
   @Test
   fun `switching approval mode explains what the new mode does`() {
     assertTrue(approvalModeConfirmation("yolo").contains("no approvals at all"))
-    assertTrue(approvalModeConfirmation("auto").contains("only when Boss thinks an action should be denied"))
+    assertTrue(approvalModeConfirmation("auto").contains("Approval brain reviews high-risk actions"))
     assertTrue(approvalModeConfirmation("manual").contains("ask you before running actions"))
   }
 }

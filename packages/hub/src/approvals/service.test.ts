@@ -1007,7 +1007,7 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       h.storage.close();
     });
 
-    test("Boss failing: a routine call fails open, a destructive, root or secret-place call fails closed with a reason", async () => {
+    test("an unavailable Approval brain asks for destructive, root, tainted and secret-place calls", async () => {
       const { judge } = judging(() => "throw");
       const h = setup({
         judge,
@@ -1017,20 +1017,16 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
             : null,
       });
       h.setMode(h.alice.user.id, h.alice.device.id, "auto");
-      expect(
-        await h.approvals.authorize(
-          shellCall(h, "make build", { tainted: true }),
-        ),
-      ).toEqual({ decision: "allow", via: "model" });
       for (const [command, words] of [
+        ["make build","this run read outside content"],
         ["rm -rf build", "it can delete or overwrite things"],
         ["sudo systemctl restart nginx", "it runs as root"],
-        ["cat secrets/notes.txt", "it reaches a place that held a secret"],
+        ["cat secrets/notes.txt", "it reaches a place where a password or key was found before"],
       ] as const) {
-        const waiting = h.approvals.authorize(shellCall(h, command));
+        const waiting = h.approvals.authorize(shellCall(h, command,{tainted:command==="make build"}));
         const card = await h.pending(h.alice.user.id);
         expect(card.bossReason).toContain(
-          "Boss couldn't review this high-impact action right now",
+          "The Approval brain wasn't available to review this automatically",
         );
         expect(card.bossReason).toContain(words);
         await h.respond(h.alice.user.id, card, "deny");

@@ -295,3 +295,26 @@ describe("SecurityApprovalsPanel", () => {
     ).toBe("true");
   });
 });
+
+test("Automatic shows eligible brains and links directly to Brains",async()=>{
+  const h=hub();
+  h.client.request=async method=>{
+    expect(method).toBe("brain.approval.get");
+    return {brain:null} as never;
+  };
+  const q=await mount(h);
+  expect(q.getByText(/Automatic .*skips Antigravity/)).toBeTruthy();
+  expect(q.getByText(/Google's Terms of Service/)).toBeTruthy();
+  expect(q.getByText(/Approval brain reviews high-risk actions/)).toBeTruthy();
+  const previous=window.location.hash;
+  rtl.fireEvent.click(q.getByRole("button",{name:"Change in Brains"}));
+  expect(window.location.hash).toBe("#settings/brains");
+  window.location.hash=previous;
+});
+
+test("a configured Approval brain is named",async()=>{
+  const h=hub();
+  h.client.request=async()=>({brain:{kind:"harness",runtimeId:"grok",accountId:"default",model:"grok-4.7"}} as never);
+  const q=await mount(h);
+  expect(q.getByText("Grok · Default account · grok-4.7")).toBeTruthy();
+});

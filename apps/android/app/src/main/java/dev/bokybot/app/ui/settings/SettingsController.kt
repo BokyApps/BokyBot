@@ -32,6 +32,7 @@ enum class SettingsSection(
   val ownerOnly: Boolean,
 ) {
   BOTS("bots", "Bots", "Who your bots are and what they think with. Tap one to change it.", false),
+  SECURITY("security", "Security and Approvals", "Choose your approval mode and see how Auto reviews high-risk actions.", false),
   BRAINS("brains", "Brains", "What your bots think with: subscriptions and API keys, and what they can make.", true),
   CONNECTORS("connectors", "Connectors", "Mail, calendars and apps your bots can use, saved in your Secret Vault.", false),
   MEMORY("memory", "Memory", "What your bots remember about you and about working with you.", false),

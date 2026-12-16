@@ -427,7 +427,7 @@ export function HarnessBrainCard({
     approval?.kind === "harness" &&
     approval.runtimeId === runtimeId &&
     approval.accountId === account.id;
-  // The Hub takes only a ready Claude Code or Codex account as the Approval brain. A card
+  // The Hub takes only a ready Claude Code, Grok or Codex account as the Approval brain. A card
   // that already is one keeps its switch even if it stopped being ready, so it can be
   // turned off.
   const approvalReady =
@@ -501,10 +501,10 @@ export function HarnessBrainCard({
             {state.detail}
           </p>
         ) : null}
+        {runtimeId==="antigravity" ? <p className="text-xs text-muted">{"Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead."}</p>:null}
         {approvalUnavailable ? (
           <p className="text-danger">
-            This Approval brain is unavailable. Until it is ready or you pick
-            another brain, Boss&apos;s own brain reviews Auto-mode approvals.
+            This Approval brain is unavailable. Auto will try your other eligible brains.
           </p>
         ) : null}
         <BrainUsage

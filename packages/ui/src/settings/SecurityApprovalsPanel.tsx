@@ -29,6 +29,7 @@ import {
   type ApprovalMode,
   type ApprovalSettingsBot,
   type BotId,
+  type BotBrain,
   type DeviceId,
   ErrorCode,
 } from "@bokybot/protocol";
@@ -48,7 +49,43 @@ export type SecurityClient = Pick<
   | "setBotDeviceApprovalMode"
   | "setApprovalMode"
   | "subscribeEvents"
->;
+> & Partial<Pick<HubClient,"request">>;
+
+function brainSummary(brain:BotBrain|null){
+  if(!brain)return "Automatic (uses your ready eligible brains; skips Antigravity)";
+  if(brain.kind==="api")return brain.model?`API brain · ${brain.model}`:"API brain";
+  const name=brain.runtimeId==="claude-code"?"Claude Code":brain.runtimeId==="codex"?"Codex":brain.runtimeId==="grok"?"Grok":"Unavailable";
+  return [name,brain.accountId==="default"?"Default account":brain.accountId,brain.model].filter(Boolean).join(" · ");
+}
+
+function ApprovalBrainSetting({client}:{client:SecurityClient}){
+  const nav=useNav();
+  const [summary,setSummary]=useState<string>();
+  const [member,setMember]=useState(false);
+  useEffect(()=>{
+    let current=true;
+    if(client.request)void client.request("brain.approval.get",{}).then(({brain})=>{
+      if(current)setSummary(brainSummary(brain));
+    }).catch((e:unknown)=>{
+      if(!current)return;
+      const forbidden=(e as {code?:number})?.code===ErrorCode.Forbidden;
+      setMember(forbidden);
+      setSummary(forbidden?"The Hub owner manages this setting.":"Couldn’t load the current Approval brain.");
+    });
+    return ()=>{current=false};
+  },[client]);
+  return <section aria-labelledby="approval-brain-heading" className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface p-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 id="approval-brain-heading" className="text-base font-semibold">Approval brain</h2>
+      {!member && <button type="button" className="min-h-11 rounded-card border border-border px-3 text-sm font-medium hover:bg-surface-2" onClick={()=>{
+        if(nav)nav.replace({overlay:"settings",section:"brains"});
+        else window.location.hash="#settings/brains";
+      }}>Change in Brains</button>}
+    </div>
+    {summary && <p className="break-words text-sm">{summary}</p>}
+    <p className="text-sm text-muted">Antigravity is skipped for approvals to avoid breaching Google&apos;s Terms of Service. Pick Claude Code, Codex, Grok, or an API brain in Brains.</p>
+  </section>;
+}
 
 const LOAD_FAILED = "Couldn't load your approval settings. Try again.";
 const SAVE_FAILED = "Couldn't save that. Try again.";
@@ -279,6 +316,7 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
         </ul>
       </section>
 
+      <ApprovalBrainSetting client={client}/>
       <p className="rounded-card border border-border bg-surface-2 px-3 py-2 text-sm">
         {SANDBOXED_ALWAYS_YOLO}
       </p>

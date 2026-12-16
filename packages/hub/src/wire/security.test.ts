@@ -237,23 +237,19 @@ describe("wireApprovals Approval Brain resolution", () => {
     h.storage.close();
   });
 
-  test("with no model anywhere, a routine tainted exec fails open and a destructive call fails closed with a reason", async () => {
+  test("with no model anywhere, tainted and destructive calls both ask for a person", async () => {
     const h = setup({ noModels: true });
-    expect(await h.sec.approvals.authorize(h.routineCall())).toEqual({
-      decision: "allow",
-      via: "model",
-    });
-
+    const tainted = h.sec.approvals.authorize(h.routineCall());
     const waiting = h.sec.approvals.authorize(h.destructiveCall());
     await new Promise((r) => setTimeout(r, 20));
-    const [pending] = h.storage.approvals.list(h.alice.user.id, {
-      status: "pending",
-    });
-    expect(pending?.bossReason).toContain(
-      "Boss couldn't review this high-impact action right now",
+    const cards=h.storage.approvals.list(h.alice.user.id,{status:"pending"});
+    expect(cards).toHaveLength(2);
+    for(const pending of cards)expect(pending.bossReason).toContain(
+      "The Approval brain wasn't available to review this automatically",
     );
     h.sec.approvals.close();
     expect((await waiting).decision).toBe("deny");
+    expect((await tainted).decision).toBe("deny");
     h.storage.close();
   });
 

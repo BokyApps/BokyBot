@@ -412,7 +412,7 @@ describe("Approval Brain: explicit harness resolution (forBrain)", () => {
     expect(
       h.resolver.forBrain({
         kind: "harness",
-        runtimeId: "grok",
+        runtimeId: "antigravity",
         accountId: "default",
       }),
     ).toBeNull();

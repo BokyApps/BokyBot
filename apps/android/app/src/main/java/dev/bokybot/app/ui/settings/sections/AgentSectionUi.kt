@@ -98,10 +98,11 @@ internal fun AgentPanel(
   settings: SettingsController,
   onShowToast: (String) -> Unit,
   tabs: List<String> = emptyList(),
+  initialTab: Int = 0,
   content: @Composable (AgentActions, Int) -> Unit,
 ) {
   val toast by rememberUpdatedState(onShowToast)
-  var tab by remember(settings) { mutableIntStateOf(0) }
+  var tab by remember(settings, initialTab) { mutableIntStateOf(initialTab) }
   key(settings, tab) {
     val actions = remember { AgentActions(settings) { toast(it) } }
     DisposableEffect(actions) { onDispose { actions.active = false } }

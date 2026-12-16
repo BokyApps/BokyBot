@@ -308,25 +308,25 @@ export function createBrains(options: BrainHandlerOptions): {
         "brain.approval.set": async (conn, { brain: sent }) => {
           owner(conn);
           const userId = conn.identity.userId;
-          const brain = sent === null ? null : await validBrain(userId, sent);
           // OB-99: judging approvals is automated work, and Antigravity answers only chats
           // the owner types; said by name so the owner knows why.
-          if (brain?.kind === "harness" && brain.runtimeId === "antigravity") {
+          if (sent && sent.kind !== "api" && sent.runtimeId === "antigravity") {
             throw new RpcError(
               ErrorCode.InvalidParams,
-              "approval brain: Antigravity answers only chats you type, so it can't judge approvals",
+              "approval brain: using Antigravity as an approval brain risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead",
             );
           }
-          // Only Claude Code, Codex (which have locked-down tool-less judge turns) and API
+          const brain = sent === null ? null : await validBrain(userId, sent);
+          // Only Claude Code, Codex and Grok (which have locked-down tool-less judge turns) and API
           // models can serve as the Approval Brain. Refuse other harnesses fail-closed.
           if (
             brain?.kind === "harness" &&
             brain.runtimeId !== "claude-code" &&
-            brain.runtimeId !== "codex"
+            brain.runtimeId !== "codex" && brain.runtimeId !== "grok"
           ) {
             throw new RpcError(
               ErrorCode.InvalidParams,
-              "approval brain: choose Claude Code, Codex, or an API model",
+              "approval brain: choose Claude Code, Codex, Grok, or an API brain",
             );
           }
           storage.db.transaction(() => {

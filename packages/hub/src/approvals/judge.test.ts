@@ -95,7 +95,7 @@ describe("Boss's review (Auto mode)", () => {
         {
           verdict: "escalate",
           reason:
-            "Boss thinks approving this would be a bad idea, but gave no details.",
+            "The Approval brain thinks approving this would be a bad idea, but gave no details.",
         },
       ],
       [
@@ -103,7 +103,7 @@ describe("Boss's review (Auto mode)", () => {
         {
           verdict: "escalate",
           reason:
-            "Boss gave an unclear answer about this action, so it wasn't approved automatically.",
+            "The Approval brain's reply was unclear or incomplete. Check it before allowing it.",
         },
       ],
       [
@@ -111,7 +111,7 @@ describe("Boss's review (Auto mode)", () => {
         {
           verdict: "escalate",
           reason:
-            "Boss gave an unclear answer about this action, so it wasn't approved automatically.",
+            "The Approval brain's reply was unclear or incomplete. Check it before allowing it.",
         },
       ],
     ] as const) {
@@ -135,7 +135,7 @@ describe("Boss's review (Auto mode)", () => {
     expect(parseBossReply("DENY")).toEqual({
       verdict: "escalate",
       reason:
-        "Boss thinks approving this would be a bad idea, but gave no details.",
+        "The Approval brain thinks approving this would be a bad idea, but gave no details.",
     });
   });
 
@@ -236,7 +236,7 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
       }),
       timeoutMs: 5,
     });
-    expect(await slow(input(clean))).toEqual({ verdict: "allow" });
+    expect(await slow(input(clean))).toMatchObject({ verdict: "escalate" });
   });
 
   test("a destructive, root, secret-place or tainted call fails closed with a plain-English reason", async () => {
@@ -248,9 +248,9 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
       [{ privileged: true, taintSources: [] }, "it runs as root"],
       [
         { secretPlaceAt: 1, taintSources: [] },
-        "it reaches a place that held a secret",
+        "it reaches a place where a password or key was found before",
       ],
-      [{ taintSources: ["web"] }, "this run has read untrusted content"],
+      [{ taintSources: ["web"] }, "this run read outside content such as web pages, files or command output"],
     ] as const) {
       for (const judge of [
         broken(),
@@ -261,11 +261,11 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
         const reason =
           verdict.verdict === "escalate" ? (verdict.reason ?? "") : "";
         expect(reason).toContain(
-          "Boss couldn't review this high-impact action right now",
+          "The Approval brain wasn't available to review this automatically",
         );
         expect(reason).toContain(words);
         expect(reason).toContain(
-          "Please check it yourself before allowing it.",
+          "Check it before allowing it.",
         );
       }
     }
@@ -661,9 +661,9 @@ describe("OB-88: incomplete judge streams never count as ALLOW", () => {
     ],
     ["EOF without a done event", [{ type: "text", text: "ALLOW" }]],
   ] as readonly [string, readonly LlmEvent[]][]) {
-    test(`ALLOW with ${label} is a failure: open on untainted routine, closed on tainted/destructive`, async () => {
-      expect(await judgeEvents(events, { taintSources: [] })).toEqual({
-        verdict: { verdict: "allow" },
+    test(`ALLOW with ${label} after text always escalates`, async () => {
+      expect(await judgeEvents(events, { taintSources: [] })).toMatchObject({
+        verdict: { verdict: "escalate" },
         seen: ["failed"],
       });
       const tainted = await judgeEvents(events, { taintSources: ["web"] });

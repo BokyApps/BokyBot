@@ -6,6 +6,18 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ApprovalCardBossWarningTest {
+  @Test
+  fun `stored and current reasons get the right heading`() {
+    for (kind in ApprovalReviewKind.entries) {
+      for (lead in kind.leads) assertEquals(kind, approvalReviewKind(" $lead. Check the action."))
+    }
+    assertEquals(ApprovalReviewKind.DENY, approvalReviewKind("This deletes your home folder."))
+    assertEquals(ApprovalReviewKind.DENY, approvalReviewKind("Approval brain says: Boss gave an unclear answer"))
+    assertEquals("The Approval brain couldn't check this one", approvalReviewKind("Boss wasn't available to review this automatically").heading)
+    assertEquals("The Approval brain leaves this one to you", approvalReviewKind("Boss cannot reliably verify this.").heading)
+    assertEquals("The Approval brain's answer was unclear", approvalReviewKind("Boss gave an unclear answer").heading)
+  }
+
   private fun approval(bossReason: String?) =
     Approval(
       id = "apr_1",
@@ -22,7 +34,7 @@ class ApprovalCardBossWarningTest {
 
   @Test
   fun `the callout heading matches the web card`() {
-    assertEquals("Why Boss thinks you should deny this", BOSS_REASON_HEADING)
+    assertEquals("Why the Approval brain thinks you should deny this", BOSS_REASON_HEADING)
   }
 
   @Test

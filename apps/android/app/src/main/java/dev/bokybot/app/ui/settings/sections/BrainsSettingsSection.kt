@@ -18,9 +18,10 @@ fun BrainsSettingsSection(
   usageState: SubscriptionUsageUiState = SubscriptionUsageUiState(),
   usageOnline: Boolean = false,
   onRefreshUsage: () -> Unit = {},
+  openApprovalBrain: Boolean = false,
 ) {
   val tabs = listOf("Providers", "Runtimes", "Presets & Defaults", "Capabilities", "Usage")
-  AgentPanel(settings, onShowToast, tabs) { actions, tab ->
+  AgentPanel(settings, onShowToast, tabs, initialTab = if (openApprovalBrain) 2 else 0) { actions, tab ->
     when (tab) {
       0 -> Providers(actions)
       1 -> Runtimes(actions)
@@ -255,6 +256,10 @@ internal fun ModelPicker(models: List<String>, model: String, change: (String) -
   AgentField("Model", model, change = change)
 }
 
+internal fun BrainView.canReviewApprovals() = ready && (
+  ref.kind == "api" || (ref.kind == "harness" && ref.runtimeId in setOf("claude-code", "codex", "grok"))
+)
+
 @Composable
 private fun Defaults(actions: AgentActions) {
   AgentData(actions, load = { getDefaultReasoning() }) { default ->
@@ -265,12 +270,13 @@ private fun Defaults(actions: AgentActions) {
   AgentData(actions, load = { listBrains().brains }) { brains ->
     AgentData(actions, load = { getApprovalBrain() }) { approval ->
       AgentCard("Approval brain") {
+        AgentNote(APPROVAL_BRAIN_NOTE)
         val names = brains.associate { it.id to it.label }
         var chosen by remember(approval) { mutableStateOf(approval.brain) }
-        AgentPick("Review requests with", chosen?.brainId.orEmpty(), listOf("") + brains.filter { it.ready }.map { it.id },
+        AgentPick("Review requests with", chosen?.brainId.orEmpty(), listOf("") + brains.filter { it.canReviewApprovals() }.map { it.id },
           { names[it] ?: it.ifBlank { "Automatic" } }) { id ->
           val brain = brains.find { it.id == id }
-          chosen = brain?.ref?.selection(brain.models.firstOrNull()?.id, null)
+          chosen = brain?.ref?.selection(if (brain.ref.kind == "api") brain.models.firstOrNull()?.id else null, null)
         }
         chosen?.let { brain ->
           val models = brains.find { it.id == brain.brainId }?.models.orEmpty()

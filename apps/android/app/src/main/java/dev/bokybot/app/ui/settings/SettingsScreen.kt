@@ -40,6 +40,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import dev.bokybot.app.ui.settings.sections.AdvancedHubSection
 import dev.bokybot.app.ui.settings.sections.BotsSettingsSection
 import dev.bokybot.app.ui.settings.sections.BrainsSettingsSection
+import dev.bokybot.app.ui.settings.sections.SecurityApprovalsSection
+import androidx.compose.material.icons.outlined.Security
 import dev.bokybot.app.ui.settings.sections.ConnectorsSettingsSection
 import dev.bokybot.app.ui.settings.sections.DevicesFullSection
 import dev.bokybot.app.ui.settings.sections.MemorySettingsSection
@@ -150,6 +152,7 @@ fun SettingsScreen(
   @Suppress("DEPRECATION")
   val clipboard = LocalClipboardManager.current
 
+  var openApprovalBrain by rememberSaveable(activeHub?.id) { mutableStateOf(false) }
   var selectedId by rememberSaveable(activeHub?.id) { mutableStateOf<String?>(null) }
   val section = SettingsSection.fromId(selectedId)?.takeIf { isOwner || !it.ownerOnly }
   val online = activeHub != null && hasSessionToken && connectionState == ConnectionState.Live
@@ -191,7 +194,14 @@ fun SettingsScreen(
                 onShowToast = onShowToast,
                 onRefreshBots = onRefreshBots,
               )
+              SettingsSection.SECURITY -> hubState.user?.let { user ->
+                SecurityApprovalsSection(settings, user, isOwner, onShowToast) {
+                  openApprovalBrain = true
+                  selectedId = SettingsSection.BRAINS.id
+                }
+              }
               SettingsSection.BRAINS -> BrainsSettingsSection(
+                openApprovalBrain = openApprovalBrain,
                 settings = settings,
                 onShowToast = onShowToast,
                 usageState = usageState,
@@ -258,7 +268,7 @@ fun SettingsScreen(
         // Owner only: shows the first read and any failure, and hides once the Hub reports no account.
         if (isOwner && !signedOut) SubscriptionUsageSettingsCard(usageState, online = online, onRefresh = onRefreshUsage)
         SettingsSection.visibleFor(isOwner).forEach { entry ->
-          SectionCard(entry) { selectedId = entry.id }
+          SectionCard(entry) { openApprovalBrain = false; selectedId = entry.id }
         }
         // Hubs Management
         Surface(
@@ -584,6 +594,7 @@ private fun connectionLabel(state: ConnectionState): String =
 private fun SectionCard(section: SettingsSection, onClick: () -> Unit) {
   val (icon, summary) = when (section) {
     SettingsSection.BOTS -> Icons.Outlined.SmartToy to "Names, behavior and tools"
+    SettingsSection.SECURITY -> Icons.Outlined.Security to "Approval mode and Approval brain"
     SettingsSection.BRAINS -> Icons.Outlined.Psychology to "Models and subscriptions"
     SettingsSection.CONNECTORS -> Icons.Outlined.Extension to "Mail, calendars and apps"
     SettingsSection.MEMORY -> Icons.Outlined.AutoAwesome to "What your bots remember"
