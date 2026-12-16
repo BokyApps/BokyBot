@@ -51,7 +51,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -73,6 +76,8 @@ import dev.bokybot.app.ui.settings.StepUpReauthDialog
 import dev.bokybot.app.ui.tasks.TasksScreen
 import dev.bokybot.app.ui.usage.SubscriptionUsageController
 import dev.bokybot.app.ui.usage.SubscriptionUsageTopBarChip
+import dev.bokybot.app.ui.usage.UsageFetcher
+import dev.bokybot.app.ui.usage.UsageSessionKey
 import kotlinx.serialization.Serializable
 
 @Serializable data object OnboardingRoute
@@ -149,14 +154,34 @@ fun BokyNavHost(
     remember(viewModel) {
       SubscriptionUsageController(
         scope = usageScope,
-        fetchUsage = { refresh -> viewModel.settings.rpc().usageSubscriptions(refresh) },
+        // Bound when a live stretch starts, to that Hub's client only: a read never follows a
+        // later Hub switch onto another session.
+        fetcherFor = { key ->
+          val rpc = viewModel.container.activeSettingsRpc()
+          if (rpc == null || viewModel.activeHub.value?.id != key.hubId) {
+            null
+          } else {
+            val bound: UsageFetcher = { refresh -> rpc.usageSubscriptions(refresh) }
+            bound
+          }
+        },
       )
     }
   DisposableEffect(usageController) { onDispose { usageController.close() } }
-  LaunchedEffect(usageController, activeHub?.id, hubState.user?.id, isOwner, connectionState) {
-    usageController.updateSession(activeHub?.id, hubState.user?.id, isOwner, connectionState)
+  // Poll only while the UI is at least STARTED.
+  val usageLifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+  val usageForeground = usageLifecycle.isAtLeast(Lifecycle.State.STARTED)
+  LaunchedEffect(usageController, usageForeground, activeHub?.id, hubState.user?.id, isOwner, connectionState) {
+    usageController.updateSession(
+      activeHub?.id, hubState.user?.id, isOwner, connectionState, foreground = usageForeground,
+    )
   }
-  val usageState by usageController.state.collectAsStateWithLifecycle()
+  val usageSession = UsageSessionKey(activeHub?.id, hubState.user?.id)
+  val usageControllerState by usageController.state.collectAsStateWithLifecycle()
+  // Matched against the session on screen now, so a Hub switch never flashes the old Hub's
+  // usage in the frame before the effect above rescopes the controller.
+  val usageState = usageControllerState.forSession(usageSession)
+  val usageOnline = connectionState is ConnectionState.Live
 
   val snackbarHostState = remember { SnackbarHostState() }
   var selectedTab by rememberSaveable { mutableStateOf(HomeTab.CHATS) }
@@ -368,6 +393,7 @@ fun BokyNavHost(
                 if (isOwner && connectionState is ConnectionState.Live) {
                   SubscriptionUsageTopBarChip(
                     state = usageState,
+                    online = usageOnline,
                     isOwner = isOwner,
                     onRefresh = { usageController.refresh(force = true) },
                     modifier = Modifier.padding(end = 8.dp),

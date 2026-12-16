@@ -194,6 +194,7 @@ fun SettingsScreen(
                 settings = settings,
                 onShowToast = onShowToast,
                 usageState = usageState,
+                usageOnline = online,
                 onRefreshUsage = onRefreshUsage,
               )
               SettingsSection.CONNECTORS -> ConnectorsSettingsSection(
@@ -249,8 +250,8 @@ fun SettingsScreen(
           if (signedOut) Button(onClick = { onSignIn(activeHub) }) { Text("Sign in") }
           else if (!online) OutlinedButton(onClick = onReconnect) { Text("Reconnect") }
         }
-        // Owner only; hidden until the Hub reports an account (the web's sidebar does the same).
-        if (isOwner && !signedOut) SubscriptionUsageSettingsCard(usageState, onRefreshUsage)
+        // Owner only: shows the first read and any failure, and hides once the Hub reports no account.
+        if (isOwner && !signedOut) SubscriptionUsageSettingsCard(usageState, online = online, onRefresh = onRefreshUsage)
         SettingsSection.visibleFor(isOwner).forEach { entry ->
           SectionCard(entry) { selectedId = entry.id }
         }

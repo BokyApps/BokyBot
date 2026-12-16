@@ -16,6 +16,7 @@ fun BrainsSettingsSection(
   settings: SettingsController,
   onShowToast: (String) -> Unit,
   usageState: SubscriptionUsageUiState = SubscriptionUsageUiState(),
+  usageOnline: Boolean = false,
   onRefreshUsage: () -> Unit = {},
 ) {
   val tabs = listOf("Providers", "Runtimes", "Presets & Defaults", "Capabilities", "Usage")
@@ -25,7 +26,7 @@ fun BrainsSettingsSection(
       1 -> Runtimes(actions)
       2 -> Defaults(actions)
       3 -> Capabilities(actions)
-      else -> Usage(actions, usageState, onRefreshUsage)
+      else -> Usage(actions, usageState, usageOnline, onRefreshUsage)
     }
   }
 }
@@ -443,10 +444,15 @@ internal fun dailyBudget(monthly: Long, days: Int): Long? =
   if (days in 28..31 && monthly >= days && monthly / days <= 1_000_000_000_000L) monthly / days else null
 
 @Composable
-private fun Usage(actions: AgentActions, usageState: SubscriptionUsageUiState, onRefreshUsage: () -> Unit) {
+private fun Usage(
+  actions: AgentActions,
+  usageState: SubscriptionUsageUiState,
+  usageOnline: Boolean,
+  onRefreshUsage: () -> Unit,
+) {
   var target by remember { mutableStateOf<String?>(null) }
   // Live subscription limits first, shared with the top bar so Refresh really asks the Hub again.
-  SubscriptionUsageCard(usageState, onRefreshUsage)
+  SubscriptionUsageCard(usageState, online = usageOnline, onRefresh = onRefreshUsage)
   AgentData(actions, load = { actions.settings.account.members() }) { members ->
     val names = members.associate { it.userId to it.loginName }
     val user = target ?: members.find { it.role == "owner" }?.userId

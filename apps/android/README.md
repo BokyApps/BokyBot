@@ -138,9 +138,13 @@ read live from the Hub's `usage.subscriptions`; the app keeps no copy of its own
 `SubscriptionUsageController` (`ui/usage/`) feeds three places: a cycling heart pill in the top bar
 (tap for the full panel in a bottom sheet), a collapsible card at the top of Settings, and the top of
 Brains › Usage. It reads once when the connection goes live (the Hub's 5-minute cache answers), polls
-every 5 minutes while live, and Refresh sends `refresh: true`. Changing Hub or user, losing
-ownership, or signing out wipes what was shown at once and drops any reply still in flight. A
-member never calls `usage.subscriptions`.
+every 5 minutes while live and the UI is at least STARTED, and Refresh sends `refresh: true`.
+Each live stretch reads through the client of the session it belongs to, and screens show the
+state only while its session key matches the active Hub and user. Changing Hub or user, losing
+ownership, or signing out wipes what was shown at once and drops any reply still in flight; a
+`FORBIDDEN` / `PERMISSION_DENIED` / `UNAUTHENTICATED` answer also clears it and stops polling
+until a new session or the owner's Retry. Freshness is the oldest `checkedAt` the Hub reported.
+A member never calls `usage.subscriptions`.
 
 ## Widget and shortcuts
 

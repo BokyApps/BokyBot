@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -75,10 +76,13 @@ private val HpRed = Color(0xFFE5484D)
 private val HpInk = Color(0xFF14161C)
 private val HpTrack = Color(0xFF2A2D36)
 
-// Darker shades of the same hues, for the percentage text on a light surface (≥ 4.5:1).
-private val HpGreenText = Color(0xFF1B7A35)
-private val HpAmberText = Color(0xFF8A5A00)
-private val HpRedText = Color(0xFFB3261E)
+// Percentage text in the same hues, at ≥ 4.5:1 (WCAG AA) on both surfaceContainerLow and
+// surfaceContainerHigh: darker shades on light (5.2:1, 5.8:1, 6.3:1 on the higher container),
+// and on dark the web's green and amber (6.0:1, 7.9:1) with a lighter red (6.3:1).
+private val HpGreenTextLight = Color(0xFF156E2D)
+private val HpAmberTextLight = Color(0xFF7A4F00)
+private val HpRedTextLight = Color(0xFFA1201A)
+private val HpRedTextDark = Color(0xFFFF8A8D)
 
 /** The bar and heart colour for [level], as the web's `--hp-color`. */
 fun hpColor(level: HpLevel): Color =
@@ -88,15 +92,14 @@ fun hpColor(level: HpLevel): Color =
     HpLevel.LOW -> HpRed
   }
 
-/** The percentage text colour for [level]: the bar colour on dark, a darker shade on light. */
+/** The percentage text colour for [level], legible on the theme's surfaces (see above). */
 @Composable
 fun hpTextColor(level: HpLevel): Color {
   val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-  if (dark) return hpColor(level)
   return when (level) {
-    HpLevel.HIGH -> HpGreenText
-    HpLevel.MID -> HpAmberText
-    HpLevel.LOW -> HpRedText
+    HpLevel.HIGH -> if (dark) HpGreen else HpGreenTextLight
+    HpLevel.MID -> if (dark) HpAmber else HpAmberTextLight
+    HpLevel.LOW -> if (dark) HpRedTextDark else HpRedTextLight
   }
 }
 
@@ -276,17 +279,22 @@ private fun UsageStatus(state: SubscriptionUsageUiState, nowMs: Long) {
 }
 
 @Composable
-private fun UsageRefreshButton(busy: Boolean, onRefresh: () -> Unit) {
-  IconButton(onClick = onRefresh, enabled = !busy) {
+private fun UsageRefreshButton(busy: Boolean, online: Boolean, onRefresh: () -> Unit) {
+  IconButton(onClick = onRefresh, enabled = online && !busy) {
     Icon(Icons.Outlined.Refresh, contentDescription = "Refresh usage")
   }
 }
 
 /** The bars themselves, with the error banner and the empty and loading states. */
 @Composable
-private fun SubscriptionUsageBody(state: SubscriptionUsageUiState, onRefresh: () -> Unit, nowMs: Long) {
+private fun SubscriptionUsageBody(
+  state: SubscriptionUsageUiState,
+  online: Boolean,
+  onRefresh: () -> Unit,
+  nowMs: Long,
+) {
   Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    state.error?.let { UsageErrorBanner(it, onRefresh, retryEnabled = !state.busy) }
+    state.error?.let { UsageErrorBanner(it, onRefresh, retryEnabled = online && !state.busy) }
     when {
       hasUsageAccounts(state.subscriptions) -> {
         val blocks =
@@ -317,6 +325,7 @@ private fun SubscriptionUsageBody(state: SubscriptionUsageUiState, onRefresh: ()
 @Composable
 fun SubscriptionUsageContent(
   state: SubscriptionUsageUiState,
+  online: Boolean,
   onRefresh: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -329,9 +338,9 @@ fun SubscriptionUsageContent(
         style = MaterialTheme.typography.titleMedium,
       )
       UsageStatus(state, nowMs)
-      UsageRefreshButton(state.busy, onRefresh)
+      UsageRefreshButton(state.busy, online, onRefresh)
     }
-    SubscriptionUsageBody(state, onRefresh, nowMs)
+    SubscriptionUsageBody(state, online, onRefresh, nowMs)
   }
 }
 
@@ -339,11 +348,12 @@ fun SubscriptionUsageContent(
 @Composable
 fun SubscriptionUsageCard(
   state: SubscriptionUsageUiState,
+  online: Boolean,
   onRefresh: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   OutlinedCard(modifier.fillMaxWidth()) {
-    SubscriptionUsageContent(state, onRefresh, Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 16.dp))
+    SubscriptionUsageContent(state, online, onRefresh, Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 16.dp))
   }
 }
 
@@ -357,6 +367,7 @@ fun SubscriptionUsageCard(
 fun SubscriptionUsageTopBarChip(
   state: SubscriptionUsageUiState,
   isOwner: Boolean,
+  online: Boolean,
   onRefresh: () -> Unit,
   modifier: Modifier = Modifier,
   cycleMs: Long = USAGE_CYCLE_MS,
@@ -388,6 +399,16 @@ fun SubscriptionUsageTopBarChip(
     ) {
       PixelHeartIcon(current.leftPercent, hpColor(current.level))
       Spacer(Modifier.width(6.dp))
+      // Which limit is on show ("Codex · Weekly"), as the web's button names it.
+      Text(
+        current.label,
+        modifier = Modifier.widthIn(max = 140.dp),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Spacer(Modifier.width(6.dp))
       Text(
         "${current.leftPercent}%",
         style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
@@ -403,6 +424,7 @@ fun SubscriptionUsageTopBarChip(
     ) {
       SubscriptionUsageContent(
         state = state,
+        online = online,
         onRefresh = onRefresh,
         modifier =
           Modifier
@@ -415,29 +437,40 @@ fun SubscriptionUsageTopBarChip(
 
 /**
  * The Settings root's usage card for the owner: collapsed, one line with the lowest limit's
- * heart; expanded, every brain's bars. Shows nothing until the Hub reported an account.
+ * heart; expanded, every brain's bars. The first read and any failure (with Retry) show here too;
+ * it hides only when there is nothing to say: no account reported, or nothing read yet.
  */
 @Composable
 fun SubscriptionUsageSettingsCard(
   state: SubscriptionUsageUiState,
+  online: Boolean,
   onRefresh: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  if (!hasUsageAccounts(state.subscriptions)) return
+  val hasAccounts = hasUsageAccounts(state.subscriptions)
+  val firstRead = state.loading && !state.loaded
+  if (!hasAccounts && !firstRead && state.error == null) return
   var expanded by rememberSaveable { mutableStateOf(false) }
   val nowMs = rememberNowMs()
   val entries = remember(state.subscriptions) { usageTickerEntries(state.subscriptions) }
   val lowest = entries.minByOrNull { it.leftPercent }
+  // Without bars there is nothing to collapse: loading or the error shows straight away.
+  val showBody = expanded || !hasAccounts
   Surface(
     shape = RoundedCornerShape(16.dp),
     color = MaterialTheme.colorScheme.surfaceContainerLow,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
     modifier = modifier.fillMaxWidth(),
   ) {
-    Column(Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = if (expanded) 14.dp else 6.dp)) {
+    Column(Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = if (showBody) 14.dp else 6.dp)) {
       Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Row(
-          Modifier.weight(1f).clickable(onClickLabel = if (expanded) "Hide usage" else "Show usage") { expanded = !expanded }
+          Modifier
+            .weight(1f)
+            .clickable(
+              enabled = hasAccounts,
+              onClickLabel = if (expanded) "Hide usage" else "Show usage",
+            ) { expanded = !expanded }
             .padding(vertical = 6.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -455,22 +488,24 @@ fun SubscriptionUsageSettingsCard(
                   overflow = TextOverflow.Ellipsis,
                 )
               }
-            } else {
+            } else if (hasAccounts) {
               MutedText(formatUpdatedAgo(state.lastUpdatedAtMs, nowMs) ?: "Tap to see each brain")
             }
           }
-          Icon(
-            if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          if (hasAccounts) {
+            Icon(
+              if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
-        UsageRefreshButton(state.busy, onRefresh)
+        UsageRefreshButton(state.busy, online, onRefresh)
       }
-      if (expanded) {
+      if (showBody) {
         Column(Modifier.padding(end = 10.dp, top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Row(verticalAlignment = Alignment.CenterVertically) { UsageStatus(state, nowMs) }
-          SubscriptionUsageBody(state, onRefresh, nowMs)
+          SubscriptionUsageBody(state, online, onRefresh, nowMs)
         }
       } else {
         state.error?.let {
