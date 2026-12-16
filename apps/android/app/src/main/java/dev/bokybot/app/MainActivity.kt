@@ -49,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -345,7 +346,7 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     val page by host.pageState.collectAsStateWithLifecycle()
     val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
     val connection by viewModel.connectionState.collectAsStateWithLifecycle()
-    val webSurfaceArgb = HubWebViewHost.surfaceBackgroundColor(darkTheme)
+    val webSurfaceArgb = webThemeBg?.toArgb() ?: HubWebViewHost.surfaceBackgroundColor(darkTheme)
 
     // First signed-in connection: ask for notifications once (API 33+), as the native app did.
     LaunchedEffect(activeHub?.id, signedIn, connection == ConnectionState.Live) {
