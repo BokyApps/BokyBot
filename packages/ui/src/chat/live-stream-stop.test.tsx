@@ -41,7 +41,13 @@ test("live streaming text replaces ThoughtBubble, Stop button & Escape cancel th
   // Prominent Stop button calls onStopRun, and is the ONLY Stop button while composer is mounted.
   const stopBtn = q.getByTestId("composer-stop");
   expect(stopBtn.className).not.toContain("text-white");
-  expect(stopBtn.className).toContain("text-danger");
+  expect(stopBtn.className).toContain("text-fg");
+  const stopIcon = stopBtn.querySelector<HTMLElement>('[aria-hidden="true"]');
+  const stopLabel = stopBtn.querySelector<HTMLElement>(
+    "span:not([aria-hidden])",
+  );
+  expect(stopIcon?.className).toContain("text-danger");
+  expect(stopLabel?.className).toContain("text-fg");
   const supervisionBar = q.getByTestId("live-supervision-bar");
   expect(
     rtl.within(supervisionBar).queryByRole("button", { name: /Stop/i }),

@@ -798,7 +798,7 @@ export function Composer({
         event.preventDefault();
         addFiles(Array.from(event.dataTransfer.files), false);
       }}
-      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4 md:pt-2.5 md:pb-3"
+      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4 md:pt-2.5 md:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
     >
       {fileError !== undefined ? (
         <p role="alert" className="mb-2 text-sm text-danger">
@@ -843,7 +843,7 @@ export function Composer({
       ) : null}
       <div
         data-testid="composer-card"
-        className={`flex min-w-0 flex-col rounded-[calc(var(--radius)+6px)] border border-border bg-bg p-1.5 transition-colors focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15 ${
+        className={`flex min-w-0 flex-col rounded-[calc(var(--radius)+6px)] border border-border bg-bg p-1.5 transition-colors has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:ring-2 has-[textarea:focus-visible]:ring-accent/25 ${
           !enabled ? "opacity-75" : ""
         }`}
       >
@@ -876,19 +876,23 @@ export function Composer({
                 aria-label="Cancel reply"
                 title="Cancel reply (Esc)"
                 onClick={onClearReply}
-                className="inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-sm text-muted hover:bg-surface-2 hover:text-fg md:size-7"
+                className="-my-1.5 inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-sm text-muted hover:bg-surface-2 hover:text-fg md:my-0 md:size-7"
               >
                 ✕
               </button>
             ) : null}
           </div>
         ) : null}
-        <ComposerAttachments
-          items={items}
-          onRemove={remove}
-          onRetry={startUpload}
-          onPreview={(item, src) => openPreview(item, src)}
-        />
+        {items.length > 0 ? (
+          <div className="px-2">
+            <ComposerAttachments
+              items={items}
+              onRemove={remove}
+              onRetry={startUpload}
+              onPreview={(item, src) => openPreview(item, src)}
+            />
+          </div>
+        ) : null}
         {/* Tier 1: Full-width textarea. While dictating, the draft stays readable above
             the strip (or out of the way when there is none yet). */}
         <div
@@ -1037,7 +1041,7 @@ export function Composer({
               shortcut={dictationPrefs.dictationShortcut}
             />
           ) : null}
-          {steering && onStop && !dictating ? (
+          {steering && onStop ? (
             <button
               type="button"
               data-testid="composer-stop"
@@ -1045,20 +1049,20 @@ export function Composer({
               title="Stop this reply (Esc)"
               disabled={stopping}
               onClick={onStop}
-              className="inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border border-danger/45 bg-danger/12 px-0 text-sm font-medium text-danger transition-colors hover:bg-danger/20 disabled:opacity-50 md:px-3"
+              className="inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-0 text-sm font-medium text-fg transition-colors hover:bg-danger/18 disabled:opacity-50 md:px-3"
             >
               {stopping ? (
                 <span
                   aria-hidden="true"
-                  className="icon-mask icon-spinner dictation-spin size-4"
+                  className="icon-mask icon-spinner dictation-spin size-4 text-danger"
                 />
               ) : (
                 <span
                   aria-hidden="true"
-                  className="inline-block size-3 rounded-[3px] bg-current"
+                  className="inline-block size-3 rounded-[3px] bg-current text-danger"
                 />
               )}
-              <span className="hidden md:inline">
+              <span className="hidden text-fg md:inline">
                 {stopping ? "Stopping…" : "Stop"}
               </span>
             </button>

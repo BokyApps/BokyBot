@@ -426,7 +426,7 @@ try {
       if (viewport.width < 768) {
         await page.getByRole("button", { name: "Chats", exact: true }).click();
       }
-      await page.getByRole("button", { name: "Tasks", exact: true }).click();
+      await page.getByRole("button", { name: /^Tasks/ }).click();
       assert(
         await page.evaluate(
           `window.voiceTracks.every(track => track.readyState === 'ended')`,

@@ -811,7 +811,7 @@ export function ConversationPane({
   return (
     <>
       {selected || starting || headerBot ? (
-        <header className="@container/chathead flex shrink-0 flex-nowrap items-center gap-1 border-b border-border bg-surface px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:gap-2 md:px-3 md:py-2">
+        <header className="@container/chathead relative z-20 flex shrink-0 flex-nowrap items-center gap-1 border-b border-border bg-surface px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:gap-2 md:px-3 md:py-2">
           {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
               own "All bots" button goes back to the bot list; two "Chats" buttons crowded
               the bot name and the brain line. Without a drawer (a bare ChatView), keep the
@@ -988,11 +988,9 @@ export function ConversationPane({
                   ) : null}
                 </div>
               ) : null}
-              {selected &&
-              (canEditTopic ||
-                canDeleteTopic ||
-                (bot && onRestart) ||
-                (widget && headerFor)) ? (
+              {(selected &&
+                (canEditTopic || canDeleteTopic || (bot && onRestart))) ||
+              (widget && headerFor) ? (
                 <div
                   ref={moreRef}
                   className={
@@ -1024,7 +1022,7 @@ export function ConversationPane({
                       onKeyDown={menuKeys}
                       className="absolute right-0 top-full z-20 mt-1 flex w-48 flex-col gap-0.5 rounded-card border border-border bg-surface p-1 shadow-lg"
                     >
-                      {bot && onRestart ? (
+                      {selected && bot && onRestart ? (
                         <MenuItem
                           mobileOnly
                           disabled={restart?.state === "busy"}
