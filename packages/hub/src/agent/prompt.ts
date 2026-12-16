@@ -183,6 +183,7 @@ function tasksSection(
     has("task_checkin") ||
     has("task_handoff") ||
     has("task_settle") ||
+    has("task_cancel") ||
     taskContext !== undefined;
   if (!hasAny) return "";
   const lines = ["## Background tasks"];
@@ -225,9 +226,14 @@ function tasksSection(
       `Hand off a background task thread to another bot suited for the next stage with ${name("task_handoff")} (params: { taskId, bot, note? }).`,
     );
   }
+  if (has("task_cancel")) {
+    lines.push(
+      `When the user asks to stop or cancel a background task, including one running or paused for approval, call ${name("task_cancel")} with { taskId }. This also cancels queued follow-ups, pending approvals and scheduled check-ins.`,
+    );
+  }
   if (has("task_settle")) {
     lines.push(
-      `Settle, reopen, or keep a background task open with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }; defaults to "settled").`,
+      `Settle, reopen, or keep a background task open with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }; defaults to "settled"). Settling stops active runs, pending approvals and check-ins. A turn settling its own task can still finish its reply.`,
     );
   }
   if (!taskContext && has("task_checkin")) {
