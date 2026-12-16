@@ -200,11 +200,18 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
   const livePrefs = useLivePreferences(client);
+  const liveVersionRef = useRef(0);
+  const livePrefsRef = useRef<NotificationPreferences | undefined>(livePrefs);
 
   // Another device (or tab) changed the categories: show what the Hub now enforces. A
-  // toggle being saved here wins; its own answer carries the merged result.
+  // toggle being saved here defers live application until the save completes so in-flight
+  // switches don't jump backward, while liveVersionRef prevents stale GET responses from
+  // overwriting a newer live push.preferences.changed event.
   useEffect(() => {
-    if (!livePrefs || savingRef.current) return;
+    if (!livePrefs) return;
+    liveVersionRef.current += 1;
+    livePrefsRef.current = livePrefs;
+    if (savingRef.current) return;
     setPrefs({ ...livePrefs });
   }, [livePrefs]);
 
@@ -217,13 +224,16 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
 
   useEffect(() => {
     let live = true;
+    const versionBefore = liveVersionRef.current;
     setPrefsLoading(true);
     setPrefsError(undefined);
     void client
       .pushPreferencesGet()
       .then((res) => {
         if (!live) return;
-        setPrefs(res.preferences);
+        if (liveVersionRef.current === versionBefore) {
+          setPrefs(res.preferences);
+        }
         setPrefsError(undefined);
       })
       .catch(() => {
@@ -242,16 +252,30 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
     if (prefsLoading || savingRef.current) return;
     const prev = prefs;
     const next = !prev[key];
+    const versionBeforeSave = liveVersionRef.current;
     savingRef.current = true;
     setSavingKey(key);
     setPrefsError(undefined);
     setPrefs({ ...prev, [key]: next });
     try {
       const res = await client.pushPreferencesSet({ [key]: next });
-      if (mountedRef.current) setPrefs(res.preferences);
+      if (mountedRef.current) {
+        if (
+          liveVersionRef.current !== versionBeforeSave &&
+          livePrefsRef.current
+        ) {
+          setPrefs({ ...livePrefsRef.current });
+        } else {
+          setPrefs(res.preferences);
+        }
+      }
     } catch (error) {
       if (mountedRef.current) {
-        setPrefs(prev);
+        setPrefs(
+          liveVersionRef.current !== versionBeforeSave && livePrefsRef.current
+            ? { ...livePrefsRef.current }
+            : prev,
+        );
         setPrefsError(savePreferencesErrorText(error));
       }
     } finally {

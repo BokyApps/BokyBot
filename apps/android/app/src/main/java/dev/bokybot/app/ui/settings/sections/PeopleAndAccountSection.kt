@@ -123,6 +123,13 @@ private fun Profile(user: User, isOwner: Boolean, settings: SettingsController, 
 private fun Categories(settings: SettingsController, toast: (String) -> Unit) {
   val data = rememberPanel { settings.notificationPreferences() }
   val actions = rememberActions(settings, toast)
+  LaunchedEffect(settings) {
+    settings.liveNotificationPreferences.collect { updated ->
+      if (!actions.busy) {
+        data.state = SectionLoad.Ready(updated)
+      }
+    }
+  }
   fun change(patch: NotificationPreferencesPatch) {
     actions.run("Change notification categories", { settings.setNotificationPreferences(patch) }) {
       data.state = SectionLoad.Ready(it)

@@ -11,6 +11,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.Test
 
 class NotificationPreferencesStoreTest {
@@ -80,5 +84,35 @@ class NotificationPreferencesStoreTest {
       put("seq", 8); put("ts", 100); put("type", "push.preferences.changed")
       putJsonObject("data") { put("preferences", "tasks") }
     }))
+  }
+
+  @Test fun `setIfUnchanged rejects stale get after a newer live change or sign-out clear`() {
+    val kv = MemoryKeyValue()
+    val store = NotificationPreferencesStore(kv)
+    val beforeGet = store.version("hub_a")
+    // Newer live push.preferences.changed arrives while get is in flight.
+    store.set("hub_a", NotificationPreferences(tasks = true))
+    assertFalse(store.setIfUnchanged("hub_a", beforeGet, NotificationPreferences(tasks = false)))
+    assertTrue(store.get("hub_a").tasks)
+
+    val beforeSignOut = store.version("hub_a")
+    store.clear("hub_a")
+    assertFalse(store.setIfUnchanged("hub_a", beforeSignOut, NotificationPreferences(tasks = true)))
+    assertFalse(store.get("hub_a").tasks)
+
+    val fresh = store.version("hub_a")
+    assertTrue(store.setIfUnchanged("hub_a", fresh, NotificationPreferences(tasks = true, routines = false)))
+    assertEquals(NotificationPreferences(tasks = true, routines = false), store.get("hub_a"))
+  }
+
+  @Test fun `updates flow emits live changes for Settings UI`() = runTest {
+    val store = NotificationPreferencesStore(MemoryKeyValue())
+    val seen = mutableListOf<Pair<String, NotificationPreferences>>()
+    val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+      store.updates.collect { seen += it }
+    }
+    store.set("hub_a", NotificationPreferences(tasks = true))
+    assertEquals(listOf("hub_a" to NotificationPreferences(tasks = true)), seen)
+    job.cancel()
   }
 }

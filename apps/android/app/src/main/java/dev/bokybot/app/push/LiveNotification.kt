@@ -5,7 +5,6 @@ import dev.bokybot.app.protocol.HubEvent
 import dev.bokybot.app.protocol.Message
 import dev.bokybot.app.protocol.NotificationPreferences
 import dev.bokybot.app.protocol.Run
-import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.state.HubState
 
 /**
@@ -64,16 +63,24 @@ object LiveNotification {
         val answer = state.messages[run.conversationId].orEmpty()
           .lastOrNull { it.runId == run.id && it.isReply() }
         val task = state.tasks.values.firstOrNull { it.conversationId == run.conversationId }
-        category = categoryOf(run, answer != null, task, state) ?: return null
+        val isTaskRun = task != null || run.trigger == "task"
+        category = categoryOf(run, answer != null, isTaskRun, state) ?: return null
         conversationId = run.conversationId
         botId = run.botId
         kind = when {
-          task != null && run.status == "succeeded" -> PushPayload.Kind.NOTE
+          isTaskRun && run.status == "succeeded" -> PushPayload.Kind.NOTE
           run.trigger == "routine" -> PushPayload.Kind.ROUTINE
           else -> PushPayload.Kind.MESSAGE
         }
         body = when {
-          task != null -> if (run.status == "failed") "Task failed: ${task.title}" else "Task completed: ${task.title}"
+          isTaskRun -> {
+            val title = task?.title?.ifBlank { null }
+            if (run.status == "failed") {
+              if (title != null) "Task failed: $title" else "Task failed"
+            } else {
+              if (title != null) "Task completed: $title" else "Task completed"
+            }
+          }
           run.status == "failed" -> "Run failed"
           else -> answer?.text?.ifBlank { "Reply ready" } ?: "Reply ready"
         }
@@ -145,7 +152,7 @@ object LiveNotification {
    * The Hub's `wakeFor` for `run.finished`, in the same order: null when the run is not
    * news (no answer of its own: a handoff, a check-in or tool turn, a delegated helper).
    */
-  private fun categoryOf(run: Run, answered: Boolean, task: Task?, state: HubState): NotificationCategory? {
+  private fun categoryOf(run: Run, answered: Boolean, isTaskRun: Boolean, state: HubState): NotificationCategory? {
     if (run.trigger == "proactive") {
       return if (run.status == "succeeded" && answered) NotificationCategory.MESSAGES else null
     }
@@ -155,7 +162,7 @@ object LiveNotification {
     }
     return when {
       run.status == "failed" -> NotificationCategory.ERRORS
-      task != null -> NotificationCategory.TASKS
+      isTaskRun -> NotificationCategory.TASKS
       run.trigger == "routine" -> NotificationCategory.ROUTINES
       else -> NotificationCategory.MESSAGES
     }

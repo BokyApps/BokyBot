@@ -180,7 +180,7 @@ function wakeFor(
     if (run.status === "failed") {
       return { urgency: "normal", topic: "error", category: "errors" };
     }
-    if (isTaskConversation(run)) {
+    if (isTaskConversation(run) || run.trigger === "task") {
       return { urgency: "normal", topic: "task", category: "tasks" };
     }
     // A routine run is unattended, so its result is a routine wake-up.

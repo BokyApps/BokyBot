@@ -313,4 +313,22 @@ class LiveNotificationTest {
       ),
     )
   }
+
+  @Test fun `task-triggered run is still gated by tasks even before state tasks finishes loading`() {
+    val taskRun = run.copy(id = "run_uncached_task", trigger = "task", status = "succeeded")
+    val state = HubState(
+      bots = listOf(Bot(id = "bot_boss", name = "Boss")),
+      messages = mapOf(taskRun.conversationId to listOf(answer.copy(id = "msg_uncached", runId = taskRun.id))),
+    )
+    // Default preferences (tasks = false) must NOT fall through to messages.
+    assertNull(LiveNotification.preview(HubEvent.RunFinished(20, 700, taskRun), state))
+    // When tasks = true, it notifies as a task completion (NOTE).
+    val shown = LiveNotification.preview(
+      HubEvent.RunFinished(20, 700, taskRun),
+      state,
+      NotificationPreferences(tasks = true),
+    )!!
+    assertEquals(PushPayload.Kind.NOTE, shown.kind)
+    assertEquals("Task completed", shown.body)
+  }
 }

@@ -36,9 +36,9 @@ class SettingsControllerNotificationPreferencesTest {
       rpcProvider = { HubSettingsRpcClient(transport) },
       account = SettingsAccountApi(AuthHttpClient(OkHttpClient(), false), { null }, { null }),
       stepUp = StepUpCoordinator(this, { _, _ -> error("no step-up") }, { false }),
-      notificationPreferencesSink = {
+      notificationPreferencesSink = { onlyIfUnchanged ->
         val bound = activeHub
-        ({ prefs -> cached += bound to prefs })
+        ({ prefs -> cached += "$bound:$onlyIfUnchanged" to prefs })
       },
     )
     assertEquals(NotificationPreferences(), controller.notificationPreferences())
@@ -48,9 +48,9 @@ class SettingsControllerNotificationPreferencesTest {
     controller.setNotificationPreferences(NotificationPreferencesPatch(tasks = false))
     assertEquals(
       listOf(
-        "hub_a" to NotificationPreferences(),
-        "hub_a" to NotificationPreferences(tasks = true),
-        "hub_b" to NotificationPreferences(tasks = false),
+        "hub_a:true" to NotificationPreferences(),
+        "hub_a:false" to NotificationPreferences(tasks = true),
+        "hub_b:false" to NotificationPreferences(tasks = false),
       ),
       cached,
     )

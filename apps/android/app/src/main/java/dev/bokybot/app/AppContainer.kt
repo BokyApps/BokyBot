@@ -50,7 +50,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -115,13 +118,38 @@ class AppContainer(context: Context) {
   /** The settings client for the active Hub right now (no flow lag after a Hub switch). */
   fun activeSettingsRpc(): HubSettingsRpcClient? = _activeClient.value?.let { HubSettingsRpcClient.forClient(it) }
 
-  /** Files a Hub's answered notification categories under the Hub active right now. */
-  fun activeNotificationPreferencesSink(): (NotificationPreferences) -> Unit {
-    val hubId = _activeClient.value?.hub?.id ?: return {}
+  /**
+   * Files a Hub's answered notification categories under the active client right now.
+   * Rejects late responses if the user signed out or switched Hubs while the RPC was in flight;
+   * when [onlyIfUnchanged] is true (`push.preferences.get`), also rejects responses older than
+   * a newer live `push.preferences.changed` event or Settings `.set`.
+   */
+  fun activeNotificationPreferencesSink(onlyIfUnchanged: Boolean = false): (NotificationPreferences) -> Unit {
+    val client = _activeClient.value ?: return {}
+    val hubId = client.hub.id
+    val expectedVersion = if (onlyIfUnchanged) notificationPreferences.version(hubId) else 0L
     return { preferences ->
-      if (hubStore.list().any { it.id == hubId }) notificationPreferences.set(hubId, preferences)
+      if (_activeClient.value === client &&
+          secretStore.getSessionToken(hubId) != null &&
+          hubStore.list().any { it.id == hubId }) {
+        if (onlyIfUnchanged) {
+          notificationPreferences.setIfUnchanged(hubId, expectedVersion, preferences)
+        } else {
+          notificationPreferences.set(hubId, preferences)
+        }
+      }
     }
   }
+
+  /** Live preference updates for whichever Hub is currently active (for Settings UI). */
+  val activeNotificationPreferencesUpdates: Flow<NotificationPreferences> =
+    notificationPreferences.updates.mapNotNull { (hubId, preferences) ->
+      if (_activeClient.value?.hub?.id == hubId && secretStore.getSessionToken(hubId) != null) {
+        preferences
+      } else {
+        null
+      }
+    }
 
   /** Account & People HTTP calls bound to the active Hub's origin and session token. */
   val accountApi =
@@ -431,6 +459,7 @@ class AppContainer(context: Context) {
    * failed call, keeps the cached (or default) categories.
    */
   private fun refreshNotificationPreferences(hub: Hub, client: HubRpcClient) {
+    val expectedVersion = notificationPreferences.version(hub.id)
     appScope.launch {
       val preferences =
         try {
@@ -439,7 +468,7 @@ class AppContainer(context: Context) {
           return@launch
         }
       if (_activeClient.value === client && secretStore.getSessionToken(hub.id) != null) {
-        notificationPreferences.set(hub.id, preferences)
+        notificationPreferences.setIfUnchanged(hub.id, expectedVersion, preferences)
       }
     }
   }
