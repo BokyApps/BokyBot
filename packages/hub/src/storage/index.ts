@@ -14,6 +14,7 @@ export type {
   AuditRepo,
   NewAuditEntry,
 } from "./audit.ts";
+export type { BotDeviceApprovalModesRepo } from "./bot-device-approval-modes.ts";
 export type { BotPatch, BotsRepo, NewBot } from "./bots.ts";
 export type {
   ConversationPatch,
