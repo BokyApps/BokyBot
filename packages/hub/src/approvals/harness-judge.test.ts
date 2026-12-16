@@ -730,7 +730,7 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
         '{"hooks":{"pre":"evil"}}',
       );
 
-      let observed: {
+      type Observed = {
         home: string;
         grokHome: string;
         authContent: string | null;
@@ -739,7 +739,8 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
         hasMcp: boolean;
         hasTrust: boolean;
         hasClaude: boolean;
-      } | null = null;
+      };
+      const seen: Observed[] = [];
 
       const resolver = harnessJudgeResolver({
         binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
@@ -750,7 +751,7 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
           const grokHome = r.env.GROK_HOME ?? "";
           const authPath = join(grokHome, "auth.json");
           const authExists = existsSync(authPath);
-          observed = {
+          seen.push({
             home,
             grokHome,
             authContent: authExists ? await readFile(authPath, "utf8") : null,
@@ -759,7 +760,7 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
             hasMcp: existsSync(join(grokHome, "mcp.json")),
             hasTrust: existsSync(join(grokHome, "trusted_folders.toml")),
             hasClaude: existsSync(join(home, ".claude")),
-          };
+          });
           return { code: 0, stdout: "ALLOW" };
         },
       });
@@ -771,18 +772,20 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
         },
       );
       expect(res.kind).toBe("answer");
-      expect(observed).not.toBeNull();
-      expect(observed?.home).not.toBe(persistentHome);
-      expect(observed?.home).toContain("grok-home");
-      expect(observed?.grokHome).toBe(join(observed?.home ?? "", ".grok"));
-      expect(observed?.authContent).toBe('{"token":"grok-ok"}');
-      expect(observed?.authMode).toBe(0o600);
-      expect(observed?.hasSettings).toBe(false);
-      expect(observed?.hasMcp).toBe(false);
-      expect(observed?.hasTrust).toBe(false);
-      expect(observed?.hasClaude).toBe(false);
+      const observed = seen[0];
+      expect(observed).toBeDefined();
+      if (!observed) throw new Error("expected Grok run");
+      expect(observed.home).not.toBe(persistentHome);
+      expect(observed.home).toContain("grok-home");
+      expect(observed.grokHome).toBe(join(observed.home, ".grok"));
+      expect(observed.authContent).toBe('{"token":"grok-ok"}');
+      expect(observed.authMode).toBe(0o600);
+      expect(observed.hasSettings).toBe(false);
+      expect(observed.hasMcp).toBe(false);
+      expect(observed.hasTrust).toBe(false);
+      expect(observed.hasClaude).toBe(false);
       // Ephemeral isolated home is cleaned up after the turn.
-      expect(existsSync(observed?.home ?? "")).toBe(false);
+      expect(existsSync(observed.home)).toBe(false);
 
       // Symlinked auth.json must NEVER be copied.
       const secretTarget = join(persistentHome, "outside-secret.txt");
