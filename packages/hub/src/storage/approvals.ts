@@ -5,6 +5,7 @@ import {
   type ApprovalScope,
   type ApprovalStatus,
   type BotId,
+  type ConversationId,
   type DeviceId,
   type Risk,
   type RunId,
@@ -201,6 +202,22 @@ export function approvalsRepo(db: Database) {
            ORDER BY created_at DESC, rowid DESC LIMIT ?`,
         )
         .all(userId, status, status, runId, runId, pageSize(opts.limit))
+        .map(fromRow);
+    },
+
+    listPendingForConversation(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): Approval[] {
+      return db
+        .query<ApprovalRow, [string, string]>(
+          `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args,
+                  args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified,
+                  taint_sources, boss_reason, created_at, expires_at, decider_id
+           FROM approvals
+           WHERE user_id = ? AND conversation_id = ? AND status = 'pending'`,
+        )
+        .all(userId, conversationId)
         .map(fromRow);
     },
 

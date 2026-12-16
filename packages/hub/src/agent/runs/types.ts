@@ -525,7 +525,11 @@ export interface AgentLoop {
    * `conversation.restart` does. Returns how many it stopped. Used by `conversation.delete`
    * (the chat goes next) and by a bot deletion for the chats that go with it.
    */
-  stopConversation(userId: UserId, conversationId: ConversationId): number;
+  stopConversation(
+    userId: UserId,
+    conversationId: ConversationId,
+    opts?: { dropWaiting?: boolean; excludeRunId?: RunId },
+  ): number;
   /**
    * OB-66: stops every run `botId` is making, wherever it runs. Used when its owner deletes
    * it, so a member's group chat can't keep a deleted bot's turn going. The caller has
@@ -543,6 +547,7 @@ export interface AgentLoop {
 export interface SendParams {
   /** The client's id for this message; a repeat of a recent one returns the first send. */
   clientMessageId?: string | undefined;
+  replyToMessageId?: MessageId | undefined;
   conversationId?: ConversationId | undefined;
   botId?: BotId | undefined;
   /**

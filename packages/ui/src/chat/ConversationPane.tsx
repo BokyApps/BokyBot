@@ -71,6 +71,7 @@ import { ImageLightbox } from "./ImageLightbox.tsx";
 import { LiveSupervisionBar } from "./LiveSupervisionBar.tsx";
 import { MessageRow } from "./MessageRow.tsx";
 import { visibleMessages } from "./messages.ts";
+import { type ReplyTarget, toReplyTarget } from "./reply.ts";
 import { shouldKeepScrollPinnedOnShrink } from "./scroll-pin.ts";
 import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
 import { TracePanel, type TraceView } from "./TracePanel.tsx";
@@ -587,12 +588,78 @@ export function ConversationPane({
     if (running) setRestart({ state: "confirm" });
     else void restartNow();
   };
+  const [replyTarget, setReplyTarget] = useState<ReplyTarget | undefined>(
+    undefined,
+  );
+  const [replyFocusNonce, setReplyFocusNonce] = useState(0);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<
+    Message["id"] | undefined
+  >(undefined);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  // Reset active reply target and jump highlight whenever switching conversations/bots.
+  const conversationSwitchKey = selected?.id ?? draftKey;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally reset on conversation switch
+  useEffect(() => {
+    setReplyTarget(undefined);
+    setHighlightedMessageId(undefined);
+    if (highlightTimer.current !== undefined) {
+      clearTimeout(highlightTimer.current);
+      highlightTimer.current = undefined;
+    }
+  }, [conversationSwitchKey]);
+  useEffect(
+    () => () => {
+      if (highlightTimer.current !== undefined) {
+        clearTimeout(highlightTimer.current);
+      }
+    },
+    [],
+  );
+  const handleReply = useCallback(
+    (message: Message) => {
+      setReplyTarget(toReplyTarget(message, bot?.name));
+      setReplyFocusNonce((n) => n + 1);
+    },
+    [bot?.name],
+  );
+  const clearReply = useCallback(() => setReplyTarget(undefined), []);
+  const handleJumpToMessage = useCallback((messageId: Message["id"]) => {
+    const container = scroller.current;
+    if (!container) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(messageId)
+        : messageId.replace(/["\\]/g, "\\$&");
+    const target = container.querySelector<HTMLElement>(
+      `[data-message-id="${escaped}"]`,
+    );
+    if (!target) return;
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView?.({
+      behavior: reduced ? "auto" : "smooth",
+      block: "center",
+    });
+    if (highlightTimer.current !== undefined) {
+      clearTimeout(highlightTimer.current);
+    }
+    setHighlightedMessageId(messageId);
+    highlightTimer.current = setTimeout(() => {
+      setHighlightedMessageId((cur) => (cur === messageId ? undefined : cur));
+      highlightTimer.current = undefined;
+    }, 1400);
+  }, []);
   // OB-32: `/new` and `/restart` in the box act here; they are never sent to the bot, even
   // where they have nothing to do (a new chat has no session to restart yet) (Sol, #426).
   const send = async (
     text: string,
     attachmentIds?: readonly Attachment["id"][],
     clientMessageId?: string,
+    replyToMessageId?: Message["id"],
   ) => {
     const command = text.trim().toLowerCase();
     if (command === "/new") {
@@ -605,7 +672,11 @@ export function ConversationPane({
       else setRestart({ state: "fresh" });
       return;
     }
-    await onSend(text, attachmentIds, clientMessageId);
+    if (replyToMessageId !== undefined) {
+      await onSend(text, attachmentIds, clientMessageId, replyToMessageId);
+    } else {
+      await onSend(text, attachmentIds, clientMessageId);
+    }
   };
   // BUG-02: a missing model is said up front rather than after a send that fails the run.
   // DF-57: a bot on a harness brain has something to think with. OB-89: one with no brain of
@@ -1145,6 +1216,10 @@ export function ConversationPane({
                   onOpenTrace={onOpenTrace}
                   showAttachment={showAttachment}
                   dayDivider={dayDividers.get(message.id)}
+                  messagesById={shownById}
+                  onReply={handleReply}
+                  onJumpToMessage={handleJumpToMessage}
+                  highlighted={highlightedMessageId === message.id}
                 />,
                 ...failuresAt(message.id),
               ];
@@ -1261,6 +1336,9 @@ export function ConversationPane({
           }
           stopping={activeRun !== undefined && stoppingRunId === activeRun.id}
           composerAccessory={composerAccessory}
+          replyTo={replyTarget}
+          onClearReply={clearReply}
+          replyFocusNonce={replyFocusNonce}
           brainSlot={
             bot && canChangeBrain ? (
               <ComposerBrainPill

@@ -186,6 +186,7 @@ describe("tasks protocol", () => {
       expect(preset.tools).toContain("task_checkin");
       expect(preset.tools).toContain("task_handoff");
       expect(preset.tools).toContain("task_settle");
+      expect(preset.tools).toContain("task_cancel");
       expect(preset.tools as readonly string[]).not.toContain("project_list");
       expect(preset.tools as readonly string[]).not.toContain("project_manage");
       expect(preset.tools as readonly string[]).not.toContain("task_manage");

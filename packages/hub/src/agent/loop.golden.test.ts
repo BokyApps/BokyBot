@@ -97,7 +97,7 @@ interface ProjectedAuth {
 interface ProjectedJudgeCall {
   tool: string;
   risk: string;
-  taintSources: readonly TrustSource[];
+  taintSources: readonly (TrustSource | "unknown")[];
   args: Record<string, unknown>;
   verdict: "allow" | "escalate";
 }

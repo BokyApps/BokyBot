@@ -26,7 +26,7 @@ import {
   stripInvisible,
   toolError,
 } from "../tools/types.ts";
-import type { TaskService } from "./service.ts";
+import type { CancelTaskResult, TaskService } from "./service.ts";
 
 const OUTPUT_MAX = 16_000;
 
@@ -135,7 +135,7 @@ export const taskHandoffDef = defineTool({
 export const taskSettleDef = defineTool({
   name: "task_settle",
   description:
-    "Mark a background task settled (default, state: 'settled') or reopen/keep it open (state: 'working'). Passing state: 'working' during a task turn keeps the task open after the turn ends — use only when genuinely waiting on user input.",
+    "Settle a background task (default, state: 'settled') to stop other runs, approvals and check-ins, or reopen/keep it open (state: 'working'). Passing state: 'working' during a task turn keeps the task open after the turn ends — use only when genuinely waiting on user input.",
   params: z.object({
     taskId: TaskId,
     state: TaskState.optional(),
@@ -143,6 +143,28 @@ export const taskSettleDef = defineTool({
   targetable: false,
   risk: "write",
 });
+
+export const taskCancelDef = defineTool({
+  name: "task_cancel",
+  description:
+    "Stop a running, approval-paused or scheduled background task. Cancels all runs, pending approvals, follow-ups and check-ins and marks the task settled.",
+  params: z.object({ taskId: TaskId }),
+  targetable: false,
+  risk: "write",
+});
+
+function taskStateOutput({ task, ...counts }: CancelTaskResult) {
+  return okOutput(
+    JSON.stringify({
+      taskId: task.id,
+      state: task.state,
+      ...(task.state === "settled" ? counts : {}),
+      ...(task.settledAt !== undefined
+        ? { settledAt: new Date(task.settledAt).toISOString() }
+        : {}),
+    }),
+  );
+}
 
 export const taskCheckinDef = defineTool({
   name: "task_checkin",
@@ -162,7 +184,7 @@ export const taskCheckinDef = defineTool({
   risk: "write",
 });
 
-/** Creates the 5 Hub tools for background task threads. */
+/** Creates the Hub tools for background task threads. */
 export function createProjectTools(options: TaskToolsOptions): HubTool[] {
   const { service, isOwner, isFeatureEnabled } = options;
 
@@ -438,7 +460,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
       const args = parsed.data;
       const actor: TaskAuthor = { kind: "bot", botId: ctx.bot.id };
       try {
-        const updated = service.updateTask(
+        const updated = service.updateTaskWithResult(
           ctx.userId,
           actor,
           {
@@ -449,14 +471,45 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
             ? { runId: ctx.runId, conversationId: ctx.conversationId }
             : undefined,
         );
-        return okOutput(
-          JSON.stringify({
-            taskId: updated.id,
-            state: updated.state,
-            ...(updated.settledAt !== undefined
-              ? { settledAt: new Date(updated.settledAt).toISOString() }
-              : {}),
-          }),
+        return taskStateOutput(updated);
+      } catch (err) {
+        return mapRpcError(err);
+      }
+    },
+  };
+
+  const taskCancelTool: HubTool = {
+    def: taskCancelDef,
+    source: "hub",
+    taints: false,
+    ownProjects: true,
+    offeredTo: offered,
+    summarize(rawArgs) {
+      return typeof rawArgs.taskId === "string"
+        ? `Cancel task ${rawArgs.taskId}`
+        : "Cancel task";
+    },
+    async run(rawArgs, ctx) {
+      if (!offered(ctx.userId, ctx.bot)) {
+        return toolError("forbidden", "Tasks are owner-only");
+      }
+      if (ctx.unattended) {
+        return toolError(
+          "refused_unattended",
+          "task_cancel cannot run from an unattended run",
+        );
+      }
+      const parsed = taskCancelDef.params.safeParse(rawArgs);
+      if (!parsed.success) {
+        return toolError("invalid_params", "Invalid task_cancel parameters");
+      }
+      try {
+        return taskStateOutput(
+          service.cancelTask(
+            ctx.userId,
+            { kind: "bot", botId: ctx.bot.id },
+            parsed.data.taskId,
+          ),
         );
       } catch (err) {
         return mapRpcError(err);
@@ -537,6 +590,7 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
     taskCheckinTool,
     taskHandoffTool,
     taskSettleTool,
+    taskCancelTool,
   ].map((tool) => featureTool(tool, "projects", isFeatureEnabled));
 }
 

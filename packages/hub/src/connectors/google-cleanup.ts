@@ -204,13 +204,20 @@ function consumerArgsMentionToolkits(
       if (
         checkSlug(entry.tool_slug) ||
         checkSlug(entry.slug) ||
-        checkSlug(entry.toolkit)
+        checkSlug(entry.toolkit) ||
+        checkSlug(entry.toolkit_slug)
       ) {
         return true;
       }
     }
   }
-  if (checkSlug(args.toolkit) || checkSlug(args.tool_slug)) return true;
+  if (
+    checkSlug(args.toolkit) ||
+    checkSlug(args.toolkit_slug) ||
+    checkSlug(args.tool_slug)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -237,7 +244,9 @@ export function purgeGoogleComposioTraces(
     if (prefixes.some((prefix) => lower.startsWith(prefix))) return true;
     if (
       lower === "composio_composio_multi_execute_tool" ||
-      lower === "composio_multi_execute_tool"
+      lower === "composio_multi_execute_tool" ||
+      lower === "composio_composio_proxy_execute" ||
+      lower === "composio_proxy_execute"
     ) {
       return consumerArgsMentionToolkits(args, googleToolkits);
     }

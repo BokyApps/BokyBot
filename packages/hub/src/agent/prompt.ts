@@ -183,6 +183,7 @@ function tasksSection(
     has("task_checkin") ||
     has("task_handoff") ||
     has("task_settle") ||
+    has("task_cancel") ||
     taskContext !== undefined;
   if (!hasAny) return "";
   const lines = ["## Background tasks"];
@@ -225,9 +226,14 @@ function tasksSection(
       `Hand off a background task thread to another bot suited for the next stage with ${name("task_handoff")} (params: { taskId, bot, note? }).`,
     );
   }
+  if (has("task_cancel")) {
+    lines.push(
+      `When the user asks to stop or cancel a background task, including one running or paused for approval, call ${name("task_cancel")} with { taskId }. This also cancels queued follow-ups, pending approvals and scheduled check-ins.`,
+    );
+  }
   if (has("task_settle")) {
     lines.push(
-      `Settle, reopen, or keep a background task open with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }; defaults to "settled").`,
+      `Settle, reopen, or keep a background task open with ${name("task_settle")} (params: { taskId, state?: "settled" | "working" }; defaults to "settled"). Settling stops active runs, pending approvals and check-ins. A turn settling its own task can still finish its reply.`,
     );
   }
   if (!taskContext && has("task_checkin")) {
@@ -391,9 +397,14 @@ const GOOGLE_WORKSPACE_TOOL_PREFIXES = [
   "mcp_gdocs_",
   "mcp_gsheets_",
   "mcp_gtasks_",
+  "mcp_gmailmcp",
+  "mcp_calendarmcp",
+  "mcp_drivemcp",
+  "mcp_docsmcp",
+  "mcp_sheetsmcp",
+  "mcp_tasksmcp",
   "composio_gmail_",
   "composio_google",
-  "email_",
 ] as const;
 
 function hasGoogleWorkspaceTools(toolNames: readonly string[]): boolean {
@@ -412,8 +423,11 @@ function hasGoogleWorkspaceTools(toolNames: readonly string[]): boolean {
  * Concise bot rule for Google Workspace AI Tools Addendum compliance: 30-day cap on
  * derived memory and removal when the task ends or Google is disconnected.
  */
-function googleRetentionSection(toolNames: readonly string[]): string {
-  if (!hasGoogleWorkspaceTools(toolNames)) return "";
+function googleRetentionSection(
+  toolNames: readonly string[],
+  hasGoogleWorkspace?: boolean,
+): string {
+  if (!hasGoogleWorkspace && !hasGoogleWorkspaceTools(toolNames)) return "";
   return [
     "## Google Workspace retention",
     "Do not store raw Google Workspace content or derived profiles/summaries from Gmail, Calendar, Drive, Docs, Sheets, or Tasks in long-term wiki pages beyond Google's 30-day derived-memory limit.",
@@ -453,16 +467,18 @@ export function buildRuntimeInstructions(ctx: {
   primaryBotName?: string;
   /** Background task execution context when running inside a task thread. */
   taskContext?: TaskExecutionContext;
+  /** True when the run has any connected Google Workspace source (e.g. Gmail IMAP or Consumer Mode Google app). */
+  hasGoogleWorkspace?: boolean;
 }): string {
   const runtimeTools = runtimeKnowledgeTools(ctx.tools ?? []);
-  const runtimeToolNames = [
-    ...(ctx.tools ?? []).flatMap((t) => [t.target, t.name]),
-    ...ctx.bot.tools,
-  ];
+  const runtimeToolNames =
+    ctx.tools !== undefined
+      ? ctx.tools.flatMap((t) => [t.target, t.name])
+      : ctx.bot.tools;
   return [
     STYLE,
     SAFETY,
-    googleRetentionSection(runtimeToolNames),
+    googleRetentionSection(runtimeToolNames, ctx.hasGoogleWorkspace),
     tasksSection(runtimeTools, ctx.taskContext),
     knowledgeSection(runtimeTools),
     proactiveSection(ctx.bot, runtimeTools),
@@ -521,6 +537,8 @@ export function buildSystemPrompt(ctx: {
   primaryBotName?: string;
   /** Background task execution context when running inside a task thread. */
   taskContext?: TaskExecutionContext;
+  /** True when the run has any connected Google Workspace source (e.g. Gmail IMAP or Consumer Mode Google app). */
+  hasGoogleWorkspace?: boolean;
   now?: () => number;
 }): string {
   const apiTools = apiKnowledgeTools(ctx.tools ?? []);
@@ -548,10 +566,10 @@ export function buildSystemPrompt(ctx: {
   const proactive = proactiveSection(ctx.bot, apiTools);
   if (proactive) sections.push(proactive);
   sections.push(settingsSection(ctx.bot, ctx.primaryBotName, apiTools));
-  const googleRetention = googleRetentionSection([
-    ...(ctx.tools ?? []),
-    ...ctx.bot.tools,
-  ]);
+  const googleRetention = googleRetentionSection(
+    ctx.tools !== undefined ? ctx.tools : ctx.bot.tools,
+    ctx.hasGoogleWorkspace,
+  );
   if (googleRetention) sections.push(googleRetention);
   sections.push(STYLE, SAFETY);
 

@@ -1073,7 +1073,19 @@ export const MessageEmail = z.object({
 });
 export type MessageEmail = z.infer<typeof MessageEmail>;
 
+/** Compact, non-recursive excerpt built by the Hub from a visible message. */
+export const MAX_REPLY_TEXT = 240;
+export const MessageReply = z.object({
+  messageId: MessageId,
+  role: MessageRole,
+  text: z.string().max(MAX_REPLY_TEXT),
+  hasAttachments: z.boolean().optional(),
+});
+export type MessageReply = z.infer<typeof MessageReply>;
+
 export const Message = z.object({
+  replyToMessageId: MessageId.optional(),
+  replyTo: MessageReply.optional(),
   id: MessageId,
   /** Echoed on live user-message events to reconcile optimistic sends before the RPC ack. */
   clientMessageId: z

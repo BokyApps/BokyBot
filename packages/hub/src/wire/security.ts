@@ -8,6 +8,8 @@
 import { SCREEN_TOOL_NAMES } from "@bokybot/node/tools";
 import {
   type Bot,
+  type BotBrain,
+  type BotId,
   CLIENT_FEATURE_SECRET_SUDO,
   type DeviceId,
   ErrorCode,
@@ -15,6 +17,7 @@ import {
   modelEnabled,
   NODE_FEATURE_SHELL_SUDO,
   NODE_FEATURE_TERMINAL_SECRET,
+  type Provider,
   ProviderAddParams,
   RpcError,
   type UserId,
@@ -28,8 +31,16 @@ import {
 } from "../accounts/index.ts";
 import type { ResolvedModel } from "../agent/loop.ts";
 import { createProgressJudge, type ProgressJudge } from "../agent/watchdog.ts";
-import { harnessJudgeResolver } from "../approvals/harness-judge.ts";
+import {
+  type HarnessJudgeOptions,
+  harnessJudgeResolver,
+} from "../approvals/harness-judge.ts";
 import { createModelJudge, type Judge } from "../approvals/judge.ts";
+import {
+  type JudgeSlot,
+  type JudgeSource,
+  judgeChain,
+} from "../approvals/judge-chain.ts";
 import { type Approvals, createApprovals } from "../approvals/service.ts";
 import { BOOTSTRAP_USER_ID, createTokenAuthenticator } from "../auth.ts";
 import { CHANGE_POWER_TOOL } from "../bots/config-tools.ts";
@@ -73,6 +84,12 @@ export interface WireApprovalsDeps extends WireContext {
    * this step, so the judge reads it through the late binding it always had.
    */
   modelFor: ModelFor;
+  resolveBrainApi?: (
+    userId: UserId,
+    ref: ModelRef,
+    botId: BotId,
+  ) => ResolvedModel | null;
+  harnessRun?: HarnessJudgeOptions["run"];
   /**
    * Resolves the owner's configured API Approval Brain (`brain.approval.set`). Late-bound
    * to `providers.resolveRef(BOOTSTRAP_USER_ID, ...)`.
@@ -126,21 +143,52 @@ export function approvalModelUsable(
   return !!provider && modelEnabled(ref.model, provider.modelFilter);
 }
 
+const preferredModels = [
+  /claude.*sonnet/i,
+  /claude.*opus/i,
+  /claude.*haiku/i,
+  /gpt-5/i,
+  /gpt-4\.1/i,
+  /gpt-4o/i,
+  /gemini-2\.5/i,
+  /gemini-3/i,
+  /gemini-4/i,
+  /grok/i,
+];
+function approvalModel(provider: Provider): string | undefined {
+  const enabled = provider.models.filter(
+    (m) => m && modelEnabled(m, provider.modelFilter),
+  );
+  const pool = enabled.length
+    ? enabled
+    : provider.modelFilter?.mode === "only"
+      ? provider.modelFilter.ids
+      : [];
+  for (const family of preferredModels) {
+    const best = pool.find((m) => family.test(m));
+    if (best) return best;
+  }
+  return pool[0];
+}
+
 export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
   const { config, logger, now, boot, modelFor } = deps;
   const { storage, vault, stream, mcpPins } = boot;
   // Called only when a call is judged, after the runtime manager's wire step runs.
   const harnessJudge = harnessJudgeResolver({
-    binary: async (id) =>
-      (await deps.runtimes().runtimeManager.managed(id))?.path ?? null,
+    now,
+    ...(deps.harnessRun ? { run: deps.harnessRun } : {}),
+    binary: async (id) => await deps.runtimes().runtimeManager.managed(id),
+    accounts: (id) => storage.runtimeAccounts.list(id).map((a) => a.id),
+    onAccountBroken: () => deps.runtimes().harnesses?.invalidate?.(),
     enabled: (id) => storage.runtimeSettings.enabled(id),
     env: (id, accountId) =>
       harnessEnv(config.dataDir, config.runtimeEnv ?? {}, id, accountId),
-    // OB-88: a removed account is gone; don't run against a deleted slot or fall back.
+    // OB-88: a removed account is gone; never run against a deleted slot.
     accountExists: (id, accountId) =>
       accountId === "default" ||
       storage.runtimeAccounts.get(id, accountId) !== undefined,
-    // OB-88: an unready, signed-out, or refused account fails closed (unavailable → human).
+    // OB-88: an unready, signed-out, or refused account is skipped.
     accountReady: async (id, accountId) => {
       const harnesses = deps.runtimes().harnesses;
       if (!harnesses) return true;
@@ -153,59 +201,136 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
       return accountId === "default" && !harnessNotReady(row);
     },
   });
-  /**
-   * Resolves Boss's brain for one judgement (Auto mode, decisions.md 2026-12-16), in order:
-   * 1. the Hub's explicitly configured Approval Brain (`brain.approval.set`), when it
-   *    resolves to a usable model;
-   * 2. Boss's own brain: the run user's primary bot (D-03), its API model or harness;
-   * 3. the requesting bot's own model or harness (`modelFor(bot) ?? forBot(bot)`);
-   * 4. for the Hub's owner only, any managed harness switched on (Claude Code, then Codex)
-   *    — a member's call is never judged on the owner's subscription.
-   * So Auto works out of the box with no Approval Brain configured. Null only when none of
-   * them resolves; the judge then fails open on a routine call and closed on a high-impact
-   * one (`judge.ts`).
-   */
+  // D-06 tenant & billing isolation: the owner's configured Approval brain (harness or API)
+  // and owner harnesses serve only the owner's runs. Every slot for a member belongs to
+  // that member, never billing or routing prompts through the owner's private providers.
   const resolveJudgeModel = (
     bot: Bot,
     userId: UserId,
+    purpose: "approval" | "progress" = "approval",
   ): ResolvedModel | null => {
-    const requester = () =>
-      modelFor(bot, userId) ??
-      harnessJudge.forBot(bot) ??
-      (storage.users.get(userId)?.role === "owner"
-        ? harnessJudge.anyManaged()
-        : null);
-    const primary = (): ResolvedModel | null => {
-      const boss = storage.bots.list(userId).find((b) => b.primary === true);
-      if (!boss) return requester();
-      return (
-        modelFor(boss, userId) ??
-        (boss.brain && harnessJudge.forBrain(boss.brain, requester)) ??
-        requester()
-      );
+    const isOwner = storage.users.get(userId)?.role === "owner";
+    const slots: JudgeSlot[] = [];
+    const unavailable = () =>
+      logger.warn("approval brain unavailable; trying other eligible brains");
+    const harness = (source: JudgeSource, brain: BotBrain) => {
+      if (!isOwner) return;
+      const candidate = harnessJudge.candidateForBrain(brain);
+      if (candidate) slots.push({ kind: "harness", source, candidate });
+      else if (source === "approval-brain") unavailable();
+    };
+    const api = (
+      source: JudgeSource,
+      ref: ModelRef,
+      resolve: () => ResolvedModel | null,
+    ) => {
+      slots.push({
+        kind: "api",
+        source,
+        provider: ref.providerId,
+        model: ref.model,
+        resolve,
+      });
     };
     const chosen = storage.runtimeSettings.approvalBrainRef();
-    if (chosen) {
-      let configured: ResolvedModel | null = null;
-      if (chosen.kind === "api") {
-        if (chosen.providerId && chosen.model) {
-          const resolved =
-            deps.resolveApprovalApi?.(
-              { providerId: chosen.providerId, model: chosen.model },
-              userId,
-            ) ?? null;
-          configured =
-            resolved && chosen.reasoning
-              ? { ...resolved, reasoningEffort: chosen.reasoning }
-              : resolved;
-        }
-      } else {
-        configured = harnessJudge.forBrain(chosen, primary);
-      }
-      if (configured) return configured;
-      logger.warn("approval brain unavailable; falling back to Boss's brain");
+    if (chosen && isOwner) {
+      if (chosen.kind !== "api") harness("approval-brain", chosen);
+      else if (chosen.providerId && chosen.model) {
+        const ref = { providerId: chosen.providerId, model: chosen.model };
+        api("approval-brain", ref, () => {
+          const resolved = deps.resolveApprovalApi?.(ref, userId) ?? null;
+          return resolved && chosen.reasoning
+            ? { ...resolved, reasoningEffort: chosen.reasoning }
+            : resolved;
+        });
+      } else unavailable();
     }
-    return primary();
+    const botModel = (source: "boss-brain" | "requester", b: Bot) => {
+      // resolveModel charges the stored bot's owner. Never borrow a shared bot's payer.
+      if (b.userId !== userId) return;
+      const ref = b.modelPresetId
+        ? storage.modelPresets.getUsable(userId, b.modelPresetId)
+        : (b.model ??
+          (b.brain?.kind === "api" && b.brain.providerId && b.brain.model
+            ? { providerId: b.brain.providerId, model: b.brain.model }
+            : null));
+      if (ref) {
+        api(source, ref, () =>
+          approvalModelUsable(storage, userId, ref)
+            ? modelFor(b, userId)
+            : null,
+        );
+      } else {
+        // Injected models may have no stored reference. Preserve no-model when absent.
+        const resolved = modelFor(b, userId);
+        if (resolved)
+          slots.push({
+            kind: "api",
+            source,
+            provider: b.id,
+            model: resolved.model,
+            resolve: () => resolved,
+          });
+      }
+    };
+    const botBackup = (source: "boss-backup" | "requester-backup", b: Bot) => {
+      const backup = b.backupBrain;
+      if (!backup) return;
+      if (backup.kind !== "api") harness(source, backup);
+      else if (
+        b.userId === userId &&
+        backup.providerId &&
+        backup.model &&
+        deps.resolveBrainApi
+      ) {
+        const ref = { providerId: backup.providerId, model: backup.model };
+        api(source, ref, () => {
+          if (!approvalModelUsable(storage, userId, ref)) return null;
+          const resolved = deps.resolveBrainApi?.(userId, ref, b.id) ?? null;
+          return resolved && backup.reasoning
+            ? { ...resolved, reasoningEffort: backup.reasoning }
+            : resolved;
+        });
+      }
+    };
+    const boss = storage.bots
+      .list(userId)
+      .find((b) => b.primary === true && b.userId === userId);
+    if (boss) {
+      if (boss.brain && boss.brain.kind !== "api")
+        harness("boss-brain", boss.brain);
+      else botModel("boss-brain", boss);
+      botBackup("boss-backup", boss);
+    }
+    if (!bot.brain || bot.brain.kind === "api") botModel("requester", bot);
+    else if (isOwner) {
+      const own = harnessJudge.ownCandidateForBot(bot);
+      if (own)
+        slots.push({ kind: "harness", source: "requester", candidate: own });
+    }
+    botBackup("requester-backup", bot);
+    if (isOwner)
+      for (const candidate of harnessJudge.ownerHarnessCandidates())
+        slots.push({ kind: "harness", source: "owner-harness", candidate });
+    if (deps.resolveBrainApi)
+      for (const provider of storage.providers.listUsable(userId)) {
+        const model = approvalModel(provider);
+        if (!model) continue;
+        const ref = { providerId: provider.id, model };
+        api(
+          "user-api",
+          ref,
+          () => deps.resolveBrainApi?.(userId, ref, bot.id) ?? null,
+        );
+      }
+    return judgeChain(slots, {
+      harness: harnessJudge,
+      onAttempt: (attempt) => {
+        if (attempt.source === "approval-brain" && attempt.result === "failed")
+          unavailable();
+        logger.info("approval judge attempt", { purpose, ...attempt });
+      },
+    });
   };
   // H-64: credentials a run finds are held in the vault, replaced by a placeholder, and
   // offered to their owner (`secret.quarantined`; the card is U-34).
@@ -230,9 +355,10 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
               // real doubt. Never the request, the arguments or the model's text.
               // Auto mode: a judge that failed or found no model falls back — open on a
               // routine call, closed on a high-impact one — and the log says which.
-              onOutcome: (outcome, detail) =>
+              onOutcome: (outcome, detail, action) =>
                 logger.info("approval judge outcome", {
                   outcome,
+                  ...action,
                   ...(detail ? { fallback: detail.fallback } : {}),
                 }),
             }),
@@ -272,7 +398,9 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
   });
   const progressJudge =
     deps.judge === undefined
-      ? createProgressJudge({ provider: resolveJudgeModel })
+      ? createProgressJudge({
+          provider: (bot, userId) => resolveJudgeModel(bot, userId, "progress"),
+        })
       : null;
   return { quarantine, approvals, progressJudge };
 }

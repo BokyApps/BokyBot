@@ -168,7 +168,7 @@ try {
     }
     const whiteJpeg = await encode(white, "image/jpeg");
     const decodedWhite = await api.decodeImageBlob(
-      new Blob([whiteJpeg], { type: "image/jpeg" }),
+      new Blob([whiteJpeg.slice()], { type: "image/jpeg" }),
     );
     check(!refuses(decodedWhite.source), "a genuinely white JPEG passes");
     decodedWhite.release();

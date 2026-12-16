@@ -35,6 +35,7 @@ const COMMON_TOOLS = [
   "task_checkin",
   "task_handoff",
   "task_settle",
+  "task_cancel",
 ] as const;
 
 /**

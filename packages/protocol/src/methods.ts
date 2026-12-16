@@ -1060,6 +1060,7 @@ export const MAX_WAITING_MESSAGES = 5;
 export const ChatSendParams = z
   .object({
     clientMessageId: ClientMessageId,
+    replyToMessageId: MessageId.optional(),
     /**
      * Absent goes to the bot's main chat (OB-61), which then needs `botId`: it is created
      * on first use. A group (`botIds`) starts a new topical chat instead.

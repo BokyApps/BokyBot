@@ -36,6 +36,8 @@ interface MessageRow {
   requested_by: string | null;
   boundary: string | null;
   email: string | null;
+  reply_to_message_id: string | null;
+  reply_to: string | null;
   created_at: number;
 }
 
@@ -72,6 +74,8 @@ export function messagesRepo(db: Database) {
         attachments: readJson(r.attachments, "message", r.id, "attachments"),
         requestedBy: readJson(r.requested_by, "message", r.id, "requestedBy"),
         boundary: readJson(r.boundary, "message", r.id, "boundary"),
+        replyToMessageId: r.reply_to_message_id,
+        replyTo: readJson(r.reply_to, "message", r.id, "replyTo"),
         email: readJson(r.email, "message", r.id, "email"),
         createdAt: r.created_at,
       }),
@@ -80,7 +84,7 @@ export function messagesRepo(db: Database) {
   const get = (userId: UserId, id: MessageId): Message | null => {
     const row = db
       .query<MessageRow, [string, string]>(
-        `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+        `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
          FROM messages WHERE id = ? AND user_id = ?`,
       )
       .get(id, userId);
@@ -109,8 +113,8 @@ export function messagesRepo(db: Database) {
       const m = parseInput(Message, "message", { ...input, userId });
       db.query(
         `INSERT INTO messages
-           (id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, boundary_kind, email, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, boundary_kind, email, created_at, reply_to_message_id, reply_to)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         m.id,
         m.userId,
@@ -126,6 +130,8 @@ export function messagesRepo(db: Database) {
         m.boundary?.kind ?? null,
         jsonOrNull(m.email),
         m.createdAt,
+        m.replyToMessageId ?? null,
+        jsonOrNull(m.replyTo),
       );
       return get(userId, m.id) as Message;
     },
@@ -166,7 +172,7 @@ export function messagesRepo(db: Database) {
     ): Message | null {
       const row = db
         .query<MessageRow, [string, string, string]>(
-          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
            FROM messages
            WHERE user_id = ? AND conversation_id = ? AND run_id = ?
              AND role = 'assistant' AND is_final = 1
@@ -187,7 +193,7 @@ export function messagesRepo(db: Database) {
     ): Message[] {
       return db
         .query<MessageRow, [string, string, number]>(
-          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
            FROM (
              SELECT rowid AS rid, * FROM messages
              WHERE user_id = ? AND conversation_id = ?
@@ -202,7 +208,7 @@ export function messagesRepo(db: Database) {
     latest(userId: UserId, conversationId: ConversationId): Message | null {
       const row = db
         .query<MessageRow, [string, string]>(
-          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
            FROM messages WHERE user_id = ? AND conversation_id = ?
            ORDER BY created_at DESC, rowid DESC LIMIT 1`,
         )
@@ -223,7 +229,7 @@ export function messagesRepo(db: Database) {
     ): Message[] {
       return db
         .query<MessageRow, [string, string, number, number]>(
-          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
            FROM (
              SELECT rowid AS rid, * FROM messages
              WHERE user_id = ? AND conversation_id = ? AND rowid > ?
@@ -252,7 +258,7 @@ export function messagesRepo(db: Database) {
     ): Message | null {
       const row = db
         .query<MessageRow, [string, string, string, number]>(
-          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
            FROM messages
            WHERE id = ? AND user_id = ? AND conversation_id = ?
              AND boundary_kind IS NULL AND rowid > ?`,
@@ -297,7 +303,7 @@ export function messagesRepo(db: Database) {
             number,
           ]
         >(
-          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+          `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
            FROM (
              SELECT rowid AS rid, * FROM messages
              WHERE user_id = ? AND conversation_id = ?
@@ -344,7 +350,7 @@ export function messagesRepo(db: Database) {
         if (!anchor) return { messages: [], hasMore: false };
         rows = db
           .query<MessageRow, [string, string, number, number, number, number]>(
-            `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+            `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
              FROM (
                SELECT rowid AS rid, * FROM messages
                WHERE user_id = ? AND conversation_id = ?
@@ -363,7 +369,7 @@ export function messagesRepo(db: Database) {
       } else {
         rows = db
           .query<MessageRow, [string, string, number]>(
-            `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at
+            `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, requested_by, boundary, email, created_at, reply_to_message_id, reply_to
              FROM (
                SELECT rowid AS rid, * FROM messages
                WHERE user_id = ? AND conversation_id = ?

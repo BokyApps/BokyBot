@@ -691,3 +691,75 @@ describe("SecurityApprovalsPanel", () => {
     expect(view.container.textContent).not.toContain("raw db error");
   });
 });
+
+test("Automatic shows eligible brains and links directly to Brains", async () => {
+  const h = hub();
+  h.client.request = async (method) => {
+    expect(String(method)).toBe("brain.approval.get");
+    return { brain: null } as never;
+  };
+  const q = await mount(h);
+  expect(q.getByText(/Automatic .*skips Antigravity/)).toBeTruthy();
+  expect(q.getByText(/Google's Terms of Service/)).toBeTruthy();
+  expect(q.getByText(/Approval brain reviews high-risk actions/)).toBeTruthy();
+  const previous = window.location.hash;
+  rtl.fireEvent.click(q.getByRole("button", { name: "Change in Brains" }));
+  expect(window.location.hash).toBe("#settings/brains");
+  window.location.hash = previous;
+});
+
+test("a configured Approval brain is named", async () => {
+  const h = hub();
+  h.client.request = async () =>
+    ({
+      brain: {
+        kind: "harness",
+        runtimeId: "grok",
+        accountId: "default",
+        model: "grok-4.7",
+      },
+    }) as never;
+  const q = await mount(h);
+  expect(q.getByText("Grok · Default account · grok-4.7")).toBeTruthy();
+});
+
+test("an unavailable configured Approval brain is labelled as falling back to Automatic", async () => {
+  const h = hub();
+  h.client.request = async (method) => {
+    if (String(method) === "brain.approval.get") {
+      return {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "removed-acct",
+        },
+      } as never;
+    }
+    if (String(method) === "brain.list") {
+      return {
+        brains: [
+          {
+            id: "harness:claude-code:default",
+            ref: {
+              kind: "harness",
+              runtimeId: "claude-code",
+              accountId: "default",
+            },
+            label: "Claude Code",
+            ready: true,
+            models: [],
+          },
+        ],
+      } as never;
+    }
+    return {} as never;
+  };
+  const q = await mount(h);
+  await rtl.waitFor(() => {
+    expect(
+      q.getByText(
+        "Claude Code · removed-acct (unavailable — using Automatic fallback)",
+      ),
+    ).toBeTruthy();
+  });
+});

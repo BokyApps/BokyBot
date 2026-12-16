@@ -1175,7 +1175,12 @@ export function ChatTab({
             current.map((b) => (b.id === r.bot.id ? r.bot : b)),
           );
         }}
-        onSend={async (text, attachmentIds, clientMessageId) => {
+        onSend={async (
+          text,
+          attachmentIds,
+          clientMessageId,
+          replyToMessageId,
+        ) => {
           // A conversation that is already open gets the message; otherwise the bot the
           // caller switched to starts a new one, which then opens, so the reply lands in
           // view and the next message goes to the same conversation instead of a new one.
@@ -1187,12 +1192,15 @@ export function ChatTab({
               ? [...attachmentIds]
               : undefined;
           const key = clientMessageId !== undefined ? { clientMessageId } : {};
+          const reply =
+            replyToMessageId !== undefined ? { replyToMessageId } : {};
           if (selected) {
             await client.chatSend({
               conversationId: selected.id,
               text,
               ...(attachments ? { attachments } : {}),
               ...key,
+              ...reply,
             });
             return;
           }

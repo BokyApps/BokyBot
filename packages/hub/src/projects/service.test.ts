@@ -188,8 +188,15 @@ describe("createProjectService", () => {
 
     const emitted: Array<{ userId: UserId; event: EventInput }> = [];
     const sent: SentCall[] = [];
-    const stopped: Array<{ userId: UserId; conversationId: ConversationId }> =
-      [];
+    const stopped: Array<{
+      userId: UserId;
+      conversationId: ConversationId;
+      dropWaiting?: boolean;
+    }> = [];
+    const cancelledApprovals: Array<{
+      userId: UserId;
+      conversationId: ConversationId;
+    }> = [];
     let featureEnabled = opts?.featureEnabled ?? true;
 
     const realStream = createEventStream({ storage, logger: silentLogger });
@@ -237,8 +244,16 @@ describe("createProjectService", () => {
         : {}),
       ...(opts?.logger ? { logger: opts.logger } : {}),
       now: () => nowMs,
-      stopConversation: (userId, conversationId) => {
-        stopped.push({ userId, conversationId });
+      cancelApprovalsForConversation: (userId, conversationId) => {
+        cancelledApprovals.push({ userId, conversationId });
+        return 0;
+      },
+      stopConversation: (userId, conversationId, stopOpts) => {
+        stopped.push({
+          userId,
+          conversationId,
+          ...(stopOpts?.dropWaiting ? { dropWaiting: true } : {}),
+        });
         return 1;
       },
       send: async (userId, params, origin) => {
@@ -278,6 +293,7 @@ describe("createProjectService", () => {
       emitted,
       sent,
       stopped,
+      cancelledApprovals,
       service,
       now: () => nowMs,
       advance: (ms: number) => {
@@ -1688,10 +1704,18 @@ describe("createProjectService", () => {
       s.service.getTask(s.owner.user.id, { kind: "user" }, future.id).lastRunId,
     ).toBeUndefined();
 
-    // beforeBotDelete stops conversations assigned to deleted bot.
+    // beforeBotDelete stops conversations, drops waiting work, and cancels approvals for deleted bot.
     s.service.beforeBotDelete(s.owner.bot.id as BotId);
     expect(
-      s.stopped.some((x) => x.conversationId === dueGood.conversationId),
+      s.stopped.some(
+        (x) =>
+          x.conversationId === dueGood.conversationId && x.dropWaiting === true,
+      ),
+    ).toBe(true);
+    expect(
+      s.cancelledApprovals.some(
+        (x) => x.conversationId === dueGood.conversationId,
+      ),
     ).toBe(true);
 
     // deleteTask stops runs, deletes conversation, and emits task.deleted.
@@ -2573,7 +2597,71 @@ describe("createProjectService", () => {
     expect(survivingSourceMsgs[0]?.id).toBe(sourceUserMsg.id);
   });
 
-  test("pruneSettled keeps working tasks regardless of age and skips active runs, pending approvals, and pending handoffs", async () => {
+  test("settling cancels a handoff timer and a concurrent external restart", async () => {
+    const s = setup();
+    const userId = s.owner.user.id;
+    const actor = { kind: "user" } as const;
+    const task = await s.service.createTask(userId, actor, {
+      botId: s.owner.bot.id,
+      prompt: "handoff",
+    });
+    const runId = must(task.lastRunId, "run");
+    await s.service.handoffTask(
+      userId,
+      actor,
+      { taskId: task.id, botId: s.helperBot.id },
+      { inTaskConversation: true, runId },
+    );
+    const restart = s.service.runTaskNow(userId, actor, { taskId: task.id });
+    const run = must(s.storage.runs.get(userId, runId), "run");
+    s.service.onRunEvent({
+      type: "run.finished",
+      data: { run: { ...run, status: "succeeded" } },
+    });
+    s.service.updateTask(userId, actor, { taskId: task.id, state: "settled" });
+    await expect(restart).rejects.toMatchObject({ code: ErrorCode.Conflict });
+    await Bun.sleep(5);
+    s.service.onRunSettled({ ...run, status: "succeeded" });
+    expect(s.sent).toHaveLength(1);
+    expect(s.service.getTask(userId, actor, task.id).state).toBe("settled");
+  });
+
+  test("cancel clears a future scheduled start and check-in counters and enforces actor ownership", async () => {
+    const s = setup();
+    const userId = s.owner.user.id;
+    const actor = { kind: "user" } as const;
+    const task = await s.service.createTask(userId, actor, {
+      botId: s.owner.bot.id,
+      prompt: "later",
+      scheduledAt: s.now() + 60_000,
+    });
+    s.service.repo.update(userId, {
+      ...task,
+      checkinCount: 2,
+      stallRecoveries: 1,
+    });
+    expect(() =>
+      s.service.cancelTask(s.member.user.id, actor, task.id),
+    ).toThrow("owner only");
+    expect(() =>
+      s.service.cancelTask(
+        userId,
+        { kind: "bot", botId: s.member.bot.id },
+        task.id,
+      ),
+    ).toThrow("Bot is not permitted");
+    expect(s.stopped).toHaveLength(0);
+    const result = s.service.cancelTask(userId, actor, task.id);
+    expect(result.cancelledCheckins).toBe(0);
+    expect(result.task.scheduledAt).toBeUndefined();
+    expect(result.task.checkinCount).toBeUndefined();
+    expect(result.task.stallRecoveries).toBeUndefined();
+    s.advance(120_000);
+    s.service.tick();
+    expect(s.sent).toHaveLength(0);
+  });
+
+  test("pruneSettled skips working tasks, active runs and pending approvals but settlement drops handoffs", async () => {
     const s = setup();
 
     // 1. Working tasks are never pruned even 30 days later.
@@ -2661,7 +2749,7 @@ describe("createProjectService", () => {
       { taskId: approvalTask.id, state: "settled" },
     );
 
-    // 4. Settled task with a pending in-thread handoff start is skipped.
+    // 4. Explicit settlement cancels a pending in-thread handoff.
     const handoffTask = await s.service.createTask(
       s.owner.user.id,
       { kind: "user" },
@@ -2688,9 +2776,11 @@ describe("createProjectService", () => {
       { taskId: handoffTask.id, state: "settled" },
     );
 
-    // Advance 30 days: none of the above should be pruned.
+    // Only the handoff task can be pruned after explicit settlement.
     s.advance(30 * 24 * 60 * 60 * 1000);
-    expect(s.service.pruneSettled()).toEqual([]);
+    expect(s.service.pruneSettled().map((task) => task.id)).toEqual([
+      handoffTask.id,
+    ]);
     expect(
       s.service.repo.get(s.owner.user.id, workingScheduled.id),
     ).not.toBeNull();
@@ -2699,7 +2789,7 @@ describe("createProjectService", () => {
       s.service.repo.get(s.owner.user.id, activeRunTask.id),
     ).not.toBeNull();
     expect(s.service.repo.get(s.owner.user.id, approvalTask.id)).not.toBeNull();
-    expect(s.service.repo.get(s.owner.user.id, handoffTask.id)).not.toBeNull();
+    expect(s.service.repo.get(s.owner.user.id, handoffTask.id)).toBeNull();
 
     // Finish active run and resolve approval -> only those two are now pruned.
     s.storage.runs.update(s.owner.user.id, activeRunId, {
@@ -2720,7 +2810,7 @@ describe("createProjectService", () => {
       s.service.repo.get(s.owner.user.id, workingScheduled.id),
     ).not.toBeNull();
     expect(s.service.repo.get(s.owner.user.id, workingRan.id)).not.toBeNull();
-    expect(s.service.repo.get(s.owner.user.id, handoffTask.id)).not.toBeNull();
+    expect(s.service.repo.get(s.owner.user.id, handoffTask.id)).toBeNull();
   });
 
   test("renaming preserves settledAt; reopening via updateTask, handoffTask, runTaskNow, and onRunEvent clears settledAt and resets clock", async () => {

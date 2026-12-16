@@ -162,7 +162,7 @@ object JpegInspector {
    * [AndroidBitmapJpegReencoder] as last resort.
    */
   fun repairLossless(bytes: ByteArray): ByteArray? =
-    applyExtent(bytes, imageDataExtent(bytes) ?: return null)
+    imageDataExtent(bytes)?.let { applyExtent(bytes, it) }
 
   internal fun applyExtent(bytes: ByteArray, extent: Extent): ByteArray {
     if (extent.complete) return bytes.copyOf(extent.end)

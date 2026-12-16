@@ -393,6 +393,28 @@ test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Bra
     h.storage.audit.list(h.owner.user.id, { kind: "brain.approval" }),
   ).toHaveLength(1);
 
+  const grok = {
+    kind: "harness",
+    runtimeId: "grok",
+    accountId: "default",
+  } as const;
+  const beforeAutoEnable = h.onChangeCalls();
+  expect(h.storage.runtimeSettings.enabled("grok")).toBe(false);
+  expect(await h.call("brain.approval.set", { brain: grok })).toEqual({
+    brain: grok,
+  });
+  expect(h.storage.runtimeSettings.enabled("grok")).toBe(true);
+  expect(h.onChangeCalls()).toBe(beforeAutoEnable + 1);
+  const error = await h.failure(() =>
+    h.call("brain.approval.set", {
+      brain: { ...grok, runtimeId: "antigravity" },
+    }),
+  );
+  expect(error.code).toBe(ErrorCode.InvalidParams);
+  expect(error.message).toContain(
+    "risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead",
+  );
+
   // Setting a tested API model with reasoning works and replaces the harness.
   const api: BotBrain = {
     kind: "api",
@@ -405,10 +427,10 @@ test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Bra
   });
   expect(await h.call("brain.approval.get", {})).toEqual({ brain: api });
 
-  // Unsupported harnesses (Grok, OpenCode, Command Code) are refused fail-closed.
+  // Unsupported harnesses (OpenCode, Command Code) are refused fail-closed.
   const refused = async (brain: unknown) =>
     (await h.failure(() => h.call("brain.approval.set", { brain }))).code;
-  for (const runtimeId of ["grok", "opencode", "commandcode"]) {
+  for (const runtimeId of ["opencode", "commandcode"]) {
     expect(
       await refused({ kind: "harness", runtimeId, accountId: "default" }),
     ).toBe(ErrorCode.InvalidParams);

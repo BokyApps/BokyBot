@@ -48,7 +48,12 @@ export interface FakeContext {
     y: number,
     w: number,
     h: number,
-  ): { data: Uint8ClampedArray; width: number; height: number };
+  ): {
+    data: Uint8ClampedArray<ArrayBuffer>;
+    width: number;
+    height: number;
+    colorSpace: "srgb";
+  };
   pixelAt(x: number, y: number): Rgba;
 }
 
@@ -178,7 +183,7 @@ export function createFakeContext(width: number, height: number): FakeContext {
         const from = ((y + yy) * width + x) * 4;
         data.set(pixels.subarray(from, from + w * 4), yy * w * 4);
       }
-      return { data, width: w, height: h };
+      return { data, width: w, height: h, colorSpace: "srgb" as const };
     },
     pixelAt: read,
   };

@@ -90,6 +90,7 @@ import {
   createMcpAuthClient,
   type McpAuthClient,
   McpAuthError,
+  type McpTokenAuthMethod,
   newPkce,
   stateHash,
 } from "./mcp-oauth.ts";
@@ -170,6 +171,7 @@ interface ServerRow {
   oauth_ref: string | null;
   oauth_client_id: string | null;
   oauth_client_secret_ref: string | null;
+  oauth_token_auth_method: McpTokenAuthMethod | null;
   oauth_token_endpoint: string | null;
   oauth_authorization_server: string | null;
   oauth_scopes: string | null;
@@ -194,6 +196,7 @@ interface PendingRow {
   host: string;
   client_id: string;
   client_secret_ref: string | null;
+  token_auth_method: McpTokenAuthMethod | null;
   token_endpoint: string;
   authorization_server: string;
   scopes: string;
@@ -429,10 +432,11 @@ export function mcpServerRepo(db: Database) {
       db.query(
         `INSERT INTO mcp_connectors
           (id, user_id, catalogue_id, name, url, host, vault_ref, oauth_ref,
-           oauth_client_id, oauth_client_secret_ref, oauth_token_endpoint,
-           oauth_authorization_server, oauth_scopes, oauth_expires_at, tools,
-           tool_count, status, last_error, created_at, updated_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           oauth_client_id, oauth_client_secret_ref, oauth_token_auth_method,
+           oauth_token_endpoint, oauth_authorization_server, oauth_scopes,
+           oauth_expires_at, tools, tool_count, status, last_error, created_at,
+           updated_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         row.id,
         row.user_id,
@@ -444,6 +448,7 @@ export function mcpServerRepo(db: Database) {
         row.oauth_ref,
         row.oauth_client_id,
         row.oauth_client_secret_ref,
+        row.oauth_token_auth_method,
         row.oauth_token_endpoint,
         row.oauth_authorization_server,
         row.oauth_scopes,
@@ -463,9 +468,10 @@ export function mcpServerRepo(db: Database) {
           `UPDATE mcp_connectors
            SET catalogue_id = ?, name = ?, url = ?, host = ?, vault_ref = ?,
                oauth_ref = ?, oauth_client_id = ?, oauth_client_secret_ref = ?,
-               oauth_token_endpoint = ?, oauth_authorization_server = ?,
-               oauth_scopes = ?, oauth_expires_at = ?, tools = ?, tool_count = ?,
-               status = ?, last_error = ?, updated_at = ?, last_used_at = ?
+               oauth_token_auth_method = ?, oauth_token_endpoint = ?,
+               oauth_authorization_server = ?, oauth_scopes = ?,
+               oauth_expires_at = ?, tools = ?, tool_count = ?, status = ?,
+               last_error = ?, updated_at = ?, last_used_at = ?
            WHERE user_id = ? AND id = ?`,
         )
         .run(
@@ -477,6 +483,7 @@ export function mcpServerRepo(db: Database) {
           row.oauth_ref,
           row.oauth_client_id,
           row.oauth_client_secret_ref,
+          row.oauth_token_auth_method,
           row.oauth_token_endpoint,
           row.oauth_authorization_server,
           row.oauth_scopes,
@@ -537,9 +544,10 @@ export function mcpServerRepo(db: Database) {
       db.query(
         `INSERT INTO mcp_oauth_pending
           (state_hash, user_id, catalogue_id, connector_id, name, url, host,
-           client_id, client_secret_ref, token_endpoint, authorization_server,
-           scopes, redirect_uri, verifier_ref, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           client_id, client_secret_ref, token_auth_method, token_endpoint,
+           authorization_server, scopes, redirect_uri, verifier_ref, created_at,
+           expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         row.state_hash,
         row.user_id,
@@ -550,6 +558,7 @@ export function mcpServerRepo(db: Database) {
         row.host,
         row.client_id,
         row.client_secret_ref,
+        row.token_auth_method,
         row.token_endpoint,
         row.authorization_server,
         row.scopes,
@@ -990,6 +999,9 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           tokenEndpoint: row.oauth_token_endpoint,
           clientId: row.oauth_client_id,
           ...(clientSecret !== undefined ? { clientSecret } : {}),
+          ...(row.oauth_token_auth_method !== null
+            ? { tokenAuthMethod: row.oauth_token_auth_method }
+            : {}),
           refreshToken: stored.refresh,
           resource: row.url,
         });
@@ -1180,6 +1192,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         oauth_ref: null,
         oauth_client_id: existing?.oauth_client_id ?? null,
         oauth_client_secret_ref: existing?.oauth_client_secret_ref ?? null,
+        oauth_token_auth_method: existing?.oauth_token_auth_method ?? null,
         oauth_token_endpoint: null,
         oauth_authorization_server: null,
         oauth_scopes: null,
@@ -1228,6 +1241,8 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
     name: string;
     connectorId: string | null;
     clientId: string | null;
+    existingClientId: string | null;
+    existingAuthorizationServer: string | null;
     existingClientSecretRef: string | null;
   } => {
     if (params.id !== undefined) {
@@ -1241,6 +1256,8 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         name: row.name,
         connectorId: row.id,
         clientId: params.clientId ?? row.oauth_client_id,
+        existingClientId: row.oauth_client_id,
+        existingAuthorizationServer: row.oauth_authorization_server,
         existingClientSecretRef: row.oauth_client_secret_ref,
       };
     }
@@ -1281,6 +1298,8 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       connectorId: existing?.id ?? null,
       clientId:
         params.clientId ?? existing?.oauth_client_id ?? entry.clientId ?? null,
+      existingClientId: existing?.oauth_client_id ?? null,
+      existingAuthorizationServer: existing?.oauth_authorization_server ?? null,
       existingClientSecretRef: existing?.oauth_client_secret_ref ?? null,
     };
   };
@@ -1349,9 +1368,14 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         }
         throw rpc("That server's sign-in details couldn't be used.");
       }
-      const hasSecret =
-        newClientSecret !== undefined ||
-        target.existingClientSecretRef !== null;
+      if (
+        isGoogleMcpCatalogue(target.catalogue) &&
+        discovery.authorizationServer !== "https://accounts.google.com"
+      ) {
+        throw rpc(
+          "Google Workspace presets only sign in through https://accounts.google.com.",
+        );
+      }
       const requiresConfidential =
         !discovery.supportsPublicClient || entry.confidentialClient === true;
       let clientId = target.clientId ?? entry.clientId ?? null;
@@ -1392,6 +1416,15 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           },
         );
       }
+      // H1: only reuse an existing vaulted client_secret when the authorization server
+      // and clientId are identical to the saved connector; never forward a saved secret
+      // to a changed issuer or mismatched clientId.
+      const canReuseExistingSecret =
+        newClientSecret === undefined &&
+        target.existingClientSecretRef !== null &&
+        target.existingAuthorizationServer === discovery.authorizationServer &&
+        target.existingClientId === clientId;
+      const hasSecret = newClientSecret !== undefined || canReuseExistingSecret;
       if (requiresConfidential && !hasSecret) {
         throw new RpcError(
           ErrorCode.InvalidParams,
@@ -1404,6 +1437,9 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           "That server doesn't accept a confidential OAuth client secret.",
         );
       }
+      const tokenAuthMethod: McpTokenAuthMethod = hasSecret
+        ? (discovery.confidentialAuthMethods[0] ?? "client_secret_post")
+        : "none";
       const scopes = (() => {
         if (
           entry.defaultScopes !== undefined &&
@@ -1465,6 +1501,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           host: target.host,
           client_id: clientId,
           client_secret_ref: pendingClientSecretRef,
+          token_auth_method: tokenAuthMethod,
           token_endpoint: discovery.tokenEndpoint,
           authorization_server: discovery.authorizationServer,
           scopes: scopes.join(" "),
@@ -1560,8 +1597,15 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         deleteVaultRef(userId, pending.client_secret_ref);
         throw rpc("The sign-in couldn't be saved.", ErrorCode.Internal);
       }
+      const canKeepExistingSecret =
+        pending.client_secret_ref === null &&
+        existing !== null &&
+        existing.oauth_client_secret_ref !== null &&
+        existing.oauth_authorization_server === pending.authorization_server &&
+        existing.oauth_client_id === pending.client_id;
       const nextClientSecretRef =
-        pending.client_secret_ref ?? existing?.oauth_client_secret_ref ?? null;
+        pending.client_secret_ref ??
+        (canKeepExistingSecret ? existing.oauth_client_secret_ref : null);
       const at = now();
       const row: ServerRow = {
         id: existing?.id ?? newId("connector"),
@@ -1574,6 +1618,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         oauth_ref: ref,
         oauth_client_id: pending.client_id,
         oauth_client_secret_ref: nextClientSecretRef,
+        oauth_token_auth_method: pending.token_auth_method,
         oauth_token_endpoint: pending.token_endpoint,
         oauth_authorization_server: pending.authorization_server,
         oauth_scopes: pending.scopes === "" ? null : pending.scopes,
@@ -1595,11 +1640,11 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           if (existing.vault_ref !== null) {
             options.items.removeOwned(userId, existing.vault_ref);
           }
-          // If a new static client secret replaced an old one, drop the old vault entry.
+          // If the saved client secret was replaced or dropped (e.g. switched to a
+          // public client or changed issuer/clientId), drop the old vault entry.
           if (
-            pending.client_secret_ref !== null &&
             existing.oauth_client_secret_ref !== null &&
-            existing.oauth_client_secret_ref !== pending.client_secret_ref
+            existing.oauth_client_secret_ref !== nextClientSecretRef
           ) {
             deleteVaultRef(userId, existing.oauth_client_secret_ref);
           }
@@ -1706,7 +1751,12 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       clientSecret = loaded;
     } else if (pending.connector_id !== null) {
       const existing = repo.get(userId, pending.connector_id);
-      if (existing?.oauth_client_secret_ref !== null && existing !== null) {
+      if (
+        existing !== null &&
+        existing.oauth_client_secret_ref !== null &&
+        existing.oauth_authorization_server === pending.authorization_server &&
+        existing.oauth_client_id === pending.client_id
+      ) {
         const loaded = readClientSecret(
           userId,
           existing.oauth_client_secret_ref,
@@ -1730,6 +1780,9 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         tokenEndpoint: pending.token_endpoint,
         clientId: pending.client_id,
         ...(clientSecret !== undefined ? { clientSecret } : {}),
+        ...(pending.token_auth_method !== null
+          ? { tokenAuthMethod: pending.token_auth_method }
+          : {}),
         code,
         verifier,
         redirectUri: pending.redirect_uri,

@@ -458,6 +458,57 @@ function setup(
   };
 }
 
+test("conversation cancellation respects owner, conversation, excluded run and actual decider", async () => {
+  const h = setup();
+  const { storage, approvals, alice } = h;
+  const userId = alice.user.id;
+  const conversationId = alice.conversation.id;
+  const bob = seedTenant(storage, "bob", "member");
+  h.setMode(userId, alice.device.id, "paranoid");
+  const waiting = approvals.authorize(h.privilegedCall(userId));
+  const pending = await h.pending(userId);
+  const otherRun = storage.runs.create(userId, {
+    id: newId("run"),
+    botId: alice.bot.id,
+    conversationId,
+    status: "running",
+    startedAt: T0,
+  });
+  const mirrored = storage.approvals.create(userId, {
+    ...alice.approval,
+    id: newId("approval"),
+    callId: newId("toolCall"),
+    runId: otherRun.id,
+    deciderId: bob.user.id,
+  });
+  expect(approvals.cancelForConversation(bob.user.id, conversationId)).toBe(0);
+  expect(approvals.cancelForConversation(userId, newId("conversation"))).toBe(
+    0,
+  );
+  expect(
+    approvals.cancelForConversation(userId, conversationId, {
+      excludeRunId: alice.run.id,
+    }),
+  ).toBe(1);
+  expect(storage.approvals.get(userId, pending.id)?.status).toBe("pending");
+  expect(storage.approvals.get(bob.user.id, bob.approval.id)?.status).toBe(
+    "pending",
+  );
+  expect(storage.events.list(bob.user.id).at(-1)).toMatchObject({
+    type: "approval.resolved",
+    data: { approval: { id: mirrored.id, status: "cancelled" } },
+  });
+  expect(approvals.cancelForConversation(userId, conversationId)).toBe(1);
+  expect(approvals.cancelForConversation(userId, conversationId)).toBe(0);
+  expect(await waiting).toMatchObject({
+    decision: "deny",
+    approvalId: pending.id,
+  });
+  expect(approvals.pending).toBe(0);
+  approvals.close();
+  storage.close();
+});
+
 describe('RD-06: "I\'ll type it myself" on a vault card approval', () => {
   const cardFillCall = (h: ReturnType<typeof setup>): CallToAuthorize => ({
     userId: h.alice.user.id,
@@ -1007,35 +1058,115 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       h.storage.close();
     });
 
-    test("Boss failing: a routine call fails open, a destructive, root or secret-place call fails closed with a reason", async () => {
-      const { judge } = judging(() => "throw");
-      const h = setup({
-        judge,
-        recordedSource: (call) =>
-          String(call.args.command ?? "").includes("secrets")
-            ? SECRET_AT
-            : null,
-      });
-      h.setMode(h.alice.user.id, h.alice.device.id, "auto");
-      expect(
-        await h.approvals.authorize(
-          shellCall(h, "make build", { tainted: true }),
-        ),
-      ).toEqual({ decision: "allow", via: "model" });
+    test("an unavailable Approval brain asks for destructive, root, tainted and secret-place calls", async () => {
       for (const [command, words] of [
+        ["make build", "this run read outside content"],
         ["rm -rf build", "it can delete or overwrite things"],
         ["sudo systemctl restart nginx", "it runs as root"],
-        ["cat secrets/notes.txt", "it reaches a place that held a secret"],
+        [
+          "cat secrets/notes.txt",
+          "it reaches a place where a password or key was found before",
+        ],
       ] as const) {
-        const waiting = h.approvals.authorize(shellCall(h, command));
+        const { judge } = judging(() => "throw");
+        const h = setup({
+          judge,
+          recordedSource: (call) =>
+            String(call.args.command ?? "").includes("secrets")
+              ? SECRET_AT
+              : null,
+        });
+        h.setMode(h.alice.user.id, h.alice.device.id, "auto");
+        const waiting = h.approvals.authorize(
+          shellCall(h, command, { tainted: command === "make build" }),
+        );
         const card = await h.pending(h.alice.user.id);
         expect(card.bossReason).toContain(
-          "Boss couldn't review this high-impact action right now",
+          "The Approval brain wasn't available to review this automatically",
         );
         expect(card.bossReason).toContain(words);
         await h.respond(h.alice.user.id, card, "deny");
         expect((await waiting).decision).toBe("deny");
+        h.approvals.close();
+        h.storage.close();
       }
+    });
+
+    test("delegated runs pass requestSource 'delegated' and walk parentRunId for originRequest (capped at 16 hops, user-scoped)", async () => {
+      const { seen, judge } = judging(() => ({ verdict: "allow" }));
+      const h = setup({ judge });
+      h.setMode(h.alice.user.id, h.alice.device.id, "auto");
+      const rootMsg = h.storage.messages.create(h.alice.user.id, {
+        id: newId("message"),
+        conversationId: h.alice.conversation.id,
+        role: "user",
+        text: "clean the build artifacts on my server",
+        final: true,
+        createdAt: T0 + 10,
+      });
+      const rootRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        trigger: "user",
+        triggerMessageId: rootMsg.id,
+        status: "running",
+        startedAt: T0 + 10,
+      });
+      const orderMsg = h.storage.messages.create(h.alice.user.id, {
+        id: newId("message"),
+        conversationId: h.alice.conversation.id,
+        role: "user",
+        requestedBy: { botId: h.alice.bot.id, name: h.alice.bot.name },
+        text: "please remove build/",
+        final: true,
+        createdAt: T0 + 11,
+      });
+      const delegatedRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        parentRunId: rootRun.id,
+        trigger: "delegation",
+        triggerMessageId: orderMsg.id,
+        status: "running",
+        startedAt: T0 + 11,
+      });
+      expect(
+        await h.approvals.authorize(
+          shellCall(h, "rm -rf build", { runId: delegatedRun.id }),
+        ),
+      ).toEqual({ decision: "allow", via: "model" });
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.requestSource).toBe("delegated");
+      expect(seen[0]?.request).toBe("please remove build/");
+      expect(seen[0]?.originRequest).toEqual({
+        source: "user",
+        text: "clean the build artifacts on my server",
+      });
+
+      // Chain deeper than 16 hops stops walking and omits originRequest.
+      let parentId = rootRun.id;
+      for (let i = 0; i < 17; i++) {
+        const hop = h.storage.runs.create(h.alice.user.id, {
+          id: newId("run"),
+          conversationId: h.alice.conversation.id,
+          botId: h.alice.bot.id,
+          parentRunId: parentId,
+          trigger: "delegation",
+          triggerMessageId: orderMsg.id,
+          status: "running",
+          startedAt: T0 + 20 + i,
+        });
+        parentId = hop.id;
+      }
+      expect(
+        await h.approvals.authorize(
+          shellCall(h, "rm -rf build", { runId: parentId }),
+        ),
+      ).toEqual({ decision: "allow", via: "model" });
+      expect(seen[1]?.originRequest).toBeUndefined();
+
       h.approvals.close();
       h.storage.close();
     });

@@ -6,8 +6,8 @@ import type { Migration } from "./legacy-v0-v99.ts";
  * Workspace MCP presets (`google_gmail`, `google_calendar`, `google_drive`, `google_docs`,
  * `google_sheets`, `google_tasks`) in `mcp_connectors` and `mcp_oauth_pending`.
  */
-export const v131McpOauthStaticClientAndGooglePresets: Migration = {
-  version: 131,
+export const v133McpOauthStaticClientAndGooglePresets: Migration = {
+  version: 133,
   name: "mcp_oauth_static_client_and_google_presets",
   sql: `CREATE TABLE mcp_connectors_new (
       id                         TEXT PRIMARY KEY,
@@ -24,6 +24,7 @@ export const v131McpOauthStaticClientAndGooglePresets: Migration = {
       oauth_ref                  TEXT,
       oauth_client_id            TEXT,
       oauth_client_secret_ref    TEXT,
+      oauth_token_auth_method    TEXT CHECK (oauth_token_auth_method IS NULL OR oauth_token_auth_method IN ('none', 'client_secret_post', 'client_secret_basic')),
       oauth_token_endpoint       TEXT,
       oauth_authorization_server TEXT,
       oauth_scopes               TEXT,
@@ -38,11 +39,11 @@ export const v131McpOauthStaticClientAndGooglePresets: Migration = {
     ) STRICT;
     INSERT INTO mcp_connectors_new
       (id, user_id, catalogue_id, name, url, host, vault_ref, oauth_ref,
-       oauth_client_id, oauth_client_secret_ref, oauth_token_endpoint,
+       oauth_client_id, oauth_client_secret_ref, oauth_token_auth_method, oauth_token_endpoint,
        oauth_authorization_server, oauth_scopes, oauth_expires_at,
        tools, tool_count, status, last_error, created_at, updated_at, last_used_at)
     SELECT id, user_id, catalogue_id, name, url, host, vault_ref, oauth_ref,
-           oauth_client_id, NULL, oauth_token_endpoint,
+           oauth_client_id, NULL, NULL, oauth_token_endpoint,
            oauth_authorization_server, oauth_scopes, oauth_expires_at,
            tools, tool_count, status, last_error, created_at, updated_at, last_used_at
     FROM mcp_connectors;
@@ -69,6 +70,7 @@ export const v131McpOauthStaticClientAndGooglePresets: Migration = {
       host                 TEXT NOT NULL,
       client_id            TEXT NOT NULL,
       client_secret_ref    TEXT,
+      token_auth_method    TEXT CHECK (token_auth_method IS NULL OR token_auth_method IN ('none', 'client_secret_post', 'client_secret_basic')),
       token_endpoint       TEXT NOT NULL,
       authorization_server TEXT NOT NULL,
       scopes               TEXT NOT NULL DEFAULT '',
@@ -79,10 +81,10 @@ export const v131McpOauthStaticClientAndGooglePresets: Migration = {
     ) STRICT;
     INSERT INTO mcp_oauth_pending_new
       (state_hash, user_id, catalogue_id, connector_id, name, url, host,
-       client_id, client_secret_ref, token_endpoint, authorization_server,
+       client_id, client_secret_ref, token_auth_method, token_endpoint, authorization_server,
        scopes, redirect_uri, verifier_ref, created_at, expires_at)
     SELECT state_hash, user_id, catalogue_id, connector_id, name, url, host,
-           client_id, NULL, token_endpoint, authorization_server,
+           client_id, NULL, NULL, token_endpoint, authorization_server,
            scopes, redirect_uri, verifier_ref, created_at, expires_at
     FROM mcp_oauth_pending;
     DROP TABLE mcp_oauth_pending;

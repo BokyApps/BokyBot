@@ -18,6 +18,7 @@ import {
   defaultDevicePolicy,
   MAX_GROUP_BOTS,
   Message,
+  MessageReply,
   modeSafetyPreset,
   newId,
   normalizeApprovalMode,
@@ -37,6 +38,30 @@ import {
 
 const roundTrip = <S extends z.ZodType>(schema: S, value: unknown) =>
   schema.parse(JSON.parse(JSON.stringify(value)));
+
+test("a message can carry a bounded quote and the original id", () => {
+  const replyTo = {
+    messageId: f.answer.id,
+    role: "assistant" as const,
+    text: "x".repeat(240),
+    hasAttachments: true,
+  };
+  const message = { ...f.userMessage, replyToMessageId: f.answer.id, replyTo };
+  expect(roundTrip(Message, message)).toEqual(message);
+  expect(
+    Message.safeParse({ ...message, replyToMessageId: f.boss.id }).success,
+  ).toBe(false);
+  for (const invalid of [
+    { messageId: "bad" },
+    { role: "tool" },
+    { text: "x".repeat(241) },
+    { hasAttachments: "yes" },
+  ]) {
+    expect(MessageReply.safeParse({ ...replyTo, ...invalid }).success).toBe(
+      false,
+    );
+  }
+});
 
 describe("domain round-trips", () => {
   const cases: [string, z.ZodType, unknown][] = [

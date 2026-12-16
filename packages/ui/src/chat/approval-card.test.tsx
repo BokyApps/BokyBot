@@ -19,6 +19,7 @@ import { fixtures as f } from "@bokybot/protocol/testing";
 import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  APPROVAL_REVIEW_HEADINGS,
   ApprovalCard,
   alwaysHint,
   approvalOutcome,
@@ -544,7 +545,9 @@ describe("Boss's warning (Auto mode)", () => {
       />,
     );
     expect(html).toContain(BOSS_REASON_HEADING);
-    expect(html).toContain("Why Boss thinks you should deny this");
+    expect(html).toContain(
+      "Why the Approval brain thinks you should deny this",
+    );
     expect(html).toContain(REASON);
     expect(html).toContain('role="note"');
     expect(html).toContain("border-danger");
@@ -587,7 +590,7 @@ describe("Boss's warning (Auto mode)", () => {
     );
     expect(html).not.toContain("<img");
     expect(html).toContain("&lt;img");
-    expect(bossWarning(policyAsk({ bossReason: "bad\u202eidea" }))).toBe(
+    expect(bossWarning(policyAsk({ bossReason: "bad\u202eidea" }))?.text).toBe(
       "bad\\u{202e}idea",
     );
   });
@@ -601,3 +604,24 @@ describe("Boss's warning (Auto mode)", () => {
     expect(html).not.toContain(BOSS_REASON_HEADING);
   });
 });
+
+for (const [kind, bossReason] of [
+  [
+    "unavailable",
+    "The Approval brain wasn't available to review this automatically.",
+  ],
+  ["needs-check", "Boss cannot reliably verify this."],
+  ["unclear", "Boss gave an unclear answer."],
+] as const) {
+  test(`${kind} gets a neutral informational callout`, () => {
+    const approval = policyAsk({ bossReason });
+    expect(bossWarning(approval)).toEqual({ kind, text: bossReason });
+    const html = renderToStaticMarkup(
+      <ApprovalCard approval={approval} />,
+    ).replaceAll("&#x27;", "'");
+    expect(html).toContain(APPROVAL_REVIEW_HEADINGS[kind]);
+    expect(html).toContain("border-accent bg-accent/10");
+    expect(html).toContain("ℹ");
+    expect(html).not.toContain(BOSS_REASON_HEADING);
+  });
+}

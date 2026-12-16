@@ -49,6 +49,11 @@ export interface CredentialRule {
  * redact is also a key the quarantine holds. `label` exists only to name the kind on the card.
  */
 export const CREDENTIAL_RULES: readonly CredentialRule[] = [
+  {
+    kind: "api_key",
+    label: "Google OAuth client secret",
+    pattern: /\bGOCSPX-[A-Za-z0-9_-]{28}\b/g,
+  },
   // Anthropic, OpenAI and OpenAI-compatible `sk-` keys; Stripe `sk_`/`rk_`.
   {
     kind: "api_key",
