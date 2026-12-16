@@ -1285,3 +1285,52 @@ describe("vault ssh_key items", () => {
     );
   });
 });
+
+describe("secret.saveToVault", () => {
+  test("moves a pending held secret (even without a botId) into vault_items atomically, auto-detects known service, and isolates other users", () => {
+    const h = setup();
+    const key = `sk-${"A".repeat(40)}`;
+    const heldText = h.quarantine.hold(`found ${key} in shell`, {
+      ownerId: h.alice.user.id,
+      source: { kind: "tool", tool: "shell" },
+    });
+    const quarantineId = heldText.match(/, (q_[A-Za-z0-9]+)\]/)?.[1];
+    expect(quarantineId).toBeDefined();
+
+    // Another user sees NotFound and cannot save Alice's held secret.
+    expect(() =>
+      h.call(h.bob.user.id, "secret.saveToVault", { quarantineId }),
+    ).toThrow(RpcError);
+
+    const saved = h.call(h.alice.user.id, "secret.saveToVault", {
+      quarantineId,
+      name: "Saved OpenAI key",
+    }) as { status: string; item?: VaultItem };
+    expect(saved.status).toBe("kept");
+    expect(saved.item?.type).toBe("api_key");
+    expect(saved.item?.source).toBe("quarantine");
+    expect(saved.item?.name).toBe("Saved OpenAI key");
+    expect(saved.item?.service).toBe("openai");
+    expect(saved.item?.hosts).toContain("api.openai.com");
+
+    // Calling again after resolution is a safe no-op returning the resolved status.
+    const again = h.call(h.alice.user.id, "secret.saveToVault", {
+      quarantineId,
+    }) as { status: string; item?: VaultItem };
+    expect(again).toEqual({ status: "kept" });
+
+    // The vault item is stored and listed cleanly; the quarantine hold is no longer pending.
+    const listed = h.call(h.alice.user.id, "vault.list", {}) as {
+      items: VaultItem[];
+    };
+    expect(saved.item?.id).toBeDefined();
+    expect(listed.items.some((i) => i.id === saved.item?.id)).toBe(true);
+    expect(
+      h.storage.db
+        .query<{ n: number }, [string]>(
+          "SELECT COUNT(*) AS n FROM secret_quarantines WHERE user_id = ? AND status = 'pending'",
+        )
+        .get(h.alice.user.id)?.n,
+    ).toBe(0);
+  });
+});

@@ -1327,6 +1327,20 @@ export class HubClient {
     return this.#request("secret.discard", { quarantineId });
   }
 
+  /** Deletes every pending held secret of the caller now; placeholders stay. */
+  secretDiscardAll(): Promise<
+    ResultOf<typeof ClientToHub, "secret.discardAll">
+  > {
+    return this.#request("secret.discardAll", {});
+  }
+
+  /** Moves a pending held secret into the caller's Secret Vault in one step. */
+  secretSaveToVault(
+    input: ParamsIn<typeof ClientToHub, "secret.saveToVault">,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.saveToVault">> {
+    return this.#request("secret.saveToVault", input);
+  }
+
   /** The places a secret was found, newest first (H-66): reading there asks again. */
   secretSources(): Promise<ResultOf<typeof ClientToHub, "secret.sources">> {
     return this.#request("secret.sources", {});

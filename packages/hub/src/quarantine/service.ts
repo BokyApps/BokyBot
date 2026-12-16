@@ -30,6 +30,7 @@ import {
   LIMITS,
   newId,
   type QuarantineId,
+  type QuarantineKind,
   type QuarantineStatus,
   quarantinePlaceholder,
   RpcError,
@@ -45,7 +46,7 @@ import type { Logger } from "../log.ts";
 import { USER_SECRET_KIND } from "../secrets/index.ts";
 import { secretsRepo } from "../secrets/repo.ts";
 import { compact, parseStored, readJson } from "../storage/util.ts";
-import type { EventStream } from "../stream/index.ts";
+import type { Emit, EventStream } from "../stream/index.ts";
 import type { Vault } from "../vault/index.ts";
 import { detectSecrets, replaceHits } from "./detect.ts";
 import { callSources, type HostInfo, sourceKey } from "./sources.ts";
@@ -342,7 +343,7 @@ export function createQuarantine(options: QuarantineOptions) {
   const resolve = (
     row: Row,
     status: "kept" | "discarded" | "expired",
-    beforeDelete?: (value: string) => void,
+    beforeDelete?: (value: string, emit: Emit) => void,
   ): QuarantineStatus => {
     const userId = row.user_id as UserId;
     return stream.commit((emit) => {
@@ -358,7 +359,7 @@ export function createQuarantine(options: QuarantineOptions) {
         )
         .get(final, now(), row.id, userId);
       if (!updated) return getRow(userId, row.id)?.status ?? "expired";
-      if (beforeDelete && value !== null) beforeDelete(value);
+      if (beforeDelete && value !== null) beforeDelete(value, emit);
       vault.delete(userId, row.vault_ref);
       emit(userId, {
         type: "secret.quarantineResolved",
@@ -408,7 +409,32 @@ export function createQuarantine(options: QuarantineOptions) {
     // already in the vault (`[redacted]` above, so not held a second time).
     recordSource(ctx.ownerId, ctx.runId, source);
     if (hits.length === 0) return known;
-    let forOwner = pending("user_id", ctx.ownerId);
+    const atNow = now();
+    // Deduplicate against this owner's existing unexpired pending holds (bounded at
+    // MAX_HOLDS_PER_USER) so repeated outputs or Hub restarts reuse the existing hold
+    // instead of spamming duplicate "Needs You" alerts.
+    const existingRows = db
+      .query<Pick<Row, "id" | "label" | "vault_ref">, [string, number]>(
+        `SELECT id, label, vault_ref FROM secret_quarantines
+         WHERE user_id = ? AND status = 'pending' AND expires_at > ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(ctx.ownerId, atNow);
+    const existingByValue = new Map<string, string>();
+    for (const existing of existingRows) {
+      try {
+        const val = vault.get(ctx.ownerId, existing.vault_ref);
+        if (val !== null && !existingByValue.has(val)) {
+          existingByValue.set(
+            val,
+            quarantinePlaceholder(existing.label, existing.id),
+          );
+        }
+      } catch {
+        // Ignore corrupt/unreadable legacy rows; never fail redaction.
+      }
+    }
+    let forOwner = existingRows.length;
     let forRun = ctx.runId ? pending("run_id", ctx.runId) : 0;
     // One value seen twice in one text is one hold.
     const placed = new Map<string, string>();
@@ -416,6 +442,11 @@ export function createQuarantine(options: QuarantineOptions) {
     const out = replaceHits(known, hits, (hit) => {
       const done = placed.get(hit.value);
       if (done !== undefined) return done;
+      const existingPlaceholder = existingByValue.get(hit.value);
+      if (existingPlaceholder !== undefined) {
+        placed.set(hit.value, existingPlaceholder);
+        return existingPlaceholder;
+      }
       let put = REDACTED;
       if (forOwner < MAX_HOLDS_PER_USER && forRun < MAX_HOLDS_PER_RUN) {
         const at = now();
@@ -498,6 +529,37 @@ export function createQuarantine(options: QuarantineOptions) {
     return row;
   };
 
+  /**
+   * Moves a pending hold into the caller's Secret Vault (`vault_items`) in a single atomic
+   * `stream.commit`, deleting the temporary quarantine entry and emitting
+   * `secret.quarantineResolved`. Works even when `bot_id` is null.
+   */
+  function keepInVault<T>(
+    userId: UserId,
+    quarantineId: QuarantineId,
+    save: (
+      value: string,
+      meta: { label: string; kind: QuarantineKind; botId: BotId | null },
+      emit: Emit,
+    ) => T,
+  ): { status: QuarantineStatus; saved?: T } {
+    const row = pendingRow(userId, quarantineId);
+    if (typeof row === "string") return { status: row };
+    let saved: T | undefined;
+    const status = resolve(row, "kept", (value, emit) => {
+      saved = save(
+        value,
+        {
+          label: row.label,
+          kind: row.kind as QuarantineKind,
+          botId: (row.bot_id as BotId | null) ?? null,
+        },
+        emit,
+      );
+    });
+    return saved !== undefined ? { status, saved } : { status };
+  }
+
   const handler: {
     client: PeerHandler<typeof ClientToHub, ClientConnection>;
   } = {
@@ -545,6 +607,9 @@ export function createQuarantine(options: QuarantineOptions) {
           if (typeof row === "string") return { status: row };
           return { status: resolve(row, "discarded") };
         },
+        "secret.discardAll": (conn) => ({
+          discarded: discardAll(conn.identity.userId),
+        }),
         "secret.sources": (conn) => ({
           sources: sourceRows([conn.identity.userId], LIMITS.list).map(
             (r): SecretSourceRecord => ({
@@ -565,7 +630,7 @@ export function createQuarantine(options: QuarantineOptions) {
     },
   };
 
-  return { hold, sweep, discardAll, recordedAt, handler };
+  return { hold, sweep, discardAll, keepInVault, recordedAt, handler };
 }
 
 export type Quarantine = ReturnType<typeof createQuarantine>;

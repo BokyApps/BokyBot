@@ -262,4 +262,33 @@ describe("U-34: the panel, presentational", () => {
     expect(text).toContain("API key: OpenAI-style key");
     expect(text).not.toContain("Kept.");
   });
+
+  test("renders one-tap Save to Vault and Dismiss all when multiple holds are pending", () => {
+    const q2 = {
+      ...f.quarantine,
+      id: "q_second0002" as typeof f.quarantine.id,
+      label: "token",
+      placeholder: "[secret held: token, q_second0002]",
+    };
+    const saved: string[] = [];
+    let dismissedAll = 0;
+    const view = rtl.render(
+      <QuarantinePanel
+        quarantines={[f.quarantine, q2]}
+        now={NOW}
+        onSaveToVault={(q) => saved.push(q.id)}
+        onDiscard={() => {}}
+        onDiscardAll={() => {
+          dismissedAll++;
+        }}
+      />,
+    );
+    const q = rtl.within(view.container);
+    rtl.fireEvent.click(
+      q.getAllByRole("button", { name: "Save to Vault" })[0] as HTMLElement,
+    );
+    rtl.fireEvent.click(q.getByRole("button", { name: "Dismiss all (2)" }));
+    expect(saved).toEqual([f.quarantine.id]);
+    expect(dismissedAll).toBe(1);
+  });
 });

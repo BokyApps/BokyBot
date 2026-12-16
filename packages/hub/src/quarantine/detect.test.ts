@@ -148,4 +148,19 @@ describe("H-64 ordinary text is not held (heuristic, not a licence to keep nothi
       detectSecrets("The quick brown fox\nfunction f(x) { return x + 1; }\n"),
     ).toEqual([]);
   });
+
+  test("source-code assignments, type annotations, and JSX props next to sensitive names do not false-positive", () => {
+    const code = [
+      "const nextSudoUsesSshPassword =\n  rawPatch.sudoUsesSshPassword === null",
+      'envSecret: Buffer.alloc(32).toString("base64"),',
+      "secretUses: ReturnType<typeof createSecretUses>;",
+      "token: SecretQuarantine;",
+      'terminalSecret: node.capabilities.includes("terminal.secret"),',
+      "const secret = secrets.getSecret(userId, id);",
+      "busySecretId={busySecretId}",
+      'busySecretId: SecretRequest["id"] | undefined;',
+      "const token = process.env.API_TOKEN;",
+    ].join("\n");
+    expect(detectSecrets(code)).toEqual([]);
+  });
 });
