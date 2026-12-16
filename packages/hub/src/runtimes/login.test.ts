@@ -183,6 +183,7 @@ test("the Claude Code login relays only the sign-in URL and the paste prompt; th
   await login.start(OWNER, "claude-code");
   const waiting = await until("url");
   expect(waiting).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "waiting",
     url: URL,
@@ -190,11 +191,16 @@ test("the Claude Code login relays only the sign-in URL and the paste prompt; th
   });
   login.submit("claude-code", CODE);
   expect(await until("signed-in")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "signed-in",
     account: "owner@example.com",
   });
-  expect(events[0]).toEqual({ runtimeId: "claude-code", state: "starting" });
+  expect(events[0]).toEqual({
+    attemptId: expect.any(String),
+    runtimeId: "claude-code",
+    state: "starting",
+  });
   // Nothing but the relayed fields ever reached the browser.
   const sent = JSON.stringify(events);
   for (const absent of [LEAK, "evil.example", CODE, "Opening", "Login"])
@@ -240,6 +246,7 @@ test("a wrong pasted code fails the login and nothing is signed in", async () =>
   await until("url");
   login.submit("claude-code", "wrong-code-0000");
   expect(await until("failed")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "failed",
   });
@@ -253,6 +260,7 @@ test("an account on the acct2 deny list is signed out again and reported refused
   await until("url");
   login.submit("claude-code", CODE);
   expect(await until("refused")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "refused",
     account: "Work@corp.example",
@@ -273,6 +281,7 @@ test("a login nobody finishes is killed at the timeout and reported timed-out", 
   await login.start(OWNER, "claude-code");
   await until("url");
   expect(await until("timed-out")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "timed-out",
   });
@@ -296,6 +305,7 @@ test("cancel kills the recorded child, frees the slot, and a second start while 
   }
   login.cancel("claude-code");
   expect(events.at(-1)).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "cancelled",
   });
@@ -353,6 +363,7 @@ test("a Codex sign-in nobody finishes is killed at the timeout and reported time
   const { login, until } = await setup({ timeoutMs: 300 });
   await login.start(OWNER, "codex");
   expect(await until("timed-out")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "codex",
     state: "timed-out",
   });
@@ -362,6 +373,7 @@ test("the device-code flow relays the link and the one-time code, with nothing t
   const { login, until } = await setup();
   await login.start(OWNER, "codex");
   expect(await until("code")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "codex",
     state: "waiting",
     url: "https://auth.openai.com/codex/device",
@@ -374,6 +386,7 @@ test("OB-11: Grok's device-code sign-in relays its x.ai link and the code it ask
   const { login, until } = await setup();
   await login.start(OWNER, "grok");
   expect(await until("code")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "grok",
     state: "waiting",
     url: "https://accounts.x.ai/oauth2/device?user_code=BF9Z-CAS6",
@@ -424,6 +437,7 @@ esac
   await login.start(OWNER, "commandcode");
   const waiting = await until("waiting");
   expect(waiting).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "commandcode",
     state: "waiting",
     paste: true,
@@ -528,6 +542,7 @@ if (cmd === "login") {
   await login.start(OWNER, "commandcode");
   const waiting = await until("waiting");
   expect(waiting).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "commandcode",
     state: "waiting",
     url: "https://commandcode.ai/studio/auth/cli?callback=http%3A%2F%2F127.0.0.1%3A36355%2Fcallback&state=xyz",
@@ -558,6 +573,7 @@ if (cmd === "login") {
   login.submit("commandcode", "  user_good_key_456 ");
   expect(events.at(-1)?.error).toBeUndefined();
   expect(await until("signed-in")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "commandcode",
     state: "signed-in",
   });
@@ -683,6 +699,7 @@ test("Claude Code 2.1.348: its OSC 8 hyperlinked, colored link is relayed with t
   );
   await login.start(OWNER, "claude-code");
   expect(await until("url")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "waiting",
     url: URL_348,
@@ -709,6 +726,7 @@ test("an OSC 8 hyperlink whose visible text is not a URL still relays its allow-
   );
   await login.start(OWNER, "claude-code");
   expect(await until("url")).toEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "waiting",
     url: target,
@@ -747,6 +765,7 @@ test("replace stops the owner's running sign-in (killing its CLI) and starts the
   await login.start(OWNER, "claude-code", "default", { replace: true });
   expect(await gone(first)).toBe(true);
   expect(events).toContainEqual({
+    attemptId: expect.any(String),
     runtimeId: "claude-code",
     state: "cancelled",
   });
@@ -798,37 +817,214 @@ test("replace never cancels the running sign-in for an invalid target, and never
   login.cancel("claude-code");
 });
 
-test("a sign-in replaced while its start is still scanning never spawns its CLI or takes the slot back", async () => {
-  // The first start's scan is slow; the replacing start's is not.
-  let real: (o?: { fresh?: boolean }) => Promise<HarnessView[]> =
-    async () => [];
-  let slow = true;
+test("a start cancelled while scanning publishes its own cancellation and cannot reclaim the slot", async () => {
+  const gate = Promise.withResolvers<HarnessView[]>();
+  const entered = Promise.withResolvers<void>();
+  let realScan: () => Promise<HarnessView[]>;
+  let first = true;
   const { root, bin, login, events, until, scan } = await setup({
-    scan: async (o) => {
-      if (slow) {
-        slow = false;
-        await Bun.sleep(300);
-      }
-      return real(o);
+    scan: () => {
+      if (!first) return realScan();
+      first = false;
+      entered.resolve();
+      return gate.promise;
     },
   });
-  real = scan;
-  await knobs(bin, { HANG: "1" });
-  const first = login.start(OWNER, "claude-code");
-  await Bun.sleep(50);
-  expect(login.active(OWNER)).toEqual({
-    runtimeId: "claude-code",
-    state: "starting",
-  });
-  await login.start(OWNER, "codex", "default", { replace: true });
-  await first;
-  expect(await until("code")).toMatchObject({ runtimeId: "codex" });
-  expect(login.active(OWNER)?.runtimeId).toBe("codex");
-  const claude = events.filter((e) => e.runtimeId === "claude-code");
-  expect(claude.map((e) => e.state)).toEqual(["cancelled"]);
-  await Bun.sleep(100);
+  realScan = scan;
+  const pending = login.start(OWNER, "claude-code");
+  await entered.promise;
+  const preparing = login.active(OWNER);
+  expect(preparing?.state).toBe("starting");
+  expect(typeof preparing?.attemptId).toBe("string");
+  expect(login.hasActive()).toBe(true);
+  await expect(
+    login.start(OWNER, "codex", "default", { replace: true }),
+  ).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  login.cancel("claude-code");
+  expect(login.hasActive()).toBe(false);
+  const next = await login.start(OWNER, "codex");
+  gate.resolve([
+    {
+      id: "claude-code",
+      path: join(bin, "claude"),
+      found: "system",
+      tooOld: false,
+      adapter: "ready",
+      signIn: "signed-out",
+    },
+  ]);
+  const attemptId = await pending;
+  expect(preparing?.attemptId).toBe(attemptId);
+  expect(events.filter((e) => e.runtimeId === "claude-code")).toEqual([
+    { runtimeId: "claude-code", state: "cancelled", attemptId },
+  ]);
+  await until("code");
+  expect(login.active(OWNER)?.attemptId).toBe(next);
   await expect(
     readFile(join(root, "data", "runtimes", "claude-code", "home", "pid")),
   ).rejects.toThrow();
   login.cancel("codex");
+});
+
+test("every view of an attempt carries its attemptId: start's answer, active() and its events, and a replacement is a new attempt", async () => {
+  const { bin, login, events, until } = await setup();
+  await knobs(bin, { HANG: "1" });
+  const first = await login.start(OWNER, "claude-code");
+  await until("url");
+  expect(typeof first).toBe("string");
+  expect(login.active(OWNER)?.attemptId).toBe(first);
+  expect(events.length).toBeGreaterThan(1);
+  for (const e of events) expect(e.attemptId).toBe(first);
+  const seen = events.length;
+  const second = await login.start(OWNER, "codex", "default", {
+    replace: true,
+  });
+  expect(second).not.toBe(first);
+  await until("code");
+  const after = events.slice(seen);
+  expect(after[0]).toEqual({
+    runtimeId: "claude-code",
+    state: "cancelled",
+    attemptId: first,
+  });
+  for (const e of after.slice(1)) expect(e.attemptId).toBe(second);
+  expect(login.active(OWNER)?.attemptId).toBe(second);
+  login.cancel("codex");
+  expect(events.at(-1)).toEqual({
+    runtimeId: "codex",
+    state: "cancelled",
+    attemptId: second,
+  });
+});
+
+test("a replacement whose target is missing, too old or can't be prepared leaves the running sign-in alone and no phantom slot", async () => {
+  let rows: HarnessView[] = [];
+  let failScan = false;
+  const { root, bin, login, events, until, scan } = await setup({
+    scan: async () => {
+      if (failScan) throw new Error("scan failed");
+      return rows;
+    },
+  });
+  rows = await scan();
+  await knobs(bin, { HANG: "1" });
+  const attemptId = await login.start(OWNER, "claude-code");
+  await until("url");
+  const pid = await loginPid(root);
+  const unharmed = () => {
+    expect(login.active(OWNER)).toMatchObject({
+      runtimeId: "claude-code",
+      state: "waiting",
+      attemptId,
+    });
+    expect(events.some((e) => e.state === "cancelled")).toBe(false);
+    process.kill(pid, 0);
+  };
+
+  const replace = () =>
+    login.start(OWNER, "codex", "default", { replace: true });
+  failScan = true;
+  await expect(replace()).rejects.toThrow("scan failed");
+  unharmed();
+  failScan = false;
+  const codex = rows.find((row) => row.id === "codex");
+  if (!codex?.path) throw new Error("missing fixture");
+  codex.found = "none";
+  await expect(replace()).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  unharmed();
+  codex.found = "system";
+  codex.tooOld = true;
+  await expect(replace()).rejects.toMatchObject({ code: ErrorCode.Conflict });
+  unharmed();
+
+  // Reuse the scan result so the sign-in's own mkdir encounters the file.
+  codex.tooOld = false;
+  await rm(join(root, "data", "runtimes", "codex", "home"), {
+    recursive: true,
+    force: true,
+  });
+  await writeFile(join(root, "data", "runtimes", "codex", "home"), "");
+  await expect(
+    login.start(OWNER, "codex", "default", { replace: true }),
+  ).rejects.toThrow();
+  unharmed();
+
+  // Nothing was left holding the slot: once the real sign-in ends, a new one starts.
+  login.cancel("claude-code");
+  expect(login.active(OWNER)).toBeUndefined();
+  expect(login.hasActive()).toBe(false);
+  await rm(join(root, "data", "runtimes", "codex", "home"));
+  await login.start(OWNER, "codex");
+  await until("code");
+  login.cancel("codex");
+});
+
+test("a start whose preparation throws leaves no phantom sign-in behind", async () => {
+  let path = "";
+  const { root, bin, login, until } = await setup({
+    scan: async () => [
+      {
+        id: "codex",
+        path,
+        found: "system",
+        tooOld: false,
+        adapter: "ready",
+        signIn: "signed-out",
+      },
+    ],
+  });
+  path = join(bin, "codex");
+  await mkdir(join(root, "data", "runtimes", "codex"), { recursive: true });
+  await writeFile(join(root, "data", "runtimes", "codex", "home"), "");
+  await expect(login.start(OWNER, "codex")).rejects.toThrow();
+  expect(login.active(OWNER)).toBeUndefined();
+  expect(login.hasActive()).toBe(false);
+  await rm(join(root, "data", "runtimes", "codex", "home"));
+  await login.start(OWNER, "codex");
+  await until("code");
+  login.cancel("codex");
+});
+
+test("a preparation failure closes the starting view already returned to another device", async () => {
+  const scan = Promise.withResolvers<HarnessView[]>();
+  const entered = Promise.withResolvers<void>();
+  const { login, events } = await setup({
+    scan: () => {
+      entered.resolve();
+      return scan.promise;
+    },
+  });
+  const pending = login.start(OWNER, "claude-code");
+  await entered.promise;
+  const view = login.active(OWNER);
+  expect(view?.state).toBe("starting");
+  if (!view) throw new Error("expected active view");
+  scan.reject(new Error("scan failed"));
+  await expect(pending).rejects.toThrow("scan failed");
+  expect(events).toEqual([{ ...view, state: "failed" }]);
+  expect(login.active(OWNER)).toBeUndefined();
+  expect(login.hasActive()).toBe(false);
+});
+
+test("malformed OSC 8 and visible URLs with embedded controls are never relayed", async () => {
+  const { bin, login, events, until } = await setup();
+  const output = [
+    "https://claude.ai/bad\\001url",
+    "https://claude.ai/bad\\177url",
+    "https://claude.ai/bad\\033[31murl",
+    "\\033]8;;https://claude.ai/bad\\001url\\007Sign in\\033]8;;\\007",
+    "\\033]8;;https://claude.ai/bad url\\007Sign in\\033]8;;\\007",
+    "\\033]8;;https://claude.ai/unterminated Sign in",
+    "Paste code here if prompted > ",
+  ].join("\\r\\n");
+  await claudePrinting(bin, "2.1.348", `'${output}'`);
+  await login.start(OWNER, "claude-code");
+  expect(await until("waiting")).toEqual({
+    attemptId: expect.any(String),
+    runtimeId: "claude-code",
+    state: "waiting",
+    paste: true,
+  });
+  expect(events.some((e) => e.url)).toBe(false);
+  login.cancel("claude-code");
 });

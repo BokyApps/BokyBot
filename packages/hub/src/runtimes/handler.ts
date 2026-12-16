@@ -127,13 +127,13 @@ export function runtimeHandler(
           conn,
           { runtimeId, accountId, replace },
         ) => {
-          await signIn(conn).start(
+          const attemptId = await signIn(conn).start(
             conn.identity.userId,
             runtimeId,
             accountId,
             replace ? { replace: true } : {},
           );
-          return { ok: true };
+          return { ok: true, attemptId };
         },
         "runtime.login.submit": (conn, { runtimeId, code, accountId }) => {
           signIn(conn).submit(runtimeId, code, accountId);

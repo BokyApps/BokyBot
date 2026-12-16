@@ -4,6 +4,7 @@
  * code and the "paste the code" prompt. Raw CLI output is never logged (INV-07).
  * The Hub never asks for or stores a password: the CLI keeps its own credentials.
  */
+import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import {
   ErrorCode,
@@ -78,20 +79,25 @@ const FLOWS: Partial<Record<ManagedRuntimeId, LoginFlow>> = {
 };
 const OUTPUT_LIMIT = 64 * 1024;
 // Only a URL followed by whitespace is complete: a chunk may end in the middle of one.
-const URL_PATTERN = /https:\/\/[^\s"'<>]+(?=\s)/g;
+const URL_PATTERN =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: reject controls before URL parsing can normalize them
+  /https:\/\/[^\s\x00-\x1f\x7f-\x9f"'<>]+(?=(?:\x1b\[[0-9;]*m)*[ \r\n])/g;
 /**
  * An OSC 8 hyperlink's target (Claude Code 2.1.348 wraps its sign-in link in one). Only a
  * terminated sequence matches, so its URL is complete even if the visible text is shortened
- * or wrapped. Every candidate still passes the URL schema and the flow's host allow-list.
+ * or wrapped; a target holding any control character or space never matches. Every
+ * candidate still passes the URL schema and the flow's host allow-list.
  */
 const OSC8_URL =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: the escape sequence is the point
-  /\x1b\]8;[^;\x07\x1b]*;(https:\/\/[^\x07\x1b\s"'<>]+)(?:\x07|\x1b\\)/g;
+  /\x1b\]8;[^;\x00-\x1f\x7f-\x9f]*;(https:\/\/[^\s\x00-\x1f\x7f-\x9f"'<>]+)(?:\x07|\x1b\\)/g;
 
 /** The URLs a CLI printed: OSC 8 hyperlink targets first, then the visible ones. */
-function* urlCandidates(raw: string, text: string): Generator<string> {
+function* urlCandidates(raw: string): Generator<string> {
   for (const m of raw.matchAll(OSC8_URL)) if (m[1]) yield m[1];
-  for (const [m] of text.matchAll(URL_PATTERN)) yield m;
+  // Keep a boundary where hidden text was removed. Stripping controls first could
+  // join URL fragments or turn a partial target into a complete visible link.
+  for (const [m] of raw.replace(OSC, "\x00").matchAll(URL_PATTERN)) yield m;
 }
 
 /**
@@ -128,8 +134,9 @@ function commandcodeError(text: string): string | undefined {
   return undefined;
 }
 
+// A partial or malformed OSC must not fall through to the visible URL matcher.
 // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the point
-const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const OSC = /\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?/g;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the point
 const CSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the point
@@ -173,12 +180,15 @@ export interface RuntimeLoginOptions {
 
 interface Running {
   userId: UserId;
+  /** This attempt's own id, on every view it publishes, so a client can tell attempts apart. */
+  attemptId: string;
   id: ManagedRuntimeId;
   accountId: string;
   view: RuntimeLogin;
   antigravityAuth?: AntigravityAuthorizationUrl;
   child?: Bun.Subprocess;
   done?: boolean;
+  observed?: boolean;
   submitted?: boolean;
   timers: Set<ReturnType<typeof setTimeout>>;
   preparePostSubmit?: (listen: boolean) => void;
@@ -188,7 +198,14 @@ interface Running {
 export function runtimeLogin(options: RuntimeLoginOptions) {
   const timeoutMs = options.timeoutMs ?? 10 * 60_000;
   const parked = new Set(options.parked ?? []);
+  /** The sign-in holding the one slot: its CLI runs (or is about to be spawned). */
   let current: Running | null = null;
+  /**
+   * A start between its checks and its spawn (the scan, the account's folders). Only one at a
+   * time, and it takes the slot from `current` only once the target is known to be ready, so
+   * a replacement that can't start never cancels the sign-in it was meant to replace.
+   */
+  let preparing: Running | null = null;
 
   const validate = async (id: ManagedRuntimeId, accountId: string) => {
     accountDirs(options.dataDir, id, accountId);
@@ -199,8 +216,8 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
   };
 
   const publish = (r: Running, view: RuntimeLogin) => {
-    r.view = view;
-    options.publish(r.userId, view);
+    r.view = { ...view, attemptId: r.attemptId };
+    options.publish(r.userId, r.view);
   };
 
   const kill = (child: Bun.Subprocess | undefined) => {
@@ -260,6 +277,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       sawUrl,
     });
     if (current === r) current = null;
+    if (preparing === r) preparing = null;
   };
 
   /** The CLI exited by itself: what it signed in to is what DF-47's scan now reports. */
@@ -321,8 +339,12 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     userId: UserId,
     id: ManagedRuntimeId,
     accountId = "default",
-    startOptions: { replace?: boolean } = {},
-  ) {
+    startOptions: {
+      replace?: boolean;
+      /** Account adds create their row and home only while holding the sign-in slot. */
+      createAccount?: () => Promise<void>;
+    } = {},
+  ): Promise<string> {
     // OB-99: one Antigravity account per Hub, and no rotation: only the default slot.
     // Before `validate`, so the refusal says why rather than "no such account".
     if (id === "antigravity" && accountId !== "default")
@@ -330,7 +352,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
         ErrorCode.Conflict,
         "Antigravity allows one account per Hub",
       );
-    await validate(id, accountId);
+    if (!startOptions.createAccount) await validate(id, accountId);
     if (parked.has(id))
       throw new RpcError(ErrorCode.Conflict, "sign-in is not available yet");
     const flow = FLOWS[id];
@@ -339,64 +361,66 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
         ErrorCode.Conflict,
         "this brain has no sign-in: its free models need no account",
       );
-    // A sign-in left running (another tab or device, a reload) holds the one slot. The
-    // owner who started it may replace it; only a valid target gets this far, so an
-    // invalid request never cancels it. Another user's sign-in is never touched.
-    if (current && !current.done) {
-      if (startOptions.replace !== true || current.userId !== userId)
-        throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
-      stop(current, "cancelled");
-    }
-    if (current)
+    // Keep the slot through the final re-scan too, until the terminal event is published.
+    if (
+      preparing ||
+      (current &&
+        (current.done || !startOptions.replace || current.userId !== userId))
+    )
       throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
+    const prior = current;
+    const attemptId = randomUUID();
     const r: Running = {
       userId,
       id,
       accountId,
+      attemptId,
       timers: new Set(),
       view: {
         runtimeId: id,
         ...(accountId !== "default" ? { accountId } : {}),
         state: "starting",
+        attemptId,
       },
     };
-    // Claimed before the first await, so two starts can't both spawn.
-    current = r;
-    let path: string | undefined;
+    // No await between checking and claiming the slot.
+    preparing = r;
+    let path: string;
     try {
       // OB-58: a CLI removed or installed since the last scan is what sign-in must see.
       const row = (await options.scan({ fresh: true })).find(
         (h) => h.id === id,
       );
-      if (row?.found !== "none" && !row?.tooOld) path = row?.path;
-      if (path && id === "claude-code") {
-        const dirs = accountDirs(options.dataDir, id, accountId);
-        await mkdir(dirs.home, { recursive: true, mode: 0o700 });
-        await mkdir(dirs.shellHome, { recursive: true, mode: 0o700 });
+      if (r.done) return attemptId;
+      if (!row?.path || row.found === "none" || row.tooOld)
+        throw new RpcError(ErrorCode.Conflict, "runtime is not installed");
+      path = row.path;
+      if (startOptions.createAccount) {
+        await startOptions.createAccount();
+        await validate(id, accountId);
       }
-      // DF-36: the ChatGPT login lands in the Hub's own CODEX_HOME, never `~/.codex`.
-      if (path && id === "codex")
-        await mkdir(accountDirs(options.dataDir, id, accountId).home, {
-          recursive: true,
-          mode: 0o700,
-        });
-      if (path && id === "commandcode")
-        await mkdir(accountDirs(options.dataDir, id, accountId).home, {
-          recursive: true,
-          mode: 0o700,
-        });
-      if (path && id === "antigravity")
-        await prepareAntigravityProfile(
-          accountDirs(options.dataDir, id, accountId).home,
-        );
+      const dirs = accountDirs(options.dataDir, id, accountId);
+      if (id === "claude-code" || id === "codex" || id === "commandcode")
+        await mkdir(dirs.home, { recursive: true, mode: 0o700 });
+      if (id === "claude-code")
+        await mkdir(dirs.shellHome, { recursive: true, mode: 0o700 });
+      if (id === "antigravity") await prepareAntigravityProfile(dirs.home);
+    } catch (error) {
+      if (r.done) return attemptId;
+      // A scan may already have shown this preparation on another device.
+      if (r.observed) stop(r, "failed");
+      throw error;
     } finally {
-      // Only this sign-in's own claim: a replacement may hold the slot by now.
-      if (!path && current === r) current = null;
+      if (preparing === r) preparing = null;
     }
-    // Cancelled or replaced while the scan ran: it already said so, and nothing is spawned.
-    if (r.done) return;
-    if (!path)
-      throw new RpcError(ErrorCode.Conflict, "runtime is not installed");
+    // Cancellation releases the claim immediately. A later start may now own the slot.
+    if (r.done) return attemptId;
+    if (current && (current !== prior || current.done)) {
+      if (r.observed) stop(r, "failed");
+      throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
+    }
+    if (current) stop(current, "cancelled");
+    current = r;
     publish(r, r.view);
 
     let raw = "";
@@ -415,7 +439,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       const text = plain(raw);
       const next: RuntimeLogin = { ...r.view, state: "waiting" };
       if (!next.url)
-        for (const match of urlCandidates(raw, text)) {
+        for (const match of urlCandidates(raw)) {
           if (id === "antigravity") {
             const parsed = parseAntigravityAuthorizationUrl(match);
             const url = parsed
@@ -490,7 +514,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
         error: e,
       });
       stop(r, "failed");
-      return;
+      return attemptId;
     }
     const child = r.child;
     const timer = setTimeout(() => stop(r, "timed-out"), timeoutMs);
@@ -499,6 +523,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
       child.terminal?.close();
       await exited(r, path, code);
     });
+    return attemptId;
   }
 
   function submit(id: ManagedRuntimeId, code: string, accountId = "default") {
@@ -569,16 +594,27 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     r.child.terminal.write(`${toWrite}\r`);
   }
 
-  /** The owner's sign-in still running, so a reloaded page or another device can show it. */
+  /**
+   * The owner's sign-in still running (or, with none, one still preparing), so a reloaded
+   * page or another device can show it.
+   */
   function active(userId: UserId): RuntimeLogin | undefined {
-    return current && !current.done && current.userId === userId
-      ? current.view
-      : undefined;
+    for (const r of [current, preparing])
+      if (r && !r.done && r.userId === userId) {
+        r.observed = true;
+        return r.view;
+      }
+    return undefined;
+  }
+
+  /** Whether any sign-in holds or is about to take the one slot. */
+  function hasActive(): boolean {
+    return current !== null || preparing !== null;
   }
 
   function cancel(id: ManagedRuntimeId, accountId = "default") {
-    if (current?.id === id && current.accountId === accountId)
-      stop(current, "cancelled");
+    for (const r of [preparing, current])
+      if (r?.id === id && r.accountId === accountId) stop(r, "cancelled");
   }
 
   /** DF-50: the refused card's Sign out. Never while a sign-in of the same CLI runs. */
@@ -593,7 +629,7 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
     await validate(id, accountId);
     if (parked.has(id))
       throw new RpcError(ErrorCode.Conflict, "sign-in is not available yet");
-    if (current?.id === id)
+    if (current?.id === id || preparing?.id === id)
       throw new RpcError(ErrorCode.Conflict, "a sign-in is already running");
     const row = (await options.scan({ fresh: true })).find((h) => h.id === id);
     if (!row?.path || row.found === "none")
@@ -607,10 +643,12 @@ export function runtimeLogin(options: RuntimeLoginOptions) {
   return {
     start,
     active,
+    hasActive,
     submit,
     cancel,
     signOut,
     close: () => {
+      if (preparing) stop(preparing, "cancelled");
       if (current) stop(current, "cancelled");
     },
   };

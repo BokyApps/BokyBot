@@ -1956,8 +1956,9 @@ it): its free models need no account, so a found OpenCode scans as `signed-in`.
 
 `runtime.scan` (`{}` → `{harnesses, activeLogin?}`, DF-47) is owner-only; as a read it needs
 no recent sign-in (DF-55). `activeLogin` is the caller's own guided sign-in still
-running (the last `runtime.login` view), so a reloaded page or another device can
-show its link and paste box instead of a dead Sign in button.
+running or starting. A reloaded page or another device can show its link and paste
+box. A later scan can replace or clear that view. A terminal event for the same
+`attemptId` takes precedence even if it arrives before the scan response.
 It returns one row per agent CLI the Hub knows (`claude-code`, `codex`, `grok`,
 `antigravity`, `opencode`, `gemini`, `pi`, `commandcode`): `found` (`managed` for the DF-33 copy, else
 `system` from `PATH`, `~/.local/bin` or `/usr/local/bin`, else `none`), optional
@@ -1988,7 +1989,9 @@ Account RPCs (DF-58), all owner-only:
 - `runtime.account.list`: `{runtimeId}` → `{accounts}` (same entries as the scan).
   This read needs no recent sign-in.
 - `runtime.account.add`: `{runtimeId}` → `{accountId}`. Rejects unknown request
-  fields, including paths. Creates a Hub-generated account ID and an empty
+  fields, including paths. The Hub reserves the sign-in slot before creating
+  anything. A sign-in already running or starting returns `conflict` and leaves
+  no new account or folder. On success the Hub creates an account ID and an empty
   `runtimes/<id>/accounts/<accountId>/home` with mode 0700, then starts that
   harness's guided login there. Five accounts including `default` is the cap;
   a sixth is `conflict`. Failed or cancelled login leaves an account to retry
@@ -2105,10 +2108,17 @@ that callback URL with the same `state`, and refuses anything else (`invalid_par
 The Hub never reads its token or calls a Google endpoint (usage bars are read solely via the official `agy usage --json` CLI), names
 itself `bokybot` to `agy`, and sends no system prompt.
 
-`runtime.login.start`, `runtime.login.cancel` (`{runtimeId}` → `{ok}`) and
-`runtime.login.submit` (`{runtimeId, code}` → `{ok}`, `code` printable ASCII up
+`runtime.login.start` (`{runtimeId, accountId?, replace?}` → `{ok, attemptId?}`),
+`runtime.login.cancel` (`{runtimeId, accountId?}` → `{ok}`) and
+`runtime.login.submit` (`{runtimeId, accountId?, code}` → `{ok}`, `code` printable ASCII up
 to 1024 characters) are the guided sign-in (DF-48), with the same owner and
-session (step-up) rules. The Hub runs the CLI's own login in a pseudo-terminal
+session (step-up) rules. The Hub assigns a unique `attemptId` (1–64 characters)
+to each start. The start response, `activeLogin` and every `runtime.login` event
+for that attempt share the ID, including a cancellation during startup. Events
+can precede the start response. Clients use the ID to distinguish the replacement
+from the sign-in it cancelled. Older Hubs omit the ID.
+
+The Hub runs the CLI's own login in a pseudo-terminal
 (Claude Code: `claude auth login --claudeai` under the Hub's `CLAUDE_CONFIG_DIR`)
 and reports progress to the caller as `runtime.login` events (`{login}`):
 `runtimeId`, `state` (`starting`, `waiting`, `signed-in`, `refused`, `failed`,
@@ -2119,9 +2129,11 @@ other CLI output is discarded; only the outcome is logged (DF-58). The `url` is
 taken from an OSC 8 hyperlink's target (Claude Code 2.1.348 prints one) or the
 visible text, and either must pass the https schema and the host allow-list. One
 login runs at a time (a second `start` is `conflict`, "a sign-in is already
-running"); `start` with `replace: true` first stops the caller's own running login
-(its CLI is killed and a `cancelled` event sent) once the new target is known to be
-valid, and never another user's. A login is killed after 10 minutes or on `cancel`. When the
+running"). With `replace: true`, the Hub checks the target with a fresh scan and
+prepares the profile before stopping the caller's current CLI and sending its
+`cancelled` event. Failed preparation preserves the existing login. A caller
+cannot replace another user's login or interrupt a start still preparing.
+A login is killed after 10 minutes or on `cancel`. When the
 CLI exits the Hub re-scans (`runtime.scan`): an account on the deny list is
 signed out again and reported `refused` with its `account`. Codex (DF-36) runs
 `codex login --device-auth` under the Hub's `CODEX_HOME`: the relayed `url` is

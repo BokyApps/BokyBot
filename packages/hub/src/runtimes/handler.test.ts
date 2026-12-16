@@ -111,6 +111,7 @@ test("runtime.scan reports the owner's running sign-in, so a reload or another d
   const view: RuntimeLogin = {
     runtimeId: "claude-code",
     state: "waiting",
+    attemptId: "scan-attempt",
     url: "https://claude.ai/oauth/authorize?x=1",
     paste: true,
   };
@@ -138,13 +139,16 @@ test("runtime.login.start passes replace through, and leaves it off otherwise", 
   const { ownerId, methods, conn } = wired({
     start: async (...args: unknown[]) => {
       calls.push(args);
+      return "started-attempt";
     },
-  } as Partial<RuntimeLoginService>);
-  await methods["runtime.login.start"]?.(conn, {
-    runtimeId: "claude-code",
-    accountId: "a-1",
-    replace: true,
   });
+  expect(
+    await methods["runtime.login.start"]?.(conn, {
+      runtimeId: "claude-code",
+      accountId: "a-1",
+      replace: true,
+    }),
+  ).toEqual({ ok: true, attemptId: "started-attempt" });
   await methods["runtime.login.start"]?.(conn, { runtimeId: "codex" });
   expect(calls).toEqual([
     [ownerId, "claude-code", "a-1", { replace: true }],

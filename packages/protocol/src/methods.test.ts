@@ -3665,3 +3665,27 @@ describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
     ).toBe(false);
   });
 });
+
+test("guided sign-in preserves a bounded attempt id on start and scan, and accepts older Hubs", () => {
+  for (const attemptId of [undefined, "a".repeat(64), "", "a".repeat(65)]) {
+    const fields = attemptId === undefined ? {} : { attemptId };
+    const valid = attemptId === undefined || attemptId.length === 64;
+    const start = { ok: true, ...fields };
+    const scan = {
+      harnesses: [],
+      activeLogin: {
+        runtimeId: "claude-code",
+        state: "starting",
+        ...fields,
+      } as const,
+    };
+    for (const [method, result] of [
+      ["runtime.login.start", start],
+      ["runtime.scan", scan],
+    ] as const) {
+      const parsed = parseResult(ClientToHub, method, result);
+      expect(parsed.ok).toBe(valid);
+      if (parsed.ok) expect(parsed.result).toEqual(result);
+    }
+  }
+});

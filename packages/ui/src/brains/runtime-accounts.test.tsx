@@ -2,10 +2,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { createStore } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import type {
-  BrainView,
-  HarnessView,
-  RuntimeAccountView,
+import {
+  type BrainView,
+  ErrorCode,
+  type HarnessView,
+  RpcError,
+  type RuntimeAccountView,
 } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { authApi } from "../settings/auth-api.ts";
@@ -35,7 +37,7 @@ const api = authApi({
     throw new Error("no network");
   },
 });
-const state = () => {
+const state = (addError?: RpcError) => {
   const accounts = [
     account("default", "a@example.com"),
     account("a-second", "b@example.com"),
@@ -72,6 +74,7 @@ const state = () => {
         if (a) a.label = String(p.label);
       }
       if (method === "runtime.account.add") {
+        if (addError) throw addError;
         accounts.push(
           account("a-new", "New account", {
             email: null,
@@ -339,4 +342,33 @@ test("an account's sign-in already running on the Hub shows on that account's ro
   ).toBeTruthy();
   expect(rtl.within(first).queryByRole("link")).toBeNull();
   expect(h.calls.some(([m]) => m === "runtime.login.start")).toBe(false);
+});
+
+test("a blocked Add account refreshes and explains how to free the slot without offering Restart", async () => {
+  const h = state(
+    new RpcError(ErrorCode.Conflict, "a sign-in is already running"),
+  );
+  const view = rtl.render(
+    <BrainCards client={h.client} api={api} totp={false} />,
+  );
+  await rtl.act(async () => {});
+  const q = rtl.within(view.container);
+  await rtl.act(async () =>
+    rtl.fireEvent.click(q.getByRole("button", { name: "Add account" })),
+  );
+  expect(q.getByRole("alert").textContent).toBe(
+    "Finish or cancel the sign-in already in progress before adding another account.",
+  );
+  expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+  expect(q.queryByText("New account")).toBeNull();
+  expect(h.calls.some(([method]) => method === "runtime.login.start")).toBe(
+    false,
+  );
+  expect(
+    h.calls.some(
+      ([method, params]) =>
+        method === "runtime.scan" &&
+        (params as { fresh?: boolean } | undefined)?.fresh === true,
+    ),
+  ).toBe(true);
 });

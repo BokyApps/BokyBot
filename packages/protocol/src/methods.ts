@@ -1470,7 +1470,10 @@ export const ClientToHub = {
       /** Stop the owner's sign-in already running (another tab, device or reload) first. */
       replace: z.boolean().optional(),
     }),
-    z.object({ ok: z.boolean() }),
+    z.object({
+      ok: z.boolean(),
+      attemptId: RuntimeLogin.shape.attemptId,
+    }),
   ),
   /** The code the sign-in page shows, written to the CLI's stdin. Never a password. */
   "runtime.login.submit": request(

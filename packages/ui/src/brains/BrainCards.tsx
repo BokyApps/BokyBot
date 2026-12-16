@@ -26,7 +26,13 @@ import {
   type RuntimeLogin,
   type RuntimeView,
 } from "@bokybot/protocol";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { httpsLink } from "../onboarding/onboarding";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
@@ -147,7 +153,10 @@ export function signInStartError(
   name: string,
   code: number | undefined,
   message: string | undefined,
+  add = false,
 ): string {
+  if (add && signInRunning(code, message))
+    return "Finish or cancel the sign-in already in progress before adding another account.";
   const m = message ?? "";
   if (code === ErrorCode.Conflict) {
     if (/already running/i.test(m))
@@ -187,84 +196,164 @@ export function rpcFailure(error: unknown): {
   };
 }
 
-/**
- * A sign-in this page follows. `since` is the store's login before it began (an older one,
- * from a reload or another tab, is not this one); `seed` is what `runtime.scan`'s
- * `activeLogin` said when the page adopted a sign-in already running; `pending` is set
- * while `runtime.login.start` is in flight, when a "cancelled" for this account is the
- * sign-in it replaced, not this one.
- */
-export type SignInState = {
+/** Older Hubs omit attemptId. For those, ignore the store snapshot from before the click. */
+type SignInState = {
   id: ManagedRuntimeId;
   accountId?: string;
-  since: RuntimeLogin | undefined;
+  attemptId?: string | undefined;
+  since?: RuntimeLogin | undefined;
   seed?: RuntimeLogin;
   pending?: boolean;
 };
 
-export const loginKey = (id: string, accountId = "default") =>
+const loginKey = (id: string, accountId = "default") =>
   accountId === "default" ? id : `${id}:${accountId}`;
 
 const LIVE = new Set<RuntimeLogin["state"]>(["starting", "waiting"]);
+type Logins = Readonly<Record<string, RuntimeLogin>>;
 
-/** The login a followed sign-in shows: the newest store event of its own, else its seed. */
-export function followedLogin(
+function followedLogin(
   signIn: SignInState | undefined,
-  logins: Readonly<Record<string, RuntimeLogin>>,
+  logins: Logins,
 ): RuntimeLogin | undefined {
   if (!signIn) return undefined;
   const latest = logins[loginKey(signIn.id, signIn.accountId)];
+  // While starting, wait for the reply to identify which events belong to this attempt.
   if (
+    !signIn.pending &&
     latest &&
     latest !== signIn.since &&
-    !(signIn.pending && latest.state === "cancelled")
+    (!signIn.attemptId || latest.attemptId === signIn.attemptId)
   )
     return latest;
   return (
     signIn.seed ?? {
       runtimeId: signIn.id,
-      ...(signIn.accountId && signIn.accountId !== "default"
-        ? { accountId: signIn.accountId }
-        : {}),
+      ...(signIn.accountId ? { accountId: signIn.accountId } : {}),
       state: "starting",
     }
   );
 }
 
-/**
- * A sign-in `runtime.scan` says is running (another tab, another device, a reload), as one
- * this page follows. A sign-in the page already follows is kept.
- */
-export function adoptActiveLogin(
+function adoptActiveLogin(
   prev: SignInState | undefined,
   active: RuntimeLogin | undefined,
-  logins: Readonly<Record<string, RuntimeLogin>>,
+  logins: Logins,
 ): SignInState | undefined {
-  if (prev || !active || !LIVE.has(active.state)) return prev;
+  // A scan can retire or replace an adopted view. A local click owns its own response.
+  if (prev?.pending) return prev;
+  if (
+    prev &&
+    !prev.seed &&
+    (!active?.attemptId || prev.attemptId !== active.attemptId)
+  )
+    return prev;
+  if (!active || !LIVE.has(active.state)) return undefined;
   const accountId = active.accountId ?? "default";
   const stored = logins[loginKey(active.runtimeId, accountId)];
-  // A live event that arrived with the scan is this sign-in and may be newer than it.
-  const same =
+  if (
+    active.attemptId &&
+    stored?.attemptId === active.attemptId &&
+    !LIVE.has(stored.state)
+  )
+    return prev?.attemptId === active.attemptId ? prev : undefined;
+  // A cached "starting" must never replace a scan that already has the link.
+  const useStored =
     stored &&
     LIVE.has(stored.state) &&
-    (active.state === "starting" || stored.url === active.url);
+    (active.state === "starting" ||
+      (stored.state === "waiting" &&
+        (active.attemptId
+          ? !!stored.url || !active.url
+          : stored.url === active.url)));
   return {
     id: active.runtimeId,
     accountId,
-    since: same ? undefined : stored,
+    attemptId: active.attemptId,
+    since: useStored ? undefined : stored,
     seed: active,
   };
 }
 
-/** After `runtime.login.start` answered: a "cancelled" seen meanwhile was the one replaced. */
-export function startedLogin(
-  prev: SignInState | undefined,
-  logins: Readonly<Record<string, RuntimeLogin>>,
-): SignInState | undefined {
-  if (!prev?.pending) return prev;
-  const latest = logins[loginKey(prev.id, prev.accountId)];
-  const { pending: _done, ...rest } = prev;
-  return latest?.state === "cancelled" ? { ...rest, since: latest } : rest;
+/** Settings and onboarding follow the same attempt, including events delivered before RPC replies. */
+export function useRuntimeSignIn(client: BrainClient) {
+  const [signIn, setSignIn] = useState<SignInState>();
+  const [code, setCode] = useState("");
+  const getLogins = () => client.store.getState().runtimeLogins;
+  const logins = useSyncExternalStore(
+    client.store.subscribe,
+    getLogins,
+    getLogins,
+  );
+  const login = followedLogin(signIn, logins);
+  // The store keeps just one event per account. Keep the last matching link if a
+  // delayed cancellation for an older attempt overwrites that entry.
+  useEffect(() => {
+    if (!login?.attemptId || login.state !== "waiting") return;
+    setSignIn((prev) =>
+      prev && prev.attemptId === login.attemptId && prev.seed !== login
+        ? { ...prev, seed: login }
+        : prev,
+    );
+  }, [login]);
+  const adopt = useCallback(
+    (active: RuntimeLogin | undefined) => {
+      setSignIn((prev) =>
+        adoptActiveLogin(prev, active, client.store.getState().runtimeLogins),
+      );
+    },
+    [client],
+  );
+
+  // Never carry a pasted code across attempts, including a replacement discovered on scan.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the followed attempt changes
+  useEffect(
+    () => setCode(""),
+    [signIn?.id, signIn?.accountId, signIn?.attemptId],
+  );
+
+  const beginSignIn = async (
+    id: ManagedRuntimeId,
+    accountId: string | undefined,
+    replace: boolean,
+    add = false,
+  ) => {
+    if (add) {
+      const r = await client.request("runtime.account.add", { runtimeId: id });
+      setSignIn({ id, accountId: r.accountId });
+      return;
+    }
+    const key = loginKey(id, accountId);
+    const pending: SignInState = {
+      id,
+      ...(accountId !== undefined ? { accountId } : {}),
+      since: getLogins()[key],
+      pending: true,
+    };
+    setSignIn(pending);
+    try {
+      const { attemptId } = await client.request("runtime.login.start", {
+        runtimeId: id,
+        ...(accountId !== undefined ? { accountId } : {}),
+        ...(replace ? { replace: true } : {}),
+      });
+      const latest = getLogins()[key];
+      // Only a legacy restart lacks the id needed to distinguish the old cancellation.
+      const since =
+        !attemptId && replace && latest?.state === "cancelled"
+          ? latest
+          : pending.since;
+      setSignIn((prev) =>
+        prev === pending
+          ? { ...pending, pending: false, attemptId, since }
+          : prev,
+      );
+    } catch (e) {
+      setSignIn((prev) => (prev === pending ? undefined : prev));
+      throw e;
+    }
+  };
+  return { signIn, setSignIn, login, code, setCode, adopt, beginSignIn };
 }
 
 /**
@@ -340,31 +429,14 @@ export function BrainCards({
   // Polled only once the Hub has the install: before that, `runtime.list` shows none.
   const [following, setFollowing] = useState(false);
   const [progress, setProgress] = useState<RuntimeView["progress"]>();
-  // The store's login before the click: an older one (a reload, another tab) is not this one.
-  const [signIn, setSignIn] = useState<SignInState>();
+  const { signIn, setSignIn, login, code, setCode, adopt, beginSignIn } =
+    useRuntimeSignIn(client);
   // A start the Hub refused because another sign-in runs: the one "Restart sign-in" retries.
   const [restart, setRestart] = useState<{
     id: ManagedRuntimeId;
     accountId?: string;
   }>();
-  const [code, setCode] = useState("");
   const [pending, setPending] = useState<() => Promise<void>>();
-  const getLogins = () => client.store.getState().runtimeLogins;
-  const logins = useSyncExternalStore(
-    client.store.subscribe,
-    getLogins,
-    getLogins,
-  );
-  const login = followedLogin(signIn, logins);
-  /** A sign-in already running on the Hub (another tab or device, a reload) is followed. */
-  const adopt = (activeLogin: RuntimeLogin | undefined) =>
-    setSignIn((prev) =>
-      adoptActiveLogin(
-        prev,
-        activeLogin,
-        client.store.getState().runtimeLogins,
-      ),
-    );
 
   /**
    * Runs one Hub call; a stale session asks to re-confirm, then retries it. A `failed`
@@ -457,36 +529,6 @@ export function BrainCards({
     if (rescan) void refresh().catch(() => {});
   }, [rescan]);
 
-  /**
-   * Starts the CLI's sign-in for one account (`accountId` undefined: the harness's only one).
-   * `replace` stops a sign-in of the owner's already running first ("Restart sign-in").
-   */
-  const beginSignIn = async (
-    id: ManagedRuntimeId,
-    accountId: string | undefined,
-    replace: boolean,
-  ) => {
-    const since = logins[loginKey(id, accountId)];
-    setSignIn({
-      id,
-      ...(accountId !== undefined ? { accountId } : {}),
-      since,
-      pending: true,
-    });
-    try {
-      await client.request("runtime.login.start", {
-        runtimeId: id,
-        ...(accountId !== undefined ? { accountId } : {}),
-        ...(replace ? { replace: true } : {}),
-      });
-    } catch (e) {
-      setSignIn(undefined);
-      throw e;
-    }
-    setSignIn((prev) =>
-      startedLogin(prev, client.store.getState().runtimeLogins),
-    );
-  };
   /** Words a refused start; one refused for a running sign-in offers "Restart sign-in". */
   const startFailed =
     (id: ManagedRuntimeId, accountId: string | undefined) =>
@@ -503,16 +545,14 @@ export function BrainCards({
   ) =>
     void call(
       async () => {
-        if (add) {
-          const r = await client.request("runtime.account.add", {
-            runtimeId: id,
-          });
-          setSignIn({ id, accountId: r.accountId, since: undefined });
-        } else await beginSignIn(id, accountId, replace);
+        await beginSignIn(id, accountId, replace, add);
         await refresh();
       },
       add
-        ? (code, said) => signInStartError(HARNESS_NAMES[id], code, said)
+        ? (code, said) => {
+            if (signInRunning(code, said)) void refresh().catch(() => {});
+            return signInStartError(HARNESS_NAMES[id], code, said, add);
+          }
         : startFailed(id, accountId),
     );
   const install = (id: ManagedRuntimeId) =>

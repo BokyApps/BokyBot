@@ -51,7 +51,7 @@ import {
   migrate,
   openStorage,
 } from "../../packages/hub/src/storage/index.ts";
-import { createRepos } from "../../packages/hub/src/storage/repos.ts";
+import { runtimeSessionsRepo } from "../../packages/hub/src/storage/runtime-sessions.ts";
 import { seedTenant, T0 } from "../../packages/hub/src/storage/testing.ts";
 import { createEventStream } from "../../packages/hub/src/stream/index.ts";
 
@@ -790,35 +790,32 @@ test("the versioned migration rekeys old sessions to default in a temp database 
     db,
     MIGRATIONS.filter((m) => m.version < 73),
   );
-  // OB-41: the repos write the current schema's bot columns, so add them before seeding.
-  // OB-62: the same for a message's divider columns; OB-61 for a conversation's kind, and
-  // OB-66 for its run record.
-  db.exec(
-    "ALTER TABLE bots ADD COLUMN personality TEXT; ALTER TABLE bots ADD COLUMN backup_brain TEXT; ALTER TABLE bots ADD COLUMN description TEXT; ALTER TABLE bots ADD COLUMN specialties_json TEXT; ALTER TABLE bots ADD COLUMN project_role TEXT; ALTER TABLE messages ADD COLUMN boundary TEXT; ALTER TABLE messages ADD COLUMN boundary_kind TEXT; ALTER TABLE messages ADD COLUMN email TEXT; ALTER TABLE conversations ADD COLUMN kind TEXT; ALTER TABLE conversations ADD COLUMN expiry_days INTEGER; ALTER TABLE conversations ADD COLUMN run_record INTEGER;",
+  // Seed the actual pre-v73 schema. Today's tenant helper needs newer columns and tables.
+  const user = newId("user");
+  const bot = newId("bot");
+  const conversation = newId("conversation");
+  db.query(
+    "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES (?, 'Owner', 'owner', 1, 0)",
+  ).run(user);
+  db.query(`INSERT INTO bots (id, user_id, name, avatar, instructions, tools, skills, allowed_devices, visibility, created_at, updated_at)
+    VALUES (?, ?, 'Boss', 'preset:boss', '', '[]', '[]', '"all"', 'personal', 1, 2)`).run(
+    bot,
+    user,
   );
-  const repos = createRepos(db, { now: () => T0 });
-  const owner = seedTenant({ ...repos, db, close: () => {} }, "owner", "owner");
-  const key = `claude-code:${owner.bot.id}`;
-  repos.runtimeSessions.put(
-    owner.user.id,
-    owner.conversation.id,
-    key,
-    "original-session",
-  );
+  db.query(
+    "INSERT INTO conversations (id, user_id, bot_id, title, created_at, updated_at) VALUES (?, ?, ?, 'Chat', 1, 2)",
+  ).run(conversation, user, bot);
+  const sessions = runtimeSessionsRepo(db);
+  const key = `claude-code:${bot}`;
+  sessions.put(user, conversation, key, "original-session");
   migrate(
     db,
     MIGRATIONS.filter((m) => m.version <= 73),
   );
-  expect(
-    repos.runtimeSessions.get(
-      owner.user.id,
-      owner.conversation.id,
-      `claude-code:default:${owner.bot.id}`,
-    ),
-  ).toBe("original-session");
-  expect(
-    repos.runtimeSessions.get(owner.user.id, owner.conversation.id, key),
-  ).toBeNull();
+  expect(sessions.get(user, conversation, `claude-code:default:${bot}`)).toBe(
+    "original-session",
+  );
+  expect(sessions.get(user, conversation, key)).toBeNull();
   expect(
     migrate(
       db,

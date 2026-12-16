@@ -231,6 +231,7 @@ function hub() {
     activeLogin: undefined as RuntimeLogin | undefined,
     /** `runtime.login.start` refuses with this while set. */
     loginStartFail: undefined as RpcError | undefined,
+    addFail: undefined as RpcError | undefined,
     fail: new Set<string>(),
     testOK: true,
     moveFails: false,
@@ -365,6 +366,7 @@ function hub() {
         break;
       }
       case "runtime.account.add":
+        if (state.addFail) throw state.addFail;
         accounts.push(
           account("a-new", "New account", {
             ready: false,
@@ -1558,4 +1560,71 @@ test("a sign-in start refused for a missing account says what to do, not the gen
     "That account wasn't found. Refresh and try again.",
   );
   expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+});
+
+test("a fresh scan replaces an adopted attempt, clears its pasted code and retires the panel when none remains", async () => {
+  const h = hub();
+  h.state.activeLogin = {
+    runtimeId: "claude-code",
+    accountId: "a-out",
+    attemptId: "first",
+    state: "waiting",
+    url: "https://claude.ai/first",
+    paste: true,
+  };
+  const q = await h.open();
+  const r = row(q, "Claude Code – Offline");
+  const input = () =>
+    r.getByLabelText("Paste the code the page shows") as HTMLInputElement;
+  rtl.fireEvent.change(input(), { target: { value: "fixture-code" } });
+  expect(input().value).toBe("fixture-code");
+  h.state.activeLogin = {
+    ...h.state.activeLogin,
+    attemptId: "second",
+    url: "https://claude.ai/second",
+  };
+  await click(q, "Check for updates");
+  expect(
+    r
+      .getByRole("link", { name: "Open the Claude Code sign-in page" })
+      .getAttribute("href"),
+  ).toBe("https://claude.ai/second");
+  expect(input().value).toBe("");
+  h.state.activeLogin = undefined;
+  await click(q, "Check for updates");
+  expect(r.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
+  expect(
+    r.getByRole("button", { name: "Sign in" }).hasAttribute("disabled"),
+  ).toBe(false);
+});
+
+test("adding a Settings account during another sign-in refreshes, surfaces the active sign-in, and offers finish or cancel without a restart", async () => {
+  const h = hub();
+  h.state.addFail = new RpcError(
+    ErrorCode.Conflict,
+    "a sign-in is already running",
+  );
+  const q = await h.open();
+  h.state.activeLogin = {
+    runtimeId: "claude-code",
+    accountId: "a-out",
+    attemptId: "other-device",
+    state: "waiting",
+    url: "https://claude.ai/other-device",
+    paste: true,
+  };
+  await click(q, "Add a brain");
+  await click(q, "Another Claude Code account");
+  expect(q.getByRole("alert").textContent).toBe(
+    "Finish or cancel the sign-in already in progress before adding another account.",
+  );
+  expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+  expect(q.queryByText("Claude Code – New account")).toBeNull();
+  const r = row(q, "Claude Code – Offline");
+  expect(r.getByRole("button", { name: "Cancel sign-in" })).toBeTruthy();
+  expect(
+    h.state.calls.some(
+      ([method, params]) => method === "runtime.scan" && params.fresh === true,
+    ),
+  ).toBe(true);
 });
