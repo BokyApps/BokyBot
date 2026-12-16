@@ -41,6 +41,7 @@ import { messageDayLabels } from "../chat/timestamp.ts";
 import type { ChatViewProps } from "../chat/types.ts";
 import { visible } from "../shared/text.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
+import { formatScheduledTime, isPendingScheduledTask } from "./task-state.ts";
 
 const COMPACT_BTN =
   "min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50";
@@ -56,22 +57,6 @@ function visibleProse(text: string): string {
     .split("\n")
     .map((line) => visible(line.replace(/\t/g, "  ")))
     .join("\n");
-}
-
-function formatScheduledTime(ts: number): string {
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return "an unreadable time";
-  try {
-    return new Intl.DateTimeFormat("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(date);
-  } catch {
-    return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
-  }
 }
 
 export interface TaskThreadPaneProps {
@@ -337,8 +322,8 @@ export function TaskThreadPane({
 
   const swarmEnabled = activeBotId ? swarmByBot[activeBotId] === true : false;
   const botDisplay = bot ? visible(bot.name) : (activeBotId ?? "Bot");
-  const isScheduledFuture =
-    task?.scheduledAt !== undefined && task.scheduledAt > now;
+  const isPendingScheduled =
+    task !== undefined && isPendingScheduledTask(task, latestRun?.status);
   const isCheckinFuture = task?.checkinAt !== undefined && task.checkinAt > now;
 
   const creatorBotId =
@@ -427,12 +412,18 @@ export function TaskThreadPane({
               {task ? (
                 <span
                   className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                    task.state === "working"
-                      ? "bg-accent/15 text-accent"
-                      : "bg-ok/15 text-ok"
+                    isPendingScheduled
+                      ? "border border-border bg-surface-2 text-fg"
+                      : task.state === "working"
+                        ? "bg-accent/15 text-accent"
+                        : "bg-ok/15 text-ok"
                   }`}
                 >
-                  {task.state === "working" ? "Working" : "Settled"}
+                  {isPendingScheduled
+                    ? "Scheduled"
+                    : task.state === "working"
+                      ? "Working"
+                      : "Settled"}
                 </span>
               ) : routine ? (
                 <span
@@ -472,9 +463,11 @@ export function TaskThreadPane({
                 </span>
               ) : null}
 
-              {isScheduledFuture && task?.scheduledAt !== undefined ? (
+              {isPendingScheduled && task.scheduledAt !== undefined ? (
                 <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
-                  Scheduled {formatScheduledTime(task.scheduledAt)}
+                  {task.scheduledAt <= now
+                    ? "Starting soon"
+                    : `Starts ${formatScheduledTime(task.scheduledAt)}`}
                 </span>
               ) : null}
 
@@ -585,7 +578,7 @@ export function TaskThreadPane({
               </button>
             ) : null}
 
-            {task && onRunTask && (!running || isScheduledFuture) ? (
+            {task && onRunTask && (!running || isPendingScheduled) ? (
               <button
                 type="button"
                 disabled={busy}
@@ -619,7 +612,11 @@ export function TaskThreadPane({
                 }
                 className={COMPACT_BTN}
               >
-                {task.state === "working" ? "Settle" : "Reopen"}
+                {isPendingScheduled
+                  ? "Cancel schedule"
+                  : task.state === "working"
+                    ? "Settle"
+                    : "Reopen"}
               </button>
             ) : null}
 
@@ -755,8 +752,10 @@ export function TaskThreadPane({
             <div className="rounded-card border border-border bg-surface p-4 text-sm">
               <p className="text-xs font-medium uppercase tracking-wide text-muted">
                 {task
-                  ? isScheduledFuture && task.scheduledAt !== undefined
-                    ? `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
+                  ? isPendingScheduled && task.scheduledAt !== undefined
+                    ? task.scheduledAt <= now
+                      ? "Starting soon"
+                      : `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
                     : "Task prompt"
                   : "Routine prompt"}
               </p>

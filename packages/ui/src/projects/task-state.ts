@@ -1,0 +1,74 @@
+import type { RunStatus, Task } from "@bokybot/protocol";
+
+/**
+ * Matches the Hub scheduler invariant (`packages/hub/src/projects/repo.ts` + `service.ts`):
+ * a pending scheduled task is in `working` state with `scheduledAt` set and has not started
+ * running yet (`lastRunId === undefined`, `lastRunStatus === undefined`, and no live run).
+ */
+export function isPendingScheduledTask(
+  task: Task,
+  latestRunStatus?: RunStatus,
+): boolean {
+  return (
+    task.state === "working" &&
+    task.scheduledAt !== undefined &&
+    task.lastRunId === undefined &&
+    task.lastRunStatus === undefined &&
+    latestRunStatus === undefined
+  );
+}
+
+/**
+ * Orders pending scheduled tasks soonest `scheduledAt` first, then `createdAt`, then `id`.
+ */
+export function compareScheduled(a: Task, b: Task): number {
+  return (
+    (a.scheduledAt ?? 0) - (b.scheduledAt ?? 0) ||
+    a.createdAt - b.createdAt ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+}
+
+export interface FormatScheduledTimeOptions {
+  now?: number | undefined;
+  compact?: boolean | undefined;
+}
+
+/**
+ * Formats a scheduled timestamp consistently across the task list and thread pane.
+ *
+ * When `compact` is true and `now` is provided:
+ * - Past-due or current timestamps (`ts <= now`) format as `"Starting soon"`.
+ * - Same-year timestamps omit the year (e.g. `20 Jan, 09:00`) so narrow viewports do not clip.
+ * - Different-year timestamps include the year (e.g. `20 Jan 2027, 09:00`).
+ */
+export function formatScheduledTime(
+  ts: number,
+  options?: FormatScheduledTimeOptions,
+): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return "an unreadable time";
+
+  const now = options?.now;
+  const compact = options?.compact === true && now !== undefined;
+  if (compact && ts <= now) return "Starting soon";
+
+  const nowDate = now !== undefined ? new Date(now) : undefined;
+  const omitYear =
+    compact &&
+    nowDate !== undefined &&
+    !Number.isNaN(nowDate.getTime()) &&
+    date.getFullYear() === nowDate.getFullYear();
+
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      day: "2-digit",
+      month: "short",
+      ...(omitYear ? {} : { year: "numeric" }),
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  }
+}

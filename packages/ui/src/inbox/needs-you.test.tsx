@@ -137,6 +137,39 @@ describe("selectNeedsYouItems pure selector", () => {
       items.some((i) => i.title.includes("Normal background indexing")),
     ).toBe(false);
   });
+
+  test("pending scheduled tasks produce zero Needs You items", () => {
+    const futureScheduled: Task = {
+      id: TaskId.parse("tsk_sched0000000000000000001"),
+      userId: f.owner.id,
+      botId: f.boss.id,
+      conversationId: ConversationId.parse("cnv_sched0000000000000000001"),
+      title: "Alfred 2027 check-in",
+      prompt: "Follow up in 2027",
+      state: "working",
+      scheduledAt: Date.UTC(2027, 0, 20, 9, 0),
+      createdBy: { kind: "user" },
+      createdAt: NOW - 10_000,
+      updatedAt: NOW - 10_000,
+    };
+    const pastDueScheduled: Task = {
+      ...futureScheduled,
+      id: TaskId.parse("tsk_sched0000000000000000002"),
+      conversationId: ConversationId.parse("cnv_sched0000000000000000002"),
+      title: "Due scheduled task awaiting tick",
+      scheduledAt: NOW - 5_000,
+    };
+
+    const items = selectNeedsYouItems({
+      tasks: [futureScheduled, pastDueScheduled],
+      bots: [f.boss],
+      devices: [f.pc],
+      currentUserId: f.owner.id,
+      now: NOW,
+    });
+
+    expect(items).toEqual([]);
+  });
 });
 
 describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {

@@ -26,6 +26,11 @@ import { visible } from "../shared/text.ts";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
 import { TaskCreateDialog, type TaskCreateInput } from "./TaskCreateDialog.tsx";
 import { TaskThreadPane } from "./TaskThreadPane.tsx";
+import {
+  compareScheduled,
+  formatScheduledTime,
+  isPendingScheduledTask,
+} from "./task-state.ts";
 
 export type TaskStatusKind =
   | "attention"
@@ -67,7 +72,7 @@ export function taskStatusKind(
     return "running";
   }
   if (
-    (task.scheduledAt !== undefined && task.scheduledAt > options.now) ||
+    isPendingScheduledTask(task, options.latestRun?.status) ||
     (task.checkinAt !== undefined && task.checkinAt > options.now)
   ) {
     return "scheduled";
@@ -324,6 +329,7 @@ export function TasksPanel({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [settledOverride, setSettledOverride] = useState<boolean>();
+  const [scheduledOverride, setScheduledOverride] = useState<boolean>();
   const [routinesOpen, setRoutinesOpen] = useState(true);
 
   const botNameOf = (id: BotId) => bots.find((b) => b.id === id)?.name;
@@ -353,18 +359,27 @@ export function TasksPanel({
     return t.lastRunId ? runs[t.lastRunId] : undefined;
   };
 
-  const { workingTasks, settledTasks } = useMemo(() => {
+  const { workingTasks, scheduledTasks, settledTasks } = useMemo(() => {
     const working: Task[] = [];
+    const scheduled: Task[] = [];
     const settled: Task[] = [];
-    for (const t of tasks) {
-      if (t.state === "working") working.push(t);
-      else settled.push(t);
-    }
     const latestRun = (t: Task): Run | undefined => {
       const convRunId = runIdsByConv[t.conversationId]?.at(-1);
       if (convRunId !== undefined && runs[convRunId]) return runs[convRunId];
       return t.lastRunId ? runs[t.lastRunId] : undefined;
     };
+    for (const t of tasks) {
+      if (t.state !== "working") {
+        settled.push(t);
+      } else if (
+        !attentionConvs.has(t.conversationId) &&
+        isPendingScheduledTask(t, latestRun(t)?.status)
+      ) {
+        scheduled.push(t);
+      } else {
+        working.push(t);
+      }
+    }
     const tier = (t: Task): number => {
       const latest = latestRun(t);
       const status = latest?.status ?? t.lastRunStatus;
@@ -383,15 +398,24 @@ export function TasksPanel({
         b.updatedAt - a.updatedAt ||
         (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
+    scheduled.sort(compareScheduled);
     settled.sort(
       (a, b) =>
         b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
-    return { workingTasks: working, settledTasks: settled };
+    return {
+      workingTasks: working,
+      scheduledTasks: scheduled,
+      settledTasks: settled,
+    };
   }, [tasks, runs, runIdsByConv, attentionConvs]);
 
+  const scheduledOpen = scheduledOverride ?? scheduledTasks.length > 0;
   const settledOpen =
-    settledOverride ?? (workingTasks.length === 0 && settledTasks.length > 0);
+    settledOverride ??
+    (workingTasks.length === 0 &&
+      scheduledTasks.length === 0 &&
+      settledTasks.length > 0);
 
   const selectedRoutine = selectedRoutineId
     ? routines.find((r) => r.id === selectedRoutineId)
@@ -402,6 +426,7 @@ export function TasksPanel({
         ? tasks.find((t) => t.id === selectedTaskId)
         : undefined) ??
       workingTasks[0] ??
+      scheduledTasks[0] ??
       settledTasks[0]);
 
   const activeConvId =
@@ -430,7 +455,10 @@ export function TasksPanel({
 
   const shownError = actionError ?? error;
 
-  const renderTaskRow = (t: Task) => {
+  const renderTaskRow = (
+    t: Task,
+    variant: "working" | "scheduled" | "settled",
+  ) => {
     const isSelected = selectedTask?.id === t.id && !selectedRoutine;
     const latestRun = latestRunForTask(t);
     const kind = taskStatusKind(t, {
@@ -440,8 +468,17 @@ export function TasksPanel({
     });
     const botLabel = visible(botNameOf(t.botId) ?? t.botId);
     const isSwarm = swarmByBot[t.botId] === true;
+    const isScheduled = variant === "scheduled";
     const isWorking = t.state === "working";
     const rowTitle = visible(t.title);
+    const scheduledDate =
+      isScheduled && t.scheduledAt !== undefined
+        ? new Date(t.scheduledAt)
+        : undefined;
+    const scheduledIso =
+      scheduledDate !== undefined && !Number.isNaN(scheduledDate.getTime())
+        ? scheduledDate.toISOString()
+        : undefined;
 
     return (
       <li key={t.id}>
@@ -483,9 +520,19 @@ export function TasksPanel({
               >
                 {isSwarm ? "Swarm" : "Single"}
               </span>
-              <span className="ml-auto shrink-0">
-                {formatRelativeTime(t.updatedAt, now)}
-              </span>
+              {isScheduled && t.scheduledAt !== undefined ? (
+                <time
+                  dateTime={scheduledIso}
+                  title={formatScheduledTime(t.scheduledAt)}
+                  className="ml-auto shrink-0"
+                >
+                  {formatScheduledTime(t.scheduledAt, { now, compact: true })}
+                </time>
+              ) : (
+                <span className="ml-auto shrink-0">
+                  {formatRelativeTime(t.updatedAt, now)}
+                </span>
+              )}
             </div>
           </button>
 
@@ -494,21 +541,31 @@ export function TasksPanel({
               type="button"
               disabled={busy}
               aria-label={
-                isWorking ? `Settle ${rowTitle}` : `Reopen ${rowTitle}`
+                isScheduled
+                  ? `Cancel ${rowTitle}`
+                  : isWorking
+                    ? `Settle ${rowTitle}`
+                    : `Reopen ${rowTitle}`
               }
-              title={isWorking ? "Settle" : "Reopen"}
+              title={
+                isScheduled
+                  ? "Cancel scheduled task"
+                  : isWorking
+                    ? "Settle"
+                    : "Reopen"
+              }
               onClick={(e) => {
                 e.stopPropagation();
                 void runAction(() =>
                   onUpdateTask({
                     taskId: t.id,
-                    state: isWorking ? "settled" : "working",
+                    state: isScheduled || isWorking ? "settled" : "working",
                   }),
                 );
               }}
               className="min-h-8 min-w-8 shrink-0 rounded-card border border-transparent text-xs text-muted hover:border-border hover:bg-surface hover:text-fg disabled:opacity-50"
             >
-              {isWorking ? "✓" : "↺"}
+              {isScheduled ? "×" : isWorking ? "✓" : "↺"}
             </button>
           ) : null}
         </div>
@@ -657,13 +714,13 @@ export function TasksPanel({
           </h2>
           {workingTasks.length === 0 ? (
             <p className="px-1 py-1 text-xs text-muted">
-              {settledTasks.length === 0
+              {scheduledTasks.length === 0 && settledTasks.length === 0
                 ? "No tasks yet."
                 : "No working tasks."}
             </p>
           ) : (
             <ul aria-label="Working tasks" className="flex flex-col gap-1">
-              {workingTasks.map(renderTaskRow)}
+              {workingTasks.map((t) => renderTaskRow(t, "working"))}
             </ul>
           )}
         </div>
@@ -690,10 +747,34 @@ export function TasksPanel({
                 </p>
               ) : (
                 <ul aria-label="Settled tasks" className="flex flex-col gap-1">
-                  {settledTasks.map(renderTaskRow)}
+                  {settledTasks.map((t) => renderTaskRow(t, "settled"))}
                 </ul>
               )}
             </>
+          ) : null}
+        </div>
+
+        {/* Scheduled collapsible section */}
+        <div className="flex flex-col gap-1.5 border-t border-border pt-2">
+          <button
+            type="button"
+            aria-expanded={scheduledOpen}
+            onClick={() => setScheduledOverride(!scheduledOpen)}
+            className="flex min-h-8 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg"
+          >
+            <span>Scheduled ({scheduledTasks.length})</span>
+            <span aria-hidden="true">{scheduledOpen ? "▾" : "▸"}</span>
+          </button>
+          {scheduledOpen ? (
+            scheduledTasks.length === 0 ? (
+              <p className="px-1 py-1 text-xs text-muted">
+                No scheduled tasks.
+              </p>
+            ) : (
+              <ul aria-label="Scheduled tasks" className="flex flex-col gap-1">
+                {scheduledTasks.map((t) => renderTaskRow(t, "scheduled"))}
+              </ul>
+            )
           ) : null}
         </div>
 

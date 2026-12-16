@@ -65,6 +65,7 @@ import { ChatView, type ComposerSeed, failedSinceSuccess } from "../chat/index";
 import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { CONNECTION_NOTE } from "../devices/DevicesView";
 import { screenSessionKey } from "../devices/ScreenSessionNotice.tsx";
+import { isPendingScheduledTask } from "../projects/task-state.ts";
 import {
   KEEP_REAUTH_REASON,
   useQuarantineActions,
@@ -844,17 +845,17 @@ export function ChatTab({
     let attention = false;
     for (const t of tasks) {
       if (t.state !== "working") continue;
-      working++;
-      if (t.lastRunStatus === "awaiting_approval") {
+      const latestRunId = allRunIds[t.conversationId]?.at(-1);
+      const latestStatus =
+        latestRunId !== undefined ? runs[latestRunId]?.status : undefined;
+      if (
+        t.lastRunStatus === "awaiting_approval" ||
+        latestStatus === "awaiting_approval"
+      ) {
         attention = true;
-      } else {
-        const latestRunId = allRunIds[t.conversationId]?.at(-1);
-        if (
-          latestRunId !== undefined &&
-          runs[latestRunId]?.status === "awaiting_approval"
-        ) {
-          attention = true;
-        }
+      }
+      if (!isPendingScheduledTask(t, latestStatus)) {
+        working++;
       }
     }
     if (!attention && taskConversationIds.size > 0) {
