@@ -253,7 +253,20 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
           maxBytes,
         });
       } catch (e) {
-        // `saveUpload` names only the rule and never the bytes; size caps are 413, corrupt payloads are 400.
+        // `saveUpload` names only the rule and never the bytes; size caps are 413, busy is 503, corrupt payloads are 400.
+        if (e instanceof RpcError && e.code === ErrorCode.RateLimited) {
+          options.logger.warn(
+            "an upload was refused because image processing is busy",
+            {
+              audit: "upload.denied",
+              reason: "busy",
+            },
+          );
+          return c.json({ error: "busy" }, 503, {
+            ...NO_STORE,
+            "retry-after": "2",
+          });
+        }
         if (e instanceof RpcError && e.code === ErrorCode.InvalidParams) {
           const tooLarge = e.message.includes("too large");
           if (tooLarge) {

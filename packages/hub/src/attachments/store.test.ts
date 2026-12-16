@@ -6,6 +6,7 @@ import {
   type Attachment,
   type AttachmentPutParams,
   type DeviceId,
+  ErrorCode,
   LIMITS,
   MAX_ATTACHMENTS,
   newId,
@@ -17,6 +18,7 @@ import { fixtures } from "@bokybot/protocol/testing";
 import type { NodeConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
 import { openStorage, type Storage } from "../storage/index.ts";
+import { type JpegNormalizer, structuralJpegNormalizer } from "./jpeg.ts";
 import {
   type AttachmentStore,
   attachmentMediaType,
@@ -50,7 +52,11 @@ function fakeConn(deviceId: DeviceId): NodeConnection {
 }
 
 function open(
-  options: { maxPerUser?: number; maxBytesPerUser?: number } = {},
+  options: {
+    maxPerUser?: number;
+    maxBytesPerUser?: number;
+    jpeg?: JpegNormalizer;
+  } = {},
 ): {
   dir: string;
   storage: Storage;
@@ -76,6 +82,7 @@ function open(
       dir,
       attachments: storage.attachments,
       now: () => 1_000,
+      jpeg: options.jpeg ?? structuralJpegNormalizer,
       ...(options.maxPerUser !== undefined
         ? { maxPerUser: options.maxPerUser }
         : {}),
@@ -457,7 +464,7 @@ describe("OB-31: files a bot sends", () => {
 });
 
 describe("OB-47: a person's uploads", () => {
-  function uploadStore(clock: { now: number }) {
+  function uploadStore(clock: { now: number }, jpeg?: JpegNormalizer) {
     const dir = mkdtempSync(join(tmpdir(), "boky-upload-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const storage = openStorage({ dir, now: () => clock.now });
@@ -484,6 +491,7 @@ describe("OB-47: a person's uploads", () => {
         attachments: storage.attachments,
         logger: silentLogger,
         now: () => clock.now,
+        jpeg: jpeg ?? structuralJpegNormalizer,
       }),
     };
   }
@@ -815,5 +823,131 @@ describe("OB-47: a person's uploads", () => {
     await expect(
       store.saveUpload(user, { bytes: missingEoi, name: "raw-edit.jpg" }),
     ).rejects.toThrow("incomplete or corrupted");
+  });
+
+  test("saveUpload and claim repair malformed JPEGs via normalizer, update stored row size, and propagate busy", async () => {
+    const rawMalformed = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03, 0xff, 0xd9,
+    ]);
+    const repairedBytes = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01, 0x02, 0xff,
+      0xd9,
+    ]);
+    let calls = 0;
+    const repairingNormalizer: JpegNormalizer = {
+      async normalize() {
+        calls++;
+        return { status: "repaired", bytes: repairedBytes, method: "jpegtran" };
+      },
+    };
+
+    const clock = { now: 4_000 };
+    const { store, user } = uploadStore(clock, repairingNormalizer);
+
+    // saveUpload writes repaired bytes and stores the repaired size in the DB row.
+    const uploaded = await store.saveUpload(user, {
+      bytes: rawMalformed,
+      name: "Screenshot-edit.jpg",
+    });
+    expect(uploaded.mediaType).toBe("image/jpeg");
+    expect(uploaded.size).toBe(repairedBytes.byteLength);
+    expect(
+      readFileSync(store.fileFor(uploaded.id)).equals(
+        Buffer.from(repairedBytes),
+      ),
+    ).toBe(true);
+    expect(calls).toBe(1);
+
+    // Fresh repaired upload seeded the readForModel cache as valid -> zero extra normalize calls!
+    const loadedForModel = await store.readForModel(user, uploaded.id);
+    expect(loadedForModel?.bytes).toEqual(repairedBytes);
+    expect(calls).toBe(1);
+
+    // Node put + claim also runs the normalizer and updates stored row size.
+    const conn = fakeConn(newId("device"));
+    const callId = newId("toolCall");
+    const put = await store.put(
+      conn,
+      first(callId, rawMalformed, { mediaType: "image/jpeg" }),
+      live,
+    );
+    const claimed = await store.claim(user, conn.identity.deviceId, callId, [
+      { id: put.id, mediaType: "image/jpeg", size: rawMalformed.byteLength },
+    ]);
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]?.size).toBe(repairedBytes.byteLength);
+    expect(
+      readFileSync(store.fileFor(put.id)).equals(Buffer.from(repairedBytes)),
+    ).toBe(true);
+
+    // `busy` throws RpcError(ErrorCode.RateLimited).
+    const busyStore = uploadStore(clock, {
+      async normalize() {
+        return { status: "busy", reason: "jpeg normalizer busy" };
+      },
+    });
+    const busyErr = await busyStore.store
+      .saveUpload(busyStore.user, { bytes: rawMalformed, name: "busy.jpg" })
+      .catch((e: unknown) => e);
+    expect(busyErr).toBeInstanceOf(RpcError);
+    expect((busyErr as RpcError).code).toBe(ErrorCode.RateLimited);
+  });
+
+  test("readForModel repairs an already-stored malformed JPEG in history without mutating disk and caches the result", async () => {
+    const storedMalformed = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x10, 0x20, 0xff, 0xd9,
+    ]);
+    const repairedBytes = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0x10, 0x20, 0x30, 0x40, 0xff, 0xd9,
+    ]);
+    const clock = { now: 5_000 };
+    // Simulate a legacy upload stored before native repair existed.
+    const { dir, storage, user } = uploadStore(clock, structuralJpegNormalizer);
+    const legacyStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => clock.now,
+      jpeg: structuralJpegNormalizer,
+    });
+    const saved = await legacyStore.saveUpload(user, {
+      bytes: storedMalformed,
+      name: "legacy-xiaomi-edit.jpg",
+    });
+
+    // Now open a fresh store with a repairing normalizer (simulating Hub restart/upgrade).
+    let normalizeCalls = 0;
+    const upgradedStore = createAttachmentStore({
+      dir,
+      attachments: storage.attachments,
+      logger: silentLogger,
+      now: () => clock.now,
+      jpeg: {
+        async normalize(bytes) {
+          normalizeCalls++;
+          expect(Buffer.from(bytes).equals(storedMalformed)).toBe(true);
+          return {
+            status: "repaired",
+            bytes: repairedBytes,
+            method: "jpegtran",
+          };
+        },
+      },
+    });
+
+    // First readForModel repairs in memory and caches the repaired bytes.
+    const firstRead = await upgradedStore.readForModel(user, saved.id);
+    expect(firstRead?.bytes).toEqual(repairedBytes);
+    expect(normalizeCalls).toBe(1);
+
+    // Disk bytes remain untouched (row.size still matches file on disk).
+    expect(
+      readFileSync(upgradedStore.fileFor(saved.id)).equals(storedMalformed),
+    ).toBe(true);
+
+    // Second readForModel hits the LRU cache -> zero additional normalizer calls!
+    const secondRead = await upgradedStore.readForModel(user, saved.id);
+    expect(secondRead?.bytes).toEqual(repairedBytes);
+    expect(normalizeCalls).toBe(1);
   });
 });

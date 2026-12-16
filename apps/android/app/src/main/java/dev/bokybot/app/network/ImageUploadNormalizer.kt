@@ -190,6 +190,11 @@ object AndroidBitmapJpegReencoder {
     val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
     var oriented: Bitmap = decoded
     try {
+      // Never emit a blank white or all-filler gray JPEG from a partial/failed decode;
+      // fall back to passing the original bytes to the Hub's native libjpeg-turbo repair.
+      if (isLikelyBlankOrFiller(sampleGrid(decoded))) {
+        return null
+      }
       val matrix = orientationMatrix(readExifOrientation(bytes))
       if (matrix != null) {
         oriented = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
@@ -215,6 +220,53 @@ object AndroidBitmapJpegReencoder {
         decoded.recycle()
       }
     }
+  }
+
+  private fun sampleGrid(bitmap: Bitmap): IntArray {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return IntArray(0)
+    val cols = minOf(w, 64)
+    val rows = minOf(h, 64)
+    val out = IntArray(cols * rows)
+    var idx = 0
+    for (ry in 0 until rows) {
+      val y = if (rows == 1) 0 else (ry.toLong() * (h - 1) / (rows - 1)).toInt()
+      for (rx in 0 until cols) {
+        val x = if (cols == 1) 0 else (rx.toLong() * (w - 1) / (cols - 1)).toInt()
+        out[idx++] = bitmap.getPixel(x, y)
+      }
+    }
+    return out
+  }
+
+  /**
+   * Returns true when a sampled ARGB grid looks like a degenerate blank-white (`>= 99.5%`
+   * pixels `>= 250` with channel stddev `< 0.5`) or all-filler-gray (`>= 95%` pixels in
+   * `126..130` with channel stddev `< 0.5`) decode.
+   */
+  internal fun isLikelyBlankOrFiller(argbPixels: IntArray): Boolean {
+    if (argbPixels.isEmpty()) return true
+    var sum = 0.0
+    var sumSq = 0.0
+    var whiteCount = 0
+    var grayCount = 0
+    for (px in argbPixels) {
+      val r = (px ushr 16) and 0xFF
+      val g = (px ushr 8) and 0xFF
+      val b = px and 0xFF
+      sum += r + g + b
+      sumSq += r * r + g * g + b * b
+      if (r >= 250 && g >= 250 && b >= 250) whiteCount++
+      if (r in 126..130 && g in 126..130 && b in 126..130) grayCount++
+    }
+    val sampleCount = argbPixels.size * 3.0
+    val mean = sum / sampleCount
+    val variance = (sumSq / sampleCount - mean * mean).coerceAtLeast(0.0)
+    val stddev = kotlin.math.sqrt(variance)
+    val whiteFraction = whiteCount.toDouble() / argbPixels.size.toDouble()
+    val grayFraction = grayCount.toDouble() / argbPixels.size.toDouble()
+    return (whiteFraction >= 0.995 && stddev < 0.5) || grayFraction >= 0.95
   }
 
   private fun readExifOrientation(bytes: ByteArray): Int =
@@ -256,7 +308,10 @@ object AndroidBitmapJpegReencoder {
  * decoded and re-encoded.
  */
 class ImageUploadNormalizer(
-  private val reencodeJpeg: (ByteArray) -> ByteArray? = AndroidBitmapJpegReencoder::reencode,
+  // Default to no client-side lossy BitmapFactory re-encode: let the Hub native
+  // libjpeg-turbo normalizer repair truncated/malformed scans safely without baking
+  // partial Android decodes into clean-looking JPEGs.
+  private val reencodeJpeg: (ByteArray) -> ByteArray? = { null },
 ) {
   fun normalizeIfNeeded(bytes: ByteArray): ByteArray {
     if (!JpegInspector.needsRepair(bytes)) {

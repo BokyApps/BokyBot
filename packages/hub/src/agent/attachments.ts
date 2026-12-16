@@ -68,7 +68,10 @@ const isImage = (type: string) =>
  * labelled and capped it at upload time.
  */
 export async function loadAttachments(
-  store: Pick<AttachmentStore, "read"> | undefined,
+  store:
+    | (Pick<AttachmentStore, "read"> &
+        Partial<Pick<AttachmentStore, "readForModel">>)
+    | undefined,
   userId: UserId,
   attachments: readonly Attachment[] | undefined,
 ): Promise<LoadedAttachment[]> {
@@ -81,7 +84,13 @@ export async function loadAttachments(
       meta.mediaType === "application/octet-stream" &&
       meta.size <= UPLOAD_TEXT_MAX_BYTES;
     const read =
-      store && (image || maybeText) ? await store.read(userId, meta.id) : null;
+      store && image
+        ? store.readForModel
+          ? await store.readForModel(userId, meta.id)
+          : await store.read(userId, meta.id)
+        : store && maybeText
+          ? await store.read(userId, meta.id)
+          : null;
     if (image) {
       out.push({
         meta,

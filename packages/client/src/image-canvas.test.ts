@@ -3,7 +3,6 @@ import {
   createFakeContext,
   type FakeCanvasInstall,
   type FakeImage,
-  fakeJpegOf,
   installFakeCanvas,
 } from "../testing/fake-canvas.ts";
 import { normalizeJpegArrayBuffer } from "./attachments.ts";
@@ -14,6 +13,7 @@ import {
   meetsCoverage,
   type PaintSurface,
   paintOverWhite,
+  paintSurfaceFactories,
   UnpaintedCanvasError,
 } from "./image-canvas.ts";
 
@@ -150,7 +150,7 @@ describe("the painted-pixel guard", () => {
   });
 });
 
-describe("the browser JPEG re-encode (last resort)", () => {
+describe("client JPEG normalization never falls back to browser canvas re-encode", () => {
   let fake: FakeCanvasInstall | undefined;
   afterEach(() => {
     fake?.restore();
@@ -162,39 +162,19 @@ describe("the browser JPEG re-encode (last resort)", () => {
     0xff, 0xd8, 0xff, 0xe0, 0x40, 0x00, 0x4a, 0x46, 0x49, 0x46,
   ]);
 
-  test("an image that decodes but paints nothing is uploaded as-is, never as a white JPEG", async () => {
-    fake = installFakeCanvas({ width: 446, height: 368 });
-    const out = await normalizeJpegArrayBuffer(UNFOLLOWABLE.slice().buffer);
-    expect(new Uint8Array(out)).toEqual(UNFOLLOWABLE);
-    expect(fake.contexts[0]?.drawCalls).toBe(1);
-    expect(fake.encodes).toBe(0);
-  });
-
-  test("an image nothing can decode is uploaded as-is", async () => {
-    fake = installFakeCanvas(null);
-    const out = await normalizeJpegArrayBuffer(UNFOLLOWABLE.slice().buffer);
-    expect(new Uint8Array(out)).toEqual(UNFOLLOWABLE);
-    expect(fake.encodes).toBe(0);
-  });
-
-  test("an image that really paints is re-encoded from its own pixels", async () => {
+  test("unfollowable JPEGs pass through to the Hub untouched without invoking browser canvas", async () => {
     fake = installFakeCanvas({
       width: 30,
       height: 20,
       pixel: (x) => (x < 15 ? [250, 0, 0, 255] : [0, 0, 250, 255]),
     });
-    const out = new Uint8Array(
-      await normalizeJpegArrayBuffer(UNFOLLOWABLE.slice().buffer),
-    );
-    expect(fake.encodes).toBe(1);
-    expect([out[0], out[1], out[2]]).toEqual([0xff, 0xd8, 0xff]);
-    // Top-left red, bottom-right blue: the image, not a white page.
-    expect(Array.from(out.subarray(5, 13))).toEqual([
-      250, 0, 0, 255, 0, 0, 250, 255,
-    ]);
+    const out = await normalizeJpegArrayBuffer(UNFOLLOWABLE.slice().buffer);
+    expect(new Uint8Array(out)).toEqual(UNFOLLOWABLE);
+    expect(fake.contexts).toHaveLength(0);
+    expect(fake.encodes).toBe(0);
   });
 
-  test("createPaintSurface prefers a DOM canvas and decodeImageBlob uses createImageBitmap", async () => {
+  test("createPaintSurface prefers a DOM canvas, decodeImageBlob uses createImageBitmap, and paintSurfaceFactories offers OffscreenCanvas fallback", async () => {
     fake = installFakeCanvas({ width: 3, height: 2, pixel: solid(1, 2, 3) });
     const decoded = await decodeImageBlob(new Blob([new Uint8Array([1])]));
     expect([decoded.width, decoded.height]).toEqual([3, 2]);
@@ -204,52 +184,29 @@ describe("the browser JPEG re-encode (last resort)", () => {
     expect(createPaintSurface(0, 2)).toBeNull();
     surface?.release();
     decoded.release();
-  });
 
-  test("falls back to OffscreenCanvas when DOM canvas toBlob returns null", async () => {
-    fake = installFakeCanvas({
-      width: 10,
-      height: 10,
-      pixel: solid(40, 80, 120),
-    });
-    const origCreate = document.createElement.bind(document);
-    document.createElement = ((tag: string) => {
-      const el = origCreate(tag) as HTMLCanvasElement;
-      if (tag === "canvas") {
-        el.toBlob = (cb) => cb(null);
-      }
-      return el;
-    }) as typeof document.createElement;
-    let offscreenEncodes = 0;
     Object.defineProperty(globalThis, "OffscreenCanvas", {
       configurable: true,
       writable: true,
       value: class FakeOffscreenCanvas {
-        private ctx: ReturnType<typeof createFakeContext> | null = null;
         constructor(
           public width: number,
           public height: number,
         ) {}
         getContext(kind: string) {
-          if (kind !== "2d") return null;
-          this.ctx = createFakeContext(this.width, this.height);
-          return this.ctx;
-        }
-        async convertToBlob(opts: { type: string; quality: number }) {
-          offscreenEncodes++;
-          return this.ctx
-            ? new Blob([fakeJpegOf(this.ctx, opts.quality).slice().buffer], {
-                type: opts.type,
-              })
+          return kind === "2d"
+            ? createFakeContext(this.width, this.height)
             : null;
+        }
+        async convertToBlob(opts: { type: string }) {
+          return new Blob([new Uint8Array([1, 2, 3])], { type: opts.type });
         }
       },
     });
-    const out = new Uint8Array(
-      await normalizeJpegArrayBuffer(UNFOLLOWABLE.slice().buffer),
-    );
-    expect(offscreenEncodes).toBe(1);
-    expect([out[0], out[1], out[2]]).toEqual([0xff, 0xd8, 0xff]);
-    expect(Array.from(out.subarray(5, 9))).toEqual([40, 80, 120, 255]);
+    const factories = [...paintSurfaceFactories(10, 10)];
+    expect(factories).toHaveLength(2);
+    const offscreen = factories[1]?.();
+    expect(offscreen).not.toBeNull();
+    offscreen?.release();
   });
 });

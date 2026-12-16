@@ -45,6 +45,16 @@ import type { NodeConnection } from "../connection.ts";
 import type { Logger } from "../log.ts";
 import { silentLogger } from "../log.ts";
 import type { AttachmentRow, AttachmentsRepo } from "../storage/attachments.ts";
+import {
+  hasValidJpegEoi,
+  type JpegNormalizeResult,
+  type JpegNormalizer,
+  structuralJpegNormalizer,
+  trimJpegTrailingMetadata,
+} from "./jpeg.ts";
+import { createNativeJpegNormalizer } from "./jpeg-native.ts";
+
+export { hasValidJpegEoi, trimJpegTrailingMetadata };
 
 /** Bytes in one chunk, from the protocol. The node splits on the same number. */
 const CHUNK_BYTES = LIMITS.attachmentChunkBytes;
@@ -140,85 +150,6 @@ const INLINE = (type: AttachmentMediaType) =>
   type.startsWith("image/") ||
   type.startsWith("audio/") ||
   type.startsWith("video/");
-
-/**
- * Checks a complete JPEG buffer for SOI (`0xFF 0xD8`) and EOI (`0xFF 0xD9`),
- * ignoring trailing `0x00` padding bytes. Must only be called on full buffers
- * (never on 64-byte stream sniff prefixes).
- */
-export function hasValidJpegEoi(bytes: Uint8Array): boolean {
-  let end = bytes.byteLength - 1;
-  while (end >= 2 && bytes[end] === 0x00) end--;
-  return (
-    end >= 3 &&
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[end - 1] === 0xff &&
-    bytes[end] === 0xd9
-  );
-}
-
-/**
- * Walks JPEG marker segments and entropy scan streams to locate a valid image
- * (`SOI` + at least one `SOF` + `SOS` + `EOI`) and trims any trailing vendor,
- * XMP, or motion-photo bytes appended after `FF D9`. Returns `null` when the
- * buffer is incomplete/corrupted and never reaches a valid `EOI`.
- */
-export function trimJpegTrailingMetadata(bytes: Uint8Array): Uint8Array | null {
-  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-    return null;
-  }
-  let i = 2;
-  let sawSof = false;
-  let sawSos = false;
-  while (i < bytes.byteLength) {
-    if (bytes[i] !== 0xff) return null;
-    while (i < bytes.byteLength && bytes[i] === 0xff) i++;
-    if (i >= bytes.byteLength) return null;
-    const marker = bytes[i++] ?? 0;
-    if (marker === 0x00) return null;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-    if (marker === 0xd8) return null;
-    if (marker === 0xd9) {
-      return sawSof && sawSos ? bytes.subarray(0, i) : null;
-    }
-    if (
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf)
-    ) {
-      sawSof = true;
-    }
-    if (i + 2 > bytes.byteLength) return null;
-    const segLen = ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0);
-    if (segLen < 2 || i + segLen > bytes.byteLength) return null;
-    i += segLen;
-    if (marker === 0xda) {
-      sawSos = true;
-      while (i < bytes.byteLength) {
-        if (bytes[i] !== 0xff) {
-          i++;
-          continue;
-        }
-        let j = i + 1;
-        while (j < bytes.byteLength && bytes[j] === 0xff) j++;
-        if (j >= bytes.byteLength) return null;
-        const next = bytes[j] ?? 0;
-        if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
-          i = j + 1;
-          continue;
-        }
-        if (next === 0xd9) {
-          return sawSof ? bytes.subarray(0, j + 1) : null;
-        }
-        i = j - 1;
-        break;
-      }
-    }
-  }
-  return null;
-}
 
 /**
  * Checks whether `bytes` begins with a non-image ISO-BMFF `ftyp` container header
@@ -481,6 +412,11 @@ export interface AttachmentStoreOptions {
   maxBytesPerUser?: number;
   /** OB-47: the largest file one upload may be. Default `LIMITS.fileBytes`. */
   maxUploadBytes?: number;
+  /**
+   * JPEG strict validation and auto-repair normalizer. Defaults to
+   * `createNativeJpegNormalizer({ logger })` when omitted.
+   */
+  jpeg?: JpegNormalizer;
 }
 
 export interface AttachmentStore {
@@ -570,6 +506,15 @@ export interface AttachmentStore {
     userId: UserId,
     id: AttachmentId,
   ): Promise<{ row: AttachmentRow; bytes: Uint8Array } | null>;
+  /**
+   * Reads an attachment for model consumption, normalizing/repairing already-stored malformed
+   * JPEGs in memory (with a bounded LRU cache) so strict downstream vision decoders accept
+   * historical attachments without mutating files on disk.
+   */
+  readForModel(
+    userId: UserId,
+    id: AttachmentId,
+  ): Promise<{ row: AttachmentRow; bytes: Uint8Array } | null>;
 }
 
 export function createAttachmentStore(
@@ -581,8 +526,64 @@ export function createAttachmentStore(
   const maxStaged = options.maxStaged ?? MAX_STAGED;
   const maxBytesPerUser = options.maxBytesPerUser ?? MAX_BYTES_PER_USER;
   const maxUploadBytes = options.maxUploadBytes ?? LIMITS.fileBytes;
+  const jpeg = options.jpeg ?? createNativeJpegNormalizer({ logger: log });
   const bytesDir = join(options.dir, "attachments");
   const staged = new Map<AttachmentId, StagedUpload>();
+
+  // Bounded in-memory LRU cache for `readForModel` JPEG normalization.
+  // Keyed by `${id}:${row.size}`. Freshly validated/repaired uploads are seeded as `"valid"`
+  // so normal turns incur zero re-check subprocesses.
+  type ModelJpegCacheEntry =
+    | { kind: "valid" }
+    | { kind: "repaired"; bytes: Uint8Array };
+  const MAX_MODEL_CACHE_ENTRIES = 128;
+  const MAX_MODEL_CACHE_BYTES = 32 * 1024 * 1024;
+  const modelJpegCache = new Map<string, ModelJpegCacheEntry>();
+  let modelJpegCacheBytes = 0;
+
+  const entryBytes = (entry: ModelJpegCacheEntry): number =>
+    entry.kind === "repaired" ? entry.bytes.byteLength : 0;
+
+  function cacheGet(key: string): ModelJpegCacheEntry | undefined {
+    const hit = modelJpegCache.get(key);
+    if (!hit) return undefined;
+    // Refresh LRU recency.
+    modelJpegCache.delete(key);
+    modelJpegCache.set(key, hit);
+    return hit;
+  }
+
+  function cacheSet(key: string, entry: ModelJpegCacheEntry): void {
+    const added = entryBytes(entry);
+    if (added > MAX_MODEL_CACHE_BYTES) return;
+    const prev = modelJpegCache.get(key);
+    if (prev) {
+      modelJpegCacheBytes -= entryBytes(prev);
+      modelJpegCache.delete(key);
+    }
+    while (
+      modelJpegCache.size >= MAX_MODEL_CACHE_ENTRIES ||
+      modelJpegCacheBytes + added > MAX_MODEL_CACHE_BYTES
+    ) {
+      const oldestKey = modelJpegCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = modelJpegCache.get(oldestKey);
+      modelJpegCache.delete(oldestKey);
+      if (oldest) modelJpegCacheBytes -= entryBytes(oldest);
+    }
+    modelJpegCache.set(key, entry);
+    modelJpegCacheBytes += added;
+  }
+
+  function cacheDeleteId(id: AttachmentId): void {
+    const prefix = `${id}:`;
+    for (const [k, v] of modelJpegCache) {
+      if (k.startsWith(prefix)) {
+        modelJpegCacheBytes -= entryBytes(v);
+        modelJpegCache.delete(k);
+      }
+    }
+  }
 
   const decode = (data: string): Buffer => Buffer.from(data, "base64");
 
@@ -613,16 +614,62 @@ export function createAttachmentStore(
       });
       return null;
     }
-    if (up.mediaType === "image/jpeg" && !hasValidJpegEoi(bytes)) {
-      const trimmed = trimJpegTrailingMetadata(bytes);
-      if (trimmed && hasValidJpegEoi(trimmed)) {
-        bytes = trimmed;
-      } else {
-        log.warn("dropped an attachment whose bytes are not its media type", {
-          userId,
-          callId: up.callId,
-        });
-        return null;
+    let jpegResult: JpegNormalizeResult | undefined;
+    if (up.mediaType === "image/jpeg") {
+      jpegResult = await jpeg.normalize(bytes);
+      switch (jpegResult.status) {
+        case "valid":
+        case "unverified":
+          bytes = jpegResult.bytes;
+          break;
+        case "repaired": {
+          const origSize = bytes.byteLength;
+          bytes = jpegResult.bytes;
+          log.info("repaired malformed jpeg attachment", {
+            userId,
+            callId: up.callId,
+            method: jpegResult.method,
+            origSize,
+            repairedSize: bytes.byteLength,
+          });
+          break;
+        }
+        case "busy": {
+          // Device/node claim path: never discard already-claimed staged bytes when
+          // codec workers are saturated; fall back to structural check and let
+          // `readForModel` repair lazily on first model turn.
+          const fallback = await structuralJpegNormalizer.normalize(bytes);
+          if (fallback.status === "unverified" || fallback.status === "valid") {
+            bytes = fallback.bytes;
+            log.warn(
+              "jpeg normalizer busy during device claim; stored structurally",
+              {
+                userId,
+                callId: up.callId,
+              },
+            );
+            break;
+          }
+          log.warn("dropped an attachment whose bytes are not its media type", {
+            userId,
+            callId: up.callId,
+            reason: fallback.status === "rejected" ? fallback.reason : "busy",
+          });
+          throw new RpcError(
+            ErrorCode.InvalidParams,
+            "the image is incomplete or corrupted",
+          );
+        }
+        case "rejected":
+          log.warn("dropped an attachment whose bytes are not its media type", {
+            userId,
+            callId: up.callId,
+            reason: jpegResult.reason,
+          });
+          throw new RpcError(
+            ErrorCode.InvalidParams,
+            "the image is incomplete or corrupted",
+          );
       }
     }
     const storedSize = bytes.byteLength;
@@ -643,7 +690,14 @@ export function createAttachmentStore(
       createdAt: at,
       claimedAt: at,
     });
+    if (
+      jpegResult &&
+      (jpegResult.status === "valid" || jpegResult.status === "repaired")
+    ) {
+      cacheSet(`${row.id}:${row.size}`, { kind: "valid" });
+    }
     for (const old of evicted) {
+      cacheDeleteId(old);
       await deleteFile(old);
       log.info("evicted the oldest attachment at the per-user cap", {
         userId,
@@ -898,7 +952,15 @@ export function createAttachmentStore(
         // Off the staging map before the await, so the call ending mid-claim and a second
         // claim of the same id both find nothing (U-23 review 5, 9).
         staged.delete(up.id);
-        const stored = await store(userId, up);
+        let stored: Attachment | null;
+        try {
+          stored = await store(userId, up);
+        } catch (err) {
+          if (err instanceof RpcError && err.code === ErrorCode.InvalidParams) {
+            continue;
+          }
+          throw err;
+        }
         if (stored) out.push(stored);
       }
       return out;
@@ -918,7 +980,10 @@ export function createAttachmentStore(
 
     async remove(userId, id) {
       const gone = options.attachments.remove(userId, id);
-      if (gone) await deleteFile(id);
+      if (gone) {
+        cacheDeleteId(id);
+        await deleteFile(id);
+      }
       return gone;
     },
 
@@ -933,16 +998,37 @@ export function createAttachmentStore(
       if (mediaType.startsWith("image/") && size > LIMITS.attachmentBytes) {
         throw new RpcError(ErrorCode.InvalidParams, "the image is too large");
       }
-      if (mediaType === "image/jpeg" && !hasValidJpegEoi(bytes)) {
-        const trimmed = trimJpegTrailingMetadata(bytes);
-        if (trimmed && hasValidJpegEoi(trimmed)) {
-          bytes = trimmed;
-          size = bytes.byteLength;
-        } else {
-          throw new RpcError(
-            ErrorCode.InvalidParams,
-            "the image is incomplete or corrupted",
-          );
+      let jpegResult: JpegNormalizeResult | undefined;
+      if (mediaType === "image/jpeg") {
+        jpegResult = await jpeg.normalize(bytes);
+        switch (jpegResult.status) {
+          case "valid":
+          case "unverified":
+            bytes = jpegResult.bytes;
+            size = bytes.byteLength;
+            break;
+          case "repaired": {
+            const origSize = bytes.byteLength;
+            bytes = jpegResult.bytes;
+            size = bytes.byteLength;
+            log.info("repaired malformed jpeg upload", {
+              userId,
+              method: jpegResult.method,
+              origSize,
+              repairedSize: size,
+            });
+            break;
+          }
+          case "busy":
+            throw new RpcError(
+              ErrorCode.RateLimited,
+              "image processing is busy; please try again",
+            );
+          case "rejected":
+            throw new RpcError(
+              ErrorCode.InvalidParams,
+              "the image is incomplete or corrupted",
+            );
         }
       }
       const name = sanitizeUploadName(upload.name);
@@ -961,7 +1047,16 @@ export function createAttachmentStore(
         createdAt: now(),
         claimedAt: null,
       });
-      for (const old of evicted) await deleteFile(old);
+      if (
+        jpegResult &&
+        (jpegResult.status === "valid" || jpegResult.status === "repaired")
+      ) {
+        cacheSet(`${row.id}:${row.size}`, { kind: "valid" });
+      }
+      for (const old of evicted) {
+        cacheDeleteId(old);
+        await deleteFile(old);
+      }
       return { id: row.id, mediaType: row.mediaType, size: row.size, name };
     },
 
@@ -981,6 +1076,7 @@ export function createAttachmentStore(
       let gone = 0;
       for (const row of options.attachments.unclaimedBefore(cutoff)) {
         if (!options.attachments.removeUnclaimed(row.id)) continue;
+        cacheDeleteId(row.id);
         await deleteFile(row.id);
         gone++;
       }
@@ -997,6 +1093,46 @@ export function createAttachmentStore(
       // A file that does not match its row was written by something else: fail closed.
       if (bytes.byteLength !== row.size) return null;
       return { row, bytes };
+    },
+
+    async readForModel(userId, id) {
+      const loaded = await this.read(userId, id);
+      if (!loaded) return null;
+      if (loaded.row.mediaType !== "image/jpeg") return loaded;
+      const key = `${loaded.row.id}:${loaded.row.size}`;
+      const cached = cacheGet(key);
+      if (cached) {
+        return cached.kind === "repaired"
+          ? { row: loaded.row, bytes: cached.bytes }
+          : loaded;
+      }
+      const result = await jpeg.normalize(loaded.bytes, {
+        maxOutputBytes: Math.max(
+          LIMITS.attachmentBytes,
+          loaded.bytes.byteLength,
+        ),
+      });
+      switch (result.status) {
+        case "valid":
+        case "unverified":
+        case "rejected":
+          // Cache valid, unverified, and unrepairable attachments as pass-through so
+          // history replays do not re-run codec subprocesses on every turn.
+          cacheSet(key, { kind: "valid" });
+          return loaded;
+        case "repaired":
+          log.info("repaired stored jpeg attachment for model", {
+            userId,
+            attachmentId: loaded.row.id,
+            method: result.method,
+            origSize: loaded.bytes.byteLength,
+            repairedSize: result.bytes.byteLength,
+          });
+          cacheSet(key, { kind: "repaired", bytes: result.bytes });
+          return { row: loaded.row, bytes: result.bytes };
+        case "busy":
+          return loaded;
+      }
     },
 
     get(userId, id) {

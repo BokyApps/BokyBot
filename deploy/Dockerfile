@@ -122,8 +122,9 @@ LABEL org.bokybot.preflight="1"
 # `bash`, `git`, `curl`, `jq`: Antigravity (`run_command`), Claude Code (`Bash`), Codex, and
 # SysAdmin bots expect `bash` and standard CLI utilities in `$PATH`.
 # `openssh-client`: provides `ssh` and `ssh-keygen` for Secret Vault SSH keys (`ssh_key`, `vault_ssh`).
+# `libjpeg-turbo-utils`: provides `djpeg`, `jpegtran`, and `cjpeg` for strict JPEG validation and lossless/tolerant auto-repair.
 RUN apk upgrade --no-cache \
- && apk add --no-cache tini nodejs npm bubblewrap socat bash git curl jq openssh-client \
+ && apk add --no-cache tini nodejs npm bubblewrap socat bash git curl jq openssh-client libjpeg-turbo-utils \
  && npm install -g --ignore-scripts command-code@1.95.0 \
  && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data
