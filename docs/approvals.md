@@ -121,13 +121,14 @@ How the engine (`packages/hub/src/approvals/effective-mode.ts`, used by both
    Hub-side tools with no device use the default.
 3. An untrusted origin (a mail-started run, an external app, a `botConfigChange` under review)
    never gets looser than the user's default: the stricter of the default and the override.
-4. A device shared with another user runs under the device owner's default mode, tightened by
-   the bot's legacy preset.
-5. A delegation ceiling still tightens Paranoid and Auto.
+   A member running someone else's shared bot also never runs looser than the bot owner's
+   account default.
+4. A device shared with another user runs under the device owner's default mode.
 
 A leftover per-risk `ask` in `devices.policy` no longer overrides Auto or Yolo:
 `user.setApprovalMode` rewrites each owned device's policy to the mode's preset, keeping only
 explicit `deny`s, and the engine reads the device policy only for those `deny`s, which still
-deny in every mode. The bot's own legacy `safetyPreset` no longer caps its owner's requests.
+deny in every mode. Legacy per-bot `safetyPreset` values and legacy delegation ceilings no
+longer override the unified Security and Approvals mode.
 The harness tables above still describe what each harness does in each mode; which mode
-applies now comes from these rules, not from the bot's Tool safety preset.
+applies now comes from these rules, not from the retired Tool safety preset.

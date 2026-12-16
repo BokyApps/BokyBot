@@ -189,7 +189,7 @@ describe("user_ui_preferences migration, repo, RPC handler, and bootstrap", () =
     }
   });
 
-  test("v129 dictation preferences persist, merge with the theme, sync via RPC and bootstrap", () => {
+  test("v130 dictation preferences persist, merge with the theme, sync via RPC and bootstrap", () => {
     const storage = openStorage({ dir: ":memory:" });
     try {
       const user = storage.users.create({

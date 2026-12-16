@@ -1191,6 +1191,12 @@ const samples: Record<
       params: { userCode: "BDFG-HJKL" },
       result: { denied: true },
     },
+    "device.rename": {
+      params: { deviceId: f.ids.pc, name: "Devbox" },
+      result: {
+        device: { ...f.pc, name: "Devbox", defaultName: f.pc.name },
+      },
+    },
     "device.revoke": {
       params: { deviceId: f.ids.pc },
       result: { revoked: true },
@@ -3784,6 +3790,60 @@ describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
       ClientToHub["device.setPolicy"].params.safeParse({
         deviceId: f.ids.vm,
         mode: "sometimes",
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("device.rename wire validation", () => {
+  test("trims valid names, accepts null reset, and rejects empty, overlong, or control-char names", () => {
+    const ok = ClientToHub["device.rename"].params.safeParse({
+      deviceId: f.ids.pc,
+      name: "  Devbox  ",
+    });
+    expect(ok.success).toBe(true);
+    if (ok.success) expect(ok.data.name).toBe("Devbox");
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: null,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "   ",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "a".repeat(81),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox\nInjected",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox\u202Eevil",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox",
+        extra: true,
       }).success,
     ).toBe(false);
   });

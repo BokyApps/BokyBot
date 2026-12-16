@@ -79,9 +79,9 @@ export const SETTINGS_SECTIONS: readonly {
     label: "Security and Approvals",
     icon: "🛡️",
     blurb:
-      "Your default approval mode, and each full-access bot's mode on each device.",
+      "Your default approval mode, Approval brain, and each bot's access, folders, repositories, devices, and per-device approval modes.",
     basicBlurb:
-      "How much your assistants ask before acting, for each bot and device.",
+      "What your assistants can reach and how much they ask before acting.",
   },
   {
     id: "registry",

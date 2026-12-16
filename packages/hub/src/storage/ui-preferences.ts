@@ -27,7 +27,7 @@ export interface UiPreferencesSetResult {
 
 /**
  * Per-user UI preferences (`user_ui_preferences`): appearance (v128) and voice dictation
- * (v129).
+ * (v130).
  */
 export function uiPreferencesRepo(db: Database, now: Clock = Date.now) {
   const selectByUser = db.query<UiPreferencesRow, [string]>(

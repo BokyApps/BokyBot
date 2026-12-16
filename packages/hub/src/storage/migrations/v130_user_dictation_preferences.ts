@@ -6,8 +6,8 @@ import type { Migration } from "./legacy-v0-v99.ts";
  * as "insert into the composer, auto-detect the language, no vocabulary, Ctrl+Shift+Space".
  * The CHECKs mirror the protocol's schema so a hand-edited row cannot break a read.
  */
-export const v129UserDictationPreferences: Migration = {
-  version: 129,
+export const v130UserDictationPreferences: Migration = {
+  version: 130,
   name: "user_dictation_preferences",
   sql: `ALTER TABLE user_ui_preferences
     ADD COLUMN dictation_auto_send INTEGER NOT NULL DEFAULT 0

@@ -4873,8 +4873,8 @@ describe("v128_user_ui_preferences", () => {
     expect(MIGRATIONS.find((m) => m.version === 128)?.name).toBe(
       "user_ui_preferences",
     );
-    expect(migrate(db).applied).toEqual([128, 129]);
-    expect(schemaVersion(db)).toBe(129);
+    expect(migrate(db).applied).toEqual([128, 129, 130]);
+    expect(schemaVersion(db)).toBe(130);
 
     db.exec(
       "INSERT INTO users (id, display_name, role, disabled, created_at) VALUES ('usr_theme1', 'Theme User', 'owner', 0, 1)",
@@ -4918,8 +4918,8 @@ describe("v128_user_ui_preferences", () => {
   });
 });
 
-describe("v129_user_dictation_preferences", () => {
-  test("adds dictation columns with safe defaults, keeps existing theme rows, and enforces CHECKs", () => {
+describe("v129_device_default_name", () => {
+  test("adds nullable devices.default_name while preserving existing devices", () => {
     const db = new Database(":memory:", { strict: true });
     db.exec("PRAGMA foreign_keys = ON");
     migrate(
@@ -4927,6 +4927,63 @@ describe("v129_user_dictation_preferences", () => {
       MIGRATIONS.filter((m) => m.version <= 128),
     );
     expect(schemaVersion(db)).toBe(128);
+
+    db.exec(
+      `INSERT INTO users (id, display_name, role, disabled, created_at) VALUES ('usr_devren1', 'Sarel', 'owner', 0, 1);
+       INSERT INTO devices (id, user_id, name, kind, status, policy, created_at)
+       VALUES ('dev_devren1', 'usr_devren1', 's39212.dartnode.com', 'desktop', 'online', '{"read":"auto","write":"ask","exec":"ask","destructive":"ask","autoWhenTainted":[]}', 1);`,
+    );
+
+    expect(MIGRATIONS.find((m) => m.version === 129)?.name).toBe(
+      "device_default_name",
+    );
+    expect(migrate(db).applied).toEqual([129, 130]);
+    expect(schemaVersion(db)).toBe(130);
+
+    expect(
+      db
+        .query(
+          "SELECT id, name, default_name FROM devices WHERE id = 'dev_devren1'",
+        )
+        .get(),
+    ).toEqual({
+      id: "dev_devren1",
+      name: "s39212.dartnode.com",
+      default_name: null,
+    });
+
+    db.exec(
+      "UPDATE devices SET name = 'Devbox', default_name = 's39212.dartnode.com' WHERE id = 'dev_devren1'",
+    );
+    expect(
+      db
+        .query(
+          "SELECT id, name, default_name FROM devices WHERE id = 'dev_devren1'",
+        )
+        .get(),
+    ).toEqual({
+      id: "dev_devren1",
+      name: "Devbox",
+      default_name: "s39212.dartnode.com",
+    });
+
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.query("PRAGMA integrity_check").all()).toEqual([
+      { integrity_check: "ok" },
+    ]);
+    expect(migrate(db).applied).toEqual([]);
+  });
+});
+
+describe("v130_user_dictation_preferences", () => {
+  test("adds dictation columns with safe defaults, keeps existing theme rows, and enforces CHECKs", () => {
+    const db = new Database(":memory:", { strict: true });
+    db.exec("PRAGMA foreign_keys = ON");
+    migrate(
+      db,
+      MIGRATIONS.filter((m) => m.version <= 129),
+    );
+    expect(schemaVersion(db)).toBe(129);
     db.exec(
       "INSERT INTO users (id, display_name, role, disabled, created_at) VALUES ('usr_dict1', 'Dictation User', 'owner', 0, 1)",
     );
@@ -4934,11 +4991,11 @@ describe("v129_user_dictation_preferences", () => {
       "INSERT INTO user_ui_preferences (user_id, theme_scheme, theme_mode, updated_at) VALUES ('usr_dict1', 'nord', 'dark', 100)",
     );
 
-    expect(MIGRATIONS.find((m) => m.version === 129)?.name).toBe(
+    expect(MIGRATIONS.find((m) => m.version === 130)?.name).toBe(
       "user_dictation_preferences",
     );
-    expect(migrate(db).applied).toEqual([129]);
-    expect(schemaVersion(db)).toBe(129);
+    expect(migrate(db).applied).toEqual([130]);
+    expect(schemaVersion(db)).toBe(130);
 
     expect(
       db
@@ -4959,11 +5016,9 @@ describe("v129_user_dictation_preferences", () => {
       },
     ]);
 
-    db.exec(
-      "UPDATE user_ui_preferences SET dictation_auto_send = 1, dictation_language = 'af', dictation_vocabulary = 'BokyBot, Hilda', dictation_shortcut = '' WHERE user_id = 'usr_dict1'",
-    );
     for (const bad of [
-      "dictation_auto_send = 3",
+      "dictation_auto_send = 2",
+      "dictation_language = ''",
       "dictation_language = 'english'",
       "dictation_language = 'E1'",
       `dictation_vocabulary = '${"v".repeat(501)}'`,
