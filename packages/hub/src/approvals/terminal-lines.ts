@@ -9,7 +9,7 @@
  * For OB-90, destructive command classification happens at submission (Enter/`\r`/`\n`),
  * never on mid-line chunks like a split `>`. Reconstructed lines without editing/history/
  * cursor control sequences, continuations, or truncation are marked `reliable: true` and
- * may go to Smart's Approval Brain with the complete line; ambiguous submissions stay
+ * may go to Auto's Approval Brain (Boss) with the complete line; ambiguous submissions stay
  * human-only. SB-05's privileged helper detection (including `tab` completion of a helper
  * prefix) continues to see the reconstructed line on every chunk.
  */

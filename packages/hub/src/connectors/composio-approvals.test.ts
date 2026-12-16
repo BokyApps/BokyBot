@@ -114,7 +114,7 @@ async function setupHarness(opts: HarnessOptions) {
       ? {
           judge: async () => {
             judged++;
-            return "allow";
+            return { verdict: "allow" as const };
           },
         }
       : {}),

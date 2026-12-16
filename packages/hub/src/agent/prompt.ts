@@ -62,7 +62,7 @@ const SAFETY = [
  * OB-52: the primary bot's line about the Hub's own settings. It lives apart from the
  * starter instructions so OB-51's "only <Boss> changes settings" line for other bots can
  * land without a merge fight. The tools are offered only to this bot, on the owner's chat
- * runs; the power changes ask a person, never Smart's model.
+ * runs; the power changes ask a person (never Boss), except in Yolo, which asks nobody.
  *
  * OB-78c: when the run also has the recipe tools, Boss is told where the recipe standard
  * lives and which tools build one; the page is the schema, three worked examples and the

@@ -68,7 +68,7 @@ async function setup(script: mockLlm.Script) {
     // An approval model that would let anything through: `ask` means a person decides.
     judge: async (input: JudgeInput) => {
       judged.push(input.tool);
-      return "allow";
+      return { verdict: "allow" as const };
     },
   });
   // DF-65: this suite exercises areas a fresh Hub has turned off.

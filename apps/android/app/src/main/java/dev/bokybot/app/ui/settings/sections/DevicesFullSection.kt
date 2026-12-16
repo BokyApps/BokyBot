@@ -4,6 +4,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import dev.bokybot.app.network.HubBootstrapClient
 import dev.bokybot.app.node.DeviceAccessSnapshot
+import dev.bokybot.app.protocol.ApprovalModeValues
 import dev.bokybot.app.protocol.DesktopResult
 import dev.bokybot.app.protocol.Device
 import dev.bokybot.app.protocol.DeviceLookupRequest
@@ -178,6 +179,19 @@ private fun DevicePolicyAndSharing(
   val actions = rememberActions(settings, toast)
   val id = device.id
   var draft by remember(device.policy) { mutableStateOf(device.policy) }
+  var pendingMode by remember { mutableStateOf<String?>(null) }
+  Text("Approval mode", style = MaterialTheme.typography.titleSmall)
+  val mode = ApprovalModeValues.modeOf(device.policy)
+  if (mode == null) Hint("Custom: set risk by risk below.")
+  ApprovalModePicker(mode, !actions.busy) { next -> if (next != mode) pendingMode = next }
+  pendingMode?.let { next ->
+    SettingsDialog("Switch ${device.name} to ${ApprovalModeValues.label(next)}?", "Apply", { pendingMode = null }, {
+      pendingMode = null
+      actions.run("Change approval mode", { settings.rpc().deviceSetApprovalMode(id, next) }, saved)
+    }, enabled = !actions.busy) {
+      Text(approvalModeConfirmation(next))
+    }
+  }
   Text("Approval policy", style = MaterialTheme.typography.titleSmall)
   PolicyChoice("Read files", draft.read) { draft = draft.copy(read = it) }
   PolicyChoice("Make changes", draft.write) { draft = draft.copy(write = it) }

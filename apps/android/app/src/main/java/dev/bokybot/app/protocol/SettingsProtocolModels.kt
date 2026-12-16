@@ -106,10 +106,94 @@ object PolicyModeValues {
   const val DENY = "deny"
 }
 
+/**
+ * `ApprovalMode` (domain.ts): the three approval modes, in picker order.
+ *
+ * - Paranoid: ask the person before any change, command or destructive action.
+ * - Auto (the default): Boss reviews and approves automatically, destructive actions included;
+ *   the person is asked only when Boss thinks the action should be denied, with Boss's reason.
+ * - Yolo: no approvals at all.
+ *
+ * Older Hubs (and stored values) used other names; [normalize] maps them like the Hub's
+ * `normalizeApprovalMode` so a cached profile still shows the right choice.
+ */
 object ApprovalModeValues {
-  const val MANUAL = "manual"
-  const val SMART = "smart"
+  const val PARANOID = "paranoid"
+  const val AUTO = "auto"
   const val YOLO = "yolo"
+  const val DEFAULT = AUTO
+  val ALL = listOf(PARANOID, AUTO, YOLO)
+
+  private val LEGACY = mapOf(
+    "manual" to PARANOID,
+    "cautious" to PARANOID,
+    "ask" to PARANOID,
+    "smart" to AUTO,
+    "off" to YOLO,
+    "bypass" to YOLO,
+  )
+
+  /** The current mode name for [raw], or null when it names no mode. */
+  fun normalize(raw: String?): String? {
+    val key = raw?.trim()?.lowercase() ?: return null
+    return if (key in ALL) key else LEGACY[key]
+  }
+
+  fun label(mode: String): String = when (normalize(mode)) {
+    PARANOID -> "Paranoid"
+    YOLO -> "Yolo"
+    else -> "Auto"
+  }
+
+  fun description(mode: String): String = when (normalize(mode)) {
+    PARANOID -> "Ask me before running actions (strict checks)."
+    YOLO -> "No approvals at all."
+    else -> "Boss approves automatically, including destructive actions; only asks you in plain " +
+      "English if Boss thinks it should be denied."
+  }
+
+  /** The bot `safetyPreset` wire name that caps a bot at [mode] (`PRESET_MODE` in domain.ts). */
+  fun safetyPreset(mode: String): String = when (normalize(mode)) {
+    PARANOID -> "cautious"
+    YOLO -> "full_access"
+    else -> "balanced"
+  }
+
+  /** `approvalPolicy(mode)` (domain.ts): the device policy a mode applies. */
+  fun policy(mode: String): DevicePolicy = when (normalize(mode)) {
+    PARANOID -> DevicePolicy()
+    YOLO -> DevicePolicy(
+      read = PolicyModeValues.AUTO,
+      write = PolicyModeValues.AUTO,
+      exec = PolicyModeValues.AUTO,
+      destructive = PolicyModeValues.AUTO,
+      autoWhenTainted = listOf(RiskValues.WRITE, RiskValues.EXEC, RiskValues.DESTRUCTIVE),
+    )
+    else -> DevicePolicy(
+      read = PolicyModeValues.AUTO,
+      write = PolicyModeValues.AUTO,
+      exec = PolicyModeValues.AUTO,
+      destructive = PolicyModeValues.ASK,
+      judge = true,
+    )
+  }
+
+  /** `policyMode` (domain.ts): the mode [policy] matches, or null once it was changed risk by risk. */
+  fun modeOf(current: DevicePolicy): String? = ALL.firstOrNull { mode ->
+    val p = policy(mode)
+    p.read == current.read && p.write == current.write && p.exec == current.exec &&
+      p.destructive == current.destructive &&
+      p.autoWhenTainted.sorted() == current.autoWhenTainted.sorted() &&
+      (p.judge ?: false) == (current.judge ?: false)
+  }
+
+  /** The mode a bot `safetyPreset` wire name stands for, or null for an unknown preset. */
+  fun fromSafetyPreset(preset: String?): String? = when (preset) {
+    "cautious" -> PARANOID
+    "balanced" -> AUTO
+    "full_access" -> YOLO
+    else -> null
+  }
 }
 
 /** `REASONING_EFFORTS` (reasoning.ts). `"off"` is accepted by the Hub as an alias of `"none"`. */

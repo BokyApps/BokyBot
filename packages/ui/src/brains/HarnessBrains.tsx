@@ -503,8 +503,8 @@ export function HarnessBrainCard({
         ) : null}
         {approvalUnavailable ? (
           <p className="text-danger">
-            This Approval brain is unavailable. Every call that needs judging
-            will ask a person until it is ready or you pick another brain.
+            This Approval brain is unavailable. Until it is ready or you pick
+            another brain, Boss&apos;s own brain reviews Auto-mode approvals.
           </p>
         ) : null}
         <BrainUsage

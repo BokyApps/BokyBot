@@ -53,7 +53,7 @@ function setup(script: mockLlm.Script) {
   for (const t of [alice, bob]) {
     storage.approvals.delete(t.user.id, t.approval.id);
     storage.devices.update(t.user.id, t.device.id, {
-      policy: approvalPolicy("smart"),
+      policy: approvalPolicy("auto"),
     });
   }
   storage.bots.update(alice.user.id, alice.bot.id, {
@@ -69,7 +69,7 @@ function setup(script: mockLlm.Script) {
     logger: silentLogger,
     judge: async (input: JudgeInput) => {
       judged.push(input);
-      return "escalate";
+      return { verdict: "escalate" as const };
     },
   });
   const directory = (userId: UserId): DeviceDirectory => {
@@ -206,7 +206,7 @@ describe("SEC OB-96: the owner's Yolo bot acts as the owner, only on the owner's
     try {
       h.storage.devices.update(h.bob.user.id, h.bob.device.id, {
         sharedWith: [h.alice.user.id],
-        policy: approvalPolicy("manual"),
+        policy: approvalPolicy("paranoid"),
       });
       const sent = await h.start();
       const card = await h.pending();

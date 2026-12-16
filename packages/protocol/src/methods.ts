@@ -75,7 +75,7 @@ import {
   DesktopTunnelPath,
 } from "./desktop.ts";
 import {
-  ApprovalMode,
+  ApprovalModeInput,
   ApprovalScope,
   ApprovalStatus,
   AttachmentMediaType,
@@ -1393,7 +1393,7 @@ export const ClientToHub = {
     z.object({}),
     z.object({ brains: z.array(BrainView).max(64) }),
   ),
-  /** OB-88: the Hub-wide Approval brain that judges Smart-mode calls; null means Automatic. */
+  /** OB-88: the Hub-wide Approval brain that judges Auto-mode calls; null means Automatic. */
   "brain.approval.get": request(
     z.object({}),
     z.object({ brain: BotBrain.nullable() }),
@@ -2971,7 +2971,7 @@ export const ClientToHub = {
    */
   "device.setPolicy": request(
     z.union([
-      z.object({ deviceId: DeviceId, mode: ApprovalMode }),
+      z.object({ deviceId: DeviceId, mode: ApprovalModeInput }),
       z.object({ deviceId: DeviceId, policy: DevicePolicy }),
     ]),
     z.object({ device: Device }),
@@ -3012,7 +3012,7 @@ export const ClientToHub = {
    * follow it. Needs a recent sign-in.
    */
   "user.setApprovalMode": request(
-    z.object({ mode: ApprovalMode }),
+    z.object({ mode: ApprovalModeInput }),
     z.object({ user: User, devices: z.array(Device).max(LIMITS.list) }),
   ),
   /**

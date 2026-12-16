@@ -66,8 +66,8 @@ export function DevicesTab({
   const client = useHubClient();
   /**
    * The approval mode picked in this session. Until one is picked, the Hub's copy is what shows:
-   * `client.user` can arrive after mount, so freezing the default at mount would render Manual
-   * on an account that is actually Smart.
+   * `client.user` can arrive after mount, so freezing the default at mount would render the
+   * wrong mode (say Paranoid) on an account that is actually Auto.
    */
   const [chosen, setChosen] = useState<ApprovalMode>();
   // DF-18: the device whose settings are open, inside its own row of the list.

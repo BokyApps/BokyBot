@@ -335,7 +335,7 @@ describe("helpers", () => {
     const svc = new SettingsService({
       client: {
         store: createStore(),
-        user: { id: "usr_o", role: "owner", approvalMode: "manual" },
+        user: { id: "usr_o", role: "owner", approvalMode: "paranoid" },
         request: async (method) => {
           n++;
           if (method === "vault.reveal" && n === 1)
@@ -360,7 +360,7 @@ describe("helpers", () => {
     });
     expect((await svc.refresh()).role).toBe("owner");
     expect(svc.role).toBe("owner");
-    expect(svc.approvalMode).toBe("manual");
+    expect(svc.approvalMode).toBe("paranoid");
     expect(svc.devices()).toEqual([]);
     expect(svc.heldSecrets()).toEqual([]);
   });

@@ -18,7 +18,8 @@
  *   state, never from which tool the model picked: a widening sent to `change_setting` is
  *   refused with "use change_power", never applied silently.
  * - `change_power` always asks a person, in every approval mode and on every run (the
- *   approvals service's `alwaysAskTool`), and is never judged by Smart's model.
+ *   approvals service's `alwaysAskTool`) except Yolo, which has no approvals at all (a
+ *   step-up method still needs the owner's recent sign-in), and is never judged by Boss.
  * - Only the Hub owner's primary bot is offered any of them, and only on a chat run: not a
  *   member, another bot, a card run, a routine (unattended) run or a delegated child.
  * - Secrets and keys, sign-ins, pairing, passkeys, accounts and roles and the audit log are
@@ -43,6 +44,7 @@ import {
   type CapabilitySelections,
   ClientToHub,
   capabilitySelectionSource,
+  DEFAULT_APPROVAL_MODE,
   DEVICE_TOOL_NAMES,
   type Device,
   type DeviceId,
@@ -51,6 +53,7 @@ import {
   type HubSettings,
   type ModelPreset,
   type ModelPresetId,
+  normalizeApprovalMode,
   type PolicyMode,
   type Provider,
   type ProviderId,
@@ -234,11 +237,17 @@ function runtimeName(value: unknown): string {
 }
 
 /** Plain words for an approval mode, as the Devices screen explains it. */
-const MODE_WORDS: Record<string, string> = {
-  manual: "ask every time",
-  smart: "ask when it isn't sure",
-  yolo: "run everything without asking",
+const MODE_WORDS: Record<ApprovalMode, string> = {
+  paranoid: "Paranoid (ask me before running actions)",
+  auto: "Auto (Boss approves automatically and asks me only when it thinks I should deny)",
+  yolo: "Yolo (no approvals at all)",
 };
+
+/** Plain words for a current or legacy mode name sent by the model, if it names one. */
+function modeWords(raw: unknown): string | undefined {
+  const mode = typeof raw === "string" ? normalizeApprovalMode(raw) : undefined;
+  return mode === undefined ? undefined : MODE_WORDS[mode];
+}
 
 /** Plain words for one risk's device-policy mode. */
 const POLICY_MODE_WORDS: Record<PolicyMode, string> = {
@@ -620,13 +629,17 @@ export const CONFIG_ACTIONS = {
         device?.name ??
           (typeof p.deviceId === "string" ? p.deviceId : "a device"),
       );
+      const mode =
+        typeof p.mode === "string" ? normalizeApprovalMode(p.mode) : undefined;
+      if (typeof p.mode === "string" && mode === undefined)
+        return `Set the device "${name}" to ${nameOf(p.mode)}`;
       const next =
-        typeof p.mode === "string"
-          ? approvalPolicy(p.mode as ApprovalMode)
+        mode !== undefined
+          ? approvalPolicy(mode)
           : (objectOf(p.policy) as Device["policy"]);
       const detail = describePolicyChange(device?.policy, next);
-      return typeof p.mode === "string"
-        ? `Set the device "${name}" to ${MODE_WORDS[p.mode] ?? nameOf(p.mode)}: ${detail}`
+      return mode !== undefined
+        ? `Set the device "${name}" to ${MODE_WORDS[mode]}: ${detail}`
         : `Change the device "${name}" policy: ${detail}`;
     },
   },
@@ -657,7 +670,7 @@ export const CONFIG_ACTIONS = {
     level: "power",
     stepUp: true,
     describe: (p, state, userId) => {
-      const words = MODE_WORDS[String(p.mode ?? "")] ?? "another mode";
+      const words = modeWords(p.mode) ?? "another mode";
       const who = state.person(userId)?.displayName;
       return who
         ? `Set ${nameOf(who)}'s approval mode to ${words}`
@@ -1194,7 +1207,7 @@ async function snapshot(
     ]);
     const approvalBrain = objectOf(approval).brain;
     out.settings = {
-      approvalMode: user?.approvalMode ?? "smart",
+      approvalMode: user?.approvalMode ?? DEFAULT_APPROVAL_MODE,
       approvalBrain:
         approvalBrain === null || approvalBrain === undefined
           ? null
@@ -1447,7 +1460,7 @@ async function snapshot(
           : {}),
         role: person.role,
         disabled: person.disabled,
-        approvalMode: person.approvalMode ?? "smart",
+        approvalMode: person.approvalMode ?? DEFAULT_APPROVAL_MODE,
         dailyTokens: usage.dailyTokens ?? null,
       });
     }

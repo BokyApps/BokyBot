@@ -516,7 +516,7 @@ describe("SV-07: every payment asks a person, in every mode", () => {
     // A manual device whose policy would otherwise let an "always" widen exec to auto: the
     // refusal must be this card's own rule, not the device's preset (DA-08).
     h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
-      policy: approvalPolicy("manual"),
+      policy: approvalPolicy("paranoid"),
     });
     const sent = await h.start();
     const a = await h.pending();

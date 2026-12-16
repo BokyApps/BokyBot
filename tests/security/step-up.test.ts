@@ -485,7 +485,7 @@ test("every directional method rejects widening (-32010) and allows narrowing on
     status: "online",
     createdAt: h.clock.t,
     lastSeenAt: h.clock.t,
-    policy: approvalPolicy("smart"),
+    policy: approvalPolicy("auto"),
   });
   const memberId = newId("user") as UserId;
   h.assembled.storage.users.create({
@@ -520,7 +520,7 @@ test("every directional method rejects widening (-32010) and allows narrowing on
   expect(
     (
       await wsCall(h.server.url, h.cookie, "user.setApprovalMode", {
-        mode: "smart",
+        mode: "auto",
       })
     ).error,
   ).toBeUndefined();
@@ -556,7 +556,7 @@ test("every directional method rejects widening (-32010) and allows narrowing on
     (
       await wsCall(h.server.url, h.cookie, "device.setPolicy", {
         deviceId,
-        mode: "manual",
+        mode: "paranoid",
       })
     ).error,
   ).toBeUndefined();
@@ -565,7 +565,7 @@ test("every directional method rejects widening (-32010) and allows narrowing on
     (
       await wsCall(h.server.url, h.cookie, "device.setPolicy", {
         deviceId,
-        mode: "smart",
+        mode: "auto",
       })
     ).error?.code,
   ).toBe(ErrorCode.ReauthRequired);
@@ -581,14 +581,14 @@ test("every directional method rejects widening (-32010) and allows narrowing on
   expect(
     (
       await wsCall(h.server.url, h.cookie, "user.setApprovalMode", {
-        mode: "manual",
+        mode: "paranoid",
       })
     ).error,
   ).toBeUndefined();
   expect(
     (
       await wsCall(h.server.url, h.cookie, "user.setApprovalMode", {
-        mode: "smart",
+        mode: "auto",
       })
     ).error?.code,
   ).toBe(ErrorCode.ReauthRequired);
@@ -900,13 +900,13 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
     "device.setPolicy": {
       kind: "directional",
       widen: { deviceId: "dev_1", mode: "yolo" },
-      narrow: { deviceId: "dev_1", mode: "manual" },
+      narrow: { deviceId: "dev_1", mode: "paranoid" },
       stateDependent: true,
     },
     "user.setApprovalMode": {
       kind: "directional",
       widen: { mode: "yolo" },
-      narrow: { mode: "manual" },
+      narrow: { mode: "paranoid" },
       stateDependent: true,
     },
     "device.setBotOnly": {
@@ -983,9 +983,9 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
   );
 
   const state: StepUpState = {
-    devicePolicy: (_u, id) => (id === "dev_1" ? approvalPolicy("smart") : null),
-    userApprovalMode: () => "smart",
-    userDevicePolicies: () => [approvalPolicy("smart")],
+    devicePolicy: (_u, id) => (id === "dev_1" ? approvalPolicy("auto") : null),
+    userApprovalMode: () => "auto",
+    userDevicePolicies: () => [approvalPolicy("auto")],
     dailyBudget: (id) =>
       id === "usr_m"
         ? { exists: true, dailyTokens: 1000 }

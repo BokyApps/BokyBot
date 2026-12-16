@@ -75,7 +75,7 @@ async function setup(script: mockLlm.Script) {
     model,
     approvalTtlMs: 5000,
     // An approval model that would let anything through: `ask` means a person decides.
-    judge: async (_input: JudgeInput) => "allow",
+    judge: async (_input: JudgeInput) => ({ verdict: "allow" as const }),
   });
   enableAllFeatures(assembled.storage);
   ensureDefaultBot(assembled.storage, BOOTSTRAP_USER_ID);
@@ -493,9 +493,9 @@ test("a non-GUI approval refuses screen_session and stays pending, so nothing ru
     say("write it"),
   ]);
   // Manual asks before a write; the card is the non-GUI one.
-  h.assembled.storage.users.update(h.owner, { approvalMode: "manual" });
+  h.assembled.storage.users.update(h.owner, { approvalMode: "paranoid" });
   h.assembled.storage.devices.update(h.owner, h.deviceId, {
-    policy: approvalPolicy("manual"),
+    policy: approvalPolicy("paranoid"),
   });
 
   const done = h.ask("write it");

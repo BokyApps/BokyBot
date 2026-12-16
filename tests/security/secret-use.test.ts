@@ -344,7 +344,7 @@ describe("H-62: the device-file write always asks, and the value goes only to th
     // A device whose writes ask: an honoured "always" would flip that to auto for every
     // later write on it, which is the bug H-13's review closed on a device's own card.
     h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
-      policy: approvalPolicy("manual"),
+      policy: approvalPolicy("paranoid"),
     });
     const sent = await h.start();
     const a = await h.pending();
@@ -384,9 +384,9 @@ describe("H-62: the device-file write always asks, and the value goes only to th
     const h = await setup();
     // Manual: the loop's own policy check would ask about a write before the tool does. It
     // is passed over, so the person sees one card — the Hub's own, naming the device.
-    h.storage.users.update(h.alice.user.id, { approvalMode: "manual" });
+    h.storage.users.update(h.alice.user.id, { approvalMode: "paranoid" });
     h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
-      policy: approvalPolicy("manual"),
+      policy: approvalPolicy("paranoid"),
     });
     const sent = await h.start();
     await h.pending();
@@ -565,7 +565,7 @@ describe("H-62: an http use reaches only its host, never through a redirect or a
         reply({ text: "done" }),
       ],
     });
-    h.storage.users.update(h.alice.user.id, { approvalMode: "smart" });
+    h.storage.users.update(h.alice.user.id, { approvalMode: "auto" });
     const sent = await h.start();
 
     const a = await h.pending();

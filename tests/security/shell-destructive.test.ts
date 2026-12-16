@@ -111,7 +111,7 @@ function setup(
       tools: ["shell", ...(opts.extraTools ?? []).map((d) => d.spec.name)],
     });
     storage.devices.update(t.user.id, t.device.id, {
-      policy: approvalPolicy("smart"),
+      policy: approvalPolicy("auto"),
     });
   }
 
@@ -126,7 +126,7 @@ function setup(
           judge: async (input) => {
             judged.push(input);
             if (opts.judge === "throw") throw new Error("judge offline");
-            return opts.judge as "allow" | "escalate";
+            return { verdict: opts.judge as "allow" | "escalate" };
           },
         }
       : {}),
@@ -474,7 +474,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
       manual.storage.devices.update(
         manual.alice.user.id,
         manual.alice.device.id,
-        { policy: approvalPolicy("manual") },
+        { policy: approvalPolicy("paranoid") },
       );
       const started = await manual.start(`delete ${victim}`);
       const card = await manual.pendingFor(manual.alice.user.id);
@@ -628,7 +628,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
         destDenied.alice.device.id,
         {
           policy: {
-            ...approvalPolicy("smart"),
+            ...approvalPolicy("auto"),
             exec: "auto",
             destructive: "deny",
           },
@@ -656,7 +656,7 @@ describe("SEC OB-90: shell deletions reach the Approval Brain through production
         execAsk.alice.device.id,
         {
           policy: {
-            ...approvalPolicy("smart"),
+            ...approvalPolicy("auto"),
             exec: "ask",
             destructive: "ask",
             judge: true,

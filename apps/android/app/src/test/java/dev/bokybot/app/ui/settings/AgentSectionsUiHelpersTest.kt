@@ -117,4 +117,27 @@ class AgentSectionsUiHelpersTest {
     assertTrue(item.copy(installed = true).matchesRegistry("NOTES", true))
     assertFalse(item.matchesRegistry("missing", false))
   }
+
+  @Test
+  fun `tool safety changes are sent only when they change`() {
+    val old = Bot("a", name = "A", safetyPreset = "balanced")
+    assertEquals(Patch.Keep, botChanges(old, old, null, null, null).safetyPreset)
+    assertEquals(
+      Patch.Set("full_access"),
+      botChanges(old, old.copy(safetyPreset = ApprovalModeValues.safetyPreset("yolo")), null, null, null).safetyPreset,
+    )
+    assertEquals(Patch.Clear, botChanges(old, old.copy(safetyPreset = null), null, null, null).safetyPreset)
+    assertEquals(Patch.Keep, botChanges(null, Bot("", name = "New"), null, null, null).safetyPreset)
+    assertEquals(
+      Patch.Set("cautious"),
+      botChanges(null, Bot("", name = "New", safetyPreset = "cautious"), null, null, null).safetyPreset,
+    )
+  }
+
+  @Test
+  fun `switching approval mode explains what the new mode does`() {
+    assertTrue(approvalModeConfirmation("yolo").contains("no approvals at all"))
+    assertTrue(approvalModeConfirmation("auto").contains("only when Boss thinks an action should be denied"))
+    assertTrue(approvalModeConfirmation("manual").contains("ask you before running actions"))
+  }
 }

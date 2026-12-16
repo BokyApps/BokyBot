@@ -273,7 +273,7 @@ describe("H-66: a place that held a secret asks again", () => {
     await (await h.start()).done;
     // Back to the secure default: `exec` is `ask`, so an `always_device` approval would
     // visibly loosen it (the YOLO setup already has `exec: auto`).
-    const manual = approvalPolicy("manual");
+    const manual = approvalPolicy("paranoid");
     h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
       policy: manual,
     });

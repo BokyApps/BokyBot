@@ -1,9 +1,11 @@
 /**
- * Tests for `wireApprovals`'s Approval Brain resolution:
- * - explicit Hub-wide API Approval Brain overrides the bot's own model and passes reasoningEffort
- * - when an explicit Approval Brain is unavailable, it fails closed (escalates to human) and
- *   never falls back to the bot's own model
- * - when unset (`null`, Automatic), it falls back to `modelFor(bot, userId)`.
+ * Tests for `wireApprovals`'s resolution of Boss's brain (Auto mode, decisions.md 2026-12-16):
+ * - explicit Hub-wide API Approval Brain overrides every other model and passes reasoningEffort
+ * - when the explicit Approval Brain is unavailable, Boss's own brain (the user's primary bot)
+ *   judges instead, then the requesting bot's own model
+ * - when unset (`null`, Automatic), Boss's brain judges; with no Boss, the bot's own model
+ * - with no model at all, a routine call fails open and a high-impact one asks a person
+ *   with a `bossReason`.
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -23,6 +25,10 @@ const { MockLlm, reply } = mockLlm;
 
 function setup(opts: {
   botScript?: mockLlm.Script;
+  /** Give alice a primary (Boss) bot whose brain answers with this script. */
+  bossScript?: mockLlm.Script;
+  /** `modelFor` resolves nothing for any bot. */
+  noModels?: boolean;
   approvalScript?: mockLlm.Script;
   approvalAvailable?: boolean;
   harnessScan?: () => Promise<
@@ -43,7 +49,7 @@ function setup(opts: {
   const alice = seedTenant(storage, "alice", "owner");
   storage.approvals.delete(alice.user.id, alice.approval.id);
   storage.devices.update(alice.user.id, alice.device.id, {
-    policy: approvalPolicy("smart"),
+    policy: approvalPolicy("auto"),
   });
   const stream = createEventStream({ storage, logger: silentLogger });
   const botLlm = new MockLlm(opts.botScript ?? [reply({ text: "ALLOW" })]);
@@ -51,6 +57,19 @@ function setup(opts: {
     opts.approvalScript ?? [reply({ text: "ALLOW" })],
   );
   const approvalRefs: ModelRef[] = [];
+  const bossLlm = new MockLlm(opts.bossScript ?? [reply({ text: "ALLOW" })]);
+  const boss = opts.bossScript
+    ? storage.bots.create(alice.user.id, {
+        id: newId("bot"),
+        name: "Boss",
+        avatar: "preset:boss",
+        instructions: "",
+        allowedDevices: "all",
+        primary: true,
+        createdAt: 1,
+        updatedAt: 1,
+      })
+    : undefined;
 
   const sec = wireApprovals({
     config: { dataDir: "/tmp/boky-test-wire-security" } as never,
@@ -62,7 +81,12 @@ function setup(opts: {
       stream,
       mcpPins: { alwaysAsk: () => false } as never,
     } as never,
-    modelFor: () => ({ llm: botLlm, model: "bot-model" }),
+    modelFor: (bot) =>
+      opts.noModels
+        ? null
+        : bot.primary === true
+          ? { llm: bossLlm, model: "boss-model" }
+          : { llm: botLlm, model: "bot-model" },
     resolveApprovalApi: (ref) => {
       approvalRefs.push(ref);
       if (opts.approvalAvailable === false) return null;
@@ -96,9 +120,20 @@ function setup(opts: {
     signal: new AbortController().signal,
   });
 
+  const routineCall = (): CallToAuthorize => ({
+    ...destructiveCall(),
+    tool: { ...tools.shell.spec, name: "shell", risk: "exec" },
+    args: { command: "make build" },
+    risk: "exec",
+    tainted: true,
+  });
+
   return {
     storage,
     alice,
+    boss,
+    bossLlm,
+    routineCall,
     botLlm,
     approvalLlm,
     approvalRefs,
@@ -133,9 +168,10 @@ describe("wireApprovals Approval Brain resolution", () => {
     h.storage.close();
   });
 
-  test("when the explicit Approval Brain is unavailable, fails closed to human without falling back to the bot model", async () => {
+  test("when the explicit Approval Brain is unavailable, Boss's own brain judges instead", async () => {
     const h = setup({
-      botScript: [reply({ text: "ALLOW" })],
+      botScript: [reply({ text: "DENY: wrong bot asked" })],
+      bossScript: [reply({ text: "ALLOW" })],
       approvalAvailable: false,
     });
     h.storage.runtimeSettings.setApprovalBrain({
@@ -144,22 +180,75 @@ describe("wireApprovals Approval Brain resolution", () => {
       model: "judge-pro",
     });
 
-    const waiting = h.sec.approvals.authorize(h.destructiveCall());
-    // Wait a tick for the approval card to be created.
-    await new Promise((r) => setTimeout(r, 20));
-    const pending = h.storage.approvals.list(h.alice.user.id, {
-      status: "pending",
-    });
-    expect(pending).toHaveLength(1);
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
     expect(h.approvalRefs).toHaveLength(1);
+    expect(h.bossLlm.requests).toHaveLength(1);
     expect(h.botLlm.requests).toHaveLength(0);
 
+    h.sec.approvals.close();
+    h.storage.close();
+  });
+
+  test("Auto out of the box: with no Approval Brain configured, Boss's brain (the primary bot) judges", async () => {
+    const h = setup({
+      botScript: [reply({ text: "DENY: wrong bot asked" })],
+      bossScript: [reply({ text: "ALLOW" })],
+    });
+    expect(h.storage.runtimeSettings.approvalBrainRef()).toBeNull();
+    expect(h.boss?.primary).toBe(true);
+
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
+    expect(h.bossLlm.requests).toHaveLength(1);
+    expect(h.botLlm.requests).toHaveLength(0);
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
+
+  test("Boss's DENY reaches the person's card as bossReason, persisted and emitted", async () => {
+    const h = setup({
+      bossScript: [
+        reply({
+          text: "DENY: This wipes your log folder, but you only asked to rotate one log.",
+        }),
+      ],
+    });
+    const waiting = h.sec.approvals.authorize(h.destructiveCall());
+    await new Promise((r) => setTimeout(r, 20));
+    const [pending] = h.storage.approvals.list(h.alice.user.id, {
+      status: "pending",
+    });
+    expect(pending?.bossReason).toBe(
+      "This wipes your log folder, but you only asked to rotate one log.",
+    );
     h.sec.approvals.close();
     expect((await waiting).decision).toBe("deny");
     h.storage.close();
   });
 
-  test("Automatic mode (null Approval Brain) uses the bot's own model", async () => {
+  test("with no model anywhere, a routine tainted exec fails open and a destructive call fails closed with a reason", async () => {
+    const h = setup({ noModels: true });
+    expect(await h.sec.approvals.authorize(h.routineCall())).toEqual({
+      decision: "allow",
+      via: "model",
+    });
+
+    const waiting = h.sec.approvals.authorize(h.destructiveCall());
+    await new Promise((r) => setTimeout(r, 20));
+    const [pending] = h.storage.approvals.list(h.alice.user.id, {
+      status: "pending",
+    });
+    expect(pending?.bossReason).toContain(
+      "Boss couldn't review this high-impact action right now",
+    );
+    h.sec.approvals.close();
+    expect((await waiting).decision).toBe("deny");
+    h.storage.close();
+  });
+
+  test("Automatic mode (null Approval Brain) with no Boss bot uses the bot's own model", async () => {
     const h = setup({
       botScript: [reply({ text: "ALLOW" })],
     });
@@ -174,9 +263,10 @@ describe("wireApprovals Approval Brain resolution", () => {
     h.storage.close();
   });
 
-  test("OB-88: deleting the selected API provider keeps the stale selection and asks a person even with an ALLOW-capable fallback judge", async () => {
+  test("OB-88: deleting the selected API provider keeps the stale selection; Boss's brain judges meanwhile", async () => {
     const h = setup({
       botScript: [reply({ text: "ALLOW" })],
+      bossScript: [reply({ text: "ALLOW" })],
       approvalScript: [reply({ text: "ALLOW" })],
     });
     const chosen = {
@@ -190,23 +280,19 @@ describe("wireApprovals Approval Brain resolution", () => {
     // Selection is preserved, never silently reset to Automatic (null).
     expect(h.storage.runtimeSettings.approvalBrainRef()).toEqual(chosen);
 
-    const waiting = h.sec.approvals.authorize(h.destructiveCall());
-    await new Promise((r) => setTimeout(r, 20));
-    const pending = h.storage.approvals.list(h.alice.user.id, {
-      status: "pending",
-    });
-    expect(pending).toHaveLength(1);
-    expect(h.botLlm.requests).toHaveLength(0);
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
     expect(h.approvalLlm.requests).toHaveLength(0);
+    expect(h.bossLlm.requests).toHaveLength(1);
 
     h.sec.approvals.close();
-    expect((await waiting).decision).toBe("deny");
     h.storage.close();
   });
 
-  test("OB-88: removing the selected harness account keeps the stale selection and asks a person even with an ALLOW-capable fallback judge", async () => {
+  test("OB-88: removing the selected harness account keeps the stale selection; Boss's brain judges meanwhile", async () => {
     const h = setup({
       botScript: [reply({ text: "ALLOW" })],
+      bossScript: [reply({ text: "ALLOW" })],
       harnessScan: async () => [
         {
           id: "claude-code",
@@ -227,16 +313,11 @@ describe("wireApprovals Approval Brain resolution", () => {
 
     expect(h.storage.runtimeSettings.approvalBrainRef()).toEqual(chosen);
 
-    const waiting = h.sec.approvals.authorize(h.destructiveCall());
-    await new Promise((r) => setTimeout(r, 20));
-    const pending = h.storage.approvals.list(h.alice.user.id, {
-      status: "pending",
-    });
-    expect(pending).toHaveLength(1);
-    expect(h.botLlm.requests).toHaveLength(0);
+    const verdict = await h.sec.approvals.authorize(h.destructiveCall());
+    expect(verdict).toEqual({ decision: "allow", via: "model" });
+    expect(h.bossLlm.requests).toHaveLength(1);
 
     h.sec.approvals.close();
-    expect((await waiting).decision).toBe("deny");
     h.storage.close();
   });
 

@@ -2,16 +2,19 @@
  * The policy decision for one call (H-13): what a device's policy says about a call of this
  * risk, on a run that is or isn't tainted. Pure, so every mode and every edge is a table test.
  *
- * - `deny` refuses; `ask` goes to a human, or first to the Approval Brain when the policy
- *   enables it (*Smart*, `judge: true`) for tainted calls and destructive actions (so user
- *   pre-approved deletions can proceed without babysitting; decisions.md).
+ * - `deny` refuses; `ask` goes to a human, or first to Boss (the approval model) when the
+ *   policy enables it (*Auto*, `judge: true`) for tainted calls and destructive actions, so
+ *   work the user asked for proceeds without babysitting (decisions.md, 2026-12-16).
  * - Read runs whenever its mode is `auto`, tainted or not: INV-10 forces `ask` on write, exec
  *   and destructive only.
- * - Manual mode and the Cautious bot preset (`judge` absent) always ask a person directly.
+ * - Paranoid mode and the Cautious bot preset (`judge` absent) always ask a person directly.
+ * - Yolo asks nobody (`approvalTier`), save an explicit `deny` its owner set by hand.
  */
 import {
+  type ApprovalMode,
   approvalPolicy,
   type DevicePolicy,
+  policyMode,
   type Risk,
 } from "@bokybot/protocol";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
@@ -20,6 +23,18 @@ export type Verdict =
   | { decision: "allow" }
   | { decision: "deny"; reason: string }
   | { decision: "ask"; reason: "policy" | "tainted"; judge: boolean };
+
+/**
+ * How a policy treats the Hub's extra approval rules (secret places, root commands, taint on
+ * destructive or egress calls, always-ask tools): *yolo* is exactly the Yolo preset, so
+ * nothing asks at all; *auto* enables Boss (`judge: true`), so what would ask goes to Boss
+ * first; anything else, the Paranoid preset or a policy its owner set risk by risk without
+ * Boss, is *paranoid* and asks a person directly.
+ */
+export function approvalTier(policy: DevicePolicy): ApprovalMode {
+  if (policyMode(policy) === "yolo") return "yolo";
+  return policy.judge === true ? "auto" : "paranoid";
+}
 
 export function decide(
   policy: DevicePolicy,
@@ -69,23 +84,25 @@ export function tighten(
       out[risk] = preset[risk];
     }
   }
+  const tightened =
+    RISKS.some((risk) => out[risk] !== policy[risk]) ||
+    policy.autoWhenTainted.some((r) => !preset.autoWhenTainted.includes(r));
   out.autoWhenTainted = policy.autoWhenTainted.filter((r) =>
     preset.autoWhenTainted.includes(r),
   );
-  // A preset that asks a human directly on destructive without enabling the judge (Manual /
-  // Cautious) turns off the Approval Brain too, so a Cautious bot on a Smart device still
-  // asks a person directly.
+  // A preset that asks a human directly on destructive without enabling the judge (Paranoid
+  // / Cautious) turns off Boss too, so a Cautious bot on an Auto device still asks a person
+  // directly.
   if (preset.destructive === "ask" && preset.judge !== true) {
     delete out.judge;
+  } else if (preset.judge === true && tightened) {
+    // An Auto preset that tightened a looser (Yolo) policy brings Boss with it: the asks it
+    // added are Boss's to decide, as on an Auto device, not a person's.
+    out.judge = true;
   }
   return out;
 }
 
-/**
- * For a run nobody can answer an approval for (tests, and embedders without clients): Smart,
- * with every ask refused instead of waiting. Read runs; untainted write and exec run;
- * destructive and tainted calls are refused. It was M1's whole policy.
- */
 function verdictRank(v: Verdict): number {
   if (v.decision === "deny") return 3;
   if (v.decision === "ask") return v.judge ? 1 : 2;
@@ -102,8 +119,8 @@ function verdictRank(v: Verdict): number {
 /**
  * OB-94: whether `after` loosens any authorization outcome compared to `before` — either by
  * adding a risk to `autoWhenTainted`, or by moving any `(risk, tainted)` pair to a looser
- * `verdictRank` (`deny > ask(human) > ask(judge) > allow`). Transitions like `yolo -> smart`
- * tighten every outcome and return false; `manual -> smart` or `smart -> yolo` return true.
+ * `verdictRank` (`deny > ask(human) > ask(judge) > allow`). Transitions like `yolo -> auto`
+ * tighten every outcome and return false; `paranoid -> auto` or `auto -> yolo` return true.
  */
 export function widensPolicy(
   before: DevicePolicy,
@@ -137,12 +154,17 @@ export function stricterVerdict(a: Verdict, b: Verdict): Verdict {
   return a;
 }
 
+/**
+ * For a run nobody can answer an approval for (tests, and embedders without clients): Auto,
+ * with every ask refused instead of waiting. Read runs; untainted write and exec run;
+ * destructive and tainted calls are refused. It was M1's whole policy.
+ */
 export function unattendedPolicy(call: CallToAuthorize): Authorization {
-  const smart = approvalPolicy("smart");
-  const base = decide(smart, call.risk, call.tainted);
+  const auto = approvalPolicy("auto");
+  const base = decide(auto, call.risk, call.tainted);
   const v =
     call.declaredRisk !== undefined && call.declaredRisk !== call.risk
-      ? stricterVerdict(decide(smart, call.declaredRisk, call.tainted), base)
+      ? stricterVerdict(decide(auto, call.declaredRisk, call.tainted), base)
       : base;
   if (v.decision !== "ask") return v;
   return {

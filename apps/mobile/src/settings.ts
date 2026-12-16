@@ -419,12 +419,20 @@ export interface SettingsClient {
     | undefined;
 }
 
-export type ApprovalMode = "manual" | "smart" | "yolo";
+/** The three approval modes (decisions.md 2026-12-16), strictest first. */
+export type ApprovalMode = "paranoid" | "auto" | "yolo";
 export const APPROVAL_MODES: readonly ApprovalMode[] = [
-  "manual",
-  "smart",
+  "paranoid",
+  "auto",
   "yolo",
 ];
+
+/** How each mode is written, and what it means in plain English. */
+export const APPROVAL_MODE_LABEL: Record<ApprovalMode, string> = {
+  paranoid: "Paranoid — ask me before running actions",
+  auto: "Auto — Boss approves; asks me only if it should be denied",
+  yolo: "Yolo — no approvals at all",
+};
 
 /**
  * One place the screen calls the Hub through: every RPC and account call goes through
@@ -484,7 +492,7 @@ export class SettingsService {
   }
 
   get approvalMode(): ApprovalMode {
-    return this.client.user?.approvalMode ?? "smart";
+    return this.client.user?.approvalMode ?? "auto";
   }
 
   devices(): readonly Device[] {

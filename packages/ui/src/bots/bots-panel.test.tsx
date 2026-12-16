@@ -503,7 +503,7 @@ describe("a bot's config (OB-40)", () => {
         "the brain's own Auto mode decides, and asks you only when it can't",
       ),
     ).toBeTruthy();
-    await pick("Full auto");
+    await pick("Yolo");
     expect(
       q.getByText("never asks: the bot acts as you, within its device access"),
     ).toBeTruthy();
@@ -1144,15 +1144,17 @@ describe("OB-41b the tools catalogue", () => {
 });
 
 describe("DA-08 tool safety", () => {
-  test("the config offers Cautious, Auto and Full auto, with no preset selected on a bot without one", () => {
+  test("the config offers Paranoid, Auto and Yolo, with no preset selected on a bot without one", () => {
     const b = bot();
     const html = renderToStaticMarkup(
       withList([b], { editing: b.id, open: ["security"] }),
     );
     expect(html).toContain('role="radiogroup"');
     expect(html).toContain('aria-label="Tool safety"');
-    for (const label of ["Cautious", "Auto", "Full auto"])
+    for (const label of ["Paranoid", "Auto", "Yolo"])
       expect(html).toContain(label);
+    expect(html).not.toContain("Cautious");
+    expect(html).not.toContain("Full auto");
     expect(html).toContain(
       "Each device&#x27;s own approval settings decide until you pick one.",
     );
@@ -1161,7 +1163,21 @@ describe("DA-08 tool safety", () => {
     const edit = renderToStaticMarkup(
       withList([balanced], { editing: balanced.id, open: ["security"] }),
     );
-    expect(edit).toContain("asks for destructive calls");
+    expect(edit).toContain(
+      "Boss approves automatically, including destructive actions; only asks you in plain English if Boss thinks it should be denied.",
+    );
+    const paranoid = bot({ safetyPreset: "cautious" });
+    expect(
+      renderToStaticMarkup(
+        withList([paranoid], { editing: paranoid.id, open: ["security"] }),
+      ),
+    ).toContain("Ask me before running actions (strict checks).");
+    const yolo = bot({ safetyPreset: "full_access" });
+    expect(
+      renderToStaticMarkup(
+        withList([yolo], { editing: yolo.id, open: ["security"] }),
+      ),
+    ).toContain("No approvals at all");
   });
 
   test("picking a preset saves it, and a bot opens on the preset it is on", async () => {
@@ -1172,9 +1188,9 @@ describe("DA-08 tool safety", () => {
       open: ["security"],
     });
     expect(
-      q.getByRole("radio", { name: "Cautious" }).getAttribute("aria-checked"),
+      q.getByRole("radio", { name: "Paranoid" }).getAttribute("aria-checked"),
     ).toBe("true");
-    await pick("Full auto");
+    await pick("Yolo");
     await save();
     expect(updated[0]?.safetyPreset).toBe("full_access");
   });

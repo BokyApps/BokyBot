@@ -477,7 +477,7 @@ test("a fake runtime calls an allowed Hub tool through a real approval card, aud
     { policy: true, hubTools: [tool] },
   );
   h.storage.bots.update(h.owner, h.alice.bot.id, { tools: ["write_note"] });
-  h.storage.users.update(h.owner, { approvalMode: "manual" });
+  h.storage.users.update(h.owner, { approvalMode: "paranoid" });
   const sent = await h.agent.send(h.owner, {
     conversationId: h.alice.conversation.id,
     text: "save a note",
@@ -2208,7 +2208,7 @@ describe("DF-64 a harness bot reaches the user's other bots through the Hub", ()
       },
     );
     roster(h);
-    h.storage.users.update(h.owner, { approvalMode: "manual" });
+    h.storage.users.update(h.owner, { approvalMode: "paranoid" });
     h.storage.bots.update(h.owner, h.alice.bot.id, { tools: ["delegate"] });
     const sent = await h.agent.send(h.owner, {
       conversationId: h.alice.conversation.id,
@@ -3179,7 +3179,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
     expect(h.fake.decisions).toEqual(["allow", "allow"]);
   });
 
-  test("a person-ask reaches the real approvals as a person's card, with no judge, even on a Smart device", async () => {
+  test("a person-ask reaches the real approvals as a person's card, with no judge, even on a Auto device", async () => {
     const verdicts: unknown[] = [];
     const h = harness(
       [[ask("a", "Bash", "exec", { command: "ls" }, "person"), ...end]],
@@ -3191,7 +3191,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
       },
     );
     await h.ask("list");
-    // Smart would run an untainted `ls` unasked; the harness asked, so a person decides.
+    // Auto would run an untainted `ls` unasked; the harness asked, so a person decides.
     expect(verdicts).toEqual([
       { decision: "ask", reason: "policy", judge: false },
     ]);

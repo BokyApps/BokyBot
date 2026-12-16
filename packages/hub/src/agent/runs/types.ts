@@ -103,7 +103,7 @@ export interface CallToAuthorize {
    * Set by the Hub dispatch pipeline when a Hub tool declares `askOnWrite: true` and the
    * call's resolved risk is not `"read"`. `authorize()` routes the call through
    * `alwaysAskFor` so a person approves it directly (never bypassed by raw auto-allow,
-   * Smart auto-write/judge, or `full_access`/YOLO).
+   * Auto auto-write/Boss, or `full_access`/YOLO).
    */
   alwaysAsk?: boolean;
   /** True once the run has read untrusted content (INV-10, SEC-21). */
@@ -141,7 +141,7 @@ export interface CallToAuthorize {
    *
    * - `trusted`: every taint the run has came from reading the owner's own configuration,
    *   so the default mode runs it unasked. A policy that asks by itself still asks.
-   * - `review`: outside content tainted the run, so a person decides; Smart's model is not
+   * - `review`: outside content tainted the run, so a person decides; Boss is not
    *   asked, because an injected page could be steering the change.
    */
   botConfigChange?: "trusted" | "review";
@@ -160,7 +160,7 @@ export type Authorization =
   | {
       decision: "allow";
       /**
-       * Who let a call through that the policy asked about: a person, Smart's model, or
+       * Who let a call through that the policy asked about: a person, Boss, or
        * RA-25's live screen-control grant (a person's earlier "allow for 10 minutes").
        */
       via?: "approval" | "model" | "grant";

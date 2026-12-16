@@ -33,6 +33,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -151,6 +153,8 @@ fun ApprovalCard(
         }
       }
 
+      bossWarning(approval)?.let { reason -> BossWarning(reason) }
+
       Spacer(Modifier.height(2.dp))
 
       FlowRow(
@@ -184,6 +188,79 @@ fun ApprovalCard(
             Text("Enter myself")
           }
         }
+      }
+    }
+  }
+}
+
+/** The heading of the callout that shows Boss's reason (matches the web card). */
+internal const val BOSS_REASON_HEADING = "Why Boss thinks you should deny this"
+
+/**
+ * Auto mode: Boss's plain-English reason for denying [approval], ready to show, or null when Boss
+ * gave none (an ordinary ask). Like the web card's `visible()`, every character that could hide or
+ * reorder text (controls, format and bidi marks, separators other than a plain space, variation
+ * selectors, blank fillers) is shown escaped, so a reason can't hide text from the person.
+ */
+internal fun bossWarning(approval: Approval): String? {
+  val reason = approval.bossReason?.trim().orEmpty()
+  if (reason.isEmpty()) return null
+  val out = StringBuilder()
+  var i = 0
+  while (i < reason.length) {
+    val cp = reason.codePointAt(i)
+    if (cp != ' '.code && hidesText(cp)) {
+      out.append("\\u{").append(Integer.toHexString(cp).padStart(4, '0')).append('}')
+    } else {
+      out.appendCodePoint(cp)
+    }
+    i += Character.charCount(cp)
+  }
+  return out.toString()
+}
+
+private fun hidesText(cp: Int): Boolean {
+  when (Character.getType(cp).toByte()) {
+    Character.CONTROL, Character.FORMAT, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR,
+    Character.SPACE_SEPARATOR -> return true
+  }
+  return cp in 0xFE00..0xFE0F || cp in 0xE0100..0xE01EF || cp == 0x180B || cp == 0x180C ||
+    cp == 0x180D || cp == 0x180F || cp == 0x115F || cp == 0x1160 || cp == 0x2800 ||
+    cp == 0x3164 || cp == 0xFFA0 || cp == 0x034F
+}
+
+@Composable
+private fun BossWarning(reason: String) {
+  Surface(
+    shape = RoundedCornerShape(8.dp),
+    color = MaterialTheme.colorScheme.errorContainer,
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .border(2.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(8.dp))
+        .semantics(mergeDescendants = true) {},
+  ) {
+    Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.Top) {
+      Icon(
+        imageVector = Icons.Outlined.WarningAmber,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.error,
+        modifier = Modifier.size(18.dp),
+      )
+      Spacer(Modifier.width(8.dp))
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+          text = BOSS_REASON_HEADING,
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.onErrorContainer,
+          modifier = Modifier.semantics { heading() },
+        )
+        Text(
+          text = reason,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onErrorContainer,
+        )
       }
     }
   }

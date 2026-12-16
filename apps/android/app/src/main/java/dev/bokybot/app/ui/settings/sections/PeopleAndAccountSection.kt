@@ -94,25 +94,13 @@ private fun Profile(user: User, isOwner: Boolean, settings: SettingsController, 
     }
     Text("Approval mode")
     Hint("Applies to the Hub and all devices you own. You can adjust each device separately.")
-    Actions {
-      for ((value, label) in listOf(
-        ApprovalModeValues.MANUAL to "Manual",
-        ApprovalModeValues.SMART to "Smart",
-        ApprovalModeValues.YOLO to "Automatic",
-      )) {
-        Choice(label, profile.approvalMode == value) { pending = value }
-      }
-    }
+    ApprovalModePicker(profile.approvalMode ?: ApprovalModeValues.DEFAULT, !actions.busy) { pending = it }
     pending?.let { mode ->
-      SettingsDialog("Change approval mode?", "Apply", { pending = null }, {
+      SettingsDialog("Switch to ${ApprovalModeValues.label(mode)}?", "Apply", { pending = null }, {
         pending = null
         actions.run("Change approval mode", { settings.rpc().setApprovalMode(mode) }) { profile = it.user }
       }, enabled = !actions.busy) {
-        Text(when (mode) {
-          ApprovalModeValues.YOLO -> "Bots can act without asking, even for destructive changes."
-          ApprovalModeValues.SMART -> "Let the Hub decide when a bot needs your approval."
-          else -> "Ask for approval before bots make changes."
-        })
+        Text(approvalModeConfirmation(mode))
         Hint("This replaces the approval settings on every device you own.")
       }
     }
@@ -347,4 +335,13 @@ private fun People(settings: SettingsController, self: String?, toast: (String) 
       CopyValue("Copy invite link", invite.link)
     }
   }
+}
+
+/** What switching to [mode] means, shown before the change is applied. */
+internal fun approvalModeConfirmation(mode: String): String = when (ApprovalModeValues.normalize(mode)) {
+  ApprovalModeValues.YOLO ->
+    "Yolo runs everything with no approvals at all, even destructive and root commands."
+  ApprovalModeValues.PARANOID -> "Bots ask you before running actions, with strict checks."
+  else -> "Boss approves actions automatically, including destructive ones. You're asked only " +
+    "when Boss thinks an action should be denied, with Boss's reason in plain English."
 }

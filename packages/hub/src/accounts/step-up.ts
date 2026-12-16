@@ -14,6 +14,7 @@ import {
   approvalPolicy,
   type DevicePolicy,
   ErrorCode,
+  normalizeApprovalMode,
   policyMode,
   RpcError,
   type SkillCuratorConfig,
@@ -72,7 +73,7 @@ export const STEP_UP_METHODS = [
   "runtime.install",
   "runtime.cancel",
   "runtime.enable",
-  // Dedicated Hub-wide Approval Brain for Smart mode; `brain.approval.get` only reads.
+  // Dedicated Hub-wide Approval Brain for Auto mode; `brain.approval.get` only reads.
   "brain.approval.set",
   "brain.swarm.set",
   "runtime.account.add",
@@ -177,8 +178,11 @@ export function widensDevicePolicy(
   const before = state.devicePolicy(conn.identity.userId, p.deviceId);
   if (!before) return true;
   let after: DevicePolicy;
-  if (p.mode === "manual" || p.mode === "smart" || p.mode === "yolo") {
-    after = approvalPolicy(p.mode);
+  // A legacy mode name (`manual`, `smart`, …) is read as the mode it now stands for.
+  const mode =
+    typeof p.mode === "string" ? normalizeApprovalMode(p.mode) : undefined;
+  if (mode !== undefined) {
+    after = approvalPolicy(mode);
   } else if (isDevicePolicy(p.policy)) {
     after = p.policy;
   } else {
@@ -189,7 +193,7 @@ export function widensDevicePolicy(
 
 /**
  * Widening the user's default approval mode OR widening any owned device's effective policy
- * (e.g. a device on `manual` moved to `smart` even if the user default was `yolo`) = strict.
+ * (e.g. a device on `paranoid` moved to `auto` even if the user default was `yolo`) = strict.
  */
 export function widensApprovalMode(
   conn: ClientConnection,
@@ -197,8 +201,9 @@ export function widensApprovalMode(
   state: StepUpState | undefined,
 ): boolean {
   if (!state || !params || typeof params !== "object") return true;
-  const mode = (params as { mode?: unknown }).mode;
-  if (mode !== "manual" && mode !== "smart" && mode !== "yolo") return true;
+  const raw = (params as { mode?: unknown }).mode;
+  const mode = typeof raw === "string" ? normalizeApprovalMode(raw) : undefined;
+  if (mode === undefined) return true;
   const beforeMode = state.userApprovalMode(conn.identity.userId);
   if (!beforeMode) return true;
   const preset = approvalPolicy(mode);

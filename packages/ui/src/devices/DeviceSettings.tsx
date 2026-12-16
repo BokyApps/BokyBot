@@ -42,7 +42,7 @@ export interface ShareMember {
 /**
  * The preset a policy matches, or "custom" (H-13). It compares the four modes, the *sorted*
  * `autoWhenTainted` list and `judge ?? false`, because the Hub reads those lists as sets: a
- * policy that came back with the same risks in another order is still the Smart preset, not
+ * policy that came back with the same risks in another order is still the Auto preset, not
  * something the user hand-made. Without the sort, a reordered list would show as "Custom" and
  * the picker would answer the wrong question.
  */
@@ -56,34 +56,29 @@ export function presetOf(policy: DevicePolicy): ApprovalMode | "custom" {
       [...b.autoWhenTainted].sort().join() &&
     (a.judge ?? false) === (b.judge ?? false);
   return (
-    (["manual", "smart", "yolo"] as const).find((m) =>
-      same(policy, approvalPolicy(m)),
-    ) ?? "custom"
+    APPROVAL_MODES.find((m) => same(policy, approvalPolicy(m))) ?? "custom"
   );
 }
 
-const APPROVAL_MODES = ["manual", "smart", "yolo"] as const;
+/** The three approval modes, strictest first (decisions.md 2026-12-16). */
+export const APPROVAL_MODES = ["paranoid", "auto", "yolo"] as const;
 
-/**
- * How each mode is written. A map rather than CSS `capitalize`, because YOLO is an acronym and
- * a stylesheet would spell it "Yolo".
- */
+/** How each mode is written. */
 export const MODE_LABEL: Record<ApprovalMode, string> = {
-  manual: "Manual",
-  smart: "Smart",
-  yolo: "Full auto",
+  paranoid: "Paranoid",
+  auto: "Auto",
+  yolo: "Yolo",
 };
 
-/** What choosing Full auto asks first (H-13): it is a loosening, not a preference. */
+/** What choosing Yolo asks first (H-13): it is a loosening, not a preference. */
 export const YOLO_CONFIRM =
-  "Full auto runs everything without asking, even destructive commands. Turn it on?";
+  "Yolo runs everything with no approvals at all, even destructive and root commands. Turn it on?";
 
 /** One line per mode, in plain English, with no jargon in it. */
-const MODE_EXPLANATION: Record<ApprovalMode, string> = {
-  manual: "Every change on your devices asks you first.",
-  smart:
-    "Uses the Approval brain to approve steps toward your request, including deletions you asked for; asks you when unsure.",
-  yolo: "Runs everything without asking, destructive commands included.",
+export const MODE_EXPLANATION: Record<ApprovalMode, string> = {
+  paranoid: "Ask me before running actions (strict checks).",
+  auto: "Boss approves automatically, including destructive actions; only asks you in plain English if Boss thinks it should be denied.",
+  yolo: "No approvals at all.",
 };
 
 /**
@@ -277,7 +272,7 @@ export function DeviceSettings({
           {APPROVAL_MODES.map((m) => (
             <label
               key={m}
-              className="flex min-h-11 items-center gap-2 rounded-card border border-border bg-bg px-3 py-2 text-sm"
+              className="flex min-h-11 min-w-0 items-start gap-2 rounded-card border border-border bg-bg px-3 py-2 text-sm"
             >
               <input
                 type="radio"
@@ -286,8 +281,14 @@ export function DeviceSettings({
                 checked={preset === m}
                 disabled={busy === true}
                 onChange={() => onSetMode(m)}
+                className="mt-1"
               />
-              <span>{MODE_LABEL[m]}</span>
+              <span className="min-w-0">
+                <span className="block font-medium">{MODE_LABEL[m]}</span>
+                <span className="block text-xs text-muted">
+                  {MODE_EXPLANATION[m]}
+                </span>
+              </span>
             </label>
           ))}
           {preset === "custom" ? (

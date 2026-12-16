@@ -25,6 +25,8 @@ import {
   approvalReason,
   approvalRespondParams,
   argLines,
+  BOSS_REASON_HEADING,
+  bossWarning,
   canAlways,
   canScreenSession,
   canSelfEnter,
@@ -527,5 +529,75 @@ describe("RD-06: a payment card's third choice, \"I'll type it myself\"", () => 
     const html = render(decided);
     expect(html).toContain("Not filled");
     expect(html).not.toContain("<button");
+  });
+});
+
+describe("Boss's warning (Auto mode)", () => {
+  const REASON =
+    "This deletes your whole home folder, but you only asked to clear the build cache.";
+
+  test("a card with bossReason shows a prominent warning with Boss's plain-English reason above Deny / Approve", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={policyAsk({ risk: "destructive", bossReason: REASON })}
+        onRespond={() => {}}
+      />,
+    );
+    expect(html).toContain(BOSS_REASON_HEADING);
+    expect(html).toContain("Why Boss thinks you should deny this");
+    expect(html).toContain(REASON);
+    expect(html).toContain('role="note"');
+    expect(html).toContain("border-danger");
+    // Directly above the action buttons, after the technical details.
+    const warning = html.indexOf(BOSS_REASON_HEADING);
+    expect(warning).toBeGreaterThan(html.indexOf("Technical details"));
+    expect(warning).toBeLessThan(html.indexOf(">Deny<"));
+    expect(warning).toBeLessThan(html.indexOf(">Approve<"));
+  });
+
+  test("the person can still deny as advised or override and approve", () => {
+    const sent: string[] = [];
+    const tree = ApprovalCard({
+      approval: policyAsk({ bossReason: REASON }),
+      onRespond: (_a, decision, scope) => sent.push(`${decision}/${scope}`),
+    });
+    const all = buttons(tree);
+    all.find((b) => b.label === "Deny")?.click();
+    all.find((b) => b.label === "Approve")?.click();
+    expect(sent).toEqual(["deny/once", "approve/once"]);
+  });
+
+  test("without bossReason (Paranoid) the card stays as it was", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard approval={policyAsk()} onRespond={() => {}} />,
+    );
+    expect(html).not.toContain(BOSS_REASON_HEADING);
+    expect(bossWarning(policyAsk())).toBeUndefined();
+    expect(bossWarning(policyAsk({ bossReason: "   " }))).toBeUndefined();
+  });
+
+  test("Boss's reason is text: markup stays escaped and hidden characters show as escapes", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={policyAsk({
+          bossReason: '<img src=x onerror="alert(1)"> bad\u202eidea',
+        })}
+        onRespond={() => {}}
+      />,
+    );
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;img");
+    expect(bossWarning(policyAsk({ bossReason: "bad\u202eidea" }))).toBe(
+      "bad\\u{202e}idea",
+    );
+  });
+
+  test("a settled card shows only its outcome, with no warning", () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={policyAsk({ status: "denied", bossReason: REASON })}
+      />,
+    );
+    expect(html).not.toContain(BOSS_REASON_HEADING);
   });
 });

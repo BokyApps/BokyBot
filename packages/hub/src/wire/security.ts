@@ -69,7 +69,7 @@ import type { WireStorage } from "./storage.ts";
 export interface WireApprovalsDeps extends WireContext {
   boot: WireStorage;
   /**
-   * H-13: the run user's own model, for Smart's judge. The provider service wires after
+   * H-13: the run user's own model, for Auto's judge (Boss). The provider service wires after
    * this step, so the judge reads it through the late binding it always had.
    */
   modelFor: ModelFor;
@@ -91,7 +91,7 @@ export interface WireApprovalsDeps extends WireContext {
     call: { tool: string; args: Record<string, unknown> },
   ) => boolean;
   /**
-   * Smart's approval model (H-13). Default: the configured Approval Brain, else the run
+   * Auto's approval model, Boss (H-13). Default: the configured Approval Brain, else the run
    * user's own model / harness judge. `null`: none, so every ask goes to a person (a
    * scripted test model can't also play the judge).
    */
@@ -154,10 +154,16 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     },
   });
   /**
-   * Resolves the Approval Brain for one judgement. When the owner configured an explicit
-   * Approval Brain (`brain.approval.set`), it is used for every bot and fails closed (null →
-   * escalate to human) if unavailable, never falling back to a weaker bot model. Otherwise
-   * Automatic mode keeps `modelFor(bot, userId) ?? harnessJudge.forBot(bot)`.
+   * Resolves Boss's brain for one judgement (Auto mode, decisions.md 2026-12-16), in order:
+   * 1. the Hub's explicitly configured Approval Brain (`brain.approval.set`), when it
+   *    resolves to a usable model;
+   * 2. Boss's own brain: the run user's primary bot (D-03), its API model or harness;
+   * 3. the requesting bot's own model or harness (`modelFor(bot) ?? forBot(bot)`);
+   * 4. for the Hub's owner only, any managed harness switched on (Claude Code, then Codex)
+   *    — a member's call is never judged on the owner's subscription.
+   * So Auto works out of the box with no Approval Brain configured. Null only when none of
+   * them resolves; the judge then fails open on a routine call and closed on a high-impact
+   * one (`judge.ts`).
    */
   const resolveJudgeModel = (
     bot: Bot,
@@ -165,21 +171,35 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
   ): ResolvedModel | null => {
     const chosen = storage.runtimeSettings.approvalBrainRef();
     if (chosen) {
+      let configured: ResolvedModel | null = null;
       if (chosen.kind === "api") {
-        if (!chosen.providerId || !chosen.model) return null;
-        const resolved =
-          deps.resolveApprovalApi?.(
-            { providerId: chosen.providerId, model: chosen.model },
-            userId,
-          ) ?? null;
-        if (!resolved) return null;
-        return chosen.reasoning
-          ? { ...resolved, reasoningEffort: chosen.reasoning }
-          : resolved;
+        if (chosen.providerId && chosen.model) {
+          const resolved =
+            deps.resolveApprovalApi?.(
+              { providerId: chosen.providerId, model: chosen.model },
+              userId,
+            ) ?? null;
+          configured =
+            resolved && chosen.reasoning
+              ? { ...resolved, reasoningEffort: chosen.reasoning }
+              : resolved;
+        }
+      } else {
+        configured = harnessJudge.forBrain(chosen);
       }
-      return harnessJudge.forBrain(chosen);
+      if (configured) return configured;
+      logger.info("approval brain unavailable; falling back to Boss's brain");
     }
-    return modelFor(bot, userId) ?? harnessJudge.forBot(bot);
+    const boss = storage.bots.list(userId).find((b) => b.primary === true);
+    if (boss) {
+      const bossModel = modelFor(boss, userId) ?? harnessJudge.forBot(boss);
+      if (bossModel) return bossModel;
+    }
+    const own = modelFor(bot, userId) ?? harnessJudge.forBot(bot);
+    if (own) return own;
+    return storage.users.get(userId)?.role === "owner"
+      ? harnessJudge.anyManaged()
+      : null;
   };
   // H-64: credentials a run finds are held in the vault, replaced by a placeholder, and
   // offered to their owner (`secret.quarantined`; the card is U-34).
@@ -190,7 +210,7 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     logger,
     now,
   });
-  // H-13: device policies, approvals, and Smart's approval model.
+  // H-13: device policies, approvals, and Auto's approval model (Boss).
   const approvals = createApprovals({
     storage,
     stream,
@@ -202,14 +222,19 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
               provider: resolveJudgeModel,
               // OB-87: why it escalated, so a failed or missing judge is not mistaken for a
               // real doubt. Never the request, the arguments or the model's text.
-              onOutcome: (outcome) =>
-                logger.info("approval judge outcome", { outcome }),
+              // Auto mode: a judge that failed or found no model falls back — open on a
+              // routine call, closed on a high-impact one — and the log says which.
+              onOutcome: (outcome, detail) =>
+                logger.info("approval judge outcome", {
+                  outcome,
+                  ...(detail ? { fallback: detail.fallback } : {}),
+                }),
             }),
         }
       : {}),
     ...(deps.approvalTtlMs !== undefined ? { ttlMs: deps.approvalTtlMs } : {}),
-    // N-20: GUI control asks a person in every approval mode, Yolo included (INV-09, T4.12):
-    // a click or a keystroke on the user's screen is never unattended.
+    // N-20: GUI control asks a person in Paranoid and Auto (INV-09, T4.12): a click or a
+    // keystroke on the user's screen is never left to a model. Yolo asks nobody.
     alwaysAsk: (deviceId, tool) =>
       (SCREEN_TOOL_NAMES as readonly string[]).includes(tool) ||
       mcpPins.alwaysAsk(deviceId, tool),
@@ -217,11 +242,12 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     // RD-02's desktop box), never an MCP server's always-ask tool or any other call.
     screenTool: (tool) =>
       (SCREEN_TOOL_NAMES as readonly string[]).includes(tool),
-    // H-66: a place a credential was found asks again, YOLO included.
+    // H-66: a place a credential was found asks a person in Paranoid and goes to Boss in Auto.
     recordedSource: quarantine.recordedAt,
-    // H-63: the external secret-store write asks the owner every time, Yolo included.
-    // OB-52: a power-widening settings change is never auto-allowed by a mode and never
-    // judged by Smart's model; a person answers every card.
+    // H-63: the external secret-store write asks the owner in Paranoid and Auto.
+    // OB-52: a power-widening settings change is never judged by Boss; a person answers
+    // every card in Paranoid and Auto. Yolo has no approvals at all, but a step-up method
+    // still needs the owner's recent sign-in at dispatch (T1.02).
     alwaysAskTool: (tool) =>
       tool === SECRET_STORE_TOOL || tool === CHANGE_POWER_TOOL,
     // OB-52: a step-up method reached through change_power moves its "confirm it's you" to

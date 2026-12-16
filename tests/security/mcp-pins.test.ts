@@ -341,7 +341,7 @@ test("a server set to ask asks a person for every call, Yolo and the approval mo
     // An approval model that would let anything through: `ask` means a person decides.
     async (input) => {
       judged.push(input.tool);
-      return "allow";
+      return { verdict: "allow" as const };
     },
   );
   h.assembled.storage.users.update(h.owner, { approvalMode: "yolo" });

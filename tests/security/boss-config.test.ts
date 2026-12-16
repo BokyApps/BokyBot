@@ -586,7 +586,7 @@ describe("SEC OB-52: change_power asks a person, never Smart's judge", () => {
       approvalTtlMs: 20,
       judge: async (input) => {
         judged.push(input);
-        return "allow";
+        return { verdict: "allow" as const };
       },
     });
     cleanups.push(() => assembled.close());
@@ -594,7 +594,7 @@ describe("SEC OB-52: change_power asks a person, never Smart's judge", () => {
     const owner = BOOTSTRAP_USER_ID;
     const bot = ensureDefaultBot(assembled.storage, owner);
     if (!bot) throw new Error("no default bot");
-    assembled.storage.users.update(owner, { approvalMode: "smart" });
+    assembled.storage.users.update(owner, { approvalMode: "auto" });
     const conversation = assembled.storage.conversations.create(owner, {
       id: newId("conversation"),
       botId: bot.id,
@@ -660,7 +660,7 @@ describe("SEC OB-52: change_power asks a person, never Smart's judge", () => {
       approvalTtlMs: 20,
       judge: async (input) => {
         judged.push(input);
-        return "allow";
+        return { verdict: "allow" as const };
       },
     });
     cleanups.push(() => assembled.close());

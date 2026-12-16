@@ -65,7 +65,7 @@ export function runtimeSettingsRepo(db: Database) {
          ON CONFLICT (runtime_id) DO UPDATE SET enabled = excluded.enabled`,
       ).run(runtimeId, enabled ? 1 : 0);
     },
-    /** Dedicated Hub-wide Approval Brain for Smart mode, or null for Automatic. */
+    /** Dedicated Hub-wide Approval Brain for Auto mode, or null for Automatic. */
     approvalBrainRef: approvalBrain,
     setApprovalBrain,
     /** Whether a brain (`api:<provider>` or `harness:<runtime>:<account>`) allows spawning a swarm in Tasks. */

@@ -721,7 +721,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `device.removeFact` | request | `{ deviceId, key }` → `{ removed }`: removes a learned fact. `auto:` facts can't be removed (the next report writes them back); false for an unknown key or device, or one the caller doesn't own |
 | `memory.list` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{}` → `{ user: MemoryDoc, bots: MemoryBotDoc[], extraction? }` (≤256): the caller's profile memory (M-01/M-02, U-13): `USER.md` and one `MEMORY.md` per bot they can see. A `MemoryDoc` is `{ content, base }`: the notes, one per line, `""` when nothing is saved, and `base` the revision (`sha256:…`) the text was read at. A `MemoryBotDoc` is `{ botId, name, shared, content, base }`; `shared` means the document is the one everyone who uses the bot reads (H-20). `name` and `content` are the user's or the model's text: render as text. `extraction` (M-06), present when long-term memory runs on Hindsight, is `{ provider, model, recommended }`: the extraction model the Hub is configured with (the operator's `HINDSIGHT_LLM_MODEL`, a second egress separate from the bot's model; names match `[A-Za-z0-9._:/@-]`, ≤64 and ≤128). `recommended` is false when the name looks like a reasoning model: the UI warns, never blocks |
 | `memory.set` | request | **Deprecated (OB-59):** profile memory moved into the wiki, so the Settings screen has no `USER.md`/`MEMORY.md` editors and a bot has no `memory_update`. The method stays for old staged writes and existing clients. `{ target: "user", base, content }` or `{ target: "bot", botId, base, content }` → `{ content, base }`: replaces `USER.md` or one bot's `MEMORY.md` with a whole document, one note per line (U-13). Each line is cleaned of controls and bidi overrides and blanks are dropped, as `memory_update` does; a note past the note cap (400), a document past its cap (USER.md 1500, MEMORY.md 2500), or one with more than 200 notes is refused (InvalidParams), not cut. `base` is the revision `memory.list` reported for the document being edited; when the document is no longer that text the Hub answers Conflict and stores nothing, so a note saved in between is not lost. Stored as the user's own text (source `user`); empty content removes the document. NotFound for a bot the caller can't see (anyone else's private bot); Forbidden for a bot whose memory is shared, because each note there carries its author's name and a whole document could strip another member's. Returns the stored text and its new revision |
-| `device.setPolicy` | request | `{ deviceId, mode: manual\|smart\|yolo }` or `{ deviceId, policy: DevicePolicy }` → `{ device }`: how calls on one of the caller's own devices are decided (H-13). Step-up. NotFound for a device the caller doesn't own (a shared one is its owner's to set) |
+| `device.setPolicy` | request | `{ deviceId, mode: paranoid\|auto\|yolo }` (legacy `manual`/`cautious`/`ask`, `smart`, `off`/`bypass` accepted) or `{ deviceId, policy: DevicePolicy }` → `{ device }`: how calls on one of the caller's own devices are decided (H-13). Step-up. NotFound for a device the caller doesn't own (a shared one is its owner's to set) |
 | `device.share` | request | `{ deviceId, targetUserId, shared }` → `{ device }`: shares one of the caller's own devices with another active user, or stops. Step-up. NotFound as above; InvalidParams, alike, for themself or an unknown or disabled user |
 | `device.setBotOnly` | request | `{ deviceId, botOnly }` → `{ device }`: marks one of the caller's own devices as one the owner works on through bots (SB-05). A command that asks for root on the host (`sudo`, `doas`, `pkexec`, `su`) runs there without asking, for the owner alone; on every other device it asks a person, every time. Step-up. NotFound for a device the caller doesn't own (a shared one is its owner's to set) |
 | `user.setAvatar` | request | `{ avatar }` → `{ user }`: saves only the authenticated caller's avatar (DF-24). Same local preset / pixel-builder format as `bot.create`; URLs and uploads are refused. No target user id is accepted. The optional `User.avatar` is returned by `client.auth`; `/api/auth/state` and the existing owner-only `/api/auth/members` include it too. Absent means the existing fallback. |
@@ -891,10 +891,10 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 - **Approvals (H-13).** A call is decided by its target device's policy (set by the device's owner; a user
   the device is shared with runs under it), or for the Hub's own tools by the run user's mode. Per risk it is
   `auto`, `ask` or `deny`; on a tainted run, `auto` above read becomes an ask unless the risk is in
-  `autoWhenTainted`. The modes are presets: *Manual* asks before every write, exec and destructive call;
-  *Smart* (the default for a user who never chose) runs untainted write and exec, sends a tainted one to the
-  approval model (`judge`), which may run it or ask the person, and asks before every destructive call;
-  *YOLO* runs everything. An ask stores an `Approval` (its `callId` is the one the call is sent with),
+  `autoWhenTainted`. The modes are presets (see `docs/approvals.md`): *Paranoid* asks before every write, exec and
+  destructive call; *Auto* (the default for a user who never chose) sends everything that would ask
+  (tainted, destructive, root, secret-place, background) to Boss (`judge`), which approves by default
+  and asks the person only with a plain-English `bossReason` on the approval; *Yolo* runs everything. An ask stores an `Approval` (its `callId` is the one the call is sent with),
   emits `approval.requested`, and sets the run to `awaiting_approval` until it is answered, expires (5
   minutes) or the run ends. A call on a device shared with the run's user is decided by the device's
   owner (OQ-01): the approval carries `deciderId`, its events go to that user only, and the run's user
@@ -2044,15 +2044,16 @@ has none answers with the "pick a brain" error; it never borrows one at run time
 
 `brain.approval.get` (`{}` → `{brain}`, owner only) and `brain.approval.set`
 (`{brain}` → `{brain}`, owner only, needs a recent sign-in) configure the
-Hub-wide **Approval Brain** that judges actions on the user's behalf in Smart
+Hub-wide **Approval Brain** that judges actions on the user's behalf (as Boss) in Auto
 mode (migration 101, `approval_brain`). Accepts a tested API provider with one
 of its enabled models, or a ready judge-capable harness (`claude-code` or
 `codex`, turning that runtime on if needed); other harnesses (`grok`,
 `opencode`, `commandcode`, and by name `antigravity`, OB-99) are refused (`invalid_params`). `null` resets to
 Automatic (per-bot API model or Claude Code Sonnet / Codex `gpt-6-sol`). One
-`brain.approval` audit line records each change. When an explicit Approval
-Brain is configured and unavailable at judgement time, Smart mode fails closed
-and escalates to a human rather than falling back to the bot's own model.
+`brain.approval` audit line records each change. When the configured Approval
+Brain can't be resolved, Boss's own brain (the primary bot's) reviews instead, then
+the requesting bot's. When no brain can answer, a routine call fails open (allowed and
+logged) and a destructive, root or secret-place call fails closed (asks the person).
 
 `brain.swarm.set` (`{brain, allowSwarm}` → `{brain, allowSwarm}`, owner only,
 directional step-up: enabling `allowSwarm` requires a 10-minute recent sign-in,

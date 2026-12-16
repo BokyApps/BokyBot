@@ -103,27 +103,29 @@ const SECTIONS: readonly { id: BotSection; title: string }[] = [
 const DEVICE_TOOLS: ReadonlySet<string> = new Set(DEVICE_TOOL_NAMES);
 
 /**
- * DA-08's presets as the owner reads them in this screen. The Hub enforces the preset.
- * HA-01: on a harness brain (Claude Code, Codex, …) the preset picks the harness's own
- * approvals, and no preset is Auto; Device access below still holds in every one.
+ * DA-08's presets as the owner reads them in this screen: the three approval modes
+ * (decisions.md 2026-12-16). The wire names (`cautious` / `balanced` / `full_access`) are
+ * kept; the owner sees Paranoid / Auto / Yolo. The Hub enforces the preset. HA-01: on a
+ * harness brain (Claude Code, Codex, …) the preset picks the harness's own approvals, and no
+ * preset is Auto; Device access below still holds in every one.
  */
 const TOOL_SAFETY: readonly [SafetyPreset, string, string, string][] = [
   [
     "cautious",
-    "Cautious",
-    "asks before every write, command or destructive call",
+    "Paranoid",
+    "Ask me before running actions (strict checks).",
     "BokyBot asks you before every write, command or destructive call",
   ],
   [
     "balanced",
     "Auto",
-    "asks for destructive calls and for writes and commands after reading external content; normal writes and commands follow each device's policy",
+    "Boss approves automatically, including destructive actions; only asks you in plain English if Boss thinks it should be denied.",
     "the brain's own Auto mode decides, and asks you only when it can't",
   ],
   [
     "full_access",
-    "Full auto",
-    "never asks on your own devices: the bot acts as you",
+    "Yolo",
+    "No approvals at all: the bot acts as you on your own devices.",
     "never asks: the bot acts as you, within its device access",
   ],
 ];

@@ -188,10 +188,10 @@ async function run(
     id === ids.vm ? "vm" : id === ids.pc ? "pc" : undefined;
   for (const h of ["pc", "vm"] as const) {
     storage.devices.update(alice.user.id, ids[h], {
-      policy: approvalPolicy("smart"),
+      policy: approvalPolicy("auto"),
     });
   }
-  storage.users.update(alice.user.id, { approvalMode: "smart" });
+  storage.users.update(alice.user.id, { approvalMode: "auto" });
 
   const effects: Call[] = [];
   const calls: Call[] = [];

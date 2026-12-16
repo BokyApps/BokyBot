@@ -188,4 +188,92 @@ class SettingsProtocolModelsTest {
     assertEquals(PolicyModeValues.ASK, res.device.policy.write)
     assertEquals(emptyList<String>(), res.device.sharedWith)
   }
+
+  @Test
+  fun `approval modes are paranoid auto and yolo in picker order with auto as default`() {
+    assertEquals(listOf("paranoid", "auto", "yolo"), ApprovalModeValues.ALL)
+    assertEquals(ApprovalModeValues.AUTO, ApprovalModeValues.DEFAULT)
+    assertEquals(listOf("Paranoid", "Auto", "Yolo"), ApprovalModeValues.ALL.map(ApprovalModeValues::label))
+    assertEquals(
+      "Ask me before running actions (strict checks).",
+      ApprovalModeValues.description(ApprovalModeValues.PARANOID),
+    )
+    assertEquals(
+      "Boss approves automatically, including destructive actions; only asks you in plain English " +
+        "if Boss thinks it should be denied.",
+      ApprovalModeValues.description(ApprovalModeValues.AUTO),
+    )
+    assertEquals("No approvals at all.", ApprovalModeValues.description(ApprovalModeValues.YOLO))
+  }
+
+  @Test
+  fun `legacy approval mode names map to the three modes like the Hub`() {
+    val cases = mapOf(
+      "manual" to "paranoid", "cautious" to "paranoid", "ask" to "paranoid", " Manual " to "paranoid",
+      "smart" to "auto", "SMART" to "auto",
+      "off" to "yolo", "bypass" to "yolo",
+      "paranoid" to "paranoid", "auto" to "auto", "yolo" to "yolo",
+    )
+    cases.forEach { (raw, mode) -> assertEquals(raw, mode, ApprovalModeValues.normalize(raw)) }
+    assertNull(ApprovalModeValues.normalize("custom"))
+    assertNull(ApprovalModeValues.normalize("toString"))
+    assertNull(ApprovalModeValues.normalize(null))
+    assertEquals("Paranoid", ApprovalModeValues.label("manual"))
+    assertEquals("Auto", ApprovalModeValues.label("smart"))
+  }
+
+  @Test
+  fun `a cached profile with a legacy approval mode still decodes`() {
+    val user = json.decodeFromString(User.serializer(), """{"id":"usr_1","displayName":"Sam","approvalMode":"smart"}""")
+    assertEquals(ApprovalModeValues.AUTO, ApprovalModeValues.normalize(user.approvalMode))
+  }
+
+  @Test
+  fun `each mode's device policy matches the Hub and reads back as that mode`() {
+    val paranoid = ApprovalModeValues.policy(ApprovalModeValues.PARANOID)
+    assertEquals(DevicePolicy(), paranoid)
+    val auto = ApprovalModeValues.policy(ApprovalModeValues.AUTO)
+    assertEquals(PolicyModeValues.AUTO, auto.write)
+    assertEquals(PolicyModeValues.AUTO, auto.exec)
+    assertEquals(PolicyModeValues.ASK, auto.destructive)
+    assertEquals(true, auto.judge)
+    val yolo = ApprovalModeValues.policy(ApprovalModeValues.YOLO)
+    assertEquals(PolicyModeValues.AUTO, yolo.destructive)
+    assertEquals(setOf("write", "exec", "destructive"), yolo.autoWhenTainted.toSet())
+    ApprovalModeValues.ALL.forEach { assertEquals(it, ApprovalModeValues.modeOf(ApprovalModeValues.policy(it))) }
+    assertEquals(
+      ApprovalModeValues.YOLO,
+      ApprovalModeValues.modeOf(yolo.copy(autoWhenTainted = yolo.autoWhenTainted.reversed())),
+    )
+    assertNull(ApprovalModeValues.modeOf(auto.copy(judge = null)))
+    assertNull(ApprovalModeValues.modeOf(paranoid.copy(exec = PolicyModeValues.DENY)))
+  }
+
+  @Test
+  fun `bot safety presets keep their wire names and map to the three modes`() {
+    assertEquals("cautious", ApprovalModeValues.safetyPreset(ApprovalModeValues.PARANOID))
+    assertEquals("balanced", ApprovalModeValues.safetyPreset(ApprovalModeValues.AUTO))
+    assertEquals("full_access", ApprovalModeValues.safetyPreset(ApprovalModeValues.YOLO))
+    ApprovalModeValues.ALL.forEach {
+      assertEquals(it, ApprovalModeValues.fromSafetyPreset(ApprovalModeValues.safetyPreset(it)))
+    }
+    assertNull(ApprovalModeValues.fromSafetyPreset(null))
+    assertNull(ApprovalModeValues.fromSafetyPreset("unknown"))
+  }
+
+  @Test
+  fun `approval decodes Boss's reason and older approvals without one`() {
+    val base =
+      """"id":"apr_1","runId":"run_1","conversationId":"cnv_1","callId":"call_1","tool":"shell",""" +
+        """"risk":"destructive","summary":"rm -rf build","argsHash":"h","status":"pending""""
+    val withReason = json.decodeFromString(
+      Approval.serializer(),
+      """{$base,"bossReason":"This deletes your only backup."}""",
+    )
+    assertEquals("This deletes your only backup.", withReason.bossReason)
+    val without = json.decodeFromString(Approval.serializer(), "{$base}")
+    assertNull(without.bossReason)
+    val roundTrip = json.decodeFromString(Approval.serializer(), json.encodeToString(Approval.serializer(), withReason))
+    assertEquals(withReason, roundTrip)
+  }
 }

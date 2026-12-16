@@ -46,6 +46,7 @@ import { v122RemoveConversationContextHandoff } from "./v122_remove_conversation
 import { v123BotProactive } from "./v123_bot_proactive.ts";
 import { v124ExternalApps } from "./v124_external_apps.ts";
 import { v125ReliabilitySecurity } from "./v125_reliability_security.ts";
+import { v126ThreeModeApprovals } from "./v126_three_mode_approvals.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -81,6 +82,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v123BotProactive,
   v124ExternalApps,
   v125ReliabilitySecurity,
+  v126ThreeModeApprovals,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

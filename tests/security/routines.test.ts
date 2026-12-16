@@ -103,10 +103,10 @@ function setup(script: mockLlm.Script, options: { delayMs?: number } = {}) {
     storage,
     stream,
     logger: silentLogger,
-    // Smart's model would let everything through: only the routine rule stops it.
+    // Boss's model would let everything through: only the routine rule stops it.
     judge: async (input) => {
       judged.push(input);
-      return "allow";
+      return { verdict: "allow" as const };
     },
     now,
   });
@@ -461,7 +461,7 @@ describe("SEC H-30: a routine run never gets an ask approved", () => {
     h.approvals.close();
   });
 
-  test("a tainted write from a routine never reaches Smart's model, which would have allowed it", async () => {
+  test("a tainted write from a routine never reaches Boss's model, which would have allowed it", async () => {
     const script = [
       reply({ toolCalls: [{ name: "read_web", args: { args: [] } }] }),
       reply({ toolCalls: [{ name: "touch", args: { args: [] } }] }),

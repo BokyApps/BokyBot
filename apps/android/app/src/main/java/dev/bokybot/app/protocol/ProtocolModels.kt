@@ -224,6 +224,11 @@ data class Approval(
   val userVerified: Boolean? = null,
   val createdAt: Long = 0L,
   val expiresAt: Long = 0L,
+  /**
+   * Auto mode: why Boss thinks this action should be denied, in plain English. Present only when
+   * Boss escalated the call to the person; absent for ordinary asks.
+   */
+  val bossReason: String? = null,
 )
 
 @Serializable(with = SecretUseSerializer::class)

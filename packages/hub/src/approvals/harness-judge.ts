@@ -1,5 +1,5 @@
 /**
- * OB-07: Smart's approval model (`judge.ts`) on a harness brain. The judge used to run only
+ * OB-07: Auto's approval model (Boss) (`judge.ts`) on a harness brain. The judge used to run only
  * on an API model, so on a Hub whose bots think with Claude Code or Codex it never had one,
  * and every tainted write went to a person: "make me a bot" became an approval card (Sarel,
  * 2026-10-31: "When I explicitly ask for something, I should not need to approve it").
@@ -199,6 +199,11 @@ export interface HarnessJudgeResolver {
   forBot(bot: Bot): ResolvedModel | null;
   /** Explicit Approval Brain harness judge (no fallback to other harnesses). */
   forBrain(brain: BotBrain): ResolvedModel | null;
+  /**
+   * Boss's last fallback in Auto mode: any managed harness the owner switched on (Claude
+   * Code, then Codex), on its default account, or null when none is on.
+   */
+  anyManaged(): ResolvedModel | null;
 }
 
 /**
@@ -361,6 +366,15 @@ export function harnessJudgeResolver(
         options.accountExists,
       );
       return candidate ? fromCandidates([candidate]) : null;
+    },
+    anyManaged() {
+      return fromCandidates(
+        JUDGE_ORDER.filter((id) => options.enabled(id)).map((id) => ({
+          id,
+          accountId: "default",
+          model: id === "claude-code" ? CLAUDE_JUDGE_MODEL : CODEX_JUDGE_MODEL,
+        })),
+      );
     },
   };
 }
