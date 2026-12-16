@@ -3,6 +3,7 @@ import {
   useConnection,
   useDesktop,
   useDevices,
+  useDeviceUpdates,
   useHubClient,
 } from "@bokybot/client/react";
 import {
@@ -12,7 +13,7 @@ import {
   ErrorCode,
   UserId,
 } from "@bokybot/protocol";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DESKTOP_UNSUPPORTED_TEXT } from "../devices/DesktopPanel.tsx";
 import { DeviceApprove } from "../devices/DeviceApprove.tsx";
 import { DeviceBotsEditor } from "../devices/DeviceBots.tsx";
@@ -61,6 +62,29 @@ export function DevicesTab({
   const devices = useDevices();
   const connection = useConnection();
   const client = useHubClient();
+  const updates = useDeviceUpdates();
+  const [updateError, setUpdateError] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new device snapshot invalidates server-side eligibility.
+  useEffect(() => {
+    if (
+      connection.state !== "live" ||
+      typeof client.deviceUpdateStatus !== "function"
+    )
+      return;
+    let active = true;
+    // Refresh eligibility on a device hello, disconnection or pairing as well as Hub reconnect.
+    void client.deviceUpdateStatus().then(
+      () => {
+        if (active) setUpdateError(false);
+      },
+      (error) => {
+        if (active) setUpdateError(error?.code !== ErrorCode.MethodNotFound);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [client, connection.state, devices]);
   // DF-18: the device whose settings are open, inside its own row of the list.
   const editor = useInlineEditor<DeviceId>(initialManageDeviceId);
   const editing = editor.editing;
@@ -310,14 +334,41 @@ export function DevicesTab({
         <button
           type="button"
           onClick={openSecurity}
-          className="min-h-11 shrink-0 rounded-card border border-border px-3 py-2 text-sm font-medium"
+          className="min-h-11 max-w-full rounded-card border border-border px-3 py-2 text-sm font-medium"
         >
           Manage approval modes in Security and Approvals
         </button>
       </section>
 
+      {updateError ? (
+        <p role="status" className="text-sm text-muted">
+          Couldn’t refresh node update status.
+        </p>
+      ) : null}
       <DevicesView
         devices={devices}
+        updates={updates}
+        updateBusy={inFlight}
+        onUpdate={(update) =>
+          void run(async () => {
+            if (update.stage === "queued")
+              await client.deviceUpdateCancel(update.deviceId);
+            else
+              await client.deviceUpdatePush(update.deviceId, {
+                queueIfOffline: !update.online,
+              });
+          })
+        }
+        onUpdateAll={() =>
+          void run(async () => {
+            const result = await client.deviceUpdatePushAll({
+              queueIfOffline: true,
+            });
+            setMessage(
+              `${result.pushed.length} started, ${result.queued.length} queued, ${result.skipped.length} skipped.`,
+            );
+          })
+        }
         connectionState={connection.state}
         // A device shared with us follows its owner's policy (H-13), so there is nothing to
         // open on it.

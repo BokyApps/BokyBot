@@ -69,6 +69,10 @@ const samples: Record<
   Record<string, { params: unknown; result?: unknown }>
 > = {
   NodeToHub: {
+    "node.update.progress": {
+      params: { updateId: f.deviceUpdate.updateId, stage: "verifying" },
+      result: { ok: true },
+    },
     "node.hello": {
       params: {
         protocolVersion: 0,
@@ -260,6 +264,20 @@ const samples: Record<
     ping: { params: { t: 1 }, result: { t: 2 } },
   },
   HubToNode: {
+    "node.update": {
+      params: {
+        updateId: f.deviceUpdate.updateId,
+        deviceId: f.ids.vm,
+        targetName: f.deviceUpdate.targetName,
+        sha256: "b".repeat(64),
+        version: "1.2",
+        commit: "",
+        nonce: hello.nonce,
+        expiresAt: toolCall.expiresAt,
+        sig: SIG,
+      },
+      result: { accepted: true },
+    },
     "fs.listDirs": {
       params: {
         deviceId: f.ids.vm,
@@ -397,6 +415,32 @@ const samples: Record<
     ping: { params: {}, result: { t: 2 } },
   },
   ClientToHub: {
+    "device.update.status": {
+      params: {},
+      result: {
+        hubVersion: "1.2",
+        hubCommit: null,
+        targets: [],
+        devices: [f.deviceUpdate],
+      },
+    },
+    "device.update.push": {
+      params: { deviceId: f.ids.vm, queueIfOffline: true },
+      result: { device: f.deviceUpdate },
+    },
+    "device.update.pushAll": {
+      params: { queueIfOffline: true },
+      result: {
+        pushed: [f.ids.vm],
+        queued: [],
+        skipped: [],
+        devices: [f.deviceUpdate],
+      },
+    },
+    "device.update.cancel": {
+      params: { deviceId: f.ids.vm },
+      result: { cancelled: false, device: f.deviceUpdate },
+    },
     "wiki.list": {
       params: {},
       result: {

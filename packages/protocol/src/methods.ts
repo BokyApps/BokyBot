@@ -97,6 +97,7 @@ import {
   DeviceFact,
   DeviceInfo,
   DevicePolicy,
+  DeviceUpdateView,
   MAX_ATTACHMENTS,
   MAX_GROUP_BOTS,
   MemoryBotDoc,
@@ -106,6 +107,7 @@ import {
   Message,
   ModelPreset,
   ModelRef,
+  NodeUpdateCatalog,
   PendingMemoryWrite,
   Provider,
   RecallBotView,
@@ -195,6 +197,7 @@ import {
   McpToolsParams,
 } from "./mcp.ts";
 import { ModelFilter } from "./model-filter.ts";
+import { NodeUpdateParams, NodeUpdateProgressParams } from "./node-update.ts";
 import {
   NotificationPreferences,
   NotificationPreferencesPatch,
@@ -789,6 +792,15 @@ export const NodeToHub = {
     }),
     z.object({ ok: z.literal(true) }),
   ),
+  /**
+   * NU-01: where a `node.update` the Hub sent is. Only the device's live connection may
+   * report, and only for the update the Hub has running for it; `message` is the node's own
+   * words for the Hub's log, never shown to a person.
+   */
+  "node.update.progress": request(
+    NodeUpdateProgressParams,
+    z.object({ ok: z.literal(true) }),
+  ),
   ping: Ping,
 } as const;
 
@@ -798,6 +810,18 @@ export const HubToNode = {
     ListDirsResult,
   ),
   "fs.mkdir": request(MkdirParams.extend(FolderProof.shape), MkdirResult),
+  /**
+   * NU-01: replace this node's binary with the Hub's build named `targetName`, whose digest is
+   * `sha256`. Signed by the Hub key the node pinned, over `nodeUpdateSigningInput` with this
+   * connection's session id; sent only to a node whose hello named `NODE_FEATURE_SELF_UPDATE`.
+   * The node answers once every check passed, then reports with `node.update.progress`.
+   * Errors: Forbidden (a check failed, or the node can't replace itself), Conflict (an update
+   * is already running), PermissionDenied (its install folder isn't writable).
+   */
+  "node.update": request(
+    NodeUpdateParams,
+    z.object({ accepted: z.literal(true) }),
+  ),
   /**
    * Starts a call. The response only means "accepted"; output arrives as `tool.progress`
    * and the outcome as `tool.result`. Errors: UnknownTool, WrongDevice, Conflict (callId
@@ -2794,6 +2818,50 @@ export const ClientToHub = {
   "device.removeFact": request(
     z.object({ deviceId: DeviceId, key: z.string().max(80) }),
     z.object({ removed: z.boolean() }),
+  ),
+  /**
+   * NU-01: the version of every device the caller owns, against the node binaries this Hub
+   * serves. Shared devices are their owner's to update and are not listed.
+   */
+  "device.update.status": request(
+    z.object({}),
+    NodeUpdateCatalog.extend({
+      devices: z.array(DeviceUpdateView).max(LIMITS.list),
+    }),
+  ),
+  /**
+   * NU-01: sends the Hub's node binary to one of the caller's own devices now, or queues it
+   * for when the device is back (`queueIfOffline`). A device that is already up to date is
+   * answered with its view and nothing is sent. Errors: NotFound (not the caller's own
+   * device), Conflict (the device can't take a remote update, one is running, or it is
+   * offline and `queueIfOffline` is not set).
+   */
+  "device.update.push": request(
+    z.object({ deviceId: DeviceId, queueIfOffline: z.boolean().optional() }),
+    z.object({ device: DeviceUpdateView }),
+  ),
+  /** NU-01: `device.update.push` for every outdated device the caller owns that can take one. */
+  "device.update.pushAll": request(
+    z.object({ queueIfOffline: z.boolean().optional() }),
+    z.object({
+      pushed: z.array(DeviceId).max(LIMITS.list),
+      queued: z.array(DeviceId).max(LIMITS.list),
+      skipped: z
+        .array(z.object({ deviceId: DeviceId, reason: z.string().max(64) }))
+        .max(LIMITS.list),
+      devices: z.array(DeviceUpdateView).max(LIMITS.list),
+    }),
+  ),
+  /**
+   * NU-01: drops a queued update. An update already sent to the node can't be called back:
+   * `cancelled` is false then.
+   */
+  "device.update.cancel": request(
+    z.object({ deviceId: DeviceId }),
+    z.object({
+      cancelled: z.boolean(),
+      device: DeviceUpdateView.optional(),
+    }),
   ),
   /**
    * The caller's profile memory (M-01/M-02, U-13): their `USER.md`, and one `MEMORY.md` per

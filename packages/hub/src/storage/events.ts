@@ -117,6 +117,8 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
     case "device.status":
     case "device.updated":
     case "device.deleted":
+    // NU-01: a device's remote update, emitted to the device's owner only.
+    case "device.update":
     // RD-02: a desktop belongs to its device's owner alone; no conversation.
     case "desktop.updated":
     // SV-01: emitted to their owner only; no conversation.

@@ -1977,6 +1977,41 @@ export class HubClient {
     return this.#request("device.revokeProxyTokens", { deviceId });
   }
 
+  async deviceUpdateStatus() {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.status", {});
+    this.store.setDeviceUpdates(result.devices, before);
+    return result;
+  }
+
+  async deviceUpdatePush(
+    deviceId: DeviceId,
+    opts: { queueIfOffline?: boolean } = {},
+  ) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.push", {
+      ...opts,
+      deviceId,
+    });
+    this.store.setDeviceUpdates([result.device], before, true);
+    return result;
+  }
+
+  async deviceUpdatePushAll(opts: { queueIfOffline?: boolean } = {}) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.pushAll", opts);
+    this.store.setDeviceUpdates(result.devices, before);
+    return result;
+  }
+
+  async deviceUpdateCancel(deviceId: DeviceId) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.cancel", { deviceId });
+    if (result.device)
+      this.store.setDeviceUpdates([result.device], before, true);
+    return result;
+  }
+
   /**
    * RD-02: one of this user's own devices' desktop side: whether its node found podman or
    * Docker, and its boxes. The list is also kept live by `desktop.updated` events.

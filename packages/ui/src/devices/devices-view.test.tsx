@@ -319,3 +319,88 @@ describe("details the row gets right", () => {
 function visibleText(markup: string): string {
   return markup.replace(/<[^>]*>/g, " ");
 }
+
+describe("remote node updates", () => {
+  const render = (fields: Partial<typeof f.deviceUpdate>, owned = true) => {
+    const update = {
+      ...f.deviceUpdate,
+      nodeVersion: "1.2.0",
+      nodeCommit: "abcdef123456",
+      ...fields,
+    };
+    return renderToStaticMarkup(
+      <DevicesView
+        devices={[f.vm]}
+        updates={{ [f.vm.id]: update }}
+        canManage={() => owned}
+        onUpdate={() => {}}
+        onUpdateAll={() => {}}
+      />,
+    );
+  };
+  test("owned cards show build and exactly the eligible actions", () => {
+    const online = render({ stage: "idle" });
+    for (const text of [
+      "1.2.0",
+      "abcdef12",
+      "Update available",
+      "Update all nodes (1)",
+      ">Update<",
+      "min-h-11",
+    ])
+      expect(online).toContain(text);
+    expect(render({ stage: "idle", online: false })).toContain("Queue update");
+    expect(render({ stage: "queued" })).toContain("Cancel update");
+    expect(render({ stage: "queued" })).not.toContain("Update all nodes");
+    expect(render({ stage: "idle", updateAvailable: false })).toContain(
+      "Up to date",
+    );
+    expect(render({ stage: "updated", updateAvailable: false })).toContain(
+      "Updated",
+    );
+    expect(render({ stage: "idle" }, false)).not.toContain("Update");
+  });
+  test("progress and fixed failure guidance never interpolate raw messages", () => {
+    for (const stage of [
+      "pushing",
+      "downloading",
+      "verifying",
+      "installing",
+      "restarting",
+    ] as const) {
+      const html = render({ stage });
+      expect(html).toContain("40%");
+      expect(html).toContain(
+        stage === "pushing"
+          ? "Sending update"
+          : stage[0]?.toUpperCase() + stage.slice(1),
+      );
+      expect(html).not.toContain("Update all nodes");
+    }
+    const fields = {
+      stage: "failed",
+      errorCode: "checksum_mismatch",
+      message: "private path",
+    } as const;
+    expect(render(fields)).toContain("signed checksum");
+    expect(render(fields)).toContain("Retry update");
+    expect(render(fields)).not.toContain(fields.message);
+  });
+  test("unsupported devices get guidance instead of update buttons", () => {
+    for (const [unsupportedReason, copy] of [
+      ["hub_managed", "Managed with Hub"],
+      ["not_writable", "writable"],
+      ["node_too_old", "install command"],
+      ["mobile_app", "mobile app"],
+    ] as const) {
+      const html = render({
+        stage: "idle",
+        pushSupported: false,
+        unsupportedReason,
+      });
+      expect(html).toContain(copy);
+      expect(html).not.toContain("Update all nodes");
+      expect(html).not.toContain(">Update<");
+    }
+  });
+});
