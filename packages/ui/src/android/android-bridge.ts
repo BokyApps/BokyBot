@@ -28,6 +28,7 @@ export const ANDROID_FEATURES = [
   "share",
   "signin",
   "open",
+  "phoneControls",
 ] as const;
 export type AndroidFeature = (typeof ANDROID_FEATURES)[number];
 
@@ -79,7 +80,8 @@ export type AndroidOutbound =
   | { type: "push.register"; vapidKey: string }
   | { type: "push.unregister" }
   | { type: "widget.pin"; botId: string }
-  | { type: "bots"; bots: AndroidNativeBot[] };
+  | { type: "bots"; bots: AndroidNativeBot[] }
+  | { type: "phoneControls.open" };
 
 export interface AndroidBridgeSnapshot {
   /** What `hello` advertised. Empty until a valid hello arrives. */
@@ -103,6 +105,12 @@ export const REAL_BRIDGE_TIMER: BridgeTimer = {
 export interface AndroidNative {
   postMessage(message: string): void;
   onmessage?: ((event: unknown) => void) | null;
+  /**
+   * The WebView shell's document-start shim (`Bridge.kt`): opens the native Phone Controls &
+   * Notifications screen. It posts `{"type":"phoneControls.open"}` itself; an older APK has no
+   * shim, and the page posts the same message directly.
+   */
+  openPhoneControls?: (() => void) | undefined;
 }
 
 export interface AndroidNativeWindow {
@@ -122,6 +130,12 @@ export interface AndroidBridge {
   pushUnregister(): Promise<boolean>;
   /** `true`/`false` from `widget.result`; null on timeout. */
   widgetPin(botId: string): Promise<boolean | null>;
+  /**
+   * Opens the native Phone Controls & Notifications screen: the shell's
+   * `BokyAndroid.openPhoneControls()` shim when it has one, else a `phoneControls.open`
+   * message. Fire and forget (native sends no reply). False when neither reached native.
+   */
+  openPhoneControls(): boolean;
   /** A notification or widget tap, as native sends it while the page is loaded. */
   onOpen(listener: (target: AndroidOpenTarget) => void): () => void;
   /** A share handed over after `share.ready`. */
@@ -474,6 +488,23 @@ function createBridge(
     },
     post,
     hello,
+    openPhoneControls() {
+      let shim: unknown;
+      try {
+        shim = native.openPhoneControls;
+      } catch {
+        shim = undefined;
+      }
+      if (typeof shim === "function") {
+        try {
+          shim.call(native);
+          return true;
+        } catch {
+          // A broken shim is no shim: the plain message below does the same job.
+        }
+      }
+      return post({ type: "phoneControls.open" });
+    },
     pushRegister(vapidKey) {
       if (!VAPID.test(vapidKey)) return Promise.resolve(null);
       return awaitReplies<AndroidPushRegisterResult | null>(
@@ -594,4 +625,33 @@ export function hasAndroidFeature(
   feature: AndroidFeature,
 ): boolean {
   return handle?.helloed === true && handle.features.has(feature);
+}
+
+/**
+ * True when this page runs in the Android shell and the shell can open its native Phone
+ * Controls screen: `hello` advertised `phoneControls`, or the shell injected the
+ * `openPhoneControls()` shim (a build whose `hello` has not answered yet still has it).
+ */
+export function canOpenPhoneControls(
+  handle: AndroidBridgeHandle | null,
+  win: AndroidNativeWindow | undefined = typeof window === "undefined"
+    ? undefined
+    : (window as unknown as AndroidNativeWindow),
+): boolean {
+  if (handle === null) return false;
+  if (hasAndroidFeature(handle, "phoneControls")) return true;
+  try {
+    return typeof win?.BokyAndroid?.openPhoneControls === "function";
+  } catch {
+    return false;
+  }
+}
+
+/** Opens Phone Controls when the shell can; false in a browser or on an old APK. */
+export function openPhoneControls(
+  handle: AndroidBridgeHandle | null,
+  win?: AndroidNativeWindow | undefined,
+): boolean {
+  if (handle === null || !canOpenPhoneControls(handle, win)) return false;
+  return handle.bridge.openPhoneControls();
 }

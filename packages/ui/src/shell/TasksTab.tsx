@@ -58,6 +58,13 @@ const STOP_FAILED = "Could not stop the run. It may have already finished.";
 export interface TasksTabProps {
   selectedId?: string | undefined;
   onSelect?: ((id: string | undefined) => void) | undefined;
+  /**
+   * Mobile overhaul (phase D): below `md`, whether the thread (not the list) is on screen.
+   * `App` derives it from `nav.state.taskId`, so Back walks thread → list.
+   */
+  detailOpen?: boolean | undefined;
+  /** The thread's phone "‹ Tasks" back row. */
+  onCloseDetail?: (() => void) | undefined;
   auth?: ShellAuth | undefined;
   clock?: (() => number) | undefined;
 }
@@ -96,7 +103,14 @@ export function swarmEnabledForBot(
   return providers.find((p) => p.id === providerId)?.allowSwarm === true;
 }
 
-export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
+export function TasksTab({
+  selectedId,
+  onSelect,
+  detailOpen,
+  onCloseDetail,
+  auth,
+  clock,
+}: TasksTabProps) {
   const client = useHubClient();
   const nav = useNav();
   const user = useConnection().user;
@@ -458,6 +472,10 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
         routinesOn={routinesOn}
         selectedRoutineId={activeRoutine?.id}
         onSelectRoutine={selectRoutine}
+        {...(detailOpen === undefined
+          ? {}
+          : { detailOpen: detailOpen || activeRoutine !== undefined })}
+        onBack={onCloseDetail}
         bots={bots}
         swarmByBot={swarmByBot}
         messages={messages}
