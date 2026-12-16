@@ -323,7 +323,12 @@ describe("settings: one account, own unshared bots, never routines, approvals or
       dataDir: "/srv/hub-data",
       scan: async () => [readyRow()],
       login: {
-        start: used,
+        start: async () => {
+          await used();
+          return "test-attempt";
+        },
+        hasActive: () => false,
+        active: () => undefined,
         submit: used,
         cancel: used,
         signOut: used,

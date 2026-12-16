@@ -188,8 +188,15 @@ describe("createProjectService", () => {
 
     const emitted: Array<{ userId: UserId; event: EventInput }> = [];
     const sent: SentCall[] = [];
-    const stopped: Array<{ userId: UserId; conversationId: ConversationId }> =
-      [];
+    const stopped: Array<{
+      userId: UserId;
+      conversationId: ConversationId;
+      dropWaiting?: boolean;
+    }> = [];
+    const cancelledApprovals: Array<{
+      userId: UserId;
+      conversationId: ConversationId;
+    }> = [];
     let featureEnabled = opts?.featureEnabled ?? true;
 
     const realStream = createEventStream({ storage, logger: silentLogger });
@@ -237,8 +244,16 @@ describe("createProjectService", () => {
         : {}),
       ...(opts?.logger ? { logger: opts.logger } : {}),
       now: () => nowMs,
-      stopConversation: (userId, conversationId) => {
-        stopped.push({ userId, conversationId });
+      cancelApprovalsForConversation: (userId, conversationId) => {
+        cancelledApprovals.push({ userId, conversationId });
+        return 0;
+      },
+      stopConversation: (userId, conversationId, stopOpts) => {
+        stopped.push({
+          userId,
+          conversationId,
+          ...(stopOpts?.dropWaiting ? { dropWaiting: true } : {}),
+        });
         return 1;
       },
       send: async (userId, params, origin) => {
@@ -278,6 +293,7 @@ describe("createProjectService", () => {
       emitted,
       sent,
       stopped,
+      cancelledApprovals,
       service,
       now: () => nowMs,
       advance: (ms: number) => {
@@ -1688,10 +1704,18 @@ describe("createProjectService", () => {
       s.service.getTask(s.owner.user.id, { kind: "user" }, future.id).lastRunId,
     ).toBeUndefined();
 
-    // beforeBotDelete stops conversations assigned to deleted bot.
+    // beforeBotDelete stops conversations, drops waiting work, and cancels approvals for deleted bot.
     s.service.beforeBotDelete(s.owner.bot.id as BotId);
     expect(
-      s.stopped.some((x) => x.conversationId === dueGood.conversationId),
+      s.stopped.some(
+        (x) =>
+          x.conversationId === dueGood.conversationId && x.dropWaiting === true,
+      ),
+    ).toBe(true);
+    expect(
+      s.cancelledApprovals.some(
+        (x) => x.conversationId === dueGood.conversationId,
+      ),
     ).toBe(true);
 
     // deleteTask stops runs, deletes conversation, and emits task.deleted.

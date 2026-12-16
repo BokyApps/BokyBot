@@ -46,6 +46,7 @@ const PROJECT_TOOL_NAMES = [
   "task_checkin",
   "task_handoff",
   "task_settle",
+  "task_cancel",
 ] as const;
 
 // The Hub's own node is a real process.

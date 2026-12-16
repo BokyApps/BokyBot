@@ -34,6 +34,7 @@ import {
   type Task,
   type UserId,
 } from "@bokybot/protocol";
+import { HUB_RESTART_ERROR_CODE } from "../agent/runs/shared.ts";
 import { bridgeStore } from "../bridge/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
@@ -168,6 +169,15 @@ function wakeFor(
       if (run.status === "succeeded" && answered(run)) {
         return { urgency: "normal", topic: "proactive", category: "messages" };
       }
+      return null;
+    }
+    // A background task's run a Hub restart interrupted is not the user's news: the task
+    // resumes on its own, and one that stops resuming says so in its target chat.
+    if (
+      run.status === "cancelled" &&
+      run.error?.code === HUB_RESTART_ERROR_CODE &&
+      (isTaskConversation(run) || run.trigger === "task")
+    ) {
       return null;
     }
     if (

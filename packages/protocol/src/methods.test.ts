@@ -73,6 +73,10 @@ const samples: Record<
   Record<string, { params: unknown; result?: unknown }>
 > = {
   NodeToHub: {
+    "node.update.progress": {
+      params: { updateId: f.deviceUpdate.updateId, stage: "verifying" },
+      result: { ok: true },
+    },
     "node.hello": {
       params: {
         protocolVersion: 0,
@@ -264,6 +268,20 @@ const samples: Record<
     ping: { params: { t: 1 }, result: { t: 2 } },
   },
   HubToNode: {
+    "node.update": {
+      params: {
+        updateId: f.deviceUpdate.updateId,
+        deviceId: f.ids.vm,
+        targetName: f.deviceUpdate.targetName,
+        sha256: "b".repeat(64),
+        version: "1.2",
+        commit: "",
+        nonce: hello.nonce,
+        expiresAt: toolCall.expiresAt,
+        sig: SIG,
+      },
+      result: { accepted: true },
+    },
     "fs.listDirs": {
       params: {
         deviceId: f.ids.vm,
@@ -401,6 +419,32 @@ const samples: Record<
     ping: { params: {}, result: { t: 2 } },
   },
   ClientToHub: {
+    "device.update.status": {
+      params: {},
+      result: {
+        hubVersion: "1.2",
+        hubCommit: null,
+        targets: [],
+        devices: [f.deviceUpdate],
+      },
+    },
+    "device.update.push": {
+      params: { deviceId: f.ids.vm, queueIfOffline: true },
+      result: { device: f.deviceUpdate },
+    },
+    "device.update.pushAll": {
+      params: { queueIfOffline: true },
+      result: {
+        pushed: [f.ids.vm],
+        queued: [],
+        skipped: [],
+        devices: [f.deviceUpdate],
+      },
+    },
+    "device.update.cancel": {
+      params: { deviceId: f.ids.vm },
+      result: { cancelled: false, device: f.deviceUpdate },
+    },
     "wiki.list": {
       params: {},
       result: {
@@ -2545,6 +2589,17 @@ const samples: Record<
       params: { quarantineId: "q_held0001" },
       result: { status: "discarded" },
     },
+    "secret.discardAll": {
+      params: {},
+      result: { discarded: 3 },
+    },
+    "secret.saveToVault": {
+      params: {
+        quarantineId: "q_held0001",
+        name: "App OpenAI key",
+      },
+      result: { status: "kept" },
+    },
     "secret.sources": {
       params: {},
       result: {
@@ -3793,6 +3848,30 @@ describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
       }).success,
     ).toBe(false);
   });
+});
+
+test("guided sign-in preserves a bounded attempt id on start and scan, and accepts older Hubs", () => {
+  for (const attemptId of [undefined, "a".repeat(64), "", "a".repeat(65)]) {
+    const fields = attemptId === undefined ? {} : { attemptId };
+    const valid = attemptId === undefined || attemptId.length === 64;
+    const start = { ok: true, ...fields };
+    const scan = {
+      harnesses: [],
+      activeLogin: {
+        runtimeId: "claude-code",
+        state: "starting",
+        ...fields,
+      } as const,
+    };
+    for (const [method, result] of [
+      ["runtime.login.start", start],
+      ["runtime.scan", scan],
+    ] as const) {
+      const parsed = parseResult(ClientToHub, method, result);
+      expect(parsed.ok).toBe(valid);
+      if (parsed.ok) expect(parsed.result).toEqual(result);
+    }
+  }
 });
 
 describe("device.rename wire validation", () => {

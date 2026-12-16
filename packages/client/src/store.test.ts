@@ -1394,3 +1394,26 @@ describe("createStore", () => {
     expect(toSnapshot(state).steps).toEqual([]);
   });
 });
+
+test("device update hydration preserves newer progress and deletion, and is never cached", () => {
+  const store = createStore();
+  const device = fixtures.deviceUpdate;
+  store.setDeviceUpdates([device]);
+  const before = store.getState().deviceUpdates;
+  expect(before[ids.vm]).toEqual(device);
+  store.applyEvents([
+    ev(1, {
+      type: "device.update",
+      data: { device: { ...device, stage: "verifying" } },
+    }),
+  ]);
+  store.setDeviceUpdates([device], before);
+  expect(store.getState().deviceUpdates[ids.vm]?.stage).toBe("verifying");
+  expect(before[ids.vm]?.stage).toBe("downloading");
+  expect(toSnapshot(store.getState())).not.toHaveProperty("deviceUpdates");
+  store.applyEvents([
+    ev(2, { type: "device.deleted", data: { deviceId: ids.vm } }),
+  ]);
+  store.setDeviceUpdates([device], before);
+  expect(store.getState().deviceUpdates).toEqual({});
+});

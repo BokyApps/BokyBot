@@ -92,6 +92,30 @@ function rowToTask(r: TaskRow): Task {
 }
 
 /**
+ * Whether `(userId, conversationId)` has a pending approval or a pending secret request,
+ * i.e. a person is being asked something there.
+ */
+export function hasPendingInteractive(
+  db: Database,
+  userId: UserId,
+  conversationId: ConversationId,
+): boolean {
+  const row = db
+    .query<{ n: number }, [string, string, string, string]>(
+      `SELECT
+         EXISTS (
+           SELECT 1 FROM approvals
+           WHERE user_id = ? AND conversation_id = ? AND status = 'pending'
+         ) OR EXISTS (
+           SELECT 1 FROM secret_requests
+           WHERE user_id = ? AND conversation_id = ? AND status = 'pending'
+         ) AS n`,
+    )
+    .get(userId, conversationId, userId, conversationId);
+  return (row?.n ?? 0) === 1;
+}
+
+/**
  * Persistence layer for background task threads.
  * Every user-facing query scopes explicitly by `user_id` and uses static literal SQL.
  */
@@ -299,21 +323,60 @@ export function tasksRepo(db: Database) {
     dueCheckins(at: number, limit = 50): Task[] {
       return db
         .query<TaskRow, [number, number]>(
+          `SELECT t.id, t.user_id, t.bot_id, t.conversation_id, t.source_conversation_id,
+                  t.title, t.prompt, t.state, t.scheduled_at, t.checkin_at, t.checkin_prompt,
+                  t.checkin_count, t.stall_recoveries, t.last_run_id, t.last_run_status,
+                  t.created_by_kind, t.created_by_bot_id, t.handed_off_from_bot_id,
+                  t.tainted, t.taint_sources, t.created_at, t.updated_at, t.settled_at
+           FROM tasks t
+           INNER JOIN users u ON u.id = t.user_id AND u.disabled = 0
+           INNER JOIN bots b ON b.id = t.bot_id AND b.user_id = t.user_id AND b.archived_at IS NULL
+           WHERE t.checkin_at IS NOT NULL
+             AND t.state = 'working'
+             AND t.checkin_at <= ?
+             AND (t.last_run_status IS NULL OR t.last_run_status NOT IN ('queued', 'running', 'awaiting_approval'))
+           ORDER BY t.checkin_at ASC, t.created_at ASC, t.id ASC
+           LIMIT ?`,
+        )
+        .all(at, pageSize(limit, 50, 500))
+        .map(rowToTask);
+    },
+
+    /**
+     * Cross-user: working tasks that have run, with no future schedule and no pending
+     * check-in, oldest `updated_at` first. The candidates for restart/orphan recovery; the
+     * caller decides from each task's last run whether it was interrupted by the Hub.
+     */
+    workingUnscheduled(limit = 200): Task[] {
+      return db
+        .query<TaskRow, [number]>(
           `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
                   title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
                   checkin_count, stall_recoveries, last_run_id, last_run_status,
                   created_by_kind, created_by_bot_id, handed_off_from_bot_id,
                   tainted, taint_sources, created_at, updated_at, settled_at
            FROM tasks
-           WHERE checkin_at IS NOT NULL
-             AND state = 'working'
-             AND checkin_at <= ?
-             AND (last_run_status IS NULL OR last_run_status NOT IN ('queued', 'running', 'awaiting_approval'))
-           ORDER BY checkin_at ASC, created_at ASC, id ASC
+           WHERE state = 'working'
+             AND scheduled_at IS NULL
+             AND checkin_at IS NULL
+             AND last_run_id IS NOT NULL
+             AND last_run_status IN ('queued', 'running', 'awaiting_approval', 'cancelled')
+           ORDER BY updated_at ASC, created_at ASC, id ASC
            LIMIT ?`,
         )
-        .all(at, pageSize(limit, 50, 500))
+        .all(pageSize(limit, 200, 1000))
         .map(rowToTask);
+    },
+
+    /**
+     * Whether a conversation of this user is waiting on a person: a pending approval or a
+     * pending secret request. A task in such a conversation waits; it is never resumed.
+     */
+    hasPendingInteractive(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): boolean {
+      return hasPendingInteractive(db, userId, conversationId);
     },
 
     /**

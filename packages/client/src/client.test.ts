@@ -1087,6 +1087,12 @@ describe("the quarantine calls the held-secret card and Settings make (U-34)", (
           label: "Work key",
         }),
       () => client.secretDiscard(ids.quarantine),
+      () => client.secretDiscardAll(),
+      () =>
+        client.secretSaveToVault({
+          quarantineId: ids.quarantine,
+          name: "Work key",
+        }),
       () => client.secretSources(),
       () => client.secretForgetSource("src_place0001" as never),
     ];
@@ -1096,6 +1102,11 @@ describe("the quarantine calls the held-secret card and Settings make (U-34)", (
     expect(sent.map((c) => [c.method, c.params])).toEqual([
       ["secret.keep", { quarantineId: ids.quarantine, use, label: "Work key" }],
       ["secret.discard", { quarantineId: ids.quarantine }],
+      ["secret.discardAll", {}],
+      [
+        "secret.saveToVault",
+        { quarantineId: ids.quarantine, name: "Work key" },
+      ],
       ["secret.sources", {}],
       ["secret.forgetSource", { sourceId: "src_place0001" }],
     ]);
@@ -2002,4 +2013,68 @@ describe("bootstrap, includeTraces, heartbeat, and on-demand loaders", () => {
       fixtures.answer,
     ]);
   });
+});
+
+test("node update RPCs hydrate the store and send queue options only when requested", async () => {
+  const calls: unknown[] = [];
+  const device = {
+    ...fixtures.deviceUpdate,
+    online: false,
+    stage: "idle" as const,
+  };
+  const queued = { ...device, stage: "queued" as const };
+  const hub = startRawHub({
+    headSeq: 0,
+    override: (msg) => {
+      if (!msg.method.startsWith("device.update.")) return undefined;
+      calls.push(msg.params);
+      switch (msg.method) {
+        case "device.update.status":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            hubVersion: "dev",
+            hubCommit: null,
+            targets: [],
+            devices: [device],
+          });
+        case "device.update.push":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            device: queued,
+          });
+        case "device.update.pushAll":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            pushed: [],
+            queued: [ids.vm],
+            skipped: [],
+            devices: [queued],
+          });
+        case "device.update.cancel":
+          return encodeResult(ClientToHub, msg.method, msg.id, {
+            cancelled: true,
+            device,
+          });
+      }
+      return undefined;
+    },
+  });
+  const client = makeClient(
+    { clientUrl: hub.url, clientToken: "test" },
+    { bootstrap: false },
+  );
+  await client.connect();
+  await live(client);
+  const current = () => client.store.getState().deviceUpdates[ids.vm];
+  await client.deviceUpdateStatus();
+  expect(current()).toEqual(device);
+  await client.deviceUpdatePush(ids.vm, { queueIfOffline: true });
+  expect(current()).toEqual(queued);
+  expect((await client.deviceUpdateCancel(ids.vm)).cancelled).toBe(true);
+  expect(current()).toEqual(device);
+  await client.deviceUpdatePushAll({ queueIfOffline: true });
+  expect(current()).toEqual(queued);
+  expect(calls).toEqual([
+    {},
+    { deviceId: ids.vm, queueIfOffline: true },
+    { deviceId: ids.vm },
+    { queueIfOffline: true },
+  ]);
 });

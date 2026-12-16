@@ -68,6 +68,11 @@ export function runtimeAccountHandler(options: {
               ErrorCode.Conflict,
               "Antigravity allows one account per Hub",
             );
+          if (login.hasActive())
+            throw new RpcError(
+              ErrorCode.Conflict,
+              "a sign-in is already running",
+            );
           return exclusive(runtimeId, async () => {
             const harness = (await options.scan()).find(
               (h) => h.id === runtimeId,
@@ -83,16 +88,19 @@ export function runtimeAccountHandler(options: {
                 "at most 5 accounts per harness",
               );
             const accountId = `a-${randomUUID().replaceAll("-", "").slice(0, 24)}`;
-            await createAccountHome(options.dataDir, runtimeId, accountId);
-            storage.runtimeAccounts.add(
-              runtimeId,
-              accountId,
-              (options.now ?? Date.now)(),
-            );
-            // OB-58: the new account is part of the next scan, cached or not.
-            options.invalidate?.();
-            // A failed/cancelled login leaves the empty account visible for retry or removal.
-            await login.start(conn.identity.userId, runtimeId, accountId);
+            // Another start can win during the scan. Claim the slot before creating
+            // anything, so even a late conflict leaves no empty account or folders.
+            await login.start(conn.identity.userId, runtimeId, accountId, {
+              createAccount: async () => {
+                await createAccountHome(options.dataDir, runtimeId, accountId);
+                storage.runtimeAccounts.add(
+                  runtimeId,
+                  accountId,
+                  (options.now ?? Date.now)(),
+                );
+                options.invalidate?.();
+              },
+            });
             return { accountId };
           });
         },

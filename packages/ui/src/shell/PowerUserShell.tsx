@@ -22,6 +22,7 @@ import type {
   ConversationId,
   ProviderView,
   Routine,
+  SecretQuarantine,
   TaskId,
 } from "@bokybot/protocol";
 import { RunId } from "@bokybot/protocol";
@@ -40,6 +41,10 @@ import { DEFAULT_TOPIC_DAYS } from "../chat/topics.ts";
 import { selectNeedsYouItems } from "../inbox/needs-you.ts";
 import { CommandPalette } from "../palette/CommandPalette.tsx";
 import { buildPaletteCommands, useUiMode } from "../palette/commands.ts";
+import {
+  KEEP_REAUTH_REASON,
+  useQuarantineActions,
+} from "../quarantine/QuarantinePanel.tsx";
 import { Reauth } from "../settings/AccountPanel.tsx";
 import { useFeature } from "../shared/features.tsx";
 import { useTheme } from "../theme.ts";
@@ -249,6 +254,13 @@ export function PowerUserShell({
     hasSession: auth !== undefined,
     confirm,
   });
+
+  // Inline held-secret actions for Needs You inbox (Save to Vault, Dismiss, Dismiss all)
+  const quarantineActions = useQuarantineActions(
+    client,
+    auth !== undefined,
+    clock,
+  );
 
   const [stoppingRunId, setStoppingRunId] = useState<string | undefined>(
     undefined,
@@ -497,6 +509,17 @@ export function PowerUserShell({
     );
   }
 
+  if (quarantineActions.stepUp && auth) {
+    return (
+      <Reauth
+        api={auth.api}
+        totp={auth.totp}
+        reason={KEEP_REAUTH_REASON}
+        onDone={quarantineActions.confirmed}
+      />
+    );
+  }
+
   const splitPaneNode = splitOpen ? (
     <SplitSupervisionDrawer
       client={client}
@@ -515,8 +538,40 @@ export function PowerUserShell({
       now={now}
       busyApprovalId={busyApprovalId}
       approvalError={approvalError}
+      busyQuarantineId={
+        quarantineActions.busyId as SecretQuarantine["id"] | undefined
+      }
+      discardingAllQuarantines={quarantineActions.discardingAll}
+      quarantineError={
+        quarantineActions.error
+          ? {
+              id: quarantineActions.error.id as SecretQuarantine["id"],
+              message: quarantineActions.error.message,
+            }
+          : undefined
+      }
+      quarantineBulkError={quarantineActions.bulkError}
       retryingRoutineId={retryingRoutineId}
       onRespondApproval={(a, decision, scope) => respond(a, decision, scope)}
+      onSaveQuarantineToVault={
+        typeof client.secretSaveToVault === "function"
+          ? quarantineActions.saveToVault
+          : undefined
+      }
+      onDiscardQuarantine={
+        typeof client.secretDiscard === "function"
+          ? quarantineActions.discard
+          : undefined
+      }
+      onDiscardAllQuarantines={
+        typeof client.secretDiscardAll === "function"
+          ? quarantineActions.discardAll
+          : undefined
+      }
+      onOpenVault={() => {
+        controller.closeSplitPane();
+        nav?.push({ overlay: "settings", section: "vault" });
+      }}
       onJumpToConversation={jumpToConversation}
       onJumpToTask={jumpToTask}
       onOpenRoutines={

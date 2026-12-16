@@ -32,9 +32,11 @@ import { createChatCoordinator } from "./chat.ts";
 import { createHandoffCoordinator } from "./handoff.ts";
 import { createHistoryLoader } from "./history.ts";
 import {
+  ABORT_REASON_EXPLICIT,
   createRunFinisher,
   createRunTraceWriters,
   createTextSanitizers,
+  USER_STOPPED_ERROR,
 } from "./shared.ts";
 import type { ActiveRun, AgentLoopOptions, TaskRunContext } from "./types.ts";
 
@@ -76,8 +78,10 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       maxHandoffs: 3,
     });
     const active = new Map<RunId, ActiveRun>();
+    const explicitlyCancelled = new Set<RunId>();
     const restarts = new Map<ConversationId, number>();
     const orderedBy = new Map<RunId, { botId: BotId; name: string }>();
+    let closing = false;
     const cost = createCostAccounting({
       storage,
       stream,
@@ -93,6 +97,10 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       scrubFit: sanitizers.scrubFit,
       cost,
       orderedBy,
+      isShutdownInterrupt: (runId, parentRunId) =>
+        closing &&
+        !explicitlyCancelled.has(runId) &&
+        !(parentRunId && explicitlyCancelled.has(parentRunId)),
     });
 
     const options: AgentLoopOptions = {
@@ -122,9 +130,10 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       historyLoader,
       handoffs,
       active,
+      explicitlyCancelled,
       restarts,
       orderedBy,
-      isClosing: () => false,
+      isClosing: () => closing,
       maxActivePerUser: opts?.maxActivePerUser ?? 2,
       ...(opts?.maxActiveTasksPerUser !== undefined
         ? { maxActiveTasksPerUser: opts.maxActiveTasksPerUser }
@@ -160,10 +169,14 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       sanitizers,
       stream,
       active,
+      explicitlyCancelled,
       restarts,
       finish,
       coordinator,
       fakeConn,
+      setClosing: (value: boolean) => {
+        closing = value;
+      },
       getRunStarts: () => runStarts,
     };
   }
@@ -589,12 +602,125 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     storage.close();
   });
 
+  test("delegated child self-settle resolves parentRunId and does not abort its parent turn", async () => {
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const h = setup({
+      executeChatRun: async (userId, _bot, run, controller): Promise<Run> => {
+        ready.resolve();
+        await release.promise;
+        return h.finish(
+          userId,
+          run.id,
+          controller.signal.aborted ? "cancelled" : "succeeded",
+        );
+      },
+    });
+    const { storage, stream, alice, coordinator } = h;
+    const userId = alice.user.id;
+    const isOwner = (id: UserId) => id === userId;
+    const service = createProjectService({
+      db: storage.db,
+      stream,
+      bots: storage.bots,
+      conversations: storage.conversations,
+      messages: storage.messages,
+      runs: storage.runs,
+      runtimeSessions: storage.runtimeSessions,
+      users: storage.users,
+      isOwner,
+      send: coordinator.send,
+      stopConversation: coordinator.stopConversation,
+    });
+    const task = await service.createTask(
+      userId,
+      { kind: "user" },
+      { botId: alice.bot.id, prompt: "Delegated work" },
+    );
+    await ready.promise;
+    const parentRunId = task.lastRunId;
+    const parentRun = parentRunId && h.active.get(parentRunId);
+    if (!parentRun || !parentRunId) throw new Error("missing active run");
+
+    const childRun = storage.runs.create(userId, {
+      id: newId("run"),
+      conversationId: task.conversationId,
+      botId: alice.bot.id,
+      parentRunId,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 1_100,
+    });
+    const grandchildRun = storage.runs.create(userId, {
+      id: newId("run"),
+      conversationId: task.conversationId,
+      botId: alice.bot.id,
+      parentRunId: childRun.id,
+      status: "running",
+      trigger: "task",
+      startedAt: T0 + 1_200,
+    });
+
+    const settleTool = createProjectTools({
+      service,
+      isOwner,
+      isFeatureEnabled: () => true,
+    }).find((t) => t.def.spec.name === "task_settle");
+    if (!settleTool) throw new Error("missing task_settle tool");
+
+    const childRes = await settleTool.run(
+      { taskId: task.id },
+      {
+        userId,
+        bot: alice.bot,
+        conversationId: task.conversationId,
+        runId: childRun.id,
+        signal: parentRun.controller.signal,
+        tainted: false,
+      },
+    );
+    expect(childRes.status).toBe("ok");
+    expect(JSON.parse(childRes.output)).toMatchObject({
+      state: "settled",
+      cancelledRun: false,
+    });
+    expect(parentRun.controller.signal.aborted).toBe(false);
+    expect(storage.runs.get(userId, parentRunId)?.error).toBeUndefined();
+
+    // Nested grandchild self-settle also walks parentRunId up to the active parent.
+    const grandchildRes = await settleTool.run(
+      { taskId: task.id },
+      {
+        userId,
+        bot: alice.bot,
+        conversationId: task.conversationId,
+        runId: grandchildRun.id,
+        signal: parentRun.controller.signal,
+        tainted: false,
+      },
+    );
+    expect(grandchildRes.status).toBe("ok");
+    expect(JSON.parse(grandchildRes.output)).toMatchObject({
+      state: "settled",
+      cancelledRun: false,
+    });
+    expect(parentRun.controller.signal.aborted).toBe(false);
+
+    release.resolve();
+    expect((await parentRun.done).status).toBe("succeeded");
+    await service.close();
+    storage.close();
+  });
+
   for (const name of ["task_cancel", "task_settle"]) {
     test(`${name} stops an approval-paused task, its mirrored card and its follow-ups`, async () => {
       const store = createStore();
       const requested = Promise.withResolvers<void>();
       let service: TaskService;
       let abortedOnResume = false;
+      let abortReasonOnResume: unknown;
+      let errorBeforeFinish: Run["error"];
+      let markedExplicitBeforeFinish = false;
       let decision: string | undefined;
       const h = setup({
         onEvents(_userId, events) {
@@ -624,12 +750,20 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
             callId: newId("toolCall"),
           });
           abortedOnResume = controller.signal.aborted;
+          abortReasonOnResume = controller.signal.reason;
+          errorBeforeFinish = h.storage.runs.get(userId, run.id)?.error;
+          markedExplicitBeforeFinish = h.explicitlyCancelled.has(run.id);
           decision = result.decision;
-          return h.finish(
+          // Even if Hub shutdown races right before finish(), explicit stop must
+          // stay distinct from HUB_RESTART_ERROR.
+          h.setClosing(true);
+          const finished = h.finish(
             userId,
             run.id,
             abortedOnResume ? "cancelled" : "failed",
           );
+          h.setClosing(false);
+          return finished;
         },
       });
       const { storage, stream, alice, coordinator } = h;
@@ -741,8 +875,13 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
         cancelledApprovals: 1,
         cancelledCheckins: 1,
       });
-      expect((await run.done).status).toBe("cancelled");
+      const ended = await run.done;
+      expect(ended.status).toBe("cancelled");
+      expect(ended.error).toBeUndefined();
       expect(abortedOnResume).toBe(true);
+      expect(abortReasonOnResume).toBe(ABORT_REASON_EXPLICIT);
+      expect(errorBeforeFinish).toEqual(USER_STOPPED_ERROR);
+      expect(markedExplicitBeforeFinish).toBe(true);
       expect(decision).toBe("deny");
       expect(approvals.pending).toBe(0);
       expect(

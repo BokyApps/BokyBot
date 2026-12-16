@@ -1074,7 +1074,7 @@ export function BotConfig({
         </p>
       )}
 
-      <div className="sticky bottom-0 z-10 -mx-3 flex flex-wrap gap-2 border-t border-border bg-surface/95 px-3 py-3 backdrop-blur">
+      <div className="sticky bottom-0 z-10 -mx-3 flex flex-wrap gap-2 border-t border-border bg-surface px-3 py-3 md:bg-surface/95 md:backdrop-blur">
         <button type="submit" className={primary} disabled={busy}>
           {busy ? "Saving…" : "Save"}
         </button>

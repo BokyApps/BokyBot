@@ -215,6 +215,10 @@ export function useDevices(): readonly Device[] {
   return useHubSelector(selectDevices);
 }
 
+export function useDeviceUpdates() {
+  return useHubSelector((s) => s.deviceUpdates);
+}
+
 /** RD-02: one device's desktop side, kept live by `desktop.updated`. */
 export function useDesktop(
   deviceId: string | null | undefined,

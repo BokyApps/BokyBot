@@ -473,17 +473,10 @@ export function SubscriptionUsagePanel({
     if (variant !== "popover") return;
     const onResize = () => {
       if (!button.current) return;
-      setAbove(
-        opensAbove(button.current.getBoundingClientRect(), window.innerWidth),
-      );
+      const rect = button.current.getBoundingClientRect();
+      setAbove(opensAbove(rect, window.innerWidth));
       if (open)
-        setPlace(
-          popoverPlace(
-            button.current.getBoundingClientRect(),
-            window.innerHeight,
-            window.innerWidth,
-          ),
-        );
+        setPlace(popoverPlace(rect, window.innerHeight, window.innerWidth));
     };
     onResize();
     window.addEventListener("resize", onResize);

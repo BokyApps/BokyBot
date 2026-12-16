@@ -538,6 +538,8 @@ export interface AgentLoop {
   stopBot(botId: BotId): number;
   /** Runs still going, for shutdown and tests. */
   readonly active: number;
+  /** Whether a run is going in this conversation in this process (task recovery). */
+  hasActiveRun(conversationId: ConversationId): boolean;
   /** Cancels every run and waits for them to end. */
   close(): Promise<void>;
 }
