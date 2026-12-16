@@ -417,16 +417,22 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       if (prov.refreshTimer) clearInterval(prov.refreshTimer);
       hubUpdates.close();
       hubStatus.close();
+      // No task tick may start a run while the Hub stops (agent.close closes projects
+      // itself, after every stopped run's `run.finished`).
+      agentW.projects.stop();
       const routinesClosed = agentW.routines.close();
       const proactiveClosed = agentW.proactive.close();
       nodeW.nodes.close();
       nodeW.browserHelp?.close();
       nodeW.desktopHelp?.close();
       nodeW.desktop.close();
+      sweeps.storedSweep.close();
+      // Runs stop first, while the loop is `closing`: a run waiting on an approval or a
+      // secret ends as a Hub-restart interruption (resumed after the restart), not as a
+      // spurious refusal it would act on. Its own abort cancels the pending card.
+      await agentW.agent.close();
       sec.approvals.close();
       secretsW.secrets.close();
-      sweeps.storedSweep.close();
-      await agentW.agent.close();
       rt.login.close();
       await rt.runtimeManager.close();
       await routinesClosed;

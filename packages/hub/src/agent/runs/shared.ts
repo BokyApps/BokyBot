@@ -35,6 +35,17 @@ export const MESSAGE_TEXT = LIMITS.messageText;
 export const ERROR_MESSAGE_MAX = 4000;
 
 /**
+ * The error code a run carries when a Hub shutdown or restart (not a person's or a bot's
+ * Stop) ended it. Background task recovery resumes only runs that ended this way.
+ */
+export const HUB_RESTART_ERROR_CODE = "hub_restart";
+/** The error a run ended by a Hub shutdown, restart or crash carries. */
+export const HUB_RESTART_ERROR: ErrorInfo = {
+  code: HUB_RESTART_ERROR_CODE,
+  message: "interrupted by hub restart",
+};
+
+/**
  * SV-04: Hub tools every conversation run is offered, whether or not the bot's own tool
  * list names them. Adding a secret is the user's own action on the card, and `vault_list`
  * shows only the metadata of the user's own items, so this widens no bot's reach; it is
@@ -317,8 +328,22 @@ export function createRunFinisher(deps: {
   scrubFit: (cap?: number) => (text: string) => string;
   cost: CostAccounting;
   orderedBy: Map<RunId, { botId: BotId; name: string }>;
+  /**
+   * True when a cancellation of `runId` comes from the Hub shutting down rather than an
+   * explicit Stop. Such a run is stored with `HUB_RESTART_ERROR`, so it can be told apart
+   * from a person's or a bot's Stop (which keeps no error) and its task resumed later.
+   */
+  isShutdownInterrupt?: (runId: RunId) => boolean;
 }): FinishRunFn {
-  const { storage, stream, now, scrubFit, cost, orderedBy } = deps;
+  const {
+    storage,
+    stream,
+    now,
+    scrubFit,
+    cost,
+    orderedBy,
+    isShutdownInterrupt,
+  } = deps;
 
   return function finish(
     userId,
@@ -330,6 +355,10 @@ export function createRunFinisher(deps: {
     sessionTotal,
     priced,
   ): Run {
+    const endError =
+      status === "cancelled" && !error && isShutdownInterrupt?.(runId)
+        ? HUB_RESTART_ERROR
+        : error;
     // A run that spent anything says what it cost, however it ended (DA-06).
     if (usage && sessionTotal !== undefined && costOf(usage).total > 0) {
       cost.noteCost(userId, runId, usage, sessionTotal, priced);
@@ -379,11 +408,11 @@ export function createRunFinisher(deps: {
         status,
         finishedAt: now(),
         // A provider's error text can quote what it was sent (SEC-23).
-        ...(error
+        ...(endError
           ? {
               error: {
-                ...error,
-                message: scrubFit(ERROR_MESSAGE_MAX)(error.message),
+                ...endError,
+                message: scrubFit(ERROR_MESSAGE_MAX)(endError.message),
               },
             }
           : {}),

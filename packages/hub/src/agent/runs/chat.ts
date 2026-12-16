@@ -60,6 +60,12 @@ export interface ChatCoordinatorDeps {
   restarts: Map<ConversationId, number>;
   orderedBy: Map<RunId, { botId: BotId; name: string }>;
   isClosing: () => boolean;
+  /**
+   * Runs an explicit Stop (`cancel`, `cancelAllFor`, `stopConversation`, `stopBot`) aborted,
+   * while they are still going. A run cancelled during shutdown that is not here was
+   * interrupted by the Hub, not stopped by a person or a bot.
+   */
+  explicitlyCancelled?: Set<RunId>;
   maxActivePerUser: number;
   maxActiveTasksPerUser?: number;
   now: () => number;
@@ -113,6 +119,7 @@ export function createChatCoordinator(
     restarts,
     orderedBy,
     isClosing,
+    explicitlyCancelled = new Set<RunId>(),
     maxActivePerUser,
     maxActiveTasksPerUser = DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
     now,
@@ -872,7 +879,10 @@ export function createChatCoordinator(
       done,
       ...(isTask ? { isTask: true } : {}),
     });
-    void done.finally(() => active.delete(runId));
+    void done.finally(() => {
+      active.delete(runId);
+      explicitlyCancelled.delete(runId);
+    });
     const onRunEnd = options.onRunEnd;
     if (onRunEnd) {
       void done.then((ended) => {
@@ -921,6 +931,7 @@ export function createChatCoordinator(
     // Another user's run id gets the same answer as an unknown one.
     if (run) {
       if (run.userId !== userId) return false;
+      explicitlyCancelled.add(runId);
       run.controller.abort();
       return true;
     }
@@ -935,8 +946,9 @@ export function createChatCoordinator(
 
   const cancelAllFor: AgentLoop["cancelAllFor"] = (userId) => {
     let n = 0;
-    for (const run of active.values()) {
+    for (const [runId, run] of active) {
       if (run.userId !== userId) continue;
+      explicitlyCancelled.add(runId);
       run.controller.abort();
       n++;
     }
@@ -953,13 +965,14 @@ export function createChatCoordinator(
     conversationId,
   ) => {
     let stopped = 0;
-    for (const run of active.values()) {
+    for (const [runId, run] of active) {
       if (
         run.userId !== userId ||
         run.conversationId !== conversationId ||
         run.controller.signal.aborted
       )
         continue;
+      explicitlyCancelled.add(runId);
       run.controller.abort();
       stopped++;
     }
@@ -970,8 +983,9 @@ export function createChatCoordinator(
   // across users is the point: a shared bot's members' turns on it must stop too.
   const stopBot: AgentLoop["stopBot"] = (botId) => {
     let stopped = 0;
-    for (const run of active.values()) {
+    for (const [runId, run] of active) {
       if (run.botId !== botId || run.controller.signal.aborted) continue;
+      explicitlyCancelled.add(runId);
       run.controller.abort();
       stopped++;
     }

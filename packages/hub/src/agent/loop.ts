@@ -154,6 +154,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   /** OB-63: a shutdown stops follow-ups; the stored messages stay and nothing answers them. */
   let closing = false;
   /**
+   * Runs an explicit Stop aborted while they still go (see `ChatCoordinatorDeps`). Anything
+   * else cancelled once `closing` is set was interrupted by the Hub's shutdown.
+   */
+  const explicitlyCancelled = new Set<RunId>();
+  /**
    * OB-32: how many times each conversation was restarted. A turn notes it when it opens its
    * runtime session and saves the session only if it hasn't changed, so a turn a restart
    * stopped can't write back the session the restart dropped.
@@ -185,6 +190,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     scrubFit: sanitizers.scrubFit,
     cost,
     orderedBy,
+    isShutdownInterrupt: (runId) => closing && !explicitlyCancelled.has(runId),
   });
 
   const historyLoader = createHistoryLoader({
@@ -273,6 +279,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     restarts,
     orderedBy,
     isClosing: () => closing,
+    explicitlyCancelled,
     maxActivePerUser: limits.maxActivePerUser,
     maxActiveTasksPerUser: limits.maxActiveTasksPerUser,
     now,
@@ -895,6 +902,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     stopBot: chat.stopBot,
     get active() {
       return active.size;
+    },
+    hasActiveRun(conversationId) {
+      for (const run of active.values()) {
+        if (run.conversationId === conversationId) return true;
+      }
+      return false;
     },
     async close() {
       closing = true;
