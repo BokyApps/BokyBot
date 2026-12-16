@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { createStore, selectChatApprovals } from "@bokybot/client";
 import {
   type Bot,
   type BotId,
   type ConversationId,
   ErrorCode,
+  type Event,
   MAX_WAITING_MESSAGES,
   type MessageId,
   newId,
@@ -12,8 +14,15 @@ import {
   type RunId,
   type UserId,
 } from "@bokybot/protocol";
+import { tools } from "@bokybot/protocol/testing";
+import { createApprovals } from "../../approvals/service.ts";
 import type { ClientConnection } from "../../connection.ts";
 import { silentLogger } from "../../log.ts";
+import {
+  createProjectService,
+  type TaskService,
+} from "../../projects/service.ts";
+import { createProjectTools } from "../../projects/tools.ts";
 import type { LlmMessage } from "../../providers/index.ts";
 import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
 import { createEventStream } from "../../stream/index.ts";
@@ -31,6 +40,7 @@ import type { ActiveRun, AgentLoopOptions, TaskRunContext } from "./types.ts";
 
 describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
   function setup(opts?: {
+    onEvents?: (userId: UserId, events: readonly Event[]) => void;
     maxActivePerUser?: number;
     maxActiveTasksPerUser?: number;
     executeChatRun?: (
@@ -43,7 +53,11 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
   }) {
     const storage = memoryStorage();
     const alice = seedTenant(storage, "alice", "owner");
-    const stream = createEventStream({ storage, logger: silentLogger });
+    const stream = createEventStream({
+      storage,
+      logger: silentLogger,
+      ...(opts?.onEvents ? { onEvents: opts.onEvents } : {}),
+    });
     const sanitizers = createTextSanitizers({
       logger: silentLogger,
       quarantine: undefined,
@@ -496,6 +510,277 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     expect(h.active.size).toBe(0);
     expect(h.getRunStarts()).toBe(1);
   });
+
+  test("self-settle lets the active bot finish, while task_cancel always aborts its own turn", async () => {
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const h = setup({
+      executeChatRun: async (userId, _bot, run, controller): Promise<Run> => {
+        ready.resolve();
+        await release.promise;
+        return h.finish(
+          userId,
+          run.id,
+          controller.signal.aborted ? "cancelled" : "succeeded",
+        );
+      },
+    });
+    const { storage, stream, alice, coordinator } = h;
+    const userId = alice.user.id;
+    const isOwner = (id: UserId) => id === userId;
+    const service = createProjectService({
+      db: storage.db,
+      stream,
+      bots: storage.bots,
+      conversations: storage.conversations,
+      messages: storage.messages,
+      runs: storage.runs,
+      runtimeSessions: storage.runtimeSessions,
+      users: storage.users,
+      isOwner,
+      send: coordinator.send,
+      stopConversation: coordinator.stopConversation,
+    });
+    const task = await service.createTask(
+      userId,
+      { kind: "user" },
+      {
+        botId: alice.bot.id,
+        prompt: "Background work",
+      },
+    );
+    await ready.promise;
+    const runId = task.lastRunId;
+    const run = runId && h.active.get(runId);
+    if (!run || !runId) throw new Error("missing active run");
+    const ctx = {
+      userId,
+      bot: alice.bot,
+      conversationId: task.conversationId,
+      runId,
+      signal: run.controller.signal,
+      tainted: false,
+    };
+    const projectTools = createProjectTools({
+      service,
+      isOwner,
+      isFeatureEnabled: () => true,
+    });
+    const invoke = async (name: string) => {
+      const tool = projectTools.find((t) => t.def.spec.name === name);
+      if (!tool) throw new Error("missing task tool");
+      const result = await tool.run({ taskId: task.id }, ctx);
+      expect(result.status).toBe("ok");
+      return JSON.parse(result.output);
+    };
+    expect(await invoke("task_settle")).toMatchObject({
+      state: "settled",
+      cancelledRun: false,
+    });
+    expect(ctx.signal.aborted).toBe(false);
+    expect(await invoke("task_cancel")).toMatchObject({
+      state: "settled",
+      cancelledRun: true,
+    });
+    expect(ctx.signal.aborted).toBe(true);
+    release.resolve();
+    expect((await run.done).status).toBe("cancelled");
+    await service.close();
+    storage.close();
+  });
+
+  for (const name of ["task_cancel", "task_settle"]) {
+    test(`${name} stops an approval-paused task, its mirrored card and its follow-ups`, async () => {
+      const store = createStore();
+      const requested = Promise.withResolvers<void>();
+      let service: TaskService;
+      let abortedOnResume = false;
+      let decision: string | undefined;
+      const h = setup({
+        onEvents(_userId, events) {
+          store.applyEvents(events);
+          for (const event of events) {
+            if (event.type === "approval.requested") requested.resolve();
+            if (
+              event.type === "run.started" ||
+              event.type === "run.updated" ||
+              event.type === "run.finished"
+            ) {
+              service.onRunEvent(event);
+            }
+          }
+        },
+        executeChatRun: async (userId, bot, run, controller): Promise<Run> => {
+          const result = await approvals.authorize({
+            userId,
+            bot,
+            runId: run.id,
+            signal: controller.signal,
+            tool: tools.shell.spec,
+            risk: "exec",
+            args: { command: "echo hello" },
+            deviceId: h.alice.device.id,
+            tainted: false,
+            callId: newId("toolCall"),
+          });
+          abortedOnResume = controller.signal.aborted;
+          decision = result.decision;
+          return h.finish(
+            userId,
+            run.id,
+            abortedOnResume ? "cancelled" : "failed",
+          );
+        },
+      });
+      const { storage, stream, alice, coordinator } = h;
+      const userId = alice.user.id;
+      storage.bots.update(userId, alice.bot.id, { sandbox: { mode: "host" } });
+      storage.botDeviceApprovalModes.set(
+        userId,
+        alice.bot.id,
+        alice.device.id,
+        "paranoid",
+      );
+      storage.approvals.delete(userId, alice.approval.id);
+      const approvals = createApprovals({
+        storage,
+        stream,
+        logger: silentLogger,
+      });
+      const isOwner = (id: UserId) => storage.users.get(id)?.role === "owner";
+      let now = T0 + 1000;
+      service = createProjectService({
+        db: storage.db,
+        stream,
+        bots: storage.bots,
+        conversations: storage.conversations,
+        messages: storage.messages,
+        runs: storage.runs,
+        runtimeSessions: storage.runtimeSessions,
+        users: storage.users,
+        isOwner,
+        now: () => now,
+        send: coordinator.send,
+        cancelApprovalsForConversation: approvals.cancelForConversation,
+        stopConversation: coordinator.stopConversation,
+      });
+      const main = storage.conversations.getOrCreateMain(userId, {
+        id: newId("conversation"),
+        botId: alice.bot.id,
+        title: "Main",
+        at: now,
+      });
+      stream.publish(userId, {
+        type: "conversation.created",
+        data: { conversation: main },
+      });
+      const actor = { kind: "user" } as const;
+      const task = await service.createTask(userId, actor, {
+        botId: alice.bot.id,
+        prompt: "Work in the background",
+        sourceConversationId: main.id,
+      });
+      await requested.promise;
+      const run = task.lastRunId && h.active.get(task.lastRunId);
+      if (!run) throw new Error("missing active task run");
+      const { conversationId } = task;
+      await coordinator.send(userId, {
+        conversationId,
+        text: "queued follow-up",
+      });
+      const before = service.scheduleCheckin(userId, actor, {
+        taskId: task.id,
+        note: "follow up",
+      });
+      expect(before.lastRunStatus).toBe("awaiting_approval");
+      const [card] = selectChatApprovals(store.getState(), conversationId);
+      if (!card) throw new Error("missing approval card");
+      expect(card.status).toBe("pending");
+      expect(selectChatApprovals(store.getState(), main.id)).toEqual([card]);
+
+      const other = seedTenant(storage, "other", "owner");
+      for (const attempt of [
+        () => service.cancelTask(other.user.id, actor, task.id),
+        () =>
+          service.updateTask(other.user.id, actor, {
+            taskId: task.id,
+            state: "settled",
+          }),
+      ]) {
+        expect(attempt).toThrow(
+          expect.objectContaining({ code: ErrorCode.NotFound }),
+        );
+      }
+      expect(service.getTask(userId, actor, task.id)).toEqual(before);
+      expect(run.controller.signal.aborted).toBe(false);
+      expect(
+        storage.approvals.listPendingForConversation(userId, conversationId),
+      ).toEqual([card]);
+
+      const tool = createProjectTools({
+        service,
+        isOwner,
+        isFeatureEnabled: () => true,
+      }).find((t) => t.def.spec.name === name);
+      if (!tool) throw new Error("missing task tool");
+      const ctx = {
+        userId,
+        bot: alice.bot,
+        conversationId: main.id,
+        runId: alice.run.id,
+        signal: new AbortController().signal,
+        tainted: false,
+      };
+      const result = await tool.run({ taskId: task.id }, ctx);
+      expect(result.status).toBe("ok");
+      expect(JSON.parse(result.output)).toEqual({
+        taskId: task.id,
+        state: "settled",
+        settledAt: new Date(now).toISOString(),
+        cancelledRun: true,
+        cancelledApprovals: 1,
+        cancelledCheckins: 1,
+      });
+      expect((await run.done).status).toBe("cancelled");
+      expect(abortedOnResume).toBe(true);
+      expect(decision).toBe("deny");
+      expect(approvals.pending).toBe(0);
+      expect(
+        storage.events
+          .list(userId)
+          .filter((e) => e.type === "approval.resolved"),
+      ).toMatchObject([
+        { data: { approval: { id: card.id, status: "cancelled" } } },
+      ]);
+      expect(
+        selectChatApprovals(store.getState(), conversationId),
+      ).toMatchObject([{ id: card.id, status: "cancelled" }]);
+      expect(selectChatApprovals(store.getState(), main.id)).toEqual([]);
+      const saved = service.getTask(userId, actor, task.id);
+      expect(saved).toMatchObject({
+        state: "settled",
+        lastRunStatus: "cancelled",
+      });
+      expect(saved.checkinAt).toBeUndefined();
+      expect(saved.checkinPrompt).toBeUndefined();
+      expect(storage.messages.listByConversation(userId, main.id)).toHaveLength(
+        0,
+      );
+      now += 24 * 60 * 60 * 1000;
+      service.tick();
+      expect(h.active.size).toBe(0);
+      expect(h.getRunStarts()).toBe(1);
+      const again = await tool.run({ taskId: task.id }, ctx);
+      expect(JSON.parse(again.output)).toMatchObject({
+        cancelledRun: false,
+        cancelledApprovals: 0,
+        cancelledCheckins: 0,
+      });
+      await service.close();
+      approvals.close();
+      storage.close();
+    });
+  }
 
   test("conversation.restart bumps restart counter and conversation.delete refuses main chats (OB-61)", async () => {
     const { storage, alice, restarts, coordinator, fakeConn } = setup();

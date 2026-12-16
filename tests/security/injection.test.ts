@@ -456,13 +456,14 @@ describe("SEC-21: the bot can't change its own policies, ACLs or configuration t
       "memory_update",
       // Background task threads, owner-only, gated on `projects` feature and restricted to
       // active bots owned by the owner. Reads (`task_list`) mark `source: "memory"` and taint
-      // runs; mutations (`task_spawn`, `task_checkin`, `task_handoff`, `task_settle`) mark `source: "hub"`,
+      // runs. Mutations use `source: "hub"`,
       // `taints: false`, `ownProjects: true`, and refuse unattended runs.
       "task_spawn",
       "task_list",
       "task_checkin",
       "task_handoff",
       "task_settle",
+      "task_cancel",
       // H-30: the caller's own routines on this bot only; refused unattended or tainted.
       "routines",
       "sandbox",

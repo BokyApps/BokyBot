@@ -218,10 +218,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     runtimeAccounts: storage.runtimeAccounts,
     send: (userId, params, origin) =>
       wired(agentLoop, "the agent loop").send(userId, params, origin),
-    stopConversation: (userId, conversationId) =>
+    cancelApprovalsForConversation: approvals.cancelForConversation,
+    stopConversation: (userId, conversationId, opts) =>
       wired(agentLoop, "the agent loop").stopConversation(
         userId,
         conversationId,
+        opts,
       ),
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
     isFeatureEnabled: () => feature("projects"),
