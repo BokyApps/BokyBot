@@ -80,7 +80,7 @@ class FileUploadNormalizerHelperTest {
     // The default helper's re-encoder fails the test if it runs.
     val outcome = helper().evaluate(picked.size.toLong()) { ByteArrayInputStream(picked) }
     assertTrue(outcome is Outcome.Repaired)
-    assertArrayEquals(header + bytesOf(0xFF, 0xD9), (outcome as Outcome.Repaired).bytes)
+    assertArrayEquals(picked + bytesOf(0xFF, 0xD9), (outcome as Outcome.Repaired).bytes)
   }
 
   @Test
