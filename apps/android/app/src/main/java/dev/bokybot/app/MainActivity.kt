@@ -5,6 +5,7 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -121,6 +122,8 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     private const val PREF_NOTIFICATIONS_PROMPTED = "notifications.prompted"
     private const val PREF_DOWNLOAD_NOTIFICATIONS_ASKED = "downloads.notifications_asked"
     private const val PREF_PUSH_USER_DISABLED_PREFIX = "push.user_disabled."
+    private const val PREF_WEB_THEME_BG = "web.theme.bg"
+    private const val PREF_WEB_THEME_DARK = "web.theme.isDark"
     private const val PUSH_REGISTER_TIMEOUT_MS = 30_000L
   }
 
@@ -129,6 +132,8 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   private lateinit var host: HubWebViewHost
 
   private var showPhoneControls by mutableStateOf(false)
+  private var webThemeBg by mutableStateOf<androidx.compose.ui.graphics.Color?>(null)
+  private var webThemeIsDark by mutableStateOf<Boolean?>(null)
 
   /** A deep link for a Hub the WebView is not showing yet; the bind for that Hub uses it. */
   private var pendingFragment: Pair<String, String>? = null
@@ -248,6 +253,7 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    applySavedWebTheme()
     container.notifier.ensureChannels()
     host = HubWebViewHost(this, container, this)
     onBackPressedDispatcher.addCallback(this, backCallback)
@@ -365,8 +371,21 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
         if (showPhoneControls) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-      val hub = activeHub
+    val hub = activeHub
+    val showingWeb = hubs.isNotEmpty() && hub != null && !showPhoneControls && page.status != HubWebViewHost.PageStatus.ERROR
+    val systemBackground = MaterialTheme.colorScheme.background
+    val backdropColor = if (showingWeb && webThemeBg != null) webThemeBg!! else systemBackground
+
+    LaunchedEffect(showingWeb, webThemeIsDark, systemBackground) {
+      val dark = webThemeIsDark
+      if (showingWeb && dark != null) {
+        Insets.applyBarAppearance(this@MainActivity, window.decorView, dark)
+      } else {
+        Insets.applyBarAppearance(this@MainActivity, window.decorView)
+      }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(backdropColor)) {
       if (hubs.isEmpty() || hub == null) {
         OnboardingScreen(
           onConnect = { url, label -> viewModel.addHub(url, label) },
@@ -736,6 +755,34 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
 
   override fun onSessionChanged() {
     viewModel.refreshSignedIn()
+  }
+
+  override fun onThemeChanged(bgHex: String, surfaceHex: String, isDark: Boolean) {
+    container.prefs.put(PREF_WEB_THEME_BG, bgHex)
+    container.prefs.put(PREF_WEB_THEME_DARK, if (isDark) "true" else "false")
+    applyWebTheme(bgHex, isDark)
+  }
+
+  private fun applySavedWebTheme() {
+    val bgHex = container.prefs.get(PREF_WEB_THEME_BG) ?: return
+    val isDark = container.prefs.get(PREF_WEB_THEME_DARK) == "true"
+    applyWebTheme(bgHex, isDark)
+  }
+
+  private fun applyWebTheme(bgHex: String, isDark: Boolean) {
+    if (isFinishing || isDestroyed) return
+    val argb =
+      try {
+        Color.parseColor(bgHex)
+      } catch (_: IllegalArgumentException) {
+        return
+      }
+    webThemeBg = androidx.compose.ui.graphics.Color(argb)
+    webThemeIsDark = isDark
+    window.decorView.setBackgroundColor(argb)
+    if (!showPhoneControls) {
+      Insets.applyBarAppearance(this, window.decorView, isDark)
+    }
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────────────

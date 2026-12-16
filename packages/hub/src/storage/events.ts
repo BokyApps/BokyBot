@@ -105,6 +105,8 @@ function describeEvent(e: Event): { owner?: string; conversationId?: string } {
     case "hub.update.changed":
     // A user's own notification categories: only `push.preferences.set` emits it, to the caller.
     case "push.preferences.changed":
+    // A user's own UI appearance preferences: only `user.preferences.set` emits it, to the caller.
+    case "user.preferences.changed":
     case "user.approvalMode.changed":
     // Security and Approvals: only `approval.setBotDeviceMode` emits it, to the caller.
     case "approval.botDeviceMode.changed":

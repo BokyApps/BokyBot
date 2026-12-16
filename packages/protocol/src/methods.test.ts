@@ -5,6 +5,7 @@ import {
   ChatSendParams,
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
+  DEFAULT_UI_PREFERENCES,
   decodeFrame,
   ErrorCode,
   EVENT_TYPES,
@@ -28,6 +29,8 @@ import {
   TOOL_CALL_SIGNED_FIELDS,
   ToolCallParams,
   ToolResultParams,
+  UiPreferences,
+  UiPreferencesPatch,
 } from "./index.ts";
 
 // Format-valid samples. Real signing is exercised in signing.test.ts and pairing.test.ts.
@@ -2590,6 +2593,22 @@ const samples: Record<
         },
       },
     },
+    "user.preferences.get": {
+      params: {},
+      result: { preferences: { ...DEFAULT_UI_PREFERENCES } },
+    },
+    "user.preferences.set": {
+      params: {
+        themeScheme: "catppuccin" as const,
+        themeMode: "dark" as const,
+      },
+      result: {
+        preferences: {
+          themeScheme: "catppuccin" as const,
+          themeMode: "dark" as const,
+        },
+      },
+    },
     // Background tasks (mini T3 Code).
     "task.list": {
       params: {
@@ -3527,6 +3546,29 @@ describe("notification preferences schemas and strict validation", () => {
       NotificationPreferences.safeParse({
         ...DEFAULT_NOTIFICATION_PREFERENCES,
         extra: true,
+      }).success,
+    ).toBe(false);
+  });
+
+  test("UiPreferences and UiPreferencesPatch validate closed scheme/mode enums and reject unknown keys", () => {
+    expect(UiPreferences.safeParse(DEFAULT_UI_PREFERENCES).success).toBe(true);
+    expect(UiPreferencesPatch.safeParse({}).success).toBe(true);
+    expect(
+      UiPreferencesPatch.safeParse({
+        themeScheme: "everforest",
+        themeMode: "light",
+      }).success,
+    ).toBe(true);
+    expect(
+      UiPreferencesPatch.safeParse({ themeScheme: "nonexistent" }).success,
+    ).toBe(false);
+    expect(UiPreferencesPatch.safeParse({ themeMode: "sepia" }).success).toBe(
+      false,
+    );
+    expect(
+      UiPreferences.safeParse({
+        ...DEFAULT_UI_PREFERENCES,
+        extra: "nope",
       }).success,
     ).toBe(false);
   });

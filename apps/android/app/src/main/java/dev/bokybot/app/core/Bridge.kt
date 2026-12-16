@@ -33,6 +33,13 @@ sealed interface BridgeMessage {
   /** `phoneControls.open`: the page asks for the native Phone Controls screen. */
   data object PhoneControlsOpen : BridgeMessage
 
+  /** `theme.changed`: the page notifies the shell of its active theme backdrop and polarity. */
+  data class ThemeChanged(
+    val bgHex: String,
+    val surfaceHex: String,
+    val isDark: Boolean,
+  ) : BridgeMessage
+
   /** A well-formed message of a type this version does not know. Ignored, not an error. */
   data object Unknown : BridgeMessage
 
@@ -86,6 +93,8 @@ object Bridge {
 
   private val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
 
+  private val HEX_COLOR = Regex("^#[0-9a-fA-F]{6}$")
+
   /** Parses one page message. Never throws; bad input is [BridgeMessage.Invalid]. */
   fun parse(raw: String): BridgeMessage {
     // Each UTF-16 unit is at least one UTF-8 byte: a string longer than the cap in chars is
@@ -119,6 +128,7 @@ object Bridge {
       "bots" -> bots(object0)
       "widget.pin" -> widgetPin(object0)
       "phoneControls.open" -> BridgeMessage.PhoneControlsOpen
+      "theme.changed" -> themeChanged(object0)
       else -> BridgeMessage.Unknown
     }
   }
@@ -231,5 +241,13 @@ object Bridge {
     val botId = message.opt("botId") as? String ?: return BridgeMessage.Invalid
     if (!ID.matches(botId)) return BridgeMessage.Invalid
     return BridgeMessage.WidgetPin(botId)
+  }
+
+  private fun themeChanged(message: JSONObject): BridgeMessage {
+    val bg = message.opt("bg") as? String ?: return BridgeMessage.Invalid
+    val surface = message.opt("surface") as? String ?: return BridgeMessage.Invalid
+    val isDark = message.opt("isDark") as? Boolean ?: return BridgeMessage.Invalid
+    if (!HEX_COLOR.matches(bg) || !HEX_COLOR.matches(surface)) return BridgeMessage.Invalid
+    return BridgeMessage.ThemeChanged(bg, surface, isDark)
   }
 }

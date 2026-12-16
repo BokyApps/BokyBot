@@ -334,14 +334,14 @@ export function ChatView({
               onClick={powerUser.openNeedsYou}
               aria-label={`Needs You (${powerUser.needsYouCount})`}
               title={`Needs You (${powerUser.needsYouCount} pending)`}
-              className={`flex w-full items-center rounded-card border border-amber-500/40 bg-amber-500/12 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300 ${
+              className={`flex w-full items-center rounded-card border border-warning/40 bg-warning/12 text-xs font-medium text-warning hover:bg-warning/20 ${
                 botsRail
                   ? "justify-center px-1 py-1.5"
                   : "justify-between px-2.5 py-1.5"
               }`}
             >
               {botsRail ? null : <span>Needs You</span>}
-              <span className="rounded-full bg-amber-500/25 px-1.5 py-0.5 font-mono text-[11px] font-semibold">
+              <span className="rounded-full bg-warning/25 px-1.5 py-0.5 font-mono text-[11px] font-semibold">
                 {powerUser.needsYouCount}
               </span>
             </button>

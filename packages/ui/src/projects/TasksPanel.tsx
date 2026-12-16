@@ -96,7 +96,7 @@ function StatusIndicator({ kind }: { kind: TaskStatusKind }) {
           aria-label="Needs attention"
           title="Needs your attention"
           data-status="attention"
-          className="size-2 shrink-0 rounded-full bg-amber-500"
+          className="size-2 shrink-0 rounded-full bg-warning"
         />
       );
     case "succeeded":
