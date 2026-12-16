@@ -639,6 +639,62 @@ describe("never losing (or inventing) a dictation", () => {
     expect(env.posts).toHaveLength(0);
   });
 
+  test("a suspended AudioContext does not trigger a false silence verdict", async () => {
+    const env = fakeEnv({ amplitude: 0 });
+    const baseGraph = env.env.createAudioGraph;
+    env.env.createAudioGraph = (stream) => {
+      const g = baseGraph?.(stream);
+      return g ? { ...g, isRunning: () => false } : undefined;
+    };
+    const s = renderComposer(env);
+    await shortcut();
+    await settle();
+    env.advance(900);
+    await shortcut();
+    await settle();
+    expect(env.posts).toHaveLength(1);
+    expect(s.box().value).toBe("hello world");
+  });
+
+  test("the dictation shortcut is ignored while a modal dialog (e.g. Settings) is open", async () => {
+    const env = fakeEnv();
+    const s = renderComposer(env);
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    try {
+      await shortcut();
+      await settle();
+      expect(s.q.queryByTestId("dictation-strip")).toBeNull();
+    } finally {
+      modal.remove();
+    }
+  });
+
+  test("starting a new recording clears a stale failed clip banner", async () => {
+    const env = fakeEnv({ failOnce: true });
+    const s = renderComposer(env);
+    await shortcut();
+    await settle();
+    env.advance(900);
+    await shortcut();
+    await settle();
+    expect(s.q.getByTestId("dictation-failure")).toBeTruthy();
+
+    await shortcut();
+    await settle();
+    expect(s.q.queryByTestId("dictation-failure")).toBeNull();
+    env.advance(100);
+    await shortcut();
+    await settle();
+    // Recording #2 was too short: its error is shown, not masked by #1's failure.
+    expect(s.q.queryByTestId("dictation-failure")).toBeNull();
+    expect(s.q.getByTestId("dictation-error").textContent).toContain(
+      "No speech",
+    );
+  });
+
   test("a refused microphone explains itself and keeps the draft", async () => {
     const env = fakeEnv();
     env.env.getUserMedia = async () => {

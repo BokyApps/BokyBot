@@ -27,10 +27,12 @@ object MicPermissionPolicy {
   fun outcome(
     granted: Boolean,
     shouldShowRationale: Boolean,
+    askedBefore: Boolean = true,
   ): Outcome =
     when {
       granted -> Outcome.GRANT
       shouldShowRationale -> Outcome.DENY
+      !askedBefore -> Outcome.DENY
       else -> Outcome.DENY_OPEN_SETTINGS
     }
 

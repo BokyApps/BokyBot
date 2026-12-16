@@ -37,6 +37,8 @@ export const STT_TIMEOUT_MS = 90_000;
  * almost certainly not speech (about 18 s of 28 kbit/s Opus, a few seconds of AAC).
  */
 export const TINY_CLIP_BYTES = 64 * 1024;
+/** Tighter cap for single-word "you" so normal multi-second utterances aren't dropped. */
+const SINGLE_WORD_TINY_CLIP_BYTES = 16 * 1024;
 
 /**
  * Whisper-family models invent these when a clip holds only silence or noise (from their
@@ -44,7 +46,6 @@ export const TINY_CLIP_BYTES = 64 * 1024;
  * conservative: an everyday phrase a person might dictate ("thank you") is not here.
  */
 const SILENCE_HALLUCINATIONS = new Set([
-  "you",
   "thanks for watching",
   "thank you for watching",
   "thank you so much for watching",
@@ -86,6 +87,7 @@ export function isLikelySilenceHallucination(
     .replace(/[.,!?;:…'"“”‘’]/gu, "")
     .replace(/\s+/gu, " ")
     .trim();
+  if (normalized === "you") return clipBytes <= SINGLE_WORD_TINY_CLIP_BYTES;
   return SILENCE_HALLUCINATIONS.has(normalized);
 }
 

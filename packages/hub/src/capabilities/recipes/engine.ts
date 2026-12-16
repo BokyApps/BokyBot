@@ -390,6 +390,8 @@ function buildMultipart(
           "recipe_input",
           "This recipe needs an audio file for this request.",
         );
+      if (attachment.size > STT_AUDIO_MAX_BYTES)
+        throw new RecipeError("shape", "recipe_bad_body");
       form.set(key, attachment, audioFilenameForMime(attachment.type));
       continue;
     }

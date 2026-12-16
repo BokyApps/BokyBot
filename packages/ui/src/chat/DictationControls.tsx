@@ -408,7 +408,7 @@ export function DictationNotices({ dictation }: { dictation: Dictation }) {
           type="button"
           aria-label="Dismiss"
           onClick={dictation.clearError}
-          className="flex min-h-9 min-w-9 items-center justify-center rounded-card text-muted hover:text-fg"
+          className="flex min-h-11 min-w-11 items-center justify-center rounded-card text-muted hover:text-fg"
         >
           <span aria-hidden="true" className="icon-mask icon-x size-4" />
         </button>

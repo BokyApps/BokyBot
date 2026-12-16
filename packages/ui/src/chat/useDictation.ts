@@ -67,6 +67,8 @@ export interface AnalyserLike {
 
 export interface AudioGraph {
   analyser: AnalyserLike;
+  /** False while a suspended AudioContext has not started running yet. */
+  isRunning?: () => boolean;
   close(): void;
 }
 
@@ -116,26 +118,41 @@ function browserAudioGraph(stream: MediaStream): AudioGraph | undefined {
   };
   const Ctor = scope.AudioContext ?? scope.webkitAudioContext;
   if (typeof Ctor !== "function") return undefined;
+  let context: AudioContext | undefined;
   try {
-    const context = new Ctor();
+    context = new Ctor();
     const source = context.createMediaStreamSource(stream);
     const analyser = context.createAnalyser();
     analyser.fftSize = 1024;
     analyser.smoothingTimeConstant = 0.2;
     source.connect(analyser);
+    // WebKit/Safari only pulls samples through an AnalyserNode connected to a sink;
+    // a 0-gain node keeps it silent while driving live readings.
+    let sink: GainNode | undefined;
+    if (typeof context.createGain === "function" && context.destination) {
+      sink = context.createGain();
+      sink.gain.value = 0;
+      analyser.connect(sink);
+      sink.connect(context.destination);
+    }
     void context.resume?.().catch(() => {});
+    const ctx = context;
     return {
       analyser,
+      isRunning: () => ctx.state === "running",
       close: () => {
         try {
           source.disconnect();
+          analyser.disconnect();
+          sink?.disconnect();
         } catch {
           // Already disconnected.
         }
-        void context.close().catch(() => {});
+        void ctx.close().catch(() => {});
       },
     };
   } catch {
+    void context?.close?.().catch(() => {});
     return undefined;
   }
 }
@@ -447,14 +464,17 @@ export function useDictation(options: {
       const at = s.env.now();
       if (at - s.lastFrame >= 33) {
         s.lastFrame = at;
-        graph.analyser.getByteTimeDomainData(samples);
-        const level = rmsOfBytes(samples);
-        s.samples += 1;
-        if (level > s.peakRms) s.peakRms = level;
-        s.levels.push(level);
-        if (s.levels.length > WAVEFORM_BARS) s.levels.shift();
-        for (const listener of levelListeners.current)
-          listener(s.levels, level);
+        const running = graph.isRunning ? graph.isRunning() : true;
+        if (running) {
+          graph.analyser.getByteTimeDomainData(samples);
+          const level = rmsOfBytes(samples);
+          s.samples += 1;
+          if (level > s.peakRms) s.peakRms = level;
+          s.levels.push(level);
+          if (s.levels.length > WAVEFORM_BARS) s.levels.shift();
+          for (const listener of levelListeners.current)
+            listener(s.levels, level);
+        }
       }
       s.frameId = s.env.frame(loop);
     };
@@ -466,6 +486,7 @@ export function useDictation(options: {
       const { available, botId } = latest.current;
       if (phaseRef.current !== "idle" || !available || !botId) return;
       setError(undefined);
+      setFailure(undefined);
       const env = resolveEnv(latest.current.env);
       if (!env.getUserMedia || !env.createRecorder) {
         setError(
@@ -593,7 +614,11 @@ export function useDictation(options: {
   const onPointerDown = useCallback(
     (event: PointerEvent<HTMLButtonElement>) => {
       if (event.button !== 0 || !latest.current.available) return;
-      if (phaseRef.current !== "idle") return;
+      if (phaseRef.current !== "idle") {
+        // A fresh tap to stop/cancel must never be swallowed by the prior release's suppression window.
+        suppressClickUntil.current = 0;
+        return;
+      }
       try {
         event.currentTarget.setPointerCapture?.(event.pointerId);
       } catch {
@@ -711,8 +736,9 @@ export function useDictation(options: {
       // Keyboard activation (Enter/Space) or a click without pointer events.
       if (phaseRef.current === "idle") void begin("toggle");
       else if (phaseRef.current === "recording") stop();
+      else if (phaseRef.current === "permission") cancel();
     },
-    [begin, stop],
+    [begin, cancel, stop],
   );
 
   // ── Keyboard: the synced shortcut toggles, Escape cancels ──────────────────
@@ -723,6 +749,7 @@ export function useDictation(options: {
     const me = Symbol("dictation");
     if (hasShortcut) shortcutOwners.push(me);
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if (event.key === "Escape" && phaseRef.current !== "idle") {
         event.preventDefault();
         event.stopPropagation();
@@ -730,6 +757,12 @@ export function useDictation(options: {
         return;
       }
       if (shortcutOwners.at(-1) !== me) return;
+      if (
+        phaseRef.current === "idle" &&
+        typeof document !== "undefined" &&
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+      )
+        return;
       if (!matchesShortcut(event, latest.current.shortcut)) return;
       event.preventDefault();
       if (!latest.current.available) {
@@ -751,9 +784,15 @@ export function useDictation(options: {
   useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") stop();
+      if (
+        document.visibilityState === "hidden" &&
+        phaseRef.current === "recording"
+      )
+        stop();
     };
-    const onPageHide = () => stop();
+    const onPageHide = () => {
+      if (phaseRef.current === "recording") stop();
+    };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
     return () => {
@@ -761,6 +800,17 @@ export function useDictation(options: {
       window.removeEventListener("pagehide", onPageHide);
     };
   }, [stop]);
+
+  // Switching bots without unmounting drops any in-flight recording or failed clip
+  // so a Retry never sends one bot's audio to another.
+  const activeBotRef = useRef(options.botId);
+  useEffect(() => {
+    if (activeBotRef.current === options.botId) return;
+    activeBotRef.current = options.botId;
+    cancel();
+    setFailure(undefined);
+    setError(undefined);
+  }, [options.botId, cancel]);
 
   // Leaving the chat (unmount) frees the microphone and sends nothing.
   useEffect(() => () => cancel(), [cancel]);

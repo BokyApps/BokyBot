@@ -24,7 +24,7 @@ export const DICTATION_BITRATE = 28_000;
 /** A clip shorter than this is a slip of the finger, not dictation. */
 export const MIN_CLIP_MS = 400;
 /** Peak RMS (0..1) below which a whole clip counts as silence. */
-export const SILENCE_PEAK_RMS = 0.01;
+export const SILENCE_PEAK_RMS = 0.004;
 /** Analyser frames needed before the silence rule may judge a clip. */
 export const MIN_LEVEL_SAMPLES = 5;
 /** Bars in the live waveform. */
@@ -201,9 +201,9 @@ export function releaseAction(input: {
   locked: boolean;
   recording: boolean;
 }): ReleaseAction {
-  if (input.heldMs < TAP_MAX_MS || input.locked || !input.recording)
-    return "handsfree";
+  if (input.locked) return "handsfree";
   if (input.cancelArmed) return "cancel";
+  if (input.heldMs < TAP_MAX_MS || !input.recording) return "handsfree";
   return "stop";
 }
 

@@ -79,6 +79,13 @@ wav.writeUInt16LE(2, 32);
 wav.writeUInt16LE(16, 34);
 wav.write("data", 36);
 wav.writeUInt32LE(16000, 40);
+// Fill with a 440 Hz tone so the browser's silence guard sees real audio energy.
+for (let i = 0; i < 8000; i++) {
+  wav.writeInt16LE(
+    Math.round(Math.sin((2 * Math.PI * 440 * i) / 8000) * 12000),
+    44 + i * 2,
+  );
+}
 let transcriptions = 0;
 let speeches = 0;
 const adapters: CapabilityAdapter[] = (["stt", "tts"] as const).map((slot) => ({

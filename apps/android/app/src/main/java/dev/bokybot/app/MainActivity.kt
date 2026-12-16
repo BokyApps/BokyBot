@@ -143,6 +143,8 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
 
   private var fileCallback: ValueCallback<Array<Uri>>? = null
   private val micRequests = MicPermissionPolicy.PendingSlot<PermissionRequest>()
+  private var micPromptInFlight = false
+  private var micAskedBeforeLaunch = false
   private var pendingDownload: PendingDownload? = null
   private var notificationPermissionWait: ((Boolean) -> Unit)? = null
 
@@ -174,9 +176,11 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
 
   private val micPermission =
     registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      micPromptInFlight = false
       val request = micRequests.take() ?: return@registerForActivityResult
       val rationale = shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
-      when (MicPermissionPolicy.outcome(granted, rationale)) {
+      if (!granted && rationale) markMicPermissionAsked()
+      when (MicPermissionPolicy.outcome(granted, rationale, askedBefore = micAskedBeforeLaunch)) {
         MicPermissionPolicy.Outcome.GRANT ->
           request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
         MicPermissionPolicy.Outcome.DENY -> {
@@ -312,6 +316,7 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     pagePushCallback = null
     fileCallback?.onReceiveValue(null)
     fileCallback = null
+    micPromptInFlight = false
     micRequests.take()?.deny()
     notificationPermissionWait = null
     if (::host.isInitialized) host.destroy()
@@ -632,11 +637,28 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     }
   }
 
+  private fun wasMicPermissionAsked(): Boolean =
+    getSharedPreferences("boky_mic_prefs", MODE_PRIVATE).getBoolean("asked_record_audio", false)
+
+  private fun markMicPermissionAsked() {
+    getSharedPreferences("boky_mic_prefs", MODE_PRIVATE)
+      .edit()
+      .putBoolean("asked_record_audio", true)
+      .apply()
+  }
+
   override fun requestMicrophone(request: PermissionRequest) {
     micRequests.replace(request)?.deny()
+    if (micPromptInFlight) return
+    micAskedBeforeLaunch =
+      wasMicPermissionAsked() ||
+      shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+    markMicPermissionAsked()
+    micPromptInFlight = true
     try {
       micPermission.launch(Manifest.permission.RECORD_AUDIO)
     } catch (_: Exception) {
+      micPromptInFlight = false
       micRequests.cancel(request)
       request.deny()
     }

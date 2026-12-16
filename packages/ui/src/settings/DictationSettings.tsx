@@ -94,6 +94,8 @@ export function DictationSettings() {
     if (!recording) return;
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopPropagation();
       setRecording(false);
       return;
     }

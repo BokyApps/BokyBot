@@ -24,10 +24,18 @@ class MicPermissionPolicyTest {
   }
 
   @Test
-  fun `a permanent refusal offers App Settings`() {
+  fun `a first-time dismiss without rationale only denies so Android can ask again`() {
+    assertEquals(
+      Outcome.DENY,
+      MicPermissionPolicy.outcome(granted = false, shouldShowRationale = false, askedBefore = false),
+    )
+  }
+
+  @Test
+  fun `a permanent refusal after an earlier prompt offers App Settings`() {
     assertEquals(
       Outcome.DENY_OPEN_SETTINGS,
-      MicPermissionPolicy.outcome(granted = false, shouldShowRationale = false),
+      MicPermissionPolicy.outcome(granted = false, shouldShowRationale = false, askedBefore = true),
     )
   }
 
