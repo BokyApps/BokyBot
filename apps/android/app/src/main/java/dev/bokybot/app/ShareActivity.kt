@@ -1,9 +1,7 @@
 package dev.bokybot.app
 
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +14,7 @@ import androidx.core.content.IntentCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
+import dev.bokybot.app.core.OwnProviders
 import dev.bokybot.app.core.SharePolicy
 import dev.bokybot.app.share.PendingShares
 import dev.bokybot.app.share.ShareFiles
@@ -201,36 +200,8 @@ class ShareActivity : AppCompatActivity() {
       emptyList()
     }
 
-  /**
-   * This app's own provider authorities, from the package manager rather than a constant, so
-   * a provider added later is refused without a code change. The download FileProvider is the
-   * one today; a sender must never make us read our own private files through it.
-   */
-  private fun ownAuthorities(): Set<String> =
-    try {
-      val info =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-          packageManager.getPackageInfo(
-            packageName,
-            PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS.toLong()),
-          )
-        } else {
-          @Suppress("DEPRECATION")
-          packageManager.getPackageInfo(packageName, PackageManager.GET_PROVIDERS)
-        }
-      info.providers
-        ?.flatMap { provider ->
-          provider.authority?.split(';').orEmpty().mapNotNull { part ->
-            part.trim().takeIf { it.isNotEmpty() }
-          }
-        }
-        ?.toSet()
-        .orEmpty()
-    } catch (_: Exception) {
-      // The provider list is the rule; if it cannot be read, the one provider this app
-      // ships is still refused rather than letting a share through unchecked.
-      setOf("$packageName.downloads")
-    }
+  /** This app's own provider authorities ([OwnProviders]); a sender may never name one. */
+  private fun ownAuthorities(): Set<String> = OwnProviders.authorities(this)
 
   /**
    * Copies the accepted files into a fresh directory. A file over a cap is skipped and counted

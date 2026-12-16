@@ -15,8 +15,8 @@ import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.protocol.TraceStep
 
 /**
- * Describes the incremental persistent changes produced by one batched reducer pass so Room can
- * apply a minimal SQLite transaction instead of rewriting the whole state snapshot.
+ * Describes the incremental persistent changes produced by one batched reducer pass so the cache can
+ * apply a minimal update instead of rewriting the whole state snapshot.
  *
  * Historical `trace_steps` are NEVER included here — traces remain purely in-memory LRU.
  */
@@ -73,7 +73,7 @@ object HubStateReducer {
 
   /**
    * Reduces a batch of events in a single mutable-draft pass, copying only the top-level maps
-   * actually mutated by events in the batch and producing a [HubCacheDelta] for Room.
+   * actually mutated by events in the batch and producing a [HubCacheDelta] for the cache.
    */
   fun applyBatch(
     state: HubState,
