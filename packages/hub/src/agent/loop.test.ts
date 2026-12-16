@@ -989,7 +989,7 @@ describe("OB-63 a message sent while the bot works waits for it", () => {
       );
     });
 
-    test("an explicit cancel ends the run cancelled with no hub_restart error", async () => {
+    test("an explicit cancel ends the run cancelled with no hub_restart error and persists stop intent immediately", async () => {
       const { h, started } = blocked();
       const sent = await h.agent.send(h.alice.user.id, {
         conversationId: h.alice.conversation.id,
@@ -997,6 +997,9 @@ describe("OB-63 a message sent while the bot works waits for it", () => {
       });
       await started;
       expect(h.agent.cancel(h.alice.user.id, sent.runId)).toBe(true);
+      // Persisted synchronously before the run finishes, so a crash mid-abort won't resume it.
+      const mid = h.storage.runs.get(h.alice.user.id, sent.runId);
+      expect(mid?.error?.code).toBe("user_stopped");
       const run = await sent.done;
       expect(run.status).toBe("cancelled");
       expect(run.error).toBeUndefined();
@@ -1016,6 +1019,28 @@ describe("OB-63 a message sent while the bot works waits for it", () => {
       const run = await sent.done;
       expect(run.status).toBe("cancelled");
       expect(run.error).toBeUndefined();
+    });
+
+    test("a late cancel after shutdown starts does not erase hub_restart, and send is refused while closing", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      const closing = h.agent.close();
+      // Late cancel arrives after shutdown already aborted the controller.
+      h.agent.cancel(h.alice.user.id, sent.runId);
+      await expect(
+        h.agent.send(h.alice.user.id, {
+          conversationId: h.alice.conversation.id,
+          text: "too late",
+        }),
+      ).rejects.toThrow("hub is stopping");
+      await closing;
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error?.code).toBe(HUB_RESTART_ERROR_CODE);
     });
   });
 

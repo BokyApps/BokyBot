@@ -282,25 +282,17 @@ export function runsRepo(db: Database) {
     },
 
     /**
-     * Ends every run no process is driving any more (a hard crash, an OOM kill): each
-     * `queued`, `running` or `awaiting_approval` run not in `excludeRunIds` becomes
-     * `cancelled` with `error`, finished at `at`, waiting on nothing. Non-terminal to
-     * terminal is always a valid move, and taint is untouched. Returns the runs it ended.
+     * Ends every unfinished run (`queued`, `running`, `awaiting_approval`) matching
+     * `shouldAbort` inside one transaction (a hard crash or OOM kill). Runs that already
+     * recorded explicit `user_stopped` intent are closed cleanly without `error` so an
+     * acknowledged Stop never turns into a restart recovery. Returns the runs it ended.
      */
     abortOrphaned(
       at: number,
       error: ErrorInfo,
-      excludeRunIds?: ReadonlySet<RunId>,
+      shouldAbort?: (run: Run) => boolean,
+      userStoppedErrorCode = "user_stopped",
     ): Run[] {
-      const ids = db
-        .query<{ id: string; user_id: string }, []>(
-          `SELECT id, user_id FROM runs
-           WHERE status IN ('queued', 'running', 'awaiting_approval')
-           ORDER BY started_at ASC, rowid ASC`,
-        )
-        .all()
-        .filter((r) => !excludeRunIds?.has(r.id as RunId));
-      if (ids.length === 0) return [];
       const errorJson = json(error);
       const end = db.query(
         `UPDATE runs SET status = 'cancelled', error = ?, finished_at = ?, waiting = NULL
@@ -308,9 +300,28 @@ export function runsRepo(db: Database) {
       );
       const ended: Run[] = [];
       atomically(db, () => {
-        for (const r of ids) {
-          if (end.run(errorJson, at, r.id, r.user_id).changes === 0) continue;
-          const run = get(r.user_id as UserId, r.id as RunId);
+        const rows = db
+          .query<RunRow, []>(
+            `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
+                    trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
+                    taint_sources, usage, reasoning_effort, error, waiting, started_at,
+                    finished_at
+             FROM runs
+             WHERE status IN ('queued', 'running', 'awaiting_approval')
+             ORDER BY started_at ASC, rowid ASC`,
+          )
+          .all();
+        for (const r of rows) {
+          const parsed = fromRow(r);
+          if (shouldAbort && !shouldAbort(parsed)) continue;
+          const nextErrorJson =
+            parsed.error?.code === userStoppedErrorCode ? null : errorJson;
+          if (
+            end.run(nextErrorJson, at, parsed.id, parsed.userId).changes === 0
+          ) {
+            continue;
+          }
+          const run = get(parsed.userId, parsed.id);
           if (run) ended.push(run);
         }
       });

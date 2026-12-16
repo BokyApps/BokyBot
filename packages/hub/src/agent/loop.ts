@@ -60,6 +60,7 @@ import { isEmailRun } from "./runs/email.ts";
 import { createHandoffCoordinator } from "./runs/handoff.ts";
 import { createHistoryLoader, trimImages } from "./runs/history.ts";
 import {
+  ABORT_REASON_SHUTDOWN,
   createRunFinisher,
   createRunTraceWriters,
   createTextSanitizers,
@@ -190,7 +191,19 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     scrubFit: sanitizers.scrubFit,
     cost,
     orderedBy,
-    isShutdownInterrupt: (runId) => closing && !explicitlyCancelled.has(runId),
+    isShutdownInterrupt: (runId, parentRunId) => {
+      const own = active.get(runId);
+      if (own?.controller.signal.aborted) {
+        return own.controller.signal.reason === ABORT_REASON_SHUTDOWN;
+      }
+      if (parentRunId) {
+        const parent = active.get(parentRunId);
+        if (parent?.controller.signal.aborted) {
+          return parent.controller.signal.reason === ABORT_REASON_SHUTDOWN;
+        }
+      }
+      return closing && !explicitlyCancelled.has(runId);
+    },
   });
 
   const historyLoader = createHistoryLoader({
@@ -911,11 +924,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     },
     async close() {
       closing = true;
-      const pending = [...active.values()];
-      for (const run of pending) {
-        run.controller.abort();
+      while (active.size > 0) {
+        const pending = [...active.values()];
+        for (const run of pending) {
+          if (!run.controller.signal.aborted) {
+            run.controller.abort(ABORT_REASON_SHUTDOWN);
+          }
+        }
+        await Promise.allSettled(pending.map((r) => r.done));
       }
-      await Promise.allSettled(pending.map((r) => r.done));
     },
   };
 }

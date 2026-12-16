@@ -44,6 +44,20 @@ export const HUB_RESTART_ERROR: ErrorInfo = {
   code: HUB_RESTART_ERROR_CODE,
   message: "interrupted by hub restart",
 };
+/**
+ * Persisted on a non-terminal run right before an explicit Stop aborts it, so a crash
+ * before the executor finishes cannot misclassify an acknowledged Stop as `hub_restart`.
+ * Cleared back to `undefined` when the run finishes cleanly as `cancelled`.
+ */
+export const USER_STOPPED_ERROR_CODE = "user_stopped";
+export const USER_STOPPED_ERROR: ErrorInfo = {
+  code: USER_STOPPED_ERROR_CODE,
+  message: "stopped by user",
+};
+/** Immutable AbortController reason recorded on first abort: explicit user/bot Stop. */
+export const ABORT_REASON_EXPLICIT = "explicit_stop";
+/** Immutable AbortController reason recorded on first abort: Hub shutdown/restart. */
+export const ABORT_REASON_SHUTDOWN = "hub_shutdown";
 
 /**
  * SV-04: Hub tools every conversation run is offered, whether or not the bot's own tool
@@ -333,7 +347,7 @@ export function createRunFinisher(deps: {
    * explicit Stop. Such a run is stored with `HUB_RESTART_ERROR`, so it can be told apart
    * from a person's or a bot's Stop (which keeps no error) and its task resumed later.
    */
-  isShutdownInterrupt?: (runId: RunId) => boolean;
+  isShutdownInterrupt?: (runId: RunId, parentRunId?: RunId) => boolean;
 }): FinishRunFn {
   const {
     storage,
@@ -355,10 +369,6 @@ export function createRunFinisher(deps: {
     sessionTotal,
     priced,
   ): Run {
-    const endError =
-      status === "cancelled" && !error && isShutdownInterrupt?.(runId)
-        ? HUB_RESTART_ERROR
-        : error;
     // A run that spent anything says what it cost, however it ended (DA-06).
     if (usage && sessionTotal !== undefined && costOf(usage).total > 0) {
       cost.noteCost(userId, runId, usage, sessionTotal, priced);
@@ -373,6 +383,16 @@ export function createRunFinisher(deps: {
       ) {
         return current;
       }
+      const endError =
+        status === "cancelled" &&
+        !error &&
+        current.error?.code !== USER_STOPPED_ERROR_CODE &&
+        isShutdownInterrupt?.(runId, current.parentRunId)
+          ? HUB_RESTART_ERROR
+          : error;
+      const clearStopMarker =
+        endError === undefined &&
+        current.error?.code === USER_STOPPED_ERROR_CODE;
       if (answer) {
         const answerAt = now();
         const requester = orderedBy.get(runId);
@@ -415,7 +435,9 @@ export function createRunFinisher(deps: {
                 message: scrubFit(ERROR_MESSAGE_MAX)(endError.message),
               },
             }
-          : {}),
+          : clearStopMarker
+            ? { error: null }
+            : {}),
         ...(usage ? { usage } : {}),
         waiting: null,
       });

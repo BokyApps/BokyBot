@@ -42,6 +42,9 @@ describe("runs.abortOrphaned", () => {
       tainted: true,
       taintSources: ["web"],
     });
+    const userStopped = make(alice, "running", {
+      error: { code: "user_stopped", message: "stopped by user" },
+    });
     const kept = make(bob, "running");
     const approving = make(alice, "awaiting_approval");
     const done = make(alice, "succeeded");
@@ -52,21 +55,34 @@ describe("runs.abortOrphaned", () => {
         .listUnfinished()
         .map((r) => r.id)
         .filter((id) => !seeded.has(id)),
-    ).toEqual([queued.id, waiting.id, running.id, kept.id, approving.id]);
+    ).toEqual([
+      queued.id,
+      waiting.id,
+      running.id,
+      userStopped.id,
+      kept.id,
+      approving.id,
+    ]);
 
+    const excluded = new Set([kept.id, ...seeded]);
     const ended = storage.runs.abortOrphaned(
       T0 + 50,
       ERROR,
-      new Set([kept.id, ...seeded]),
+      (run) => !excluded.has(run.id),
     );
     expect(ended.map((r) => r.id).sort()).toEqual(
-      [queued.id, waiting.id, running.id, approving.id].sort(),
+      [queued.id, waiting.id, running.id, userStopped.id, approving.id].sort(),
     );
     for (const run of ended) {
       expect(run.status).toBe("cancelled");
-      expect(run.error).toEqual(ERROR);
       expect(run.finishedAt).toBe(T0 + 50);
       expect(run.waiting).toBeUndefined();
+      if (run.id === userStopped.id) {
+        // Explicit Stop before crash closes cleanly without hub_restart error.
+        expect(run.error).toBeUndefined();
+      } else {
+        expect(run.error).toEqual(ERROR);
+      }
     }
     // Taint is untouched.
     const taintedAfter = storage.runs.get(bob.user.id, running.id);
@@ -82,7 +98,11 @@ describe("runs.abortOrphaned", () => {
 
     // Idempotent: nothing left to end except what is still excluded.
     expect(
-      storage.runs.abortOrphaned(T0 + 60, ERROR, new Set([kept.id, ...seeded])),
+      storage.runs.abortOrphaned(
+        T0 + 60,
+        ERROR,
+        (run) => !excluded.has(run.id),
+      ),
     ).toEqual([]);
   });
 });

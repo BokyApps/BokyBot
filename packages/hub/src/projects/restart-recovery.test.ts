@@ -12,6 +12,7 @@ import {
 import {
   HUB_RESTART_ERROR,
   HUB_RESTART_ERROR_CODE,
+  USER_STOPPED_ERROR,
 } from "../agent/runs/shared.ts";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
 import { silentLogger } from "../log.ts";
@@ -684,5 +685,165 @@ describe("task recovery after a Hub restart", () => {
     expect(w.recoveryRuns().map((c) => c.params.conversationId)).toEqual(
       tasks.map((t) => t.conversationId),
     );
+  });
+
+  test("crash after acknowledged Stop (user_stopped marker) never turns into restart recovery", async () => {
+    const w = make();
+    const first = w.boot();
+    const task = await w.createTask(first, "Stopped before crash");
+    const runId = must(task.lastRunId, "run");
+    // Simulate cancel() persisting explicit Stop intent right before the process died.
+    w.storage.runs.update(w.owner.user.id, runId, {
+      error: USER_STOPPED_ERROR,
+    });
+    w.active.clear();
+    await first.close();
+
+    const second = w.boot();
+    const res = second.recoverInterruptedTasks();
+    expect(res.sweptRuns).toBe(1);
+    expect(res.scheduled).toBe(0);
+    const ended = w.storage.runs.get(w.owner.user.id, runId);
+    expect(ended?.status).toBe("cancelled");
+    expect(ended?.error).toBeUndefined();
+    expect(w.task(task.id).checkinAt).toBeUndefined();
+    // Watchdog past grace also leaves it alone.
+    w.advance(GRACE * 2);
+    second.tick();
+    await Bun.sleep(0);
+    expect(w.recoveryRuns()).toHaveLength(0);
+  });
+
+  test("explicit Stop clears an armed check-in while Hub restart preserves it", async () => {
+    const w = make();
+    const svc = w.boot();
+    const stoppedTask = await w.createTask(svc, "Stopped with checkin");
+    svc.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: stoppedTask.id, delayMs: 60_000, note: "later" },
+    );
+    expect(w.task(stoppedTask.id).checkinAt).toBeDefined();
+    w.finishRun(svc, must(stoppedTask.lastRunId, "run"), "cancelled");
+    expect(w.task(stoppedTask.id).checkinAt).toBeUndefined();
+
+    const restartedTask = await w.createTask(svc, "Restarted with checkin");
+    svc.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: restartedTask.id, delayMs: 60_000, note: "keep me" },
+    );
+    const keepAt = w.task(restartedTask.id).checkinAt;
+    w.finishRun(
+      svc,
+      must(restartedTask.lastRunId, "run"),
+      "cancelled",
+      HUB_RESTART_ERROR,
+    );
+    expect(w.task(restartedTask.id).checkinAt).toBe(keepAt);
+  });
+
+  test("a succeeded turn resets stallRecoveries even when it scheduled another check-in", async () => {
+    const w = make();
+    const first = w.boot();
+    const task = await w.createTask(first, "Long healthy task");
+    await w.gracefulRestart(first);
+
+    const second = w.boot();
+    second.start();
+    expect(w.task(task.id).stallRecoveries).toBe(1);
+    w.advance(BASE);
+    second.tick();
+    await Bun.sleep(0);
+    const run2 = must(w.task(task.id).lastRunId, "run2");
+    second.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: task.id, delayMs: 60_000, note: "still waiting" },
+    );
+    w.finishRun(second, run2, "succeeded");
+    expect(w.task(task.id).state).toBe("working");
+    expect(w.task(task.id).checkinAt).toBeDefined();
+    expect(w.task(task.id).stallRecoveries).toBeUndefined();
+  });
+
+  test("dueCheckins skips tasks waiting on an approval and archived bots never starve active tasks", async () => {
+    const w = make();
+    const svc = w.boot();
+    const archivedBot = w.storage.bots.create(w.owner.user.id, {
+      id: newId("bot"),
+      name: "OldBot",
+      avatar: "preset:worker",
+      instructions: "Old",
+      allowedDevices: "all",
+      createdAt: w.now(),
+      updatedAt: w.now(),
+    });
+    // Create overdue check-ins on the archived bot, then archive it.
+    const repo = tasksRepo(w.storage.db);
+    for (let i = 0; i < 60; i += 1) {
+      const conv = w.storage.conversations.create(w.owner.user.id, {
+        id: newId("conversation"),
+        botId: archivedBot.id,
+        title: `Archived ${i}`,
+        createdAt: w.now(),
+        updatedAt: w.now(),
+        kind: "topic",
+        expiryDays: null,
+      });
+      repo.insert({
+        id: newId("task"),
+        userId: w.owner.user.id,
+        botId: archivedBot.id,
+        conversationId: conv.id,
+        title: `Archived ${i}`,
+        prompt: "old",
+        state: "working",
+        checkinAt: w.now() - 10_000 + i,
+        checkinPrompt: "old",
+        createdBy: { kind: "user" },
+        createdAt: w.now(),
+        updatedAt: w.now(),
+      });
+    }
+    w.storage.bots.update(w.owner.user.id, archivedBot.id, {
+      archivedAt: w.now(),
+    });
+
+    // Active task with a due check-in must NOT be starved by the 60 archived tasks.
+    const activeTask = await w.createTask(svc, "Active task");
+    w.finishRun(svc, must(activeTask.lastRunId, "run"), "succeeded");
+    svc.updateTask(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: activeTask.id, state: "working" },
+    );
+    svc.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: activeTask.id, delayMs: 30_000, note: "wake me" },
+    );
+
+    // Second task has a due check-in AND a pending approval: must wait.
+    const approvalTask = await w.createTask(svc, "Approval task");
+    const appRunId = must(approvalTask.lastRunId, "run");
+    w.finishRun(svc, appRunId, "cancelled");
+    svc.scheduleCheckin(
+      w.owner.user.id,
+      { kind: "user" },
+      { taskId: approvalTask.id, delayMs: 30_000, note: "wait for approval" },
+    );
+    w.addApproval(approvalTask.conversationId, appRunId);
+
+    w.advance(35_000);
+    const before = w.sent.length;
+    svc.tick();
+    await Bun.sleep(0);
+    const dispatched = w.sent.slice(before);
+    expect(dispatched.map((s) => s.params.conversationId)).toEqual([
+      activeTask.conversationId,
+    ]);
+    // Approval-blocked task still has its check-in armed waiting for the approval to resolve.
+    expect(w.task(approvalTask.id).checkinAt).toBeDefined();
   });
 });

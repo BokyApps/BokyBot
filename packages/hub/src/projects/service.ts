@@ -32,6 +32,7 @@ import {
 import {
   HUB_RESTART_ERROR,
   HUB_RESTART_ERROR_CODE,
+  USER_STOPPED_ERROR_CODE,
 } from "../agent/runs/shared.ts";
 import type { AgentLoop, RunOrigin, SendParams } from "../agent/runs/types.ts";
 import { effectiveBrainId } from "../bots/brain.ts";
@@ -964,6 +965,9 @@ export function createProjectService(options: TaskServiceOptions) {
 
     if (!inTaskThread) {
       await stopAndAwaitConversation(userId, preCheck.conversationId);
+      if (closed) {
+        throw new RpcError(ErrorCode.Conflict, "hub is stopping");
+      }
     }
 
     const updated = options.stream.commit((emit) => {
@@ -1078,6 +1082,9 @@ export function createProjectService(options: TaskServiceOptions) {
     requireValidBot(userId, preCheck.botId);
 
     await stopAndAwaitConversation(userId, preCheck.conversationId);
+    if (closed) {
+      throw new RpcError(ErrorCode.Conflict, "hub is stopping");
+    }
 
     const updated = options.stream.commit((emit) => {
       const current = repo.get(userId, input.taskId);
@@ -1402,11 +1409,19 @@ export function createProjectService(options: TaskServiceOptions) {
       if (event.type === "run.finished") {
         if (run.status === "succeeded") {
           clearTransientRetries = true;
+          // Any succeeded turn breaks a streak of consecutive stalls/restarts, even when
+          // it scheduled the next check-in.
+          delete next.stallRecoveries;
           if (next.state === "settled") {
             clearCheckinFields(next);
-          } else if (latest.checkinAt === undefined) {
-            delete next.stallRecoveries;
           }
+        } else if (
+          run.status === "cancelled" &&
+          run.error?.code !== HUB_RESTART_ERROR_CODE
+        ) {
+          // Explicit Stop clears any check-in armed earlier in the cancelled turn so Stop
+          // isn't silently undone; Hub-restart cancellations preserve pending check-ins.
+          clearCheckinFields(next, false);
         } else if (
           run.status === "failed" &&
           run.error?.code === "stall_timeout" &&
@@ -1695,19 +1710,17 @@ export function createProjectService(options: TaskServiceOptions) {
    */
   const sweepOrphanedRuns = (at: number): number => {
     const runs = options.runs;
-    if (!runs?.abortOrphaned || !runs.listUnfinished) return 0;
-    const keep = new Set<RunId>();
-    for (const run of runs.listUnfinished()) {
-      if (
-        (options.hasActiveRun?.(run.conversationId) ?? false) ||
-        repo.hasPendingInteractive(run.userId, run.conversationId)
-      ) {
-        keep.add(run.id);
-      }
-    }
+    if (!runs?.abortOrphaned) return 0;
     const abort = runs.abortOrphaned;
     return options.stream.commit((emit) => {
-      const ended = abort(at, HUB_RESTART_ERROR, keep);
+      const ended = abort(
+        at,
+        HUB_RESTART_ERROR,
+        (run) =>
+          !(options.hasActiveRun?.(run.conversationId) ?? false) &&
+          !repo.hasPendingInteractive(run.userId, run.conversationId),
+        USER_STOPPED_ERROR_CODE,
+      );
       for (const run of ended) {
         emit(run.userId, { type: "run.finished", data: { run } });
         syncEndedRun(emit, run);
@@ -1941,10 +1954,11 @@ export function createProjectService(options: TaskServiceOptions) {
         } else if (run) {
           const update = runs.update;
           if (!update) continue;
+          const wasUserStopped = run.error?.code === USER_STOPPED_ERROR_CODE;
           options.stream.commit((emit) => {
             const ended = update(task.userId, lastRunId, {
               status: "cancelled",
-              error: HUB_RESTART_ERROR,
+              error: wasUserStopped ? null : HUB_RESTART_ERROR,
               finishedAt: at,
               waiting: null,
             });
@@ -1952,6 +1966,7 @@ export function createProjectService(options: TaskServiceOptions) {
             emit(task.userId, { type: "run.finished", data: { run: ended } });
             syncEndedRun(emit, ended);
           });
+          if (wasUserStopped) continue;
           options.logger?.warn("ended an orphaned task run with no live turn", {
             taskId: task.id,
             runId: lastRunId,
@@ -2007,6 +2022,8 @@ export function createProjectService(options: TaskServiceOptions) {
       // start every task at once.
       if (checkinsDispatched >= MAX_CHECKINS_PER_TICK) break;
       if (firing.has(task.id)) continue;
+      if (repo.hasPendingInteractive(task.userId, task.conversationId))
+        continue;
       const user = options.users.get(task.userId);
       if (!user || user.disabled) continue;
       const bot = options.bots.get(task.userId, task.botId);
@@ -2022,7 +2039,8 @@ export function createProjectService(options: TaskServiceOptions) {
           cur.checkinAt > at ||
           cur.lastRunStatus === "queued" ||
           cur.lastRunStatus === "running" ||
-          cur.lastRunStatus === "awaiting_approval"
+          cur.lastRunStatus === "awaiting_approval" ||
+          repo.hasPendingInteractive(task.userId, cur.conversationId)
         ) {
           return null;
         }
