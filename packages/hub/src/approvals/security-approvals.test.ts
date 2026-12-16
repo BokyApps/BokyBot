@@ -561,4 +561,76 @@ describe("approval.settings.get / approval.setBotDeviceMode", () => {
     expect(emailDescended(h.storage.runs, u, userRun)).toBe(false);
     h.storage.close();
   });
+
+  test("legacy per-bot safetyPreset and legacy delegation ceiling never conflict with unified Security and Approvals", async () => {
+    const h = setup();
+    const u = h.alice.user.id;
+    const dev = h.alice.device.id;
+
+    // Account default = Auto, bot has stale legacy safetyPreset = cautious AND legacy ceiling = cautious.
+    // Unified Security and Approvals still runs in Auto (routine command allowed; destructive judged).
+    h.storage.users.update(u, { approvalMode: "auto" });
+    h.storage.bots.update(u, h.alice.bot.id, { safetyPreset: "cautious" });
+    expect(await h.outcome(h.shell({ ceiling: "cautious" }))).toBe("allow");
+    expect(
+      await h.outcome(
+        h.shell({ command: "rm -rf /srv/old", ceiling: "cautious" }),
+      ),
+    ).toBe("ask");
+    expect(h.judged()).toBeGreaterThan(0);
+
+    // Account default = Paranoid, bot has stale legacy safetyPreset = full_access.
+    // Legacy full_access must NEVER loosen Paranoid.
+    h.storage.users.update(u, { approvalMode: "paranoid" });
+    h.storage.bots.update(u, h.alice.bot.id, { safetyPreset: "full_access" });
+    expect(await h.outcome(h.shell())).toBe("ask");
+
+    // Explicit per-bot per-device override = Auto, with stale legacy safetyPreset = cautious
+    // even on a non-owner/email run (stricterMode(auto, auto) = auto, not downgraded to paranoid).
+    h.storage.users.update(u, { approvalMode: "auto" });
+    h.storage.bots.update(u, h.alice.bot.id, { safetyPreset: "cautious" });
+    await h.rpc(u, "approval.setBotDeviceMode", {
+      botId: h.alice.bot.id,
+      deviceId: dev,
+      mode: "auto",
+    });
+    const beforeJudged = h.judged();
+    expect(
+      await h.outcome(
+        h.shell({
+          command: "rm -rf /srv/old",
+          emailRun: true,
+          ceiling: "cautious",
+        }),
+      ),
+    ).toBe("ask");
+    // Email writes ask a human directly (BE-01), while an owner destructive call in Auto still reaches the Approval brain.
+    expect(
+      await h.outcome(
+        h.shell({ command: "rm -rf /srv/old", ceiling: "cautious" }),
+      ),
+    ).toBe("ask");
+    expect(h.judged()).toBeGreaterThan(beforeJudged);
+
+    h.storage.close();
+  });
+
+  test("a member with Yolo default cannot run an owner's shared bot looser than the owner's Paranoid default", () => {
+    const h = setup({ mode: "sandboxed" });
+    const owner = h.alice.user.id;
+    const member = seedTenant(h.storage, "bob", "member").user.id;
+    h.storage.users.update(owner, { approvalMode: "paranoid" });
+    h.storage.users.update(member, { approvalMode: "yolo" });
+    const sharedBot = h.storage.bots.get(owner, h.alice.bot.id);
+    expect(sharedBot).toBeDefined();
+    if (!sharedBot) throw new Error("expected shared bot");
+    const mode = resolveEffectiveApprovalMode(h.storage, {
+      userId: member,
+      bot: sharedBot,
+      deviceId: h.alice.device.id,
+      ownerRequest: false,
+    });
+    expect(mode).toBe("paranoid");
+    h.storage.close();
+  });
 });

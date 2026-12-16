@@ -59,7 +59,6 @@ import {
   RpcError,
   type Run,
   type RunId,
-  safetyPresetPolicy,
   type ToolCallId,
   type UserId,
 } from "@bokybot/protocol";
@@ -96,7 +95,6 @@ import {
   decide,
   keepDenies,
   stricterVerdict,
-  tighten,
   type Verdict,
 } from "./policy.ts";
 import { isPrivilegedCall, privilegedSummary } from "./privileged.ts";
@@ -729,25 +727,13 @@ export function createApprovals(options: ApprovalsOptions) {
     // peer). A policy or mode that asks by itself still asks, and a change after outside
     // content goes to a person; Boss is never asked about one.
     const tainted = call.tainted && call.botConfigChange !== "trusted";
-    // DA-08: a delegation's ceiling caps the run below Yolo. The bot's own legacy preset
-    // caps only a call that isn't its owner's own request (or one on a device shared with
-    // them): the owner's Security and Approvals choice, and the sandbox's Yolo, are never
-    // tightened by it.
-    const ceilings = [
-      ...(!ownerRequest || crossUser
-        ? bot.safetyPreset
-          ? [bot.safetyPreset]
-          : []
-        : []),
-      ...(call.ceiling ? [call.ceiling] : []),
-    ];
+    // Unified Security and Approvals (decisions.md 2026-12-16): legacy per-bot `safetyPreset`
+    // (`cautious` / `balanced` / `full_access`) and inherited legacy delegation ceilings do
+    // not conflict with or override the resolved mode (account default + per-bot per-device
+    // override for full access; always Yolo for sandboxed and scoped bots; stricter mode for
+    // non-owner/email/external runs). The protocol field stays additive for compatibility.
     const yolo = mode === "yolo" && !crossUser;
     let effective = approvalPolicy(mode);
-    if (!yolo) {
-      for (const preset of ceilings) {
-        effective = tighten(effective, safetyPresetPolicy(preset));
-      }
-    }
     // The mode in force for this call (decisions.md 2026-12-16): *yolo* asks nobody, *auto*
     // sends what would ask to Boss first, *paranoid* asks a person directly. An explicit
     // `deny` the owner set stops a call in every mode.
@@ -1727,15 +1713,14 @@ export function createApprovals(options: ApprovalsOptions) {
                 "this place held a secret; it is approved one at a time",
               );
             }
-            // DA-08 (review #2): the ask may be this bot's own safety preset tightening a
-            // device that already allows the call untainted. "Always" would then widen the
-            // device for every other bot and still not stop this one asking: refuse, as for
-            // an always-ask server above.
+            // The ask may be this bot's per-device approval mode tightening a device that
+            // already allows the call untainted. "Always" would then widen the device for
+            // every other bot and still not stop this one asking: refuse.
             if (
               approval.reason === "policy" &&
               decide(device.policy, approval.risk, false).decision === "allow"
             ) {
-              throw invalid("this bot's safety preset asks every time");
+              throw invalid("this bot's approval settings ask every time");
             }
           }
           // The decision and the policy it widens are written together, or not at all.

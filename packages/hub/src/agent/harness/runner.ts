@@ -543,7 +543,7 @@ export async function executeRuntime(
       ownerRequest,
     });
     if (mode === "yolo") return "yolo";
-    if (mode === "paranoid" || delegation?.ceiling === "cautious") return "hub";
+    if (mode === "paranoid") return "hub";
     return "auto";
   };
   const approveNative = async (
