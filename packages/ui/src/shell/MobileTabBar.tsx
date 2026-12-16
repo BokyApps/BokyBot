@@ -6,8 +6,8 @@
  *
  * It renders nothing at desktop width: the bot bar's foot keeps its Wiki/Tasks/Settings
  * buttons there, and jsdom (no `matchMedia`) counts as desktop, so no test ever sees two
- * buttons with the same name. Routines is deliberately not a tab; it keeps its button in the
- * bot list's foot.
+ * buttons with the same name. Routines lives inside Tasks when Tasks is reachable (so the
+ * Tasks tab stays highlighted on `#routines`), and keeps a foot button otherwise.
  */
 import { useConnection } from "@bokybot/client/react";
 import type { ReactNode } from "react";
@@ -63,7 +63,7 @@ export function MobileTabBar({
         <TabButton
           label="Tasks"
           {...(tasksName === undefined ? {} : { name: tasksName })}
-          active={active === "tasks"}
+          active={active === "tasks" || active === "routines"}
           onClick={() => onSelect("tasks")}
           icon={<TasksIcon />}
           badge={

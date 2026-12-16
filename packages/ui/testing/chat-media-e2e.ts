@@ -423,7 +423,10 @@ try {
       await page.getByRole("button", { name: "Record voice message" }).click();
       await page.getByRole("button", { name: "Stop recording" }).waitFor();
       await page.evaluate(`new Promise(resolve => setTimeout(resolve, 350))`);
-      await page.getByRole("button", { name: "Routines", exact: true }).click();
+      if (viewport.width < 768) {
+        await page.getByRole("button", { name: "Chats", exact: true }).click();
+      }
+      await page.getByRole("button", { name: "Tasks", exact: true }).click();
       assert(
         await page.evaluate(
           `window.voiceTracks.every(track => track.readyState === 'ended')`,

@@ -483,7 +483,7 @@ export function ChatView({
         </div>
         {barFooter ? (
           <div
-            className={`shrink-0 border-t border-border ${
+            className={`shrink-0 border-t border-border empty:hidden has-[>:empty:only-child]:hidden ${
               botsRail ? "p-1" : "p-2"
             }`}
           >
