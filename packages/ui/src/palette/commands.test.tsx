@@ -219,6 +219,59 @@ describe("commands.ts fuzzy search & scoring", () => {
     filterCommands(cmds, "effort max")[0]?.run();
     expect(actions).toContain(`brain:${coder.id}:harness:xhigh`);
   });
+
+  test("labels pending scheduled tasks as scheduled in subtitle and keywords", () => {
+    const scheduledTask: Task = {
+      id: TaskId.parse("tsk_sched0000000000000000001"),
+      userId: f.owner.id,
+      botId: coder.id,
+      conversationId: f.conversation.id,
+      title: "Alfred 2027 follow-up",
+      prompt: "Check in on January 20, 2027",
+      state: "working",
+      scheduledAt: Date.UTC(2027, 0, 20, 9, 0),
+      createdBy: { kind: "user" },
+      createdAt: 1_791_000_000_000,
+      updatedAt: 1_791_000_000_000,
+    };
+    const activeTask: Task = {
+      ...scheduledTask,
+      id: TaskId.parse("tsk_work00000000000000000001"),
+      title: "Deploy reverse proxy",
+      scheduledAt: undefined,
+      lastRunStatus: "running",
+    };
+
+    const cmds = buildPaletteCommands({
+      bots: [coder],
+      conversations: [],
+      tasks: [scheduledTask, activeTask],
+      uiMode: "basic",
+      onSelectBot: () => {},
+      onSelectConversation: () => {},
+      onOpenNeedsYou: () => {},
+      onToggleSplitPane: () => {},
+      onOpenWorktreeDiff: () => {},
+      onOpenSupervision: () => {},
+      onOpenTasks: () => {},
+      onSelectTask: () => {},
+      onOpenWiki: () => {},
+      onOpenSettingsSection: () => {},
+      onToggleUiMode: () => {},
+    });
+
+    const scheduledCmd = cmds.find((c) => c.id === `task:${scheduledTask.id}`);
+    expect(scheduledCmd?.subtitle).toBe("scheduled");
+    expect(scheduledCmd?.keywords).toContain("scheduled");
+    expect(scheduledCmd?.keywords).not.toContain("working");
+    expect(filterCommands(cmds, "scheduled alfred").map((c) => c.id)).toContain(
+      `task:${scheduledTask.id}`,
+    );
+
+    const activeCmd = cmds.find((c) => c.id === `task:${activeTask.id}`);
+    expect(activeCmd?.subtitle).toBe("working · running");
+    expect(activeCmd?.keywords).toContain("working");
+  });
 });
 
 describe("<CommandPalette /> keyboard UX", () => {

@@ -17,6 +17,7 @@ import type {
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useState } from "react";
 import { brainOfBot } from "../brains/BrainPicker.tsx";
+import { isPendingScheduledTask } from "../projects/task-state.ts";
 import { visible } from "../shared/text.ts";
 import type { Theme, ThemeSchemeId } from "../theme.ts";
 import { THEME_CATALOG } from "../themes/catalog.ts";
@@ -694,16 +695,19 @@ export function buildPaletteCommands(
     for (const task of (ctx.tasks ?? []).slice(0, 15)) {
       if (!ctx.onSelectTask) break;
       const selectTask = ctx.onSelectTask;
+      const stateLabel = isPendingScheduledTask(task)
+        ? "scheduled"
+        : task.state;
       cmds.push({
         id: `task:${task.id}`,
         section: "Tasks & Routines",
         title: `Task: ${visible(task.title)}`,
-        subtitle: `${task.state}${task.lastRunStatus ? ` · ${task.lastRunStatus}` : ""}`,
+        subtitle: `${stateLabel}${task.lastRunStatus ? ` · ${task.lastRunStatus}` : ""}`,
         ...(task.lastRunStatus === "awaiting_approval" ||
         task.lastRunStatus === "failed"
           ? { badge: "Needs You" }
           : {}),
-        keywords: ["task", task.title, task.state],
+        keywords: ["task", task.title, stateLabel],
         run: () => selectTask(task.id),
       });
     }

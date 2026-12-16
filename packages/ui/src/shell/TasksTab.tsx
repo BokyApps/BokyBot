@@ -39,6 +39,10 @@ import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { screenSessionKey } from "../devices/ScreenSessionNotice.tsx";
 import { TasksPanel } from "../projects/TasksPanel.tsx";
 import {
+  compareScheduled,
+  isPendingScheduledTask,
+} from "../projects/task-state.ts";
+import {
   KEEP_REAUTH_REASON,
   useQuarantineActions,
 } from "../quarantine/QuarantinePanel.tsx";
@@ -155,11 +159,26 @@ export function TasksTab({
     routinesOn && selectedRoutineId
       ? routines.find((r) => r.id === selectedRoutineId)
       : undefined;
-  const activeTask = activeRoutine
-    ? undefined
-    : ((effectiveTaskId
-        ? tasks.find((t) => t.id === effectiveTaskId)
-        : undefined) ?? tasks[0]);
+  const activeTask = useMemo(() => {
+    if (activeRoutine) return undefined;
+    if (effectiveTaskId) {
+      const explicit = tasks.find((t) => t.id === effectiveTaskId);
+      if (explicit) return explicit;
+    }
+    const latestStatusFor = (t: (typeof tasks)[number]) => {
+      const latestRunId = runIdsByConv[t.conversationId]?.at(-1) ?? t.lastRunId;
+      return latestRunId !== undefined ? runs[latestRunId]?.status : undefined;
+    };
+    const activeWorking = tasks.find(
+      (t) =>
+        t.state === "working" && !isPendingScheduledTask(t, latestStatusFor(t)),
+    );
+    if (activeWorking) return activeWorking;
+    const pendingScheduled = tasks
+      .filter((t) => isPendingScheduledTask(t, latestStatusFor(t)))
+      .sort(compareScheduled)[0];
+    return pendingScheduled ?? tasks[0];
+  }, [activeRoutine, effectiveTaskId, tasks, runIdsByConv, runs]);
 
   const selectTask = useCallback(
     (id: string | undefined) => {
