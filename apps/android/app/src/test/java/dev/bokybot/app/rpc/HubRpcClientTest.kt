@@ -307,6 +307,73 @@ class HubRpcClientTest {
     } finally { client.close() }
   }
 
+  @Test fun `native sign-out ends the session and a new sign-in reconnects cleanly`() = runTest {
+    val secrets = InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) }
+    val authTokens = mutableListOf<String>()
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        if (req.method == "client.auth") authTokens += (req.params["token"] as JsonPrimitive).content
+        respondHealthy(req, s)
+      }
+    }
+    var authCleared = 0
+    val client = HubRpcClient(hub, secrets, InMemoryHubCache(), transport,
+      dispatcher = StandardTestDispatcher(testScheduler),
+      backoff = ReconnectBackoff(initialDelayMs = 10, jitter = 0.0), clockMs = { currentTime },
+      onAuthCleared = { authCleared++ })
+    try {
+      client.start()
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals("usr_123456", client.hubState.value.user?.id)
+
+      secrets.clearSessionToken(hub.id)
+      client.clearLocalStateOnSignOut()
+      runCurrent()
+      advanceTimeBy(1_000); runCurrent()
+      assertTrue(client.connectionState.value is ConnectionState.AuthRequired)
+      assertNull(client.hubState.value.user)
+      assertEquals(1, authCleared)
+      assertEquals(1, transport.attempts)
+      assertEquals(1000, transport.sockets[0].closedCode)
+
+      val newToken = "session_token_fedcba9876543210"
+      secrets.setSessionToken(hub.id, newToken)
+      client.reconnectNow()
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals(2, transport.attempts)
+      assertEquals(listOf(validToken, newToken), authTokens)
+    } finally { client.close() }
+  }
+
+  @Test fun `a rotated session token re-authenticates on reconnectNow`() = runTest {
+    val secrets = InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) }
+    val authTokens = mutableListOf<String>()
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        if (req.method == "client.auth") authTokens += (req.params["token"] as JsonPrimitive).content
+        respondHealthy(req, s)
+      }
+    }
+    val client = HubRpcClient(hub, secrets, InMemoryHubCache(), transport,
+      dispatcher = StandardTestDispatcher(testScheduler),
+      backoff = ReconnectBackoff(initialDelayMs = 10, maxDelayMs = 10, jitter = 0.0), clockMs = { currentTime })
+    try {
+      client.start()
+      runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      val rotated = "session_token_rotated_000000"
+      secrets.setSessionToken(hub.id, rotated)
+      client.reconnectNow()
+      runCurrent()
+      advanceTimeBy(10); runCurrent()
+      assertEquals(ConnectionState.Live, client.connectionState.value)
+      assertEquals(2, transport.attempts)
+      assertEquals(listOf(validToken, rotated), authTokens)
+    } finally { client.close() }
+  }
+
   @Test fun `handshake request timeout retries rather than cancelling recovery`() = runTest {
     val transport = ScriptedTransport { attempt, socket ->
       if (attempt > 0) socket.onSend = ::respondHealthy

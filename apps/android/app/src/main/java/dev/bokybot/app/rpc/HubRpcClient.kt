@@ -241,7 +241,7 @@ class HubRpcClient(
     started = true
     // Start batched event drainer (bounded channel, single draft pass + single StateFlow emission per batch).
     scope.launch { drainEventBatches() }
-    // Hydrate SQLite/Room cache off the main thread before opening the WebSocket sync loop.
+    // Hydrate the in-memory cache off the main thread before opening the WebSocket sync loop.
     lifecycleJob =
       scope.launch {
         hydrateCacheOffMainThread()
@@ -322,6 +322,13 @@ class HubRpcClient(
       start()
       return
     }
+    // The stored session changed under a live socket (rotation, a new sign-in): the socket
+    // is authenticated as the old session, so end it and let the loop authenticate again.
+    val socket = activeSocket
+    if (socket != null && currentSessionToken != null && secretStore.getSessionToken(hub.id) != currentSessionToken) {
+      socket.close(1001, "session changed")
+      return
+    }
     val wake = reconnectWakeup
     if (wake != null) {
       wake.complete(Unit)
@@ -357,12 +364,21 @@ class HubRpcClient(
     scheduleDeltaPersist(HubCacheDelta(metaChanged = true), updated)
   }
 
-  /** Clears local cache and resets client state (used on explicit sign-out). */
+  /**
+   * Clears local cache and resets client state (used on explicit sign-out). The running
+   * session is ended so its loop finishes; [reconnectNow] after a new sign-in starts over.
+   */
+  @Synchronized
   fun clearLocalStateOnSignOut() {
     activeSession = null
     activeAuthenticated = false
-    activeSocket?.close(1000, "signed out")
+    currentSessionToken = null
+    failAllPending(HubTransportException("signed out"))
+    val socket = activeSocket
     activeSocket = null
+    socket?.close(1000, "signed out")
+    // A loop waiting out a backoff wakes up, finds no token and stops at AuthRequired.
+    reconnectWakeup?.complete(Unit)
     synchronized(stateLock) {
       subscribeHeadSeq = null
       _hubState.value = HubState()
@@ -526,7 +542,7 @@ class HubRpcClient(
 
   /**
    * Paginates older messages for [conversationId] via `conversation.messages`, prepending them
-   * into [hubState] and persisting only the newly loaded rows incrementally to Room.
+   * into [hubState] and persisting only the newly loaded rows incrementally to the cache.
    */
   suspend fun loadOlderMessages(
     conversationId: String,
@@ -581,7 +597,7 @@ class HubRpcClient(
 
   /**
    * Fetches a run's `trace_steps` on demand via `run.traceSteps` when the user expands a
-   * `TraceAccordion`. Cached strictly in the bounded in-memory LRU — never persisted to SQLite.
+   * `TraceAccordion`. Cached strictly in the bounded in-memory LRU — never persisted.
    */
   suspend fun loadRunTraceSteps(runId: String): List<TraceStep> {
     synchronized(stateLock) {
@@ -1049,7 +1065,13 @@ class HubRpcClient(
         }
 
         override fun onFailure(error: Throwable?) {
-          if (activeSession !== session || sessionEnded.get() || closed) return
+          if (activeSession !== session || sessionEnded.get() || closed) {
+            // An intentional end (sign-out, close) invalidates the session first; the loop
+            // waiting on this socket must still wake up, or it is stranded forever.
+            if (!opened.isCompleted) opened.completeExceptionally(HubTransportException("session ended"))
+            disconnected.complete(null to error?.message)
+            return
+          }
           if (!opened.isCompleted) {
             opened.completeExceptionally(
               error ?: HubTransportException("WebSocket connection failed"),
@@ -1071,7 +1093,11 @@ class HubRpcClient(
         }
 
         override fun onClosed(code: Int, reason: String) {
-          if (activeSession !== session || sessionEnded.get() || closed) return
+          if (activeSession !== session || sessionEnded.get() || closed) {
+            if (!opened.isCompleted) opened.completeExceptionally(HubTransportException("session ended"))
+            disconnected.complete(code to reason)
+            return
+          }
           if (!opened.isCompleted) {
             opened.completeExceptionally(HubTransportException("WebSocket closed ($code)"))
           }
@@ -1209,7 +1235,7 @@ class HubRpcClient(
 
       // 5. Initial sync:
       //    - On fresh state (`lastSeq == 0`) with a bootstrap client, fetch lean gzipped
-      //      `GET /api/client/bootstrap` (no historical traces), commit to Room in one
+      //      `GET /api/client/bootstrap` (no historical traces), commit to the cache in one
       //      transaction, then subscribe from `headSeq` with `includeTraces = "live"`.
       //    - On warm state (`lastSeq > 0`), subscribe from `lastSeq` with `includeTraces = "live"`,
       //      falling back to bootstrap on `CursorExpired`.
@@ -1275,6 +1301,9 @@ class HubRpcClient(
 
       // Wait until the socket disconnects.
       val (closeCode, closeReason) = disconnected.await()
+      // Ended on purpose (sign-out or a session change): stop; a later reconnectNow() starts
+      // a fresh loop with whatever token the store then holds.
+      if (activeSession !== session || closed) return SessionOutcome.StopLoop
       if (closeCode == CLOSE_SIGNED_OUT) {
         clearAuthAndNotify(closeReason)
         return SessionOutcome.StopLoop
@@ -1347,7 +1376,7 @@ class HubRpcClient(
             lastSyncedBotsVersion = hydrated.botsVersion
             hydrated
           }
-        // Persist the entire bootstrap snapshot atomically in a single Room transaction.
+        // Persist the entire bootstrap snapshot atomically in a single cache write.
         cache.replaceAll(hub.id, next)
         onBotsSynced(next.bots)
         BootstrapOutcome.Applied
