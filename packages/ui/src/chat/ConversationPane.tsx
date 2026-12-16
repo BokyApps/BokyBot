@@ -55,11 +55,11 @@ import { brainLabel } from "./brain-label.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
-import { ComposerBrainPill } from "./ComposerBrainPill.tsx";
 import { ContextDivider } from "./ContextDivider.tsx";
 import { ExternalAppBadge } from "./ExternalAppBadge.tsx";
 import { FlowCards } from "./FlowCards.tsx";
 import {
+  BRAIN_ICON,
   brainSummary,
   HeaderButton,
   MenuItem,
@@ -495,9 +495,18 @@ export function ConversationPane({
   const moreRef = useRef<HTMLDivElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
   const moreMenu = useRef<HTMLDivElement>(null);
+  const visibleMenuItems = useCallback(
+    (): HTMLElement[] =>
+      [
+        ...(moreMenu.current?.querySelectorAll<HTMLElement>(
+          '[role="menuitem"]',
+        ) ?? []),
+      ].filter((el) => window.getComputedStyle(el).display !== "none"),
+    [],
+  );
   useEffect(() => {
     if (!moreOpen) return;
-    moreMenu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    visibleMenuItems()[0]?.focus();
     const onPointer = (event: MouseEvent) => {
       if (moreRef.current?.contains(event.target as Node)) return;
       closeMore();
@@ -513,15 +522,11 @@ export function ConversationPane({
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
-  }, [closeMore, moreOpen]);
-  /** Arrow keys move between the menu's items, wrapping like a menu should. */
+  }, [closeMore, moreOpen, visibleMenuItems]);
+  /** Arrow keys move between the menu's visible items, wrapping like a menu should. */
   const menuKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const items = [
-      ...(moreMenu.current?.querySelectorAll<HTMLElement>(
-        '[role="menuitem"]',
-      ) ?? []),
-    ];
+    const items = visibleMenuItems();
     if (items.length === 0) return;
     event.preventDefault();
     const at = items.indexOf(document.activeElement as HTMLElement);
@@ -806,7 +811,7 @@ export function ConversationPane({
   return (
     <>
       {selected || starting || headerBot ? (
-        <header className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-surface px-2 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:flex-nowrap md:gap-2 md:px-3 md:py-2">
+        <header className="@container/chathead flex shrink-0 flex-nowrap items-center gap-1 border-b border-border bg-surface px-1.5 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:gap-2 md:px-3 md:py-2">
           {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
               own "All bots" button goes back to the bot list; two "Chats" buttons crowded
               the bot name and the brain line. Without a drawer (a bare ChatView), keep the
@@ -832,7 +837,7 @@ export function ConversationPane({
               <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           )}
-          <div className="min-w-0 flex-1 basis-32 md:basis-0">
+          <div className="min-w-0 flex-1">
             {(() => {
               const headingText =
                 headerFor?.name ??
@@ -853,7 +858,7 @@ export function ConversationPane({
                           ? "chat-conversation"
                           : undefined
                       }
-                      className="truncate text-base font-semibold"
+                      className="truncate text-base font-semibold leading-5"
                       dir="auto"
                     >
                       {headingText}
@@ -889,16 +894,15 @@ export function ConversationPane({
             {modelMeta !== "" ? (
               <p
                 data-testid="chat-model-meta"
-                // OB-70: one Chats button and a menu leave room for the whole brain line,
-                // including on a phone and in a topical chat's five-button header.
-                className="line-clamp-2 break-words text-xs text-muted"
+                title={modelMeta}
+                className="truncate text-xs leading-4 text-muted @2xl/chathead:line-clamp-2 @2xl/chathead:whitespace-normal"
               >
                 {modelMeta}
               </p>
             ) : null}
           </div>
           {headerExtras || (headerFor && (widget || bot)) ? (
-            <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
+            <div className="flex shrink-0 flex-nowrap items-center gap-0.5 md:gap-1">
               {headerExtras}
               {bot && onNewTopic ? (
                 <HeaderButton
@@ -913,6 +917,7 @@ export function ConversationPane({
                   label="Restart"
                   title="Start a fresh session — keeps chat history"
                   disabled={restart?.state === "busy"}
+                  desktopOnly
                   onClick={askRestart}
                   icon={
                     <>
@@ -926,6 +931,7 @@ export function ConversationPane({
                 <HeaderButton
                   label="Add to home screen"
                   title={`Pin ${headerFor.name} to your home screen`}
+                  desktopOnly
                   onClick={() => void pinWidget(headerFor.id)}
                   icon={
                     <>
@@ -941,14 +947,7 @@ export function ConversationPane({
                     label="Brain"
                     title={`Change ${bot.name}'s brain — now ${brainSummary(bot)}`}
                     onClick={openBrain}
-                    icon={
-                      <>
-                        <path d="M5 3.5a2.5 2.5 0 0 0-2.5 2.5v1A2.5 2.5 0 0 0 5 9.5" />
-                        <path d="M11 3.5A2.5 2.5 0 0 1 13.5 6v1A2.5 2.5 0 0 1 11 9.5" />
-                        <path d="M5 9.5v3a2.5 2.5 0 0 0 2.5 2.5H11V13H7.5" />
-                        <path d="M8 9.5V13" />
-                      </>
-                    }
+                    icon={BRAIN_ICON}
                   />
                   {brainOpen && brainClient ? (
                     <div
@@ -989,8 +988,19 @@ export function ConversationPane({
                   ) : null}
                 </div>
               ) : null}
-              {selected && (canEditTopic || canDeleteTopic) ? (
-                <div ref={moreRef} className="relative">
+              {selected &&
+              (canEditTopic ||
+                canDeleteTopic ||
+                (bot && onRestart) ||
+                (widget && headerFor)) ? (
+                <div
+                  ref={moreRef}
+                  className={
+                    canEditTopic || canDeleteTopic
+                      ? "relative"
+                      : "relative @md/chathead:hidden"
+                  }
+                >
                   <HeaderButton
                     label="More"
                     title="More actions for this chat"
@@ -1014,6 +1024,41 @@ export function ConversationPane({
                       onKeyDown={menuKeys}
                       className="absolute right-0 top-full z-20 mt-1 flex w-48 flex-col gap-0.5 rounded-card border border-border bg-surface p-1 shadow-lg"
                     >
+                      {bot && onRestart ? (
+                        <MenuItem
+                          mobileOnly
+                          disabled={restart?.state === "busy"}
+                          onClick={() => {
+                            closeMore();
+                            askRestart();
+                          }}
+                          icon={
+                            <>
+                              <path d="M13 8a5 5 0 1 1-1.5-3.5" />
+                              <path d="M12 2v3h-3" />
+                            </>
+                          }
+                        >
+                          Restart
+                        </MenuItem>
+                      ) : null}
+                      {widget && headerFor ? (
+                        <MenuItem
+                          mobileOnly
+                          onClick={() => {
+                            closeMore();
+                            void pinWidget(headerFor.id);
+                          }}
+                          icon={
+                            <>
+                              <path d="M2.5 7.5 8 2.5l5.5 5v6h-11z" />
+                              <path d="M6 13.5V9.5h4v4" />
+                            </>
+                          }
+                        >
+                          Add to home screen
+                        </MenuItem>
+                      ) : null}
                       {canEditTopic ? (
                         <MenuItem
                           onClick={() => {
@@ -1289,7 +1334,7 @@ export function ConversationPane({
           steps={stepsByRun[activeRun.id] ?? []}
           devices={devices}
           stopping={stoppingRunId === activeRun.id}
-          onStopRun={onStopRun}
+          onStopRun={missingModel ? onStopRun : undefined}
           onOpenTrace={onOpenTrace}
           onOpenSplitPane={powerUser?.openSupervision}
         />
@@ -1339,20 +1384,6 @@ export function ConversationPane({
           replyTo={replyTarget}
           onClearReply={clearReply}
           replyFocusNonce={replyFocusNonce}
-          brainSlot={
-            bot && canChangeBrain ? (
-              <ComposerBrainPill
-                bot={bot}
-                editable={canChangeBrain}
-                conversationId={selected?.id}
-                isTopical={selected?.kind === "topic"}
-                lastRun={lastRun}
-                providers={providers}
-                brainClient={brainClient}
-                onChangeBrain={onChangeBrain}
-              />
-            ) : undefined
-          }
         />
       )}
       {trace && onOpenTrace ? (

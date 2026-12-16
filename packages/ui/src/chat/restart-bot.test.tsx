@@ -201,4 +201,38 @@ describe("OB-32 a restart while the bot is working", () => {
       view.getByText(/Stopped the running turn\. Boss restarted/),
     ).toBeTruthy();
   });
+
+  test("Restart hides inline on narrow headers and is reachable from the More overflow menu", async () => {
+    const restarts: string[] = [];
+    const view = rtl.render(
+      <ChatView
+        conversations={[f.conversation]}
+        selected={f.conversation}
+        bots={[f.boss]}
+        activeBotId={f.boss.id}
+        messages={[f.userMessage]}
+        onSelect={() => {}}
+        onSend={async () => {}}
+        onRestart={async (id) => {
+          restarts.push(id);
+          return { stopped: 0, cleared: 1 };
+        }}
+      />,
+    );
+    const inlineRestart = view.getByRole("button", { name: "Restart" });
+    expect(inlineRestart.className).toContain("hidden");
+    expect(inlineRestart.className).toContain("@md/chathead:flex");
+
+    const more = view.getByRole("button", { name: "More" });
+    expect(more.parentElement?.className).toContain("@md/chathead:hidden");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(more);
+    });
+    const menuRestart = view.getByRole("menuitem", { name: "Restart" });
+    expect(menuRestart.className).toContain("@md/chathead:hidden");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(menuRestart);
+    });
+    expect(restarts).toEqual([f.conversation.id]);
+  });
 });

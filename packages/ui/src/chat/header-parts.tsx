@@ -7,6 +7,15 @@ import type { Bot, Run } from "@bokybot/protocol";
 import type { ReactNode, Ref } from "react";
 import { runErrorHint } from "./activity.ts";
 
+/** Symmetric two-hemisphere brain icon sized for HeaderButton's 16x16 viewBox. */
+export const BRAIN_ICON = (
+  <>
+    <path d="M8 3.9C8 2.9 7.2 2 6.2 2S4.3 2.9 4.3 3.9C3.3 4.1 2.5 5.1 2.5 6.2c0 .7.3 1.3.9 1.8-.6.5-.9 1.1-.9 1.8 0 1.2.8 2.2 1.9 2.3.3 1.1 1.3 1.9 2.4 1.9.5 0 .9-.2 1.2-.5M8 3.9C8 2.9 8.8 2 9.8 2s1.9.9 1.9 1.9c1 .2 1.8 1.2 1.8 2.3 0 .7-.3 1.3-.9 1.8.6.5.9 1.1.9 1.8 0 1.2-.8 2.2-1.9 2.3-.3 1.1-1.3 1.9-2.4 1.9-.5 0-.9-.2-1.2-.5" />
+    <path d="M8 3.9v9.6" />
+    <path d="M4.3 3.9c0 .8.6 1.5 1.4 1.7m6-1.7c0 .8-.6 1.5-1.4 1.7M3.4 8c.5.4 1.2.6 1.8.5m7.4-.5c-.5.4-1.2.6-1.8.5" />
+  </>
+);
+
 /** OB-50: the current brain, short enough for the header button's title attribute. */
 export function brainSummary(bot: Bot): string {
   if (bot.brain && bot.brain.kind !== "api")
@@ -20,7 +29,7 @@ export function brainSummary(bot: Bot): string {
   return bot.modelPresetId ? "Named model" : "No brain";
 }
 
-/** OB-32: a small framed button in the chat header; its label hides on a narrow phone. */
+/** OB-32: a small framed button in the chat header; its label hides on a narrow header. */
 export function HeaderButton({
   label,
   title,
@@ -28,6 +37,8 @@ export function HeaderButton({
   disabled = false,
   expanded,
   hasPopup = false,
+  desktopOnly = false,
+  className,
   buttonRef,
   onClick,
 }: {
@@ -38,6 +49,9 @@ export function HeaderButton({
   /** The popout this button opens, when it opens one (OB-70's menu). */
   expanded?: boolean;
   hasPopup?: boolean;
+  /** Hides the button inline below `@md/chathead` (mirrored inside the More menu). */
+  desktopOnly?: boolean;
+  className?: string;
   buttonRef?: Ref<HTMLButtonElement>;
   onClick: () => void;
 }) {
@@ -51,7 +65,11 @@ export function HeaderButton({
       aria-expanded={hasPopup ? expanded : undefined}
       disabled={disabled}
       onClick={onClick}
-      className="flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-card border border-border bg-surface px-2.5 text-sm shadow-sm transition-colors hover:border-accent hover:bg-surface-2 active:translate-y-px active:shadow-none disabled:opacity-50"
+      className={`${
+        desktopOnly ? "hidden @md/chathead:flex" : "flex"
+      } min-h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border border-transparent bg-transparent px-2 text-sm shadow-none transition-colors hover:bg-surface-2 active:translate-y-px active:shadow-none disabled:opacity-50 @md/chathead:border-border @md/chathead:bg-surface @md/chathead:shadow-sm @md/chathead:hover:border-accent @2xl/chathead:px-2.5${
+        className ? ` ${className}` : ""
+      }`}
     >
       <svg
         viewBox="0 0 16 16"
@@ -65,7 +83,7 @@ export function HeaderButton({
       >
         {icon}
       </svg>
-      <span className="hidden sm:inline">{label}</span>
+      <span className="hidden @2xl/chathead:inline">{label}</span>
     </button>
   );
 }
@@ -76,12 +94,17 @@ export function MenuItem({
   icon,
   danger = false,
   disabled = false,
+  mobileOnly = false,
+  className,
   onClick,
 }: {
   children: ReactNode;
   icon: ReactNode;
   danger?: boolean;
   disabled?: boolean;
+  /** Only shown in the More menu below `@md/chathead` (inline on wider headers). */
+  mobileOnly?: boolean;
+  className?: string;
   onClick: () => void;
 }) {
   return (
@@ -90,9 +113,11 @@ export function MenuItem({
       role="menuitem"
       disabled={disabled}
       onClick={onClick}
-      className={`flex min-h-11 w-full items-center gap-2 rounded-card px-2 text-left text-sm hover:bg-surface-2 disabled:opacity-50 ${
+      className={`${
+        mobileOnly ? "flex @md/chathead:hidden" : "flex"
+      } min-h-11 w-full items-center gap-2 rounded-card px-2 text-left text-sm hover:bg-surface-2 disabled:opacity-50 ${
         danger ? "text-danger" : "text-fg"
-      }`}
+      }${className ? ` ${className}` : ""}`}
     >
       <svg
         viewBox="0 0 16 16"

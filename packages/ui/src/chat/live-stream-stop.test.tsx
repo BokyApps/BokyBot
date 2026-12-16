@@ -38,8 +38,15 @@ test("live streaming text replaces ThoughtBubble, Stop button & Escape cancel th
   expect(q.getByTestId("header-slot").textContent).toBe("Extra");
   expect(q.getByTestId("composer-slot").textContent).toBe("Pill");
 
-  // Prominent Stop button calls onStopRun.
+  // Prominent Stop button calls onStopRun, and is the ONLY Stop button while composer is mounted.
   const stopBtn = q.getByTestId("composer-stop");
+  expect(stopBtn.className).not.toContain("text-white");
+  expect(stopBtn.className).toContain("text-danger");
+  const supervisionBar = q.getByTestId("live-supervision-bar");
+  expect(
+    rtl.within(supervisionBar).queryByRole("button", { name: /Stop/i }),
+  ).toBeNull();
+  expect(q.getAllByRole("button", { name: /^Stop$/ })).toHaveLength(1);
   await rtl.act(async () => {
     rtl.fireEvent.click(stopBtn);
   });
@@ -51,6 +58,39 @@ test("live streaming text replaces ThoughtBubble, Stop button & Escape cancel th
     rtl.fireEvent.keyDown(box, { key: "Escape" });
   });
   expect(stopped).toEqual([f.run.id, f.run.id]);
+});
+
+test("LiveSupervisionBar retains its Stop button when missingModel hides the composer", async () => {
+  const stopped: string[] = [];
+  const view = rtl.render(
+    <ChatView
+      conversations={[f.conversation]}
+      bots={[
+        {
+          ...f.boss,
+          model: undefined,
+          modelPresetId: undefined,
+          brain: undefined,
+        },
+      ]}
+      selected={f.conversation}
+      messages={[f.userMessage]}
+      activeRun={{ ...f.run, status: "running" }}
+      onSelect={() => {}}
+      onSend={async () => {}}
+      onStopRun={(runId) => stopped.push(runId)}
+    />,
+  );
+  const q = rtl.within(view.container);
+  expect(q.queryByTestId("composer-stop")).toBeNull();
+  const supervisionBar = q.getByTestId("live-supervision-bar");
+  const fallbackStop = rtl
+    .within(supervisionBar)
+    .getByRole("button", { name: /Stop/i });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(fallbackStop);
+  });
+  expect(stopped).toEqual([f.run.id]);
 });
 
 test("approvalHeadline describes technical tool calls in plain English", () => {

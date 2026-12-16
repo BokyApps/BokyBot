@@ -323,11 +323,13 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     ).toBeNull();
   });
 
-  test("the brain line is not truncated away, so the model, effort and source stay readable", () => {
+  test("the brain line truncates cleanly on narrow headers with a full tooltip and wraps up to 2 lines on wide headers", () => {
     const { q } = renderChat();
     const meta = q.getByTestId("chat-model-meta");
-    expect(meta.className).toContain("line-clamp-2");
-    expect(meta.className).not.toContain("truncate");
+    expect(meta.className).toContain("truncate");
+    expect(meta.className).toContain("@2xl/chathead:line-clamp-2");
+    expect(meta.className).toContain("@2xl/chathead:whitespace-normal");
+    expect(meta.getAttribute("title")).toBe(meta.textContent);
   });
 
   test("a topic row is one line, and says when it expires in plain words in its tooltip", () => {
