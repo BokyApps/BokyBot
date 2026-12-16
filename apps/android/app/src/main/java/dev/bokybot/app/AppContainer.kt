@@ -21,7 +21,9 @@ import dev.bokybot.app.node.DeviceAccessController
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.push.ForegroundHub
 import dev.bokybot.app.push.Notifier
+import dev.bokybot.app.protocol.NotificationPreferences
 import dev.bokybot.app.push.LiveNotification
+import dev.bokybot.app.push.NotificationPreferencesStore
 import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.rpc.HubRpcClient
@@ -76,6 +78,9 @@ class AppContainer(context: Context) {
   val botShortcuts = BotShortcuts(appContext)
   val notifier = Notifier(appContext)
 
+  /** Each Hub's notification categories, as that Hub last stated them (the Hub decides). */
+  val notificationPreferences = NotificationPreferencesStore(prefs)
+
   val appUpdater =
     AppUpdateManager(
       context = appContext,
@@ -109,6 +114,14 @@ class AppContainer(context: Context) {
 
   /** The settings client for the active Hub right now (no flow lag after a Hub switch). */
   fun activeSettingsRpc(): HubSettingsRpcClient? = _activeClient.value?.let { HubSettingsRpcClient.forClient(it) }
+
+  /** Files a Hub's answered notification categories under the Hub active right now. */
+  fun activeNotificationPreferencesSink(): (NotificationPreferences) -> Unit {
+    val hubId = _activeClient.value?.hub?.id ?: return {}
+    return { preferences ->
+      if (hubStore.list().any { it.id == hubId }) notificationPreferences.set(hubId, preferences)
+    }
+  }
 
   /** Account & People HTTP calls bound to the active Hub's origin and session token. */
   val accountApi =
@@ -233,6 +246,7 @@ class AppContainer(context: Context) {
     }
     clearImageCache()
     transcriptStore.markHubSignedOut(hubId)
+    notificationPreferences.clear(hubId)
     notifier.cancelHub(hub)
     FavouriteBotWidget.updateHub(appContext, hubId)
     deviceAccess.onHubSignedOut(hubId)
@@ -258,6 +272,7 @@ class AppContainer(context: Context) {
     appScope.launch { hubCache.clear(hub.id) }
     botCache.clear(hub.id)
     transcriptStore.forgetHub(hub.id)
+    notificationPreferences.clear(hub.id)
     widgetStore.forgetHub(hub.id)
     botShortcuts.clear(hub.id)
     hubStore.remove(hub.id)
@@ -346,6 +361,7 @@ class AppContainer(context: Context) {
         onAuthCleared = {
           clearImageCache()
           transcriptStore.markHubSignedOut(hub.id)
+          notificationPreferences.clear(hub.id)
           notifier.cancelHub(hub)
           FavouriteBotWidget.updateHub(appContext, hub.id)
           deviceAccess.onHubSignedOut(hub.id)
@@ -358,10 +374,16 @@ class AppContainer(context: Context) {
         bootstrapClient = bootstrapHttpClient,
         onLiveEvents = { events, state ->
           if (secretStore.getSessionToken(hub.id) != null) {
+            // The Hub's categories gate the background connection's notifications exactly
+            // as they gate Hub push (tasks are off until the user turns them on).
+            val categories = notificationPreferences.get(hub.id)
             events.forEach { event ->
-              LiveNotification.preview(event, state)?.let { notifier.show(hub, it, _hubs.value.size > 1) }
+              LiveNotification.preview(event, state, categories)?.let { notifier.show(hub, it, _hubs.value.size > 1) }
             }
           }
+        },
+        onNotificationPreferences = { preferences ->
+          if (secretStore.getSessionToken(hub.id) != null) notificationPreferences.set(hub.id, preferences)
         },
       )
     _activeClient.value = client
@@ -395,11 +417,31 @@ class AppContainer(context: Context) {
                 )
               }
             }
+            refreshNotificationPreferences(hub, client)
             appUpdater.checkIfDue(currentHub)
           }
           prevState = state
         }
       }
+  }
+
+  /**
+   * Each time the connection goes live, ask the Hub for the user's categories (changed on
+   * another device while this one was away). A Hub that predates `push.preferences.get`, or a
+   * failed call, keeps the cached (or default) categories.
+   */
+  private fun refreshNotificationPreferences(hub: Hub, client: HubRpcClient) {
+    appScope.launch {
+      val preferences =
+        try {
+          HubSettingsRpcClient.forClient(client).pushPreferencesGet().preferences
+        } catch (_: Exception) {
+          return@launch
+        }
+      if (_activeClient.value === client && secretStore.getSessionToken(hub.id) != null) {
+        notificationPreferences.set(hub.id, preferences)
+      }
+    }
   }
 
   private fun syncBotsToAndroid(hub: Hub, bots: List<Bot>) {

@@ -14,6 +14,8 @@ import dev.bokybot.app.protocol.SecretRequest
 import dev.bokybot.app.protocol.SecretUse
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.protocol.Conversation
+import dev.bokybot.app.protocol.ConversationExternalApp
+import dev.bokybot.app.protocol.NotificationPreferences
 import dev.bokybot.app.state.HubState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -25,6 +27,8 @@ class LiveNotificationTest {
   private val run = Run("run_1", conversationId = "cnv_chat", botId = "bot_boss", status = "succeeded")
   private val answer = Message("msg_1", conversationId = "cnv_chat", role = "assistant", text = "Reply\nready\u202E", runId = run.id)
   private val state = HubState(messages = mapOf("cnv_chat" to listOf(answer)))
+  private val tasksOn = NotificationPreferences(tasks = true)
+  private val allOn = NotificationPreferences(messages = true, approvals = true, errors = true, routines = true, tasks = true)
 
   @Test fun `one clean reply on completion not intermediate message events`() {
     assertNull(LiveNotification.preview(HubEvent.MessageCreated(1, 100, answer), state))
@@ -36,15 +40,140 @@ class LiveNotificationTest {
     assertNull(LiveNotification.preview(HubEvent.MessageCreated(4, 400, answer.copy(final = false, runId = null)), state))
   }
 
-  @Test fun `task completion and failure without answer still notify`() {
+  @Test fun `task completion notifies only with tasks on, and a failure without answer is an error`() {
     val task = Task("tsk_1", botId = run.botId, conversationId = run.conversationId, title = "Check disk", state = "done")
-    val state = HubState(tasks = mapOf(task.id to task))
-    val complete = LiveNotification.preview(HubEvent.RunFinished(1, 100, run), state)!!
+    val state = HubState(tasks = mapOf(task.id to task), messages = mapOf(run.conversationId to listOf(answer)))
+    // Defaults (the Hub's): completed tasks are off.
+    assertNull(LiveNotification.preview(HubEvent.RunFinished(1, 100, run), state))
+    val complete = LiveNotification.preview(HubEvent.RunFinished(1, 100, run), state, tasksOn)!!
     assertEquals("Task completed: Check disk", complete.body)
     assertEquals(PushPayload.Kind.NOTE, complete.kind)
-    val failed = LiveNotification.preview(HubEvent.RunFinished(2, 200, run.copy(status = "failed")), state)!!
+    val noAnswer = HubState(tasks = mapOf(task.id to task))
+    val failed = LiveNotification.preview(HubEvent.RunFinished(2, 200, run.copy(status = "failed")), noAnswer)!!
     assertEquals("Task failed: Check disk", failed.body)
     assertNull(LiveNotification.preview(HubEvent.RunFinished(3, 300, run), HubState()))
+  }
+
+  @Test fun `a task turn with no answer of its own never announces Task completed`() {
+    // A check-in, handoff or tool turn: Hub `wakeFor` stays quiet (`!answered`), so does this.
+    val task = Task("tsk_1", botId = run.botId, conversationId = run.conversationId, title = "Check disk", state = "working")
+    val state = HubState(tasks = mapOf(task.id to task))
+    assertNull(LiveNotification.preview(HubEvent.RunFinished(1, 100, run.copy(trigger = "task")), state, allOn))
+  }
+
+  @Test fun `the reported symptom - Task completed stays quiet with default categories`() {
+    val taskRun = run.copy(id = "run_task", conversationId = "cnv_task", trigger = "task")
+    val task = Task("tsk_wiki", botId = run.botId, conversationId = "cnv_task", sourceConversationId = "cnv_main",
+      title = "Add first-class Wiki", state = "settled")
+    val taskAnswer = answer.copy(id = "msg_task", conversationId = "cnv_task", text = "Wiki shipped.", runId = taskRun.id)
+    // The report the Hub posts back to the main chat carries the task run's id.
+    val report = answer.copy(id = "msg_report", conversationId = "cnv_main",
+      text = "**Task completed:** Add first-class Wiki\n\nWiki shipped.", runId = taskRun.id)
+    val state = HubState(
+      tasks = mapOf(task.id to task),
+      bots = listOf(Bot(run.botId, name = "Terry")),
+      conversations = mapOf("cnv_main" to Conversation("cnv_main", botId = run.botId, kind = "main")),
+      messages = mapOf("cnv_task" to listOf(taskAnswer), "cnv_main" to listOf(report)),
+    )
+    val events = listOf(
+      HubEvent.MessageCreated(1, 100, taskAnswer),
+      HubEvent.RunFinished(2, 101, taskRun),
+      HubEvent.MessageCreated(3, 102, report),
+    )
+    val defaults = NotificationPreferences()
+    assertFalse(defaults.tasks)
+    assertTrue(events.all { LiveNotification.preview(it, state, defaults) == null })
+    // Turning tasks on resumes exactly one notification: the run, not the report.
+    val shown = events.mapNotNull { LiveNotification.preview(it, state, tasksOn) }
+    assertEquals(listOf("run:run_task"), shown.map { it.notificationId })
+    assertEquals("Task completed: Add first-class Wiki", shown.single().body)
+    assertEquals("Terry", shown.single().title)
+    // A report that somehow lost its run id is still task news, never an error notice.
+    val orphan = HubEvent.MessageCreated(4, 103, report.copy(id = "msg_orphan", runId = null))
+    assertNull(LiveNotification.preview(orphan, state, defaults))
+    assertNull(LiveNotification.preview(orphan, state, allOn.copy(tasks = false)))
+    assertEquals(PushPayload.Kind.NOTE, LiveNotification.preview(orphan, state, tasksOn)!!.kind)
+    val orphanFailed = HubEvent.MessageCreated(5, 104,
+      report.copy(id = "msg_orphan_failed", runId = null, text = "**Task failed:** Add first-class Wiki\n\nboom"))
+    assertNull(LiveNotification.preview(orphanFailed, state, allOn.copy(errors = false)))
+    assertTrue(LiveNotification.preview(orphanFailed, state, defaults) != null)
+  }
+
+  @Test fun `every category gates exactly its own live events`() {
+    val task = Task("tsk_1", botId = run.botId, conversationId = "cnv_task", title = "Check disk", state = "settled")
+    val taskRun = run.copy(id = "run_task", conversationId = "cnv_task", trigger = "task")
+    val routineRun = run.copy(id = "run_routine", conversationId = "cnv_routine", trigger = "routine")
+    val failedRun = run.copy(id = "run_failed", status = "failed")
+    val notice = answer.copy(id = "msg_notice", runId = null, text = "The next bot in this handoff could not start.")
+    val state = HubState(
+      tasks = mapOf(task.id to task),
+      messages = mapOf(
+        "cnv_chat" to listOf(answer),
+        "cnv_task" to listOf(answer.copy(id = "msg_t", conversationId = "cnv_task", runId = taskRun.id)),
+        "cnv_routine" to listOf(answer.copy(id = "msg_r", conversationId = "cnv_routine", runId = routineRun.id)),
+      ),
+    )
+    val approval = Approval("apr_1", runId = run.id, conversationId = run.conversationId,
+      callId = "call_1", tool = "shell", risk = "high", summary = "s", argsHash = "hash", status = "pending")
+    val secret = SecretRequest("sec_1", botId = run.botId, runId = run.id, conversationId = run.conversationId,
+      callId = "call_1", label = "token", use = SecretUse.Vault, status = "pending")
+    val browser = BrowserHelp(id = "bhp_1", runId = run.id, conversationId = run.conversationId, botId = run.botId,
+      deviceId = "dev_1", host = "h", reason = "r", status = "waiting")
+    val desktop = DesktopHelp(id = "dhp_1", runId = run.id, conversationId = run.conversationId, botId = run.botId,
+      deviceId = "dev_1", boxId = "box_1", reason = "r", status = "waiting")
+    val byCategory: Map<String, List<HubEvent>> = mapOf(
+      "messages" to listOf(HubEvent.RunFinished(1, 100, run), HubEvent.RunFinished(2, 100, run.copy(trigger = "proactive"))),
+      "approvals" to listOf(
+        HubEvent.ApprovalRequested(3, 100, approval),
+        HubEvent.SecretRequested(4, 100, secret),
+        HubEvent.BrowserHelpChanged(5, 100, browser),
+        HubEvent.DesktopHelpChanged(6, 100, desktop),
+      ),
+      "errors" to listOf(HubEvent.RunFinished(7, 100, failedRun), HubEvent.MessageCreated(8, 100, notice)),
+      "routines" to listOf(HubEvent.RunFinished(9, 100, routineRun)),
+      "tasks" to listOf(HubEvent.RunFinished(10, 100, taskRun)),
+    )
+    fun only(category: String) = NotificationPreferences(
+      messages = category == "messages", approvals = category == "approvals", errors = category == "errors",
+      routines = category == "routines", tasks = category == "tasks",
+    )
+    for ((enabled, _) in byCategory) {
+      for ((category, events) in byCategory) {
+        for (event in events) {
+          val shown = LiveNotification.preview(event, state, only(enabled)) != null
+          assertEquals("${event.type}#${event.seq} under only($enabled)", category == enabled, shown)
+          // Everything else on, this category off: still quiet.
+          val allBut = LiveNotification.preview(event, state, allOn.let {
+            when (category) {
+              "messages" -> it.copy(messages = false)
+              "approvals" -> it.copy(approvals = false)
+              "errors" -> it.copy(errors = false)
+              "routines" -> it.copy(routines = false)
+              else -> it.copy(tasks = false)
+            }
+          })
+          assertNull("${event.type}#${event.seq} with $category off", allBut)
+        }
+      }
+    }
+    // Defaults: everything but tasks notifies.
+    for ((category, events) in byCategory) {
+      for (event in events) {
+        assertEquals("${event.type}#${event.seq} defaults", category != "tasks",
+          LiveNotification.preview(event, state, NotificationPreferences()) != null)
+      }
+    }
+  }
+
+  @Test fun `a bridge thread's copy of an outbound app message is never an error notification`() {
+    val thread = Conversation("cnv_app", botId = run.botId,
+      externalApp = ConversationExternalApp("app_1", "Ops", "ops"))
+    val copy = answer.copy(id = "msg_out", conversationId = thread.id, runId = null, text = "Deploy finished")
+    val state = HubState(conversations = mapOf(thread.id to thread))
+    assertNull(LiveNotification.preview(HubEvent.MessageCreated(1, 100, copy), state, allOn))
+    // The same shape outside a bridge thread is the Hub's own notice.
+    assertTrue(LiveNotification.preview(HubEvent.MessageCreated(2, 100, copy.copy(conversationId = "cnv_chat")),
+      HubState(), allOn) != null)
   }
 
   @Test fun `delegated helper without answer stays quiet`() {
@@ -95,7 +224,8 @@ class LiveNotificationTest {
     assertEquals(source.id, local.conversationId)
     val fallback = LiveNotification.preview(event, state.copy(conversations = mapOf(main.id to main)))!!
     assertEquals(main.id, fallback.conversationId)
-    val routine = LiveNotification.preview(HubEvent.RunFinished(2, 200, run.copy(trigger = "routine")), state)!!
+    val routineState = state.copy(messages = mapOf(run.conversationId to listOf(answer)))
+    val routine = LiveNotification.preview(HubEvent.RunFinished(2, 200, run.copy(trigger = "routine")), routineState, tasksOn)!!
     assertEquals(PushPayload.Kind.NOTE, routine.kind)
     for (preview in listOf(local, fallback, routine)) {
       for (localFirst in listOf(true, false)) {

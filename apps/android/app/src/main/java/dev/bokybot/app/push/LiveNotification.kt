@@ -3,38 +3,68 @@ package dev.bokybot.app.push
 import dev.bokybot.app.core.PushPayload
 import dev.bokybot.app.protocol.HubEvent
 import dev.bokybot.app.protocol.Message
+import dev.bokybot.app.protocol.NotificationPreferences
+import dev.bokybot.app.protocol.Run
+import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.state.HubState
 
-/** Converts live committed events, never a cached snapshot, into safe notification text. */
+/**
+ * Converts live committed events, never a cached snapshot, into safe notification text.
+ *
+ * Every event maps to the same [NotificationCategory] the Hub's push `wakeFor` gives it, and
+ * nothing is shown unless the user's [NotificationPreferences] for this Hub allow that
+ * category, so the background connection never announces what Hub push would keep quiet
+ * (completed tasks are off by default).
+ */
 object LiveNotification {
-  fun preview(event: HubEvent, state: HubState): PushPayload.Preview? {
+  /** The report `projects/service.ts` posts to the main chat when a task ends. */
+  private val TASK_REPORT = Regex("""^\*\*Task (completed|update|failed)\b""")
+
+  fun preview(
+    event: HubEvent,
+    state: HubState,
+    preferences: NotificationPreferences = NotificationPreferences(),
+  ): PushPayload.Preview? {
     var botId: String? = null
     val conversationId: String
     val kind: PushPayload.Kind
     val body: String
     val id: String
+    val category: NotificationCategory
     when (event) {
       is HubEvent.MessageCreated -> {
         val message = event.message
         // Replies with a run are announced once at run.finished, like Hub push. This also
-        // avoids announcing intermediate final messages from tool/handoff turns.
+        // avoids announcing intermediate final messages from tool/handoff turns, and a
+        // task's report in the main chat (it carries the task run's id).
         if (!message.isReply() || message.runId != null) return null
+        // A bridge thread's copy of a bot's outbound app message: the run that sent it is
+        // the news, under its own category (Hub `isHubNotice`).
+        if (state.conversations[message.conversationId]?.externalApp != null) return null
         conversationId = message.conversationId
-        kind = PushPayload.Kind.MESSAGE
-        body = message.text.ifBlank { "Reply ready" }
         id = "message:${message.id}"
+        val report = TASK_REPORT.find(message.text)?.groupValues?.get(1)
+        if (report != null) {
+          // Defense in depth: a task report that somehow lacks its run id is still task
+          // news, never an error notice that would bypass the tasks switch.
+          category = if (report == "failed") NotificationCategory.ERRORS else NotificationCategory.TASKS
+          kind = PushPayload.Kind.NOTE
+          body = message.text.removePrefix("**").replaceFirst("**", "")
+        } else {
+          // The Hub's own notice (a handoff that could not start).
+          category = NotificationCategory.ERRORS
+          kind = PushPayload.Kind.MESSAGE
+          body = message.text.ifBlank { "Reply ready" }
+        }
       }
       is HubEvent.RunFinished -> {
         val run = event.run
+        // Android stays quiet about cancelled runs (someone stopped them on purpose).
         if (run.status != "succeeded" && run.status != "failed") return null
         val answer = state.messages[run.conversationId].orEmpty()
           .lastOrNull { it.runId == run.id && it.isReply() }
         val task = state.tasks.values.firstOrNull { it.conversationId == run.conversationId }
-        // A delegated helper reports through its parent; a handoff hop's parent succeeded.
-        if (answer == null && run.trigger == "delegation" &&
-          state.runs[run.parentRunId]?.status != "succeeded") return null
-        if (run.trigger == "proactive" && (run.status != "succeeded" || answer == null)) return null
-        if (answer == null && task == null && run.status == "succeeded") return null
+        category = categoryOf(run, answer != null, task, state) ?: return null
         conversationId = run.conversationId
         botId = run.botId
         kind = when {
@@ -63,6 +93,7 @@ object LiveNotification {
         }
         conversationId = source?.id ?: main?.id ?: event.approval.conversationId
         kind = PushPayload.Kind.APPROVAL
+        category = NotificationCategory.APPROVALS
         // Never put tool arguments or a potentially sensitive approval summary on lockscreen.
         body = "Action requested"
         id = "approval:${event.approval.id}"
@@ -72,6 +103,7 @@ object LiveNotification {
         conversationId = event.request.conversationId
         botId = event.request.botId
         kind = PushPayload.Kind.APPROVAL
+        category = NotificationCategory.APPROVALS
         body = "Secret requested — open the conversation to respond"
         id = "secret:${event.request.id}"
       }
@@ -81,6 +113,7 @@ object LiveNotification {
         conversationId = current.conversationId
         botId = current.botId
         kind = PushPayload.Kind.APPROVAL
+        category = NotificationCategory.APPROVALS
         body = "Browser help needed — open the conversation"
         id = "browser_help:${event.help.id}"
       }
@@ -90,11 +123,13 @@ object LiveNotification {
         conversationId = current.conversationId
         botId = current.botId
         kind = PushPayload.Kind.APPROVAL
+        category = NotificationCategory.APPROVALS
         body = "Desktop help needed — open the conversation"
         id = "desktop_help:${event.help.id}"
       }
       else -> return null
     }
+    if (!preferences.allows(category)) return null
     botId = botId ?: state.conversations[conversationId]?.botId
     val name = state.bots.firstOrNull { it.id == botId }?.name
       ?.let { PushPayload.cut(PushPayload.clean(it), PushPayload.MAX_BOT_NAME) }
@@ -104,6 +139,26 @@ object LiveNotification {
       PushPayload.cut(PushPayload.clean(body), PushPayload.MAX_BODY).ifBlank { "New activity" },
       event.ts, id,
     )
+  }
+
+  /**
+   * The Hub's `wakeFor` for `run.finished`, in the same order: null when the run is not
+   * news (no answer of its own: a handoff, a check-in or tool turn, a delegated helper).
+   */
+  private fun categoryOf(run: Run, answered: Boolean, task: Task?, state: HubState): NotificationCategory? {
+    if (run.trigger == "proactive") {
+      return if (run.status == "succeeded" && answered) NotificationCategory.MESSAGES else null
+    }
+    if (!answered && (run.status == "succeeded" ||
+        (run.trigger == "delegation" && state.runs[run.parentRunId]?.status != "succeeded"))) {
+      return null
+    }
+    return when {
+      run.status == "failed" -> NotificationCategory.ERRORS
+      task != null -> NotificationCategory.TASKS
+      run.trigger == "routine" -> NotificationCategory.ROUTINES
+      else -> NotificationCategory.MESSAGES
+    }
   }
 
   private fun Message.isReply() = role == "assistant" && final && boundary == null

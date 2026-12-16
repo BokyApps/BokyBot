@@ -359,6 +359,50 @@ class HubRpcClientTest {
     } finally { client.close() }
   }
 
+  @Test fun `preference changes reach the cache before notifications, replayed or live`() = runTest {
+    val order = mutableListOf<String>()
+    fun prefs(tasks: Boolean) = buildJsonObject {
+      putJsonObject("preferences") {
+        put("messages", true); put("approvals", true); put("errors", true); put("routines", true); put("tasks", tasks)
+      }
+    }
+    val message = buildJsonObject {
+      putJsonObject("message") {
+        put("id", "msg_live"); put("conversationId", "cnv_chat"); put("role", "assistant"); put("text", "Ready")
+      }
+    }
+    val transport = ScriptedTransport { _, socket ->
+      socket.onSend = { req, s ->
+        if (req.method == "client.subscribe") {
+          // Changed on another device while this one was away: replayed, never notified,
+          // but still the categories from now on.
+          s.pushEvent(1, "push.preferences.changed", prefs(tasks = true))
+          backgroundScope.launch {
+            delay(5)
+            s.pushResult(req.id, buildJsonObject { put("headSeq", 1) })
+          }
+        } else respondHealthy(req, s)
+      }
+    }
+    val client = HubRpcClient(hub, InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) },
+      InMemoryHubCache(), transport, dispatcher = StandardTestDispatcher(testScheduler), eventBatchWindowMs = 0,
+      clockMs = { currentTime },
+      onLiveEvents = { events, _ -> events.forEach { order += "live:${it.type}" } },
+      onNotificationPreferences = { order += "prefs:tasks=${it.tasks}" })
+    try {
+      client.start(); runCurrent()
+      advanceTimeBy(5); runCurrent()
+      assertEquals(listOf("prefs:tasks=true"), order)
+      // Live: the newest change in a batch lands before that batch is offered for notifying.
+      transport.sockets.single().pushEvent(2, "push.preferences.changed", prefs(tasks = false))
+      transport.sockets.single().pushEvent(3, "message.created", message)
+      runCurrent()
+      assertEquals("prefs:tasks=false", order[1])
+      assertTrue(order.contains("live:message.created"))
+      assertTrue(order.indexOf("prefs:tasks=false") < order.indexOf("live:message.created"))
+    } finally { client.close() }
+  }
+
   @Test
   fun `executes hello, key pin, session auth, bot list, subscribe replay, and live events`() = runBlocking {
     val secrets = InMemoryHubSecretStore().apply { setSessionToken(hub.id, validToken) }
