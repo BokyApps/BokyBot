@@ -92,4 +92,135 @@ class MarkdownParserTest {
     val refusedPara = MarkdownParser.parse("Bad https://user:pass@example.com/ and foohttps://not-boundary.example").single() as MdBlock.ParagraphBlock
     assertTrue(refusedPara.inlines.none { it is MdInline.LinkSpan })
   }
+
+  @Test
+  fun `parses wikilinks only when enabled and coalesces split CommonMark bracket nodes`() {
+    val chatPara = MarkdownParser.parse("See [[home]] and [[projects|My Projects]]").single() as MdBlock.ParagraphBlock
+    assertTrue("Chat mode must keep wikilinks literal", chatPara.inlines.none { it is MdInline.WikiLinkSpan })
+
+    val wikiPara =
+      MarkdownParser.parse(
+        "See [[home]], [[projects|My Projects]], [[Projects/Note]], and [[my-page|]].",
+        parseWikiLinks = true,
+      ).single() as MdBlock.ParagraphBlock
+    val links = wikiPara.inlines.filterIsInstance<MdInline.WikiLinkSpan>()
+    assertEquals(
+      listOf(
+        MdInline.WikiLinkSpan(slug = "home", label = "home"),
+        MdInline.WikiLinkSpan(slug = "projects", label = "My Projects"),
+        MdInline.WikiLinkSpan(slug = "projects-note", label = "Projects/Note"),
+        MdInline.WikiLinkSpan(slug = "my-page", label = "my-page"),
+      ),
+      links,
+    )
+  }
+
+  @Test
+  fun `keeps raw citations, code spans, unclosed brackets, and nested links literal for wikilinks`() {
+    val rawPara =
+      MarkdownParser.parse("Source [[raw/123]] and [[RAW/abc]] stay literal.", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    assertTrue(rawPara.inlines.none { it is MdInline.WikiLinkSpan })
+
+    val codePara =
+      MarkdownParser.parse("Use `[[home]]` in code and [[!!!]] invalid.", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    assertTrue(codePara.inlines.none { it is MdInline.WikiLinkSpan })
+    assertTrue(codePara.inlines.any { it is MdInline.CodeSpan && it.code == "[[home]]" })
+
+    val fenced =
+      MarkdownParser.parse("```\n[[home]]\n```", parseWikiLinks = true).single() as MdBlock.CodeBlock
+    assertEquals("[[home]]", fenced.code)
+
+    val unclosed =
+      MarkdownParser.parse("Broken [[unclosed and [[line\nbreak]]", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    assertTrue(unclosed.inlines.none { it is MdInline.WikiLinkSpan })
+
+    val nestedInExternal =
+      MarkdownParser.parse("[[[home]]](https://example.com)", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    val ext = nestedInExternal.inlines.single() as MdInline.LinkSpan
+    assertTrue(ext.children.none { it is MdInline.WikiLinkSpan })
+  }
+
+  @Test
+  fun `parses labeled wikilinks inside GFM tables without breaking inline code or fenced blocks`() {
+    val md =
+      """
+      | Page | Notes |
+      | ---- | ----- |
+      | [[home|Home Page]] | other |
+      """.trimIndent()
+    val table = MarkdownParser.parse(md, parseWikiLinks = true).single() as MdBlock.Table
+    assertEquals(2, table.headers.size)
+    assertEquals(1, table.rows.size)
+    val row = table.rows.single()
+    assertEquals(2, row.size)
+    assertEquals(
+      listOf(MdInline.WikiLinkSpan(slug = "home", label = "Home Page")),
+      row[0],
+    )
+    assertEquals(listOf(MdInline.TextSpan("other")), row[1])
+
+    // Inline code spans inside tables are never rewritten by the pipe escaper.
+    val inlineCodeTable =
+      """
+      | Code | Notes |
+      | ---- | ----- |
+      | `[[a|b]]` | ok |
+      """.trimIndent()
+    assertEquals(inlineCodeTable, MarkdownParser.escapeWikiLinkPipesInTables(inlineCodeTable))
+    val parsedUnescapedCode = MarkdownParser.parse(inlineCodeTable, parseWikiLinks = true).single() as MdBlock.Table
+    assertTrue(parsedUnescapedCode.rows.flatten().flatten().none { it is MdInline.WikiLinkSpan })
+
+    // Standard GFM escaped pipe in inline code stays a CodeSpan with literal `[[a|b]]`.
+    val escapedCodeTable =
+      """
+      | Code | Notes |
+      | ---- | ----- |
+      | `[[a\|b]]` | ok |
+      """.trimIndent()
+    val parsedEscapedCode = MarkdownParser.parse(escapedCodeTable, parseWikiLinks = true).single() as MdBlock.Table
+    assertEquals(listOf(MdInline.CodeSpan("[[a|b]]")), parsedEscapedCode.rows.single()[0])
+    assertEquals(listOf(MdInline.TextSpan("ok")), parsedEscapedCode.rows.single()[1])
+
+    // Fenced code blocks containing table-like wikilinks remain untouched.
+    val fenced =
+      """
+      ```markdown
+      | Page | Notes |
+      | ---- | ----- |
+      | [[home|Home Page]] | other |
+      ```
+      """.trimIndent()
+    val codeBlock = MarkdownParser.parse(fenced, parseWikiLinks = true).single() as MdBlock.CodeBlock
+    assertTrue(codeBlock.code.contains("| [[home|Home Page]] | other |"))
+  }
+
+  @Test
+  fun `caps oversized GFM tables by row and total cell count`() {
+    val manyRows =
+      buildString {
+        appendLine("| A | B |")
+        appendLine("| - | - |")
+        repeat(150) { idx -> appendLine("| r$idx | v$idx |") }
+      }
+    val rowCapped = MarkdownParser.parse(manyRows).single() as MdBlock.Table
+    assertEquals(MarkdownParser.MAX_TABLE_ROWS, rowCapped.rows.size)
+
+    val wideHeader = (1..10).joinToString(" | ", prefix = "| ", postfix = " |") { "H$it" }
+    val wideDelim = (1..10).joinToString(" | ", prefix = "| ", postfix = " |") { "---" }
+    val wideBody = (1..10).joinToString(" | ", prefix = "| ", postfix = " |") { "c$it" }
+    val cellHeavy =
+      buildString {
+        appendLine(wideHeader)
+        appendLine(wideDelim)
+        repeat(80) { appendLine(wideBody) }
+      }
+    val cellCapped = MarkdownParser.parse(cellHeavy).single() as MdBlock.Table
+    val totalCells = cellCapped.headers.size + cellCapped.rows.sumOf { it.size }
+    assertTrue("Total cells ($totalCells) must not exceed ${MarkdownParser.MAX_TABLE_CELLS}", totalCells <= MarkdownParser.MAX_TABLE_CELLS)
+    assertEquals(49, cellCapped.rows.size)
+  }
 }
