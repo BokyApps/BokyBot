@@ -10,8 +10,32 @@
  * (INV-21): keep these as children or attributes, never `dangerouslySetInnerHTML`.
  */
 import type { ConnectionState } from "@bokybot/client";
-import type { Device, Platform } from "@bokybot/protocol";
-import type { ReactNode } from "react";
+import { type Device, hasControlChars, type Platform } from "@bokybot/protocol";
+import {
+  type FormEvent,
+  type ReactNode,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+
+const DEVICE_NAME_MAX = 80;
+
+/** The device's default/fallback name when reset to default, if it differs from `device.name`. */
+function resetTargetOf(device: Device): string | undefined {
+  if (device.defaultName !== undefined && device.defaultName !== device.name) {
+    return device.defaultName;
+  }
+  const reportedHost = device.info?.hostname?.trim() ?? "";
+  if (
+    reportedHost !== "" &&
+    reportedHost !== device.name &&
+    device.name !== "Hub (this server)"
+  ) {
+    return reportedHost;
+  }
+  return undefined;
+}
 
 /** The trace panel's chips (PLAN.md §3): 🖥 PC · ☁ VM · 📱 Phone. */
 const KIND_ICON: Record<Device["kind"], string> = {
@@ -103,6 +127,14 @@ export interface DevicesViewProps {
   connectionState?: ConnectionState;
   /** The clock behind "last seen". Defaults to now; tests pass a fixed value. */
   now?: number;
+  /**
+   * Renames a device (or resets to default when `name` is `null`). Without it no Rename button
+   * is shown. Returning `false` keeps the inline editor open so the user can fix or retry.
+   */
+  onRename?: (
+    device: Device,
+    name: string | null,
+  ) => Promise<boolean> | boolean | undefined;
   /** Revoke a device (H-12). Without it no button is shown. */
   onRevoke?: (device: Device) => void;
   /** Permanently delete a device. Without it no button is shown. */
@@ -130,6 +162,7 @@ export function DevicesView({
   devices,
   connectionState,
   now,
+  onRename,
   onRevoke,
   onDelete,
   onManage,
@@ -139,6 +172,62 @@ export function DevicesView({
 }: DevicesViewProps) {
   const clock = now ?? Date.now();
   const mayManage = canManage ?? (() => true);
+  const [renamingId, setRenamingId] = useState<Device["id"]>();
+  const [draftName, setDraftName] = useState("");
+  const [renameError, setRenameError] = useState<string>();
+  const [renamingBusy, setRenamingBusy] = useState(false);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (renamingId !== undefined) {
+      renameInputRef.current?.focus();
+    }
+  }, [renamingId]);
+
+  const startRename = (device: Device) => {
+    setRenamingId(device.id);
+    setDraftName(device.name);
+    setRenameError(undefined);
+  };
+
+  const cancelRename = () => {
+    setRenamingId(undefined);
+    setDraftName("");
+    setRenameError(undefined);
+  };
+
+  const commitRename = async (device: Device, next: string | null) => {
+    if (!onRename || renamingBusy) return;
+    if (next !== null) {
+      const trimmed = next.trim();
+      if (trimmed.length === 0) {
+        setRenameError("Enter a device name.");
+        return;
+      }
+      if (trimmed.length > DEVICE_NAME_MAX) {
+        setRenameError(
+          `Device name must be ${DEVICE_NAME_MAX} characters or fewer.`,
+        );
+        return;
+      }
+      if (hasControlChars(trimmed)) {
+        setRenameError("Device name cannot include control characters.");
+        return;
+      }
+      next = trimmed;
+    }
+    setRenamingBusy(true);
+    setRenameError(undefined);
+    try {
+      const ok = await onRename(device, next);
+      if (ok !== false) {
+        setRenamingId(undefined);
+        setDraftName("");
+      }
+    } finally {
+      setRenamingBusy(false);
+    }
+  };
   const online = devices.filter((device) => device.status === "online").length;
   const note = connectionState ? CONNECTION_NOTE[connectionState] : undefined;
   // Statuses are what the Hub last sent. Without a live connection they may be out of date, so
@@ -189,9 +278,15 @@ export function DevicesView({
             else if (isOnline && device.lastSeenAt === undefined)
               seen = "time unknown";
             else seen = formatLastSeen(device.lastSeenAt, clock);
+            const showRename = onRename !== undefined && mayManage(device);
             const showSettings = onManage !== undefined && mayManage(device);
             const showRevoke = onRevoke !== undefined && mayManage(device);
             const showDelete = onDelete !== undefined && mayManage(device);
+            const isRenaming =
+              showRename &&
+              device.revokedAt === undefined &&
+              renamingId === device.id;
+            const resetTarget = resetTargetOf(device);
             return (
               <li
                 key={device.id}
@@ -210,8 +305,14 @@ export function DevicesView({
                       >
                         {device.name}
                       </span>
-                      <span className="block text-xs text-muted">
-                        {KIND_LABEL[device.kind]}
+                      <span
+                        className="block truncate text-xs text-muted [unicode-bidi:isolate]"
+                        dir="auto"
+                      >
+                        {device.defaultName &&
+                        device.defaultName !== device.name
+                          ? `${KIND_LABEL[device.kind]} · ${device.defaultName}`
+                          : KIND_LABEL[device.kind]}
                       </span>
                     </div>
                   </div>
@@ -273,8 +374,20 @@ export function DevicesView({
                   </>
                 ) : // The row's actions, and only when there is one to show: a wrapper with
                 // nothing in it leaves a gap under the row that looks like a missing button.
-                showSettings || showRevoke || showDelete ? (
+                showRename || showSettings || showRevoke || showDelete ? (
                   <div className="mt-2 flex flex-wrap gap-2">
+                    {showRename ? (
+                      <button
+                        type="button"
+                        className="min-h-11 rounded-card border border-border px-3 py-1 text-sm"
+                        disabled={renamingBusy}
+                        onClick={() =>
+                          isRenaming ? cancelRename() : startRename(device)
+                        }
+                      >
+                        Rename
+                      </button>
+                    ) : null}
                     {showSettings ? (
                       <button
                         type="button"
@@ -303,6 +416,83 @@ export function DevicesView({
                       </button>
                     ) : null}
                   </div>
+                ) : null}
+                {isRenaming ? (
+                  <form
+                    className="mt-3 flex flex-col gap-2 rounded-card border border-border bg-bg p-3"
+                    onSubmit={(event: FormEvent) => {
+                      event.preventDefault();
+                      void commitRename(device, draftName);
+                    }}
+                  >
+                    <label
+                      htmlFor={`rename-device-${device.id}`}
+                      className="text-xs font-medium text-muted"
+                    >
+                      Display name
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        ref={renameInputRef}
+                        id={`rename-device-${device.id}`}
+                        type="text"
+                        value={draftName}
+                        maxLength={DEVICE_NAME_MAX}
+                        disabled={renamingBusy}
+                        onChange={(event) => {
+                          setDraftName(event.target.value);
+                          if (renameError) setRenameError(undefined);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            cancelRename();
+                          }
+                        }}
+                        placeholder="Device name"
+                        className="min-h-11 min-w-0 flex-1 rounded-card border border-border bg-surface px-3 py-2 text-sm text-fg placeholder:text-muted disabled:opacity-60"
+                      />
+                      <button
+                        type="submit"
+                        disabled={
+                          renamingBusy ||
+                          draftName.trim().length === 0 ||
+                          draftName.trim() === device.name
+                        }
+                        className="min-h-11 shrink-0 rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-40"
+                      >
+                        {renamingBusy ? "Saving…" : "Save"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={renamingBusy}
+                        onClick={cancelRename}
+                        className="min-h-11 shrink-0 rounded-card border border-border px-3 py-2 text-sm text-fg disabled:opacity-60"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    {resetTarget ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+                        <span className="min-w-0 truncate" dir="auto">
+                          Default: {resetTarget}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={renamingBusy}
+                          onClick={() => void commitRename(device, null)}
+                          className="min-h-11 shrink-0 rounded-card border border-border px-3 py-1 text-xs text-fg disabled:opacity-60"
+                        >
+                          Reset to default
+                        </button>
+                      </div>
+                    ) : null}
+                    {renameError ? (
+                      <p role="alert" className="text-xs text-danger">
+                        {renameError}
+                      </p>
+                    ) : null}
+                  </form>
                 ) : null}
                 {editorFor?.(device)}
               </li>

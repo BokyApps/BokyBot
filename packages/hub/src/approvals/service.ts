@@ -68,6 +68,7 @@ import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
+import { HUB_DEVICE_NAME } from "../nodes/hub-device.ts";
 import { SECRET_WRITE_FILE_TOOL } from "../secrets/use.ts";
 import type { Storage } from "../storage/index.ts";
 import type { Emit, EventStream } from "../stream/index.ts";
@@ -401,7 +402,11 @@ export function createApprovals(options: ApprovalsOptions) {
   /** One audit row for a change to what runs unasked or who can reach a device (INV-20). */
   const auditChange = (
     userId: UserId,
-    kind: "policy.changed" | "device.shared" | "mode.changed",
+    kind:
+      | "policy.changed"
+      | "device.shared"
+      | "device.renamed"
+      | "mode.changed",
     fields: {
       deviceId?: DeviceId;
       botId?: BotId;
@@ -1473,7 +1478,8 @@ export function createApprovals(options: ApprovalsOptions) {
         ? [device.userId, ...device.sharedWith]
         : [device.userId];
     for (const u of to) {
-      emit(u, { type: "device.updated", data: { device } });
+      const view = u === device.userId ? device : { ...device, sharedWith: [] };
+      emit(u, { type: "device.updated", data: { device: view } });
     }
   };
 
@@ -1858,6 +1864,42 @@ export function createApprovals(options: ApprovalsOptions) {
             }
           }
           return { ended: ended.length };
+        },
+
+        "device.rename": (conn: ClientConnection, p) => {
+          const userId = conn.identity.userId;
+          const current = storage.devices.get(userId, p.deviceId);
+          if (!current || current.revokedAt !== undefined) throw notFound();
+          const updated = stream.commit((emit) => {
+            let nextName: string;
+            let nextDefaultName: string | null;
+            if (p.name === null) {
+              const reportedHost = current.info?.hostname?.trim() ?? "";
+              nextName =
+                current.defaultName ??
+                (current.name !== HUB_DEVICE_NAME && reportedHost.length > 0
+                  ? reportedHost.slice(0, LIMITS.name)
+                  : current.name);
+              nextDefaultName = null;
+            } else {
+              const originalDefault = current.defaultName ?? current.name;
+              nextName = p.name;
+              nextDefaultName =
+                nextName === originalDefault ? null : originalDefault;
+            }
+            const d = storage.devices.update(userId, current.id, {
+              name: nextName,
+              defaultName: nextDefaultName,
+            });
+            if (!d) throw notFound();
+            emitDevice(emit, d);
+            auditChange(userId, "device.renamed", {
+              deviceId: d.id,
+              detail: { via: "device.rename", reset: p.name === null },
+            });
+            return d;
+          });
+          return { device: updated };
         },
 
         "device.setPolicy": (conn: ClientConnection, p) => {

@@ -28,6 +28,7 @@ import {
 } from "./capabilities.ts";
 import {
   ErrorInfo,
+  hasControlChars,
   LIMITS,
   modelTextLine,
   Name,
@@ -2746,6 +2747,26 @@ export const ClientToHub = {
   "device.deny": request(
     z.object({ userCode: UserCode }),
     z.object({ denied: z.boolean() }),
+  ),
+  /**
+   * Renames one of the caller's own active devices, or resets it to its default name when
+   * `name` is `null`. Keeps the device's original default name so its stable prompt handle
+   * and existing approvals/folders/configs never break. Does not require recent sign-in.
+   * Errors: NotFound for an unknown, revoked, or foreign device; InvalidParams for an empty,
+   * overlong, or control-character name.
+   */
+  "device.rename": request(
+    z.strictObject({
+      deviceId: DeviceId,
+      name: z
+        .string()
+        .trim()
+        .min(1)
+        .max(80)
+        .refine((s) => !hasControlChars(s), "no control characters")
+        .nullable(),
+    }),
+    z.object({ device: Device }),
   ),
   /**
    * Revoke one of the caller's own devices (H-12): its key stops working at once and its
