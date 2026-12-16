@@ -168,6 +168,7 @@ import {
   keyFingerprint,
   LIMITS,
   MAX_ATTACHMENTS,
+  mergeUiPreferences,
   NodeToHub,
   newId,
   nodeAuthSigningInput,
@@ -178,6 +179,7 @@ import {
   publicKeyBytes,
   RpcError,
   SecretHandle,
+  sameUiPreferences,
   sign,
   toolCallSigningInput,
   USER_CODE_ALPHABET,
@@ -1905,19 +1907,12 @@ export class FakeHub {
         const current = this.uiPreferences.get(this.user.id) ?? {
           ...DEFAULT_UI_PREFERENCES,
         };
-        const p = msg.params;
-        const next: UiPreferences = {
-          themeScheme: p.themeScheme ?? current.themeScheme,
-          themeMode: p.themeMode ?? current.themeMode,
-        };
+        const next: UiPreferences = mergeUiPreferences(current, msg.params);
         this.uiPreferences.set(this.user.id, next);
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           preferences: { ...next },
         });
-        if (
-          next.themeScheme !== current.themeScheme ||
-          next.themeMode !== current.themeMode
-        ) {
+        if (!sameUiPreferences(next, current)) {
           this.emit({
             type: "user.preferences.changed",
             data: { preferences: { ...next } },

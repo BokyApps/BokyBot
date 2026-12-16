@@ -557,3 +557,78 @@ test("the diagnosis reports which fields were found and the answer's keys and ty
     found: true,
   });
 });
+
+test("voice dictation: optional placeholders are dropped from JSON, form and query when absent", async () => {
+  const recipe = (request: RecipeRequest) =>
+    makeRecipe({
+      slot: "stt",
+      request,
+      response: { text: "$.text" },
+    });
+  const { sent, options } = setup(() => json({ text: "hello" }));
+  const run = (r: Recipe, input: Record<string, unknown>) =>
+    runRecipe(r, input, options({ slot: "stt" }));
+
+  const jsonRecipe = recipe({
+    method: "POST",
+    path: "/v1/stt?lang={{language}}&fixed=1",
+    encoding: "json",
+    body: { model: "{{model}}", config: { language: "{{language}}" } },
+  });
+  expect((await run(jsonRecipe, {})).status).toBe("ok");
+  expect(new URL(sent[0]?.url ?? "").search).toBe("?fixed=1");
+  expect(JSON.parse(String(sent[0]?.init.body))).toEqual({
+    model: "test-model",
+    config: {},
+  });
+  await run(jsonRecipe, { language: "af" });
+  expect(new URL(sent[1]?.url ?? "").searchParams.get("lang")).toBe("af");
+  expect(JSON.parse(String(sent[1]?.init.body))).toEqual({
+    model: "test-model",
+    config: { language: "af" },
+  });
+
+  const formRecipe = recipe({
+    method: "POST",
+    path: "/v1/stt",
+    encoding: "form",
+    body: { model: "{{model}}", prompt: "{{vocabulary}}" },
+  });
+  await run(formRecipe, {});
+  expect(String(sent[2]?.init.body)).toBe("model=test-model");
+  await run(formRecipe, { prompt: "BokyBot, Hilda" });
+  expect(String(sent[3]?.init.body)).toBe(
+    "model=test-model&prompt=BokyBot%2C+Hilda",
+  );
+});
+
+test("voice dictation: token auth and a binary body send the clip as-is with its own type", async () => {
+  const recipe = makeRecipe({
+    slot: "stt",
+    auth: { kind: "token" },
+    request: {
+      method: "POST",
+      path: "/v1/listen?model={{model}}",
+      encoding: "binary",
+      body: "{{audio}}",
+    },
+    response: { text: "$.t" },
+  });
+  const { sent, options } = setup(() => json({ t: "hi there" }));
+  const clip = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/ogg" });
+  const result = await runRecipe(
+    recipe,
+    {},
+    options({ slot: "stt", attachment: clip }),
+  );
+  expect(result.status).toBe("ok");
+  expect(result.output).toBe("hi there");
+  const headers = sent[0]?.init.headers as Record<string, string>;
+  expect(headers.authorization).toBe("Token secret-key");
+  expect(headers["content-type"]).toBe("audio/ogg");
+  expect(sent[0]?.init.body).toEqual(new Uint8Array([1, 2, 3, 4]));
+  // No clip: refused before anything is sent.
+  const missing = await runRecipe(recipe, {}, options({ slot: "stt" }));
+  expect(missing.status).toBe("error");
+  expect(sent).toHaveLength(1);
+});

@@ -311,3 +311,129 @@ test("a recipe source key is stable and names both the recipe and the key", () =
     }),
   ).toBe("recipe:nanogpt-images:vlt_0123456789abcdefghjkmnpqrs");
 });
+
+const stt = {
+  ...base,
+  name: "Dictation",
+  service: "deepgram",
+  slot: "stt",
+  hosts: ["api.deepgram.com"],
+  models: { default: "nova-3", static: ["nova-3", "nova-2"] },
+  response: { text: "$.results.channels[0].alternatives[0].transcript" },
+};
+const sttRequest = (request: Record<string, unknown>) =>
+  Recipe.safeParse({ ...stt, request }).success;
+
+test("voice dictation: token auth and a raw binary audio body validate (Deepgram)", () => {
+  expect(
+    Recipe.safeParse({
+      ...stt,
+      auth: { kind: "token" },
+      request: {
+        method: "POST",
+        path: "/v1/listen?model={{model}}&language={{language|multi}}",
+        encoding: "binary",
+        body: "{{audio}}",
+      },
+    }).success,
+  ).toBe(true);
+  // A binary body is exactly the clip, never text and never a GET.
+  expect(
+    sttRequest({
+      method: "POST",
+      path: "/v1/listen",
+      encoding: "binary",
+      body: "{{text}}",
+    }),
+  ).toBe(false);
+  expect(
+    sttRequest({ method: "POST", path: "/v1/listen", encoding: "binary" }),
+  ).toBe(false);
+  expect(
+    sttRequest({
+      method: "GET",
+      path: "/v1/listen",
+      encoding: "binary",
+      body: "{{audio}}",
+    }),
+  ).toBe(false);
+  expect(
+    Recipe.safeParse({ ...stt, auth: { kind: "token", name: "x" } }).success,
+  ).toBe(false);
+});
+
+test("voice dictation: optional placeholders without a default are only whole query values or whole fields", () => {
+  expect(parseRecipePlaceholder("language")).toEqual({ name: "language" });
+  expect(parseRecipePlaceholder("vocabulary")).toEqual({
+    name: "vocabulary",
+  });
+  // Allowed: a whole query value, a whole multipart/JSON field, or any spot with a default.
+  for (const request of [
+    {
+      method: "POST",
+      path: "/v1/listen?model={{model}}&language={{language}}",
+      encoding: "binary",
+      body: "{{audio}}",
+    },
+    {
+      method: "POST",
+      path: "/v1/audio/transcriptions",
+      encoding: "multipart",
+      body: {
+        model: "{{model}}",
+        file: "{{audio}}",
+        language: "{{language}}",
+        prompt: "{{vocabulary}}",
+      },
+    },
+    {
+      method: "POST",
+      path: "/v1/stt",
+      encoding: "json",
+      body: { config: { lang: "{{language}}" } },
+    },
+    {
+      method: "POST",
+      path: "/v1/listen?lang=x-{{language|en}}",
+      encoding: "binary",
+      body: "{{audio}}",
+    },
+  ]) {
+    expect(sttRequest(request)).toBe(true);
+  }
+  // Refused: spliced into other text, a path segment, a query key or an array item.
+  for (const request of [
+    {
+      method: "POST",
+      path: "/v1/listen?language=x-{{language}}",
+      encoding: "binary",
+      body: "{{audio}}",
+    },
+    {
+      method: "POST",
+      path: "/v1/listen/{{language}}",
+      encoding: "binary",
+      body: "{{audio}}",
+    },
+    {
+      method: "POST",
+      path: "/v1/listen?{{language}}=1",
+      encoding: "binary",
+      body: "{{audio}}",
+    },
+    {
+      method: "POST",
+      path: "/v1/audio/transcriptions",
+      encoding: "multipart",
+      body: { file: "{{audio}}", prompt: "Terms: {{vocabulary}}" },
+    },
+    {
+      method: "POST",
+      path: "/v1/stt",
+      encoding: "json",
+      body: { langs: ["{{language}}"] },
+    },
+  ]) {
+    expect(sttRequest(request)).toBe(false);
+  }
+});

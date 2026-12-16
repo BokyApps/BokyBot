@@ -126,6 +126,21 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     note: "Ollama must listen beyond localhost (OLLAMA_HOST=0.0.0.0). On another machine, use its address.",
   },
   {
+    // Voice dictation: a private, keyless speech-to-text server (Speaches, whisper.cpp's
+    // server, or a Parakeet build) that speaks OpenAI's /v1/audio/transcriptions.
+    id: "speaches-local",
+    label: "Local Whisper / Speaches (Private)",
+    description:
+      "Speech-to-text on your own machine: no key, audio never leaves it.",
+    auth: "none",
+    kind: "openai-compatible",
+    baseUrl: "http://127.0.0.1:8000/v1",
+    baseUrlEditable: true,
+    privateHost: true,
+    keyUrl: "https://speaches.ai",
+    note: "Download a model first (e.g. Systran/faster-whisper-small.en or parakeet-tdt-0.6b-v3), then pick it for Speech to text in Capabilities. Idle models unload after a few minutes, so the first dictation after a pause is slower. From a Hub in Docker, use host.docker.internal instead of 127.0.0.1.",
+  },
+  {
     id: "ollama-cloud",
     label: "Ollama Cloud",
     description: "Ollama's hosted models.",

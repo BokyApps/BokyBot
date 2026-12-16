@@ -15,7 +15,8 @@
     "encoding": "multipart",
     "body": {
       "model_id": "{{model}}",
-      "file": "{{audio}}"
+      "file": "{{audio}}",
+      "language_code": "{{language}}"
     }
   },
   "response": {

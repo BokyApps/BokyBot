@@ -87,6 +87,9 @@ class HubWebViewHost(
 
     fun requestMicrophone(request: PermissionRequest)
 
+    /** The page withdrew a microphone request (navigated away, or the recording was cancelled). */
+    fun cancelMicrophone(request: PermissionRequest)
+
     fun download(hub: Hub, url: String, userAgent: String?, contentDisposition: String?, mimeType: String?)
 
     fun registerPush(hub: Hub, vapidKey: String, reply: (String) -> Unit)
@@ -833,6 +836,12 @@ class HubWebViewHost(
         } else {
           callbacks.requestMicrophone(request)
         }
+      }
+
+      // Voice dictation: a request the page gave up on must not be answered later (a stale
+      // grant would be an error); the activity forgets it.
+      override fun onPermissionRequestCanceled(request: PermissionRequest) {
+        callbacks.cancelMicrophone(request)
       }
     }
 

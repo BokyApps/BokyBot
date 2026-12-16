@@ -94,6 +94,17 @@ class UnifiedManifestCapabilitiesTest {
   }
 
   @Test
+  fun `voice dictation can record through the WebView`() {
+    val doc = parseXml("src/main/AndroidManifest.xml")
+    val perms =
+      doc.getElementsByTagName("uses-permission").let { nodes ->
+        (0 until nodes.length).map { nodes.item(it).attributes.getNamedItem("android:name").nodeValue }
+      }.toSet()
+    assertTrue("android.permission.RECORD_AUDIO" in perms)
+    assertTrue("android.permission.MODIFY_AUDIO_SETTINGS" in perms)
+  }
+
+  @Test
   fun `legacy foss and play flavor directories are removed`() {
     val srcDir = file("src/main/AndroidManifest.xml").parentFile.parentFile
     assertFalse("src/foss must be removed", File(srcDir, "foss").exists())

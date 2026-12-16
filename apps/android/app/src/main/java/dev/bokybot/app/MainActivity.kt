@@ -52,6 +52,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dev.bokybot.app.core.Bridge
 import dev.bokybot.app.core.DeepLink
 import dev.bokybot.app.core.Hub
@@ -74,6 +75,7 @@ import dev.bokybot.app.ui.theme.BokyBotTheme
 import dev.bokybot.app.web.AndroidCookieJar
 import dev.bokybot.app.web.FileUploadNormalizerHelper
 import dev.bokybot.app.web.HubWebViewHost
+import dev.bokybot.app.web.MicPermissionPolicy
 import dev.bokybot.app.web.NormalizedUploadFiles
 import dev.bokybot.app.web.WebViewSessionSync
 import dev.bokybot.app.widget.FavouriteBotWidget
@@ -140,7 +142,9 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   private val pinRequests = AtomicInteger(0xD0)
 
   private var fileCallback: ValueCallback<Array<Uri>>? = null
-  private var micRequest: PermissionRequest? = null
+  private val micRequests = MicPermissionPolicy.PendingSlot<PermissionRequest>()
+  private var micPromptInFlight = false
+  private var micAskedBeforeLaunch = false
   private var pendingDownload: PendingDownload? = null
   private var notificationPermissionWait: ((Boolean) -> Unit)? = null
 
@@ -172,14 +176,21 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
 
   private val micPermission =
     registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-      val request = micRequest
-      micRequest = null
-      if (request == null) return@registerForActivityResult
-      if (granted) {
-        request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
-      } else {
-        request.deny()
-        toast(getString(R.string.mic_denied))
+      micPromptInFlight = false
+      val request = micRequests.take() ?: return@registerForActivityResult
+      val rationale = shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+      if (!granted && rationale) markMicPermissionAsked()
+      when (MicPermissionPolicy.outcome(granted, rationale, askedBefore = micAskedBeforeLaunch)) {
+        MicPermissionPolicy.Outcome.GRANT ->
+          request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        MicPermissionPolicy.Outcome.DENY -> {
+          request.deny()
+          toast(getString(R.string.mic_denied))
+        }
+        MicPermissionPolicy.Outcome.DENY_OPEN_SETTINGS -> {
+          request.deny()
+          showMicSettingsDialog()
+        }
       }
     }
 
@@ -305,8 +316,8 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     pagePushCallback = null
     fileCallback?.onReceiveValue(null)
     fileCallback = null
-    micRequest?.deny()
-    micRequest = null
+    micPromptInFlight = false
+    micRequests.take()?.deny()
     notificationPermissionWait = null
     if (::host.isInitialized) host.destroy()
     downloaders.values.forEach { it.shutdown() }
@@ -626,14 +637,59 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     }
   }
 
+  private fun wasMicPermissionAsked(): Boolean =
+    getSharedPreferences("boky_mic_prefs", MODE_PRIVATE).getBoolean("asked_record_audio", false)
+
+  private fun markMicPermissionAsked() {
+    getSharedPreferences("boky_mic_prefs", MODE_PRIVATE)
+      .edit()
+      .putBoolean("asked_record_audio", true)
+      .apply()
+  }
+
   override fun requestMicrophone(request: PermissionRequest) {
-    micRequest?.deny()
-    micRequest = request
+    micRequests.replace(request)?.deny()
+    if (micPromptInFlight) return
+    micAskedBeforeLaunch =
+      wasMicPermissionAsked() ||
+      shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+    markMicPermissionAsked()
+    micPromptInFlight = true
     try {
       micPermission.launch(Manifest.permission.RECORD_AUDIO)
     } catch (_: Exception) {
-      micRequest = null
+      micPromptInFlight = false
+      micRequests.cancel(request)
       request.deny()
+    }
+  }
+
+  override fun cancelMicrophone(request: PermissionRequest) {
+    micRequests.cancel(request)
+  }
+
+  /**
+   * Voice dictation: Android will not ask for the microphone again ("Don't allow" twice, or
+   * "Don't ask again"), so say how to turn it back on and open this app's system settings.
+   */
+  private fun showMicSettingsDialog() {
+    if (isFinishing || isDestroyed) return
+    MaterialAlertDialogBuilder(this)
+      .setTitle(R.string.mic_blocked_title)
+      .setMessage(R.string.mic_blocked_message)
+      .setPositiveButton(R.string.mic_open_settings) { _, _ -> openAppSettings() }
+      .setNegativeButton(R.string.mic_not_now, null)
+      .show()
+  }
+
+  private fun openAppSettings() {
+    val intent =
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+      startActivity(intent)
+    } catch (_: Exception) {
+      toast(getString(R.string.mic_denied))
     }
   }
 
