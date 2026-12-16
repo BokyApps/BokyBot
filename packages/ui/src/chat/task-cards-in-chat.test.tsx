@@ -883,4 +883,196 @@ describe("background task interactive cards in bot chat (UI integration)", () =>
       "attention dot cleared after quarantine",
     );
   });
+
+  test("mirrors a topic-spawned task's and a topic's approvals into the assigned bot's main chat with source labels, resolves the same approvalId, and lights the bot row", async () => {
+    const NOW = Date.now();
+    const helperBot: Bot = {
+      ...f.boss,
+      id: BotId.parse("bot_mirror001"),
+      name: "MirrorHelper",
+      primary: undefined,
+    };
+    const bossMain = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_mirbossm1"),
+      botId: f.boss.id,
+      kind: "main" as const,
+      createdAt: NOW - 50_000,
+      updatedAt: NOW - 50_000,
+    };
+    const bossTopic = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_mirbosst1"),
+      botId: f.boss.id,
+      kind: "topic" as const,
+      title: "Planning",
+      createdAt: NOW - 45_000,
+      updatedAt: NOW - 45_000,
+    };
+    const helperMain = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_mirhelpm1"),
+      botId: helperBot.id,
+      kind: "main" as const,
+      title: "MirrorHelper",
+      createdAt: NOW - 40_000,
+      updatedAt: NOW - 40_000,
+    };
+    const helperTopic = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_mirhelpt1"),
+      botId: helperBot.id,
+      kind: "topic" as const,
+      title: "Research",
+      createdAt: NOW - 35_000,
+      updatedAt: NOW - 35_000,
+    };
+    // The task thread still carries Boss's botId, but the task was handed off to the helper.
+    const taskConv = {
+      ...f.conversation,
+      id: ConversationId.parse("cnv_mirtask01"),
+      botId: f.boss.id,
+      kind: "topic" as const,
+      title: "Release notes task",
+      createdAt: NOW - 30_000,
+      updatedAt: NOW - 30_000,
+    };
+    const task: Task = {
+      id: TaskId.parse("tsk_mirror001"),
+      userId: f.ids.owner,
+      botId: helperBot.id,
+      handedOffFromBotId: f.boss.id,
+      conversationId: taskConv.id,
+      sourceConversationId: bossTopic.id,
+      title: "Collect release notes",
+      prompt: "Collect the release notes",
+      state: "working",
+      createdBy: { kind: "bot", botId: f.boss.id },
+      createdAt: NOW - 30_000,
+      updatedAt: NOW - 25_000,
+    };
+
+    const hub = await FakeHub.start({
+      hubSettings: f.enabledHubSettings,
+      bots: [f.boss, helperBot],
+      devices: [f.pc],
+      tasks: [task],
+      now: () => NOW,
+      initialEvents: [bossMain, bossTopic, helperMain, helperTopic, taskConv]
+        .map((conversation, i) => ({
+          seq: i + 1,
+          ts: conversation.createdAt,
+          type: "conversation.created",
+          data: { conversation },
+        }))
+        .concat([
+          {
+            seq: 6,
+            ts: NOW - 25_000,
+            type: "task.updated",
+            data: { task },
+          } as never,
+        ]) as never,
+    });
+    hubs.push(hub);
+
+    const client = new HubClient({
+      url: hub.clientUrl,
+      token: hub.clientToken,
+      cache: false,
+      requestTimeoutMs: 2000,
+    });
+    clients.push(client);
+    client.botList = async () => ({ bots: [f.boss, helperBot] });
+    const responded: unknown[] = [];
+    const origApprovalRespond = client.approvalRespond.bind(client);
+    client.approvalRespond = async (input) => {
+      responded.push(input);
+      return origApprovalRespond(input);
+    };
+
+    // An earlier test's navigation leaves its route in the URL; start from a clean one.
+    window.history.replaceState(null, "", "/");
+    const view = rtl.render(
+      <App
+        client={client}
+        initialTab="chats"
+        initialConversationId={helperMain.id}
+        initialBots={[f.boss, helperBot]}
+        clock={() => NOW}
+      />,
+    );
+    const q = rtl.within(view.container);
+    await until(() => client.connection.state === "live", "live connection");
+
+    const taskApproval: Approval = {
+      ...f.approval,
+      id: "apr_mirtask01" as Approval["id"],
+      conversationId: taskConv.id,
+      createdAt: NOW - 10_000,
+      expiresAt: NOW + 15 * 60_000,
+    };
+    const topicApproval: Approval = {
+      ...f.approval,
+      id: "apr_mirtopic1" as Approval["id"],
+      conversationId: helperTopic.id,
+      createdAt: NOW - 9_000,
+      expiresAt: NOW + 15 * 60_000,
+    };
+    hub.emit({ type: "approval.requested", data: { approval: taskApproval } });
+    hub.emit({
+      type: "approval.requested",
+      data: { approval: topicApproval },
+    });
+
+    // Both cards mirror into the helper's main chat, each with its source.
+    const taskFrame = await until(
+      () => q.queryByTestId(`task-card-${task.id}`),
+      "mirrored task card in assigned bot's main chat",
+    );
+    expect(taskFrame.textContent).toContain("Background task");
+    expect(taskFrame.textContent).toContain("Collect release notes");
+    expect(
+      rtl.within(taskFrame).getByRole("button", { name: "Open task →" }),
+    ).toBeTruthy();
+    const topicFrame = await until(
+      () => q.queryByTestId(`source-card-${helperTopic.id}`),
+      "mirrored topic card with source label",
+    );
+    expect(topicFrame.textContent).toContain("From thread: Research");
+
+    // The helper's row asks for attention although the task's primary target is Boss's topic.
+    const helperRow = await until(
+      () => view.container.querySelector(`[data-bot-row="${helperBot.id}"]`),
+      "helper bot row",
+    );
+    await until(
+      () => helperRow.querySelector(".bg-amber-500") !== null,
+      "helper row attention",
+    );
+
+    // Approving from the main chat resolves the same approvalId and clears it everywhere.
+    rtl.fireEvent.click(
+      rtl.within(taskFrame).getByRole("button", { name: "Approve" }),
+    );
+    await until(() => responded.length === 1, "approvalRespond RPC");
+    expect(responded[0]).toMatchObject({ approvalId: taskApproval.id });
+    await until(
+      () => q.queryByTestId(`task-card-${task.id}`) === null,
+      "mirrored task card cleared",
+    );
+    const state = client.store.getState();
+    expect(state.approvals[taskApproval.id]?.status).not.toBe("pending");
+
+    // Open thread jumps to the topic, where its card is direct (no source frame).
+    rtl.fireEvent.click(
+      rtl.within(topicFrame).getByRole("button", { name: "Open thread →" }),
+    );
+    await until(
+      () =>
+        q.queryByTestId(`source-card-${helperTopic.id}`) === null &&
+        q.queryByRole("button", { name: "Approve" }) !== null,
+      "topic opened with its direct approval",
+    );
+  });
 });

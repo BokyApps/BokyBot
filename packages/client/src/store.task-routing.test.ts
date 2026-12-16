@@ -20,12 +20,15 @@ import {
   initialState,
   NO_TASKS,
   reduce,
+  selectBotMainConversationId,
   selectChatApprovals,
   selectChatBrowserHelps,
   selectChatDesktopHelps,
   selectChatQuarantines,
   selectChatScreenSessions,
   selectChatSecretRequests,
+  selectConversationApprovals,
+  selectMirrorBotId,
   selectRoutedTasks,
   selectTaskTargetConversationId,
   selectUnattachedBotTasks,
@@ -512,5 +515,261 @@ describe("background task target-chat routing & merged interactive card selector
       expect(selectChatQuarantines(s2, key)).toEqual([]);
       expect(selectChatScreenSessions(s2, key)).toEqual([]);
     }
+  });
+
+  test("mirrors a bot's task approvals into its main chat wherever the task came from, follows handoff, and never leaks into another bot's main chat", () => {
+    // Task spawned from Boss's topic, then handed off to Helper. The task thread still
+    // carries Boss's botId (stale), but the task is Helper's now.
+    const handedOff: Task = {
+      ...fixtures.taskWorking,
+      id: ids.task1,
+      botId: HELPER_BOT_ID,
+      handedOffFromBotId: ids.boss,
+      conversationId: ids.taskConversation1,
+      sourceConversationId: TOPIC_SOURCE_ID,
+    };
+    const appr: Approval = {
+      ...fixtures.approval,
+      id: "apr_handoff01" as Approval["id"],
+      conversationId: ids.taskConversation1,
+      status: "pending",
+      createdAt: T0 + 40,
+    };
+    const otherTaskAppr: Approval = {
+      ...fixtures.approval,
+      id: "apr_other_task" as Approval["id"],
+      conversationId: ids.taskConversation2,
+      status: "pending",
+      createdAt: T0 + 41,
+    };
+    const otherTask: Task = {
+      ...fixtures.taskWorking,
+      id: ids.task2,
+      botId: HELPER_BOT_ID,
+      conversationId: ids.taskConversation2,
+    };
+
+    let s = apply(
+      ev(1, { type: "conversation.created", data: { conversation: mainBoss } }),
+      ev(2, {
+        type: "conversation.created",
+        data: { conversation: mainHelper },
+      }),
+      ev(3, {
+        type: "conversation.created",
+        data: { conversation: topicSource },
+      }),
+      ev(4, {
+        type: "conversation.created",
+        data: { conversation: taskConv1 },
+      }),
+      ev(5, {
+        type: "conversation.created",
+        data: { conversation: taskConv2 },
+      }),
+      ev(6, { type: "task.updated", data: { task: handedOff } }),
+      ev(7, { type: "task.updated", data: { task: otherTask } }),
+      ev(8, { type: "approval.requested", data: { approval: appr } }),
+      ev(9, { type: "approval.requested", data: { approval: otherTaskAppr } }),
+    );
+
+    // The primary target stays the live source chat (notifications are unchanged).
+    expect(selectTaskTargetConversationId(s, handedOff.id)).toBe(
+      TOPIC_SOURCE_ID,
+    );
+    // The task thread shows only its own approval, once.
+    expect(selectChatApprovals(s, ids.taskConversation1)).toEqual([appr]);
+    expect(selectChatApprovals(s, ids.taskConversation2)).toEqual([
+      otherTaskAppr,
+    ]);
+    // The source topic and the assigned bot's main chat (and draft) mirror it.
+    expect(selectChatApprovals(s, TOPIC_SOURCE_ID)).toEqual([appr]);
+    expect(selectChatApprovals(s, MAIN_HELPER_ID).map((a) => a.id)).toEqual([
+      appr.id,
+      otherTaskAppr.id,
+    ]);
+    expect(
+      selectChatApprovals(s, undefined, HELPER_BOT_ID).map((a) => a.id),
+    ).toEqual([appr.id, otherTaskAppr.id]);
+    // Boss's main chat does NOT get it back through the stale task thread botId.
+    expect(selectChatApprovals(s, MAIN_BOSS_ID)).toEqual([]);
+    expect(selectChatApprovals(s, undefined, ids.boss)).toEqual([]);
+    expect(selectMirrorBotId(s, ids.taskConversation1)).toBe(HELPER_BOT_ID);
+
+    // Handed off without a source: the source topic drops it, Boss's main chat still never gets it.
+    s = reduce(
+      s,
+      ev(10, {
+        type: "task.updated",
+        data: { task: { ...handedOff, sourceConversationId: undefined } },
+      }),
+    );
+    expect(selectChatApprovals(s, TOPIC_SOURCE_ID)).toEqual([]);
+    expect(selectChatApprovals(s, MAIN_BOSS_ID)).toEqual([]);
+    expect(selectChatApprovals(s, MAIN_HELPER_ID).map((a) => a.id)).toEqual([
+      appr.id,
+      otherTaskAppr.id,
+    ]);
+
+    // Resolving it removes it from the main chat at once; the task thread keeps only the outcome.
+    s = reduce(
+      s,
+      ev(11, {
+        type: "approval.resolved",
+        data: {
+          approval: { ...appr, status: "denied", decidedAt: T0 + 50 },
+        },
+      }),
+    );
+    expect(selectChatApprovals(s, MAIN_HELPER_ID).map((a) => a.id)).toEqual([
+      otherTaskAppr.id,
+    ]);
+    expect(
+      selectChatApprovals(s, ids.taskConversation1).filter(
+        (a) => a.status === "pending",
+      ),
+    ).toEqual([]);
+  });
+
+  test("mirrors topic, not-yet-synced task thread, and unknown-conversation run approvals into the bot's main chat only", () => {
+    const helperUnsynced = "cnv_unsynced01" as ConversationId;
+    const archivedTopic: Conversation = {
+      ...topicSource,
+      id: "cnv_archived01" as ConversationId,
+      archivedAt: T0 + 4,
+    };
+    const topicAppr: Approval = {
+      ...fixtures.approval,
+      id: "apr_topic01" as Approval["id"],
+      conversationId: TOPIC_SOURCE_ID,
+      status: "pending",
+      createdAt: T0 + 30,
+    };
+    const crossUserTopicAppr: Approval = {
+      ...fixtures.approval,
+      id: "apr_topic_oq01" as Approval["id"],
+      conversationId: TOPIC_SOURCE_ID,
+      userId: ids.member,
+      deciderId: ids.owner,
+      status: "pending",
+      createdAt: T0 + 31,
+    };
+    const archivedAppr: Approval = {
+      ...fixtures.approval,
+      id: "apr_archived01" as Approval["id"],
+      conversationId: archivedTopic.id,
+      status: "pending",
+      createdAt: T0 + 32,
+    };
+    // Helper's task thread arrived, its Task record has not.
+    const unsyncedTaskAppr: Approval = {
+      ...fixtures.approval,
+      id: "apr_task_nosync" as Approval["id"],
+      conversationId: ids.taskConversation2,
+      status: "pending",
+      createdAt: T0 + 33,
+    };
+    const helperRun: Run = {
+      ...fixtures.run,
+      id: "run_unsynced01" as Run["id"],
+      conversationId: helperUnsynced,
+      botId: HELPER_BOT_ID,
+      trigger: "task",
+      status: "awaiting_approval",
+    };
+    const orphanAppr: Approval = {
+      ...fixtures.approval,
+      id: "apr_orphan01" as Approval["id"],
+      runId: helperRun.id,
+      conversationId: helperUnsynced,
+      status: "pending",
+      createdAt: T0 + 34,
+    };
+
+    let s = apply(
+      ev(1, { type: "conversation.created", data: { conversation: mainBoss } }),
+      ev(2, {
+        type: "conversation.created",
+        data: { conversation: mainHelper },
+      }),
+      ev(3, {
+        type: "conversation.created",
+        data: { conversation: topicSource },
+      }),
+      ev(4, {
+        type: "conversation.created",
+        data: { conversation: archivedTopic },
+      }),
+      ev(5, {
+        type: "conversation.created",
+        data: { conversation: taskConv2 },
+      }),
+      ev(6, { type: "run.started", data: { run: helperRun } }),
+      ev(7, { type: "approval.requested", data: { approval: topicAppr } }),
+      ev(8, {
+        type: "approval.requested",
+        data: { approval: crossUserTopicAppr },
+      }),
+      ev(9, { type: "approval.requested", data: { approval: archivedAppr } }),
+      ev(10, {
+        type: "approval.requested",
+        data: { approval: unsyncedTaskAppr },
+      }),
+      ev(11, { type: "approval.requested", data: { approval: orphanAppr } }),
+    );
+
+    expect(selectBotMainConversationId(s, ids.boss)).toBe(MAIN_BOSS_ID);
+    expect(selectBotMainConversationId(s, HELPER_BOT_ID)).toBe(MAIN_HELPER_ID);
+    // Topic approval mirrors into Boss's main chat; the OQ-01 one and the archived topic's don't.
+    expect(selectChatApprovals(s, MAIN_BOSS_ID)).toEqual([topicAppr]);
+    // The topic itself still shows its direct approvals (any status), unchanged.
+    expect(selectChatApprovals(s, TOPIC_SOURCE_ID)).toBe(
+      selectConversationApprovals(s, TOPIC_SOURCE_ID),
+    );
+    // Helper's unsynced task thread and its unknown-conversation run mirror into Helper's main chat.
+    const helperMain = selectChatApprovals(s, MAIN_HELPER_ID);
+    expect(helperMain.map((a) => a.id)).toEqual([
+      unsyncedTaskAppr.id,
+      orphanAppr.id,
+    ]);
+    expect(selectMirrorBotId(s, helperUnsynced, helperRun.id)).toBe(
+      HELPER_BOT_ID,
+    );
+    expect(selectMirrorBotId(s, MAIN_BOSS_ID)).toBeUndefined();
+    expect(selectMirrorBotId(s, archivedTopic.id)).toBeUndefined();
+
+    // An unrelated run change keeps the exact list reference.
+    s = reduce(
+      s,
+      ev(12, {
+        type: "run.updated",
+        data: { run: { ...fixtures.run, id: "run_other01" as Run["id"] } },
+      }),
+    );
+    expect(selectChatApprovals(s, MAIN_HELPER_ID)).toBe(helperMain);
+
+    // Once the Task record syncs, the thread stops mirroring anything but its own approvals.
+    s = reduce(
+      s,
+      ev(13, {
+        type: "task.updated",
+        data: {
+          task: {
+            ...fixtures.taskWorking,
+            id: ids.task2,
+            botId: HELPER_BOT_ID,
+            conversationId: ids.taskConversation2,
+          },
+        },
+      }),
+    );
+    expect(selectChatApprovals(s, ids.taskConversation2)).toEqual([
+      unsyncedTaskAppr,
+    ]);
+    expect(selectChatApprovals(s, MAIN_HELPER_ID).map((a) => a.id)).toEqual([
+      unsyncedTaskAppr.id,
+      orphanAppr.id,
+    ]);
+    expect(selectChatApprovals(s, MAIN_BOSS_ID)).toEqual([topicAppr]);
   });
 });
