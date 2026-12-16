@@ -307,6 +307,20 @@ export const ApprovalModeChanged = event(
   z.object({ mode: ApprovalMode }),
 );
 
+/**
+ * Security and Approvals: one of the user's per-bot, per-device approval modes changed
+ * (`approval.setBotDeviceMode`, from any client). `mode: null` means the override was
+ * cleared and the bot follows the default again. Account-scoped: only the user's own stream.
+ */
+export const BotDeviceApprovalModeChanged = event(
+  "approval.botDeviceMode.changed",
+  z.object({
+    botId: BotId,
+    deviceId: DeviceId,
+    mode: ApprovalMode.nullable(),
+  }),
+);
+
 export const HubSettingsChanged = event(
   "hub.settings.changed",
   z.object({ settings: HubSettings }),
@@ -357,6 +371,7 @@ export const Event = z.discriminatedUnion("type", [
   HubSettingsChanged,
   HubUpdateChanged,
   ApprovalModeChanged,
+  BotDeviceApprovalModeChanged,
   PushPreferencesChanged,
   BotChanged,
   BotDeleted,

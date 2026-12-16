@@ -1320,6 +1320,40 @@ const samples: Record<
       params: { mode: "auto" },
       result: { user: { ...f.owner, approvalMode: "auto" }, devices: [f.pc] },
     },
+    "approval.settings.get": {
+      params: {},
+      result: {
+        defaultMode: "auto",
+        overrides: [
+          {
+            botId: f.ids.boss,
+            deviceId: f.ids.pc,
+            mode: "yolo",
+            updatedAt: f.pc.createdAt,
+          },
+        ],
+        bots: [
+          {
+            id: f.ids.boss,
+            name: "Boss",
+            avatar: "preset:boss",
+            sandboxMode: "host",
+            allowedDevices: "all",
+            primary: true,
+          },
+        ],
+        devices: [{ id: f.ids.pc, name: "Sarel's PC", status: "online" }],
+      },
+    },
+    "approval.setBotDeviceMode": {
+      params: { botId: f.ids.boss, deviceId: f.ids.pc, mode: null },
+      result: {
+        botId: f.ids.boss,
+        deviceId: f.ids.pc,
+        mode: null,
+        overrides: [],
+      },
+    },
     "skill.proposals": {
       params: {},
       result: {
@@ -3561,6 +3595,38 @@ describe("subscription usage schema", () => {
 });
 
 describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
+  test("approval.setBotDeviceMode takes a mode, a legacy name or null, and nothing else", () => {
+    const params = ClientToHub["approval.setBotDeviceMode"].params;
+    const base = { botId: f.ids.boss, deviceId: f.ids.pc };
+    expect(params.parse({ ...base, mode: "smart" })).toEqual({
+      ...base,
+      mode: "auto",
+    } as never);
+    expect(params.parse({ ...base, mode: null })).toEqual({
+      ...base,
+      mode: null,
+    } as never);
+    expect(params.safeParse({ ...base, mode: "custom" }).success).toBe(false);
+    expect(params.safeParse({ ...base }).success).toBe(false);
+    expect(
+      params.safeParse({ ...base, mode: "yolo", userId: f.ids.member }).success,
+    ).toBe(false);
+  });
+
+  test("approval.botDeviceMode.changed carries a mode or null", () => {
+    const event = {
+      seq: 1,
+      ts: 1,
+      type: "approval.botDeviceMode.changed",
+      data: { botId: f.ids.boss, deviceId: f.ids.pc, mode: null },
+    };
+    expect(Event.parse(event)).toEqual(event as never);
+    expect(
+      Event.safeParse({ ...event, data: { ...event.data, mode: "sometimes" } })
+        .success,
+    ).toBe(false);
+  });
+
   test("user.setApprovalMode and device.setPolicy accept legacy names as the new modes", () => {
     const cases: [string, string][] = [
       ["manual", "paranoid"],

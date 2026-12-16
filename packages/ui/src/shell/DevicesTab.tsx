@@ -6,8 +6,6 @@ import {
   useHubClient,
 } from "@bokybot/client/react";
 import {
-  type ApprovalMode,
-  DEFAULT_APPROVAL_MODE,
   type DesktopBoxView,
   type Device,
   type DeviceId,
@@ -20,16 +18,14 @@ import { DeviceApprove } from "../devices/DeviceApprove.tsx";
 import { DeviceBotsEditor } from "../devices/DeviceBots.tsx";
 import { DeviceFactsPanel } from "../devices/DeviceFacts.tsx";
 import {
-  ApprovalModePicker,
   DeviceSettings,
-  MODE_LABEL,
   type ShareMember,
-  YOLO_CONFIRM,
 } from "../devices/DeviceSettings.tsx";
 import { DevicesView } from "../devices/DevicesView";
 import { InstallNodePanel } from "../devices/InstallNodePanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import type { Member } from "../settings/auth-api";
+import { useOpenSecuritySettings } from "../settings/SecurityApprovalsPanel.tsx";
 import { useInlineEditor } from "../shared/inline-editor.ts";
 import type { ShellAuth } from "./types.ts";
 
@@ -46,13 +42,14 @@ const ACTION_FAILED = "Couldn't do that. Try again.";
 const NEEDS_ACCOUNT = "Sign in with your account to change this.";
 
 /**
- * The devices tab (U-05, U-13): the list, plus the account-wide approval mode (H-13) and one
- * device's settings (policy, sharing, proxy tokens).
+ * The devices tab (U-05, U-13): the list and one device's settings (sharing, proxy tokens,
+ * desktop). Approval modes live in Settings → Security and Approvals (decisions.md
+ * 2026-12-16); this tab only links there.
  *
- * The container reads the client SDK and runs the step-up flow; `DevicesView`,
- * `ApprovalModePicker` and `DeviceSettings` stay presentational. There is one `pending` action
- * rather than one per button, so every action that needs a recent sign-in (revoke, delete,
- * set mode, set policy, share, revoke proxy tokens) parks itself the same way.
+ * The container reads the client SDK and runs the step-up flow; `DevicesView` and
+ * `DeviceSettings` stay presentational. There is one `pending` action rather than one per
+ * button, so every action that needs a sign-in (revoke, delete, share, revoke proxy tokens)
+ * parks itself the same way.
  */
 export function DevicesTab({
   auth,
@@ -83,7 +80,7 @@ export function DevicesTab({
   // From the connection, not `client.user`: that getter is a snapshot, and the user arrives after
   // `client.auth`, so reading it at render would leave the Settings buttons and the mode stale.
   const owner = connection.user;
-  const mode = owner?.approvalMode ?? DEFAULT_APPROVAL_MODE;
+  const openSecurity = useOpenSecuritySettings();
   // RA-17: the owner's own joined devices, for a bot on "all" moved to a list.
   const ownDeviceIds = devices
     .filter((d) => d.userId === owner?.id && d.revokedAt === undefined)
@@ -140,22 +137,6 @@ export function DevicesTab({
       if (r.deleted && editing === device.id) editor.close();
       setMessage(r.deleted ? `${device.name} was deleted.` : ACTION_FAILED);
     });
-
-  /**
-   * YOLO is confirmed before anything is sent, not inside the action (H-13): a step-up retry
-   * would otherwise put the same question to the person twice.
-   */
-  const confirmYolo = (next: ApprovalMode) =>
-    next !== "yolo" || window.confirm(YOLO_CONFIRM);
-
-  const changeMode = (next: ApprovalMode) => {
-    if (!confirmYolo(next)) return;
-    void run(async () => {
-      const r = await client.setApprovalMode(next);
-      const saved = r.user.approvalMode ?? DEFAULT_APPROVAL_MODE;
-      setMessage(`Approval mode saved: ${MODE_LABEL[saved]}.`);
-    });
-  };
 
   const manage = (device: Device, opener: HTMLElement) => {
     editor.open(device.id, opener);
@@ -228,22 +209,7 @@ export function DevicesTab({
           ownerId={owner.id}
           busy={inFlight}
           {...(message ? { message } : {})}
-          onSetMode={(m) => {
-            if (!confirmYolo(m)) return;
-            void run(async () => {
-              const r = await client.deviceSetPolicy({
-                deviceId: open.id,
-                mode: m,
-              });
-              setMessage(`Saved: ${r.device.name} is now on ${MODE_LABEL[m]}.`);
-            });
-          }}
-          onSetPolicy={(policy) => {
-            void run(async () => {
-              await client.deviceSetPolicy({ deviceId: open.id, policy });
-              setMessage("Policy saved.");
-            });
-          }}
+          onOpenSecurity={openSecurity}
           onShare={(userId, shared) => {
             void run(async () => {
               await client.deviceShare({
@@ -335,9 +301,20 @@ export function DevicesTab({
   }
 
   return (
-    // A column with a gap: the picker and the list are separate cards.
+    // A column with a gap: the approvals link and the list are separate cards.
     <div className="flex flex-col gap-3">
-      <ApprovalModePicker mode={mode} busy={inFlight} onChange={changeMode} />
+      <section className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface p-3">
+        <p className="min-w-0 text-sm text-muted">
+          Approval modes for your bots and devices are set in one place.
+        </p>
+        <button
+          type="button"
+          onClick={openSecurity}
+          className="min-h-11 shrink-0 rounded-card border border-border px-3 py-2 text-sm font-medium"
+        >
+          Manage approval modes in Security and Approvals
+        </button>
+      </section>
 
       <DevicesView
         devices={devices}

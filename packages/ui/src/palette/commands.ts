@@ -396,6 +396,12 @@ const SETTINGS_TARGETS: readonly {
     keywords: ["nodes", "machines", "ssh", "desktop"],
   },
   {
+    section: "security",
+    title: "Settings: Security and Approvals",
+    subtitle: "Default approval mode and per-bot, per-device overrides",
+    keywords: ["approvals", "paranoid", "auto", "yolo", "safety", "policy"],
+  },
+  {
     section: "vault",
     title: "Settings: Secret Vault",
     subtitle: "API keys, logins, passkeys, cards, and quarantined secrets",

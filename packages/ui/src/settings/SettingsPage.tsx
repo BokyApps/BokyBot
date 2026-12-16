@@ -16,6 +16,7 @@ export type SettingsSection =
   | "connectors"
   | "memory"
   | "devices"
+  | "security"
   | "registry"
   | "vault"
   | "people"
@@ -70,6 +71,15 @@ export const SETTINGS_SECTIONS: readonly {
     icon: "🖥",
     blurb: "Where your bots can act.",
     basicBlurb: "Computers and phones connected to your account.",
+  },
+  {
+    id: "security",
+    label: "Security and Approvals",
+    icon: "🛡️",
+    blurb:
+      "Your default approval mode, and each full-access bot's mode on each device.",
+    basicBlurb:
+      "How much your assistants ask before acting, for each bot and device.",
   },
   {
     id: "registry",

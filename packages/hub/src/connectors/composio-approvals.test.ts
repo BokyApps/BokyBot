@@ -3,6 +3,7 @@
  *
  * Exercises the real `createToolExecutionPipeline` + `createApprovals` + `createComposio`
  * with `fakeComposio`, verifying both a `full_access` bot (like Terry) and a default bot
+ * (full system access, so it follows the Auto default; sandboxed bots always run in Yolo)
  * under `reads_auto`, `ask_all`, developer mode, stale DB risk rows, and unattended routines.
  */
 import { describe, expect, test } from "bun:test";
@@ -141,7 +142,11 @@ async function setupHarness(opts: HarnessOptions) {
   const bot = storage.bots.update(alice.user.id, alice.bot.id, {
     tools: toolNames,
     visibility: "personal",
-    ...(opts.profile === "full_access" ? { safetyPreset: "full_access" } : {}),
+    ...(opts.profile === "full_access"
+      ? { safetyPreset: "full_access" }
+      : // Security and Approvals: only a bot with full system access follows the
+        // approval modes (here the default, Auto); a sandboxed bot always runs in Yolo.
+        { sandbox: { mode: "host" as const } }),
   }) as Bot;
   if (!bot) throw new Error("failed to update bot");
 

@@ -90,3 +90,44 @@ Limits that hold in every mode, Yolo included:
 - a device policy set to `deny` still denies;
 - a sudo password is still asked on the secure card;
 - protected Hub owner RPCs still require an active authenticated session (with no recent-sign-in wall).
+
+## Security and Approvals: one place, per bot and per device
+
+Decided 2026-12-16 (decisions.md): approvals are set in one place, **Settings → Security and
+Approvals** (Hub UI `#settings/security`; the Android app shows the same Hub UI in its
+WebView shell). The old per-device mode pickers and the granular
+Read/Write/Commands/Destructive policy grid in **Devices** are gone.
+
+- **Default approval mode**: Paranoid, Auto or Yolo (`users.approval_mode`, absent = Auto),
+  set with `user.setApprovalMode`.
+- **Per-bot, per-device overrides**: for each bot with full system access
+  (`sandbox.mode === "host"`) and each device it may use, `Default | Paranoid | Auto | Yolo`.
+  Stored in `bot_device_approval_modes (user_id, bot_id, device_id, mode)` (migration v127),
+  set or cleared with `approval.setBotDeviceMode`, listed with `approval.settings.get`, and
+  pushed live as `approval.botDeviceMode.changed`.
+- Every choice saves at once: there is no Save button and no recent-sign-in wall (an active
+  session is enough).
+
+> Scoped-folder and sandboxed bots always run in Yolo mode. These settings apply when a bot has full system access.
+
+How the engine (`packages/hub/src/approvals/effective-mode.ts`, used by both
+`approvals/service.ts` and the harness runner's `approvalsNow()`) picks the mode of one call:
+
+1. A `sandboxed` or `scoped` bot: **Yolo**. Exception: a change to BokyBot's own
+   configuration (`create_bot`, `update_bot`, `delete_bot`, `change_setting`,
+   `change_power`) isn't contained by any sandbox, so it follows the user's default mode;
+   otherwise a sandboxed bot could widen its own sandbox or delete other bots unasked.
+2. A `host` bot: its `(user, bot, device)` override, else the user's default, else **Auto**.
+   Hub-side tools with no device use the default.
+3. An untrusted origin (a mail-started run, an external app, a `botConfigChange` under review)
+   never gets looser than the user's default: the stricter of the default and the override.
+4. A device shared with another user runs under the device owner's default mode, tightened by
+   the bot's legacy preset.
+5. A delegation ceiling still tightens Paranoid and Auto.
+
+A leftover per-risk `ask` in `devices.policy` no longer overrides Auto or Yolo:
+`user.setApprovalMode` rewrites each owned device's policy to the mode's preset, keeping only
+explicit `deny`s, and the engine reads the device policy only for those `deny`s, which still
+deny in every mode. The bot's own legacy `safetyPreset` no longer caps its owner's requests.
+The harness tables above still describe what each harness does in each mode; which mode
+applies now comes from these rules, not from the bot's Tool safety preset.

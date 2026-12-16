@@ -8,6 +8,13 @@
  */
 export { needsUserConfirmation } from "./approval-confirm.ts";
 export {
+  type ApprovalSettings,
+  applyApprovalSettingsEvent,
+  effectiveModeFor,
+  overrideFor,
+  withOverride,
+} from "./approval-settings.ts";
+export {
   attachmentPath,
   attachmentUrl,
   readBlobBytes,

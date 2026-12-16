@@ -210,6 +210,8 @@ export interface AgentLoopOptions {
     | "runtimeSessions"
     | "devices"
     | "users"
+    // Security and Approvals: a harness's native calls follow the (bot, device) mode.
+    | "botDeviceApprovalModes"
   > &
     Partial<
       Pick<Storage, "modelPresets" | "runtimeSettings" | "runtimeAccounts">
@@ -596,6 +598,7 @@ export interface HandoffContext {
   taintSources: TrustSource[];
   allowedDevices: Bot["allowedDevices"];
   unattended: boolean;
+  emailRun?: boolean;
   remainingTurns: number;
 }
 
@@ -751,6 +754,8 @@ export interface Delegation {
   unattended: boolean;
   /** True when descended from a served proxy (automated) run. */
   servedProxy?: boolean;
+  /** BE-01: descended from a run started by inbound email. */
+  emailRun?: boolean;
   /** External Bot Bridge: descended from a run an external app started. */
   externalApp?: boolean;
   externalReadScopes?: readonly BridgeReadScope[];
@@ -770,6 +775,8 @@ export interface QueuedHandoff {
   allowedDevices: Bot["allowedDevices"];
   unattended: boolean;
   servedProxy?: boolean;
+  /** BE-01: the handing run was started by inbound email. */
+  emailRun?: boolean;
   /** External Bot Bridge: the handing run was started by an external app. */
   externalApp?: boolean;
   remainingTurns: number;

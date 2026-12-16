@@ -6,6 +6,7 @@ import { memoriesRepo } from "../memory/repo.ts";
 import { approvalsRepo } from "./approvals.ts";
 import { attachmentsRepo } from "./attachments.ts";
 import { auditRepo } from "./audit.ts";
+import { botDeviceApprovalModesRepo } from "./bot-device-approval-modes.ts";
 import { botsRepo } from "./bots.ts";
 import { conversationsRepo } from "./conversations.ts";
 import { type OpenDbOptions, openDb } from "./db.ts";
@@ -54,6 +55,8 @@ export interface Repos {
   /** U-23: images a tool produced, as references the client fetches by id. */
   attachments: ReturnType<typeof attachmentsRepo>;
   approvals: ReturnType<typeof approvalsRepo>;
+  /** Security and Approvals: per-user, per-bot, per-device approval modes (v127). */
+  botDeviceApprovalModes: ReturnType<typeof botDeviceApprovalModesRepo>;
   /** H-14: the append-only audit log (INV-20). No delete, no general update. */
   audit: ReturnType<typeof auditRepo>;
   events: ReturnType<typeof eventsRepo>;
@@ -101,6 +104,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
     hubConfigSettings: hubConfigSettingsRepo(db, now),
     attachments: attachmentsRepo(db),
     approvals: approvalsRepo(db),
+    botDeviceApprovalModes: botDeviceApprovalModesRepo(db, now),
     audit: auditRepo(db),
     events: eventsRepo(db),
     heartbeats: heartbeatsRepo(db),

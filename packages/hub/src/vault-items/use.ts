@@ -159,6 +159,8 @@ export function createVaultUses(options: VaultUsesOptions) {
         deviceId,
         risk: "exec",
         tainted: ctx.tainted,
+        ...(ctx.emailRun ? { emailRun: true } : {}),
+        ...(ctx.externalApp ? { externalApp: true } : {}),
         callId,
         signal: ctx.signal,
         summary: `Use "${item.name}" as $${envName} in a command on ${deviceName}`,

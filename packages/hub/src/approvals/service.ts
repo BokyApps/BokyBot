@@ -45,7 +45,6 @@ import {
   type ApprovalId,
   type ApprovalMode,
   approvalPolicy,
-  type Bot,
   type BotId,
   type ConversationId,
   DEFAULT_APPROVAL_MODE,
@@ -57,7 +56,6 @@ import {
   LIMITS,
   type Message,
   newId,
-  policyMode,
   RpcError,
   type Run,
   type RunId,
@@ -82,6 +80,10 @@ import {
   VAULT_RUN_TOOL,
   VAULT_SIGN_IN_TOOL,
 } from "../vault-items/names.ts";
+import {
+  isOwnerRequest,
+  resolveEffectiveApprovalMode,
+} from "./effective-mode.ts";
 import { isExternalPrivateReadDenied } from "./external-scopes.ts";
 import {
   bossUnavailableVerdict,
@@ -92,6 +94,7 @@ import {
 import {
   approvalTier,
   decide,
+  keepDenies,
   stricterVerdict,
   tighten,
   type Verdict,
@@ -178,6 +181,7 @@ export interface ApprovalsOptions {
     | "runs"
     | "messages"
     | "audit"
+    | "botDeviceApprovalModes"
   >;
   stream: Pick<EventStream, "commit" | "publish">;
   /** Boss, the approval model for Auto. Without one, every ask goes to a person. */
@@ -402,6 +406,7 @@ export function createApprovals(options: ApprovalsOptions) {
     kind: "policy.changed" | "device.shared" | "mode.changed",
     fields: {
       deviceId?: DeviceId;
+      botId?: BotId;
       approvalId?: ApprovalId;
       detail: Record<string, unknown>;
     },
@@ -412,6 +417,7 @@ export function createApprovals(options: ApprovalsOptions) {
       ts,
       kind,
       ...(fields.deviceId ? { deviceId: fields.deviceId } : {}),
+      ...(fields.botId ? { botId: fields.botId } : {}),
       ...(fields.approvalId ? { approvalId: fields.approvalId } : {}),
       detail: fields.detail,
     });
@@ -605,31 +611,6 @@ export function createApprovals(options: ApprovalsOptions) {
   const botOnlyFor = (device: Device | null, userId: UserId): boolean =>
     device !== null && device.botOnly === true && device.userId === userId;
 
-  /**
-   * OB-96: the bot is on Yolo (and so is every ceiling it runs under), it is the run's
-   * user's own bot and not shared, and the call stays on that user's own device or is a
-   * Hub tool. Then the bot acts as the user: the device's own policy no longer adds asks.
-   * A change to the bot's own power still goes to a person (OB-52, `botConfigChange`).
-   */
-  const ownerYolo = (
-    call: CallToAuthorize,
-    device: Device | null,
-    current: Bot | null,
-  ): boolean => {
-    const bot = current ?? call.bot;
-    return (
-      bot.safetyPreset === "full_access" &&
-      (call.ceiling === undefined || call.ceiling === "full_access") &&
-      bot.userId === call.userId &&
-      bot.visibility !== "shared" &&
-      (device === null || device.userId === call.userId) &&
-      call.emailRun !== true &&
-      call.externalApp !== true &&
-      call.botConfigChange !== "review" &&
-      modeOf(call.userId) !== "paranoid"
-    );
-  };
-
   const commitTerminal = (call: CallToAuthorize): void => {
     if (
       call.tool.name === "terminal_send" ||
@@ -700,12 +681,9 @@ export function createApprovals(options: ApprovalsOptions) {
         tier: "paranoid" as ApprovalMode,
       };
     }
-    const policy = device?.policy ?? approvalPolicy(modeOf(call.userId));
-    // DA-08: a bot's tool-safety preset is a ceiling, not a grant. Tighten it onto the
-    // current policy so it can make a call ask where the device would have run it, and
-    // can never loosen what the device's owner set by hand (H-13).
-    // The preset is re-read per call, so the owner's change takes effect mid-run (review
-    // #5); a bot that is gone keeps the preset the run started with rather than dropping it.
+    // The bot as it is now: its sandbox mode and preset are re-read per call, so the owner's
+    // change takes effect mid-run (review #5); a bot that is gone keeps the one the run
+    // started with rather than dropping it.
     const current = storage.bots.getVisible(call.userId, call.bot.id);
     if (!current && call.bot.userId !== call.userId) {
       return {
@@ -721,32 +699,58 @@ export function createApprovals(options: ApprovalsOptions) {
         tier: "paranoid" as ApprovalMode,
       };
     }
-    const ownPreset = current ? current.safetyPreset : call.bot.safetyPreset;
-    const presets = [
-      ...(ownPreset ? [ownPreset] : []),
-      ...(call.ceiling ? [call.ceiling] : []),
-    ];
+    const bot = current ?? call.bot;
+    // Security and Approvals (decisions.md 2026-12-16, `effective-mode.ts`): the mode comes
+    // from the bot's sandbox, its (bot, device) override and the user's default; a device
+    // shared with the run's user runs under its owner's default (OQ-01). A device's stored
+    // policy only ever adds its owner's explicit `deny` (checked below), so a leftover `ask`
+    // from the old risk-by-risk grid can't override Auto or Yolo.
+    const ownerRequest = isOwnerRequest({
+      userId: call.userId,
+      bot,
+      device,
+      emailRun: call.emailRun,
+      externalApp: call.externalApp,
+      botConfigChange: call.botConfigChange,
+    });
+    const crossUser = device !== null && device.userId !== call.userId;
+    const mode: ApprovalMode = crossUser
+      ? modeOf(device.userId)
+      : resolveEffectiveApprovalMode(storage, {
+          userId: call.userId,
+          bot,
+          deviceId: device?.id ?? null,
+          ownerRequest,
+          tool: call.tool.name,
+        });
+    const policy = device?.policy ?? approvalPolicy(mode);
     // OB-68: a bot-profile change on the owner's own primary bot chat run ignores taint
     // that came only from reading the owner's own configuration (the loop decided, never a
     // peer). A policy or mode that asks by itself still asks, and a change after outside
     // content goes to a person; Boss is never asked about one.
     const tainted = call.tainted && call.botConfigChange !== "trusted";
-    // An account-wide Yolo selection covers bots on devices in Yolo mode (or Hub tools),
-    // while leaving hand-tuned custom device policies and other users' devices intact.
-    const yolo =
-      ownerYolo(call, device, current) ||
-      (modeOf(call.userId) === "yolo" &&
-        (device === null || device.userId === call.userId) &&
-        policyMode(policy) === "yolo");
-    let effective = yolo ? approvalPolicy("yolo") : policy;
+    // DA-08: a delegation's ceiling caps the run below Yolo. The bot's own legacy preset
+    // caps only a call that isn't its owner's own request (or one on a device shared with
+    // them): the owner's Security and Approvals choice, and the sandbox's Yolo, are never
+    // tightened by it.
+    const ceilings = [
+      ...(!ownerRequest || crossUser
+        ? bot.safetyPreset
+          ? [bot.safetyPreset]
+          : []
+        : []),
+      ...(call.ceiling ? [call.ceiling] : []),
+    ];
+    const yolo = mode === "yolo" && !crossUser;
+    let effective = approvalPolicy(mode);
     if (!yolo) {
-      for (const preset of presets) {
+      for (const preset of ceilings) {
         effective = tighten(effective, safetyPresetPolicy(preset));
       }
     }
     // The mode in force for this call (decisions.md 2026-12-16): *yolo* asks nobody, *auto*
-    // sends what would ask to Boss first, *paranoid* (or a hand-tuned policy without Boss)
-    // asks a person directly. An explicit `deny` the owner set stops a call in every mode.
+    // sends what would ask to Boss first, *paranoid* asks a person directly. An explicit
+    // `deny` the owner set stops a call in every mode.
     const tier = approvalTier(effective);
     const bossDecides = tier === "auto";
     const base = {
@@ -1500,6 +1504,38 @@ export function createApprovals(options: ApprovalsOptions) {
     return device;
   };
 
+  /**
+   * Security and Approvals: the caller's default mode, their per-bot, per-device overrides
+   * for bots and devices they still own, and the bots and devices to draw them for.
+   */
+  const approvalSettings = (userId: UserId) => {
+    const bots = storage.bots.list(userId);
+    const devices = storage.devices
+      .list(userId)
+      .filter((d) => d.revokedAt === undefined);
+    const botIds = new Set<string>(bots.map((b) => b.id));
+    const deviceIds = new Set<string>(devices.map((d) => d.id));
+    return {
+      defaultMode: modeOf(userId),
+      overrides: storage.botDeviceApprovalModes
+        .list(userId)
+        .filter((o) => botIds.has(o.botId) && deviceIds.has(o.deviceId)),
+      bots: bots.map((b) => ({
+        id: b.id,
+        name: b.name,
+        avatar: b.avatar,
+        sandboxMode: b.sandbox.mode,
+        allowedDevices: b.allowedDevices,
+        ...(b.primary ? { primary: true as const } : {}),
+      })),
+      devices: devices.map((d) => ({
+        id: d.id,
+        name: d.name,
+        status: d.status,
+      })),
+    };
+  };
+
   const handler: ConnectionHandler = {
     client: {
       methods: {
@@ -1912,26 +1948,66 @@ export function createApprovals(options: ApprovalsOptions) {
           return { user };
         },
 
+        "approval.settings.get": (conn: ClientConnection) => {
+          const userId = conn.identity.userId;
+          return approvalSettings(userId);
+        },
+
+        "approval.setBotDeviceMode": (conn: ClientConnection, p) => {
+          const userId = conn.identity.userId;
+          // Only the caller's own bot on a device they own: an override is read only for
+          // the owner's own request on their own device (`isOwnerRequest`), and a shared
+          // device runs under its owner's mode (OQ-01). Anything else is NotFound alike.
+          const bot = storage.bots.getVisible(userId, p.botId);
+          if (!bot || bot.userId !== userId) throw notFound();
+          const device = storage.devices.get(userId, p.deviceId);
+          if (!device || device.revokedAt !== undefined) throw notFound();
+          stream.commit((emit) => {
+            if (p.mode === null) {
+              storage.botDeviceApprovalModes.clear(userId, bot.id, device.id);
+            } else {
+              storage.botDeviceApprovalModes.set(
+                userId,
+                bot.id,
+                device.id,
+                p.mode,
+              );
+            }
+            emit(userId, {
+              type: "approval.botDeviceMode.changed",
+              data: { botId: bot.id, deviceId: device.id, mode: p.mode },
+            });
+            auditChange(userId, "mode.changed", {
+              deviceId: device.id,
+              botId: bot.id,
+              detail: {
+                via: "approval.setBotDeviceMode",
+                mode: p.mode,
+              },
+            });
+          });
+          return {
+            botId: bot.id,
+            deviceId: device.id,
+            mode: p.mode,
+            overrides: approvalSettings(userId).overrides,
+          };
+        },
+
         "user.setApprovalMode": (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
           // All of it or none of it: a mode half applied leaves devices looser than chosen.
           return stream.commit((emit) => {
             const user = storage.users.update(userId, { approvalMode: p.mode });
             if (!user) throw notFound();
+            // Security and Approvals (decisions.md 2026-12-16): every device the user owns
+            // follows the new mode exactly, so no leftover risk-by-risk `ask` from the old
+            // policy grid lingers. Only an explicit `deny` its owner set is kept.
             const preset = approvalPolicy(p.mode);
-            // A device still on a mode follows the new one; one its owner set risk by risk
-            // (to deny, say) is only ever tightened by it (review, 2026-10-10).
             const devices = storage.devices
               .list(userId)
               .map((d) =>
-                writePolicy(
-                  emit,
-                  userId,
-                  d.id,
-                  policyMode(d.policy) === "custom"
-                    ? tighten(d.policy, preset)
-                    : preset,
-                ),
+                writePolicy(emit, userId, d.id, keepDenies(d.policy, preset)),
               );
             emit(userId, {
               type: "user.approvalMode.changed",

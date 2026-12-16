@@ -408,6 +408,8 @@ export function createRecipeTools(options: RecipeToolsOptions) {
           deviceId: undefined,
           risk: "read",
           tainted: ctx.tainted,
+          ...(ctx.emailRun ? { emailRun: true } : {}),
+          ...(ctx.externalApp ? { externalApp: true } : {}),
           callId,
           signal: ctx.signal,
           summary: `Let "${plain(current.name)}" be sent to ${hostWords(untied)}? BokyBot will remember ${untied.length === 1 ? "this site" : "these sites"} for this key.`,

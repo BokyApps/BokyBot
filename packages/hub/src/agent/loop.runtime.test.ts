@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import type { Options, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { codingCliTool, DEVICE_TOOLS, shellTool } from "@bokybot/node/tools";
 import type {
+  ApprovalMode,
   Bot,
   ConversationId,
   DeviceId,
@@ -94,6 +95,12 @@ function harness(
      * calls and the Hub checks only the sandbox. `cautious` puts the Hub's approvals back.
      */
     preset?: SafetyPreset;
+    /**
+     * Security and Approvals: give the bot full system access and set the user's default
+     * approval mode. Only a full-access bot follows the modes; a sandboxed or scoped bot
+     * always runs in Yolo, so its harness's native calls never reach the Hub's approvals.
+     */
+    mode?: ApprovalMode;
     /** RA-16: Alice's PC is online as `pc`. */
     online?: boolean;
     hubTools?: HubTool[];
@@ -123,7 +130,10 @@ function harness(
       reasoning: "high",
     },
     ...(opts.preset ? { safetyPreset: opts.preset } : {}),
+    ...(opts.mode ? { sandbox: { mode: "host" as const } } : {}),
   });
+  if (opts.mode)
+    storage.users.update(alice.user.id, { approvalMode: opts.mode });
   storage.approvals.delete(alice.user.id, alice.approval.id);
   const stream = createEventStream({ storage, logger: silentLogger });
   const approvals = createApprovals({ storage, stream, logger: silentLogger });
@@ -474,10 +484,9 @@ test("a fake runtime calls an allowed Hub tool through a real approval card, aud
         { type: "done" },
       ],
     ],
-    { policy: true, hubTools: [tool] },
+    { policy: true, hubTools: [tool], mode: "paranoid" },
   );
   h.storage.bots.update(h.owner, h.alice.bot.id, { tools: ["write_note"] });
-  h.storage.users.update(h.owner, { approvalMode: "paranoid" });
   const sent = await h.agent.send(h.owner, {
     conversationId: h.alice.conversation.id,
     text: "save a note",
@@ -527,7 +536,7 @@ test("a fake runtime calls an allowed Hub tool through a real approval card, aud
   expect(h.modelCalls()).toBe(0);
 });
 
-test("native runtime reads respect the per-bot policy and protected paths deny with audit rows", async () => {
+test("a sandboxed bot's native reads run in Yolo: only the sandbox decides, and protected paths deny with audit rows", async () => {
   const read = (path: string): FakeStep => ({
     type: "ask",
     id: path,
@@ -545,11 +554,13 @@ test("native runtime reads respect the per-bot policy and protected paths deny w
         { type: "done" },
       ],
     ],
+    // A legacy Cautious preset no longer brings asks back: sandboxed bots always run in Yolo.
     { policy: true, preset: "cautious" },
   );
   const { run } = await h.ask("read files");
+  expect(h.fake.opened[0]?.approvals?.()).toBe("yolo");
   expect(h.fake.decisions).toEqual(["allow", "deny", "deny", "deny"]);
-  expect(h.authorized).toHaveLength(1);
+  expect(h.authorized).toHaveLength(0);
   expect(
     h.storage.audit
       .list(h.owner, { runId: run.id, kind: "runtime.approval" })
@@ -916,7 +927,7 @@ describe("DF-32 a runtime brain answers through the loop", () => {
         ],
       ],
       {
-        preset: "cautious",
+        mode: "paranoid",
         decide: () => ({ decision: "deny", reason: "the user said no" }),
       },
     );
@@ -2205,10 +2216,10 @@ describe("DF-64 a harness bot reaches the user's other bots through the Hub", ()
             ? approvals.authorize({ ...c, risk: "write" })
             : { decision: "allow" },
         llm: [mockLlm.reply({ text: "must not run" })],
+        mode: "paranoid",
       },
     );
     roster(h);
-    h.storage.users.update(h.owner, { approvalMode: "paranoid" });
     h.storage.bots.update(h.owner, h.alice.bot.id, { tools: ["delegate"] });
     const sent = await h.agent.send(h.owner, {
       conversationId: h.alice.conversation.id,
@@ -2757,11 +2768,11 @@ test("OB-14: an image the runtime made is stored through the attachment store an
 });
 
 describe("OB-23: native calls follow the approval mode, and the run's taint is tracked for them", () => {
-  // HA-01: these are the Hub's own approvals, which a Cautious bot keeps.
+  // HA-01: these are the Hub's own approvals, which a full-access bot in Paranoid keeps.
   const hubHarness = (
     turns: FakeStep[][],
     opts: Parameters<typeof harness>[1] = {},
-  ) => harness(turns, { preset: "cautious", ...opts });
+  ) => harness(turns, { mode: "paranoid", ...opts });
   const ask = (
     id: string,
     tool: string,
@@ -3117,7 +3128,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
   });
   const end: FakeStep[] = [{ type: "text", text: "done" }, { type: "done" }];
 
-  test("by default (Auto) the Hub checks only the sandbox: nothing is asked, protected paths and writes outside the bot's folders are still refused", async () => {
+  test("a sandboxed bot always runs in Yolo: the Hub checks only the sandbox, nothing is asked, protected paths and writes outside the bot's folders are still refused", async () => {
     const h = harness(
       [
         [
@@ -3139,7 +3150,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
       { decide: () => ({ decision: "deny", reason: "the Hub would ask" }) },
     );
     const { run } = await h.ask("build it");
-    expect(h.fake.opened[0]?.approvals?.()).toBe("auto");
+    expect(h.fake.opened[0]?.approvals?.()).toBe("yolo");
     expect(h.fake.decisions).toEqual([
       "allow",
       "allow",
@@ -3156,7 +3167,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
     expect(rows).toHaveLength(6);
     expect(
       rows.filter((r) => r.status === "allow").map((r) => r.detail?.approvals),
-    ).toEqual(["auto", "auto", "auto"]);
+    ).toEqual(["yolo", "yolo", "yolo"]);
     // A command still taints what comes after, for the Hub's own tools (INV-10).
     expect(
       h.storage.runs.get(h.owner, run.id)?.taintSources?.length,
@@ -3172,7 +3183,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
           ...end,
         ],
       ],
-      { decide: () => ({ decision: "allow" }) },
+      { mode: "auto", decide: () => ({ decision: "allow" }) },
     );
     await h.ask("ship it");
     expect(h.authorized.map((c) => c.harnessAsked)).toEqual([true, undefined]);
@@ -3184,6 +3195,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
     const h = harness(
       [[ask("a", "Bash", "exec", { command: "ls" }, "person"), ...end]],
       {
+        mode: "auto",
         authorize: (c, approvals) => {
           verdicts.push(approvals.policyVerdict(c));
           return { decision: "deny", reason: "nobody answered" };
@@ -3215,7 +3227,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
     expect(h.authorized).toEqual([]);
   });
 
-  test("Cautious brings the Hub's approvals back, also when the owner sets it mid-run", async () => {
+  test("Paranoid brings the Hub's approvals back, also when the owner sets it mid-run", async () => {
     const h = harness(
       [
         [
@@ -3224,9 +3236,12 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
           ...end,
         ],
       ],
-      { decide: () => ({ decision: "deny", reason: "the person said no" }) },
+      {
+        mode: "auto",
+        decide: () => ({ decision: "deny", reason: "the person said no" }),
+      },
     );
-    // The owner switches the bot to Cautious right after the first call is answered.
+    // The owner switches to Paranoid right after the first call is answered.
     let first = true;
     const open = h.fake.adapter.openSession;
     h.fake.adapter.openSession = async (spec) =>
@@ -3236,9 +3251,7 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
           const decision = await spec.approve(req);
           if (first) {
             first = false;
-            h.storage.bots.update(h.owner, h.alice.bot.id, {
-              safetyPreset: "cautious",
-            });
+            h.storage.users.update(h.owner, { approvalMode: "paranoid" });
           }
           return decision;
         },
@@ -3249,15 +3262,29 @@ describe("HA-01: a harness brain's own approvals decide its native calls", () =>
     expect(h.fake.opened[0]?.approvals?.()).toBe("hub");
   });
 
-  test("a Cautious bot opens its harness in the Hub's mode and every native call goes to the Hub", async () => {
+  test("a full-access bot in Paranoid opens its harness in the Hub's mode and every native call goes to the Hub", async () => {
     const h = harness(
       [[ask("a", "Bash", "exec", { command: "make" }), ...end]],
-      {
-        preset: "cautious",
-      },
+      { mode: "paranoid" },
     );
     await h.ask("build");
     expect(h.fake.opened[0]?.approvals?.()).toBe("hub");
     expect(h.authorized).toHaveLength(1);
+  });
+
+  test("a (bot, device) override applies only on that device: a harness on no paired device follows the default", async () => {
+    const h = harness(
+      [[ask("a", "Bash", "exec", { command: "make" }), ...end]],
+      { mode: "paranoid" },
+    );
+    h.storage.botDeviceApprovalModes.set(
+      h.owner,
+      h.alice.bot.id,
+      h.alice.device.id,
+      "yolo",
+    );
+    await h.ask("build");
+    // The harness runs on no paired device here, so the default (Paranoid) still applies.
+    expect(h.fake.opened[0]?.approvals?.()).toBe("hub");
   });
 });

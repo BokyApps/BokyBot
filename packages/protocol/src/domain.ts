@@ -725,6 +725,61 @@ export const Bot = z.object({
 });
 export type Bot = z.infer<typeof Bot>;
 
+// ── Security and Approvals ─────────────────────────────────────────────────────
+
+/**
+ * Security and Approvals (decisions.md 2026-12-16): the approval mode one user chose for one
+ * of their bots on one device. It applies only while the bot has full system access
+ * (`sandbox.mode === "host"`); scoped-folder and sandboxed bots always run in Yolo. Without
+ * an override the bot follows the user's default mode.
+ */
+export const BotDeviceApprovalOverride = z.object({
+  botId: BotId,
+  deviceId: DeviceId,
+  mode: ApprovalMode,
+  updatedAt: Timestamp,
+});
+export type BotDeviceApprovalOverride = z.infer<
+  typeof BotDeviceApprovalOverride
+>;
+
+/** A bot as Security and Approvals lists it: enough to draw a row, nothing more. */
+export const ApprovalSettingsBot = z.object({
+  id: BotId,
+  name: Name,
+  avatar: Avatar,
+  sandboxMode: SandboxMode,
+  allowedDevices: z.union([
+    z.literal("all"),
+    z.array(DeviceId).max(LIMITS.list),
+  ]),
+  primary: z.literal(true).optional(),
+});
+export type ApprovalSettingsBot = z.infer<typeof ApprovalSettingsBot>;
+
+/** A device as Security and Approvals lists it. */
+export const ApprovalSettingsDevice = z.object({
+  id: DeviceId,
+  name: Name,
+  status: DeviceStatus,
+});
+export type ApprovalSettingsDevice = z.infer<typeof ApprovalSettingsDevice>;
+
+/**
+ * The effective approval mode of one call (decisions.md 2026-12-16), as the Hub resolves it
+ * for the run's own user: a bot that isn't on full system access (`sandboxed`, `scoped`)
+ * is always Yolo; a full-access bot uses its (bot, device) override, else the user's
+ * default, else Auto.
+ */
+export function effectiveApprovalMode(input: {
+  sandboxMode: SandboxMode | undefined;
+  override?: ApprovalMode | null | undefined;
+  defaultMode?: ApprovalMode | null | undefined;
+}): ApprovalMode {
+  if ((input.sandboxMode ?? "sandboxed") !== "host") return "yolo";
+  return input.override ?? input.defaultMode ?? DEFAULT_APPROVAL_MODE;
+}
+
 // ── Attachments ────────────────────────────────────────────────────────────────
 
 /**

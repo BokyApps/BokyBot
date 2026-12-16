@@ -263,8 +263,15 @@ function createGoldenHarness(opts: GoldenHarnessOptions = {}) {
   const alice = seedTenant(storage, "alice", "owner");
   // Drop seed's pre-existing pending approval so run approvals start clean.
   storage.approvals.delete(alice.user.id, alice.approval.id);
+  // Security and Approvals: only a bot with full system access follows the approval
+  // modes (a sandboxed one always runs in Yolo), so these scenarios run full-access bots
+  // under the user's default mode.
   storage.bots.update(alice.user.id, alice.bot.id, {
     tools: opts.botTools ?? ["files_list", "shell", "web_fetch"],
+    sandbox: { mode: "host" },
+  });
+  storage.users.update(alice.user.id, {
+    approvalMode: opts.deviceMode ?? "auto",
   });
   storage.devices.update(alice.user.id, alice.device.id, {
     policy: approvalPolicy(opts.deviceMode ?? "auto"),
@@ -1135,6 +1142,7 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
         skills: [],
         allowedDevices: "all",
         visibility: "personal",
+        sandbox: { mode: "host" },
         createdAt: T0,
         updatedAt: T0,
       });
@@ -1377,6 +1385,7 @@ describe("RF-09: golden-transcript tests pinning loop.ts behavior", () => {
         skills: [],
         allowedDevices: "all",
         visibility: "personal",
+        sandbox: { mode: "host" },
         createdAt: T0,
         updatedAt: T0,
       });

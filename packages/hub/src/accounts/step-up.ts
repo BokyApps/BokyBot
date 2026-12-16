@@ -18,12 +18,11 @@ import {
   type DevicePolicy,
   ErrorCode,
   normalizeApprovalMode,
-  policyMode,
   RpcError,
   type SkillCuratorConfig,
   type UserId,
 } from "@bokybot/protocol";
-import { tighten, widensPolicy } from "../approvals/policy.ts";
+import { keepDenies, widensPolicy } from "../approvals/policy.ts";
 import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
@@ -57,6 +56,8 @@ export const STEP_UP_METHODS = [
   // (SB-05), so it is as big a change as a policy change.
   "device.setBotOnly",
   "user.setApprovalMode",
+  // Security and Approvals: one bot's mode on one device (an active session is enough).
+  "approval.setBotDeviceMode",
   // Lets a member spend more of what the owner pays for (H-18).
   "usage.setBudget",
   // What an MCP server may tell a model, and whether its calls ask (SEC-41).
@@ -213,9 +214,7 @@ export function widensApprovalMode(
   const preset = approvalPolicy(mode);
   if (widensPolicy(approvalPolicy(beforeMode), preset)) return true;
   for (const policy of state.userDevicePolicies(conn.identity.userId)) {
-    const next =
-      policyMode(policy) === "custom" ? tighten(policy, preset) : preset;
-    if (widensPolicy(policy, next)) return true;
+    if (widensPolicy(policy, keepDenies(policy, preset))) return true;
   }
   return false;
 }

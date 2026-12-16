@@ -14,6 +14,11 @@ import {
 } from "@bokybot/protocol/testing";
 import { sleep, waitFor } from "../testing/wait.ts";
 import {
+  applyApprovalSettingsEvent,
+  effectiveModeFor,
+  overrideFor,
+} from "./approval-settings.ts";
+import {
   backoffDelay,
   HubClient,
   type HubClientOptions,
@@ -1292,6 +1297,62 @@ describe("the push calls the browser makes (H-31)", () => {
           phone.user?.approvalMode === mode,
       );
     }
+  });
+
+  test("Security and Approvals: per-bot, per-device modes load from the Hub and stay live on every client", async () => {
+    const terry = {
+      ...fixtures.boss,
+      sandbox: { mode: "host" as const },
+    };
+    const hostTerry = { id: terry.id, sandboxMode: "host" as const };
+    const hub = await startHub({ bots: [terry] });
+    const phone = makeClient(hub);
+    const browser = makeClient(hub);
+    await phone.connect();
+    await browser.connect();
+    await live(phone);
+    await live(browser);
+    let seen = await browser.getApprovalSettings();
+    expect(seen.overrides).toEqual([]);
+    expect(seen.bots.map((b) => [b.id, b.sandboxMode])).toEqual([
+      [terry.id, "host"],
+    ]);
+    expect(seen.devices.map((d) => d.id)).toContain(ids.pc);
+    const stop = browser.subscribeEvents((event) => {
+      seen = applyApprovalSettingsEvent(seen, event);
+    });
+    try {
+      const set = await phone.setBotDeviceApprovalMode(
+        terry.id,
+        ids.pc,
+        "yolo",
+      );
+      expect(set.mode).toBe("yolo");
+      expect(set.overrides.map((o) => [o.botId, o.deviceId, o.mode])).toEqual([
+        [terry.id, ids.pc, "yolo"],
+      ]);
+      await waitFor(() => overrideFor(seen, terry.id, ids.pc) === "yolo");
+      expect(effectiveModeFor(seen, hostTerry, ids.pc)).toBe("yolo");
+
+      await phone.setBotDeviceApprovalMode(terry.id, ids.pc, null);
+      await waitFor(() => overrideFor(seen, terry.id, ids.pc) === null);
+      await phone.setApprovalMode("paranoid");
+      await waitFor(() => seen.defaultMode === "paranoid");
+      // Default follows the account's mode; a sandboxed bot is always Yolo.
+      expect(effectiveModeFor(seen, hostTerry, ids.pc)).toBe("paranoid");
+      expect(
+        effectiveModeFor(
+          seen,
+          { id: terry.id, sandboxMode: "sandboxed" },
+          ids.pc,
+        ),
+      ).toBe("yolo");
+    } finally {
+      stop();
+    }
+    await expect(
+      phone.setBotDeviceApprovalMode(terry.id, ids.pc, "custom" as never),
+    ).rejects.toThrow();
   });
 
   test("a preference change reaches every connected client live as push.preferences.changed", async () => {

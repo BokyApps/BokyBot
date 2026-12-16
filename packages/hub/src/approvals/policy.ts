@@ -70,6 +70,25 @@ const STRICTNESS = { auto: 0, ask: 1, deny: 2 } as const;
 const RISKS = ["read", "write", "exec", "destructive"] as const;
 
 /**
+ * Security and Approvals (decisions.md 2026-12-16): a mode's policy with only the explicit
+ * `deny`s an owner set on a device carried over. Every other risk-by-risk setting (a
+ * leftover `ask`, say) is dropped, so it can never override Auto or Yolo.
+ */
+export function keepDenies(
+  policy: DevicePolicy,
+  preset: DevicePolicy,
+): DevicePolicy {
+  const out: DevicePolicy = {
+    ...preset,
+    autoWhenTainted: [...preset.autoWhenTainted],
+  };
+  for (const risk of RISKS) {
+    if (policy[risk] === "deny") out[risk] = "deny";
+  }
+  return out;
+}
+
+/**
  * A mode change applied to a device its owner set risk by risk (H-13 review, 2026-10-10): each
  * risk moves to whichever is stricter, the device's own setting or the mode's, so choosing a
  * mode can tighten such a device but never loosens what its owner chose for it.

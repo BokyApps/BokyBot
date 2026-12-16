@@ -90,6 +90,7 @@ import type { ServerWebSocket } from "bun";
 import type {
   Approval,
   ApprovalId,
+  ApprovalMode,
   Attachment,
   Bot,
   BotId,
@@ -806,6 +807,11 @@ export class FakeHub {
   private readonly notificationPreferences = new Map<
     UserId,
     NotificationPreferences
+  >();
+  /** Security and Approvals: the user's per-bot, per-device approval modes. */
+  private readonly botDeviceModes = new Map<
+    string,
+    { botId: BotId; deviceId: DeviceId; mode: ApprovalMode; updatedAt: number }
   >();
   /** SV-03: vault items and their values, by handle. Values stay out of events and logs. */
   private readonly vault = new Map<
@@ -1784,6 +1790,56 @@ export class FakeHub {
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           user: this.user,
           devices: [],
+        });
+        return;
+      }
+      case "approval.settings.get": {
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          defaultMode: this.user.approvalMode ?? "auto",
+          overrides: [...this.botDeviceModes.values()],
+          bots: this.bots
+            .filter((b) => b.userId === this.user.id && !b.archivedAt)
+            .map((b) => ({
+              id: b.id,
+              name: b.name,
+              avatar: b.avatar,
+              sandboxMode: b.sandbox.mode,
+              allowedDevices: b.allowedDevices,
+              ...(b.primary ? { primary: true as const } : {}),
+            })),
+          devices: this.devices
+            .filter((d) => d.userId === this.user.id && !d.revokedAt)
+            .map((d) => ({ id: d.id, name: d.name, status: d.status })),
+        });
+        return;
+      }
+      case "approval.setBotDeviceMode": {
+        const { botId, deviceId, mode } = msg.params;
+        if (
+          !this.bots.some((b) => b.id === botId && b.userId === this.user.id) ||
+          !this.devices.some(
+            (d) => d.id === deviceId && d.userId === this.user.id,
+          )
+        )
+          throw new RpcError(ErrorCode.NotFound, "not found");
+        const key = `${botId}:${deviceId}`;
+        if (mode === null) this.botDeviceModes.delete(key);
+        else
+          this.botDeviceModes.set(key, {
+            botId,
+            deviceId,
+            mode,
+            updatedAt: Date.now(),
+          });
+        this.emit({
+          type: "approval.botDeviceMode.changed",
+          data: { botId, deviceId, mode },
+        });
+        this.respond(conn, ClientToHub, msg.method, msg.id, {
+          botId,
+          deviceId,
+          mode,
+          overrides: [...this.botDeviceModes.values()],
         });
         return;
       }

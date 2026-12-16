@@ -47,6 +47,7 @@ import { ChatFontControl } from "./settings/ChatFontControl.tsx";
 import { NotificationsPanel } from "./settings/NotificationsPanel.tsx";
 import { PeoplePanel } from "./settings/PeoplePanel";
 import { ProfileCard } from "./settings/ProfileCard.tsx";
+import { SecurityApprovalsPanel } from "./settings/SecurityApprovalsPanel";
 import { SettingsPage } from "./settings/SettingsPage";
 import { ThemeControl } from "./settings/ThemeControl.tsx";
 import { useSignOutCoordinator } from "./settings/use-sign-out.ts";
@@ -478,6 +479,11 @@ function Root() {
                       totp={phase.totp}
                       owner={phase.owner}
                     />
+                  ) : null,
+                  // Security and Approvals (decisions.md 2026-12-16): the one place approval
+                  // modes are set, for everyone with a session.
+                  security: phase.client ? (
+                    <SecurityApprovalsPanel client={phase.client} />
                   ) : null,
                   // OB-44: the Registry was its own tab; it is a Settings section now, shown
                   // to the same people (everyone with a session).

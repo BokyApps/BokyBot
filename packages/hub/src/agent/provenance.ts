@@ -36,3 +36,24 @@ export function routineDescended(
   }
   return true;
 }
+
+/**
+ * Whether a run itself or any ancestor run was triggered by inbound email (BE-01).
+ * Walking `parentRunId` keeps email-origin approval guards intact across delegation,
+ * handoff, order, and task children. Fails closed on runaway chains.
+ */
+export function emailDescended(
+  runs: RunChain,
+  userId: UserId,
+  run: Run,
+): boolean {
+  let current: Run | null = run;
+  for (let hops = 0; current !== null; hops++) {
+    if (hops >= MAX_PROVENANCE_HOPS) return true;
+    if (current.trigger === "email") return true;
+    if (!current.parentRunId) return false;
+    current = runs.get(userId, current.parentRunId);
+    if (!current) return false;
+  }
+  return false;
+}

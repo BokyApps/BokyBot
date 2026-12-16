@@ -75,8 +75,11 @@ import {
   DesktopTunnelPath,
 } from "./desktop.ts";
 import {
+  ApprovalMode,
   ApprovalModeInput,
   ApprovalScope,
+  ApprovalSettingsBot,
+  ApprovalSettingsDevice,
   ApprovalStatus,
   AttachmentMediaType,
   Attachments,
@@ -85,6 +88,7 @@ import {
   Avatar,
   Bot,
   BotBrain,
+  BotDeviceApprovalOverride,
   BotSandbox,
   BrainAccountId,
   BrainRef,
@@ -3014,6 +3018,44 @@ export const ClientToHub = {
   "user.setApprovalMode": request(
     z.object({ mode: ApprovalModeInput }),
     z.object({ user: User, devices: z.array(Device).max(LIMITS.list) }),
+  ),
+  /**
+   * Security and Approvals (decisions.md 2026-12-16): the caller's canonical approval
+   * settings. `defaultMode` is their account-wide mode (absent: Auto); `overrides` are the
+   * per-bot, per-device modes they chose for bots with full system access; `bots` are their
+   * own non-archived bots and `devices` the non-revoked devices they can reach, so a client
+   * can draw the matrix without other calls. Requires an active session.
+   */
+  "approval.settings.get": request(
+    z.object({}).strict(),
+    z.object({
+      defaultMode: ApprovalMode,
+      overrides: z.array(BotDeviceApprovalOverride).max(LIMITS.list * 64),
+      bots: z.array(ApprovalSettingsBot).max(LIMITS.list * 4),
+      devices: z.array(ApprovalSettingsDevice).max(LIMITS.list * 4),
+    }),
+  ),
+  /**
+   * Security and Approvals: sets (or with `mode: null` clears, back to the default) the
+   * approval mode of one of the caller's own bots on one device they can reach. It applies
+   * while the bot has full system access; scoped-folder and sandboxed bots always run in
+   * Yolo. Emits `approval.botDeviceMode.changed` to the caller's clients and is audited.
+   * Requires an active session. Error: NotFound for a bot or device the caller can't use.
+   */
+  "approval.setBotDeviceMode": request(
+    z
+      .object({
+        botId: BotId,
+        deviceId: DeviceId,
+        mode: ApprovalModeInput.nullable(),
+      })
+      .strict(),
+    z.object({
+      botId: BotId,
+      deviceId: DeviceId,
+      mode: ApprovalMode.nullable(),
+      overrides: z.array(BotDeviceApprovalOverride).max(LIMITS.list * 64),
+    }),
   ),
   /**
    * Ends every LLM proxy token one of the caller's own devices issued so far (H-18), without
