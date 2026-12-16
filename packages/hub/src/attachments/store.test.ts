@@ -788,4 +788,32 @@ describe("OB-47: a person's uploads", () => {
     expect(saved.mediaType).toBe("image/jpeg");
     expect(saved.size).toBe(baselineClean.length);
   });
+
+  test("stores a client-repaired screenshot byte-for-byte, and still refuses one the client could not repair", async () => {
+    // A Xiaomi-style cropped screenshot: complete scan, no FF D9, zero padding.
+    const header = [
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01,
+      0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f,
+      0x00,
+    ];
+    const scan = [0xa1, 0xb2, 0xff, 0x00, 0xc3, 0xff, 0xd0, 0xd4];
+    const missingEoi = Buffer.from([...header, ...scan, 0, 0, 0, 0]);
+    // What the client uploads after `repairJpegLossless`: the same bytes plus FF D9.
+    const repaired = Buffer.from([...header, ...scan, 0xff, 0xd9]);
+    const clock = { now: 3_000 };
+    const { store, user } = uploadStore(clock);
+
+    const saved = await store.saveUpload(user, {
+      bytes: repaired,
+      name: "Screenshot_2026-12-16-15-37-14-992_dev.bokybot.app-edit.jpg",
+    });
+    expect(saved.mediaType).toBe("image/jpeg");
+    expect(saved.size).toBe(repaired.length);
+    expect(readFileSync(store.fileFor(saved.id)).equals(repaired)).toBe(true);
+
+    // The Hub stays the fail-closed backstop: unrepaired bytes are refused, not stored.
+    await expect(
+      store.saveUpload(user, { bytes: missingEoi, name: "raw-edit.jpg" }),
+    ).rejects.toThrow("incomplete or corrupted");
+  });
 });
