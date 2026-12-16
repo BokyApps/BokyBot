@@ -53,6 +53,7 @@ import {
   type EmailRunContext,
   type ResolvedModel,
 } from "./loop.ts";
+import { HUB_RESTART_ERROR, HUB_RESTART_ERROR_CODE } from "./runs/shared.ts";
 import { unfence } from "./untrusted.ts";
 import { type ProgressInput, STUCK_NUDGE } from "./watchdog.ts";
 
@@ -945,6 +946,102 @@ describe("OB-63 a message sent while the bot works waits for it", () => {
     expect(runs(h).find((r) => r.id !== first.runId)?.triggerMessageId).toBe(
       second.messageId,
     );
+  });
+
+  describe("hub restart vs explicit Stop", () => {
+    /** A harness whose one model call waits until its run is aborted. */
+    const blocked = () => {
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const h = harness([
+        async (request) => {
+          entered();
+          await new Promise<void>((resolve) => {
+            if (request.signal?.aborted) return resolve();
+            request.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          });
+          return reply({ text: "never sent" });
+        },
+      ]);
+      return { h, started };
+    };
+
+    test("a graceful shutdown tags the run it interrupts with hub_restart", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      expect(h.agent.hasActiveRun(h.alice.conversation.id)).toBe(true);
+      await h.agent.close();
+      expect(h.agent.hasActiveRun(h.alice.conversation.id)).toBe(false);
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error).toEqual(HUB_RESTART_ERROR);
+      expect(run.error?.code).toBe(HUB_RESTART_ERROR_CODE);
+      expect(h.storage.runs.get(h.alice.user.id, sent.runId)?.error?.code).toBe(
+        "hub_restart",
+      );
+    });
+
+    test("an explicit cancel ends the run cancelled with no hub_restart error and persists stop intent immediately", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      expect(h.agent.cancel(h.alice.user.id, sent.runId)).toBe(true);
+      // Persisted synchronously before the run finishes, so a crash mid-abort won't resume it.
+      const mid = h.storage.runs.get(h.alice.user.id, sent.runId);
+      expect(mid?.error?.code).toBe("user_stopped");
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error).toBeUndefined();
+    });
+
+    test("a Stop that lands just before shutdown stays a Stop", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      expect(
+        h.agent.stopConversation(h.alice.user.id, h.alice.conversation.id),
+      ).toBe(1);
+      await h.agent.close();
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error).toBeUndefined();
+    });
+
+    test("a late cancel after shutdown starts does not erase hub_restart, and send is refused while closing", async () => {
+      const { h, started } = blocked();
+      const sent = await h.agent.send(h.alice.user.id, {
+        conversationId: h.alice.conversation.id,
+        text: "long job",
+      });
+      await started;
+      const closing = h.agent.close();
+      // Late cancel arrives after shutdown already aborted the controller.
+      h.agent.cancel(h.alice.user.id, sent.runId);
+      await expect(
+        h.agent.send(h.alice.user.id, {
+          conversationId: h.alice.conversation.id,
+          text: "too late",
+        }),
+      ).rejects.toThrow("hub is stopping");
+      await closing;
+      const run = await sent.done;
+      expect(run.status).toBe("cancelled");
+      expect(run.error?.code).toBe(HUB_RESTART_ERROR_CODE);
+    });
   });
 
   test("a Hub shutdown starts no follow-up: the message stays stored, unanswered", async () => {

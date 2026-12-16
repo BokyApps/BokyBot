@@ -223,6 +223,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         userId,
         conversationId,
       ),
+    // Task recovery: a conversation with a run going in this process is never orphaned.
+    hasActiveRun: (conversationId) =>
+      wired(agentLoop, "the agent loop").hasActiveRun(conversationId),
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
     isFeatureEnabled: () => feature("projects"),
     logger,
@@ -572,6 +575,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
   });
   agentLoop = agent;
   const origAgentClose = agent.close.bind(agent);
+  // Shutdown order matters for task recovery: no scheduler tick starts a run while runs
+  // are being stopped, and `projects` still sees every run's `run.finished` (tagged
+  // `hub_restart` by the loop) before it closes.
   agent.close = async () => {
     projects.stop();
     await origAgentClose();
