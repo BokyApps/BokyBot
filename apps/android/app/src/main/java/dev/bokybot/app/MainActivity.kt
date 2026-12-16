@@ -13,7 +13,6 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.View
-import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -21,18 +20,22 @@ import android.webkit.WebChromeClient
 import android.webkit.WebStorage
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +47,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -70,10 +75,12 @@ import dev.bokybot.app.ui.phone.PhoneControlsScreen
 import dev.bokybot.app.ui.phone.PhoneControlsState
 import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.theme.BokyBotTheme
+import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.web.AndroidCookieJar
 import dev.bokybot.app.web.FileUploadNormalizerHelper
 import dev.bokybot.app.web.HubWebViewHost
 import dev.bokybot.app.web.NormalizedUploadFiles
+import dev.bokybot.app.web.WebViewInsetContainer
 import dev.bokybot.app.web.WebViewSessionSync
 import dev.bokybot.app.widget.FavouriteBotWidget
 import dev.bokybot.app.widget.WidgetPinReceiver
@@ -264,10 +271,24 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
       }
     }
 
-    setContent {
-      val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
-      BokyBotTheme(themeMode = themeMode) { ShellContent() }
-    }
+    val composeView =
+      ComposeView(this).apply {
+        // Keep Android View WindowInsets and WindowInsetsAnimationCompat flowing down to
+        // WebViewInsetContainer so the WebView resizes once per keyboard transition instead of
+        // thrashing at 60/120 fps through Compose's per-frame WindowInsets.ime updates.
+        consumeWindowInsets = false
+        setContent {
+          val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+          val darkTheme =
+            when (themeMode) {
+              ThemeMode.SYSTEM -> isSystemInDarkTheme()
+              ThemeMode.LIGHT -> false
+              ThemeMode.DARK -> true
+            }
+          BokyBotTheme(themeMode = themeMode) { ShellContent(darkTheme = darkTheme) }
+        }
+      }
+    setContentView(composeView)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -311,13 +332,14 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   // ── Compose ─────────────────────────────────────────────────────────────────────
 
   @Composable
-  private fun ShellContent() {
+  private fun ShellContent(darkTheme: Boolean) {
     val hubs by viewModel.hubs.collectAsStateWithLifecycle()
     val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
     val webView by host.webView.collectAsStateWithLifecycle()
     val page by host.pageState.collectAsStateWithLifecycle()
     val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
     val connection by viewModel.connectionState.collectAsStateWithLifecycle()
+    val webSurfaceArgb = HubWebViewHost.surfaceBackgroundColor(darkTheme)
 
     // First signed-in connection: ask for notifications once (API 33+), as the native app did.
     LaunchedEffect(activeHub?.id, signedIn, connection == ConnectionState.Live) {
@@ -351,20 +373,32 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
           onOpenPhoneControls = { showPhoneControls = true },
         )
       } else {
-        Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        Box(modifier = Modifier.fillMaxSize().background(ComposeColor(webSurfaceArgb))) {
           webView?.let { view ->
             key(view) {
               AndroidView(
-                factory = {
-                  (view.parent as? ViewGroup)?.removeView(view)
-                  view
+                factory = { context ->
+                  WebViewInsetContainer(context).apply {
+                    setSurfaceColor(webSurfaceArgb)
+                    attachWebView(view)
+                  }
+                },
+                update = { container ->
+                  container.setSurfaceColor(webSurfaceArgb)
+                  container.attachWebView(view)
                 },
                 modifier = Modifier.fillMaxSize(),
               )
             }
           }
           if (page.status == HubWebViewHost.PageStatus.LOADING) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter))
+            LinearProgressIndicator(
+              modifier =
+                Modifier
+                  .fillMaxWidth()
+                  .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
+                  .align(Alignment.TopCenter),
+            )
           }
         }
         if (page.status == HubWebViewHost.PageStatus.ERROR) {

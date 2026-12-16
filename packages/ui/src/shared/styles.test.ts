@@ -114,3 +114,22 @@ describe("pixel-art home icon mask", () => {
     expect(decoded).toContain('viewBox="0 0 13 13"');
   });
 });
+
+describe("chat message row containment for smooth keyboard resize", () => {
+  test(".chat-message-row isolates layout/style without paint clipping and defers off-screen history", () => {
+    const rowAt = css.indexOf(".chat-message-row {");
+    expect(rowAt).toBeGreaterThan(-1);
+    const rowBlock = css.slice(rowAt, css.indexOf("}", rowAt));
+    expect(rowBlock).toContain("contain: layout style;");
+    expect(rowBlock).toContain("padding-inline-end: 4px;");
+    expect(rowBlock).toContain("margin-inline-end: -4px;");
+    expect(rowBlock).not.toContain("paint");
+
+    const historySelector = ".chat-message-row:not(:nth-last-child(-n + 12)) {";
+    const historyAt = css.indexOf(historySelector);
+    expect(historyAt).toBeGreaterThan(-1);
+    const historyBlock = css.slice(historyAt, css.indexOf("}", historyAt));
+    expect(historyBlock).toContain("content-visibility: auto;");
+    expect(historyBlock).toContain("contain-intrinsic-block-size: auto 96px;");
+  });
+});
