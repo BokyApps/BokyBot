@@ -96,22 +96,34 @@ export const MAX_BOSS_REASON = 600;
 const MAX_REPLY = 2000;
 
 /** Destructive, root, or a place that held a secret: Boss failing here asks a person. */
+/**
+ * Whether a call is too consequential to fail open when Boss can't be reached:
+ * destructive actions, root commands, recorded secret places, or tainted runs.
+ */
 export function highImpact(
-  input: Pick<JudgeInput, "risk" | "privileged" | "secretPlaceAt">,
+  input: Pick<
+    JudgeInput,
+    "risk" | "privileged" | "secretPlaceAt" | "taintSources"
+  >,
 ): boolean {
   return (
     input.risk === "destructive" ||
     input.privileged === true ||
-    input.secretPlaceAt !== undefined
+    input.secretPlaceAt !== undefined ||
+    input.taintSources.length > 0
   );
 }
 
 /**
- * What a call gets when Boss couldn't review it (no model, error, timeout): a routine call
- * fails open and runs; a high-impact one fails closed and asks a person, with a reason.
+ * What a call gets when Boss couldn't review it (no model, error, timeout): an untainted
+ * routine call fails open and runs; a high-impact or tainted one fails closed and asks a
+ * person, with a reason.
  */
 export function bossUnavailableVerdict(
-  input: Pick<JudgeInput, "risk" | "privileged" | "secretPlaceAt">,
+  input: Pick<
+    JudgeInput,
+    "risk" | "privileged" | "secretPlaceAt" | "taintSources"
+  >,
 ): JudgeVerdict {
   if (!highImpact(input)) return { verdict: "allow" };
   const what =
@@ -119,7 +131,9 @@ export function bossUnavailableVerdict(
       ? "it runs as root (administrator) on the device"
       : input.secretPlaceAt !== undefined
         ? "it reaches a place that held a secret"
-        : "it can delete or overwrite things";
+        : input.risk === "destructive"
+          ? "it can delete or overwrite things"
+          : "this run has read untrusted content";
   return {
     verdict: "escalate",
     reason: `Boss couldn't review this high-impact action right now (${what}), so it wasn't approved automatically. Please check it yourself before allowing it.`,
@@ -329,6 +343,14 @@ export function createModelJudge(options: {
       `arguments: ${showClipped(args, MAX_ARGS, fence)}`,
       `ACTION-${fence}>>>`,
     ].join("\n");
+    const unclear = (): JudgeVerdict => {
+      options.onOutcome?.("failed", { fallback: "escalate" });
+      return {
+        verdict: "escalate",
+        reason:
+          "Boss gave an unclear or incomplete reply, so this wasn't approved automatically. Please check it yourself before allowing it.",
+      };
+    };
     let text = "";
     let doneReason: LlmFinishReason | null = null;
     try {
@@ -344,13 +366,15 @@ export function createModelJudge(options: {
         signal,
       })) {
         if (e.type === "text") {
-          if (doneReason !== null) return unavailable("failed");
+          if (doneReason !== null) return unclear();
           text += e.text;
-          if (text.length > MAX_REPLY) return unavailable("failed");
-        } else if (e.type === "tool_call" || e.type === "error") {
+          if (text.length > MAX_REPLY) return unclear();
+        } else if (e.type === "tool_call") {
+          return unclear();
+        } else if (e.type === "error") {
           return unavailable("failed");
         } else if (e.type === "done") {
-          if (doneReason !== null) return unavailable("failed");
+          if (doneReason !== null) return unclear();
           doneReason = e.reason;
         }
       }
@@ -358,7 +382,11 @@ export function createModelJudge(options: {
       return unavailable("failed");
     }
     // OB-88: accept a verdict only on a complete `done: stop` with no tool call.
-    // Truncated (`length`), cancelled, tool-calling, or EOF-without-done streams failed.
+    // Truncated (`length`) or tool-calling replies always escalate (never fail open);
+    // aborted/cancelled/EOF streams use the infra unavailability fallback.
+    if (doneReason === "length" || doneReason === "tool_calls") {
+      return unclear();
+    }
     if (signal.aborted || doneReason !== "stop") return unavailable("failed");
     const verdict = parseBossReply(text);
     options.onOutcome?.(verdict.verdict === "allow" ? "allowed" : "escalated");

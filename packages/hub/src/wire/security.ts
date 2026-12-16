@@ -203,7 +203,7 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
         configured = harnessJudge.forBrain(chosen, primary);
       }
       if (configured) return configured;
-      logger.info("approval brain unavailable; falling back to Boss's brain");
+      logger.warn("approval brain unavailable; falling back to Boss's brain");
     }
     return primary();
   };

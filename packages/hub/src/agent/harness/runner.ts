@@ -526,13 +526,13 @@ export async function executeRuntime(
       delegation?.ceiling === "cautious"
     )
       return "hub";
+    if (state.provenance.emailRun) return "hub";
     if (
       ownerUnshared &&
       current.safetyPreset === "full_access" &&
       (!delegation?.ceiling || delegation.ceiling === "full_access")
     )
       return "yolo";
-    if (state.provenance.emailRun) return "hub";
     return mode === "yolo" && !current.safetyPreset && !delegation?.ceiling
       ? "yolo"
       : "auto";

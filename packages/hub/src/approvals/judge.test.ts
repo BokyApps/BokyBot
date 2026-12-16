@@ -214,13 +214,14 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
       }),
     });
 
-  test("a routine write or exec fails open (runs) when Boss errors, times out or has no model", async () => {
-    expect(await broken()(input())).toEqual({ verdict: "allow" });
-    expect(await broken()(input({ risk: "write" }))).toEqual({
+  test("an untainted routine write or exec fails open (runs) when Boss errors, times out or has no model", async () => {
+    const clean = { taintSources: [] };
+    expect(await broken()(input(clean))).toEqual({ verdict: "allow" });
+    expect(await broken()(input({ ...clean, risk: "write" }))).toEqual({
       verdict: "allow",
     });
     const none = createModelJudge({ provider: () => null });
-    expect(await none(input())).toEqual({ verdict: "allow" });
+    expect(await none(input(clean))).toEqual({ verdict: "allow" });
     const slow = createModelJudge({
       provider: () => ({
         llm: {
@@ -235,14 +236,21 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
       }),
       timeoutMs: 5,
     });
-    expect(await slow(input())).toEqual({ verdict: "allow" });
+    expect(await slow(input(clean))).toEqual({ verdict: "allow" });
   });
 
-  test("a destructive, root or secret-place call fails closed with a plain-English reason", async () => {
+  test("a destructive, root, secret-place or tainted call fails closed with a plain-English reason", async () => {
     for (const [over, words] of [
-      [{ risk: "destructive" }, "it can delete or overwrite things"],
-      [{ privileged: true }, "it runs as root"],
-      [{ secretPlaceAt: 1 }, "it reaches a place that held a secret"],
+      [
+        { risk: "destructive", taintSources: [] },
+        "it can delete or overwrite things",
+      ],
+      [{ privileged: true, taintSources: [] }, "it runs as root"],
+      [
+        { secretPlaceAt: 1, taintSources: [] },
+        "it reaches a place that held a secret",
+      ],
+      [{ taintSources: ["web"] }, "this run has read untrusted content"],
     ] as const) {
       for (const judge of [
         broken(),
@@ -264,13 +272,23 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
   });
 
   test("highImpact and bossUnavailableVerdict agree", () => {
-    expect(highImpact({ risk: "exec" })).toBe(false);
-    expect(highImpact({ risk: "destructive" })).toBe(true);
-    expect(highImpact({ risk: "write", privileged: true })).toBe(true);
-    expect(highImpact({ risk: "read", secretPlaceAt: 5 })).toBe(true);
-    expect(bossUnavailableVerdict({ risk: "write" })).toEqual({
-      verdict: "allow",
-    });
+    expect(highImpact({ risk: "exec", taintSources: [] })).toBe(false);
+    expect(highImpact({ risk: "exec", taintSources: ["web"] })).toBe(true);
+    expect(highImpact({ risk: "destructive", taintSources: [] })).toBe(true);
+    expect(
+      highImpact({ risk: "write", privileged: true, taintSources: [] }),
+    ).toBe(true);
+    expect(
+      highImpact({ risk: "read", secretPlaceAt: 5, taintSources: [] }),
+    ).toBe(true);
+    expect(bossUnavailableVerdict({ risk: "write", taintSources: [] })).toEqual(
+      {
+        verdict: "allow",
+      },
+    );
+    expect(
+      bossUnavailableVerdict({ risk: "write", taintSources: ["web"] }).verdict,
+    ).toBe("escalate");
   });
 });
 
@@ -481,18 +499,25 @@ describe("OB-87: the judge reports why it escalated", () => {
     expect(seen).toEqual([["escalated", undefined]]);
   });
 
-  test("a failed turn or an over-long reply is reported as failed, with the fallback", async () => {
-    for (const script of [
-      [[{ type: "error", message: "down" }]],
-      [reply({ text: "ALLOW ".repeat(400) })],
-    ] as mockLlm.Script[]) {
-      const routine = await outcomeOf(script);
-      expect(routine.verdict).toEqual({ verdict: "allow" });
-      expect(routine.seen).toEqual([["failed", { fallback: "allow" }]]);
-      const risky = await outcomeOf(script, { risk: "destructive" });
-      expect(risky.verdict.verdict).toBe("escalate");
-      expect(risky.seen).toEqual([["failed", { fallback: "escalate" }]]);
-    }
+  test("a failed turn uses the fallback while an over-long reply always escalates", async () => {
+    const infraClean = await outcomeOf([[{ type: "error", message: "down" }]], {
+      taintSources: [],
+    });
+    expect(infraClean.verdict).toEqual({ verdict: "allow" });
+    expect(infraClean.seen).toEqual([["failed", { fallback: "allow" }]]);
+
+    const infraTainted = await outcomeOf([
+      [{ type: "error", message: "down" }],
+    ]);
+    expect(infraTainted.verdict.verdict).toBe("escalate");
+    expect(infraTainted.seen).toEqual([["failed", { fallback: "escalate" }]]);
+
+    // An over-long reply can be triggered by prompt injection, so it always escalates even untainted.
+    const overlong = await outcomeOf([reply({ text: "ALLOW ".repeat(400) })], {
+      taintSources: [],
+    });
+    expect(overlong.verdict.verdict).toBe("escalate");
+    expect(overlong.seen).toEqual([["failed", { fallback: "escalate" }]]);
   });
 
   test("a bot with no model is reported as no-model, with the fallback", async () => {
@@ -501,7 +526,9 @@ describe("OB-87: the judge reports why it escalated", () => {
       provider: () => null,
       onOutcome: (outcome, detail) => seen.push([outcome, detail]),
     });
-    expect(await judge(input())).toEqual({ verdict: "allow" });
+    expect(await judge(input({ taintSources: [] }))).toEqual({
+      verdict: "allow",
+    });
     expect(await judge(input({ privileged: true }))).toMatchObject({
       verdict: "escalate",
     });
@@ -599,13 +626,6 @@ describe("OB-88: incomplete judge streams never count as ALLOW", () => {
       ],
     ],
     [
-      "done: cancelled",
-      [
-        { type: "text", text: "ALLOW" },
-        { type: "done", reason: "cancelled" },
-      ],
-    ],
-    [
       "done: tool_calls",
       [
         { type: "text", text: "ALLOW" },
@@ -620,13 +640,35 @@ describe("OB-88: incomplete judge streams never count as ALLOW", () => {
         { type: "done", reason: "stop" },
       ],
     ],
+  ] as readonly [string, readonly LlmEvent[]][]) {
+    test(`ALLOW with ${label} always escalates (never fails open)`, async () => {
+      const clean = await judgeEvents(events, { taintSources: [] });
+      expect(clean.verdict.verdict).toBe("escalate");
+      expect(clean.seen).toEqual(["failed"]);
+      const risky = await judgeEvents(events, { risk: "destructive" });
+      expect(risky.verdict.verdict).toBe("escalate");
+      expect(risky.seen).toEqual(["failed"]);
+    });
+  }
+
+  for (const [label, events] of [
+    [
+      "done: cancelled",
+      [
+        { type: "text", text: "ALLOW" },
+        { type: "done", reason: "cancelled" },
+      ],
+    ],
     ["EOF without a done event", [{ type: "text", text: "ALLOW" }]],
   ] as readonly [string, readonly LlmEvent[]][]) {
-    test(`ALLOW with ${label} is a failure: open on routine, closed on destructive`, async () => {
-      expect(await judgeEvents(events)).toEqual({
+    test(`ALLOW with ${label} is a failure: open on untainted routine, closed on tainted/destructive`, async () => {
+      expect(await judgeEvents(events, { taintSources: [] })).toEqual({
         verdict: { verdict: "allow" },
         seen: ["failed"],
       });
+      const tainted = await judgeEvents(events, { taintSources: ["web"] });
+      expect(tainted.verdict.verdict).toBe("escalate");
+      expect(tainted.seen).toEqual(["failed"]);
       const risky = await judgeEvents(events, { risk: "destructive" });
       expect(risky.verdict.verdict).toBe("escalate");
       expect(risky.seen).toEqual(["failed"]);

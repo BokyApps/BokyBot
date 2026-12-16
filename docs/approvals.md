@@ -73,23 +73,20 @@ the user's primary bot's (Boss's) brain; else the requesting bot's brain; else, 
 any enabled ready Claude Code or Codex account. An unclear reply from Boss always asks you. If
 Boss can't answer at all (no brain, an error, a timeout):
 
-- **fail open** for a routine call (not destructive, not root, not a secret place): allowed and logged;
-- **fail closed** for a destructive, root or secret-place call: it asks you, with a `bossReason`
-  saying Boss couldn't review it.
+- **fail open** for an untainted routine call (not destructive, not root, not a secret place): allowed and logged;
+- **fail closed** for a destructive, root, secret-place, or tainted call (and any unclear, truncated, or tool-calling reply from Boss): it asks you, with a `bossReason` saying Boss couldn't review it.
 
 Auto still asks you directly, without Boss, for: a mail-started run's writes, an external app
 call or a harness's own approval request, an always-ask tool (an MCP tool set to always ask,
 screen control, external secret stores, a bot widening its own power), and a destructive or root
 call on a device shared with someone else or a terminal line Boss can't see reliably.
 
-**Yolo** allows every tool call at once: no card, no Boss review, always-ask tools, external
-apps, mail runs, bot settings and harness approvals included.
+**Yolo** allows every tool call at once with zero approval cards: no Boss review, no taint,
+secret-place, destructive, root, GUI, vault/payment, external-app, mail-run, or harness popups.
 
 Limits that hold in every mode, Yolo included:
 
 - secrets are redacted from logs and output;
 - a device policy set to `deny` still denies;
 - a sudo password is still asked on the secure card;
-- SEC-14's consent card for a vault login, key, passkey or payment card leaving the Hub still asks;
-- Hub owner security changes (`change_power` and friends) still need a recent passkey sign-in
-  (step-up), so Yolo auto-allowing the call does not skip it.
+- protected Hub owner RPCs still require an active authenticated session (with no recent-sign-in wall).

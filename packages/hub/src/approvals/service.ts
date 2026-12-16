@@ -623,6 +623,9 @@ export function createApprovals(options: ApprovalsOptions) {
       bot.userId === call.userId &&
       bot.visibility !== "shared" &&
       (device === null || device.userId === call.userId) &&
+      call.emailRun !== true &&
+      call.externalApp !== true &&
+      call.botConfigChange !== "review" &&
       modeOf(call.userId) !== "paranoid"
     );
   };
@@ -728,13 +731,13 @@ export function createApprovals(options: ApprovalsOptions) {
     // peer). A policy or mode that asks by itself still asks, and a change after outside
     // content goes to a person; Boss is never asked about one.
     const tainted = call.tainted && call.botConfigChange !== "trusted";
-    // An account-wide Yolo selection also covers presets on existing bots. A different
-    // device owner's policy is still theirs, and a device can be set separately.
+    // An account-wide Yolo selection covers bots on devices in Yolo mode (or Hub tools),
+    // while leaving hand-tuned custom device policies and other users' devices intact.
     const yolo =
       ownerYolo(call, device, current) ||
       (modeOf(call.userId) === "yolo" &&
         (device === null || device.userId === call.userId) &&
-        (policyMode(policy) === "yolo" || policyMode(policy) === "custom"));
+        policyMode(policy) === "yolo");
     let effective = yolo ? approvalPolicy("yolo") : policy;
     if (!yolo) {
       for (const preset of presets) {
@@ -1037,10 +1040,19 @@ export function createApprovals(options: ApprovalsOptions) {
 
   /**
    * Whether the policy in force still lets this call run or go to Boss, re-read after Boss
-   * answered: a mode made stricter while Boss was thinking sends the call to a person.
+   * answered: a mode made stricter or a device becoming shared while Boss was thinking
+   * sends the call to a person.
    */
   const bossStillDecides = (call: CallToAuthorize): boolean => {
-    const { verdict } = verdictFor(call);
+    const evaluated = verdictFor(call);
+    const { device, verdict, risk, privileged } = evaluated;
+    if (
+      device !== null &&
+      device.userId !== call.userId &&
+      (privileged || risk === "destructive")
+    ) {
+      return false;
+    }
     return (
       verdict.decision === "allow" ||
       (verdict.decision === "ask" && verdict.judge)
