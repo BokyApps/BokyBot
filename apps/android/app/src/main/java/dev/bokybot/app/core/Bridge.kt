@@ -88,6 +88,9 @@ object Bridge {
 
   /** Parses one page message. Never throws; bad input is [BridgeMessage.Invalid]. */
   fun parse(raw: String): BridgeMessage {
+    // Each UTF-16 unit is at least one UTF-8 byte: a string longer than the cap in chars is
+    // over it in bytes too, and is refused before a (possibly huge) byte copy is made.
+    if (raw.length > MAX_MESSAGE_BYTES) return BridgeMessage.Invalid
     if (raw.toByteArray(Charsets.UTF_8).size > MAX_MESSAGE_BYTES) return BridgeMessage.Invalid
     // `org.json` recurses once per container; 60 KB of `[` is a StackOverflowError, which
     // an `Error` slips past the JSONException catch below and takes the shell down.

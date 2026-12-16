@@ -295,4 +295,17 @@ class BridgeTest {
     assertTrue(message is BridgeMessage.Bots)
     assertNull((message as BridgeMessage.Bots).bots[0].avatarPng)
   }
+
+  @Test
+  fun `the size cap counts UTF-8 bytes and refuses an over-long string before encoding it`() {
+    // Under the cap in chars, over it in UTF-8 bytes (3 bytes each).
+    val wide = "{\"type\":\"hello\",\"pad\":\"" + "\u20ac".repeat(Bridge.MAX_MESSAGE_BYTES / 2) + "\"}"
+    assertTrue(wide.length < Bridge.MAX_MESSAGE_BYTES)
+    assertEquals(BridgeMessage.Invalid, Bridge.parse(wide))
+    // Over the cap in chars is refused outright.
+    assertEquals(BridgeMessage.Invalid, Bridge.parse("x".repeat(Bridge.MAX_MESSAGE_BYTES + 1)))
+    // Just under the cap still parses.
+    val fits = "{\"type\":\"hello\",\"pad\":\"" + "a".repeat(Bridge.MAX_MESSAGE_BYTES - 40) + "\"}"
+    assertEquals(BridgeMessage.Hello, Bridge.parse(fits))
+  }
 }
