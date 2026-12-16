@@ -205,3 +205,25 @@ test("SettingsPage outer container does not clip dropdown menus with overflow-hi
   expect(outer.className).not.toContain("overflow-hidden");
   expect(nav.className).toContain("rounded-t-card");
 });
+
+test("Security and Approvals is a section in Basic and Advanced, and #settings/security opens it", () => {
+  const security = SETTINGS_SECTIONS.find((s) => s.id === "security");
+  expect(security).toMatchObject({ label: "Security and Approvals" });
+  expect(security?.advancedOnly).toBeUndefined();
+  expect(settingsSectionFromHash("#settings/security")).toBe("security");
+  window.location.hash = "#settings/security";
+  const view = rtl.render(
+    <SettingsPage
+      sections={{
+        devices: <p>devices panel</p>,
+        security: <p>approvals panel</p>,
+      }}
+      replaceUrl={() => {}}
+    />,
+  );
+  const q = rtl.within(view.container);
+  expect(
+    q.getByRole("region", { name: "Security and Approvals" }).textContent,
+  ).toContain("approvals panel");
+  window.location.hash = "";
+});

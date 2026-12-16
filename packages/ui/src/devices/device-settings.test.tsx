@@ -6,21 +6,11 @@
  * hostile device name (INV-21) and that nothing here invents an owner id.
  */
 import { describe, expect, test } from "bun:test";
-import type { ApprovalMode, Device, DevicePolicy } from "@bokybot/protocol";
-import {
-  approvalPolicy,
-  DEFAULT_APPROVAL_MODE,
-  UserId,
-} from "@bokybot/protocol";
+import type { Device, DevicePolicy } from "@bokybot/protocol";
+import { approvalPolicy, UserId } from "@bokybot/protocol";
 import { fixtures as f } from "@bokybot/protocol/testing";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  ApprovalModePicker,
-  DeviceSettings,
-  type DeviceSettingsProps,
-  presetOf,
-  YOLO_CONFIRM,
-} from "./DeviceSettings.tsx";
+import { DeviceSettings, type DeviceSettingsProps } from "./DeviceSettings.tsx";
 
 const noop = () => {};
 
@@ -43,8 +33,6 @@ function settings(overrides: Partial<DeviceSettingsProps> = {}): string {
   const props: DeviceSettingsProps = {
     device: f.pc,
     ownerId: f.owner.id,
-    onSetMode: noop,
-    onSetPolicy: noop,
     onShare: noop,
     onRevokeProxyTokens: noop,
     onClose: noop,
@@ -84,136 +72,35 @@ function shareBoxes(markup: string): string[] {
   return tags(markup, "input").filter((t) => t.includes('type="checkbox"'));
 }
 
-/** The whole `<select aria-label="X">…</select>`, including its options. */
-function selectBlock(markup: string, label: string): string | undefined {
-  let from = 0;
-  for (;;) {
-    const open = markup.indexOf("<select", from);
-    if (open === -1) return undefined;
-    const close = markup.indexOf("</select>", open);
-    const block = markup.slice(open, close);
-    if (block.includes(`aria-label="${label}"`)) return block;
-    from = close + 1;
-  }
-}
-
-/** The `value` of the option a `<select>` has selected, found by its `aria-label`. */
-function selectedFor(markup: string, label: string): string | undefined {
-  const block = selectBlock(markup, label);
-  if (block === undefined) return undefined;
-  for (const option of block.split("<option").slice(1)) {
-    if (option.includes(" selected")) {
-      return /value="([^"]*)"/.exec(option)?.[1];
-    }
-  }
-  return undefined;
-}
-
-describe("presetOf", () => {
-  test("recognises each of the three presets, so the panel shows what is actually set", () => {
-    expect(presetOf(approvalPolicy("paranoid"))).toBe("paranoid");
-    expect(presetOf(approvalPolicy("auto"))).toBe("auto");
-    expect(presetOf(approvalPolicy("yolo"))).toBe("yolo");
-  });
-
-  test("calls a hand-edited policy custom, so a device nobody preset reads as hand-made", () => {
-    const edited: DevicePolicy = { ...approvalPolicy("auto"), exec: "ask" };
-    expect(presetOf(edited)).toBe("custom");
-  });
-
-  test("reads a reordered taint list as the same preset, not as a custom policy", () => {
-    // The Hub treats `autoWhenTainted` as a set. Without the sort this comes back "custom"
-    // and tells the owner they changed a policy they never touched.
-    const reordered: DevicePolicy = {
-      ...approvalPolicy("yolo"),
-      autoWhenTainted: ["destructive", "write", "exec"],
-    };
-    expect(presetOf(reordered)).toBe("yolo");
-  });
-
-  test("treats a missing judge as false, exactly as the Hub does", () => {
-    const smart = approvalPolicy("auto");
-    expect(smart.judge).toBe(true);
-    expect(presetOf({ ...smart, judge: undefined })).toBe("custom");
-  });
-
-  test("recognises the secure default nobody ever touched", () => {
-    expect(presetOf(f.pc.policy)).toBe("paranoid");
-  });
-});
-
 describe("DeviceSettings", () => {
-  test("shows the current preset and the choice on each risk level", () => {
-    const html = settings({ device: withPolicy(approvalPolicy("auto")) });
-    expect(checkedRadio(html, "device-preset")).toBe("auto");
-    expect(html).toContain("Read");
-    expect(html).toContain("Commands");
-    expect(html).toContain("Destructive");
-    expect(tags(html, "select")).toHaveLength(4);
-  });
-
-  test("the Auto device sends destructive calls to Boss (asks before it runs them)", () => {
-    const html = settings({ device: withPolicy(approvalPolicy("auto")) });
-    // Reads, writes and commands go without asking; destructive is the one that asks.
-    expect(selectedFor(html, "Read")).toBe("auto");
-    expect(selectedFor(html, "Write")).toBe("auto");
-    expect(selectedFor(html, "Commands")).toBe("auto");
-    expect(selectedFor(html, "Destructive")).toBe("ask");
-  });
-
-  test("the Paranoid device asks on everything above reading", () => {
-    const html = settings({ device: withPolicy(approvalPolicy("paranoid")) });
-    expect(selectedFor(html, "Read")).toBe("auto");
-    expect(selectedFor(html, "Write")).toBe("ask");
-    expect(selectedFor(html, "Commands")).toBe("ask");
-    expect(selectedFor(html, "Destructive")).toBe("ask");
-  });
-
-  test("the YOLO device runs everything, destructive included", () => {
-    const html = settings({ device: withPolicy(approvalPolicy("yolo")) });
-    expect(selectedFor(html, "Destructive")).toBe("auto");
-  });
-
-  test("names the shell row Commands and each choice in plain words", () => {
-    const html = settings({ device: withPolicy(approvalPolicy("yolo")) });
-    const commands = selectBlock(html, "Commands") ?? "";
-    expect(commands).toContain("Allow");
-    expect(commands).toContain("Ask me");
-    expect(commands).toContain("Never");
-    expect(html).toContain("Yolo");
-    expect(html).not.toContain("Full auto");
-  });
-
-  test("the preset offers Paranoid, Auto and Yolo, each with its plain-English description", () => {
-    const html = settings({ device: withPolicy(approvalPolicy("paranoid")) });
-    for (const label of ["Paranoid", "Auto", "Yolo"]) {
-      expect(html).toContain(label);
+  test("Security and Approvals: no policy grid and no mode picker, whatever the stored policy", () => {
+    for (const policy of [
+      approvalPolicy("paranoid"),
+      approvalPolicy("auto"),
+      approvalPolicy("yolo"),
+      { ...approvalPolicy("auto"), write: "ask", exec: "deny" } as DevicePolicy,
+    ]) {
+      const html = settings({ device: withPolicy(policy), members: MEMBERS });
+      expect(tags(html, "select")).toHaveLength(0);
+      expect(checkedRadio(html, "device-preset")).toBeUndefined();
+      for (const gone of [
+        "Each kind of action",
+        "Preset",
+        "Ask me",
+        "Commands",
+        "Destructive",
+        "Custom",
+        "Save policy",
+      ]) {
+        expect(html).not.toContain(gone);
+      }
     }
-    expect(html).toContain("Ask me before running actions (strict checks).");
-    expect(html).toContain(
-      "Boss approves automatically, including destructive actions; only asks you in plain English if Boss thinks it should be denied.",
-    );
-    expect(html).toContain("No approvals at all.");
-    expect(html).not.toContain("Manual");
-    expect(html).not.toContain("Smart");
   });
 
-  test("a policy nobody preset reads as Custom, with no preset radio checked", () => {
-    const html = settings({
-      device: withPolicy({ ...approvalPolicy("auto"), write: "deny" }),
-    });
-    expect(html).toContain("Custom");
-    expect(checkedRadio(html, "device-preset")).toBeUndefined();
-  });
-
-  test("each select carries the policy's own value, so the Hub never gets a defaulted one", () => {
-    // A `value` read from `device.policy` rather than a constant is what keeps one changed row
-    // from snapping the others back to the secure default.
-    const html = settings({
-      device: withPolicy({ ...approvalPolicy("auto"), exec: "deny" }),
-    });
-    expect(selectedFor(html, "Commands")).toBe("deny");
-    expect(selectedFor(html, "Destructive")).toBe("ask");
+  test("links to Security and Approvals in one tap when the caller wires it", () => {
+    expect(settings({})).not.toContain("Security and Approvals");
+    const html = settings({ onOpenSecurity: noop });
+    expect(html).toContain("Manage approval modes in Security and Approvals");
   });
 
   test("offers one checkbox per shareable member, excluding the owner and disabled ones", () => {
@@ -243,7 +130,7 @@ describe("DeviceSettings", () => {
 
   test("explains what sharing grants before anyone grants it", () => {
     const html = settings({ members: MEMBERS });
-    expect(html).toContain("under your policy");
+    expect(html).toContain("under your approval");
     expect(html).toContain("can’t change it");
   });
 
@@ -260,9 +147,7 @@ describe("DeviceSettings", () => {
       members: MEMBERS,
     });
     expect(html).toContain("revoked");
-    expect(tags(html, "select")).toHaveLength(0);
     expect(shareBoxes(html)).toHaveLength(0);
-    expect(checkedRadio(html, "device-preset")).toBeUndefined();
     expect(html).not.toContain("Revoke proxy tokens");
   });
 
@@ -293,58 +178,7 @@ describe("DeviceSettings", () => {
       ...tags(html, "input"),
       ...tags(html, "button"),
     ];
-    expect(controls.length).toBeGreaterThan(5);
+    expect(controls.length).toBeGreaterThan(3);
     expect(controls.filter((tag) => !tag.includes(" disabled"))).toEqual([]);
-  });
-});
-
-describe("ApprovalModePicker", () => {
-  test("marks the current mode checked and leaves the others alone", () => {
-    for (const mode of ["paranoid", "auto", "yolo"] as ApprovalMode[]) {
-      const html = renderToStaticMarkup(
-        <ApprovalModePicker mode={mode} onChange={noop} />,
-      );
-      expect(checkedRadio(html, "approval-mode")).toBe(mode);
-      const checked = tags(html, "input").filter((t) => t.includes(" checked"));
-      expect(checked).toHaveLength(1);
-    }
-  });
-
-  test("says it also covers devices not paired yet, so it is not read as one device's setting", () => {
-    const html = renderToStaticMarkup(
-      <ApprovalModePicker mode={DEFAULT_APPROVAL_MODE} onChange={noop} />,
-    );
-    expect(html).toContain("every device you own");
-    expect(html).toContain("paired from now");
-    expect(html).toContain("on its own");
-  });
-
-  test("offers exactly Paranoid, Auto (the default) and Yolo, in that order, explained in plain English", () => {
-    expect(DEFAULT_APPROVAL_MODE).toBe("auto");
-    const html = renderToStaticMarkup(
-      <ApprovalModePicker mode={DEFAULT_APPROVAL_MODE} onChange={noop} />,
-    );
-    const values = tags(html, "input").map(
-      (t) => /value="([^"]+)"/.exec(t)?.[1],
-    );
-    expect(values).toEqual(["paranoid", "auto", "yolo"]);
-    expect(html.indexOf("Paranoid")).toBeLessThan(html.indexOf(">Auto<"));
-    expect(html.indexOf(">Auto<")).toBeLessThan(html.indexOf("Yolo"));
-    expect(html).toContain("Ask me before running actions (strict checks).");
-    expect(html).toContain(
-      "only asks you in plain English if Boss thinks it should be denied",
-    );
-    expect(html).toContain("No approvals at all.");
-    expect(YOLO_CONFIRM).toContain("no approvals at all");
-  });
-
-  test("disables the radios while a save is in flight", () => {
-    const html = renderToStaticMarkup(
-      <ApprovalModePicker mode="auto" busy onChange={noop} />,
-    );
-    expect(checkedRadio(html, "approval-mode")).toBe("auto");
-    expect(tags(html, "input").every((tag) => tag.includes(" disabled"))).toBe(
-      true,
-    );
   });
 });
