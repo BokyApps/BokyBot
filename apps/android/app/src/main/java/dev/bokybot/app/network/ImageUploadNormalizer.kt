@@ -34,6 +34,104 @@ object JpegInspector {
    */
   fun needsRepair(bytes: ByteArray): Boolean =
     isJpeg(bytes) && !endsWithEoi(bytes)
+
+  /**
+   * Where a JPEG's image data ends: [end] is just past a real `EOI` when [complete], else
+   * where usable scan data stops (so `EOI` can be appended there).
+   */
+  data class Extent(val end: Int, val complete: Boolean)
+
+  /**
+   * Walks marker segments and entropy-coded scans (`FF 00` stuffing, `FF D0..D7` restarts,
+   * `FF` fill) to find where the image data ends. `null` when no `SOF` and no scan carrying
+   * data is reached before the data stops (headers and zero padding are not an image), or
+   * the structure is not JPEG.
+   */
+  fun imageDataExtent(bytes: ByteArray): Extent? {
+    val n = bytes.size
+    if (n < 4 || u(bytes, 0) != 0xFF || u(bytes, 1) != 0xD8) return null
+    var sawSof = false
+    // Scans that carried entropy data: a file of headers and zeros is not an image.
+    var scansWithData = 0
+
+    // Data stopping at [at] is usable only once a scan carried data (all of it before [at]).
+    fun stop(at: Int): Extent? = if (sawSof && scansWithData > 0) Extent(at, complete = false) else null
+
+    var i = 2
+    while (i < n) {
+      val segmentStart = i
+      if (u(bytes, i) != 0xFF) return stop(segmentStart)
+      while (i < n && u(bytes, i) == 0xFF) i++
+      if (i >= n) return stop(segmentStart)
+      val marker = u(bytes, i++)
+      if (marker == 0x00 || marker == 0xD8) return stop(segmentStart)
+      if (marker == 0x01 || marker in 0xD0..0xD7) continue
+      if (marker == 0xD9) return if (sawSof && scansWithData > 0) Extent(i, complete = true) else null
+      if (isSof(marker)) sawSof = true
+      if (i + 2 > n) return stop(segmentStart)
+      val segLen = (u(bytes, i) shl 8) or u(bytes, i + 1)
+      if (segLen < 2 || i + segLen > n) return stop(segmentStart)
+      i += segLen
+      if (marker != 0xDA) continue
+      if (!sawSof) return null
+      val scanStart = i
+      while (true) {
+        if (i >= n) {
+          val end = trimScanPadding(bytes, scanStart, n)
+          return if (end > scanStart) Extent(end, complete = false) else stop(segmentStart)
+        }
+        if (u(bytes, i) != 0xFF) {
+          i++
+          continue
+        }
+        val ffStart = i
+        var j = i + 1
+        while (j < n && u(bytes, j) == 0xFF) j++
+        if (j >= n) return if (ffStart > scanStart) Extent(ffStart, complete = false) else stop(segmentStart)
+        val next = u(bytes, j)
+        if (next == 0x00 || next in 0xD0..0xD7) {
+          i = j + 1
+          continue
+        }
+        if (ffStart > scanStart) scansWithData++
+        if (next == 0xD9) return if (scansWithData > 0) Extent(j + 1, complete = true) else null
+        i = j - 1
+        break
+      }
+    }
+    return stop(n)
+  }
+
+  /**
+   * Repairs a JPEG's ending without touching its image data: cuts anything after `EOI`
+   * (vendor/XMP/motion-photo trailers, `0x00` padding), or appends `FF D9` to a JPEG whose
+   * last scan simply stops (Xiaomi/HyperOS `*-edit.jpg` crops). `null` when the structure
+   * cannot be followed, which leaves the lossy [AndroidBitmapJpegReencoder] as last resort.
+   */
+  fun repairLossless(bytes: ByteArray): ByteArray? {
+    val extent = imageDataExtent(bytes) ?: return null
+    if (extent.complete) return bytes.copyOf(extent.end)
+    val out = bytes.copyOf(extent.end + 2)
+    out[extent.end] = MARKER_PREFIX
+    out[extent.end + 1] = EOI_SECOND
+    return out
+  }
+
+  private fun u(bytes: ByteArray, i: Int): Int = bytes[i].toInt() and 0xFF
+
+  private fun isSof(marker: Int): Boolean =
+    marker in 0xC0..0xC3 || marker in 0xC5..0xC7 || marker in 0xC9..0xCB || marker in 0xCD..0xCF
+
+  /**
+   * Drops `0x00` padding that ends a scan, keeping a zero that completes a stuffed `FF 00`.
+   * Lossless: a decoder meeting `EOI` feeds zero bits for whatever it still needs.
+   */
+  private fun trimScanPadding(bytes: ByteArray, start: Int, end: Int): Int {
+    var e = end
+    while (e > start && bytes[e - 1].toInt() == 0) e--
+    if (e < end && e > start && u(bytes, e - 1) == 0xFF) e++
+    return e
+  }
 }
 
 /**
@@ -107,6 +205,11 @@ object AndroidBitmapJpegReencoder {
 
 /**
  * Normalizes malformed JPEG uploads before transmission so strict downstream decoders accept them.
+ *
+ * The lossless repair comes first: it keeps every pixel and the EXIF, and it does not depend
+ * on `BitmapFactory` decoding a JPEG without `EOI` (when that decode fails, the original
+ * bytes go to the page unrepaired). Only a JPEG whose structure cannot be followed is
+ * decoded and re-encoded.
  */
 class ImageUploadNormalizer(
   private val reencodeJpeg: (ByteArray) -> ByteArray? = AndroidBitmapJpegReencoder::reencode,
@@ -114,6 +217,10 @@ class ImageUploadNormalizer(
   fun normalizeIfNeeded(bytes: ByteArray): ByteArray {
     if (!JpegInspector.needsRepair(bytes)) {
       return bytes
+    }
+    val lossless = JpegInspector.repairLossless(bytes)
+    if (lossless != null && JpegInspector.isJpeg(lossless) && JpegInspector.endsWithEoi(lossless)) {
+      return lossless
     }
     val repaired =
       try {
