@@ -49,6 +49,7 @@ import {
   hasValidJpegEoi,
   type JpegNormalizeResult,
   type JpegNormalizer,
+  structuralJpegNormalizer,
   trimJpegTrailingMetadata,
 } from "./jpeg.ts";
 import { createNativeJpegNormalizer } from "./jpeg-native.ts";
@@ -633,11 +634,32 @@ export function createAttachmentStore(
           });
           break;
         }
-        case "busy":
+        case "busy": {
+          // Device/node claim path: never discard already-claimed staged bytes when
+          // codec workers are saturated; fall back to structural check and let
+          // `readForModel` repair lazily on first model turn.
+          const fallback = await structuralJpegNormalizer.normalize(bytes);
+          if (fallback.status === "unverified" || fallback.status === "valid") {
+            bytes = fallback.bytes;
+            log.warn(
+              "jpeg normalizer busy during device claim; stored structurally",
+              {
+                userId,
+                callId: up.callId,
+              },
+            );
+            break;
+          }
+          log.warn("dropped an attachment whose bytes are not its media type", {
+            userId,
+            callId: up.callId,
+            reason: fallback.status === "rejected" ? fallback.reason : "busy",
+          });
           throw new RpcError(
-            ErrorCode.RateLimited,
-            "image processing is busy; please try again",
+            ErrorCode.InvalidParams,
+            "the image is incomplete or corrupted",
           );
+        }
         case "rejected":
           log.warn("dropped an attachment whose bytes are not its media type", {
             userId,
@@ -1084,9 +1106,18 @@ export function createAttachmentStore(
           ? { row: loaded.row, bytes: cached.bytes }
           : loaded;
       }
-      const result = await jpeg.normalize(loaded.bytes);
+      const result = await jpeg.normalize(loaded.bytes, {
+        maxOutputBytes: Math.max(
+          LIMITS.attachmentBytes,
+          loaded.bytes.byteLength,
+        ),
+      });
       switch (result.status) {
         case "valid":
+        case "unverified":
+        case "rejected":
+          // Cache valid, unverified, and unrepairable attachments as pass-through so
+          // history replays do not re-run codec subprocesses on every turn.
           cacheSet(key, { kind: "valid" });
           return loaded;
         case "repaired":
@@ -1100,8 +1131,6 @@ export function createAttachmentStore(
           cacheSet(key, { kind: "repaired", bytes: result.bytes });
           return { row: loaded.row, bytes: result.bytes };
         case "busy":
-        case "unverified":
-        case "rejected":
           return loaded;
       }
     },

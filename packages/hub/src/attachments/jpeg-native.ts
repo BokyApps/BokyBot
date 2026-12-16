@@ -19,6 +19,7 @@ import {
   computePsnr,
   detectDegeneratePixels,
   inspectJpegStructure,
+  type JpegNormalizeOptions,
   type JpegNormalizeResult,
   type JpegNormalizer,
   MAX_FULL_RES_REENCODE_PIXELS,
@@ -31,6 +32,20 @@ import {
 const DEFAULT_MAX_ACTIVE = 2;
 const DEFAULT_MAX_QUEUE = 8;
 const DEFAULT_TIMEOUT_MS = 5_000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 15_000;
+const DEFAULT_QUEUE_TIMEOUT_MS = 10_000;
+const MIN_LIBJPEG_MAXMEMORY_MB = 64;
+const MAX_LIBJPEG_MAXMEMORY_MB = 256;
+
+function computeMaxMemoryArg(width: number, height: number): string {
+  // Progressive decoding and jpegtran buffer all DCT coefficients (~2 bytes * 3 comps/pixel).
+  const neededMb = Math.ceil((width * height * 6) / (1024 * 1024)) + 16;
+  const clamped = Math.min(
+    MAX_LIBJPEG_MAXMEMORY_MB,
+    Math.max(MIN_LIBJPEG_MAXMEMORY_MB, neededMb),
+  );
+  return `${clamped}M`;
+}
 const STDERR_CAP_BYTES = 4 * 1024;
 const FULL_PNM_HARD_CAP_BYTES = 72 * 1024 * 1024;
 const JPEG_STDOUT_HEADROOM_BYTES = 4 * 1024 * 1024;
@@ -73,6 +88,10 @@ export interface NativeJpegNormalizerOptions {
   maxQueue?: number;
   /** Hard per-subprocess wall-clock timeout in milliseconds. Default 5000. */
   timeoutMs?: number;
+  /** Hard overall wall-clock budget per normalize() call in milliseconds. Default 15000. */
+  totalTimeoutMs?: number;
+  /** Max time a request may wait in the concurrency queue before returning busy. Default 10000. */
+  queueTimeoutMs?: number;
   /** Maximum accepted output JPEG size in bytes. Default `LIMITS.attachmentBytes`. */
   maxOutputBytes?: number;
   /** Override binary discovery (useful for deterministic unit tests). */
@@ -249,13 +268,25 @@ export function createNativeJpegNormalizer(
   const maxActive = Math.max(1, options.maxActive ?? DEFAULT_MAX_ACTIVE);
   const maxQueue = Math.max(0, options.maxQueue ?? DEFAULT_MAX_QUEUE);
   const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const maxOutputBytes = options.maxOutputBytes ?? LIMITS.attachmentBytes;
+  const totalTimeoutMs = Math.max(
+    timeoutMs,
+    options.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS,
+  );
+  const queueTimeoutMs = Math.max(
+    50,
+    options.queueTimeoutMs ?? DEFAULT_QUEUE_TIMEOUT_MS,
+  );
+  const defaultMaxOutputBytes =
+    options.maxOutputBytes ?? LIMITS.attachmentBytes;
   const runner = options.runner ?? runJpegSubprocess;
 
   let detected: JpegBinaries | undefined = options.binaries;
   let warnedUnavailable = false;
   let active = 0;
-  const queue: (() => void)[] = [];
+  interface QueuedWaiter {
+    grant: () => void;
+  }
+  const queue: QueuedWaiter[] = [];
 
   function resolveBinaries(): {
     djpeg: string;
@@ -286,22 +317,50 @@ export function createNativeJpegNormalizer(
   async function withSlot<T>(fn: () => Promise<T>): Promise<T | "busy"> {
     if (active >= maxActive) {
       if (queue.length >= maxQueue) return "busy";
-      await new Promise<void>((resolve) => {
-        queue.push(resolve);
+      const granted = await new Promise<boolean>((resolve) => {
+        let done = false;
+        const waiter: QueuedWaiter = {
+          grant: () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(true);
+          },
+        };
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          const idx = queue.indexOf(waiter);
+          if (idx !== -1) queue.splice(idx, 1);
+          resolve(false);
+        }, queueTimeoutMs);
+        queue.push(waiter);
       });
+      if (!granted) return "busy";
+      // Direct slot handoff: `active` stayed incremented for us.
+    } else {
+      active++;
     }
-    active++;
     try {
       return await fn();
     } finally {
-      active--;
       const next = queue.shift();
-      if (next) next();
+      if (next) {
+        // Transfer slot directly without dropping `active` to avoid microtask oversubscription.
+        next.grant();
+      } else {
+        active--;
+      }
     }
   }
 
   return {
-    async normalize(bytes: Uint8Array): Promise<JpegNormalizeResult> {
+    async normalize(
+      bytes: Uint8Array,
+      callOptions?: JpegNormalizeOptions,
+    ): Promise<JpegNormalizeResult> {
+      const maxOutputBytes =
+        callOptions?.maxOutputBytes ?? defaultMaxOutputBytes;
       const bins = resolveBinaries();
       if (!bins) {
         return structuralJpegNormalizer.normalize(bytes);
@@ -315,6 +374,23 @@ export function createNativeJpegNormalizer(
 
       const slotResult = await withSlot(
         async (): Promise<JpegNormalizeResult> => {
+          const deadline = Date.now() + totalTimeoutMs;
+          const runBounded = async (
+            req: Omit<JpegSubprocessRequest, "timeoutMs">,
+          ): Promise<JpegSubprocessResult> => {
+            const remaining = Math.min(timeoutMs, deadline - Date.now());
+            if (remaining <= 0) {
+              return {
+                exitCode: null,
+                stdout: new Uint8Array(0),
+                stderr: "",
+                timedOut: true,
+                stdoutOverflow: false,
+              };
+            }
+            return await runner({ ...req, timeoutMs: remaining });
+          };
+          const maxMemoryArg = computeMaxMemoryArg(info.width, info.height);
           const candidate = info.trimmed
             ? bytes.subarray(0, info.eoiEnd)
             : bytes;
@@ -327,7 +403,7 @@ export function createNativeJpegNormalizer(
           // Step 2: Strict Fast Path for Go-compatible EOI-terminated JPEGs.
           let strictFailed = false;
           if (info.goCompatible && info.hasEoi) {
-            const strictRes = await runner({
+            const strictRes = await runBounded({
               bin: bins.djpeg,
               args: [
                 "-strict",
@@ -336,13 +412,12 @@ export function createNativeJpegNormalizer(
                 "-maxscans",
                 "500",
                 "-maxmemory",
-                "64M",
+                maxMemoryArg,
                 "-pnm",
               ],
               stdin: candidate,
               maxStdoutBytes: maxScalePnmBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
-              timeoutMs,
               discardStdout: true,
             });
             if (isStrictOk(strictRes)) {
@@ -361,7 +436,7 @@ export function createNativeJpegNormalizer(
           }
 
           // Step 3: Tolerant reference 1/8-scale decode for PSNR + dimension verification.
-          const refRes = await runner({
+          const refRes = await runBounded({
             bin: bins.djpeg,
             args: [
               "-scale",
@@ -369,13 +444,12 @@ export function createNativeJpegNormalizer(
               "-maxscans",
               "500",
               "-maxmemory",
-              "64M",
+              maxMemoryArg,
               "-pnm",
             ],
             stdin: candidate,
             maxStdoutBytes: maxScalePnmBytes,
             maxStderrBytes: STDERR_CAP_BYTES,
-            timeoutMs,
           });
           if (!isTolerantOk(refRes)) {
             return {
@@ -411,7 +485,7 @@ export function createNativeJpegNormalizer(
             ) {
               return { ok: false, reason: "repaired jpeg exceeded size limit" };
             }
-            const checkRes = await runner({
+            const checkRes = await runBounded({
               bin: bins.djpeg,
               args: [
                 "-strict",
@@ -420,13 +494,12 @@ export function createNativeJpegNormalizer(
                 "-maxscans",
                 "500",
                 "-maxmemory",
-                "64M",
+                maxMemoryArg,
                 "-pnm",
               ],
               stdin: repaired,
               maxStdoutBytes: maxScalePnmBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
-              timeoutMs,
             });
             if (!isStrictOk(checkRes)) {
               return {
@@ -480,7 +553,7 @@ export function createNativeJpegNormalizer(
 
           // Repair A: lossless DCT-preserving repair via `jpegtran`.
           if (info.goCompatible) {
-            const tranRes = await runner({
+            const tranRes = await runBounded({
               bin: bins.jpegtran,
               args: [
                 "-copy",
@@ -489,12 +562,11 @@ export function createNativeJpegNormalizer(
                 "-maxscans",
                 "500",
                 "-maxmemory",
-                "64M",
+                maxMemoryArg,
               ],
               stdin: candidate,
               maxStdoutBytes: maxJpegStdoutBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
-              timeoutMs,
             });
             if (isTolerantOk(tranRes) && tranRes.stdout.byteLength > 0) {
               if (tranRes.stdout.byteLength <= maxOutputBytes) {
@@ -526,13 +598,12 @@ export function createNativeJpegNormalizer(
               info.width * info.height * 3 + 256,
               FULL_PNM_HARD_CAP_BYTES,
             );
-            const fullRes = await runner({
+            const fullRes = await runBounded({
               bin: bins.djpeg,
-              args: ["-maxscans", "500", "-maxmemory", "64M", "-pnm"],
+              args: ["-maxscans", "500", "-maxmemory", maxMemoryArg, "-pnm"],
               stdin: candidate,
               maxStdoutBytes: maxFullPnmBytes,
               maxStderrBytes: STDERR_CAP_BYTES,
-              timeoutMs,
             });
             const fullPnm = isTolerantOk(fullRes)
               ? parsePnm(fullRes.stdout)
@@ -548,25 +619,24 @@ export function createNativeJpegNormalizer(
                   ? info.appSegments.filter((s) => s[1] === 0xe1)
                   : info.appSegments;
               for (const quality of REENCODE_QUALITIES) {
-                const encRes = await runner({
+                const encRes = await runBounded({
                   bin: bins.cjpeg,
                   args: [
                     "-quality",
                     String(quality),
                     "-optimize",
                     "-maxmemory",
-                    "64M",
+                    maxMemoryArg,
                   ],
                   stdin: fullRes.stdout,
                   maxStdoutBytes: maxJpegStdoutBytes,
                   maxStderrBytes: STDERR_CAP_BYTES,
-                  timeoutMs,
                 });
                 if (!isTolerantOk(encRes) || encRes.stdout.byteLength === 0) {
                   lastReason = encRes.timedOut
                     ? "jpeg re-encode timed out"
                     : "jpeg re-encode failed";
-                  continue;
+                  break;
                 }
                 const withMeta =
                   segmentsToInject.length > 0
@@ -588,6 +658,8 @@ export function createNativeJpegNormalizer(
                   return { status: "rejected", reason: verified.reason };
                 }
                 lastReason = verified.reason;
+                // Lower quality cannot fix a strict-decode or PSNR failure; stop immediately.
+                break;
               }
             } else {
               lastReason = fullRes.timedOut

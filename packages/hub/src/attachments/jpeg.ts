@@ -16,8 +16,16 @@ export type JpegNormalizeResult =
   | { status: "busy"; reason: string }
   | { status: "unverified"; bytes: Uint8Array };
 
+export interface JpegNormalizeOptions {
+  /** Override max accepted output byte size (e.g. for large bot-saved files in readForModel). */
+  maxOutputBytes?: number;
+}
+
 export interface JpegNormalizer {
-  normalize(bytes: Uint8Array): Promise<JpegNormalizeResult>;
+  normalize(
+    bytes: Uint8Array,
+    options?: JpegNormalizeOptions,
+  ): Promise<JpegNormalizeResult>;
 }
 
 /** 64 MP decompression bomb guard enforced before spawning any decoder. */
@@ -627,7 +635,7 @@ export function detectDegeneratePixels(
       stddev,
     };
   }
-  if (grayFraction >= 0.95 && stddev < 0.5) {
+  if (grayFraction >= 0.95) {
     return {
       degenerate: true,
       reason: "repaired image decoded blank or all-filler",

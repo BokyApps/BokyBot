@@ -266,8 +266,7 @@ object AndroidBitmapJpegReencoder {
     val stddev = kotlin.math.sqrt(variance)
     val whiteFraction = whiteCount.toDouble() / argbPixels.size.toDouble()
     val grayFraction = grayCount.toDouble() / argbPixels.size.toDouble()
-    return (whiteFraction >= 0.995 && stddev < 0.5) ||
-      (grayFraction >= 0.95 && stddev < 0.5)
+    return (whiteFraction >= 0.995 && stddev < 0.5) || grayFraction >= 0.95
   }
 
   private fun readExifOrientation(bytes: ByteArray): Int =
@@ -309,7 +308,10 @@ object AndroidBitmapJpegReencoder {
  * decoded and re-encoded.
  */
 class ImageUploadNormalizer(
-  private val reencodeJpeg: (ByteArray) -> ByteArray? = AndroidBitmapJpegReencoder::reencode,
+  // Default to no client-side lossy BitmapFactory re-encode: let the Hub native
+  // libjpeg-turbo normalizer repair truncated/malformed scans safely without baking
+  // partial Android decodes into clean-looking JPEGs.
+  private val reencodeJpeg: (ByteArray) -> ByteArray? = { null },
 ) {
   fun normalizeIfNeeded(bytes: ByteArray): ByteArray {
     if (!JpegInspector.needsRepair(bytes)) {
