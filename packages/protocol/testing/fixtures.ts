@@ -949,4 +949,11 @@ export const events: Event[] = [
     type: "user.approvalMode.changed",
     data: { mode: "auto" },
   },
+  // A per-bot, per-device approval mode changed on another device: clients sync live.
+  {
+    seq: 46,
+    ts: T0 + 114_000,
+    type: "approval.botDeviceMode.changed",
+    data: { botId: ids.boss, deviceId: ids.pc, mode: "yolo" },
+  },
 ];
