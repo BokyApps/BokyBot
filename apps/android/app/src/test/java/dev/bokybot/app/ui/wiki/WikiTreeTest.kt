@@ -79,9 +79,11 @@ class WikiTreeTest {
     assertNull(wikiFolderError("a/b/c/d"))
 
     val platformErr = wikiFolderError("BokyBot/Secret")
-    assertNotNull(platformErr)
+    assertEquals("The BokyBot folder ships with the app; changes there are refused.", platformErr)
     assertFalse(platformErr!!.contains("Secret"))
 
+    val expectedFormatErr =
+      "Use up to 4 folder levels, each up to 40 characters, with no leading or trailing spaces."
     val invalidFolders =
       listOf(
         "Home//Other",
@@ -91,8 +93,8 @@ class WikiTreeTest {
         ".",
         "..",
         "a/../b",
-        " leading",
-        "trailing ",
+        " alpha-sentinel",
+        "omega-sentinel ",
         "a\\b",
         "bad\u0007name",
         "bad\u200Bname",
@@ -101,8 +103,10 @@ class WikiTreeTest {
     for (bad in invalidFolders) {
       val err = wikiFolderError(bad)
       assertNotNull("Expected error for: $bad", err)
-      if (bad.length > 5) {
-        assertFalse("Error must not echo input: $bad", err!!.contains(bad))
+      assertEquals("Unexpected message for: $bad", expectedFormatErr, err)
+      val token = bad.trim()
+      if (token.length > 5) {
+        assertFalse("Error must not echo input: $bad", err!!.contains(token))
       }
     }
   }

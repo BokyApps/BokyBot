@@ -424,12 +424,15 @@ class HubSettingsRpcClientTest {
                 JsonArray(
                   listOf(
                     buildJsonObject {
-                      put("id", "wkw_1")
-                      put("botId", "bot_1")
+                      put("id", "wwr_123456")
+                      put("botId", "bot_123456")
                       put("kind", "write")
                       put("reason", "tainted")
+                      put("taintSources", JsonArray(listOf(JsonPrimitive("web"))))
                       put("slug", "home")
                       put("title", "Home")
+                      put("folder", "Projects")
+                      put("base", rev)
                       put("preview", "Draft body")
                       put("length", 42)
                       put("createdAt", 1_700_000_000_000L)
@@ -500,16 +503,22 @@ class HubSettingsRpcClientTest {
     val pending = client.wikiPending()
     assertEquals("wiki.pending" to JsonObject(emptyMap()), rec.last)
     assertEquals(1, pending.writes.size)
-    assertEquals("wkw_1", pending.writes.single().id)
+    val write = pending.writes.single()
+    assertEquals("wwr_123456", write.id)
+    assertEquals("bot_123456", write.botId)
+    assertEquals("tainted", write.reason)
+    assertEquals(listOf("web"), write.taintSources)
+    assertEquals("Projects", write.folder)
+    assertEquals(rev, write.base)
 
-    val full = client.wikiPendingText("wkw_1")
-    assertEquals("wiki.pendingText" to buildJsonObject { put("id", "wkw_1") }, rec.last)
+    val full = client.wikiPendingText("wwr_123456")
+    assertEquals("wiki.pendingText" to buildJsonObject { put("id", "wwr_123456") }, rec.last)
     assertEquals("Full proposed body", full.text)
 
-    assertTrue(client.wikiApprove("wkw_1").approved)
-    assertEquals("wiki.approve" to buildJsonObject { put("id", "wkw_1") }, rec.last)
+    assertTrue(client.wikiApprove("wwr_123456").approved)
+    assertEquals("wiki.approve" to buildJsonObject { put("id", "wwr_123456") }, rec.last)
 
-    assertTrue(client.wikiDiscard("wkw_1").discarded)
-    assertEquals("wiki.discard" to buildJsonObject { put("id", "wkw_1") }, rec.last)
+    assertTrue(client.wikiDiscard("wwr_123456").discarded)
+    assertEquals("wiki.discard" to buildJsonObject { put("id", "wwr_123456") }, rec.last)
   }
 }

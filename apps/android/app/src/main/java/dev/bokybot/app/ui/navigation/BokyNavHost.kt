@@ -23,8 +23,11 @@ import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,6 +40,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,7 +64,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import dev.bokybot.app.protocol.Approval
-import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.ui.AppViewModel
 import dev.bokybot.app.ui.NavEvent
@@ -71,8 +75,8 @@ import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.settings.SettingsScreen
 import dev.bokybot.app.ui.settings.StepUpReauthDialog
 import dev.bokybot.app.ui.tasks.TasksScreen
+import dev.bokybot.app.ui.wiki.WikiController
 import dev.bokybot.app.ui.wiki.WikiScreen
-import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 
 @Serializable data object OnboardingRoute
@@ -254,16 +258,34 @@ fun BokyNavHost(
 
   val workingTaskCount = remember(hubState.tasks) { HubSelectors.workingTaskCount(hubState) }
   val activeHubId = activeHub?.id
-  var wikiPendingCount by remember(activeHubId) { mutableIntStateOf(0) }
-  LaunchedEffect(activeHubId, connectionState == ConnectionState.Live) {
-    if (activeHubId != null && connectionState == ConnectionState.Live) {
-      try {
-        wikiPendingCount = viewModel.settings.rpc().wikiPending().writes.size
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (_: Exception) {
-        // Older Hubs or transient errors leave the badge at its current count.
-      }
+  val authenticatedUserId = hubState.user?.id
+  val wikiScope = rememberCoroutineScope()
+  val wikiController =
+    remember(viewModel, wikiScope) {
+      WikiController(
+        scope = wikiScope,
+        rpcProvider = { viewModel.settings.rpc() },
+        onToast = { msg -> viewModel.showMessage(msg) },
+      )
+    }
+  val wikiState by wikiController.state.collectAsStateWithLifecycle()
+  val wikiPendingCount = wikiState.pendingCount
+  var pendingHubSwitchId by remember { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(activeHubId, authenticatedUserId, connectionState) {
+    wikiController.syncSession(
+      hubId = activeHubId,
+      userId = authenticatedUserId,
+      connectionState = connectionState,
+    )
+  }
+
+  fun requestHubSwitch(targetHubId: String) {
+    if (targetHubId == activeHub?.id) return
+    if (wikiController.hasUnsavedDraft) {
+      pendingHubSwitchId = targetHubId
+    } else {
+      viewModel.switchHub(targetHubId)
     }
   }
   val pinnedKeyFingerprint =
@@ -347,7 +369,7 @@ fun BokyNavHost(
                           },
                           onClick = {
                             hubMenuExpanded = false
-                            viewModel.switchHub(hub.id)
+                            requestHubSwitch(hub.id)
                           },
                         )
                       }
@@ -485,12 +507,9 @@ fun BokyNavHost(
               }
               HomeTab.WIKI -> {
                 WikiScreen(
-                  hub = activeHub,
+                  controller = wikiController,
                   connectionState = connectionState,
-                  settings = viewModel.settings,
                   onOpenExternalUrl = onOpenExternalUrl,
-                  onPendingCountChanged = { count -> wikiPendingCount = count },
-                  onShowToast = { msg -> viewModel.showMessage(msg) },
                   onSignIn = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
                   onRetryConnection = { viewModel.reconnect() },
                   onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
@@ -586,7 +605,7 @@ fun BokyNavHost(
                         }
                       },
                     ),
-                  onSelectHub = { hubId -> viewModel.switchHub(hubId) },
+                  onSelectHub = { hubId -> requestHubSwitch(hubId) },
                   onAddHub = { url, name, onError ->
                     viewModel.addHubAndSignIn(
                       rawUrl = url,
@@ -705,6 +724,30 @@ fun BokyNavHost(
           onLoadTraceSteps = { runId -> viewModel.loadRunTraceSteps(runId) },
         )
       }
+    }
+
+    pendingHubSwitchId?.let { targetHubId ->
+      AlertDialog(
+        onDismissRequest = { pendingHubSwitchId = null },
+        title = { Text("Discard unsaved Wiki changes and switch Hub?") },
+        text = { Text("You have unsaved edits in the Wiki editor. Switching Hubs will discard them.") },
+        confirmButton = {
+          Button(
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+            onClick = {
+              pendingHubSwitchId = null
+              viewModel.switchHub(targetHubId)
+            },
+          ) {
+            Text("Discard & switch")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { pendingHubSwitchId = null }) {
+            Text("Keep editing")
+          }
+        },
+      )
     }
 
     stepUpPrompt?.let { prompt ->

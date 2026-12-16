@@ -51,475 +51,50 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.bokybot.app.core.Hub
-import dev.bokybot.app.protocol.ErrorCode
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bokybot.app.protocol.WikiPageMetaView
-import dev.bokybot.app.protocol.WikiPageView
-import dev.bokybot.app.protocol.WikiPendingWrite
 import dev.bokybot.app.rpc.ConnectionState
-import dev.bokybot.app.rpc.RpcCallException
 import dev.bokybot.app.ui.components.ConnectionBanner
-import dev.bokybot.app.ui.settings.SettingsController
-import dev.bokybot.app.ui.settings.settingsErrorText
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
-
-private sealed interface WikiPane {
-  data object Browse : WikiPane
-
-  data class Read(
-    val slug: String,
-    val page: WikiPageView? = null,
-    val revision: String? = null,
-    val loading: Boolean = true,
-    val error: String? = null,
-  ) : WikiPane
-
-  data class Edit(
-    val draft: WikiDraft,
-    val initial: WikiDraft,
-    val fromPage: WikiPageView? = null,
-    val fromRevision: String? = null,
-    val error: String? = null,
-  ) : WikiPane
-}
 
 @Composable
 fun WikiScreen(
-  hub: Hub?,
+  controller: WikiController,
   connectionState: ConnectionState,
-  settings: SettingsController,
   onOpenExternalUrl: (String) -> Unit,
-  onPendingCountChanged: (Int) -> Unit,
-  onShowToast: (String) -> Unit,
   onSignIn: () -> Unit,
   onRetryConnection: () -> Unit,
   onTrustNewKey: (String?) -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val scope = rememberCoroutineScope()
-  val latestPendingCallback by rememberUpdatedState(onPendingCountChanged)
-  val latestToast by rememberUpdatedState(onShowToast)
+  val state by controller.state.collectAsStateWithLifecycle()
 
-  val hubId = hub?.id
-  val isLive = hub != null && connectionState == ConnectionState.Live
-
-  var hubSessionGeneration by remember { mutableIntStateOf(0) }
-  var listGeneration by remember { mutableIntStateOf(0) }
-  var paneGeneration by remember { mutableIntStateOf(0) }
-
-  var pages by remember { mutableStateOf<List<WikiPageMetaView>?>(null) }
-  var listLoading by remember { mutableStateOf(false) }
-  var listError by remember { mutableStateOf<String?>(null) }
-
-  var pendingWrites by remember { mutableStateOf<List<WikiPendingWrite>>(emptyList()) }
-  var showPendingSheet by remember { mutableStateOf(false) }
-  var pendingFullTexts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-  var pendingLoadingTextIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-  var pendingBusyId by remember { mutableStateOf<String?>(null) }
-  var pendingError by remember { mutableStateOf<Pair<String, String>?>(null) }
-
-  var query by remember { mutableStateOf("") }
-  var openFolders by remember { mutableStateOf<Set<String>>(emptySet()) }
-  var autoExpandedForHub by remember { mutableStateOf(false) }
-  var extraFolders by remember { mutableStateOf<List<String>>(emptyList()) }
-
-  var pane by remember { mutableStateOf<WikiPane>(WikiPane.Browse) }
-  var history by remember { mutableStateOf(WikiHistoryStack()) }
-  var mutationBusy by remember { mutableStateOf(false) }
-
-  var newFolderInitialPrefix by remember { mutableStateOf<String?>(null) }
-  var renameFolderTarget by remember { mutableStateOf<WikiFolderNode?>(null) }
-
-  fun revealFolder(folder: String) {
-    val ancestors = wikiAncestorsOf(folder)
-    if (ancestors.isEmpty()) return
-    openFolders = openFolders + ancestors
-  }
-
-  fun refreshListAndPending() {
-    if (!isLive) return
-    val gen = ++listGeneration
-    listLoading = true
-    listError = null
-    scope.launch {
-      try {
-        val listResult = settings.rpc().wikiList()
-        if (listGeneration != gen) return@launch
-        pages = listResult.pages
-        if (!autoExpandedForHub) {
-          autoExpandedForHub = true
-          val initialOpen =
-            buildWikiTree(listResult.pages, extraFolders)
-              .folders
-              .filterNot { it.readOnly }
-              .map { it.path }
-              .toSet()
-          if (initialOpen.isNotEmpty()) {
-            openFolders = openFolders + initialOpen
-          }
-        }
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (e: Exception) {
-        if (listGeneration != gen) return@launch
-        listError = settingsErrorText(e)
-      } finally {
-        if (listGeneration == gen) {
-          listLoading = false
-        }
-      }
+  val loadedPages = state.pages.orEmpty()
+  val tree =
+    remember(loadedPages, state.extraFolders, state.query) {
+      buildWikiTree(loadedPages, state.extraFolders, state.query)
     }
-    scope.launch {
-      try {
-        val pendingResult = settings.rpc().wikiPending()
-        if (listGeneration != gen) return@launch
-        pendingWrites = pendingResult.writes
-        latestPendingCallback(pendingResult.writes.size)
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (_: Exception) {
-        // Pending review failing on an older Hub must never block browsing the wiki.
-      }
+  val rows =
+    remember(tree, state.openFolders, state.query) {
+      flattenWikiTree(tree, state.openFolders, state.query)
     }
-  }
-
-  fun readPageIntoPane(slug: String, keepExistingOnReload: Boolean = false) {
-    val gen = ++paneGeneration
-    val currentRead = pane as? WikiPane.Read
-    pane =
-      if (keepExistingOnReload && currentRead?.slug == slug) {
-        currentRead.copy(loading = true, error = null)
-      } else {
-        WikiPane.Read(slug = slug, loading = true)
-      }
-    scope.launch {
-      try {
-        val result = settings.rpc().wikiRead(slug)
-        if (paneGeneration != gen) return@launch
-        pane =
-          WikiPane.Read(
-            slug = result.page.slug,
-            page = result.page,
-            revision = result.revision,
-            loading = false,
-            error = null,
-          )
-        revealFolder(wikiFolderOf(result.page))
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (e: Exception) {
-        if (paneGeneration != gen) return@launch
-        val existing = (pane as? WikiPane.Read)?.takeIf { it.slug == slug }
-        pane =
-          WikiPane.Read(
-            slug = slug,
-            page = existing?.page,
-            revision = existing?.revision,
-            loading = false,
-            error = settingsErrorText(e),
-          )
-      }
+  val availableFolders =
+    remember(loadedPages, state.extraFolders) {
+      wikiAllFolders(loadedPages, state.extraFolders)
     }
-  }
-
-  fun openWikiPage(slug: String) {
-    history = history.push(slug)
-    readPageIntoPane(slug)
-  }
-
-  fun openNewPageEditor(
-    slug: String = "",
-    title: String = "",
-    folder: String = "",
-    fromPage: WikiPageView? = null,
-    fromRevision: String? = null,
-  ) {
-    paneGeneration += 1
-    val draft = WikiDraft.forNew(slug = slug, title = title, folder = folder)
-    pane =
-      WikiPane.Edit(
-        draft = draft,
-        initial = draft,
-        fromPage = fromPage,
-        fromRevision = fromRevision,
-      )
-  }
-
-  fun openExistingPageEditor(page: WikiPageView, revision: String) {
-    if (page.platform == true) return
-    paneGeneration += 1
-    val draft = WikiDraft.forExisting(page, revision)
-    pane =
-      WikiPane.Edit(
-        draft = draft,
-        initial = draft,
-        fromPage = page,
-        fromRevision = revision,
-      )
-  }
-
-  fun navigateBackFromReader() {
-    val nextHistory = history.pop()
-    history = nextHistory
-    val previousSlug = nextHistory.current
-    if (previousSlug != null) {
-      readPageIntoPane(previousSlug)
-    } else {
-      paneGeneration += 1
-      pane = WikiPane.Browse
-    }
-  }
-
-  fun saveActiveDraft() {
-    val current = pane as? WikiPane.Edit ?: return
-    if (mutationBusy) return
-    val validation = current.draft.validationError()
-    if (validation != null) {
-      pane = current.copy(error = validation)
-      return
-    }
-    val input = current.draft.toWriteInput()
-    val sessionGen = hubSessionGeneration
-    val gen = ++paneGeneration
-    mutationBusy = true
-    pane = current.copy(error = null)
-    scope.launch {
-      try {
-        val result = settings.rpc().wikiWrite(input)
-        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
-        latestToast("Saved.")
-        revealFolder(input.folder.orEmpty())
-        refreshListAndPending()
-        history = history.push(result.slug)
-        readPageIntoPane(result.slug)
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (e: Exception) {
-        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
-        val message =
-          if (e is RpcCallException && e.code == ErrorCode.CONFLICT) {
-            if (current.draft.isNew) {
-              "A page with link name \"${input.slug}\" already exists. Change the link name or edit the existing page."
-            } else {
-              "This page changed on the Hub since you opened it. Your draft is still here—copy any edits you want to keep, then reload the page."
-            }
-          } else {
-            settingsErrorText(e)
-          }
-        // Keep the user's draft intact on every failure (including Conflict).
-        val latest = pane as? WikiPane.Edit
-        if (latest != null) {
-          pane = latest.copy(error = message)
-        }
-        if (e is RpcCallException && e.code == ErrorCode.CONFLICT && current.draft.isNew) {
-          refreshListAndPending()
-        }
-      } finally {
-        if (hubSessionGeneration == sessionGen) {
-          mutationBusy = false
-        }
-      }
-    }
-  }
-
-  fun deletePage(slug: String, revision: String) {
-    if (mutationBusy) return
-    val sessionGen = hubSessionGeneration
-    val gen = ++paneGeneration
-    mutationBusy = true
-    scope.launch {
-      try {
-        settings.rpc().wikiDelete(slug, revision)
-        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
-        latestToast("Deleted.")
-        val nextHistory = history.removeSlug(slug)
-        history = nextHistory
-        refreshListAndPending()
-        val nextSlug = nextHistory.current
-        if (nextSlug != null) {
-          readPageIntoPane(nextSlug)
-        } else {
-          pane = WikiPane.Browse
-        }
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (e: Exception) {
-        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
-        val message =
-          if (e is RpcCallException && e.code == ErrorCode.CONFLICT) {
-            "This page changed on the Hub since you opened it, so it was not deleted. Refresh to see the latest version."
-          } else {
-            settingsErrorText(e)
-          }
-        when (val current = pane) {
-          is WikiPane.Read -> pane = current.copy(error = message)
-          is WikiPane.Edit -> pane = current.copy(error = message)
-          WikiPane.Browse -> latestToast(message)
-        }
-      } finally {
-        if (hubSessionGeneration == sessionGen) {
-          mutationBusy = false
-        }
-      }
-    }
-  }
-
-  fun renameFolder(from: String, to: String) {
-    if (mutationBusy) return
-    val sessionGen = hubSessionGeneration
-    mutationBusy = true
-    scope.launch {
-      try {
-        val result = settings.rpc().wikiRenameFolder(from, to)
-        if (hubSessionGeneration != sessionGen) return@launch
-        extraFolders = extraFolders.map { wikiRemapFolderPath(it, from, to) }.distinct()
-        openFolders = openFolders.map { wikiRemapFolderPath(it, from, to) }.toSet() + wikiAncestorsOf(to)
-        latestToast(
-          if (result.moved == 1) "Folder renamed; 1 page moved."
-          else "Folder renamed; ${result.moved} pages moved.",
-        )
-        renameFolderTarget = null
-        refreshListAndPending()
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (e: Exception) {
-        if (hubSessionGeneration != sessionGen) return@launch
-        latestToast(settingsErrorText(e))
-      } finally {
-        if (hubSessionGeneration == sessionGen) {
-          mutationBusy = false
-        }
-      }
-    }
-  }
-
-  fun readPendingFullText(write: WikiPendingWrite) {
-    if (write.id in pendingFullTexts || write.id in pendingLoadingTextIds) return
-    val sessionGen = hubSessionGeneration
-    pendingLoadingTextIds = pendingLoadingTextIds + write.id
-    scope.launch {
-      try {
-        val result = settings.rpc().wikiPendingText(write.id)
-        if (hubSessionGeneration != sessionGen) return@launch
-        pendingFullTexts = pendingFullTexts + (write.id to result.text)
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (e: Exception) {
-        if (hubSessionGeneration != sessionGen) return@launch
-        pendingError = write.id to settingsErrorText(e)
-      } finally {
-        if (hubSessionGeneration == sessionGen) {
-          pendingLoadingTextIds = pendingLoadingTextIds - write.id
-        }
-      }
-    }
-  }
-
-  fun decidePendingWrite(write: WikiPendingWrite, approve: Boolean) {
-    if (pendingBusyId != null) return
-    val sessionGen = hubSessionGeneration
-    pendingBusyId = write.id
-    pendingError = null
-    scope.launch {
-      try {
-        if (approve) {
-          settings.rpc().wikiApprove(write.id)
-          if (hubSessionGeneration != sessionGen) return@launch
-          latestToast(if (write.kind == "write") "Approved and saved." else "Approved and kept.")
-          pendingWrites = pendingWrites.filterNot { it.id == write.id }
-          latestPendingCallback(pendingWrites.size)
-          refreshListAndPending()
-          val currentRead = pane as? WikiPane.Read
-          if (currentRead != null && currentRead.slug == write.slug) {
-            readPageIntoPane(currentRead.slug, keepExistingOnReload = true)
-          }
-        } else {
-          val result = settings.rpc().wikiDiscard(write.id)
-          if (hubSessionGeneration != sessionGen) return@launch
-          latestToast(if (result.discarded) "Discarded." else "That change was already decided.")
-          pendingWrites = pendingWrites.filterNot { it.id == write.id }
-          latestPendingCallback(pendingWrites.size)
-        }
-        if (pendingWrites.isEmpty()) {
-          showPendingSheet = false
-        }
-      } catch (cancel: CancellationException) {
-        throw cancel
-      } catch (e: Exception) {
-        if (hubSessionGeneration != sessionGen) return@launch
-        if (e is RpcCallException && e.code == ErrorCode.NOT_FOUND) {
-          pendingWrites = pendingWrites.filterNot { it.id == write.id }
-          latestPendingCallback(pendingWrites.size)
-          latestToast("That change is no longer waiting.")
-        } else if (e is RpcCallException && e.code == ErrorCode.CONFLICT) {
-          pendingError =
-            write.id to
-              "This page changed since the bot saved this proposal, so nothing was applied. Check the page, then discard this if no longer needed."
-        } else {
-          pendingError = write.id to settingsErrorText(e)
-        }
-      } finally {
-        if (hubSessionGeneration == sessionGen) {
-          pendingBusyId = null
-        }
-      }
-    }
-  }
-
-  LaunchedEffect(hubId) {
-    hubSessionGeneration += 1
-    listGeneration += 1
-    paneGeneration += 1
-    pages = null
-    listLoading = false
-    listError = null
-    pendingWrites = emptyList()
-    pendingFullTexts = emptyMap()
-    pendingLoadingTextIds = emptySet()
-    pendingBusyId = null
-    pendingError = null
-    showPendingSheet = false
-    query = ""
-    openFolders = emptySet()
-    autoExpandedForHub = false
-    extraFolders = emptyList()
-    pane = WikiPane.Browse
-    history = WikiHistoryStack()
-    mutationBusy = false
-    newFolderInitialPrefix = null
-    renameFolderTarget = null
-    latestPendingCallback(0)
-  }
-
-  LaunchedEffect(hubId, isLive) {
-    if (isLive) {
-      refreshListAndPending()
-    }
-  }
-
-  val loadedPages = pages.orEmpty()
-  val tree = remember(loadedPages, extraFolders, query) { buildWikiTree(loadedPages, extraFolders, query) }
-  val rows = remember(tree, openFolders, query) { flattenWikiTree(tree, openFolders, query) }
-  val availableFolders = remember(loadedPages, extraFolders) { wikiAllFolders(loadedPages, extraFolders) }
   val knownSlugs =
-    remember(loadedPages, pane) {
+    remember(loadedPages, state.pane) {
       buildSet {
         loadedPages.forEach { add(it.slug) }
-        when (val current = pane) {
+        when (val current = state.pane) {
           is WikiPane.Read -> current.page?.slug?.let { add(it) }
           is WikiPane.Edit -> current.draft.resolvedSlug().takeIf { it.isNotEmpty() }?.let { add(it) }
           WikiPane.Browse -> Unit
@@ -535,48 +110,50 @@ fun WikiScreen(
       onTrustNewKey = onTrustNewKey,
     )
 
-    when (val currentPane = pane) {
+    when (val currentPane = state.pane) {
       WikiPane.Browse -> {
         WikiBrowsePane(
-          pages = pages,
+          pages = state.pages,
           rows = rows,
-          query = query,
-          isLive = isLive,
-          loading = listLoading,
-          error = listError,
-          pendingCount = pendingWrites.size,
-          onQueryChange = { query = it },
-          onRefresh = { refreshListAndPending() },
-          onNewPage = { folder -> openNewPageEditor(folder = folder) },
-          onNewFolder = { newFolderInitialPrefix = "" },
-          onOpenPending = { showPendingSheet = true },
-          onToggleFolder = { path ->
-            openFolders = if (path in openFolders) openFolders - path else openFolders + path
-          },
-          onRenameFolder = { node -> renameFolderTarget = node },
-          onOpenPage = { slug -> openWikiPage(slug) },
+          query = state.query,
+          isLive = state.isLive,
+          loading = state.listLoading,
+          error = state.listError,
+          pendingCount = state.pendingCount,
+          onQueryChange = { controller.updateQuery(it) },
+          onRefresh = { controller.refreshAll() },
+          onNewPage = { folder -> controller.openNewPageEditor(folder = folder) },
+          onNewFolder = { controller.openNewFolderDialog("") },
+          onOpenPending = { controller.openPendingSheet() },
+          onToggleFolder = { path -> controller.toggleFolder(path) },
+          onRenameFolder = { node -> controller.openRenameFolderDialog(node) },
+          onOpenPage = { slug -> controller.openWikiPage(slug) },
         )
       }
 
       is WikiPane.Read -> {
-        val backlinks = remember(loadedPages, currentPane.slug) { wikiBacklinksOf(loadedPages, currentPane.slug) }
+        val backlinks =
+          remember(loadedPages, currentPane.slug) {
+            wikiBacklinksOf(loadedPages, currentPane.slug)
+          }
         WikiReaderPane(
           slug = currentPane.slug,
           page = currentPane.page,
           revision = currentPane.revision,
+          isLive = state.isLive,
           loading = currentPane.loading,
           error = currentPane.error,
-          busy = mutationBusy,
+          busy = state.mutationBusy,
           knownSlugs = knownSlugs,
           backlinks = backlinks,
-          onBack = { navigateBackFromReader() },
-          onRetry = { readPageIntoPane(currentPane.slug) },
-          onRefresh = { readPageIntoPane(currentPane.slug, keepExistingOnReload = true) },
-          onEdit = { page, revision -> openExistingPageEditor(page, revision) },
-          onDelete = { page, revision -> deletePage(page.slug, revision) },
-          onOpenWikiPage = { slug -> openWikiPage(slug) },
+          onBack = { controller.navigateBackFromReader() },
+          onRetry = { controller.readPageIntoPane(currentPane.slug) },
+          onRefresh = { controller.readPageIntoPane(currentPane.slug, keepExistingOnReload = true) },
+          onEdit = { page, revision -> controller.openExistingPageEditor(page, revision) },
+          onDelete = { slug, revision -> controller.deletePage(slug, revision) },
+          onOpenWikiPage = { slug -> controller.openWikiPage(slug) },
           onCreateWikiPage = { targetSlug, label ->
-            openNewPageEditor(
+            controller.openNewPageEditor(
               slug = targetSlug,
               title = label,
               folder = currentPane.page?.let { if (it.platform == true) "" else wikiFolderOf(it) }.orEmpty(),
@@ -589,79 +166,60 @@ fun WikiScreen(
       }
 
       is WikiPane.Edit -> {
-        val existingRevision = currentPane.draft.base
         WikiEditorPane(
           draft = currentPane.draft,
           initial = currentPane.initial,
           availableFolders = availableFolders,
           knownSlugs = knownSlugs,
-          busy = mutationBusy,
+          isLive = state.isLive,
+          busy = state.mutationBusy,
           error = currentPane.error,
-          onDraftChange = { updated ->
-            pane = currentPane.copy(draft = updated, error = null)
-          },
-          onSave = { saveActiveDraft() },
+          onDraftChange = { updated -> controller.updateDraft(updated) },
+          onSave = { controller.saveActiveDraft() },
           onDelete =
-            if (!currentPane.draft.isNew && existingRevision != null) {
-              { deletePage(currentPane.draft.slug, existingRevision) }
+            if (!currentPane.draft.isNew && currentPane.draft.base != null) {
+              { slug, revision -> controller.deletePage(slug, revision) }
             } else {
               null
             },
-          onCancel = {
-            paneGeneration += 1
-            pane =
-              if (currentPane.fromPage != null && currentPane.fromRevision != null) {
-                WikiPane.Read(
-                  slug = currentPane.fromPage.slug,
-                  page = currentPane.fromPage,
-                  revision = currentPane.fromRevision,
-                  loading = false,
-                )
-              } else {
-                WikiPane.Browse
-              }
-          },
+          onCancel = { controller.cancelEdit() },
           onOpenExternalUrl = onOpenExternalUrl,
         )
       }
     }
   }
 
-  if (showPendingSheet) {
+  if (state.showPendingSheet) {
     WikiPendingSheet(
-      writes = pendingWrites,
-      fullTexts = pendingFullTexts,
-      loadingTextIds = pendingLoadingTextIds,
-      busyId = pendingBusyId,
-      error = pendingError,
-      onReadFullText = { write -> readPendingFullText(write) },
-      onApprove = { decidePendingWrite(it, approve = true) },
-      onDiscard = { decidePendingWrite(it, approve = false) },
-      onDismiss = { showPendingSheet = false },
+      writes = state.pendingWrites,
+      fullTexts = state.pendingFullTexts,
+      loadingTextIds = state.pendingLoadingTextIds,
+      isLive = state.isLive,
+      busyId = state.pendingBusyId,
+      error = state.pendingError,
+      onReadFullText = { write -> controller.readPendingFullText(write) },
+      onApprove = { write -> controller.decidePendingWrite(write, approve = true) },
+      onDiscard = { write -> controller.decidePendingWrite(write, approve = false) },
+      onDismiss = { controller.dismissPendingSheet() },
     )
   }
 
-  newFolderInitialPrefix?.let { prefix ->
+  state.newFolderInitialPrefix?.let { prefix ->
     NewWikiFolderDialog(
       initialValue = prefix,
-      onDismiss = { newFolderInitialPrefix = null },
-      onCreate = { path ->
-        if (path !in extraFolders) {
-          extraFolders = extraFolders + path
-        }
-        revealFolder(path)
-        newFolderInitialPrefix = null
-        latestToast("Folder added. Save a page in it to keep it.")
-      },
+      isLive = state.isLive,
+      onDismiss = { controller.dismissNewFolderDialog() },
+      onCreate = { path -> controller.addLocalFolder(path) },
     )
   }
 
-  renameFolderTarget?.let { target ->
+  state.renameFolderTarget?.let { target ->
     RenameWikiFolderDialog(
       node = target,
-      busy = mutationBusy,
-      onDismiss = { if (!mutationBusy) renameFolderTarget = null },
-      onRename = { newPath -> renameFolder(target.path, newPath) },
+      isLive = state.isLive,
+      busy = state.mutationBusy,
+      onDismiss = { controller.dismissRenameFolderDialog() },
+      onRename = { newPath -> controller.renameFolder(target.path, newPath) },
     )
   }
 }
@@ -852,7 +410,7 @@ private fun WikiBrowsePane(
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.weight(1f),
               )
-              TextButton(onClick = onRefresh) {
+              TextButton(onClick = onRefresh, enabled = isLive) {
                 Text("Retry")
               }
             }
@@ -876,6 +434,7 @@ private fun WikiBrowsePane(
               is WikiTreeRow.FolderRow -> {
                 WikiFolderTreeRow(
                   row = row,
+                  isLive = isLive,
                   onToggle = { onToggleFolder(row.node.path) },
                   onNewPageInFolder = { onNewPage(row.node.path) },
                   onRenameFolder = { onRenameFolder(row.node) },
@@ -903,6 +462,7 @@ private fun WikiBrowsePane(
 @Composable
 private fun WikiFolderTreeRow(
   row: WikiTreeRow.FolderRow,
+  isLive: Boolean,
   onToggle: () -> Unit,
   onNewPageInFolder: () -> Unit,
   onRenameFolder: () -> Unit,
@@ -971,6 +531,7 @@ private fun WikiFolderTreeRow(
       Box {
         IconButton(
           onClick = { menuExpanded = true },
+          enabled = isLive,
           modifier = Modifier.size(36.dp),
         ) {
           Icon(
@@ -983,6 +544,7 @@ private fun WikiFolderTreeRow(
           DropdownMenuItem(
             text = { Text("New page in folder") },
             leadingIcon = { Icon(Icons.Outlined.Add, contentDescription = null) },
+            enabled = isLive,
             onClick = {
               menuExpanded = false
               onNewPageInFolder()
@@ -991,6 +553,7 @@ private fun WikiFolderTreeRow(
           DropdownMenuItem(
             text = { Text("Rename folder") },
             leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null) },
+            enabled = isLive,
             onClick = {
               menuExpanded = false
               onRenameFolder()
@@ -1127,6 +690,7 @@ private fun WikiCenteredState(
 @Composable
 private fun NewWikiFolderDialog(
   initialValue: String,
+  isLive: Boolean,
   onDismiss: () -> Unit,
   onCreate: (String) -> Unit,
 ) {
@@ -1156,7 +720,7 @@ private fun NewWikiFolderDialog(
     confirmButton = {
       Button(
         onClick = { onCreate(trimmed) },
-        enabled = trimmed.isNotEmpty() && error == null,
+        enabled = isLive && trimmed.isNotEmpty() && error == null,
       ) {
         Text("Add folder")
       }
@@ -1172,6 +736,7 @@ private fun NewWikiFolderDialog(
 @Composable
 private fun RenameWikiFolderDialog(
   node: WikiFolderNode,
+  isLive: Boolean,
   busy: Boolean,
   onDismiss: () -> Unit,
   onRename: (String) -> Unit,
@@ -1190,7 +755,7 @@ private fun RenameWikiFolderDialog(
           onValueChange = { targetPath = it },
           label = { Text("Folder path") },
           singleLine = true,
-          enabled = !busy,
+          enabled = isLive && !busy,
           isError = error != null,
           supportingText = {
             Text(error ?: "All pages in this folder and its subfolders will move.")
@@ -1202,7 +767,7 @@ private fun RenameWikiFolderDialog(
     confirmButton = {
       Button(
         onClick = { onRename(trimmed) },
-        enabled = !busy && trimmed.isNotEmpty() && trimmed != node.path && error == null,
+        enabled = isLive && !busy && trimmed.isNotEmpty() && trimmed != node.path && error == null,
       ) {
         Text(if (busy) "Renaming…" else "Rename")
       }

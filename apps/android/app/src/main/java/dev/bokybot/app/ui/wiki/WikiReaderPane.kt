@@ -43,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,7 @@ fun WikiReaderPane(
   slug: String,
   page: WikiPageView?,
   revision: String?,
+  isLive: Boolean,
   loading: Boolean,
   error: String?,
   busy: Boolean,
@@ -72,18 +74,24 @@ fun WikiReaderPane(
   onRetry: () -> Unit,
   onRefresh: () -> Unit,
   onEdit: (WikiPageView, String) -> Unit,
-  onDelete: (WikiPageView, String) -> Unit,
+  onDelete: (slug: String, revision: String) -> Unit,
   onOpenWikiPage: (slug: String) -> Unit,
   onCreateWikiPage: (slug: String, label: String) -> Unit,
   onOpenExternalUrl: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   var menuExpanded by remember { mutableStateOf(false) }
-  var showDeleteConfirm by remember { mutableStateOf(false) }
+  var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+  // Dismiss any stale delete confirmation if the displayed page or its revision changes.
+  LaunchedEffect(page?.slug, revision) {
+    pendingDelete = null
+  }
 
   BackHandler(onBack = onBack)
 
   val writable = page != null && revision != null && page.platform != true
+  val canMutate = writable && isLive && !busy && !loading
 
   Column(modifier = modifier.fillMaxSize()) {
     Row(
@@ -136,7 +144,7 @@ fun WikiReaderPane(
       if (writable && page != null && revision != null) {
         FilledTonalButton(
           onClick = { onEdit(page, revision) },
-          enabled = !busy,
+          enabled = canMutate,
         ) {
           Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(6.dp))
@@ -151,12 +159,13 @@ fun WikiReaderPane(
           DropdownMenuItem(
             text = { Text("Refresh") },
             leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null) },
+            enabled = isLive && !loading,
             onClick = {
               menuExpanded = false
               onRefresh()
             },
           )
-          if (writable) {
+          if (writable && page != null && revision != null) {
             DropdownMenuItem(
               text = { Text("Delete page", color = MaterialTheme.colorScheme.error) },
               leadingIcon = {
@@ -166,9 +175,10 @@ fun WikiReaderPane(
                   tint = MaterialTheme.colorScheme.error,
                 )
               },
+              enabled = canMutate,
               onClick = {
                 menuExpanded = false
-                showDeleteConfirm = true
+                pendingDelete = page.slug to revision
               },
             )
           }
@@ -373,26 +383,28 @@ fun WikiReaderPane(
     }
   }
 
-  if (showDeleteConfirm && page != null && revision != null && page.platform != true) {
+  pendingDelete?.let { (targetSlug, targetRevision) ->
+    val displayTitle = page?.takeIf { it.slug == targetSlug }?.title?.ifBlank { targetSlug } ?: targetSlug
     AlertDialog(
-      onDismissRequest = { showDeleteConfirm = false },
+      onDismissRequest = { pendingDelete = null },
       title = { Text("Delete page?") },
       text = {
-        Text("Permanently delete \"${page.title.ifBlank { page.slug }}\"? This cannot be undone.")
+        Text("Permanently delete \"$displayTitle\"? This cannot be undone.")
       },
       confirmButton = {
         Button(
+          enabled = isLive && !busy && !loading,
           colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
           onClick = {
-            showDeleteConfirm = false
-            onDelete(page, revision)
+            pendingDelete = null
+            onDelete(targetSlug, targetRevision)
           },
         ) {
           Text("Delete")
         }
       },
       dismissButton = {
-        TextButton(onClick = { showDeleteConfirm = false }) {
+        TextButton(onClick = { pendingDelete = null }) {
           Text("Cancel")
         }
       },

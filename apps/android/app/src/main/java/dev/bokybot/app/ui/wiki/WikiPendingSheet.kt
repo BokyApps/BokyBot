@@ -60,6 +60,7 @@ fun WikiPendingSheet(
   writes: List<WikiPendingWrite>,
   fullTexts: Map<String, String>,
   loadingTextIds: Set<String>,
+  isLive: Boolean,
   busyId: String?,
   error: Pair<String, String>?,
   onReadFullText: (WikiPendingWrite) -> Unit,
@@ -134,6 +135,7 @@ fun WikiPendingSheet(
                 write = write,
                 fullText = fullTexts[write.id],
                 loadingFullText = write.id in loadingTextIds,
+                isLive = isLive,
                 isBusy = busyId == write.id,
                 anyBusy = busyId != null,
                 errorMessage = if (error?.first == write.id) error.second else null,
@@ -157,6 +159,7 @@ fun WikiPendingSheet(
       },
       confirmButton = {
         Button(
+          enabled = isLive && busyId == null,
           colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
           onClick = {
             discardTarget = null
@@ -180,6 +183,7 @@ private fun PendingWriteCard(
   write: WikiPendingWrite,
   fullText: String?,
   loadingFullText: Boolean,
+  isLive: Boolean,
   isBusy: Boolean,
   anyBusy: Boolean,
   errorMessage: String?,
@@ -284,7 +288,7 @@ private fun PendingWriteCard(
       if (truncated && fullText == null) {
         TextButton(
           onClick = onReadFullText,
-          enabled = !loadingFullText && !anyBusy,
+          enabled = isLive && !loadingFullText && !anyBusy,
         ) {
           if (loadingFullText) {
             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
@@ -308,7 +312,7 @@ private fun PendingWriteCard(
       ) {
         Button(
           onClick = onApprove,
-          enabled = !anyBusy,
+          enabled = isLive && !anyBusy,
         ) {
           if (isBusy) {
             CircularProgressIndicator(
@@ -322,7 +326,7 @@ private fun PendingWriteCard(
         }
         OutlinedButton(
           onClick = onRequestDiscard,
-          enabled = !anyBusy,
+          enabled = isLive && !anyBusy,
         ) {
           Text("Discard")
         }

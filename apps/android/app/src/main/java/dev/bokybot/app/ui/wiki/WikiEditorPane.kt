@@ -40,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,11 +57,12 @@ fun WikiEditorPane(
   initial: WikiDraft,
   availableFolders: List<String>,
   knownSlugs: Set<String>,
+  isLive: Boolean,
   busy: Boolean,
   error: String?,
   onDraftChange: (WikiDraft) -> Unit,
   onSave: () -> Unit,
-  onDelete: (() -> Unit)?,
+  onDelete: ((slug: String, revision: String) -> Unit)?,
   onCancel: () -> Unit,
   onOpenExternalUrl: (String) -> Unit,
   modifier: Modifier = Modifier,
@@ -68,7 +70,11 @@ fun WikiEditorPane(
   var previewMode by remember { mutableStateOf(false) }
   var folderMenuExpanded by remember { mutableStateOf(false) }
   var showDiscardConfirm by remember { mutableStateOf(false) }
-  var showDeleteConfirm by remember { mutableStateOf(false) }
+  var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+  LaunchedEffect(draft.slug, draft.base) {
+    pendingDelete = null
+  }
 
   val isDirty = draft.isDirty(initial)
   val validationError = draft.validationError()
@@ -103,7 +109,7 @@ fun WikiEditorPane(
       )
       Button(
         onClick = onSave,
-        enabled = !busy && validationError == null,
+        enabled = isLive && !busy && validationError == null,
       ) {
         Text(if (busy) "Saving…" else "Save")
       }
@@ -330,11 +336,12 @@ fun WikiEditorPane(
           modifier = Modifier.fillMaxWidth(),
         )
 
-        if (onDelete != null) {
+        val existingBase = draft.base
+        if (onDelete != null && !draft.isNew && existingBase != null) {
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
           TextButton(
-            onClick = { showDeleteConfirm = true },
-            enabled = !busy,
+            onClick = { pendingDelete = draft.slug to existingBase },
+            enabled = isLive && !busy,
           ) {
             Icon(
               imageVector = Icons.Outlined.DeleteOutline,
@@ -376,29 +383,32 @@ fun WikiEditorPane(
     )
   }
 
-  if (showDeleteConfirm && onDelete != null) {
-    AlertDialog(
-      onDismissRequest = { showDeleteConfirm = false },
-      title = { Text("Delete page?") },
-      text = {
-        Text("Permanently delete \"${draft.title.ifBlank { draft.slug }}\"? This cannot be undone.")
-      },
-      confirmButton = {
-        Button(
-          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-          onClick = {
-            showDeleteConfirm = false
-            onDelete()
-          },
-        ) {
-          Text("Delete")
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { showDeleteConfirm = false }) {
-          Text("Cancel")
-        }
-      },
-    )
+  pendingDelete?.let { (targetSlug, targetRevision) ->
+    if (onDelete != null) {
+      AlertDialog(
+        onDismissRequest = { pendingDelete = null },
+        title = { Text("Delete page?") },
+        text = {
+          Text("Permanently delete \"${draft.title.ifBlank { targetSlug }}\"? This cannot be undone.")
+        },
+        confirmButton = {
+          Button(
+            enabled = isLive && !busy,
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+            onClick = {
+              pendingDelete = null
+              onDelete(targetSlug, targetRevision)
+            },
+          ) {
+            Text("Delete")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { pendingDelete = null }) {
+            Text("Cancel")
+          }
+        },
+      )
+    }
   }
 }
