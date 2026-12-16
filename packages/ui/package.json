@@ -17,7 +17,8 @@
     "e2e:mobile": "bun run testing/layout-e2e.ts --mobile-only",
     "e2e:inline-editor": "bun run testing/inline-editor-e2e.ts",
     "e2e:folders": "bun run testing/folder-picker-e2e.ts",
-    "e2e:chat-list": "bun run testing/chat-list-e2e.ts"
+    "e2e:chat-list": "bun run testing/chat-list-e2e.ts",
+    "e2e:image-upload": "bun run testing/image-upload-e2e.ts"
   },
   "dependencies": {
     "@bokybot/client": "workspace:*",
