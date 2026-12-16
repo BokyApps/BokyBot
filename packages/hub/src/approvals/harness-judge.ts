@@ -1,6 +1,14 @@
 /** Tool-less, single-turn Approval brain reviews on managed accounts (OB-07/87/88).
  * Antigravity is never eligible for automated reviews (OB-99). */
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,7 +21,12 @@ import {
 import type { ResolvedModel } from "../agent/loop.ts";
 import type { LlmRequest } from "../providers/types.ts";
 import { GROK_ACTING_TOOLS, grokOutOfCredits } from "../runtimes/grok.ts";
-import { type JudgeSlot, type JudgeSource, judgeChain } from "./judge-chain.ts";
+import {
+  type JudgeSlot,
+  type JudgeSource,
+  judgeChain,
+  REFUSAL_PATTERN,
+} from "./judge-chain.ts";
 
 /** OB-87: a judgement this small is where the weak models fail; Sonnet did every case. */
 export const CLAUDE_JUDGE_MODEL = "sonnet";
@@ -221,13 +234,51 @@ async function spawnTurn(
   }
 }
 
-const REFUSAL =
-  /(permission-denied|I['’]m sorry,\s*I can['’]t help with that request|content[_ ]policy|safety[_ ]filter)/i;
+const GROK_JUDGE_DISALLOWED_TOOLS = `${GROK_ACTING_TOOLS},web_search,x_search,WebSearch,XSearch,Bash,Edit,Write,Read,WebFetch,MCPTool`;
+
+/**
+ * Stages an isolated ephemeral HOME/GROK_HOME inside `cwd` for unsandboxed Grok judge turns,
+ * copying only a regular non-symlink `auth.json` (0o600) so persistent bot-writable settings,
+ * hooks, `.claude/`, or MCP configs can never execute during a review.
+ */
+async function isolateGrokEnv(
+  cwd: string,
+  baseEnv: Record<string, string>,
+): Promise<Record<string, string>> {
+  const ephemeralHome = join(cwd, "grok-home");
+  const ephemeralGrokHome = join(ephemeralHome, ".grok");
+  await mkdir(ephemeralGrokHome, { recursive: true, mode: 0o700 });
+  const sourceGrokDir =
+    baseEnv.GROK_HOME || (baseEnv.HOME ? join(baseEnv.HOME, ".grok") : "");
+  if (sourceGrokDir) {
+    const dirStat = await lstat(sourceGrokDir).catch(() => null);
+    if (dirStat && !dirStat.isSymbolicLink() && dirStat.isDirectory()) {
+      const srcAuth = join(sourceGrokDir, "auth.json");
+      const authStat = await lstat(srcAuth).catch(() => null);
+      if (authStat && !authStat.isSymbolicLink() && authStat.isFile()) {
+        const bytes = await readFile(srcAuth).catch(() => null);
+        if (bytes) {
+          await writeFile(join(ephemeralGrokHome, "auth.json"), bytes, {
+            mode: 0o600,
+            flag: "wx",
+          });
+        }
+      }
+    }
+  }
+  return { ...baseEnv, HOME: ephemeralHome, GROK_HOME: ephemeralGrokHome };
+}
+
 const AUTH =
   /(Failed to authenticate|OAuth (?:session|token)[^\n]*(?:expired|refresh)|could not be refreshed|Not logged in|Please run \/?login|Invalid API key|authentication_error|You are not authenticated|not signed in|login required)/i;
 const USAGE =
   /(usage limit|rate[- ]limit|quota|out of credits|\b429\b|\b402\b)/i;
-function infraFailure(stdout: string, stderr: string) {
+const TRANSIENT =
+  /(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|network error|socket hang up|service unavailable|bad gateway|gateway timeout|\b502\b|\b503\b|\b504\b)/i;
+function infraFailure(
+  stdout: string,
+  stderr: string,
+): JudgeFailReason | undefined {
   if (
     stdout.trim().length > 1024 ||
     /\b(?:ALLOW|DENY|ESCALATE)\b/i.test(stdout)
@@ -236,6 +287,7 @@ function infraFailure(stdout: string, stderr: string) {
   const all = `${stdout}\n${stderr}`;
   if (AUTH.test(all)) return "auth";
   if (USAGE.test(all) || grokOutOfCredits(all)) return "usage-limit";
+  if (TRANSIENT.test(all)) return "exit-nonzero";
   return;
 }
 
@@ -247,6 +299,7 @@ export interface HarnessJudgeResolver {
   ): ResolvedModel | null;
   anyManaged(): ResolvedModel | null;
   judgesFor(bot: Bot): JudgeCandidate[];
+  ownCandidateForBot(bot: Bot): JudgeCandidate | null;
   ownerHarnessCandidates(): JudgeCandidate[];
   candidateForBrain(brain: BotBrain): JudgeCandidate | null;
   isCooled(id: ManagedRuntimeId, accountId: string): boolean;
@@ -279,6 +332,16 @@ export function harnessJudgeResolver(
     });
   const judgesFor = (bot: Bot) =>
     bot.brain && bot.brain.kind !== "api" ? candidates(bot.brain) : [];
+  const ownCandidateForBot = (bot: Bot): JudgeCandidate | null => {
+    if (!bot.brain || bot.brain.kind === "api") return null;
+    if (!MANAGED.has(bot.brain.runtimeId)) return null;
+    const id = bot.brain.runtimeId as ManagedRuntimeId;
+    if (!options.enabled(id)) return null;
+    const accountId = bot.brain.accountId ?? "default";
+    if (options.accountExists && !options.accountExists(id, accountId))
+      return null;
+    return { id, accountId, model: defaultModel(id) };
+  };
   const explicit = (brain: BotBrain) =>
     candidateForBrain(brain, options.enabled, options.accountExists);
 
@@ -327,11 +390,10 @@ export function harnessJudgeResolver(
       const found = await options.binary(id);
       if (signal.aborted) return aborted();
       if (!found) return failed("no-binary");
+      const version = typeof found === "string" ? undefined : found.version;
       if (
         id === "grok" &&
-        typeof found !== "string" &&
-        found.version !== undefined &&
-        !GROK_JUDGE_TESTED_VERSION.test(found.version)
+        (!version || !GROK_JUDGE_TESTED_VERSION.test(version))
       )
         return failed("version");
       const binary = typeof found === "string" ? found : found.path;
@@ -345,6 +407,9 @@ export function harnessJudgeResolver(
       try {
         if (signal.aborted) return aborted();
         const answer = join(cwd, "answer.txt");
+        const baseEnv = options.env(id, accountId);
+        const childEnv =
+          id === "grok" ? await isolateGrokEnv(cwd, baseEnv) : baseEnv;
         const argv =
           id === "grok"
             ? [
@@ -357,7 +422,7 @@ export function harnessJudgeResolver(
                 "--tools",
                 "",
                 "--disallowed-tools",
-                `${GROK_ACTING_TOOLS},web_search,x_search`,
+                GROK_JUDGE_DISALLOWED_TOOLS,
                 "--permission-mode",
                 "dontAsk",
                 "--disable-web-search",
@@ -417,7 +482,7 @@ export function harnessJudgeResolver(
         const out = await run({
           argv,
           cwd,
-          env: options.env(id, accountId),
+          env: childEnv,
           stdin: content("user"),
           signal,
         }).catch(() => null);
@@ -438,13 +503,13 @@ export function harnessJudgeResolver(
         if (!out) return failed("spawn");
         const { code, stdout, stderr = "" } = out;
         if (code !== 0) {
-          if (REFUSAL.test(`${stdout}\n${stderr}`))
+          if (REFUSAL_PATTERN.test(`${stdout}\n${stderr}`))
             return spoiled("content-refused", code);
           const infra = infraFailure(stdout, stderr);
           if (infra) return failed(infra, code);
-          return stdout
-            ? spoiled("partial-exit", code)
-            : failed("exit-nonzero", code);
+          if (stdout.trim() === "" && stderr.trim() === "")
+            return failed("exit-nonzero", code);
+          return spoiled("partial-exit", code);
         }
         if (size > OUTPUT_LIMIT || stdout.length > OUTPUT_LIMIT)
           return spoiled("overflow", code);
@@ -519,6 +584,7 @@ export function harnessJudgeResolver(
     attempt,
     isCooled,
     judgesFor,
+    ownCandidateForBot,
     ownerHarnessCandidates: () => candidates(),
     candidateForBrain: explicit,
     forBot: (bot) => fromCandidates(judgesFor(bot)),

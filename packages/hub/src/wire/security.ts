@@ -201,8 +201,9 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
       return accountId === "default" && !harnessNotReady(row);
     },
   });
-  // Explicit API selection is Hub-wide. Every automatic slot belongs to the
-  // run user, including the payer for a backup or last-resort API call.
+  // D-06 tenant & billing isolation: the owner's configured Approval brain (harness or API)
+  // and owner harnesses serve only the owner's runs. Every slot for a member belongs to
+  // that member, never billing or routing prompts through the owner's private providers.
   const resolveJudgeModel = (
     bot: Bot,
     userId: UserId,
@@ -232,7 +233,7 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
       });
     };
     const chosen = storage.runtimeSettings.approvalBrainRef();
-    if (chosen) {
+    if (chosen && isOwner) {
       if (chosen.kind !== "api") harness("approval-brain", chosen);
       else if (chosen.providerId && chosen.model) {
         const ref = { providerId: chosen.providerId, model: chosen.model };
@@ -272,6 +273,26 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
           });
       }
     };
+    const botBackup = (source: "boss-backup" | "requester-backup", b: Bot) => {
+      const backup = b.backupBrain;
+      if (!backup) return;
+      if (backup.kind !== "api") harness(source, backup);
+      else if (
+        b.userId === userId &&
+        backup.providerId &&
+        backup.model &&
+        deps.resolveBrainApi
+      ) {
+        const ref = { providerId: backup.providerId, model: backup.model };
+        api(source, ref, () => {
+          if (!approvalModelUsable(storage, userId, ref)) return null;
+          const resolved = deps.resolveBrainApi?.(userId, ref, b.id) ?? null;
+          return resolved && backup.reasoning
+            ? { ...resolved, reasoningEffort: backup.reasoning }
+            : resolved;
+        });
+      }
+    };
     const boss = storage.bots
       .list(userId)
       .find((b) => b.primary === true && b.userId === userId);
@@ -279,23 +300,15 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
       if (boss.brain && boss.brain.kind !== "api")
         harness("boss-brain", boss.brain);
       else botModel("boss-brain", boss);
-      const backup = boss.backupBrain;
-      if (backup && backup.kind !== "api") harness("boss-backup", backup);
-      else if (backup?.providerId && backup.model && deps.resolveBrainApi) {
-        const ref = { providerId: backup.providerId, model: backup.model };
-        api("boss-backup", ref, () => {
-          if (!approvalModelUsable(storage, userId, ref)) return null;
-          const resolved = deps.resolveBrainApi?.(userId, ref, boss.id) ?? null;
-          return resolved && backup.reasoning
-            ? { ...resolved, reasoningEffort: backup.reasoning }
-            : resolved;
-        });
-      }
+      botBackup("boss-backup", boss);
     }
     if (!bot.brain || bot.brain.kind === "api") botModel("requester", bot);
-    else if (isOwner)
-      for (const candidate of harnessJudge.judgesFor(bot))
-        slots.push({ kind: "harness", source: "requester", candidate });
+    else if (isOwner) {
+      const own = harnessJudge.ownCandidateForBot(bot);
+      if (own)
+        slots.push({ kind: "harness", source: "requester", candidate: own });
+    }
+    botBackup("requester-backup", bot);
     if (isOwner)
       for (const candidate of harnessJudge.ownerHarnessCandidates())
         slots.push({ kind: "harness", source: "owner-harness", candidate });

@@ -829,4 +829,27 @@ describe("Approval brain copy, ORIGIN fencing, and anti-spoof", () => {
       "The Approval brain's reply was unclear or incomplete",
     );
   });
+
+  test("API refusal error (code: 'refused') and reasoning-then-error escalate even on untainted routine calls (never fail open)", async () => {
+    for (const events of [
+      [
+        {
+          type: "error" as const,
+          code: "refused" as const,
+          message: "blocked",
+        },
+      ],
+      [
+        { type: "reasoning" as const, text: "thinking about this command" },
+        { type: "error" as const, message: "connection reset" },
+      ],
+    ]) {
+      const { judge } = judgeWith([events]);
+      const verdict = await judge(input({ risk: "exec", taintSources: [] }));
+      expect(verdict.verdict).toBe("escalate");
+      expect(verdict.verdict === "escalate" ? verdict.reason : "").toContain(
+        "The Approval brain's reply was unclear or incomplete",
+      );
+    }
+  });
 });

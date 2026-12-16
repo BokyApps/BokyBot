@@ -6,11 +6,15 @@ import type {
   JudgeFailReason,
 } from "./harness-judge.ts";
 
+export const REFUSAL_PATTERN =
+  /(permission-denied|I['’]m sorry,\s*I can['’]t help with that request|content[_ ]policy|content[_ ]filter(?:ing)?|safety[_ ]filter|usage[_ ]policy|invalid_prompt|"stop_reason"\s*:\s*"refusal")/i;
+
 export type JudgeSource =
   | "approval-brain"
   | "boss-brain"
   | "boss-backup"
   | "requester"
+  | "requester-backup"
   | "owner-harness"
   | "user-api";
 export type JudgeSlot = { source: JudgeSource } & (
@@ -127,15 +131,25 @@ export function judgeChain(
                 ? { reasoningEffort: resolved.reasoningEffort }
                 : {}),
             })) {
-              if (!started && event.type === "error") {
-                reason = "error";
-                break;
-              }
-              if (started && event.type === "error") {
+              if (event.type === "error") {
+                if (
+                  event.code === "refused" ||
+                  REFUSAL_PATTERN.test(event.message)
+                ) {
+                  apiSpoiled = true;
+                  reason = "content-refused";
+                  yield { type: "done", reason: "length" };
+                  return;
+                }
+                if (!started) {
+                  reason = "error";
+                  break;
+                }
                 apiSpoiled = true;
                 reason = "error";
               }
               if (
+                event.type === "reasoning" ||
                 event.type === "text" ||
                 event.type === "tool_call" ||
                 event.type === "done"

@@ -67,6 +67,7 @@ export const GROK_ACTING_TOOLS = [
   "GenerateImage",
   "GenerateVideo",
   "image_to_video",
+  "reference_to_video",
   "create_goal",
   "update_goal",
   "monitor",

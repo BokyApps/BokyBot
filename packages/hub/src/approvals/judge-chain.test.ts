@@ -367,4 +367,108 @@ describe("judgeChain", () => {
     ]);
     expect(fallbackCalled).toBe(0);
   });
+
+  test("API slot: reasoning-then-error stops fallback (never retries after thinking starts)", async () => {
+    let fallbackCalled = 0;
+    const reasoningThenErr = new MockLlm([
+      [
+        { type: "reasoning", text: "checking whether this is safe" },
+        { type: "error", message: "connection dropped" },
+      ],
+    ]);
+    const okLlm = new MockLlm([reply({ text: "ALLOW" })]);
+    const logged: Array<{ result: string; reason: string | undefined }> = [];
+    const chain = judgeChain(
+      [
+        {
+          kind: "api",
+          source: "boss-brain",
+          provider: "prv_1",
+          model: "m1",
+          resolve: () => ({ llm: reasoningThenErr, model: "m1" }),
+        },
+        {
+          kind: "api",
+          source: "user-api",
+          provider: "prv_2",
+          model: "m2",
+          resolve: () => {
+            fallbackCalled++;
+            return { llm: okLlm, model: "m2" };
+          },
+        },
+      ],
+      {
+        harness: {
+          attempt: async () => ({ kind: "failed", reason: "disabled", ms: 0 }),
+          isCooled: () => false,
+        },
+        onAttempt: (a) => logged.push({ result: a.result, reason: a.reason }),
+      },
+    );
+    if (!chain) throw new Error("expected chain");
+    const events = await collect(chain.llm.stream(baseRequest()));
+    expect(events.some((e) => e.type === "reasoning")).toBe(true);
+    expect(events.at(-1)).toEqual({
+      type: "error",
+      message: "connection dropped",
+    });
+    expect(fallbackCalled).toBe(0);
+    expect(logged).toEqual([{ result: "spoiled", reason: "error" }]);
+  });
+
+  test("API slot: pre-text safety refusal (code: 'refused' or refusal text) stops fallback immediately and emits done: length", async () => {
+    for (const errEvent of [
+      { type: "error" as const, code: "refused" as const, message: "blocked" },
+      {
+        type: "error" as const,
+        message: "Response blocked by content_filter policy",
+      },
+    ]) {
+      let fallbackCalled = 0;
+      const refusedLlm = new MockLlm([[errEvent]]);
+      const okLlm = new MockLlm([reply({ text: "ALLOW" })]);
+      const logged: Array<{ result: string; reason: string | undefined }> = [];
+      const chain = judgeChain(
+        [
+          {
+            kind: "api",
+            source: "boss-brain",
+            provider: "prv_1",
+            model: "m1",
+            resolve: () => ({ llm: refusedLlm, model: "m1" }),
+          },
+          {
+            kind: "api",
+            source: "user-api",
+            provider: "prv_2",
+            model: "m2",
+            resolve: () => {
+              fallbackCalled++;
+              return { llm: okLlm, model: "m2" };
+            },
+          },
+        ],
+        {
+          harness: {
+            attempt: async () => ({
+              kind: "failed",
+              reason: "disabled",
+              ms: 0,
+            }),
+            isCooled: () => false,
+          },
+          onAttempt: (a) => logged.push({ result: a.result, reason: a.reason }),
+        },
+      );
+      if (!chain) throw new Error("expected chain");
+      expect(await collect(chain.llm.stream(baseRequest()))).toEqual([
+        { type: "done", reason: "length" },
+      ]);
+      expect(fallbackCalled).toBe(0);
+      expect(logged).toEqual([
+        { result: "spoiled", reason: "content-refused" },
+      ]);
+    }
+  });
 });

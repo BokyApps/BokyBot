@@ -330,13 +330,17 @@ export function createBrains(options: BrainHandlerOptions): {
               "approval brain: choose Claude Code, Codex, Grok, or an API brain",
             );
           }
+          let autoEnabled = false;
           storage.db.transaction(() => {
             storage.runtimeSettings.setApprovalBrain(brain);
             const runtime =
               brain?.kind === "harness"
                 ? ManagedRuntimeId.parse(brain.runtimeId)
                 : undefined;
-            if (runtime) storage.runtimeSettings.setEnabled(runtime, true);
+            if (runtime) {
+              autoEnabled = !storage.runtimeSettings.enabled(runtime);
+              storage.runtimeSettings.setEnabled(runtime, true);
+            }
             const ts = now();
             const id = storage.audit.open({
               userId,
@@ -356,6 +360,7 @@ export function createBrains(options: BrainHandlerOptions): {
               closedAt: ts,
             });
           })();
+          if (autoEnabled) options.onChange?.();
           return { brain };
         },
         "brain.swarm.set": (conn, { brain, allowSwarm }) => {

@@ -38,6 +38,7 @@ import {
 import type { ResolvedModel } from "../agent/loop.ts";
 import type { LlmFinishReason } from "../providers/types.ts";
 import { stripInvisible } from "../tools/types.ts";
+import { REFUSAL_PATTERN } from "./judge-chain.ts";
 
 export interface JudgeContext {
   /** The user's own messages before the request, oldest first. */
@@ -394,7 +395,10 @@ export function createModelJudge(options: {
         ],
         signal,
       })) {
-        if (e.type === "text") {
+        if (e.type === "reasoning") {
+          if (doneReason !== null) return unclear();
+          started = true;
+        } else if (e.type === "text") {
           if (doneReason !== null) return unclear();
           started = true;
           text += e.text;
@@ -402,7 +406,14 @@ export function createModelJudge(options: {
         } else if (e.type === "tool_call") {
           return unclear();
         } else if (e.type === "error") {
-          return started ? unclear() : unavailable("failed");
+          if (
+            started ||
+            e.code === "refused" ||
+            REFUSAL_PATTERN.test(e.message)
+          ) {
+            return unclear();
+          }
+          return unavailable("failed");
         } else if (e.type === "done") {
           if (doneReason !== null) return unclear();
           doneReason = e.reason;

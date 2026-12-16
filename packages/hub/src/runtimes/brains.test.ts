@@ -398,10 +398,13 @@ test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Bra
     runtimeId: "grok",
     accountId: "default",
   } as const;
+  const beforeAutoEnable = h.onChangeCalls();
+  expect(h.storage.runtimeSettings.enabled("grok")).toBe(false);
   expect(await h.call("brain.approval.set", { brain: grok })).toEqual({
     brain: grok,
   });
   expect(h.storage.runtimeSettings.enabled("grok")).toBe(true);
+  expect(h.onChangeCalls()).toBe(beforeAutoEnable + 1);
   const error = await h.failure(() =>
     h.call("brain.approval.set", {
       brain: { ...grok, runtimeId: "antigravity" },

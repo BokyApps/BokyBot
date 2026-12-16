@@ -722,3 +722,44 @@ test("a configured Approval brain is named", async () => {
   const q = await mount(h);
   expect(q.getByText("Grok · Default account · grok-4.7")).toBeTruthy();
 });
+
+test("an unavailable configured Approval brain is labelled as falling back to Automatic", async () => {
+  const h = hub();
+  h.client.request = async (method) => {
+    if (String(method) === "brain.approval.get") {
+      return {
+        brain: {
+          kind: "harness",
+          runtimeId: "claude-code",
+          accountId: "removed-acct",
+        },
+      } as never;
+    }
+    if (String(method) === "brain.list") {
+      return {
+        brains: [
+          {
+            id: "harness:claude-code:default",
+            ref: {
+              kind: "harness",
+              runtimeId: "claude-code",
+              accountId: "default",
+            },
+            label: "Claude Code",
+            ready: true,
+            models: [],
+          },
+        ],
+      } as never;
+    }
+    return {} as never;
+  };
+  const q = await mount(h);
+  await rtl.waitFor(() => {
+    expect(
+      q.getByText(
+        "Claude Code · removed-acct (unavailable — using Automatic fallback)",
+      ),
+    ).toBeTruthy();
+  });
+});

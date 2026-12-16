@@ -69,15 +69,17 @@ or command is clipped with a note, never refused as unshowable. An unattended ro
 a card, so a call the Approval brain won't approve there is refused with its reason.
 
 Which brain reviews approvals (`packages/hub/src/wire/security.ts`, `packages/hub/src/approvals/judge-chain.ts`):
-1. The explicitly configured Approval brain (`brain.approval.set`, API or ready Claude Code / Codex / Grok account);
-2. The user's primary bot's (Boss's) brain, then Boss's `backupBrain`;
-3. The requesting bot's brain;
+1. For the Hub owner, the explicitly configured Approval brain (`brain.approval.set`, API or ready Claude Code / Codex / Grok account);
+2. The run user's primary bot's (Boss's) brain, then Boss's `backupBrain`;
+3. The requesting bot's own brain, then its `backupBrain`;
 4. For the Hub owner, all enabled ready accounts across Claude Code, Codex, and Grok (`grok-4.7`);
-5. As final fallback, the run user's own enabled API providers (never charging the owner for a member's run, and never running owner harnesses for member runs).
+5. As final fallback, the run user's own enabled API providers.
+
+Tenant & billing isolation: the owner's configured Approval brain (harness or API) and owner harnesses serve only the owner's runs — a non-owner member's runs always use the member's own brains and enabled API providers, never billing or routing prompts through the owner's private providers.
 
 **Antigravity** is never eligible as an Approval brain because automated approval checks risk breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead.
 
-Short infrastructure failures before any output (unready/missing accounts, expired OAuth, usage limits, transport errors) advance to the next eligible brain (with a cooldown on auth/quota failures). Partial answers, unclear replies, or upstream content/safety refusals (e.g. HTTP 403 `permission-denied`) stop fallback immediately and always escalate to you (never failing open). If no brain can answer at all:
+Short infrastructure failures before any output (unready/missing accounts, expired OAuth, usage limits, transient network/5xx errors) advance to the next eligible brain (with a cooldown on auth/quota failures). Partial answers, reasoning-then-error streams, unrecognized stderr errors, unclear replies, or upstream content/safety refusals (`code: "refused"`, HTTP 403 `permission-denied`, content/safety/usage policy filters) stop fallback immediately and always escalate to you (never failing open). If no brain can answer at all:
 
 - **fail open** for an untainted routine call (not destructive, not root, not a secret place): allowed and logged;
 - **fail closed** for a destructive, root, secret-place, or tainted call (and any unclear, truncated, refused, or tool-calling reply): it asks you with a neutral informational callout explaining that the Approval brain couldn't check it or left it to you.

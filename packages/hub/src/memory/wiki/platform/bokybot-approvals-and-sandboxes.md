@@ -70,13 +70,14 @@ The **Approval brain** can be picked in **Settings → Brains** with **Use for a
 viewed and opened from **Settings → Security and Approvals**): choose a ready Claude Code, Codex,
 or Grok account, or an enabled API brain. Antigravity is blocked for approvals because automated
 approval checks risk breaching Google's Terms of Service — pick Claude Code, Codex, Grok, or an
-API brain instead. When set to Automatic (or if the picked brain is unavailable), Auto tries
-Boss's brain, Boss's backup brain, the requesting bot's brain, the owner's ready eligible harness
-accounts (Claude Code, Codex, Grok), and finally the run user's own enabled API providers. Partial
-answers or safety refusals stop fallback immediately and ask you. If no brain can review at all,
-a high-risk or tainted action asks you with a clear note explaining the Approval brain wasn't
-available (fail closed). Only one brain judges at a time, and its card shows a green **Approvals**
-badge even when closed.
+API brain instead. The owner's configured Approval brain and harnesses apply only to the owner's
+runs; members always use their own brains and enabled API providers. When set to Automatic (or if
+the picked brain is unavailable), Auto tries Boss's brain, Boss's backup brain, the requesting
+bot's brain and its backup brain, the owner's ready eligible harness accounts (Claude Code, Codex,
+Grok), and finally the run user's own enabled API providers. Partial answers or safety refusals
+stop fallback immediately and ask you. If no brain can review at all, a high-risk or tainted action
+asks you with a clear note explaining the Approval brain wasn't available (fail closed). Only one
+brain judges at a time, and its card shows a green **Approvals** badge even when closed.
 The same Approval brain also runs the **progress check** on long runs, chats and project cards (every 10
 minutes: still moving, or stuck?); it only adds a line to the trace and never stops a run
 (see [[bokybot-chat]], "Long runs and the progress check").

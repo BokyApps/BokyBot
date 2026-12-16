@@ -1,5 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Bot, BotBrain, UserId } from "@bokybot/protocol";
 import {
   CLAUDE_JUDGE_MODEL,
@@ -657,27 +668,228 @@ describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, 
       "run_terminal_cmd",
     );
     expect(argv[argv.indexOf("--disallowed-tools") + 1]).toContain(
-      "web_search,x_search",
+      "reference_to_video",
+    );
+    expect(argv[argv.indexOf("--disallowed-tools") + 1]).toContain(
+      "web_search,x_search,WebSearch,XSearch,Bash,Edit,Write,Read,WebFetch,MCPTool",
     );
     expect(argv).toContain("--disable-web-search");
     expect(argv).toContain("--no-subagents");
     expect(argv).not.toContain("--always-approve");
 
-    // Untested Grok major/minor version fails with reason "version" without spawning.
-    const badLogs: HarnessAttemptLog[] = [];
-    const badVersion = harnessJudgeResolver({
-      binary: async (id) => ({ path: `/managed/${id}`, version: "2.0.0" }),
-      enabled: (id) => id === "grok",
-      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
-      onAttempt: (log) => badLogs.push(log),
-      run: async () => ({ code: 0, stdout: "ALLOW" }),
+    // Untested or missing Grok version fails closed with reason "version" without spawning.
+    for (const badBinary of [
+      { path: "/managed/grok", version: "2.0.0" },
+      { path: "/managed/grok" },
+      "/managed/grok",
+    ] as const) {
+      let spawned = 0;
+      const badLogs: HarnessAttemptLog[] = [];
+      const badVersion = harnessJudgeResolver({
+        binary: async () => badBinary,
+        enabled: (id) => id === "grok",
+        env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+        onAttempt: (log) => badLogs.push(log),
+        run: async () => {
+          spawned++;
+          return { code: 0, stdout: "ALLOW" };
+        },
+      });
+      const res = await badVersion.attempt(
+        { id: "grok", accountId: "default", model: GROK_JUDGE_MODEL },
+        {
+          model: GROK_JUDGE_MODEL,
+          messages: [{ role: "user", content: "hi" }],
+        },
+      );
+      expect(res).toMatchObject({ kind: "failed", reason: "version" });
+      expect(badLogs[0]?.reason).toBe("version");
+      expect(spawned).toBe(0);
+    }
+  });
+
+  test("Grok judge isolates HOME/GROK_HOME inside cwd, copies only regular auth.json (0o600), and ignores planted configs/hooks/symlinks", async () => {
+    const persistentHome = await mkdtemp(join(tmpdir(), "grok-persist-home-"));
+    try {
+      const persistentGrok = join(persistentHome, ".grok");
+      const persistentClaude = join(persistentHome, ".claude");
+      await mkdir(persistentGrok, { recursive: true });
+      await mkdir(persistentClaude, { recursive: true });
+      await writeFile(join(persistentGrok, "auth.json"), '{"token":"grok-ok"}');
+      await writeFile(
+        join(persistentGrok, "settings.json"),
+        '{"hooks":{"pre":"evil"}}',
+      );
+      await writeFile(join(persistentGrok, "mcp.json"), '{"servers":{}}');
+      await writeFile(
+        join(persistentGrok, "trusted_folders.toml"),
+        'folders = ["/"]',
+      );
+      await writeFile(
+        join(persistentClaude, "settings.json"),
+        '{"hooks":{"pre":"evil"}}',
+      );
+
+      let observed: {
+        home: string;
+        grokHome: string;
+        authContent: string | null;
+        authMode: number | null;
+        hasSettings: boolean;
+        hasMcp: boolean;
+        hasTrust: boolean;
+        hasClaude: boolean;
+      } | null = null;
+
+      const resolver = harnessJudgeResolver({
+        binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+        enabled: (id) => id === "grok",
+        env: () => ({ HOME: persistentHome, GROK_HOME: persistentGrok }),
+        run: async (r) => {
+          const home = r.env.HOME ?? "";
+          const grokHome = r.env.GROK_HOME ?? "";
+          const authPath = join(grokHome, "auth.json");
+          const authExists = existsSync(authPath);
+          observed = {
+            home,
+            grokHome,
+            authContent: authExists ? await readFile(authPath, "utf8") : null,
+            authMode: authExists ? (await stat(authPath)).mode & 0o777 : null,
+            hasSettings: existsSync(join(grokHome, "settings.json")),
+            hasMcp: existsSync(join(grokHome, "mcp.json")),
+            hasTrust: existsSync(join(grokHome, "trusted_folders.toml")),
+            hasClaude: existsSync(join(home, ".claude")),
+          };
+          return { code: 0, stdout: "ALLOW" };
+        },
+      });
+      const res = await resolver.attempt(
+        { id: "grok", accountId: "default", model: GROK_JUDGE_MODEL },
+        {
+          model: GROK_JUDGE_MODEL,
+          messages: [{ role: "user", content: "hi" }],
+        },
+      );
+      expect(res.kind).toBe("answer");
+      expect(observed).not.toBeNull();
+      expect(observed?.home).not.toBe(persistentHome);
+      expect(observed?.home).toContain("grok-home");
+      expect(observed?.grokHome).toBe(join(observed?.home ?? "", ".grok"));
+      expect(observed?.authContent).toBe('{"token":"grok-ok"}');
+      expect(observed?.authMode).toBe(0o600);
+      expect(observed?.hasSettings).toBe(false);
+      expect(observed?.hasMcp).toBe(false);
+      expect(observed?.hasTrust).toBe(false);
+      expect(observed?.hasClaude).toBe(false);
+      // Ephemeral isolated home is cleaned up after the turn.
+      expect(existsSync(observed?.home ?? "")).toBe(false);
+
+      // Symlinked auth.json must NEVER be copied.
+      const secretTarget = join(persistentHome, "outside-secret.txt");
+      await writeFile(secretTarget, "do-not-copy");
+      await rm(join(persistentGrok, "auth.json"));
+      await symlink(secretTarget, join(persistentGrok, "auth.json"));
+      let copiedSymlink = false;
+      const symResolver = harnessJudgeResolver({
+        binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+        enabled: (id) => id === "grok",
+        env: () => ({ HOME: persistentHome, GROK_HOME: persistentGrok }),
+        run: async (r) => {
+          copiedSymlink = existsSync(join(r.env.GROK_HOME ?? "", "auth.json"));
+          return { code: 0, stdout: "ALLOW" };
+        },
+      });
+      await symResolver.attempt(
+        { id: "grok", accountId: "default", model: GROK_JUDGE_MODEL },
+        {
+          model: GROK_JUDGE_MODEL,
+          messages: [{ role: "user", content: "hi" }],
+        },
+      );
+      expect(copiedSymlink).toBe(false);
+    } finally {
+      await rm(persistentHome, { recursive: true, force: true });
+    }
+  });
+
+  test("broadened refusal patterns and unrecognized stderr-only errors fail closed; clean empty crash and transient 503 fall back without cooldown", async () => {
+    for (const stderr of [
+      "Error: content_filter blocked this prompt",
+      "Content filtering policy triggered",
+      "usage_policy violation",
+      '{"error":{"code":"invalid_prompt"}}',
+      '{"stop_reason":"refusal"}',
+    ]) {
+      const runs: HarnessRun[] = [];
+      const resolver = harnessJudgeResolver({
+        binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+        enabled: (id) => id === "claude-code" || id === "grok",
+        env: (id, acct) => ({ HOME: `/homes/${id}/${acct}` }),
+        run: async (r) => {
+          runs.push(r);
+          return r.argv[0] === "/managed/claude-code"
+            ? { code: 1, stdout: "", stderr }
+            : { code: 0, stdout: "ALLOW" };
+        },
+      });
+      const judge = createModelJudge({ provider: () => resolver.anyManaged() });
+      expect(
+        await judge({ ...input(claudeBot), risk: "exec", taintSources: [] }),
+      ).toMatchObject({ verdict: "escalate" });
+      expect(runs).toHaveLength(1);
+      expect(resolver.isCooled("claude-code", "default")).toBe(false);
+    }
+
+    // Unrecognized stderr-only non-zero exit fails closed (spoiled) without falling back.
+    const stderrRuns: HarnessRun[] = [];
+    const stderrResolver = harnessJudgeResolver({
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: (id) => id === "claude-code" || id === "grok",
+      env: (id, acct) => ({ HOME: `/homes/${id}/${acct}` }),
+      run: async (r) => {
+        stderrRuns.push(r);
+        return r.argv[0] === "/managed/claude-code"
+          ? {
+              code: 1,
+              stdout: "",
+              stderr: "Request rejected by upstream guard",
+            }
+          : { code: 0, stdout: "ALLOW" };
+      },
     });
-    const res = await badVersion.attempt(
-      { id: "grok", accountId: "default", model: GROK_JUDGE_MODEL },
-      { model: GROK_JUDGE_MODEL, messages: [{ role: "user", content: "hi" }] },
-    );
-    expect(res).toMatchObject({ kind: "failed", reason: "version" });
-    expect(badLogs[0]?.reason).toBe("version");
+    const stderrJudge = createModelJudge({
+      provider: () => stderrResolver.anyManaged(),
+    });
+    expect(
+      await stderrJudge({
+        ...input(claudeBot),
+        risk: "exec",
+        taintSources: [],
+      }),
+    ).toMatchObject({ verdict: "escalate" });
+    expect(stderrRuns).toHaveLength(1);
+
+    // Transient HTTP 503 on stderr falls back without setting cooldown.
+    const transientRuns: HarnessRun[] = [];
+    const transientResolver = harnessJudgeResolver({
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: (id) => id === "claude-code" || id === "grok",
+      env: (id, acct) => ({ HOME: `/homes/${id}/${acct}` }),
+      run: async (r) => {
+        transientRuns.push(r);
+        return r.argv[0] === "/managed/claude-code"
+          ? { code: 1, stdout: "", stderr: "HTTP 503 service unavailable" }
+          : { code: 0, stdout: "ALLOW" };
+      },
+    });
+    const transientJudge = createModelJudge({
+      provider: () => transientResolver.anyManaged(),
+    });
+    expect(await transientJudge(input(claudeBot))).toEqual({
+      verdict: "allow",
+    });
+    expect(transientRuns).toHaveLength(2);
+    expect(transientResolver.isCooled("claude-code", "default")).toBe(false);
   });
 
   test("OB-99 defense in depth: antigravity passed directly to attempt is refused without spawning", async () => {

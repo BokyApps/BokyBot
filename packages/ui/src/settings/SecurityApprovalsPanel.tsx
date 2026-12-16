@@ -117,11 +117,30 @@ function ApprovalBrainSetting({ client }: { client: SecurityClient }) {
 
   useEffect(() => {
     let current = true;
-    if (client.request) {
-      void client
-        .request("brain.approval.get", {})
-        .then(({ brain }) => {
-          if (current) setSummary(brainSummary(brain));
+    const req = client.request;
+    if (req) {
+      void req("brain.approval.get", {})
+        .then(async ({ brain }) => {
+          if (!current) return;
+          const base = brainSummary(brain);
+          setSummary(base);
+          if (!brain) return;
+          const listed = await req("brain.list", {}).catch(() => undefined);
+          if (!current || !Array.isArray(listed?.brains)) return;
+          const targetId =
+            brain.kind === "api"
+              ? `api:${brain.providerId}`
+              : `harness:${brain.runtimeId}:${brain.accountId}`;
+          const match = listed.brains.find((b) => b.id === targetId);
+          const available =
+            Boolean(match?.ready) &&
+            (brain.kind !== "api" ||
+              !brain.model ||
+              (match?.models.length ?? 0) === 0 ||
+              match?.models.some((m) => m.id === brain.model) === true);
+          if (!available) {
+            setSummary(`${base} (unavailable — using Automatic fallback)`);
+          }
         })
         .catch((e: unknown) => {
           if (!current) return;

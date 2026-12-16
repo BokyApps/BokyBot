@@ -665,4 +665,113 @@ describe("Option 1: multi-brain Automatic fallback, hilda repro, user-api fallba
     h.sec.approvals.close();
     h.storage.close();
   });
+
+  test("D-06 tenant & billing isolation: member run skips explicit owner API Approval brain and uses member's own provider", async () => {
+    const memberApiLlm = new MockLlm([reply({ text: "ALLOW" })]);
+    const apiPayers: UserId[] = [];
+    const h = setup({
+      noModels: true,
+      approvalScript: [reply({ text: "DENY: owner approval brain called" })],
+      resolveBrainApi: (userId, ref) => {
+        apiPayers.push(userId);
+        return { llm: memberApiLlm, model: ref.model };
+      },
+    });
+    h.storage.runtimeSettings.setApprovalBrain({
+      kind: "api",
+      providerId: h.alice.provider.id,
+      model: "owner-judge-pro",
+    });
+
+    const bob = seedTenant(h.storage, "bob", "member");
+    const bobBot =
+      h.storage.bots.update(bob.user.id, bob.bot.id, {
+        sandbox: { mode: "host" },
+      }) ?? bob.bot;
+    h.storage.devices.update(bob.user.id, bob.device.id, {
+      policy: approvalPolicy("auto"),
+    });
+    h.storage.providers.update(bob.user.id, bob.provider.id, {
+      models: ["gpt-4.1"],
+      enabled: true,
+    });
+
+    const memberCall: CallToAuthorize = {
+      userId: bob.user.id,
+      bot: bobBot,
+      runId: bob.run.id,
+      tool: { ...tools.shell.spec, name: "shell", risk: "destructive" },
+      args: { command: "rm old.log" },
+      deviceId: bob.device.id,
+      risk: "destructive",
+      tainted: false,
+      callId: newId("toolCall") as ToolCallId,
+      signal: new AbortController().signal,
+    };
+    expect(await h.sec.approvals.authorize(memberCall)).toEqual({
+      decision: "allow",
+      via: "model",
+    });
+    // Owner's explicit API Approval brain was NEVER called or billed for the member's run.
+    expect(h.approvalRefs).toHaveLength(0);
+    expect(h.approvalLlm.requests).toHaveLength(0);
+    expect(apiPayers).toEqual([bob.user.id]);
+    expect(memberApiLlm.requests).toHaveLength(1);
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
+
+  test("requesting bot's backupBrain is tried when primary is Antigravity or fails, before owner harnesses and user-api", async () => {
+    const backupLlm = new MockLlm([reply({ text: "ALLOW" })]);
+    const harnessRuns: HarnessRun[] = [];
+    const h = setup({
+      noModels: true,
+      managed: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      harnessRun: async (r) => {
+        harnessRuns.push(r);
+        return { code: 0, stdout: "ALLOW" };
+      },
+      resolveBrainApi: (_userId, ref) => ({ llm: backupLlm, model: ref.model }),
+    });
+    h.storage.runtimeSettings.setEnabled("claude-code", true);
+    const worker = h.storage.bots.create(h.alice.user.id, {
+      id: newId("bot"),
+      name: "Coder",
+      avatar: "preset:coder",
+      instructions: "",
+      allowedDevices: "all",
+      sandbox: { mode: "host" },
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+      },
+      backupBrain: {
+        kind: "api",
+        providerId: h.alice.provider.id,
+        model: "coder-backup-model",
+        reasoning: "low",
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    const call: CallToAuthorize = {
+      ...h.destructiveCall(),
+      bot: worker,
+    };
+    expect(await h.sec.approvals.authorize(call)).toEqual({
+      decision: "allow",
+      via: "model",
+    });
+    expect(backupLlm.requests).toHaveLength(1);
+    expect(backupLlm.requests[0]?.model).toBe("coder-backup-model");
+    expect(backupLlm.requests[0]?.reasoningEffort).toBe("low");
+    // Owner harnesses were NOT needed because worker's backupBrain answered first.
+    expect(harnessRuns).toHaveLength(0);
+
+    h.sec.approvals.close();
+    h.storage.close();
+  });
 });
