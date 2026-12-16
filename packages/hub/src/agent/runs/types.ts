@@ -210,6 +210,8 @@ export interface AgentLoopOptions {
     | "runtimeSessions"
     | "devices"
     | "users"
+    // Security and Approvals: a harness's native calls follow the (bot, device) mode.
+    | "botDeviceApprovalModes"
   > &
     Partial<
       Pick<Storage, "modelPresets" | "runtimeSettings" | "runtimeAccounts">

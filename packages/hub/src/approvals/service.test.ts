@@ -101,7 +101,7 @@ describe("pragmatic security defaults (zero everyday friction + real boundaries)
     h.storage.close();
   });
 
-  test("Yolo (owner Full access bot) runs tainted destructive, egress and sudo calls with zero cards and zero Boss review", async () => {
+  test("Yolo (owner's full-access bot set to Yolo on its device, Yolo default for Hub tools) runs tainted destructive, egress and sudo calls with zero cards and zero Boss review", async () => {
     let judged = 0;
     const h = setup({
       judge: async () => {
@@ -132,6 +132,8 @@ describe("pragmatic security defaults (zero everyday friction + real boundaries)
         }),
       ).toEqual({ decision: "allow" });
     }
+    // A Hub tool runs on no device, so it follows the account's default mode: Yolo too.
+    h.storage.users.update(h.alice.user.id, { approvalMode: "yolo" });
     expect(
       await h.approvals.authorize({
         ...h.privilegedCall(h.alice.user.id),
@@ -341,7 +343,16 @@ function setup(
   } = {},
 ) {
   const storage = memoryStorage();
-  const alice = seedTenant(storage, "alice", "owner");
+  const seeded = seedTenant(storage, "alice", "owner");
+  // Security and Approvals: approvals ask only a bot with full system access; a scoped or
+  // sandboxed bot always runs in Yolo. These tests are about what asks.
+  const alice = {
+    ...seeded,
+    bot:
+      storage.bots.update(seeded.user.id, seeded.bot.id, {
+        sandbox: { mode: "host" },
+      }) ?? seeded.bot,
+  };
   storage.approvals.delete(alice.user.id, alice.approval.id);
   const stream = createEventStream({ storage, logger: silentLogger });
   const approvals = createApprovals({
@@ -370,12 +381,17 @@ function setup(
     params: unknown,
     session?: string,
   ) => await methods[method]?.(conn(userId, session), params);
+  // The mode a full-access bot runs in on this device: its (bot, device) override.
   const setMode = (
     userId: UserId,
     deviceId: DeviceId,
     mode: "paranoid" | "auto" | "yolo",
-  ) =>
-    storage.devices.update(userId, deviceId, { policy: approvalPolicy(mode) });
+  ) => {
+    storage.botDeviceApprovalModes.set(userId, alice.bot.id, deviceId, mode);
+    return storage.devices.update(userId, deviceId, {
+      policy: approvalPolicy(mode),
+    });
+  };
   const privilegedCall = (userId: UserId): CallToAuthorize => ({
     userId,
     bot: alice.bot,

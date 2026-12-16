@@ -10,13 +10,11 @@
 import {
   type Bot,
   type ConversationId,
-  DEFAULT_APPROVAL_MODE,
   type HarnessBrain,
   hashArgs,
   LIMITS,
   MAX_ATTACHMENTS,
   newId,
-  policyMode,
   type Run,
   TASK_CHECKIN_MAX_SECONDS,
   TASK_CHECKIN_MIN_SECONDS,
@@ -28,6 +26,10 @@ import {
   type UserId,
   validateArgs,
 } from "@bokybot/protocol";
+import {
+  isOwnerRequest,
+  resolveEffectiveApprovalMode,
+} from "../../approvals/effective-mode.ts";
 import { attachmentMediaType } from "../../attachments/store.ts";
 import {
   runtimeApprovalPolicy,
@@ -71,6 +73,9 @@ import {
 import { HANDOFF_TOOL } from "../specialists.ts";
 import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
 import { runtimeSourceOf, runtimeToolName } from "./helpers.ts";
+
+/** The four risk levels a device policy sets, for its explicit `deny`s. */
+const RISKS = ["read", "write", "exec", "destructive"] as const;
 
 const NATIVE_SWARM_TOOLS = new Set(["swarm", "teamcreate"]);
 const NATIVE_SUBAGENT_TOOLS = new Set([
@@ -509,33 +514,37 @@ export async function executeRuntime(
     return next;
   };
   const hostAccess = !external && ownerUnshared && bot.sandbox.mode === "host";
+  // Security and Approvals (decisions.md 2026-12-16): the same resolution as the Hub's own
+  // tool calls (`approvals/effective-mode.ts`), re-read at every call. A scoped-folder or
+  // sandboxed bot runs in Yolo; a bot on full system access uses its (bot, device) override,
+  // else the user's default. A device's leftover risk-by-risk `ask` never forces "hub"; an
+  // explicit `deny` its owner set does, so the Hub enforces it on every call.
   const approvalsNow = (): HarnessApprovals => {
     const current = storage.bots.getVisible(userId, bot.id);
     if (!current || current.userId !== userId || external) return "hub";
-    const account =
-      storage.users.get(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE;
     const device = folders.deviceId
       ? storage.devices.getAccessible(userId, folders.deviceId)
       : null;
     if (folders.deviceId && !device) return "hub";
-    const mode = device ? policyMode(device.policy) : account;
-    if (mode === "custom" || mode === "paranoid") return "hub";
-    if (mode === "yolo" && account === "yolo") return "yolo";
-    if (
-      current.safetyPreset === "cautious" ||
-      delegation?.ceiling === "cautious"
-    )
+    if (device && RISKS.some((risk) => device.policy[risk] === "deny"))
       return "hub";
-    if (state.provenance.emailRun) return "hub";
-    if (
-      ownerUnshared &&
-      current.safetyPreset === "full_access" &&
-      (!delegation?.ceiling || delegation.ceiling === "full_access")
-    )
-      return "yolo";
-    return mode === "yolo" && !current.safetyPreset && !delegation?.ceiling
-      ? "yolo"
-      : "auto";
+    const ownerRequest = isOwnerRequest({
+      userId,
+      bot: current,
+      device,
+      emailRun: state.provenance.emailRun === true,
+    });
+    // A mail run, or a device someone shared with this user: every call is the Hub's.
+    if (!ownerRequest) return "hub";
+    const mode = resolveEffectiveApprovalMode(storage, {
+      userId,
+      bot: current,
+      deviceId: device?.id ?? null,
+      ownerRequest,
+    });
+    if (mode === "yolo") return "yolo";
+    if (mode === "paranoid" || delegation?.ceiling === "cautious") return "hub";
+    return "auto";
   };
   const approveNative = async (
     req: RuntimeApproval,

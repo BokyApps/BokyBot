@@ -46,7 +46,16 @@ function setup(opts: {
   >;
 }) {
   const storage = memoryStorage();
-  const alice = seedTenant(storage, "alice", "owner");
+  const seeded = seedTenant(storage, "alice", "owner");
+  // Security and Approvals: only a bot with full system access is asked about; a scoped or
+  // sandboxed bot always runs in Yolo. These tests are about who judges an Auto-mode call.
+  const alice = {
+    ...seeded,
+    bot:
+      storage.bots.update(seeded.user.id, seeded.bot.id, {
+        sandbox: { mode: "host" },
+      }) ?? seeded.bot,
+  };
   storage.approvals.delete(alice.user.id, alice.approval.id);
   storage.devices.update(alice.user.id, alice.device.id, {
     policy: approvalPolicy("auto"),
