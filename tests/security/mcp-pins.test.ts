@@ -324,7 +324,7 @@ test("a rug pull: a changed description and a new tool are withheld from the mod
   expect(audit).toContainEqual(["mcp.approved", "mcp_files_read"]);
 });
 
-test("a server set to ask asks a person for every call, Yolo and the approval model included, and can't be widened from the card; off offers nothing", async () => {
+test("a server set to ask asks a person in Auto (never Boss) and runs unasked in Yolo; off offers nothing", async () => {
   const judged: string[] = [];
   const h = await setup(
     [
@@ -335,23 +335,31 @@ test("a server set to ask asks a person for every call, Yolo and the approval mo
         }),
       },
       say("list it"),
+      {
+        when: (t) => t === "list yolo",
+        turn: mockLlm.reply({
+          toolCalls: [{ name: "mcp_files_list", args: { device: "pc" } }],
+        }),
+      },
+      say("list yolo"),
       say("anything"),
     ],
     5000,
     // An approval model that would let anything through: `ask` means a person decides.
     async (input) => {
       judged.push(input.tool);
-      return "allow";
+      return { verdict: "allow" as const };
     },
   );
-  h.assembled.storage.users.update(h.owner, { approvalMode: "yolo" });
+  h.assembled.storage.users.update(h.owner, { approvalMode: "auto" });
   h.assembled.storage.devices.update(h.owner, h.deviceId, {
     policy: {
       read: "auto",
       write: "auto",
       exec: "auto",
-      destructive: "auto",
-      autoWhenTainted: ["write", "exec", "destructive"],
+      destructive: "ask",
+      autoWhenTainted: [],
+      judge: true,
     },
   });
   const set = await h.call(h.owner, "mcp.setServer", {
@@ -386,6 +394,21 @@ test("a server set to ask asks a person for every call, Yolo and the approval mo
   });
   await done;
   expect(h.ran).toEqual([]);
+
+  // In Yolo, the same ask-mode MCP server runs with zero approvals.
+  h.assembled.storage.users.update(h.owner, { approvalMode: "yolo" });
+  h.assembled.storage.devices.update(h.owner, h.deviceId, {
+    policy: {
+      read: "auto",
+      write: "auto",
+      exec: "auto",
+      destructive: "auto",
+      autoWhenTainted: ["write", "exec", "destructive"],
+    },
+  });
+  await h.ask("list yolo");
+  expect(h.ran).toHaveLength(1);
+  expect(judged).toEqual([]);
 
   await h.call(h.owner, "mcp.setServer", {
     deviceId: h.deviceId,

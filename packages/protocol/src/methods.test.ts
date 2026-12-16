@@ -1317,8 +1317,8 @@ const samples: Record<
       result: { user: { ...f.owner, avatar: "preset:px1-1u7k87w75" } },
     },
     "user.setApprovalMode": {
-      params: { mode: "smart" },
-      result: { user: { ...f.owner, approvalMode: "smart" }, devices: [f.pc] },
+      params: { mode: "auto" },
+      result: { user: { ...f.owner, approvalMode: "auto" }, devices: [f.pc] },
     },
     "skill.proposals": {
       params: {},
@@ -3557,5 +3557,45 @@ describe("subscription usage schema", () => {
       ],
     });
     expect(parsed.success).toBe(true);
+  });
+});
+
+describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
+  test("user.setApprovalMode and device.setPolicy accept legacy names as the new modes", () => {
+    const cases: [string, string][] = [
+      ["manual", "paranoid"],
+      ["cautious", "paranoid"],
+      ["ask", "paranoid"],
+      ["smart", "auto"],
+      ["off", "yolo"],
+      ["bypass", "yolo"],
+      ["paranoid", "paranoid"],
+      ["auto", "auto"],
+      ["yolo", "yolo"],
+    ];
+    for (const [raw, mode] of cases) {
+      expect(
+        ClientToHub["user.setApprovalMode"].params.parse({ mode: raw }),
+      ).toEqual({ mode } as never);
+      expect(
+        ClientToHub["device.setPolicy"].params.parse({
+          deviceId: f.ids.vm,
+          mode: raw,
+        }),
+      ).toEqual({ deviceId: f.ids.vm, mode } as never);
+    }
+  });
+
+  test("an unknown mode name is refused", () => {
+    expect(
+      ClientToHub["user.setApprovalMode"].params.safeParse({ mode: "custom" })
+        .success,
+    ).toBe(false);
+    expect(
+      ClientToHub["device.setPolicy"].params.safeParse({
+        deviceId: f.ids.vm,
+        mode: "sometimes",
+      }).success,
+    ).toBe(false);
   });
 });

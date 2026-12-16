@@ -50,7 +50,7 @@ export interface AssembleOptions {
   /** Every bot runs on this instead of its stored provider: the scripted model in tests. */
   model?: ResolvedModel;
   /**
-   * Smart's approval model (H-13). Default: the run user's own model. `null`: none, so every
+   * Auto's approval model (Boss) (H-13). Default: the run user's own model. `null`: none, so every
    * ask goes to a person (a scripted test model can't also play the judge).
    */
   judge?: Judge | null;

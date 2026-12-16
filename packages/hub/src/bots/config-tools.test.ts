@@ -225,14 +225,14 @@ const SAMPLE: Record<keyof typeof CONFIG_ACTIONS, Record<string, unknown>> = {
   },
   "provider.update": { providerId: "prv_sample", name: "Renamed" },
   "provider.remove": { providerId: "prv_sample" },
-  "device.setPolicy": { deviceId: "dev_sample", mode: "smart" },
+  "device.setPolicy": { deviceId: "dev_sample", mode: "auto" },
   "device.setBotOnly": { deviceId: "dev_sample", botOnly: true },
   "device.share": {
     deviceId: "dev_sample",
     targetUserId: "usr_sample",
     shared: true,
   },
-  "user.setApprovalMode": { mode: "manual" },
+  "user.setApprovalMode": { mode: "paranoid" },
   "usage.setBudget": { targetUserId: "usr_sample", dailyTokens: 1000 },
   "mcp.approve": {
     deviceId: "dev_sample",

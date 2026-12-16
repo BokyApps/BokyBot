@@ -93,7 +93,7 @@ function gate(
   // The default policy of a fresh device (INV-09): Smart. `exec` is `auto`, but only while
   // the run is untainted; `autoWhenTainted` is empty. Nobody is here to approve, so an
   // `ask` is refused, as H-13's unattended path does.
-  const policy = approvalPolicy("smart");
+  const policy = approvalPolicy("auto");
   const agent = createAgentLoop({
     storage,
     stream,
@@ -189,7 +189,7 @@ describe("SEC-G2: a household member cannot get a shell on the owner's PC (INV-1
 });
 
 describe("SEC-G2: a malicious web page cannot get an auto-exec on the owner's PC (INV-10)", () => {
-  test("falsifier: exec is auto on a fresh Smart device while the run is untainted", async () => {
+  test("falsifier: exec is auto on a fresh Auto device while the run is untainted", async () => {
     const h = gate(
       [
         reply({

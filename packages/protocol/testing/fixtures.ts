@@ -942,4 +942,11 @@ export const events: Event[] = [
       },
     },
   },
+  // Account-wide approval mode changed on another device: clients sync live.
+  {
+    seq: 45,
+    ts: T0 + 113_000,
+    type: "user.approvalMode.changed",
+    data: { mode: "auto" },
+  },
 ];

@@ -85,6 +85,7 @@ object HubStateReducer {
     }
 
     var lastSeq = state.lastSeq
+    var user = state.user
     var botsVersion = state.botsVersion
     var changed = false
 
@@ -431,6 +432,7 @@ object HubStateReducer {
         }
         // Notification categories live in the per-Hub preference cache, not in HubState.
         is HubEvent.PushPreferencesChanged -> Unit
+        is HubEvent.ApprovalModeChanged -> user = user?.copy(approvalMode = event.mode)
         is HubEvent.Unknown -> Unit
       }
     }
@@ -452,6 +454,7 @@ object HubStateReducer {
     val nextState =
       state.copy(
         lastSeq = lastSeq,
+        user = user,
         bots = bots ?: state.bots,
         conversations = conversations ?: state.conversations,
         messages = messages ?: state.messages,

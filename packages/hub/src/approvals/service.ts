@@ -27,12 +27,18 @@
  *   whose handler asks "confirm it's you"; allowing such a card needs the decider's recent
  *   sign-in, and the approved call dispatches with that session, so the handler's own check
  *   passes only because the person just proved it (T1.02). A denial is never gated.
- * - **Smart's approval brain** judges tainted write/exec calls and destructive calls in Smart
- *   mode; it may let a call run (when safe or clearly pre-approved by the user's request) or
- *   escalate it to the human, never deny. Privileged calls (`sudo`), `alwaysAsk` cards,
- *   Manual mode, and Cautious bots still go directly to a person. It sees the run's recent
- *   conversation (RA-23): the user's last few messages and the bot's last reply, from that
- *   user's conversation only, clipped and fenced.
+ * - **Three modes (decisions.md 2026-12-16).** *Paranoid* asks a person directly about every
+ *   write, command, destructive, tainted, secret-place, root and always-ask call. *Auto*
+ *   (the default) sends what would ask to Boss first (`judge.ts`): Boss approves a reasonable
+ *   step toward the user's request — destructive, tainted, secret-place and root calls
+ *   included — and asks the person only with a plain-English reason (`bossReason`). When
+ *   Boss can't answer, a routine call fails open and a high-impact one asks a person. Mail
+ *   runs, external apps, always-ask tools and power-widening settings changes still ask a
+ *   person in Auto: the request isn't the owner's, or the owner chose to be asked. *Yolo*
+ *   asks nobody about any tool call. In every mode an explicit `deny` the owner set still
+ *   denies. Protected RPCs still check the active session at dispatch. Boss sees the
+ *   run's recent conversation (RA-23): the user's last few messages and the bot's last
+ *   reply, from that user's conversation only, clipped and fenced.
  */
 import {
   type Approval,
@@ -50,13 +56,11 @@ import {
   hashArgs,
   LIMITS,
   type Message,
-  type MessageId,
   newId,
   policyMode,
   RpcError,
   type Run,
   type RunId,
-  type SafetyPreset,
   safetyPresetPolicy,
   type ToolCallId,
   type UserId,
@@ -79,8 +83,19 @@ import {
   VAULT_SIGN_IN_TOOL,
 } from "../vault-items/names.ts";
 import { isExternalPrivateReadDenied } from "./external-scopes.ts";
-import type { Judge, JudgeInput } from "./judge.ts";
-import { decide, stricterVerdict, tighten, type Verdict } from "./policy.ts";
+import {
+  bossUnavailableVerdict,
+  type Judge,
+  type JudgeInput,
+  type JudgeVerdict,
+} from "./judge.ts";
+import {
+  approvalTier,
+  decide,
+  stricterVerdict,
+  tighten,
+  type Verdict,
+} from "./policy.ts";
 import { isPrivilegedCall, privilegedSummary } from "./privileged.ts";
 import { effectiveCommandRisk } from "./shell-risk.ts";
 import { createTerminalLines } from "./terminal-lines.ts";
@@ -165,12 +180,12 @@ export interface ApprovalsOptions {
     | "audit"
   >;
   stream: Pick<EventStream, "commit" | "publish">;
-  /** The approval model for Smart. Without one, every ask goes to a person. */
+  /** Boss, the approval model for Auto. Without one, every ask goes to a person. */
   judge?: Judge;
   /**
-   * A call on this device that asks a person whatever the policy says, Yolo included: an MCP
-   * server its owner set to `ask` (SEC-41), or GUI control (N-20). It never makes a denied
-   * call ask.
+   * A call on this device that asks a person in Paranoid and Auto (never Boss): an MCP
+   * server its owner set to `ask` (SEC-41), or GUI control (N-20). Yolo asks nobody. It
+   * never makes a denied call ask.
    */
   alwaysAsk?: (deviceId: DeviceId, tool: string) => boolean;
   /**
@@ -182,15 +197,16 @@ export interface ApprovalsOptions {
   screenTool?: (tool: string) => boolean;
   /**
    * H-66: when a secret was last found at a place this call reaches (the quarantine's
-   * `recordedAt`), or null. Such a call asks a person in every mode, YOLO included, and the
-   * card says when; an unattended run (a routine, SEC-33) is refused with that reason. It
-   * never makes a denied call ask. The device's owner decides it, like any ask (OQ-01).
+   * `recordedAt`), or null. Such a call asks a person in Paranoid, goes to Boss (told of the
+   * secret) in Auto, and runs in Yolo; a card says when. An unattended run (a routine,
+   * SEC-33) that Boss doesn't approve is refused with that reason. It never makes a denied
+   * call ask. The device's owner decides it, like any ask (OQ-01).
    */
   recordedSource?: RecordedSourceProbe;
   /**
-   * H-63: a Hub-side tool (one that runs on no device) that asks a person whatever the
-   * policy says, Yolo included — the external secret-store write. It never makes a denied
-   * call ask.
+   * H-63: a Hub-side tool (one that runs on no device) that asks a person in Paranoid and
+   * Auto (never Boss) — the external secret-store write. Yolo asks nobody. It never makes a
+   * denied call ask.
    */
   alwaysAskTool?: (tool: string) => boolean;
   /**
@@ -607,47 +623,7 @@ export function createApprovals(options: ApprovalsOptions) {
       bot.userId === call.userId &&
       bot.visibility !== "shared" &&
       (device === null || device.userId === call.userId) &&
-      call.botConfigChange !== "review"
-    );
-  };
-
-  /**
-   * OB-91: whether a Full access bot's root command may go to the Approval brain. Every
-   * preset in force is `full_access`, and the device's (or the user's) policy is exactly
-   * Smart or YOLO: a custom policy, changed risk by risk, keeps root a person's (Sol, #555).
-   * A `terminal_send` never qualifies: its command is the session's whole typed line, and
-   * the model would see only this call's keystrokes, not what Enter runs (Sol, #555).
-   * Pure (no terminal-line tracking), so `authorize` re-checks it after the model answers.
-   */
-  const rootJudgeFor = (
-    call: CallToAuthorize,
-    policy: DevicePolicy,
-    ownPreset: SafetyPreset | undefined,
-  ): boolean => {
-    const presets = [
-      ...(ownPreset ? [ownPreset] : []),
-      ...(call.ceiling ? [call.ceiling] : []),
-    ];
-    const mode = policyMode(policy);
-    return (
-      call.tool.name !== "terminal_send" &&
-      presets.length > 0 &&
-      presets.every((preset) => preset === "full_access") &&
-      (mode === "smart" || mode === "yolo") &&
-      call.botConfigChange !== "review"
-    );
-  };
-
-  const rootJudgeNow = (call: CallToAuthorize): boolean => {
-    const device = reachable(call);
-    if (device === "unreachable") return false;
-    const current = storage.bots.getVisible(call.userId, call.bot.id);
-    if (!current && call.bot.userId !== call.userId) return false;
-    const policy = device?.policy ?? approvalPolicy(modeOf(call.userId));
-    return rootJudgeFor(
-      call,
-      policy,
-      (current ? current.safetyPreset : call.bot.safetyPreset) ?? undefined,
+      modeOf(call.userId) !== "paranoid"
     );
   };
 
@@ -674,8 +650,13 @@ export function createApprovals(options: ApprovalsOptions) {
           call.deviceId,
         )
       : null;
+    // Native shell tools retain their distinct names on cards and in the audit log.
+    const commandTool =
+      call.runtime && typeof call.args.command === "string"
+        ? "shell"
+        : call.tool.name;
     const privileged = isPrivilegedCall(
-      { tool: call.tool.name, args: call.args },
+      { tool: commandTool, args: call.args },
       terminal?.line,
     );
     const declaredRisk = call.declaredRisk ?? call.risk;
@@ -683,7 +664,7 @@ export function createApprovals(options: ApprovalsOptions) {
     // command line (for `terminal_send`, at submission against the committed line state),
     // never lowering `call.risk`.
     const risk = effectiveCommandRisk(
-      { tool: call.tool.name, args: call.args },
+      { tool: commandTool, args: call.args },
       call.risk,
       terminal
         ? {
@@ -713,6 +694,7 @@ export function createApprovals(options: ApprovalsOptions) {
         terminalLine,
         terminal,
         risk,
+        tier: "paranoid" as ApprovalMode,
       };
     }
     const policy = device?.policy ?? approvalPolicy(modeOf(call.userId));
@@ -733,25 +715,7 @@ export function createApprovals(options: ApprovalsOptions) {
         terminalLine,
         terminal,
         risk,
-      };
-    }
-    // HA-01: the harness's own Auto mode decided this call needs a person. Not another
-    // layer: no device policy, no taint rule and no Approval brain, only the person.
-    if (call.harnessAsked) {
-      return {
-        device,
-        verdict: {
-          decision: "ask" as const,
-          reason: call.tainted ? ("tainted" as const) : ("policy" as const),
-          judge: false,
-        },
-        granted: false,
-        dispatched: undefined,
-        sourceAt: undefined,
-        privileged,
-        terminalLine,
-        terminal,
-        risk,
+        tier: "paranoid" as ApprovalMode,
       };
     }
     const ownPreset = current ? current.safetyPreset : call.bot.safetyPreset;
@@ -762,30 +726,56 @@ export function createApprovals(options: ApprovalsOptions) {
     // OB-68: a bot-profile change on the owner's own primary bot chat run ignores taint
     // that came only from reading the owner's own configuration (the loop decided, never a
     // peer). A policy or mode that asks by itself still asks, and a change after outside
-    // content goes to a person; Smart's model is never asked about one.
+    // content goes to a person; Boss is never asked about one.
     const tainted = call.tainted && call.botConfigChange !== "trusted";
-    const yolo = ownerYolo(call, device, current);
-    const taintSensitive =
-      tainted &&
-      (risk === "destructive" ||
-        declaredRisk === "destructive" ||
-        call.tool.egress === true);
-    let effective =
-      yolo && !taintSensitive
-        ? approvalPolicy("yolo")
-        : yolo
-          ? approvalPolicy("smart")
-          : policy;
+    // An account-wide Yolo selection also covers presets on existing bots. A different
+    // device owner's policy is still theirs, and a device can be set separately.
+    const yolo =
+      ownerYolo(call, device, current) ||
+      (modeOf(call.userId) === "yolo" &&
+        (device === null || device.userId === call.userId) &&
+        (policyMode(policy) === "yolo" || policyMode(policy) === "custom"));
+    let effective = yolo ? approvalPolicy("yolo") : policy;
     if (!yolo) {
       for (const preset of presets) {
         effective = tighten(effective, safetyPresetPolicy(preset));
       }
     }
+    // The mode in force for this call (decisions.md 2026-12-16): *yolo* asks nobody, *auto*
+    // sends what would ask to Boss first, *paranoid* (or a hand-tuned policy without Boss)
+    // asks a person directly. An explicit `deny` the owner set stops a call in every mode.
+    const tier = approvalTier(effective);
+    const bossDecides = tier === "auto";
+    const base = {
+      device,
+      granted: false,
+      privileged,
+      terminalLine,
+      terminal,
+      risk,
+      tier,
+    };
+    // Never overwrite an explicit refusal with an owner's Yolo bot or a harness ask.
+    for (const action of [risk, declaredRisk, call.dispatchedRisk]) {
+      if (action && policy[action] === "deny") {
+        return {
+          ...base,
+          verdict: decide(policy, action, tainted),
+          dispatched: undefined,
+          sourceAt: undefined,
+        };
+      }
+    }
+    const taintSensitive =
+      tainted &&
+      (risk === "destructive" ||
+        declaredRisk === "destructive" ||
+        call.tool.egress === true);
     if (
       call.runtime &&
       !call.runtime.readInsideRoots &&
       effective.read === "auto" &&
-      !(yolo && !tainted && (current ?? call.bot).sandbox.mode === "host")
+      tier !== "yolo"
     )
       effective = { ...effective, read: "ask" };
     let verdict = decide(effective, risk, tainted);
@@ -795,19 +785,25 @@ export function createApprovals(options: ApprovalsOptions) {
         verdict,
       );
     }
-    // S8: Full-access / YOLO never ignores taint on destructive or outbound/egress calls.
-    if (taintSensitive && verdict.decision === "allow") {
+    // S8: a tainted destructive or outbound/egress call never runs unchecked in Paranoid or
+    // Auto: Auto sends it to Boss, Paranoid to a person. Yolo runs it.
+    if (
+      (taintSensitive || call.harnessAsked) &&
+      verdict.decision === "allow" &&
+      tier !== "yolo"
+    ) {
       verdict = {
         decision: "ask",
-        reason: "tainted",
-        judge: true,
+        reason: tainted ? "tainted" : "policy",
+        judge: bossDecides && !call.externalApp,
       };
     }
     // BE-01: a run started by mail has nobody live to watch it, so every write asks its
-    // owner in the mail's topic — even in YOLO, and without the approval model deciding.
-    // A deny stays a deny: this only turns an allow into an ask, never opens a door.
+    // owner in the mail's topic, and Boss never decides it: the request is a stranger's.
+    // Yolo asks nobody. A deny stays a deny: this only turns an allow into an ask.
     if (
       call.emailRun === true &&
+      tier !== "yolo" &&
       (risk === "write" || declaredRisk === "write") &&
       verdict.decision !== "deny"
     ) {
@@ -818,9 +814,13 @@ export function createApprovals(options: ApprovalsOptions) {
       };
     }
     // External Bot Bridge: an external app's message is not its owner's. Any call beyond a
-    // read asks the owner on a card, whatever the mode (YOLO included), and the approval
-    // model never decides for them. A deny stays a deny.
-    if (call.externalApp === true && verdict.decision !== "deny") {
+    // read asks the owner on a card in Paranoid and Auto, and Boss never decides for them.
+    // Yolo asks nobody. A deny stays a deny.
+    if (
+      call.externalApp === true &&
+      tier !== "yolo" &&
+      verdict.decision !== "deny"
+    ) {
       if (
         risk !== "read" ||
         declaredRisk !== "read" ||
@@ -842,6 +842,7 @@ export function createApprovals(options: ApprovalsOptions) {
     if (call.botConfigChange === "review" && verdict.decision === "ask") {
       verdict = { ...verdict, judge: false };
     }
+
     // H-67: the risk of the call the node is actually told to make. A card run's
     // `card_read` is a `sandbox` exec, so a device whose owner denied exec denied that
     // call too (INV-12). Only the deny is taken from it: the card's own rule decides
@@ -852,18 +853,10 @@ export function createApprovals(options: ApprovalsOptions) {
         : undefined;
     // A denied call asks no one and shows no date, so skip the recorded-source lookup: it
     // loads the owner's rows, and a steered run can make many denied calls (H-66 review 7).
-    if (verdict.decision === "deny")
-      return {
-        device,
-        verdict,
-        granted: false,
-        dispatched,
-        sourceAt: undefined,
-        privileged,
-        terminalLine,
-        terminal,
-        risk,
-      };
+    // Yolo asks nobody about a secret place, an always-ask tool or a root command either,
+    // so it skips them too (silent secret redaction in outputs still runs elsewhere).
+    if (verdict.decision === "deny" || tier === "yolo")
+      return { ...base, verdict, dispatched, sourceAt: undefined };
     const sourceAt = options.recordedSource?.(call, device) ?? undefined;
     // RD-05: the `desktop` tool's `ask_person` asks no approval of its own — RD-01's
     // exemption for the browser's, carried over. The person is already being asked on
@@ -872,19 +865,19 @@ export function createApprovals(options: ApprovalsOptions) {
     // screen-tool rule unchanged.
     const asksThePersonItself =
       call.tool.name === "desktop" && call.args.action === "ask_person";
-    const forced =
-      sourceAt !== undefined ||
-      (!asksThePersonItself &&
-        (device
-          ? options.alwaysAsk?.(device.id, call.tool.name) &&
-            // OB-96: screen control is the owner's own on a Yolo bot. An MCP server's
-            // always-ask tool and a recorded secret place still ask.
-            !(yolo && options.screenTool?.(call.tool.name) === true)
-          : options.alwaysAskTool?.(call.tool.name)));
-    if (forced) {
-      // A person, not the approval model, in every mode: the owner asked to see every call
-      // of this MCP server (SEC-41) or of this Hub tool (H-63), or this place held a
-      // secret (H-66).
+    const alwaysAsks =
+      !asksThePersonItself &&
+      (device
+        ? options.alwaysAsk?.(device.id, call.tool.name) === true &&
+          // OB-96: screen control is the owner's own on a Yolo bot. An MCP server's
+          // always-ask tool and a recorded secret place still ask.
+          !(yolo && options.screenTool?.(call.tool.name) === true)
+        : options.alwaysAskTool?.(call.tool.name) === true);
+    if (sourceAt !== undefined || alwaysAsks) {
+      // The owner asked to see every call of this MCP server (SEC-41), of this Hub tool
+      // (H-63) or of screen control (N-20): a person decides in Paranoid and Auto. This
+      // place held a secret (H-66): a person in Paranoid; in Auto, Boss — told about the
+      // secret — decides like any other call it reviews.
       //
       // RA-25 is the one exception: a live screen-control grant covers a GUI tool's own
       // ask, for the same user, device, bot and conversation. It never covers a recorded
@@ -909,97 +902,51 @@ export function createApprovals(options: ApprovalsOptions) {
         screenGrantFor(call, run.conversationId) !== undefined;
       if (granted) {
         return {
-          device,
+          ...base,
           verdict: { decision: "allow" as const },
           granted: true,
           dispatched,
           sourceAt,
-          privileged,
-          terminalLine,
-          terminal,
-          risk,
         };
       }
       return {
-        device,
+        ...base,
         verdict: {
           decision: "ask" as const,
           // A tainted run's card says so (PR-24), also when the tool always asks (a
           // `change_power` widening, an external secret write) and the mode alone would
           // not have.
           reason: tainted ? ("tainted" as const) : ("policy" as const),
-          judge: false,
+          judge:
+            bossDecides &&
+            !alwaysAsks &&
+            (verdict.decision !== "ask" || verdict.judge),
         },
-        granted: false,
         dispatched,
         sourceAt,
-        privileged,
-        terminalLine,
-        terminal,
-        risk,
       };
     }
-    // SB-05 (T4.25): a command that asks for root on the host is its own risk. It asks a
-    // person every time on every device but a bot-only one — also in YOLO — and the
-    // approval model never decides it. On a bot-only device the privileged part runs
-    // unasked: the device's own policy still decides the call (so a tainted run still asks,
-    // INV-10), and it is the device's owner alone who gets that (INV-24).
-    //
-    // OB-91 (Sarel 2026-11-25: "If a bot has full system permissions (like SysAdmin does),
-    // it needs to run sudo stuff if it aligns with my request"): the one exception is a bot
-    // on the Full access preset — its own and any ceiling it runs under — on a device in
-    // Smart or YOLO. There the Approval brain may approve the root command, one call at a
-    // time, and only for the user's own request on their own device (`authorize`).
-    // Anything it doubts, and every other bot, still asks a person.
-    // External Bot Bridge: the approval model never decides an external app's root call.
-    const rootJudge =
-      call.externalApp !== true &&
-      rootJudgeFor(call, policy, ownPreset ?? undefined);
-    if (privileged) {
-      if (!botOnlyFor(device, call.userId)) {
-        return {
-          device,
-          verdict: {
-            decision: "ask" as const,
-            reason: tainted ? ("tainted" as const) : ("policy" as const),
-            judge: rootJudge && (verdict.decision !== "ask" || verdict.judge),
-          },
-          granted: false,
-          dispatched,
-          sourceAt,
-          privileged,
-          terminalLine,
-          terminal,
-          risk,
-        };
-      }
-      if (verdict.decision === "ask" && verdict.judge && !rootJudge) {
-        // The approval model never decides a privileged call but a Full access bot's
-        // (OB-91): a person does.
-        return {
-          device,
-          verdict: { ...verdict, judge: false },
-          granted: false,
-          dispatched,
-          sourceAt,
-          privileged,
-          terminalLine,
-          terminal,
-          risk,
-        };
-      }
+    // SB-05 (T4.25): a command that asks for root on the host is its own risk. On every
+    // device but a bot-only one it never runs unchecked: in Paranoid a person decides it,
+    // one call at a time; in Auto Boss reviews it (OB-91 widened, decisions.md 2026-12-16:
+    // root work the user's request calls for runs) and asks the person only with a reason.
+    // Yolo runs it (above); the node's own `sudo` password prompt still applies. On a
+    // bot-only device the privileged part runs unasked: the device's own policy still
+    // decides the call (so a tainted run still asks, INV-10), and it is the device's owner
+    // alone who gets that (INV-24).
+    if (privileged && !botOnlyFor(device, call.userId)) {
+      return {
+        ...base,
+        verdict: {
+          decision: "ask" as const,
+          reason: tainted ? ("tainted" as const) : ("policy" as const),
+          judge: bossDecides && (verdict.decision !== "ask" || verdict.judge),
+        },
+        dispatched,
+        sourceAt,
+      };
     }
-    return {
-      device,
-      verdict,
-      granted: false,
-      dispatched,
-      sourceAt,
-      privileged,
-      terminalLine,
-      terminal,
-      risk,
-    };
+    return { ...base, verdict, dispatched, sourceAt };
   };
 
   const auditPrivilegedAuto = (
@@ -1039,25 +986,6 @@ export function createApprovals(options: ApprovalsOptions) {
     m.boundary === undefined &&
     m.runId === undefined;
 
-  const userWroteSince = (
-    userId: UserId,
-    conversationId: ConversationId,
-    triggerId: MessageId,
-  ): boolean => {
-    try {
-      const messages = storage.messages.listByConversation(
-        userId,
-        conversationId,
-        { limit: 200 },
-      );
-      const at = messages.findIndex((m) => m.id === triggerId);
-      if (at === -1) return true;
-      return messages.slice(at + 1).some((m) => m.role === "user");
-    } catch {
-      return true;
-    }
-  };
-
   const judgeContext = (
     userId: UserId,
     run: Run,
@@ -1094,6 +1022,18 @@ export function createApprovals(options: ApprovalsOptions) {
       });
       return undefined;
     }
+  };
+
+  /**
+   * Whether the policy in force still lets this call run or go to Boss, re-read after Boss
+   * answered: a mode made stricter while Boss was thinking sends the call to a person.
+   */
+  const bossStillDecides = (call: CallToAuthorize): boolean => {
+    const { verdict } = verdictFor(call);
+    return (
+      verdict.decision === "allow" ||
+      (verdict.decision === "ask" && verdict.judge)
+    );
   };
 
   async function authorize(call: CallToAuthorize): Promise<Authorization> {
@@ -1133,16 +1073,32 @@ export function createApprovals(options: ApprovalsOptions) {
       if (verdict.decision === "allow") commitTerminal(call);
       return verdict;
     }
-    if (call.unattended) {
-      const ownDevice = device === null || device.userId === userId;
-      return {
-        decision: "deny",
-        reason:
-          sourceAt !== undefined && ownDevice
+    // Boss can't review what it can't see whole or what isn't the run user's to approve:
+    // a terminal line not yet submitted reliably (it would judge keystrokes, not what Enter
+    // runs; Sol, #555), and a destructive or root call on a device shared with the user (its
+    // owner decides harm on their own machine, OQ-01). Those go to a person.
+    const sharedDevice = device !== null && device.userId !== userId;
+    const highImpactCall = risk === "destructive" || privileged;
+    const bossCannotReview =
+      (highImpactCall &&
+        ((call.tool.name === "terminal_send" &&
+          (!terminal?.submitted || !terminal.reliable)) ||
+          sharedDevice)) ||
+      (privileged && device === null && !call.runtime);
+    const bossReviews =
+      verdict.judge && options.judge !== undefined && !bossCannotReview;
+    const ownDevice = device === null || device.userId === userId;
+    const unattendedDenial = (bossReason?: string): Authorization => ({
+      decision: "deny",
+      reason:
+        bossReason !== undefined
+          ? `Boss didn't approve this, and a routine runs unattended and can't ask for approval: ${bossReason}`
+          : sourceAt !== undefined && ownDevice
             ? `this place held a secret on ${isoDate(sourceAt)}; a routine runs unattended and can't ask for approval`
             : "a routine runs unattended and can't ask for approval; ask for this in a conversation instead",
-      };
-    }
+    });
+    // A routine has nobody to ask; in Auto, Boss still reviews its call first.
+    if (call.unattended && !bossReviews) return unattendedDenial();
 
     const run = storage.runs.get(userId, call.runId);
     if (!run) return { decision: "deny", reason: "the run ended" };
@@ -1155,90 +1111,91 @@ export function createApprovals(options: ApprovalsOptions) {
       run.trigger === "user" &&
       triggerMessage !== null &&
       isUserAuthoredMessage(triggerMessage);
-    const skipJudgeForDestructive =
-      risk === "destructive" &&
-      ((call.tool.name === "terminal_send" &&
-        (!terminal?.submitted || !terminal.reliable)) ||
-        !userTriggered ||
-        (device !== null && device.userId !== userId));
-    const skipJudgeForPrivileged =
-      privileged &&
-      (!userTriggered ||
-        device === null ||
-        device.userId !== userId ||
-        userWroteSince(userId, run.conversationId, triggerMessage.id));
+    // A background task (routine, task, proactive check-in) is judged against the prompt
+    // its user set up; a run another bot or a mail started has no user request at all.
+    const taskPrompt =
+      !userTriggered &&
+      triggerMessage !== null &&
+      (run.trigger === "routine" ||
+        run.trigger === "task" ||
+        run.trigger === "proactive") &&
+      triggerMessage.requestedBy === undefined &&
+      triggerMessage.email === undefined
+        ? triggerMessage.text
+        : "";
 
-    if (
-      verdict.judge &&
-      options.judge &&
-      !skipJudgeForDestructive &&
-      !skipJudgeForPrivileged
-    ) {
-      const request = userTriggered ? triggerMessage.text : "";
+    let bossReason =
+      verdict.judge && bossCannotReview
+        ? sharedDevice
+          ? "Boss cannot approve this high-impact action for the owner of a shared device. Check the command and its target before allowing it."
+          : "Boss cannot reliably verify the full command or its target. Check it before allowing it."
+        : undefined;
+    if (bossReviews && options.judge) {
       const context = judgeContext(userId, run);
-      let judged: "allow" | "escalate" | null = null;
+      const judgeInput: JudgeInput = {
+        userId,
+        bot: call.bot,
+        request: userTriggered ? triggerMessage.text : taskPrompt,
+        ...(userTriggered ? {} : { requestSource: "task" as const }),
+        tool: call.tool.name,
+        risk,
+        deviceName,
+        args:
+          call.tool.name === "terminal_send" &&
+          terminal?.submitted &&
+          terminal.submittedLine !== ""
+            ? { ...call.args, line: terminal.submittedLine }
+            : call.args,
+        taintSources: run.taintSources ?? [],
+        ...(privileged ? { privileged: true } : {}),
+        ...(sourceAt !== undefined ? { secretPlaceAt: sourceAt } : {}),
+        ...(context ? { context } : {}),
+        signal: call.signal,
+      };
+      let judged: JudgeVerdict;
       try {
-        judged = await options.judge({
-          userId,
-          bot: call.bot,
-          request,
-          tool: call.tool.name,
-          risk,
-          deviceName,
-          args:
-            call.tool.name === "terminal_send" &&
-            terminal?.submitted &&
-            terminal.submittedLine !== ""
-              ? { ...call.args, line: terminal.submittedLine }
-              : call.args,
-          taintSources: run.taintSources ?? [],
-          ...(privileged ? { privileged: true } : {}),
-          ...(context ? { context } : {}),
-          signal: call.signal,
-        });
+        judged = await options.judge(judgeInput);
       } catch (e) {
+        // A judge that throws is a Boss that couldn't answer: routine calls fail open,
+        // high-impact ones closed with a reason (judge.ts).
+        judged = bossUnavailableVerdict(judgeInput);
         logger.warn("the approval model failed", {
           runId: call.runId,
           error: e instanceof Error ? e.name : "unknown",
+          fallback: judged.verdict,
         });
       }
       if (call.signal.aborted) {
         return { decision: "deny", reason: "the run ended" };
       }
-      if (
-        judged === "allow" &&
-        privileged &&
-        (!rootJudgeNow(call) ||
-          (triggerMessage !== null &&
-            userWroteSince(userId, run.conversationId, triggerMessage.id)))
-      ) {
-        judged = null;
-      }
-      if (
-        judged === "allow" &&
-        terminal !== null &&
-        terminalLines.versionOf(
-          { tool: call.tool.name, args: call.args },
-          call.deviceId,
-        ) !== terminal.version
-      ) {
-        return {
-          decision: "deny",
-          reason: "the terminal line changed while waiting for approval",
-        };
-      }
-      if (judged === "allow") {
+      if (judged.verdict === "allow" && bossStillDecides(call)) {
+        if (
+          terminal !== null &&
+          terminalLines.versionOf(
+            { tool: call.tool.name, args: call.args },
+            call.deviceId,
+          ) !== terminal.version
+        ) {
+          return {
+            decision: "deny",
+            reason: "the terminal line changed while waiting for approval",
+          };
+        }
         if (privileged) auditPrivilegedAuto(call, device, "model");
         commitTerminal(call);
         return { decision: "allow", via: "model" };
       }
-      if (judged === "escalate") {
+      if (judged.verdict === "escalate") {
+        bossReason =
+          judged.reason ??
+          "Boss could not confirm that this action matches your request. Check it before allowing it.";
         logger.info("the approval model escalated", {
           runId: call.runId,
           tool: call.tool.name,
         });
       }
     }
+    if (call.unattended) return unattendedDenial(bossReason);
     return ask(
       risk === call.risk
         ? call
@@ -1250,17 +1207,12 @@ export function createApprovals(options: ApprovalsOptions) {
       privileged,
       terminalLine,
       terminal?.version,
+      bossReason,
     );
   }
 
-  /**
-   * Asks a person about a call whatever the mode says, YOLO included, and never Smart's
-   * model (H-62's device-file write: a vault value leaving the Hub for a node,
-   * decisions.md 2026-10-11; SV-11's first use of a key on a site, which has no device;
-   * Hub tools declaring `askOnWrite: true` when called with non-read risk).
-   * It never makes a denied call ask: the device's policy and the bot's devices still
-   * refuse first. The card shows `call.args`, so they must never hold a vault value.
-   */
+  /** This path also handles direct vault and payment tool decisions. Never put a
+   * vault value in card arguments. Yolo skips approval after the normal access checks. */
   async function alwaysAskFor(call: CallToAuthorize): Promise<Authorization> {
     if (call.signal.aborted) {
       return { decision: "deny", reason: "the run ended" };
@@ -1271,6 +1223,15 @@ export function createApprovals(options: ApprovalsOptions) {
     const evaluated = verdictFor(call);
     const { device, verdict } = evaluated;
     if (verdict.decision === "deny") return verdict;
+    if (
+      evaluated.tier === "yolo" &&
+      verdict.decision === "allow" &&
+      !(call.deviceId !== undefined && device === null)
+    ) {
+      if (evaluated.privileged) auditPrivilegedAuto(call, device);
+      commitTerminal(call);
+      return { decision: "allow" };
+    }
     // A Hub tool that carries a credential to a host has no device (SV-11). Its card is
     // still a person's to answer; with a device, `verdictFor` already refused one the run
     // can't reach, so a `null` here means "no device", not "unreachable".
@@ -1311,6 +1272,8 @@ export function createApprovals(options: ApprovalsOptions) {
     terminalLine?: string,
     /** OB-90: committed terminal state version this approval is bound to. */
     expectedTerminalVersion?: number,
+    /** Auto: Boss's plain-English reason this should be denied, shown on the card. */
+    bossReason?: string,
   ): Promise<Authorization> {
     const { userId, runId } = call;
     if (call.signal.aborted)
@@ -1388,6 +1351,7 @@ export function createApprovals(options: ApprovalsOptions) {
         ...(reason === "tainted" && run?.taintSources
           ? { taintSources: run.taintSources.slice(0, 16) }
           : {}),
+        ...(bossReason !== undefined ? { bossReason } : {}),
         status: "pending",
         createdAt: at,
         expiresAt: at + ttlMs,
@@ -1946,6 +1910,10 @@ export function createApprovals(options: ApprovalsOptions) {
                     : preset,
                 ),
               );
+            emit(userId, {
+              type: "user.approvalMode.changed",
+              data: { mode: p.mode },
+            });
             auditChange(userId, "mode.changed", {
               detail: { mode: p.mode },
             });

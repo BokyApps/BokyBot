@@ -70,10 +70,10 @@ function setup(
   });
   // Smart: reads, writes and commands run unasked until the run reads something.
   storage.devices.update(alice.user.id, alice.device.id, {
-    policy: approvalPolicy("smart"),
+    policy: approvalPolicy("auto"),
   });
   // Hub tools (web_fetch) follow the user's mode, device tools the device's policy.
-  storage.users.update(alice.user.id, { approvalMode: "smart" });
+  storage.users.update(alice.user.id, { approvalMode: "auto" });
   const logger = opts.logger ?? silentLogger;
   const stream = createEventStream({ storage, logger });
   const approvals = createApprovals({ storage, stream, logger });

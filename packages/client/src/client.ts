@@ -1806,7 +1806,7 @@ export class HubClient {
 
   /**
    * The caller's approval mode (H-13): applied to every device they own, then each can be set
-   * on its own. Needs a recent sign-in (`ReauthRequired` otherwise).
+   * on its own. The user-scoped event updates every live connection, including this one.
    */
   setApprovalMode(
     mode: ApprovalMode,
@@ -2709,7 +2709,13 @@ export class HubClient {
     if (this.#queue.length === 0) return;
     const batch = this.#queue;
     this.#queue = [];
+    let cursor = this.store.getState().lastSeq;
+    let mode: ApprovalMode | undefined;
     for (const e of batch) {
+      if (e.seq > cursor) {
+        cursor = e.seq;
+        if (e.type === "user.approvalMode.changed") mode = e.data.mode;
+      }
       if (e.type === "run.finished") {
         this.liveText.clearRun(e.data.run.id);
       } else if (e.type === "conversation.deleted") {
@@ -2717,6 +2723,8 @@ export class HubClient {
       }
     }
     this.store.applyEvents(batch);
+    if (mode && this.user)
+      this.#set({ user: { ...this.user, approvalMode: mode } });
     if (
       batch.some(
         (e) =>

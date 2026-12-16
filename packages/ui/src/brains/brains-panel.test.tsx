@@ -1358,7 +1358,7 @@ test("OB-88: a deleted API Approval brain shows as unavailable until cleared", a
   expect(card.getByText("Unavailable")).toBeTruthy();
   expect(
     card.getByText(
-      "This Approval brain is unavailable. Every call that needs judging will ask a person until you pick another brain or clear it.",
+      "This Approval brain is unavailable. Until you pick another brain or clear it, Boss's own brain reviews Auto-mode approvals.",
     ),
   ).toBeTruthy();
   await click(card, "Clear approval brain");
@@ -1395,7 +1395,7 @@ test("OB-88: an unready harness Approval brain shows as unavailable on its card"
   expect(card.getByText("Unavailable")).toBeTruthy();
   expect(
     card.getByText(
-      "This Approval brain is unavailable. Every call that needs judging will ask a person until it is ready or you pick another brain.",
+      "This Approval brain is unavailable. Until it is ready or you pick another brain, Boss's own brain reviews Auto-mode approvals.",
     ),
   ).toBeTruthy();
 });

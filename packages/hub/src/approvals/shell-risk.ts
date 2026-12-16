@@ -2,11 +2,11 @@
  * OB-90: conservative Hub-side risk classifier for shell commands.
  *
  * The node registers `shell` as `exec` (`packages/node/src/shell/shell.ts`), so without
- * Hub-side inspection an untainted Smart run can `rm` or overwrite files without the
+ * Hub-side inspection an untainted Auto run can `rm` or overwrite files without the
  * Approval Brain or a person seeing it. Each dialect (`posix`, `powershell`, `cmd`) is
  * parsed by an explicit small grammar; anything outside that grammar — unresolved
  * command positions, unsupported compound syntax, possible file clobbers, obfuscation, or
- * unparseable input — fails closed to `destructive` (judged on Smart, never silently `exec`).
+ * unparseable input — fails closed to `destructive` (judged by Boss in Auto, never silently `exec`).
  *
  * Explicit scope (user-decided, recorded in `docs/security/decisions.md` and T4.26):
  * container/service management (`docker`, `podman`, `systemctl`), `chmod -R`/`chown -R`,

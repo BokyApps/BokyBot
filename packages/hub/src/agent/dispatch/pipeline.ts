@@ -1,8 +1,8 @@
 /**
  * RF-10: the one round trip a tool call takes (INV-11), out of `loop.ts`:
  *
- *   validate and resolve the device → taint and provenance → policy and approval (Smart's
- *   judge, `alwaysAsk`, a card run's own rule, RA-25's screen grant, step-up, all behind
+ *   validate and resolve the device → taint and provenance → policy and approval (Boss,
+ *   Auto's judge, `alwaysAsk`, a card run's own rule, RA-25's screen grant, step-up, all behind
  *   `authorize`) → dispatch (`router.call`, a Hub tool's `run`, which MCP and the vault
  *   and AgentMail tools are) → taint the raw result, then clean, quarantine, scrub and
  *   clip it → audit and trace → fence it for the model.

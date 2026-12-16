@@ -1094,7 +1094,7 @@ class HubSettingsRpcClient(private val transport: SettingsRpcTransport) {
   suspend fun deviceDelete(deviceId: String): DeletedResult =
     call("device.delete", obj { put("deviceId", deviceId) }, DeletedResult.serializer())
 
-  /** `device.setPolicy` with a named mode (`manual` | `smart` | `yolo`). */
+  /** `device.setPolicy` with a named mode (`paranoid` | `auto` | `yolo`). */
   suspend fun deviceSetApprovalMode(deviceId: String, mode: String): DeviceResult =
     call(
       "device.setPolicy",
@@ -1328,7 +1328,7 @@ class HubSettingsRpcClient(private val transport: SettingsRpcTransport) {
 
   suspend fun setAvatar(avatar: String): UserResult = call("user.setAvatar", obj { put("avatar", avatar) }, UserResult.serializer())
 
-  /** [mode]: `manual` | `smart` | `yolo`. Returns the user and every device it re-applied to. */
+  /** [mode]: `paranoid` | `auto` | `yolo`. Returns the user and every device it re-applied to. */
   suspend fun setApprovalMode(mode: String): UserApprovalModeResult =
     call("user.setApprovalMode", obj { put("mode", mode) }, UserApprovalModeResult.serializer())
 

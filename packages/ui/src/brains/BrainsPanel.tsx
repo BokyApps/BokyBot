@@ -291,7 +291,7 @@ export function BrainsPanel({
         ),
       });
     }
-    // OB-88: a removed Approval brain stays configured so judging fails closed to a person;
+    // OB-88: a removed Approval brain stays configured (Boss's own brain judges meanwhile);
     // surface it here as unavailable until the owner picks another brain or clears it.
     const approval = settings.approval;
     const missingApproval =
@@ -341,9 +341,8 @@ export function BrainsPanel({
           >
             <div className="flex min-w-0 flex-col gap-2 text-sm">
               <p className="text-danger">
-                This Approval brain is unavailable. Every call that needs
-                judging will ask a person until you pick another brain or clear
-                it.
+                This Approval brain is unavailable. Until you pick another brain
+                or clear it, Boss&apos;s own brain reviews Auto-mode approvals.
               </p>
               {approval.kind === "api" && approval.model ? (
                 <p className="text-xs text-muted">

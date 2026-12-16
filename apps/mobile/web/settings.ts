@@ -9,6 +9,7 @@
  */
 import type { Device } from "@bokybot/protocol";
 import {
+  APPROVAL_MODE_LABEL,
   APPROVAL_MODES,
   autoHide,
   configValueText,
@@ -440,11 +441,7 @@ export function mountSettings(options: SettingsOptions): SettingsScreen {
           });
           for (const m of APPROVAL_MODES)
             mode.append(
-              h(
-                "option",
-                { attrs: { value: m } },
-                m === "yolo" ? "Full access" : m[0]?.toUpperCase() + m.slice(1),
-              ),
+              h("option", { attrs: { value: m } }, APPROVAL_MODE_LABEL[m]),
             );
           mode.value = s.approvalMode;
           mode.addEventListener("change", () => {
@@ -1882,7 +1879,7 @@ export function mountSettings(options: SettingsOptions): SettingsScreen {
     policy.append(h("option", { attrs: { value: "" } }, "Change approvals…"));
     for (const m of APPROVAL_MODES)
       policy.append(
-        h("option", { attrs: { value: m } }, m === "yolo" ? "Full access" : m),
+        h("option", { attrs: { value: m } }, APPROVAL_MODE_LABEL[m]),
       );
     policy.addEventListener("change", () => {
       const mode = policy.value;

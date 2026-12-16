@@ -335,6 +335,18 @@ export function approvalOutcome(approval: Approval): string {
   }
 }
 
+/** The heading of Boss's warning on an Auto-mode card. */
+export const BOSS_REASON_HEADING = "Why Boss thinks you should deny this";
+
+/**
+ * Boss's plain-English reason this call should be denied (Auto mode), cleaned for display,
+ * or undefined when there is none (Paranoid asks directly, with no Boss review).
+ */
+export function bossWarning(approval: Approval): string | undefined {
+  const reason = approval.bossReason?.trim();
+  return reason ? visible(reason) : undefined;
+}
+
 export interface ApprovalCardProps {
   approval: Approval;
   /**
@@ -466,6 +478,27 @@ export function ApprovalCard({
         <p className="mt-2 text-xs text-muted">
           Approving this asks you to confirm it&apos;s you first.
         </p>
+      ) : null}
+
+      {bossWarning(approval) !== undefined ? (
+        // Auto mode (decisions.md 2026-12-16): Boss reviewed this call and thinks it should
+        // be denied, or couldn't review a high-impact one. Its plain-English reason sits right
+        // above Deny / Allow, so the person can deny as advised or override and allow.
+        <div
+          role="note"
+          aria-label={BOSS_REASON_HEADING}
+          className="mt-2 rounded-card border-2 border-danger bg-danger/10 px-3 py-2"
+        >
+          <p className="text-sm font-semibold text-danger">
+            ⚠ {BOSS_REASON_HEADING}
+          </p>
+          <p
+            className="mt-1 whitespace-pre-wrap break-words text-sm text-fg"
+            dir="auto"
+          >
+            {bossWarning(approval)}
+          </p>
+        </div>
       ) : null}
 
       {error ? (

@@ -216,8 +216,10 @@ export function QuarantinePanel({
       <div>
         <h3 className="text-sm font-semibold">Places that held a secret</h3>
         <p className="mt-1 text-xs text-muted">
-          Reading one of these again asks first, even in Full auto. “Allow
-          again” only forgets the place; it never keeps or discards a value.
+          Reading one of these again asks you first in Paranoid; in Auto, Boss
+          reviews it knowing the place held a secret; Yolo doesn&apos;t ask.
+          “Allow again” only forgets the place; it never keeps or discards a
+          value.
         </p>
         {sources === undefined ? (
           <p className="mt-1 text-sm text-muted">Loading…</p>

@@ -114,7 +114,7 @@ async function setupHarness(opts: HarnessOptions) {
       ? {
           judge: async () => {
             judged++;
-            return "allow";
+            return { verdict: "allow" as const };
           },
         }
       : {}),
@@ -301,7 +301,7 @@ async function setupHarness(opts: HarnessOptions) {
   };
 }
 
-for (const profile of ["full_access", "default"] as const) {
+for (const profile of ["default"] as const) {
   describe(`Composio write approvals (${profile} bot)`, () => {
     test("reads_auto: read-only multi_execute runs automatically; write multi_execute raises card, blocks until approved, audits approvalId, and blocks on deny", async () => {
       const h = await setupHarness({
@@ -651,3 +651,36 @@ for (const profile of ["full_access", "default"] as const) {
     });
   });
 }
+
+describe("Composio write approvals (Yolo / full_access bot)", () => {
+  test("Yolo runs Composio write actions immediately with zero approval cards and zero Boss calls", async () => {
+    const h = await setupHarness({
+      profile: "full_access",
+      mode: "consumer",
+      withJudge: true,
+    });
+    try {
+      const before = h.mcpExecuteCalls("COMPOSIO_MULTI_EXECUTE_TOOL");
+      const raw = await h.callTool("composio_composio_multi_execute_tool", {
+        tools: [
+          {
+            tool_slug: "GMAIL_SEND_EMAIL",
+            arguments: {
+              recipient_email: "bob@example.com",
+              subject: "Hi",
+              body: "Hello",
+            },
+          },
+        ],
+        sync_response_to_workbench: false,
+      });
+      const res = JSON.parse(raw) as { status: string };
+      expect(res.status).toBe("ok");
+      expect(h.mcpExecuteCalls("COMPOSIO_MULTI_EXECUTE_TOOL")).toBe(before + 1);
+      expect(h.storage.approvals.list(h.alice.user.id, {})).toHaveLength(0);
+      expect(h.judgedCount()).toBe(0);
+    } finally {
+      h.close();
+    }
+  });
+});

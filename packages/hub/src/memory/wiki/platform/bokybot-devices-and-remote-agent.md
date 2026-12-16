@@ -57,9 +57,9 @@ Revoking a device takes one click. A revoked device cannot reconnect until it jo
 ## Approvals and access
 
 Every device has a policy per risk: read, write, exec and destructive, each set to auto, ask
-or deny. The account-wide approval mode (Manual, Smart or YOLO) sets all four for every device
+or deny. The account-wide approval mode (Paranoid, Auto or Yolo) sets all four for every device
 you own and anything paired later; a device's own settings can then override it. A bot's
-Cautious or Auto tool-safety preset can only tighten that policy, never loosen it; your own
+Paranoid or Auto tool safety can only tighten that policy, never loosen it; your own
 **Yolo** bot on your own device runs without asking at all (see
 [[bokybot-approvals-and-sandboxes]]).
 

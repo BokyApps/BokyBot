@@ -151,7 +151,7 @@ export interface HubTool {
   /**
    * When true on a Hub tool (`!spec.targetable`), any call whose resolved risk is not
    * `"read"` must ask a person directly via `alwaysAskFor` — never bypassed by raw
-   * auto-allow, Smart auto-write/judge, or `full_access`/YOLO.
+   * auto-allow, Auto auto-write/Boss, or `full_access`/YOLO.
    */
   askOnWrite?: true;
   /** Called with arguments the loop already validated against `def.spec.params`. */

@@ -11,18 +11,22 @@ import {
   BotBrain,
   brainId,
   Conversation,
+  DEFAULT_APPROVAL_MODE,
   Device,
   DeviceId,
   DevicePolicy,
   defaultDevicePolicy,
   MAX_GROUP_BOTS,
   Message,
+  modeSafetyPreset,
   newId,
+  normalizeApprovalMode,
   normalizeBrain,
   Provider,
   policyMode,
   Run,
   SafetyPreset,
+  safetyPresetMode,
   safetyPresetPolicy,
   sandboxPathRefusal,
   TraceStep,
@@ -121,19 +125,19 @@ describe("defaults", () => {
     });
   });
   test("manual is the paired-device default, and each mode reads back as itself", () => {
-    expect(approvalPolicy("manual")).toEqual(defaultDevicePolicy());
+    expect(approvalPolicy("paranoid")).toEqual(defaultDevicePolicy());
     for (const m of ApprovalMode.options) {
       expect(policyMode(approvalPolicy(m))).toBe(m);
       expect(policyMode(DevicePolicy.parse(approvalPolicy(m)))).toBe(m);
     }
-    expect(policyMode({ ...approvalPolicy("smart"), exec: "ask" })).toBe(
+    expect(policyMode({ ...approvalPolicy("auto"), exec: "ask" })).toBe(
       "custom",
     );
   });
-  test("smart still asks before a destructive call, and only yolo skips taint", () => {
-    expect(approvalPolicy("smart").destructive).toBe("ask");
-    expect(approvalPolicy("smart").autoWhenTainted).toEqual([]);
-    expect(approvalPolicy("manual").autoWhenTainted).toEqual([]);
+  test("auto still sends a destructive call to Boss, and only yolo skips taint", () => {
+    expect(approvalPolicy("auto").destructive).toBe("ask");
+    expect(approvalPolicy("auto").autoWhenTainted).toEqual([]);
+    expect(approvalPolicy("paranoid").autoWhenTainted).toEqual([]);
     expect(approvalPolicy("yolo").autoWhenTainted).toContain("exec");
   });
   test("runs start untainted", () => {
@@ -272,7 +276,7 @@ describe("sandboxPathRefusal (SB-02)", () => {
 describe("safety presets (DA-08)", () => {
   test("each preset is a named device policy its own mode reads back as", () => {
     expect(safetyPresetPolicy("cautious")).toEqual(defaultDevicePolicy());
-    expect(safetyPresetPolicy("balanced")).toEqual(approvalPolicy("smart"));
+    expect(safetyPresetPolicy("balanced")).toEqual(approvalPolicy("auto"));
     expect(safetyPresetPolicy("full_access")).toEqual(approvalPolicy("yolo"));
   });
   test("full access is the only preset that runs everything, cautious the strictest", () => {
@@ -430,5 +434,89 @@ describe("OB-47 protocol compatibility", () => {
       "application/zip",
       "application/octet-stream",
     ]);
+  });
+});
+
+describe("the three approval modes (decisions.md 2026-12-16)", () => {
+  test("are paranoid, auto and yolo, with auto the default", () => {
+    expect(ApprovalMode.options).toEqual(["paranoid", "auto", "yolo"]);
+    expect(DEFAULT_APPROVAL_MODE).toBe("auto");
+  });
+
+  test("legacy names map to the mode they now stand for; unknown names don't", () => {
+    const cases: [string, string | undefined][] = [
+      ["manual", "paranoid"],
+      ["cautious", "paranoid"],
+      ["ask", "paranoid"],
+      ["smart", "auto"],
+      ["off", "yolo"],
+      ["bypass", "yolo"],
+      [" Smart ", "auto"],
+      ["YOLO", "yolo"],
+      ["paranoid", "paranoid"],
+      ["auto", "auto"],
+      ["custom", undefined],
+      ["toString", undefined],
+      ["__proto__", undefined],
+      ["", undefined],
+    ];
+    for (const [raw, mode] of cases) {
+      expect(normalizeApprovalMode(raw)).toBe(mode as never);
+    }
+  });
+
+  test("a stored user with a legacy mode parses as the new one", () => {
+    expect(User.parse({ ...f.owner, approvalMode: "smart" }).approvalMode).toBe(
+      "auto",
+    );
+    expect(
+      User.parse({ ...f.owner, approvalMode: "manual" }).approvalMode,
+    ).toBe("paranoid");
+    expect(
+      User.safeParse({ ...f.owner, approvalMode: "sometimes" }).success,
+    ).toBe(false);
+  });
+
+  test("each mode's policy: paranoid asks, auto sends to Boss, yolo runs everything", () => {
+    expect(approvalPolicy("paranoid")).toEqual(defaultDevicePolicy());
+    expect(approvalPolicy("paranoid").judge).toBeUndefined();
+    expect(approvalPolicy("auto")).toEqual({
+      read: "auto",
+      write: "auto",
+      exec: "auto",
+      destructive: "ask",
+      autoWhenTainted: [],
+      judge: true,
+    });
+    expect(approvalPolicy("yolo").destructive).toBe("auto");
+    expect([...approvalPolicy("yolo").autoWhenTainted].sort()).toEqual([
+      "destructive",
+      "exec",
+      "write",
+    ]);
+  });
+
+  test("bot presets keep their wire names and map to the three modes", () => {
+    expect(SafetyPreset.options.map(safetyPresetMode)).toEqual([
+      "paranoid",
+      "auto",
+      "yolo",
+    ]);
+    for (const m of ApprovalMode.options) {
+      expect(safetyPresetMode(modeSafetyPreset(m))).toBe(m);
+    }
+  });
+
+  test("an approval carries Boss's reason, up to 1000 characters, and older rows parse without one", () => {
+    const base = roundTrip(Approval, f.approval);
+    expect(base.bossReason).toBeUndefined();
+    const reason = "This deletes your only backup of the photos folder.";
+    expect(
+      roundTrip(Approval, { ...f.approval, bossReason: reason }).bossReason,
+    ).toBe(reason);
+    expect(
+      Approval.safeParse({ ...f.approval, bossReason: "x".repeat(1001) })
+        .success,
+    ).toBe(false);
   });
 });

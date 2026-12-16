@@ -56,13 +56,53 @@ export const Role = z.enum(["owner", "member"]);
 export type Role = z.infer<typeof Role>;
 
 /**
- * The three approval modes (decisions.md, 2026-10-08), as presets of a `DevicePolicy`.
- * *Manual*: every write, exec and destructive call asks. *Smart*: untainted write and exec
- * run; on a tainted run the approval model decides or asks; destructive always asks. *YOLO*:
- * everything runs. Read runs in every mode.
+ * The three approval modes (decisions.md, 2026-10-08; renamed 2026-12-16), as presets of a
+ * `DevicePolicy`:
+ * - *Paranoid*: every write, exec and destructive call asks a person directly (as do
+ *   tainted runs, secret places, root commands and always-ask tools).
+ * - *Auto* (the default): reads run; everything else that would ask goes to Boss (the
+ *   Approval brain, else the user's Boss bot), which approves it unless approving would
+ *   plainly be a bad idea, and then asks the person with a plain-English reason why.
+ * - *Yolo*: no approvals at all.
+ * Read runs in every mode.
  */
-export const ApprovalMode = z.enum(["manual", "smart", "yolo"]);
+export const ApprovalMode = z.enum(["paranoid", "auto", "yolo"]);
 export type ApprovalMode = z.infer<typeof ApprovalMode>;
+
+/**
+ * Older names for the three modes, still accepted on input so an older client keeps
+ * working: `manual` / `cautious` / `ask` were Paranoid, `smart` was Auto, `off` / `bypass`
+ * were Yolo.
+ */
+const LEGACY_APPROVAL_MODES: Readonly<Record<string, ApprovalMode>> = {
+  paranoid: "paranoid",
+  manual: "paranoid",
+  cautious: "paranoid",
+  ask: "paranoid",
+  auto: "auto",
+  smart: "auto",
+  yolo: "yolo",
+  off: "yolo",
+  bypass: "yolo",
+};
+
+/** The canonical mode for a current or legacy name (case and spaces ignored), else undefined. */
+export function normalizeApprovalMode(raw: string): ApprovalMode | undefined {
+  const key = raw.trim().toLowerCase();
+  return Object.hasOwn(LEGACY_APPROVAL_MODES, key)
+    ? LEGACY_APPROVAL_MODES[key]
+    : undefined;
+}
+
+/**
+ * An approval mode on input (RPC params, stored rows): a legacy name is read as its
+ * canonical mode before validation; anything else fails like the plain enum.
+ */
+export const ApprovalModeInput = z.preprocess(
+  (raw) =>
+    typeof raw === "string" ? (normalizeApprovalMode(raw) ?? raw) : raw,
+  ApprovalMode,
+);
 
 /** V1 avatars are local presets, including the pixel builder; never URLs. */
 export const Avatar = z.string().regex(/^preset:[a-z0-9-]{1,32}$/);
@@ -74,8 +114,8 @@ export const User = z.object({
   role: Role,
   createdAt: Timestamp,
   disabled: z.boolean().default(false),
-  /** The user's approval mode (H-13): new devices and the Hub's own tools follow it. Absent: Smart. */
-  approvalMode: ApprovalMode.optional(),
+  /** The user's approval mode (H-13): new devices and the Hub's own tools follow it. Absent: Auto. */
+  approvalMode: ApprovalModeInput.optional(),
 });
 export type User = z.infer<typeof User>;
 
@@ -136,21 +176,21 @@ export const DevicePolicy = z.object({
   destructive: PolicyMode,
   autoWhenTainted: z.array(Risk).max(4).default([]),
   /**
-   * *Smart* (H-13): on a tainted run, a call that asks only because of the taint goes to the
-   * approval model first, which runs it or asks the human. Absent means false.
+   * *Auto* (H-13): a call that would ask goes to Boss (the approval model) first, which
+   * runs it or asks the human with a reason. Absent means false: a person is asked directly.
    */
   judge: z.boolean().optional(),
 });
 export type DevicePolicy = z.infer<typeof DevicePolicy>;
 
-/** A user who never chose a mode has Smart, the default Sarel approved (2026-10-08). */
-export const DEFAULT_APPROVAL_MODE: ApprovalMode = "smart";
+/** A user who never chose a mode has Auto, the default Sarel approved (2026-10-08, 2026-12-16). */
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = "auto";
 
 export function approvalPolicy(mode: ApprovalMode): DevicePolicy {
   switch (mode) {
-    case "manual":
+    case "paranoid":
       return defaultDevicePolicy();
-    case "smart":
+    case "auto":
       return {
         read: "auto",
         write: "auto",
@@ -201,19 +241,33 @@ export function defaultDevicePolicy(): DevicePolicy {
  * A named tool-safety preset a bot may carry (DA-08), offered in the bot editor. It is a
  * named `DevicePolicy` and acts only as a ceiling: `tighten` folds it onto each device
  * policy a run touches, so it can add an ask but never remove one the device's owner set
- * by hand (H-13). *cautious* asks before every write, command and destructive call;
- * *balanced* leaves an untainted write or command to run and asks once the run is tainted
- * (of a person, or of Smart's approval model only where the device's own policy asks one);
- * *full access* adds no limit at all, leaving each device's own settings to decide.
+ * by hand (H-13). The wire names predate the mode names and are kept for compatibility:
+ * *cautious* is Paranoid (asks a person before every write, command and destructive call);
+ * *balanced* is Auto (Boss approves what would ask, and asks a person only with a reason);
+ * *full access* is Yolo (adds no limit at all, leaving each device's own settings to decide).
  */
 export const SafetyPreset = z.enum(["cautious", "balanced", "full_access"]);
 export type SafetyPreset = z.infer<typeof SafetyPreset>;
 
 const PRESET_MODE: Record<SafetyPreset, ApprovalMode> = {
-  cautious: "manual",
-  balanced: "smart",
+  cautious: "paranoid",
+  balanced: "auto",
   full_access: "yolo",
 };
+
+/** The approval mode a bot's tool-safety preset stands for (DA-08). */
+export function safetyPresetMode(preset: SafetyPreset): ApprovalMode {
+  return PRESET_MODE[preset];
+}
+
+/** The tool-safety preset that carries an approval mode (DA-08). */
+export function modeSafetyPreset(mode: ApprovalMode): SafetyPreset {
+  return mode === "paranoid"
+    ? "cautious"
+    : mode === "auto"
+      ? "balanced"
+      : "full_access";
+}
 
 export function safetyPresetPolicy(preset: SafetyPreset): DevicePolicy {
   return approvalPolicy(PRESET_MODE[preset]);
@@ -1091,9 +1145,15 @@ export const Approval = z.object({
   /**
    * True when the call asks for root on the host (SB-05, T4.25): a `sudo`, `doas`, `pkexec`
    * or `su` in a run that reaches the device's own user. Such a call is approved one at a
-   * time: it never becomes an "always" and the approval model never decides it.
+   * time: it never becomes an "always".
    */
   privileged: z.literal(true).optional(),
+  /**
+   * *Auto* mode: Boss reviewed this call and thinks it should be denied, or could not review
+   * a high-impact call. Plain English, shown prominently above Deny / Allow. Absent when a
+   * person is asked directly (Paranoid) or Boss raised no concern.
+   */
+  bossReason: z.string().max(1000).optional(),
   /**
    * For `reason: "tainted"`, what tainted the run, so the card can say "the bot read a web
    * page" (PR-24). A copy of the run's `taintSources` when the approval was raised.

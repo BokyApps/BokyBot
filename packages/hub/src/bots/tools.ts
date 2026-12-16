@@ -19,8 +19,8 @@
  * OB-68 (Sarel 2026-11-13): on the owner's own primary bot, in the owner's own chat run, the
  * creates and profile updates are `config.change` calls: reading the owner's own
  * configuration does not turn that instruction into an approval card. Anything read from
- * outside still does, and a tainted one then asks a person, never Smart's model. A
- * routine's run changes nothing, and deleting stays destructive, so it always asks in Smart.
+ * outside still does, and a tainted one then asks a person, never Boss. A routine's run
+ * changes nothing, and deleting stays destructive, so Auto sends it to Boss for review.
  */
 import {
   type Bot,
@@ -153,8 +153,8 @@ export const deleteBotDef = defineTool({
     "Delete one of the user's bots when they ask you to: the bot and every chat with it are deleted outright, as Settings' Delete does. It can't delete you (Boss), the bot asking, or a bot shared with other people (the user does that in Settings).",
   params: z.object({ bot: z.string().min(1).max(160) }),
   targetable: false,
-  // OB-68: archiving a bot and its conversations is destructive, so Smart asks a person
-  // every time (it used to be `write`, which Smart ran unasked on a clean run).
+  // OB-68: archiving a bot and its conversations is destructive, so Paranoid asks a person
+  // and Auto has Boss review it (it used to be `write`, which ran unasked on a clean run).
   risk: "destructive",
 });
 

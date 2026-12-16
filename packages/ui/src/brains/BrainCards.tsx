@@ -41,7 +41,8 @@ export type BrainSettings = {
   runtimes: RuntimeView[];
   presets: PresetProviders;
   /**
-   * The one brain that judges actions in Smart mode (`brain.approval.get`); null is Automatic.
+   * The one brain that judges actions in Auto mode (`brain.approval.get`); null is Automatic
+   * (Boss's own brain).
    * Optional so callers that never show approvals (onboarding, proofs) need not read it.
    */
   approval?: BotBrain | null;

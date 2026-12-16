@@ -28,7 +28,9 @@ const input = (bot: Bot): JudgeInput => ({
   bot,
   request: "make me a bot called Test",
   tool: "create_bot",
-  risk: "write",
+  // High-impact, so a harness that can't answer fails closed (a routine call fails open,
+  // judge.test.ts): these cases are about what the harness turn itself may do.
+  risk: "destructive",
   deviceName: "the Hub",
   args: { name: "Test" },
   taintSources: ["web"],
@@ -58,10 +60,10 @@ function setup(
   return { runs, model, judge };
 }
 
-describe("OB-07: Smart's judge on a harness brain", () => {
+describe("OB-07: Boss's judge on a harness brain", () => {
   test("a Claude Code bot is judged by a tool-less, MCP-less, settings-less turn of its own account", async () => {
     const h = setup("ALLOW");
-    expect(await h.judge(input(claudeBot))).toBe("allow");
+    expect(await h.judge(input(claudeBot))).toEqual({ verdict: "allow" });
     const [run] = h.runs;
     expect(run?.argv.slice(0, 4)).toEqual([
       "/managed/claude-code",
@@ -74,7 +76,7 @@ describe("OB-07: Smart's judge on a harness brain", () => {
     expect(flag("--setting-sources")).toBe("");
     expect(run?.argv).toContain("--strict-mcp-config");
     expect(run?.argv).toContain("--no-session-persistence");
-    expect(flag("--system-prompt")).toContain("ALLOW or ESCALATE");
+    expect(flag("--system-prompt")).toContain("either ALLOW, or DENY:");
     expect(run?.env).toEqual({ HOME: "/homes/claude-code/a-work" });
     expect(run?.stdin).toContain("make me a bot called Test");
     expect(run?.stdin).toContain('"name":"Test"');
@@ -82,7 +84,7 @@ describe("OB-07: Smart's judge on a harness brain", () => {
 
   test("a Codex bot on a weak model is judged by Claude Code's Sonnet, not by its own model (OB-87)", async () => {
     const h = setup("ALLOW");
-    expect(await h.judge(input(codexBot))).toBe("allow");
+    expect(await h.judge(input(codexBot))).toEqual({ verdict: "allow" });
     const [run] = h.runs;
     expect(run?.argv[0]).toBe("/managed/claude-code");
     expect(run?.argv[run.argv.indexOf("--model") + 1]).toBe("sonnet");
@@ -91,7 +93,7 @@ describe("OB-07: Smart's judge on a harness brain", () => {
 
   test("with Claude Code off, a Codex bot is judged read-only and ephemeral on gpt-6-sol, never its own model (OB-87)", async () => {
     const h = setup("ALLOW", { enabled: (id) => id === "codex" });
-    expect(await h.judge(input(codexBot))).toBe("allow");
+    expect(await h.judge(input(codexBot))).toEqual({ verdict: "allow" });
     const [run] = h.runs;
     const flag = (name: string) => run?.argv[run.argv.indexOf(name) + 1];
     expect(run?.argv.slice(0, 2)).toEqual(["/managed/codex", "exec"]);
@@ -105,8 +107,8 @@ describe("OB-07: Smart's judge on a harness brain", () => {
     // The instructions go in as developer instructions, the request and action as the message.
     expect(
       run?.argv.find((a) => a.startsWith("developer_instructions=")),
-    ).toContain("ALLOW or ESCALATE");
-    expect(run?.stdin).not.toContain("ALLOW or ESCALATE");
+    ).toContain("either ALLOW, or DENY:");
+    expect(run?.stdin).not.toContain("either ALLOW, or DENY:");
     expect(run?.stdin).toContain("make me a bot");
     expect(run?.cwd).toContain("boky-judge-");
   });
@@ -120,17 +122,19 @@ describe("OB-07: Smart's judge on a harness brain", () => {
       },
     } as Bot;
     const both = setup("ALLOW");
-    expect(await both.judge(input(codexWork))).toBe("allow");
+    expect(await both.judge(input(codexWork))).toEqual({ verdict: "allow" });
     expect(both.runs[0]?.argv[0]).toBe("/managed/claude-code");
     expect(both.runs[0]?.env).toEqual({ HOME: "/homes/claude-code/default" });
 
     const codexOnly = setup("ALLOW", { enabled: (id) => id === "codex" });
-    expect(await codexOnly.judge(input(codexWork))).toBe("allow");
+    expect(await codexOnly.judge(input(codexWork))).toEqual({
+      verdict: "allow",
+    });
     expect(codexOnly.runs[0]?.argv[0]).toBe("/managed/codex");
     expect(codexOnly.runs[0]?.env).toEqual({ HOME: "/homes/codex/codex-work" });
 
     const claude = setup("ALLOW");
-    expect(await claude.judge(input(claudeBot))).toBe("allow");
+    expect(await claude.judge(input(claudeBot))).toEqual({ verdict: "allow" });
     expect(claude.runs[0]?.env).toEqual({ HOME: "/homes/claude-code/a-work" });
   });
 
@@ -143,8 +147,8 @@ describe("OB-07: Smart's judge on a harness brain", () => {
       [`ALLOW${" ".repeat(5000)}`, 0, "escalate"],
     ] as const) {
       const h = setup(answer, { code });
-      expect(await h.judge(input(claudeBot))).toBe(want);
-      expect(await h.judge(input(codexBot))).toBe(want);
+      expect(await h.judge(input(claudeBot))).toMatchObject({ verdict: want });
+      expect(await h.judge(input(codexBot))).toMatchObject({ verdict: want });
     }
   });
 
@@ -155,7 +159,9 @@ describe("OB-07: Smart's judge on a harness brain", () => {
       setup("ALLOW", { enabled: () => false }).model(claudeBot),
     ).toBeNull();
     const missing = setup("ALLOW", { binary: async () => null });
-    expect(await missing.judge(input(claudeBot))).toBe("escalate");
+    expect(await missing.judge(input(claudeBot))).toMatchObject({
+      verdict: "escalate",
+    });
     expect(missing.runs).toHaveLength(0);
   });
 
@@ -174,7 +180,7 @@ describe("OB-07: Smart's judge on a harness brain", () => {
     const bot = {
       brain: { kind: "harness", runtimeId: "codex", accountId: "work" },
     } as Bot;
-    expect(await own.judge(input(bot))).toBe("allow");
+    expect(await own.judge(input(bot))).toEqual({ verdict: "allow" });
     expect(own.runs[0]?.argv[0]).toBe("/managed/codex");
     expect(own.runs[0]?.env).toEqual({ HOME: "/homes/codex/work" });
     // No Hub default to inherit: a bot with nothing of its own gets no harness judge.
@@ -188,13 +194,13 @@ describe("OB-07: Smart's judge on a harness brain", () => {
         brain: { kind: "harness", runtimeId, accountId: "work" },
       } as Bot;
       const both = setup("ALLOW");
-      expect(await both.judge(input(bot))).toBe("allow");
+      expect(await both.judge(input(bot))).toEqual({ verdict: "allow" });
       expect(both.runs[0]?.argv[0]).toBe("/managed/claude-code");
       expect(both.runs[0]?.env).toEqual({
         HOME: "/homes/claude-code/default",
       });
       const codexOnly = setup("ALLOW", { enabled: (id) => id === "codex" });
-      expect(await codexOnly.judge(input(bot))).toBe("allow");
+      expect(await codexOnly.judge(input(bot))).toEqual({ verdict: "allow" });
       expect(codexOnly.runs[0]?.argv[0]).toBe("/managed/codex");
       const none = setup("ALLOW", { enabled: () => false });
       expect(none.model(bot)).toBeNull();
@@ -205,14 +211,18 @@ describe("OB-07: Smart's judge on a harness brain", () => {
     const claudeOnly = setup("ALLOW", {
       enabled: (id) => id === "claude-code",
     });
-    expect(await claudeOnly.judge(input(claudeBot))).toBe("allow");
+    expect(await claudeOnly.judge(input(claudeBot))).toEqual({
+      verdict: "allow",
+    });
     expect(claudeOnly.runs[0]?.env).toEqual({
       HOME: "/homes/claude-code/a-work",
     });
     const codexOnly = setup("ALLOW", {
       enabled: (id) => id === "codex",
     });
-    expect(await codexOnly.judge(input(codexBot))).toBe("allow");
+    expect(await codexOnly.judge(input(codexBot))).toEqual({
+      verdict: "allow",
+    });
     expect(codexOnly.runs[0]?.env).toEqual({ HOME: "/homes/codex/default" });
     expect(codexOnly.runs[0]?.argv.join(" ")).not.toContain("model_provider");
   });
@@ -232,7 +242,7 @@ describe("OB-87: a failed judge falls back, a refusal never does", () => {
           : { code: 0, stdout: "ALLOW" };
       },
     });
-    expect(await h.judge(input(codexBot))).toBe("allow");
+    expect(await h.judge(input(codexBot))).toEqual({ verdict: "allow" });
     expect(runs.map((r) => r.argv[0])).toEqual([
       "/managed/claude-code",
       "/managed/codex",
@@ -243,7 +253,9 @@ describe("OB-87: a failed judge falls back, a refusal never does", () => {
 
   test("a judge that answers ESCALATE is final: the fallback judge is never asked (OB-87)", async () => {
     const h = setup("ESCALATE");
-    expect(await h.judge(input(codexBot))).toBe("escalate");
+    expect(await h.judge(input(codexBot))).toMatchObject({
+      verdict: "escalate",
+    });
     expect(h.runs).toHaveLength(1);
     expect(h.runs[0]?.argv[0]).toBe("/managed/claude-code");
   });
@@ -268,7 +280,9 @@ describe("OB-87: a failed judge falls back, a refusal never does", () => {
             : { code: 0, stdout: "ALLOW" };
         },
       });
-      expect(await h.judge(input(codexBot))).toBe("escalate");
+      expect(await h.judge(input(codexBot))).toMatchObject({
+        verdict: "escalate",
+      });
       expect(runs.map((r) => r.argv[0])).toEqual(["/managed/claude-code"]);
     });
   }
@@ -281,14 +295,16 @@ describe("OB-87: a failed judge falls back, a refusal never does", () => {
         return id === "codex";
       },
     });
-    expect(await h.judge(input(codexBot))).toBe("allow");
+    expect(await h.judge(input(codexBot))).toEqual({ verdict: "allow" });
     expect(h.runs.map((r) => r.argv[0])).toEqual(["/managed/codex"]);
     expect(asked).toEqual(["claude-code/default", "codex/default"]);
   });
 
   test("when every judge fails, the call escalates", async () => {
     const h = setup("ALLOW", { run: async () => null });
-    expect(await h.judge(input(codexBot))).toBe("escalate");
+    expect(await h.judge(input(codexBot))).toMatchObject({
+      verdict: "escalate",
+    });
     expect(h.runs).toHaveLength(0);
   });
 
@@ -299,7 +315,7 @@ describe("OB-87: a failed judge falls back, a refusal never does", () => {
         return `/managed/${id}`;
       },
     });
-    expect(await h.judge(input(codexBot))).toBe("allow");
+    expect(await h.judge(input(codexBot))).toEqual({ verdict: "allow" });
     expect(h.runs).toHaveLength(1);
     expect(h.runs[0]?.argv[0]).toBe("/managed/codex");
   });
@@ -337,7 +353,7 @@ describe("Approval Brain: explicit harness resolution (forBrain)", () => {
     const judge = createModelJudge({
       provider: () => h.resolver.forBrain(brain),
     });
-    expect(await judge(input(codexBot))).toBe("allow");
+    expect(await judge(input(codexBot))).toEqual({ verdict: "allow" });
     const [run] = h.runs;
     expect(run?.argv[0]).toBe("/managed/claude-code");
     expect(run?.argv[run.argv.indexOf("--model") + 1]).toBe("opus");
@@ -356,7 +372,7 @@ describe("Approval Brain: explicit harness resolution (forBrain)", () => {
     const judge = createModelJudge({
       provider: () => h.resolver.forBrain(brain),
     });
-    expect(await judge(input(claudeBot))).toBe("allow");
+    expect(await judge(input(claudeBot))).toEqual({ verdict: "allow" });
     const [run] = h.runs;
     expect(run?.argv[0]).toBe("/managed/codex");
     expect(run?.argv[run.argv.indexOf("-m") + 1]).toBe("gpt-5.5");
@@ -385,7 +401,7 @@ describe("Approval Brain: explicit harness resolution (forBrain)", () => {
           accountId: "default",
         }),
     });
-    expect(await judge(input(codexBot))).toBe("escalate");
+    expect(await judge(input(codexBot))).toMatchObject({ verdict: "escalate" });
     expect(failing.runs.map((r) => r.argv[0])).toEqual([
       "/managed/claude-code",
     ]);
@@ -465,7 +481,9 @@ describe("OB-88: an explicit harness account must exist and be ready", () => {
           accountId: "default",
         }),
     });
-    expect(await judge(input(claudeBot))).toBe("escalate");
+    expect(await judge(input(claudeBot))).toMatchObject({
+      verdict: "escalate",
+    });
     expect(runs).toHaveLength(0);
   });
 });

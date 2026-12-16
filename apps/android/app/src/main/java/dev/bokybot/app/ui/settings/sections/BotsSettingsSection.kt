@@ -3,6 +3,7 @@ package dev.bokybot.app.ui.settings.sections
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import dev.bokybot.app.protocol.*
+import dev.bokybot.app.ui.settings.ApprovalModePicker
 import dev.bokybot.app.ui.settings.SettingsController
 import dev.bokybot.app.state.HubState
 import dev.bokybot.app.ui.components.BotAvatarView
@@ -45,6 +46,11 @@ internal fun botChanges(old: Bot?, draft: Bot, choice: BotBrain?, preset: String
       switchBrain || effort == old?.reasoningEffort -> Patch.Keep
       effort == null -> Patch.Clear
       else -> Patch.Set(effort)
+    },
+    safetyPreset = when {
+      draft.safetyPreset == old?.safetyPreset -> Patch.Keep
+      draft.safetyPreset == null -> Patch.Clear
+      else -> Patch.Set(draft.safetyPreset)
     },
     proactive = when {
       draft.proactive == old?.proactive -> Patch.Keep
@@ -324,6 +330,18 @@ private fun BotCheckIns(value: BotProactive, update: (BotProactive) -> Unit) {
 
 @Composable
 private fun BotAccess(actions: AgentActions, hub: HubState, draft: Bot, update: (Bot) -> Unit) {
+  Text("Tool safety", style = MaterialTheme.typography.titleMedium)
+  val safety = ApprovalModeValues.fromSafetyPreset(draft.safetyPreset)
+  if (safety == null) AgentNote("Each device's own approval settings decide until you pick one.")
+  ApprovalModePicker(safety, !actions.busy) { mode ->
+    update(draft.copy(safetyPreset = ApprovalModeValues.safetyPreset(mode)))
+  }
+  if (safety != null) {
+    TextButton(onClick = { update(draft.copy(safetyPreset = null)) }, enabled = !actions.busy) {
+      Text("Use each device's settings")
+    }
+  }
+  HorizontalDivider()
   val all = draft.allowedDevices == AllOrList.All
   val allowed = (draft.allowedDevices as? AllOrList.Only)?.ids.orEmpty()
   AgentCheck("All devices, including future devices", all) {

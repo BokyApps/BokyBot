@@ -38,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import dev.bokybot.app.protocol.ApprovalModeValues
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -94,6 +95,26 @@ internal fun Actions(content: @Composable () -> Unit) {
 @Composable
 internal fun Choice(label: String, selected: Boolean, onSelect: () -> Unit) {
   FilterChip(selected = selected, onClick = onSelect, label = { Text(label) })
+}
+
+/**
+ * The three approval modes (Paranoid / Auto / Yolo), each with its plain-English description.
+ * [selected] may be a legacy name or null; it is normalized, and null shows no selection.
+ */
+@Composable
+internal fun ApprovalModePicker(selected: String?, enabled: Boolean = true, onSelect: (String) -> Unit) {
+  val current = ApprovalModeValues.normalize(selected)
+  Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    for (mode in ApprovalModeValues.ALL) {
+      FilterChip(
+        selected = current == mode,
+        enabled = enabled,
+        onClick = { onSelect(mode) },
+        label = { Text(ApprovalModeValues.label(mode)) },
+      )
+      Hint(ApprovalModeValues.description(mode))
+    }
+  }
 }
 
 @Composable

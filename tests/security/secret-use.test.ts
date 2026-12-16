@@ -202,10 +202,10 @@ async function setup(
     storage.bots.update(t.user.id, t.bot.id, {
       tools: opts.tools ?? [SECRET_WRITE_FILE_TOOL],
     });
-    // YOLO everywhere: nothing the policy decides would ask.
-    storage.users.update(t.user.id, { approvalMode: "yolo" });
+    // Auto mode: policy lets normal calls run while always-ask secret writes raise a card.
+    storage.users.update(t.user.id, { approvalMode: "auto" });
     storage.devices.update(t.user.id, t.device.id, {
-      policy: approvalPolicy("yolo"),
+      policy: approvalPolicy("auto"),
     });
   }
   const directory = (userId: UserId): DeviceDirectory => {
@@ -296,8 +296,25 @@ async function setup(
   };
 }
 
-describe("H-62: the device-file write always asks, and the value goes only to the device", () => {
-  test("in YOLO the write still asks, naming device and path with the handle only; the value is in the approved node call and nowhere else", async () => {
+describe("H-62: the device-file write asks in Paranoid/Auto (zero cards in Yolo), and the value goes only to the device", () => {
+  test("in Yolo the write runs without a card, while keeping the secret value out of model/trace/events/logs", async () => {
+    const h = await setup();
+    h.storage.users.update(h.alice.user.id, { approvalMode: "yolo" });
+    h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
+      policy: approvalPolicy("yolo"),
+    });
+    const sent = await h.start();
+    expect((await sent.done).status).toBe("succeeded");
+    expect(h.storage.approvals.list(h.alice.user.id)).toHaveLength(0);
+    expect(h.routed).toHaveLength(1);
+    expect(h.routed[0]?.args).toEqual({ path: PATH, content: CANARY });
+    expect(h.toModel()).not.toContain(CANARY);
+    expect(h.everyRow()).not.toContain(CANARY);
+    expect(JSON.stringify(h.events)).not.toContain(CANARY);
+    expect(h.lines.join("\n")).not.toContain(CANARY);
+  });
+
+  test("in Auto the write asks, naming device and path with the handle only; the value is in the approved node call and nowhere else", async () => {
     const h = await setup();
     const sent = await h.start();
     const a = await h.pending();
@@ -344,7 +361,7 @@ describe("H-62: the device-file write always asks, and the value goes only to th
     // A device whose writes ask: an honoured "always" would flip that to auto for every
     // later write on it, which is the bug H-13's review closed on a device's own card.
     h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
-      policy: approvalPolicy("manual"),
+      policy: approvalPolicy("paranoid"),
     });
     const sent = await h.start();
     const a = await h.pending();
@@ -384,9 +401,9 @@ describe("H-62: the device-file write always asks, and the value goes only to th
     const h = await setup();
     // Manual: the loop's own policy check would ask about a write before the tool does. It
     // is passed over, so the person sees one card — the Hub's own, naming the device.
-    h.storage.users.update(h.alice.user.id, { approvalMode: "manual" });
+    h.storage.users.update(h.alice.user.id, { approvalMode: "paranoid" });
     h.storage.devices.update(h.alice.user.id, h.alice.device.id, {
-      policy: approvalPolicy("manual"),
+      policy: approvalPolicy("paranoid"),
     });
     const sent = await h.start();
     await h.pending();
@@ -565,7 +582,7 @@ describe("H-62: an http use reaches only its host, never through a redirect or a
         reply({ text: "done" }),
       ],
     });
-    h.storage.users.update(h.alice.user.id, { approvalMode: "smart" });
+    h.storage.users.update(h.alice.user.id, { approvalMode: "auto" });
     const sent = await h.start();
 
     const a = await h.pending();

@@ -43,6 +43,7 @@ interface ApprovalRow {
   scope: string | null;
   user_verified: number | null;
   taint_sources: string | null;
+  boss_reason: string | null;
   created_at: number;
   expires_at: number;
   decider_id: string | null;
@@ -98,6 +99,7 @@ export function approvalsRepo(db: Database) {
           r.taint_sources === null
             ? null
             : readJson(r.taint_sources, "approval", r.id, "taintSources"),
+        bossReason: r.boss_reason,
         createdAt: r.created_at,
         expiresAt: r.expires_at,
         deciderId: r.decider_id,
@@ -109,7 +111,7 @@ export function approvalsRepo(db: Database) {
       .query<ApprovalRow, [string, string]>(
         `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args,
                 args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified,
-                taint_sources, created_at, expires_at, decider_id
+                taint_sources, boss_reason, created_at, expires_at, decider_id
          FROM approvals WHERE id = ? AND user_id = ?`,
       )
       .get(id, userId);
@@ -123,8 +125,8 @@ export function approvalsRepo(db: Database) {
         `INSERT INTO approvals
            (id, user_id, run_id, conversation_id, call_id, device_id, card_id, tool, risk, summary, args,
             args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified, taint_sources,
-            created_at, expires_at, decider_id)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            boss_reason, created_at, expires_at, decider_id)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         a.id,
         a.userId,
@@ -145,6 +147,7 @@ export function approvalsRepo(db: Database) {
         a.scope ?? null,
         a.userVerified === undefined ? null : bit(a.userVerified),
         a.taintSources === undefined ? null : json(a.taintSources),
+        a.bossReason ?? null,
         a.createdAt,
         a.expiresAt,
         // The run's user deciding is NULL, so "someone else decides" is never implied.
@@ -192,7 +195,7 @@ export function approvalsRepo(db: Database) {
         >(
           `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args,
                   args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified,
-                  taint_sources, created_at, expires_at, decider_id
+                  taint_sources, boss_reason, created_at, expires_at, decider_id
            FROM approvals
            WHERE user_id = ? AND (? IS NULL OR status = ?) AND (? IS NULL OR run_id = ?)
            ORDER BY created_at DESC, rowid DESC LIMIT ?`,
@@ -207,7 +210,7 @@ export function approvalsRepo(db: Database) {
         .query<ApprovalRow, [string, number]>(
           `SELECT id, user_id, run_id, conversation_id, call_id, device_id, tool, risk, summary, args,
                   args_hash, reason, privileged, status, decided_by, decided_at, scope, user_verified,
-                  taint_sources, created_at, expires_at, decider_id
+                  taint_sources, boss_reason, created_at, expires_at, decider_id
            FROM approvals
            WHERE COALESCE(decider_id, user_id) = ? AND status = 'pending'
            ORDER BY created_at DESC, rowid DESC LIMIT ?`,

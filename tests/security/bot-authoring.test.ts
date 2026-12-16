@@ -41,7 +41,7 @@ function setup(
   opts: {
     toolOutput?: string;
     authorize?: (c: CallToAuthorize) => Authorization;
-    /** OB-68: the real approvals policy, with Smart's model answering this. */
+    /** OB-68: the real approvals policy, with Boss's model answering this. */
     policy?: { judge: Judge };
     extraHubTools?: HubTool[];
   } = {},
@@ -274,7 +274,7 @@ describe("SEC OB-01: bots manage bots", () => {
   });
 
   test("OB-68: a fetched page that says to change the bot's brain still raises a person's card", async () => {
-    // Smart's model would allow it (a brain change looks like a task step); the rule says
+    // Boss's model would allow it (a brain change looks like a task step); the rule says
     // outside content goes to a person, so the card must appear and the judge stay unused.
     let judged = 0;
     const h = setup(
@@ -302,7 +302,7 @@ describe("SEC OB-01: bots manage bots", () => {
         policy: {
           judge: async () => {
             judged++;
-            return "allow";
+            return { verdict: "allow" as const };
           },
         },
         extraHubTools: [

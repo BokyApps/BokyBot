@@ -42,7 +42,7 @@ export const devices: readonly Device[] = [
  */
 export const customDevices: readonly Device[] = devices.map((d) =>
   d.id === f.pc.id
-    ? { ...d, policy: { ...approvalPolicy("smart"), exec: "deny" as const } }
+    ? { ...d, policy: { ...approvalPolicy("auto"), exec: "deny" as const } }
     : d,
 );
 
