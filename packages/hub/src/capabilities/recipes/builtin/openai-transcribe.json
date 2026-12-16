@@ -7,7 +7,7 @@
   "auth": { "kind": "bearer" },
   "models": {
     "default": "gpt-4o-transcribe",
-    "static": ["gpt-4o-transcribe", "whisper-1"]
+    "static": ["gpt-4o-transcribe", "gpt-transcribe", "whisper-1"]
   },
   "request": {
     "method": "POST",
@@ -15,7 +15,9 @@
     "encoding": "multipart",
     "body": {
       "model": "{{model}}",
-      "file": "{{audio}}"
+      "file": "{{audio}}",
+      "language": "{{language}}",
+      "prompt": "{{vocabulary}}"
     }
   },
   "response": {

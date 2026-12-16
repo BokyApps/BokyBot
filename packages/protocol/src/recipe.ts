@@ -34,8 +34,88 @@ export const RECIPE_PLACEHOLDERS = [
   "duration",
   "audio",
   "job.id",
+  "language",
+  "vocabulary",
 ] as const;
 export type RecipePlaceholder = (typeof RECIPE_PLACEHOLDERS)[number];
+
+/**
+ * Voice dictation: placeholders a request may leave out. `{{language}}` is the person's STT
+ * language hint and `{{vocabulary}}` their custom vocabulary (Whisper's `prompt`). Without a
+ * literal default, each may only be the whole value of a body field or of a query
+ * parameter, and the engine drops that field when the value is absent, so a service never
+ * receives an empty `language=` or `prompt=`.
+ */
+export const RECIPE_OPTIONAL_PLACEHOLDERS = ["language", "vocabulary"] as const;
+
+/** The optional placeholder `text` is entirely made of (`{{language}}`), without a default. */
+export function recipeOptionalWholeValue(
+  text: string,
+): RecipePlaceholder | null {
+  const match = /^\{\{([^{}|]{1,64})\}\}$/.exec(text);
+  const name = match?.[1];
+  return name !== undefined &&
+    (RECIPE_OPTIONAL_PLACEHOLDERS as readonly string[]).includes(name)
+    ? (name as RecipePlaceholder)
+    : null;
+}
+
+/** Whether `text` uses an optional placeholder that has no literal default. */
+function usesBareOptional(text: string): boolean {
+  return (recipePlaceholders(text) ?? []).some(
+    (use) =>
+      use.fallback === undefined &&
+      (RECIPE_OPTIONAL_PLACEHOLDERS as readonly string[]).includes(use.name),
+  );
+}
+
+/**
+ * Where an optional placeholder without a default sits wrongly, or null. It may be a whole
+ * query value or a whole body field value (an object property in JSON), nothing else: the
+ * engine can drop a field, but it can never splice an empty value into other text.
+ */
+export function recipeOptionalPlaceholderProblem(request: {
+  path: string;
+  body?: unknown;
+}): string | null {
+  const at = request.path.indexOf("?");
+  const pathPart = at === -1 ? request.path : request.path.slice(0, at);
+  const query = at === -1 ? "" : request.path.slice(at + 1);
+  if (usesBareOptional(pathPart))
+    return "an optional placeholder without a default may only be a whole query value";
+  for (const pair of query.split("&")) {
+    const eq = pair.indexOf("=");
+    const key = eq === -1 ? pair : pair.slice(0, eq);
+    const value = eq === -1 ? "" : pair.slice(eq + 1);
+    if (usesBareOptional(key))
+      return "an optional placeholder without a default may only be a whole query value";
+    if (usesBareOptional(value) && recipeOptionalWholeValue(value) === null)
+      return "an optional placeholder without a default may only be a whole query value";
+  }
+  const walk = (value: unknown, asField: boolean): string | null => {
+    if (typeof value === "string") {
+      if (!usesBareOptional(value)) return null;
+      return asField && recipeOptionalWholeValue(value) !== null
+        ? null
+        : "an optional placeholder without a default may only be a whole body field";
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const problem = walk(item, false);
+        if (problem !== null) return problem;
+      }
+      return null;
+    }
+    if (value !== null && typeof value === "object") {
+      for (const item of Object.values(value as Record<string, unknown>)) {
+        const problem = walk(item, true);
+        if (problem !== null) return problem;
+      }
+    }
+    return null;
+  };
+  return walk(request.body, false);
+}
 
 /** The design's fixed limits. The engine enforces them again at run time. */
 export const RECIPE_LIMITS = {
@@ -273,6 +353,8 @@ export const RecipeAuth = z.discriminatedUnion("kind", [
     })
     .strict(),
   z.object({ kind: z.literal("basic") }).strict(),
+  /** `Authorization: Token <key>` (Deepgram's scheme). */
+  z.object({ kind: z.literal("token") }).strict(),
 ]);
 export type RecipeAuth = z.infer<typeof RecipeAuth>;
 
@@ -350,8 +432,11 @@ export const RecipeRequest = z
   .object({
     method: z.enum(["GET", "POST"]),
     path: RecipeUrlPath,
-    /** `none` for a GET; `multipart` for a file plus fields; `form` for a form body. */
-    encoding: z.enum(["json", "multipart", "form", "none"]),
+    /**
+     * `none` for a GET; `multipart` for a file plus fields; `form` for a form body; `binary`
+     * when the whole body is the uploaded audio (`body: "{{audio}}"`, sent with its own type).
+     */
+    encoding: z.enum(["json", "multipart", "form", "none", "binary"]),
     body: z.unknown().optional(),
     /** Constant headers (an API version, for example). Never a credential. */
     headers: z.record(RecipeHeaderName, RecipeHeaderValue).optional(),
@@ -373,6 +458,10 @@ export const RecipeRequest = z
     }
     if (request.method === "GET" && request.encoding !== "none")
       fail("a GET request takes encoding: none", ["encoding"]);
+    if (request.encoding === "binary" && request.body !== "{{audio}}")
+      fail('a binary body is exactly "{{audio}}"', ["body"]);
+    const optionalProblem = recipeOptionalPlaceholderProblem(request);
+    if (optionalProblem !== null) fail(optionalProblem);
     if (
       request.encoding === "none" &&
       request.body !== undefined &&
@@ -618,8 +707,14 @@ export const Recipe = z
     for (const use of mainUses) {
       if (use.name === "job.id")
         fail("{{job.id}} is only for the async poll", ["request"]);
-      if (use.name === "audio" && recipe.request.encoding !== "multipart")
-        fail("{{audio}} is only a multipart part", ["request"]);
+      if (
+        use.name === "audio" &&
+        recipe.request.encoding !== "multipart" &&
+        recipe.request.encoding !== "binary"
+      )
+        fail("{{audio}} is only a multipart part or a binary body", [
+          "request",
+        ]);
     }
     if (mainUses.some((u) => u.name === "model") && recipe.models === undefined)
       fail("{{model}} needs a models list", ["request"]);
@@ -641,8 +736,11 @@ export const Recipe = z
       ];
       if (listUses.length > 0)
         fail("a model list request takes no placeholders", ["models", "list"]);
-      if (list.request.encoding === "multipart")
-        fail("a model list request is not multipart", ["models", "list"]);
+      if (
+        list.request.encoding === "multipart" ||
+        list.request.encoding === "binary"
+      )
+        fail("a model list request is not an upload", ["models", "list"]);
     }
   });
 export type Recipe = z.infer<typeof Recipe>;

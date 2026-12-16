@@ -5,6 +5,7 @@ import {
   CapabilitySlot,
   LIMITS,
   type Provider,
+  STT_AUDIO_MAX_BYTES,
 } from "@bokybot/protocol";
 import { z } from "zod";
 import { audioFilenameForMime } from "../attachments/store.ts";
@@ -218,7 +219,7 @@ export function xaiAdapters(options: {
         if (slot === "stt") {
           if (
             !ctx.attachment ||
-            ctx.attachment.size > LIMITS.attachmentBytes ||
+            ctx.attachment.size > STT_AUDIO_MAX_BYTES ||
             !ctx.attachment.type.startsWith("audio/")
           )
             return toolError(
@@ -227,8 +228,12 @@ export function xaiAdapters(options: {
             );
           const form = new FormData();
           form.set("model", ctx.selection.model);
-          if (ctx.selection.options?.language)
-            form.set("language", ctx.selection.options.language);
+          // Voice dictation: the person's hint wins over the selection's fixed language.
+          const hints = CapabilityInput.parse(input);
+          const language =
+            hints.language ?? ctx.selection.options?.language?.trim();
+          if (language && language !== "auto") form.set("language", language);
+          if (hints.prompt) form.set("prompt", hints.prompt);
           form.set(
             "file",
             ctx.attachment,
@@ -237,8 +242,13 @@ export function xaiAdapters(options: {
           const response = await request("/stt", form);
           if (!(response instanceof Response)) return response;
           const data = z
-            .object({ text: z.string().min(1) })
+            .object({ text: z.string() })
             .parse(await json(response));
+          if (data.text.trim() === "")
+            return toolError(
+              "no_speech",
+              "no speech was detected in the recording",
+            );
           return textResult(data.text);
         }
         if (slot === "tts") {

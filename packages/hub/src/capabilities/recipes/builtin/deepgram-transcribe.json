@@ -1,0 +1,23 @@
+{
+  "format": "bokybot.recipe/1",
+  "name": "Deepgram transcription",
+  "service": "deepgram",
+  "slot": "stt",
+  "hosts": ["api.deepgram.com"],
+  "auth": { "kind": "token" },
+  "models": {
+    "default": "nova-3",
+    "static": ["nova-3", "nova-2"]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/listen?model={{model}}&smart_format=true&punctuate=true&language={{language|multi}}",
+    "encoding": "binary",
+    "body": "{{audio}}"
+  },
+  "response": {
+    "text": "$.results.channels[0].alternatives[0].transcript",
+    "error": "$.err_msg"
+  },
+  "test": { "prompt": "Transcribe the recording." }
+}

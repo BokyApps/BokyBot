@@ -294,8 +294,9 @@ try {
       await page.getByRole("button", { name: "Record voice message" }).click();
       await page.getByRole("button", { name: "Stop recording" }).waitFor();
 
-      // Wait for a real MediaRecorder chunk, then end recording through the UI.
-      await page.evaluate(`new Promise(resolve => setTimeout(resolve, 350))`);
+      // Wait past the dictation's short-clip guard (400 ms) for real MediaRecorder chunks,
+      // then end recording through the UI.
+      await page.evaluate(`new Promise(resolve => setTimeout(resolve, 800))`);
       await page.getByRole("button", { name: "Stop recording" }).click();
       await page.waitForFunction(
         () =>
@@ -362,7 +363,9 @@ try {
       const beforeCancel = transcriptions;
       await page.getByRole("button", { name: "Record voice message" }).click();
       await page.getByRole("button", { name: "Stop recording" }).waitFor();
-      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await page
+        .getByRole("button", { name: "Cancel recording", exact: true })
+        .click();
       assert(
         await page.evaluate(
           `window.voiceTracks.every(track => track.readyState === 'ended')`,

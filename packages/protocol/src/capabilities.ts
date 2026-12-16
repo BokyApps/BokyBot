@@ -173,10 +173,41 @@ export const CapabilityHint = z.object({
 });
 export type CapabilityHint = z.infer<typeof CapabilityHint>;
 
+/**
+ * An STT language hint: an ISO-639 code (`en`, `af`, `fil`) with an optional region or
+ * script subtag (`pt-BR`). Never `auto`: an automatic language is simply no hint.
+ */
+export const SttLanguage = z
+  .string()
+  .max(16)
+  .regex(/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/, "an ISO-639 language code");
+export type SttLanguage = z.infer<typeof SttLanguage>;
+
+/**
+ * The largest audio clip an STT capability call sends to a provider: five minutes of
+ * dictation with room for Safari's AAC. Larger than `LIMITS.attachmentBytes` on purpose;
+ * a dictation clip is held in memory for one request and never stored as an attachment.
+ */
+export const STT_AUDIO_MAX_BYTES = 6 * 1024 * 1024;
+
+/** The longest STT context prompt (custom vocabulary) a capability call may carry. */
+export const STT_PROMPT_MAX = 1000;
+
+/** An STT context prompt: vocabulary that helps the model spell names. Plain text only. */
+export const SttPrompt = z
+  .string()
+  .min(1)
+  .max(STT_PROMPT_MAX)
+  .refine((s) => !hasControlChars(s), "no control characters");
+
 export const CapabilityInput = z
   .object({
     text: z.string().min(1).max(16000).optional(),
     attachmentId: AttachmentId.optional(),
+    /** STT only: the spoken language, when the person set one. */
+    language: SttLanguage.optional(),
+    /** STT only: vocabulary context (Whisper's `prompt`), when the person set one. */
+    prompt: SttPrompt.optional(),
   })
   .refine(
     (i) => i.text !== undefined || i.attachmentId !== undefined,

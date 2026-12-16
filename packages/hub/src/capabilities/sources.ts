@@ -90,7 +90,7 @@ export const CLAUDE_DEFAULT_MODEL = "default";
 const OPENAI_MODELS: Readonly<
   Partial<Record<CapabilitySlot, readonly string[]>>
 > = {
-  stt: ["gpt-4o-transcribe", "whisper-1"],
+  stt: ["gpt-4o-transcribe", "gpt-transcribe", "whisper-1"],
   tts: ["gpt-4o-mini-tts", "tts-1"],
   image: ["gpt-image-1.5"],
 };

@@ -99,6 +99,9 @@ const fixture: Record<string, Fixture> = {
       const body = bodyText(sent[0]?.init.body);
       expect(body).toContain("gpt-4o-transcribe");
       expect(body).toContain("RIFF0000WAVEdata");
+      // No dictation hints: the optional fields are left out, never sent empty.
+      expect(body).not.toContain('name="language"');
+      expect(body).not.toContain('name="prompt"');
     },
     result: (result) => {
       expect(result.status).toBe("ok");
@@ -252,7 +255,7 @@ const fixture: Record<string, Fixture> = {
     },
   },
   "elevenlabs-transcribe": {
-    input: {},
+    input: { language: "af", prompt: "BokyBot" },
     attachment: new Blob(["RIFF0000WAVEdata"], { type: "audio/wav" }),
     respond: () => json({ text: "transcribed words" }),
     check: (sent) => {
@@ -260,6 +263,9 @@ const fixture: Record<string, Fixture> = {
       expect(sent[0]?.init.headers["xi-api-key"]).toBe("test-key");
       const body = bodyText(sent[0]?.init.body);
       expect(body).toContain("scribe_v3");
+      expect(body).toMatch(/name="language_code"\r\n\r\naf\r\n/);
+      // ElevenLabs takes no vocabulary prompt.
+      expect(body).not.toContain("BokyBot");
     },
     result: (result) => {
       expect(result.status).toBe("ok");
@@ -361,13 +367,47 @@ const fixture: Record<string, Fixture> = {
     },
   },
   "groq-transcribe": {
-    input: {},
+    input: { language: "af", prompt: "BokyBot, Hilda" },
     attachment: new Blob(["RIFF0000WAVEdata"], { type: "audio/wav" }),
     respond: () => json({ text: "transcribed words" }),
     check: (sent) => {
       expect(sent[0]?.url.pathname).toBe("/openai/v1/audio/transcriptions");
       const body = bodyText(sent[0]?.init.body);
       expect(body).toContain("whisper-large-v3-turbo");
+      expect(body).toMatch(/name="language"\r\n\r\naf\r\n/);
+      expect(body).toMatch(/name="prompt"\r\n\r\nBokyBot, Hilda\r\n/);
+    },
+    result: (result) => {
+      expect(result.status).toBe("ok");
+      expect(result.output).toBe("transcribed words");
+    },
+  },
+  "deepgram-transcribe": {
+    input: { language: "af" },
+    attachment: new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3])], {
+      type: "audio/webm",
+    }),
+    respond: () =>
+      json({
+        results: {
+          channels: [{ alternatives: [{ transcript: "transcribed words" }] }],
+        },
+      }),
+    check: (sent) => {
+      const url = sent[0]?.url;
+      expect(url?.origin).toBe("https://api.deepgram.com");
+      expect(url?.pathname).toBe("/v1/listen");
+      expect(url?.searchParams.get("model")).toBe("nova-3");
+      expect(url?.searchParams.get("language")).toBe("af");
+      expect(url?.searchParams.get("smart_format")).toBe("true");
+      expect(sent[0]?.init.method).toBe("POST");
+      expect(sent[0]?.init.headers.authorization).toBe("Token test-key");
+      expect(sent[0]?.init.headers["content-type"]).toBe("audio/webm");
+      // The raw clip is the body: no multipart framing, no JSON.
+      expect(sent[0]?.init.body).toEqual(
+        new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3]),
+      );
+      expect(url?.href).not.toContain("test-key");
     },
     result: (result) => {
       expect(result.status).toBe("ok");
@@ -422,3 +462,90 @@ for (const [id, one] of Object.entries(fixture)) {
     one.result(result);
   });
 }
+
+async function runBuiltin(
+  id: string,
+  input: Record<string, unknown>,
+  respond: () => Response,
+): Promise<{ result: RecipeRunResult; sent: Sent[] }> {
+  const entry = loadBuiltinRecipes().recipes.find((r) => r.id === id);
+  if (!entry) throw new Error(`no built-in recipe ${id}`);
+  const sent: Sent[] = [];
+  const result = await runRecipe(entry.recipe, input, {
+    key: "test-key",
+    tiedHosts: entry.recipe.hosts,
+    model: entry.recipe.models?.default ?? "default",
+    slot: entry.recipe.slot,
+    signal: AbortSignal.timeout(5000),
+    fetch: async (url, init) => {
+      sent.push({
+        url: new URL(url),
+        init: {
+          method: init.method,
+          headers: init.headers,
+          ...(init.body === undefined ? {} : { body: init.body }),
+        },
+      });
+      return respond();
+    },
+    lookup: async () => ["93.184.216.34"],
+    attachment: new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3])], {
+      type: "audio/webm",
+    }),
+  });
+  return { result, sent };
+}
+
+test("Deepgram falls back to multilingual detection when no language is set", async () => {
+  const { result, sent } = await runBuiltin("deepgram-transcribe", {}, () =>
+    json({
+      results: { channels: [{ alternatives: [{ transcript: "hallo" }] }] },
+    }),
+  );
+  expect(result.status).toBe("ok");
+  expect(sent[0]?.url.searchParams.get("language")).toBe("multi");
+});
+
+test("an empty STT transcript is reported as no speech, not as text", async () => {
+  for (const [id, body] of [
+    ["groq-transcribe", { text: "   " }],
+    [
+      "deepgram-transcribe",
+      { results: { channels: [{ alternatives: [{ transcript: "" }] }] } },
+    ],
+  ] as const) {
+    const { result } = await runBuiltin(id, {}, () => json(body));
+    expect(result.status).toBe("error");
+    expect(result.error?.code).toBe("no_speech");
+  }
+});
+
+test("OpenAI transcription offers gpt-transcribe beside gpt-4o-transcribe and whisper-1", async () => {
+  const entry = loadBuiltinRecipes().recipes.find(
+    (r) => r.id === "openai-transcribe",
+  );
+  expect(entry?.recipe.models?.static).toEqual([
+    "gpt-4o-transcribe",
+    "gpt-transcribe",
+    "whisper-1",
+  ]);
+  const { sent } = await runBuiltin(
+    "openai-transcribe",
+    { language: "en", prompt: "BokyBot" },
+    () => json({ text: "ok" }),
+  );
+  const body = bodyText(sent[0]?.init.body);
+  expect(body).toMatch(/name="language"\r\n\r\nen\r\n/);
+  expect(body).toMatch(/name="prompt"\r\n\r\nBokyBot\r\n/);
+});
+
+test("invalid dictation hints never reach a provider field", async () => {
+  const { sent } = await runBuiltin(
+    "groq-transcribe",
+    { language: "en&evil=1", prompt: "a\u0000b" },
+    () => json({ text: "ok" }),
+  );
+  const body = bodyText(sent[0]?.init.body);
+  expect(body).not.toContain('name="language"');
+  expect(body).not.toContain('name="prompt"');
+});

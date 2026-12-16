@@ -47,12 +47,20 @@ describe("user_ui_preferences migration, repo, RPC handler, and bootstrap", () =
           themeScheme: "catppuccin",
         }),
       ).toEqual({
-        preferences: { themeScheme: "catppuccin", themeMode: "system" },
+        preferences: {
+          ...DEFAULT_UI_PREFERENCES,
+          themeScheme: "catppuccin",
+          themeMode: "system",
+        },
       });
       expect(announced).toEqual([
         {
           userId: user.id,
-          prefs: { themeScheme: "catppuccin", themeMode: "system" },
+          prefs: {
+            ...DEFAULT_UI_PREFERENCES,
+            themeScheme: "catppuccin",
+            themeMode: "system",
+          },
         },
       ]);
 
@@ -62,7 +70,11 @@ describe("user_ui_preferences migration, repo, RPC handler, and bootstrap", () =
           themeScheme: "catppuccin",
         }),
       ).toEqual({
-        preferences: { themeScheme: "catppuccin", themeMode: "system" },
+        preferences: {
+          ...DEFAULT_UI_PREFERENCES,
+          themeScheme: "catppuccin",
+          themeMode: "system",
+        },
       });
       expect(announced.length).toBe(1);
 
@@ -72,7 +84,11 @@ describe("user_ui_preferences migration, repo, RPC handler, and bootstrap", () =
           themeMode: "dark",
         }),
       ).toEqual({
-        preferences: { themeScheme: "catppuccin", themeMode: "dark" },
+        preferences: {
+          ...DEFAULT_UI_PREFERENCES,
+          themeScheme: "catppuccin",
+          themeMode: "dark",
+        },
       });
       expect(announced.length).toBe(2);
 
@@ -83,6 +99,7 @@ describe("user_ui_preferences migration, repo, RPC handler, and bootstrap", () =
         user.id,
       );
       expect(bootstrap?.uiPreferences).toEqual({
+        ...DEFAULT_UI_PREFERENCES,
         themeScheme: "catppuccin",
         themeMode: "dark",
       });
@@ -156,12 +173,91 @@ describe("user_ui_preferences migration, repo, RPC handler, and bootstrap", () =
         { themeScheme: "gruvbox", themeMode: "light" },
       );
       expect(res).toEqual({
-        preferences: { themeScheme: "gruvbox", themeMode: "light" },
+        preferences: {
+          ...DEFAULT_UI_PREFERENCES,
+          themeScheme: "gruvbox",
+          themeMode: "light",
+        },
       });
       expect(storage.uiPreferences.get(user.id)).toEqual({
+        ...DEFAULT_UI_PREFERENCES,
         themeScheme: "gruvbox",
         themeMode: "light",
       });
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("v129 dictation preferences persist, merge with the theme, sync via RPC and bootstrap", () => {
+    const storage = openStorage({ dir: ":memory:" });
+    try {
+      const user = storage.users.create({
+        id: newId("user"),
+        displayName: "Dana",
+        role: "member",
+        createdAt: 1000,
+      });
+      const announced: UiPreferences[] = [];
+      const handler = uiPreferencesHandler({
+        storage,
+        onChanged: (_userId, prefs) => announced.push(prefs),
+      });
+      const set = handler.client?.methods?.["user.preferences.set"];
+      expect(storage.uiPreferences.get(user.id)).toEqual({
+        ...DEFAULT_UI_PREFERENCES,
+      });
+      expect(DEFAULT_UI_PREFERENCES.dictationAutoSend).toBe(false);
+      expect(DEFAULT_UI_PREFERENCES.dictationLanguage).toBe("auto");
+      expect(DEFAULT_UI_PREFERENCES.dictationShortcut).toBe("Ctrl+Shift+Space");
+
+      set?.(fakeConn(user.id), { themeScheme: "nord" });
+      expect(
+        set?.(fakeConn(user.id), {
+          dictationAutoSend: true,
+          dictationLanguage: "af",
+          dictationVocabulary: "BokyBot, Hilda, Speaches",
+          dictationShortcut: "Ctrl+Alt+D",
+        }),
+      ).toEqual({
+        preferences: {
+          ...DEFAULT_UI_PREFERENCES,
+          themeScheme: "nord",
+          dictationAutoSend: true,
+          dictationLanguage: "af",
+          dictationVocabulary: "BokyBot, Hilda, Speaches",
+          dictationShortcut: "Ctrl+Alt+D",
+        },
+      });
+      expect(announced).toHaveLength(2);
+      // The theme-only patch the theme control sends keeps every dictation field.
+      set?.(fakeConn(user.id), { themeMode: "dark" });
+      const stored = storage.uiPreferences.get(user.id);
+      expect(stored.dictationLanguage).toBe("af");
+      expect(stored.dictationAutoSend).toBe(true);
+      expect(stored.themeMode).toBe("dark");
+      // Turning the shortcut off is a real value, not a reset.
+      set?.(fakeConn(user.id), { dictationShortcut: "" });
+      expect(storage.uiPreferences.get(user.id).dictationShortcut).toBe("");
+      // No-op dictation patch announces nothing.
+      const before = announced.length;
+      set?.(fakeConn(user.id), { dictationLanguage: "af" });
+      expect(announced).toHaveLength(before);
+
+      expect(
+        buildClientBootstrap(storage, { listTasks: () => [] }, user.id)
+          ?.uiPreferences,
+      ).toEqual(storage.uiPreferences.get(user.id));
+
+      // SQLite CHECKs mirror the schema.
+      for (const sql of [
+        "UPDATE user_ui_preferences SET dictation_auto_send = 2 WHERE user_id = ?",
+        "UPDATE user_ui_preferences SET dictation_language = 'EN' WHERE user_id = ?",
+        "UPDATE user_ui_preferences SET dictation_language = 'eng' WHERE user_id = ?",
+        `UPDATE user_ui_preferences SET dictation_vocabulary = '${"x".repeat(501)}' WHERE user_id = ?`,
+      ]) {
+        expect(() => storage.db.query(sql).run(user.id)).toThrow();
+      }
     } finally {
       storage.close();
     }
