@@ -261,4 +261,37 @@ describe("SecurityApprovalsPanel", () => {
       devicesFor({ allowedDevices: [hilda] }, s.devices).map((d) => d.id),
     ).toEqual([hilda]);
   });
+
+  test("replays live mode events that arrive while the initial snapshot fetch is in flight", async () => {
+    const h = hub();
+    let resolveLoad!: (s: ApprovalSettings) => void;
+    const client: SecurityClient = {
+      ...h.client,
+      getApprovalSettings: () =>
+        new Promise<ApprovalSettings>((r) => {
+          resolveLoad = r;
+        }),
+    };
+    const q = rtl.render(<SecurityApprovalsPanel client={client} />);
+    // Live event arrives before the initial snapshot (where Terry on Devbox is Yolo) resolves.
+    await rtl.act(async () => {
+      h.emit({
+        seq: 1,
+        ts: 2,
+        type: "approval.botDeviceMode.changed",
+        data: { botId: terry, deviceId: devbox, mode: "paranoid" },
+      });
+    });
+    await rtl.act(async () => {
+      resolveLoad(initial());
+      await Promise.resolve();
+    });
+    const row = q.getByRole("radiogroup", { name: "Approval mode on Devbox" });
+    expect(
+      rtl
+        .within(row)
+        .getByRole("radio", { name: "Paranoid" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+  });
 });

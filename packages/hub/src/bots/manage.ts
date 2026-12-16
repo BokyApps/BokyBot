@@ -1004,7 +1004,12 @@ export function createBotManager(options: BotManagerOptions): {
             : [...creator.allowedDevices]) as Bot["allowedDevices"],
           visibility: "personal",
           sharedWith: [],
-          sandbox: HOST_SANDBOX,
+          // Inherit confinement from the creator: a sandboxed or scoped bot can never create
+          // a bot with full host access (Codex review HIGH #2).
+          sandbox:
+            creator.sandbox?.mode === "host"
+              ? HOST_SANDBOX
+              : { mode: "sandboxed" },
           createdAt: at,
           updatedAt: at,
         });

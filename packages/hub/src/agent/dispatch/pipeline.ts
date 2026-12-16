@@ -301,6 +301,7 @@ export function createToolExecutionPipeline(
           },
           ...(provenance.unattended ? { unattended: true } : {}),
           ...(provenance.emailRun ? { emailRun: true } : {}),
+          ...(provenance.externalApp ? { externalApp: true } : {}),
           // OB-92: what a device call of this run would be held to (DA-08, SB-11).
           ...(ctx.ceiling ? { ceiling: ctx.ceiling } : {}),
           model,

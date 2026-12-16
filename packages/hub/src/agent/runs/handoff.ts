@@ -243,6 +243,7 @@ export function createHandoffCoordinator(
       allowedDevices,
       unattended,
       ...(state.provenance.servedProxy ? { servedProxy: true } : {}),
+      ...(state.provenance.emailRun ? { emailRun: true } : {}),
       ...(state.provenance.externalApp ? { externalApp: true } : {}),
       remainingTurns: Math.max(0, stepBudget - state.turnsUsed),
     });
@@ -294,6 +295,7 @@ export function createHandoffCoordinator(
       taintSources: ended.taintSources,
       allowedDevices: pending.allowedDevices,
       unattended: pending.unattended,
+      ...(pending.emailRun ? { emailRun: true } : {}),
       remainingTurns: pending.remainingTurns,
     };
     void sendOnce(

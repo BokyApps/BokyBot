@@ -19,6 +19,7 @@ import {
 } from "@bokybot/protocol";
 import { tools } from "@bokybot/protocol/testing";
 import type { CallToAuthorize } from "../agent/loop.ts";
+import { emailDescended } from "../agent/provenance.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
 import { memoryStorage, seedTenant } from "../storage/testing.ts";
@@ -514,6 +515,50 @@ describe("approval.settings.get / approval.setBotDeviceMode", () => {
     expect(h.events().some((e) => e.type === "user.approvalMode.changed")).toBe(
       true,
     );
+    h.storage.close();
+  });
+
+  test("emailDescended preserves email-origin restrictions across delegated/handoff/order child runs", () => {
+    const h = setup();
+    const u = h.alice.user.id;
+    const emailParent = h.storage.runs.create(u, {
+      id: newId("run"),
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      status: "running",
+      startedAt: Date.now(),
+      trigger: "email",
+    });
+    const delegatedChild = h.storage.runs.create(u, {
+      id: newId("run"),
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      status: "running",
+      startedAt: Date.now(),
+      trigger: "delegation",
+      parentRunId: emailParent.id,
+    });
+    const orderGrandchild = h.storage.runs.create(u, {
+      id: newId("run"),
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      status: "running",
+      startedAt: Date.now(),
+      trigger: "order",
+      parentRunId: delegatedChild.id,
+    });
+    const userRun = h.storage.runs.create(u, {
+      id: newId("run"),
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      status: "running",
+      startedAt: Date.now(),
+      trigger: "user",
+    });
+    expect(emailDescended(h.storage.runs, u, emailParent)).toBe(true);
+    expect(emailDescended(h.storage.runs, u, delegatedChild)).toBe(true);
+    expect(emailDescended(h.storage.runs, u, orderGrandchild)).toBe(true);
+    expect(emailDescended(h.storage.runs, u, userRun)).toBe(false);
     h.storage.close();
   });
 });
