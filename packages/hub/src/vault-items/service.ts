@@ -131,8 +131,9 @@ export interface VaultItemsOptions {
   vault: Pick<Vault, "put" | "get" | "delete" | "replace">;
   stream: Pick<EventStream, "commit">;
   audit: Pick<AuditRepo, "open" | "close">;
-  /** Held quarantines, so Emergency Purge removes them through their own path. */
-  quarantine: Pick<Quarantine, "discardAll">;
+  /** Held quarantines, for Emergency Purge and one-tap Save to Vault. */
+  quarantine: Pick<Quarantine, "discardAll"> &
+    Partial<Pick<Quarantine, "keepInVault">>;
   /** The Hub's logger. The values are registered with it by `vault.put`/`get` (SEC-23). */
   logger: Logger;
   /** SV-12: the devices a sudo item may name. */
@@ -537,8 +538,8 @@ export interface VaultAddInput {
   values: VaultValues;
   /** Seconds from now; absent keeps it until deleted. */
   expiresIn?: number | undefined;
-  /** `settings` for `vault.add`, `chat` for a card a bot raised (SV-04). */
-  source: "settings" | "chat";
+  /** `settings` for `vault.add`, `chat` for a card a bot raised (SV-04), `quarantine` for a held secret. */
+  source: "settings" | "chat" | "quarantine";
   /** The bot the card belonged to, for `source: "chat"`. */
   botId?: BotId | undefined;
 }
@@ -1460,6 +1461,43 @@ export function createVaultItems(options: VaultItemsOptions) {
         }
       });
       return { changed };
+    },
+
+    "secret.saveToVault": (conn, p) => {
+      const userId = conn.identity.userId;
+      if (!options.quarantine.keepInVault) throw notFound();
+      const result = options.quarantine.keepInVault(
+        userId,
+        p.quarantineId,
+        (value, meta, emit) => {
+          const explicitName = p.name?.trim();
+          const name = (explicitName || meta.label || "Saved secret").slice(
+            0,
+            128,
+          );
+          // SV-11: when the caller did not supply a custom name, detect only from the
+          // credential prefix (`""` name) so heuristic detector labels like
+          // "OpenAI-style key" never mis-bind ambiguous bare `sk-…` keys to OpenAI.
+          const detectedService = explicitName
+            ? undefined
+            : (detectService(value, "")?.id ?? "custom");
+          return vaultAdd.inCommit(emit, userId, {
+            type: "api_key",
+            fields: {
+              name,
+              ...(detectedService !== undefined
+                ? { service: detectedService }
+                : {}),
+            },
+            values: { type: "api_key", key: value },
+            source: "quarantine",
+            ...(meta.botId !== null ? { botId: meta.botId } : {}),
+          });
+        },
+      );
+      return result.saved !== undefined
+        ? { status: result.status, item: result.saved }
+        : { status: result.status };
     },
 
     "vault.purge": (conn) => {

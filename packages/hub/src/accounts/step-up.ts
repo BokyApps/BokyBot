@@ -65,6 +65,7 @@ export const STEP_UP_METHODS = [
   "mcp.setServer",
   // Keeping a found secret makes it a lasting credential a bot may send somewhere (H-64).
   "secret.keep",
+  "secret.saveToVault",
   // SV-02: a stored value is shown or changed only after the person proves who they are;
   // a left-open session must not be able to open the Secret Vault.
   "vault.update",
@@ -128,6 +129,7 @@ export const STRICT_STEP_UP: readonly string[] = [
   "skill.approveProposal",
   "skill.approveCuratorProposal",
   "secret.keep",
+  "secret.saveToVault",
   "vault.update",
   "vault.reveal",
   "hub.config.set",

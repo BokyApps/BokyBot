@@ -204,4 +204,75 @@ describe("ApprovalCard & NeedsYouInbox keyboard shortcuts", () => {
       [policyApproval.id, "deny", "once"],
     ]);
   });
+
+  test("<NeedsYouInbox /> renders Save to Vault, Dismiss, Dismiss all, and S/D shortcuts for held secrets", () => {
+    const q1 = {
+      ...f.quarantine,
+      id: "q_heldone001" as typeof f.quarantine.id,
+    };
+    const q2 = {
+      ...f.quarantine,
+      id: "q_heldtwo002" as typeof f.quarantine.id,
+      label: "token",
+      kind: "token" as const,
+      source: { kind: "tool" as const, tool: "shell", deviceId: f.pc.id },
+      placeholder: "[secret held: token, q_heldtwo002]",
+    };
+    const items = selectNeedsYouItems({
+      quarantines: [q1, q2],
+      bots: [f.boss],
+      devices: [f.pc],
+      now: q1.createdAt + 1_000,
+    });
+
+    expect(items).toHaveLength(2);
+    expect(items[0]?.deviceName).toBe(f.pc.name);
+
+    const saved: string[] = [];
+    const dismissed: string[] = [];
+    let dismissedAll = 0;
+
+    const view = rtl.render(
+      <NeedsYouInbox
+        items={items}
+        now={q1.createdAt + 1_000}
+        onSaveQuarantineToVault={(q) => {
+          saved.push(q.id);
+        }}
+        onDiscardQuarantine={(q) => {
+          dismissed.push(q.id);
+        }}
+        onDiscardAllQuarantines={() => {
+          dismissedAll++;
+        }}
+      />,
+    );
+
+    const q = rtl.within(view.container);
+    expect(view.container.textContent).toContain("2 held secrets waiting");
+
+    // One-tap Save to Vault & Dismiss buttons work directly on cards
+    const saveButtons = q.getAllByRole("button", { name: "Save to Vault" });
+    const dismissButtons = q.getAllByRole("button", { name: "Dismiss" });
+    expect(saveButtons).toHaveLength(2);
+    expect(dismissButtons).toHaveLength(2);
+
+    rtl.fireEvent.click(saveButtons[0] as HTMLElement);
+    rtl.fireEvent.click(dismissButtons[1] as HTMLElement);
+    rtl.fireEvent.click(q.getByRole("button", { name: "Dismiss all" }));
+
+    // Keyboard shortcuts S (save) and D (dismiss) work on focused quarantine cards
+    const cards = q.getAllByTestId("needs-you-item-quarantine");
+    rtl.fireEvent.focus(cards[0] as HTMLElement);
+    rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "s" });
+    rtl.fireEvent.keyDown(cards[0] as HTMLElement, { key: "d" });
+
+    const q0Id = items[0]?.quarantine?.id ?? "";
+    const q1Id = items[1]?.quarantine?.id ?? "";
+    expect(q0Id).not.toBe("");
+    expect(q1Id).not.toBe("");
+    expect(saved).toEqual([q0Id, q0Id]);
+    expect(dismissed).toEqual([q1Id, q0Id]);
+    expect(dismissedAll).toBe(1);
+  });
 });

@@ -2589,6 +2589,17 @@ const samples: Record<
       params: { quarantineId: "q_held0001" },
       result: { status: "discarded" },
     },
+    "secret.discardAll": {
+      params: {},
+      result: { discarded: 3 },
+    },
+    "secret.saveToVault": {
+      params: {
+        quarantineId: "q_held0001",
+        name: "App OpenAI key",
+      },
+      result: { status: "kept" },
+    },
     "secret.sources": {
       params: {},
       result: {

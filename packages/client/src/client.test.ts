@@ -1087,6 +1087,12 @@ describe("the quarantine calls the held-secret card and Settings make (U-34)", (
           label: "Work key",
         }),
       () => client.secretDiscard(ids.quarantine),
+      () => client.secretDiscardAll(),
+      () =>
+        client.secretSaveToVault({
+          quarantineId: ids.quarantine,
+          name: "Work key",
+        }),
       () => client.secretSources(),
       () => client.secretForgetSource("src_place0001" as never),
     ];
@@ -1096,6 +1102,11 @@ describe("the quarantine calls the held-secret card and Settings make (U-34)", (
     expect(sent.map((c) => [c.method, c.params])).toEqual([
       ["secret.keep", { quarantineId: ids.quarantine, use, label: "Work key" }],
       ["secret.discard", { quarantineId: ids.quarantine }],
+      ["secret.discardAll", {}],
+      [
+        "secret.saveToVault",
+        { quarantineId: ids.quarantine, name: "Work key" },
+      ],
       ["secret.sources", {}],
       ["secret.forgetSource", { sourceId: "src_place0001" }],
     ]);

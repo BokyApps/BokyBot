@@ -2356,6 +2356,30 @@ export const ClientToHub = {
     z.object({ quarantineId: QuarantineId }),
     z.object({ status: QuarantineStatus }),
   ),
+  /**
+   * Deletes every pending held value belonging to the caller now; placeholders stay. Emits
+   * `secret.quarantineResolved` for each discarded hold so live clients update immediately.
+   */
+  "secret.discardAll": request(
+    z.object({}),
+    z.object({ discarded: z.number().int().min(0) }),
+  ),
+  /**
+   * Moves a pending held value into the caller's Secret Vault (`vault_items`, source
+   * `"quarantine"`) in one step. Auto-detects known services/hosts when possible; unknown
+   * keys save as custom items whose host binds safely on first use (SV-11). Works even for
+   * holds with no `botId`. Needs an active signed-in session.
+   */
+  "secret.saveToVault": request(
+    z.object({
+      quarantineId: QuarantineId,
+      name: VaultItemName.optional(),
+    }),
+    z.object({
+      status: QuarantineStatus,
+      item: VaultItem.optional(),
+    }),
+  ),
   /** The caller's recorded places where a secret was found, newest first (H-66). */
   "secret.sources": request(
     z.object({}),
