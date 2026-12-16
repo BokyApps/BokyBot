@@ -131,20 +131,37 @@ Gradle invocation on Hilda must hold `/tmp/bokybot-gradle.lock`, including tests
 flock -w 600 /tmp/bokybot-gradle.lock env JAVA_HOME="$HOME/.local/jdk-17" ANDROID_HOME="$HOME/Android/Sdk" apps/android/gradlew -p apps/android testDebugUnitTest guardFoss assembleDebug lintDebug --no-daemon --no-configuration-cache
 ```
 
-## Subscription usage (owner only)
+## WebView shell, Phone Controls and the shared session
 
-The owner sees the same limits as the website's usage panel (`packages/ui/src/brains/SubscriptionUsage.tsx`),
-read live from the Hub's `usage.subscriptions`; the app keeps no copy of its own. One
-`SubscriptionUsageController` (`ui/usage/`) feeds three places: a cycling heart pill in the top bar
-(tap for the full panel in a bottom sheet), a collapsible card at the top of Settings, and the top of
-Brains › Usage. It reads once when the connection goes live (the Hub's 5-minute cache answers), polls
-every 5 minutes while live and the UI is at least STARTED, and Refresh sends `refresh: true`.
-Each live stretch reads through the client of the session it belongs to, and screens show the
-state only while its session key matches the active Hub and user. Changing Hub or user, losing
-ownership, or signing out wipes what was shown at once and drops any reply still in flight; a
-`FORBIDDEN` / `PERMISSION_DENIED` / `UNAUTHENTICATED` answer also clears it and stops polling
-until a new session or the owner's Retry. Freshness is the oldest `checkedAt` the Hub reported.
-A member never calls `usage.subscriptions`.
+Since 0.7.4 the app is a lean **Hub WebView shell** again: chats, wiki, tasks, usage, settings,
+approvals and every other Hub feature are the Hub's live web UI (`web/HubWebViewHost.kt`), so a
+Hub update needs no new APK. Native Compose is kept only for first-run onboarding, the offline
+screen (Retry / Phone controls / Switch Hub) and **Phone Controls** (`ui/phone/`): Hub address,
+switcher, reconnect and sign out; phone notification permission, the background connection,
+battery optimisation and Android's notification settings; the Device Access levels 1–4
+(`DeviceAccessSection`); and About & Updates. Notification *categories* are managed in the Hub's
+own Settings page and synced through `push.preferences.get` / `push.preferences.changed`.
+
+The page opens Phone Controls with `window.BokyAndroid.openPhoneControls()` (a document-start
+script, top frame of the Hub origin only, that posts `{"type":"phoneControls.open"}`); the
+`hello` reply lists `phoneControls` among its features. The node service and the updater open
+it with `EXTRA_OPEN_SETTINGS` / `EXTRA_OPEN_PHONE_CONTROLS`.
+
+**Sign in once.** The Hub accepts the same token as the `boky_session` cookie and as a Bearer /
+`client.auth` session, and `web/WebViewSessionSync.kt` keeps the two carriers in step: a native
+token (an upgrade from the Compose build or a PKCE Custom Tab sign-in) is written into the
+WebView cookie jar before the page loads; a sign-in inside the page is copied into the encrypted
+secret store when the page settles (and on resume, pause and a 4 s poll while in front) so the
+background connection, the phone node and the updater start; a cookie seen earlier and now gone
+after a *clean* same-origin load is a sign-out and clears the native token. A token the Hub
+refused is remembered by SHA-256 digest only and never copied in again. Native Sign out calls
+`/api/auth/logout` with the Bearer token, clears the token and expires the cookie
+(`Max-Age=0`) before reloading. Neither cookie values nor tokens are ever logged.
+
+Picked JPEGs that lack their `FF D9` end marker are repaired before the page gets them
+(`web/FileUploadNormalizerHelper.kt`, at most 32 MiB read; repaired copies in
+`cacheDir/normalized-uploads/`, served through the app's FileProvider and deleted after an hour).
+The native Compose build's Room/JSON chat caches are deleted on first start.
 
 ## Widget and shortcuts
 
@@ -222,7 +239,8 @@ never travel in an intent, which Binder caps at 1 MiB.
 - **No cleartext.** `usesCleartextTraffic="false"`; the debug source set adds a network
   security config that permits cleartext for `localhost`, `127.0.0.1` and `10.0.2.2` only,
   matching the three loopback names `HubUrl` accepts when `BuildConfig.DEBUG` is on.
-- **Backup off**, WebView debugging on only in debug builds, file and content access off,
+- **Backup off**, WebView debugging on only in debug builds, file access off (content access
+  on only so the page can read what the file chooser returns),
   mixed content never allowed, third-party cookies off, algorithmic darkening off (the UI
   has its own theme).
 - **Passkey sign-in** opens `/app/login` in a Custom Tab (state + PKCE S256), takes the
