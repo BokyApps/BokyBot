@@ -24,6 +24,10 @@ export interface HistoryLoaderDeps {
   attachments: Pick<AttachmentStore, "read"> | undefined;
   historyLimit: number;
   held: (text: string, found: HoldContext) => string;
+  /** OB-63: user messages currently queued in `waiting` for an active run. */
+  waitingMessageIds?: (
+    conversationId: ConversationId,
+  ) => ReadonlySet<MessageId>;
 }
 
 /**
@@ -39,6 +43,7 @@ export function externalAppTurn(
 }
 
 export interface RenderedUserTurn {
+  taint: TrustSource[];
   content: string;
   images: {
     mediaType: string;
@@ -53,7 +58,7 @@ export interface HistoryLoader {
    *
    * OB-47: a message with attachments adds `file` taint, always, because the file is
    * content the user chose and the model reads (INV-10). The message that starts this run is
-   * rendered by the caller (`renderModelUserTurn`); here it is left as plain text, and earlier
+   * expanded by the caller for attachments. Its quote is included here too, and earlier
    * messages name their attachments without resending their content. Images are read for
    * every turn, oldest first, so an API brain keeps seeing the screenshots the conversation
    * referred to.
@@ -62,6 +67,7 @@ export interface HistoryLoader {
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
+    excludeMessageIds?: ReadonlySet<MessageId>,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }>;
   /**
    * OB-47: the triggering user message as this run's model reads it: the user's text, then
@@ -76,12 +82,63 @@ export interface HistoryLoader {
 }
 
 export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
-  const { storage, attachments, historyLimit, held } = deps;
+  const { storage, attachments, historyLimit, held, waitingMessageIds } = deps;
+
+  // Resolve provenance even when the original is outside the history window.
+  // Only the stored excerpt is quoted. Never expand a reply chain or reread a file.
+  function userText(
+    userId: UserId,
+    message: Message,
+    taint: Set<TrustSource>,
+    found?: HoldContext,
+  ): string {
+    const quote = message.replyTo;
+    if (!quote) return message.text;
+    const original = storage.messages.get(userId, quote.messageId);
+    const target =
+      original?.conversationId === message.conversationId ? original : null;
+    const app =
+      target?.role === "user"
+        ? storage.messages.externalAppsFor(userId, [target.id]).get(target.id)
+        : undefined;
+    const source = target?.runId
+      ? storage.runs.get(userId, target.runId)
+      : null;
+    // Verified owner email (`role: "user"`, `email.verified === true`) is trusted like a
+    // user turn in `loadHistory`; only unverified or stranger/system mail taints as `email`.
+    const mail = target?.email?.verified === false || quote.role === "system";
+    const unknown = !target || (quote.role === "assistant" && !source);
+    if (mail) taint.add("email");
+    if (app || unknown || (source?.tainted && !source.taintSources.length))
+      taint.add("model");
+    if (source?.tainted) for (const t of source.taintSources) taint.add(t);
+    if (quote.hasAttachments) taint.add("file");
+
+    // Defense in depth (H-64): quarantine any raw credential that may still sit in a
+    // stored `reply_to` excerpt before passing it to a model.
+    const safeQuote = held(
+      quote.text,
+      found ?? {
+        ownerId: userId,
+        source: { kind: "message" },
+        exposed: true,
+      },
+    );
+    const text = cleanUntrusted(safeQuote);
+    const excerpt = app
+      ? externalAppTurn(app, text)
+      : mail || unknown || source?.tainted
+        ? fenceUntrusted(mail ? "email" : "model", text)
+        : JSON.stringify(text);
+    const label = `[Replying to ${quote.role} message ${quote.messageId}${quote.hasAttachments ? " with attachments" : ""}]`;
+    return [label, excerpt, "", message.text].join("\n");
+  }
 
   async function loadHistory(
     userId: UserId,
     conversationId: ConversationId,
     triggerMessageId?: MessageId,
+    excludeMessageIds?: ReadonlySet<MessageId>,
   ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }> {
     // OB-62: a restart divider is where this bot's context starts fresh: everything above
     // the newest one is shown in the transcript but never reaches a model again (the query
@@ -89,6 +146,10 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     const all = storage.messages.historySince(userId, conversationId, {
       limit: historyLimit,
     });
+    // OB-63: exclude only user messages currently queued in `waiting` for an active run,
+    // so a fast steer turn is not duplicated between `loadHistory` and `takeSteering` while
+    // follow-up runs keep preceding assistant replies and sticky taint (INV-10).
+    const excluded = excludeMessageIds ?? waitingMessageIds?.(conversationId);
     const taint = new Set<TrustSource>();
     const messages: LlmMessage[] = [];
     // B7: which user turns an external app wrote comes from what was stored with each.
@@ -98,6 +159,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     );
     for (const m of all) {
       if (m.boundary) continue;
+      if (m.role === "user" && excluded?.has(m.id)) continue;
       // A handoff's task is another model's words, not the Hub's instruction: it must
       // never reach a later run's system prompt, or a prompt injection would spread to
       // every bot in the conversation (INV-10, INV-11, INV-15). It is fenced as untrusted
@@ -137,9 +199,10 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           });
           continue;
         }
-        // The trigger message is filled in by `renderModelUserTurn`, which reads its attachments.
+        const text = userText(userId, m, taint);
+        // Only attachment turns are replaced by renderModelUserTurn in the API loop.
         if (m.id === triggerMessageId) {
-          messages.push({ role: "user", content: m.text });
+          messages.push({ role: "user", content: text });
           continue;
         }
         const loaded = carriesFiles
@@ -155,7 +218,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         );
         messages.push({
           role: "user",
-          content: [m.text, section].filter((s) => s !== "").join("\n\n"),
+          content: [text, section].filter((s) => s !== "").join("\n\n"),
           ...(images.length > 0 ? { images } : {}),
         });
         continue;
@@ -195,9 +258,16 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       .get(message.id);
     // B7: an app's words are fenced (its bridge messages carry no attachments).
     if (fromApp)
-      return { content: externalAppTurn(fromApp, message.text), images: [] };
+      return {
+        content: externalAppTurn(fromApp, message.text),
+        images: [],
+        taint: ["model"],
+      };
+    const taint = new Set<TrustSource>();
+    const text = userText(userId, message, taint, found);
     if ((message.attachments?.length ?? 0) === 0)
-      return { content: message.text, images: [] };
+      return { content: text, images: [], taint: [...taint] };
+    taint.add("file");
     const loaded = await loadAttachments(
       attachments,
       userId,
@@ -223,7 +293,8 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       ];
     });
     return {
-      content: [message.text, section].filter((s) => s !== "").join("\n\n"),
+      taint: [...taint],
+      content: [text, section].filter((s) => s !== "").join("\n\n"),
       images,
     };
   }

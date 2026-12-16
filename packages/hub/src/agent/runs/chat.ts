@@ -12,8 +12,11 @@ import {
   ErrorCode,
   type ErrorInfo,
   MAX_GROUP_BOTS,
+  MAX_REPLY_TEXT,
   MAX_WAITING_MESSAGES,
   type Message,
+  type MessageId,
+  type MessageReply,
   newId,
   RpcError,
   type Run,
@@ -28,6 +31,7 @@ import type { Emit } from "../../stream/event-stream.ts";
 import { storeRestartBoundary } from "../boundary.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { errorName } from "../dispatch/util.ts";
+import { cleanUntrusted } from "../untrusted.ts";
 import {
   emailMessageFields,
   emailMessageRole,
@@ -101,6 +105,8 @@ export interface ChatCoordinator {
   cancelAllFor: AgentLoop["cancelAllFor"];
   stopConversation: AgentLoop["stopConversation"];
   stopBot: AgentLoop["stopBot"];
+  /** OB-63: message ids currently queued in `waiting` for this conversation. */
+  waitingMessageIds: (conversationId: ConversationId) => ReadonlySet<MessageId>;
   takeSteering: (params: {
     userId: UserId;
     conversationId: ConversationId;
@@ -345,8 +351,7 @@ export function createChatCoordinator(
         message,
         foundIn({ kind: "message" }),
       );
-      // OB-47: what the user attached is content the model reads, so it taints (INV-10).
-      if ((message.attachments?.length ?? 0) > 0) state.markTainted(["file"]);
+      state.markTainted(turn.taint);
       msgs.push({
         role: "user",
         content: turn.content,
@@ -451,6 +456,19 @@ export function createChatCoordinator(
       created = main === null;
     }
     if (!bot) throw notFound();
+    let replyTarget: Message | undefined;
+    if (params.replyToMessageId !== undefined) {
+      const target = storage.messages.get(userId, params.replyToMessageId);
+      if (
+        !target ||
+        target.conversationId !== conversationId ||
+        target.boundary ||
+        (target.role === "system" && !target.email) ||
+        (target.role === "assistant" && !target.final)
+      )
+        throw notFound();
+      replyTarget = target;
+    }
     const isTask =
       fromTask !== undefined ||
       fromQueue?.isTask === true ||
@@ -568,6 +586,30 @@ export function createChatCoordinator(
           botId: bot.id,
           source: { kind: "message" },
         });
+    let replyTo: MessageReply | undefined;
+    if (replyTarget !== undefined) {
+      // H-64: a quoted target may come from an unheld source (e.g. a queued incoming email
+      // or a pre-rule row). Hold any credential before copying the excerpt into `reply_to`.
+      const safeTargetText = held(replyTarget.text, {
+        ownerId: userId,
+        runId: steerRun ?? runId,
+        botId: bot.id,
+        source: { kind: "message" },
+        exposed: true,
+      });
+      // A slice can split a surrogate pair. Leave the final high surrogate out.
+      const excerpt = cleanUntrusted(safeTargetText)
+        .trim()
+        .replace(/\s+/gu, " ")
+        .slice(0, MAX_REPLY_TEXT)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      replyTo = {
+        messageId: replyTarget.id,
+        role: replyTarget.role,
+        text: excerpt,
+        ...(replyTarget.attachments?.length ? { hasAttachments: true } : {}),
+      };
+    }
     // OB-47: a message with no text still needs a title; it is the Hub's own word, not the
     // file's (an untrusted name makes a better label in the message than in the sidebar).
     const attachmentIds = queuedMessage ? [] : (params.attachments ?? []);
@@ -675,6 +717,7 @@ export function createChatCoordinator(
           role,
           text,
           final: true,
+          ...(replyTo ? { replyToMessageId: replyTo.messageId, replyTo } : {}),
           ...(uploaded.length > 0 ? { attachments: uploaded } : {}),
           ...(fromEmail ? emailMessageFields(fromEmail) : {}),
           // H-51: the task points at the run that wrote it (the handing-off run), so history
@@ -1322,6 +1365,8 @@ export function createChatCoordinator(
     cancelAllFor,
     stopConversation,
     stopBot,
+    waitingMessageIds: (conversationId) =>
+      new Set((waiting.get(conversationId) ?? []).map((w) => w.messageId)),
     takeSteering,
     handler,
   };

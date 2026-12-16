@@ -368,6 +368,7 @@ export async function executeRuntime(
         source: { kind: "message" },
       })
     : null;
+  if (turn) markTainted(turn.taint);
   const baseInput = delegation
     ? delegation.task
     : (ctx.proactivePrompt ??

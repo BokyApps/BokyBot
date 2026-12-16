@@ -46,6 +46,15 @@ export {
   isVisibleMessage,
   visibleMessages,
 } from "./messages.ts";
+export type { ReplyTarget } from "./reply.ts";
+export {
+  dampSwipeOffset,
+  isInsideHorizontalScroller,
+  replySenderLabel,
+  replySnippet,
+  resolveMessageReply,
+  toReplyTarget,
+} from "./reply.ts";
 export type { DayDivider, TimestampFormatOptions } from "./timestamp.ts";
 export {
   formatMessageDayLabel,

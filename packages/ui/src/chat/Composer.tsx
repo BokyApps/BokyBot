@@ -78,6 +78,7 @@ import {
   needsImagePreparation,
   prepareImageUpload,
 } from "./prepare-image.ts";
+import { type ReplyTarget, replySnippet } from "./reply.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
 import { type DictationEnv, useDictation } from "./useDictation.ts";
 
@@ -127,6 +128,9 @@ export function Composer({
   composerAccessory,
   brainSlot,
   dictationEnv,
+  replyTo,
+  onClearReply,
+  replyFocusNonce,
 }: {
   voice: ChatVoice | undefined;
   enabled: boolean;
@@ -157,6 +161,12 @@ export function Composer({
   brainSlot?: ReactNode | undefined;
   /** Injectable microphone, recorder and fetch for the dictation tests. */
   dictationEnv?: DictationEnv | undefined;
+  /** Active message being replied to (shown in the preview bar above the input). */
+  replyTo?: ReplyTarget | undefined;
+  /** Clears the active reply target (dismiss button, Escape key, or successful send). */
+  onClearReply?: (() => void) | undefined;
+  /** Incremented whenever a reply target is picked so the textarea focuses even on re-select. */
+  replyFocusNonce?: number | undefined;
 }) {
   const getNow = clock ?? Date.now;
   const { size: chatFontSize } = useChatFontSize();
@@ -248,6 +258,12 @@ export function Composer({
   // idempotency key for a logical send until it succeeds or the text/files change.
   const draftNow = useRef(draft);
   draftNow.current = draft;
+  const replyToNow = useRef(replyTo);
+  replyToNow.current = replyTo;
+  const lastReplyFocus = useRef<{
+    id: string | undefined;
+    nonce: number | undefined;
+  }>({ id: undefined, nonce: undefined });
   const retryKey = useRef<{ signature: string; key: string } | undefined>(
     undefined,
   );
@@ -552,6 +568,24 @@ export function Composer({
     env: dictationEnv,
   });
   const dictating = dictation.phase !== "idle";
+  // Defer reply focus while dictating so focus isn't consumed on a hidden textarea.
+  useEffect(() => {
+    if (!replyTo) {
+      lastReplyFocus.current = { id: undefined, nonce: replyFocusNonce };
+      return;
+    }
+    if (dictating) return;
+    if (
+      lastReplyFocus.current.id !== replyTo.messageId ||
+      lastReplyFocus.current.nonce !== replyFocusNonce
+    ) {
+      lastReplyFocus.current = {
+        id: replyTo.messageId,
+        nonce: replyFocusNonce,
+      };
+      box.current?.focus();
+    }
+  }, [replyTo, replyFocusNonce, dictating]);
   // The box is visible again once dictation ends: focus it with the cursor after the words.
   useEffect(() => {
     if (dictating) return;
@@ -586,6 +620,7 @@ export function Composer({
     if (!next) return;
     const sentDraft = candidateDraft;
     const sentItems = items;
+    const sentReplyToId = replyTo?.messageId;
     setSending(true);
     setFailed(false);
     try {
@@ -605,14 +640,24 @@ export function Composer({
       // Sol, #461: a manual retry of the same text and files must carry the same idempotency
       // key, or a send the Hub accepted with a lost answer posts twice. The draft still
       // holding this text is what makes it the same logical send.
-      const signature = `${next.text}\u0000${(attachedIds ?? []).join(",")}`;
+      const signature = `${next.text}\u0000${(attachedIds ?? []).join(",")}\u0000${sentReplyToId ?? ""}`;
       const key =
         retryKey.current?.signature === signature
           ? retryKey.current.key
           : newClientMessageId();
       retryKey.current = { signature, key };
-      await onSend(next.text, attachedIds, key);
+      if (sentReplyToId !== undefined) {
+        await onSend(next.text, attachedIds, key, sentReplyToId);
+      } else {
+        await onSend(next.text, attachedIds, key);
+      }
       retryKey.current = undefined;
+      if (
+        sentReplyToId !== undefined &&
+        replyToNow.current?.messageId === sentReplyToId
+      ) {
+        onClearReply?.();
+      }
       // Only what was sent goes: text typed during the send stays, and so do files added
       // after it (Sol, #461).
       const settled = draftAfterSend(draftNow.current, sentDraft);
@@ -775,6 +820,42 @@ export function Composer({
           {notice}
         </p>
       ) : null}
+      {replyTo ? (
+        <div
+          data-testid="composer-reply-bar"
+          className="mb-2 flex min-w-0 items-center gap-2 rounded-card border border-border border-l-[3px] border-l-accent bg-bg px-2.5 py-1.5"
+        >
+          <span
+            aria-hidden="true"
+            className="icon-mask icon-reply size-4 shrink-0 text-accent"
+          />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-semibold text-accent">
+              Replying to{" "}
+              <span dir="auto" className="[unicode-bidi:isolate]">
+                {replyTo.senderLabel}
+              </span>
+            </p>
+            <p
+              dir="auto"
+              className="truncate text-xs text-muted [unicode-bidi:isolate]"
+            >
+              {replySnippet(replyTo.text, replyTo.hasAttachments)}
+            </p>
+          </div>
+          {onClearReply ? (
+            <button
+              type="button"
+              aria-label="Cancel reply"
+              title="Cancel reply (Esc)"
+              onClick={onClearReply}
+              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-sm text-muted hover:bg-surface hover:text-fg"
+            >
+              ✕
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <ComposerAttachments
         items={items}
         onRemove={remove}
@@ -872,8 +953,13 @@ export function Composer({
                 return;
               }
               if (event.key === "Escape") {
-                if (query !== undefined) {
+                if (candidates.length > 0 && query !== undefined) {
                   setDismissed(query);
+                  return;
+                }
+                if (replyTo && onClearReply) {
+                  event.preventDefault();
+                  onClearReply();
                   return;
                 }
                 if (steering && onStop && !stopping) {

@@ -102,6 +102,7 @@ export interface ChatViewProps {
     text: string,
     attachmentIds?: readonly Attachment["id"][],
     clientMessageId?: string,
+    replyToMessageId?: Message["id"],
   ) => Promise<void>;
   /**
    * OB-48: how a file in the chat box is uploaded. Defaults to the client's `uploadFile`;

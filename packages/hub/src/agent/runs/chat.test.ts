@@ -7,7 +7,7 @@ import {
   ErrorCode,
   type Event,
   MAX_WAITING_MESSAGES,
-  type MessageId,
+  MessageId,
   newId,
   RpcError,
   type Run,
@@ -26,6 +26,7 @@ import { createProjectTools } from "../../projects/tools.ts";
 import type { LlmMessage } from "../../providers/index.ts";
 import { memoryStorage, seedTenant, T0 } from "../../storage/testing.ts";
 import { createEventStream } from "../../stream/index.ts";
+import { buildClientBootstrap } from "../../wire/client-bootstrap.ts";
 import { createCostAccounting } from "../cost/tracker.ts";
 import { TurnState } from "../dispatch/turn-state.ts";
 import { createChatCoordinator } from "./chat.ts";
@@ -64,11 +65,14 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       logger: silentLogger,
       quarantine: undefined,
     });
+    let coordinator!: ReturnType<typeof createChatCoordinator>;
     const historyLoader = createHistoryLoader({
       storage,
       attachments: undefined,
       historyLimit: 20,
       held: sanitizers.held,
+      waitingMessageIds: (conversationId) =>
+        coordinator.waitingMessageIds(conversationId),
     });
     const handoffs = createHandoffCoordinator({
       storage,
@@ -124,7 +128,7 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     };
 
     let runStarts = 0;
-    const coordinator = createChatCoordinator({
+    coordinator = createChatCoordinator({
       options,
       sanitizers,
       historyLoader,
@@ -177,9 +181,249 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
       setClosing: (value: boolean) => {
         closing = value;
       },
+      historyLoader,
       getRunStarts: () => runStarts,
     };
   }
+
+  test("chat.send stores a server quote in events, history, bootstrap and pages", async () => {
+    const { alice, storage, coordinator, fakeConn } = setup();
+    const uid = alice.user.id;
+    const conversationId = alice.conversation.id;
+    const target = storage.messages.create(uid, {
+      id: newId("message"),
+      conversationId,
+      role: "assistant",
+      runId: alice.run.id,
+      text: `  Hello \n\t world   ${"x".repeat(228)}🥑more`,
+      final: true,
+      createdAt: T0 + 5,
+      attachments: [
+        { id: newId("attachment"), mediaType: "image/png", size: 12 },
+      ],
+    });
+    const handler = coordinator.handler.client?.methods;
+    if (!handler?.["chat.send"] || !handler["conversation.messages"])
+      throw new Error("missing methods");
+    const params = {
+      conversationId,
+      clientMessageId: "cm_replies",
+      text: "detail?",
+      replyToMessageId: target.id,
+      replyTo: { text: "forged" },
+    };
+    const sent = await handler["chat.send"](fakeConn, params);
+    const sentId = MessageId.parse(sent.messageId);
+    await (await coordinator.send(uid, params)).done;
+    const expected = {
+      id: sentId,
+      text: "detail?",
+      replyToMessageId: target.id,
+      replyTo: {
+        messageId: target.id,
+        role: "assistant",
+        text: `Hello world ${"x".repeat(228)}`,
+        hasAttachments: true,
+      },
+    };
+    expect(storage.messages.get(uid, sentId)).toMatchObject(expected);
+    expect(
+      storage.messages.historySince(uid, conversationId).at(-1),
+    ).toMatchObject(expected);
+    expect(
+      storage.events
+        .list(uid)
+        .find(
+          (e) =>
+            e.type === "message.created" &&
+            e.data.message.id === sent.messageId,
+        ),
+    ).toMatchObject({ data: { message: expected } });
+    const page = await handler["conversation.messages"](fakeConn, {
+      conversationId,
+      limit: 1,
+    });
+    expect(page.messages[0]).toMatchObject(expected);
+    expect(
+      buildClientBootstrap(
+        storage,
+        { listTasks: () => [] },
+        uid,
+      )?.recentMessages[conversationId]?.at(-1),
+    ).toMatchObject(expected);
+    storage.messages.update(uid, target.id, { text: "edited" });
+    expect(storage.messages.latest(uid, conversationId)).toMatchObject(
+      expected,
+    );
+  });
+
+  test("missing, foreign, hidden, streaming and divider targets all return NotFound without a write", async () => {
+    const { alice, storage, coordinator, fakeConn } = setup();
+    const uid = alice.user.id;
+    const conversationId = alice.conversation.id;
+    const bob = seedTenant(storage, "bob");
+    const other = storage.conversations.create(uid, {
+      ...alice.conversation,
+      id: newId("conversation"),
+    });
+    const targets = [
+      newId("message"),
+      bob.message.id,
+      storage.messages.create(uid, {
+        ...alice.message,
+        id: newId("message"),
+        conversationId: other.id,
+      }).id,
+      storage.messages.create(uid, {
+        ...alice.message,
+        id: newId("message"),
+        role: "system",
+      }).id,
+      storage.messages.create(uid, {
+        ...alice.message,
+        id: newId("message"),
+        role: "assistant",
+        final: false,
+      }).id,
+      storage.messages.create(uid, {
+        ...alice.message,
+        id: newId("message"),
+        role: "system",
+        text: "",
+        boundary: { kind: "restart" },
+      }).id,
+    ];
+    const send = coordinator.handler.client?.methods?.["chat.send"];
+    if (!send) throw new Error("missing chat.send");
+    const before = storage.messages.listByConversation(uid, conversationId);
+    for (const replyToMessageId of targets) {
+      await expect(
+        send(fakeConn, {
+          text: "bad",
+          conversationId,
+          replyToMessageId,
+          clientMessageId: `cm_${replyToMessageId}`,
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.NotFound });
+    }
+    expect(storage.messages.listByConversation(uid, conversationId)).toEqual(
+      before,
+    );
+  });
+
+  test("a fast app quote enters only steering and taints the running turn", async () => {
+    const { alice, storage, coordinator, historyLoader } = setup();
+    const userId = alice.user.id;
+    const conversationId = alice.conversation.id;
+    storage.messages.setExternalApp(
+      userId,
+      alice.message.id,
+      { id: newId("externalApp"), name: "Calendar", slug: "calendar" },
+      T0,
+    );
+    const first = await coordinator.send(userId, {
+      conversationId,
+      text: "start",
+    });
+    const next = await coordinator.send(userId, {
+      conversationId,
+      text: "clarify",
+      replyToMessageId: alice.message.id,
+    });
+    expect(next.delivery).toBe("steer");
+    const { messages: msgs } = await historyLoader.loadHistory(
+      userId,
+      conversationId,
+      first.messageId,
+    );
+    expect(msgs.at(-1)?.content).toBe("start");
+    const state = new TurnState({
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+      },
+    });
+    await coordinator.takeSteering({
+      userId,
+      conversationId,
+      runId: first.runId,
+      state,
+      msgs,
+      foundIn: (source) => ({
+        ownerId: userId,
+        runId: first.runId,
+        botId: alice.bot.id,
+        source,
+      }),
+    });
+    expect(state.taintSources).toEqual(["model"]);
+    expect(
+      msgs
+        .map((m) => m.content)
+        .join("\n")
+        .match(/\[Replying to/g),
+    ).toHaveLength(1);
+    expect(msgs.at(-1)?.content).toContain("source=model");
+    expect(msgs.at(-1)?.content).toContain(">>>\n\nclarify");
+    await first.done;
+  });
+
+  test("OB-63 follow-up run preserves preceding assistant answer and sticky taint (INV-10)", async () => {
+    const { alice, storage, coordinator, historyLoader } = setup();
+    const userId = alice.user.id;
+    const conversationId = alice.conversation.id;
+    // Simulate M2 stored while tainted Run 1 was executing, followed by Run 1 writing A1.
+    const taintedRun = storage.runs.create(userId, {
+      id: newId("run"),
+      conversationId,
+      botId: alice.bot.id,
+      status: "succeeded",
+      trigger: "user",
+      tainted: true,
+      taintSources: ["web"],
+      startedAt: T0 + 10,
+      finishedAt: T0 + 20,
+    });
+    const queuedM2 = storage.messages.create(userId, {
+      id: newId("message"),
+      conversationId,
+      role: "user",
+      text: "follow up while busy",
+      final: true,
+      createdAt: T0 + 15,
+    });
+    const assistantA1 = storage.messages.create(userId, {
+      id: newId("message"),
+      conversationId,
+      role: "assistant",
+      runId: taintedRun.id,
+      text: "answer from tainted run 1",
+      final: true,
+      createdAt: T0 + 19,
+    });
+    // `drainWaiting` has already claimed M2, so waitingMessageIds is empty.
+    expect(coordinator.waitingMessageIds(conversationId).size).toBe(0);
+    const loaded = await historyLoader.loadHistory(
+      userId,
+      conversationId,
+      queuedM2.id,
+    );
+    expect(loaded.taint).toContain("web");
+    expect(
+      loaded.messages.some(
+        (m) => m.role === "assistant" && m.content === assistantA1.text,
+      ),
+    ).toBe(true);
+    expect(
+      loaded.messages.some(
+        (m) => m.role === "user" && m.content === queuedM2.text,
+      ),
+    ).toBe(true);
+  });
 
   test("dedupes resends sharing clientMessageId while bypassing dedupe for internal origins (G1-T7)", async () => {
     const { alice, coordinator, getRunStarts } = setup();
