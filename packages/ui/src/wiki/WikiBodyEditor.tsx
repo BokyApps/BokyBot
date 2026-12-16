@@ -62,9 +62,9 @@ function storeMode(mode: Mode): void {
 }
 
 const SEGMENT =
-  "min-h-9 rounded-md px-3 text-sm text-fg aria-pressed:bg-surface aria-pressed:text-fg aria-pressed:shadow-sm";
+  "min-h-11 md:min-h-9 rounded-md px-3 text-sm text-fg aria-pressed:bg-surface aria-pressed:text-fg aria-pressed:shadow-sm";
 const TEXTAREA =
-  "min-h-64 w-full resize-y rounded-card border border-border bg-bg px-3 py-2 font-mono text-sm text-fg disabled:opacity-60";
+  "min-h-48 min-w-0 md:min-h-64 w-full scroll-my-16 resize-y rounded-card border border-border bg-bg px-3 py-2 font-mono text-sm text-fg disabled:opacity-60";
 
 export function WikiBodyEditor({
   value,

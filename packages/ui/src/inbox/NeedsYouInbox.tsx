@@ -59,13 +59,11 @@ const KIND_BADGE: Readonly<
   },
   quarantine: {
     label: "Vault Hold",
-    className:
-      "border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400",
+    className: "border-warning/40 bg-warning/12 text-warning",
   },
   task: {
     label: "Blocked Task",
-    className:
-      "border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400",
+    className: "border-warning/40 bg-warning/12 text-warning",
   },
   external_app: {
     label: "External App",

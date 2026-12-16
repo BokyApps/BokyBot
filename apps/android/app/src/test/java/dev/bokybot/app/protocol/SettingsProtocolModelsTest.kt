@@ -199,8 +199,8 @@ class SettingsProtocolModelsTest {
       ApprovalModeValues.description(ApprovalModeValues.PARANOID),
     )
     assertEquals(
-      "Routine actions run automatically. The Approval brain reviews high-risk actions and " +
-      "only asks you, in plain English, when something looks wrong.",
+      "Boss approves automatically, including destructive actions; only asks you in plain English " +
+        "if Boss thinks it should be denied.",
       ApprovalModeValues.description(ApprovalModeValues.AUTO),
     )
     assertEquals("No approvals at all.", ApprovalModeValues.description(ApprovalModeValues.YOLO))

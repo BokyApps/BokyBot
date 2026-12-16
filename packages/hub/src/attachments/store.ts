@@ -159,6 +159,68 @@ export function hasValidJpegEoi(bytes: Uint8Array): boolean {
 }
 
 /**
+ * Walks JPEG marker segments and entropy scan streams to locate a valid image
+ * (`SOI` + at least one `SOF` + `SOS` + `EOI`) and trims any trailing vendor,
+ * XMP, or motion-photo bytes appended after `FF D9`. Returns `null` when the
+ * buffer is incomplete/corrupted and never reaches a valid `EOI`.
+ */
+export function trimJpegTrailingMetadata(bytes: Uint8Array): Uint8Array | null {
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return null;
+  }
+  let i = 2;
+  let sawSof = false;
+  let sawSos = false;
+  while (i < bytes.byteLength) {
+    if (bytes[i] !== 0xff) return null;
+    while (i < bytes.byteLength && bytes[i] === 0xff) i++;
+    if (i >= bytes.byteLength) return null;
+    const marker = bytes[i++] ?? 0;
+    if (marker === 0x00) return null;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (marker === 0xd8) return null;
+    if (marker === 0xd9) {
+      return sawSof && sawSos ? bytes.subarray(0, i) : null;
+    }
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      sawSof = true;
+    }
+    if (i + 2 > bytes.byteLength) return null;
+    const segLen = ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0);
+    if (segLen < 2 || i + segLen > bytes.byteLength) return null;
+    i += segLen;
+    if (marker === 0xda) {
+      sawSos = true;
+      while (i < bytes.byteLength) {
+        if (bytes[i] !== 0xff) {
+          i++;
+          continue;
+        }
+        let j = i + 1;
+        while (j < bytes.byteLength && bytes[j] === 0xff) j++;
+        if (j >= bytes.byteLength) return null;
+        const next = bytes[j] ?? 0;
+        if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+          i = j + 1;
+          continue;
+        }
+        if (next === 0xd9) {
+          return sawSof ? bytes.subarray(0, j + 1) : null;
+        }
+        i = j - 1;
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Checks whether `bytes` begins with a non-image ISO-BMFF `ftyp` container header
  * (used by MP4 video and Safari/iOS `.m4a` / `audio/mp4` voice recordings).
  */
@@ -543,17 +605,27 @@ export function createAttachmentStore(
       "id" | "callId" | "mediaType" | "size" | "name" | "chunks"
     >,
   ): Promise<Attachment | null> {
-    const bytes = bytesFor(up);
-    if (
-      !MAGIC[up.mediaType](bytes) ||
-      (up.mediaType === "image/jpeg" && !hasValidJpegEoi(bytes))
-    ) {
+    let bytes: Uint8Array = bytesFor(up);
+    if (!MAGIC[up.mediaType](Buffer.from(bytes))) {
       log.warn("dropped an attachment whose bytes are not its media type", {
         userId,
         callId: up.callId,
       });
       return null;
     }
+    if (up.mediaType === "image/jpeg" && !hasValidJpegEoi(bytes)) {
+      const trimmed = trimJpegTrailingMetadata(bytes);
+      if (trimmed && hasValidJpegEoi(trimmed)) {
+        bytes = trimmed;
+      } else {
+        log.warn("dropped an attachment whose bytes are not its media type", {
+          userId,
+          callId: up.callId,
+        });
+        return null;
+      }
+    }
+    const storedSize = bytes.byteLength;
     await mkdir(bytesDir, { recursive: true, mode: 0o700 });
     const file = join(bytesDir, up.id);
     await writeFile(file, bytes, { mode: 0o600 });
@@ -561,12 +633,12 @@ export function createAttachmentStore(
     // two claims finishing at once can't both see room and push the user past the cap (U-23
     // review 2). The victim's file is deleted after, once its row is already gone.
     const at = now();
-    const evicted = makeRoom(userId, up.size);
+    const evicted = makeRoom(userId, storedSize);
     const row = options.attachments.create(userId, {
       id: up.id,
       callId: up.callId,
       mediaType: up.mediaType,
-      size: up.size,
+      size: storedSize,
       name: up.name ?? null,
       createdAt: at,
       claimedAt: at,
@@ -852,24 +924,31 @@ export function createAttachmentStore(
 
     async saveUpload(userId, upload) {
       const max = upload.maxBytes ?? maxUploadBytes;
-      const size = upload.bytes.byteLength;
+      let bytes = upload.bytes;
+      let size = bytes.byteLength;
       if (size === 0 || size > max || size > LIMITS.fileBytes) {
         throw new RpcError(ErrorCode.InvalidParams, "the file is too large");
       }
-      const mediaType = uploadMediaType(upload.bytes);
+      const mediaType = uploadMediaType(bytes);
       if (mediaType.startsWith("image/") && size > LIMITS.attachmentBytes) {
         throw new RpcError(ErrorCode.InvalidParams, "the image is too large");
       }
-      if (mediaType === "image/jpeg" && !hasValidJpegEoi(upload.bytes)) {
-        throw new RpcError(
-          ErrorCode.InvalidParams,
-          "the image is incomplete or corrupted",
-        );
+      if (mediaType === "image/jpeg" && !hasValidJpegEoi(bytes)) {
+        const trimmed = trimJpegTrailingMetadata(bytes);
+        if (trimmed && hasValidJpegEoi(trimmed)) {
+          bytes = trimmed;
+          size = bytes.byteLength;
+        } else {
+          throw new RpcError(
+            ErrorCode.InvalidParams,
+            "the image is incomplete or corrupted",
+          );
+        }
       }
       const name = sanitizeUploadName(upload.name);
       await mkdir(bytesDir, { recursive: true, mode: 0o700 });
       const id = newId("attachment");
-      await writeFile(join(bytesDir, id), upload.bytes, { mode: 0o600 });
+      await writeFile(join(bytesDir, id), bytes, { mode: 0o600 });
       // One synchronous step, as in `store`: evict, then insert. An upload waits unclaimed
       // for its message, so `claimedAt` stays null until `claimUploads`.
       const evicted = makeRoom(userId, size);

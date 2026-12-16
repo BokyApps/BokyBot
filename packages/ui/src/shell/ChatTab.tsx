@@ -71,6 +71,7 @@ import {
 } from "../quarantine/QuarantinePanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import { useFeature } from "../shared/features.tsx";
+import { useIsDesktop } from "../shared/ResizableColumn.tsx";
 import { readSeenRuns, writeSeenRuns } from "../shared/seen-runs.ts";
 import {
   type SecretAnswer,
@@ -82,6 +83,7 @@ import { useDesktopHandoffs } from "./desktop-handoff.ts";
 import { BarFooter } from "./NavBar";
 import { useNav } from "./nav-history.ts";
 import type { Tab } from "./tabs";
+import { usePublishTaskBadges } from "./task-badges.tsx";
 import type { OpenRequest, ShellAuth } from "./types.ts";
 
 /** What a failed stop says (U-30): the Hub's own error text may quote the run. */
@@ -110,6 +112,7 @@ export function ChatTab({
   onBossDraft,
   pane,
   onClosePane,
+  mobileNav,
   onOpenSettings,
   onOpenRoutines,
   onOpenTasks,
@@ -139,6 +142,8 @@ export function ChatTab({
   pane?: ReactNode | undefined;
   /** The pane's phone back button: the chat list. */
   onClosePane?: (() => void) | undefined;
+  /** Mobile overhaul: the phone's bottom tab bar, shown on the list and the panes. */
+  mobileNav?: ReactNode | undefined;
   onOpenSettings: () => void;
   onOpenRoutines: () => void;
   onOpenTasks: () => void;
@@ -212,6 +217,26 @@ export function ChatTab({
   // Every run's steps, so each reply can show the devices it touched (U-15).
   const stepsByRun = useHubSelector((s) => s.steps);
   const connection = useConnectionState();
+  const fetchedTracesRef = useRef<{ client: HubClient; ids: Set<string> }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live" || !traceRunId || traceSteps.length > 0) return;
+    if (typeof client.runTraceSteps !== "function") return;
+    const parsed = RunId.safeParse(traceRunId);
+    if (!parsed.success) return;
+    if (fetchedTracesRef.current.client !== client) {
+      fetchedTracesRef.current = { client, ids: new Set() };
+    }
+    if (fetchedTracesRef.current.ids.has(parsed.data)) return;
+    fetchedTracesRef.current.ids.add(parsed.data);
+    void client.runTraceSteps(parsed.data).catch(() => {
+      if (fetchedTracesRef.current.client === client) {
+        fetchedTracesRef.current.ids.delete(parsed.data);
+      }
+    });
+  }, [client, connection, traceRunId, traceSteps.length]);
   const fetchedTasksFor = useRef<HubClient | undefined>(undefined);
   useEffect(() => {
     if (connection !== "live" || !isOwner || !projectsOn) return;
@@ -908,6 +933,9 @@ export function ChatTab({
     allQuarantines,
     activityNow,
   ]);
+  // Mobile overhaul: the phone tab bar shows the same Tasks badge as the bar's foot.
+  usePublishTaskBadges(workingTaskCount, taskNeedsAttention);
+  const desktop = useIsDesktop();
 
   // Confirming identity for a policy change (H-13): the conversation comes back after,
   // with the approved decision retried exactly once. SEC-30 (T3.09): the same screen is
@@ -1026,6 +1054,7 @@ export function ChatTab({
         }}
         pane={pane}
         onClosePane={onClosePane}
+        mobileNav={mobileNav}
         share={share}
         onShareApplied={onShareApplied}
         barFooter={(rail) => (
@@ -1033,6 +1062,7 @@ export function ChatTab({
             client={client}
             isOwner={isOwner}
             rail={rail}
+            phone={!desktop}
             activeTab={activeTab}
             routinesOn={routinesOn}
             projectsOn={projectsOn}

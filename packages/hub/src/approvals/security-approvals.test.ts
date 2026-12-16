@@ -561,4 +561,213 @@ describe("approval.settings.get / approval.setBotDeviceMode", () => {
     expect(emailDescended(h.storage.runs, u, userRun)).toBe(false);
     h.storage.close();
   });
+
+  test("legacy per-bot safetyPreset and legacy delegation ceiling never conflict with unified Security and Approvals", async () => {
+    const h = setup();
+    const u = h.alice.user.id;
+    const dev = h.alice.device.id;
+
+    // Account default = Auto, bot has stale legacy safetyPreset = cautious AND legacy ceiling = cautious.
+    // Unified Security and Approvals still runs in Auto (routine command allowed; destructive judged).
+    h.storage.users.update(u, { approvalMode: "auto" });
+    h.storage.bots.update(u, h.alice.bot.id, { safetyPreset: "cautious" });
+    expect(await h.outcome(h.shell({ ceiling: "cautious" }))).toBe("allow");
+    expect(
+      await h.outcome(
+        h.shell({ command: "rm -rf /srv/old", ceiling: "cautious" }),
+      ),
+    ).toBe("ask");
+    expect(h.judged()).toBeGreaterThan(0);
+
+    // Account default = Paranoid, bot has stale legacy safetyPreset = full_access.
+    // Legacy full_access must NEVER loosen Paranoid.
+    h.storage.users.update(u, { approvalMode: "paranoid" });
+    h.storage.bots.update(u, h.alice.bot.id, { safetyPreset: "full_access" });
+    expect(await h.outcome(h.shell())).toBe("ask");
+
+    // Explicit per-bot per-device override = Auto, with stale legacy safetyPreset = cautious
+    // even on a non-owner/email run (stricterMode(auto, auto) = auto, not downgraded to paranoid).
+    h.storage.users.update(u, { approvalMode: "auto" });
+    h.storage.bots.update(u, h.alice.bot.id, { safetyPreset: "cautious" });
+    await h.rpc(u, "approval.setBotDeviceMode", {
+      botId: h.alice.bot.id,
+      deviceId: dev,
+      mode: "auto",
+    });
+    const beforeJudged = h.judged();
+    expect(
+      await h.outcome(
+        h.shell({
+          command: "rm -rf /srv/old",
+          emailRun: true,
+          ceiling: "cautious",
+        }),
+      ),
+    ).toBe("ask");
+    // Email writes ask a human directly (BE-01), while an owner destructive call in Auto still reaches the Approval brain.
+    expect(
+      await h.outcome(
+        h.shell({ command: "rm -rf /srv/old", ceiling: "cautious" }),
+      ),
+    ).toBe("ask");
+    expect(h.judged()).toBeGreaterThan(beforeJudged);
+
+    h.storage.close();
+  });
+
+  test("a member with Yolo default cannot run an owner's shared bot looser than the owner's Paranoid default", () => {
+    const h = setup({ mode: "sandboxed" });
+    const owner = h.alice.user.id;
+    const member = seedTenant(h.storage, "bob", "member").user.id;
+    h.storage.users.update(owner, { approvalMode: "paranoid" });
+    h.storage.users.update(member, { approvalMode: "yolo" });
+    const sharedBot = h.storage.bots.get(owner, h.alice.bot.id);
+    expect(sharedBot).toBeDefined();
+    if (!sharedBot) throw new Error("expected shared bot");
+    const mode = resolveEffectiveApprovalMode(h.storage, {
+      userId: member,
+      bot: sharedBot,
+      deviceId: h.alice.device.id,
+      ownerRequest: false,
+    });
+    expect(mode).toBe("paranoid");
+    h.storage.close();
+  });
+});
+
+describe("device.rename (custom display name, reset, sharing privacy, and step-up)", () => {
+  test("renames an owned device, preserves defaultName across multiple renames, updates approval.settings.get, redacts sharedWith for sharees, and resets cleanly", async () => {
+    const h = setup();
+    const u = h.alice.user.id;
+    const bob = seedTenant(h.storage, "bob", "member");
+    const devbox = h.storage.devices.create(u, {
+      id: newId("device"),
+      name: "s39212.dartnode.com",
+      kind: "desktop",
+      status: "online",
+      sharedWith: [bob.user.id],
+      info: {
+        os: "linux",
+        arch: "x64",
+        hostname: "s39212.dartnode.com",
+        username: "sarel",
+        homeDir: "/home/sarel",
+        shells: ["bash"],
+        tools: [],
+        nodeVersion: "0.1.0",
+      },
+      createdAt: 1,
+    });
+    h.storage.botDeviceApprovalModes.set(u, h.alice.bot.id, devbox.id, "yolo");
+
+    // Rename first time
+    const first = (await h.rpc(u, "device.rename", {
+      deviceId: devbox.id,
+      name: "Devbox",
+    })) as { device: { id: string; name: string; defaultName?: string } };
+    expect(first.device.id).toBe(devbox.id);
+    expect(first.device.name).toBe("Devbox");
+    expect(first.device.defaultName).toBe("s39212.dartnode.com");
+
+    // Rename second time: original defaultName must stay intact
+    const second = (await h.rpc(u, "device.rename", {
+      deviceId: devbox.id,
+      name: "Build Box",
+    })) as { device: { id: string; name: string; defaultName?: string } };
+    expect(second.device.name).toBe("Build Box");
+    expect(second.device.defaultName).toBe("s39212.dartnode.com");
+
+    // Security & Approvals reflects the new custom display name while keeping overrides intact
+    const settings = (await h.rpc(u, "approval.settings.get", {})) as {
+      devices: Array<{ id: string; name: string }>;
+      overrides: Array<{ botId: string; deviceId: string; mode: string }>;
+    };
+    expect(settings.devices.find((d) => d.id === devbox.id)?.name).toBe(
+      "Build Box",
+    );
+    expect(settings.overrides).toContainEqual(
+      expect.objectContaining({
+        botId: h.alice.bot.id,
+        deviceId: devbox.id,
+        mode: "yolo",
+      }),
+    );
+
+    // Both owner and sharee receive device.updated, with sharedWith redacted for sharee
+    const ownerEvents: Event[] = h.storage.events.list(u, {
+      after: 0,
+      limit: 100,
+    });
+    const shareeEvents: Event[] = h.storage.events.list(bob.user.id, {
+      after: 0,
+      limit: 100,
+    });
+    const ownerUpdate = ownerEvents.findLast(
+      (e) => e.type === "device.updated",
+    );
+    const shareeUpdate = shareeEvents.findLast(
+      (e) => e.type === "device.updated",
+    );
+    expect(ownerUpdate?.type).toBe("device.updated");
+    if (ownerUpdate?.type === "device.updated") {
+      expect(ownerUpdate.data.device.name).toBe("Build Box");
+      expect(ownerUpdate.data.device.sharedWith).toEqual([bob.user.id]);
+    }
+    expect(shareeUpdate?.type).toBe("device.updated");
+    if (shareeUpdate?.type === "device.updated") {
+      expect(shareeUpdate.data.device.name).toBe("Build Box");
+      expect(shareeUpdate.data.device.sharedWith).toEqual([]);
+    }
+
+    // Reset back to default name (and a second reset stays strictly idempotent, never adopting a different hostname)
+    const reset = (await h.rpc(u, "device.rename", {
+      deviceId: devbox.id,
+      name: null,
+    })) as { device: { id: string; name: string; defaultName?: string } };
+    expect(reset.device.name).toBe("s39212.dartnode.com");
+    expect(reset.device.defaultName).toBeUndefined();
+
+    h.storage.devices.update(u, devbox.id, {
+      info: {
+        os: "linux",
+        arch: "x64",
+        hostname: "different-os-host.example",
+        username: "sarel",
+        homeDir: "/home/sarel",
+        shells: ["bash"],
+        tools: [],
+        nodeVersion: "0.1.0",
+      },
+    });
+    const resetAgain = (await h.rpc(u, "device.rename", {
+      deviceId: devbox.id,
+      name: null,
+    })) as { device: { id: string; name: string; defaultName?: string } };
+    expect(resetAgain.device.name).toBe("s39212.dartnode.com");
+    expect(resetAgain.device.defaultName).toBeUndefined();
+
+    // Non-owner (even a sharee) cannot rename the device
+    await expect(
+      h.rpc(bob.user.id, "device.rename", {
+        deviceId: devbox.id,
+        name: "Hijacked",
+      }),
+    ).rejects.toThrow(RpcError);
+
+    // Revoked device cannot be renamed
+    h.storage.devices.update(u, devbox.id, { revokedAt: 10 });
+    await expect(
+      h.rpc(u, "device.rename", { deviceId: devbox.id, name: "Ghost" }),
+    ).rejects.toThrow(RpcError);
+
+    h.storage.close();
+  });
+
+  test("device.rename is not gated behind step-up recent sign-in", async () => {
+    const { STEP_UP_METHODS, STRICT_STEP_UP } = await import(
+      "../accounts/step-up.ts"
+    );
+    expect(STEP_UP_METHODS as readonly string[]).not.toContain("device.rename");
+    expect(STRICT_STEP_UP).not.toContain("device.rename");
+  });
 });

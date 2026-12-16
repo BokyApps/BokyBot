@@ -715,3 +715,34 @@ describe("TasksTab & ChatTab task integration", () => {
     expect(chatView.container.textContent).toContain("Swarm");
   });
 });
+
+test("mobile task selection gives the thread its own screen and a way back", () => {
+  const { working } = makeTasks();
+  function Phone() {
+    const [detail, setDetail] = useState(false);
+    return (
+      <TasksPanel
+        tasks={[working]}
+        selectedTaskId={working.id}
+        bots={[fixtures.boss]}
+        detailOpen={detail}
+        onSelectTask={() => setDetail(true)}
+        onBack={() => setDetail(false)}
+      />
+    );
+  }
+  const q = rtl.render(<Phone />);
+  const list = q.getByLabelText("Tasks list");
+  const back = q.getByRole("button", { name: "Back to tasks" });
+  const detail = back.parentElement?.parentElement;
+  expect(list.classList.contains("max-h-72")).toBe(false);
+  expect(detail?.classList.contains("hidden")).toBe(true);
+  rtl.fireEvent.click(
+    rtl.within(list).getByText("Configure Caddy reverse proxy"),
+  );
+  expect(list.classList.contains("hidden")).toBe(true);
+  expect(detail?.classList.contains("hidden")).toBe(false);
+  rtl.fireEvent.click(back);
+  expect(list.classList.contains("hidden")).toBe(false);
+  expect(detail?.classList.contains("hidden")).toBe(true);
+});

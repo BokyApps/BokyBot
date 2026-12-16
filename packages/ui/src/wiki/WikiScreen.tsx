@@ -798,7 +798,9 @@ export function WikiScreen({
 
   return (
     <section className="flex min-w-0 flex-col gap-3" aria-label="Wiki">
-      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+      <div
+        className={`${pane.kind === "empty" ? "flex" : "hidden"} min-w-0 flex-wrap items-start justify-between gap-2 md:flex`}
+      >
         <div className="min-w-0">
           <h1 className="text-xl font-semibold">Wiki</h1>
           <p className="text-sm text-muted">
@@ -1149,7 +1151,7 @@ export function WikiScreen({
                       <li key={page.slug}>
                         <button
                           type="button"
-                          className="min-h-9 w-full min-w-0 truncate rounded px-1 text-left text-sm text-accent hover:bg-surface-2"
+                          className="min-h-11 md:min-h-9 w-full min-w-0 truncate rounded px-1 text-left text-sm text-accent hover:bg-surface-2"
                           dir="auto"
                           onClick={() =>
                             navigate({ kind: "page", slug: page.slug })
@@ -1276,7 +1278,7 @@ export function WikiScreen({
                   </div>
                 </fieldset>
               ) : (
-                <div className="flex gap-2">
+                <div className="sticky bottom-0 z-10 flex gap-2 bg-surface py-2 md:static md:py-0">
                   <button type="submit" className={primary} disabled={busy}>
                     {busy ? "Saving…" : "Save"}
                   </button>

@@ -23,7 +23,7 @@ export const STATE_DOT: Record<State, string> = {
   talking: "bg-ok",
   working: "bg-ok",
   done: "bg-accent",
-  review: "bg-amber-500",
+  review: "bg-warning",
   error: "bg-danger",
 };
 

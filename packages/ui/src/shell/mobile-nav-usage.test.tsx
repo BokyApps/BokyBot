@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { HubClient } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import { FakeHub, fixtures as f } from "@bokybot/protocol/testing";
+import { phoneViewport } from "../../testing/phone.ts";
 import { App } from "../App.tsx";
 
 withDom();
@@ -80,7 +81,7 @@ function bar(view: ReturnType<typeof rtl.render>): HTMLElement {
 }
 
 describe("one sidebar: the bot bar", () => {
-  test("there is no Primary navigation left, and the bar's foot ends with the usage monitor then Settings", async () => {
+  test("on desktop there is no Primary navigation, and the bar's foot ends with the usage monitor then Settings", async () => {
     const client = await connect();
     const view = rtl.render(<App client={client} initialTab="chats" />);
     await until(() => client.connection.state === "live", "a live connection");
@@ -190,3 +191,41 @@ describe("one sidebar: the bot bar", () => {
     expect(view.queryByRole("textbox", { name: "Message" })).toBeTruthy();
   });
 });
+
+for (const user of [f.owner, f.member]) {
+  test(`MobileTabBar gates Tasks and keeps Usage in the footer for ${user.role}`, async () => {
+    const restore = phoneViewport();
+    window.history.replaceState(null, "", "/");
+    try {
+      const client = await connect(user);
+      const view = rtl.render(<App client={client} initialTab="chats" />);
+      await until(() => client.connection.state === "live", "live connection");
+      const nav = view.getByRole("navigation", { name: "Primary" });
+      const owner = user.role === "owner";
+      if (owner)
+        await until(
+          () => nav.textContent?.includes("Tasks"),
+          "the Tasks feature",
+        );
+      expect(
+        rtl
+          .within(nav)
+          .getAllByRole("button")
+          .map((b) => b.textContent),
+      ).toEqual(
+        owner
+          ? ["Chats", "Wiki", "Tasks", "Settings"]
+          : ["Chats", "Wiki", "Settings"],
+      );
+      const foot = rtl.within(bar(view));
+      expect(
+        foot.queryByRole("button", { name: /^(Wiki|Tasks|Settings)$/ }),
+      ).toBeNull();
+      if (owner)
+        expect(await foot.findByRole("button", { name: "Usage" })).toBeTruthy();
+      else expect(foot.queryByRole("button", { name: "Usage" })).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+}

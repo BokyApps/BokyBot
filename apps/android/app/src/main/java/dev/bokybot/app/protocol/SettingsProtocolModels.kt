@@ -110,8 +110,8 @@ object PolicyModeValues {
  * `ApprovalMode` (domain.ts): the three approval modes, in picker order.
  *
  * - Paranoid: ask the person before any change, command or destructive action.
- * - Auto (the default): the Approval brain reviews high-risk actions.
- *   Routine actions run automatically.
+ * - Auto (the default): Boss reviews and approves automatically, destructive actions included;
+ *   the person is asked only when Boss thinks the action should be denied, with Boss's reason.
  * - Yolo: no approvals at all.
  *
  * Older Hubs (and stored values) used other names; [normalize] maps them like the Hub's
@@ -148,8 +148,8 @@ object ApprovalModeValues {
   fun description(mode: String): String = when (normalize(mode)) {
     PARANOID -> "Ask me before running actions (strict checks)."
     YOLO -> "No approvals at all."
-    else -> "Routine actions run automatically. The Approval brain reviews high-risk actions and " +
-      "only asks you, in plain English, when something looks wrong."
+    else -> "Boss approves automatically, including destructive actions; only asks you in plain " +
+      "English if Boss thinks it should be denied."
   }
 
   /** The bot `safetyPreset` wire name that caps a bot at [mode] (`PRESET_MODE` in domain.ts). */

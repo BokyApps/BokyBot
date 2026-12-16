@@ -50,7 +50,7 @@ const quietClass =
 const dangerClass =
   "min-h-11 rounded-card border border-border px-4 text-sm text-danger disabled:opacity-50";
 const codeClass =
-  "block w-full min-w-0 resize-none overflow-x-auto whitespace-pre rounded-card border border-border bg-bg p-2 font-mono text-xs text-fg";
+  "block w-full min-w-0 max-w-full resize-none overflow-x-auto overscroll-x-contain whitespace-pre rounded-card border border-border bg-bg p-2 font-mono text-xs text-fg";
 
 /** What the panel needs of the Hub client; `url` and `user` are read when present. */
 export type ExternalAppsClient = Pick<
@@ -1297,8 +1297,8 @@ function CopyField({
   };
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <span className="text-sm font-medium text-fg">{label}</span>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 text-sm font-medium text-fg">{label}</span>
         <button
           type="button"
           className="min-h-11 shrink-0 rounded-card border border-border px-3 text-sm text-fg"

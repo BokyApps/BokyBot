@@ -424,9 +424,9 @@ export function ApprovalCard({
             }
           : undefined
       }
-      className="min-w-0 rounded-card border border-accent bg-surface px-3 py-2 focus:outline-none focus:ring-2 focus:ring-accent/40"
+      className="min-w-0 wrap-anywhere rounded-card border border-accent bg-surface px-3 py-2 focus:outline-none focus:ring-2 focus:ring-accent/40"
     >
-      <header className="flex items-center justify-between gap-2">
+      <header className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">{headline}</h2>
         <span className={`text-xs font-medium ${RISK_TONE[approval.risk]}`}>
           {RISK_LABEL[approval.risk]}
@@ -434,7 +434,7 @@ export function ApprovalCard({
       </header>
 
       <p
-        className="mt-1 whitespace-pre-wrap break-words text-sm text-fg"
+        className="mt-1 whitespace-pre-wrap wrap-anywhere text-sm text-fg"
         dir="auto"
       >
         {visible(approval.summary)}
@@ -492,7 +492,10 @@ export function ApprovalCard({
           <p className={`text-sm font-semibold ${deny?"text-danger":"text-fg"}`}>
             {deny?"⚠":"ℹ"} {APPROVAL_REVIEW_HEADINGS[review.kind]}
           </p>
-          <p className="mt-1 whitespace-pre-wrap break-words text-sm text-fg" dir="auto">
+          <p
+            className="mt-1 whitespace-pre-wrap wrap-anywhere text-sm text-fg"
+            dir="auto"
+          >
             {review.text}
           </p>
         </div>
@@ -506,7 +509,7 @@ export function ApprovalCard({
 
       {onRespond ? (
         <>
-          <div className="mt-2 flex flex-wrap gap-2">
+          <div className="mt-2 grid grid-cols-2 gap-2 [&>button:nth-child(3)]:col-span-2 md:flex md:flex-wrap">
             <button
               type="button"
               disabled={busy}
@@ -570,7 +573,7 @@ export function ApprovalCard({
               Sending your decision…
             </p>
           ) : (
-            <p className="mt-2 text-[11px] text-muted">
+            <p className="mt-2 hidden text-[11px] text-muted md:block">
               Shortcuts: <kbd className="font-mono">Y</kbd> approve
               {canAlways(approval) || canScreenSession(approval) ? (
                 <>

@@ -1,4 +1,4 @@
-import { RpcError } from "@bokybot/client";
+import { type HubClient, RpcError } from "@bokybot/client";
 import {
   useActiveRun,
   useConnection,
@@ -29,7 +29,7 @@ import {
   type SecretRequest,
   type TaskId,
 } from "@bokybot/protocol";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { userAvatar } from "../bots/pixel-avatar.ts";
 import {
   useApprovalConfirm,
@@ -58,6 +58,13 @@ const STOP_FAILED = "Could not stop the run. It may have already finished.";
 export interface TasksTabProps {
   selectedId?: string | undefined;
   onSelect?: ((id: string | undefined) => void) | undefined;
+  /**
+   * Mobile overhaul (phase D): below `md`, whether the thread (not the list) is on screen.
+   * `App` derives it from `nav.state.taskId`, so Back walks thread → list.
+   */
+  detailOpen?: boolean | undefined;
+  /** The thread's phone "‹ Tasks" back row. */
+  onCloseDetail?: (() => void) | undefined;
   auth?: ShellAuth | undefined;
   clock?: (() => number) | undefined;
 }
@@ -96,7 +103,14 @@ export function swarmEnabledForBot(
   return providers.find((p) => p.id === providerId)?.allowSwarm === true;
 }
 
-export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
+export function TasksTab({
+  selectedId,
+  onSelect,
+  detailOpen,
+  onCloseDetail,
+  auth,
+  clock,
+}: TasksTabProps) {
   const client = useHubClient();
   const nav = useNav();
   const user = useConnection().user;
@@ -168,6 +182,26 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
   const activeRun = useActiveRun(activeConvId);
   const traceRun = useRun(traceRunId);
   const traceSteps = useTrace(traceRunId);
+  const fetchedTracesRef = useRef<{ client: HubClient; ids: Set<string> }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live" || !traceRunId || traceSteps.length > 0) return;
+    if (typeof client.runTraceSteps !== "function") return;
+    const parsed = RunId.safeParse(traceRunId);
+    if (!parsed.success) return;
+    if (fetchedTracesRef.current.client !== client) {
+      fetchedTracesRef.current = { client, ids: new Set() };
+    }
+    if (fetchedTracesRef.current.ids.has(parsed.data)) return;
+    fetchedTracesRef.current.ids.add(parsed.data);
+    void client.runTraceSteps(parsed.data).catch(() => {
+      if (fetchedTracesRef.current.client === client) {
+        fetchedTracesRef.current.ids.delete(parsed.data);
+      }
+    });
+  }, [client, connection, traceRunId, traceSteps.length]);
 
   const approvals = useConversationApprovals(activeConvId);
   const browserHelps = useConversationBrowserHelps(activeConvId);
@@ -458,6 +492,10 @@ export function TasksTab({ selectedId, onSelect, auth, clock }: TasksTabProps) {
         routinesOn={routinesOn}
         selectedRoutineId={activeRoutine?.id}
         onSelectRoutine={selectRoutine}
+        {...(detailOpen === undefined
+          ? {}
+          : { detailOpen: detailOpen || activeRoutine !== undefined })}
+        onBack={onCloseDetail}
         bots={bots}
         swarmByBot={swarmByBot}
         messages={messages}

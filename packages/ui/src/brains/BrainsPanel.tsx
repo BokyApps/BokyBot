@@ -408,7 +408,7 @@ export function BrainsPanel({
       {adding ? (
         <fieldset
           aria-label="Add a brain"
-          className="flex max-w-[45rem] flex-wrap gap-2 rounded-card border border-border p-3"
+          className="flex min-w-0 max-w-[45rem] flex-wrap gap-2 rounded-card border border-border p-3"
         >
           {data?.settings.runtimes
             // OB-99: one Antigravity account per Hub, so there is never "another".
@@ -449,7 +449,7 @@ export function BrainsPanel({
         </fieldset>
       ) : null}
       {apiAdd ? (
-        <div className="max-w-[45rem]">
+        <div className="min-w-0 max-w-[45rem]">
           <ApiBrainAdd
             client={client}
             api={api}

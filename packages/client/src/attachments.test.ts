@@ -3,6 +3,8 @@ import { type Attachment, AttachmentId } from "@bokybot/protocol";
 import {
   attachmentPath,
   attachmentUrl,
+  needsJpegRepair,
+  normalizeJpegArrayBuffer,
   readBlobBytes,
   UploadError,
   uploadFile,
@@ -440,5 +442,128 @@ describe("OB-47 uploading a file", () => {
         value: originalFetch,
       });
     }
+  });
+});
+
+describe("client-side JPEG EOI repair", () => {
+  const VALID_JPEG = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x0b,
+    0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xda, 0x00,
+    0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xbb, 0xcc, 0xff, 0xd9,
+  ]);
+  const PNG_BYTES = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  ]);
+
+  test("needsJpegRepair detects trailing metadata or missing EOI without false positives", () => {
+    expect(needsJpegRepair(VALID_JPEG)).toBe(false);
+    const padded = new Uint8Array([...VALID_JPEG, 0x00, 0x00]);
+    expect(needsJpegRepair(padded)).toBe(false);
+    expect(needsJpegRepair(PNG_BYTES)).toBe(false);
+    expect(needsJpegRepair(new Uint8Array([0xff, 0xd8]))).toBe(false);
+
+    const withTrailer = new Uint8Array([...VALID_JPEG, 0x4d, 0x49, 0x55, 0x49]);
+    expect(needsJpegRepair(withTrailer)).toBe(true);
+    const missingEoi = VALID_JPEG.slice(0, -2);
+    expect(needsJpegRepair(missingEoi)).toBe(true);
+  });
+
+  test("normalizeJpegArrayBuffer trims trailing metadata losslessly before canvas fallback", async () => {
+    const untouched = await normalizeJpegArrayBuffer(
+      VALID_JPEG.slice().buffer,
+      async () => {
+        throw new Error("should not reencode valid JPEG");
+      },
+    );
+    expect(new Uint8Array(untouched)).toEqual(VALID_JPEG);
+
+    let reencodeCalls = 0;
+    const withTrailer = new Uint8Array([
+      ...VALID_JPEG,
+      0x58,
+      0x4d,
+      0x50,
+      0x01,
+      0x02,
+    ]);
+    const trimmedBuf = await normalizeJpegArrayBuffer(
+      withTrailer.buffer,
+      async () => {
+        reencodeCalls++;
+        return VALID_JPEG;
+      },
+    );
+    expect(reencodeCalls).toBe(0);
+    expect(new Uint8Array(trimmedBuf)).toEqual(VALID_JPEG);
+  });
+
+  test("normalizeJpegArrayBuffer invokes reencoder for missing-EOI JPEG and falls back gracefully on failure", async () => {
+    const missingEoi = VALID_JPEG.slice(0, -2);
+    const repairedBuf = await normalizeJpegArrayBuffer(
+      missingEoi.slice().buffer,
+      async () => VALID_JPEG,
+    );
+    expect(new Uint8Array(repairedBuf)).toEqual(VALID_JPEG);
+
+    const fallbackNull = await normalizeJpegArrayBuffer(
+      missingEoi.slice().buffer,
+      async () => null,
+    );
+    expect(new Uint8Array(fallbackNull)).toEqual(missingEoi);
+
+    const fallbackInvalid = await normalizeJpegArrayBuffer(
+      missingEoi.slice().buffer,
+      async () => PNG_BYTES,
+    );
+    expect(new Uint8Array(fallbackInvalid)).toEqual(missingEoi);
+
+    const fallbackThrow = await normalizeJpegArrayBuffer(
+      missingEoi.slice().buffer,
+      async () => {
+        throw new Error("canvas boom");
+      },
+    );
+    expect(new Uint8Array(fallbackThrow)).toEqual(missingEoi);
+  });
+
+  test("uploadFile repairs trailing-metadata and missing-EOI JPEGs before uploading", async () => {
+    const uploadedBodies: Uint8Array[] = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      uploadedBodies.push(new Uint8Array(init.body as ArrayBuffer));
+      return Response.json({
+        id,
+        mediaType: "image/jpeg",
+        size: VALID_JPEG.byteLength,
+        name: "Screenshot-edit.jpg",
+      } satisfies Attachment);
+    }) as unknown as typeof fetch;
+
+    const trailerJpeg = new Blob(
+      [new Uint8Array([...VALID_JPEG, 0x45, 0x44, 0x49, 0x54])],
+      { type: "image/jpeg" },
+    );
+    let reencodeCount = 0;
+    await uploadFile(trailerJpeg, "Screenshot-edit.jpg", {
+      fetch: fetchImpl,
+      reencodeJpeg: async () => {
+        reencodeCount++;
+        return VALID_JPEG;
+      },
+    });
+    expect(reencodeCount).toBe(0);
+    expect(uploadedBodies[0]).toEqual(VALID_JPEG);
+
+    const missingEoiJpeg = new Blob([VALID_JPEG.slice(0, -2)], {
+      type: "image/jpeg",
+    });
+    await uploadFile(missingEoiJpeg, "Screenshot-edit.jpg", {
+      fetch: fetchImpl,
+      reencodeJpeg: async () => {
+        reencodeCount++;
+        return VALID_JPEG;
+      },
+    });
+    expect(reencodeCount).toBe(1);
+    expect(uploadedBodies[1]).toEqual(VALID_JPEG);
   });
 });

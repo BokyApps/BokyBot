@@ -709,7 +709,7 @@ export function ConversationPane({
   return (
     <>
       {selected || starting || headerBot ? (
-        <header className="flex items-center gap-2 border-b border-border bg-surface px-3 py-2">
+        <header className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-surface px-2 py-1.5 pt-[max(0.375rem,env(safe-area-inset-top))] md:flex-nowrap md:gap-2 md:px-3 md:py-2">
           {/* OB-70: the chats drawer is the phone header's one way into the chats list. Its
               own "All bots" button goes back to the bot list; two "Chats" buttons crowded
               the bot name and the brain line. Without a drawer (a bare ChatView), keep the
@@ -720,21 +720,22 @@ export function ConversationPane({
               onClick={onOpenChats}
               aria-label="Chats"
               title="This bot's main chat and topical chats"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           ) : (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back to conversations"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              title="Back to conversations"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              ← Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           )}
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 basis-32 md:basis-0">
             {(() => {
               const headingText =
                 headerFor?.name ??
@@ -800,7 +801,7 @@ export function ConversationPane({
             ) : null}
           </div>
           {headerExtras || (headerFor && (widget || bot)) ? (
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
               {headerExtras}
               {bot && onNewTopic ? (
                 <HeaderButton
@@ -856,7 +857,7 @@ export function ConversationPane({
                     <div
                       role="dialog"
                       aria-label={`Change ${bot.name}'s brain`}
-                      className="absolute right-0 top-full z-20 mt-1 flex w-[min(22rem,calc(100vw-1.5rem))] flex-col gap-3 rounded-card border border-border bg-surface p-3 shadow-lg"
+                      className="fixed inset-x-3 top-[max(1rem,env(safe-area-inset-top))] z-20 mt-1 flex max-h-[calc(100dvh-2rem)] overflow-y-auto md:absolute md:inset-x-auto md:top-full md:right-0 md:w-[22rem] flex-col gap-3 rounded-card border border-border bg-surface p-3 shadow-lg"
                     >
                       <BrainPicker
                         client={brainClient}
@@ -1034,7 +1035,10 @@ export function ConversationPane({
             : " Your memory stays private."}
         </p>
       ) : null}
-      <div ref={scroller} className="flex-1 overflow-y-auto p-4">
+      <div
+        ref={scroller}
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-3 md:p-4"
+      >
         {!selected && starting ? (
           <div className="flex flex-col gap-3">
             <p className="text-sm text-muted wrap-anywhere" dir="auto">

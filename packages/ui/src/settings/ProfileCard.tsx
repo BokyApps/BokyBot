@@ -68,7 +68,7 @@ export function ProfileCard() {
         ref={dialog}
         aria-label="Your avatar"
         onCancel={close}
-        className="m-auto max-h-[90dvh] w-[min(48rem,calc(100%-2rem))] overflow-y-auto rounded-card border border-border bg-surface p-4 text-fg backdrop:bg-black/50"
+        className="m-auto max-h-[calc(100dvh-2rem)] w-[min(48rem,calc(100%-2rem))] overflow-y-auto rounded-card border border-border bg-surface p-4 text-fg backdrop:bg-black/50"
       >
         {editing ? (
           <form

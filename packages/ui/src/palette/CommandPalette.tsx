@@ -206,7 +206,7 @@ export function CommandPalette({
   return (
     <div
       data-testid="command-palette-overlay"
-      className="fixed inset-0 z-50 flex items-start justify-center px-3 pt-[10dvh] sm:pt-[13dvh]"
+      className="fixed inset-0 z-50 flex items-start justify-center px-3 pt-[max(1rem,env(safe-area-inset-top))] md:pt-[13dvh]"
     >
       <button
         type="button"
@@ -219,7 +219,7 @@ export function CommandPalette({
         role="dialog"
         aria-modal="true"
         aria-labelledby={labelId}
-        className="relative z-10 flex max-h-[76dvh] w-full max-w-xl flex-col overflow-hidden rounded-card border border-border bg-surface shadow-2xl"
+        className="relative z-10 flex max-h-[calc(100dvh-2rem)] w-full max-w-xl flex-col overflow-y-auto md:max-h-[76dvh] rounded-card border border-border bg-surface shadow-2xl"
       >
         <h2 id={labelId} className="sr-only">
           Command palette
@@ -310,7 +310,7 @@ export function CommandPalette({
                           execute(cmd);
                         }
                       }}
-                      className={`flex cursor-pointer items-center justify-between gap-3 rounded-card px-2.5 py-2 text-left text-sm transition-colors ${
+                      className={`flex min-h-11 md:min-h-0 cursor-pointer items-center justify-between gap-3 rounded-card px-2.5 py-2 text-left text-sm transition-colors ${
                         active
                           ? "bg-accent/15 text-fg ring-1 ring-accent/40"
                           : "text-fg hover:bg-surface-2"
@@ -360,7 +360,7 @@ export function CommandPalette({
           )}
         </div>
 
-        <footer className="flex items-center justify-between border-t border-border bg-surface-2/60 px-3.5 py-1.5 text-[11px] text-muted">
+        <footer className="hidden md:flex items-center justify-between border-t border-border bg-surface-2/60 px-3.5 py-1.5 text-[11px] text-muted">
           <span>
             <kbd className="font-mono">↑↓</kbd> navigate ·{" "}
             <kbd className="font-mono">↵</kbd> run ·{" "}

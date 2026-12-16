@@ -28,10 +28,13 @@ import {
 } from "./capabilities.ts";
 import {
   ErrorInfo,
+  hasControlChars,
   LIMITS,
   modelTextLine,
   Name,
+  noSpoofing,
   Risk,
+  SPOOF_MESSAGE,
   Timestamp,
   UntrustedLabel,
   untrustedText,
@@ -248,6 +251,7 @@ import {
   Nonce,
 } from "./signing.ts";
 import { ArgsHash, ToolName, ToolSpec } from "./tools.ts";
+import { UiPreferences, UiPreferencesPatch } from "./ui-preferences.ts";
 import {
   SshUsername,
   VAULT_BULK_MAX,
@@ -2747,6 +2751,27 @@ export const ClientToHub = {
     z.object({ denied: z.boolean() }),
   ),
   /**
+   * Renames one of the caller's own active devices, or resets it to its default name when
+   * `name` is `null`. Keeps the device's original default name so its stable prompt handle
+   * and existing approvals/folders/configs never break. Does not require recent sign-in.
+   * Errors: NotFound for an unknown, revoked, or foreign device; InvalidParams for an empty,
+   * overlong, or control-character name.
+   */
+  "device.rename": request(
+    z.strictObject({
+      deviceId: DeviceId,
+      name: z
+        .string()
+        .trim()
+        .min(1)
+        .max(80)
+        .refine((s) => !hasControlChars(s), "no control characters")
+        .refine(noSpoofing, SPOOF_MESSAGE)
+        .nullable(),
+    }),
+    z.object({ device: Device }),
+  ),
+  /**
    * Revoke one of the caller's own devices (H-12): its key stops working at once and its
    * live connection is closed (INV-17). Kept in the list, marked revoked; the node must join
    * again to come back. `revoked` is false for an unknown, foreign or already revoked id.
@@ -3429,6 +3454,16 @@ export const ClientToHub = {
   "push.preferences.set": request(
     NotificationPreferencesPatch,
     z.object({ preferences: NotificationPreferences }),
+  ),
+  /** Reads the signed-in user's UI appearance preferences (color scheme & mode). */
+  "user.preferences.get": request(
+    z.object({}),
+    z.object({ preferences: UiPreferences }),
+  ),
+  /** Updates one or more of the signed-in user's UI appearance preferences. */
+  "user.preferences.set": request(
+    UiPreferencesPatch,
+    z.object({ preferences: UiPreferences }),
   ),
   // Tasks: background task threads run asynchronously by bots using their
   // configured brain. Owner-only (INV-03/H-60); a member gets Forbidden before

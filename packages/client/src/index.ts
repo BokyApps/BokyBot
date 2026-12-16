@@ -17,6 +17,8 @@ export {
 export {
   attachmentPath,
   attachmentUrl,
+  needsJpegRepair,
+  normalizeJpegArrayBuffer,
   readBlobBytes,
   UploadError,
   type UploadFileOptions,

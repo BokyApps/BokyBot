@@ -30,6 +30,7 @@ export * from "./secret-mask.ts";
 export * from "./secrets.ts";
 export * from "./signing.ts";
 export * from "./tools.ts";
+export * from "./ui-preferences.ts";
 export * from "./vault.ts";
 export * from "./x-embeds.ts";
 

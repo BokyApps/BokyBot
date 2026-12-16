@@ -17,6 +17,7 @@ interface DeviceRow {
   id: string;
   user_id: string;
   name: string;
+  default_name: string | null;
   kind: string;
   info: string | null;
   status: string;
@@ -40,6 +41,7 @@ export type NewDevice = Omit<Input<typeof Device>, "id" | "userId"> & {
 export type DevicePatch = Patch<
   Device,
   | "name"
+  | "defaultName"
   | "kind"
   | "info"
   | "status"
@@ -51,6 +53,7 @@ export type DevicePatch = Patch<
 >;
 const MUTABLE = [
   "name",
+  "defaultName",
   "kind",
   "info",
   "status",
@@ -97,6 +100,7 @@ export function devicesRepo(db: Database) {
           id: r.id,
           userId: r.user_id,
           name: r.name,
+          defaultName: r.default_name,
           kind: r.kind,
           info: readJson(r.info, "device", r.id, "info"),
           status: r.status,
@@ -116,7 +120,7 @@ export function devicesRepo(db: Database) {
   const get = (userId: UserId, id: DeviceId): Device | null => {
     const row = db
       .query<DeviceRow, [string, string]>(
-        `SELECT id, user_id, name, kind, info, status, last_seen_at, policy, bot_only, created_at, revoked_at, public_key, cert_serial
+        `SELECT id, user_id, name, default_name, kind, info, status, last_seen_at, policy, bot_only, created_at, revoked_at, public_key, cert_serial
          FROM devices WHERE id = ? AND user_id = ?`,
       )
       .get(id, userId);
@@ -144,13 +148,14 @@ export function devicesRepo(db: Database) {
       atomically(db, () => {
         db.query(
           `INSERT INTO devices
-             (id, user_id, name, kind, info, status, last_seen_at, policy, bot_only, created_at, revoked_at,
+             (id, user_id, name, default_name, kind, info, status, last_seen_at, policy, bot_only, created_at, revoked_at,
               public_key, cert_serial)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           d.id,
           d.userId,
           d.name,
+          d.defaultName ?? null,
           d.kind,
           jsonOrNull(d.info),
           d.status,
@@ -173,7 +178,7 @@ export function devicesRepo(db: Database) {
       return hydrate(
         db
           .query<DeviceRow, [string]>(
-            `SELECT id, user_id, name, kind, info, status, last_seen_at, policy, bot_only, created_at, revoked_at, public_key, cert_serial
+            `SELECT id, user_id, name, default_name, kind, info, status, last_seen_at, policy, bot_only, created_at, revoked_at, public_key, cert_serial
              FROM devices WHERE user_id = ? ORDER BY created_at, id`,
           )
           .all(userId),
@@ -190,11 +195,12 @@ export function devicesRepo(db: Database) {
           applyPatch("device", current, patch, MUTABLE),
         );
         db.query(
-          `UPDATE devices SET name = ?, kind = ?, info = ?, status = ?, last_seen_at = ?,
+          `UPDATE devices SET name = ?, default_name = ?, kind = ?, info = ?, status = ?, last_seen_at = ?,
              policy = ?, bot_only = ?, revoked_at = ?
            WHERE id = ? AND user_id = ?`,
         ).run(
           next.name,
+          next.defaultName ?? null,
           next.kind,
           jsonOrNull(next.info),
           next.status,
@@ -277,7 +283,7 @@ export function devicesRepo(db: Database) {
     getAccessible(userId: UserId, id: DeviceId): Device | null {
       const row = db
         .query<DeviceRow, [string, string, string]>(
-          `SELECT d.id, d.user_id, d.name, d.kind, d.info, d.status, d.last_seen_at, d.policy, d.bot_only,
+          `SELECT d.id, d.user_id, d.name, d.default_name, d.kind, d.info, d.status, d.last_seen_at, d.policy, d.bot_only,
                   d.created_at, d.revoked_at, d.public_key, d.cert_serial
            FROM devices d
            WHERE d.id = ? AND d.revoked_at IS NULL
@@ -294,7 +300,7 @@ export function devicesRepo(db: Database) {
       return hydrate(
         db
           .query<DeviceRow, [string, string]>(
-            `SELECT d.id, d.user_id, d.name, d.kind, d.info, d.status, d.last_seen_at, d.policy, d.bot_only,
+            `SELECT d.id, d.user_id, d.name, d.default_name, d.kind, d.info, d.status, d.last_seen_at, d.policy, d.bot_only,
                     d.created_at, d.revoked_at, d.public_key, d.cert_serial
              FROM devices d
              WHERE d.revoked_at IS NULL

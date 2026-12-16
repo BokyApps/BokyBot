@@ -191,7 +191,7 @@ export function SplitSupervisionDrawer({
               >
                 <span>{item.label}</span>
                 {item.id === "needs_you" && needsYouItems.length > 0 ? (
-                  <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                  <span className="rounded-full bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-warning">
                     {needsYouItems.length}
                   </span>
                 ) : null}
@@ -294,7 +294,7 @@ export function SplitSupervisionDrawer({
                       <span
                         className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                           entry.dirty
-                            ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                            ? "bg-warning/15 text-warning"
                             : "bg-ok/15 text-ok"
                         }`}
                       >

@@ -79,7 +79,7 @@ export function PowerUserShell({
   const projectsOn = useFeature("projects");
   const devicesOn = useFeature("devices");
   const { mode: uiMode, toggle: toggleUiMode } = useUiMode();
-  const { theme, setTheme } = useTheme();
+  const { theme, setTheme, scheme, setScheme } = useTheme();
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
@@ -381,6 +381,7 @@ export function PowerUserShell({
         activeRunId: activeRun?.id,
         uiMode,
         theme,
+        scheme,
         routinesEnabled: routinesOn,
         tasksEnabled: projectsOn,
         isOwner,
@@ -447,6 +448,7 @@ export function PowerUserShell({
           toggleUiMode();
         },
         onSetTheme: setTheme,
+        onSetScheme: setScheme,
       }),
     [
       activeBot,
@@ -471,7 +473,9 @@ export function PowerUserShell({
       providers,
       routines,
       routinesOn,
+      scheme,
       selectedConversation,
+      setScheme,
       setTheme,
       splitOpen,
       stopRun,

@@ -5,13 +5,18 @@ import {
   decodeFrame,
   ErrorCode,
   type Event,
+  encodeError,
+  encodeNotification,
   encodeResult,
+  HubToClient,
+  RunId,
 } from "@bokybot/protocol";
 import {
   FakeHub,
   type FakeHubOptions,
   fixtures,
 } from "@bokybot/protocol/testing";
+import { RawHub, type RawHubOptions } from "../testing/raw-hub.ts";
 import { sleep, waitFor } from "../testing/wait.ts";
 import {
   applyApprovalSettingsEvent,
@@ -31,7 +36,9 @@ import {
   selectDevice,
   selectDevices,
   selectMessages,
+  selectQuarantines,
   selectRun,
+  selectTasks,
   selectTrace,
 } from "./store.ts";
 
@@ -50,11 +57,18 @@ const FAST = {
 } satisfies Partial<HubClientOptions>;
 
 const hubs: FakeHub[] = [];
+const rawHubs: RawHub[] = [];
 const clients: HubClient[] = [];
 
 async function startHub(options: FakeHubOptions = {}): Promise<FakeHub> {
   const hub = await FakeHub.start(options);
   hubs.push(hub);
+  return hub;
+}
+
+function startRawHub(options: RawHubOptions = {}): RawHub {
+  const hub = new RawHub(options);
+  rawHubs.push(hub);
   return hub;
 }
 
@@ -90,6 +104,7 @@ const subscribeCursors = (hub: FakeHub) =>
 afterEach(async () => {
   await Promise.all(clients.splice(0).map((c) => c.close()));
   await Promise.all(hubs.splice(0).map((h) => h.stop()));
+  await Promise.all(rawHubs.splice(0).map((h) => h.stop()));
 });
 
 const live = (client: HubClient) =>
@@ -111,7 +126,10 @@ describe("handshake", () => {
       protocolVersion: 0,
       client: { name: "bokybot-client" },
     });
-    expect(hub.received[2]?.params).toEqual({ cursor: 0 });
+    expect(hub.received[2]?.params).toEqual({
+      cursor: 0,
+      includeTraces: "live",
+    });
     expect(client.user).toEqual(fixtures.owner);
     expect(client.connection.headSeq).toBe(0);
     expect(client.connection.error).toBeUndefined();
@@ -1379,6 +1397,43 @@ describe("the push calls the browser makes (H-31)", () => {
       () => phone.store.getState().notificationPreferences?.tasks === false,
     );
   });
+
+  test("UI appearance preferences persist via userPreferencesGet/Set and sync live across clients", async () => {
+    const hub = await startHub();
+    const desktop = makeClient(hub);
+    const phone = makeClient(hub);
+    await desktop.connect();
+    await phone.connect();
+    await live(desktop);
+    await live(phone);
+
+    const initial = await desktop.userPreferencesGet();
+    expect(initial.preferences).toEqual({
+      themeScheme: "default",
+      themeMode: "system",
+    });
+
+    await desktop.userPreferencesSet({
+      themeScheme: "tokyo-night",
+      themeMode: "dark",
+    });
+    await waitFor(
+      () => phone.store.getState().uiPreferences?.themeScheme === "tokyo-night",
+    );
+    expect(phone.store.getState().uiPreferences).toEqual({
+      themeScheme: "tokyo-night",
+      themeMode: "dark",
+    });
+
+    await phone.userPreferencesSet({ themeMode: "light" });
+    await waitFor(
+      () => desktop.store.getState().uiPreferences?.themeMode === "light",
+    );
+    expect(desktop.store.getState().uiPreferences).toEqual({
+      themeScheme: "tokyo-night",
+      themeMode: "light",
+    });
+  });
 });
 
 describe("M5 read cache and single-flight deduplication", () => {
@@ -1585,5 +1640,330 @@ describe("M5 read cache and single-flight deduplication", () => {
       ids.pc,
     ]);
     expect(await client.deviceDelete(ids.vm)).toEqual({ deleted: false });
+  });
+});
+
+describe("bootstrap, includeTraces, heartbeat, and on-demand loaders", () => {
+  const bootstrapPayload = (
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> => {
+    const olderFinished = {
+      ...fixtures.run,
+      id: ids.run,
+      status: "succeeded",
+      startedAt: fixtures.run.startedAt,
+      finishedAt: fixtures.run.finishedAt,
+    };
+    const activeRun = {
+      ...fixtures.run,
+      id: ids.routineRun,
+      status: "running",
+      startedAt: fixtures.run.startedAt + 50_000,
+      finishedAt: undefined,
+    };
+    return {
+      headSeq: 42,
+      user: fixtures.owner,
+      bots: [fixtures.boss],
+      devices: [fixtures.vm],
+      tasks: [fixtures.taskWorking],
+      // Deliberately put olderFinished after nothing or pass active + older to verify chronological sort
+      activeRuns: [activeRun],
+      recentRuns: [olderFinished],
+      pendingApprovals: [fixtures.approval],
+      pendingSecrets: [fixtures.secretRequest],
+      pendingQuarantines: [fixtures.quarantine],
+      conversations: [fixtures.conversation],
+      recentMessages: {
+        [ids.conversation]: [fixtures.userMessage, fixtures.answer],
+      },
+      hasMoreMessages: {},
+      ...overrides,
+    };
+  };
+
+  test("session: true fetches /api/client/bootstrap, hydrates store chronologically, and subscribes at headSeq", async () => {
+    const hub = startRawHub({ headSeq: 42 });
+    const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> =
+      [];
+    const older2 = {
+      ...fixtures.run,
+      id: RunId.parse("run_newerfin01"),
+      status: "succeeded",
+      startedAt: fixtures.run.startedAt + 20_000,
+      finishedAt: fixtures.run.startedAt + 21_000,
+    };
+    const activeRun = {
+      ...fixtures.run,
+      id: ids.routineRun,
+      status: "running",
+      startedAt: fixtures.run.startedAt + 50_000,
+      finishedAt: undefined,
+    };
+    const payload = bootstrapPayload({
+      activeRuns: [activeRun],
+      // Deliberately out of order (newer finished before older finished) to test sorting
+      recentRuns: [older2, fixtures.run],
+    });
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init });
+      return Response.json(payload);
+    }) as unknown as typeof fetch;
+
+    const client = new HubClient({
+      url: hub.url,
+      session: true,
+      cache: false,
+      fetch: fetchImpl,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.url).toBe(
+      `http://127.0.0.1:${hub.port}/api/client/bootstrap?messagesPerConversation=100`,
+    );
+    expect(fetchCalls[0]?.init?.credentials).toBe("same-origin");
+    expect(fetchCalls[0]?.init?.redirect).toBe("error");
+    expect(fetchCalls[0]?.init?.cache).toBe("no-store");
+    expect(
+      (fetchCalls[0]?.init?.headers as Record<string, string>)?.Authorization,
+    ).toBeUndefined();
+
+    expect(hub.conns[0]?.cursors).toEqual([42]);
+    const state = client.store.getState();
+    expect(state.lastSeq).toBe(42);
+    expect(selectConversations(state)).toEqual([fixtures.conversation]);
+    expect(selectMessages(state, ids.conversation)).toEqual([
+      fixtures.userMessage,
+      fixtures.answer,
+    ]);
+    expect(selectDevices(state)).toEqual([fixtures.vm]);
+    expect(selectTasks(state)).toEqual([fixtures.taskWorking]);
+    expect(selectQuarantines(state)).toEqual([fixtures.quarantine]);
+    expect(selectActiveRun(state, ids.conversation)?.id).toBe(ids.routineRun);
+    expect(state.runIds[ids.conversation]).toEqual([
+      ids.run,
+      older2.id,
+      ids.routineRun,
+    ]);
+  });
+
+  test("sessionToken bootstrap sends Authorization Bearer header and credentials: omit", async () => {
+    const hub = startRawHub({ headSeq: 12 });
+    const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> =
+      [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init });
+      return Response.json(bootstrapPayload({ headSeq: 12 }));
+    }) as unknown as typeof fetch;
+
+    const client = new HubClient({
+      url: hub.url,
+      sessionToken: "sess-tok-123",
+      cache: false,
+      fetch: fetchImpl,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.init?.credentials).toBe("omit");
+    expect(
+      (fetchCalls[0]?.init?.headers as Record<string, string>)?.Authorization,
+    ).toBe("Bearer sess-tok-123");
+    expect(hub.conns[0]?.cursors).toEqual([12]);
+  });
+
+  test("bootstrap HTTP 404 or invalid JSON falls back cleanly to WebSocket replay from 0", async () => {
+    for (const makeResponse of [
+      () => new Response("not found", { status: 404 }),
+      () => new Response("{not-json", { status: 200 }),
+    ]) {
+      const hub = startRawHub({ headSeq: 0 });
+      const fetchImpl = (async () => makeResponse()) as unknown as typeof fetch;
+      const client = new HubClient({
+        url: hub.url,
+        session: true,
+        cache: false,
+        fetch: fetchImpl,
+        ...FAST,
+      });
+      clients.push(client);
+      await client.connect();
+      await live(client);
+      expect(hub.conns[0]?.cursors).toEqual([0]);
+      expect(client.store.getState().lastSeq).toBe(0);
+    }
+  });
+
+  test("client.subscribe falls back cleanly when Hub rejects includeTraces with InvalidParams", async () => {
+    const seenParams: unknown[] = [];
+    const hub = startRawHub({
+      headSeq: 0,
+      override: (msg) => {
+        if (msg.method !== "client.subscribe") return undefined;
+        seenParams.push(msg.params);
+        if (
+          typeof msg.params === "object" &&
+          msg.params !== null &&
+          "includeTraces" in msg.params
+        ) {
+          return encodeError(
+            msg.id,
+            new RpcError(
+              ErrorCode.InvalidParams,
+              "unknown field includeTraces",
+            ),
+          );
+        }
+        return undefined;
+      },
+    });
+    const client = new HubClient({
+      url: hub.url,
+      token: "tok",
+      cache: false,
+      bootstrap: false,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    expect(seenParams).toEqual([
+      { cursor: 0, includeTraces: "live" },
+      { cursor: 0 },
+    ]);
+  });
+
+  test("active inbound traffic suppresses premature heartbeat pings while silent links still time out", async () => {
+    let stopSpamming = false;
+    let spamTimer: ReturnType<typeof setInterval> | undefined;
+    const activeHub = startRawHub({
+      heartbeatMs: 80,
+      headSeq: 0,
+      onSubscribed: (conn) => {
+        let seq = 1;
+        spamTimer = setInterval(() => {
+          if (stopSpamming) return;
+          conn.send(
+            encodeNotification(HubToClient, "event", {
+              seq: seq++,
+              ts: Date.now(),
+              type: "device.status",
+              data: { deviceId: ids.vm, status: "online" },
+            }),
+          );
+        }, 20);
+      },
+    });
+    try {
+      const activeClient = new HubClient({
+        url: activeHub.url,
+        token: "tok",
+        cache: false,
+        bootstrap: false,
+        reconnect: FAST.reconnect,
+        persistDelayMs: 10,
+        requestTimeoutMs: 70,
+        heartbeat: { minMs: 20, maxMs: 200 },
+      });
+      clients.push(activeClient);
+      await activeClient.connect();
+      await live(activeClient);
+
+      // Longer than heartbeatMs + requestTimeoutMs while inbound events keep arriving
+      await sleep(190);
+      expect(activeClient.state).toBe("live");
+      expect(activeHub.conns).toHaveLength(1);
+      expect(activeHub.conns[0]?.methods).not.toContain("ping");
+
+      // Stop inbound traffic; idle heartbeat ping should now fire normally
+      stopSpamming = true;
+      await waitFor(
+        () => activeHub.conns[0]?.methods.includes("ping") === true,
+        {
+          label: "idle ping after inbound traffic stops",
+          timeoutMs: 1000,
+        },
+      );
+    } finally {
+      if (spamTimer) clearInterval(spamTimer);
+    }
+
+    // Silent server ignoring ping must still time out and reconnect
+    const silentHub = startRawHub({
+      heartbeatMs: 40,
+      ignore: ["ping"],
+    });
+    const silentClient = new HubClient({
+      url: silentHub.url,
+      token: "tok",
+      cache: false,
+      bootstrap: false,
+      reconnect: FAST.reconnect,
+      persistDelayMs: 10,
+      requestTimeoutMs: 50,
+      heartbeat: { minMs: 20, maxMs: 200 },
+    });
+    clients.push(silentClient);
+    await silentClient.connect();
+    await live(silentClient);
+
+    await waitFor(() => silentHub.conns.length >= 2, {
+      label: "reconnect after silent heartbeat timeout",
+      timeoutMs: 2000,
+    });
+  });
+
+  test("runTraceSteps and conversationMessages populate the store from RPC answers", async () => {
+    const hub = startRawHub({
+      headSeq: 0,
+      override: (msg) => {
+        if (msg.method === "run.traceSteps") {
+          return encodeResult(ClientToHub, "run.traceSteps", msg.id, {
+            steps: fixtures.traceSteps,
+          });
+        }
+        if (msg.method === "conversation.messages") {
+          return encodeResult(ClientToHub, "conversation.messages", msg.id, {
+            messages: [fixtures.userMessage, fixtures.answer],
+            hasMore: false,
+          });
+        }
+        return undefined;
+      },
+    });
+    const client = new HubClient({
+      url: hub.url,
+      token: "tok",
+      cache: false,
+      bootstrap: false,
+      ...FAST,
+    });
+    clients.push(client);
+    await client.connect();
+    await live(client);
+
+    const steps = await client.runTraceSteps(ids.run);
+    expect(steps).toEqual(fixtures.traceSteps);
+    expect(selectTrace(client.store.getState(), ids.run)).toEqual(
+      fixtures.traceSteps,
+    );
+
+    const page = await client.conversationMessages({
+      conversationId: ids.conversation,
+      limit: 50,
+    });
+    expect(page.hasMore).toBe(false);
+    expect(selectMessages(client.store.getState(), ids.conversation)).toEqual([
+      fixtures.userMessage,
+      fixtures.answer,
+    ]);
   });
 });

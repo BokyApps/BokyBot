@@ -121,10 +121,13 @@ describe("Devices, in Settings", () => {
       expect(html).toContain(
         'href="https://hub.example/install/bokybot-node-windows-x64.exe"',
       );
-      // The plain downloads are open, not hidden behind a toggle.
-      expect(html).toMatch(/<details open=""/);
-      // One "Add a device" title, and the code form still there under it.
-      expect(html.match(/>Add a device</g)?.length).toBe(1);
+      // Quick setup is followed by the expandable manual downloads.
+      expect(html).toContain("Connect a computer");
+      expect(html).toMatch(
+        /<summary[^>]*>All downloads &amp; manual setup \(advanced\)<\/summary>/,
+      );
+      // One installer region, with the pairing code form still available.
+      expect(html.match(/aria-label="Add a device"/g)?.length).toBe(1);
       expect(html).toContain('aria-label="Device code"');
     } finally {
       if (before) Object.defineProperty(g, "location", before);
