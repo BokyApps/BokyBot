@@ -1815,6 +1815,34 @@ export class HubClient {
   }
 
   /**
+   * Security and Approvals: the signed-in user's default mode, their per-bot, per-device
+   * overrides, and the bots and devices to draw them for. Keep it live with
+   * `applyApprovalSettingsEvent` on `subscribeEvents`.
+   */
+  getApprovalSettings(): Promise<
+    ResultOf<typeof ClientToHub, "approval.settings.get">
+  > {
+    return this.#request("approval.settings.get", {});
+  }
+
+  /**
+   * Security and Approvals: sets one of the user's own bots' approval mode on one of their
+   * devices, or clears it back to the default with `null`. Applies while the bot has full
+   * system access; every connected client hears `approval.botDeviceMode.changed`.
+   */
+  setBotDeviceApprovalMode(
+    botId: BotId,
+    deviceId: DeviceId,
+    mode: ApprovalMode | null,
+  ): Promise<ResultOf<typeof ClientToHub, "approval.setBotDeviceMode">> {
+    return this.#request("approval.setBotDeviceMode", {
+      botId,
+      deviceId,
+      mode,
+    });
+  }
+
+  /**
    * Ends every LLM proxy token one of this user's devices issued (H-18), without unpairing
    * it. Needs a recent sign-in (`ReauthRequired` otherwise).
    */
