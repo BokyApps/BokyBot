@@ -65,6 +65,7 @@ export const STEP_UP_METHODS = [
   "mcp.setServer",
   // Keeping a found secret makes it a lasting credential a bot may send somewhere (H-64).
   "secret.keep",
+  "secret.saveToVault",
   // SV-02: a stored value is shown or changed only after the person proves who they are;
   // a left-open session must not be able to open the Secret Vault.
   "vault.update",
@@ -91,6 +92,11 @@ export const STEP_UP_METHODS = [
   "hub.config.set",
   // 1-click Hub update trigger: owner only + strict step-up.
   "hub.update.apply",
+  // NU-01: replacing a device's node binary runs new code there; cancelling a queued one
+  // is the same decision undone.
+  "device.update.push",
+  "device.update.pushAll",
+  "device.update.cancel",
   // External Bot Bridge: a bridge token is lasting access to bots, and a webhook URL sends
   // their messages somewhere new. Listing, testing and deleting only read or remove.
   "bridge.create",
@@ -123,10 +129,13 @@ export const STRICT_STEP_UP: readonly string[] = [
   "skill.approveProposal",
   "skill.approveCuratorProposal",
   "secret.keep",
+  "secret.saveToVault",
   "vault.update",
   "vault.reveal",
   "hub.config.set",
   "hub.update.apply",
+  "device.update.push",
+  "device.update.pushAll",
   "bridge.create",
   "bridge.update",
   "bridge.rotateToken",

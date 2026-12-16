@@ -85,7 +85,7 @@ export function MessageRow({
       : undefined;
   const hasTrace = Boolean(message.runId && onOpenTrace);
   return (
-    <li className="flex min-w-0 flex-col gap-3">
+    <li className="chat-message-row flex min-w-0 flex-col gap-3">
       {dayDivider ? (
         <div
           data-testid="chat-day-divider"

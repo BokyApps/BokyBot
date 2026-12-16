@@ -71,6 +71,7 @@ import { ImageLightbox } from "./ImageLightbox.tsx";
 import { LiveSupervisionBar } from "./LiveSupervisionBar.tsx";
 import { MessageRow } from "./MessageRow.tsx";
 import { visibleMessages } from "./messages.ts";
+import { shouldKeepScrollPinnedOnShrink } from "./scroll-pin.ts";
 import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
 import { TracePanel, type TraceView } from "./TracePanel.tsx";
 import { messageDayLabels } from "./timestamp.ts";
@@ -705,6 +706,31 @@ export function ConversationPane({
       el.scrollTop = el.scrollHeight;
     }
   }, [shown.length, bubble, asking, hasLiveText, liveLen]);
+
+  // Keep the latest message visible above the composer when the viewport shrinks (for example
+  // when the mobile soft keyboard opens or the composer expands vertically), without yanking
+  // readers who scrolled up into older history.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let prevHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextHeight = el.clientHeight;
+      if (
+        shouldKeepScrollPinnedOnShrink({
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+          prevClientHeight: prevHeight,
+          nextClientHeight: nextHeight,
+        })
+      ) {
+        el.scrollTop = el.scrollHeight;
+      }
+      prevHeight = nextHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   return (
     <>

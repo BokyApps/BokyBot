@@ -1747,10 +1747,11 @@ live in `packages/hub/src/capabilities/recipes/builtin/` (OB-78b).
 
 A recipe has a `name`, the vault `service` its key belongs to (or `custom`), one
 capability `slot`, and the `hosts` it calls with the key. `auth` is `{kind: "bearer"}`,
-`{kind: "header", name}`, `{kind: "query", param}` or `{kind: "basic"}`. `request` is a
+`{kind: "header", name}`, `{kind: "query", param}`, `{kind: "basic"}` or `{kind: "token"}`
+(`Authorization: Token <key>`, Deepgram's convention). `request` is a
 `method` (`GET` or `POST`), a `path` (path and query only: no scheme, host, `..` or
 fragment; a placeholder may not be its first segment), an `encoding` (`json`, `multipart`,
-`form` or `none`), a JSON `body`, and at most 8 constant `headers` (never
+`form`, `binary` or `none`), a JSON `body`, and at most 8 constant `headers` (never
 `authorization`, `cookie`, `host` or a framing header). `models` is `{default?, static?}`
 or `{default?, list: {request, ids}}`; `capability.list` shows a keyed recipe's fixed
 models, and a live list is read by a Test or by Boss (it needs the key, so listing offers
@@ -1763,8 +1764,15 @@ runs.
 
 Only these placeholders are allowed, each with an optional literal default
 (`{{size|1024x1024}}`): `prompt`, `text`, `query`, `model`, `voice`, `size`, `duration`,
-`audio` (a multipart file part) and `job.id` (async polls only). A value is a JSON string
+`language` and `vocabulary` (speech-to-text hints), `audio` (a multipart file part, or the
+whole body of a `binary` request, which must be exactly `"{{audio}}"`; a models list request
+is never multipart or binary) and `job.id` (async polls only). A value is a JSON string
 in a body and URL-encoded in a path or query, so it can never splice into the document.
+`language` and `vocabulary` are optional: with no value and no default, the whole body
+field or query pair is left out rather than sent empty, so they may only be a whole query
+value or a whole body field (never a path segment, a query key, an array item, or spliced
+into other text). The engine re-validates them (`SttLanguage`, `SttPrompt`) and drops an
+invalid one.
 A JSON path is the subset `$.a.b[0].c` (keys, indexes, one `[*]` wildcard): no filters
 or scripts. The design's fixed limits apply: a 64 KiB body plus uploads, an 8 MiB answer,
 20 result rows, three HTTP calls per run plus polls, `max_seconds` at most 900.
@@ -1837,11 +1845,21 @@ DF-28 adds same-origin, session-cookie HTTP actions for chat voice controls:
 
 - `GET /api/chat/voice/<botId>` → `{stt, tts}` booleans, resolved against the
   visible bot's overrides and Hub defaults. Removed/disabled providers are unavailable.
-- `POST /api/chat/voice/<botId>/transcribe` takes raw audio bytes with an
-  allowlisted `audio/*` Content-Type (codec parameters accepted). Clips are at most
-  512 KiB and checked against their media signature. The effective STT adapter
-  returns `{text}` (cleaned, secret-scrubbed, nonempty, at most 64k). Recordings are
-  transient; neither audio nor transcript is persisted or sent as a message.
+- `POST /api/chat/voice/<botId>/transcribe[?language=xx&prompt=…]` takes raw audio
+  bytes with an allowlisted `audio/*` Content-Type (codec parameters accepted). Clips are
+  at most 6 MiB (`STT_AUDIO_MAX_BYTES`; a route-level body limit, and the server's body
+  cap is raised for this path only: JSON routes keep 1 MiB) and checked against their
+  media signature; the provider call may take 90 s. `language` (`SttLanguage`, e.g. `en`,
+  `pt-BR`; empty or `auto` means detect) and `prompt` (vocabulary, at most 1000
+  characters, control characters removed) are optional; when absent, the Hub uses the
+  caller's synced `dictationLanguage` and `dictationVocabulary`, so the web client sends
+  neither and vocabulary never travels in a URL. An invalid `language` is 400
+  `invalid_language`. The effective STT adapter receives them as `language`/`prompt` and
+  omits empty ones. It returns `{text}` (cleaned, secret-scrubbed, nonempty, at most
+  64k). An empty transcript, or a known Whisper silence hallucination ("you", "Thanks for
+  watching", subtitle credits) on a clip under 64 KiB, is 422 `no_speech`; a provider
+  rate limit is 502 `rate_limited`. Recordings are transient; neither audio nor
+  transcript is persisted or sent as a message.
 - `POST /api/chat/voice/messages/<messageId>/speak` reads the caller's stored,
   final assistant message (at most 16,000 characters), checks current bot access
   and the effective TTS slot, and returns `{attachment}`. Speech uses the existing
@@ -1851,9 +1869,12 @@ DF-28 adds same-origin, session-cookie HTTP actions for chat voice controls:
 All responses are `no-store`; foreign entities return 404, expired sessions 401,
 foreign browser origins 403, concurrent voice requests by the same user 429,
 unavailable slots 503, and provider failures a fixed error code with 502.
-The UI records only after a click and browser permission, stops tracks on cancel
-or navigation, and limits clips to 60 seconds. A transcript remains editable in
-the composer until Send. Typed image/audio/video attachments render inline;
+The UI records only after a click, a hold or the shortcut and browser permission, stops
+tracks on cancel, unmount or a hidden page (which finalizes the clip), and limits clips to
+300 seconds at 28 kbit/s. It skips the Hub for clips under 400 ms or near-silent audio. A
+transcript is inserted at the cursor and remains editable in the composer until Send,
+unless the user chose Auto-send (`dictationAutoSend`); a failed transcription keeps the
+clip in memory behind Retry. Typed image/audio/video attachments render inline;
 provider-only media URLs remain ordinary links and never autoplay remote media.
 
 ## Knowledge wiki and long-term memory on the Memory screen (OB-30)
@@ -1954,8 +1975,11 @@ with an atomic pointer rename after artifact, file and version verification.
 `runtime.install` refuses them. OpenCode has no sign-in (`runtime.login.start` refuses
 it): its free models need no account, so a found OpenCode scans as `signed-in`.
 
-`runtime.scan` (`{}` → `{harnesses}`, DF-47) is owner-only; as a read it needs
-no recent sign-in (DF-55).
+`runtime.scan` (`{}` → `{harnesses, activeLogin?}`, DF-47) is owner-only; as a read it needs
+no recent sign-in (DF-55). `activeLogin` is the caller's own guided sign-in still
+running or starting. A reloaded page or another device can show its link and paste
+box. A later scan can replace or clear that view. A terminal event for the same
+`attemptId` takes precedence even if it arrives before the scan response.
 It returns one row per agent CLI the Hub knows (`claude-code`, `codex`, `grok`,
 `antigravity`, `opencode`, `gemini`, `pi`, `commandcode`): `found` (`managed` for the DF-33 copy, else
 `system` from `PATH`, `~/.local/bin` or `/usr/local/bin`, else `none`), optional
@@ -1986,7 +2010,9 @@ Account RPCs (DF-58), all owner-only:
 - `runtime.account.list`: `{runtimeId}` → `{accounts}` (same entries as the scan).
   This read needs no recent sign-in.
 - `runtime.account.add`: `{runtimeId}` → `{accountId}`. Rejects unknown request
-  fields, including paths. Creates a Hub-generated account ID and an empty
+  fields, including paths. The Hub reserves the sign-in slot before creating
+  anything. A sign-in already running or starting returns `conflict` and leaves
+  no new account or folder. On success the Hub creates an account ID and an empty
   `runtimes/<id>/accounts/<accountId>/home` with mode 0700, then starts that
   harness's guided login there. Five accounts including `default` is the cap;
   a sixth is `conflict`. Failed or cancelled login leaves an account to retry
@@ -2103,18 +2129,32 @@ that callback URL with the same `state`, and refuses anything else (`invalid_par
 The Hub never reads its token or calls a Google endpoint (usage bars are read solely via the official `agy usage --json` CLI), names
 itself `bokybot` to `agy`, and sends no system prompt.
 
-`runtime.login.start`, `runtime.login.cancel` (`{runtimeId}` → `{ok}`) and
-`runtime.login.submit` (`{runtimeId, code}` → `{ok}`, `code` printable ASCII up
+`runtime.login.start` (`{runtimeId, accountId?, replace?}` → `{ok, attemptId?}`),
+`runtime.login.cancel` (`{runtimeId, accountId?}` → `{ok}`) and
+`runtime.login.submit` (`{runtimeId, accountId?, code}` → `{ok}`, `code` printable ASCII up
 to 1024 characters) are the guided sign-in (DF-48), with the same owner and
-session (step-up) rules. The Hub runs the CLI's own login in a pseudo-terminal
+session (step-up) rules. The Hub assigns a unique `attemptId` (1–64 characters)
+to each start. The start response, `activeLogin` and every `runtime.login` event
+for that attempt share the ID, including a cancellation during startup. Events
+can precede the start response. Clients use the ID to distinguish the replacement
+from the sign-in it cancelled. Older Hubs omit the ID.
+
+The Hub runs the CLI's own login in a pseudo-terminal
 (Claude Code: `claude auth login --claudeai` under the Hub's `CLAUDE_CONFIG_DIR`)
 and reports progress to the caller as `runtime.login` events (`{login}`):
 `runtimeId`, `state` (`starting`, `waiting`, `signed-in`, `refused`, `failed`,
 `cancelled`, `timed-out`), and while waiting only the sign-in `url` (https, on
 the CLI's own sign-in hosts), a `deviceCode`, and `paste: true` when the CLI asks
 for the code the page shows; `submit` writes that code to the CLI's stdin. All
-other CLI output is discarded; only the outcome is logged (DF-58). One login runs at a time (a second
-`start` is `conflict`); it is killed after 10 minutes or on `cancel`. When the
+other CLI output is discarded; only the outcome is logged (DF-58). The `url` is
+taken from an OSC 8 hyperlink's target (Claude Code 2.1.348 prints one) or the
+visible text, and either must pass the https schema and the host allow-list. One
+login runs at a time (a second `start` is `conflict`, "a sign-in is already
+running"). With `replace: true`, the Hub checks the target with a fresh scan and
+prepares the profile before stopping the caller's current CLI and sending its
+`cancelled` event. Failed preparation preserves the existing login. A caller
+cannot replace another user's login or interrupt a start still preparing.
+A login is killed after 10 minutes or on `cancel`. When the
 CLI exits the Hub re-scans (`runtime.scan`): an account on the deny list is
 signed out again and reported `refused` with its `account`. Codex (DF-36) runs
 `codex login --device-auth` under the Hub's `CODEX_HOME`: the relayed `url` is

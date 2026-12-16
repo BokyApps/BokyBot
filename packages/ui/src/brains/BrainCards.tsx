@@ -26,7 +26,13 @@ import {
   type RuntimeLogin,
   type RuntimeView,
 } from "@bokybot/protocol";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { httpsLink } from "../onboarding/onboarding";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
@@ -134,6 +140,223 @@ export function installRefused(name: string, code: number | undefined) {
   return `Couldn't start installing ${name}. Check your connection and try again.`;
 }
 
+/** The Hub refused `runtime.login.start` because another sign-in holds its one slot. */
+export const signInRunning = (
+  code: number | undefined,
+  message: string | undefined,
+) => code === ErrorCode.Conflict && /already running/i.test(message ?? "");
+
+/**
+ * Why `runtime.login.start` (or adding an account) was refused, in plain words. Only the
+ * Hub's known refusals are recognised; anything else gets a fixed line, never its raw text.
+ */
+export function signInStartError(
+  name: string,
+  code: number | undefined,
+  message: string | undefined,
+  add = false,
+): string {
+  if (add && signInRunning(code, message))
+    return "Finish or cancel the sign-in already in progress before adding another account.";
+  const m = message ?? "";
+  if (code === ErrorCode.Conflict) {
+    if (/already running/i.test(m))
+      return "Another sign-in is already in progress (in another tab, on another device, or from before a reload). Restart sign-in to stop it and start again here.";
+    if (/not installed|not ready for sign-in/i.test(m))
+      return `${name} needs to be installed before you can sign in.`;
+    if (/allows one account/i.test(m))
+      return "Antigravity allows one account per Hub. Sign in to its first account instead.";
+    if (/no sign-in/i.test(m))
+      return `${name} doesn't need a sign-in: its free models work without an account.`;
+    if (/not available/i.test(m))
+      return `Sign-in for ${name} isn't available on this Hub yet.`;
+    if (/at most 5 accounts/i.test(m))
+      return `${name} already has 5 accounts. Remove one before adding another.`;
+  }
+  if (code === ErrorCode.NotFound)
+    return "That account wasn't found. Refresh and try again.";
+  if (code === ErrorCode.Forbidden)
+    return `Only the Hub's owner can sign in to ${name}.`;
+  return `Couldn't start signing in to ${name}. Check your connection and try again.`;
+}
+
+/** What a failed Hub call said: its code and message, for `signInStartError`. */
+export function rpcFailure(error: unknown): {
+  code: number | undefined;
+  message: string | undefined;
+} {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  return {
+    code: typeof e?.code === "number" ? e.code : undefined,
+    message:
+      error instanceof Error
+        ? error.message
+        : typeof e?.message === "string"
+          ? e.message
+          : undefined,
+  };
+}
+
+/** Older Hubs omit attemptId. For those, ignore the store snapshot from before the click. */
+type SignInState = {
+  id: ManagedRuntimeId;
+  accountId?: string;
+  attemptId?: string | undefined;
+  since?: RuntimeLogin | undefined;
+  seed?: RuntimeLogin;
+  pending?: boolean;
+};
+
+const loginKey = (id: string, accountId = "default") =>
+  accountId === "default" ? id : `${id}:${accountId}`;
+
+const LIVE = new Set<RuntimeLogin["state"]>(["starting", "waiting"]);
+type Logins = Readonly<Record<string, RuntimeLogin>>;
+
+function followedLogin(
+  signIn: SignInState | undefined,
+  logins: Logins,
+): RuntimeLogin | undefined {
+  if (!signIn) return undefined;
+  const latest = logins[loginKey(signIn.id, signIn.accountId)];
+  // While starting, wait for the reply to identify which events belong to this attempt.
+  if (
+    !signIn.pending &&
+    latest &&
+    latest !== signIn.since &&
+    (!signIn.attemptId || latest.attemptId === signIn.attemptId)
+  )
+    return latest;
+  return (
+    signIn.seed ?? {
+      runtimeId: signIn.id,
+      ...(signIn.accountId ? { accountId: signIn.accountId } : {}),
+      state: "starting",
+    }
+  );
+}
+
+function adoptActiveLogin(
+  prev: SignInState | undefined,
+  active: RuntimeLogin | undefined,
+  logins: Logins,
+): SignInState | undefined {
+  // A scan can retire or replace an adopted view. A local click owns its own response.
+  if (prev?.pending) return prev;
+  if (
+    prev &&
+    !prev.seed &&
+    (!active?.attemptId || prev.attemptId !== active.attemptId)
+  )
+    return prev;
+  if (!active || !LIVE.has(active.state)) return undefined;
+  const accountId = active.accountId ?? "default";
+  const stored = logins[loginKey(active.runtimeId, accountId)];
+  if (
+    active.attemptId &&
+    stored?.attemptId === active.attemptId &&
+    !LIVE.has(stored.state)
+  )
+    return prev?.attemptId === active.attemptId ? prev : undefined;
+  // A cached "starting" must never replace a scan that already has the link.
+  const useStored =
+    stored &&
+    LIVE.has(stored.state) &&
+    (active.state === "starting" ||
+      (stored.state === "waiting" &&
+        (active.attemptId
+          ? !!stored.url || !active.url
+          : stored.url === active.url)));
+  return {
+    id: active.runtimeId,
+    accountId,
+    attemptId: active.attemptId,
+    since: useStored ? undefined : stored,
+    seed: active,
+  };
+}
+
+/** Settings and onboarding follow the same attempt, including events delivered before RPC replies. */
+export function useRuntimeSignIn(client: BrainClient) {
+  const [signIn, setSignIn] = useState<SignInState>();
+  const [code, setCode] = useState("");
+  const getLogins = () => client.store.getState().runtimeLogins;
+  const logins = useSyncExternalStore(
+    client.store.subscribe,
+    getLogins,
+    getLogins,
+  );
+  const login = followedLogin(signIn, logins);
+  // The store keeps just one event per account. Keep the last matching link if a
+  // delayed cancellation for an older attempt overwrites that entry.
+  useEffect(() => {
+    if (!login?.attemptId || login.state !== "waiting") return;
+    setSignIn((prev) =>
+      prev && prev.attemptId === login.attemptId && prev.seed !== login
+        ? { ...prev, seed: login }
+        : prev,
+    );
+  }, [login]);
+  const adopt = useCallback(
+    (active: RuntimeLogin | undefined) => {
+      setSignIn((prev) =>
+        adoptActiveLogin(prev, active, client.store.getState().runtimeLogins),
+      );
+    },
+    [client],
+  );
+
+  // Never carry a pasted code across attempts, including a replacement discovered on scan.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the followed attempt changes
+  useEffect(
+    () => setCode(""),
+    [signIn?.id, signIn?.accountId, signIn?.attemptId],
+  );
+
+  const beginSignIn = async (
+    id: ManagedRuntimeId,
+    accountId: string | undefined,
+    replace: boolean,
+    add = false,
+  ) => {
+    if (add) {
+      const r = await client.request("runtime.account.add", { runtimeId: id });
+      setSignIn({ id, accountId: r.accountId });
+      return;
+    }
+    const key = loginKey(id, accountId);
+    const pending: SignInState = {
+      id,
+      ...(accountId !== undefined ? { accountId } : {}),
+      since: getLogins()[key],
+      pending: true,
+    };
+    setSignIn(pending);
+    try {
+      const { attemptId } = await client.request("runtime.login.start", {
+        runtimeId: id,
+        ...(accountId !== undefined ? { accountId } : {}),
+        ...(replace ? { replace: true } : {}),
+      });
+      const latest = getLogins()[key];
+      // Only a legacy restart lacks the id needed to distinguish the old cancellation.
+      const since =
+        !attemptId && replace && latest?.state === "cancelled"
+          ? latest
+          : pending.since;
+      setSignIn((prev) =>
+        prev === pending
+          ? { ...pending, pending: false, attemptId, since }
+          : prev,
+      );
+    } catch (e) {
+      setSignIn((prev) => (prev === pending ? undefined : prev));
+      throw e;
+    }
+  };
+  return { signIn, setSignIn, login, code, setCode, adopt, beginSignIn };
+}
+
 /**
  * DF-55: how long the cards wait for `runtime.scan` before they say it failed, whatever the
  * client's own request timeout is. The Hub's `--version` checks time out after 5 s each.
@@ -207,49 +430,39 @@ export function BrainCards({
   // Polled only once the Hub has the install: before that, `runtime.list` shows none.
   const [following, setFollowing] = useState(false);
   const [progress, setProgress] = useState<RuntimeView["progress"]>();
-  // The store's login before the click: an older one (a reload, another tab) is not this one.
-  const [signIn, setSignIn] = useState<{
+  const { signIn, setSignIn, login, code, setCode, adopt, beginSignIn } =
+    useRuntimeSignIn(client);
+  // A start the Hub refused because another sign-in runs: the one "Restart sign-in" retries.
+  const [restart, setRestart] = useState<{
     id: ManagedRuntimeId;
     accountId?: string;
-    since: RuntimeLogin | undefined;
   }>();
-  const [code, setCode] = useState("");
   const [pending, setPending] = useState<() => Promise<void>>();
-  const getLogins = () => client.store.getState().runtimeLogins;
-  const logins = useSyncExternalStore(
-    client.store.subscribe,
-    getLogins,
-    getLogins,
-  );
-  const loginKey = (id: string, accountId = "default") =>
-    accountId === "default" ? id : `${id}:${accountId}`;
-  const latest = signIn
-    ? logins[loginKey(signIn.id, signIn.accountId)]
-    : undefined;
-  const login: RuntimeLogin | undefined = signIn
-    ? latest && latest !== signIn.since
-      ? latest
-      : { runtimeId: signIn.id, state: "starting" }
-    : undefined;
 
   /**
    * Runs one Hub call; a stale session asks to re-confirm, then retries it. A `failed`
-   * function words every refusal itself; otherwise a Forbidden means a non-owner and hides
-   * the cards.
+   * function words every refusal itself (undefined: it showed it); otherwise a Forbidden
+   * means a non-owner and hides the cards.
    */
   const call = async (
     fn: () => Promise<void>,
-    failed: string | ((code: number | undefined) => string),
+    failed:
+      | string
+      | ((
+          code: number | undefined,
+          message: string | undefined,
+        ) => string | undefined),
   ) => {
     setBusy(true);
     setMessage(undefined);
+    setRestart(undefined);
     try {
       await fn();
     } catch (error) {
-      const rpc = (error as { code?: number } | null)?.code;
+      const { code: rpc, message: said } = rpcFailure(error);
       if (rpc === ErrorCode.ReauthRequired)
         setPending(() => () => call(fn, failed));
-      else if (typeof failed === "function") setMessage(failed(rpc));
+      else if (typeof failed === "function") setMessage(failed(rpc, said));
       // Harness cards are the owner's: anyone else sees none (DF-50).
       else if (rpc === ErrorCode.Forbidden) setHidden(true);
       else setMessage(failed);
@@ -260,6 +473,7 @@ export function BrainCards({
   const refresh = async () => {
     const r = await client.request("runtime.scan", { fresh: true });
     setHarnesses(r.harnesses);
+    adopt(r.activeLogin);
   };
   /**
    * DF-55: the scan only reads, so it never waits on the "Confirm it's you" prompt: any
@@ -284,6 +498,7 @@ export function BrainCards({
       ]);
       if (seq !== scanSeq.current) return;
       setHarnesses(r.harnesses);
+      adopt(r.activeLogin);
     } catch (error) {
       if (seq !== scanSeq.current) return;
       if ((error as { code?: number } | null)?.code === ErrorCode.Forbidden)
@@ -315,31 +530,32 @@ export function BrainCards({
     if (rescan) void refresh().catch(() => {});
   }, [rescan]);
 
+  /** Words a refused start; one refused for a running sign-in offers "Restart sign-in". */
+  const startFailed =
+    (id: ManagedRuntimeId, accountId: string | undefined) =>
+    (code: number | undefined, said: string | undefined) => {
+      if (signInRunning(code, said))
+        setRestart({ id, ...(accountId !== undefined ? { accountId } : {}) });
+      return signInStartError(HARNESS_NAMES[id], code, said);
+    };
   const startAccount = (
     id: ManagedRuntimeId,
     accountId: string,
     add: boolean,
+    replace = false,
   ) =>
-    void call(async () => {
-      if (add) {
-        const r = await client.request("runtime.account.add", {
-          runtimeId: id,
-        });
-        setSignIn({ id, accountId: r.accountId, since: undefined });
-      } else {
-        setSignIn({ id, accountId, since: logins[loginKey(id, accountId)] });
-        try {
-          await client.request("runtime.login.start", {
-            runtimeId: id,
-            accountId,
-          });
-        } catch (e) {
-          setSignIn(undefined);
-          throw e;
-        }
-      }
-      await refresh();
-    }, "Couldn't start account sign-in.");
+    void call(
+      async () => {
+        await beginSignIn(id, accountId, replace, add);
+        await refresh();
+      },
+      add
+        ? (code, said) => {
+            if (signInRunning(code, said)) void refresh().catch(() => {});
+            return signInStartError(HARNESS_NAMES[id], code, said, add);
+          }
+        : startFailed(id, accountId),
+    );
   const install = (id: ManagedRuntimeId) =>
     void call(
       async () => {
@@ -573,20 +789,12 @@ export function BrainCards({
               className={`${button} mt-2`}
               aria-describedby={heading}
               disabled={busy || !!signIn || !!pending}
-              onClick={() => {
-                const since = logins[id];
-                void call(async () => {
-                  setSignIn({ id, since });
-                  try {
-                    await client.request("runtime.login.start", {
-                      runtimeId: id,
-                    });
-                  } catch (e) {
-                    setSignIn(undefined);
-                    throw e;
-                  }
-                }, `Couldn't start signing in to ${name}.`);
-              }}
+              onClick={() =>
+                void call(
+                  () => beginSignIn(id, undefined, false),
+                  startFailed(id, undefined),
+                )
+              }
             >
               Sign in
             </button>
@@ -682,9 +890,27 @@ export function BrainCards({
       ) : null}
       {message ? (
         <div className="flex flex-wrap items-center gap-2">
-          <p role="alert" className="text-sm text-danger">
+          <p role="alert" className="min-w-0 text-sm text-danger">
             {message}
           </p>
+          {restart && !signIn ? (
+            <button
+              type="button"
+              className={button}
+              disabled={busy || !!pending}
+              onClick={() => {
+                const { id, accountId } = restart;
+                if (accountId === undefined)
+                  void call(
+                    () => beginSignIn(id, undefined, true),
+                    startFailed(id, undefined),
+                  );
+                else startAccount(id, accountId, false, true);
+              }}
+            >
+              Restart sign-in
+            </button>
+          ) : null}
           {scanFailed ? (
             <button
               type="button"
@@ -786,25 +1012,60 @@ export function SignInPanel({
   const link = login.url ? httpsLink(login.url) : undefined;
   const isCommandCode = login.runtimeId === "commandcode";
   const panelRef = useRef<HTMLDivElement>(null);
+  const [copied, setCopied] = useState<"yes" | "no">();
+  const copiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => {
     panelRef.current?.scrollIntoView?.({ block: "nearest" });
+    return () => clearTimeout(copiedTimer.current);
   }, []);
+  /** The link, for the browser profile the owner wants (or a phone's other browser). */
+  const copy = async () => {
+    if (!link) return;
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(link);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    setCopied(ok ? "yes" : "no");
+    clearTimeout(copiedTimer.current);
+    copiedTimer.current = setTimeout(() => setCopied(undefined), 1500);
+  };
   return (
     <div ref={panelRef} className="mt-2 flex min-w-0 flex-col gap-2">
       {!link && !login.deviceCode ? (
         <p role="status">Starting {name} sign-in…</p>
       ) : null}
       {link ? (
-        <a
-          href={link}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="break-all text-accent underline"
-        >
-          {isCommandCode
-            ? "Open Command Code sign-in"
-            : `Open the ${name} sign-in page`}
-        </a>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <a
+            href={link}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="inline-flex min-h-11 min-w-0 items-center break-all rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg"
+          >
+            {isCommandCode
+              ? "Open Command Code sign-in"
+              : `Open the ${name} sign-in page`}
+          </a>
+          <button type="button" className={button} onClick={() => void copy()}>
+            {copied === "yes" ? "Copied" : "Copy link"}
+          </button>
+          {copied === "no" ? (
+            <span role="status" className="min-w-0 text-xs text-muted">
+              Couldn&apos;t copy: press and hold the link to copy it.
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      {link && login.paste && !isCommandCode ? (
+        <p className="text-xs text-muted">
+          Open the link (or copy it into the browser profile you want), sign in,
+          and paste the code below.
+        </p>
       ) : null}
       {isCommandCode && link ? (
         <p className="text-xs text-muted">
@@ -814,7 +1075,7 @@ export function SignInPanel({
         </p>
       ) : null}
       {login.deviceCode ? (
-        <p>
+        <p className="break-words">
           Enter this code on that page:{" "}
           <code className="font-mono font-semibold">{login.deviceCode}</code>
         </p>
@@ -832,13 +1093,13 @@ export function SignInPanel({
             if (code.trim()) onSubmit();
           }}
         >
-          <label className="flex min-w-0 flex-1 flex-col gap-1">
+          <label className="flex min-w-0 flex-1 basis-56 flex-col gap-1">
             {isCommandCode
               ? "Paste your Command Code key"
               : "Paste the code the page shows"}
             <input
               type={isCommandCode ? "password" : "text"}
-              className="min-h-11 rounded-card border border-border bg-bg px-3 py-2 text-sm"
+              className="min-h-11 w-full min-w-0 rounded-card border border-border bg-bg px-3 py-2 text-sm"
               autoComplete="off"
               spellCheck={false}
               maxLength={1024}

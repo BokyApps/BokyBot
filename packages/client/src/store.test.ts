@@ -11,6 +11,7 @@ import type {
   Task,
   TraceStep,
 } from "@bokybot/protocol";
+import { DEFAULT_UI_PREFERENCES } from "@bokybot/protocol";
 import { fixtures } from "@bokybot/protocol/testing";
 import {
   applyEvents,
@@ -110,10 +111,17 @@ describe("reducer: every event type", () => {
     let s = apply(
       ev(1, {
         type: "user.preferences.changed",
-        data: { preferences: { themeScheme: "catppuccin", themeMode: "dark" } },
+        data: {
+          preferences: {
+            ...DEFAULT_UI_PREFERENCES,
+            themeScheme: "catppuccin",
+            themeMode: "dark",
+          },
+        },
       }),
     );
     expect(s.uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
       themeScheme: "catppuccin",
       themeMode: "dark",
     });
@@ -121,14 +129,60 @@ describe("reducer: every event type", () => {
       s,
       ev(2, {
         type: "user.preferences.changed",
-        data: { preferences: { themeScheme: "gruvbox", themeMode: "light" } },
+        data: {
+          preferences: {
+            ...DEFAULT_UI_PREFERENCES,
+            themeScheme: "gruvbox",
+            themeMode: "light",
+          },
+        },
       }),
     );
     expect(s.uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
       themeScheme: "gruvbox",
       themeMode: "light",
     });
     expect(s.lastSeq).toBe(2);
+  });
+
+  test("user.preferences.changed carries synced voice dictation preferences", () => {
+    const s = apply(
+      ev(1, {
+        type: "user.preferences.changed",
+        data: {
+          preferences: {
+            ...DEFAULT_UI_PREFERENCES,
+            dictationAutoSend: true,
+            dictationLanguage: "af",
+            dictationVocabulary: "BokyBot, Hilda",
+            dictationShortcut: "",
+          },
+        },
+      }),
+    );
+    expect(s.uiPreferences?.dictationAutoSend).toBe(true);
+    expect(s.uiPreferences?.dictationLanguage).toBe("af");
+    expect(s.uiPreferences?.dictationVocabulary).toBe("BokyBot, Hilda");
+    expect(s.uiPreferences?.dictationShortcut).toBe("");
+  });
+
+  test("setUiPreferences ignores identical values but stores a dictation-only change", () => {
+    const store = createStore();
+    let notified = 0;
+    store.subscribe(() => {
+      notified += 1;
+    });
+    store.setUiPreferences({ ...DEFAULT_UI_PREFERENCES });
+    expect(notified).toBe(1);
+    store.setUiPreferences({ ...DEFAULT_UI_PREFERENCES });
+    expect(notified).toBe(1);
+    store.setUiPreferences({
+      ...DEFAULT_UI_PREFERENCES,
+      dictationLanguage: "en",
+    });
+    expect(notified).toBe(2);
+    expect(store.getState().uiPreferences?.dictationLanguage).toBe("en");
   });
 
   test("conversation.created and conversation.updated upsert by id", () => {
@@ -1339,4 +1393,27 @@ describe("createStore", () => {
     expect(bigTrace.at(-1)?.index).toBe(MAX_STEPS_PER_RUN + 19);
     expect(toSnapshot(state).steps).toEqual([]);
   });
+});
+
+test("device update hydration preserves newer progress and deletion, and is never cached", () => {
+  const store = createStore();
+  const device = fixtures.deviceUpdate;
+  store.setDeviceUpdates([device]);
+  const before = store.getState().deviceUpdates;
+  expect(before[ids.vm]).toEqual(device);
+  store.applyEvents([
+    ev(1, {
+      type: "device.update",
+      data: { device: { ...device, stage: "verifying" } },
+    }),
+  ]);
+  store.setDeviceUpdates([device], before);
+  expect(store.getState().deviceUpdates[ids.vm]?.stage).toBe("verifying");
+  expect(before[ids.vm]?.stage).toBe("downloading");
+  expect(toSnapshot(store.getState())).not.toHaveProperty("deviceUpdates");
+  store.applyEvents([
+    ev(2, { type: "device.deleted", data: { deviceId: ids.vm } }),
+  ]);
+  store.setDeviceUpdates([device], before);
+  expect(store.getState().deviceUpdates).toEqual({});
 });

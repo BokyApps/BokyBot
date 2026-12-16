@@ -70,6 +70,20 @@ class FileUploadNormalizerHelperTest {
   }
 
   @Test
+  fun `a structurally complete JPEG missing its end marker is repaired losslessly`() {
+    val header =
+      bytesOf(
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xA1, 0xB2, 0xC3,
+      )
+    val picked = header + ByteArray(128)
+    // The default helper's re-encoder fails the test if it runs.
+    val outcome = helper().evaluate(picked.size.toLong()) { ByteArrayInputStream(picked) }
+    assertTrue(outcome is Outcome.Repaired)
+    assertArrayEquals(picked + bytesOf(0xFF, 0xD9), (outcome as Outcome.Repaired).bytes)
+  }
+
+  @Test
   fun `a declared size over the cap passes through without opening the document`() {
     var opened = false
     val outcome =

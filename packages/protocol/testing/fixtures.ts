@@ -14,6 +14,7 @@ import type {
   Device,
   DeviceId,
   DeviceInfo,
+  DeviceUpdateView,
   Event,
   GitAccountView,
   GitRepoSummary,
@@ -169,6 +170,19 @@ function device(
     createdAt: T0,
   };
 }
+
+export const deviceUpdate: DeviceUpdateView = {
+  deviceId: ids.vm,
+  online: true,
+  nodeVersion: vmInfo.nodeVersion,
+  nodeCommit: null,
+  targetName: "bokybot-node-linux-x64",
+  updateAvailable: true,
+  pushSupported: true,
+  stage: "downloading",
+  progressPct: 40,
+  updateId: "nup_0123456789abcdef",
+};
 
 export const vm = device(ids.vm, "VM", "server", vmInfo);
 export const pc = device(ids.pc, "Sarel's PC", "desktop", pcInfo);
@@ -965,7 +979,17 @@ export const events: Event[] = [
       preferences: {
         themeScheme: "catppuccin",
         themeMode: "dark",
+        dictationAutoSend: false,
+        dictationLanguage: "af",
+        dictationVocabulary: "BokyBot, Hilda",
+        dictationShortcut: "Ctrl+Shift+Space",
       },
     },
+  },
+  {
+    seq: 48,
+    ts: T0 + 116_000,
+    type: "device.update",
+    data: { device: deviceUpdate },
   },
 ];

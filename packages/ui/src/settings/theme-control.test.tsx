@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createStore, type HubClient, initialState } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import type { UiPreferences } from "@bokybot/protocol";
+import { DEFAULT_UI_PREFERENCES, type UiPreferences } from "@bokybot/protocol";
 import {
   resetThemeStateForTests,
   useHubThemeSync,
@@ -194,6 +194,7 @@ describe("ThemeControl visual swatch picker & live preview", () => {
       userPreferencesSet: async (patch: Partial<UiPreferences>) => {
         saved.push(patch);
         const prefs: UiPreferences = {
+          ...DEFAULT_UI_PREFERENCES,
           themeScheme: patch.themeScheme ?? "nord",
           themeMode: patch.themeMode ?? "dark",
         };
@@ -245,7 +246,11 @@ describe("ThemeControl visual swatch picker & live preview", () => {
           ts: Date.now(),
           type: "user.preferences.changed",
           data: {
-            preferences: { themeScheme: "rose-pine", themeMode: "light" },
+            preferences: {
+              ...DEFAULT_UI_PREFERENCES,
+              themeScheme: "rose-pine",
+              themeMode: "light",
+            },
           },
         },
       ]);

@@ -23,10 +23,11 @@ import type { CapabilityAdapter } from "./capabilities/registry.ts";
 import type { HubConfig } from "./config.ts";
 import { desktopSockets } from "./desktop/index.ts";
 import { createHubStatus } from "./hub-status.ts";
+import { createNodeCatalog } from "./install/catalog.ts";
 import type { Logger } from "./log.ts";
 import type { ProviderService } from "./providers/index.ts";
 import type { PushSender } from "./push/index.ts";
-import { createHubUpdates } from "./updates/index.ts";
+import { createHubUpdates, createNodeUpdates } from "./updates/index.ts";
 import { wireAgent } from "./wire/agent.ts";
 import { wireCapabilities, wireProviders } from "./wire/capabilities.ts";
 import { type ConfigStepUpCall, type ModelFor, wired } from "./wire/common.ts";
@@ -304,6 +305,27 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     logger,
     now,
   });
+  // NU-01: the binaries `/install` serves and the digests remote node updates sign are one
+  // catalog, so the two can never disagree.
+  const hubVersion = options.version ?? process.env.BOKY_VERSION;
+  const hubCommit = options.commit ?? process.env.BOKY_COMMIT;
+  const nodeCatalog = createNodeCatalog({
+    nodeDir: boot.config.nodeDir,
+    version: hubVersion,
+    commit: hubCommit,
+  });
+  const nodeUpdates = createNodeUpdates({
+    devices: boot.storage.devices,
+    registry: nodeW.nodes.registry,
+    catalog: nodeCatalog,
+    hubDeviceId: nodeW.hubNode.deviceId,
+    sign: (input) => nodeW.hubKey.sign(input),
+    events: boot.stream,
+    audit: boot.storage.audit,
+    dataDir: boot.config.dataDir,
+    logger,
+    now,
+  });
 
   // 11. The composed client handler, the DF-65 feature wrapper and the T1.02 recent-auth
   //     wrapper around it, then the OB-52 dispatch the settings tools borrow.
@@ -325,6 +347,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     capabilities: caps,
     hubStatus,
     hubUpdates,
+    nodeUpdates,
     approvals: sec.approvals,
     quarantine: sec.quarantine,
     secrets: secretsW,
@@ -346,8 +369,9 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     proxy: agentW.proxy,
     agent: agentW.agent,
     projects: agentW.projects,
-    version: options.version ?? process.env.BOKY_VERSION,
-    commit: options.commit ?? process.env.BOKY_COMMIT,
+    version: hubVersion,
+    commit: hubCommit,
+    catalog: nodeCatalog,
   });
   const authenticator = wireAuthenticator({
     ...ctx,
@@ -401,6 +425,8 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     projects: agentW.projects,
     push: boot.push,
     hubUpdates,
+    /** NU-01: Hub → node binary updates. */
+    nodeUpdates,
     hubNode: nodeW.hubNode,
     // BE-01: the mail listeners; `main.ts` starts them once the Hub is serving.
     purelymail: connW.purelymail,
@@ -420,17 +446,24 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
       clearInterval(secretsW.vaultSweep);
       if (prov.refreshTimer) clearInterval(prov.refreshTimer);
       hubUpdates.close();
+      nodeUpdates.close();
       hubStatus.close();
+      // No task tick may start a run while the Hub stops (agent.close closes projects
+      // itself, after every stopped run's `run.finished`).
+      agentW.projects.stop();
       const routinesClosed = agentW.routines.close();
       const proactiveClosed = agentW.proactive.close();
       nodeW.nodes.close();
       nodeW.browserHelp?.close();
       nodeW.desktopHelp?.close();
       nodeW.desktop.close();
+      sweeps.storedSweep.close();
+      // Runs stop first, while the loop is `closing`: a run waiting on an approval or a
+      // secret ends as a Hub-restart interruption (resumed after the restart), not as a
+      // spurious refusal it would act on. Its own abort cancels the pending card.
+      await agentW.agent.close();
       sec.approvals.close();
       secretsW.secrets.close();
-      sweeps.storedSweep.close();
-      await agentW.agent.close();
       rt.login.close();
       await rt.runtimeManager.close();
       await routinesClosed;

@@ -250,6 +250,16 @@ export const VAULT_SERVICES: readonly VaultService[] = [
     auth: { header: "xi-api-key" },
   },
   {
+    // Voice dictation: Deepgram speech-to-text (`/v1/listen`), keyed with `Token <key>`.
+    id: "deepgram",
+    name: "Deepgram",
+    hosts: ["api.deepgram.com"],
+    env: "DEEPGRAM_API_KEY",
+    powers: ["stt"],
+    keywords: ["deepgram"],
+    auth: { header: "Authorization", prefix: "Token " },
+  },
+  {
     id: "github",
     name: "GitHub",
     hosts: ["api.github.com"],

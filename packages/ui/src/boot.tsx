@@ -17,6 +17,7 @@ import {
 import { BotsSection } from "./bots/BotsPanel";
 import { BrainsPanel } from "./brains/BrainsPanel";
 import { applyStoredChatFontSize } from "./chat/chat-font.ts";
+import { useHubDictationSync } from "./chat/dictation-preferences.ts";
 import { clearAllDrafts } from "./chat/drafts.ts";
 import { CapabilitiesPanel } from "./connectors/CapabilitiesPanel";
 import { ConnectorsSection } from "./connectors/ConnectorsPanel";
@@ -44,6 +45,7 @@ import {
   fragmentInviteToken,
 } from "./settings/auth-api";
 import { ChatFontControl } from "./settings/ChatFontControl.tsx";
+import { DictationSettings } from "./settings/DictationSettings.tsx";
 import { NotificationsPanel } from "./settings/NotificationsPanel.tsx";
 import { PeoplePanel } from "./settings/PeoplePanel";
 import { ProfileCard } from "./settings/ProfileCard.tsx";
@@ -296,6 +298,7 @@ function Root() {
   }, [client, session]);
 
   useHubThemeSync(client);
+  useHubDictationSync(client);
 
   const again = () => setGeneration((g) => g + 1);
 
@@ -530,6 +533,8 @@ function Root() {
                       <ProfileCard />
                       <ThemeControl />
                       <ChatFontControl />
+                      {/* Voice dictation: how the mic behaves, synced to every device. */}
+                      <DictationSettings />
                       <AccountPanel api={api} onSignedOut={onSignedOut} />
                       {/* BE-01: the owner's own addresses, the only From that may instruct
                           a bot by mail. */}

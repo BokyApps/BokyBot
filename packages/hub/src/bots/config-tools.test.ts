@@ -225,6 +225,8 @@ const SAMPLE: Record<keyof typeof CONFIG_ACTIONS, Record<string, unknown>> = {
   },
   "provider.update": { providerId: "prv_sample", name: "Renamed" },
   "provider.remove": { providerId: "prv_sample" },
+  "device.update.push": { deviceId: "dev_sample", queueIfOffline: true },
+  "device.update.pushAll": { queueIfOffline: true },
   "device.setPolicy": { deviceId: "dev_sample", mode: "auto" },
   "device.setBotOnly": { deviceId: "dev_sample", botOnly: true },
   "device.share": {
@@ -309,6 +311,8 @@ describe("OB-52: the reviewed action table", () => {
       "runtime.account.remove",
       "provider.update",
       "provider.remove",
+      "device.update.push",
+      "device.update.pushAll",
       "device.setPolicy",
       "device.setBotOnly",
       "device.share",
@@ -957,6 +961,43 @@ describe("OB-52: a step-up action through the click and the real handler", () =>
         "New name",
       );
     }
+  });
+
+  test("node updates show the device or fleet and queue scope, and require a human approval", async () => {
+    const deviceId = newId("device") as DeviceId;
+    hub.storage.devices.create(owner, {
+      id: deviceId,
+      name: "Test laptop",
+      kind: "desktop",
+      status: "offline",
+      sharedWith: [],
+      policy: defaultDevicePolicy(),
+      createdAt: 8,
+    });
+    const power = tool(CHANGE_POWER_TOOL);
+    const single = {
+      action: "device.update.push",
+      params: { deviceId, queueIfOffline: true },
+    };
+    const all = {
+      action: "device.update.pushAll",
+      params: { queueIfOffline: true },
+    };
+    expect(power.summarize?.(single, owner)).toContain("Test laptop");
+    expect(power.summarize?.(all, owner)).toContain("offline nodes");
+    for (const args of [single, all]) {
+      expect((await power.run(args, context())).status).not.toBe("ok");
+      expect(
+        (await tool(CHANGE_SETTING_TOOL).run(args, context())).status,
+      ).not.toBe("ok");
+    }
+    const approval = await approvedStepUpCall(all);
+    expect((await power.run(all, context(approval))).status).toBe("ok");
+    const result = await tool(READ_SETTINGS_TOOL).run(
+      { section: "devices" },
+      context(),
+    );
+    expect(result.output).toContain("offline_unknown");
   });
 
   test("device.setPolicy changes the device's mode through its own handler", async () => {

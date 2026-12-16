@@ -5,7 +5,7 @@
  * mounted and `hidden`, so `aria-controls` never dangles and its controls are out of the tab
  * order while the card is closed.
  */
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 
 /**
  * Small chips beside a title: quiet by default, danger for a problem, and
@@ -162,6 +162,11 @@ export function BrainCard({
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  // A sign-in found running after the card first rendered (the scan answered later) opens it;
+  // the owner can still close it.
+  useEffect(() => {
+    if (defaultOpen) setOpen(true);
+  }, [defaultOpen]);
   const panel = `${id}-panel`;
   return (
     <li

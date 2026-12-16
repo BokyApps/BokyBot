@@ -28,6 +28,7 @@ describe("the shipped code", () => {
       "desktop.ts",
       "errors.ts",
       "hub-key.ts",
+      "image-canvas.ts",
       "index.ts",
       "live-text.ts",
       "react.ts",

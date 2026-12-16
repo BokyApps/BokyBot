@@ -82,7 +82,10 @@ function setup() {
   const call = (userId: UserId, method: string, params: unknown) => {
     const handle = methods[method];
     if (!handle) throw new Error(`no ${method}`);
-    return handle(conn(userId), params) as { status: string };
+    return handle(conn(userId), params) as {
+      status?: string;
+      discarded?: number;
+    };
   };
   const quarantined = (type = "secret.quarantined") =>
     events
@@ -106,6 +109,7 @@ function setup() {
       .all();
   return {
     storage,
+    stream,
     alice,
     bob,
     vault,
@@ -552,5 +556,67 @@ describe("H-66 a find records its place, under the find's owner", () => {
         .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM secret_sources")
         .get()?.n,
     ).toBe(1);
+  });
+});
+
+describe("deduplication and bulk discardAll", () => {
+  test("repeating an already-pending value across a fresh logger reuses the existing hold instead of spamming duplicates", () => {
+    const h = setup();
+    const first = h.q.hold("DB_PASSWORD=hunter2hunter2", h.found());
+    const id = first.match(/\[secret held: password, (q_[A-Za-z0-9]+)\]/)?.[1];
+    expect(id).toBeDefined();
+    expect(h.rows()).toHaveLength(1);
+
+    // Simulate a Hub restart where the in-memory logger does not yet know the quarantined value.
+    const freshLogger = captureLogs().logger;
+    const restarted = createQuarantine({
+      db: h.storage.db,
+      vault: h.vault,
+      stream: h.stream,
+      logger: freshLogger,
+      now: () => T0 + 1000,
+    });
+    const second = restarted.hold("DB_PASSWORD=hunter2hunter2", h.found());
+    expect(second).toBe(first);
+    expect(h.rows()).toHaveLength(1);
+    expect(h.quarantined("secret.quarantined")).toHaveLength(1);
+  });
+
+  test("secret.discardAll clears all pending holds of the caller, emits resolved events, and leaves other users alone", () => {
+    const h = setup();
+    h.q.hold(`${keyN(1)} and ${keyN(2)}`, h.found());
+    h.q.hold(
+      keyN(3),
+      h.found({
+        ownerId: h.bob.user.id,
+        botId: h.bob.bot.id,
+        runId: h.bob.run.id,
+      }),
+    );
+    expect(
+      h
+        .rows()
+        .filter((r) => r.user_id === h.alice.user.id && r.status === "pending"),
+    ).toHaveLength(2);
+
+    const res = h.call(h.alice.user.id, "secret.discardAll", {});
+    expect(res).toEqual({ discarded: 2 });
+    expect(
+      h
+        .rows()
+        .filter((r) => r.user_id === h.alice.user.id && r.status === "pending"),
+    ).toHaveLength(0);
+    expect(
+      h
+        .rows()
+        .filter((r) => r.user_id === h.bob.user.id && r.status === "pending"),
+    ).toHaveLength(1);
+    expect(
+      h
+        .quarantined("secret.quarantineResolved")
+        .filter(
+          (e) => e.userId === h.alice.user.id && e.q.status === "discarded",
+        ),
+    ).toHaveLength(2);
   });
 });

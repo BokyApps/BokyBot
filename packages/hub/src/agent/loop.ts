@@ -60,6 +60,7 @@ import { isEmailRun } from "./runs/email.ts";
 import { createHandoffCoordinator } from "./runs/handoff.ts";
 import { createHistoryLoader, trimImages } from "./runs/history.ts";
 import {
+  ABORT_REASON_SHUTDOWN,
   createRunFinisher,
   createRunTraceWriters,
   createTextSanitizers,
@@ -154,6 +155,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   /** OB-63: a shutdown stops follow-ups; the stored messages stay and nothing answers them. */
   let closing = false;
   /**
+   * Runs an explicit Stop aborted while they still go (see `ChatCoordinatorDeps`). Anything
+   * else cancelled once `closing` is set was interrupted by the Hub's shutdown.
+   */
+  const explicitlyCancelled = new Set<RunId>();
+  /**
    * OB-32: how many times each conversation was restarted. A turn notes it when it opens its
    * runtime session and saves the session only if it hasn't changed, so a turn a restart
    * stopped can't write back the session the restart dropped.
@@ -185,6 +191,19 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     scrubFit: sanitizers.scrubFit,
     cost,
     orderedBy,
+    isShutdownInterrupt: (runId, parentRunId) => {
+      const own = active.get(runId);
+      if (own?.controller.signal.aborted) {
+        return own.controller.signal.reason === ABORT_REASON_SHUTDOWN;
+      }
+      if (parentRunId) {
+        const parent = active.get(parentRunId);
+        if (parent?.controller.signal.aborted) {
+          return parent.controller.signal.reason === ABORT_REASON_SHUTDOWN;
+        }
+      }
+      return closing && !explicitlyCancelled.has(runId);
+    },
   });
 
   const historyLoader = createHistoryLoader({
@@ -273,6 +292,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     restarts,
     orderedBy,
     isClosing: () => closing,
+    explicitlyCancelled,
     maxActivePerUser: limits.maxActivePerUser,
     maxActiveTasksPerUser: limits.maxActiveTasksPerUser,
     now,
@@ -896,13 +916,23 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     get active() {
       return active.size;
     },
+    hasActiveRun(conversationId) {
+      for (const run of active.values()) {
+        if (run.conversationId === conversationId) return true;
+      }
+      return false;
+    },
     async close() {
       closing = true;
-      const pending = [...active.values()];
-      for (const run of pending) {
-        run.controller.abort();
+      while (active.size > 0) {
+        const pending = [...active.values()];
+        for (const run of pending) {
+          if (!run.controller.signal.aborted) {
+            run.controller.abort(ABORT_REASON_SHUTDOWN);
+          }
+        }
+        await Promise.allSettled(pending.map((r) => r.done));
       }
-      await Promise.allSettled(pending.map((r) => r.done));
     },
   };
 }

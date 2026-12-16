@@ -1,4 +1,4 @@
-export { type TasksRepo, tasksRepo } from "./repo.ts";
+export { hasPendingInteractive, type TasksRepo, tasksRepo } from "./repo.ts";
 export {
   type CreateTaskInput,
   createProjectService,
@@ -6,8 +6,12 @@ export {
   type HandoffCallerMeta,
   type HandoffTaskInput,
   type ListTasksInput,
+  MAX_CHECKINS_PER_TICK,
+  MAX_TASK_RESTART_RECOVERIES,
+  ORPHAN_TASK_GRACE_MS,
   type ProjectService,
   type ProjectServiceOptions,
+  RESTART_RECOVERY_PROMPT,
   type RunTaskNowInput,
   type RuntimeTimerCapture,
   resolveBrainSwarm,
@@ -16,6 +20,8 @@ export {
   SETTLED_TASK_TTL_MS,
   STALL_RECOVERY_DELAY_MS,
   STALL_RECOVERY_PROMPT,
+  STARTUP_RECOVERY_BASE_DELAY_MS,
+  STARTUP_RECOVERY_STAGGER_MS,
   type SwarmBrainStorage,
   TASK_TICK_MS,
   type TaskRunMeta,
