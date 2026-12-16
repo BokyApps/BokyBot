@@ -4,7 +4,9 @@ import { fixtures } from "@bokybot/protocol/testing";
 import {
   compareScheduled,
   formatScheduledTime,
+  isOverdueScheduled,
   isPendingScheduledTask,
+  SCHEDULED_OVERDUE_GRACE_MS,
 } from "./task-state.ts";
 
 function makeScheduledTask(overrides: Partial<Task> = {}): Task {
@@ -119,14 +121,22 @@ describe("formatScheduledTime", () => {
     ).toBe("an unreadable time");
   });
 
-  test("returns Starting soon in compact mode when timestamp is due or past-due", () => {
+  test("returns Starting soon within the grace window and Overdue past the grace window in compact mode", () => {
     const now = new Date(2026, 5, 10, 12, 0).getTime();
+    expect(isOverdueScheduled(now - 60_000, now)).toBe(false);
+    expect(
+      isOverdueScheduled(now - SCHEDULED_OVERDUE_GRACE_MS - 1_000, now),
+    ).toBe(true);
     expect(formatScheduledTime(now, { now, compact: true })).toBe(
       "Starting soon",
     );
     expect(formatScheduledTime(now - 60_000, { now, compact: true })).toBe(
       "Starting soon",
     );
+    const overdueTs = now - SCHEDULED_OVERDUE_GRACE_MS - 60_000;
+    const overdueText = formatScheduledTime(overdueTs, { now, compact: true });
+    expect(overdueText).toStartWith("Overdue · ");
+    expect(overdueText).toContain("Jun");
   });
 
   test("omits year in compact mode for same-year future timestamps and includes year for different years", () => {
@@ -134,21 +144,26 @@ describe("formatScheduledTime", () => {
     const sameYear = new Date(2026, 4, 20, 14, 30).getTime();
     const nextYear = new Date(2027, 0, 20, 9, 0).getTime();
 
-    const sameYearCompact = formatScheduledTime(sameYear, {
-      now,
-      compact: true,
-    });
-    expect(sameYearCompact).not.toContain("2026");
-    expect(sameYearCompact).toContain("20");
-    expect(sameYearCompact).toContain("May");
+    const expectedSameYear = new Intl.DateTimeFormat("en-GB", {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(sameYear));
+    const expectedNextYear = new Intl.DateTimeFormat("en-GB", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(nextYear));
 
-    const nextYearCompact = formatScheduledTime(nextYear, {
-      now,
-      compact: true,
-    });
-    expect(nextYearCompact).toContain("2027");
-    expect(nextYearCompact).toContain("20");
-    expect(nextYearCompact).toContain("Jan");
+    expect(formatScheduledTime(sameYear, { now, compact: true })).toBe(
+      expectedSameYear,
+    );
+    expect(formatScheduledTime(nextYear, { now, compact: true })).toBe(
+      expectedNextYear,
+    );
   });
 
   test("keeps full format including year when compact is false or omitted", () => {

@@ -41,7 +41,11 @@ import { messageDayLabels } from "../chat/timestamp.ts";
 import type { ChatViewProps } from "../chat/types.ts";
 import { visible } from "../shared/text.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
-import { formatScheduledTime, isPendingScheduledTask } from "./task-state.ts";
+import {
+  formatScheduledTime,
+  isOverdueScheduled,
+  isPendingScheduledTask,
+} from "./task-state.ts";
 
 const COMPACT_BTN =
   "min-h-9 rounded-card border border-border bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50";
@@ -215,6 +219,7 @@ export function TaskThreadPane({
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [handoffBotId, setHandoffBotId] = useState<string>("");
   const [handoffNote, setHandoffNote] = useState("");
+  const [confirmCancelSchedule, setConfirmCancelSchedule] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [activityOpen, setActivityOpen] = useState(defaultActivityOpen);
   const [lightbox, setLightbox] = useState<
@@ -232,6 +237,7 @@ export function TaskThreadPane({
     setEditingTitle(false);
     setHandoffOpen(false);
     setHandoffNote("");
+    setConfirmCancelSchedule(false);
     setConfirmDelete(false);
     setActivityOpen(defaultActivityOpen);
   }, [selectedKey, defaultActivityOpen]);
@@ -465,9 +471,11 @@ export function TaskThreadPane({
 
               {isPendingScheduled && task.scheduledAt !== undefined ? (
                 <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
-                  {task.scheduledAt <= now
-                    ? "Starting soon"
-                    : `Starts ${formatScheduledTime(task.scheduledAt)}`}
+                  {isOverdueScheduled(task.scheduledAt, now)
+                    ? `Overdue · ${formatScheduledTime(task.scheduledAt)}`
+                    : task.scheduledAt <= now
+                      ? "Starting soon"
+                      : `Starts ${formatScheduledTime(task.scheduledAt)}`}
                 </span>
               ) : null}
 
@@ -578,7 +586,7 @@ export function TaskThreadPane({
               </button>
             ) : null}
 
-            {task && onRunTask && (!running || isPendingScheduled) ? (
+            {task && onRunTask && !running ? (
               <button
                 type="button"
                 disabled={busy}
@@ -601,23 +609,57 @@ export function TaskThreadPane({
             ) : null}
 
             {task && onUpdateTask ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  void onUpdateTask({
-                    taskId: task.id,
-                    state: task.state === "working" ? "settled" : "working",
-                  })
-                }
-                className={COMPACT_BTN}
-              >
-                {isPendingScheduled
-                  ? "Cancel schedule"
-                  : task.state === "working"
-                    ? "Settle"
-                    : "Reopen"}
-              </button>
+              isPendingScheduled ? (
+                confirmCancelSchedule ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setConfirmCancelSchedule(false);
+                        void onUpdateTask({
+                          taskId: task.id,
+                          state: "settled",
+                        });
+                      }}
+                      className={DANGER_SMALL}
+                    >
+                      Confirm cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmCancelSchedule(false)}
+                      className={COMPACT_BTN}
+                    >
+                      Keep
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmCancelSchedule(true)}
+                    className={COMPACT_BTN}
+                  >
+                    Cancel scheduled task
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void onUpdateTask({
+                      taskId: task.id,
+                      state: task.state === "working" ? "settled" : "working",
+                    })
+                  }
+                  className={COMPACT_BTN}
+                >
+                  {task.state === "working" ? "Settle" : "Reopen"}
+                </button>
+              )
             ) : null}
 
             {task && onDeleteTask ? (
@@ -753,8 +795,8 @@ export function TaskThreadPane({
               <p className="text-xs font-medium uppercase tracking-wide text-muted">
                 {task
                   ? isPendingScheduled && task.scheduledAt !== undefined
-                    ? task.scheduledAt <= now
-                      ? "Starting soon"
+                    ? isOverdueScheduled(task.scheduledAt, now)
+                      ? `Overdue · scheduled for ${formatScheduledTime(task.scheduledAt)}`
                       : `Scheduled for ${formatScheduledTime(task.scheduledAt)}`
                     : "Task prompt"
                   : "Routine prompt"}

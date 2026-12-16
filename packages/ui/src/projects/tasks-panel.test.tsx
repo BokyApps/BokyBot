@@ -551,13 +551,22 @@ describe("TasksPanel", () => {
     expect(scheduledItems).toHaveLength(2);
     expect(scheduledItems[0]?.textContent).toContain("Tomorrow morning backup");
     expect(scheduledItems[1]?.textContent).toContain("2027 Alfred follow-up");
-    expect(scheduledItems[1]?.textContent).toContain("2027");
+    const timeEl = scheduledItems[1]?.querySelector("time");
+    expect(timeEl?.textContent).toBe(
+      new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(new Date(laterScheduled.scheduledAt as number)),
+    );
     expect(
       scheduledItems[1]?.querySelector('[data-status="scheduled"]'),
     ).toBeTruthy();
-    expect(
-      scheduledItems[1]?.querySelector("time")?.getAttribute("datetime"),
-    ).toBe(new Date(laterScheduled.scheduledAt as number).toISOString());
+    expect(timeEl?.getAttribute("datetime")).toBe(
+      new Date(laterScheduled.scheduledAt as number).toISOString(),
+    );
 
     // Exact DOM order: Working -> Settled -> Scheduled -> Routines
     const workingHeading = q.getByRole("heading", { name: /Working \(2\)/ });
@@ -581,9 +590,15 @@ describe("TasksPanel", () => {
     rtl.fireEvent.click(scheduledToggle);
     expect(scheduledToggle.getAttribute("aria-expanded")).toBe("true");
 
-    // Clicking inline Cancel on a scheduled task settles it
+    // Clicking inline Cancel on a scheduled task requires 2-step confirmation before settling
     rtl.fireEvent.click(
-      q.getByRole("button", { name: "Cancel 2027 Alfred follow-up" }),
+      q.getByRole("button", {
+        name: "Cancel scheduled task 2027 Alfred follow-up",
+      }),
+    );
+    expect(updates).toHaveLength(0);
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Confirm cancel 2027 Alfred follow-up" }),
     );
     await rtl.waitFor(() => {
       expect(updates).toContainEqual({
@@ -648,9 +663,31 @@ describe("TasksPanel", () => {
     expect(header?.textContent).toContain("Scheduled");
     expect(header?.textContent).toContain("Starting soon");
     expect(header?.textContent).not.toContain("Working");
+    const overdueScheduled: Task = {
+      ...pastDueScheduled,
+      id: TaskId.parse("tsk_0123456789abcdefghjkmnpq19"),
+      conversationId: ConversationId.parse("cnv_0123456789abcdefghjkmnpq19"),
+      title: "Stuck overdue task",
+      scheduledAt: NOW - 10 * 60_000,
+    };
+    dueView.rerender(
+      <TasksPanel
+        tasks={[overdueScheduled]}
+        onSelectTask={() => {}}
+        routinesOn={false}
+        bots={[fixtures.boss]}
+        clock={() => NOW}
+      />,
+    );
+    expect(
+      dq.getByRole("list", { name: "Scheduled tasks" }).textContent,
+    ).toContain("Overdue · ");
+    expect(dueView.container.querySelector("header")?.textContent).toContain(
+      "Overdue · ",
+    );
   });
 
-  test("only-scheduled state auto-selects scheduled task with Scheduled pill and Cancel schedule button; transitions to Working on run start or attention", () => {
+  test("only-scheduled state auto-selects scheduled task with Scheduled pill and 2-step Cancel scheduled task button; transitions to Working on run start or attention", async () => {
     const { settled } = makeTasks();
     const scheduledTask: Task = {
       ...settled,
@@ -663,12 +700,16 @@ describe("TasksPanel", () => {
       settledAt: undefined,
       scheduledAt: NOW + 86_400_000,
     };
+    const updates: Array<Record<string, unknown>> = [];
 
     const view = rtl.render(
       <TasksPanel
         tasks={[scheduledTask]}
         onSelectTask={() => {}}
-        onUpdateTask={() => {}}
+        onRunTask={() => {}}
+        onUpdateTask={async (u) => {
+          updates.push(u);
+        }}
         bots={[fixtures.boss]}
         clock={() => NOW}
       />,
@@ -678,7 +719,24 @@ describe("TasksPanel", () => {
       q.getByRole("list", { name: "Scheduled tasks" }).textContent,
     ).toContain("Future migration prep");
     expect(view.container.textContent).toContain("No working tasks.");
-    expect(q.getByRole("button", { name: "Cancel schedule" })).toBeTruthy();
+    expect(q.getByRole("button", { name: "Run now" })).toBeTruthy();
+    const cancelBtn = q.getByRole("button", { name: "Cancel scheduled task" });
+    expect(cancelBtn).toBeTruthy();
+    // 2-step confirm in thread pane: first click reveals Confirm cancel / Keep, Keep aborts
+    rtl.fireEvent.click(cancelBtn);
+    expect(updates).toHaveLength(0);
+    rtl.fireEvent.click(q.getByRole("button", { name: "Keep" }));
+    expect(updates).toHaveLength(0);
+    rtl.fireEvent.click(
+      q.getByRole("button", { name: "Cancel scheduled task" }),
+    );
+    rtl.fireEvent.click(q.getByRole("button", { name: "Confirm cancel" }));
+    await rtl.waitFor(() => {
+      expect(updates).toContainEqual({
+        taskId: scheduledTask.id,
+        state: "settled",
+      });
+    });
     const header = view.container.querySelector("header");
     expect(header?.textContent).toContain("Scheduled");
     expect(header?.textContent).toContain("Starts ");

@@ -29,6 +29,12 @@ export function compareScheduled(a: Task, b: Task): number {
   );
 }
 
+export const SCHEDULED_OVERDUE_GRACE_MS = 2 * 60_000;
+
+export function isOverdueScheduled(ts: number, now: number): boolean {
+  return Number.isFinite(ts) && now - ts > SCHEDULED_OVERDUE_GRACE_MS;
+}
+
 export interface FormatScheduledTimeOptions {
   now?: number | undefined;
   compact?: boolean | undefined;
@@ -38,7 +44,8 @@ export interface FormatScheduledTimeOptions {
  * Formats a scheduled timestamp consistently across the task list and thread pane.
  *
  * When `compact` is true and `now` is provided:
- * - Past-due or current timestamps (`ts <= now`) format as `"Starting soon"`.
+ * - Recently due timestamps (`ts <= now` within `SCHEDULED_OVERDUE_GRACE_MS`) format as `"Starting soon"`.
+ * - Overdue timestamps past the grace window format as `"Overdue · <time>"` so blocked/skipped tasks never stall on `"Starting soon"`.
  * - Same-year timestamps omit the year (e.g. `20 Jan, 09:00`) so narrow viewports do not clip.
  * - Different-year timestamps include the year (e.g. `20 Jan 2027, 09:00`).
  */
@@ -51,7 +58,9 @@ export function formatScheduledTime(
 
   const now = options?.now;
   const compact = options?.compact === true && now !== undefined;
-  if (compact && ts <= now) return "Starting soon";
+  if (compact && ts <= now && !isOverdueScheduled(ts, now)) {
+    return "Starting soon";
+  }
 
   const nowDate = now !== undefined ? new Date(now) : undefined;
   const omitYear =
@@ -60,8 +69,9 @@ export function formatScheduledTime(
     !Number.isNaN(nowDate.getTime()) &&
     date.getFullYear() === nowDate.getFullYear();
 
+  let formatted: string;
   try {
-    return new Intl.DateTimeFormat("en-GB", {
+    formatted = new Intl.DateTimeFormat("en-GB", {
       day: "2-digit",
       month: "short",
       ...(omitYear ? {} : { year: "numeric" }),
@@ -69,6 +79,11 @@ export function formatScheduledTime(
       minute: "2-digit",
     }).format(date);
   } catch {
-    return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    formatted = `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
   }
+
+  if (compact && isOverdueScheduled(ts, now)) {
+    return `Overdue · ${formatted}`;
+  }
+  return formatted;
 }

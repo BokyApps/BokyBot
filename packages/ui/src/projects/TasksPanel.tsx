@@ -330,6 +330,7 @@ export function TasksPanel({
   const [actionError, setActionError] = useState<string>();
   const [settledOverride, setSettledOverride] = useState<boolean>();
   const [scheduledOverride, setScheduledOverride] = useState<boolean>();
+  const [confirmCancelTaskId, setConfirmCancelTaskId] = useState<TaskId>();
   const [routinesOpen, setRoutinesOpen] = useState(true);
 
   const botNameOf = (id: BotId) => bots.find((b) => b.id === id)?.name;
@@ -493,6 +494,7 @@ export function TasksPanel({
             type="button"
             aria-current={isSelected ? "true" : undefined}
             onClick={() => {
+              setConfirmCancelTaskId(undefined);
               onSelectRoutine?.(undefined);
               onSelectTask(t.id);
             }}
@@ -537,36 +539,78 @@ export function TasksPanel({
           </button>
 
           {onUpdateTask ? (
-            <button
-              type="button"
-              disabled={busy}
-              aria-label={
-                isScheduled
-                  ? `Cancel ${rowTitle}`
-                  : isWorking
-                    ? `Settle ${rowTitle}`
-                    : `Reopen ${rowTitle}`
-              }
-              title={
-                isScheduled
-                  ? "Cancel scheduled task"
-                  : isWorking
-                    ? "Settle"
-                    : "Reopen"
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                void runAction(() =>
-                  onUpdateTask({
-                    taskId: t.id,
-                    state: isScheduled || isWorking ? "settled" : "working",
-                  }),
-                );
-              }}
-              className="min-h-8 min-w-8 shrink-0 rounded-card border border-transparent text-xs text-muted hover:border-border hover:bg-surface hover:text-fg disabled:opacity-50"
-            >
-              {isScheduled ? "×" : isWorking ? "✓" : "↺"}
-            </button>
+            isScheduled && confirmCancelTaskId === t.id ? (
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`Confirm cancel ${rowTitle}`}
+                  title="Confirm cancel scheduled task"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmCancelTaskId(undefined);
+                    void runAction(() =>
+                      onUpdateTask({
+                        taskId: t.id,
+                        state: "settled",
+                      }),
+                    );
+                  }}
+                  className="min-h-11 shrink-0 rounded-card border border-danger/40 bg-danger/10 px-2 text-xs font-medium text-danger hover:bg-danger/20 disabled:opacity-50 md:min-h-8"
+                >
+                  Cancel?
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`Keep ${rowTitle}`}
+                  title="Keep scheduled task"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmCancelTaskId(undefined);
+                  }}
+                  className="min-h-11 min-w-11 shrink-0 rounded-card border border-transparent text-xs text-muted hover:border-border hover:bg-surface hover:text-fg disabled:opacity-50 md:min-h-8 md:min-w-8"
+                >
+                  ↩
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={
+                  isScheduled
+                    ? `Cancel scheduled task ${rowTitle}`
+                    : isWorking
+                      ? `Settle ${rowTitle}`
+                      : `Reopen ${rowTitle}`
+                }
+                title={
+                  isScheduled
+                    ? "Cancel scheduled task"
+                    : isWorking
+                      ? "Settle"
+                      : "Reopen"
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isScheduled) {
+                    setConfirmCancelTaskId(t.id);
+                    return;
+                  }
+                  setConfirmCancelTaskId(undefined);
+                  void runAction(() =>
+                    onUpdateTask({
+                      taskId: t.id,
+                      state: isWorking ? "settled" : "working",
+                    }),
+                  );
+                }}
+                className="min-h-11 min-w-11 shrink-0 rounded-card border border-transparent text-xs text-muted hover:border-border hover:bg-surface hover:text-fg disabled:opacity-50 md:min-h-8 md:min-w-8"
+              >
+                {isScheduled ? "×" : isWorking ? "✓" : "↺"}
+              </button>
+            )
           ) : null}
         </div>
       </li>
@@ -731,7 +775,7 @@ export function TasksPanel({
             type="button"
             aria-expanded={settledOpen}
             onClick={() => setSettledOverride(!settledOpen)}
-            className="flex min-h-8 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg"
+            className="flex min-h-11 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
           >
             <span>Settled ({settledTasks.length})</span>
             <span aria-hidden="true">{settledOpen ? "▾" : "▸"}</span>
@@ -760,7 +804,7 @@ export function TasksPanel({
             type="button"
             aria-expanded={scheduledOpen}
             onClick={() => setScheduledOverride(!scheduledOpen)}
-            className="flex min-h-8 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg"
+            className="flex min-h-11 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
           >
             <span>Scheduled ({scheduledTasks.length})</span>
             <span aria-hidden="true">{scheduledOpen ? "▾" : "▸"}</span>
@@ -785,7 +829,7 @@ export function TasksPanel({
               type="button"
               aria-expanded={routinesOpen}
               onClick={() => setRoutinesOpen((o) => !o)}
-              className="flex min-h-8 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg"
+              className="flex min-h-11 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
             >
               <span>Routines ({routines.length})</span>
               <span aria-hidden="true">{routinesOpen ? "▾" : "▸"}</span>
