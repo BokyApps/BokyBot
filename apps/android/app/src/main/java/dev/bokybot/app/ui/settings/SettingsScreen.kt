@@ -89,6 +89,8 @@ import dev.bokybot.app.state.HubState
 import dev.bokybot.app.ui.components.AddHubDialog
 import dev.bokybot.app.ui.components.RenameHubDialog
 import dev.bokybot.app.ui.theme.ThemeMode
+import dev.bokybot.app.ui.usage.SubscriptionUsageSettingsCard
+import dev.bokybot.app.ui.usage.SubscriptionUsageUiState
 import dev.bokybot.app.update.AppUpdateState
 
 @Composable
@@ -137,6 +139,8 @@ fun SettingsScreen(
   onShowToast: (String) -> Unit,
   onOpenWiki: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
+  usageState: SubscriptionUsageUiState = SubscriptionUsageUiState(),
+  onRefreshUsage: () -> Unit = {},
 ) {
   var showAddHub by remember { mutableStateOf(false) }
   var renameTarget by remember { mutableStateOf<Hub?>(null) }
@@ -187,7 +191,13 @@ fun SettingsScreen(
                 onShowToast = onShowToast,
                 onRefreshBots = onRefreshBots,
               )
-              SettingsSection.BRAINS -> BrainsSettingsSection(settings = settings, onShowToast = onShowToast)
+              SettingsSection.BRAINS -> BrainsSettingsSection(
+                settings = settings,
+                onShowToast = onShowToast,
+                usageState = usageState,
+                usageOnline = online,
+                onRefreshUsage = onRefreshUsage,
+              )
               SettingsSection.CONNECTORS -> ConnectorsSettingsSection(
                 settings = settings,
                 bots = hubState.bots,
@@ -245,6 +255,8 @@ fun SettingsScreen(
           if (signedOut) Button(onClick = { onSignIn(activeHub) }) { Text("Sign in") }
           else if (!online) OutlinedButton(onClick = onReconnect) { Text("Reconnect") }
         }
+        // Owner only: shows the first read and any failure, and hides once the Hub reports no account.
+        if (isOwner && !signedOut) SubscriptionUsageSettingsCard(usageState, online = online, onRefresh = onRefreshUsage)
         SettingsSection.visibleFor(isOwner).forEach { entry ->
           SectionCard(entry) { selectedId = entry.id }
         }

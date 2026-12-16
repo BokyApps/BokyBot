@@ -657,6 +657,7 @@ data class ProviderAddInput(
     "ProviderAddInput(name=$name, kind=$kind, baseUrl=$baseUrl, apiKey=${if (apiKey != null) "<redacted>" else "null"}, apiKeyRef=$apiKeyRef)"
 }
 
+/** `UsageWindow` (runtimes.ts): "5-hour", "Weekly"…; [resetsAt] in epoch millis when known. */
 @Serializable
 data class UsageWindow(
   val name: String = "",
@@ -688,20 +689,28 @@ data class RuntimeView(
 @Serializable
 data class RuntimeListResult(val runtimes: List<RuntimeView> = emptyList())
 
+/** One signed-in account's limits (`SubscriptionUsage.accounts[]` in runtimes.ts). */
 @Serializable
 data class SubscriptionAccountUsage(
+  /** Its email, or a name. Provider text: render as plain text only. */
   val label: String = "",
   val windows: List<UsageWindow> = emptyList(),
+  /** The account is in use, but its usage couldn't be read just now. */
   val unavailable: Boolean? = null,
 )
 
+/**
+ * `SubscriptionUsage` (runtimes.ts). [id] is a `SubscriptionId` (claude-code|codex|grok|
+ * antigravity|opencode-go|commandcode), kept as a String so a future one still decodes.
+ */
 @Serializable
 data class SubscriptionUsage(
-  val id: String,
+  val id: String = "",
   val accounts: List<SubscriptionAccountUsage> = emptyList(),
   val checkedAt: Long = 0L,
 )
 
+/** `usage.subscriptions` result, in the Hub's canonical order. Owner only. */
 @Serializable
 data class SubscriptionUsageResult(val subscriptions: List<SubscriptionUsage> = emptyList())
 

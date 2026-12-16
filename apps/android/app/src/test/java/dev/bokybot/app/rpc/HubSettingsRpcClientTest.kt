@@ -14,6 +14,7 @@ import dev.bokybot.app.protocol.NotificationPreferencesPatch
 import dev.bokybot.app.protocol.Patch
 import dev.bokybot.app.protocol.ProviderAddInput
 import dev.bokybot.app.protocol.PurelymailInput
+import dev.bokybot.app.protocol.RpcFrameCodec
 import dev.bokybot.app.protocol.SandboxPath
 import dev.bokybot.app.protocol.SecretUse
 import dev.bokybot.app.protocol.VaultItemFields
@@ -520,5 +521,42 @@ class HubSettingsRpcClientTest {
 
     assertTrue(client.wikiDiscard("wwr_123456").discarded)
     assertEquals("wiki.discard" to buildJsonObject { put("id", "wwr_123456") }, rec.last)
+  }
+
+  @Test
+  fun `usage subscriptions sends empty params by default and refresh only when asked`() = runTest {
+    val rec = Recorder { _, _ -> buildJsonObject { put("subscriptions", JsonArray(emptyList())) } }
+    val client = HubSettingsRpcClient(rec)
+
+    client.usageSubscriptions()
+    assertEquals("usage.subscriptions", rec.last.first)
+    assertEquals(JsonObject(emptyMap()), rec.last.second)
+
+    client.usageSubscriptions(null)
+    assertEquals(JsonObject(emptyMap()), rec.last.second)
+
+    client.usageSubscriptions(true)
+    assertEquals(buildJsonObject { put("refresh", true) }, rec.last.second)
+    assertEquals("""{"refresh":true}""", rec.last.second.toString())
+
+    client.usageSubscriptions(false)
+    assertEquals(buildJsonObject { put("refresh", false) }, rec.last.second)
+    assertEquals(4, rec.calls.size)
+  }
+
+  @Test
+  fun `usage subscriptions decodes the Hub's reply`() = runTest {
+    val client =
+      HubSettingsRpcClient { _, _ ->
+        RpcFrameCodec.JsonFormat.parseToJsonElement(
+          """{"subscriptions":[{"id":"codex","checkedAt":5,"accounts":[{"label":"me","windows":[{"name":"Weekly","usedPercent":25,"resetsAt":99}]}]}]}""",
+        ).jsonObject
+      }
+    val res = client.usageSubscriptions(true)
+    val window = res.subscriptions.single().accounts.single().windows.single()
+    assertEquals("codex", res.subscriptions.single().id)
+    assertEquals("Weekly", window.name)
+    assertEquals(25.0, window.usedPercent, 0.0)
+    assertEquals(99L, window.resetsAt)
   }
 }

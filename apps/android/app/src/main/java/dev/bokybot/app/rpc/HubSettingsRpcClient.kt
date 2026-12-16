@@ -564,6 +564,10 @@ class HubSettingsRpcClient(private val transport: SettingsRpcTransport) {
   suspend fun runtimeLoginSignOut(runtimeId: String, accountId: String? = null): OkFlagResult =
     call("runtime.login.signOut", loginParams(runtimeId, accountId), OkFlagResult.serializer())
 
+  /**
+   * `usage.subscriptions` (owner only; strict params). `null` sends `{}` and takes the Hub's
+   * 5-minute cache; `true` asks it to read the providers again now (at most every 30 s).
+   */
   suspend fun usageSubscriptions(refresh: Boolean? = null): SubscriptionUsageResult =
     call("usage.subscriptions", obj { opt("refresh", refresh) }, SubscriptionUsageResult.serializer())
 
