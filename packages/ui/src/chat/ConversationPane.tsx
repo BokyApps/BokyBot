@@ -720,18 +720,19 @@ export function ConversationPane({
               onClick={onOpenChats}
               aria-label="Chats"
               title="This bot's main chat and topical chats"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           ) : (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back to conversations"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              title="Back to conversations"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              ← Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           )}
           <div className="min-w-0 flex-1 basis-32 md:basis-0">
