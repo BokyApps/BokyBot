@@ -541,6 +541,7 @@ export interface AgentLoop {
 export interface SendParams {
   /** The client's id for this message; a repeat of a recent one returns the first send. */
   clientMessageId?: string | undefined;
+  replyToMessageId?: MessageId | undefined;
   conversationId?: ConversationId | undefined;
   botId?: BotId | undefined;
   /**

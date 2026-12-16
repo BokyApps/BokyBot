@@ -1922,9 +1922,27 @@ describe("bootstrap, includeTraces, heartbeat, and on-demand loaders", () => {
   });
 
   test("runTraceSteps and conversationMessages populate the store from RPC answers", async () => {
+    const reply = {
+      ...fixtures.answer,
+      replyToMessageId: fixtures.userMessage.id,
+      replyTo: {
+        messageId: fixtures.userMessage.id,
+        role: fixtures.userMessage.role,
+        text: fixtures.userMessage.text,
+      },
+    };
+    let sent: unknown;
     const hub = startRawHub({
       headSeq: 0,
       override: (msg) => {
+        if (msg.method === "chat.send") {
+          sent = msg.params;
+          return encodeResult(ClientToHub, "chat.send", msg.id, {
+            conversationId: ids.conversation,
+            messageId: ids.userMessage,
+            runId: ids.run,
+          });
+        }
         if (msg.method === "run.traceSteps") {
           return encodeResult(ClientToHub, "run.traceSteps", msg.id, {
             steps: fixtures.traceSteps,
@@ -1932,7 +1950,7 @@ describe("bootstrap, includeTraces, heartbeat, and on-demand loaders", () => {
         }
         if (msg.method === "conversation.messages") {
           return encodeResult(ClientToHub, "conversation.messages", msg.id, {
-            messages: [fixtures.userMessage, fixtures.answer],
+            messages: [fixtures.userMessage, reply],
             hasMore: false,
           });
         }
@@ -1956,6 +1974,12 @@ describe("bootstrap, includeTraces, heartbeat, and on-demand loaders", () => {
       fixtures.traceSteps,
     );
 
+    await client.chatSend({
+      conversationId: ids.conversation,
+      text: "explain",
+      replyToMessageId: fixtures.answer.id,
+    });
+    expect(sent).toMatchObject({ replyToMessageId: fixtures.answer.id });
     const page = await client.conversationMessages({
       conversationId: ids.conversation,
       limit: 50,
@@ -1963,7 +1987,7 @@ describe("bootstrap, includeTraces, heartbeat, and on-demand loaders", () => {
     expect(page.hasMore).toBe(false);
     expect(selectMessages(client.store.getState(), ids.conversation)).toEqual([
       fixtures.userMessage,
-      fixtures.answer,
+      reply,
     ]);
   });
 });

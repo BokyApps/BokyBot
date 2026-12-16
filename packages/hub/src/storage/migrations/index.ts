@@ -49,6 +49,7 @@ import { v125ReliabilitySecurity } from "./v125_reliability_security.ts";
 import { v126ThreeModeApprovals } from "./v126_three_mode_approvals.ts";
 import { v127BotDeviceApprovalModes } from "./v127_bot_device_approval_modes.ts";
 import { v128UserUiPreferences } from "./v128_user_ui_preferences.ts";
+import { v129MessageReplies } from "./v129_message_replies.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -87,6 +88,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v126ThreeModeApprovals,
   v127BotDeviceApprovalModes,
   v128UserUiPreferences,
+  v129MessageReplies,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

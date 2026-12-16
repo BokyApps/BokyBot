@@ -476,6 +476,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           trigger,
           foundIn({ kind: "message" }),
         );
+        state.markTainted(rendered.taint);
         const index = past.messages.findLastIndex((m) => m.role === "user");
         if (index >= 0) {
           past.messages[index] = {

@@ -12,8 +12,10 @@ import {
   ErrorCode,
   type ErrorInfo,
   MAX_GROUP_BOTS,
+  MAX_REPLY_TEXT,
   MAX_WAITING_MESSAGES,
   type Message,
+  type MessageReply,
   newId,
   RpcError,
   type Run,
@@ -26,6 +28,7 @@ import type { HoldContext } from "../../quarantine/index.ts";
 import { storeRestartBoundary } from "../boundary.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { errorName } from "../dispatch/util.ts";
+import { cleanUntrusted } from "../untrusted.ts";
 import {
   emailMessageFields,
   emailMessageRole,
@@ -324,8 +327,7 @@ export function createChatCoordinator(
         message,
         foundIn({ kind: "message" }),
       );
-      // OB-47: what the user attached is content the model reads, so it taints (INV-10).
-      if ((message.attachments?.length ?? 0) > 0) state.markTainted(["file"]);
+      state.markTainted(turn.taint);
       msgs.push({
         role: "user",
         content: turn.content,
@@ -427,6 +429,30 @@ export function createChatCoordinator(
       created = main === null;
     }
     if (!bot) throw notFound();
+    let replyTo: MessageReply | undefined;
+    if (params.replyToMessageId !== undefined) {
+      const target = storage.messages.get(userId, params.replyToMessageId);
+      if (
+        !target ||
+        target.conversationId !== conversationId ||
+        target.boundary ||
+        (target.role === "system" && !target.email) ||
+        (target.role === "assistant" && !target.final)
+      )
+        throw notFound();
+      // A slice can split a surrogate pair. Leave the final high surrogate out.
+      const excerpt = cleanUntrusted(target.text)
+        .trim()
+        .replace(/\s+/gu, " ")
+        .slice(0, MAX_REPLY_TEXT)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      replyTo = {
+        messageId: target.id,
+        role: target.role,
+        text: excerpt,
+        ...(target.attachments?.length ? { hasAttachments: true } : {}),
+      };
+    }
     const isTask =
       fromTask !== undefined ||
       fromQueue?.isTask === true ||
@@ -651,6 +677,7 @@ export function createChatCoordinator(
           role,
           text,
           final: true,
+          ...(replyTo ? { replyToMessageId: replyTo.messageId, replyTo } : {}),
           ...(uploaded.length > 0 ? { attachments: uploaded } : {}),
           ...(fromEmail ? emailMessageFields(fromEmail) : {}),
           // H-51: the task points at the run that wrote it (the handing-off run), so history

@@ -39,6 +39,7 @@ export function externalAppTurn(
 }
 
 export interface RenderedUserTurn {
+  taint: TrustSource[];
   content: string;
   images: {
     mediaType: string;
@@ -53,7 +54,7 @@ export interface HistoryLoader {
    *
    * OB-47: a message with attachments adds `file` taint, always, because the file is
    * content the user chose and the model reads (INV-10). The message that starts this run is
-   * rendered by the caller (`renderModelUserTurn`); here it is left as plain text, and earlier
+   * expanded by the caller for attachments. Its quote is included here too, and earlier
    * messages name their attachments without resending their content. Images are read for
    * every turn, oldest first, so an API brain keeps seeing the screenshots the conversation
    * referred to.
@@ -78,6 +79,49 @@ export interface HistoryLoader {
 export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
   const { storage, attachments, historyLimit, held } = deps;
 
+  // Resolve provenance even when the original is outside the history window.
+  // Only the stored excerpt is quoted. Never expand a reply chain or reread a file.
+  function userText(
+    userId: UserId,
+    message: Message,
+    taint: Set<TrustSource>,
+  ): string {
+    const quote = message.replyTo;
+    if (!quote) return message.text;
+    const original = storage.messages.get(userId, quote.messageId);
+    const target =
+      original?.conversationId === message.conversationId ? original : null;
+    const app =
+      target?.role === "user"
+        ? storage.messages.externalAppsFor(userId, [target.id]).get(target.id)
+        : undefined;
+    const source = target?.runId
+      ? storage.runs.get(userId, target.runId)
+      : null;
+    const mail = !!target?.email || quote.role === "system";
+    const unknown = !target || (quote.role === "assistant" && !source);
+    if (mail) taint.add("email");
+    if (app || unknown || (source?.tainted && !source.taintSources.length))
+      taint.add("model");
+    if (source?.tainted) for (const t of source.taintSources) taint.add(t);
+    if (quote.hasAttachments) taint.add("file");
+
+    const text = cleanUntrusted(quote.text);
+    const excerpt = app
+      ? externalAppTurn(app, text)
+      : mail || unknown || source?.tainted
+        ? fenceUntrusted(mail ? "email" : "model", text)
+        : JSON.stringify(text);
+    const label =
+      "[Replying to " +
+      quote.role +
+      " message " +
+      quote.messageId +
+      (quote.hasAttachments ? " with attachments" : "") +
+      "]";
+    return [label, excerpt, "", message.text].join("\n");
+  }
+
   async function loadHistory(
     userId: UserId,
     conversationId: ConversationId,
@@ -89,6 +133,10 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     const all = storage.messages.historySince(userId, conversationId, {
       limit: historyLimit,
     });
+    // A send can arrive between run creation and this read. Later turns belong
+    // to takeSteering or the follow-up, never to both history and steering.
+    const triggerIndex = all.findIndex((m) => m.id === triggerMessageId);
+    if (triggerIndex >= 0) all.length = triggerIndex + 1;
     const taint = new Set<TrustSource>();
     const messages: LlmMessage[] = [];
     // B7: which user turns an external app wrote comes from what was stored with each.
@@ -137,9 +185,10 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           });
           continue;
         }
-        // The trigger message is filled in by `renderModelUserTurn`, which reads its attachments.
+        const text = userText(userId, m, taint);
+        // Only attachment turns are replaced by renderModelUserTurn in the API loop.
         if (m.id === triggerMessageId) {
-          messages.push({ role: "user", content: m.text });
+          messages.push({ role: "user", content: text });
           continue;
         }
         const loaded = carriesFiles
@@ -155,7 +204,7 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         );
         messages.push({
           role: "user",
-          content: [m.text, section].filter((s) => s !== "").join("\n\n"),
+          content: [text, section].filter((s) => s !== "").join("\n\n"),
           ...(images.length > 0 ? { images } : {}),
         });
         continue;
@@ -195,9 +244,16 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       .get(message.id);
     // B7: an app's words are fenced (its bridge messages carry no attachments).
     if (fromApp)
-      return { content: externalAppTurn(fromApp, message.text), images: [] };
+      return {
+        content: externalAppTurn(fromApp, message.text),
+        images: [],
+        taint: ["model"],
+      };
+    const taint = new Set<TrustSource>();
+    const text = userText(userId, message, taint);
     if ((message.attachments?.length ?? 0) === 0)
-      return { content: message.text, images: [] };
+      return { content: text, images: [], taint: [...taint] };
+    taint.add("file");
     const loaded = await loadAttachments(
       attachments,
       userId,
@@ -223,7 +279,8 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
       ];
     });
     return {
-      content: [message.text, section].filter((s) => s !== "").join("\n\n"),
+      taint: [...taint],
+      content: [text, section].filter((s) => s !== "").join("\n\n"),
       images,
     };
   }

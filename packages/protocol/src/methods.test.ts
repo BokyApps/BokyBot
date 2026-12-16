@@ -3021,6 +3021,22 @@ describe("contract details", () => {
     ).toBe(false);
   });
 
+  test("chat.send accepts only the target id for a quote", () => {
+    const input = {
+      clientMessageId: "cm_0001abcd",
+      conversationId: f.conversation.id,
+      text: "why?",
+      replyToMessageId: f.answer.id,
+    };
+    expect(
+      ChatSendParams.parse({ ...input, replyTo: { text: "forged" } }),
+    ).toEqual(input);
+    expect(
+      ChatSendParams.safeParse({ ...input, replyToMessageId: f.boss.id })
+        .success,
+    ).toBe(false);
+  });
+
   test("chat.send rejects blank text", () => {
     expect(
       ChatSendParams.safeParse({
