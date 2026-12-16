@@ -120,7 +120,7 @@ fun ChatsScreen(
   // Approval attention, built once from exactly the cards the chats show; reused by the
   // bot ordering, the bot badges and the topic rows.
   val approvalBadges =
-    remember(hubState.bots, hubState.approvals, hubState.tasks, hubState.conversations, hubState.runs) {
+    remember(hubState.approvals, hubState.tasks, hubState.conversations) {
       HubSelectors.approvalBadgeIndex(hubState)
     }
   val botGroups =

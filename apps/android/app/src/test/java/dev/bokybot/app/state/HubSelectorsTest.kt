@@ -235,6 +235,27 @@ class HubSelectorsTest {
   }
 
   @Test
+  fun `Chats and drafts open the same oldest live main that receives the task card`() {
+    val archived = mainCoder.copy(id = "archived", createdAt = 0L, archivedAt = 1L)
+    val newer = mainCoder.copy(id = "newer", createdAt = 5L, updatedAt = 100L)
+    val tied = mainCoder.copy(id = "zzz", updatedAt = 99L)
+    val taskThread = coderTaskConv.copy(kind = "main", createdAt = 0L)
+    val card = approval("apr_main", taskThread.id, createdAt = 10L)
+    val state =
+      mirrorState(
+        listOf(card, approval("apr_archived", archived.id, createdAt = 50L)),
+        conversations = listOf(archived, newer, tied, taskThread, mainCoder),
+      )
+
+    assertEquals(mainCoder.id, HubSelectors.mainConversationForBot(state, coder.id)?.id)
+    assertEquals(mainCoder.id, HubSelectors.botChatGroups(state, coder.id).single().mainConversation?.id)
+    assertEquals(listOf(card.id), ids(state, mainCoder.id))
+    assertTrue(ids(state, newer.id).isEmpty())
+    assertTrue(ids(state, tied.id).isEmpty())
+    assertEquals(1, HubSelectors.pendingApprovalCountForBot(state, coder.id))
+  }
+
+  @Test
   fun `a task started from a chat routes there while that chat is live, else to its bot's main chat`() {
     val fromTopic = coderTask.copy(sourceConversationId = bossTopic.id)
     val appr = approval("apr_src", coderTaskConv.id, createdAt = 10L)
@@ -327,7 +348,7 @@ class HubSelectorsTest {
   @Test
   fun `reducer transition - a requested task approval shows in the task thread and main chat, and resolving it clears both and the badge`() {
     val appr = approval("apr_reduce", coderTaskConv.id, createdAt = 10L)
-    var state =
+    val state =
       HubStateReducer.applyAll(
         HubState(bots = listOf(boss, coder)),
         listOf(
@@ -335,6 +356,7 @@ class HubSelectorsTest {
           HubEvent.ConversationCreated(2L, 2L, coderTaskConv),
           HubEvent.TaskUpdated(3L, 3L, coderTask),
           HubEvent.ApprovalRequested(4L, 4L, appr),
+          HubEvent.ApprovalRequested(5L, 5L, appr),
         ),
       )
     assertEquals(listOf(appr.id), ids(state, coderTaskConv.id))
@@ -343,7 +365,7 @@ class HubSelectorsTest {
 
     for (status in listOf("approved", "denied")) {
       val resolved =
-        HubStateReducer.apply(state, HubEvent.ApprovalResolved(5L, 5L, appr.copy(status = status, decidedAt = 5L)))
+        HubStateReducer.apply(state, HubEvent.ApprovalResolved(6L, 6L, appr.copy(status = status, decidedAt = 6L)))
       assertTrue(ids(resolved, coderTaskConv.id).isEmpty())
       assertTrue(ids(resolved, mainCoder.id).isEmpty())
       assertEquals(ApprovalBadgeIndex.EMPTY, HubSelectors.approvalBadgeIndex(resolved))

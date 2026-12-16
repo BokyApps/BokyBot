@@ -79,6 +79,9 @@ data class BotChatGroup(
 )
 
 object HubSelectors {
+  // Use the same main chat for task routing, draft attachment and Chats list navigation.
+  private val mainOrder = compareBy<Conversation> { it.createdAt }.thenBy { it.id }
+
   fun taskConversationIds(state: HubState): Set<String> =
     state.tasks.values.mapTo(HashSet()) { it.conversationId }
 
@@ -107,9 +110,9 @@ object HubSelectors {
 
   fun mainConversationForBot(state: HubState, botId: String): Conversation? {
     val taskConvIds = taskConversationIds(state)
-    return state.conversations.values.firstOrNull {
-      it.archivedAt == null && it.botId == botId && it.isMain && it.id !in taskConvIds
-    }
+    return state.conversations.values.asSequence()
+      .filter { it.archivedAt == null && it.botId == botId && it.isMain && it.id !in taskConvIds }
+      .minWithOrNull(mainOrder)
   }
 
   fun conversationsForBot(state: HubState, botId: String): List<Conversation> =
@@ -153,7 +156,7 @@ object HubSelectors {
 
     val groups =
       visibleBots.map { bot ->
-        val mainConv = allChatConvs.firstOrNull { it.botId == bot.id && it.isMain }
+        val mainConv = allChatConvs.asSequence().filter { it.botId == bot.id && it.isMain }.minWithOrNull(mainOrder)
         val topics =
           allChatConvs.filter { conv ->
             conv.kind == "topic" &&
@@ -298,7 +301,7 @@ object HubSelectors {
     for (c in state.conversations.values) {
       if (!c.isMain || c.archivedAt != null || c.id in taskByConv) continue
       val prev = mainByBot[c.botId]
-      if (prev == null || c.createdAt < prev.createdAt || (c.createdAt == prev.createdAt && c.id < prev.id)) {
+      if (prev == null || mainOrder.compare(c, prev) < 0) {
         mainByBot[c.botId] = c
       }
     }
@@ -342,10 +345,9 @@ object HubSelectors {
     state: HubState,
     conversationId: String?,
     fallbackBotId: String? = null,
-  ): List<Approval> = chatPendingApprovalsFor(state, taskRouting(state), pendingApprovals(state), conversationId, fallbackBotId)
+  ): List<Approval> = chatPendingApprovalsFor(taskRouting(state), pendingApprovals(state), conversationId, fallbackBotId)
 
   private fun chatPendingApprovalsFor(
-    state: HubState,
     routing: TaskRouting,
     pending: List<Approval>,
     conversationId: String?,
@@ -417,17 +419,16 @@ object HubSelectors {
     val countByConversation = HashMap<String, Int>()
     val byBot = HashMap<String, MutableMap<String, Approval>>()
     for (conv in chatConversations(state)) {
-      val cards = chatPendingApprovalsFor(state, routing, pending, conv.id, null)
+      val cards = chatPendingApprovalsFor(routing, pending, conv.id, null)
       if (cards.isEmpty()) continue
       countByConversation[conv.id] = cards.size
       val forBot = byBot.getOrPut(conv.botId) { LinkedHashMap() }
       cards.forEach { forBot[it.id] = it }
     }
-    for (bot in state.bots) {
-      if (mainConversationForBot(state, bot.id) != null) continue
-      val cards = chatPendingApprovalsFor(state, routing, pending, null, bot.id)
+    for (botId in routing.unattachedByBot.keys) {
+      val cards = chatPendingApprovalsFor(routing, pending, null, botId)
       if (cards.isNotEmpty()) {
-        val forBot = byBot.getOrPut(bot.id) { LinkedHashMap() }
+        val forBot = byBot.getOrPut(botId) { LinkedHashMap() }
         cards.forEach { forBot[it.id] = it }
       }
     }

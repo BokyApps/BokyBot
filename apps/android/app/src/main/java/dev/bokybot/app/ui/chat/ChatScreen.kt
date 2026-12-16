@@ -148,7 +148,7 @@ fun ChatScreen(
   }
 
   // If opened by botId without a conversationId, attach automatically once main chat appears in HubState.
-  LaunchedEffect(hubState.conversations, initialBotId, resolvedConversationId) {
+  LaunchedEffect(hubState.conversations, hubState.tasks, initialBotId, resolvedConversationId) {
     if (resolvedConversationId == null && initialBotId != null) {
       val main = HubSelectors.mainConversationForBot(hubState, initialBotId)
       if (main != null) resolvedConversationId = main.id
