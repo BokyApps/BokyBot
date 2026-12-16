@@ -1,6 +1,7 @@
 package dev.bokybot.app.web
 
 import dev.bokybot.app.web.WebViewSessionSync.Action
+import dev.bokybot.app.web.WebViewSessionSync.CookieRead
 import dev.bokybot.app.web.WebViewSessionSync.Phase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,7 +83,7 @@ class WebViewSessionSyncTest {
 
   @Test
   fun `native token and no cookie before load injects the cookie (upgrade or PKCE)`() {
-    val decision = WebViewSessionSync.decide(Phase.BEFORE_LOAD, cookieToken = null, storedToken = tokenA, cookieSeen = false)
+    val decision = WebViewSessionSync.decide(Phase.BEFORE_LOAD, cookie = CookieRead.Absent, storedToken = tokenA, cookieSeen = false)
     val action = decision.action
     assertTrue(action is Action.InjectCookie)
     assertEquals(tokenA, (action as Action.InjectCookie).token)
@@ -92,7 +93,7 @@ class WebViewSessionSyncTest {
   @Test
   fun `a cookie from a sign-in inside the page is copied to the native store`() {
     for (phase in Phase.entries) {
-      val decision = WebViewSessionSync.decide(phase, cookieToken = tokenA, storedToken = null, cookieSeen = false)
+      val decision = WebViewSessionSync.decide(phase, cookie = CookieRead.Present(tokenA), storedToken = null, cookieSeen = false)
       assertTrue(decision.action is Action.StoreToken)
       assertEquals(tokenA, (decision.action as Action.StoreToken).token)
       assertTrue(decision.cookieSeen)
@@ -101,46 +102,82 @@ class WebViewSessionSyncTest {
 
   @Test
   fun `a rotated cookie replaces the native token, an equal one changes nothing`() {
-    val rotated = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookieToken = tokenB, storedToken = tokenA, cookieSeen = true)
+    val rotated = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookie = CookieRead.Present(tokenB), storedToken = tokenA, cookieSeen = true)
     assertEquals(tokenB, (rotated.action as Action.StoreToken).token)
 
-    val same = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookieToken = tokenA, storedToken = tokenA, cookieSeen = false)
+    val same = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookie = CookieRead.Present(tokenA), storedToken = tokenA, cookieSeen = false)
     assertEquals(Action.None, same.action)
     assertTrue(same.cookieSeen)
   }
 
   @Test
   fun `a seen cookie that is gone after a clean load is a sign-out inside the page`() {
-    val decision = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookieToken = null, storedToken = tokenA, cookieSeen = true, cleanLoad = true)
+    val decision = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookie = CookieRead.Absent, storedToken = tokenA, cookieSeen = true, cleanLoad = true)
     assertEquals(Action.ClearToken, decision.action)
     assertFalse(decision.cookieSeen)
   }
 
   @Test
   fun `a failed load never signs out`() {
-    val decision = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookieToken = null, storedToken = tokenA, cookieSeen = true, cleanLoad = false)
+    val decision = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookie = CookieRead.Absent, storedToken = tokenA, cookieSeen = true, cleanLoad = false)
     assertEquals(Action.None, decision.action)
     assertTrue(decision.cookieSeen)
   }
 
   @Test
   fun `a cookie never seen in the page is not a sign-out after load`() {
-    val decision = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookieToken = null, storedToken = tokenA, cookieSeen = false)
+    val decision = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookie = CookieRead.Absent, storedToken = tokenA, cookieSeen = false)
     assertEquals(Action.None, decision.action)
     assertFalse(decision.cookieSeen)
   }
 
   @Test
-  fun `a seen cookie gone before the next load is a sign-out the process missed`() {
-    val decision = WebViewSessionSync.decide(Phase.BEFORE_LOAD, cookieToken = null, storedToken = tokenA, cookieSeen = true)
-    assertEquals(Action.ClearToken, decision.action)
-    assertFalse(decision.cookieSeen)
+  fun `a seen cookie gone before the next load never clears anything before the load`() {
+    val decision = WebViewSessionSync.decide(Phase.BEFORE_LOAD, cookie = CookieRead.Absent, storedToken = tokenA, cookieSeen = true)
+    // Neither cleared nor pushed back into the page; the clean load that follows decides.
+    assertEquals(Action.None, decision.action)
+    assertTrue(decision.cookieSeen)
+    val after = WebViewSessionSync.decide(Phase.PAGE_SETTLED, cookie = CookieRead.Absent, storedToken = tokenA, cookieSeen = decision.cookieSeen)
+    assertEquals(Action.ClearToken, after.action)
+  }
+
+  @Test
+  fun `no phase ever clears the native token before a load`() {
+    for (seen in listOf(true, false)) {
+      for (cookie in listOf(CookieRead.Absent, CookieRead.Unreadable)) {
+        val decision = WebViewSessionSync.decide(Phase.BEFORE_LOAD, cookie, storedToken = tokenA, cookieSeen = seen)
+        assertFalse("$cookie seen=$seen", decision.action == Action.ClearToken)
+      }
+    }
+  }
+
+  @Test
+  fun `an unreadable or malformed cookie is unknown, never a sign-out`() {
+    for (phase in Phase.entries) {
+      val decision = WebViewSessionSync.decide(phase, cookie = CookieRead.Unreadable, storedToken = tokenA, cookieSeen = true, cleanLoad = true)
+      assertEquals(Action.None, decision.action)
+      assertTrue(decision.cookieSeen)
+    }
+  }
+
+  @Test
+  fun `the jar reading tells absent from malformed and oversized`() {
+    assertEquals(CookieRead.Absent, WebViewSessionSync.readSessionCookie(null))
+    assertEquals(CookieRead.Absent, WebViewSessionSync.readSessionCookie(""))
+    assertEquals(CookieRead.Absent, WebViewSessionSync.readSessionCookie("a=1; b=2"))
+    assertEquals(CookieRead.Absent, WebViewSessionSync.readSessionCookie("boky_session="))
+    assertEquals(CookieRead.Unreadable, WebViewSessionSync.readSessionCookie("boky_session=short"))
+    assertEquals(CookieRead.Unreadable, WebViewSessionSync.readSessionCookie("a=" + "x".repeat(9000)))
+    val present = WebViewSessionSync.readSessionCookie("a=1; boky_session=$tokenA")
+    assertTrue(present is CookieRead.Present)
+    assertEquals(tokenA, (present as CookieRead.Present).token)
+    assertFalse(present.toString().contains(tokenA))
   }
 
   @Test
   fun `signed out on both sides does nothing`() {
     for (phase in Phase.entries) {
-      val decision = WebViewSessionSync.decide(phase, cookieToken = null, storedToken = null, cookieSeen = true)
+      val decision = WebViewSessionSync.decide(phase, cookie = CookieRead.Absent, storedToken = null, cookieSeen = true)
       assertEquals(Action.None, decision.action)
       assertFalse(decision.cookieSeen)
     }
@@ -148,14 +185,19 @@ class WebViewSessionSyncTest {
 
   @Test
   fun `malformed tokens on either side are ignored`() {
-    val decision = WebViewSessionSync.decide(Phase.BEFORE_LOAD, cookieToken = "bad token", storedToken = "x", cookieSeen = false)
+    val decision = WebViewSessionSync.decide(Phase.BEFORE_LOAD, cookie = WebViewSessionSync.readSessionCookie("boky_session=bad token"), storedToken = "x", cookieSeen = false)
     assertEquals(Action.None, decision.action)
   }
 
   // ── sync() against fakes ───────────────────────────────────────────────────────
 
-  private class FakeJar(var header: String? = null, var failRead: Boolean = false, var failWrite: Boolean = false) :
-    WebViewSessionSync.CookieJar {
+  /** A jar that, like CookieManager, drops `boky_session` when given its expiring cookie. */
+  private class FakeJar(
+    var header: String? = null,
+    var failRead: Boolean = false,
+    var failWrite: Boolean = false,
+    var ignoreDeletes: Boolean = false,
+  ) : WebViewSessionSync.CookieJar {
     val writes = mutableListOf<Pair<String, String>>()
     var flushes = 0
 
@@ -167,6 +209,9 @@ class WebViewSessionSyncTest {
     override fun set(origin: String, setCookie: String) {
       if (failWrite) throw IllegalStateException("provider updating")
       writes += origin to setCookie
+      if (setCookie.contains("Max-Age=0") && !ignoreDeletes) {
+        header = header?.split(';')?.map { it.trim() }?.filterNot { it.startsWith("boky_session=") }?.joinToString("; ")
+      }
     }
 
     override fun flush() {
@@ -253,12 +298,53 @@ class WebViewSessionSyncTest {
   }
 
   @Test
-  fun `clearCookie writes the expiring cookie and flushes`() {
-    val jar = FakeJar()
-    WebViewSessionSync.clearCookie(https, jar)
+  fun `clearCookie writes the expiring cookie, flushes and verifies it is gone`() {
+    val jar = FakeJar("a=1; boky_session=$tokenA")
+    assertTrue(WebViewSessionSync.clearCookie(https, jar))
     assertEquals(1, jar.writes.size)
     assertTrue(jar.writes[0].second.contains("Max-Age=0"))
     assertEquals(1, jar.flushes)
+    assertNull(WebViewSessionSync.parseSessionCookie(jar.header))
+  }
+
+  @Test
+  fun `a deletion the jar did not apply, or could not read back, is reported`() {
+    assertFalse(WebViewSessionSync.clearCookie(https, FakeJar("boky_session=$tokenA", ignoreDeletes = true)))
+    assertFalse(WebViewSessionSync.clearCookie(https, FakeJar("boky_session=$tokenA", failWrite = true)))
+    assertFalse(WebViewSessionSync.clearCookie(https, FakeJar("boky_session=$tokenA", failRead = true)))
+    assertFalse(WebViewSessionSync.clearCookie("ftp://hub", FakeJar()))
+  }
+
+  @Test
+  fun `a Hub hand-off removes the outgoing cookie and makes its next load inject again`() {
+    // Two Hubs on one host share the jar's cookies (RFC 6265 §8.5, ports are ignored).
+    val jar = FakeJar("boky_session=$tokenA")
+    val seenA = FakeSeen(value = true)
+    assertTrue(WebViewSessionSync.handOff("hubA", "https://hub.example.com:8443", jar, seenA))
+    assertFalse(seenA.value)
+
+    // Hub B on the same host reads no session of A's; it gets its own token injected.
+    val effectsB = FakeEffects()
+    val actionB = WebViewSessionSync.sync(Phase.BEFORE_LOAD, "hubB", "https://hub.example.com:9443", tokenB, jar, FakeSeen(), effectsB)
+    assertTrue(actionB is Action.InjectCookie)
+    assertTrue(effectsB.stored.isEmpty())
+
+    // Back on A (after B's hand-off), A's native token is injected, not cleared.
+    WebViewSessionSync.handOff("hubB", "https://hub.example.com:9443", jar, FakeSeen(value = true))
+    val effectsA = FakeEffects()
+    val actionA = WebViewSessionSync.sync(Phase.BEFORE_LOAD, "hubA", "https://hub.example.com:8443", tokenA, jar, seenA, effectsA)
+    assertTrue(actionA is Action.InjectCookie)
+    assertEquals(0, effectsA.cleared)
+  }
+
+  @Test
+  fun `a jar read failure before a load neither injects nor clears`() {
+    val effects = FakeEffects()
+    val jar = FakeJar(failRead = true)
+    val action = WebViewSessionSync.sync(Phase.BEFORE_LOAD, "hub1", https, tokenA, jar, FakeSeen(value = true), effects)
+    assertEquals(Action.None, action)
+    assertTrue(jar.writes.isEmpty())
+    assertEquals(0, effects.cleared)
   }
 
   @Test

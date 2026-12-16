@@ -15,7 +15,10 @@ import java.util.Locale
  * - **WebView → native**: a sign-in inside the page sets the cookie; once the page settles the
  *   token is copied into the encrypted secret store so the background connection can start.
  * - **Sign-out inside the page**: a cookie seen earlier and now gone, on a clean same-origin
- *   load, clears the native token too.
+ *   load, clears the native token too. Never before a load, and never when the jar could not
+ *   be read or held something that is not a valid session (that is not "absent").
+ * - **Hub hand-off**: the jar is one per app and shares cookies across ports of a host
+ *   (RFC 6265 §8.5), so the outgoing Hub's cookie is removed before another Hub loads.
  *
  * Everything here is pure JVM so it is unit-tested; [CookieJar] is the Android seam. Nothing
  * here, and nothing that calls it, may log a cookie value or a token.
@@ -56,21 +59,42 @@ object WebViewSessionSync {
   /** [action] plus whether the cookie is now known to be present in the WebView jar. */
   data class Decision(val action: Action, val cookieSeen: Boolean)
 
+  /** What the jar says about `boky_session`. Only [Absent] can ever mean "signed out". */
+  sealed interface CookieRead {
+    /** No `boky_session` (or only an emptied one): the page has no session. */
+    data object Absent : CookieRead
+
+    /** A well-formed session token. */
+    class Present(val token: String) : CookieRead {
+      override fun toString(): String = "Present(<redacted>)"
+    }
+
+    /** Oversized, malformed, or the jar could not be read: unknown, so nothing changes. */
+    data object Unreadable : CookieRead
+  }
+
   /**
-   * The `boky_session` value in a `Cookie`-style header (`a=1; boky_session=t; b=2`), as
-   * `CookieManager.getCookie` returns it, or `null` when it is absent, empty or malformed.
+   * Reads `boky_session` from a `Cookie`-style header (`a=1; boky_session=t; b=2`), as
+   * `CookieManager.getCookie` returns it.
    */
-  fun parseSessionCookie(header: String?): String? {
-    if (header.isNullOrEmpty() || header.length > MAX_COOKIE_HEADER) return null
+  fun readSessionCookie(header: String?): CookieRead {
+    if (header.isNullOrEmpty()) return CookieRead.Absent
+    if (header.length > MAX_COOKIE_HEADER) return CookieRead.Unreadable
+    var malformed = false
     for (part in header.split(';')) {
       val eq = part.indexOf('=')
       if (eq <= 0) continue
       if (part.substring(0, eq).trim() != COOKIE_NAME) continue
       val value = part.substring(eq + 1).trim()
-      return value.takeIf { Login.isValidToken(it) }
+      if (value.isEmpty()) continue
+      if (Login.isValidToken(value)) return CookieRead.Present(value)
+      malformed = true
     }
-    return null
+    return if (malformed) CookieRead.Unreadable else CookieRead.Absent
   }
+
+  /** The valid `boky_session` token in [header], or `null` (absent, empty or malformed). */
+  fun parseSessionCookie(header: String?): String? = (readSessionCookie(header) as? CookieRead.Present)?.token
 
   /** Whether the jar holds a well-formed `boky_session` value. */
   fun hasSessionCookie(header: String?): Boolean = parseSessionCookie(header) != null
@@ -114,7 +138,7 @@ object WebViewSessionSync {
   /**
    * Decides the one sync step for [phase].
    *
-   * @param cookieToken the valid `boky_session` value in the WebView jar, if any.
+   * @param cookie what the WebView jar holds for this Hub.
    * @param storedToken the token in the encrypted secret store, if any.
    * @param cookieSeen whether this Hub's cookie was observed in the jar since it was last
    *   cleared (persisted, so a sign-out the process missed is still recognised).
@@ -123,28 +147,37 @@ object WebViewSessionSync {
    */
   fun decide(
     phase: Phase,
-    cookieToken: String?,
+    cookie: CookieRead,
     storedToken: String?,
     cookieSeen: Boolean,
     cleanLoad: Boolean = true,
   ): Decision {
-    val cookie = cookieToken?.takeIf { Login.isValidToken(it) }
     val stored = storedToken?.takeIf { Login.isValidToken(it) }
-    if (cookie != null) {
-      // The page's session is the one the person sees; a fresh sign-in or a Hub-rotated
-      // cookie replaces whatever the app held.
-      return if (cookie != stored) Decision(Action.StoreToken(cookie), cookieSeen = true) else Decision(Action.None, cookieSeen = true)
+    when (cookie) {
+      // Unknown is not absent: an unreadable jar or a malformed value never signs anyone out.
+      CookieRead.Unreadable -> return Decision(Action.None, cookieSeen)
+      is CookieRead.Present -> {
+        // The page's session is the one the person sees; a fresh sign-in or a Hub-rotated
+        // cookie replaces whatever the app held.
+        return if (cookie.token != stored) {
+          Decision(Action.StoreToken(cookie.token), cookieSeen = true)
+        } else {
+          Decision(Action.None, cookieSeen = true)
+        }
+      }
+      CookieRead.Absent -> Unit
     }
     if (stored == null) return Decision(Action.None, cookieSeen = false)
     return when (phase) {
       Phase.BEFORE_LOAD ->
         if (cookieSeen) {
-          // The page had the cookie and it is gone: a sign-out (or a Hub-expired session)
-          // the process did not live to sync. The native token is no longer the page's.
-          Decision(Action.ClearToken, cookieSeen = false)
+          // The page had the cookie and it is gone, maybe a sign-out the process missed. That
+          // is only decided after a clean load (PAGE_SETTLED); before a load nothing is
+          // cleared, and the stale native token is not pushed back into the page either.
+          Decision(Action.None, cookieSeen = true)
         } else {
-          // Never seen in this WebView: an upgrade from the native build or a Custom Tab
-          // sign-in. Hand the token to the page so it does not ask again.
+          // Never seen in this WebView: an upgrade from the native build, a Custom Tab
+          // sign-in, or a Hub hand-off. Hand the token to the page so it does not ask again.
           Decision(Action.InjectCookie(stored), cookieSeen = false)
         }
       Phase.PAGE_SETTLED ->
@@ -194,14 +227,14 @@ object WebViewSessionSync {
     effects: Effects,
     cleanLoad: Boolean = true,
   ): Action {
-    val cookieToken =
+    val cookie =
       try {
-        parseSessionCookie(jar.get(origin))
+        readSessionCookie(jar.get(origin))
       } catch (_: Exception) {
         // A WebView provider that is mid-update can throw; a failed read is not a sign-out.
-        return Action.None
+        CookieRead.Unreadable
       }
-    val decision = decide(phase, cookieToken, storedToken, seen.cookieSeen(hubId), cleanLoad)
+    val decision = decide(phase, cookie, storedToken, seen.cookieSeen(hubId), cleanLoad)
     when (val action = decision.action) {
       Action.None -> Unit
       is Action.InjectCookie -> {
@@ -220,15 +253,30 @@ object WebViewSessionSync {
     return decision.action
   }
 
-  /** Removes the session cookie from the jar (native Sign out, Hub removal). */
-  fun clearCookie(origin: String, jar: CookieJar) {
-    val header = clearedSetCookie(origin) ?: return
-    try {
+  /**
+   * Removes the session cookie from the jar (native Sign out, Hub removal, Hub hand-off) and
+   * reads it back: `true` only when the jar then holds no `boky_session` for [origin].
+   */
+  fun clearCookie(origin: String, jar: CookieJar): Boolean {
+    val header = clearedSetCookie(origin) ?: return false
+    return try {
       jar.set(origin, header)
       jar.flush()
+      readSessionCookie(jar.get(origin)) == CookieRead.Absent
     } catch (_: Exception) {
-      // Nothing to clear when the WebView provider is unavailable.
+      false
     }
+  }
+
+  /**
+   * Before another Hub is shown: drops [outgoingOrigin]'s cookie (so a Hub on the same host can
+   * never read or overwrite it) and forgets that it was seen, so its next load re-injects the
+   * native token instead of reading the missing cookie as a sign-out. `true` when verified.
+   */
+  fun handOff(outgoingHubId: String, outgoingOrigin: String, jar: CookieJar, seen: SeenStore): Boolean {
+    val cleared = clearCookie(outgoingOrigin, jar)
+    seen.setCookieSeen(outgoingHubId, false)
+    return cleared
   }
 
   /** Writes [token] into the jar right away (after a PKCE exchange). */
