@@ -13,7 +13,7 @@ import { createLogger } from "../log.ts";
 import { startHub } from "../server.ts";
 import { testConfig } from "../testing.ts";
 import { hubBaseUrl } from "./index.ts";
-import { REAUTH_MS } from "./service.ts";
+import { REAUTH_MS, SESSION_IDLE_MS } from "./service.ts";
 import { base32Decode, totpAt } from "./totp.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -305,36 +305,57 @@ describe("Bearer auth on /api/auth/* Settings routes", () => {
     );
   });
 
-  test("step-up is enforced for Bearer and satisfied by a Bearer reauth", async () => {
+  test("an active Bearer session is enough without a recent sign-in; reauth still works", async () => {
     const h = await hub();
+    // Days after sign-in, still active (within the idle window): no recent-sign-in wall.
     h.clock.t += REAUTH_MS + 1_000;
-    expect((await h.state(h.ownerToken)).recent).toBe(false);
-    const recentOnly = [
+    expect((await h.state(h.ownerToken)).recent).toBe(true);
+    const formerlyRecentOnly = [
       ["/api/auth/totp/begin", {}],
-      ["/api/auth/totp/enable", { code: "000000" }],
       ["/api/auth/passkey/remove", { id: "x" }],
       ["/api/auth/invites", {}],
-      ["/api/auth/members/disable", { userId: h.memberId, disabled: true }],
     ] as const;
-    for (const [path, body] of recentOnly) {
+    for (const [path, body] of formerlyRecentOnly) {
       const r = await h.native("POST", path, h.ownerToken, body);
-      expect([path, r.status]).toEqual([path, 403]);
-      expect(await errorOf(r)).toBe("reauth_required");
+      expect(r.status).not.toBe(401);
+      expect(r.status).not.toBe(403);
     }
-    // The member was not disabled by the refused call.
-    expect((await h.state(h.memberToken)).signedIn).toBe(true);
+    // A wrong TOTP code is refused for what it is, not for a missing recent sign-in.
+    const enable = await h.native(
+      "POST",
+      "/api/auth/totp/enable",
+      h.ownerToken,
+      {
+        code: "000000",
+      },
+    );
+    expect(enable.status).not.toBe(403);
+    expect(await errorOf(enable)).not.toBe("reauth_required");
 
+    // The explicit reauth routes stay available for older clients.
     const reauth = await h.native("POST", "/api/auth/reauth", h.ownerToken, {
       password: PASSWORD,
     });
     expect(reauth.status).toBe(200);
     expect((await h.state(h.ownerToken)).recent).toBe(true);
-    expect(
-      (await h.native("POST", "/api/auth/totp/begin", h.ownerToken)).status,
-    ).toBe(200);
-    expect(
-      (await h.native("POST", "/api/auth/invites", h.ownerToken)).status,
-    ).toBe(201);
+
+    const disable = await h.native(
+      "POST",
+      "/api/auth/members/disable",
+      h.ownerToken,
+      { userId: h.memberId, disabled: true },
+    );
+    expect(disable.status).toBe(200);
+  });
+
+  test("an idle-expired Bearer session is still signed out on formerly recent-only routes", async () => {
+    const h = await hub();
+    h.clock.t += SESSION_IDLE_MS + 1_000;
+    for (const path of ["/api/auth/totp/begin", "/api/auth/invites"]) {
+      const r = await h.native("POST", path, h.ownerToken, {});
+      expect([path, r.status]).toEqual([path, 401]);
+      expect(await errorOf(r)).toBe("signed_out");
+    }
   });
 
   test("a member's Bearer token gets owner_only on people routes but manages its own account", async () => {

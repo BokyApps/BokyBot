@@ -203,7 +203,7 @@ test("each area off refuses its methods with one 'turned off for now' error nami
   });
 });
 
-test("only the owner turns an area on, and only after a recent sign-in; a refused change changes nothing", async () => {
+test("only the owner turns an area on, and only on a live session; a refused change changes nothing", async () => {
   const h = await hub();
   h.assembled.storage.hubSettings.set("devices", false);
   const before = await h.call(h.owner, "hub.settings.get", {});
@@ -233,7 +233,7 @@ test("only the owner turns an area on, and only after a recent sign-in; a refuse
       ),
     ),
   ).toMatchObject({ code: ErrorCode.Forbidden });
-  // A session that hasn't proved who it is recently gets the usual step-up error.
+  // A session the Hub doesn't know (ended or never existed) gets the usual step-up error.
   expect(
     await h.refusal(
       h.call(

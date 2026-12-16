@@ -1,13 +1,16 @@
 /**
- * OB-94 step-up classification and directional widening rules (T1.02, Sarel 2026-11-05).
+ * Step-up gating for sensitive client methods (T1.02, OB-94).
  *
- * Principle: a live (<=3 days idle, <30 days old) session may tighten, remove or rename
- * anything without re-auth; anything that widens access, removes a human approval / root
- * confirmation / model-trust check, sends data or prompts somewhere new, or installs /
- * executes new code keeps the 10-minute recent-auth rule.
+ * 2026-12-16 (Sarel): an active signed-in session is enough everywhere. The 10-minute
+ * "recent sign-in" wall (`REAUTH_MS`) no longer gates any method: a live session (<=3 days
+ * idle, <30 days old, not revoked, user not disabled) may make any change its role allows.
+ * What still holds: a dead/revoked/expired session is refused, a claimed Hub refuses a
+ * connection with no session, `SESSION_ONLY_METHODS` refuse the bootstrap token, and
+ * owner-only / cross-user checks stay in each handler.
  *
- * Every directional helper fails closed: an unknown, missing or ambiguous payload (or absent
- * state reader) is treated as widening (strict 10-minute recent-auth required).
+ * The directional `widens*` classifiers and `STRICT_STEP_UP` below are kept as the record of
+ * which changes widen power (tests and Hub settings still classify with them), but `strict`
+ * no longer asks for a recent sign-in.
  */
 import {
   type ApprovalMode,
@@ -95,9 +98,10 @@ export const STEP_UP_METHODS = [
 ] as const;
 
 /**
- * OB-94: methods that ALWAYS keep the 10-minute recent-auth rule. Each creates lasting access,
+ * OB-94 classification: methods that always widen power. Each creates lasting access,
  * touches credentials or vault secrets, sends data/prompts somewhere new, removes an approval
- * check, installs/executes new code, or repoints bots' accounts.
+ * check, installs/executes new code, or repoints bots' accounts. Since 2026-12-16 an active
+ * session is enough for them too; the list records the classification.
  */
 export const STRICT_STEP_UP: readonly string[] = [
   "device.approve",
@@ -128,7 +132,7 @@ export const STRICT_STEP_UP: readonly string[] = [
 
 /**
  * Live state read synchronously by directional step-up predicates. When absent, every
- * state-dependent directional method fails closed as strict (10-minute recent auth).
+ * state-dependent directional method fails closed (classified as widening).
  */
 export interface StepUpState {
   devicePolicy: (userId: UserId, deviceId: string) => DevicePolicy | null;
@@ -317,7 +321,7 @@ export function widensBrainSwarm(params: unknown): boolean {
 /**
  * OB-94: for non-`once`, non-`deny` `approval.respond` calls (`STEP_UP_WHEN`), only a
  * bounded `screen_session` grant is everyday; `always_device` (and any unknown scope) widens
- * device policy and keeps the 10-minute recent-auth rule.
+ * device policy. Classification only: an active session is enough for either (2026-12-16).
  */
 export function isStrictApprovalRespond(params: unknown): boolean {
   const p = params as { scope?: unknown } | null;
@@ -331,9 +335,9 @@ export type DirectionalPredicate = (
 ) => boolean;
 
 /**
- * OB-94: `STEP_UP_METHODS` whose strictness depends on direction. Returning `true` enforces
- * 10-minute recent auth; returning `false` accepts a live trusted session (<=3 days idle).
- * Every predicate fails closed on missing/unknown/ambiguous inputs or absent `state`.
+ * OB-94: `STEP_UP_METHODS` whose direction (widening or narrowing) depends on params.
+ * `true` = widening. Every predicate fails closed on missing/unknown/ambiguous inputs or
+ * absent `state`. Classification only: an active session is enough either way (2026-12-16).
  */
 export const DIRECTIONAL_STEP_UP: Readonly<
   Record<string, DirectionalPredicate>
@@ -351,10 +355,9 @@ export const DIRECTIONAL_STEP_UP: Readonly<
 };
 
 /**
- * Methods that need step-up only for some params. `approval.respond` with `always_device`
- * changes a device's policy as much as `device.setPolicy` does, so it needs strict 10-minute
- * re-auth (H-13 review, 2026-10-10; OB-94); a bounded `screen_session` grant needs a live
- * trusted session; approving or denying one call (`once` / `deny`) stays plain.
+ * Methods that need step-up only for some params. `approval.respond` with `always_device` or
+ * `screen_session` needs an active signed-in session (H-13 review; OB-94; recent-sign-in wall
+ * removed 2026-12-16); approving or denying one call (`once` / `deny`) stays plain.
  */
 export const STEP_UP_WHEN: Readonly<
   Record<string, (params: unknown) => boolean>
@@ -374,31 +377,32 @@ export const STEP_UP_WHEN: Readonly<
 export const SESSION_ONLY_METHODS = ["device.approve"] as const;
 
 export interface RecentAuthCheck {
+  /** The session proved who it is within `REAUTH_MS`. Used only when `trusted` is absent. */
   recent: (sessionDigest: string) => boolean;
-  /** OB-94: a live session, a trusted browser. Absent: only `recent` counts. */
+  /** A live session (not idle, not expired, not revoked). Preferred over `recent`. */
   trusted?: (sessionDigest: string) => boolean;
   claimed: () => boolean;
-  /** OB-94: live state for directional widening checks. Absent: state-dependent checks fail closed (strict). */
+  /** Live state for directional widening classification (kept for callers; not enforced). */
   state?: StepUpState;
 }
 
 /**
- * Throws ReauthRequired unless the connection signed in recently (or is a live trusted
- * session when `strict` is false), or is the bootstrap token on an unclaimed Hub.
+ * Throws ReauthRequired unless the connection has an active signed-in session, or is the
+ * bootstrap token on an unclaimed Hub. `_strict` is accepted for compatibility and no longer
+ * demands a recent (10-minute) sign-in: an active session is sufficient (2026-12-16).
  */
 export function assertRecentAuth(
   conn: ClientConnection,
   check: RecentAuthCheck,
-  strict = false,
+  _strict = false,
 ): void {
   const s = (conn.identity as ClientIdentity).session;
-  const ok = strict
-    ? check.recent
-    : (d: string) => check.recent(d) || (check.trusted?.(d) ?? false);
-  if (s === undefined ? check.claimed() : !ok(s)) {
+  // No session means the bootstrap token: the owner during setup, nobody once claimed.
+  const alive = check.trusted ?? check.recent;
+  if (s === undefined ? check.claimed() : !alive(s)) {
     throw new RpcError(
       ErrorCode.ReauthRequired,
-      "confirm it's you: sign in again first",
+      "your sign-in has ended: sign in again",
     );
   }
 }
@@ -418,8 +422,6 @@ export function requireRecentAuth(
   for (const [name, applies] of rules) {
     const inner = (methods as Record<string, unknown>)[name];
     if (typeof inner !== "function") continue;
-    const directional = DIRECTIONAL_STEP_UP[name];
-    const isAlwaysStrict = STRICT_STEP_UP.includes(name);
     gated[name] = (conn: ClientConnection, params: unknown) => {
       if (!applies(params)) {
         return (inner as (c: ClientConnection, p: unknown) => unknown)(
@@ -438,14 +440,8 @@ export function requireRecentAuth(
           "sign in to the Hub to approve a device",
         );
       }
-      const strict = isAlwaysStrict
-        ? true
-        : directional !== undefined
-          ? directional(conn, params, check.state)
-          : name === "approval.respond"
-            ? isStrictApprovalRespond(params)
-            : false;
-      assertRecentAuth(conn, check, strict);
+      // An active session is enough (2026-12-16): no recent-sign-in wall.
+      assertRecentAuth(conn, check);
       return (inner as (c: ClientConnection, p: unknown) => unknown)(
         conn,
         params,

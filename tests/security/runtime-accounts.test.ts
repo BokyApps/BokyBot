@@ -740,7 +740,7 @@ test("limited accounts wait on themselves and never rotate to another account", 
   expect(limits.until("claude-code", "a-one")).toBe(T0 + 1000);
 });
 
-test("only the owner can read or change accounts, and credential changes require recent sign-in", async () => {
+test("only the owner can read or change accounts, and credential changes require a live session", async () => {
   const h = setup();
   for (const [method, params] of [
     ["runtime.account.list", { runtimeId: "claude-code" }],
@@ -764,7 +764,7 @@ test("only the owner can read or change accounts, and credential changes require
     ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
   const wrapped = requireRecentAuth(
     { client: { methods: h.methods } },
-    { claimed: () => true, recent: () => false },
+    { claimed: () => true, recent: () => false, trusted: () => false },
   );
   for (const method of [
     "runtime.account.add",

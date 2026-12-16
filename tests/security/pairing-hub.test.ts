@@ -297,21 +297,24 @@ test("T2.01: approving needs the check code from the device; five wrong ones end
   expect(late.kind === "error" && late.error.code).toBe(ErrorCode.NotFound);
 });
 
-test("approving needs a recent sign-in (step-up)", async () => {
+test("approving needs an active signed-in session, not a recent sign-in", async () => {
   const h = await hub();
   const joining = await register(h.nodeUrl);
   const browser = await h.client();
+  // Past the old 10-minute window: the session is old but active, which is enough.
   h.clock.t += REAUTH_MS + 1000;
-  const stale = await browser.call(ClientToHub, "device.approve", {
+  const later = await browser.call(ClientToHub, "device.approve", {
     userCode: joining.userCode,
     checkCode: await deviceCheckCode(joining.publicKey),
   });
-  expect(stale.kind === "error" && stale.error.code).toBe(
-    ErrorCode.ReauthRequired,
-  );
+  expect(later.kind).toBe("result");
+  const receipt = await joining.peer.call(NodeToHub, "device.poll", {});
+  expect(receipt.kind === "result" && receipt.result).toMatchObject({
+    status: "approved",
+  });
 });
 
-test("app passkey step-up approves the same enrollment on an already authenticated socket", async () => {
+test("an app token from an old-but-active browser session approves at once; the passkey reauth exchange still works", async () => {
   const h = await hub();
   const host = `localhost:${new URL(h.server.url).port}`;
   const origin = `http://${host}`;
@@ -384,10 +387,14 @@ test("app passkey step-up approves the same enrollment on an already authenticat
   expect(
     (await mobile.callRaw("client.auth", { method: "session", token })).kind,
   ).toBe("result");
-  const stale = await mobile.call(ClientToHub, "device.approve", pairing);
-  expect(stale.kind === "error" && stale.error.code).toBe(
-    ErrorCode.ReauthRequired,
-  );
+  // No recent-sign-in wall: the active app session approves straight away.
+  const approved = await mobile.call(ClientToHub, "device.approve", pairing);
+  expect(approved.kind).toBe("result");
+  const receipt = await joining.peer.call(NodeToHub, "device.poll", {});
+  expect(receipt.kind === "result" && receipt.result).toMatchObject({
+    status: "approved",
+    deviceName: "Android phone",
+  });
 
   const passkeyCode = async () => {
     const login = await options("passkey/login/options");
@@ -442,32 +449,19 @@ test("app passkey step-up approves the same enrollment on an already authenticat
     400,
   );
 
-  const approved = await mobile.call(ClientToHub, "device.approve", pairing);
-  expect(approved.kind).toBe("result");
-  const receipt = await joining.peer.call(NodeToHub, "device.poll", {});
-  expect(receipt.kind === "result" && receipt.result).toMatchObject({
-    status: "approved",
-    deviceName: "Android phone",
-  });
+  // The browser session, long past its sign-in but active, approves another device too.
   const browser = await h.client();
   const next = await register(h.nodeUrl);
   const otherPair = {
     userCode: next.userCode,
     checkCode: await deviceCheckCode(next.publicKey),
   };
-  const browserStillStale = await browser.call(
+  const fromBrowser = await browser.call(
     ClientToHub,
     "device.approve",
     otherPair,
   );
-  expect(
-    browserStillStale.kind === "error" && browserStillStale.error.code,
-  ).toBe(ErrorCode.ReauthRequired);
-  h.clock.t += REAUTH_MS - 60_000;
-  const expired = await mobile.call(ClientToHub, "device.approve", otherPair);
-  expect(expired.kind === "error" && expired.error.code).toBe(
-    ErrorCode.ReauthRequired,
-  );
+  expect(fromBrowser.kind).toBe("result");
 });
 
 test("T2.03: a poll proof made for one connection is no good on another", async () => {

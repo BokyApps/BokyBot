@@ -11,6 +11,7 @@ import {
   REAUTH_MS,
   requireRecentAuth,
   runtimeHandler,
+  SESSION_IDLE_MS,
   unlockTree,
 } from "@bokybot/hub";
 import { testConfig } from "@bokybot/hub/testing";
@@ -30,7 +31,7 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-test("every runtime operation rejects members, and every runtime change rejects stale sessions, before any registry or process access", async () => {
+test("every runtime operation rejects members, and every runtime change rejects dead or session-less calls, before any registry or process access", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df33-auth-"));
   cleanups.push(() => rmDir(dataDir));
   const assembled = await assembleHub(testConfig({ dataDir }), {
@@ -82,11 +83,13 @@ test("every runtime operation rejects members, and every runtime change rejects 
     login,
   );
   const conn = { identity: { userId: memberId } } as ClientConnection;
+  // A claimed Hub with no live session: every runtime change fails closed at the gate.
   const stale = requireRecentAuth(handler, {
     claimed: () => true,
     recent: () => false,
+    trusted: () => false,
   });
-  // DF-55: the two reads need no recent sign-in, but are still the owner's alone.
+  // DF-55: the two reads need no session check here, but are still the owner's alone.
   for (const method of ["runtime.list", "runtime.scan"] as const) {
     const guarded = stale.client?.methods?.[method] as (
       conn: ClientConnection,
@@ -406,7 +409,7 @@ test("only a ready, signed-in harness can become the Approval brain; choosing it
   expect(chosen()).toBe("codex");
 });
 
-test("an owner whose sign-in is older than ten minutes can still scan and list brains, but can't install or choose one until it confirms (DF-55)", async () => {
+test("an owner whose sign-in is older than ten minutes can scan, list and change brains on an active session; an ended session changes nothing (DF-55)", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "df55-stale-"));
   cleanups.push(() => rmDir(dataDir));
   const clock = { t: 1_000_000 };
@@ -422,7 +425,7 @@ test("an owner whose sign-in is older than ten minutes can still scan and list b
     createdAt: 1,
     disabled: false,
   });
-  // The real session-age rule (`recentAuth`), on a clock the test moves.
+  // The real session rules (`trustedSession` liveness), on a clock the test moves.
   const accounts = createAccounts({
     db: storage.db,
     vault: {
@@ -450,7 +453,11 @@ test("an owner whose sign-in is older than ten minutes can still scan and list b
       },
       () => clock.t,
     ),
-    { recent: accounts.recentAuth, claimed: () => true },
+    {
+      recent: accounts.recentAuth,
+      trusted: accounts.trustedSession,
+      claimed: () => true,
+    },
   );
   const methods = handler.client?.methods ?? {};
   const rpc = (method: string, params: object) =>
@@ -478,14 +485,32 @@ test("an owner whose sign-in is older than ten minutes can still scan and list b
     "grok",
     "opencode",
   ]);
+  // An active session is enough for a change: no recent sign-in (2026-12-16).
+  for (const runtimeId of ["claude-code", "grok"] as const) {
+    const code = await rpc("runtime.enable", { runtimeId, enabled: true }).then(
+      () => undefined,
+      (e: unknown) => (e as { code?: number }).code,
+    );
+    expect([runtimeId, code]).not.toEqual([
+      runtimeId,
+      ErrorCode.ReauthRequired,
+    ]);
+  }
+
+  // Idle past the session's own limit: the session has ended, and every change is refused.
+  const auditBefore = storage.audit.list(ownerId, {}).length;
+  const enabledBefore = ["claude-code", "grok", "antigravity"].map((id) =>
+    storage.runtimeSettings.enabled(id as "claude-code"),
+  );
+  clock.t += SESSION_IDLE_MS + 60_000;
   for (const [method, params] of [
     ["runtime.install", { runtimeId: "claude-code" }],
     ["runtime.install", { runtimeId: "antigravity" }],
     ["runtime.check", {}],
-    ["runtime.enable", { runtimeId: "claude-code", enabled: true }],
+    ["runtime.enable", { runtimeId: "claude-code", enabled: false }],
     ["runtime.login.start", { runtimeId: "claude-code" }],
     // OB-11: Grok's switch and sign-in are changes too.
-    ["runtime.enable", { runtimeId: "grok", enabled: true }],
+    ["runtime.enable", { runtimeId: "grok", enabled: false }],
     ["runtime.login.start", { runtimeId: "grok" }],
     ["runtime.enable", { runtimeId: "antigravity", enabled: true }],
     ["runtime.login.start", { runtimeId: "antigravity" }],
@@ -493,10 +518,12 @@ test("an owner whose sign-in is older than ten minutes can still scan and list b
     await expect(rpc(method, params)).rejects.toMatchObject({
       code: ErrorCode.ReauthRequired,
     });
-  expect(storage.audit.list(ownerId, {})).toEqual([]);
-  expect(storage.runtimeSettings.enabled("claude-code")).toBe(false);
-  expect(storage.runtimeSettings.enabled("grok")).toBe(false);
-  expect(storage.runtimeSettings.enabled("antigravity")).toBe(false);
+  expect(storage.audit.list(ownerId, {})).toHaveLength(auditBefore);
+  expect(
+    ["claude-code", "grok", "antigravity"].map((id) =>
+      storage.runtimeSettings.enabled(id as "claude-code"),
+    ),
+  ).toEqual(enabledBefore);
 });
 
 // A registration smoke test only: the run stops at the bot's missing runtime folders before it
