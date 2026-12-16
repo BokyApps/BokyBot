@@ -23,6 +23,7 @@ import {
   TaskId,
   UserId,
 } from "./ids.ts";
+import { NotificationPreferences } from "./notifications.ts";
 import { Task } from "./projects.ts";
 import { RecipeView } from "./recipe.ts";
 import { RuntimeLogin } from "./runtimes.ts";
@@ -304,6 +305,17 @@ export const HubSettingsChanged = event(
   z.object({ settings: HubSettings }),
 );
 
+/**
+ * A user's notification categories changed (`push.preferences.set`, from any device). Sent
+ * only to that user's own stream, so every connected client updates the categories it
+ * gates local notifications with at once. It is never news on its own: it wakes nobody.
+ * Clients that predate it drop it as an unknown event type.
+ */
+export const PushPreferencesChanged = event(
+  "push.preferences.changed",
+  z.object({ preferences: NotificationPreferences }),
+);
+
 export const Event = z.discriminatedUnion("type", [
   ConversationCreated,
   ConversationUpdated,
@@ -337,6 +349,7 @@ export const Event = z.discriminatedUnion("type", [
   McpServerChanged,
   HubSettingsChanged,
   HubUpdateChanged,
+  PushPreferencesChanged,
   BotChanged,
   BotDeleted,
 ]);

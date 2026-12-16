@@ -11,6 +11,7 @@
  * the browser's wording never shown — while the shell is still introducing itself.
  */
 
+import type { HubClient } from "@bokybot/client";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   ErrorCode,
@@ -24,6 +25,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   hasAndroidFeature,
@@ -120,6 +122,36 @@ function refusalText(error: unknown): string {
     : "Couldn't turn notifications on. Try again.";
 }
 
+const NOOP_UNSUB = () => {};
+
+/** The live store, when the client has one (tests may inject a bare `PushClient`). */
+function storeOf(client: PushClient): HubClient["store"] | undefined {
+  const store = (client as { store?: HubClient["store"] }).store;
+  return store &&
+    typeof store.subscribe === "function" &&
+    typeof store.getState === "function"
+    ? store
+    : undefined;
+}
+
+/**
+ * The categories a live `push.preferences.changed` last announced (a toggle on another
+ * device or tab), so this panel follows them without a reload.
+ */
+function useLivePreferences(
+  client: PushClient,
+): NotificationPreferences | undefined {
+  const subscribe = useCallback(
+    (cb: () => void) => storeOf(client)?.subscribe(cb) ?? NOOP_UNSUB,
+    [client],
+  );
+  const read = useCallback(
+    () => storeOf(client)?.getState().notificationPreferences,
+    [client],
+  );
+  return useSyncExternalStore(subscribe, read, read);
+}
+
 function savePreferencesErrorText(error: unknown): string {
   return codeOf(error) === ErrorCode.Forbidden
     ? "Sign in to the Hub to change notification preferences."
@@ -167,6 +199,14 @@ export function NotificationsPanel({ client, env }: NotificationsPanelProps) {
   const [prefsError, setPrefsError] = useState<string>();
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
+  const livePrefs = useLivePreferences(client);
+
+  // Another device (or tab) changed the categories: show what the Hub now enforces. A
+  // toggle being saved here wins; its own answer carries the merged result.
+  useEffect(() => {
+    if (!livePrefs || savingRef.current) return;
+    setPrefs({ ...livePrefs });
+  }, [livePrefs]);
 
   useEffect(() => {
     mountedRef.current = true;

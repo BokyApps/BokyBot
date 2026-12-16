@@ -926,4 +926,20 @@ export const events: Event[] = [
       text: "Your VM home has",
     },
   },
+  // A notification category toggled on another device: clients update the categories
+  // they gate local notifications with. It wakes nobody.
+  {
+    seq: 44,
+    ts: T0 + 112_000,
+    type: "push.preferences.changed",
+    data: {
+      preferences: {
+        messages: true,
+        approvals: true,
+        errors: true,
+        routines: true,
+        tasks: true,
+      },
+    },
+  },
 ];

@@ -81,6 +81,30 @@ function apply(...events: Event[]): HubState {
 }
 
 describe("reducer: every event type", () => {
+  test("push.preferences.changed keeps the user's latest notification categories", () => {
+    const prefs = {
+      messages: false,
+      approvals: true,
+      errors: true,
+      routines: true,
+      tasks: true,
+    };
+    expect(apply().notificationPreferences).toBeUndefined();
+    let s = apply(
+      ev(1, { type: "push.preferences.changed", data: { preferences: prefs } }),
+    );
+    expect(s.notificationPreferences).toEqual(prefs);
+    s = reduce(
+      s,
+      ev(2, {
+        type: "push.preferences.changed",
+        data: { preferences: { ...prefs, tasks: false } },
+      }),
+    );
+    expect(s.notificationPreferences?.tasks).toBe(false);
+    expect(s.lastSeq).toBe(2);
+  });
+
   test("conversation.created and conversation.updated upsert by id", () => {
     let s = apply(conversationCreated(1, conversation));
     expect(s.conversations[conversation.id]).toEqual(conversation);
