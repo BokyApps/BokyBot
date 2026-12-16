@@ -11,6 +11,7 @@ import {
   Conversation,
   Device,
   DeviceStatus,
+  DeviceUpdateView,
   Message,
   Run,
   TraceStep,
@@ -348,6 +349,15 @@ export const UserPreferencesChanged = event(
   z.object({ preferences: UiPreferences }),
 );
 
+/**
+ * NU-01: one of the user's own devices' remote update moved (queued, a stage the node
+ * reported, the outcome). Sent only to the device's owner; carries no node text.
+ */
+export const DeviceUpdateEvent = event(
+  "device.update",
+  z.object({ device: DeviceUpdateView }),
+);
+
 export const Event = z.discriminatedUnion("type", [
   ConversationCreated,
   ConversationUpdated,
@@ -372,6 +382,7 @@ export const Event = z.discriminatedUnion("type", [
   DeviceStatusEvent,
   DeviceUpdated,
   DeviceDeleted,
+  DeviceUpdateEvent,
   DesktopUpdated,
   ScreenSessionChanged,
   TaskUpdated,

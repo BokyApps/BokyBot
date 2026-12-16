@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
+import { spawn } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { AuditError, type NodeAuditLog, openAuditLog } from "./audit.ts";
 import { type BuiltinToolsOptions, registerBuiltinTools } from "./builtins.ts";
 import type { CodingCliProxyAuth } from "./coding-cli/index.ts";
-import { collectDeviceInfo, NODE_VERSION } from "./device.ts";
+import { collectDeviceInfo, NODE_COMMIT, NODE_VERSION } from "./device.ts";
 import { inside, type PathContext } from "./files/paths.ts";
 import { hardenProcess } from "./harden.ts";
 import {
@@ -33,6 +34,7 @@ import {
   type SandboxCeiling,
 } from "./policy.ts";
 import { mintProxyToken } from "./proxy-token.ts";
+import { NODE_UPDATE_EXIT_CODE, SelfUpdater } from "./self-update.ts";
 import { HubUrlError, resolveHubUrl } from "./url.ts";
 
 export const HELP = `bokybot-node ${NODE_VERSION}: connect this machine to a BokyBot Hub
@@ -66,6 +68,8 @@ Options:
                    arguments are visible to every user of the machine.
   -h, --help       Show this help.
   -v, --version    Show the version.
+  --self-check     Print one JSON line about this binary and exit (the Hub's
+                   remote updates run it on a new binary before using it).
 
 Environment:
   BOKY_NODE_HOME   Where this device's key is kept (default ~/.config/bokybot-node;
@@ -98,7 +102,8 @@ login prints a link: open it in a browser, sign in to the Hub, and tap "Add this
 device" to join the device to your account.
 
 Running continues until interrupted (SIGINT or SIGTERM), reconnecting as needed. It
-stops by itself, with exit code 1, if the Hub refuses this device.
+stops by itself, with exit code 1, if the Hub refuses this device, and with exit code 75
+after installing an update from the Hub, so its service starts the new binary.
 `;
 
 export type CliCommand =
@@ -131,6 +136,8 @@ export type CliCommand =
     }
   | { kind: "help" }
   | { kind: "version" }
+  /** NU-01: `--self-check`, run on a freshly downloaded binary before it is swapped in. */
+  | { kind: "self-check" }
   | { kind: "error"; message: string };
 
 type Env = Record<string, string | undefined>;
@@ -163,6 +170,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
     json?: boolean | undefined;
     help?: boolean | undefined;
     version?: boolean | undefined;
+    "self-check"?: boolean | undefined;
   };
   let positionals: string[];
   try {
@@ -178,6 +186,7 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
+        "self-check": { type: "boolean" },
       },
       allowPositionals: true,
       strict: true,
@@ -194,6 +203,8 @@ export function parseCli(argv: readonly string[], env: Env): CliCommand {
     return { kind: "error", message };
   }
 
+  // Before anything that reads config or the environment: it must answer on any machine.
+  if (values["self-check"]) return { kind: "self-check" };
   if (values.help) return { kind: "help" };
   if (values.version) return { kind: "version" };
   const login = positionals[0] === "login";
@@ -375,6 +386,25 @@ export interface CliDeps {
   readStdin?: () => Promise<string>;
   /** For tests: the Hub connection `login` and `hub-info` open. */
   webSocket?: (url: string) => WebSocket;
+  /**
+   * NU-01: starts the freshly installed binary on its own, for a node no service manager
+   * restarts. Default: a detached child that outlives this process.
+   */
+  respawn?: (binPath: string, args: readonly string[]) => void;
+  /** NU-01: the updater the run uses (tests pass a fake). Default: one for the joined Hub. */
+  selfUpdater?: SelfUpdater | null;
+}
+
+/** Starts the new binary detached, with this run's arguments, and lets it go. */
+function respawnDetached(binPath: string, args: readonly string[]): void {
+  const child = spawn(binPath, [...args], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: process.env,
+  });
+  child.on("error", () => {});
+  child.unref();
 }
 
 /** The most stdin `login --user` reads: a password (1024) and a code, with room to spare. */
@@ -411,6 +441,15 @@ export async function main(
       return 0;
     case "version":
       io.out(`${NODE_VERSION}\n`);
+      return 0;
+    case "self-check":
+      io.out(
+        `${JSON.stringify({
+          ok: true,
+          version: NODE_VERSION,
+          ...(NODE_COMMIT ? { commit: NODE_COMMIT } : {}),
+        })}\n`,
+      );
       return 0;
     case "error":
       io.err(`bokybot-node: ${command.message}\nTry 'bokybot-node --help'.\n`);
@@ -562,6 +601,13 @@ export async function main(
           ),
       }
     : undefined;
+  // NU-01: only a joined device can check that an update really comes from its Hub.
+  const selfUpdater =
+    deps.selfUpdater === undefined
+      ? device
+        ? new SelfUpdater({ hub: device.hub, logger: log })
+        : undefined
+      : (deps.selfUpdater ?? undefined);
   let node: Node;
   let closeBuiltins: (() => void) | undefined;
   try {
@@ -579,6 +625,7 @@ export async function main(
       },
       ...(audit === undefined ? {} : { audit }),
       ...(mcp ? { mcp: mcp.listing, secrets: mcp.secrets } : {}),
+      ...(selfUpdater ? { selfUpdater } : {}),
     });
     // RA-19: live terminal sessions outlive a call; the node stops them on shutdown.
     closeBuiltins = registerBuiltinTools(
@@ -621,8 +668,14 @@ export async function main(
   process.on("SIGINT", onInt);
   process.on("SIGTERM", onTerm);
 
+  // NU-01: once connected, clear what an earlier update left beside the binary.
+  const offReady = node.on("ready", () => {
+    offReady();
+    void selfUpdater?.cleanup();
+  });
   node.start();
   const exit = await node.finished;
+  offReady();
   // RA-19: no PTY outlives the node, even one whose bot has finished talking to it.
   closeBuiltins?.();
   await mcp?.close();
@@ -632,6 +685,26 @@ export async function main(
   if (exit.reason === "fatal") {
     io.err(`bokybot-node: ${exit.error.message}\n`);
     return 1;
+  }
+  if (exit.reason === "update_restart") {
+    if (exit.mode === "service") {
+      log.info("exiting so the service starts the updated binary", {
+        code: NODE_UPDATE_EXIT_CODE,
+      });
+      return NODE_UPDATE_EXIT_CODE;
+    }
+    const bin = selfUpdater?.installedPath;
+    if (bin) {
+      try {
+        (deps.respawn ?? respawnDetached)(bin, argv);
+        log.info("started the updated binary");
+      } catch {
+        log.warn(
+          "couldn't start the updated binary; start bokybot-node again to use it",
+        );
+      }
+    }
+    return 0;
   }
   return 0;
 }

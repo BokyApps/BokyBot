@@ -178,6 +178,9 @@ describe("parseCli", () => {
       kind: "help",
     });
     expect(run(["--version"])).toEqual({ kind: "version" });
+    expect(run(["--self-check", "--hub", "nonsense"])).toEqual({
+      kind: "self-check",
+    });
     expect(run(["-v"])).toEqual({ kind: "version" });
   });
 
@@ -264,6 +267,16 @@ describe("main", () => {
     h = io();
     expect(await main(["--version"], {}, h.io)).toBe(0);
     expect(h.out.join("")).toMatch(/^\d+\.\d+\.\d+/);
+
+    // NU-01: a fresh binary proves it runs, without reading any config or the network.
+    h = io();
+    expect(
+      await main(["--self-check"], { BOKY_NODE_HOME: "/nonexistent" }, h.io),
+    ).toBe(0);
+    const check = JSON.parse(h.out.join("")) as Record<string, unknown>;
+    expect(check.ok).toBe(true);
+    expect(typeof check.version).toBe("string");
+    expect(h.err.join("")).toBe("");
 
     h = io();
     expect(await main([], { BOKY_NODE_HOME: HOME }, h.io)).toBe(2);

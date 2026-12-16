@@ -1,10 +1,20 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  accessSync,
+  constants,
+  createReadStream,
+  lstatSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { arch, homedir, hostname, release, userInfo } from "node:os";
-import { delimiter, resolve } from "node:path";
+import { basename, delimiter, dirname, resolve } from "node:path";
 import {
   type DetectedTool,
   DeviceInfo,
+  type NodeBinaryName,
+  nodeBinaryNameFor,
   type Platform,
 } from "@bokybot/protocol";
 import pkg from "../package.json" with { type: "json" };
@@ -14,8 +24,29 @@ import {
 } from "./desktop/session.ts";
 import { childEnv } from "./shell/env.ts";
 
-/** The node's own version, reported as `DeviceInfo.nodeVersion`. */
-export const NODE_VERSION: string = pkg.version;
+/*
+ * NU-01: the Hub's Dockerfile builds every node with `bun build --define` for these two, so a
+ * compiled node knows the release and commit it came from. Run from source they are not
+ * defined at all, and `typeof` reads an undeclared identifier without throwing.
+ */
+declare const __BOKY_NODE_VERSION__: string | undefined;
+declare const __BOKY_NODE_COMMIT__: string | undefined;
+
+const definedVersion =
+  typeof __BOKY_NODE_VERSION__ === "string" ? __BOKY_NODE_VERSION__ : "";
+const definedCommit =
+  typeof __BOKY_NODE_COMMIT__ === "string" ? __BOKY_NODE_COMMIT__ : "";
+
+/**
+ * The node's own version, reported as `DeviceInfo.nodeVersion`: the build's `BOKY_VERSION`
+ * when it was built with one, else the package version.
+ */
+export const NODE_VERSION: string =
+  cleanLabel(definedVersion.trim(), 128) || pkg.version;
+
+/** The commit the node was built from, when its build said one (`DeviceInfo.nodeCommit`). */
+export const NODE_COMMIT: string | undefined =
+  cleanLabel(definedCommit.trim(), 64) || undefined;
 
 const PLATFORMS: Record<string, Platform | undefined> = {
   linux: "linux",
@@ -438,6 +469,183 @@ export async function detectTools(
   return found;
 }
 
+// ── Self-update (NU-01) ─────────────────────────────────────────────────────────
+
+/** Whether, and as what, this process could replace its own binary. */
+export interface SelfUpdateInfo {
+  /** Running as the compiled standalone `bokybot-node` binary (not `bun run`). */
+  compiled: boolean;
+  /** The allowlisted binary name for this host, when the Hub builds one for it. */
+  targetName: NodeBinaryName | undefined;
+  /** The running binary, symlinks resolved. Only for a compiled node. */
+  binPath: string | undefined;
+  /** The running binary's SHA-256. Only for a compiled node whose binary could be read. */
+  sha256: string | undefined;
+  supported: boolean;
+  writable: boolean;
+  reason: "ok" | "not_compiled" | "not_writable" | "unsupported_os";
+}
+
+/** The process facts behind {@link collectSelfUpdateInfo}; tests replace them. */
+export interface SelfUpdateProbe {
+  platform: NodeJS.Platform;
+  arch: string;
+  execPath: string;
+  /** `Bun.main`: `/$bunfs/…` (or `B:/~BUN/…` on Windows) inside a compiled binary. */
+  main: string | undefined;
+  realpath(path: string): string;
+  /** The binary's SHA-256, or undefined when it can't be read. */
+  hash(path: string): Promise<string | undefined>;
+  /** Whether this user can rename a new file over `binPath` in `dir`. */
+  canReplace(dir: string, binPath: string): boolean;
+}
+
+const OS_NAMES: Partial<Record<NodeJS.Platform, string>> = {
+  linux: "linux",
+  darwin: "darwin",
+  win32: "windows",
+};
+const ARCH_NAMES: Record<string, string> = { x64: "x64", arm64: "arm64" };
+
+/** True inside a binary made by `bun build --compile`. */
+export function isCompiledMain(
+  main: string | undefined,
+  execPath: string,
+): boolean {
+  if (typeof main !== "string") return false;
+  const embedded =
+    main.startsWith("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(main);
+  // A compiled binary is its own executable; `bun` or `node` running a file never is.
+  return embedded && !/^(bun|node)(\.exe)?$/i.test(basename(execPath));
+}
+
+/** Streams a file through SHA-256. Undefined when it can't be read. */
+export function hashFile(path: string): Promise<string | undefined> {
+  return new Promise((resolveHash) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(path);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", () => resolveHash(undefined));
+    stream.on("end", () => resolveHash(hash.digest("hex")));
+  });
+}
+
+/**
+ * Whether a new binary can be renamed over `binPath`: the folder is writable and searchable
+ * by this user, the binary is a regular file, and a sticky folder (`/tmp`-like) doesn't stop
+ * this user from replacing a file someone else owns. A root-owned `/usr/local/bin` with a
+ * service running as a normal user is the common "no".
+ */
+export function canReplaceBinary(dir: string, binPath: string): boolean {
+  try {
+    const bin = lstatSync(binPath);
+    if (!bin.isFile()) return false;
+    accessSync(dir, constants.W_OK | constants.X_OK);
+    if (process.platform === "win32") {
+      // The read-only attribute is all W_OK sees on Windows; renaming the running .exe aside
+      // is what the swap does, and that needs the folder only.
+      accessSync(binPath, constants.R_OK);
+      return true;
+    }
+    const folder = statSync(dir);
+    const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+    if ((folder.mode & 0o1000) !== 0 && uid !== 0) {
+      if (folder.uid !== uid && bin.uid !== uid) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const hostSelfUpdateProbe: SelfUpdateProbe = {
+  platform: process.platform,
+  arch: process.arch,
+  execPath: process.execPath,
+  main: typeof Bun === "undefined" ? undefined : Bun.main,
+  realpath: (path) => realpathSync(path),
+  hash: hashFile,
+  canReplace: canReplaceBinary,
+};
+
+let cachedSelfUpdate: Promise<SelfUpdateInfo> | undefined;
+
+/**
+ * What this node can do about its own binary (NU-01), worked out once per process: the
+ * binary's digest costs a full read of ~80 MB, and none of it changes while the node runs.
+ * Never rejects: anything that can't be read reads as "no".
+ */
+export function collectSelfUpdateInfo(
+  probe: SelfUpdateProbe = hostSelfUpdateProbe,
+  options: { cache?: boolean } = {},
+): Promise<SelfUpdateInfo> {
+  const useCache = options.cache ?? probe === hostSelfUpdateProbe;
+  if (useCache && cachedSelfUpdate) return cachedSelfUpdate;
+  const work = inspectSelfUpdate(probe).catch(
+    (): SelfUpdateInfo => ({
+      compiled: false,
+      targetName: undefined,
+      binPath: undefined,
+      sha256: undefined,
+      supported: false,
+      writable: false,
+      reason: "not_compiled",
+    }),
+  );
+  if (useCache) cachedSelfUpdate = work;
+  return work;
+}
+
+async function inspectSelfUpdate(
+  probe: SelfUpdateProbe,
+): Promise<SelfUpdateInfo> {
+  const os = OS_NAMES[probe.platform];
+  const cpu = ARCH_NAMES[probe.arch];
+  const targetName =
+    os && cpu ? nodeBinaryNameFor(os, cpu) : (undefined as undefined);
+  const compiled = isCompiledMain(probe.main, probe.execPath);
+  if (!compiled) {
+    return {
+      compiled,
+      targetName,
+      binPath: undefined,
+      sha256: undefined,
+      supported: false,
+      writable: false,
+      reason: "not_compiled",
+    };
+  }
+  let binPath: string | undefined;
+  try {
+    binPath = probe.realpath(probe.execPath);
+  } catch {
+    binPath = undefined;
+  }
+  const sha256 = binPath ? await probe.hash(binPath) : undefined;
+  if (!targetName) {
+    return {
+      compiled,
+      targetName,
+      binPath,
+      sha256,
+      supported: false,
+      writable: false,
+      reason: "unsupported_os",
+    };
+  }
+  const writable =
+    binPath !== undefined && probe.canReplace(dirname(binPath), binPath);
+  return {
+    compiled,
+    targetName,
+    binPath,
+    sha256,
+    supported: writable,
+    writable,
+    reason: writable ? "ok" : "not_writable",
+  };
+}
+
 /** How the device report is built. Everything defaults to this process's real host. */
 export interface DeviceInfoOptions {
   /**
@@ -456,6 +664,11 @@ export interface DeviceInfoOptions {
   now?: () => number;
   /** Desktop discovery (RA-20). Default: the real `systemctl --user show-environment`. */
   desktop?: DesktopSessionOptions;
+  /**
+   * NU-01: what the node reports about replacing its own binary. Default: this process,
+   * worked out once. `false` leaves it out of the report.
+   */
+  selfUpdate?: SelfUpdateProbe | false;
 }
 
 /**
@@ -482,6 +695,10 @@ export async function collectDeviceInfo(
     env,
     ...options.desktop,
   });
+  const self =
+    options.selfUpdate === false
+      ? undefined
+      : await collectSelfUpdateInfo(options.selfUpdate ?? hostSelfUpdateProbe);
   return DeviceInfo.parse({
     os,
     osVersion: cleanLabel(release()),
@@ -501,5 +718,18 @@ export async function collectDeviceInfo(
       session: desktop.session,
       ...(desktop.name ? { name: cleanLabel(desktop.name, 64) } : {}),
     },
+    ...(NODE_COMMIT ? { nodeCommit: NODE_COMMIT } : {}),
+    ...(self
+      ? {
+          ...(self.sha256 && /^[0-9a-f]{64}$/.test(self.sha256)
+            ? { nodeBinarySha256: self.sha256 }
+            : {}),
+          selfUpdate: {
+            supported: self.supported,
+            writable: self.writable,
+            reason: self.reason,
+          },
+        }
+      : {}),
   });
 }
