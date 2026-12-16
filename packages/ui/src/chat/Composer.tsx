@@ -126,7 +126,6 @@ export function Composer({
   onStop,
   stopping = false,
   composerAccessory,
-  brainSlot,
   dictationEnv,
   replyTo,
   onClearReply,
@@ -157,8 +156,6 @@ export function Composer({
   stopping?: boolean | undefined;
   /** Optional accessory slot in the composer toolbar (used by Branch 3). */
   composerAccessory?: ReactNode | undefined;
-  /** Optional inline model/effort/brain switcher pill rendered in the composer bar. */
-  brainSlot?: ReactNode | undefined;
   /** Injectable microphone, recorder and fetch for the dictation tests. */
   dictationEnv?: DictationEnv | undefined;
   /** Active message being replied to (shown in the preview bar above the input). */
@@ -801,7 +798,7 @@ export function Composer({
         event.preventDefault();
         addFiles(Array.from(event.dataTransfer.files), false);
       }}
-      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4 md:pt-2.5 md:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
     >
       {fileError !== undefined ? (
         <p role="alert" className="mb-2 text-sm text-danger">
@@ -820,48 +817,6 @@ export function Composer({
           {notice}
         </p>
       ) : null}
-      {replyTo ? (
-        <div
-          data-testid="composer-reply-bar"
-          className="mb-2 flex min-w-0 items-center gap-2 rounded-card border border-border border-l-[3px] border-l-accent bg-bg px-2.5 py-1.5"
-        >
-          <span
-            aria-hidden="true"
-            className="icon-mask icon-reply size-4 shrink-0 text-accent"
-          />
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-xs font-semibold text-accent">
-              Replying to{" "}
-              <span dir="auto" className="[unicode-bidi:isolate]">
-                {replyTo.senderLabel}
-              </span>
-            </p>
-            <p
-              dir="auto"
-              className="truncate text-xs text-muted [unicode-bidi:isolate]"
-            >
-              {replySnippet(replyTo.text, replyTo.hasAttachments)}
-            </p>
-          </div>
-          {onClearReply ? (
-            <button
-              type="button"
-              aria-label="Cancel reply"
-              title="Cancel reply (Esc)"
-              onClick={onClearReply}
-              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-sm text-muted hover:bg-surface hover:text-fg"
-            >
-              ✕
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-      <ComposerAttachments
-        items={items}
-        onRemove={remove}
-        onRetry={startUpload}
-        onPreview={(item, src) => openPreview(item, src)}
-      />
       <input
         ref={fileInput}
         type="file"
@@ -886,45 +841,67 @@ export function Composer({
           }}
         />
       ) : null}
-      {brainSlot ? (
-        <div className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
-          {brainSlot}
-        </div>
-      ) : null}
       <div
-        className={`flex min-w-0 items-end gap-1.5 md:gap-2 ${dictating ? "flex-wrap" : ""}`}
+        data-testid="composer-card"
+        className={`flex min-w-0 flex-col rounded-[calc(var(--radius)+6px)] border border-border bg-bg p-1.5 transition-colors has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:ring-2 has-[textarea:focus-visible]:ring-accent/25 ${
+          !enabled ? "opacity-75" : ""
+        }`}
       >
-        <button
-          type="button"
-          aria-label="Attach files"
-          title="Attach files"
-          disabled={!enabled || sending}
-          onClick={() => {
-            const input = fileInput.current;
-            if (!input) return;
-            // Reset before opening the picker rather than inside `onChange`: clearing it
-            // synchronously after `onChange` can invalidate Android Chrome `content://` handles.
-            input.value = "";
-            input.click();
-          }}
-          className={`flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card border border-border bg-bg text-lg text-muted hover:text-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
-        >
-          {/* The house icons are inline SVG (HeaderButton), but the XSS corpus test rejects
-              every `<svg>` in the chat view, so this one is a CSS mask (styles.css). */}
-          <span
-            aria-hidden="true"
-            className="icon-mask icon-paperclip size-5"
-          />
-        </button>
-        {/* While dictating, the draft stays readable above the strip (or out of the way
-            when there is none yet). */}
+        {replyTo ? (
+          <div
+            data-testid="composer-reply-bar"
+            className="mb-1 flex min-w-0 items-center gap-2 rounded-card border border-border/80 bg-surface px-2.5 py-1.5"
+          >
+            <span
+              aria-hidden="true"
+              className="icon-mask icon-reply size-4 shrink-0 text-accent"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-accent">
+                Replying to{" "}
+                <span dir="auto" className="[unicode-bidi:isolate]">
+                  {replyTo.senderLabel}
+                </span>
+              </p>
+              <p
+                dir="auto"
+                className="truncate text-xs text-muted [unicode-bidi:isolate]"
+              >
+                {replySnippet(replyTo.text, replyTo.hasAttachments)}
+              </p>
+            </div>
+            {onClearReply ? (
+              <button
+                type="button"
+                aria-label="Cancel reply"
+                title="Cancel reply (Esc)"
+                onClick={onClearReply}
+                className="-my-1.5 inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-sm text-muted hover:bg-surface-2 hover:text-fg md:my-0 md:size-7"
+              >
+                ✕
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {items.length > 0 ? (
+          <div className="px-2">
+            <ComposerAttachments
+              items={items}
+              onRemove={remove}
+              onRetry={startUpload}
+              onPreview={(item, src) => openPreview(item, src)}
+            />
+          </div>
+        ) : null}
+        {/* Tier 1: Full-width textarea. While dictating, the draft stays readable above
+            the strip (or out of the way when there is none yet). */}
         <div
           className={
             dictating
               ? draft === ""
                 ? "hidden"
-                : "order-first min-w-0 basis-full"
-              : "min-w-0 flex-1"
+                : "min-w-0 basis-full"
+              : "w-full min-w-0 basis-full"
           }
         >
           <textarea
@@ -988,19 +965,19 @@ export function Composer({
                     : "Message (Enter sends, @device targets one)"
                 : "Choose a conversation first"
             }
-            className="chat-composer-input min-h-11 min-w-0 w-full resize-none rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted disabled:opacity-60"
+            className="chat-composer-input block min-h-10 w-full min-w-0 resize-none border-0 bg-transparent px-2.5 pt-1.5 pb-1.5 text-fg placeholder:text-muted outline-none disabled:opacity-60"
           />
           {candidates.length > 0 ? (
             <ul
               aria-label="Mention a device"
-              className="mt-1 flex flex-wrap gap-1"
+              className="mt-1 flex flex-wrap gap-1 px-2 pb-1"
             >
               {candidates.map((device) => (
                 <li key={device.id}>
                   <button
                     type="button"
                     onClick={() => accept(device)}
-                    className="min-h-11 rounded-card border border-border bg-bg px-2 text-xs text-fg"
+                    className="min-h-11 rounded-card border border-border bg-surface px-2 text-xs text-fg hover:bg-surface-2"
                   >
                     @{mentionSlug(device)} ·{" "}
                     <span className="[unicode-bidi:isolate]" dir="auto">
@@ -1011,7 +988,7 @@ export function Composer({
               ))}
             </ul>
           ) : mentioned.length > 0 ? (
-            <p className="mt-1 text-xs text-muted">
+            <p className="mt-1 px-2 pb-1 text-xs text-muted">
               To:{" "}
               {mentioned.map((d, i) => (
                 <span key={d.id}>
@@ -1024,49 +1001,95 @@ export function Composer({
             </p>
           ) : null}
         </div>
-        {dictating ? <DictationStrip dictation={dictation} /> : null}
-        {voice !== undefined ? (
-          <MicButton
-            dictation={dictation}
-            configured={sttConfigured}
-            disabled={!enabled}
-            setupOpen={setupOpen}
-            onOpenSetup={() => setSetupOpen((open) => !open)}
-            setupId={setupId}
-            shortcut={dictationPrefs.dictationShortcut}
-          />
-        ) : null}
-        {steering && onStop && !dictating ? (
+        {/* Tier 2: Optically aligned bottom action toolbar. */}
+        <div className="flex min-w-0 items-center gap-1">
           <button
             type="button"
-            data-testid="composer-stop"
-            aria-label={stopping ? "Stopping" : "Stop"}
-            title="Stop this reply (Esc)"
-            disabled={stopping}
-            onClick={onStop}
-            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-card border border-danger bg-danger px-2 text-sm font-semibold text-white hover:opacity-90 md:px-3 disabled:opacity-50"
+            aria-label="Attach files"
+            title="Attach files"
+            disabled={!enabled || sending}
+            onClick={() => {
+              const input = fileInput.current;
+              if (!input) return;
+              // Reset before opening the picker rather than inside `onChange`: clearing it
+              // synchronously after `onChange` can invalidate Android Chrome `content://` handles.
+              input.value = "";
+              input.click();
+            }}
+            className={`inline-flex size-11 shrink-0 items-center justify-center rounded-card text-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
+          >
+            {/* The house icons are inline SVG (HeaderButton), but the XSS corpus test rejects
+                every `<svg>` in the chat view, so this one is a CSS mask (styles.css). */}
+            <span
+              aria-hidden="true"
+              className="icon-mask icon-paperclip size-5"
+            />
+          </button>
+          {dictating ? (
+            <DictationStrip dictation={dictation} />
+          ) : (
+            <span aria-hidden="true" className="min-w-0 flex-1" />
+          )}
+          {voice !== undefined ? (
+            <MicButton
+              dictation={dictation}
+              configured={sttConfigured}
+              disabled={!enabled}
+              setupOpen={setupOpen}
+              onOpenSetup={() => setSetupOpen((open) => !open)}
+              setupId={setupId}
+              shortcut={dictationPrefs.dictationShortcut}
+            />
+          ) : null}
+          {steering && onStop ? (
+            <button
+              type="button"
+              data-testid="composer-stop"
+              aria-label={stopping ? "Stopping" : "Stop"}
+              title="Stop this reply (Esc)"
+              disabled={stopping}
+              onClick={onStop}
+              className="inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-0 text-sm font-medium text-fg transition-colors hover:bg-danger/18 disabled:opacity-50 md:px-3"
+            >
+              {stopping ? (
+                <span
+                  aria-hidden="true"
+                  className="icon-mask icon-spinner dictation-spin size-4 text-danger"
+                />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="inline-block size-3 rounded-[3px] bg-current text-danger"
+                />
+              )}
+              <span className="hidden text-fg md:inline">
+                {stopping ? "Stopping…" : "Stop"}
+              </span>
+            </button>
+          ) : null}
+          <button
+            type="submit"
+            disabled={!canSend}
+            title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
+            className={`inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-card bg-accent px-0 text-sm font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40 md:px-4 ${dictating ? "hidden" : ""}`}
           >
             <span
               aria-hidden="true"
-              className="inline-block size-2.5 rounded-[2px] bg-current"
+              className={`icon-mask size-5 md:hidden ${
+                sending ? "icon-spinner dictation-spin" : "icon-send"
+              }`}
             />
-            {stopping ? "Stopping…" : "Stop"}
+            <span className="sr-only md:not-sr-only">
+              {sending
+                ? uploading
+                  ? "Uploading…"
+                  : "Sending…"
+                : steering
+                  ? "Send now"
+                  : "Send"}
+            </span>
           </button>
-        ) : null}
-        <button
-          type="submit"
-          disabled={!canSend}
-          title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
-          className={`min-h-11 shrink-0 rounded-card bg-accent px-2 text-sm md:px-4 font-medium text-accent-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
-        >
-          {sending
-            ? uploading
-              ? "Uploading…"
-              : "Sending…"
-            : steering
-              ? "Send now"
-              : "Send"}
-        </button>
+        </div>
       </div>
       {composerAccessory ? (
         <div className="mt-1.5 flex flex-wrap items-center gap-2">

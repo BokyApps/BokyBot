@@ -9,6 +9,7 @@ import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import { FakeHub, fixtures as f } from "@bokybot/protocol/testing";
 import { phoneViewport } from "../../testing/phone.ts";
 import { App } from "../App.tsx";
+import { BarFooter } from "./NavBar.tsx";
 
 withDom();
 
@@ -224,8 +225,144 @@ for (const user of [f.owner, f.member]) {
       if (owner)
         expect(await foot.findByRole("button", { name: "Usage" })).toBeTruthy();
       else expect(foot.queryByRole("button", { name: "Usage" })).toBeNull();
+      // Owner with Tasks enabled sees no duplicate Routines button in BarFooter; member does.
+      if (owner) {
+        expect(foot.queryByRole("button", { name: "Routines" })).toBeNull();
+      } else {
+        expect(
+          await foot.findByRole("button", { name: "Routines" }),
+        ).toBeTruthy();
+      }
     } finally {
       restore();
     }
   });
 }
+
+describe("BarFooter and MobileTabBar Routines deduplication", () => {
+  const noop = () => {};
+
+  test("BarFooter hides Routines whenever Tasks is reachable (owner + projectsOn) and highlights Tasks on activeTab='routines'", async () => {
+    const client = await connect(f.owner);
+    const desktopOwner = rtl.render(
+      <BarFooter
+        client={client}
+        isOwner
+        rail={false}
+        phone={false}
+        activeTab="routines"
+        routinesOn
+        projectsOn
+        onOpenWiki={noop}
+        onOpenRoutines={noop}
+        onOpenTasks={noop}
+        onOpenSettings={noop}
+      />,
+    );
+    expect(desktopOwner.queryByRole("button", { name: "Routines" })).toBeNull();
+    const tasksBtn = desktopOwner.getByRole("button", { name: "Tasks" });
+    expect(tasksBtn.getAttribute("aria-current")).toBe("page");
+    desktopOwner.unmount();
+
+    const phoneOwner = rtl.render(
+      <BarFooter
+        client={client}
+        isOwner
+        rail={false}
+        phone
+        activeTab="chats"
+        routinesOn
+        projectsOn
+        onOpenWiki={noop}
+        onOpenRoutines={noop}
+        onOpenTasks={noop}
+        onOpenSettings={noop}
+      />,
+    );
+    expect(phoneOwner.queryByRole("button", { name: "Routines" })).toBeNull();
+    phoneOwner.unmount();
+
+    // Owner with projectsOn=false still gets Routines in BarFooter (desktop & phone).
+    const tasksOff = rtl.render(
+      <BarFooter
+        client={client}
+        isOwner
+        rail={false}
+        phone={false}
+        activeTab="routines"
+        routinesOn
+        projectsOn={false}
+        onOpenWiki={noop}
+        onOpenRoutines={noop}
+        onOpenTasks={noop}
+        onOpenSettings={noop}
+      />,
+    );
+    expect(
+      tasksOff
+        .getByRole("button", { name: "Routines" })
+        .getAttribute("aria-current"),
+    ).toBe("page");
+    expect(tasksOff.queryByRole("button", { name: "Tasks" })).toBeNull();
+    tasksOff.unmount();
+
+    // Non-owner (member) cannot reach Tasks, so Routines stays in BarFooter (desktop & phone).
+    const memberDesktop = rtl.render(
+      <BarFooter
+        client={client}
+        isOwner={false}
+        rail={false}
+        phone={false}
+        activeTab="chats"
+        routinesOn
+        projectsOn
+        onOpenWiki={noop}
+        onOpenRoutines={noop}
+        onOpenTasks={noop}
+        onOpenSettings={noop}
+      />,
+    );
+    expect(
+      memberDesktop.getByRole("button", { name: "Routines" }),
+    ).toBeTruthy();
+    expect(memberDesktop.queryByRole("button", { name: "Tasks" })).toBeNull();
+    memberDesktop.unmount();
+
+    const memberPhone = rtl.render(
+      <BarFooter
+        client={client}
+        isOwner={false}
+        rail={false}
+        phone
+        activeTab="chats"
+        routinesOn
+        projectsOn
+        onOpenWiki={noop}
+        onOpenRoutines={noop}
+        onOpenTasks={noop}
+        onOpenSettings={noop}
+      />,
+    );
+    expect(memberPhone.getByRole("button", { name: "Routines" })).toBeTruthy();
+    memberPhone.unmount();
+  });
+
+  test("MobileTabBar keeps Tasks active when viewing #routines", async () => {
+    const restore = phoneViewport();
+    window.history.replaceState(null, "", "/");
+    try {
+      const client = await connect(f.owner);
+      const view = rtl.render(<App client={client} initialTab="routines" />);
+      await until(() => client.connection.state === "live", "live connection");
+      const nav = await until(
+        () => view.queryByRole("navigation", { name: "Primary" }),
+        "mobile nav",
+      );
+      await until(() => nav.textContent?.includes("Tasks"), "Tasks tab");
+      const tasksTab = rtl.within(nav).getByRole("button", { name: /^Tasks/ });
+      expect(tasksTab.getAttribute("aria-current")).toBe("page");
+    } finally {
+      restore();
+    }
+  });
+});

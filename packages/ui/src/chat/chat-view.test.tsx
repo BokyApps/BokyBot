@@ -1356,3 +1356,23 @@ describe("user message markdown and link presentation", () => {
     expect(html).toContain("[&amp;_a]:text-[var(--link)]");
   });
 });
+
+describe("mobile chat header & unified composer card", () => {
+  test("chat header uses @container/chathead and flex-nowrap (not flex-wrap) and composer uses a unified card with block textarea", () => {
+    const html = view({ bots: [f.boss], activeBotId: f.boss.id });
+    const headerMatch = html.match(/<header[^>]*>/);
+    expect(headerMatch?.[0]).toBeDefined();
+    expect(headerMatch?.[0]).toContain("@container/chathead");
+    expect(headerMatch?.[0]).toContain("relative z-20");
+    expect(headerMatch?.[0]).toContain("flex-nowrap");
+    expect(headerMatch?.[0]).not.toContain("flex-wrap");
+
+    expect(html).toContain('data-testid="composer-card"');
+    expect(html).toContain("has-[textarea:focus-visible]:border-accent");
+    expect(html).toContain("md:pb-[max(0.75rem,env(safe-area-inset-bottom))]");
+    const textareaMatch = html.match(/<textarea[^>]*>/);
+    expect(textareaMatch?.[0]).toContain("block");
+    expect(textareaMatch?.[0]).toContain("chat-composer-input");
+    expect(html).toContain("icon-send");
+  });
+});

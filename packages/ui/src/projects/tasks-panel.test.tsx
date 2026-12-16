@@ -432,6 +432,28 @@ describe("TasksPanel", () => {
     expect(openedRoutines).toBe(true);
   });
 
+  test("renders compact Manage routines button in Routines header even with zero routines", () => {
+    let opened = 0;
+    const view = rtl.render(
+      <TasksPanel
+        tasks={[]}
+        onSelectTask={() => {}}
+        routines={[]}
+        routinesOn
+        bots={[fixtures.boss]}
+        onOpenRoutines={() => {
+          opened += 1;
+        }}
+      />,
+    );
+    const q = rtl.within(view.container);
+    expect(q.getByText("No routines yet.")).toBeTruthy();
+    const manage = q.getByRole("button", { name: "Manage routines" });
+    expect(manage.textContent).toBe("Manage");
+    rtl.fireEvent.click(manage);
+    expect(opened).toBe(1);
+  });
+
   test("shows 7-day auto-removal helper note inside expanded Settled section", () => {
     const { working, settled } = makeTasks();
     const note = "Settled tasks are removed after 7 days unless reopened.";

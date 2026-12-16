@@ -306,6 +306,53 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     expect(document.activeElement).toBe(more);
   });
 
+  test("the More menu skips hidden items (display: none) on open and arrow-key navigation", () => {
+    const { q } = renderChat({
+      selected: TOPICS[0],
+      onRestart: async () => ({ stopped: 0, cleared: 0 }),
+    });
+    const originalGetComputedStyle = window.getComputedStyle;
+    window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      const style = originalGetComputedStyle(el, pseudo);
+      if (
+        typeof el.className === "string" &&
+        el.className.includes("@md/chathead:hidden")
+      ) {
+        return new Proxy(style, {
+          get(target, prop) {
+            if (prop === "display") return "none";
+            if (prop === "getPropertyValue") {
+              return (name: string) =>
+                name === "display" ? "none" : target.getPropertyValue(name);
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+      return style;
+    }) as typeof window.getComputedStyle;
+    try {
+      const more = q.getByRole("button", { name: "More" });
+      rtl.fireEvent.click(more);
+      const menu = q.getByRole("menu", { name: "More actions" });
+      const editTopic = rtl
+        .within(menu)
+        .getByRole("menuitem", { name: "Edit topic" });
+      const deleteChat = rtl
+        .within(menu)
+        .getByRole("menuitem", { name: "Delete chat" });
+      // Hidden Restart item is skipped: initial focus lands on Edit topic.
+      expect(document.activeElement).toBe(editTopic);
+      rtl.fireEvent.keyDown(menu, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(deleteChat);
+      rtl.fireEvent.keyDown(menu, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(editTopic);
+    } finally {
+      window.getComputedStyle = originalGetComputedStyle;
+    }
+  });
+
   test("the phone header has one Chats home-icon button and no second back button", () => {
     const { q } = renderChat();
     const chatsButtons = q.getAllByRole("button", { name: "Chats" });
@@ -323,11 +370,13 @@ describe("OB-61/OB-86 a bot's chats under its row", () => {
     ).toBeNull();
   });
 
-  test("the brain line is not truncated away, so the model, effort and source stay readable", () => {
+  test("the brain line truncates cleanly on narrow headers with a full tooltip and wraps up to 2 lines on wide headers", () => {
     const { q } = renderChat();
     const meta = q.getByTestId("chat-model-meta");
-    expect(meta.className).toContain("line-clamp-2");
-    expect(meta.className).not.toContain("truncate");
+    expect(meta.className).toContain("truncate");
+    expect(meta.className).toContain("@2xl/chathead:line-clamp-2");
+    expect(meta.className).toContain("@2xl/chathead:whitespace-normal");
+    expect(meta.getAttribute("title")).toBe(meta.textContent);
   });
 
   test("a topic row is one line, and says when it expires in plain words in its tooltip", () => {

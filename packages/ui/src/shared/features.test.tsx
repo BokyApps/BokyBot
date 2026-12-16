@@ -157,6 +157,8 @@ test("the owner's feature toggles restore the bar icons and settings stream chan
     );
     expect(q.getByRole("button", { name: new RegExp(name) })).toBeTruthy();
   }
+  // Once Tasks is enabled for the owner, Routines lives inside Tasks instead of duplicating in the sidebar.
+  expect(q.queryByRole("button", { name: /Routines/ })).toBeNull();
   await rtl.act(async () =>
     h.store.applyEvents([
       {

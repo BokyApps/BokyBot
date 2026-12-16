@@ -32,7 +32,8 @@ export function BarFooter({
   rail: boolean;
   /**
    * Mobile overhaul: below `md` the bottom tab bar owns Wiki, Tasks and Settings, so the foot
-   * keeps only what has no tab (usage, updates, the desktop prompt, Routines).
+   * keeps only what has no tab (usage, updates, the desktop prompt, and Routines when Tasks
+   * is not reachable).
    */
   phone?: boolean;
   /** OB-44: the screen the bar is beside (Settings, Routines, Tasks, Wiki, Chats). */
@@ -51,6 +52,9 @@ export function BarFooter({
   onOpenTasks: () => void;
   onOpenSettings: () => void;
 }) {
+  const tasksReachable = projectsOn && isOwner;
+  // Routines live inside Tasks (collapsible section + Manage / Open Routines) whenever Tasks is reachable.
+  const showRoutines = routinesOn && !tasksReachable;
   const tasksTitle =
     workingTaskCount > 0 && taskNeedsAttention
       ? `Tasks (${workingTaskCount} working, needs attention)`
@@ -76,14 +80,10 @@ export function BarFooter({
         />
       ) : null}
       <DesktopNodePrompt rail={rail} />
-      {phone && !routinesOn ? null : (
+      {phone && !showRoutines ? null : (
         <div
           className={
-            rail
-              ? "flex flex-col items-center gap-1"
-              : phone
-                ? "grid grid-cols-1 gap-1"
-                : "grid grid-cols-2 gap-1"
+            rail ? "flex flex-col items-center gap-1" : "flex flex-col gap-0.5"
           }
         >
           {phone ? null : (
@@ -102,7 +102,7 @@ export function BarFooter({
               }
             />
           )}
-          {routinesOn ? (
+          {showRoutines ? (
             <BarButton
               label="Routines"
               rail={rail}
@@ -118,12 +118,15 @@ export function BarFooter({
               }
             />
           ) : null}
-          {projectsOn && isOwner && !phone ? (
+          {tasksReachable && !phone ? (
             <BarButton
               label="Tasks"
               title={tasksTitle}
               rail={rail}
-              active={activeTab === "tasks"}
+              active={
+                activeTab === "tasks" ||
+                (activeTab === "routines" && !showRoutines)
+              }
               onClick={onOpenTasks}
               icon={
                 <span className="relative inline-flex shrink-0">
@@ -162,7 +165,7 @@ export function BarFooter({
               aria-label="Settings"
               title="Settings"
               aria-current={activeTab === "settings" ? "page" : undefined}
-              className={`flex min-h-11 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
+              className={`flex min-h-11 md:min-h-9 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
                 activeTab === "settings"
                   ? "bg-surface-2 text-accent"
                   : "text-muted hover:bg-surface-2"
@@ -211,7 +214,7 @@ function BarButton({
       aria-label={label}
       title={title ?? label}
       aria-current={active ? "page" : undefined}
-      className={`flex min-h-11 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
+      className={`flex min-h-11 md:min-h-9 min-w-0 items-center gap-1.5 rounded-card px-2 text-sm whitespace-nowrap ${
         active ? "bg-surface-2 text-accent" : "text-muted hover:bg-surface-2"
       }`}
     >

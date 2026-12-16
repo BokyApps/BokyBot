@@ -825,15 +825,28 @@ export function TasksPanel({
         {/* Routines collapsible section */}
         {routinesOn ? (
           <div className="flex flex-col gap-1.5 border-t border-border pt-2">
-            <button
-              type="button"
-              aria-expanded={routinesOpen}
-              onClick={() => setRoutinesOpen((o) => !o)}
-              className="flex min-h-11 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
-            >
-              <span>Routines ({routines.length})</span>
-              <span aria-hidden="true">{routinesOpen ? "▾" : "▸"}</span>
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-expanded={routinesOpen}
+                onClick={() => setRoutinesOpen((o) => !o)}
+                className="flex min-h-11 min-w-0 flex-1 items-center justify-between rounded-card px-1 text-xs font-semibold uppercase tracking-wide text-muted hover:bg-surface-2 hover:text-fg md:min-h-8"
+              >
+                <span>Routines ({routines.length})</span>
+                <span aria-hidden="true">{routinesOpen ? "▾" : "▸"}</span>
+              </button>
+              {onOpenRoutines ? (
+                <button
+                  type="button"
+                  aria-label="Manage routines"
+                  title="Open full Routines manager"
+                  onClick={onOpenRoutines}
+                  className="min-h-11 shrink-0 rounded-card border border-border bg-bg px-2 text-xs font-medium text-muted hover:border-accent/50 hover:bg-surface-2 hover:text-fg md:min-h-7"
+                >
+                  Manage
+                </button>
+              ) : null}
+            </div>
             {routinesOpen ? (
               routines.length === 0 ? (
                 <p className="px-1 py-1 text-xs text-muted">No routines yet.</p>

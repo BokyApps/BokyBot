@@ -51,7 +51,7 @@ function prefersReducedMotion(): boolean {
 }
 
 const MIC_BASE =
-  "relative flex min-h-11 min-w-11 shrink-0 touch-none select-none items-center justify-center rounded-card border text-lg transition-colors disabled:opacity-40";
+  "relative flex size-11 min-h-11 min-w-11 shrink-0 touch-none select-none items-center justify-center rounded-card border text-lg transition-colors disabled:opacity-40";
 
 export function MicButton({
   dictation,
@@ -84,7 +84,7 @@ export function MicButton({
         title="Voice dictation isn't set up yet"
         disabled={disabled}
         onClick={onOpenSetup}
-        className={`${MIC_BASE} border-border bg-bg text-muted opacity-70 hover:opacity-100`}
+        className={`${MIC_BASE} border-transparent bg-transparent text-muted opacity-70 hover:bg-surface-2 hover:text-fg hover:opacity-100`}
       >
         <span aria-hidden="true" className="icon-mask icon-mic size-5" />
       </button>
@@ -114,7 +114,7 @@ export function MicButton({
       className={`${MIC_BASE} ${
         recording
           ? "border-accent bg-accent text-accent-fg"
-          : "border-border bg-bg text-muted hover:text-fg"
+          : "border-transparent bg-transparent text-muted hover:bg-surface-2 hover:text-fg"
       }`}
     >
       <span
@@ -195,7 +195,9 @@ export function DictationStrip({ dictation }: { dictation: Dictation }) {
     <div
       data-testid="dictation-strip"
       className={`flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-card border px-1 ${
-        cancelArmed ? "border-danger bg-danger/10" : "border-border bg-bg"
+        cancelArmed
+          ? "border-danger bg-danger/10"
+          : "border-border/80 bg-surface"
       }`}
     >
       <button

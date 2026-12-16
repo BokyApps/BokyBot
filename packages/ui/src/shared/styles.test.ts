@@ -115,6 +115,16 @@ describe("pixel-art home icon mask", () => {
   });
 });
 
+describe("composer send icon mask", () => {
+  test(".icon-send defines both mask-image and -webkit-mask-image", () => {
+    const at = css.indexOf(".icon-send {");
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at, css.indexOf("}", at));
+    expect(block).toContain("mask-image: url(");
+    expect(block).toContain("-webkit-mask-image: url(");
+  });
+});
+
 describe("chat message row containment for smooth keyboard resize", () => {
   test(".chat-message-row isolates layout/style without paint clipping and defers off-screen history", () => {
     const rowAt = css.indexOf(".chat-message-row {");
