@@ -129,4 +129,75 @@ class WebViewNavigationPolicyTest {
     assertFalse(WebViewNavigationPolicy.isAuthCallback("bokybot://auth.evil?code=1"))
     assertFalse(WebViewNavigationPolicy.isAuthCallback("https://auth"))
   }
+
+  @Test
+  fun `the desktop proxy never loads in the privileged WebView`() {
+    for (
+      url in listOf(
+        "https://hub.example.com/desktop",
+        "https://hub.example.com/desktop/",
+        "https://hub.example.com/desktop/box1/index.html?x=1#y",
+        "https://hub.example.com/Desktop/box1",
+        "https://hub.example.com//desktop/box1",
+        "https://hub.example.com/app/../desktop/box1",
+        "https://hub.example.com/./desktop",
+        "https://hub.example.com/%64esktop/box1",
+        "https://hub.example.com/%2e%2e/desktop/",
+        "https://hub.example.com/desktop%2Fbox1",
+      )
+    ) {
+      assertTrue(url, WebViewNavigationPolicy.isDesktopPath(url))
+      assertEquals(url, Decision.EXTERNAL, WebViewNavigationPolicy.decide(url, hub))
+    }
+  }
+
+  @Test
+  fun `a backslash desktop path is desktop and never stays`() {
+    val url = "https://hub.example.com\\desktop\\box1"
+    assertTrue(WebViewNavigationPolicy.isDesktopPath(url))
+    assertFalse(WebViewNavigationPolicy.decide(url, hub) == Decision.STAY)
+  }
+
+  @Test
+  fun `paths that only look like desktop stay`() {
+    for (
+      url in listOf(
+        "https://hub.example.com/",
+        "https://hub.example.com/desktops",
+        "https://hub.example.com/desktop-help",
+        "https://hub.example.com/app/desktop",
+        "https://hub.example.com/?next=/desktop/",
+        "https://hub.example.com/#desktop/box1",
+      )
+    ) {
+      assertFalse(url, WebViewNavigationPolicy.isDesktopPath(url))
+      assertEquals(url, Decision.STAY, WebViewNavigationPolicy.decide(url, hub))
+    }
+  }
+
+  @Test
+  fun `a malformed escape in the path fails closed`() {
+    assertTrue(WebViewNavigationPolicy.isDesktopPath("https://hub.example.com/%zz"))
+    assertTrue(WebViewNavigationPolicy.isDesktopPath("https://hub.example.com/abc%4"))
+    assertTrue(WebViewNavigationPolicy.isDesktopPath("https://hub.example.com/%-1"))
+    assertEquals(Decision.BLOCK, WebViewNavigationPolicy.decide("https://hub.example.com/%zz", hub))
+  }
+
+  @Test
+  fun `the Hub may frame its desktop proxy, which never reaches the bridge`() {
+    assertEquals(Decision.STAY, WebViewNavigationPolicy.decide("https://hub.example.com/desktop/box1", hub, isMainFrame = false))
+    assertFalse(WebViewNavigationPolicy.bridgeMessageAllowed("https://hub.example.com", hub, isMainFrame = false))
+  }
+
+  @Test
+  fun `bridge messages are refused while the top frame shows the desktop proxy`() {
+    assertFalse(
+      WebViewNavigationPolicy.bridgeMessageAllowed("https://hub.example.com", hub, true, "https://hub.example.com/desktop/box1"),
+    )
+    assertFalse(WebViewNavigationPolicy.bridgeMessageAllowed("https://hub.example.com", hub, true, "https://hub.example.com/desktop"))
+    assertTrue(
+      WebViewNavigationPolicy.bridgeMessageAllowed("https://hub.example.com", hub, true, "https://hub.example.com/#chats"),
+    )
+    assertTrue(WebViewNavigationPolicy.bridgeMessageAllowed("https://hub.example.com", hub, true, null))
+  }
 }

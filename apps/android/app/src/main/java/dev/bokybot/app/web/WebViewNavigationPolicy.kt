@@ -8,7 +8,9 @@ import java.util.Locale
  * Which URLs the Hub WebView may load, and which page messages and permission requests the
  * shell answers (AA-01 origin pinning). Pure JVM, so every rule is unit-tested.
  *
- * - The Hub's own origin stays in the WebView.
+ * - The Hub's own origin stays in the WebView, except `/desktop` and `/desktop/…`: the Hub
+ *   proxies desktop boxes there under a relaxed CSP, so that content must never run as the
+ *   privileged top frame that owns `window.BokyAndroid`. It opens in a Custom Tab instead.
  * - Any other `http(s)` URL that [SafeLinks] accepts opens in a Custom Tab / the browser and
  *   is never navigated inside the WebView.
  * - `bokybot://auth` is the PKCE callback and is handed to the sign-in flow.
@@ -43,7 +45,9 @@ object WebViewNavigationPolicy {
     return when (scheme) {
       "http", "https" -> {
         when {
-          HubUrl.isSameOrigin(url, hubOrigin) -> Decision.STAY
+          HubUrl.isSameOrigin(url, hubOrigin) && !isDesktopPath(url) -> Decision.STAY
+          // A Hub page may frame its own desktop proxy; frames never reach the bridge.
+          HubUrl.isSameOrigin(url, hubOrigin) && !isMainFrame -> Decision.STAY
           !isMainFrame -> Decision.BLOCK
           SafeLinks.isSafeExternalUrl(url) -> Decision.EXTERNAL
           else -> Decision.BLOCK
@@ -56,6 +60,50 @@ object WebViewNavigationPolicy {
     }
   }
 
+  /**
+   * Whether [url]'s path is the Hub's desktop proxy (`/desktop` or below), after percent
+   * decoding, dot-segment removal, `\\`→`/` and slash collapsing, case-insensitively. A URL that
+   * cannot be parsed counts as desktop (fail closed).
+   */
+  fun isDesktopPath(url: String): Boolean {
+    val afterScheme = url.substringAfter("://", missingDelimiterValue = "")
+    val pathStart = afterScheme.indexOfFirst { it == '/' || it == '\\' || it == '?' || it == '#' }
+    if (pathStart < 0) return false
+    val rawPath = afterScheme.substring(pathStart).substringBefore('?').substringBefore('#')
+    val decoded = percentDecode(rawPath.replace('\\', '/')) ?: return true
+    val segments = ArrayList<String>()
+    for (segment in decoded.replace('\\', '/').split('/')) {
+      when (segment) {
+        "", "." -> Unit
+        ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.size - 1)
+        else -> segments.add(segment)
+      }
+    }
+    return segments.firstOrNull()?.lowercase(Locale.ROOT) == "desktop"
+  }
+
+  /** `%XX` decoding as UTF-8; `null` for a malformed escape (the caller fails closed). */
+  private fun percentDecode(text: String): String? {
+    if ('%' !in text) return text
+    val out = java.io.ByteArrayOutputStream(text.length)
+    var i = 0
+    while (i < text.length) {
+      val c = text[i]
+      if (c == '%') {
+        if (i + 2 >= text.length) return null
+        val hex = text.substring(i + 1, i + 3)
+        if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+        val value = hex.toInt(16)
+        out.write(value)
+        i += 3
+      } else {
+        out.write(c.toString().toByteArray(Charsets.UTF_8))
+        i++
+      }
+    }
+    return out.toString(Charsets.UTF_8.name())
+  }
+
   /** `bokybot://auth` with or without a query, nothing else. */
   fun isAuthCallback(url: String): Boolean {
     val lower = url.lowercase(Locale.ROOT)
@@ -65,12 +113,21 @@ object WebViewNavigationPolicy {
   /**
    * Whether a `BokyAndroid` message may be answered: only from the Hub's own top frame. The
    * listener is already pinned to the Hub origin by Chromium; this is the second, local check
-   * (a subframe or an opaque `"null"` origin never reaches the bridge).
+   * (a subframe or an opaque `"null"` origin never reaches the bridge). [currentUrl] is the
+   * WebView's current URL: a message is refused while it is the `/desktop` proxy.
    */
-  fun bridgeMessageAllowed(sourceOrigin: String?, hubOrigin: String, isMainFrame: Boolean): Boolean {
+  fun bridgeMessageAllowed(
+    sourceOrigin: String?,
+    hubOrigin: String,
+    isMainFrame: Boolean,
+    currentUrl: String? = null,
+  ): Boolean {
     if (!isMainFrame) return false
     if (sourceOrigin.isNullOrBlank()) return false
-    return HubUrl.isSameOrigin(sourceOrigin, hubOrigin)
+    if (!HubUrl.isSameOrigin(sourceOrigin, hubOrigin)) return false
+    // The top frame showing the desktop proxy (however it got there) is not the Hub UI.
+    if (currentUrl != null && isDesktopPath(currentUrl)) return false
+    return true
   }
 
   /**
