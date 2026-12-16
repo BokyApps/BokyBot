@@ -134,6 +134,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
           ctx.getString(R.string.hub_duplicate_error)
         }
       }
+      is AddResult.SameHost -> ctx.getString(R.string.hub_same_host_error, added.existing.name)
       is AddResult.InvalidUrl -> ctx.getString(R.string.hub_address_error)
       AddResult.Full -> ctx.getString(R.string.hub_limit_error)
     }

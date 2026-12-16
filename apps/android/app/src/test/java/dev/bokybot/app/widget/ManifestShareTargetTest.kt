@@ -1,5 +1,6 @@
 package dev.bokybot.app.widget
 
+import dev.bokybot.app.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -73,6 +74,20 @@ class ManifestShareTargetTest {
       listOf("image/*", "video/*", "audio/*", "application/*", "text/*", "*/*"),
       mimesOf("android.intent.action.SEND_MULTIPLE"),
     )
+  }
+
+  @Test
+  fun `a static launcher shortcut always reaches Phone Controls`() {
+    val shortcuts = document("src/main/res/xml/shortcuts.xml")
+    val list = shortcuts.getElementsByTagName("shortcut")
+    assertEquals(1, list.length)
+    val shortcut = list.item(0)
+    assertEquals("phone_controls", shortcut.attributes.getNamedItem("android:shortcutId").nodeValue)
+    val intent =
+      shortcut.childNodes.let { c -> (0 until c.length).map { c.item(it) } }.single { it.nodeName == "intent" }
+    assertEquals(MainActivity.ACTION_OPEN_PHONE_CONTROLS, intent.attributes.getNamedItem("android:action").nodeValue)
+    assertEquals("dev.bokybot.app.MainActivity", intent.attributes.getNamedItem("android:targetClass").nodeValue)
+    assertEquals("dev.bokybot.app", intent.attributes.getNamedItem("android:targetPackage").nodeValue)
   }
 
   @Test

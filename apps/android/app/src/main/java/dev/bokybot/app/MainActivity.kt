@@ -55,7 +55,9 @@ import dev.bokybot.app.core.Bridge
 import dev.bokybot.app.core.DeepLink
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubUrl
+import dev.bokybot.app.core.OwnProviders
 import dev.bokybot.app.core.SafeLinks
+import dev.bokybot.app.core.SharePolicy
 import dev.bokybot.app.push.PushBridge
 import dev.bokybot.app.push.PushRegistrationResult
 import dev.bokybot.app.push.PushRegistry
@@ -80,6 +82,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -104,6 +107,9 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     /** Opens the Phone Controls screen (kept for the node service and the updater). */
     const val EXTRA_OPEN_SETTINGS = "dev.bokybot.app.extra.OPEN_SETTINGS"
     const val EXTRA_OPEN_PHONE_CONTROLS = "dev.bokybot.app.extra.OPEN_PHONE_CONTROLS"
+
+    /** The static launcher shortcut (`res/xml/shortcuts.xml`): always reaches Phone Controls. */
+    const val ACTION_OPEN_PHONE_CONTROLS = "dev.bokybot.app.action.OPEN_PHONE_CONTROLS"
 
     private const val PREF_NOTIFICATIONS_PROMPTED = "notifications.prompted"
     private const val PREF_DOWNLOAD_NOTIFICATIONS_ASKED = "downloads.notifications_asked"
@@ -324,6 +330,13 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
       }
     }
 
+    // The background connection saw the Hub's identity key change: the page must stop too.
+    LaunchedEffect(connection, activeHub?.id) {
+      val changed = connection as? ConnectionState.HubKeyChanged
+      val hub = activeHub
+      if (changed != null && hub != null) host.showKeyChanged(hub, changed.pinnedKeyId, changed.offeredKeyId)
+    }
+
     // The WebView under the Phone Controls screen must not be read by TalkBack.
     LaunchedEffect(webView, showPhoneControls) {
       webView?.importantForAccessibility =
@@ -359,6 +372,7 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
             hubName = hub.name,
             tlsError = page.tlsError,
             crashed = page.crashed,
+            keyChanged = page.keyChanged != null,
             onRetry = { host.reload() },
             onOpenPhoneControls = { showPhoneControls = true },
             onSwitchHub = { showPhoneControls = true },
@@ -366,12 +380,12 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
           )
         }
       }
-      if (showPhoneControls) PhoneControls(page.status)
+      if (showPhoneControls) PhoneControls(page)
     }
   }
 
   @Composable
-  private fun PhoneControls(pageStatus: HubWebViewHost.PageStatus) {
+  private fun PhoneControls(page: HubWebViewHost.PageState) {
     val hubs by viewModel.hubs.collectAsStateWithLifecycle()
     val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
     val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
@@ -389,13 +403,14 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
           hubs = hubs,
           activeHub = activeHub,
           signedIn = signedIn,
-          pageStatus = pageStatus,
+          pageStatus = page.status,
           connectionState = connection,
           background = background,
           notificationsEnabled = notifications,
           distributor = distributor,
           updateState = update,
           autoDownloadOnWifi = autoDownload,
+          pageKeyChange = page.keyChanged,
         ),
       actions = phoneControlsActions(),
       deviceAccess = deviceAccess,
@@ -411,7 +426,12 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
         host.reload()
       },
       onReconnect = { viewModel.reconnectBackground() },
-      onTrustNewHubKey = { keyId -> viewModel.trustNewHubKey(keyId) },
+      onTrustNewHubKey = { keyId ->
+        viewModel.trustNewHubKey(keyId)
+        // The load gate checks the (now updated) pin again before anything is sent.
+        showPhoneControls = false
+        host.reload()
+      },
       onSwitchHub = { hubId ->
         showPhoneControls = false
         viewModel.switchHub(hubId)
@@ -508,9 +528,13 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
       viewModel.switchHub(hubId)
     }
 
-    if (intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false) || intent.getBooleanExtra(EXTRA_OPEN_PHONE_CONTROLS, false)) {
+    if (intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false) ||
+      intent.getBooleanExtra(EXTRA_OPEN_PHONE_CONTROLS, false) ||
+      intent.action == ACTION_OPEN_PHONE_CONTROLS
+    ) {
       intent.removeExtra(EXTRA_OPEN_SETTINGS)
       intent.removeExtra(EXTRA_OPEN_PHONE_CONTROLS)
+      if (intent.action == ACTION_OPEN_PHONE_CONTROLS) intent.action = Intent.ACTION_MAIN
       showPhoneControls = true
     }
 
@@ -737,24 +761,49 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     downloader.start(download.url, download.userAgent, download.contentDisposition, download.mimeType, publicDownloads)
   }
 
+  /**
+   * Answers the page's `<input type=file>`. Every returned URI is checked first (a `content:`
+   * URI of another app's provider, never one of ours, and actually readable), and the callback
+   * is always resolved, whatever fails, so the input can never stay wedged.
+   */
   private fun onFilesPicked(uris: List<Uri>) {
     val callback = fileCallback ?: return
-    if (uris.isEmpty()) {
-      fileCallback = null
-      callback.onReceiveValue(null)
-      return
-    }
     lifecycleScope.launch {
-      val result =
-        withContext(Dispatchers.IO) {
-          uris.map { uri -> normalizeUpload(uri) }.toTypedArray()
+      var result: Array<Uri>? = null
+      try {
+        if (uris.isNotEmpty()) {
+          val own = OwnProviders.authorities(this@MainActivity)
+          val accepted =
+            withContext(Dispatchers.IO) { uris.mapNotNull { uri -> acceptPicked(uri, own) } }
+          if (accepted.size < uris.size) toast(getString(R.string.file_refused))
+          result = accepted.toTypedArray().takeIf { it.isNotEmpty() }
         }
-      // Another chooser may have replaced (and already answered) this one meanwhile.
-      if (fileCallback === callback) {
-        fileCallback = null
-        callback.onReceiveValue(result)
+      } catch (e: CancellationException) {
+        result = null
+        throw e
+      } catch (_: Exception) {
+        result = null
+      } finally {
+        // Another chooser may have replaced (and already answered) this one meanwhile.
+        if (fileCallback === callback) {
+          fileCallback = null
+          callback.onReceiveValue(result)
+        }
       }
     }
+  }
+
+  /** [uri] (or its repaired copy) when the page may have it, `null` when it is refused. */
+  private fun acceptPicked(uri: Uri, ownAuthorities: Set<String>): Uri? {
+    if (SharePolicy.uriRefusal(uri.scheme, uri.authority, ownAuthorities) != null) return null
+    val readable =
+      try {
+        contentResolver.openInputStream(uri)?.use { true } ?: false
+      } catch (_: Exception) {
+        false
+      }
+    if (!readable) return null
+    return normalizeUpload(uri)
   }
 
   /** A picked document, or a repaired copy of it when it is a JPEG missing its end marker. */

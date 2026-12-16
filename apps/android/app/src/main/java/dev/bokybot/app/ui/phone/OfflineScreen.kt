@@ -22,15 +22,16 @@ import androidx.compose.ui.unit.dp
 import dev.bokybot.app.R
 
 /**
- * Shown over the WebView when the Hub's page cannot load (offline, DNS, TLS, renderer crash):
- * Retry, the Phone Controls (notifications and device control work without the page), or
- * another Hub.
+ * Shown over the WebView when the Hub's page cannot load (offline, DNS, TLS, renderer crash)
+ * or must not load (the Hub's identity key changed): Retry, the Phone Controls (notifications,
+ * device control and the key review work without the page), or another Hub.
  */
 @Composable
 fun OfflineScreen(
   hubName: String,
   tlsError: Boolean,
   crashed: Boolean,
+  keyChanged: Boolean = false,
   onRetry: () -> Unit,
   onOpenPhoneControls: () -> Unit,
   onSwitchHub: () -> Unit,
@@ -43,7 +44,12 @@ fun OfflineScreen(
       verticalArrangement = Arrangement.Center,
     ) {
       Text(
-        text = stringResource(R.string.offline_title, hubName),
+        text =
+          if (keyChanged) {
+            stringResource(R.string.key_changed_title, hubName)
+          } else {
+            stringResource(R.string.offline_title, hubName)
+          },
         style = MaterialTheme.typography.headlineSmall,
         textAlign = TextAlign.Center,
       )
@@ -51,6 +57,7 @@ fun OfflineScreen(
       Text(
         text =
           when {
+            keyChanged -> stringResource(R.string.key_changed_body)
             tlsError -> stringResource(R.string.error_tls)
             crashed -> stringResource(R.string.page_crashed)
             else -> stringResource(R.string.offline_body)

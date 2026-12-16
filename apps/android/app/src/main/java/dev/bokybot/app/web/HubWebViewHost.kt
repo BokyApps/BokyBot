@@ -20,6 +20,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
@@ -40,11 +41,15 @@ import dev.bokybot.app.core.BridgeMessage
 import dev.bokybot.app.core.DeepLink
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.SharePolicy
+import dev.bokybot.app.network.ImageUploadNormalizer
+import dev.bokybot.app.network.JpegInspector
 import dev.bokybot.app.push.ForegroundHub
+import dev.bokybot.app.rpc.HubIdentityProbe
 import dev.bokybot.app.share.PendingShares
 import dev.bokybot.app.share.StagedShare
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -95,11 +100,16 @@ class HubWebViewHost(
 
   enum class PageStatus { IDLE, LOADING, READY, ERROR }
 
+  /** The Hub offered another identity key than the pinned one (or none, or an invalid one). */
+  data class KeyChange(val pinnedKeyId: String, val offeredKeyId: String?)
+
   data class PageState(
     val status: PageStatus = PageStatus.IDLE,
     val hubId: String? = null,
     val tlsError: Boolean = false,
     val crashed: Boolean = false,
+    /** Set with [PageStatus.ERROR]: the page was not loaded because the Hub key changed. */
+    val keyChanged: KeyChange? = null,
   )
 
   private val _webView = MutableStateFlow<WebView?>(null)
@@ -120,6 +130,17 @@ class HubWebViewHost(
   /** AA-06: the current page said `share.ready`; a new main-frame load clears it. */
   private var shareReady = false
   private var deliveringShare = false
+
+  /** The current page said `hello`: its bridge is listening. A new main-frame load clears it. */
+  private var helloSeen = false
+
+  /** A notification/widget deep link waiting for the loading page's `hello`. */
+  private var pendingOpen: String? = null
+
+  /** The Hub identity check that gates the next load (see [gatedLoad]). */
+  private var gateJob: Job? = null
+
+  private val shareNormalizer = ImageUploadNormalizer()
 
   /** What went wrong with the main-frame load of [errorUrl], if anything. */
   private enum class LoadError { NONE, HTTP, NETWORK }
@@ -144,6 +165,16 @@ class HubWebViewHost(
       }
     }
 
+  /** A page without a bridge never says `hello`: open the queued deep link by hash instead. */
+  private val openFallback =
+    Runnable {
+      val bound = hub ?: return@Runnable
+      val fragment = pendingOpen ?: return@Runnable
+      if (helloSeen || _pageState.value.status != PageStatus.READY) return@Runnable
+      pendingOpen = null
+      _webView.value?.loadUrl(WebViewNavigationPolicy.hubUrl(bound.origin, fragment))
+    }
+
   // ── Lifecycle ───────────────────────────────────────────────────────────────────
 
   /**
@@ -152,8 +183,10 @@ class HubWebViewHost(
    */
   fun bind(target: Hub?, fragment: String? = null) {
     if (target == null) {
+      hub?.let { handOff(it) }
       destroyWebView()
       hub = null
+      pendingOpen = null
       _pageState.value = PageState()
       return
     }
@@ -163,10 +196,27 @@ class HubWebViewHost(
       if (fragment != null) openFragment(fragment)
       return
     }
+    if (current != null) handOff(current)
     destroyWebView()
     hub = target
+    pendingOpen = null
+    if (resumed) ForegroundHub.enter(target.id, null)
     createWebView(target)
     load(target, fragment)
+  }
+
+  /**
+   * Leaves [outgoing] before another Hub (or none) is shown: its latest cookie is copied to the
+   * native store, then removed from the shared jar (which ignores ports, RFC 6265 §8.5) so the
+   * next Hub can neither read nor overwrite it; its next load re-injects the native token.
+   */
+  private fun handOff(outgoing: Hub) {
+    gateJob?.cancel()
+    if (_pageState.value.status == PageStatus.READY && _pageState.value.hubId == outgoing.id) {
+      syncSession(WebViewSessionSync.Phase.PAGE_SETTLED)
+    }
+    WebViewSessionSync.handOff(outgoing.id, outgoing.origin, AndroidCookieJar, container.webViewCookieSeen)
+    ForegroundHub.leave(outgoing.id)
   }
 
   fun onResume() {
@@ -195,6 +245,7 @@ class HubWebViewHost(
   }
 
   fun destroy() {
+    gateJob?.cancel()
     main.removeCallbacksAndMessages(null)
     destroyWebView()
     hub?.let { ForegroundHub.leave(it.id) }
@@ -218,17 +269,75 @@ class HubWebViewHost(
       load(bound, null)
       return
     }
-    syncSession(WebViewSessionSync.Phase.BEFORE_LOAD)
-    resetLoadError()
-    _pageState.value = PageState(PageStatus.LOADING, bound.id)
     val current = view.url
-    if (current != null && WebViewNavigationPolicy.decide(current, bound.origin) == WebViewNavigationPolicy.Decision.STAY &&
-      !current.startsWith("about:", ignoreCase = true)
-    ) {
-      view.reload()
+    val canReload =
+      current != null && !current.startsWith("about:", ignoreCase = true) &&
+        WebViewNavigationPolicy.decide(current, bound.origin) == WebViewNavigationPolicy.Decision.STAY
+    val fragment = pendingOpen?.also { pendingOpen = null }
+    if (canReload && fragment == null) {
+      gatedLoad(bound) { it.reload() }
     } else {
-      view.loadUrl(WebViewNavigationPolicy.hubUrl(bound.origin))
+      val url = WebViewNavigationPolicy.hubUrl(bound.origin, fragment)
+      gatedLoad(bound) { it.loadUrl(url) }
     }
+  }
+
+  /**
+   * Runs [start] (the actual load) only once a previously pinned Hub has proved its identity
+   * ([HubIdentityProbe], `client.hello` only, no credential). Until then nothing is loaded and
+   * no cookie is injected, so neither the injected `boky_session` nor one the page set itself
+   * can reach a different Hub at the same origin. A key mismatch shows the key-changed screen;
+   * an unreachable Hub shows the offline screen (Retry runs the check again).
+   */
+  private fun gatedLoad(target: Hub, start: (WebView) -> Unit) {
+    gateJob?.cancel()
+    resetLoadError()
+    _pageState.value = PageState(PageStatus.LOADING, target.id)
+    gateJob =
+      activity.lifecycleScope.launch {
+        val verdict =
+          try {
+            withContext(Dispatchers.IO) { container.hubIdentityProbe.verify(target) }
+          } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            HubIdentityProbe.Result.Unreachable
+          }
+        if (hub?.id != target.id) return@launch
+        val view = _webView.value ?: return@launch
+        when (verdict) {
+          HubIdentityProbe.Result.NotPinned, HubIdentityProbe.Result.Verified -> {
+            syncSession(WebViewSessionSync.Phase.BEFORE_LOAD)
+            resetLoadError()
+            _pageState.value = PageState(PageStatus.LOADING, target.id)
+            start(view)
+          }
+          is HubIdentityProbe.Result.Mismatch -> showKeyChanged(target, verdict.pinnedKeyId, verdict.offeredKeyId)
+          HubIdentityProbe.Result.Unreachable -> {
+            lastLoadClean = false
+            _pageState.value = PageState(PageStatus.ERROR, target.id)
+          }
+        }
+      }
+  }
+
+  /**
+   * The Hub's identity no longer matches its pin (seen by the load gate or by the background
+   * connection): the page is unloaded, so it sends nothing more, and the key-changed screen is
+   * shown with Phone Controls (to review and trust the new key) and Switch Hub.
+   */
+  fun showKeyChanged(target: Hub, pinnedKeyId: String, offeredKeyId: String?) {
+    if (hub?.id != target.id) return
+    gateJob?.cancel()
+    replyProxy = null
+    helloSeen = false
+    shareReady = false
+    lastLoadClean = false
+    _webView.value?.let { view ->
+      view.stopLoading()
+      view.loadUrl("about:blank")
+    }
+    _pageState.value = PageState(PageStatus.ERROR, target.id, keyChanged = KeyChange(pinnedKeyId, offeredKeyId))
   }
 
   /**
@@ -242,9 +351,28 @@ class HubWebViewHost(
     DeepLink.conversationOf(fragment)?.let { container.notifier.clearConversation(bound, it) }
     val json = Bridge.openForFragment(fragment)
     val proxy = replyProxy
-    if (json != null && proxy != null && _pageState.value.status == PageStatus.READY && post(proxy, json)) return
-    if (_pageState.value.status == PageStatus.ERROR) resetLoadError()
-    _webView.value?.loadUrl(WebViewNavigationPolicy.hubUrl(bound.origin, fragment))
+    val status = _pageState.value.status
+    when {
+      // The loaded page's bridge said hello: it opens the chat and keeps its state.
+      json != null && proxy != null && helloSeen && status == PageStatus.READY && post(proxy, json) -> Unit
+      // A page is loading (or the gate is checking the Hub): deliver after its `hello`.
+      status == PageStatus.LOADING -> pendingOpen = fragment
+      // Offline or key-changed: nothing loads now; Retry opens it.
+      status == PageStatus.ERROR || _webView.value == null -> pendingOpen = fragment
+      // A verified page without a bridge: same-origin navigation by hash.
+      else -> _webView.value?.loadUrl(WebViewNavigationPolicy.hubUrl(bound.origin, fragment))
+    }
+  }
+
+  /** Sends a queued deep link once the new page's bridge is listening. */
+  private fun flushPendingOpen(proxy: JavaScriptReplyProxy) {
+    val fragment = pendingOpen ?: return
+    val json = Bridge.openForFragment(fragment)
+    if (json == null) {
+      pendingOpen = null
+      return
+    }
+    if (post(proxy, json)) pendingOpen = null
   }
 
   // ── Session (sign in once) ──────────────────────────────────────────────────────
@@ -257,14 +385,24 @@ class HubWebViewHost(
 
   /** After the native Sign out: drop the cookie too and show the Hub's sign-in page. */
   fun clearSessionAndReload(target: Hub) {
-    WebViewSessionSync.clearCookie(target.origin, AndroidCookieJar)
+    // The cookie must really be gone; one retry covers a provider that was mid-update. If it
+    // still lingers, AppContainer refuses to adopt that signed-out token again.
+    if (!WebViewSessionSync.clearCookie(target.origin, AndroidCookieJar)) {
+      WebViewSessionSync.clearCookie(target.origin, AndroidCookieJar)
+    }
     container.webViewCookieSeen.setCookieSeen(target.id, false)
-    if (hub?.id == target.id) {
-      _webView.value?.let { view ->
-        resetLoadError()
-        _pageState.value = PageState(PageStatus.LOADING, target.id)
-        view.loadUrl(WebViewNavigationPolicy.hubUrl(target.origin))
-      }
+    // Drafts, caches and other page storage of the signed-out account go too, and so does a
+    // share that was waiting for that account's chat.
+    try {
+      WebStorage.getInstance().deleteOrigin(target.origin)
+    } catch (_: Exception) {
+      // No storage for that origin.
+    }
+    PendingShares.drop(target.id)
+    if (hub?.id == target.id && _webView.value != null) {
+      pendingOpen = null
+      val url = WebViewNavigationPolicy.hubUrl(target.origin)
+      gatedLoad(target) { it.loadUrl(url) }
     }
   }
 
@@ -319,7 +457,8 @@ class HubWebViewHost(
         val file = File(shared.path)
         if (!file.isFile) continue
         if (SharePolicy.sizeDecision(file.length(), total) == SharePolicy.SizeDecision.SKIP) continue
-        val bytes = file.readBytes()
+        val bytes = repairJpeg(file.readBytes())
+        // Checked again: a repaired JPEG is re-encoded and can be larger than the original.
         if (SharePolicy.sizeDecision(bytes.size.toLong(), total) == SharePolicy.SizeDecision.SKIP) continue
         total += bytes.size
         files.add(SharePolicy.OutFile(shared.name, shared.mime, bytes))
@@ -330,6 +469,10 @@ class HubWebViewHost(
     if (pending.text == null && files.isEmpty()) return null
     return SharePolicy.message(pending.text, files)
   }
+
+  /** A shared JPEG without its `FF D9` end marker is repaired, like a picked one. */
+  private fun repairJpeg(bytes: ByteArray): ByteArray =
+    if (JpegInspector.needsRepair(bytes)) shareNormalizer.normalizeIfNeeded(bytes) else bytes
 
   // ── WebView construction ────────────────────────────────────────────────────────
 
@@ -386,13 +529,11 @@ class HubWebViewHost(
   }
 
   private fun load(target: Hub, fragment: String?) {
-    val view = _webView.value ?: return
+    if (_webView.value == null) return
     val valid = fragment?.takeIf { DeepLink.valid(it) }
     valid?.let { DeepLink.conversationOf(it) }?.let { container.notifier.clearConversation(target, it) }
-    syncSession(WebViewSessionSync.Phase.BEFORE_LOAD)
-    resetLoadError()
-    _pageState.value = PageState(PageStatus.LOADING, target.id)
-    view.loadUrl(WebViewNavigationPolicy.hubUrl(target.origin, valid))
+    val url = WebViewNavigationPolicy.hubUrl(target.origin, valid)
+    gatedLoad(target) { it.loadUrl(url) }
   }
 
   private fun resetLoadError() {
@@ -405,6 +546,7 @@ class HubWebViewHost(
     _webView.value = null
     replyProxy = null
     shareReady = false
+    helloSeen = false
     try {
       documentStartScript?.remove()
     } catch (_: Exception) {
@@ -433,9 +575,9 @@ class HubWebViewHost(
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
     val allowed = setOf(target.origin)
     try {
-      WebViewCompat.addWebMessageListener(view, Bridge.NAME, allowed) { _, message, sourceOrigin, isMainFrame, proxy ->
+      WebViewCompat.addWebMessageListener(view, Bridge.NAME, allowed) { source, message, sourceOrigin, isMainFrame, proxy ->
         try {
-          onBridgeMessage(target, message, sourceOrigin, isMainFrame, proxy)
+          onBridgeMessage(target, source.url, message, sourceOrigin, isMainFrame, proxy)
         } catch (_: Exception) {
           // A page message is untrusted input and must never take the shell down.
         } catch (_: StackOverflowError) {
@@ -458,19 +600,25 @@ class HubWebViewHost(
 
   private fun onBridgeMessage(
     target: Hub,
+    currentUrl: String?,
     message: WebMessageCompat,
     sourceOrigin: Uri,
     isMainFrame: Boolean,
     proxy: JavaScriptReplyProxy,
   ) {
     if (hub?.id != target.id) return
-    if (!WebViewNavigationPolicy.bridgeMessageAllowed(sourceOrigin.toString(), target.origin, isMainFrame)) return
+    if (_pageState.value.keyChanged != null) return
+    if (!WebViewNavigationPolicy.bridgeMessageAllowed(sourceOrigin.toString(), target.origin, isMainFrame, currentUrl)) return
     // An ArrayBuffer arrives with a non-string type; only the page's string messages are known.
     if (message.type != WebMessageCompat.TYPE_STRING) return
     val data = message.data ?: return
     replyProxy = proxy
     when (val parsed = Bridge.parse(data)) {
-      BridgeMessage.Hello -> post(proxy, Bridge.helloReply())
+      BridgeMessage.Hello -> {
+        helloSeen = true
+        post(proxy, Bridge.helloReply())
+        flushPendingOpen(proxy)
+      }
       BridgeMessage.Signin -> callbacks.startCustomTabSignIn(target)
       is BridgeMessage.PushRegister ->
         callbacks.registerPush(target, parsed.vapidKey) { reply ->
@@ -535,8 +683,16 @@ class HubWebViewHost(
       override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
         val bound = hub ?: return
         if (url == null || url.startsWith("about:", ignoreCase = true)) return
-        // AA-06: a page load is a new page; it must say `share.ready` again before a share.
+        if (_pageState.value.keyChanged != null) {
+          // Nothing may load for a Hub whose identity no longer matches its pin.
+          view.stopLoading()
+          return
+        }
+        // AA-06: a page load is a new page; it must say `share.ready` again before a share,
+        // and `hello` again before a deep link: the previous page's reply proxy is dead.
         shareReady = false
+        helloSeen = false
+        replyProxy = null
         val decision = WebViewNavigationPolicy.decide(url, bound.origin)
         if (decision != WebViewNavigationPolicy.Decision.STAY) {
           // Defensive: a redirect the override above did not see must not load here.
@@ -558,6 +714,7 @@ class HubWebViewHost(
       override fun onPageFinished(view: WebView, url: String?) {
         val bound = hub ?: return
         if (url == null || url.startsWith("about:", ignoreCase = true)) return
+        if (_pageState.value.keyChanged != null) return
         if (WebViewNavigationPolicy.decide(url, bound.origin) != WebViewNavigationPolicy.Decision.STAY) return
         val error = if (errorUrl == null || errorUrl == url) loadError else LoadError.NONE
         errorUrl = null
@@ -578,6 +735,10 @@ class HubWebViewHost(
             _pageState.value = PageState(PageStatus.READY, bound.id)
             syncSession(WebViewSessionSync.Phase.PAGE_SETTLED, cleanLoad = true)
             if (resumed) ForegroundHub.setActiveConversation(bound.id, activeConversationOf(url))
+            if (pendingOpen != null) {
+              main.removeCallbacks(openFallback)
+              main.postDelayed(openFallback, HELLO_GRACE_MS)
+            }
           }
         }
       }
@@ -595,6 +756,7 @@ class HubWebViewHost(
 
       override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
         if (!request.isForMainFrame) return
+        if (_pageState.value.keyChanged != null) return
         val bound = hub ?: return
         errorUrl = request.url?.toString()
         loadError = LoadError.NETWORK
@@ -604,6 +766,7 @@ class HubWebViewHost(
 
       override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
         if (!request.isForMainFrame) return
+        if (_pageState.value.keyChanged != null) return
         if (loadError == LoadError.NETWORK) return
         errorUrl = request.url?.toString()
         loadError = LoadError.HTTP
@@ -614,6 +777,7 @@ class HubWebViewHost(
         // Never proceed: a wrong certificate on the Hub is exactly the case to refuse.
         handler.cancel()
         val bound = hub ?: return
+        if (_pageState.value.keyChanged != null) return
         val url = error.url
         if (url != null && WebViewNavigationPolicy.decide(url, bound.origin) != WebViewNavigationPolicy.Decision.STAY) return
         errorUrl = url
@@ -670,5 +834,8 @@ class HubWebViewHost(
 
   private companion object {
     const val SESSION_POLL_MS = 4_000L
+
+    /** How long a loaded page has to say `hello` before a queued deep link uses the URL hash. */
+    const val HELLO_GRACE_MS = 3_000L
   }
 }

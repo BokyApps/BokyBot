@@ -69,6 +69,8 @@ data class PhoneControlsState(
   val distributor: PushRegistry.DistributorStatus,
   val updateState: AppUpdateState,
   val autoDownloadOnWifi: Boolean,
+  /** The WebView's load gate found a changed Hub key (also when signed out). */
+  val pageKeyChange: HubWebViewHost.KeyChange? = null,
 )
 
 /** What the Phone Controls screen can do. */
@@ -156,15 +158,16 @@ private fun HubConnectionCard(state: PhoneControlsState, actions: PhoneControlsA
       StatusRow("Background connection", connectionLabel(state.connectionState))
       StatusRow("Session", if (state.signedIn) "Signed in" else "Signed out — sign in on the Hub page")
     }
-    val keyChanged = state.connectionState as? ConnectionState.HubKeyChanged
-    if (keyChanged != null) {
+    val offeredKey: String? =
+      (state.connectionState as? ConnectionState.HubKeyChanged)?.offeredKeyId ?: state.pageKeyChange?.offeredKeyId
+    if (state.connectionState is ConnectionState.HubKeyChanged || state.pageKeyChange != null) {
       Text(
         "This Hub presented a different identity key than the one this phone trusts. " +
           "Only trust it if you reinstalled or moved your Hub.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.error,
       )
-      OutlinedButton(onClick = { actions.onTrustNewHubKey(keyChanged.offeredKeyId) }) { Text("Trust new Hub key") }
+      OutlinedButton(onClick = { actions.onTrustNewHubKey(offeredKey) }) { Text("Trust new Hub key") }
     }
     @OptIn(ExperimentalLayoutApi::class)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -23,6 +23,7 @@ import dev.bokybot.app.push.NotificationPreferencesStore
 import dev.bokybot.app.push.Notifier
 import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.ConnectionState
+import dev.bokybot.app.rpc.HubIdentityProbe
 import dev.bokybot.app.rpc.HubRpcClient
 import dev.bokybot.app.rpc.OkHttpWsTransport
 import dev.bokybot.app.security.EncryptedHubSecretStore
@@ -106,6 +107,10 @@ class AppContainer(context: Context) {
   val activeClient: StateFlow<HubRpcClient?> = _activeClient.asStateFlow()
 
   private val wsTransport = OkHttpWsTransport(HubHttpClients.webSocketClient(baseHttpClient))
+
+  /** Verifies a pinned Hub's identity (hello only, no credential) before the WebView loads it. */
+  val hubIdentityProbe =
+    HubIdentityProbe(wsTransport, secretStore, allowLoopbackHttp = BuildConfig.DEBUG, clientVersion = BuildConfig.VERSION_NAME)
 
   val backgroundConnection: BackgroundConnectionController =
     AndroidBackgroundConnectionController(appContext, prefs)
@@ -195,10 +200,10 @@ class AppContainer(context: Context) {
   fun onTokenSaved(hubId: String) {
     val current = _activeClient.value
     if (current != null && current.hub.id == hubId) {
-      current.reconnectNow()
+      // A new or rotated session: a fresh client, so no socket, pending call, cached account
+      // or callback of the previous session survives (connectHub closes the old one).
       val hub = _activeHub.value?.takeIf { it.id == hubId } ?: current.hub
-      deviceAccess.onActiveHubChanged(hub, current)
-      backgroundConnection.sync(hub.name, secretStore.getSessionToken(hub.id) != null, current.connectionState.value)
+      connectHub(hub)
     } else {
       switchHub(hubId)
     }
@@ -227,14 +232,13 @@ class AppContainer(context: Context) {
     val token = secretStore.getSessionToken(hubId)
     secretStore.clearSessionToken(hubId)
     if (token != null) {
+      // While (and after) the cookie is deleted, a lingering copy of this signed-out session
+      // must never be adopted back from the WebView jar. A new sign-in is a new token.
+      rejectedTokenDigests[hubId] = digestOf(token)
       appScope.launch { authHttpClient.logout(hub.origin, token) }
     }
     webViewTokenDigests.remove(hubId)
-    if (_activeClient.value?.hub?.id == hubId) {
-      _activeClient.value?.clearLocalStateOnSignOut()
-    } else {
-      appScope.launch { hubCache.clear(hubId) }
-    }
+    restartClientAfterSignOut(hub)
     transcriptStore.markHubSignedOut(hubId)
     notificationPreferences.clear(hubId)
     notifier.cancelHub(hub)
@@ -281,16 +285,6 @@ class AppContainer(context: Context) {
       appUpdater.onActiveHubChanged(null)
       backgroundConnection.sync(null, false, null)
     }
-  }
-
-  fun createDownloaderForActiveHub(): Downloader? {
-    val hub = _activeHub.value ?: return null
-    return Downloader(
-      context = appContext,
-      origin = hub.origin,
-      allowLoopbackHttp = BuildConfig.DEBUG,
-      tokenProvider = { secretStore.getSessionToken(hub.id) },
-    )
   }
 
   fun ensureActiveHubConnectedForBackground(): Boolean {
@@ -496,11 +490,7 @@ class AppContainer(context: Context) {
     if (secretStore.getSessionToken(hubId) == null) return
     secretStore.clearSessionToken(hubId)
     webViewTokenDigests.remove(hubId)
-    if (_activeClient.value?.hub?.id == hubId) {
-      _activeClient.value?.clearLocalStateOnSignOut()
-    } else {
-      appScope.launch { hubCache.clear(hubId) }
-    }
+    restartClientAfterSignOut(hub)
     transcriptStore.markHubSignedOut(hubId)
     notificationPreferences.clear(hubId)
     notifier.cancelHub(hub)
@@ -519,6 +509,24 @@ class AppContainer(context: Context) {
       FavouriteBotWidget.updateHub(appContext, hub.id)
     } catch (_: Exception) {
       // Widget/shortcut updates must never take the shell down.
+    }
+  }
+
+  /**
+   * Ends the signed-out session for good: the active client for [hub] is closed and replaced
+   * by a fresh one (which finds no token and waits at AuthRequired), so a later sign-in
+   * always reconnects cleanly. The Hub's cached state is dropped either way.
+   */
+  private fun restartClientAfterSignOut(hub: Hub) {
+    // Synchronous (an in-memory map), so the fresh client can never hydrate the old state.
+    try {
+      hubCache.clear(hub.id)
+    } catch (_: Exception) {
+      // Nothing cached.
+    }
+    if (_activeClient.value?.hub?.id == hub.id) {
+      val current = _activeHub.value?.takeIf { it.id == hub.id } ?: hub
+      connectHub(current)
     }
   }
 

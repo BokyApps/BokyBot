@@ -9,6 +9,7 @@
     <string name="hub_name">Name (optional)</string>
     <string name="hub_address_error">Enter the Hub\'s https address</string>
     <string name="hub_duplicate_error">That Hub is already in the list</string>
+    <string name="hub_same_host_error">“%1$s” already uses this host name. Android shares sign-in cookies between ports of one host, so remove it first to add a Hub on another port.</string>
     <string name="hub_limit_error">The list is full (20 Hubs)</string>
     <string name="hub_hint">https://bokybot.example.com</string>
     <string name="hub_name_required">Give the Hub a name</string>
@@ -120,6 +121,11 @@
     <string name="offline_switch_hub">Switch Hub</string>
     <string name="phone_controls_title">Phone controls</string>
     <string name="phone_controls_back">Back to Hub</string>
+    <string name="shortcut_phone_controls_short">Phone controls</string>
+    <string name="shortcut_phone_controls_long">Open phone controls</string>
+    <string name="key_changed_title">%1$s has a new identity key</string>
+    <string name="key_changed_body">This Hub answered with a different identity key than the one this phone trusts, so the app did not open it or send your sign-in. If you replaced or reinstalled the Hub, review and trust the new key in Phone controls. Otherwise switch Hubs and check with whoever runs it.</string>
+    <string name="file_refused">That file cannot be attached</string>
     <string name="file_chooser_unavailable">No file picker is available on this phone</string>
     <string name="folder_picker_unavailable">No folder picker is available on this phone</string>
     <string name="notifications_blocked_hint">Allow notifications in Android notification settings</string>

@@ -137,7 +137,7 @@ Since 0.7.4 the app is a lean **Hub WebView shell** again: chats, wiki, tasks, u
 approvals and every other Hub feature are the Hub's live web UI (`web/HubWebViewHost.kt`), so a
 Hub update needs no new APK. Native Compose is kept only for first-run onboarding, the offline
 screen (Retry / Phone controls / Switch Hub) and **Phone Controls** (`ui/phone/`): Hub address,
-switcher, reconnect and sign out; phone notification permission, the background connection,
+switcher, reconnect and sign out (which also clears the page's storage and any waiting share); phone notification permission, the background connection,
 battery optimisation and Android's notification settings; the Device Access levels 1–4
 (`DeviceAccessSection`); and About & Updates. Notification *categories* are managed in the Hub's
 own Settings page and synced through `push.preferences.get` / `push.preferences.changed`.
@@ -157,6 +157,26 @@ after a *clean* same-origin load is a sign-out and clears the native token. A to
 refused is remembered by SHA-256 digest only and never copied in again. Native Sign out calls
 `/api/auth/logout` with the Bearer token, clears the token and expires the cookie
 (`Max-Age=0`) before reloading. Neither cookie values nor tokens are ever logged.
+
+**Hub identity before credentials.** For a Hub whose identity key is already pinned, every
+WebView load waits for `HubIdentityProbe` (a `client.hello` over `/ws/client`, no cookie, no
+`client.auth`): only the pinned key lets the page load and the cookie be injected. Another key
+shows a "new identity key" screen (Phone Controls to review and trust it, or Switch Hub); an
+unreachable Hub shows the offline screen. A key change the background connection sees unloads
+the page the same way.
+
+**One Hub per host name.** The WebView's single cookie jar shares cookies across the ports of a
+host (RFC 6265 §8.5), so a second Hub on an already used host name (any port) is refused, and
+on every Hub switch the outgoing Hub's `boky_session` is removed from the jar (its next load
+re-injects the native token). Sign-out detection never acts before a load, never on an
+unreadable or malformed cookie, and a signed-out token is never adopted back from the jar.
+
+**`/desktop` stays out of the privileged frame.** The Hub's proxied desktop boxes under
+`/desktop/` run with a relaxed CSP, so a top-level navigation there opens in a Custom Tab, and
+bridge messages are refused while the top frame shows that path.
+
+Phone Controls is also a static launcher shortcut (long-press the app icon), so it stays
+reachable when a Hub page misbehaves.
 
 Picked JPEGs that lack their `FF D9` end marker are repaired before the page gets them
 (`web/FileUploadNormalizerHelper.kt`, at most 32 MiB read; repaired copies in
