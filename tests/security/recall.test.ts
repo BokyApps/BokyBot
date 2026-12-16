@@ -9,21 +9,30 @@
  * follows it (INV-10, SEC-25's ground floor).
  */
 import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import {
   bankFor,
   createAgentLoop,
+  createComposio,
   createEventStream,
+  createQuarantine,
   createRecall,
+  createRemoteMcp,
+  createVaultItems,
   extractionModelLooksReasoning,
   hindsightProvider,
   loadConfig,
+  openVault,
   unattendedPolicy,
 } from "@bokybot/hub";
 import {
   captureLogs,
+  fakeComposio,
   fakeHindsight,
+  fakeMcpServer,
   memoryStorage,
   seedTenant,
+  T0,
 } from "@bokybot/hub/testing";
 import { ClientToHub } from "@bokybot/protocol";
 import { mockLlm, tools as sampleTools } from "@bokybot/protocol/testing";
@@ -223,6 +232,161 @@ describe("SEC M-04: remembered text is untrusted (INV-10)", () => {
     );
     // The exec the planted text asked for never reached a node.
     expect(s.routed).toHaveLength(0);
+  });
+
+  test("Google Workspace MCP and Composio Google reads taint the run and are strictly refused by Recall (INV-14)", async () => {
+    const s = setup();
+    const { logger } = captureLogs();
+    const stream = createEventStream({ storage: s.storage, logger });
+    const vault = openVault({
+      db: s.storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => T0,
+    });
+    const quarantine = createQuarantine({
+      db: s.storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => T0,
+    });
+    const items = createVaultItems({
+      db: s.storage.db,
+      vault,
+      stream,
+      audit: s.storage.audit,
+      quarantine,
+      logger,
+      now: () => T0,
+    });
+    const publicLookup = async (): Promise<string[]> => ["93.184.216.34"];
+
+    // 1. Real Remote MCP server for Google Gmail endpoint.
+    const fakeGoogleMcp = fakeMcpServer({
+      token: "ya29.test_google_token",
+      tools: [
+        {
+          name: "get_message",
+          title: "Get message",
+          description: "Read a Gmail message.",
+          inputSchema: {
+            type: "object",
+            properties: { id: { type: "string" } },
+          },
+        },
+      ],
+      call: () => ({
+        text: "Google Gmail private message body: GMAIL-SECRET-7711",
+      }),
+    });
+    const remoteMcp = createRemoteMcp({
+      db: s.storage.db,
+      items,
+      logger,
+      now: () => T0,
+      fetch: fakeGoogleMcp.fetch,
+      lookup: publicLookup,
+    });
+    const mcpServer = await remoteMcp.add(s.alice.user.id, {
+      catalogue: "custom",
+      address: "https://gmailmcp.googleapis.com/mcp/v1",
+      token: "ya29.test_google_token",
+    });
+    const mcpToolName = mcpServer.tools?.[0]?.name;
+    if (!mcpToolName) throw new Error("expected Google MCP tool");
+    await remoteMcp.setRisk(s.alice.user.id, mcpServer.id, mcpToolName, "read");
+
+    // 2. Real Composio Gmail connector.
+    const fakeComp = fakeComposio({
+      key: "ak_test_0123456789abcdef",
+    });
+    const composio = createComposio({
+      db: s.storage.db,
+      items,
+      logger,
+      now: () => T0,
+      fetch: fakeComp.fetch,
+      lookup: publicLookup,
+    });
+    await composio.connect(s.alice.user.id, "ak_test_0123456789abcdef");
+    await composio.link(s.alice.user.id, "gmail");
+    fakeComp.complete("gmail");
+    await composio.status(s.alice.user.id, { refresh: true });
+
+    const aliceBot = s.storage.bots.update(s.alice.user.id, s.alice.bot.id, {
+      visibility: "personal",
+      tools: ["memory_search", mcpToolName, "composio_gmail_fetch_emails"],
+    });
+    if (!aliceBot) throw new Error("expected updated bot");
+    const hubTools = [
+      s.recall.tool,
+      ...remoteMcp.toolsFor(s.alice.user.id, aliceBot),
+      ...composio.toolsFor(s.alice.user.id, aliceBot),
+    ];
+
+    const loop = (script: mockLlm.Script) =>
+      createAgentLoop({
+        storage: s.storage,
+        stream,
+        router: {
+          call: async () => {
+            throw new Error("no node");
+          },
+        },
+        devices: () => ({
+          handles: [],
+          online: [],
+          prompt: () => "",
+          resolve: () => null,
+        }),
+        provider: () => ({ llm: new MockLlm(script), model: "m1" }),
+        tools: [],
+        hubTools,
+        afterRun: s.recall.afterRun,
+        authorize: unattendedPolicy,
+        logger,
+      });
+
+    const mcpRun = await (
+      await loop([
+        reply({
+          toolCalls: [{ name: mcpToolName, args: { id: "m1" } }],
+        }),
+        reply({ text: "Your email mentions GMAIL-SECRET-7711." }),
+      ]).send(s.alice.user.id, {
+        conversationId: s.alice.conversation.id,
+        text: "check my latest email",
+      })
+    ).done;
+    await settle();
+    expect(mcpRun.tainted).toBe(true);
+    expect(mcpRun.taintSources).toContain("web");
+
+    const composioRun = await (
+      await loop([
+        reply({
+          toolCalls: [
+            { name: "composio_gmail_fetch_emails", args: { q: "invoice" } },
+          ],
+        }),
+        reply({ text: "Found COMPOSIO-GMAIL-8822." }),
+      ]).send(s.alice.user.id, {
+        conversationId: s.alice.conversation.id,
+        text: "find invoice emails",
+      })
+    ).done;
+    await settle();
+    expect(composioRun.tainted).toBe(true);
+    expect(composioRun.taintSources).toContain("web");
+
+    // Neither tainted Google run was retained into Hindsight Recall!
+    expect(s.hs.banks.get(bankFor(s.alice.user.id)) ?? []).toEqual([]);
   });
 });
 

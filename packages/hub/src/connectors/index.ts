@@ -91,6 +91,16 @@ export {
   trustedAuthDomain,
 } from "./email-auth.ts";
 export {
+  GOOGLE_DISCONNECT_TOMBSTONE,
+  GOOGLE_WORKSPACE_COMPOSIO_SLUG_SET,
+  GOOGLE_WORKSPACE_COMPOSIO_SLUGS,
+  isGoogleComposioToolkit,
+  isGoogleMcpConnector,
+  purgeGoogleComposioTraces,
+  purgeGoogleMcpTraces,
+  purgeTraceToolResults,
+} from "./google-cleanup.ts";
+export {
   type AdvancedHint,
   advanceEmail,
   type InferOutcome,
@@ -137,7 +147,9 @@ export {
   McpAuthError,
   type McpAuthFailure,
   type McpAuthOptions,
+  type McpConfidentialAuthMethod,
   type McpOAuthTokens,
+  type McpTokenAuthMethod,
   newPkce,
   stateHash,
 } from "./mcp-oauth.ts";

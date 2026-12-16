@@ -8,6 +8,7 @@
       "mxSuffixes": ["google.com", "googlemail.com"],
       "help": "Make an app password at myaccount.google.com/apppasswords (needs 2-Step Verification). Use that app password, not your normal Google password.",
       "helpUrl": "https://myaccount.google.com/apppasswords",
+      "notice": "Heads up: Gmail IMAP/SMTP App Passwords don't work with Google Advanced Protection or many Workspace organizations, and sit in a gray area vs Google's official AI-agent MCP policy. For AI agents, use the official Google Gmail MCP preset under MCP servers.",
       "imap": { "host": "imap.gmail.com", "port": 993, "security": "ssl" },
       "smtp": { "host": "smtp.gmail.com", "port": 465, "security": "ssl" },
       "gmail": true

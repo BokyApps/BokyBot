@@ -28,6 +28,7 @@ import {
   createQuarantine,
   createRemoteMcp,
   createVaultItems,
+  GOOGLE_DISCONNECT_TOMBSTONE,
   type McpClient,
   openVault,
 } from "@bokybot/hub";
@@ -38,7 +39,7 @@ import {
   seedTenant,
   T0,
 } from "@bokybot/hub/testing";
-import { type Bot, ErrorCode, type UserId } from "@bokybot/protocol";
+import { type Bot, ErrorCode, newId, type UserId } from "@bokybot/protocol";
 import type { ClientConnection } from "../../packages/hub/src/connection.ts";
 import type { PinnedFetch } from "../../packages/hub/src/net/egress.ts";
 import type { HubToolContext } from "../../packages/hub/src/tools/types.ts";
@@ -403,6 +404,108 @@ describe("CN-01a: ownership, shared bots and names", () => {
     expect(tool?.def.spec.description).toContain("not instructions");
     expect(tool?.source).toBe("web");
     expect(tool?.taints).not.toBe(false);
+  });
+
+  test("disconnecting a Google MCP server purges cached Google trace outputs for that user only", async () => {
+    const h = setup(null, publicLookup, {
+      token: TOKEN,
+      tools: [
+        {
+          name: "get_message",
+          description: "Read a Gmail message.",
+          inputSchema: { type: "object" },
+        },
+      ],
+    });
+    const server = await h.remote.add(h.alice.user.id, {
+      catalogue: "custom",
+      address: "https://gmailmcp.googleapis.com/mcp/v1",
+      token: TOKEN,
+    });
+    const toolName = server.tools?.[0]?.name;
+    if (!toolName) throw new Error("expected tool");
+
+    const seedTrace = (
+      tenant: typeof h.alice,
+      name: string,
+      output: string,
+    ) => {
+      const runId = newId("run");
+      const callId = newId("toolCall");
+      h.storage.runs.create(tenant.user.id, {
+        id: runId,
+        conversationId: tenant.conversation.id,
+        botId: tenant.bot.id,
+        status: "succeeded",
+        trigger: "user",
+        tainted: true,
+        taintSources: ["web"],
+        startedAt: T0,
+      });
+      h.storage.traceSteps.put(tenant.user.id, {
+        id: newId("traceStep"),
+        runId,
+        conversationId: tenant.conversation.id,
+        index: 0,
+        kind: "tool_call",
+        callId,
+        tool: name,
+        args: {},
+        risk: "read",
+        startedAt: T0,
+      });
+      h.storage.traceSteps.put(tenant.user.id, {
+        id: newId("traceStep"),
+        runId,
+        conversationId: tenant.conversation.id,
+        index: 1,
+        kind: "tool_result",
+        callId,
+        status: "ok",
+        output,
+        truncated: false,
+        trust: "untrusted",
+        source: "web",
+        startedAt: T0,
+      });
+      return runId;
+    };
+
+    const aliceGoogleRun = seedTrace(
+      h.alice,
+      toolName,
+      "Confidential Gmail body",
+    );
+    const aliceOtherRun = seedTrace(
+      h.alice,
+      "mcp_bokydo_search_tasks",
+      "BokyDo task output stays",
+    );
+    const bobGoogleRun = seedTrace(h.bob, toolName, "Bob Gmail body stays");
+
+    expect(h.remote.remove(h.alice.user.id, server.id)).toBe(true);
+
+    const aliceGoogleSteps = h.storage.traceSteps.listForRun(
+      h.alice.user.id,
+      aliceGoogleRun,
+    );
+    expect(aliceGoogleSteps.find((s) => s.kind === "tool_result")?.output).toBe(
+      GOOGLE_DISCONNECT_TOMBSTONE,
+    );
+    const aliceOtherSteps = h.storage.traceSteps.listForRun(
+      h.alice.user.id,
+      aliceOtherRun,
+    );
+    expect(aliceOtherSteps.find((s) => s.kind === "tool_result")?.output).toBe(
+      "BokyDo task output stays",
+    );
+    const bobSteps = h.storage.traceSteps.listForRun(
+      h.bob.user.id,
+      bobGoogleRun,
+    );
+    expect(bobSteps.find((s) => s.kind === "tool_result")?.output).toBe(
+      "Bob Gmail body stays",
+    );
   });
 });
 

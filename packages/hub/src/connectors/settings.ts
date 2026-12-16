@@ -60,6 +60,7 @@ const Preset = z.object({
   mxSuffixes: z.array(z.string().min(1).max(255)).max(16).optional(),
   help: z.string().min(1).max(400).optional(),
   helpUrl: z.string().max(2048).optional(),
+  notice: z.string().min(1).max(500).optional(),
   unavailable: z.string().min(1).max(400).optional(),
   imap: PresetServer.optional(),
   smtp: PresetServer.optional(),
@@ -120,12 +121,14 @@ export function presetSettings(preset: EmailPreset): EmailSettings | undefined {
 export function providerHelp(preset: EmailPreset | undefined): {
   help?: string;
   helpUrl?: string;
+  notice?: string;
   unavailable?: string;
 } {
   if (!preset) return {};
   return {
     ...(preset.help !== undefined ? { help: preset.help } : {}),
     ...(preset.helpUrl !== undefined ? { helpUrl: preset.helpUrl } : {}),
+    ...(preset.notice !== undefined ? { notice: preset.notice } : {}),
     ...(preset.unavailable !== undefined
       ? { unavailable: preset.unavailable }
       : {}),

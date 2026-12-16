@@ -240,6 +240,10 @@ describe("no secrets in the schema", () => {
     // discovery read and every request is checked against.
     "mcp_connectors.oauth_token_endpoint",
     "mcp_oauth_pending.token_endpoint",
+    // Static confidential OAuth client secret vault references (`vlt_…`). The secret itself
+    // is AES-256-GCM encrypted in `vault_entries`, never stored in plaintext.
+    "mcp_connectors.oauth_client_secret_ref",
+    "mcp_oauth_pending.client_secret_ref",
     // External Bot Bridge: the bearer token's SHA-256 digest and its first characters for
     // display (neither authenticates), and a vault ref to the sealed webhook secret.
     "external_apps.token_hash",

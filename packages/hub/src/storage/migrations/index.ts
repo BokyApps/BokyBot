@@ -51,6 +51,7 @@ import { v127BotDeviceApprovalModes } from "./v127_bot_device_approval_modes.ts"
 import { v128UserUiPreferences } from "./v128_user_ui_preferences.ts";
 import { v129DeviceDefaultName } from "./v129_device_default_name.ts";
 import { v130UserDictationPreferences } from "./v130_user_dictation_preferences.ts";
+import { v131McpOauthStaticClientAndGooglePresets } from "./v131_mcp_oauth_static_client_and_google_presets.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -91,6 +92,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v128UserUiPreferences,
   v129DeviceDefaultName,
   v130UserDictationPreferences,
+  v131McpOauthStaticClientAndGooglePresets,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

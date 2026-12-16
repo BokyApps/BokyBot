@@ -30,6 +30,8 @@ export const ConnectorProviderView = z.object({
   /** Plain words, shown under the form's password field. */
   help: z.string().min(1).max(400).optional(),
   helpUrl: z.string().max(2048).optional(),
+  /** Optional non-blocking heads-up note shown when this provider is selected. */
+  notice: z.string().min(1).max(500).optional(),
   /** Present when this provider needs a different sign-in; connecting is refused. */
   unavailable: z.string().min(1).max(400).optional(),
 });
@@ -380,12 +382,46 @@ export const McpConnectorToolView = z.object({
 });
 export type McpConnectorToolView = z.infer<typeof McpConnectorToolView>;
 
-/** One connected remote MCP server. Never its token. */
+export const McpCatalogueId = z.enum([
+  "bokydo",
+  "custom",
+  "google_gmail",
+  "google_calendar",
+  "google_drive",
+  "google_docs",
+  "google_sheets",
+  "google_tasks",
+]);
+export type McpCatalogueId = z.infer<typeof McpCatalogueId>;
+
+/**
+ * Fixed `McpServerName`-compatible slugs (`^[a-z][a-z0-9]{0,15}$`) for built-in MCP
+ * presets, shared between the Hub and UI so `mcp_<slug>_<tool>` names stay in exact
+ * agreement and within the 64-character tool-name limit.
+ */
+export const MCP_CATALOGUE_SLUGS: Readonly<
+  Partial<Record<McpCatalogueId, string>>
+> = {
+  bokydo: "bokydo",
+  google_gmail: "ggmail",
+  google_calendar: "gcalendar",
+  google_drive: "gdrive",
+  google_docs: "gdocs",
+  google_sheets: "gsheets",
+  google_tasks: "gtasks",
+};
+
+/** True for official Google Workspace MCP catalogue presets. */
+export function isGoogleMcpCatalogue(id: McpCatalogueId): boolean {
+  return id.startsWith("google_");
+}
+
+/** One connected remote MCP server. Never its token or client secret. */
 export const McpConnectorView = z.object({
   id: ConnectorId,
   /** The catalogue entry it came from, or `custom` for "Add an MCP server by address". */
-  catalogueId: z.enum(["bokydo", "custom"]),
-  /** A person-facing name: "BokyDo", or the server's host. */
+  catalogueId: McpCatalogueId,
+  /** A person-facing name: "BokyDo", "Google Gmail", or the server's host. */
   name: z.string().min(1).max(120),
   /** The endpoint the Hub calls, `https:` only, without a user, query or fragment. */
   address: z.string().min(1).max(2048),
@@ -395,6 +431,10 @@ export const McpConnectorView = z.object({
    * revoked), so the tile shows "Sign in again" and nothing is called until it is done.
    */
   status: z.enum(["connected", "error", "needs_sign_in"]),
+  /** Non-secret OAuth client id saved for this connector, when present (helps re-auth UX). */
+  clientId: z.string().min(1).max(256).optional(),
+  /** True when a confidential OAuth client secret is sealed in the Secret Vault. */
+  hasClientSecret: z.boolean().optional(),
   /** Why the last refresh failed, in plain words; never a token. */
   lastError: z.string().min(1).max(300).optional(),
   /** The tools a bot may be offered, at most 128. */
@@ -405,14 +445,18 @@ export const McpConnectorView = z.object({
 });
 export type McpConnectorView = z.infer<typeof McpConnectorView>;
 
-/** One tile under "MCP servers": BokyDo, and the generic add-by-address form. */
+/** One tile under "MCP servers": BokyDo, official Google Workspace presets, and custom. */
 export const McpCatalogueEntry = z.object({
-  id: z.enum(["bokydo", "custom"]),
+  id: McpCatalogueId,
   name: z.string().min(1).max(64),
   /** One emoji, so the grid reads without an icon font. */
   icon: z.string().min(1).max(16),
   /** One line on what it gives the user's bots. */
   blurb: z.string().min(1).max(300),
+  /** Optional short badge shown next to the preset name (e.g. "Official Google MCP"). */
+  badge: z.string().min(1).max(48).optional(),
+  /** Fixed or pre-filled official endpoint URL for this preset, when applicable. */
+  defaultAddress: z.string().min(1).max(2048).optional(),
   /** What the address field asks for, in a person's words. */
   addressLabel: z.string().min(1).max(80),
   addressHint: z.string().max(300).optional(),
@@ -427,6 +471,20 @@ export const McpCatalogueEntry = z.object({
    * server that supports sign-in works without a catalogue change.
    */
   signIn: z.boolean().optional(),
+  /** True when this preset uses OAuth exclusively (no PAT fallback, never anonymous). */
+  oauthOnly: z.boolean().optional(),
+  /** True when this preset requires a static confidential OAuth client ID + client secret. */
+  confidentialClient: z.boolean().optional(),
+  /** True when authorization should request offline refresh tokens (`access_type=offline`). */
+  offlineAccess: z.boolean().optional(),
+  /** Curated default OAuth scopes preferred over requesting every `scopes_supported` entry. */
+  defaultScopes: z.array(z.string().min(1).max(160)).max(32).optional(),
+  /** Plain-English setup instructions shown in the preset's connect form. */
+  setupSteps: z.array(z.string().min(1).max(400)).max(12).optional(),
+  /** Optional HTTPS link to the provider's OAuth client setup console. */
+  setupUrl: z.string().max(2048).optional(),
+  /** Optional concise data-retention / disconnect-cleanup note for this preset. */
+  retentionNote: z.string().min(1).max(400).optional(),
   /**
    * CN-01b: a client id registered once for this server, for a server whose authorization
    * server has no dynamic registration (RFC 7591). A public client: not a secret.
@@ -438,28 +496,31 @@ export type McpCatalogueEntry = z.infer<typeof McpCatalogueEntry>;
 /**
  * What `mcp.add` takes. The address is the one a person knows ("https://todo.example.com");
  * the Hub works out the MCP endpoint (`/mcp` when there is no path). A token is optional
- * for a server that needs none. `clientId` (CN-01b) is only a fallback for a server whose
- * authorization server can't register BokyBot; normally the field is absent.
+ * for a server that needs none. `clientId` / `clientSecret` are used for OAuth servers
+ * without dynamic registration or that require a confidential client (such as Google
+ * Workspace MCP servers); `clientSecret` is sealed in the Secret Vault and never returned.
  */
 export const McpConnectorAddParams = z.object({
-  catalogue: z.enum(["bokydo", "custom"]),
+  catalogue: McpCatalogueId,
   address: z.string().trim().min(1).max(2048),
   token: z.string().min(1).max(4096).optional(),
   clientId: z.string().trim().min(1).max(256).optional(),
+  clientSecret: z.string().min(1).max(4096).optional(),
 });
 export type McpConnectorAddParams = z.infer<typeof McpConnectorAddParams>;
 
 /**
  * CN-01b: start signing in to a remote MCP server. Either a new server (`catalogue` and
  * `address`, exactly as the tile asked) or a saved one (`id`, from its "Sign in again"
- * button). `clientId` is the same fallback as above: only a server without dynamic
- * registration needs one, and a catalogue entry may name it instead.
+ * button). `clientId` and `clientSecret` supply static OAuth credentials for servers
+ * without dynamic registration or requiring confidential clients.
  */
 export const McpSignInParams = z.object({
   id: ConnectorId.optional(),
-  catalogue: z.enum(["bokydo", "custom"]).optional(),
+  catalogue: McpCatalogueId.optional(),
   address: z.string().trim().min(1).max(2048).optional(),
   clientId: z.string().trim().min(1).max(256).optional(),
+  clientSecret: z.string().min(1).max(4096).optional(),
 });
 export type McpSignInParams = z.infer<typeof McpSignInParams>;
 

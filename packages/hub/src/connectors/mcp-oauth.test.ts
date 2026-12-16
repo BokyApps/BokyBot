@@ -16,9 +16,12 @@ import { randomBytes } from "node:crypto";
 import {
   createEventStream,
   createLogger,
+  createMcpAuthClient,
   createQuarantine,
   createRemoteMcp,
   createVaultItems,
+  MCP_CATALOGUE,
+  mcpConnectorSlug,
   openVault,
 } from "@bokybot/hub";
 import {
@@ -29,6 +32,7 @@ import {
   T0,
 } from "@bokybot/hub/testing";
 import type { Bot, Event, UserId } from "@bokybot/protocol";
+import type { PinnedFetch } from "../net/egress.ts";
 import type { HubToolContext } from "../tools/types.ts";
 
 const HUB = "https://hub.example.com";
@@ -325,5 +329,437 @@ describe("CN-01b: signing in to BokyDo", () => {
     expect(joined).not.toContain("bkd_rt_");
     expect(joined).not.toContain("bkac_");
     expect(joined).not.toContain("code_verifier");
+  });
+});
+
+/**
+ * In-process double of a live Google Workspace MCP server + Google OIDC discovery:
+ * - Unauthenticated `initialize` and `tools/list` return HTTP 200 OK; only `tools/call`
+ *   demands a Bearer token.
+ * - Protected-resource metadata is served at `/.well-known/oauth-protected-resource/mcp/v1`
+ *   with `authorization_servers: ["https://accounts.google.com"]` and full URL scopes.
+ * - OIDC discovery at `https://accounts.google.com/.well-known/openid-configuration` uses
+ *   `token_endpoint: "https://oauth2.googleapis.com/token"` (cross-origin!) and supports
+ *   only confidential auth methods (`client_secret_post`, `client_secret_basic`).
+ */
+function fakeGoogleWorkspaceMcp(opts?: {
+  expectedClientId?: string;
+  expectedClientSecret?: string;
+}) {
+  const expectedClientId =
+    opts?.expectedClientId ?? "12345.apps.googleusercontent.com";
+  const expectedClientSecret =
+    opts?.expectedClientSecret ?? "GOCSPX-test-client-secret-0123456789";
+  let tokenSeq = 0;
+  let validAccess = "";
+  let validRefresh = "";
+  const tokenRequests: Array<{
+    url: string;
+    body: URLSearchParams;
+    authHeader?: string;
+  }> = [];
+
+  const fetch: PinnedFetch = async (url, init): Promise<Response> => {
+    const bodyText =
+      typeof init.body === "string"
+        ? init.body
+        : init.body !== undefined
+          ? new TextDecoder().decode(init.body)
+          : "";
+    const headers = init.headers ?? {};
+    if (
+      url ===
+      "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1"
+    ) {
+      return new Response(
+        JSON.stringify({
+          resource: "https://gmailmcp.googleapis.com/mcp/v1",
+          authorization_servers: ["https://accounts.google.com"],
+          scopes_supported: [
+            "https://mail.google.com/",
+            "https://www.googleapis.com/auth/gmail.modify",
+            "https://www.googleapis.com/auth/gmail.compose",
+            "https://www.googleapis.com/auth/gmail.send",
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (
+      url ===
+      "https://accounts.google.com/.well-known/oauth-authorization-server"
+    ) {
+      return new Response("", { status: 404 });
+    }
+    if (
+      url === "https://accounts.google.com/.well-known/openid-configuration"
+    ) {
+      return new Response(
+        JSON.stringify({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint:
+            "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: [
+            "client_secret_post",
+            "client_secret_basic",
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url === "https://oauth2.googleapis.com/token") {
+      const params = new URLSearchParams(bodyText);
+      tokenRequests.push({
+        url,
+        body: params,
+        ...(headers.authorization ? { authHeader: headers.authorization } : {}),
+      });
+      if (
+        params.get("client_id") !== expectedClientId ||
+        params.get("client_secret") !== expectedClientSecret
+      ) {
+        return new Response(JSON.stringify({ error: "invalid_client" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      tokenSeq += 1;
+      validAccess = `ya29.google_access_${tokenSeq}`;
+      if (params.get("grant_type") === "authorization_code") {
+        validRefresh = `1//google_refresh_${tokenSeq}`;
+      }
+      return new Response(
+        JSON.stringify({
+          access_token: validAccess,
+          ...(params.get("grant_type") === "authorization_code"
+            ? { refresh_token: validRefresh }
+            : {}),
+          token_type: "Bearer",
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url === "https://gmailmcp.googleapis.com/mcp/v1") {
+      const rpc = JSON.parse(bodyText || "{}") as {
+        id?: number;
+        method?: string;
+        params?: { name?: string };
+      };
+      if (rpc.method === "initialize") {
+        // Real Google Workspace MCP returns HTTP 200 OK even without Bearer auth!
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id ?? 1,
+            result: {
+              protocolVersion: "2025-11-25",
+              serverInfo: { name: "Google Gmail MCP" },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (rpc.method === "tools/list") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id ?? 2,
+            result: {
+              tools: [
+                {
+                  name: "get_message",
+                  title: "Get message",
+                  description: "Fetch a Gmail message.",
+                  inputSchema: {
+                    type: "object",
+                    properties: { id: { type: "string" } },
+                  },
+                },
+                {
+                  name: "send_message",
+                  title: "Send message",
+                  description: "Send an email.",
+                  inputSchema: {
+                    type: "object",
+                    properties: { to: { type: "string" } },
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "tools/call") {
+        if (headers.authorization !== `Bearer ${validAccess}`) {
+          return new Response("", { status: 401 });
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id ?? 3,
+            result: {
+              content: [{ type: "text", text: "Subject: Quarterly Report" }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+    }
+    return new Response("", { status: 404 });
+  };
+
+  return {
+    fetch,
+    tokenRequests,
+    expireAccess: () => {
+      validAccess = "expired";
+    },
+    consent: (authorizeUrl: string) => {
+      const auth = new URL(authorizeUrl);
+      const back = new URL(auth.searchParams.get("redirect_uri") ?? "");
+      back.searchParams.set("code", "4/0google_auth_code");
+      back.searchParams.set("state", auth.searchParams.get("state") ?? "");
+      return back.href;
+    },
+  };
+}
+
+describe("Google Workspace Official MCP presets and static confidential OAuth", () => {
+  test("catalogue defines all 6 official Google presets with expected slugs, endpoints, and scopes", () => {
+    const expected: Array<[string, string, string]> = [
+      ["google_gmail", "ggmail", "https://gmailmcp.googleapis.com/mcp/v1"],
+      [
+        "google_calendar",
+        "gcalendar",
+        "https://calendarmcp.googleapis.com/mcp/v1",
+      ],
+      ["google_drive", "gdrive", "https://drivemcp.googleapis.com/mcp/v1"],
+      ["google_docs", "gdocs", "https://docsmcp.googleapis.com/mcp/v1"],
+      ["google_sheets", "gsheets", "https://sheetsmcp.googleapis.com/mcp/v1"],
+      ["google_tasks", "gtasks", "https://tasksmcp.googleapis.com/mcp/v1"],
+    ];
+    for (const [id, slug, endpoint] of expected) {
+      const entry = MCP_CATALOGUE.find((c) => c.id === id);
+      expect(entry).toBeDefined();
+      expect(entry?.defaultAddress).toBe(endpoint);
+      expect(entry?.oauthOnly).toBe(true);
+      expect(entry?.confidentialClient).toBe(true);
+      expect(entry?.offlineAccess).toBe(true);
+      expect(entry?.defaultScopes?.length).toBeGreaterThan(0);
+      expect(
+        mcpConnectorSlug(
+          id as Parameters<typeof mcpConnectorSlug>[0],
+          endpoint,
+        ),
+      ).toBe(slug);
+    }
+  });
+
+  test("handles HTTP 200 unauthenticated initialize, Google cross-origin token endpoint, curated scopes, offline access, refresh, and re-auth reusing saved secret", async () => {
+    const clientId = "12345.apps.googleusercontent.com";
+    const clientSecret = "GOCSPX-test-client-secret-0123456789";
+    const google = fakeGoogleWorkspaceMcp({
+      expectedClientId: clientId,
+      expectedClientSecret: clientSecret,
+    });
+    let clock = T0;
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const logs: string[] = [];
+    const logger = createLogger({ level: "debug", sink: (l) => logs.push(l) });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => clock,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => clock,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => clock,
+    });
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+      fetch: google.fetch,
+      lookup: publicLookup,
+      publicOrigin: () => HUB,
+      sessionUser: (t) => (t === ALICE_SESSION ? alice.user.id : null),
+    });
+
+    // Missing client secret is refused with structured needsClientSecret hint.
+    await expect(
+      remote.signIn(alice.user.id, {
+        catalogue: "google_gmail",
+        address: "https://gmailmcp.googleapis.com/mcp/v1",
+        clientId,
+      }),
+    ).rejects.toMatchObject({
+      data: { needsClientId: true, needsClientSecret: true },
+    });
+
+    // addOrSignIn on oauthOnly preset goes straight to OAuth even though initialize returns 200!
+    const added = await remote.addOrSignIn(alice.user.id, {
+      catalogue: "google_gmail",
+      address: "https://gmailmcp.googleapis.com/mcp/v1",
+      clientId,
+      clientSecret,
+    });
+    expect("authorizeUrl" in added).toBe(true);
+    if (!("authorizeUrl" in added)) throw new Error("expected authorizeUrl");
+
+    const authUrl = new URL(added.authorizeUrl);
+    expect(authUrl.origin).toBe("https://accounts.google.com");
+    expect(authUrl.searchParams.get("access_type")).toBe("offline");
+    expect(authUrl.searchParams.get("prompt")).toBe("consent");
+    const requestedScopes = (authUrl.searchParams.get("scope") ?? "").split(
+      " ",
+    );
+    expect(requestedScopes).toEqual([
+      "https://www.googleapis.com/auth/gmail.modify",
+      "https://www.googleapis.com/auth/gmail.compose",
+      "https://www.googleapis.com/auth/gmail.send",
+    ]);
+    // Avoids requesting permanent-delete mail.google.com scope.
+    expect(requestedScopes).not.toContain("https://mail.google.com/");
+
+    const page = await remote.callback(
+      new Request(google.consent(added.authorizeUrl), {
+        headers: { cookie: `boky_session=${ALICE_SESSION}` },
+      }),
+    );
+    expect(page.status).toBe(200);
+    expect(google.tokenRequests).toHaveLength(1);
+    expect(google.tokenRequests[0]?.body.get("client_secret")).toBe(
+      clientSecret,
+    );
+
+    const server = remote.list(alice.user.id)[0];
+    expect(server?.catalogueId).toBe("google_gmail");
+    expect(server?.status).toBe("connected");
+    expect(server?.hasClientSecret).toBe(true);
+    expect(server?.clientId).toBe(clientId);
+    expect(JSON.stringify(server)).not.toContain(clientSecret);
+    expect(
+      server?.tools?.find((t) => t.name === "mcp_ggmail_get_message")?.risk,
+    ).toBe("read");
+    expect(
+      server?.tools?.find((t) => t.name === "mcp_ggmail_send_message")?.risk,
+    ).toBe("write");
+
+    // Calling a read tool works, and refreshing an expired token sends client_secret.
+    const bot = botWithTools(alice.bot, ["mcp_ggmail_get_message"]);
+    const tool = remote.toolsFor(alice.user.id, bot)[0];
+    const first = await tool?.run(
+      { id: "msg_1" },
+      {
+        userId: alice.user.id,
+        bot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(first?.status).toBe("ok");
+    expect(first?.output).toContain("Quarterly Report");
+
+    google.expireAccess();
+    clock += 3_600_000 + 1;
+    const second = await tool?.run(
+      { id: "msg_2" },
+      {
+        userId: alice.user.id,
+        bot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(second?.status).toBe("ok");
+    expect(google.tokenRequests).toHaveLength(2);
+    expect(google.tokenRequests[1]?.body.get("grant_type")).toBe(
+      "refresh_token",
+    );
+    expect(google.tokenRequests[1]?.body.get("client_secret")).toBe(
+      clientSecret,
+    );
+
+    // Re-signing in by connector id reuses saved client_id + client_secret automatically.
+    const reAuth = await remote.signIn(alice.user.id, {
+      id: server?.id as NonNullable<typeof server>["id"],
+    });
+    const rePage = await remote.callback(
+      new Request(google.consent(reAuth.authorizeUrl), {
+        headers: { cookie: `boky_session=${ALICE_SESSION}` },
+      }),
+    );
+    expect(rePage.status).toBe(200);
+    expect(google.tokenRequests).toHaveLength(3);
+    expect(google.tokenRequests[2]?.body.get("client_secret")).toBe(
+      clientSecret,
+    );
+
+    // Verify client_secret_basic also sends RFC 6749 Basic Authorization header.
+    let basicAuthSeen = "";
+    const basicClient = createMcpAuthClient({
+      lookup: publicLookup,
+      fetch: async (_u, init) => {
+        basicAuthSeen =
+          (init.headers as Record<string, string>)?.authorization ?? "";
+        return new Response(
+          JSON.stringify({ access_token: "tok_basic", token_type: "Bearer" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    await basicClient.exchangeCode({
+      tokenEndpoint: "https://oauth2.googleapis.com/token",
+      clientId: "cid",
+      clientSecret: "csec",
+      tokenAuthMethod: "client_secret_basic",
+      code: "abc",
+      verifier: "v".repeat(43),
+      redirectUri: `${HUB}/oauth/callback`,
+      resource: "https://gmailmcp.googleapis.com/mcp/v1",
+    });
+    expect(basicAuthSeen).toBe(
+      `Basic ${Buffer.from("cid:csec").toString("base64")}`,
+    );
+
+    // Client secret never appears in logs.
+    expect(logs.join("\n")).not.toContain(clientSecret);
   });
 });

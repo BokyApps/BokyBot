@@ -978,3 +978,67 @@ describe("tasksSection in system prompt and runtime instructions", () => {
     expect(noSettleTaskPrompt).not.toContain("task_settle");
   });
 });
+
+describe("Google Workspace 30-day retention rule in prompts", () => {
+  test("includes Google Workspace retention rule for Google MCP, Composio Google, and email bots, and omits it for non-Google bots", () => {
+    const { bot } = botWith("Helpful assistant.");
+    const nonGoogleBot = { ...bot, tools: ["files_read", "wiki_read"] };
+
+    const plainApi = buildSystemPrompt({
+      bot: nonGoogleBot,
+      devices: DEVICES,
+      tools: ["files_read", "wiki_read"],
+    });
+    expect(plainApi).not.toContain("## Google Workspace retention");
+
+    const plainRuntime = buildRuntimeInstructions({
+      bot: nonGoogleBot,
+      runtime: "codex",
+      cwd: "/srv/bot",
+      roots: ["/srv/bot"],
+      capabilities: "",
+      tools: [
+        {
+          name: "mcp_hub_wiki_read",
+          target: "wiki_read",
+          summary: "Read wiki",
+        },
+      ],
+    });
+    expect(plainRuntime).not.toContain("## Google Workspace retention");
+
+    for (const tool of [
+      "mcp_ggmail_get_message",
+      "mcp_gcalendar_list_events",
+      "mcp_gdrive_search_files",
+      "mcp_gdocs_read_doc",
+      "mcp_gsheets_get_values",
+      "mcp_gtasks_list_tasks",
+      "composio_gmail_fetch_emails",
+      "composio_googlecalendar_list_events",
+      "email_search",
+    ]) {
+      const apiPrompt = buildSystemPrompt({
+        bot: nonGoogleBot,
+        devices: DEVICES,
+        tools: [tool],
+      });
+      expect(apiPrompt).toContain("## Google Workspace retention");
+      expect(apiPrompt).toContain("30-day derived-memory limit");
+      expect(apiPrompt).toContain("when Google is disconnected");
+
+      const rtPrompt = buildRuntimeInstructions({
+        bot: nonGoogleBot,
+        runtime: "codex",
+        cwd: "/srv/bot",
+        roots: ["/srv/bot"],
+        capabilities: "",
+        tools: [
+          { name: `mcp_hub_${tool}`, target: tool, summary: "Google tool" },
+        ],
+      });
+      expect(rtPrompt).toContain("## Google Workspace retention");
+      expect(rtPrompt).toContain("30-day derived-memory limit");
+    }
+  });
+});
