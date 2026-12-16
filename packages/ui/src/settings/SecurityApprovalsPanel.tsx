@@ -35,10 +35,12 @@ import {
   type Device,
   type DeviceId,
   ErrorCode,
+  type HarnessId,
 } from "@bokybot/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import type { BotReposClient } from "../bots/BotRepos.tsx";
+import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import {
   APPROVAL_MODES,
@@ -74,6 +76,7 @@ const SIGNED_OUT = "Your sign-in has ended. Sign in again to change this.";
 const FORBIDDEN_SAVE = "Only the Hub's owner can change bot access.";
 const INVALID_SAVE =
   "The Hub refused that: check the access mode, folders, devices, or repositories.";
+const BOTS_LOAD_FAILED = "Couldn't load full bot access details. Try again.";
 
 /** Events after which the bot or device list itself may have changed. */
 const REFETCH_ON = new Set([
@@ -97,14 +100,7 @@ function brainSummary(brain: BotBrain | null): string {
   if (brain.kind === "api") {
     return brain.model ? `API brain · ${brain.model}` : "API brain";
   }
-  const name =
-    brain.runtimeId === "claude-code"
-      ? "Claude Code"
-      : brain.runtimeId === "codex"
-        ? "Codex"
-        : brain.runtimeId === "grok"
-          ? "Grok"
-          : "Unavailable";
+  const name = HARNESS_NAMES[brain.runtimeId as HarnessId] ?? brain.runtimeId;
   return [
     name,
     brain.accountId === "default" ? "Default account" : brain.accountId,
@@ -225,7 +221,7 @@ export function SecurityApprovalsSection(
 
 export function SecurityApprovalsPanel({
   client,
-  owner = true,
+  owner = false,
   devices = [],
   initialExpandedBotId,
 }: SecurityApprovalsPanelProps) {
@@ -249,9 +245,14 @@ export function SecurityApprovalsPanel({
     const gen = ++loadGen.current;
     pendingEvents.current = [];
     try {
-      const [fetched, botsResult] = await Promise.all([
+      const [fetched, botsOutcome] = await Promise.all([
         client.getApprovalSettings(),
-        client.botList ? client.botList().catch(() => undefined) : undefined,
+        client.botList
+          ? client.botList().then(
+              (value) => ({ ok: true as const, value }),
+              () => ({ ok: false as const }),
+            )
+          : Promise.resolve(undefined),
       ]);
       if (!alive.current || gen !== loadGen.current) return;
       const next = pendingEvents.current.reduce(
@@ -260,7 +261,15 @@ export function SecurityApprovalsPanel({
       );
       pendingEvents.current = [];
       setSettings(next);
-      if (botsResult) setFullBots(botsResult.bots);
+      if (botsOutcome !== undefined) {
+        if (botsOutcome.ok) {
+          setFullBots(botsOutcome.value.bots);
+        } else {
+          // Clear any stale bot snapshot so cards never compare or save against outdated state.
+          setFullBots(undefined);
+          setStatus(BOTS_LOAD_FAILED);
+        }
+      }
       setError(undefined);
     } catch {
       if (alive.current && gen === loadGen.current) setError(LOAD_FAILED);
@@ -397,8 +406,10 @@ export function SecurityApprovalsPanel({
     try {
       const res = await client.botUpdate({
         botId,
-        sandbox: patch.sandbox,
-        allowedDevices: patch.allowedDevices,
+        ...(patch.sandbox !== undefined ? { sandbox: patch.sandbox } : {}),
+        ...(patch.allowedDevices !== undefined
+          ? { allowedDevices: patch.allowedDevices }
+          : {}),
         ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
       });
       await load();

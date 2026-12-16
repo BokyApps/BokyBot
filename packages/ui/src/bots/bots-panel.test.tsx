@@ -623,7 +623,7 @@ describe("what Save sends", () => {
     expect(updated[0]).not.toHaveProperty("safetyPreset");
   });
 
-  test("a new bot requires a brain and lets the Hub default its security to Sandboxed", async () => {
+  test("a new bot requires a brain and starts Sandboxed with no devices", async () => {
     const prov = provider({ models: ["deepseek-chat"] });
     const { q, save, created } = panel({
       bots: [],
@@ -654,10 +654,10 @@ describe("what Save sends", () => {
     expect(created[0]).toMatchObject({
       capabilities: {},
       skills: [],
+      sandbox: { mode: "sandboxed" },
+      allowedDevices: [],
       brain: { kind: "api", providerId: prov.id, model: "deepseek-chat" },
     });
-    expect(created[0]).not.toHaveProperty("sandbox");
-    expect(created[0]).not.toHaveProperty("allowedDevices");
     expect(created[0]).not.toHaveProperty("safetyPreset");
   });
 });

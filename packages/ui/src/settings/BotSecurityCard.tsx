@@ -130,8 +130,8 @@ function deviceSummaryText(
 }
 
 export interface BotSecurityPatch {
-  sandbox: BotSandbox;
-  allowedDevices: Bot["allowedDevices"];
+  sandbox?: BotSandbox;
+  allowedDevices?: Bot["allowedDevices"];
   repos?: BotRepoAccess[];
 }
 
@@ -186,10 +186,13 @@ export function BotSecurityCard({
   const [asking, setAsking] = useState(false);
   const [savingBot, setSavingBot] = useState(false);
 
-  const dirty =
-    !sandboxEqual(sandbox, savedSandbox) ||
-    !allowedDevicesEqual(allowedDevices, savedAllowedDevices) ||
-    (reposTouched && !reposEqual(repos, savedRepos));
+  const sandboxChanged = !sandboxEqual(sandbox, savedSandbox);
+  const devicesChanged = !allowedDevicesEqual(
+    allowedDevices,
+    savedAllowedDevices,
+  );
+  const reposChanged = reposTouched && !reposEqual(repos, savedRepos);
+  const dirty = sandboxChanged || devicesChanged || reposChanged;
 
   const savedSignature = useMemo(
     () =>
@@ -252,11 +255,12 @@ export function BotSecurityCard({
   const commitSave = async () => {
     setSavingBot(true);
     try {
-      const ok = await onSaveSecurity(bot.id, {
-        sandbox,
-        allowedDevices,
-        ...(reposTouched ? { repos } : {}),
-      });
+      const patch: BotSecurityPatch = {
+        ...(sandboxChanged ? { sandbox } : {}),
+        ...(devicesChanged ? { allowedDevices } : {}),
+        ...(reposChanged ? { repos } : {}),
+      };
+      const ok = await onSaveSecurity(bot.id, patch);
       if (ok) {
         setReposTouched(false);
         setAsking(false);
@@ -285,6 +289,8 @@ export function BotSecurityCard({
 
   const isDeviceAllowedInDraft = (deviceId: DeviceId): boolean =>
     allowedDevices === "all" || allowedDevices.includes(deviceId);
+  const isDeviceAllowedInSaved = (deviceId: DeviceId): boolean =>
+    savedAllowedDevices === "all" || savedAllowedDevices.includes(deviceId);
 
   return (
     <li
@@ -421,13 +427,18 @@ export function BotSecurityCard({
               <ul className="flex min-w-0 flex-col gap-2">
                 {editableDevices.map((d) => {
                   const allowed = isDeviceAllowedInDraft(d.id);
+                  const savedAllowed = isDeviceAllowedInSaved(d.id);
                   const online =
                     (statusByDeviceId.get(d.id) ?? d.status) === "online";
-                  const showApprovals = sandbox.mode === "host" && allowed;
-                  const draftBot = {
-                    ...bot,
-                    sandboxMode: sandbox.mode,
-                  };
+                  // Live per-device approval modes mutate immediately, so show them only
+                  // when the saved bot is already Full access and already allows this device.
+                  const showApprovals =
+                    savedSandbox.mode === "host" &&
+                    sandbox.mode === "host" &&
+                    savedAllowed &&
+                    allowed;
+                  const pendingApprovals =
+                    sandbox.mode === "host" && allowed && !showApprovals;
                   return (
                     <li
                       key={d.id}
@@ -478,12 +489,16 @@ export function BotSecurityCard({
                           deviceName={d.name}
                           override={overrideFor(settings, bot.id, d.id)}
                           defaultMode={settings.defaultMode}
-                          effective={effectiveModeFor(settings, draftBot, d.id)}
+                          effective={effectiveModeFor(settings, bot, d.id)}
                           busy={savingKeys.has(`${bot.id}:${d.id}`)}
                           onPick={(mode) =>
                             void onSetOverride(d.id, d.name, mode)
                           }
                         />
+                      ) : pendingApprovals ? (
+                        <p className="text-xs text-muted">
+                          Save changes to configure per-device approval modes.
+                        </p>
                       ) : null}
                     </li>
                   );

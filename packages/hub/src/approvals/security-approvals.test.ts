@@ -614,4 +614,23 @@ describe("approval.settings.get / approval.setBotDeviceMode", () => {
 
     h.storage.close();
   });
+
+  test("a member with Yolo default cannot run an owner's shared bot looser than the owner's Paranoid default", () => {
+    const h = setup({ mode: "sandboxed" });
+    const owner = h.alice.user.id;
+    const member = seedTenant(h.storage, "bob", "member").user.id;
+    h.storage.users.update(owner, { approvalMode: "paranoid" });
+    h.storage.users.update(member, { approvalMode: "yolo" });
+    const sharedBot = h.storage.bots.get(owner, h.alice.bot.id);
+    expect(sharedBot).toBeDefined();
+    if (!sharedBot) throw new Error("expected shared bot");
+    const mode = resolveEffectiveApprovalMode(h.storage, {
+      userId: member,
+      bot: sharedBot,
+      deviceId: h.alice.device.id,
+      ownerRequest: false,
+    });
+    expect(mode).toBe("paranoid");
+    h.storage.close();
+  });
 });

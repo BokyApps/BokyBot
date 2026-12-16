@@ -44,6 +44,7 @@ import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi, Member } from "../settings/auth-api";
 import { useFeature } from "../shared/features.tsx";
 import { useInlineEditor } from "../shared/inline-editor.ts";
+import { SANDBOXED } from "./BotAccess.tsx";
 import { BotCard } from "./BotCard.tsx";
 import {
   BotConfig,
@@ -351,7 +352,13 @@ export function BotsPanel({
       };
       const r =
         editing === "new"
-          ? await client.botCreate(fields)
+          ? await client.botCreate({
+              ...fields,
+              // New bots always start Sandboxed with no devices; security is widened explicitly
+              // in Settings → Security and Approvals.
+              sandbox: SANDBOXED,
+              allowedDevices: [],
+            })
           : await client.botUpdate({
               botId: editing as BotId,
               ...fields,

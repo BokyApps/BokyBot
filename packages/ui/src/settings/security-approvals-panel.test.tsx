@@ -402,7 +402,7 @@ describe("SecurityApprovalsPanel", () => {
       subscribeEvents: () => () => {},
       botList: async () => ({ bots: structuredClone(bots) }),
       botUpdate: async (params) => {
-        updates.push(params);
+        updates.push(structuredClone(params));
         bots = bots.map((b) =>
           b.id === params.botId
             ? {
@@ -552,7 +552,6 @@ describe("SecurityApprovalsPanel", () => {
         mode: "scoped",
         paths: [{ device: devbox, path: "/home/sarel/work", ro: true }],
       },
-      allowedDevices: [hilda],
       repos: [
         expect.objectContaining({
           owner: "BokyApps",
@@ -561,8 +560,11 @@ describe("SecurityApprovalsPanel", () => {
         }),
       ],
     });
+    // Partial patch: allowedDevices was unchanged so it must not be sent.
+    expect(updates[0]).not.toHaveProperty("allowedDevices");
 
-    // Switch Sol to Full access, allow Devbox, confirm, and set per-device approval mode inline.
+    // Switch Sol to Full access, allow Devbox: before saving, live approval pills stay hidden
+    // with a prompt to save first so Reset never leaves orphaned overrides.
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("radio", { name: /Full access/ }));
     });
@@ -573,7 +575,32 @@ describe("SecurityApprovalsPanel", () => {
     await rtl.act(async () => {
       rtl.fireEvent.click(inSol.getByRole("checkbox", { name: /Devbox/ }));
     });
-    // Inline per-device approval mode controls appear immediately for Devbox when Full access + allowed.
+    expect(
+      inSol.getAllByText(/Save changes to configure per-device approval modes/)
+        .length,
+    ).toBeGreaterThan(0);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(inSol.getByRole("button", { name: "Save changes" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        inSol.getByRole("button", { name: "Give it full access" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(
+        inSol.getByRole("radiogroup", { name: "Approval mode on Devbox" }),
+      ).toBeTruthy();
+    });
+    expect(updates).toHaveLength(2);
+    expect(updates[1]).toMatchObject({
+      botId: sol,
+      sandbox: { mode: "host" },
+      allowedDevices: [hilda, devbox],
+    });
+
+    // After saving, inline per-device approval controls appear for Devbox and save on tap.
     const devboxGroup = inSol.getByRole("radiogroup", {
       name: "Approval mode on Devbox",
     });
@@ -586,22 +613,81 @@ describe("SecurityApprovalsPanel", () => {
     });
     expect(overrideCalls.at(-1)).toEqual([sol, devbox, "paranoid"]);
 
-    await rtl.act(async () => {
-      rtl.fireEvent.click(inSol.getByRole("button", { name: "Save changes" }));
-    });
-    await rtl.act(async () => {
-      rtl.fireEvent.click(
-        inSol.getByRole("button", { name: "Give it full access" }),
-      );
-    });
-    expect(updates).toHaveLength(2);
-    expect(updates[1]).toMatchObject({
-      botId: sol,
-      sandbox: { mode: "host" },
-      allowedDevices: [hilda, devbox],
-    });
-
     // Mobile friendliness: no fixed pixel widths anywhere in the expanded security editor.
     expect(view.container.innerHTML).not.toMatch(/\bw-\[\d|width:/);
+  });
+
+  test("non-owner members see read-only security summary without Configure controls", async () => {
+    const h = hub();
+    const client: SecurityClient = {
+      ...h.client,
+      botList: async () => ({ bots: [] }),
+      botUpdate: async () => ({ bot: {} as Bot }),
+    };
+    const view = rtl.render(<SecurityApprovalsPanel client={client} />);
+    await rtl.act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const q = rtl.within(view.container);
+    expect(
+      q.queryByRole("button", { name: /Configure .* security/ }),
+    ).toBeNull();
+  });
+
+  test("botList failure clears stale bot details and reports a fixed error", async () => {
+    const h = hub();
+    let failBots = false;
+    const client: SecurityClient = {
+      ...h.client,
+      botList: async () => {
+        if (failBots) throw new RpcError(ErrorCode.Internal, "raw db error");
+        return {
+          bots: [
+            {
+              id: terry,
+              userId: "usr_owner0001" as UserId,
+              name: "Terry",
+              avatar: "preset:boss",
+              instructions: "",
+              tools: [],
+              skills: [],
+              allowedDevices: "all",
+              visibility: "personal",
+              sandbox: { mode: "host" },
+              repos: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        };
+      },
+      botUpdate: async () => ({ bot: {} as Bot }),
+    };
+    const view = rtl.render(<SecurityApprovalsPanel client={client} owner />);
+    await rtl.act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const q = rtl.within(view.container);
+    expect(
+      q.getByRole("button", { name: "Configure Terry security" }),
+    ).toBeTruthy();
+
+    failBots = true;
+    await h.emit({
+      seq: 10,
+      ts: 10,
+      type: "bot.changed",
+      data: { bot: {} as Bot },
+    });
+    await rtl.act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(
+      q.queryByRole("button", { name: "Configure Terry security" }),
+    ).toBeNull();
+    expect(q.getByRole("status").textContent).toBe(
+      "Couldn't load full bot access details. Try again.",
+    );
+    expect(view.container.textContent).not.toContain("raw db error");
   });
 });

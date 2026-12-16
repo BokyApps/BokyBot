@@ -1713,15 +1713,14 @@ export function createApprovals(options: ApprovalsOptions) {
                 "this place held a secret; it is approved one at a time",
               );
             }
-            // DA-08 (review #2): the ask may be this bot's own safety preset tightening a
-            // device that already allows the call untainted. "Always" would then widen the
-            // device for every other bot and still not stop this one asking: refuse, as for
-            // an always-ask server above.
+            // The ask may be this bot's per-device approval mode tightening a device that
+            // already allows the call untainted. "Always" would then widen the device for
+            // every other bot and still not stop this one asking: refuse.
             if (
               approval.reason === "policy" &&
               decide(device.policy, approval.risk, false).decision === "allow"
             ) {
-              throw invalid("this bot's safety preset asks every time");
+              throw invalid("this bot's approval settings ask every time");
             }
           }
           // The decision and the policy it widens are written together, or not at all.
