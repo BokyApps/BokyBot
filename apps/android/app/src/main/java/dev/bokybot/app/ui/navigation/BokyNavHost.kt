@@ -15,11 +15,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -57,6 +59,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import dev.bokybot.app.protocol.Approval
+import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.ui.AppViewModel
 import dev.bokybot.app.ui.NavEvent
@@ -68,6 +71,8 @@ import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.settings.SettingsScreen
 import dev.bokybot.app.ui.settings.StepUpReauthDialog
 import dev.bokybot.app.ui.tasks.TasksScreen
+import dev.bokybot.app.ui.wiki.WikiScreen
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 
 @Serializable data object OnboardingRoute
@@ -78,6 +83,7 @@ import kotlinx.serialization.Serializable
 
 enum class HomeTab(val label: String) {
   CHATS("Chats"),
+  WIKI("Wiki"),
   TASKS("Tasks"),
   SETTINGS("Settings"),
 }
@@ -248,6 +254,18 @@ fun BokyNavHost(
 
   val workingTaskCount = remember(hubState.tasks) { HubSelectors.workingTaskCount(hubState) }
   val activeHubId = activeHub?.id
+  var wikiPendingCount by remember(activeHubId) { mutableIntStateOf(0) }
+  LaunchedEffect(activeHubId, connectionState == ConnectionState.Live) {
+    if (activeHubId != null && connectionState == ConnectionState.Live) {
+      try {
+        wikiPendingCount = viewModel.settings.rpc().wikiPending().writes.size
+      } catch (cancel: CancellationException) {
+        throw cancel
+      } catch (_: Exception) {
+        // Older Hubs or transient errors leave the badge at its current count.
+      }
+    }
+  }
   val pinnedKeyFingerprint =
     remember(activeHubId, connectionState, settingsRefreshNonce) {
       activeHubId?.let { viewModel.container.secretStore.getPinnedHubKeyId(it) }
@@ -362,6 +380,27 @@ fun BokyNavHost(
                 label = { Text(HomeTab.CHATS.label) },
               )
               NavigationBarItem(
+                selected = selectedTab == HomeTab.WIKI,
+                onClick = { selectedTab = HomeTab.WIKI },
+                icon = {
+                  BadgedBox(
+                    badge = {
+                      if (wikiPendingCount > 0) {
+                        Badge { Text(wikiPendingCount.toString()) }
+                      }
+                    },
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (selectedTab == HomeTab.WIKI) Icons.Filled.MenuBook
+                        else Icons.Outlined.MenuBook,
+                      contentDescription = HomeTab.WIKI.label,
+                    )
+                  }
+                },
+                label = { Text(HomeTab.WIKI.label) },
+              )
+              NavigationBarItem(
                 selected = selectedTab == HomeTab.TASKS,
                 onClick = { selectedTab = HomeTab.TASKS },
                 icon = {
@@ -442,6 +481,19 @@ fun BokyNavHost(
                   onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
                   onRouteShareToBot = { botId -> viewModel.routePendingShareToBot(botId) },
                   onDismissShare = { viewModel.dismissPendingSharePicker() },
+                )
+              }
+              HomeTab.WIKI -> {
+                WikiScreen(
+                  hub = activeHub,
+                  connectionState = connectionState,
+                  settings = viewModel.settings,
+                  onOpenExternalUrl = onOpenExternalUrl,
+                  onPendingCountChanged = { count -> wikiPendingCount = count },
+                  onShowToast = { msg -> viewModel.showMessage(msg) },
+                  onSignIn = { activeHub?.let { viewModel.startSignIn(it, onLaunchCustomTab) } },
+                  onRetryConnection = { viewModel.reconnect() },
+                  onTrustNewKey = { keyId -> viewModel.trustNewHubKey(keyId) },
                 )
               }
               HomeTab.TASKS -> {
@@ -566,6 +618,7 @@ fun BokyNavHost(
                   onSetAutoDownloadOnWifi = onSetAutoDownloadOnWifi,
                   onSetThemeMode = { mode -> viewModel.setThemeMode(mode) },
                   onShowToast = { msg -> viewModel.showMessage(msg) },
+                  onOpenWiki = { selectedTab = HomeTab.WIKI },
                 )
               }
             }

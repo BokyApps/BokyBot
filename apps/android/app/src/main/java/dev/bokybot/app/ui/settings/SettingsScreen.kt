@@ -135,6 +135,7 @@ fun SettingsScreen(
   onSetAutoDownloadOnWifi: (Boolean) -> Unit,
   onSetThemeMode: (ThemeMode) -> Unit,
   onShowToast: (String) -> Unit,
+  onOpenWiki: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   var showAddHub by remember { mutableStateOf(false) }
@@ -194,7 +195,11 @@ fun SettingsScreen(
                 onOpenExternalUrl = onOpenExternalUrl,
                 onShowToast = onShowToast,
               )
-              SettingsSection.MEMORY -> MemorySettingsSection(settings = settings, onShowToast = onShowToast)
+              SettingsSection.MEMORY -> MemorySettingsSection(
+                settings = settings,
+                onShowToast = onShowToast,
+                onOpenWiki = onOpenWiki,
+              )
               SettingsSection.REGISTRY -> RegistrySettingsSection(settings = settings, onShowToast = onShowToast)
               SettingsSection.ADVANCED -> if (isOwner) AdvancedHubSection(settings, onShowToast)
               SettingsSection.VAULT -> VaultAndQuarantineSection(settings, hubState, onShowToast)
