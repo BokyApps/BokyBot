@@ -253,8 +253,8 @@ export function createApprovals(options: ApprovalsOptions) {
    * call the approval was raised for. Its value is the decider's session digest: the config
    * tool that dispatches the approved call hands it to the same registered handler, whose
    * own `assertRecentAuth` then sees a recent session, and nothing else satisfies it. It is
-   * in memory, consumed once, and does not outlive `REAUTH_MS` because the digest's own
-   * recency is checked again at dispatch.
+   * in memory, consumed once, expires after `STEP_UP_PROOF_MS`, and the digest's session must
+   * still be active at dispatch.
    */
   const stepUpProofs = new Map<ToolCallId, { digest: string; at: number }>();
   /** A call runs the moment its approval settles; a stale proof is never handed out. */

@@ -203,7 +203,9 @@ describe("who may set a sandbox", () => {
     });
   });
 
-  test("a stale session can't widen a bot or create a wide one, but may narrow it", async () => {
+  // `auth.recent = false` stands for a session the Hub's step-up refuses: since 2026-12-16
+  // that is only an ended (idle, expired or revoked) one, never one that is merely old.
+  test("an ended session can't widen a bot or create a wide one, but may narrow it", async () => {
     const h = setup();
     h.auth.recent = false;
     for (const sandbox of [{ mode: "host" }, h.scoped("/srv/projects")]) {

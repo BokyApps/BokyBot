@@ -604,17 +604,14 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     toolCatalog,
     skillNames: () => new Set(skills().map((s) => s.name)),
     isOwner: (userId) => userId === BOOTSTRAP_USER_ID,
-    // OB-94: bot manager step-up is only invoked for harness activation (`runtime.enable`)
-    // and sandbox widening (`widensSandbox`), both of which keep the 10-minute rule.
+    // Harness activation (`runtime.enable`) and sandbox widening (`widensSandbox`) need an
+    // active signed-in session (recent-sign-in wall removed 2026-12-16).
     stepUp: (conn) =>
-      assertRecentAuth(
-        conn,
-        {
-          recent: accounts.recentAuth,
-          claimed: accounts.claimed,
-        },
-        true,
-      ),
+      assertRecentAuth(conn, {
+        recent: accounts.recentAuth,
+        trusted: accounts.trustedSession,
+        claimed: accounts.claimed,
+      }),
     accountReady: async (id, accountId) => {
       const h = (await harnesses.scan()).find((h) => h.id === id);
       return !!h?.accounts?.some(

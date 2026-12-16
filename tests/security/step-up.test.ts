@@ -1,9 +1,9 @@
 /**
- * Abuse cases for H-10's step-up (T1.02) and OB-94's directional trusted-browser policy:
- * - A live session (<=3 days idle, <30 days old) may tighten, remove or rename without
- *   re-auth.
- * - Anything that widens access, removes a human approval / root confirmation, sends data or prompts somewhere new, or installs/executes new code keeps the
- *   10-minute recent-auth rule.
+ * Abuse cases for H-10's step-up (T1.02) and OB-94's trusted-browser policy:
+ * - An active session (<=3 days idle, <30 days old, not revoked) is enough for every change
+ *   its role allows: the 10-minute recent-sign-in wall was removed (2026-12-16). That holds
+ *   for widening changes too (approval modes, device policy, providers, vault, runtimes...).
+ * - A dead (idle, expired or revoked) session, or no session on a claimed Hub, is refused.
  * - One activity rule across HTTP and WebSocket: heartbeats/pings are NOT activity; every
  *   expiry path (idle sweep, WS re-check, HTTP-time expiry, 30-day absolute cap, revocation)
  *   closes that session's live sockets.
@@ -182,7 +182,7 @@ async function wsCall(
   }
 }
 
-test("a fresh sign-in may add a passkey; ten minutes later it must confirm it's you first", async () => {
+test("an active session may manage passkeys and 2FA long after sign-in; a dead one is signed out", async () => {
   const h = await hub();
   const fresh = await h.post(
     "/api/auth/passkey/register/options",
@@ -198,16 +198,26 @@ test("a fresh sign-in may add a passkey; ten minutes later it must confirm it's 
     "/api/auth/totp/begin",
   ]) {
     const r = await h.post(path, {}, h.cookie);
-    expect(r.status).toBe(403);
-    expect(await errorOf(r)).toBe("reauth_required");
+    expect([path, r.status]).not.toEqual([path, 403]);
+    expect([path, r.status]).not.toEqual([path, 401]);
   }
-  // The state endpoint tells the UI before it tries.
+  // The state endpoint tells the UI no confirmation is needed.
   const state = (await (
     await fetch(`${h.server.url}/api/auth/state`, {
       headers: { cookie: h.cookie },
     })
   ).json()) as { recent: boolean };
-  expect(state.recent).toBe(false);
+  expect(state.recent).toBe(true);
+  // Idle past the session's own limit: signed out, not "confirm it's you".
+  h.clock.t += SESSION_IDLE_MS + 1000;
+  for (const path of [
+    "/api/auth/passkey/register/options",
+    "/api/auth/totp/begin",
+  ]) {
+    const r = await h.post(path, {}, h.cookie);
+    expect([path, r.status]).toEqual([path, 401]);
+    expect(await errorOf(r)).toBe("signed_out");
+  }
 });
 
 test("a wrong password doesn't refresh the session, guessing locks it, the right one does", async () => {
@@ -219,7 +229,8 @@ test("a wrong password doesn't refresh the session, guessing locks it, the right
     h.cookie,
   );
   expect(wrong.status).toBe(401);
-  expect((await h.post("/api/auth/totp/begin", {}, h.cookie)).status).toBe(403);
+  // A wrong reauth doesn't end the active session: it still may manage 2FA.
+  expect((await h.post("/api/auth/totp/begin", {}, h.cookie)).status).toBe(200);
   // No session: no re-authentication to be had.
   expect(
     (await h.post("/api/auth/reauth", { password: PASSWORD })).status,
@@ -273,25 +284,24 @@ test("re-authenticating with a passkey works only with this account's own passke
     );
   };
   expect((await viaPasskey(new SoftAuthenticator())).status).toBe(401);
-  expect((await h.post("/api/auth/totp/begin", {}, h.cookie)).status).toBe(403);
   expect((await viaPasskey(mine)).status).toBe(200);
   expect((await h.post("/api/auth/totp/begin", {}, h.cookie)).status).toBe(200);
 });
 
-test("over the WebSocket, a live-but-old session can't re-point a provider or change the Approval brain, but may remove a provider (OB-94)", async () => {
+test("over the WebSocket, a live-but-old session may re-point a provider, change the Approval brain and remove a provider (OB-94, no recent-sign-in wall)", async () => {
   const h = await hub();
   const params = { providerId: "prv_00000000000000000000000000" };
   h.clock.t += REAUTH_MS + 1000;
-  const stale = await wsCall(h.server.url, h.cookie, "provider.update", {
+  const update = await wsCall(h.server.url, h.cookie, "provider.update", {
     ...params,
     name: "Elsewhere",
   });
-  expect(stale.error?.code).toBe(ErrorCode.ReauthRequired);
+  // Past the gate: the Hub answers about the provider itself.
+  expect(update.error?.code).not.toBe(ErrorCode.ReauthRequired);
   const pick = await wsCall(h.server.url, h.cookie, "brain.approval.set", {
     brain: null,
   });
-  expect(pick.error?.code).toBe(ErrorCode.ReauthRequired);
-  // Removing a provider reduces access: allowed on a live session.
+  expect(pick.result).toEqual({ brain: null });
   const remove = await wsCall(
     h.server.url,
     h.cookie,
@@ -299,28 +309,11 @@ test("over the WebSocket, a live-but-old session can't re-point a provider or ch
     params,
   );
   expect(remove.error?.code).not.toBe(ErrorCode.ReauthRequired);
-  // Reading is not a change: it still works.
   const list = await wsCall(h.server.url, h.cookie, "provider.list", {});
   expect(list.result).toBeDefined();
-  await h.post("/api/auth/reauth", { password: PASSWORD }, h.cookie);
-  const fresh = await wsCall(h.server.url, h.cookie, "provider.update", {
-    ...params,
-    name: "Elsewhere",
-  });
-  // Past the gate: the Hub now answers about the provider itself.
-  expect(fresh.error?.code).not.toBe(ErrorCode.ReauthRequired);
-  const freshBrain = await wsCall(
-    h.server.url,
-    h.cookie,
-    "brain.approval.set",
-    {
-      brain: null,
-    },
-  );
-  expect(freshBrain.result).toEqual({ brain: null });
 });
 
-test("runtime reads and everyday ops pass on a live session; install, enable, login, account add/remove keep 10-min re-auth (DF-55, OB-94)", async () => {
+test("runtime reads and changes pass the step-up gate on a live-but-old session (DF-55, OB-94, no recent-sign-in wall)", async () => {
   const h = await hub();
   h.clock.t += REAUTH_MS + 1000;
   for (const method of ["runtime.scan", "runtime.list"]) {
@@ -330,19 +323,10 @@ test("runtime reads and everyday ops pass on a live session; install, enable, lo
   }
   for (const [method, params] of [
     ["runtime.login.start", { runtimeId: "claude-code" }],
-    ["runtime.account.add", { runtimeId: "claude-code" }],
-    ["runtime.install", { runtimeId: "claude-code" }],
-    ["runtime.enable", { runtimeId: "claude-code", enabled: true }],
     [
       "runtime.account.remove",
       { runtimeId: "claude-code", accountId: "acc-1", confirm: false },
     ],
-  ] as const) {
-    const r = await wsCall(h.server.url, h.cookie, method, params);
-    expect(r.error?.code).toBe(ErrorCode.ReauthRequired);
-  }
-  // Everyday runtime ops (check, cancel, rename, login cancel/signOut) pass the step-up gate.
-  for (const [method, params] of [
     ["runtime.cancel", { runtimeId: "claude-code" }],
     ["runtime.login.cancel", { runtimeId: "claude-code" }],
     [
@@ -351,16 +335,14 @@ test("runtime reads and everyday ops pass on a live session; install, enable, lo
     ],
   ] as const) {
     const r = await wsCall(h.server.url, h.cookie, method, params);
-    expect(r.error?.code).not.toBe(ErrorCode.ReauthRequired);
+    expect([method, r.error?.code]).not.toEqual([
+      method,
+      ErrorCode.ReauthRequired,
+    ]);
   }
-  await h.post("/api/auth/reauth", { password: PASSWORD }, h.cookie);
-  const fresh = await wsCall(h.server.url, h.cookie, "runtime.login.start", {
-    runtimeId: "claude-code",
-  });
-  expect(fresh.error?.code).not.toBe(ErrorCode.ReauthRequired);
 });
 
-test("a stale live session can't install a drafted skill until it re-authenticates (H-42, OB-94)", async () => {
+test("a live-but-old session reaches skill approval without re-authenticating (H-42, OB-94)", async () => {
   const h = await hub();
   const params = {
     proposalId: "skp_00000000000000000000000000",
@@ -373,19 +355,11 @@ test("a stale live session can't install a drafted skill until it re-authenticat
     "skill.approveProposal",
     params,
   );
-  expect(stale.error?.code).toBe(ErrorCode.ReauthRequired);
-  await h.post("/api/auth/reauth", { password: PASSWORD }, h.cookie);
-  const fresh = await wsCall(
-    h.server.url,
-    h.cookie,
-    "skill.approveProposal",
-    params,
-  );
   // Past the gate: the Hub answers about the proposal itself.
-  expect(fresh.error?.code).toBe(ErrorCode.NotFound);
+  expect(stale.error?.code).toBe(ErrorCode.NotFound);
 });
 
-test("curator proposals, unpinning and enabling/expanding curator review keep 10-min re-auth; pinning and narrowing curator config pass on a live session (K-03, OB-94)", async () => {
+test("curator proposals, (un)pinning and widening or narrowing curator config all pass on a live-but-old session (K-03, OB-94)", async () => {
   const h = await hub();
   const opened = {
     enabled: true,
@@ -402,42 +376,32 @@ test("curator proposals, unpinning and enabling/expanding curator review keep 10
     includeBundled: false,
   };
   h.clock.t += REAUTH_MS + 1000;
-  // Strict: approving a curator proposal, unpinning, and enabling/expanding curator review.
+  // Formerly strict: approving a curator proposal, unpinning, expanding curator review.
   const proposal = await wsCall(
     h.server.url,
     h.cookie,
     "skill.approveCuratorProposal",
     { proposalId: "skc_00000000000000000000000000", hash: "0".repeat(64) },
   );
-  expect(proposal.error?.code).toBe(ErrorCode.ReauthRequired);
+  expect(proposal.error?.code).toBe(ErrorCode.NotFound);
   const unpin = await wsCall(h.server.url, h.cookie, "skill.setSkillPinned", {
     name: "nothing-like-this",
     pinned: false,
   });
-  expect(unpin.error?.code).toBe(ErrorCode.ReauthRequired);
+  expect(unpin.error?.code).toBe(ErrorCode.NotFound);
   const expand = await wsCall(
     h.server.url,
     h.cookie,
     "skill.setCuratorConfig",
     { config: opened },
   );
-  expect(expand.error?.code).toBe(ErrorCode.ReauthRequired);
+  expect((expand.result as { config: unknown }).config).toEqual(opened);
   // Everyday: pinning a skill passes past step-up (to NotFound on unknown skill).
   const pin = await wsCall(h.server.url, h.cookie, "skill.setSkillPinned", {
     name: "nothing-like-this",
     pinned: true,
   });
   expect(pin.error?.code).toBe(ErrorCode.NotFound);
-
-  // Re-auth allows expanding curator review; afterwards, a stale session may narrow it.
-  await h.post("/api/auth/reauth", { password: PASSWORD }, h.cookie);
-  const expanded = await wsCall(
-    h.server.url,
-    h.cookie,
-    "skill.setCuratorConfig",
-    { config: opened },
-  );
-  expect((expanded.result as { config: unknown }).config).toEqual(opened);
 
   h.clock.t += REAUTH_MS + 1000;
   const reduced = await wsCall(
@@ -449,17 +413,13 @@ test("curator proposals, unpinning and enabling/expanding curator review keep 10
   expect((reduced.result as { config: unknown }).config).toEqual(narrowed);
 });
 
-test("a stale live session can't widen a bot's sandbox until it re-authenticates, but may narrow it (SB-02, OB-94)", async () => {
+test("a live-but-old session may widen and narrow a bot's sandbox (SB-02, OB-94, no recent-sign-in wall)", async () => {
   const h = await hub();
   await wsCall(h.server.url, h.cookie, "bot.create", { name: "Test bot" });
   const list = await wsCall(h.server.url, h.cookie, "bot.list", {});
   const botId = (list.result as { bots: { id: string }[] }).bots[0]?.id;
   h.clock.t += REAUTH_MS + 1000;
   const host = { botId, sandbox: { mode: "host" } };
-  const stale = await wsCall(h.server.url, h.cookie, "bot.update", host);
-  expect(stale.error?.code).toBe(ErrorCode.ReauthRequired);
-  // Re-auth lets the owner widen to host; then a stale live session may tighten back.
-  await h.post("/api/auth/reauth", { password: PASSWORD }, h.cookie);
   const widened = await wsCall(h.server.url, h.cookie, "bot.update", host);
   expect((widened.result as { bot: { sandbox: unknown } }).bot.sandbox).toEqual(
     { mode: "host" },
@@ -474,7 +434,7 @@ test("a stale live session can't widen a bot's sandbox until it re-authenticates
   ).toEqual({ mode: "sandboxed" });
 });
 
-test("every directional method rejects widening (-32010) and allows narrowing on a live-but-old session (OB-94)", async () => {
+test("every directional method allows widening and narrowing on a live-but-old session (OB-94, no recent-sign-in wall)", async () => {
   const h = await hub();
   // Seed a device, a member, and two allowed folder roots while fresh.
   const deviceId = newId("device") as DeviceId;
@@ -540,18 +500,18 @@ test("every directional method rejects widening (-32010) and allows narrowing on
     ).error,
   ).toBeUndefined();
 
-  // Session is now >10 min old, still <3 days idle (live trusted browser).
+  // Session is now >10 min old, still <3 days idle (active session).
   h.clock.t += REAUTH_MS + 1000;
 
-  // 1. device.setPolicy: widening (smart -> yolo) strict; narrowing (smart -> manual) everyday.
+  // 1. device.setPolicy: widening (smart -> yolo) and narrowing (-> manual) both pass.
   expect(
     (
       await wsCall(h.server.url, h.cookie, "device.setPolicy", {
         deviceId,
         mode: "yolo",
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
   expect(
     (
       await wsCall(h.server.url, h.cookie, "device.setPolicy", {
@@ -560,24 +520,24 @@ test("every directional method rejects widening (-32010) and allows narrowing on
       })
     ).error,
   ).toBeUndefined();
-  // Now on manual: moving back to smart is widening -> strict.
+  // Now on manual: moving back to smart (widening) passes too.
   expect(
     (
       await wsCall(h.server.url, h.cookie, "device.setPolicy", {
         deviceId,
         mode: "smart",
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
 
-  // 2. user.setApprovalMode: widening (smart -> yolo) strict; narrowing (smart -> manual) everyday.
+  // 2. user.setApprovalMode: widening (-> yolo) and narrowing (-> manual) both pass.
   expect(
     (
       await wsCall(h.server.url, h.cookie, "user.setApprovalMode", {
         mode: "yolo",
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
   expect(
     (
       await wsCall(h.server.url, h.cookie, "user.setApprovalMode", {
@@ -590,10 +550,10 @@ test("every directional method rejects widening (-32010) and allows narrowing on
       await wsCall(h.server.url, h.cookie, "user.setApprovalMode", {
         mode: "smart",
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
 
-  // 3. device.setBotOnly: turning off = everyday; turning on = strict.
+  // 3. device.setBotOnly: turning off and on both pass.
   expect(
     (
       await wsCall(h.server.url, h.cookie, "device.setBotOnly", {
@@ -608,26 +568,26 @@ test("every directional method rejects widening (-32010) and allows narrowing on
         deviceId,
         botOnly: true,
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
 
-  // 5. usage.setBudget: raise/clear = strict; lower = everyday.
+  // 5. usage.setBudget: raise, clear and lower all pass.
   expect(
     (
       await wsCall(h.server.url, h.cookie, "usage.setBudget", {
         targetUserId: memberId,
         dailyTokens: 20_000,
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
   expect(
     (
       await wsCall(h.server.url, h.cookie, "usage.setBudget", {
         targetUserId: memberId,
         dailyTokens: null,
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
   expect(
     (
       await wsCall(h.server.url, h.cookie, "usage.setBudget", {
@@ -637,14 +597,14 @@ test("every directional method rejects widening (-32010) and allows narrowing on
     ).error,
   ).toBeUndefined();
 
-  // 6. folder.roots.set: adding a root = strict; removing a root = everyday.
+  // 6. folder.roots.set: adding and removing a root both pass.
   expect(
     (
       await wsCall(h.server.url, h.cookie, "folder.roots.set", {
         roots: [rootA, rootB, rootC],
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
   expect(
     (
       await wsCall(h.server.url, h.cookie, "folder.roots.set", {
@@ -653,16 +613,15 @@ test("every directional method rejects widening (-32010) and allows narrowing on
     ).error,
   ).toBeUndefined();
 
-  // 7. hub.settings.set: disabling OS sandbox or enabling sharing/devices/routines/projects = strict;
-  //    enabling OS sandbox or disabling feature surfaces = everyday.
+  // 7. hub.settings.set: every switch, either way, passes on an active session.
   expect(
     (
       await wsCall(h.server.url, h.cookie, "hub.settings.set", {
         key: "runtimeSandbox",
         value: false,
       })
-    ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+    ).error,
+  ).toBeUndefined();
   expect(
     (
       await wsCall(h.server.url, h.cookie, "hub.settings.set", {
@@ -686,11 +645,11 @@ test("every directional method rejects widening (-32010) and allows narrowing on
           key,
           value: true,
         })
-      ).error?.code,
-    ).toBe(ErrorCode.ReauthRequired);
+      ).error,
+    ).toBeUndefined();
   }
 
-  // 8. approval.respond: always_device = strict; screen_session = everyday; once = plain.
+  // 8. approval.respond: always_device, screen_session and once all pass the gate.
   const baseRespond = {
     approvalId: "apr_00000000000000000000000000",
     decision: "approve",
@@ -703,7 +662,7 @@ test("every directional method rejects widening (-32010) and allows narrowing on
         scope: "always_device",
       })
     ).error?.code,
-  ).toBe(ErrorCode.ReauthRequired);
+  ).not.toBe(ErrorCode.ReauthRequired);
   expect(
     (
       await wsCall(h.server.url, h.cookie, "approval.respond", {
@@ -771,7 +730,7 @@ test("a socket kept active via WS requests stays alive up to 30 days, then is cu
     h.assembled.accounts.sweepSessions();
     expect(live.closedCode()).toBeUndefined();
   }
-  // Still trusted at day 28: everyday step-up passes, strict step-up needs 10-min re-auth.
+  // Still active at day 28: every step-up method passes the gate (no recent-sign-in wall).
   const everyday = await live.call("provider.remove", {
     providerId: "prv_00000000000000000000000000",
   });
@@ -779,7 +738,7 @@ test("a socket kept active via WS requests stays alive up to 30 days, then is cu
   const strict = await live.call("vault.reveal", {
     id: "vlt_00000000000000000000000000",
   });
-  expect(strict.error?.code).toBe(ErrorCode.ReauthRequired);
+  expect(strict.error?.code).not.toBe(ErrorCode.ReauthRequired);
 
   // Cross the 30-day absolute cap (still only 2 days since last activity — NOT idle).
   h.clock.t += 2 * DAY_MS + 1000;
@@ -829,7 +788,7 @@ test("HTTP-time idle or absolute expiry immediately closes the session's live We
   expect(await activeSock.waitClosed()).toBe(4001);
 });
 
-test("independent step-up policy matrix: strict, everyday, and directional methods with fail-closed checks (OB-94)", () => {
+test("independent step-up policy matrix: an active session passes every method; dead or session-less calls fail closed (OB-94)", () => {
   type PolicyEntry =
     | { kind: "strict"; params?: unknown }
     | { kind: "everyday"; params?: unknown }
@@ -1004,6 +963,7 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
     recent: boolean;
     trusted: boolean;
     withState: boolean;
+    claimed?: boolean;
   }) => {
     const calls: string[] = [];
     const methods = Object.fromEntries(
@@ -1019,7 +979,7 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
       {
         recent: () => opts.recent,
         trusted: () => opts.trusted,
-        claimed: () => true,
+        claimed: () => opts.claimed ?? true,
         ...(opts.withState ? { state } : {}),
       },
     ).client?.methods as Record<string, (c: unknown, p: unknown) => unknown>;
@@ -1027,63 +987,71 @@ test("independent step-up policy matrix: strict, everyday, and directional metho
   };
 
   const conn = { identity: { userId: "usr_x", session: "digest" } };
+  const noSession = { identity: { userId: "usr_x" } };
+  // An active session signed in long ago (not recent): every method passes, whatever it
+  // widens, with or without the state reader (2026-12-16: no recent-sign-in wall).
   const liveOld = makeGated({ recent: false, trusted: true, withState: true });
   const liveOldNoState = makeGated({
     recent: false,
     trusted: true,
     withState: false,
   });
-  const dead = makeGated({ recent: false, trusted: false, withState: true });
-  const fresh = makeGated({ recent: true, trusted: true, withState: true });
+  // A dead (idle, expired or revoked) session: refused everywhere, even if "recent".
+  const dead = makeGated({ recent: true, trusted: false, withState: true });
+  const unclaimed = makeGated({
+    recent: false,
+    trusted: false,
+    withState: true,
+    claimed: false,
+  });
+
+  const variants = (spec: PolicyEntry): unknown[] =>
+    spec.kind === "strict" || spec.kind === "everyday"
+      ? [spec.params ?? {}]
+      : spec.kind === "directional"
+        ? [spec.widen, spec.narrow, {}]
+        : [spec.strict, spec.everyday, {}];
 
   for (const [name, spec] of Object.entries(EXPECTED_POLICY)) {
-    if (spec.kind === "strict") {
-      expect(() => liveOld.gated[name]?.(conn, spec.params ?? {})).toThrow(
-        "confirm it's you",
-      );
-      expect(() => dead.gated[name]?.(conn, spec.params ?? {})).toThrow(
-        "confirm it's you",
-      );
-      fresh.gated[name]?.(conn, spec.params ?? {});
-    } else if (spec.kind === "everyday") {
-      liveOld.gated[name]?.(conn, spec.params ?? {});
-      expect(() => dead.gated[name]?.(conn, spec.params ?? {})).toThrow(
-        "confirm it's you",
-      );
-    } else if (spec.kind === "directional") {
-      // Widening -> strict on live-but-old; empty/ambiguous {} fails closed.
-      expect(() => liveOld.gated[name]?.(conn, spec.widen)).toThrow(
-        "confirm it's you",
-      );
-      expect(() => liveOld.gated[name]?.(conn, {})).toThrow("confirm it's you");
-      // Narrowing -> passes on live-but-old, refused on dead session.
-      liveOld.gated[name]?.(conn, spec.narrow);
-      expect(() => dead.gated[name]?.(conn, spec.narrow)).toThrow(
-        "confirm it's you",
-      );
-      // Missing state reader -> state-dependent directional methods fail closed.
-      if (spec.stateDependent) {
-        expect(() => liveOldNoState.gated[name]?.(conn, spec.narrow)).toThrow(
-          "confirm it's you",
-        );
+    for (const params of variants(spec)) {
+      liveOld.gated[name]?.(conn, params);
+      liveOldNoState.gated[name]?.(conn, params);
+      let code: number | undefined;
+      try {
+        dead.gated[name]?.(conn, params);
+      } catch (e) {
+        code = (e as { code?: number }).code;
       }
-      // Fresh re-auth allows widening.
-      fresh.gated[name]?.(conn, spec.widen);
-    } else {
-      // Conditional (`approval.respond`): strict on always_device & ambiguous {},
-      // everyday on screen_session, plain on once.
-      expect(() => liveOld.gated[name]?.(conn, spec.strict)).toThrow(
-        "confirm it's you",
-      );
-      expect(() => liveOld.gated[name]?.(conn, {})).toThrow("confirm it's you");
-      liveOld.gated[name]?.(conn, spec.everyday);
-      expect(() => dead.gated[name]?.(conn, spec.everyday)).toThrow(
-        "confirm it's you",
-      );
-      liveOld.gated[name]?.(conn, spec.plain);
-      fresh.gated[name]?.(conn, spec.strict);
+      expect([name, code]).toEqual([name, ErrorCode.ReauthRequired]);
+      // No session on a claimed Hub fails closed; device.approve is session-only.
+      let noSessionCode: number | undefined;
+      try {
+        liveOld.gated[name]?.(noSession, params);
+      } catch (e) {
+        noSessionCode = (e as { code?: number }).code;
+      }
+      expect([name, noSessionCode]).toEqual([
+        name,
+        name === "device.approve"
+          ? ErrorCode.Forbidden
+          : ErrorCode.ReauthRequired,
+      ]);
+      // The bootstrap token on an unclaimed Hub sets it up, except device.approve.
+      if (name === "device.approve") {
+        expect(() => unclaimed.gated[name]?.(noSession, params)).toThrow(
+          "sign in to the Hub",
+        );
+      } else {
+        unclaimed.gated[name]?.(noSession, params);
+      }
+    }
+    if (spec.kind === "conditional") {
+      // Approving or denying one call stays plain: no session check at this layer.
+      dead.gated[name]?.(conn, spec.plain);
     }
   }
+  // Every variant reached the handler on the active session.
+  expect(liveOld.calls.length).toBeGreaterThan(0);
 
   // Also check hub.settings.set directional helper + fail-closed unknown key.
   expect(widensHubSetting("runtimeSandbox", false)).toBe(true);

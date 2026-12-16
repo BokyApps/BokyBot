@@ -362,22 +362,13 @@ export function accountRoutes(options: AccountRoutesOptions) {
           "set-cookie": clearedSessionCookie(secureCookies),
         });
   /**
-   * Adding a sign-in method or changing one needs a recent proof (step-up, T1.02): a stolen
-   * or left-open session alone can't plant its own passkey or TOTP seed.
+   * Routes that once needed a recent (10-minute) sign-in. Since 2026-12-16 an active
+   * signed-in session is enough: `sessionOf` already refuses a missing, idle, expired or
+   * revoked session (cookie or Bearer). Changing the password still asks for the current one.
    */
   const recentOnly = (c: Context<HubEnv>) => {
     const s = sessionOf(c);
     if (!s) return { refused: refuse(c, 401, "signed_out") } as const;
-    if (!accounts.recentAuth(accounts.digestOf(s.token))) {
-      return {
-        refused: refuse(
-          c,
-          403,
-          "reauth_required",
-          "confirm it's you: sign in again first",
-        ),
-      } as const;
-    }
     return { session: s } as const;
   };
   const hops = options.trustedProxyHops ?? 0;
@@ -467,7 +458,8 @@ export function accountRoutes(options: AccountRoutesOptions) {
                 ...(profile.avatar ? { avatar: profile.avatar } : {}),
                 totp: profile.totp,
                 role: accounts.roleOf(s.userId) ?? "member",
-                recent: accounts.recentAuth(accounts.digestOf(s.token)),
+                // An active session is enough everywhere (2026-12-16).
+                recent: true,
               }
             : {}),
         },
