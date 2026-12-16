@@ -9,7 +9,6 @@ import type {
   Approval,
   Bot,
   BrowserHelp,
-  Conversation,
   ConversationId,
   DesktopHelp,
   Device,
@@ -53,62 +52,6 @@ function deviceOf(
     : undefined;
 }
 
-/** A task's title as its card frame shows it, with a fallback for an untitled one. */
-function taskTitle(task: Task): string {
-  const title = visible(task.title).trim();
-  return title === "" ? "Untitled task" : title;
-}
-
-/**
- * The label on a card mirrored from another thread of the bot whose task record is not
- * here (a topic, or a task thread that has not synced yet).
- */
-export function mirroredSourceLabel(
-  conversation: Conversation | undefined,
-): string {
-  const title =
-    conversation === undefined ? "" : visible(conversation.title).trim();
-  return title === "" ? "From task" : `From thread: ${title}`;
-}
-
-function SourceCardFrame({
-  conversationId,
-  conversation,
-  onOpenConversation,
-  children,
-}: {
-  conversationId: ConversationId;
-  conversation: Conversation | undefined;
-  onOpenConversation: ((id: ConversationId) => void) | undefined;
-  children: ReactNode;
-}) {
-  return (
-    <div
-      data-testid={`source-card-${conversationId}`}
-      className="flex flex-col gap-1.5 rounded-card border border-border bg-surface-2/60 p-2"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
-        <span
-          className="min-w-0 flex-1 truncate font-medium text-fg"
-          dir="auto"
-        >
-          {mirroredSourceLabel(conversation)}
-        </span>
-        {onOpenConversation && conversation !== undefined ? (
-          <button
-            type="button"
-            onClick={() => onOpenConversation(conversation.id)}
-            className="shrink-0 rounded-card px-2 py-1 font-medium text-accent hover:bg-surface"
-          >
-            Open thread →
-          </button>
-        ) : null}
-      </div>
-      {children}
-    </div>
-  );
-}
-
 function TaskCardFrame({
   task,
   bots,
@@ -137,7 +80,7 @@ function TaskCardFrame({
             Background task
           </span>
           <span className="min-w-0 truncate font-medium text-fg" dir="auto">
-            {taskTitle(task)}
+            {visible(task.title)}
           </span>
           {assignedBot ? (
             <span
@@ -200,8 +143,6 @@ export function FlowCards({
   taskByConversation,
   runs,
   onOpenTask,
-  conversations,
-  onOpenConversation,
 }: {
   approvals: readonly Approval[];
   onApproval: ChatViewProps["onApproval"];
@@ -240,10 +181,6 @@ export function FlowCards({
   taskByConversation?: Readonly<Record<string, Task>> | undefined;
   runs?: Readonly<Record<string, Run>> | undefined;
   onOpenTask?: ((taskId: TaskId) => void) | undefined;
-  /** The bot's other threads, to name the source of a card mirrored from one. */
-  conversations?: readonly Conversation[] | undefined;
-  /** Opens the thread a mirrored card came from. */
-  onOpenConversation?: ((id: ConversationId) => void) | undefined;
 }) {
   const mirroredTaskFor = (
     conversationId: ConversationId | undefined,
@@ -265,23 +202,7 @@ export function FlowCards({
     card: ReactNode,
   ): ReactNode => {
     const task = mirroredTaskFor(conversationId);
-    if (!task) {
-      if (
-        conversationId === undefined ||
-        conversationId === selectedConversationId
-      ) {
-        return card;
-      }
-      return (
-        <SourceCardFrame
-          conversationId={conversationId}
-          conversation={conversations?.find((c) => c.id === conversationId)}
-          onOpenConversation={onOpenConversation}
-        >
-          {card}
-        </SourceCardFrame>
-      );
-    }
+    if (!task) return card;
     return (
       <TaskCardFrame
         task={task}

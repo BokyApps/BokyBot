@@ -596,8 +596,6 @@ export function ChatView({
             taskByConversation={taskByConversation}
             runs={runs}
             onOpenTask={onOpenTask}
-            conversations={conversations}
-            onOpenConversation={onSelect}
           />
         )}
       </section>

@@ -162,8 +162,6 @@ export function ConversationPane({
   taskByConversation,
   runs,
   onOpenTask,
-  conversations,
-  onOpenConversation,
 }: {
   providers: ChatViewProps["providers"];
   /** OB-61: opens the "New topical chat" form for the bot in view. */
@@ -191,10 +189,6 @@ export function ConversationPane({
   taskByConversation?: ChatViewProps["taskByConversation"];
   runs?: ChatViewProps["runs"];
   onOpenTask?: ChatViewProps["onOpenTask"];
-  /** The chat list's conversations, to name the source thread of a mirrored card. */
-  conversations?: readonly Conversation[] | undefined;
-  /** Opens the thread a mirrored card came from. */
-  onOpenConversation?: ((id: Conversation["id"]) => void) | undefined;
   voice: ChatVoice | undefined;
   selected: Conversation | undefined;
   starting: Bot | undefined;
@@ -681,8 +675,6 @@ export function ConversationPane({
       taskByConversation={taskByConversation}
       runs={runs}
       onOpenTask={onOpenTask}
-      conversations={conversations}
-      onOpenConversation={onOpenConversation}
     />
   );
 

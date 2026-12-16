@@ -1,8 +1,6 @@
 import {
   type HubState,
   initialState,
-  selectBotMainConversationId,
-  selectMirrorBotId,
   selectTaskTargetConversationId,
 } from "@bokybot/client";
 import type { Activity } from "../chat/index";
@@ -37,43 +35,30 @@ export function conversationActivity(
   for (const t of Object.values(tasks)) {
     taskByConv.set(t.conversationId, t.id);
   }
-  const routingState: HubState = {
-    ...initialState,
-    conversations: s.conversations,
-    tasks,
-    runs: s.runs,
-  };
+  const routingState: HubState | undefined =
+    taskByConv.size > 0
+      ? { ...initialState, conversations: s.conversations, tasks }
+      : undefined;
 
-  // An ask lights its own conversation, a task's primary target chat, and the main chat
-  // of the bot that owns it (a task's assigned bot, or a topic's bot), so the bot's row
-  // always shows it needs attention.
-  const markAsking = (
-    conversationId: string | undefined,
-    runId?: string,
-  ): void => {
+  const markAsking = (conversationId: string | undefined): void => {
     if (!conversationId) return;
     askingConversations.add(conversationId);
     const taskId = taskByConv.get(conversationId);
-    if (taskId) {
+    if (taskId && routingState) {
       const targetId = selectTaskTargetConversationId(routingState, taskId);
       if (targetId) askingConversations.add(targetId);
-    }
-    const botId = selectMirrorBotId(routingState, conversationId, runId);
-    if (botId !== undefined) {
-      const mainId = selectBotMainConversationId(routingState, botId);
-      if (mainId) askingConversations.add(mainId);
     }
   };
 
   for (const r of Object.values(s.secretRequests)) {
-    if (r.status === "pending") markAsking(r.conversationId, r.runId);
+    if (r.status === "pending") markAsking(r.conversationId);
   }
   for (const a of Object.values(s.approvals ?? {})) {
     if (
       a.status === "pending" &&
       !(a.deciderId !== undefined && a.deciderId !== a.userId)
     ) {
-      markAsking(a.conversationId, a.runId);
+      markAsking(a.conversationId);
     }
   }
   for (const h of Object.values(s.browserHelps ?? {})) {

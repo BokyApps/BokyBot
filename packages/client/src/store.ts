@@ -1364,19 +1364,6 @@ interface TaskRoutingIndex {
   readonly targetByTaskId: ReadonlyMap<string, ConversationId>;
   readonly tasksByTargetConversation: ReadonlyMap<string, readonly Task[]>;
   readonly unattachedTasksByBot: ReadonlyMap<string, readonly Task[]>;
-  /** Each bot's active (oldest live, non-task) `main` conversation. */
-  readonly mainByBot: ReadonlyMap<string, Conversation>;
-  /** Background tasks by their dedicated conversation id. */
-  readonly taskByConv: ReadonlyMap<string, Task>;
-  /**
-   * The bot whose main chat mirrors a non-main conversation's asks: a task conversation's
-   * assigned bot (`task.botId`, so a handed-off task follows its new bot), or a live,
-   * unarchived non-main conversation's own bot (topics, and task threads whose `Task`
-   * record has not synced yet).
-   */
-  readonly mirrorBotByConversation: ReadonlyMap<string, string>;
-  /** The conversations the index was built from, to tell an unknown conversation apart. */
-  readonly conversations: HubState["conversations"];
 }
 
 const taskRoutingIndex = memoByRefs2(
@@ -1445,59 +1432,13 @@ const taskRoutingIndex = memoByRefs2(
       }
     }
 
-    const mirrorBotByConversation = new Map<string, string>();
-    for (const c of Object.values(convs)) {
-      if (
-        c.kind === "main" ||
-        c.archivedAt !== undefined ||
-        taskByConv.has(c.id)
-      ) {
-        continue;
-      }
-      mirrorBotByConversation.set(c.id, c.botId);
-    }
-    for (const t of Object.values(tasks)) {
-      mirrorBotByConversation.set(t.conversationId, t.botId);
-    }
-
     return {
       targetByTaskId,
       tasksByTargetConversation,
       unattachedTasksByBot,
-      mainByBot,
-      taskByConv,
-      mirrorBotByConversation,
-      conversations: convs,
     };
   },
 );
-
-/** The bot's active `main` conversation id (oldest live, non-task), if it has one. */
-export function selectBotMainConversationId(
-  state: HubState,
-  botId: string,
-): ConversationId | undefined {
-  return taskRoutingIndex(state.conversations, state.tasks).mainByBot.get(botId)
-    ?.id;
-}
-
-/**
- * The bot whose main chat mirrors the asks of `conversationId`: a background task's
- * assigned bot, a live non-main conversation's own bot, or (when the conversation has not
- * synced yet) the bot of `runId`. Undefined for a main chat, an archived chat, or an
- * unknown one.
- */
-export function selectMirrorBotId(
-  state: HubState,
-  conversationId: string,
-  runId?: string,
-): string | undefined {
-  const routing = taskRoutingIndex(state.conversations, state.tasks);
-  const bot = routing.mirrorBotByConversation.get(conversationId);
-  if (bot !== undefined) return bot;
-  if (own(state.conversations, conversationId) !== undefined) return undefined;
-  return runId ? own(state.runs, runId)?.botId : undefined;
-}
 
 /**
  * Resolves the target bot chat conversation id for a background task:
@@ -1618,141 +1559,26 @@ function buildRoutedIndex<T>(
   return { byConv, byBot };
 }
 
-const NO_ORPHAN_BOTS: ReadonlyMap<string, string> = new Map();
-
-/**
- * Pending, mirrorable approvals whose conversation is not in the store yet (and is no
- * task's), mapped to their run's bot. The box keeps the last map, so a `runs` change that
- * leaves the mapping as it was keeps the same reference (and so the chat lists' references).
- */
-const orphanApprovalBotsBox = memoByRefs2(
-  (_routing: TaskRoutingIndex, _approvals: HubState["approvals"]) => ({
-    runs: undefined as HubState["runs"] | undefined,
-    value: NO_ORPHAN_BOTS,
-  }),
-);
-
-function orphanApprovalBots(
-  routing: TaskRoutingIndex,
-  approvals: HubState["approvals"],
-  runs: HubState["runs"],
-): ReadonlyMap<string, string> {
-  const box = orphanApprovalBotsBox(routing, approvals);
-  if (box.runs === runs) return box.value;
-  const next = new Map<string, string>();
-  for (const a of pendingApprovals(approvals)) {
-    if (isCrossUserApproval(a)) continue;
-    if (
-      routing.taskByConv.has(a.conversationId) ||
-      own(routing.conversations, a.conversationId) !== undefined
-    ) {
-      continue;
-    }
-    const run = own(runs, a.runId);
-    if (run !== undefined) next.set(a.id, run.botId);
-  }
-  box.runs = runs;
-  const prev = box.value;
-  const same =
-    prev.size === next.size &&
-    [...next].every(([id, bot]) => prev.get(id) === bot);
-  if (!same) box.value = next.size === 0 ? NO_ORPHAN_BOTS : next;
-  return box.value;
-}
-
-const chatApprovalsIndex = memoByRefs3(
-  (
-    routing: TaskRoutingIndex,
-    approvals: HubState["approvals"],
-    orphanBots: ReadonlyMap<string, string>,
-  ): {
-    readonly byConv: ReadonlyMap<string, readonly Approval[]>;
-    readonly byBot: ReadonlyMap<string, readonly Approval[]>;
-  } => {
+const chatApprovalsIndex = memoByRefs2(
+  (routing: TaskRoutingIndex, approvals: HubState["approvals"]) => {
     const byConv = approvalsByConversation(approvals);
-    const mirrorable = (convId: string): readonly Approval[] =>
-      (byConv.get(convId) ?? NO_APPROVALS).filter(
-        (a) => a.status === "pending" && !isCrossUserApproval(a),
-      );
-    const routedByConv = new Map<string, Approval[]>();
-    const routedByBot = new Map<string, Approval[]>();
-    const push = (
-      map: Map<string, Approval[]>,
-      key: string,
-      items: readonly Approval[],
-    ): void => {
-      if (items.length === 0) return;
-      const list = map.get(key);
-      if (list) list.push(...items);
-      else map.set(key, [...items]);
-    };
-    // The bot's main chat (and its draft) mirrors the asks of everything the bot owns.
-    const pushToBot = (
-      botId: string,
-      fromConvId: string,
-      items: readonly Approval[],
-    ): void => {
-      if (items.length === 0) return;
-      push(routedByBot, botId, items);
-      const main = routing.mainByBot.get(botId);
-      if (main !== undefined && main.id !== fromConvId) {
-        push(routedByConv, main.id, items);
-      }
-    };
-
-    // 1. Tasks routed to a chat (their live source chat, else their bot's main chat).
-    for (const [targetId, tasks] of routing.tasksByTargetConversation) {
-      for (const task of tasks) {
-        push(routedByConv, targetId, mirrorable(task.conversationId));
-      }
-    }
-    for (const [botId, tasks] of routing.unattachedTasksByBot) {
-      for (const task of tasks) {
-        push(routedByBot, botId, mirrorable(task.conversationId));
-      }
-    }
-    // 2. Every task of the bot (wherever it came from) and the bot's other live threads.
-    for (const convId of byConv.keys()) {
-      const botId = routing.mirrorBotByConversation.get(convId);
-      if (botId !== undefined) pushToBot(botId, convId, mirrorable(convId));
-    }
-    // 3. Approvals from a conversation not synced yet, by their run's bot.
-    for (const [approvalId, botId] of orphanBots) {
-      const a = own(approvals, approvalId);
-      if (a !== undefined) pushToBot(botId, a.conversationId, [a]);
-    }
-
-    const outByConv = new Map<string, readonly Approval[]>();
-    for (const [targetId, routed] of routedByConv) {
-      outByConv.set(
-        targetId,
-        mergeOrdered(
-          byConv.get(targetId) ?? NO_APPROVALS,
-          routed,
-          (a) => a.id,
-          compareByCreatedAtId,
+    return buildRoutedIndex<Approval>(
+      routing,
+      (convId) => byConv.get(convId) ?? NO_APPROVALS,
+      (taskConvId) =>
+        (byConv.get(taskConvId) ?? NO_APPROVALS).filter(
+          (a) => a.status === "pending" && !isCrossUserApproval(a),
         ),
-      );
-    }
-    const outByBot = new Map<string, readonly Approval[]>();
-    for (const [botId, routed] of routedByBot) {
-      outByBot.set(
-        botId,
-        mergeOrdered([], routed, (a) => a.id, compareByCreatedAtId),
-      );
-    }
-    return { byConv: outByConv, byBot: outByBot };
+      (a) => a.id,
+      compareByCreatedAtId,
+    );
   },
 );
 
 /**
- * The approvals a chat shows, oldest first, deduplicated by approval id:
- * - a background task's own thread: only its direct approvals;
- * - a bot's main chat (or the bot's draft via `fallbackBotId`): its direct approvals plus
- *   every pending, non-OQ-01 approval of the bot's background tasks (by `task.botId`, so a
- *   handed-off task follows its new bot), of tasks routed to it, of the bot's other live
- *   non-main threads, and of runs of the bot whose conversation has not synced yet;
- * - a topic: its direct approvals plus pending approvals of tasks routed to it.
+ * Direct approvals for `conversationId` merged with pending non-OQ-01 approvals from
+ * background tasks routed to it, oldest first. Falls back to unattached tasks for
+ * `fallbackBotId` when `conversationId` is absent (bot draft state).
  */
 export function selectChatApprovals(
   state: HubState,
@@ -1760,15 +1586,8 @@ export function selectChatApprovals(
   fallbackBotId?: string | null,
 ): readonly Approval[] {
   const routing = taskRoutingIndex(state.conversations, state.tasks);
-  const index = chatApprovalsIndex(
-    routing,
-    state.approvals,
-    orphanApprovalBots(routing, state.approvals, state.runs),
-  );
+  const index = chatApprovalsIndex(routing, state.approvals);
   if (conversationId) {
-    if (routing.taskByConv.has(conversationId)) {
-      return selectConversationApprovals(state, conversationId);
-    }
     return (
       index.byConv.get(conversationId) ??
       selectConversationApprovals(state, conversationId)
