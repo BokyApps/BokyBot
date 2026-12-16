@@ -650,6 +650,7 @@ fun BokyNavHost(
           onBack = { navController.popBackStack() },
           onLoadOlderMessages = { convId -> viewModel.loadOlderMessages(convId) },
           onLoadTraceSteps = { runId -> viewModel.loadRunTraceSteps(runId) },
+          onOpenConversation = { cid, bid -> navigateToChat(cid, bid) },
         )
       }
     }

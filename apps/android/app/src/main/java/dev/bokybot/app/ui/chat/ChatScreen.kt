@@ -140,6 +140,7 @@ fun ChatScreen(
   onLoadOlderMessages: (conversationId: String) -> Unit = {},
   onLoadTraceSteps: (runId: String) -> Unit = {},
   chatFontScale: ChatFontScale = ChatFontScale.DEFAULT,
+  onOpenConversation: ((conversationId: String, botId: String?) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   var resolvedConversationId by remember(initialConversationId, initialBotId) {
@@ -214,9 +215,22 @@ fun ChatScreen(
     remember(activeRun?.id, latestRun?.id, latestRun?.status, latestRun?.finishedAt, messages) {
       HubSelectors.shouldShowFailedRunCard(activeRun, latestRun, messages)
     }
+  // The chat's own approvals plus, in a bot's main chat (or its draft), the pending ones of
+  // the bot's background tasks and other threads, each once (resolved by the same approvalId).
   val pendingApprovals =
-    remember(hubState.approvals, resolvedConversationId) {
-      resolvedConversationId?.let { HubSelectors.pendingApprovalsFor(hubState, it) }.orEmpty()
+    remember(
+      hubState.approvals,
+      hubState.tasks,
+      hubState.conversations,
+      hubState.runs,
+      resolvedConversationId,
+      initialBotId,
+    ) {
+      HubSelectors.chatPendingApprovalsFor(
+        hubState,
+        resolvedConversationId,
+        fallbackBotId = if (resolvedConversationId == null) initialBotId else null,
+      )
     }
   val activeSecrets =
     remember(hubState.secretRequests, resolvedConversationId) {
@@ -504,10 +518,21 @@ fun ChatScreen(
 
           items(pendingApprovals.asReversed(), key = { "apr:${it.id}" }) { approval ->
             val devName = approval.deviceId?.let { hubState.devices[it]?.name }
+            val source =
+              remember(approval, hubState.tasks, hubState.conversations, hubState.runs, resolvedConversationId) {
+                HubSelectors.mirroredApprovalSource(hubState, approval, resolvedConversationId)
+              }
             ApprovalCard(
               approval = approval,
               deviceName = devName,
               onRespond = onRespondApproval,
+              sourceLabel = source?.label,
+              onOpenSource =
+                if (source != null && onOpenConversation != null && source.conversationId.isNotEmpty()) {
+                  { onOpenConversation(source.conversationId, source.botId.ifEmpty { null }) }
+                } else {
+                  null
+                },
             )
           }
 

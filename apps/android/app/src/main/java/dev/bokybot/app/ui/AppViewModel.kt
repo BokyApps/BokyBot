@@ -914,19 +914,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun approvalErrorText(code: Int): String =
+    when (code) {
+      ErrorCode.REAUTH_REQUIRED -> "Recent sign-in required for Always on device"
+      ErrorCode.NOT_FOUND -> "This approval has expired or been answered"
+      else -> "Could not submit decision"
+    }
+
   fun respondApproval(approval: Approval, decision: String, scope: String = "once") {
     val client = activeClient.value ?: return
     viewModelScope.launch {
       try {
         client.respondApproval(approval.id, decision, approval.argsHash, scope)
       } catch (e: RpcCallException) {
-        showMessage(
-          when (e.code) {
-            ErrorCode.REAUTH_REQUIRED -> "Recent sign-in required for Always on device"
-            ErrorCode.NOT_FOUND -> "This approval has expired or been answered"
-            else -> "Could not submit decision"
-          },
-        )
+        if (e.code == ErrorCode.REAUTH_REQUIRED) {
+          // "Allow always" needs a recent sign-in: confirm it's you, then send the same
+          // decision for the same approvalId once more (mirrored or direct card alike).
+          stepUp.requestStepUp(
+            reason = "Confirm it's you to allow this always on the device",
+            retry = {
+              try {
+                client.respondApproval(approval.id, decision, approval.argsHash, scope)
+              } catch (again: RpcCallException) {
+                showMessage(approvalErrorText(again.code))
+              } catch (_: Exception) {
+                showMessage("Could not submit approval")
+              }
+            },
+          )
+        } else {
+          showMessage(approvalErrorText(e.code))
+        }
       } catch (_: Exception) {
         showMessage("Could not submit approval")
       }

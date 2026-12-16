@@ -60,6 +60,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -120,10 +122,19 @@ fun ChatsScreen(
       hubState.conversations,
       hubState.tasks,
       hubState.messages,
+      hubState.approvals,
+      hubState.runs,
       hubState.primaryBotId,
       selectedBotFilter,
     ) {
       HubSelectors.botChatGroups(hubState, selectedBotFilter)
+    }
+  // Bots with an approval waiting anywhere (main chat, topics, background tasks).
+  val pendingApprovalCountByBot =
+    remember(activeBots, hubState.approvals, hubState.tasks, hubState.conversations, hubState.runs) {
+      activeBots
+        .associate { it.id to HubSelectors.pendingApprovalCountForBot(hubState, it.id) }
+        .filterValues { it > 0 }
     }
 
   Scaffold(
@@ -159,6 +170,7 @@ fun ChatsScreen(
           bots = activeBots,
           selectedBotId = selectedBotFilter,
           runningBotIds = runningBotIds,
+          pendingApprovalBotIds = pendingApprovalCountByBot.keys,
           hubOrigin = hub?.origin,
           imageLoader = imageLoader,
           onSelectBot = { botId ->
@@ -218,6 +230,7 @@ fun ChatsScreen(
         SingleBotChatView(
           group = group,
           hubState = hubState,
+          pendingApprovalCount = pendingApprovalCountByBot[group.bot.id] ?: 0,
           hubOrigin = hub?.origin,
           imageLoader = imageLoader,
           topicsExpanded = isTopicsExpanded,
@@ -247,6 +260,7 @@ fun ChatsScreen(
             AllBotsGroupItem(
               group = group,
               hubState = hubState,
+              pendingApprovalCount = pendingApprovalCountByBot[group.bot.id] ?: 0,
               hubOrigin = hub?.origin,
               imageLoader = imageLoader,
               topicsExpanded = isExpanded,
@@ -402,6 +416,7 @@ private fun BotSelectorStrip(
   bots: List<Bot>,
   selectedBotId: String?,
   runningBotIds: Set<String>,
+  pendingApprovalBotIds: Set<String>,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   onSelectBot: (String?) -> Unit,
@@ -474,14 +489,19 @@ private fun BotSelectorStrip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            BotAvatarView(
-              avatar = bot.avatar,
-              name = bot.name,
-              hubOrigin = hubOrigin,
-              imageLoader = imageLoader,
-              size = 26.dp,
-              isRunning = running,
-            )
+            Box {
+              BotAvatarView(
+                avatar = bot.avatar,
+                name = bot.name,
+                hubOrigin = hubOrigin,
+                imageLoader = imageLoader,
+                size = 26.dp,
+                isRunning = running,
+              )
+              if (bot.id in pendingApprovalBotIds) {
+                ApprovalAttentionDot(modifier = Modifier.align(Alignment.TopEnd))
+              }
+            }
             Text(
               text = bot.name,
               style = MaterialTheme.typography.labelLarge,
@@ -540,6 +560,7 @@ private fun BotSelectorStrip(
 private fun SingleBotChatView(
   group: BotChatGroup,
   hubState: HubState,
+  pendingApprovalCount: Int,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   topicsExpanded: Boolean,
@@ -651,6 +672,10 @@ private fun SingleBotChatView(
                   overflow = TextOverflow.Ellipsis,
                   modifier = Modifier.weight(1f),
                 )
+                if (pendingApprovalCount > 0) {
+                  Spacer(Modifier.width(10.dp))
+                  ApprovalAttentionPill(pendingApprovalCount)
+                }
                 if (mainPreview.unreadCount > 0) {
                   Spacer(Modifier.width(10.dp))
                   Badge { Text(mainPreview.unreadCount.toString()) }
@@ -770,6 +795,7 @@ private fun SingleBotChatView(
 private fun AllBotsGroupItem(
   group: BotChatGroup,
   hubState: HubState,
+  pendingApprovalCount: Int,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   topicsExpanded: Boolean,
@@ -863,6 +889,10 @@ private fun AllBotsGroupItem(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f),
             )
+            if (pendingApprovalCount > 0) {
+              Spacer(Modifier.width(8.dp))
+              ApprovalAttentionPill(pendingApprovalCount)
+            }
             if (mainPreview.unreadCount > 0) {
               Spacer(Modifier.width(8.dp))
               Badge { Text(mainPreview.unreadCount.toString()) }
@@ -1053,6 +1083,10 @@ private fun TopicThreadRow(
   onDelete: () -> Unit,
 ) {
   val preview = rememberConversationPreview(hubState, conversation, isMain = false, botName = null)
+  val approvalCount =
+    remember(hubState.approvals, hubState.tasks, hubState.conversations, hubState.runs, conversation.id) {
+      HubSelectors.pendingApprovalCountForConversation(hubState, conversation.id)
+    }
   val title = conversation.title.ifBlank { "Untitled topic" }
   val extraBots = (conversation.participantBotIds.size - 1).coerceAtLeast(0)
   val haptics = LocalHapticFeedback.current
@@ -1165,6 +1199,10 @@ private fun TopicThreadRow(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f),
             )
+            if (approvalCount > 0) {
+              Spacer(Modifier.width(8.dp))
+              ApprovalAttentionPill(approvalCount)
+            }
             if (preview.unreadCount > 0) {
               Spacer(Modifier.width(8.dp))
               Badge { Text(preview.unreadCount.toString()) }
@@ -1278,4 +1316,38 @@ private fun formatCompactTime(epochMs: Long): String {
       SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(epochMs))
     else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(epochMs))
   }
+}
+
+/** "1 approval" / "n approvals": a bot or thread has an approval waiting on you. */
+@Composable
+private fun ApprovalAttentionPill(count: Int) {
+  Surface(
+    shape = RoundedCornerShape(10.dp),
+    color = MaterialTheme.colorScheme.errorContainer,
+  ) {
+    Text(
+      text = if (count == 1) "1 approval" else "$count approvals",
+      style = MaterialTheme.typography.labelSmall,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onErrorContainer,
+      maxLines = 1,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+    )
+  }
+}
+
+/** The compact dot on a bot chip whose bot has an approval waiting. */
+@Composable
+private fun ApprovalAttentionDot(modifier: Modifier = Modifier) {
+  Box(
+    modifier =
+      modifier
+        .size(9.dp)
+        .clip(CircleShape)
+        .background(MaterialTheme.colorScheme.surface)
+        .padding(1.5.dp)
+        .clip(CircleShape)
+        .background(MaterialTheme.colorScheme.error)
+        .semantics { contentDescription = "Approval waiting" },
+  )
 }

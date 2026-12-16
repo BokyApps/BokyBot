@@ -1,5 +1,6 @@
 package dev.bokybot.app.state
 
+import dev.bokybot.app.protocol.Approval
 import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.protocol.Conversation
 import dev.bokybot.app.protocol.Message
@@ -9,6 +10,7 @@ import dev.bokybot.app.protocol.Task
 import dev.bokybot.app.protocol.TraceStep
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -168,5 +170,209 @@ class HubSelectorsTest {
         messages = listOf(userMsg, newerAssistant),
       ),
     )
+  }
+
+  // ── Mirrored task approvals in a bot's main chat ────────────────────────────────────
+
+  private val mainBoss = Conversation(id = "cnv_m_boss", botId = boss.id, kind = "main", createdAt = 1L)
+  private val mainCoder = Conversation(id = "cnv_m_coder", botId = coder.id, kind = "main", createdAt = 2L)
+  private val bossTopic = Conversation(id = "cnv_t_boss", botId = boss.id, title = "Planning", kind = "topic", createdAt = 3L)
+  private val coderTopic = Conversation(id = "cnv_t_coder", botId = coder.id, title = "Research", kind = "topic", createdAt = 4L)
+  private val coderTaskConv = Conversation(id = "cnv_task_c", botId = coder.id, kind = "topic", createdAt = 5L)
+  private val coderTask =
+    Task(id = "tsk_c", botId = coder.id, conversationId = coderTaskConv.id, title = "Add first-class Wiki access", state = "working")
+
+  private fun approval(
+    id: String,
+    conversationId: String,
+    createdAt: Long,
+    status: String = "pending",
+    userId: String = "usr_owner",
+    deciderId: String? = null,
+    runId: String = "run_$id",
+  ) = Approval(
+    id = id,
+    userId = userId,
+    deciderId = deciderId,
+    runId = runId,
+    conversationId = conversationId,
+    callId = "call_$id",
+    tool = "files_write",
+    risk = "write",
+    summary = "Write a file",
+    argsHash = "hash_$id",
+    status = status,
+    createdAt = createdAt,
+  )
+
+  private fun mirrorState(
+    approvals: List<Approval>,
+    tasks: List<Task> = listOf(coderTask),
+    conversations: List<Conversation> = listOf(mainBoss, mainCoder, bossTopic, coderTopic, coderTaskConv),
+    runs: List<Run> = emptyList(),
+  ) = HubState(
+    bots = listOf(boss, coder),
+    conversations = conversations.associateBy { it.id },
+    tasks = tasks.associateBy { it.id },
+    approvals = approvals.associateBy { it.id },
+    runs = runs.associateBy { it.id },
+  )
+
+  @Test
+  fun `a background task approval shows in its thread and its bot's main chat and draft, never another bot's`() {
+    val appr = approval("apr_task", coderTaskConv.id, createdAt = 10L)
+    val state = mirrorState(listOf(appr))
+
+    assertEquals(listOf(appr.id), HubSelectors.chatPendingApprovalsFor(state, coderTaskConv.id).map { it.id })
+    assertEquals(listOf(appr.id), HubSelectors.chatPendingApprovalsFor(state, mainCoder.id).map { it.id })
+    assertEquals(
+      listOf(appr.id),
+      HubSelectors.chatPendingApprovalsFor(state, null, fallbackBotId = coder.id).map { it.id },
+    )
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, mainBoss.id).isEmpty())
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, null, fallbackBotId = boss.id).isEmpty())
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, null).isEmpty())
+  }
+
+  @Test
+  fun `mirroredApprovalSource is null in the task thread and names the task in the main chat`() {
+    val appr = approval("apr_src", coderTaskConv.id, createdAt = 10L)
+    val state = mirrorState(listOf(appr))
+
+    assertNull(HubSelectors.mirroredApprovalSource(state, appr, coderTaskConv.id))
+    val source = HubSelectors.mirroredApprovalSource(state, appr, mainCoder.id)
+    assertNotNull(source)
+    assertEquals("From task: Add first-class Wiki access", source!!.label)
+    assertEquals(coderTaskConv.id, source.conversationId)
+    assertEquals(coder.id, source.botId)
+    assertTrue(source.isTask)
+    assertEquals(coderTask.id, source.taskId)
+
+    val topicAppr = approval("apr_topic_src", coderTopic.id, createdAt = 11L)
+    val topicSource = HubSelectors.mirroredApprovalSource(mirrorState(listOf(topicAppr)), topicAppr, mainCoder.id)
+    assertEquals("From thread: Research", topicSource?.label)
+    assertEquals(false, topicSource?.isTask)
+
+    val blankTask = coderTask.copy(title = " ")
+    val blankSource = HubSelectors.mirroredApprovalSource(mirrorState(listOf(appr), tasks = listOf(blankTask)), appr, mainCoder.id)
+    assertEquals("From task: Background task", blankSource?.label)
+
+    val orphanRun = Run(id = "run_orphan", conversationId = "cnv_unknown", botId = coder.id, status = "awaiting_approval")
+    val orphan = approval("apr_orphan_src", "cnv_unknown", createdAt = 12L, runId = orphanRun.id)
+    val orphanSource =
+      HubSelectors.mirroredApprovalSource(mirrorState(listOf(orphan), runs = listOf(orphanRun)), orphan, mainCoder.id)
+    assertEquals("From background task", orphanSource?.label)
+    assertEquals(coder.id, orphanSource?.botId)
+  }
+
+  @Test
+  fun `viewing a task thread never duplicates its card or leaks other tasks' approvals, and the main chat lists each once in order`() {
+    val otherTaskConv = Conversation(id = "cnv_task_c2", botId = coder.id, kind = "topic")
+    val otherTask = Task(id = "tsk_c2", botId = coder.id, conversationId = otherTaskConv.id, title = "Other", state = "working")
+    val direct = approval("apr_direct", mainCoder.id, createdAt = 20L)
+    val first = approval("apr_b", coderTaskConv.id, createdAt = 10L)
+    val sameTime = approval("apr_a", otherTaskConv.id, createdAt = 10L)
+    val topic = approval("apr_topic", coderTopic.id, createdAt = 30L)
+    val state =
+      mirrorState(
+        listOf(direct, first, sameTime, topic),
+        tasks = listOf(coderTask, otherTask),
+        conversations = listOf(mainBoss, mainCoder, bossTopic, coderTopic, coderTaskConv, otherTaskConv),
+      )
+
+    assertEquals(listOf(first.id), HubSelectors.chatPendingApprovalsFor(state, coderTaskConv.id).map { it.id })
+    assertEquals(listOf(sameTime.id), HubSelectors.chatPendingApprovalsFor(state, otherTaskConv.id).map { it.id })
+    assertEquals(
+      listOf(sameTime.id, first.id, direct.id, topic.id),
+      HubSelectors.chatPendingApprovalsFor(state, mainCoder.id).map { it.id },
+    )
+    // A topic shows only its own approvals (and those of tasks started from it).
+    assertEquals(listOf(topic.id), HubSelectors.chatPendingApprovalsFor(state, coderTopic.id).map { it.id })
+    assertEquals(1, HubSelectors.pendingApprovalCountForConversation(state, coderTopic.id))
+  }
+
+  @Test
+  fun `resolving an approval removes it from the task thread and the main chat at once`() {
+    val appr = approval("apr_resolve", coderTaskConv.id, createdAt = 10L)
+    for (status in listOf("approved", "denied")) {
+      val state = mirrorState(listOf(appr.copy(status = status)))
+      assertTrue(HubSelectors.chatPendingApprovalsFor(state, coderTaskConv.id).isEmpty())
+      assertTrue(HubSelectors.chatPendingApprovalsFor(state, mainCoder.id).isEmpty())
+      assertEquals(0, HubSelectors.pendingApprovalCountForBot(state, coder.id))
+    }
+  }
+
+  @Test
+  fun `OQ-01 cross-user approvals are not mirrored into a bot's main chat`() {
+    val crossUser = approval("apr_oq01", coderTaskConv.id, createdAt = 10L, userId = "usr_member", deciderId = "usr_owner")
+    val state = mirrorState(listOf(crossUser))
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, mainCoder.id).isEmpty())
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, null, fallbackBotId = coder.id).isEmpty())
+    assertEquals(0, HubSelectors.pendingApprovalCountForBot(state, coder.id))
+  }
+
+  @Test
+  fun `a handed-off task follows its new bot and a topic-started task also shows in its source chat`() {
+    // Thread still carries Boss's botId; the task is Coder's now, with no source chat.
+    val staleThread = Conversation(id = "cnv_task_h", botId = boss.id, kind = "topic")
+    val handedOff =
+      Task(id = "tsk_h", botId = coder.id, handedOffFromBotId = boss.id, conversationId = staleThread.id, title = "Handoff", state = "working")
+    val appr = approval("apr_handoff", staleThread.id, createdAt = 10L)
+    var state =
+      mirrorState(
+        listOf(appr),
+        tasks = listOf(handedOff),
+        conversations = listOf(mainBoss, mainCoder, bossTopic, coderTopic, staleThread),
+      )
+    assertEquals(listOf(appr.id), HubSelectors.chatPendingApprovalsFor(state, mainCoder.id).map { it.id })
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, mainBoss.id).isEmpty())
+
+    // Started from Boss's topic: the topic shows it too, Boss's main chat still does not.
+    state = state.copy(tasks = mapOf(handedOff.id to handedOff.copy(sourceConversationId = bossTopic.id)))
+    assertEquals(listOf(appr.id), HubSelectors.chatPendingApprovalsFor(state, bossTopic.id).map { it.id })
+    assertEquals(listOf(appr.id), HubSelectors.chatPendingApprovalsFor(state, mainCoder.id).map { it.id })
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, mainBoss.id).isEmpty())
+  }
+
+  @Test
+  fun `topic, unsynced task thread and unknown-conversation run approvals mirror into the bot's main chat`() {
+    val unsyncedThread = Conversation(id = "cnv_unsynced_task", botId = coder.id, kind = "topic")
+    val run = Run(id = "run_unknown", conversationId = "cnv_not_here", botId = coder.id, status = "awaiting_approval")
+    val topicAppr = approval("apr_t", coderTopic.id, createdAt = 1L)
+    val unsyncedAppr = approval("apr_u", unsyncedThread.id, createdAt = 2L)
+    val orphanAppr = approval("apr_o", "cnv_not_here", createdAt = 3L, runId = run.id)
+    val archived = coderTopic.copy(id = "cnv_t_arch", archivedAt = 5L)
+    val archivedAppr = approval("apr_arch", archived.id, createdAt = 4L)
+    val state =
+      mirrorState(
+        listOf(topicAppr, unsyncedAppr, orphanAppr, archivedAppr),
+        tasks = emptyList(),
+        conversations = listOf(mainBoss, mainCoder, coderTopic, unsyncedThread, archived),
+        runs = listOf(run),
+      )
+    assertEquals(
+      listOf(topicAppr.id, unsyncedAppr.id, orphanAppr.id),
+      HubSelectors.chatPendingApprovalsFor(state, mainCoder.id).map { it.id },
+    )
+    assertTrue(HubSelectors.chatPendingApprovalsFor(state, mainBoss.id).isEmpty())
+  }
+
+  @Test
+  fun `pendingApprovalCountForBot counts background task approvals and lifts the bot in botChatGroups`() {
+    val appr = approval("apr_count", coderTaskConv.id, createdAt = 10_000L)
+    val direct = approval("apr_count_main", mainCoder.id, createdAt = 50L)
+    val bossMainRecent = mainBoss.copy(updatedAt = 5_000L)
+    val state =
+      mirrorState(
+        listOf(appr, direct),
+        conversations = listOf(bossMainRecent, mainCoder, bossTopic, coderTopic, coderTaskConv),
+      )
+    assertEquals(2, HubSelectors.pendingApprovalCountForBot(state, coder.id))
+    assertEquals(0, HubSelectors.pendingApprovalCountForBot(state, boss.id))
+    assertEquals(coder.id, HubSelectors.botChatGroups(state).first().bot.id)
+
+    val resolved = state.copy(approvals = mapOf(appr.id to appr.copy(status = "approved"), direct.id to direct.copy(status = "denied")))
+    assertEquals(0, HubSelectors.pendingApprovalCountForBot(resolved, coder.id))
+    assertEquals(boss.id, HubSelectors.botChatGroups(resolved).first().bot.id)
   }
 }

@@ -42,6 +42,18 @@ data class HubState(
   val loadedTraceRunIds: Set<String> = emptySet(),
 )
 
+/**
+ * Where a card mirrored into a bot's main chat came from: a background task ([isTask], with
+ * [taskId] when its record is known) or another thread of the bot. [conversationId] opens it.
+ */
+data class MirroredApprovalSource(
+  val label: String,
+  val conversationId: String,
+  val botId: String,
+  val isTask: Boolean,
+  val taskId: String? = null,
+)
+
 data class BotChatGroup(
   val bot: Bot,
   val mainConversation: Conversation?,
@@ -135,11 +147,13 @@ object HubSelectors {
           }
         val mainActivity = mainConv?.let { conversationActivityAt(state, it) } ?: 0L
         val topicsActivity = topics.maxOfOrNull { conversationActivityAt(state, it) } ?: 0L
+        // A bot whose background task just asked for an approval rises to the top.
+        val approvalActivity = latestPendingApprovalAtForBot(state, bot.id) ?: 0L
         BotChatGroup(
           bot = bot,
           mainConversation = mainConv,
           topics = topics,
-          lastActivityAt = maxOf(mainActivity, topicsActivity),
+          lastActivityAt = maxOf(mainActivity, topicsActivity, approvalActivity),
         )
       }
 
@@ -240,6 +254,133 @@ object HubSelectors {
 
   fun pendingApprovalsFor(state: HubState, conversationId: String): List<Approval> =
     pendingApprovals(state).filter { it.conversationId == conversationId }
+
+  /** OQ-01: an ask on a shared device decided by its owner, never mirrored into a chat. */
+  private fun isCrossUser(approval: Approval): Boolean =
+    approval.deciderId != null && approval.deciderId != approval.userId
+
+  private fun isMirrorable(approval: Approval): Boolean =
+    approval.status == "pending" && !isCrossUser(approval)
+
+  private fun tasksByConversation(state: HubState): Map<String, Task> =
+    state.tasks.values.associateBy { it.conversationId }
+
+  /**
+   * The bot whose main chat mirrors [approval]: a background task's assigned bot
+   * (`task.botId`, so a handed-off task follows its new bot), a live non-main thread's own
+   * bot, or — while the conversation has not synced yet — its run's bot. Null for a main
+   * chat's own approvals and for archived threads.
+   */
+  private fun mirrorBotIdFor(
+    state: HubState,
+    approval: Approval,
+    taskByConv: Map<String, Task>,
+  ): String? {
+    taskByConv[approval.conversationId]?.let { return it.botId }
+    val conv = state.conversations[approval.conversationId]
+    if (conv != null) return if (!conv.isMain && conv.archivedAt == null) conv.botId else null
+    return state.runs[approval.runId]?.botId
+  }
+
+  /**
+   * The pending approvals a chat shows, oldest first (`createdAt`, then `id`), each once:
+   * - a background task's own thread: only its direct approvals;
+   * - a bot's main chat, or its draft ([conversationId] null with [fallbackBotId]): its direct
+   *   approvals plus every pending, non-OQ-01 approval of the bot's tasks (by `task.botId`),
+   *   of tasks started from this chat, of the bot's other live threads, and of the bot's runs
+   *   whose conversation has not synced yet;
+   * - a topic: its direct approvals plus those of tasks started from it.
+   * Approvals of another bot's tasks or threads never appear, unless started from this chat.
+   */
+  fun chatPendingApprovalsFor(
+    state: HubState,
+    conversationId: String?,
+    fallbackBotId: String? = null,
+  ): List<Approval> {
+    val pending = pendingApprovals(state)
+    val taskByConv = tasksByConversation(state)
+    if (conversationId == null) {
+      if (fallbackBotId == null) return emptyList()
+      return pending.filter { isMirrorable(it) && mirrorBotIdFor(state, it, taskByConv) == fallbackBotId }
+    }
+    if (conversationId in taskByConv) return pending.filter { it.conversationId == conversationId }
+    val conv = state.conversations[conversationId]
+    val mainBotId = conv?.takeIf { it.isMain }?.botId
+    return pending.filter { a ->
+      a.conversationId == conversationId ||
+        (
+          isMirrorable(a) &&
+            (
+              taskByConv[a.conversationId]?.sourceConversationId == conversationId ||
+                (mainBotId != null && mirrorBotIdFor(state, a, taskByConv) == mainBotId)
+            )
+        )
+    }
+  }
+
+  /**
+   * The source banner for [approval] shown in [currentConversationId]; null when it is the
+   * approval's own thread (a direct card).
+   */
+  fun mirroredApprovalSource(
+    state: HubState,
+    approval: Approval,
+    currentConversationId: String?,
+  ): MirroredApprovalSource? {
+    if (approval.conversationId == currentConversationId) return null
+    val task = state.tasks.values.firstOrNull { it.conversationId == approval.conversationId }
+    if (task != null) {
+      return MirroredApprovalSource(
+        label = "From task: ${task.title.ifBlank { "Background task" }}",
+        conversationId = task.conversationId,
+        botId = task.botId,
+        isTask = true,
+        taskId = task.id,
+      )
+    }
+    val conv = state.conversations[approval.conversationId]
+    if (conv != null) {
+      return MirroredApprovalSource(
+        label = "From thread: ${conv.title.ifBlank { "Chat" }}",
+        conversationId = conv.id,
+        botId = conv.botId,
+        isTask = false,
+      )
+    }
+    return MirroredApprovalSource(
+      label = "From background task",
+      conversationId = approval.conversationId,
+      botId = state.runs[approval.runId]?.botId.orEmpty(),
+      isTask = true,
+    )
+  }
+
+  /** The bot's distinct pending, non-OQ-01 approvals across its main chat, topics, and tasks. */
+  private fun pendingApprovalsForBot(state: HubState, botId: String): List<Approval> {
+    val taskByConv = tasksByConversation(state)
+    return pendingApprovals(state).filter { a ->
+      if (!isMirrorable(a)) return@filter false
+      val conv = state.conversations[a.conversationId]
+      val owner =
+        if (conv != null && conv.isMain && a.conversationId !in taskByConv) {
+          conv.botId
+        } else {
+          mirrorBotIdFor(state, a, taskByConv)
+        }
+      owner == botId
+    }
+  }
+
+  /** How many approvals wait on [botId] (main chat, topics, and background tasks). */
+  fun pendingApprovalCountForBot(state: HubState, botId: String): Int =
+    pendingApprovalsForBot(state, botId).size
+
+  /** How many approvals [conversationId]'s chat shows (direct plus mirrored/routed). */
+  fun pendingApprovalCountForConversation(state: HubState, conversationId: String): Int =
+    chatPendingApprovalsFor(state, conversationId).size
+
+  private fun latestPendingApprovalAtForBot(state: HubState, botId: String): Long? =
+    pendingApprovalsForBot(state, botId).maxOfOrNull { it.createdAt }
 
   fun activeSecretRequestsFor(state: HubState, conversationId: String): List<SecretRequest> =
     state.secretRequests.values
