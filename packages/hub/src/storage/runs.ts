@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
   type BotId,
   type ConversationId,
+  type ErrorInfo,
   type RoutineId,
   Run,
   type RunId,
@@ -12,6 +13,7 @@ import {
 import { StorageError } from "./errors.ts";
 import {
   applyPatch,
+  atomically,
   bit,
   compact,
   type Input,
@@ -258,6 +260,61 @@ export function runsRepo(db: Database) {
         userId,
       );
       return get(userId, id);
+    },
+
+    /**
+     * Every user's runs not yet finished (`queued`, `running`, `awaiting_approval`), oldest
+     * first. Cross-user, for the Hub's own startup sweep of runs the last process left.
+     */
+    listUnfinished(limit = 500): Run[] {
+      return db
+        .query<RunRow, [number]>(
+          `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
+                  trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
+                  taint_sources, usage, reasoning_effort, error, waiting, started_at,
+                  finished_at
+           FROM runs
+           WHERE status IN ('queued', 'running', 'awaiting_approval')
+           ORDER BY started_at ASC, rowid ASC LIMIT ?`,
+        )
+        .all(pageSize(limit, 500, 5000))
+        .map(fromRow);
+    },
+
+    /**
+     * Ends every run no process is driving any more (a hard crash, an OOM kill): each
+     * `queued`, `running` or `awaiting_approval` run not in `excludeRunIds` becomes
+     * `cancelled` with `error`, finished at `at`, waiting on nothing. Non-terminal to
+     * terminal is always a valid move, and taint is untouched. Returns the runs it ended.
+     */
+    abortOrphaned(
+      at: number,
+      error: ErrorInfo,
+      excludeRunIds?: ReadonlySet<RunId>,
+    ): Run[] {
+      const ids = db
+        .query<{ id: string; user_id: string }, []>(
+          `SELECT id, user_id FROM runs
+           WHERE status IN ('queued', 'running', 'awaiting_approval')
+           ORDER BY started_at ASC, rowid ASC`,
+        )
+        .all()
+        .filter((r) => !excludeRunIds?.has(r.id as RunId));
+      if (ids.length === 0) return [];
+      const errorJson = json(error);
+      const end = db.query(
+        `UPDATE runs SET status = 'cancelled', error = ?, finished_at = ?, waiting = NULL
+         WHERE id = ? AND user_id = ? AND status IN ('queued', 'running', 'awaiting_approval')`,
+      );
+      const ended: Run[] = [];
+      atomically(db, () => {
+        for (const r of ids) {
+          if (end.run(errorJson, at, r.id, r.user_id).changes === 0) continue;
+          const run = get(r.user_id as UserId, r.id as RunId);
+          if (run) ended.push(run);
+        }
+      });
+      return ended;
     },
 
     delete(userId: UserId, id: RunId): boolean {

@@ -92,6 +92,30 @@ function rowToTask(r: TaskRow): Task {
 }
 
 /**
+ * Whether `(userId, conversationId)` has a pending approval or a pending secret request,
+ * i.e. a person is being asked something there.
+ */
+export function hasPendingInteractive(
+  db: Database,
+  userId: UserId,
+  conversationId: ConversationId,
+): boolean {
+  const row = db
+    .query<{ n: number }, [string, string, string, string]>(
+      `SELECT
+         EXISTS (
+           SELECT 1 FROM approvals
+           WHERE user_id = ? AND conversation_id = ? AND status = 'pending'
+         ) OR EXISTS (
+           SELECT 1 FROM secret_requests
+           WHERE user_id = ? AND conversation_id = ? AND status = 'pending'
+         ) AS n`,
+    )
+    .get(userId, conversationId, userId, conversationId);
+  return (row?.n ?? 0) === 1;
+}
+
+/**
  * Persistence layer for background task threads.
  * Every user-facing query scopes explicitly by `user_id` and uses static literal SQL.
  */
@@ -314,6 +338,43 @@ export function tasksRepo(db: Database) {
         )
         .all(at, pageSize(limit, 50, 500))
         .map(rowToTask);
+    },
+
+    /**
+     * Cross-user: working tasks that have run, with no future schedule and no pending
+     * check-in, oldest `updated_at` first. The candidates for restart/orphan recovery; the
+     * caller decides from each task's last run whether it was interrupted by the Hub.
+     */
+    workingUnscheduled(limit = 200): Task[] {
+      return db
+        .query<TaskRow, [number]>(
+          `SELECT id, user_id, bot_id, conversation_id, source_conversation_id,
+                  title, prompt, state, scheduled_at, checkin_at, checkin_prompt,
+                  checkin_count, stall_recoveries, last_run_id, last_run_status,
+                  created_by_kind, created_by_bot_id, handed_off_from_bot_id,
+                  tainted, taint_sources, created_at, updated_at, settled_at
+           FROM tasks
+           WHERE state = 'working'
+             AND scheduled_at IS NULL
+             AND checkin_at IS NULL
+             AND last_run_id IS NOT NULL
+             AND last_run_status IN ('queued', 'running', 'awaiting_approval', 'cancelled')
+           ORDER BY updated_at ASC, created_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .all(pageSize(limit, 200, 1000))
+        .map(rowToTask);
+    },
+
+    /**
+     * Whether a conversation of this user is waiting on a person: a pending approval or a
+     * pending secret request. A task in such a conversation waits; it is never resumed.
+     */
+    hasPendingInteractive(
+      userId: UserId,
+      conversationId: ConversationId,
+    ): boolean {
+      return hasPendingInteractive(db, userId, conversationId);
     },
 
     /**
