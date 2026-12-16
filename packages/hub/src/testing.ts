@@ -37,6 +37,11 @@ import { createLogger, type Logger } from "./log.ts";
 import { startHub } from "./server.ts";
 
 export {
+  type JpegNormalizeResult,
+  type JpegNormalizer,
+  structuralJpegNormalizer,
+} from "./attachments/jpeg.ts";
+export {
   type FakeComposio,
   type FakeComposioAccountSeed,
   type FakeComposioCompleteMeta,

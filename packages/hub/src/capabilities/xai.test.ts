@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { type CapabilitySlot, newId, type Provider } from "@bokybot/protocol";
 import { fixtures, mockLlm } from "@bokybot/protocol/testing";
 import { createAgentLoop } from "../agent/loop.ts";
+import { structuralJpegNormalizer } from "../attachments/jpeg.ts";
 import { createAttachmentStore } from "../attachments/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import { silentLogger } from "../log.ts";
@@ -346,6 +347,7 @@ test("the Settings test exposes the fixed API-key-required message", async () =>
     attachments: createAttachmentStore({
       dir,
       attachments: storage.attachments,
+      jpeg: structuralJpegNormalizer,
     }),
   });
   const result = await service.handler.client.methods?.["capability.test"]?.(
@@ -426,6 +428,7 @@ test("an xAI image reaches the final chat attachment, progress reaches the trace
     attachments: createAttachmentStore({
       dir,
       attachments: storage.attachments,
+      jpeg: structuralJpegNormalizer,
     }),
   });
   const llm = new mockLlm.MockLlm([

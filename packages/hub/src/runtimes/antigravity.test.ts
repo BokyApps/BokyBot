@@ -6225,4 +6225,124 @@ describe("antigravityRuntime bounded retry & recovery", () => {
     await taskA.close();
     expect(liveTransports).toBe(0);
   });
+
+  test("sends Hub-repaired strict-valid JPEG bytes (including trimmed vendor trailers) cleanly to ACP without triggering invalid_image fallback", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const validJpegFixture = new Uint8Array(
+      await Bun.file(
+        join(
+          import.meta.dir,
+          "..",
+          "attachments",
+          "__fixtures__",
+          "sample-64x48-exif6.jpg",
+        ),
+      ).arrayBuffer(),
+    );
+    const withVendorTrailer = new Uint8Array(validJpegFixture.byteLength + 12);
+    withVendorTrailer.set(validJpegFixture, 0);
+    withVendorTrailer.set(
+      new TextEncoder().encode("MIUI_TRAILER"),
+      validJpegFixture.byteLength,
+    );
+
+    const prompts: Array<
+      Array<{ type: string; text?: string; mimeType?: string; data?: string }>
+    > = [];
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { promptCapabilities: { image: true } },
+            },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { sessionId: "agy-repaired-jpeg" },
+          });
+        } else if (frame.method === "session/prompt") {
+          const p = frame.params as {
+            sessionId: string;
+            prompt: Array<{
+              type: string;
+              text?: string;
+              mimeType?: string;
+              data?: string;
+            }>;
+          };
+          prompts.push(p.prompt);
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: p.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Decoded cleanly." },
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed",
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    const session = await rt.openSession(makeSpec(cwd));
+    const events: RuntimeEvent[] = [];
+    for await (const e of session.turn(
+      {
+        text: "inspect repaired screenshot",
+        images: [
+          {
+            name: "Screenshot_2026-12-16-edit.jpg",
+            mediaType: "image/jpeg",
+            bytes: withVendorTrailer,
+          },
+        ],
+      },
+      new AbortController().signal,
+    )) {
+      events.push(e);
+    }
+
+    // Single attempt (no -32602 retry) carrying exact EOI-terminated JPEG bytes.
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.[1]).toEqual({
+      type: "image",
+      mimeType: "image/jpeg",
+      data: Buffer.from(validJpegFixture).toString("base64"),
+    });
+    expect(events).toEqual([
+      { type: "text", text: "Decoded cleanly." },
+      { type: "done" },
+    ]);
+    await session.close();
+  });
 });

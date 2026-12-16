@@ -49,6 +49,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { BotId, Risk } from "@bokybot/protocol";
 import { z } from "zod";
+import { trimValidJpeg } from "../attachments/jpeg.ts";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { accountDirs } from "./account-home.ts";
@@ -2608,23 +2609,6 @@ export function antigravityRuntime(
         };
         const unreadableImageNote = (name?: string) =>
           `[An attached image "${name?.trim() || "attached image"}" could not be decoded by Antigravity because the file appears malformed or incomplete (e.g. missing JPEG end-of-image marker). Let the user know so they can re-save or re-send it as PNG.]`;
-
-        const trimValidJpeg = (bytes: Uint8Array): Uint8Array | null => {
-          let end = bytes.byteLength - 1;
-          while (end >= 2 && bytes[end] === 0x00) end--;
-          if (
-            end < 3 ||
-            bytes[0] !== 0xff ||
-            bytes[1] !== 0xd8 ||
-            bytes[end - 1] !== 0xff ||
-            bytes[end] !== 0xd9
-          ) {
-            return null;
-          }
-          return end === bytes.byteLength - 1
-            ? bytes
-            : bytes.subarray(0, end + 1);
-        };
 
         const buildPrompt = (
           includeHandoff: boolean,
