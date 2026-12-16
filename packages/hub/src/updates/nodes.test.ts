@@ -345,7 +345,7 @@ test("pushAll partitions live, offline, old, read-only, missing and current buil
     [missing, "no_binary"],
     [current, "up_to_date"],
     [b.owner.device.id, "hub_managed"],
-  ]) {
+  ] as const) {
     expect(result.skipped).toContainEqual({ deviceId, reason });
   }
   expect(b.calls).toHaveLength(1);

@@ -6,7 +6,7 @@ test("device.update carries only a validated view with fixed error codes", () =>
   const event = {
     seq: 1,
     ts: 1,
-    type: "device.update",
+    type: "device.update" as const,
     data: { device: f.deviceUpdate },
   };
   expect(Event.parse(event)).toEqual(event);
