@@ -916,23 +916,85 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun respondApproval(approval: Approval, decision: String, scope: String = "once") {
-    val client = activeClient.value ?: return
+  private fun approvalErrorText(code: Int): String =
+    when (code) {
+      ErrorCode.REAUTH_REQUIRED -> "Sign in again to answer this approval"
+      ErrorCode.NOT_FOUND -> "This approval has expired or been answered"
+      else -> "Could not submit decision"
+    }
+
+  private val approvalGuard = ApprovalRespondGuard()
+
+  private fun canRespond(client: HubRpcClient, approval: Approval): Boolean =
+    ApprovalRespondGuard.stillAnswerable(
+      current = client.hubState.value.approvals[approval.id],
+      original = approval,
+      sameClient = activeClient.value === client && activeHub.value?.id == client.hub.id,
+    )
+
+  fun respondApproval(client: HubRpcClient, approval: Approval, decision: String, scope: String = "once") {
+    // One decision per approval at a time (a double tap, or the same card mirrored into the
+    // bot's main chat, sends once).
+    if (!approvalGuard.tryBegin(approval.id)) return
     viewModelScope.launch {
+      var parked = false
       try {
+        if (!canRespond(client, approval)) {
+          showMessage("This approval is no longer available")
+          return@launch
+        }
         client.respondApproval(approval.id, decision, approval.argsHash, scope)
       } catch (e: RpcCallException) {
-        showMessage(
-          when (e.code) {
-            ErrorCode.REAUTH_REQUIRED -> "Recent sign-in required for Always on device"
-            ErrorCode.NOT_FOUND -> "This approval has expired or been answered"
-            else -> "Could not submit decision"
-          },
-        )
+        // Older Hubs can still request step-up. The normal path never opens a prompt.
+        when {
+          !canRespond(client, approval) -> return@launch
+          e.code == ErrorCode.REAUTH_REQUIRED -> parked = parkApprovalStepUp(client, approval, decision, scope)
+          else -> showMessage(approvalErrorText(e.code))
+        }
       } catch (_: Exception) {
         showMessage("Could not submit approval")
+      } finally {
+        if (!parked) approvalGuard.end(approval.id)
       }
     }
+  }
+
+  /**
+   * Waits for a recent sign-in, then sends this one decision once more. The prompt is bound
+   * to this approval: while another approval waits on it, this one is not bundled in. The
+   * retry is dropped when the active Hub changed or the approval is no longer pending for the
+   * same call. Returns whether the decision was parked.
+   */
+  private fun parkApprovalStepUp(
+    client: HubRpcClient,
+    approval: Approval,
+    decision: String,
+    scope: String,
+  ): Boolean {
+    if (!approvalGuard.tryParkStepUp(approval.id)) {
+      showMessage("Finish confirming the other approval first")
+      return false
+    }
+    stepUp.requestStepUp(
+      reason = ApprovalRespondGuard.stepUpReason(decision, scope),
+      retry = {
+        try {
+          if (!canRespond(client, approval)) {
+            showMessage("This approval is no longer available")
+          } else {
+            client.respondApproval(approval.id, decision, approval.argsHash, scope)
+          }
+        } catch (again: RpcCallException) {
+          showMessage(approvalErrorText(again.code))
+        } catch (_: Exception) {
+          showMessage("Could not submit approval")
+        } finally {
+          approvalGuard.end(approval.id)
+        }
+      },
+      onCancelled = { approvalGuard.end(approval.id) },
+    )
+    return true
   }
 
   fun submitPlainSecret(requestId: String, secret: String) {

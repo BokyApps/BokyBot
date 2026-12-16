@@ -47,6 +47,8 @@ fun ApprovalCard(
   deviceName: String?,
   onRespond: (approval: Approval, decision: String, scope: String) -> Unit,
   modifier: Modifier = Modifier,
+  sourceLabel: String? = null,
+  onOpenSource: (() -> Unit)? = null,
 ) {
   var showArgs by remember(approval.id) { mutableStateOf(false) }
   val isDestructive = approval.risk == "destructive"
@@ -65,6 +67,9 @@ fun ApprovalCard(
         .border(1.5.dp, borderColor.copy(alpha = 0.7f), RoundedCornerShape(14.dp)),
   ) {
     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      if (sourceLabel != null) {
+        ApprovalSourceChip(label = sourceLabel, onOpen = onOpenSource)
+      }
       Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,

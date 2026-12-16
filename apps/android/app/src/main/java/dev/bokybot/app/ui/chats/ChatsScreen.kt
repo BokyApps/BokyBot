@@ -60,6 +60,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +71,7 @@ import dev.bokybot.app.protocol.Bot
 import dev.bokybot.app.protocol.Conversation
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.share.StagedShare
+import dev.bokybot.app.state.ApprovalBadgeIndex
 import dev.bokybot.app.state.BotChatGroup
 import dev.bokybot.app.state.HubSelectors
 import dev.bokybot.app.state.HubState
@@ -114,6 +117,12 @@ fun ChatsScreen(
   val runningBotIds = remember(hubState.runs) {
     hubState.runs.values.asSequence().filter { it.isActive }.map { it.botId }.toHashSet()
   }
+  // Approval attention, built once from exactly the cards the chats show; reused by the
+  // bot ordering, the bot badges and the topic rows.
+  val approvalBadges =
+    remember(hubState.approvals, hubState.tasks, hubState.conversations) {
+      HubSelectors.approvalBadgeIndex(hubState)
+    }
   val botGroups =
     remember(
       hubState.bots,
@@ -122,8 +131,9 @@ fun ChatsScreen(
       hubState.messages,
       hubState.primaryBotId,
       selectedBotFilter,
+      approvalBadges,
     ) {
-      HubSelectors.botChatGroups(hubState, selectedBotFilter)
+      HubSelectors.botChatGroups(hubState, selectedBotFilter, approvalBadges)
     }
 
   Scaffold(
@@ -159,6 +169,7 @@ fun ChatsScreen(
           bots = activeBots,
           selectedBotId = selectedBotFilter,
           runningBotIds = runningBotIds,
+          pendingApprovalBotIds = approvalBadges.countByBot.keys,
           hubOrigin = hub?.origin,
           imageLoader = imageLoader,
           onSelectBot = { botId ->
@@ -218,6 +229,7 @@ fun ChatsScreen(
         SingleBotChatView(
           group = group,
           hubState = hubState,
+          approvalBadges = approvalBadges,
           hubOrigin = hub?.origin,
           imageLoader = imageLoader,
           topicsExpanded = isTopicsExpanded,
@@ -247,6 +259,7 @@ fun ChatsScreen(
             AllBotsGroupItem(
               group = group,
               hubState = hubState,
+              approvalBadges = approvalBadges,
               hubOrigin = hub?.origin,
               imageLoader = imageLoader,
               topicsExpanded = isExpanded,
@@ -402,6 +415,7 @@ private fun BotSelectorStrip(
   bots: List<Bot>,
   selectedBotId: String?,
   runningBotIds: Set<String>,
+  pendingApprovalBotIds: Set<String>,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   onSelectBot: (String?) -> Unit,
@@ -474,14 +488,19 @@ private fun BotSelectorStrip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            BotAvatarView(
-              avatar = bot.avatar,
-              name = bot.name,
-              hubOrigin = hubOrigin,
-              imageLoader = imageLoader,
-              size = 26.dp,
-              isRunning = running,
-            )
+            Box {
+              BotAvatarView(
+                avatar = bot.avatar,
+                name = bot.name,
+                hubOrigin = hubOrigin,
+                imageLoader = imageLoader,
+                size = 26.dp,
+                isRunning = running,
+              )
+              if (bot.id in pendingApprovalBotIds) {
+                ApprovalAttentionDot(modifier = Modifier.align(Alignment.TopEnd))
+              }
+            }
             Text(
               text = bot.name,
               style = MaterialTheme.typography.labelLarge,
@@ -540,6 +559,7 @@ private fun BotSelectorStrip(
 private fun SingleBotChatView(
   group: BotChatGroup,
   hubState: HubState,
+  approvalBadges: ApprovalBadgeIndex,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   topicsExpanded: Boolean,
@@ -554,6 +574,7 @@ private fun SingleBotChatView(
 ) {
   val bot = group.bot
   val mainConv = group.mainConversation
+  val pendingApprovalCount = approvalBadges.countForBot(bot.id)
   val mainPreview = rememberConversationPreview(hubState, mainConv, isMain = true, botName = bot.name)
   val hasTopicActivity =
     remember(hubState.runs, hubState.messages, hubState.lastReadAtByConversation, group.topics) {
@@ -651,6 +672,10 @@ private fun SingleBotChatView(
                   overflow = TextOverflow.Ellipsis,
                   modifier = Modifier.weight(1f),
                 )
+                if (pendingApprovalCount > 0) {
+                  Spacer(Modifier.width(10.dp))
+                  ApprovalAttentionPill(pendingApprovalCount)
+                }
                 if (mainPreview.unreadCount > 0) {
                   Spacer(Modifier.width(10.dp))
                   Badge { Text(mainPreview.unreadCount.toString()) }
@@ -752,6 +777,7 @@ private fun SingleBotChatView(
           TopicThreadsBranch(
             topics = group.topics,
             hubState = hubState,
+            approvalBadges = approvalBadges,
             startIndent = 10.dp,
             onOpenTopic = { topic -> onOpenChat(topic.id, topic.botId) },
             onRenameTopic = onRenameTopic,
@@ -770,6 +796,7 @@ private fun SingleBotChatView(
 private fun AllBotsGroupItem(
   group: BotChatGroup,
   hubState: HubState,
+  approvalBadges: ApprovalBadgeIndex,
   hubOrigin: String?,
   imageLoader: ImageLoader,
   topicsExpanded: Boolean,
@@ -784,6 +811,7 @@ private fun AllBotsGroupItem(
 ) {
   val bot = group.bot
   val mainConv = group.mainConversation
+  val pendingApprovalCount = approvalBadges.countForBot(bot.id)
   val mainPreview = rememberConversationPreview(hubState, mainConv, isMain = true, botName = bot.name)
   val hasTopicActivity =
     remember(hubState.runs, hubState.messages, hubState.lastReadAtByConversation, group.topics) {
@@ -863,6 +891,10 @@ private fun AllBotsGroupItem(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f),
             )
+            if (pendingApprovalCount > 0) {
+              Spacer(Modifier.width(8.dp))
+              ApprovalAttentionPill(pendingApprovalCount)
+            }
             if (mainPreview.unreadCount > 0) {
               Spacer(Modifier.width(8.dp))
               Badge { Text(mainPreview.unreadCount.toString()) }
@@ -925,6 +957,7 @@ private fun AllBotsGroupItem(
           TopicThreadsBranch(
             topics = group.topics,
             hubState = hubState,
+            approvalBadges = approvalBadges,
             startIndent = 12.dp,
             onOpenTopic = { topic -> onOpenChat(topic.id, topic.botId) },
             onRenameTopic = onRenameTopic,
@@ -998,6 +1031,7 @@ private fun TopicsTogglePill(
 private fun TopicThreadsBranch(
   topics: List<Conversation>,
   hubState: HubState,
+  approvalBadges: ApprovalBadgeIndex,
   startIndent: androidx.compose.ui.unit.Dp,
   onOpenTopic: (Conversation) -> Unit,
   onRenameTopic: (Conversation) -> Unit,
@@ -1030,6 +1064,7 @@ private fun TopicThreadsBranch(
         TopicThreadRow(
           conversation = topic,
           hubState = hubState,
+          approvalCount = approvalBadges.countForConversation(topic.id),
           onClick = { onOpenTopic(topic) },
           onRename = { onRenameTopic(topic) },
           onManageGroup = { onManageGroup(topic) },
@@ -1046,6 +1081,7 @@ private fun TopicThreadsBranch(
 private fun TopicThreadRow(
   conversation: Conversation,
   hubState: HubState,
+  approvalCount: Int,
   onClick: () -> Unit,
   onRename: () -> Unit,
   onManageGroup: () -> Unit,
@@ -1165,6 +1201,10 @@ private fun TopicThreadRow(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f),
             )
+            if (approvalCount > 0) {
+              Spacer(Modifier.width(8.dp))
+              ApprovalAttentionPill(approvalCount)
+            }
             if (preview.unreadCount > 0) {
               Spacer(Modifier.width(8.dp))
               Badge { Text(preview.unreadCount.toString()) }
@@ -1278,4 +1318,38 @@ private fun formatCompactTime(epochMs: Long): String {
       SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(epochMs))
     else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(epochMs))
   }
+}
+
+/** "1 approval" / "n approvals": a bot or thread has an approval waiting on you. */
+@Composable
+private fun ApprovalAttentionPill(count: Int) {
+  Surface(
+    shape = RoundedCornerShape(10.dp),
+    color = MaterialTheme.colorScheme.errorContainer,
+  ) {
+    Text(
+      text = if (count == 1) "1 approval" else "$count approvals",
+      style = MaterialTheme.typography.labelSmall,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onErrorContainer,
+      maxLines = 1,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+    )
+  }
+}
+
+/** The compact dot on a bot chip whose bot has an approval waiting. */
+@Composable
+private fun ApprovalAttentionDot(modifier: Modifier = Modifier) {
+  Box(
+    modifier =
+      modifier
+        .size(9.dp)
+        .clip(CircleShape)
+        .background(MaterialTheme.colorScheme.surface)
+        .padding(1.5.dp)
+        .clip(CircleShape)
+        .background(MaterialTheme.colorScheme.error)
+        .semantics { contentDescription = "Approval waiting" },
+  )
 }

@@ -704,6 +704,7 @@ fun BokyNavHost(
 
       composable<ChatRoute> { backStackEntry ->
         val route = backStackEntry.toRoute<ChatRoute>()
+        val chatHubId = activeHub?.id
         ChatScreen(
           chatFontScale = chatFontScale,
           hub = activeHub,
@@ -745,13 +746,14 @@ fun BokyNavHost(
           onSetConversationBots = { convId, botIds ->
             viewModel.setConversationBots(convId, botIds)
           },
-          onRespondApproval = { approval, decision, scope ->
+          onRespondApproval = respond@{ approval, decision, scope ->
+            // Bind the tap before the destructive confirmation can suspend or outlive this chat.
+            val client = viewModel.activeClient.value?.takeIf { it.hub.id == chatHubId } ?: return@respond
+            val submit = { viewModel.respondApproval(client, approval, decision, scope) }
             if (approval.risk == "destructive" && decision == "approve") {
-              onConfirmDestructiveApproval(approval, decision, scope) {
-                viewModel.respondApproval(approval, decision, scope)
-              }
+              onConfirmDestructiveApproval(approval, decision, scope, submit)
             } else {
-              viewModel.respondApproval(approval, decision, scope)
+              submit()
             }
           },
           onSubmitPlainSecret = { requestId, secret ->
@@ -779,6 +781,11 @@ fun BokyNavHost(
           onBack = { navController.popBackStack() },
           onLoadOlderMessages = { convId -> viewModel.loadOlderMessages(convId) },
           onLoadTraceSteps = { runId -> viewModel.loadRunTraceSteps(runId) },
+          // Pushed on top of this chat (not via navigateToChat, which pops to Home), so Back
+          // returns to the main chat the mirrored card was opened from.
+          onOpenConversation = { cid, bid ->
+            navController.navigate(ChatRoute(conversationId = cid, botId = bid))
+          },
         )
       }
     }

@@ -140,6 +140,7 @@ fun ChatScreen(
   onLoadOlderMessages: (conversationId: String) -> Unit = {},
   onLoadTraceSteps: (runId: String) -> Unit = {},
   chatFontScale: ChatFontScale = ChatFontScale.DEFAULT,
+  onOpenConversation: ((conversationId: String, botId: String?) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   var resolvedConversationId by remember(initialConversationId, initialBotId) {
@@ -147,7 +148,7 @@ fun ChatScreen(
   }
 
   // If opened by botId without a conversationId, attach automatically once main chat appears in HubState.
-  LaunchedEffect(hubState.conversations, initialBotId, resolvedConversationId) {
+  LaunchedEffect(hubState.conversations, hubState.tasks, initialBotId, resolvedConversationId) {
     if (resolvedConversationId == null && initialBotId != null) {
       val main = HubSelectors.mainConversationForBot(hubState, initialBotId)
       if (main != null) resolvedConversationId = main.id
@@ -214,9 +215,23 @@ fun ChatScreen(
     remember(activeRun?.id, latestRun?.id, latestRun?.status, latestRun?.finishedAt, messages) {
       HubSelectors.shouldShowFailedRunCard(activeRun, latestRun, messages)
     }
+  // As on the Hub website: the chat's own approvals plus the pending ones of background tasks
+  // routed to it (their source chat, else their bot's main chat; unattached tasks in the bot's
+  // draft), each once and answered by the same approvalId.
   val pendingApprovals =
-    remember(hubState.approvals, resolvedConversationId) {
-      resolvedConversationId?.let { HubSelectors.pendingApprovalsFor(hubState, it) }.orEmpty()
+    remember(
+      hubState.approvals,
+      hubState.tasks,
+      hubState.conversations,
+      hubState.runs,
+      resolvedConversationId,
+      initialBotId,
+    ) {
+      HubSelectors.chatPendingApprovalsFor(
+        hubState,
+        resolvedConversationId,
+        fallbackBotId = if (resolvedConversationId == null) initialBotId else null,
+      )
     }
   val activeSecrets =
     remember(hubState.secretRequests, resolvedConversationId) {
@@ -504,10 +519,21 @@ fun ChatScreen(
 
           items(pendingApprovals.asReversed(), key = { "apr:${it.id}" }) { approval ->
             val devName = approval.deviceId?.let { hubState.devices[it]?.name }
+            val source =
+              remember(approval, hubState.tasks, hubState.conversations, hubState.runs, resolvedConversationId) {
+                HubSelectors.mirroredApprovalSource(hubState, approval, resolvedConversationId)
+              }
             ApprovalCard(
               approval = approval,
               deviceName = devName,
               onRespond = onRespondApproval,
+              sourceLabel = source?.label,
+              onOpenSource =
+                if (source != null && onOpenConversation != null && source.conversationId.isNotEmpty()) {
+                  { onOpenConversation(source.conversationId, source.botId.ifEmpty { null }) }
+                } else {
+                  null
+                },
             )
           }
 
