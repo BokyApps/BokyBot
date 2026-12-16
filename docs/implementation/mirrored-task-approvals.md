@@ -1,6 +1,6 @@
 # Task approvals in bot chats on Android
 
-Branch: `feat/mirror-task-approvals-in-bot-chat`, based on `feat/bokybot-ux-overhaul-staging`.
+Branch `feat/mirror-task-approvals-in-bot-chat` includes `staging/live-test` at `1087396`.
 
 ## Scope
 
@@ -31,7 +31,19 @@ change was needed: Android's state already has `tasks`, `conversations` and `app
 - Chats list: `ApprovalBadgeIndex` is built once per state from exactly the visible cards. It
   drives the `n approvals` pills on bot groups, the single-bot main card and topic rows, the
   dot on bot chips, and bot ordering (a bot with a new card rises).
-- Approving: one decision in flight per approval (`ApprovalRespondGuard`). When the Hub asks
-  for a recent sign-in, the existing step-up prompt is bound to that one approval. The
-  decision is resent once only if the active Hub is the same and the approval is still pending
-  for the same call (`argsHash`).
+- Each approval allows one in-flight decision. The tap captures the Hub client before any
+  destructive-action confirmation. Before sending, Android checks that the client is still
+  active and the same approval is pending with the same `argsHash`. Normal responses go
+  straight to the Hub. Only an explicit `REAUTH_REQUIRED` opens the compatibility prompt,
+  with one retry subject to the same checks.
+
+## Integration checks
+
+The source chip has its own composable above the tool header. The three-mode branch can
+render its Boss warning after the arguments and before the decision buttons on both cards.
+Both views receive the original approval object.
+
+On Hilda, run `./gradlew testDebugUnitTest lintDebug guardFoss assembleDebug` in
+`apps/android` and check the four FOSS components in the APK manifest. For a device check,
+open a mirrored card's source, press Back, then answer in the chat. Both cards and the badge
+should clear on the same resolution event.
