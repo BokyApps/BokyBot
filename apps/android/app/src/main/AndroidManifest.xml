@@ -40,7 +40,7 @@
         android:theme="@style/Theme.BokyBot"
         android:usesCleartextTraffic="false">
 
-        <!-- Single-activity native Compose shell; singleTop keeps PKCE callbacks,
+        <!-- Single-activity Hub WebView shell; singleTop keeps PKCE callbacks,
              notifications, shortcuts, widgets, and share handoffs in one instance. -->
         <activity
             android:name=".MainActivity"

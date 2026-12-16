@@ -1,64 +1,60 @@
 package dev.bokybot.app
 
 import android.content.Context
-import coil3.ImageLoader
-import dev.bokybot.app.BokyApp
 import dev.bokybot.app.background.AndroidBackgroundConnectionController
 import dev.bokybot.app.background.BackgroundConnectionController
 import dev.bokybot.app.cache.HubCache
-import dev.bokybot.app.cache.RoomHubCache
+import dev.bokybot.app.cache.InMemoryHubCache
 import dev.bokybot.app.core.BotInfo
 import dev.bokybot.app.core.Hub
 import dev.bokybot.app.core.HubStore
+import dev.bokybot.app.core.Login
 import dev.bokybot.app.network.AuthHttpClient
 import dev.bokybot.app.network.HttpBootstrapClient
 import dev.bokybot.app.network.HubHttpClients
-import dev.bokybot.app.network.HubImageLoader
 import dev.bokybot.app.network.NetworkMonitor
-import dev.bokybot.app.network.UploadClient
 import dev.bokybot.app.node.AndroidDeviceAccessController
 import dev.bokybot.app.node.DeviceAccessController
 import dev.bokybot.app.protocol.Bot
+import dev.bokybot.app.protocol.NotificationPreferencesResult
 import dev.bokybot.app.push.ForegroundHub
-import dev.bokybot.app.push.Notifier
-import dev.bokybot.app.protocol.NotificationPreferences
 import dev.bokybot.app.push.LiveNotification
 import dev.bokybot.app.push.NotificationPreferencesStore
+import dev.bokybot.app.push.Notifier
 import dev.bokybot.app.push.PushRegistry
 import dev.bokybot.app.rpc.ConnectionState
 import dev.bokybot.app.rpc.HubRpcClient
-import dev.bokybot.app.rpc.HubSettingsRpcClient
 import dev.bokybot.app.rpc.OkHttpWsTransport
 import dev.bokybot.app.security.EncryptedHubSecretStore
 import dev.bokybot.app.security.HubSecrets
 import dev.bokybot.app.share.PendingShares
 import dev.bokybot.app.share.ShareFiles
 import dev.bokybot.app.ui.components.PixelAvatarRenderer
-import dev.bokybot.app.ui.settings.ChatFontPreferenceStore
-import dev.bokybot.app.ui.settings.ChatFontScale
-import dev.bokybot.app.ui.settings.SettingsAccountApi
 import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.ui.theme.ThemePreferenceStore
 import dev.bokybot.app.update.AppUpdateManager
+import dev.bokybot.app.web.WebViewSessionSync
 import dev.bokybot.app.widget.BotShortcuts
 import dev.bokybot.app.widget.FavouriteBotWidget
 import dev.bokybot.app.widget.WidgetStores
 import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
 
+/**
+ * The process-wide graph for the Hub WebView shell: the Hub list and secrets, the native
+ * background connection that feeds notifications, the phone node, widgets and the updater.
+ * The Hub UI itself lives in the WebView; nothing here renders chats.
+ */
 class AppContainer(context: Context) {
   val appContext: Context = context.applicationContext
   private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,13 +63,16 @@ class AppContainer(context: Context) {
   val hubStore = HubStore(prefs, BuildConfig.DEBUG)
   val secretStore: EncryptedHubSecretStore = HubSecrets.get(appContext)
   val themeStore = ThemePreferenceStore(prefs)
-  val chatFontStore = ChatFontPreferenceStore(prefs)
 
   val baseHttpClient = HubHttpClients.baseClient()
   val authHttpClient = AuthHttpClient(baseHttpClient, BuildConfig.DEBUG)
   val bootstrapHttpClient = HttpBootstrapClient(baseHttpClient, BuildConfig.DEBUG)
-  val uploadClient = UploadClient(baseHttpClient, BuildConfig.DEBUG)
-  val hubCache: HubCache = RoomHubCache.create(appContext)
+
+  /**
+   * The background connection's state is kept in memory only: the WebView renders and caches
+   * the chats, so the shell never writes a second copy of private messages to disk.
+   */
+  val hubCache: HubCache = InMemoryHubCache()
 
   val botCache = WidgetStores.bots(appContext)
   val widgetStore = WidgetStores.widgets(appContext)
@@ -97,9 +96,6 @@ class AppContainer(context: Context) {
   private val _themeMode = MutableStateFlow(themeStore.get())
   val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
-  private val _chatFontScale = MutableStateFlow(chatFontStore.get())
-  val chatFontScale: StateFlow<ChatFontScale> = _chatFontScale.asStateFlow()
-
   private val _hubs = MutableStateFlow(hubStore.list())
   val hubs: StateFlow<List<Hub>> = _hubs.asStateFlow()
 
@@ -108,65 +104,6 @@ class AppContainer(context: Context) {
 
   private val _activeClient = MutableStateFlow<HubRpcClient?>(null)
   val activeClient: StateFlow<HubRpcClient?> = _activeClient.asStateFlow()
-
-  /** Typed Settings RPC client for the active Hub session (null when no Hub is active). */
-  val settingsRpc: StateFlow<HubSettingsRpcClient?> =
-    _activeClient
-      .map { client -> client?.let { HubSettingsRpcClient.forClient(it) } }
-      .stateIn(appScope, SharingStarted.Eagerly, null)
-
-  /** The settings client for the active Hub right now (no flow lag after a Hub switch). */
-  fun activeSettingsRpc(): HubSettingsRpcClient? = _activeClient.value?.let { HubSettingsRpcClient.forClient(it) }
-
-  /**
-   * Files a Hub's answered notification categories under the active client right now.
-   * Rejects late responses if the user signed out or switched Hubs while the RPC was in flight;
-   * when [onlyIfUnchanged] is true (`push.preferences.get`), also rejects responses older than
-   * a newer live `push.preferences.changed` event or Settings `.set`.
-   */
-  fun activeNotificationPreferencesSink(onlyIfUnchanged: Boolean = false): (NotificationPreferences) -> Unit {
-    val client = _activeClient.value ?: return {}
-    val hubId = client.hub.id
-    val expectedVersion = if (onlyIfUnchanged) notificationPreferences.version(hubId) else 0L
-    return { preferences ->
-      if (_activeClient.value === client &&
-          secretStore.getSessionToken(hubId) != null &&
-          hubStore.list().any { it.id == hubId }) {
-        if (onlyIfUnchanged) {
-          notificationPreferences.setIfUnchanged(hubId, expectedVersion, preferences)
-        } else {
-          notificationPreferences.set(hubId, preferences)
-        }
-      }
-    }
-  }
-
-  /** Live preference updates for whichever Hub is currently active (for Settings UI). */
-  val activeNotificationPreferencesUpdates: Flow<NotificationPreferences> =
-    notificationPreferences.updates.mapNotNull { (hubId, preferences) ->
-      if (_activeClient.value?.hub?.id == hubId && secretStore.getSessionToken(hubId) != null) {
-        preferences
-      } else {
-        null
-      }
-    }
-
-  /** Account & People HTTP calls bound to the active Hub's origin and session token. */
-  val accountApi =
-    SettingsAccountApi(
-      http = authHttpClient,
-      activeHub = { _activeHub.value },
-      tokenFor = { hubId -> secretStore.getSessionToken(hubId) },
-    )
-
-  val authenticatedHttpClient =
-    HubHttpClients.authenticatedClient(
-      base = baseHttpClient,
-      hubOriginProvider = { _activeHub.value?.origin },
-      tokenProvider = { _activeHub.value?.id?.let { secretStore.getSessionToken(it) } },
-    )
-
-  val imageLoader: ImageLoader = HubImageLoader.create(appContext, authenticatedHttpClient)
 
   private val wsTransport = OkHttpWsTransport(HubHttpClients.webSocketClient(baseHttpClient))
 
@@ -191,9 +128,39 @@ class AppContainer(context: Context) {
       deviceAccess.reconnectNode()
     }
 
+  /**
+   * SHA-256 of the WebView session token most recently copied into the secret store, per Hub,
+   * and of tokens the Hub then refused. A refused cookie is never copied in again, so a stale
+   * `boky_session` left in the WebView cannot loop the background connection through
+   * auth failures. Only digests are kept, never the token.
+   */
+  private val webViewTokenDigests = ConcurrentHashMap<String, String>()
+  private val rejectedTokenDigests = ConcurrentHashMap<String, String>()
+
+  /** Whether each Hub's `boky_session` cookie was seen in the WebView jar (no token stored). */
+  val webViewCookieSeen: WebViewSessionSync.SeenStore =
+    object : WebViewSessionSync.SeenStore {
+      override fun cookieSeen(hubId: String): Boolean = prefs.get(cookieSeenKey(hubId)) == "true"
+
+      override fun setCookieSeen(hubId: String, seen: Boolean) {
+        prefs.put(cookieSeenKey(hubId), if (seen) "true" else null)
+      }
+    }
+
+  /** [WebViewSessionSync] side effects, bound to this container. Tokens never leave it. */
+  val webViewSessionEffects: WebViewSessionSync.Effects =
+    object : WebViewSessionSync.Effects {
+      override fun storeToken(hubId: String, token: String): Boolean = adoptWebViewSession(hubId, token)
+
+      override fun clearToken(hubId: String) = onWebViewSignedOut(hubId)
+    }
+
+  private fun cookieSeenKey(hubId: String) = "webview.cookie_seen.$hubId"
+
   init {
     appScope.launch {
       ShareFiles.clean(File(appContext.cacheDir, "share"), PendingShares.paths())
+      deleteLegacyNativeCaches()
     }
     networkMonitor.start()
     restoreInitialHub()
@@ -202,11 +169,6 @@ class AppContainer(context: Context) {
   fun setThemeMode(mode: ThemeMode) {
     themeStore.set(mode)
     _themeMode.value = mode
-  }
-
-  fun setChatFontScale(scale: ChatFontScale) {
-    chatFontStore.set(scale)
-    _chatFontScale.value = scale
   }
 
   fun reloadHubs() {
@@ -267,12 +229,12 @@ class AppContainer(context: Context) {
     if (token != null) {
       appScope.launch { authHttpClient.logout(hub.origin, token) }
     }
+    webViewTokenDigests.remove(hubId)
     if (_activeClient.value?.hub?.id == hubId) {
       _activeClient.value?.clearLocalStateOnSignOut()
     } else {
       appScope.launch { hubCache.clear(hubId) }
     }
-    clearImageCache()
     transcriptStore.markHubSignedOut(hubId)
     notificationPreferences.clear(hubId)
     notifier.cancelHub(hub)
@@ -304,7 +266,9 @@ class AppContainer(context: Context) {
     widgetStore.forgetHub(hub.id)
     botShortcuts.clear(hub.id)
     hubStore.remove(hub.id)
-    clearImageCache()
+    webViewTokenDigests.remove(hub.id)
+    rejectedTokenDigests.remove(hub.id)
+    webViewCookieSeen.setCookieSeen(hub.id, false)
     FavouriteBotWidget.updateAll(appContext)
     deviceAccess.onHubRemoved(hub.id)
 
@@ -387,7 +351,9 @@ class AppContainer(context: Context) {
         clientVersion = BuildConfig.VERSION_NAME,
         onBotsSynced = { bots -> syncBotsToAndroid(hub, bots) },
         onAuthCleared = {
-          clearImageCache()
+          // The Hub refused the token: if it came from the WebView cookie, remember its digest
+          // so the same stale cookie is not copied back in on the next page load.
+          webViewTokenDigests.remove(hub.id)?.let { rejectedTokenDigests[hub.id] = it }
           transcriptStore.markHubSignedOut(hub.id)
           notificationPreferences.clear(hub.id)
           notifier.cancelHub(hub)
@@ -463,7 +429,12 @@ class AppContainer(context: Context) {
     appScope.launch {
       val preferences =
         try {
-          HubSettingsRpcClient.forClient(client).pushPreferencesGet().preferences
+          client
+            .callSettings(
+              "push.preferences.get",
+              JsonObject(emptyMap()),
+              NotificationPreferencesResult.serializer(),
+            ).preferences
         } catch (_: Exception) {
           return@launch
         }
@@ -493,12 +464,86 @@ class AppContainer(context: Context) {
     }
   }
 
-  private fun clearImageCache() {
-    try {
-      imageLoader.memoryCache?.clear()
-      imageLoader.diskCache?.clear()
-    } catch (_: Exception) {
-      // Ignore cache clear failure.
+  // ── WebView ↔ native session (WebViewSessionSync) ──────────────────────────────
+
+  /**
+   * The WebView page signed in (or the Hub rotated its cookie): adopt [token] as this Hub's
+   * native session so notifications, the phone node and the updater use it too. Returns
+   * false when the token is malformed, was refused by the Hub before, or could not be stored.
+   */
+  fun adoptWebViewSession(hubId: String, token: String): Boolean {
+    if (!Login.isValidToken(token)) return false
+    if (hubStore.list().none { it.id == hubId }) return false
+    val digest = digestOf(token)
+    if (rejectedTokenDigests[hubId] == digest) return false
+    if (secretStore.getSessionToken(hubId) == token) {
+      webViewTokenDigests[hubId] = digest
+      return true
     }
+    if (!secretStore.setSessionToken(hubId, token)) return false
+    webViewTokenDigests[hubId] = digest
+    rejectedTokenDigests.remove(hubId)
+    onTokenSaved(hubId)
+    return true
+  }
+
+  /**
+   * The person signed out inside the WebView page: the Hub already ended the session, so only
+   * local state is cleared (no second logout call with a dead token).
+   */
+  fun onWebViewSignedOut(hubId: String) {
+    val hub = _hubs.value.firstOrNull { it.id == hubId } ?: return
+    if (secretStore.getSessionToken(hubId) == null) return
+    secretStore.clearSessionToken(hubId)
+    webViewTokenDigests.remove(hubId)
+    if (_activeClient.value?.hub?.id == hubId) {
+      _activeClient.value?.clearLocalStateOnSignOut()
+    } else {
+      appScope.launch { hubCache.clear(hubId) }
+    }
+    transcriptStore.markHubSignedOut(hubId)
+    notificationPreferences.clear(hubId)
+    notifier.cancelHub(hub)
+    FavouriteBotWidget.updateHub(appContext, hubId)
+    deviceAccess.onHubSignedOut(hubId)
+    if (_activeHub.value?.id == hubId) {
+      backgroundConnection.sync(hub.name, false, _activeClient.value?.connectionState?.value)
+    }
+  }
+
+  /** Bots the WebView page sent over `BokyAndroid` (`bots`), for widgets and shortcuts. */
+  fun cacheBotsFromWebView(hub: Hub, bots: List<BotInfo>) {
+    try {
+      val cached = botCache.replace(hub.id, bots)
+      botShortcuts.publish(hub, cached)
+      FavouriteBotWidget.updateHub(appContext, hub.id)
+    } catch (_: Exception) {
+      // Widget/shortcut updates must never take the shell down.
+    }
+  }
+
+  private fun digestOf(token: String): String =
+    MessageDigest.getInstance("SHA-256")
+      .digest(token.toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+
+  /**
+   * The native Compose build (≤ 0.7.4) kept a Room database and a JSON cache of every chat;
+   * the WebView shell renders chats in the page, so that private copy is deleted on upgrade.
+   */
+  private fun deleteLegacyNativeCaches() {
+    try {
+      appContext.deleteDatabase(LEGACY_ROOM_DB)
+      File(appContext.filesDir, LEGACY_JSON_CACHE_DIR).takeIf { it.exists() }?.deleteRecursively()
+      File(appContext.cacheDir, LEGACY_IMAGE_CACHE_DIR).takeIf { it.exists() }?.deleteRecursively()
+    } catch (_: Exception) {
+      // Best effort; a leftover file is retried on the next start.
+    }
+  }
+
+  private companion object {
+    const val LEGACY_ROOM_DB = "bokybot_hub_state.db"
+    const val LEGACY_JSON_CACHE_DIR = "hub_cache"
+    const val LEGACY_IMAGE_CACHE_DIR = "coil_images"
   }
 }

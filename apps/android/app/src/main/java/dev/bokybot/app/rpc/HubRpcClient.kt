@@ -875,7 +875,7 @@ class HubRpcClient(
       PushUnsubscribeResult.serializer(),
     )
 
-  // ── Settings RPC surface (used by HubSettingsRpcClient) ──────────────────────
+  // ── Settings RPC surface (notification preferences) ────────────────────────
 
   /**
    * Calls [method] on the live, authenticated session and decodes its result with

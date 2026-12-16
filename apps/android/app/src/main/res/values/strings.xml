@@ -104,4 +104,24 @@
     <string name="bg_connection_channel_description">Keeps your BokyBot Hub connected in the background for instant notifications</string>
     <string name="update_channel_name">App updates</string>
     <string name="update_channel_description">Notifications when a newer BokyBot Android build is ready on your Hub</string>
+
+    <!-- Hub WebView shell -->
+    <string name="signin_store_failed">Could not store the session securely</string>
+    <string name="battery_settings_hint">Open Android battery settings to allow unrestricted background use</string>
+    <string name="link_blocked">Blocked an unsafe link</string>
+    <string name="no_browser">No browser found to open the link</string>
+    <string name="onboarding_title">Connect your BokyBot Hub</string>
+    <string name="onboarding_body">Enter your Hub\'s address. You sign in on the Hub\'s own page, once; notifications and phone control use the same session.</string>
+    <string name="onboarding_connect">Connect</string>
+    <string name="offline_title">Can\'t reach %1$s</string>
+    <string name="offline_body">Check your connection, then retry. Phone notifications and phone control keep their own settings.</string>
+    <string name="offline_retry">Retry</string>
+    <string name="offline_open_controls">Phone controls</string>
+    <string name="offline_switch_hub">Switch Hub</string>
+    <string name="phone_controls_title">Phone controls</string>
+    <string name="phone_controls_back">Back to Hub</string>
+    <string name="file_chooser_unavailable">No file picker is available on this phone</string>
+    <string name="folder_picker_unavailable">No folder picker is available on this phone</string>
+    <string name="notifications_blocked_hint">Allow notifications in Android notification settings</string>
+    <string name="mic_denied">Microphone permission is needed for voice</string>
 </resources>
