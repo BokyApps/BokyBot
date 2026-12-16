@@ -257,7 +257,7 @@ export function ComposerAttachments({
   return (
     <ul
       aria-label="Files to send"
-      className="mb-2 flex flex-wrap items-start gap-3 pt-2 pr-2"
+      className="mb-2 flex max-h-[27dvh] flex-wrap items-start gap-3 overflow-y-auto overscroll-contain pt-2 pr-2 md:max-h-none md:overflow-visible"
     >
       {items.map((item) => (
         <DraftTile
@@ -300,7 +300,7 @@ function DraftTile({
   const image = item.mediaType.startsWith("image/");
   return (
     <li className="flex max-w-full min-w-0 flex-col items-start gap-1">
-      <div className="relative inline-flex max-w-full min-w-0">
+      <div className="relative inline-flex max-w-full min-w-0 items-center gap-1">
         {image ? (
           <button
             type="button"
@@ -351,7 +351,7 @@ function DraftTile({
           aria-label={`Remove ${item.name}`}
           // OB-48: on the preview's top-right corner, as chat apps place it, overlapping the
           // thumbnail instead of floating beside it.
-          className="absolute -top-2 -right-2 flex size-7 items-center justify-center rounded-full border border-border bg-surface text-xs text-muted shadow-sm hover:text-fg"
+          className="flex size-11 shrink-0 md:absolute md:-top-2 md:-right-2 md:size-7 items-center justify-center rounded-full border border-border bg-surface text-xs text-muted shadow-sm hover:text-fg"
         >
           ✕
         </button>

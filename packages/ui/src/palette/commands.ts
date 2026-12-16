@@ -18,7 +18,8 @@ import type {
 import { useCallback, useEffect, useState } from "react";
 import { brainOfBot } from "../brains/BrainPicker.tsx";
 import { visible } from "../shared/text.ts";
-import type { Theme } from "../theme.ts";
+import type { Theme, ThemeSchemeId } from "../theme.ts";
+import { THEME_CATALOG } from "../themes/catalog.ts";
 
 export const UI_MODE_STORAGE_KEY = "bokybot:ui-mode";
 export const UI_MODE_EVENT = "bokybot:ui-mode";
@@ -448,6 +449,7 @@ export interface PaletteCommandContext {
   activeRunId?: string | undefined;
   uiMode: UiMode;
   theme?: Theme | undefined;
+  scheme?: ThemeSchemeId | undefined;
   routinesEnabled?: boolean | undefined;
   tasksEnabled?: boolean | undefined;
   isOwner?: boolean | undefined;
@@ -472,6 +474,7 @@ export interface PaletteCommandContext {
   onOpenSettingsSection: (section: string) => void;
   onToggleUiMode: () => void;
   onSetTheme?: ((theme: Theme) => void) | undefined;
+  onSetScheme?: ((scheme: ThemeSchemeId) => void) | undefined;
 }
 
 export function buildPaletteCommands(
@@ -787,6 +790,27 @@ export function buildPaletteCommands(
         ...(ctx.theme === choice.id ? { badge: "Active" } : {}),
         keywords: ["theme", "dark mode", "light mode", "appearance"],
         run: () => setTheme(choice.id),
+      });
+    }
+  }
+
+  if (ctx.onSetScheme) {
+    const setScheme = ctx.onSetScheme;
+    for (const item of THEME_CATALOG) {
+      cmds.push({
+        id: `prefs:scheme:${item.id}`,
+        section: "Preferences",
+        title: `Color scheme: ${item.name}`,
+        subtitle: item.subtitle,
+        ...(ctx.scheme === item.id ? { badge: "Active" } : {}),
+        keywords: [
+          "theme",
+          "color scheme",
+          "palette",
+          "appearance",
+          ...item.keywords,
+        ],
+        run: () => setScheme(item.id),
       });
     }
   }

@@ -452,14 +452,15 @@ describe("the bots list (OB-40)", () => {
 });
 
 describe("a bot's config (OB-40)", () => {
-  test("opening a bot shows five section headers, all collapsed, with no content rendered", () => {
+  test("opening a bot shows section headers without Security, all collapsed, plus a link to Security and Approvals", () => {
     const b = bot();
     const view = rtl.render(withList([b], { editing: b.id }));
     const q = rtl.within(view.container);
     for (const title of [
       "Instructions and Personality",
       "Brain",
-      "Security",
+      "Proactive & Follow-ups",
+      "Email",
       "Tools and Skills",
       "Avatar",
     ]) {
@@ -467,8 +468,14 @@ describe("a bot's config (OB-40)", () => {
       expect(header.getAttribute("aria-expanded")).toBe("false");
       expect(q.queryByRole("group", { name: title })).toBeNull();
     }
+    expect(q.queryByRole("button", { name: "Security" })).toBeNull();
     expect(q.queryByLabelText("Instructions")).toBeNull();
     expect(q.queryByRole("radiogroup", { name: "Tool safety" })).toBeNull();
+    expect(
+      q.getByRole("button", {
+        name: /Manage access & approvals in Security and Approvals/,
+      }),
+    ).toBeTruthy();
     // The list is replaced, not kept underneath.
     expect(q.queryByRole("button", { name: "Configure Boss" })).toBeNull();
     view.unmount();
@@ -477,36 +484,50 @@ describe("a bot's config (OB-40)", () => {
   test("expanding one section renders its content and leaves the others shut", async () => {
     const b = bot();
     const { q, click } = panel({ bots: [b], editing: b.id });
-    await click("Security");
-    expect(q.getByRole("group", { name: "Security" })).toBeTruthy();
-    expect(q.getByRole("radiogroup", { name: "Tool safety" })).toBeTruthy();
+    await click("Tools and Skills");
+    expect(q.getByRole("group", { name: "Tools and Skills" })).toBeTruthy();
     expect(q.queryByRole("group", { name: "Brain" })).toBeNull();
     expect(
-      q.getByRole("button", { name: "Security" }).getAttribute("aria-expanded"),
+      q
+        .getByRole("button", { name: "Tools and Skills" })
+        .getAttribute("aria-expanded"),
     ).toBe("true");
   });
 
-  test("HA-01: a harness brain with no preset reads as Auto, the brain's own approvals", async () => {
+  test("security controls moved out of Bot Settings into Security and Approvals", () => {
     const b = bot({
-      brain: {
-        kind: "harness",
-        runtimeId: "claude-code",
-        accountId: "default",
+      sandbox: {
+        mode: "scoped",
+        paths: [{ device: f.vm.id, path: "/home/boky/projects", ro: true }],
       },
+      allowedDevices: [f.vm.id],
+      safetyPreset: "cautious",
     });
-    const { q, click, pick } = panel({ bots: [b], editing: b.id });
-    await click("Security");
-    const auto = q.getByRole("radio", { name: "Auto" });
-    expect(auto.getAttribute("aria-checked")).toBe("true");
-    expect(
-      q.getByText(
-        "the brain's own Auto mode decides, and asks you only when it can't",
-      ),
-    ).toBeTruthy();
-    await pick("Yolo");
-    expect(
-      q.getByText("never asks: the bot acts as you, within its device access"),
-    ).toBeTruthy();
+    const html = renderToStaticMarkup(
+      withList([b], {
+        editing: b.id,
+        open: [
+          "instructions",
+          "brain",
+          "proactive",
+          "email",
+          "tools",
+          "avatar",
+        ],
+      }),
+    );
+    for (const removed of [
+      "Tool safety",
+      "Device access",
+      "Repository access",
+      "Browse folders",
+      "Vault access — coming soon",
+    ]) {
+      expect(html).not.toContain(removed);
+    }
+    expect(html).toContain(
+      "Manage access &amp; approvals in Security and Approvals",
+    );
   });
 
   test("the back button returns to the list", async () => {
@@ -536,7 +557,7 @@ describe("a bot's config (OB-40)", () => {
     const html = renderToStaticMarkup(
       withList([b], {
         editing: b.id,
-        open: ["instructions", "brain", "security", "tools", "avatar"],
+        open: ["instructions", "brain", "tools", "avatar"],
       }),
     );
     for (const label of [
@@ -560,17 +581,33 @@ describe("a bot's config (OB-40)", () => {
 });
 
 describe("what Save sends", () => {
-  test("capabilities `{}`, the chosen skills and the chosen devices", async () => {
-    const b = bot({ skills: ["disk-check"], allowedDevices: "all" });
+  test("capabilities `{}` and the chosen skills, while preserving existing security/folder/repo/device config untouched", async () => {
+    const b = bot({
+      skills: ["disk-check"],
+      sandbox: {
+        mode: "scoped",
+        paths: [{ device: f.vm.id, path: "/home/boky/projects", ro: true }],
+      },
+      allowedDevices: [f.vm.id],
+      safetyPreset: "balanced",
+      repos: [
+        {
+          accountId: "git_0123456789ab" as never,
+          provider: "github",
+          baseUrl: "https://github.com",
+          owner: "acme",
+          name: "app",
+          permission: "branch_pr",
+        },
+      ],
+    });
     const { save, tick, updated } = panel({
       bots: [b],
       editing: b.id,
       devices: [f.vm],
       skills: [skill(), skill({ name: "weekly-report" })],
-      open: ["security", "tools"],
+      open: ["tools"],
     });
-    await tick("All devices");
-    await tick("VM");
     await tick("weekly-report");
     await save();
     expect(updated).toHaveLength(1);
@@ -578,11 +615,15 @@ describe("what Save sends", () => {
       botId: b.id,
       capabilities: {},
       skills: ["disk-check", "weekly-report"],
-      allowedDevices: [f.vm.id],
     });
+    // Saving in Bot Settings must NEVER send or wipe security, folders, devices, repos, or safetyPreset.
+    expect(updated[0]).not.toHaveProperty("sandbox");
+    expect(updated[0]).not.toHaveProperty("allowedDevices");
+    expect(updated[0]).not.toHaveProperty("repos");
+    expect(updated[0]).not.toHaveProperty("safetyPreset");
   });
 
-  test("a new bot starts with no device and no skill until the owner picks one, and requires a brain", async () => {
+  test("a new bot requires a brain and starts Sandboxed with no devices", async () => {
     const prov = provider({ models: ["deepseek-chat"] });
     const { q, save, created } = panel({
       bots: [],
@@ -590,7 +631,7 @@ describe("what Save sends", () => {
       devices: [f.vm],
       providers: [prov],
       skills: [skill()],
-      open: ["brain", "security", "tools"],
+      open: ["brain", "tools"],
     });
     rtl.fireEvent.change(q.getByPlaceholderText("Boss"), {
       target: { value: "Helper" },
@@ -613,9 +654,11 @@ describe("what Save sends", () => {
     expect(created[0]).toMatchObject({
       capabilities: {},
       skills: [],
+      sandbox: { mode: "sandboxed" },
       allowedDevices: [],
       brain: { kind: "api", providerId: prov.id, model: "deepseek-chat" },
     });
+    expect(created[0]).not.toHaveProperty("safetyPreset");
   });
 });
 
@@ -706,7 +749,7 @@ describe("building an avatar", () => {
 
   test("the form is the pixel builder: preview, state sheet, a drawer per part and the presets", () => {
     const html = renderToStaticMarkup(
-      withList([], { editing: "new", open: ["avatar", "security"] }),
+      withList([], { editing: "new", open: ["avatar"] }),
     );
     expect(html).toContain('aria-label="States"');
     for (const state of ["Idle", "Thinking", "Working"])
@@ -717,9 +760,8 @@ describe("building an avatar", () => {
       expect(html).toContain(`aria-label="Load preset ${p.n}"`);
     expect(html).not.toContain('type="file"');
     expect(html).not.toContain("preview only");
-    // The builder's parts are buttons: the only radios in the config are the access modes
-    // (SB-08); tool safety is a radiogroup of buttons.
-    expect(html.match(/type="radio"/g)?.length ?? 0).toBe(3);
+    // The builder's parts are buttons; access radios now live in Security and Approvals.
+    expect(html.match(/type="radio"/g)?.length ?? 0).toBe(0);
   });
 
   test("the form stops at the schema's lengths, so a long paste is cut here and not refused by the Hub", () => {
@@ -1143,56 +1185,19 @@ describe("OB-41b the tools catalogue", () => {
   });
 });
 
-describe("DA-08 tool safety", () => {
-  test("the config offers Paranoid, Auto and Yolo, with no preset selected on a bot without one", () => {
-    const b = bot();
-    const html = renderToStaticMarkup(
-      withList([b], { editing: b.id, open: ["security"] }),
-    );
-    expect(html).toContain('role="radiogroup"');
-    expect(html).toContain('aria-label="Tool safety"');
-    for (const label of ["Paranoid", "Auto", "Yolo"])
-      expect(html).toContain(label);
-    expect(html).not.toContain("Cautious");
-    expect(html).not.toContain("Full auto");
-    expect(html).toContain(
-      "Each device&#x27;s own approval settings decide until you pick one.",
-    );
-    // Balanced reads as Auto, and its own description follows it.
-    const balanced = bot({ safetyPreset: "balanced" });
-    const edit = renderToStaticMarkup(
-      withList([balanced], { editing: balanced.id, open: ["security"] }),
-    );
-    expect(edit).toContain(
-      "Boss approves automatically, including destructive actions; only asks you in plain English if Boss thinks it should be denied.",
-    );
-    const paranoid = bot({ safetyPreset: "cautious" });
-    expect(
-      renderToStaticMarkup(
-        withList([paranoid], { editing: paranoid.id, open: ["security"] }),
-      ),
-    ).toContain("Ask me before running actions (strict checks).");
-    const yolo = bot({ safetyPreset: "full_access" });
-    expect(
-      renderToStaticMarkup(
-        withList([yolo], { editing: yolo.id, open: ["security"] }),
-      ),
-    ).toContain("No approvals at all");
-  });
-
-  test("picking a preset saves it, and a bot opens on the preset it is on", async () => {
+describe("DA-08 tool safety removed from Bot Settings", () => {
+  test("Tool safety controls are no longer duplicated in Bot Settings", () => {
     const b = bot({ safetyPreset: "cautious" });
-    const { q, pick, save, updated } = panel({
-      bots: [b],
-      editing: b.id,
-      open: ["security"],
-    });
-    expect(
-      q.getByRole("radio", { name: "Paranoid" }).getAttribute("aria-checked"),
-    ).toBe("true");
-    await pick("Yolo");
-    await save();
-    expect(updated[0]?.safetyPreset).toBe("full_access");
+    const html = renderToStaticMarkup(
+      withList([b], {
+        editing: b.id,
+        open: ["instructions", "brain", "tools", "avatar"],
+      }),
+    );
+    expect(html).not.toContain('aria-label="Tool safety"');
+    expect(html).toContain(
+      "Manage access &amp; approvals in Security and Approvals",
+    );
   });
 });
 
@@ -1419,40 +1424,6 @@ describe("a bot's skills (U-31)", () => {
 describe("a bot's access (SB-08)", () => {
   afterEach(() => rtl.cleanup());
 
-  /** The panel with a bot open on Security, and the devices that hold its folders. */
-  function open(
-    b: Bot,
-    opts: {
-      devices?: readonly Device[];
-      update?: () => Promise<void>;
-    } = {},
-  ) {
-    return panel({
-      bots: [b],
-      editing: b.id,
-      devices: opts.devices ?? [f.vm],
-      open: ["security"],
-      ...(opts.update === undefined
-        ? {}
-        : {
-            update: async () => {
-              await opts.update?.();
-              return { bot: b };
-            },
-            api: { ...api, reauth: async () => ({ ok: true }) },
-          }),
-      request: (async (method: string, params: { path: string }) => {
-        expect(method).toBe("fs.listDirs");
-        return {
-          path: params.path,
-          parent: null,
-          entries: [],
-          truncated: false,
-        };
-      }) as HubClient["request"],
-    });
-  }
-
   test("the list's Security line says what each bot may reach", () => {
     const html = renderToStaticMarkup(
       withList(
@@ -1482,105 +1453,12 @@ describe("a bot's access (SB-08)", () => {
     expect(html).toMatch(/Security:<\/strong> Folders/);
   });
 
-  test("full access asks first, naming the bot, its model, its device and the paths", async () => {
-    const b = bot({
-      model: {
-        providerId: "prv_0123456789ab" as ModelRef["providerId"],
-        model: "gpt-5",
-      },
-    });
-    const { q, click, save, updated } = open(b);
-    await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("radio", { name: /Full access/ }));
-    });
-    await save();
-    // Nothing was sent: the owner has not said yes yet.
-    expect(updated).toHaveLength(0);
-    const confirm = q.getByRole("group", { name: "Confirm access for Boss" });
-    expect(confirm.textContent).toContain("gpt-5");
-    expect(confirm.textContent).toContain("VM");
-    expect(confirm.textContent).toContain("nothing is off limits");
-    await click("Give it full access");
-    expect(updated).toHaveLength(1);
-    expect(updated[0]?.sandbox).toEqual({ mode: "host" });
-  });
-
-  test("a bot the migration moved into a sandbox is flagged until the owner picks a mode", async () => {
-    const moved = bot({ sandboxMigrated: true });
-    const html = renderToStaticMarkup(
-      withList([moved], { editing: moved.id, open: ["security"] }),
-    );
-    expect(html).toContain("moved into a sandbox");
-    // Any save carries the mode, which clears the flag (SB-02).
-    const { save, updated } = open(moved);
-    await save();
-    expect(updated).toHaveLength(1);
-    expect(updated[0]?.sandbox).toEqual({ mode: "sandboxed" });
-  });
-
-  test("the Hub's ask for a recent sign-in names the model, the device and the path", async () => {
-    const b = bot({
-      model: {
-        providerId: "prv_0123456789ab" as ModelRef["providerId"],
-        model: "gpt-5",
-      },
-      allowedDevices: [f.vm.id],
-    });
-    const { q, click, save } = open(b, {
-      update: async () => {
-        throw new RpcError(ErrorCode.ReauthRequired, "confirm it's you");
-      },
-    });
-    await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("radio", { name: /Folders/ }));
-    });
-    await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText("Folder"), {
-        target: { value: "/home/boky/projects" },
-      });
-    });
-    await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("button", { name: "Add folder" }));
-    });
-    await save();
-    // The owner's own say-so first, then the Hub's ask.
-    await click("Let it reach them");
-    expect(q.getByRole("heading", { name: "Confirm it's you" })).toBeTruthy();
-    const why = q.getByText(/New folders for "Boss"/).textContent ?? "";
-    expect(why).toContain("gpt-5");
-    expect(why).toContain("VM");
-    expect(why).toContain("/home/boky/projects");
-  });
-
-  test("the Hub's ask for a recent sign-in names the bot, and the save is retried", async () => {
+  test("clicking the Security and Approvals link navigates to #settings/security", async () => {
     const b = bot();
-    let asks = 0;
-    const { q, click, save, updated } = open(b, {
-      update: async () => {
-        asks++;
-        // The Hub asks once; after the owner confirms, the retry goes through.
-        if (asks === 1) {
-          throw new RpcError(ErrorCode.ReauthRequired, "confirm it's you");
-        }
-      },
-    });
-    await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("radio", { name: /Full access/ }));
-    });
-    await save();
-    await click("Give it full access");
-    // The Hub asked again, so the app asks the owner, naming what widens.
-    expect(q.getByRole("heading", { name: "Confirm it's you" })).toBeTruthy();
-    expect(q.getByText(/Full access for "Boss"/)).toBeTruthy();
-    await rtl.act(async () => {
-      rtl.fireEvent.change(q.getByLabelText("Password"), {
-        target: { value: "secret" },
-      });
-    });
-    await click("Confirm");
-    // The save was retried once the owner confirmed.
-    expect(updated).toHaveLength(2);
-    expect(updated[1]?.sandbox).toEqual({ mode: "host" });
+    const { click } = panel({ bots: [b], editing: b.id });
+    window.location.hash = "#settings/bots";
+    await click("Manage access & approvals in Security and Approvals");
+    expect(window.location.hash).toBe("#settings/security");
   });
 
   test("a warning the Hub attaches to a save is shown", async () => {
@@ -1702,7 +1580,7 @@ describe("D-06 sharing a bot with chosen people", () => {
         owner
         initialBots={[current]}
         initialEditing={current.id}
-        initialOpenSections={["security"]}
+        initialOpenSections={["sharing"]}
         initialMembers={[
           {
             userId: chosen,

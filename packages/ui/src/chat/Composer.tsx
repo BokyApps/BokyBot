@@ -46,6 +46,7 @@ import {
   composerSubmit,
   draftAfterSend,
   keyVerdict,
+  shouldEnterInsertNewline,
   textToSend,
 } from "./composer-helpers.ts";
 import { clearDraft, readDraft, writeDraft } from "./drafts.ts";
@@ -67,6 +68,29 @@ import type { ChatViewProps, ComposerSeed } from "./types.ts";
 
 const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
 const materializedBlobs = new WeakSet<Blob>();
+
+function useEnterInsertsNewline(): boolean {
+  const [enterInsertsNewline, setEnterInsertsNewline] = useState(() =>
+    shouldEnterInsertNewline(),
+  );
+  useEffect(() => {
+    setEnterInsertsNewline(shouldEnterInsertNewline());
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mq = window.matchMedia("(pointer: coarse)");
+    const onChange = () => setEnterInsertsNewline(shouldEnterInsertNewline());
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+  return enterInsertsNewline;
+}
 
 export function Composer({
   voice,
@@ -118,6 +142,7 @@ export function Composer({
 }) {
   const getNow = clock ?? Date.now;
   const { size: chatFontSize } = useChatFontSize();
+  const enterInsertsNewline = useEnterInsertsNewline();
   const [draft, setDraft] = useState(() => {
     if (initial?.text !== undefined) return initial.text;
     if (draftKey === undefined) return "";
@@ -659,7 +684,7 @@ export function Composer({
         event.preventDefault();
         addFiles(Array.from(event.dataTransfer.files), false);
       }}
-      className="relative border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="relative min-w-0 shrink-0 border-t border-border bg-surface px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
     >
       {fileError !== undefined ? (
         <p role="alert" className="mb-2 text-sm text-danger">
@@ -698,11 +723,11 @@ export function Composer({
         }}
       />
       {brainSlot ? (
-        <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
           {brainSlot}
         </div>
       ) : null}
-      <div className="flex items-end gap-2">
+      <div className="flex min-w-0 items-end gap-1.5 md:gap-2">
         <button
           type="button"
           aria-label="Attach files"
@@ -731,6 +756,7 @@ export function Composer({
             aria-label="Message"
             rows={1}
             maxLength={LIMITS.messageText}
+            enterKeyHint={enterInsertsNewline ? "enter" : "send"}
             disabled={!enabled}
             value={draft}
             onChange={(event) => {
@@ -765,6 +791,7 @@ export function Composer({
                 key: event.key,
                 shiftKey: event.shiftKey,
                 isComposing: event.nativeEvent.isComposing,
+                enterInsertsNewline,
               });
               if (verdict === "send") {
                 event.preventDefault();
@@ -775,7 +802,9 @@ export function Composer({
               enabled
                 ? steering
                   ? `Add to what ${steerTo ?? "the bot"} is doing…`
-                  : "Message (Enter sends, @device targets one)"
+                  : enterInsertsNewline
+                    ? "Message (@device targets one)"
+                    : "Message (Enter sends, @device targets one)"
                 : "Choose a conversation first"
             }
             className="chat-composer-input min-h-11 min-w-0 w-full resize-none rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted disabled:opacity-60"
@@ -792,14 +821,25 @@ export function Composer({
                     onClick={() => accept(device)}
                     className="min-h-11 rounded-card border border-border bg-bg px-2 text-xs text-fg"
                   >
-                    @{mentionSlug(device)} · {device.name}
+                    @{mentionSlug(device)} ·{" "}
+                    <span className="[unicode-bidi:isolate]" dir="auto">
+                      {device.name}
+                    </span>
                   </button>
                 </li>
               ))}
             </ul>
           ) : mentioned.length > 0 ? (
             <p className="mt-1 text-xs text-muted">
-              To: {mentioned.map((d) => d.name).join(", ")}
+              To:{" "}
+              {mentioned.map((d, i) => (
+                <span key={d.id}>
+                  {i > 0 ? ", " : ""}
+                  <span className="[unicode-bidi:isolate]" dir="auto">
+                    {d.name}
+                  </span>
+                </span>
+              ))}
             </p>
           ) : null}
         </div>
@@ -811,7 +851,7 @@ export function Composer({
             title="Stop this reply (Esc)"
             disabled={stopping}
             onClick={onStop}
-            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-card border border-danger/50 bg-danger/10 px-3 text-sm font-medium text-danger hover:bg-danger/20 disabled:opacity-50"
+            className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-card border border-danger bg-danger px-2 text-sm font-semibold text-white hover:opacity-90 md:px-3 disabled:opacity-50"
           >
             <span
               aria-hidden="true"
@@ -824,7 +864,7 @@ export function Composer({
           type="submit"
           disabled={!canSend}
           title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
-          className="min-h-11 shrink-0 rounded-card bg-accent px-4 text-sm font-medium text-accent-fg disabled:opacity-40"
+          className="min-h-11 shrink-0 rounded-card bg-accent px-2 text-sm md:px-4 font-medium text-accent-fg disabled:opacity-40"
         >
           {sending
             ? uploading

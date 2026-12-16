@@ -1,39 +1,46 @@
 /**
- * Settings → Security and Approvals (decisions.md 2026-12-16): the one place approval modes
- * are set, canonical on the Hub and live on every client.
+ * Settings → Security and Approvals (decisions.md 2026-12-16): the single unified place
+ * where bot access, folders, repositories, device access, account-wide default approval
+ * mode, Approval brain summary, and per-device approval overrides are configured.
  *
  * - **Default approval mode**: Paranoid / Auto / Yolo for the whole account
- *   (`user.setApprovalMode`).
- * - **Per bot, per device**: for each bot with full system access (`sandboxMode === "host"`),
- *   each device it may use gets `Default | Paranoid | Auto | Yolo`
- *   (`approval.setBotDeviceMode`). On Default the row says which mode that means.
- * - Scoped-folder and sandboxed bots always run in Yolo, so they get no controls, only a note.
- *
- * Every tap saves at once (optimistic, rolled back with a fixed sentence on failure): there
- * is no Save button and no "confirm it's you" step. `user.approvalMode.changed` and
- * `approval.botDeviceMode.changed` from any other client update the screen live.
+ *   (`user.setApprovalMode`), saved immediately on tap.
+ * - **Approval brain**: shows which brain reviews high-risk actions in Auto mode
+ *   (`brain.approval.get`) with a 1-tap link to Brains and the Antigravity ToS note.
+ * - **Bot access & approvals**: for every bot, owners can configure Access (`Sandboxed`,
+ *   `Folders` with Browse folders + Read-only + Add/Remove, `Full access`), Device access
+ *   (`All devices` or chosen devices), Repository access (GitHub/Forgejo per-repo
+ *   permissions), and per-device approval modes (`Default` / `Paranoid` / `Auto` / `Yolo`)
+ *   inline when `Full access` is active.
+ * - Scoped-folder and sandboxed bots always run in Yolo mode.
  *
  * Bot and device names are untrusted text and only ever go in as React text children
- * (INV-21); a Hub error never reaches the screen. Mobile first: rows stack, the pills share a
- * four-column grid with 44 px targets, and nothing has a fixed width.
+ * (INV-21); raw Hub error text never reaches the screen. Mobile-first: rows stack cleanly
+ * on 360 px / 390 px viewports with 44 px targets and no fixed widths.
  */
 import {
   type ApprovalSettings,
   applyApprovalSettingsEvent,
-  effectiveModeFor,
   type HubClient,
   overrideFor,
   withOverride,
 } from "@bokybot/client";
+import { useConnection, useDevices } from "@bokybot/client/react";
 import {
   type ApprovalMode,
   type ApprovalSettingsBot,
+  type Bot,
+  type BotBrain,
   type BotId,
+  type Device,
   type DeviceId,
   ErrorCode,
+  type HarnessId,
 } from "@bokybot/protocol";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
+import type { BotReposClient } from "../bots/BotRepos.tsx";
+import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import {
   APPROVAL_MODES,
@@ -41,6 +48,17 @@ import {
   MODE_LABEL,
   SANDBOXED_ALWAYS_YOLO,
 } from "./approval-modes.ts";
+import {
+  BotSecurityCard,
+  type BotSecurityPatch,
+  devicesFor,
+} from "./BotSecurityCard.tsx";
+import {
+  SECURITY_BOT_REQUESTED,
+  takeSecurityBotRequest,
+} from "./security-bot-request.ts";
+
+export { devicesFor };
 
 export type SecurityClient = Pick<
   HubClient,
@@ -48,11 +66,17 @@ export type SecurityClient = Pick<
   | "setBotDeviceApprovalMode"
   | "setApprovalMode"
   | "subscribeEvents"
->;
+> &
+  Partial<Pick<HubClient, "request" | "botList" | "botUpdate">> &
+  Partial<BotReposClient>;
 
 const LOAD_FAILED = "Couldn't load your approval settings. Try again.";
 const SAVE_FAILED = "Couldn't save that. Try again.";
 const SIGNED_OUT = "Your sign-in has ended. Sign in again to change this.";
+const FORBIDDEN_SAVE = "Only the Hub's owner can change bot access.";
+const INVALID_SAVE =
+  "The Hub refused that: check the access mode, folders, devices, or repositories.";
+const BOTS_LOAD_FAILED = "Couldn't load full bot access details. Try again.";
 
 /** Events after which the bot or device list itself may have changed. */
 const REFETCH_ON = new Set([
@@ -69,14 +93,85 @@ const pill = (active: boolean) =>
       : "text-muted hover:bg-surface-2 hover:text-fg"
   } disabled:opacity-60`;
 
-/** The devices a bot may use, in the order the Hub lists them. */
-export function devicesFor(
-  bot: Pick<ApprovalSettingsBot, "allowedDevices">,
-  devices: ApprovalSettings["devices"],
-): ApprovalSettings["devices"] {
-  if (bot.allowedDevices === "all") return devices;
-  const allowed = new Set<string>(bot.allowedDevices);
-  return devices.filter((d) => allowed.has(d.id));
+function brainSummary(brain: BotBrain | null): string {
+  if (!brain) {
+    return "Automatic (uses your ready eligible brains; skips Antigravity)";
+  }
+  if (brain.kind === "api") {
+    return brain.model ? `API brain · ${brain.model}` : "API brain";
+  }
+  const name = HARNESS_NAMES[brain.runtimeId as HarnessId] ?? brain.runtimeId;
+  return [
+    name,
+    brain.accountId === "default" ? "Default account" : brain.accountId,
+    brain.model,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function ApprovalBrainSetting({ client }: { client: SecurityClient }) {
+  const nav = useNav();
+  const [summary, setSummary] = useState<string>();
+  const [member, setMember] = useState(false);
+
+  useEffect(() => {
+    let current = true;
+    if (client.request) {
+      void client
+        .request("brain.approval.get", {})
+        .then(({ brain }) => {
+          if (current) setSummary(brainSummary(brain));
+        })
+        .catch((e: unknown) => {
+          if (!current) return;
+          const forbidden =
+            (e as { code?: number })?.code === ErrorCode.Forbidden;
+          setMember(forbidden);
+          setSummary(
+            forbidden
+              ? "The Hub owner manages this setting."
+              : "Couldn't load the current Approval brain.",
+          );
+        });
+    }
+    return () => {
+      current = false;
+    };
+  }, [client]);
+
+  if (!client.request) return null;
+
+  return (
+    <section
+      aria-labelledby="approval-brain-heading"
+      className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface p-2.5 sm:p-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="approval-brain-heading" className="text-base font-semibold">
+          Approval brain
+        </h2>
+        {!member ? (
+          <button
+            type="button"
+            className="min-h-11 rounded-card border border-border px-3 text-sm font-medium hover:bg-surface-2"
+            onClick={() => {
+              if (nav) nav.replace({ overlay: "settings", section: "brains" });
+              else window.location.hash = "#settings/brains";
+            }}
+          >
+            Change in Brains
+          </button>
+        ) : null}
+      </div>
+      {summary ? <p className="break-words text-sm">{summary}</p> : null}
+      <p className="text-sm text-muted">
+        Antigravity is skipped for approvals to avoid breaching Google&apos;s
+        Terms of Service. Pick Claude Code, Codex, Grok, or an API brain in
+        Brains.
+      </p>
+    </section>
+  );
 }
 
 /** Writes the address to Settings → Security and Approvals; a 1-tap link from anywhere. */
@@ -95,11 +190,49 @@ export function useOpenSecuritySettings(): () => void {
   }, [nav]);
 }
 
-export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
+export interface SecurityApprovalsPanelProps {
+  client: SecurityClient;
+  /** Whether the caller is the Hub owner (may edit bot access, folders, devices, repos). */
+  owner?: boolean;
+  /** The caller's own non-revoked devices (for folder mounting and device access). */
+  devices?: readonly Device[];
+  /** Optional bot id to expand initially (for tests). */
+  initialExpandedBotId?: BotId;
+}
+
+/**
+ * Settings → Security and Approvals wired to the live Hub connection so owned devices stay
+ * current for folder mounting and device access.
+ */
+export function SecurityApprovalsSection(
+  props: Omit<SecurityApprovalsPanelProps, "devices">,
+) {
+  const devices = useDevices();
+  const user = useConnection().user;
+  return (
+    <SecurityApprovalsPanel
+      {...props}
+      devices={devices.filter(
+        (d) => d.userId === user?.id && d.revokedAt === undefined,
+      )}
+    />
+  );
+}
+
+export function SecurityApprovalsPanel({
+  client,
+  owner = false,
+  devices = [],
+  initialExpandedBotId,
+}: SecurityApprovalsPanelProps) {
   const [settings, setSettings] = useState<ApprovalSettings>();
+  const [fullBots, setFullBots] = useState<readonly Bot[]>();
   const [error, setError] = useState<string>();
   const [status, setStatus] = useState<string>();
   const [saving, setSaving] = useState<ReadonlySet<string>>(new Set());
+  const [expandedBots, setExpandedBots] = useState<ReadonlySet<string>>(() =>
+    initialExpandedBotId ? new Set([initialExpandedBotId]) : new Set(),
+  );
   const alive = useRef(true);
   const loadGen = useRef(0);
   // Events received while a snapshot fetch is in flight are replayed on top of the
@@ -112,7 +245,15 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
     const gen = ++loadGen.current;
     pendingEvents.current = [];
     try {
-      const fetched = await client.getApprovalSettings();
+      const [fetched, botsOutcome] = await Promise.all([
+        client.getApprovalSettings(),
+        client.botList
+          ? client.botList().then(
+              (value) => ({ ok: true as const, value }),
+              () => ({ ok: false as const }),
+            )
+          : Promise.resolve(undefined),
+      ]);
       if (!alive.current || gen !== loadGen.current) return;
       const next = pendingEvents.current.reduce(
         (acc, ev) => applyApprovalSettingsEvent(acc, ev),
@@ -120,6 +261,15 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
       );
       pendingEvents.current = [];
       setSettings(next);
+      if (botsOutcome !== undefined) {
+        if (botsOutcome.ok) {
+          setFullBots(botsOutcome.value.bots);
+        } else {
+          // Clear any stale bot snapshot so cards never compare or save against outdated state.
+          setFullBots(undefined);
+          setStatus(BOTS_LOAD_FAILED);
+        }
+      }
       setError(undefined);
     } catch {
       if (alive.current && gen === loadGen.current) setError(LOAD_FAILED);
@@ -145,10 +295,42 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
     };
   }, [client, load]);
 
-  const failed = (e: unknown) =>
-    (e as { code?: number }).code === ErrorCode.ReauthRequired
-      ? SIGNED_OUT
-      : SAVE_FAILED;
+  // Honor deep-links from Bot Settings ("Manage access & approvals in Security and Approvals →").
+  const openRequested = useCallback(() => {
+    if (!settings) return;
+    const id = takeSecurityBotRequest((botId) =>
+      settings.bots.some((b) => b.id === botId),
+    );
+    if (id === undefined) return;
+    setExpandedBots((prev) => new Set(prev).add(id));
+    if (typeof document !== "undefined") {
+      requestAnimationFrame(() => {
+        const el = document.getElementById(`security-bot-${id}`);
+        el?.scrollIntoView?.({ block: "nearest" });
+      });
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    openRequested();
+    if (typeof window === "undefined") return;
+    window.addEventListener(SECURITY_BOT_REQUESTED, openRequested);
+    return () =>
+      window.removeEventListener(SECURITY_BOT_REQUESTED, openRequested);
+  }, [openRequested]);
+
+  const fullBotById = useMemo(
+    () => new Map((fullBots ?? []).map((b) => [b.id, b] as const)),
+    [fullBots],
+  );
+
+  const failed = (e: unknown) => {
+    const code = (e as { code?: number })?.code;
+    if (code === ErrorCode.ReauthRequired) return SIGNED_OUT;
+    if (code === ErrorCode.Forbidden) return FORBIDDEN_SAVE;
+    if (code === ErrorCode.InvalidParams) return INVALID_SAVE;
+    return SAVE_FAILED;
+  };
 
   const track = (key: string, on: boolean) =>
     setSaving((prev) => {
@@ -215,6 +397,45 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
     }
   };
 
+  const saveBotSecurity = async (
+    botId: BotId,
+    patch: BotSecurityPatch,
+  ): Promise<boolean> => {
+    if (!client.botUpdate) return false;
+    setStatus(undefined);
+    try {
+      const res = await client.botUpdate({
+        botId,
+        ...(patch.sandbox !== undefined ? { sandbox: patch.sandbox } : {}),
+        ...(patch.allowedDevices !== undefined
+          ? { allowedDevices: patch.allowedDevices }
+          : {}),
+        ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
+      });
+      await load();
+      if (alive.current) {
+        if (res.warnings?.length) {
+          setStatus(res.warnings.join(" "));
+        } else {
+          setStatus(`Saved security settings for ${res.bot.name}.`);
+        }
+      }
+      return true;
+    } catch (e) {
+      if (alive.current) setStatus(failed(e));
+      return false;
+    }
+  };
+
+  const toggleExpand = (botId: BotId) => {
+    setExpandedBots((prev) => {
+      const next = new Set(prev);
+      if (next.has(botId)) next.delete(botId);
+      else next.add(botId);
+      return next;
+    });
+  };
+
   if (!settings) {
     return error ? (
       <div className="flex flex-col items-start gap-2">
@@ -234,6 +455,8 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
     );
   }
 
+  const canManageBots =
+    owner && Boolean(client.botUpdate) && fullBots !== undefined;
   const fullAccess = settings.bots.filter((b) => b.sandboxMode === "host");
   const boxedIn = settings.bots.filter((b) => b.sandboxMode !== "host");
 
@@ -241,7 +464,7 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
     <div className="flex min-w-0 flex-col gap-6">
       <section
         aria-labelledby="security-default-heading"
-        className="flex min-w-0 flex-col gap-3 rounded-card border border-border bg-surface p-3"
+        className="flex min-w-0 flex-col gap-3 rounded-card border border-border bg-surface p-2.5 sm:p-3"
       >
         <h2 id="security-default-heading" className="text-base font-semibold">
           Default approval mode
@@ -279,98 +502,131 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
         </ul>
       </section>
 
+      <ApprovalBrainSetting client={client} />
+
       <p className="rounded-card border border-border bg-surface-2 px-3 py-2 text-sm">
         {SANDBOXED_ALWAYS_YOLO}
       </p>
 
-      <section
-        aria-labelledby="security-bots-heading"
-        className="flex min-w-0 flex-col gap-3"
-      >
-        <h2 id="security-bots-heading" className="text-base font-semibold">
-          Bots with full system access
-        </h2>
-        {fullAccess.length === 0 ? (
-          <p className="text-sm text-muted">
-            None of your bots has full system access, so every bot runs in Yolo
-            inside its sandbox.
-          </p>
-        ) : (
-          <ul className="flex min-w-0 flex-col gap-3">
-            {fullAccess.map((bot) => {
-              const devices = devicesFor(bot, settings.devices);
-              return (
-                <li
-                  key={bot.id}
-                  className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface p-3"
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <BotAvatar avatar={bot.avatar} className="size-8" />
-                    <h3 className="min-w-0 truncate font-medium" dir="auto">
-                      {bot.name}
-                    </h3>
-                  </div>
-                  {devices.length === 0 ? (
-                    <p className="text-sm text-muted">
-                      This bot can't use any device yet.
-                    </p>
-                  ) : (
-                    <ul className="flex min-w-0 flex-col divide-y divide-border">
-                      {devices.map((device) => (
-                        <DeviceRow
-                          key={device.id}
-                          botId={bot.id}
-                          deviceName={device.name}
-                          online={device.status === "online"}
-                          override={overrideFor(settings, bot.id, device.id)}
-                          defaultMode={settings.defaultMode}
-                          effective={effectiveModeFor(settings, bot, device.id)}
-                          busy={saving.has(`${bot.id}:${device.id}`)}
-                          onPick={(mode) =>
-                            void setOverride(bot, device.id, device.name, mode)
-                          }
-                        />
-                      ))}
-                    </ul>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
-
-      {boxedIn.length > 0 ? (
+      {canManageBots ? (
         <section
-          aria-labelledby="security-boxed-heading"
-          className="flex min-w-0 flex-col gap-2"
+          aria-labelledby="security-bots-heading"
+          className="flex min-w-0 flex-col gap-3"
         >
-          <h2 id="security-boxed-heading" className="text-base font-semibold">
-            Always Yolo
-          </h2>
-          <p className="text-sm text-muted">
-            These bots work inside a sandbox or chosen folders, so they never
-            ask.
-          </p>
-          <ul className="flex min-w-0 flex-wrap gap-2">
-            {boxedIn.map((bot) => (
-              <li
-                key={bot.id}
-                className="flex min-h-11 min-w-0 max-w-full items-center gap-2 rounded-card border border-border bg-surface px-3 py-1 text-sm"
-              >
-                <BotAvatar avatar={bot.avatar} className="size-6" />
-                <span className="min-w-0 truncate" dir="auto">
-                  {bot.name}
-                </span>
-                <span className="shrink-0 text-xs text-muted">
-                  {bot.sandboxMode === "scoped" ? "Folders" : "Sandboxed"} ·
-                  Yolo
-                </span>
-              </li>
-            ))}
-          </ul>
+          <div className="flex flex-col gap-0.5">
+            <h2 id="security-bots-heading" className="text-base font-semibold">
+              Bot access &amp; approvals
+            </h2>
+            <p className="text-xs text-muted">
+              Choose each bot&apos;s access level, folders, devices,
+              repositories, and per-device approval modes.
+            </p>
+          </div>
+          {fullAccess.length === 0 ? (
+            <p className="text-sm text-muted">
+              None of your bots has full system access, so every bot runs in
+              Yolo inside its sandbox.
+            </p>
+          ) : null}
+          {settings.bots.length === 0 ? (
+            <p className="text-sm text-muted">No bots yet.</p>
+          ) : (
+            <ul className="flex min-w-0 flex-col gap-3">
+              {settings.bots.map((bot) => (
+                <BotSecurityCard
+                  key={bot.id}
+                  bot={bot}
+                  fullBot={fullBotById.get(bot.id)}
+                  settings={settings}
+                  ownedDevices={devices}
+                  canEdit={Boolean(fullBotById.get(bot.id))}
+                  expanded={expandedBots.has(bot.id)}
+                  onToggleExpand={() => toggleExpand(bot.id)}
+                  savingKeys={saving}
+                  onSetOverride={(deviceId, deviceName, mode) =>
+                    setOverride(bot, deviceId, deviceName, mode)
+                  }
+                  onSaveSecurity={saveBotSecurity}
+                  client={client}
+                />
+              ))}
+            </ul>
+          )}
         </section>
-      ) : null}
+      ) : (
+        <>
+          <section
+            aria-labelledby="security-bots-heading"
+            className="flex min-w-0 flex-col gap-3"
+          >
+            <h2 id="security-bots-heading" className="text-base font-semibold">
+              Bots with full system access
+            </h2>
+            {fullAccess.length === 0 ? (
+              <p className="text-sm text-muted">
+                None of your bots has full system access, so every bot runs in
+                Yolo inside its sandbox.
+              </p>
+            ) : (
+              <ul className="flex min-w-0 flex-col gap-3">
+                {fullAccess.map((bot) => (
+                  <BotSecurityCard
+                    key={bot.id}
+                    bot={bot}
+                    fullBot={fullBotById.get(bot.id)}
+                    settings={settings}
+                    ownedDevices={devices}
+                    canEdit={false}
+                    expanded={false}
+                    onToggleExpand={() => {}}
+                    savingKeys={saving}
+                    onSetOverride={(deviceId, deviceName, mode) =>
+                      setOverride(bot, deviceId, deviceName, mode)
+                    }
+                    onSaveSecurity={saveBotSecurity}
+                    client={client}
+                  />
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {boxedIn.length > 0 ? (
+            <section
+              aria-labelledby="security-boxed-heading"
+              className="flex min-w-0 flex-col gap-2"
+            >
+              <h2
+                id="security-boxed-heading"
+                className="text-base font-semibold"
+              >
+                Always Yolo
+              </h2>
+              <p className="text-sm text-muted">
+                These bots work inside a sandbox or chosen folders, so they
+                never ask.
+              </p>
+              <ul className="flex min-w-0 flex-wrap gap-2">
+                {boxedIn.map((bot) => (
+                  <li
+                    key={bot.id}
+                    className="flex min-h-11 min-w-0 max-w-full items-center gap-2 rounded-card border border-border bg-surface px-3 py-1 text-sm"
+                  >
+                    <BotAvatar avatar={bot.avatar} className="size-6" />
+                    <span className="min-w-0 truncate" dir="auto">
+                      {bot.name}
+                    </span>
+                    <span className="shrink-0 text-xs text-muted">
+                      {bot.sandboxMode === "scoped" ? "Folders" : "Sandboxed"} ·
+                      Yolo
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+        </>
+      )}
 
       {status ? (
         <p role="status" className="text-sm">
@@ -378,68 +634,5 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
         </p>
       ) : null}
     </div>
-  );
-}
-
-function DeviceRow({
-  botId,
-  deviceName,
-  online,
-  override,
-  defaultMode,
-  effective,
-  busy,
-  onPick,
-}: {
-  botId: BotId;
-  deviceName: string;
-  online: boolean;
-  override: ApprovalMode | null;
-  defaultMode: ApprovalMode;
-  effective: ApprovalMode;
-  busy: boolean;
-  onPick: (mode: ApprovalMode | null) => void;
-}) {
-  const choices: { mode: ApprovalMode | null; label: string }[] = [
-    { mode: null, label: `Default (${MODE_LABEL[defaultMode]})` },
-    ...APPROVAL_MODES.map((m) => ({ mode: m, label: MODE_LABEL[m] })),
-  ];
-  return (
-    <li className="flex min-w-0 flex-col gap-2 py-2" data-bot={botId}>
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <span className="flex min-w-0 items-center gap-2 text-sm">
-          <span
-            aria-hidden="true"
-            className={`size-2 shrink-0 rounded-full ${online ? "bg-ok" : "bg-border"}`}
-          />
-          <span className="min-w-0 truncate" dir="auto">
-            {deviceName}
-          </span>
-        </span>
-        <span className="shrink-0 rounded-card bg-surface-2 px-2 py-0.5 text-xs">
-          Effective: {MODE_LABEL[effective]}
-        </span>
-      </div>
-      <div
-        role="radiogroup"
-        aria-label={`Approval mode on ${deviceName}`}
-        className="grid grid-cols-4 gap-1 rounded-card border border-border bg-bg p-1"
-      >
-        {choices.map((c) => (
-          // biome-ignore lint/a11y/useSemanticElements: a pill segmented control, not native radios
-          <button
-            key={c.mode ?? "default"}
-            type="button"
-            role="radio"
-            aria-checked={override === c.mode}
-            disabled={busy}
-            onClick={() => onPick(c.mode)}
-            className={pill(override === c.mode)}
-          >
-            {c.label}
-          </button>
-        ))}
-      </div>
-    </li>
   );
 }

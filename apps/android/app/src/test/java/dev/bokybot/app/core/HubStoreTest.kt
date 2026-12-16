@@ -54,27 +54,39 @@ class HubStoreTest {
   }
 
   @Test
-  fun `multiple Hubs on the same host with different ports are allowed`() {
+  fun `a second Hub on the same host with another port or scheme is refused`() {
     val store = store()
-    assertTrue(store.add("https://hub.example.com:8443", "Staging") is AddResult.Added)
-    assertTrue(store.add("https://hub.example.com:9443", "Dev") is AddResult.Added)
-    assertTrue(store.add("https://hub.example.com", "Prod") is AddResult.Added)
+    val first = (store.add("https://hub.example.com:8443", "Staging") as AddResult.Added).hub
+    for (input in listOf("https://hub.example.com:9443", "https://hub.example.com", "HUB.EXAMPLE.COM:7000")) {
+      val result = store.add(input)
+      assertTrue(input, result is AddResult.SameHost)
+      assertEquals(first, (result as AddResult.SameHost).existing)
+    }
+    // Other hosts, subdomains included, have their own host-only cookies.
     assertTrue(store.add("https://other.example.com") is AddResult.Added)
     assertTrue(store.add("https://sub.hub.example.com") is AddResult.Added)
-    assertEquals(5, store.list().size)
-    // Duplicate canonical origin on same host + port is still refused.
+    assertEquals(3, store.list().size)
+    // The same canonical origin is still a plain duplicate.
     assertTrue(store.add("HTTPS://HUB.EXAMPLE.COM:8443/chat") is AddResult.Duplicate)
-    assertTrue(store.add("https://hub.example.com:443") is AddResult.Duplicate)
-    assertEquals(5, store.list().size)
+    assertEquals(3, store.list().size)
   }
 
   @Test
-  fun `loopback Hubs on different ports are allowed in debug`() {
+  fun `loopback Hubs on different ports share one host and are refused in debug`() {
     val debug = store(allowLoopbackHttp = true)
     assertTrue(debug.add("http://localhost:8086") is AddResult.Added)
-    assertTrue(debug.add("http://localhost:8087") is AddResult.Added)
+    assertTrue(debug.add("http://localhost:8087") is AddResult.SameHost)
     assertTrue(debug.add("http://localhost:8086/path") is AddResult.Duplicate)
+    assertTrue(debug.add("http://127.0.0.1:8087") is AddResult.Added)
     assertEquals(2, debug.list().size)
+  }
+
+  @Test
+  fun `hostOf drops scheme and port`() {
+    assertEquals("hub.example.com", HubStore.hostOf("https://hub.example.com"))
+    assertEquals("hub.example.com", HubStore.hostOf("https://HUB.example.com:8443"))
+    assertEquals("localhost", HubStore.hostOf("http://localhost:8086"))
+    assertEquals("192.168.1.10", HubStore.hostOf("https://192.168.1.10:443"))
   }
 
   @Test

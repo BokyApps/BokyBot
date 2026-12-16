@@ -100,3 +100,17 @@ describe("bot chat font size tokens and rules", () => {
     expect(composerBlock).toContain("line-height: var(--chat-line-height);");
   });
 });
+
+describe("pixel-art home icon mask", () => {
+  test(".icon-home uses crisp pixel-art SVG mask with pixelated rendering", () => {
+    const at = css.indexOf(".icon-home {");
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at, css.indexOf("}", at));
+    expect(block).toContain("image-rendering: pixelated;");
+    const match = block.match(/data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)/);
+    expect(match?.[1]).toBeTruthy();
+    const decoded = Buffer.from(match?.[1] ?? "", "base64").toString("utf8");
+    expect(decoded).toContain('shape-rendering="crispEdges"');
+    expect(decoded).toContain('viewBox="0 0 13 13"');
+  });
+});

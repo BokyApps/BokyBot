@@ -33,6 +33,7 @@ function setup(devices: readonly Device[], initialManageDeviceId?: DeviceId) {
   };
   const store = createStore(state);
   const deletedCalls: DeviceId[] = [];
+  const renamedCalls: Array<{ deviceId: DeviceId; name: string | null }> = [];
   const client = {
     store,
     connection: {
@@ -48,6 +49,35 @@ function setup(devices: readonly Device[], initialManageDeviceId?: DeviceId) {
     close: () => Promise.resolve(),
     botList: () => Promise.resolve({ bots: [] }),
     deviceFacts: never,
+    deviceRename: async (deviceId: DeviceId, name: string | null) => {
+      renamedCalls.push({ deviceId, name });
+      const current = store.getState().devices[deviceId as string];
+      if (!current) throw new Error("missing device");
+      const next: Device =
+        name === null
+          ? (() => {
+              const { defaultName: _drop, ...rest } = current;
+              return {
+                ...rest,
+                name:
+                  current.defaultName ?? current.info?.hostname ?? current.name,
+              };
+            })()
+          : {
+              ...current,
+              name,
+              defaultName: current.defaultName ?? current.name,
+            };
+      store.applyEvents([
+        {
+          seq: ++seq,
+          ts: 1_791_000_000_000 + seq,
+          type: "device.updated",
+          data: { device: next },
+        },
+      ]);
+      return { device: next };
+    },
     deviceDelete: async (deviceId: DeviceId) => {
       deletedCalls.push(deviceId);
       store.applyEvents([
@@ -73,7 +103,7 @@ function setup(devices: readonly Device[], initialManageDeviceId?: DeviceId) {
   const q = rtl.within(view.container);
   const row = (name: string) =>
     q.getByText(name, { selector: "span" }).closest("li") as HTMLElement;
-  return { q, row, deletedCalls };
+  return { q, row, deletedCalls, renamedCalls };
 }
 
 describe("DevicesTab delete flow", () => {
@@ -146,5 +176,91 @@ describe("DevicesTab delete flow", () => {
     });
     expect(q.queryByRole("button", { name: "Done" })).toBeNull();
     expect(q.getByRole("status").textContent).toBe(`${f.pc.name} was deleted.`);
+  });
+});
+
+describe("DevicesTab inline rename flow", () => {
+  test("renaming an owned device saves immediately without step-up and supports resetting to default", async () => {
+    const devbox: Device = {
+      ...f.vm,
+      name: "s39212.dartnode.com",
+      info: {
+        os: "linux",
+        arch: "x64",
+        hostname: "s39212.dartnode.com",
+        username: "sarel",
+        homeDir: "/home/sarel",
+        shells: ["bash"],
+        tools: [],
+        nodeVersion: "0.1.0",
+      },
+    };
+    const { q, row, renamedCalls } = setup([devbox]);
+
+    const renameBtn = rtl
+      .within(row("s39212.dartnode.com"))
+      .getByRole("button", { name: "Rename" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(renameBtn);
+    });
+
+    const input = q.getByLabelText("Display name") as HTMLInputElement;
+    expect(input.value).toBe("s39212.dartnode.com");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(input, { target: { value: "  Devbox  " } });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Save" }));
+    });
+
+    expect(renamedCalls).toEqual([{ deviceId: devbox.id, name: "Devbox" }]);
+    await rtl.waitFor(() => {
+      expect(q.getByText("Devbox", { selector: "span" })).toBeTruthy();
+    });
+    expect(q.getByText("Server · s39212.dartnode.com")).toBeTruthy();
+    expect(q.getByRole("status").textContent).toBe("Renamed to Devbox.");
+
+    // Open Rename again and reset back to default hostname.
+    const renameAgain = rtl
+      .within(row("Devbox"))
+      .getByRole("button", { name: "Rename" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(renameAgain);
+    });
+    expect(q.getByText("Default: s39212.dartnode.com")).toBeTruthy();
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Reset to default" }));
+    });
+
+    expect(renamedCalls).toEqual([
+      { deviceId: devbox.id, name: "Devbox" },
+      { deviceId: devbox.id, name: null },
+    ]);
+    await rtl.waitFor(() => {
+      expect(
+        q.getByText("s39212.dartnode.com", { selector: "span" }),
+      ).toBeTruthy();
+    });
+    expect(q.getByRole("status").textContent).toBe(
+      "Reset device name to s39212.dartnode.com.",
+    );
+  });
+
+  test("shared and revoked devices do not offer a Rename button", () => {
+    const shared: Device = { ...f.pc, userId: f.member.id, name: "Shared PC" };
+    const revoked: Device = {
+      ...f.vm,
+      name: "Old VM",
+      revokedAt: 1_791_000_000_000,
+    };
+    const { row } = setup([shared, revoked]);
+
+    expect(
+      rtl.within(row("Shared PC")).queryByRole("button", { name: "Rename" }),
+    ).toBeNull();
+    expect(
+      rtl.within(row("Old VM")).queryByRole("button", { name: "Rename" }),
+    ).toBeNull();
   });
 });

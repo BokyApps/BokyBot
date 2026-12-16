@@ -5,31 +5,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.util.LruCache
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
-import coil3.ImageLoader
-import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
@@ -913,69 +888,5 @@ object PixelAvatarRenderer {
     val g = (ag + (bg - ag) * t).roundToInt().coerceIn(0, 255)
     val bl = (ab + (bb - ab) * t).roundToInt().coerceIn(0, 255)
     return (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
-  }
-}
-
-@Composable
-fun BotAvatarView(
-  avatar: String?,
-  name: String,
-  hubOrigin: String? = null,
-  imageLoader: ImageLoader? = null,
-  size: Dp = 44.dp,
-  isRunning: Boolean = false,
-  modifier: Modifier = Modifier,
-) {
-  val remoteUrl =
-    remember(avatar, hubOrigin) {
-      when {
-        avatar == null -> null
-        avatar.startsWith("https://") || avatar.startsWith("http://") -> avatar
-        avatar.startsWith("/") && hubOrigin != null -> hubOrigin.trimEnd('/') + avatar
-        else -> null
-      }
-    }
-
-  Box(modifier = modifier.size(size)) {
-    Box(
-      modifier =
-        Modifier
-          .fillMaxSize()
-          .clip(RoundedCornerShape(12.dp))
-          .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-      contentAlignment = Alignment.Center,
-    ) {
-      if (remoteUrl != null && imageLoader != null) {
-        val context = LocalContext.current
-        AsyncImage(
-          model = ImageRequest.Builder(context).data(remoteUrl).build(),
-          imageLoader = imageLoader,
-          contentDescription = name,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize(),
-        )
-      } else {
-        val bitmap = remember(avatar) { PixelAvatarRenderer.renderBitmap(avatar, 96).asImageBitmap() }
-        Image(
-          bitmap = bitmap,
-          contentDescription = name,
-          filterQuality = FilterQuality.None,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize(),
-        )
-      }
-    }
-    if (isRunning) {
-      Box(
-        modifier =
-          Modifier
-            .align(Alignment.BottomEnd)
-            .offset(x = 2.dp, y = 2.dp)
-            .size(12.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF22C55E))
-            .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
-      )
-    }
   }
 }

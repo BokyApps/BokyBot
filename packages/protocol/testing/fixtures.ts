@@ -956,4 +956,16 @@ export const events: Event[] = [
     type: "approval.botDeviceMode.changed",
     data: { botId: ids.boss, deviceId: ids.pc, mode: "yolo" },
   },
+  // UI appearance preferences changed on another device: every connected client updates live.
+  {
+    seq: 47,
+    ts: T0 + 115_000,
+    type: "user.preferences.changed",
+    data: {
+      preferences: {
+        themeScheme: "catppuccin",
+        themeMode: "dark",
+      },
+    },
+  },
 ];

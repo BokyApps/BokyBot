@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- AA-01: only the directories a download can land in; nothing else is exposed. -->
+<!-- AA-01: only the directories a download, an update or a repaired upload can live in;
+     nothing else is exposed. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-files-path
         name="app_downloads"
@@ -8,9 +9,10 @@
         name="public_downloads"
         path="Download/" />
     <cache-path
-        name="shared_images"
-        path="shared_images/" />
-    <cache-path
         name="app_updates"
         path="updates/" />
+    <!-- WebView <input type=file>: JPEGs repaired by ImageUploadNormalizer before upload. -->
+    <cache-path
+        name="normalized_uploads"
+        path="normalized-uploads/" />
 </paths>

@@ -124,7 +124,7 @@ export function assignDeviceHandles(
   ];
   const taken = new Set<string>();
   return ordered.map((device) => {
-    const base = slug(device.name);
+    const base = slug(device.defaultName ?? device.name);
     let handle = base;
     for (let n = 2; taken.has(handle); n++) handle = `${base}-${n}`;
     taken.add(handle);

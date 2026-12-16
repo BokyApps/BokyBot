@@ -5,6 +5,7 @@ import {
   ChatSendParams,
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
+  DEFAULT_UI_PREFERENCES,
   decodeFrame,
   ErrorCode,
   EVENT_TYPES,
@@ -28,6 +29,8 @@ import {
   TOOL_CALL_SIGNED_FIELDS,
   ToolCallParams,
   ToolResultParams,
+  UiPreferences,
+  UiPreferencesPatch,
 } from "./index.ts";
 
 // Format-valid samples. Real signing is exercised in signing.test.ts and pairing.test.ts.
@@ -1183,6 +1186,12 @@ const samples: Record<
     "device.deny": {
       params: { userCode: "BDFG-HJKL" },
       result: { denied: true },
+    },
+    "device.rename": {
+      params: { deviceId: f.ids.pc, name: "Devbox" },
+      result: {
+        device: { ...f.pc, name: "Devbox", defaultName: f.pc.name },
+      },
     },
     "device.revoke": {
       params: { deviceId: f.ids.pc },
@@ -2590,6 +2599,22 @@ const samples: Record<
         },
       },
     },
+    "user.preferences.get": {
+      params: {},
+      result: { preferences: { ...DEFAULT_UI_PREFERENCES } },
+    },
+    "user.preferences.set": {
+      params: {
+        themeScheme: "catppuccin" as const,
+        themeMode: "dark" as const,
+      },
+      result: {
+        preferences: {
+          themeScheme: "catppuccin" as const,
+          themeMode: "dark" as const,
+        },
+      },
+    },
     // Background tasks (mini T3 Code).
     "task.list": {
       params: {
@@ -3531,6 +3556,29 @@ describe("notification preferences schemas and strict validation", () => {
     ).toBe(false);
   });
 
+  test("UiPreferences and UiPreferencesPatch validate closed scheme/mode enums and reject unknown keys", () => {
+    expect(UiPreferences.safeParse(DEFAULT_UI_PREFERENCES).success).toBe(true);
+    expect(UiPreferencesPatch.safeParse({}).success).toBe(true);
+    expect(
+      UiPreferencesPatch.safeParse({
+        themeScheme: "everforest",
+        themeMode: "light",
+      }).success,
+    ).toBe(true);
+    expect(
+      UiPreferencesPatch.safeParse({ themeScheme: "nonexistent" }).success,
+    ).toBe(false);
+    expect(UiPreferencesPatch.safeParse({ themeMode: "sepia" }).success).toBe(
+      false,
+    );
+    expect(
+      UiPreferences.safeParse({
+        ...DEFAULT_UI_PREFERENCES,
+        extra: "nope",
+      }).success,
+    ).toBe(false);
+  });
+
   test("parseInbound rejects unknown keys and non-boolean values on push.preferences.set with InvalidParams", () => {
     for (const params of [
       { extra: true },
@@ -3661,6 +3709,60 @@ describe("approval mode names on the wire (decisions.md 2026-12-16)", () => {
       ClientToHub["device.setPolicy"].params.safeParse({
         deviceId: f.ids.vm,
         mode: "sometimes",
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("device.rename wire validation", () => {
+  test("trims valid names, accepts null reset, and rejects empty, overlong, or control-char names", () => {
+    const ok = ClientToHub["device.rename"].params.safeParse({
+      deviceId: f.ids.pc,
+      name: "  Devbox  ",
+    });
+    expect(ok.success).toBe(true);
+    if (ok.success) expect(ok.data.name).toBe("Devbox");
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: null,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "   ",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "a".repeat(81),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox\nInjected",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox\u202Eevil",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
+        name: "Devbox",
+        extra: true,
       }).success,
     ).toBe(false);
   });

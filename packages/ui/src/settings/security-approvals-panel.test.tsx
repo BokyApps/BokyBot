@@ -7,11 +7,15 @@ import type { ApprovalSettings } from "@bokybot/client";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import {
   type ApprovalMode,
+  type Bot,
   type BotId,
+  type Device,
   type DeviceId,
   ErrorCode,
   type Event,
+  type GitAccountId,
   RpcError,
+  type UserId,
 } from "@bokybot/protocol";
 import { SANDBOXED_ALWAYS_YOLO } from "./approval-modes.ts";
 import {
@@ -19,6 +23,7 @@ import {
   SecurityApprovalsPanel,
   type SecurityClient,
 } from "./SecurityApprovalsPanel.tsx";
+import { requestSecurityBot } from "./security-bot-request.ts";
 
 withDom();
 afterEach(async () => {
@@ -124,6 +129,8 @@ describe("SecurityApprovalsPanel", () => {
     });
     // Terry on Devbox and Hilda; Chuck only on Hilda; Sol (scoped) has no controls.
     expect(groups).toHaveLength(3);
+    for (const group of groups)
+      expect(group.classList.contains("grid-cols-2")).toBe(true);
     expect(checked(groups[0] as HTMLElement)).toEqual(["Yolo"]);
     expect(checked(groups[1] as HTMLElement)).toEqual(["Default (Auto)"]);
     expect(q.getAllByText(/^Effective: /).map((e) => e.textContent)).toEqual([
@@ -293,5 +300,394 @@ describe("SecurityApprovalsPanel", () => {
         .getByRole("radio", { name: "Paranoid" })
         .getAttribute("aria-checked"),
     ).toBe("true");
+  });
+
+  test("unified bot security: configures Access, Folders, Device access, inline per-device modes, Repos, Approval brain summary, and deep-links", async () => {
+    const ownerId = "usr_owner0001" as UserId;
+    const ownedDevices: Device[] = [
+      {
+        id: devbox,
+        userId: ownerId,
+        name: "Devbox",
+        kind: "desktop",
+        status: "online",
+        sharedWith: [],
+        policy: {
+          read: "auto",
+          write: "auto",
+          exec: "auto",
+          destructive: "ask",
+          autoWhenTainted: [],
+          judge: true,
+        },
+        createdAt: 1,
+      },
+      {
+        id: hilda,
+        userId: ownerId,
+        name: "Hilda",
+        kind: "desktop",
+        status: "offline",
+        sharedWith: [],
+        policy: {
+          read: "auto",
+          write: "auto",
+          exec: "auto",
+          destructive: "ask",
+          autoWhenTainted: [],
+          judge: true,
+        },
+        createdAt: 1,
+      },
+    ];
+    let bots: Bot[] = [
+      {
+        id: terry,
+        userId: ownerId,
+        name: "Terry",
+        avatar: "preset:boss",
+        instructions: "",
+        tools: [],
+        skills: [],
+        allowedDevices: "all",
+        visibility: "personal",
+        sandbox: { mode: "host" },
+        repos: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: sol,
+        userId: ownerId,
+        name: "Sol",
+        avatar: "preset:coder",
+        instructions: "",
+        tools: [],
+        skills: [],
+        allowedDevices: [hilda],
+        visibility: "personal",
+        sandbox: { mode: "sandboxed" },
+        repos: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    let settings: ApprovalSettings = {
+      defaultMode: "auto",
+      overrides: [
+        { botId: terry, deviceId: devbox, mode: "yolo", updatedAt: 1 },
+      ],
+      bots: bots.map((b) => ({
+        id: b.id,
+        name: b.name,
+        avatar: b.avatar,
+        sandboxMode: b.sandbox.mode,
+        allowedDevices: b.allowedDevices,
+      })),
+      devices: [
+        { id: devbox, name: "Devbox", status: "online" },
+        { id: hilda, name: "Hilda", status: "offline" },
+      ],
+    };
+    const updates: unknown[] = [];
+    const overrideCalls: unknown[][] = [];
+    const accountId = "git_0123456789ab" as GitAccountId;
+    const client: SecurityClient = {
+      getApprovalSettings: async () => structuredClone(settings),
+      setApprovalMode: async () => ({}) as never,
+      setBotDeviceApprovalMode: async (botId, deviceId, mode) => {
+        overrideCalls.push([botId, deviceId, mode]);
+        return { botId, deviceId, mode, overrides: [] };
+      },
+      subscribeEvents: () => () => {},
+      botList: async () => ({ bots: structuredClone(bots) }),
+      botUpdate: async (params) => {
+        updates.push(structuredClone(params));
+        bots = bots.map((b) =>
+          b.id === params.botId
+            ? {
+                ...b,
+                ...(params.sandbox
+                  ? { sandbox: params.sandbox as Bot["sandbox"] }
+                  : {}),
+                ...(params.allowedDevices
+                  ? {
+                      allowedDevices:
+                        params.allowedDevices as Bot["allowedDevices"],
+                    }
+                  : {}),
+                ...(params.repos
+                  ? { repos: params.repos as Bot["repos"] }
+                  : {}),
+              }
+            : b,
+        );
+        settings = {
+          ...settings,
+          bots: bots.map((b) => ({
+            id: b.id,
+            name: b.name,
+            avatar: b.avatar,
+            sandboxMode: b.sandbox.mode,
+            allowedDevices: b.allowedDevices,
+          })),
+        };
+        const updatedBot = bots.find((b) => b.id === params.botId) as Bot;
+        return { bot: updatedBot };
+      },
+      gitAccountList: async () => ({
+        accounts: [
+          {
+            id: accountId,
+            provider: "github",
+            baseUrl: "https://github.com",
+            label: "GitHub",
+            username: "sarel",
+            status: "connected",
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+      gitRepos: async () => ({
+        repos: [
+          {
+            accountId,
+            provider: "github",
+            baseUrl: "https://github.com",
+            owner: "BokyApps",
+            name: "BokyBot",
+            fullName: "BokyApps/BokyBot",
+            private: true,
+            defaultBranch: "main",
+            htmlUrl: "https://github.com/BokyApps/BokyBot",
+            cloneUrl: "https://github.com/BokyApps/BokyBot.git",
+          },
+        ],
+        hasMore: false,
+      }),
+      request: (async (method: string, params?: { path?: string }) => {
+        if (method === "brain.approval.get") {
+          return {
+            brain: {
+              kind: "harness",
+              runtimeId: "codex",
+              accountId: "default",
+              model: "gpt-6.3-astra",
+            },
+          };
+        }
+        return {
+          path: params?.path ?? "/",
+          parent: null,
+          entries: [],
+          truncated: false,
+        };
+      }) as NonNullable<SecurityClient["request"]>,
+    };
+
+    // Deep-link from Bot Settings should auto-expand Sol's card.
+    requestSecurityBot(sol);
+    const view = rtl.render(
+      <SecurityApprovalsPanel client={client} owner devices={ownedDevices} />,
+    );
+    await rtl.act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const q = rtl.within(view.container);
+
+    // Approval brain summary + Antigravity ToS note are rendered.
+    expect(q.getByRole("heading", { name: "Approval brain" })).toBeTruthy();
+    expect(
+      q.getByText(/Codex · Default account · gpt-6\.3-astra/),
+    ).toBeTruthy();
+    expect(q.getByText(/Terms of Service/)).toBeTruthy();
+
+    // Sol is expanded automatically via deep-link and starts Sandboxed (Always Yolo).
+    expect(
+      q
+        .getByRole("button", { name: "Close Sol security" })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(q.getByText(/Sandboxed bots always run in Yolo mode/)).toBeTruthy();
+
+    // Switch Sol to Folders, add a folder (read-only), add a repo, and widen via confirmation.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("radio", { name: /Folders/ }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Folder"), {
+        target: { value: "/home/sarel/work" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Add folder" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Add repository" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByPlaceholderText(/owner\/repo/i), {
+        target: { value: "BokyApps/BokyBot" },
+      });
+    });
+    await rtl.act(async () => {
+      const addButtons = q.getAllByRole("button", {
+        name: /^Add$/,
+      });
+      rtl.fireEvent.click(addButtons.at(-1) as HTMLElement);
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Save changes" }));
+    });
+    // Widening asks for confirmation first.
+    expect(updates).toHaveLength(0);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Let it reach them" }));
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({
+      botId: sol,
+      sandbox: {
+        mode: "scoped",
+        paths: [{ device: devbox, path: "/home/sarel/work", ro: true }],
+      },
+      repos: [
+        expect.objectContaining({
+          owner: "BokyApps",
+          name: "BokyBot",
+          permission: "branch_pr",
+        }),
+      ],
+    });
+    // Partial patch: allowedDevices was unchanged so it must not be sent.
+    expect(updates[0]).not.toHaveProperty("allowedDevices");
+
+    // Switch Sol to Full access, allow Devbox: before saving, live approval pills stay hidden
+    // with a prompt to save first so Reset never leaves orphaned overrides.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("radio", { name: /Full access/ }));
+    });
+    const solCard = view.container.querySelector(
+      `#security-bot-${sol}`,
+    ) as HTMLElement;
+    const inSol = rtl.within(solCard);
+    await rtl.act(async () => {
+      rtl.fireEvent.click(inSol.getByRole("checkbox", { name: /Devbox/ }));
+    });
+    expect(
+      inSol.getAllByText(/Save changes to configure per-device approval modes/)
+        .length,
+    ).toBeGreaterThan(0);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(inSol.getByRole("button", { name: "Save changes" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        inSol.getByRole("button", { name: "Give it full access" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(
+        inSol.getByRole("radiogroup", { name: "Approval mode on Devbox" }),
+      ).toBeTruthy();
+    });
+    expect(updates).toHaveLength(2);
+    expect(updates[1]).toMatchObject({
+      botId: sol,
+      sandbox: { mode: "host" },
+      allowedDevices: [hilda, devbox],
+    });
+
+    // After saving, inline per-device approval controls appear for Devbox and save on tap.
+    const devboxGroup = inSol.getByRole("radiogroup", {
+      name: "Approval mode on Devbox",
+    });
+    expect(devboxGroup.className).toContain("grid-cols-2");
+    expect(devboxGroup.className).toContain("sm:grid-cols-4");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(devboxGroup).getByRole("radio", { name: "Paranoid" }),
+      );
+    });
+    expect(overrideCalls.at(-1)).toEqual([sol, devbox, "paranoid"]);
+
+    // Mobile friendliness: no fixed pixel widths anywhere in the expanded security editor.
+    expect(view.container.innerHTML).not.toMatch(/\bw-\[\d|width:/);
+  });
+
+  test("non-owner members see read-only security summary without Configure controls", async () => {
+    const h = hub();
+    const client: SecurityClient = {
+      ...h.client,
+      botList: async () => ({ bots: [] }),
+      botUpdate: async () => ({ bot: {} as Bot }),
+    };
+    const view = rtl.render(<SecurityApprovalsPanel client={client} />);
+    await rtl.act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const q = rtl.within(view.container);
+    expect(
+      q.queryByRole("button", { name: /Configure .* security/ }),
+    ).toBeNull();
+  });
+
+  test("botList failure clears stale bot details and reports a fixed error", async () => {
+    const h = hub();
+    let failBots = false;
+    const client: SecurityClient = {
+      ...h.client,
+      botList: async () => {
+        if (failBots) throw new RpcError(ErrorCode.Internal, "raw db error");
+        return {
+          bots: [
+            {
+              id: terry,
+              userId: "usr_owner0001" as UserId,
+              name: "Terry",
+              avatar: "preset:boss",
+              instructions: "",
+              tools: [],
+              skills: [],
+              allowedDevices: "all",
+              visibility: "personal",
+              sandbox: { mode: "host" },
+              repos: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        };
+      },
+      botUpdate: async () => ({ bot: {} as Bot }),
+    };
+    const view = rtl.render(<SecurityApprovalsPanel client={client} owner />);
+    await rtl.act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const q = rtl.within(view.container);
+    expect(
+      q.getByRole("button", { name: "Configure Terry security" }),
+    ).toBeTruthy();
+
+    failBots = true;
+    await h.emit({
+      seq: 10,
+      ts: 10,
+      type: "bot.changed",
+      data: { bot: {} as Bot },
+    });
+    await rtl.act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(
+      q.queryByRole("button", { name: "Configure Terry security" }),
+    ).toBeNull();
+    expect(q.getByRole("status").textContent).toBe(
+      "Couldn't load full bot access details. Try again.",
+    );
+    expect(view.container.textContent).not.toContain("raw db error");
   });
 });

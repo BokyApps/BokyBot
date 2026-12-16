@@ -24,6 +24,7 @@ import {
   hasValidJpegEoi,
   type PendingCallCheck,
   sanitizeUploadName,
+  trimJpegTrailingMetadata,
   UPLOAD_TEXT_MAX_BYTES,
   UPLOAD_TTL_MS,
   uploadKind,
@@ -727,5 +728,64 @@ describe("OB-47: a person's uploads", () => {
       source: stream,
     });
     expect(sent.mediaType).toBe("image/jpeg");
+  });
+
+  test("trimJpegTrailingMetadata trims post-EOI vendor trailers across baseline/progressive scans and rejects incomplete JPEGs", async () => {
+    // Baseline JPEG: SOI + SOF0 + SOS(FF 00 stuffed literal + FF D0 RST0 + pixel bytes) + EOI + vendor trailer
+    const baselineClean = Buffer.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01,
+      0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f,
+      0x00, 0xff, 0x00, 0xff, 0xd0, 0x12, 0x34, 0xff, 0xd9,
+    ]);
+    const trailer = Buffer.from("MotionPhotoXmpDataAndVendorTail1234", "ascii");
+    const baselineWithTrailer = Buffer.concat([baselineClean, trailer]);
+
+    expect(hasValidJpegEoi(baselineWithTrailer)).toBe(false);
+    const trimmed = trimJpegTrailingMetadata(baselineWithTrailer);
+    expect(trimmed).not.toBeNull();
+    if (!trimmed) throw new Error("expected trimmed baseline JPEG");
+    expect(Buffer.from(trimmed)).toEqual(baselineClean);
+
+    // Progressive JPEG: SOI + SOF2 + SOS #1 + DHT + SOS #2 + EOI + trailer
+    const progressiveClean = Buffer.from([
+      0xff, 0xd8, 0xff, 0xc2, 0x00, 0x08, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01,
+      0xff, 0xda, 0x00, 0x06, 0x01, 0x01, 0x00, 0x00, 0x11, 0x22, 0xff, 0xc4,
+      0x00, 0x04, 0x00, 0x01, 0xff, 0xda, 0x00, 0x06, 0x01, 0x01, 0x00, 0x00,
+      0x33, 0x44, 0xff, 0xd9,
+    ]);
+    const progressiveWithTrailer = Buffer.concat([progressiveClean, trailer]);
+    const progressiveTrimmed = trimJpegTrailingMetadata(progressiveWithTrailer);
+    expect(progressiveTrimmed).not.toBeNull();
+    if (!progressiveTrimmed) {
+      throw new Error("expected trimmed progressive JPEG");
+    }
+    expect(Buffer.from(progressiveTrimmed)).toEqual(progressiveClean);
+
+    // Incomplete/fake JPEGs fail closed and return null.
+    expect(
+      trimJpegTrailingMetadata(
+        Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0x01, 0x02]),
+      ),
+    ).toBeNull();
+    expect(
+      trimJpegTrailingMetadata(
+        Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00, 0x00]),
+      ),
+    ).toBeNull();
+    expect(
+      trimJpegTrailingMetadata(
+        baselineClean.subarray(0, baselineClean.length - 2),
+      ),
+    ).toBeNull();
+
+    // saveUpload trims vendor trailer and stores only the clean EOI-terminated image.
+    const clock = { now: 2_000 };
+    const { store, user } = uploadStore(clock);
+    const saved = await store.saveUpload(user, {
+      bytes: baselineWithTrailer,
+      name: "Screenshot-edit.jpg",
+    });
+    expect(saved.mediaType).toBe("image/jpeg");
+    expect(saved.size).toBe(baselineClean.length);
   });
 });

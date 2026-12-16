@@ -135,6 +135,68 @@ describe("GET /api/client/bootstrap", () => {
         type: "message.created",
         data: { message: alice.message },
       });
+      // Seed pending & resolved secret_quarantines for alice plus pending for bob.
+      const alicePendingQId = newId("quarantine");
+      const aliceResolvedQId = newId("quarantine");
+      const bobPendingQId = newId("quarantine");
+      const qSource = JSON.stringify({ kind: "tool", tool: "files" });
+      storage.db.run(
+        `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind, label, source, exposed, status, created_at, expires_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          alicePendingQId,
+          alice.user.id,
+          activeRun.id,
+          alice.bot.id,
+          "vlt_secret_ref_1",
+          "api_key",
+          "Example Key",
+          qSource,
+          0,
+          "pending",
+          T0 + 360,
+          T0 + 86_400_000,
+          null,
+        ],
+      );
+      storage.db.run(
+        `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind, label, source, exposed, status, created_at, expires_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          aliceResolvedQId,
+          alice.user.id,
+          activeRun.id,
+          alice.bot.id,
+          "vlt_secret_ref_2",
+          "api_key",
+          "Old Key",
+          qSource,
+          0,
+          "discarded",
+          T0 + 300,
+          T0 + 86_400_000,
+          T0 + 320,
+        ],
+      );
+      storage.db.run(
+        `INSERT INTO secret_quarantines (id, user_id, run_id, bot_id, vault_ref, kind, label, source, exposed, status, created_at, expires_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bobPendingQId,
+          bob.user.id,
+          null,
+          bob.bot.id,
+          "vlt_secret_ref_bob",
+          "api_key",
+          "Bob Key",
+          qSource,
+          0,
+          "pending",
+          T0 + 370,
+          T0 + 86_400_000,
+          null,
+        ],
+      );
       // Share bob's device with alice (sharedWith must be redacted for alice).
       storage.devices.update(bob.user.id, bob.device.id, {
         sharedWith: [alice.user.id],
@@ -171,6 +233,7 @@ describe("GET /api/client/bootstrap", () => {
       const compressed = new Uint8Array(await res.arrayBuffer());
       const rawJson = new TextDecoder().decode(Bun.gunzipSync(compressed));
       expect(rawJson).not.toContain("HUGE HISTORICAL TRACE");
+      expect(rawJson).not.toContain("vlt_secret_ref");
 
       const body = JSON.parse(rawJson) as ClientBootstrapPayload;
       expect(body.headSeq).toBe(2);
@@ -182,6 +245,12 @@ describe("GET /api/client/bootstrap", () => {
       expect(body.recentRuns.map((r) => r.id)).toEqual([finishedRun.id]);
       expect(body.pendingApprovals.map((a) => a.id)).toContain(approval.id);
       expect(body.pendingSecrets.map((s) => s.id)).toContain(secretReq.id);
+      expect(body.pendingQuarantines.map((q) => q.id)).toEqual([
+        alicePendingQId,
+      ]);
+      expect("vault_ref" in (body.pendingQuarantines[0] ?? {})).toBe(false);
+      expect("run_id" in (body.pendingQuarantines[0] ?? {})).toBe(false);
+      expect("runId" in (body.pendingQuarantines[0] ?? {})).toBe(false);
       expect(body.conversations.map((c) => c.id)).toEqual([
         alice.conversation.id,
       ]);

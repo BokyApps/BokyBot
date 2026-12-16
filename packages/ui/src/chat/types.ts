@@ -310,4 +310,10 @@ export interface ChatViewProps {
   onClosePane?: (() => void) | undefined;
   /** OB-44: pinned under the scrolling bot list, after the usage monitor: Settings, and the areas that have no tab. OB-71: told when the bar is its icon rail, so its buttons stack and drop their words. */
   barFooter?: ((rail: boolean) => ReactNode) | undefined;
+  /**
+   * Mobile overhaul: the phone's bottom tab bar. Rendered under the list, the drawer and the
+   * Wiki/Tasks/Routines panes; hidden while a conversation is on screen so the composer keeps
+   * the bottom edge.
+   */
+  mobileNav?: ReactNode | undefined;
 }

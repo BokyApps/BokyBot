@@ -45,6 +45,7 @@ import type {
   Task,
   ToolResultStatus,
   TraceStep,
+  UiPreferences,
   VaultItem,
 } from "@bokybot/protocol";
 import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
@@ -81,6 +82,11 @@ export interface HubState {
    * `push.preferences.get` for the current value. In memory only, never cached.
    */
   readonly notificationPreferences?: NotificationPreferences;
+  /**
+   * The user's UI appearance preferences (color scheme + mode) as populated by bootstrap,
+   * `user.preferences.get/set`, or live `user.preferences.changed` events. In memory only.
+   */
+  readonly uiPreferences?: UiPreferences;
   /** The last `seq` applied. 0 means nothing yet. Resume with this. */
   readonly lastSeq: number;
   readonly conversations: Readonly<Record<string, Conversation>>;
@@ -379,6 +385,9 @@ class Draft {
         break;
       case "push.preferences.changed":
         this.s.notificationPreferences = e.data.preferences;
+        break;
+      case "user.preferences.changed":
+        this.s.uiPreferences = e.data.preferences;
         break;
       case "bot.changed":
         this.s.botsVersion += 1;
@@ -1840,12 +1849,18 @@ export interface HubStore {
   setVaultItems(items: readonly VaultItem[]): void;
   /** Puts tasks from an RPC answer (`task.list`, `task.get`, `task.create`, etc.), keeping newer stream versions. */
   putTasks(tasks: readonly Task[]): void;
+  /** Puts trace steps fetched on demand via `run.traceSteps`. */
+  putTraceSteps(runId: string, steps: readonly TraceStep[]): void;
+  /** Puts paginated messages fetched on demand via `conversation.messages`. */
+  putMessages(conversationId: string, messages: readonly Message[]): void;
   /** Drops tasks by id, as `task.deleted` would. */
   removeTasks(taskIds: readonly string[]): void;
   /** Drops cached devices absent from the Hub's current `deviceIds` list (reconciled on subscribe). */
   pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
+  /** Stores the user's current UI appearance preferences (bootstrap or RPC response). */
+  setUiPreferences(preferences: UiPreferences): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
   reset(): void;
 }
@@ -1884,6 +1899,22 @@ export function createStore(initial: HubState = initialState): HubStore {
       }
       set(draft.finish(state));
     },
+    putTraceSteps(runId, steps) {
+      if (steps.length === 0) return;
+      const draft = new Draft(state);
+      for (const step of steps) {
+        if (step.runId === runId) draft.putStep(step);
+      }
+      set(draft.finish(state));
+    },
+    putMessages(conversationId, messages) {
+      if (messages.length === 0) return;
+      const draft = new Draft(state);
+      for (const m of messages) {
+        if (m.conversationId === conversationId) draft.putMessage(m);
+      }
+      set(draft.finish(state));
+    },
     removeTasks(taskIds) {
       if (taskIds.length === 0) return;
       const draft = new Draft(state);
@@ -1900,6 +1931,15 @@ export function createStore(initial: HubState = initialState): HubStore {
       set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
+    setUiPreferences: (preferences) => {
+      if (
+        state.uiPreferences?.themeScheme === preferences.themeScheme &&
+        state.uiPreferences?.themeMode === preferences.themeMode
+      ) {
+        return;
+      }
+      set({ ...state, uiPreferences: preferences });
+    },
     reset: () => set(initialState),
   };
 }

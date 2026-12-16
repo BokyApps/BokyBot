@@ -544,7 +544,7 @@ export function SubscriptionUsagePanel({
           style={variant === "popover" ? place : undefined}
           className={
             variant === "popover"
-              ? "z-50 w-max overflow-y-auto rounded-card border border-border bg-surface p-3 shadow-lg"
+              ? "z-50 w-max max-w-[calc(100vw-1rem)] overflow-y-auto rounded-card border border-border bg-surface p-3 shadow-lg"
               : "mt-2 rounded-card border border-border bg-surface p-3"
           }
         >

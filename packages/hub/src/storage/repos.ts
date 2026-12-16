@@ -26,6 +26,7 @@ import { runtimeAccountsRepo } from "./runtime-accounts.ts";
 import { runtimeSessionsRepo } from "./runtime-sessions.ts";
 import { runtimeSettingsRepo } from "./runtime-settings.ts";
 import { traceStepsRepo } from "./trace-steps.ts";
+import { uiPreferencesRepo } from "./ui-preferences.ts";
 import { usersRepo } from "./users.ts";
 import type { Clock } from "./util.ts";
 
@@ -33,6 +34,7 @@ export interface Repos {
   runtimeAccounts: ReturnType<typeof runtimeAccountsRepo>;
   folderRoots: ReturnType<typeof folderRootsRepo>;
   users: ReturnType<typeof usersRepo>;
+  uiPreferences: ReturnType<typeof uiPreferencesRepo>;
   devices: ReturnType<typeof devicesRepo>;
   providers: ReturnType<typeof providersRepo>;
   /** DA-02: named models, reusable across bots. */
@@ -88,6 +90,7 @@ export function createRepos(db: Database, opts: RepoOptions = {}): Repos {
   return {
     folderRoots: folderRootsRepo(db, opts.folderHome ?? homedir()),
     users: usersRepo(db, opts.dir),
+    uiPreferences: uiPreferencesRepo(db, now),
     devices: devicesRepo(db),
     providers: providersRepo(db),
     modelPresets: modelPresetsRepo(db),
