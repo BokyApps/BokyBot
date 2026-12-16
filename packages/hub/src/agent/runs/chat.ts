@@ -23,6 +23,7 @@ import {
 } from "@bokybot/protocol";
 import type { LlmMessage } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
+import type { Emit } from "../../stream/event-stream.ts";
 import { storeRestartBoundary } from "../boundary.ts";
 import type { TurnState } from "../dispatch/turn-state.ts";
 import { errorName } from "../dispatch/util.ts";
@@ -152,17 +153,22 @@ export function createChatCoordinator(
     return undefined;
   };
 
-  /**
-   * OB-63: takes a conversation's waiting messages for a run that is starting. Its history
-   * was read after they were stored, so they are already in it; clearing their `waiting`
-   * flag tells every client the run has them.
-   */
-  const claimWaiting = (conversationId: ConversationId): WaitingMessage[] => {
+  /** Clear waiting labels when a run claims the messages or a task drops its queue. */
+  const clearWaiting = (
+    userId: UserId,
+    conversationId: ConversationId,
+    emit: Emit,
+  ): void => {
+    if (pendingFollowUps.get(conversationId) === userId) {
+      pendingFollowUps.delete(conversationId);
+    }
     const list = waiting.get(conversationId);
-    if (!list || list.length === 0) return [];
+    if (!list || list[0]?.userId !== userId) return;
     waiting.delete(conversationId);
-    pendingFollowUps.delete(conversationId);
-    return list;
+    for (const entry of list) {
+      const message = storage.messages.get(userId, entry.messageId);
+      if (message) emit(userId, { type: "message.updated", data: { message } });
+    }
   };
 
   /**
@@ -226,6 +232,7 @@ export function createChatCoordinator(
       })
       .catch((e: unknown) => {
         startingFollowUp.delete(conversationId);
+        if (waiting.get(conversationId) !== list) return;
         if (e instanceof RpcError && e.code === ErrorCode.RateLimited) {
           // The user is at their run cap. Keep the messages and start when a slot frees:
           // the end of any of their runs calls `retryWaiting`.
@@ -694,12 +701,7 @@ export function createChatCoordinator(
       // OB-63: a run starting now owns the conversation's waiting messages: they were
       // stored before its history is read, so the model sees them without resending. An
       // event per message clears their labels.
-      for (const entry of claimWaiting(conversationId)) {
-        const taken = storage.messages.get(userId, entry.messageId);
-        if (taken) {
-          emit(userId, { type: "message.updated", data: { message: taken } });
-        }
-      }
+      clearWaiting(userId, conversationId, emit);
       const taskTaint: TrustSource[] = fromTask?.tainted
         ? fromTask.taintSources && fromTask.taintSources.length > 0
           ? [...fromTask.taintSources]
@@ -951,17 +953,28 @@ export function createChatCoordinator(
   const stopConversation: AgentLoop["stopConversation"] = (
     userId,
     conversationId,
+    opts,
   ) => {
     let stopped = 0;
-    for (const run of active.values()) {
-      if (
-        run.userId !== userId ||
-        run.conversationId !== conversationId ||
-        run.controller.signal.aborted
-      )
+    for (const [runId, run] of active) {
+      if (run.userId !== userId || run.conversationId !== conversationId)
+        continue;
+      // A settling turn may finish its reply, but must not start another turn.
+      // Also discard work from runs already aborting before their done handlers run.
+      if (opts?.dropWaiting) {
+        steered.delete(runId);
+        handoffs.dropQueued(runId);
+      }
+      if (runId === opts?.excludeRunId || run.controller.signal.aborted)
         continue;
       run.controller.abort();
       stopped++;
+    }
+    if (
+      opts?.dropWaiting &&
+      (waiting.has(conversationId) || pendingFollowUps.has(conversationId))
+    ) {
+      stream.commit((emit) => clearWaiting(userId, conversationId, emit));
     }
     return stopped;
   };

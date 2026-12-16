@@ -22,7 +22,11 @@ import { TurnState } from "../dispatch/turn-state.ts";
 import { createChatCoordinator } from "./chat.ts";
 import { createHandoffCoordinator } from "./handoff.ts";
 import { createHistoryLoader } from "./history.ts";
-import { createRunFinisher, createTextSanitizers } from "./shared.ts";
+import {
+  createRunFinisher,
+  createRunTraceWriters,
+  createTextSanitizers,
+} from "./shared.ts";
 import type { ActiveRun, AgentLoopOptions, TaskRunContext } from "./types.ts";
 
 describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
@@ -138,6 +142,9 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     return {
       storage,
       alice,
+      handoffs,
+      sanitizers,
+      stream,
       active,
       restarts,
       finish,
@@ -379,6 +386,115 @@ describe("runs/chat: createChatCoordinator (OB-63, G1-T7, OB-61)", () => {
     // Allow microtasks for drainWaiting follow-up run to complete
     await new Promise((r) => setTimeout(r, 20));
     expect(runOrder.length).toBe(2);
+  });
+
+  test("dropWaiting discards steering, queued messages and group handoffs even before an abort completes", async () => {
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const h = setup({
+      executeChatRun: async (userId, _bot, run) => {
+        ready.resolve();
+        await release.promise;
+        return h.finish(userId, run.id, "cancelled");
+      },
+    });
+    const { alice, coordinator, storage, stream, handoffs } = h;
+    const userId = alice.user.id;
+    const conversationId = alice.conversation.id;
+    const first = await coordinator.send(userId, {
+      conversationId,
+      text: "start",
+    });
+    await ready.promise;
+    const runId = first.runId;
+    const state = new TurnState({
+      taintSources: [],
+      turnsUsed: 0,
+      provenance: {
+        trigger: "user",
+        unattended: false,
+        emailRun: false,
+        fromRoutine: false,
+        delegated: false,
+        fromHandoff: false,
+      },
+    });
+    await coordinator.send(userId, { conversationId, text: "steered" });
+    const msgs: LlmMessage[] = [];
+    await coordinator.takeSteering({
+      userId,
+      conversationId,
+      runId,
+      state,
+      msgs,
+      foundIn: (source) => ({
+        ownerId: userId,
+        runId,
+        botId: alice.bot.id,
+        source,
+      }),
+    });
+    expect(msgs).toHaveLength(1);
+    const queued = await coordinator.send(userId, {
+      conversationId,
+      text: "queued",
+    });
+    const { putStep, note } = createRunTraceWriters({
+      storage,
+      stream,
+      userId,
+      conversationId,
+      runId,
+      state,
+      now: () => T0 + 1000,
+      scrubStep: h.sanitizers.scrubStep,
+    });
+    await handoffs.executeGroupHandoff({
+      userId,
+      runId,
+      handoffDepth: 0,
+      stepBudget: 10,
+      allowedDevices: "all",
+      unattended: false,
+      runtimeMode: false,
+      peers: [alice.bot],
+      state,
+      putStep,
+      note,
+      pipeline: {
+        refusedRow: () => {
+          throw new Error("unexpected refusal");
+        },
+      },
+      args: { bot: alice.bot.id, task: "continue" },
+      auditBase: { userId, botId: alice.bot.id, runId, tool: "handoff" },
+    });
+    expect(
+      coordinator.stopConversation(newId("user"), conversationId, {
+        dropWaiting: true,
+      }),
+    ).toBe(0);
+    expect(handoffs.hasQueued(runId)).toBe(true);
+    expect(
+      coordinator.stopConversation(userId, conversationId, {
+        dropWaiting: true,
+      }),
+    ).toBe(1);
+    expect(h.active.get(runId)?.controller.signal.aborted).toBe(true);
+    expect(handoffs.hasQueued(runId)).toBe(false);
+    expect(
+      coordinator.stopConversation(userId, conversationId, {
+        dropWaiting: true,
+      }),
+    ).toBe(0);
+    expect(storage.events.list(userId).at(-1)).toMatchObject({
+      type: "message.updated",
+      data: { message: { id: queued.messageId } },
+    });
+    release.resolve();
+    await first.done;
+    expect(h.active.size).toBe(0);
+    expect(h.getRunStarts()).toBe(1);
   });
 
   test("conversation.restart bumps restart counter and conversation.delete refuses main chats (OB-61)", async () => {

@@ -80,6 +80,7 @@ export interface GroupHandoffParams {
 export interface HandoffCoordinator {
   /** Whether a handoff is currently queued for `runId`. */
   hasQueued(runId: RunId): boolean;
+  dropQueued(runId: RunId): void;
   /**
    * H-51: verifies that a handoff's target bot is actually a participant of the
    * conversation (defense in depth against revoked/removed bots).
@@ -330,6 +331,9 @@ export function createHandoffCoordinator(
 
   return {
     hasQueued,
+    dropQueued(runId) {
+      handoffs.delete(runId);
+    },
     validateParticipant,
     postNotice,
     executeGroupHandoff,

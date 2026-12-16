@@ -458,6 +458,57 @@ function setup(
   };
 }
 
+test("conversation cancellation respects owner, conversation, excluded run and actual decider", async () => {
+  const h = setup();
+  const { storage, approvals, alice } = h;
+  const userId = alice.user.id;
+  const conversationId = alice.conversation.id;
+  const bob = seedTenant(storage, "bob", "member");
+  h.setMode(userId, alice.device.id, "paranoid");
+  const waiting = approvals.authorize(h.privilegedCall(userId));
+  const pending = await h.pending(userId);
+  const otherRun = storage.runs.create(userId, {
+    id: newId("run"),
+    botId: alice.bot.id,
+    conversationId,
+    status: "running",
+    startedAt: T0,
+  });
+  const mirrored = storage.approvals.create(userId, {
+    ...alice.approval,
+    id: newId("approval"),
+    callId: newId("toolCall"),
+    runId: otherRun.id,
+    deciderId: bob.user.id,
+  });
+  expect(approvals.cancelForConversation(bob.user.id, conversationId)).toBe(0);
+  expect(approvals.cancelForConversation(userId, newId("conversation"))).toBe(
+    0,
+  );
+  expect(
+    approvals.cancelForConversation(userId, conversationId, {
+      excludeRunId: alice.run.id,
+    }),
+  ).toBe(1);
+  expect(storage.approvals.get(userId, pending.id)?.status).toBe("pending");
+  expect(storage.approvals.get(bob.user.id, bob.approval.id)?.status).toBe(
+    "pending",
+  );
+  expect(storage.events.list(bob.user.id).at(-1)).toMatchObject({
+    type: "approval.resolved",
+    data: { approval: { id: mirrored.id, status: "cancelled" } },
+  });
+  expect(approvals.cancelForConversation(userId, conversationId)).toBe(1);
+  expect(approvals.cancelForConversation(userId, conversationId)).toBe(0);
+  expect(await waiting).toMatchObject({
+    decision: "deny",
+    approvalId: pending.id,
+  });
+  expect(approvals.pending).toBe(0);
+  approvals.close();
+  storage.close();
+});
+
 describe('RD-06: "I\'ll type it myself" on a vault card approval', () => {
   const cardFillCall = (h: ReturnType<typeof setup>): CallToAuthorize => ({
     userId: h.alice.user.id,
