@@ -193,7 +193,7 @@ export function BotList({
                   {star ? (
                     <span
                       aria-hidden="true"
-                      className="absolute -right-0.5 -bottom-0.5 grid size-4 place-items-center rounded-full border-2 border-surface bg-amber-500 text-[8px] text-white"
+                      className="absolute -right-0.5 -bottom-0.5 grid size-4 place-items-center rounded-full border-2 border-surface bg-warning text-[8px] text-warning-fg"
                     >
                       ★
                     </span>
@@ -310,7 +310,7 @@ export function BotList({
                         <span
                           aria-hidden="true"
                           data-testid="primary-star"
-                          className="absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full border-2 border-surface bg-amber-500 text-[10px] text-white"
+                          className="absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full border-2 border-surface bg-warning text-[10px] text-warning-fg"
                         >
                           ★
                         </span>

@@ -71,7 +71,7 @@ export function MobileTabBar({
               <span
                 aria-hidden="true"
                 data-testid="tab-tasks-attention"
-                className="absolute -top-0.5 -right-1 size-2.5 rounded-full bg-amber-500 ring-2 ring-surface"
+                className="absolute -top-0.5 -right-1 size-2.5 rounded-full bg-warning ring-2 ring-surface"
               />
             ) : workingTaskCount > 0 ? (
               <span

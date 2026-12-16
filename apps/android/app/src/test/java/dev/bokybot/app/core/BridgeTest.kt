@@ -308,4 +308,29 @@ class BridgeTest {
     val fits = "{\"type\":\"hello\",\"pad\":\"" + "a".repeat(Bridge.MAX_MESSAGE_BYTES - 40) + "\"}"
     assertEquals(BridgeMessage.Hello, Bridge.parse(fits))
   }
+
+  @Test
+  fun `theme changed parses validated hex colors and boolean polarity`() {
+    val parsed =
+      Bridge.parse("""{"type":"theme.changed","bg":"#1e1e2e","surface":"#181825","isDark":true}""")
+    assertEquals(BridgeMessage.ThemeChanged("#1e1e2e", "#181825", true), parsed)
+
+    // Invalid hex, shorthand hex, missing fields, or non-boolean isDark are rejected.
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"theme.changed","bg":"#fff","surface":"#181825","isDark":true}"""),
+    )
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"theme.changed","bg":"red","surface":"#181825","isDark":true}"""),
+    )
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"theme.changed","bg":"#1e1e2e","surface":"#181825","isDark":"yes"}"""),
+    )
+    assertEquals(
+      BridgeMessage.Invalid,
+      Bridge.parse("""{"type":"theme.changed","bg":"#1e1e2e"}"""),
+    )
+  }
 }

@@ -29,6 +29,7 @@ import { Task } from "./projects.ts";
 import { RecipeView } from "./recipe.ts";
 import { RuntimeLogin } from "./runtimes.ts";
 import { SecretHandle, SecretQuarantine, SecretRequest } from "./secrets.ts";
+import { UiPreferences } from "./ui-preferences.ts";
 import { VaultItem } from "./vault.ts";
 
 /*
@@ -337,6 +338,16 @@ export const PushPreferencesChanged = event(
   z.object({ preferences: NotificationPreferences }),
 );
 
+/**
+ * A user's UI appearance preferences (color scheme / light-dark-system mode) changed
+ * (`user.preferences.set`, from any device). Sent only to that user's own stream so every
+ * connected browser and Android WebView updates live. Never triggers push notifications.
+ */
+export const UserPreferencesChanged = event(
+  "user.preferences.changed",
+  z.object({ preferences: UiPreferences }),
+);
+
 export const Event = z.discriminatedUnion("type", [
   ConversationCreated,
   ConversationUpdated,
@@ -373,6 +384,7 @@ export const Event = z.discriminatedUnion("type", [
   ApprovalModeChanged,
   BotDeviceApprovalModeChanged,
   PushPreferencesChanged,
+  UserPreferencesChanged,
   BotChanged,
   BotDeleted,
 ]);

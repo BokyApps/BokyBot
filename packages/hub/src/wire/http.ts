@@ -23,6 +23,7 @@ import {
   requireRecentAuth,
   type StepUpState,
 } from "../accounts/index.ts";
+import { uiPreferencesHandler } from "../accounts/ui-preferences.ts";
 import { attachmentRoutes } from "../attachments/routes.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import { bridgeRoutes } from "../bridge/index.ts";
@@ -243,6 +244,17 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     agent.proactive.handler,
     agent.projects.handler,
     push.handler,
+    uiPreferencesHandler({
+      storage,
+      onChanged: (userId, preferences) => {
+        stream.commit((emit) =>
+          emit(userId, {
+            type: "user.preferences.changed",
+            data: { preferences },
+          }),
+        );
+      },
+    }),
     secrets.secrets.handler,
     quarantine.handler,
     secrets.vaultItems.handler,

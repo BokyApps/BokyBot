@@ -105,6 +105,32 @@ describe("reducer: every event type", () => {
     expect(s.lastSeq).toBe(2);
   });
 
+  test("user.preferences.changed keeps the user's latest UI appearance preferences", () => {
+    expect(apply().uiPreferences).toBeUndefined();
+    let s = apply(
+      ev(1, {
+        type: "user.preferences.changed",
+        data: { preferences: { themeScheme: "catppuccin", themeMode: "dark" } },
+      }),
+    );
+    expect(s.uiPreferences).toEqual({
+      themeScheme: "catppuccin",
+      themeMode: "dark",
+    });
+    s = reduce(
+      s,
+      ev(2, {
+        type: "user.preferences.changed",
+        data: { preferences: { themeScheme: "gruvbox", themeMode: "light" } },
+      }),
+    );
+    expect(s.uiPreferences).toEqual({
+      themeScheme: "gruvbox",
+      themeMode: "light",
+    });
+    expect(s.lastSeq).toBe(2);
+  });
+
   test("conversation.created and conversation.updated upsert by id", () => {
     let s = apply(conversationCreated(1, conversation));
     expect(s.conversations[conversation.id]).toEqual(conversation);
