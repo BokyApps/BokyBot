@@ -821,14 +821,25 @@ export function Composer({
                     onClick={() => accept(device)}
                     className="min-h-11 rounded-card border border-border bg-bg px-2 text-xs text-fg"
                   >
-                    @{mentionSlug(device)} · {device.name}
+                    @{mentionSlug(device)} ·{" "}
+                    <span className="[unicode-bidi:isolate]" dir="auto">
+                      {device.name}
+                    </span>
                   </button>
                 </li>
               ))}
             </ul>
           ) : mentioned.length > 0 ? (
             <p className="mt-1 text-xs text-muted">
-              To: {mentioned.map((d) => d.name).join(", ")}
+              To:{" "}
+              {mentioned.map((d, i) => (
+                <span key={d.id}>
+                  {i > 0 ? ", " : ""}
+                  <span className="[unicode-bidi:isolate]" dir="auto">
+                    {d.name}
+                  </span>
+                </span>
+              ))}
             </p>
           ) : null}
         </div>

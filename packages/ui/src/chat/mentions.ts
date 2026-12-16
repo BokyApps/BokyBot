@@ -81,13 +81,22 @@ export function mentionCandidates(
   return devices.filter((d) => query === "" || deviceMentionMatches(query, d));
 }
 
-/** The slug a device is mentioned by: `@` + lowercase hyphenated name. */
-export function mentionSlug(device: Device): string {
-  const slug = device.name
+function slugOf(text: string): string {
+  return text
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return slug === "" ? "device" : slug;
+}
+
+/** The slug a device is mentioned by: `@` + lowercase hyphenated name (falling back to defaultName for non-ASCII names). */
+export function mentionSlug(device: Device): string {
+  const fromName = slugOf(device.name);
+  if (fromName !== "") return fromName;
+  if (device.defaultName !== undefined) {
+    const fromDefault = slugOf(device.defaultName);
+    if (fromDefault !== "") return fromDefault;
+  }
+  return "device";
 }
 
 /**

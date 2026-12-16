@@ -3754,6 +3754,13 @@ describe("device.rename wire validation", () => {
     expect(
       ClientToHub["device.rename"].params.safeParse({
         deviceId: f.ids.pc,
+        name: "Devbox\u202Eevil",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ClientToHub["device.rename"].params.safeParse({
+        deviceId: f.ids.pc,
         name: "Devbox",
         extra: true,
       }).success,

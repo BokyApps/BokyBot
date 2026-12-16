@@ -32,7 +32,9 @@ import {
   LIMITS,
   modelTextLine,
   Name,
+  noSpoofing,
   Risk,
+  SPOOF_MESSAGE,
   Timestamp,
   UntrustedLabel,
   untrustedText,
@@ -2764,6 +2766,7 @@ export const ClientToHub = {
         .min(1)
         .max(80)
         .refine((s) => !hasControlChars(s), "no control characters")
+        .refine(noSpoofing, SPOOF_MESSAGE)
         .nullable(),
     }),
     z.object({ device: Device }),

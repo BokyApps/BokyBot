@@ -10,7 +10,12 @@
  * (INV-21): keep these as children or attributes, never `dangerouslySetInnerHTML`.
  */
 import type { ConnectionState } from "@bokybot/client";
-import { type Device, hasControlChars, type Platform } from "@bokybot/protocol";
+import {
+  type Device,
+  hasControlChars,
+  noSpoofing,
+  type Platform,
+} from "@bokybot/protocol";
 import {
   type FormEvent,
   type ReactNode,
@@ -21,20 +26,11 @@ import {
 
 const DEVICE_NAME_MAX = 80;
 
-/** The device's default/fallback name when reset to default, if it differs from `device.name`. */
+/** The device's original default name when renamed, or undefined when already at its default. */
 function resetTargetOf(device: Device): string | undefined {
-  if (device.defaultName !== undefined && device.defaultName !== device.name) {
-    return device.defaultName;
-  }
-  const reportedHost = device.info?.hostname?.trim() ?? "";
-  if (
-    reportedHost !== "" &&
-    reportedHost !== device.name &&
-    device.name !== "Hub (this server)"
-  ) {
-    return reportedHost;
-  }
-  return undefined;
+  return device.defaultName !== undefined && device.defaultName !== device.name
+    ? device.defaultName
+    : undefined;
 }
 
 /** The trace panel's chips (PLAN.md §3): 🖥 PC · ☁ VM · 📱 Phone. */
@@ -173,6 +169,7 @@ export function DevicesView({
   const clock = now ?? Date.now();
   const mayManage = canManage ?? (() => true);
   const [renamingId, setRenamingId] = useState<Device["id"]>();
+  const [initialRenameName, setInitialRenameName] = useState("");
   const [draftName, setDraftName] = useState("");
   const [renameError, setRenameError] = useState<string>();
   const [renamingBusy, setRenamingBusy] = useState(false);
@@ -184,14 +181,33 @@ export function DevicesView({
     }
   }, [renamingId]);
 
+  // If another session renames the device while the inline editor is open and untouched,
+  // refresh the draft so it does not become accidentally saveable with the stale old name.
+  const liveRenamingDevice =
+    renamingId !== undefined
+      ? devices.find((d) => d.id === renamingId)
+      : undefined;
+  useEffect(() => {
+    if (!liveRenamingDevice) return;
+    if (
+      liveRenamingDevice.name !== initialRenameName &&
+      draftName === initialRenameName
+    ) {
+      setInitialRenameName(liveRenamingDevice.name);
+      setDraftName(liveRenamingDevice.name);
+    }
+  }, [liveRenamingDevice, initialRenameName, draftName]);
+
   const startRename = (device: Device) => {
     setRenamingId(device.id);
+    setInitialRenameName(device.name);
     setDraftName(device.name);
     setRenameError(undefined);
   };
 
   const cancelRename = () => {
     setRenamingId(undefined);
+    setInitialRenameName("");
     setDraftName("");
     setRenameError(undefined);
   };
@@ -210,8 +226,10 @@ export function DevicesView({
         );
         return;
       }
-      if (hasControlChars(trimmed)) {
-        setRenameError("Device name cannot include control characters.");
+      if (hasControlChars(trimmed) || !noSpoofing(trimmed)) {
+        setRenameError(
+          "Device name cannot include control or invisible formatting characters.",
+        );
         return;
       }
       next = trimmed;
@@ -222,6 +240,7 @@ export function DevicesView({
       const ok = await onRename(device, next);
       if (ok !== false) {
         setRenamingId(undefined);
+        setInitialRenameName("");
         setDraftName("");
       }
     } finally {

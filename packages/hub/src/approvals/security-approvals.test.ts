@@ -719,13 +719,32 @@ describe("device.rename (custom display name, reset, sharing privacy, and step-u
       expect(shareeUpdate.data.device.sharedWith).toEqual([]);
     }
 
-    // Reset back to default hostname
+    // Reset back to default name (and a second reset stays strictly idempotent, never adopting a different hostname)
     const reset = (await h.rpc(u, "device.rename", {
       deviceId: devbox.id,
       name: null,
     })) as { device: { id: string; name: string; defaultName?: string } };
     expect(reset.device.name).toBe("s39212.dartnode.com");
     expect(reset.device.defaultName).toBeUndefined();
+
+    h.storage.devices.update(u, devbox.id, {
+      info: {
+        os: "linux",
+        arch: "x64",
+        hostname: "different-os-host.example",
+        username: "sarel",
+        homeDir: "/home/sarel",
+        shells: ["bash"],
+        tools: [],
+        nodeVersion: "0.1.0",
+      },
+    });
+    const resetAgain = (await h.rpc(u, "device.rename", {
+      deviceId: devbox.id,
+      name: null,
+    })) as { device: { id: string; name: string; defaultName?: string } };
+    expect(resetAgain.device.name).toBe("s39212.dartnode.com");
+    expect(resetAgain.device.defaultName).toBeUndefined();
 
     // Non-owner (even a sharee) cannot rename the device
     await expect(

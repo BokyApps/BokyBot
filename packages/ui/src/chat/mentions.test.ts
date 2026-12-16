@@ -37,5 +37,15 @@ describe("U-15 @-mentions in the composer", () => {
       draft: "@devbox ",
       cursor: 8,
     });
+
+    const nonAscii = {
+      ...f.vm,
+      name: "東京",
+      defaultName: "s39212.dartnode.com",
+    };
+    expect(completeMention("@s39", 4, nonAscii)).toEqual({
+      draft: "@s39212-dartnode-com ",
+      cursor: 21,
+    });
   });
 });

@@ -68,7 +68,6 @@ import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { ConnectionHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
-import { HUB_DEVICE_NAME } from "../nodes/hub-device.ts";
 import { SECRET_WRITE_FILE_TOOL } from "../secrets/use.ts";
 import type { Storage } from "../storage/index.ts";
 import type { Emit, EventStream } from "../stream/index.ts";
@@ -1874,12 +1873,9 @@ export function createApprovals(options: ApprovalsOptions) {
             let nextName: string;
             let nextDefaultName: string | null;
             if (p.name === null) {
-              const reportedHost = current.info?.hostname?.trim() ?? "";
-              nextName =
-                current.defaultName ??
-                (current.name !== HUB_DEVICE_NAME && reportedHost.length > 0
-                  ? reportedHost.slice(0, LIMITS.name)
-                  : current.name);
+              // Strictly idempotent: restores the original defaultName captured on first
+              // rename and never substitutes a changing OS hostname that would alter handles.
+              nextName = current.defaultName ?? current.name;
               nextDefaultName = null;
             } else {
               const originalDefault = current.defaultName ?? current.name;
