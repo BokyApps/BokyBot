@@ -299,10 +299,11 @@ test("T2.01: approving needs the check code from the device; five wrong ones end
 
 test("approving needs an active signed-in session, not a recent sign-in", async () => {
   const h = await hub();
-  const joining = await register(h.nodeUrl);
   const browser = await h.client();
   // Past the old 10-minute window: the session is old but active, which is enough.
+  // Register after advancing the clock so the 10-minute join request itself is fresh.
   h.clock.t += REAUTH_MS + 1000;
+  const joining = await register(h.nodeUrl);
   const later = await browser.call(ClientToHub, "device.approve", {
     userCode: joining.userCode,
     checkCode: await deviceCheckCode(joining.publicKey),
