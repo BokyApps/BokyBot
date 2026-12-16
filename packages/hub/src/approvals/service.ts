@@ -785,17 +785,28 @@ export function createApprovals(options: ApprovalsOptions) {
         verdict,
       );
     }
+    // HA-01: the harness's own Auto mode decided this call needs a person (`req.ask === "person"`).
+    // Not another layer: ask the person directly — except in Yolo, which asks nobody.
+    // Explicit `deny` policies were already checked above.
+    if (call.harnessAsked && tier !== "yolo") {
+      return {
+        ...base,
+        verdict: {
+          decision: "ask" as const,
+          reason: tainted ? ("tainted" as const) : ("policy" as const),
+          judge: false,
+        },
+        dispatched: undefined,
+        sourceAt: undefined,
+      };
+    }
     // S8: a tainted destructive or outbound/egress call never runs unchecked in Paranoid or
     // Auto: Auto sends it to Boss, Paranoid to a person. Yolo runs it.
-    if (
-      (taintSensitive || call.harnessAsked) &&
-      verdict.decision === "allow" &&
-      tier !== "yolo"
-    ) {
+    if (taintSensitive && verdict.decision === "allow" && tier !== "yolo") {
       verdict = {
         decision: "ask",
-        reason: tainted ? "tainted" : "policy",
-        judge: bossDecides && !call.externalApp,
+        reason: "tainted",
+        judge: bossDecides,
       };
     }
     // BE-01: a run started by mail has nobody live to watch it, so every write asks its

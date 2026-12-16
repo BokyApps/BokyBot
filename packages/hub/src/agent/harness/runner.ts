@@ -587,6 +587,7 @@ export async function executeRuntime(
       mode = approvalsNow();
       if (
         mode === "yolo" ||
+        (mode === "auto" && req.ask === undefined) ||
         (external &&
           scope.risk === "read" &&
           scope.readInsideRoots &&
@@ -962,7 +963,23 @@ export async function executeRuntime(
         replyStreamer?.reset();
         const callId = newId("toolCall") as ToolCallId;
         const tool = runtimeToolName(event.tool);
-        const ownFiles = false;
+        const callRisk = /^(write|edit|create|patch|multiedit)/i.test(
+          event.tool,
+        )
+          ? "write"
+          : "read";
+        const ownFiles = (
+          await runtimeApprovalPolicy(
+            { tool: event.tool, args: event.args, risk: callRisk },
+            {
+              ...effectiveFolders,
+              cwd: rulesDir,
+              rules: rulesDir,
+              dataDir: runtimeOptions.dataDir,
+              hostAccess,
+            },
+          )
+        ).ownFiles;
         calls.set(event.id, {
           callId,
           tool,
