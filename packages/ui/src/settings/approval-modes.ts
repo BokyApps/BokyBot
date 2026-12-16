@@ -17,7 +17,7 @@ export const MODE_LABEL: Record<ApprovalMode, string> = {
 /** One line per mode, in plain English, with no jargon in it. */
 export const MODE_EXPLANATION: Record<ApprovalMode, string> = {
   paranoid: "Asks you before every change, command or risky action.",
-  auto: "Boss approves sensible actions for you and only asks you, in plain English, when something looks wrong.",
+  auto: "Routine actions run automatically. The Approval brain reviews high-risk actions and only asks you, in plain English, when something looks wrong.",
   yolo: "No approvals at all: the bot just does it.",
 };
 

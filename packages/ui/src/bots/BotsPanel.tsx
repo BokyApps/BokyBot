@@ -26,10 +26,8 @@ import { useConnection, useDevices } from "@bokybot/client/react";
 import {
   type Bot,
   type BotId,
-  type BotSandbox,
   type Device,
   ErrorCode,
-  type ModelRef,
   type ProviderView,
   type SkillCuratorEntry,
 } from "@bokybot/protocol";
@@ -46,12 +44,6 @@ import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi, Member } from "../settings/auth-api";
 import { useFeature } from "../shared/features.tsx";
 import { useInlineEditor } from "../shared/inline-editor.ts";
-import {
-  deviceNames,
-  pathSummary,
-  SANDBOXED,
-  wideningSandbox,
-} from "./BotAccess.tsx";
 import { BotCard } from "./BotCard.tsx";
 import {
   BotConfig,
@@ -325,63 +317,50 @@ export function BotsPanel({
   const current = bots?.find((b) => b.id === editing);
 
   const save = (patch: BotPatch) => {
-    const from = current?.sandbox ?? SANDBOXED;
-    guarded(
-      editing === "new" ? "create" : `edit:${editing}`,
-      async () => {
-        const fields = {
-          name: patch.name,
-          ...(patch.avatar ? { avatar: patch.avatar } : {}),
-          // DF-57: the brain carries the model and effort.
-          ...(patch.brain !== undefined ? { brain: patch.brain } : {}),
-          ...(sharing
-            ? {
-                sharedWith: patch.sharedWith,
-                ownerCanRead: patch.ownerCanRead,
-                sharedMemory: patch.sharedMemory,
-              }
-            : {}),
-          instructions: patch.instructions,
-          // OB-41: the personality sits beside the instructions; "" clears it.
-          personality: patch.personality,
-          // OB-40: `{}` replaces any per-bot image/x-search override an older bot carried;
-          // the Hub-wide selection under Brains applies.
-          capabilities: patch.capabilities,
-          safetyPreset: patch.safetyPreset,
-          sandbox: patch.sandbox,
-          allowedDevices: patch.allowedDevices,
-          skills: patch.skills,
-          // OB-41: sent only when the owner touched it; null clears the stored backup.
-          ...(patch.backupBrain !== undefined
-            ? { backupBrain: patch.backupBrain }
-            : {}),
-          // RA-24/OB-41b: every enabled tool, device and other alike.
-          tools: patch.tools,
-          ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
-          ...(patch.proactive !== undefined
-            ? { proactive: patch.proactive }
-            : {}),
-        };
-        const r =
-          editing === "new"
-            ? await client.botCreate(fields)
-            : await client.botUpdate({
-                botId: editing as BotId,
-                ...fields,
-              });
-        editor.close();
-        await load();
-        // Any warning the Hub attached to the save is shown, not dropped.
-        if (r.warnings?.length) setMessage(r.warnings.join(" "));
-      },
-      stepUpReason(
-        patch,
-        from,
-        patch.sandbox,
-        devices,
-        current?.allowedDevices ?? [],
-      ),
-    );
+    guarded(editing === "new" ? "create" : `edit:${editing}`, async () => {
+      // Bot Settings never sends sandbox, allowedDevices, repos, or safetyPreset so saving
+      // instructions, brain, skills, or avatar can never wipe Security and Approvals config.
+      const fields = {
+        name: patch.name,
+        ...(patch.avatar ? { avatar: patch.avatar } : {}),
+        // DF-57: the brain carries the model and effort.
+        ...(patch.brain !== undefined ? { brain: patch.brain } : {}),
+        ...(sharing
+          ? {
+              sharedWith: patch.sharedWith,
+              ownerCanRead: patch.ownerCanRead,
+              sharedMemory: patch.sharedMemory,
+            }
+          : {}),
+        instructions: patch.instructions,
+        // OB-41: the personality sits beside the instructions; "" clears it.
+        personality: patch.personality,
+        // OB-40: `{}` replaces any per-bot image/x-search override an older bot carried;
+        // the Hub-wide selection under Brains applies.
+        capabilities: patch.capabilities,
+        skills: patch.skills,
+        // OB-41: sent only when the owner touched it; null clears the stored backup.
+        ...(patch.backupBrain !== undefined
+          ? { backupBrain: patch.backupBrain }
+          : {}),
+        // RA-24/OB-41b: every enabled tool, device and other alike.
+        tools: patch.tools,
+        ...(patch.proactive !== undefined
+          ? { proactive: patch.proactive }
+          : {}),
+      };
+      const r =
+        editing === "new"
+          ? await client.botCreate(fields)
+          : await client.botUpdate({
+              botId: editing as BotId,
+              ...fields,
+            });
+      editor.close();
+      await load();
+      // Any warning the Hub attached to the save is shown, not dropped.
+      if (r.warnings?.length) setMessage(r.warnings.join(" "));
+    });
   };
 
   return (
@@ -395,7 +374,6 @@ export function BotsPanel({
             client={client}
             members={members}
             membersError={membersError}
-            devices={devices}
             skills={skills}
             {...(initialProviders === undefined ? {} : { initialProviders })}
             {...(initialToolCatalog === undefined
@@ -493,34 +471,6 @@ export function BotsPanel({
       ) : null}
     </section>
   );
-}
-
-/**
- * Why the Hub is asking the owner to confirm it's them (SB-02): a widening needs a recent
- * sign-in, and the question names the bot, the model that steers it, the devices it may
- * touch and the paths it may reach.
- */
-function stepUpReason(
-  patch: { name: string; model?: ModelRef | undefined },
-  from: BotSandbox,
-  to: BotSandbox,
-  devices: readonly Device[],
-  allowedDevices: Bot["allowedDevices"],
-): string | undefined {
-  const model = patch.model?.model ?? "no model picked";
-  const where = deviceNames(devices, allowedDevices);
-  const widening = wideningSandbox(from, to);
-  if (widening.host) {
-    return `Full access for "${patch.name}" (${model}) on ${where}: it reaches every file the device's user can read.`;
-  }
-  if (widening.folders.length > 0) {
-    return `New folders for "${patch.name}" (${model}) on ${where}: ${pathSummary(widening.folders, devices)}.`;
-  }
-  if (widening.mode) {
-    // The container takes folders now; none are listed yet, so nothing is mounted.
-    return `Folder access for "${patch.name}" (${model}) on ${where}.`;
-  }
-  return undefined;
 }
 
 /**
