@@ -8,6 +8,7 @@ import {
   type DesktopBoxId,
   type DesktopHelp,
   ErrorCode,
+  type Event,
   MAX_TASK_CHECKINS,
   MAX_TASK_STALL_RECOVERIES,
   newId,
@@ -23,7 +24,10 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { RunOrigin, SendParams } from "../agent/runs/types.ts";
+import type { ClientConnection } from "../connection.ts";
 import { type Logger, silentLogger } from "../log.ts";
+import type { PushRequest } from "../push/sender.ts";
+import { createPush } from "../push/service.ts";
 import {
   ANTIGRAVITY_AUTH_TRANSIENT,
   ANTIGRAVITY_SIGN_IN_REQUIRED,
@@ -818,6 +822,113 @@ describe("createProjectService", () => {
     expect(
       s.storage.messages.listByConversation(s.owner.user.id, sourceConv.id),
     ).toHaveLength(1);
+  });
+
+  test("a completed background task, its main-chat report included, wakes nobody while tasks notifications are off", async () => {
+    const s = setup();
+    const mainChat = s.storage.conversations.create(s.owner.user.id, {
+      id: newId("conversation"),
+      botId: s.owner.bot.id,
+      title: "Boss main",
+      createdAt: T0 + 10,
+      updatedAt: T0 + 10,
+      kind: "main",
+    });
+    const task = await s.service.createTask(
+      s.owner.user.id,
+      { kind: "user" },
+      {
+        title: "Add first-class Wiki",
+        prompt: "Build the wiki",
+        botId: s.owner.bot.id,
+        sourceConversationId: mainChat.id,
+      },
+    );
+    const runId = must(task.lastRunId, "task.lastRunId");
+    s.storage.messages.create(s.owner.user.id, {
+      id: newId("message"),
+      conversationId: task.conversationId,
+      role: "assistant",
+      text: "Wiki shipped.",
+      final: true,
+      runId,
+      createdAt: T0 + 2_000,
+    });
+    const finishedRun: Run = {
+      id: runId,
+      userId: s.owner.user.id,
+      botId: s.owner.bot.id,
+      conversationId: task.conversationId,
+      trigger: "task",
+      status: "succeeded",
+      tainted: false,
+      taintSources: [],
+      startedAt: T0,
+      finishedAt: T0 + 3_000,
+    };
+    s.advance(3_000);
+    s.emitted.length = 0;
+    s.service.onRunEvent({ type: "run.finished", data: { run: finishedRun } });
+    // The report really was posted to the main chat in this flow.
+    expect(
+      s.emitted.some(
+        (e) =>
+          e.event.type === "message.created" &&
+          e.event.data.message.conversationId === mainChat.id,
+      ),
+    ).toBe(true);
+
+    // Everything this completion committed for the user, as the stream hands it to push.
+    let seq = 0;
+    const committed: Event[] = [
+      { type: "run.finished", data: { run: finishedRun } },
+      ...s.emitted
+        .filter((e) => e.userId === s.owner.user.id)
+        .map((e) => e.event),
+    ].map((e) => ({ ...e, seq: ++seq, ts: T0 + 3_000 }) as Event);
+
+    s.storage.db
+      .query(
+        "INSERT INTO sessions (digest, user_id, created_at, last_seen_at, expires_at, user_agent) VALUES ('s1', ?, 0, 0, ?, NULL)",
+      )
+      .run(s.owner.user.id, T0 + 1_000_000);
+    const sends: PushRequest[] = [];
+    const push = createPush({
+      db: s.storage.db,
+      vapidPublicKey: "B".repeat(87),
+      send: async (request) => {
+        sends.push(request);
+        return "sent";
+      },
+      logger: silentLogger,
+      now: () => T0,
+    });
+    const methods = push.handler.client.methods ?? {};
+    const conn = {
+      identity: { userId: s.owner.user.id, session: "s1" },
+    } as unknown as ClientConnection;
+    for (const content of ["none", "summary", "preview"] as const) {
+      methods["push.subscribe"]?.(conn, {
+        endpoint: `https://push.example/sub/${content}`,
+        keys: {
+          p256dh:
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+          auth: "BTBZMqHH6r4Tts7J_aSIgg",
+        },
+        content,
+      });
+    }
+
+    // Default preferences: tasks off. Zero wake-ups, content-free, summary or preview.
+    push.notify(s.owner.user.id, committed);
+    await push.close();
+    expect(sends).toHaveLength(0);
+
+    // Tasks on: one "task" wake-up per subscription, and the report adds none.
+    methods["push.preferences.set"]?.(conn, { tasks: true });
+    push.notify(s.owner.user.id, committed);
+    await push.close();
+    expect(sends.map((r) => r.topic)).toEqual(["task", "task", "task"]);
   });
 
   test("onRunEvent auto-settles clean completions, keeps failed/cancelled/handoff tasks working, and falls back to main chat with cross-bot attribution", async () => {

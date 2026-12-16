@@ -1033,6 +1033,13 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
   and it is not tried again until the client registers it again with `push.subscribe`; an endpoint the egress
   rules refuse (a non-public address, say) is deleted at once. A user may hold at most ten endpoints, and the
   Hub sends at most four wake-ups at a time.
+  **Categories.** `push.preferences.get`/`.set` hold the user's per-category switches (default: everything
+  on except `tasks`). A finished run wakes under `errors` if it failed, `tasks` if it ran in a task's
+  conversation, `routines` for a routine, otherwise `messages`; a run with no answer of its own (a handoff,
+  a check-in or tool turn) wakes nobody. A task's report in the main chat carries the task run's `runId`
+  and never wakes on its own. Only a Hub-authored notice (a final assistant message with no `runId`, outside
+  an External Bot Bridge thread) wakes under `errors`. Android's background connection applies the same
+  rules and the same switches to its local notifications, kept in step by `push.preferences.changed`.
 
 - **The mobile app's sign-in (U-21).** Not a WebSocket method: plain HTTP, because the app signs in
   through the **system browser**, where passkeys work for any host name (S-04 §2). Three steps:
@@ -1100,6 +1107,7 @@ notification. Each event is `{ seq, ts, type, data }`:
 | `task.deleted` | `{ taskId, userId }`: a background task and its thread were deleted. Clients drop the task from store |
 | `bot.changed` | `{ bot }`: one of the user's own bots was created, changed or archived (`archivedAt` set), by a client's `bot.*` call or a bot's `create_bot`/`update_bot` (OB-01). An upsert keyed by bot id; sent only to the bot's owner |
 | `bot.deleted` | `{ botId }`: the bot was deleted outright (OB-66). A tombstone with no owner in it, sent to the bot's owner, every user it was shared with and every user whose chat it was in; an open client reads `bot.list` again and drops it |
+| `push.preferences.changed` | `{ preferences }`: the user's notification categories (`messages`, `approvals`, `errors`, `routines`, `tasks`) after a `push.preferences.set` that changed them, from any device. Sent only to that user. Clients that gate local notifications (Android's background connection) switch to these at once; it never wakes anyone itself. Older clients drop it as an unknown type |
 
 **Final answers vs the trace.** Only user input and the final assistant answer are `message`s. Reasoning,
 tool calls, tool results and notes are `trace.step`s. A streamed answer is a `message.created` with

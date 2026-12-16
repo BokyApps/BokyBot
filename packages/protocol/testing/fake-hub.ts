@@ -1802,6 +1802,17 @@ export class FakeHub {
         this.respond(conn, ClientToHub, msg.method, msg.id, {
           preferences: { ...next },
         });
+        // Like the Hub: the user's other clients hear about a real change at once.
+        if (
+          (Object.keys(next) as (keyof NotificationPreferences)[]).some(
+            (key) => next[key] !== current[key],
+          )
+        ) {
+          this.emit({
+            type: "push.preferences.changed",
+            data: { preferences: { ...next } },
+          });
+        }
         return;
       }
       case "client.hello": {

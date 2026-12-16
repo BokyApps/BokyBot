@@ -11,10 +11,14 @@ import dev.bokybot.app.network.MemberInfo
 import dev.bokybot.app.network.PasskeyInfo
 import dev.bokybot.app.network.TotpBeginResult
 import dev.bokybot.app.protocol.ErrorCode
+import dev.bokybot.app.protocol.NotificationPreferences
+import dev.bokybot.app.protocol.NotificationPreferencesPatch
 import dev.bokybot.app.rpc.HubSettingsRpcClient
 import dev.bokybot.app.rpc.HubTransportException
 import dev.bokybot.app.rpc.RpcCallException
 import dev.bokybot.app.rpc.SettingsDecodeException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 /**
  * The Settings sections, in the web's order (`SETTINGS_SECTIONS` in
@@ -144,9 +148,29 @@ class SettingsController(
   private val rpcProvider: () -> HubSettingsRpcClient?,
   val account: SettingsAccountApi,
   val stepUp: StepUpCoordinator,
+  /**
+   * Bound to the active Hub *before* a call: where that Hub's answered notification
+   * categories go, so local notifications follow them at once (and a Hub switch mid-call
+   * can't file one Hub's answer under another).
+   */
+  private val notificationPreferencesSink: (onlyIfUnchanged: Boolean) -> (NotificationPreferences) -> Unit = { { } },
+  /** Live updates from `push.preferences.changed` (or reconnect refresh) for the active Hub. */
+  val liveNotificationPreferences: Flow<NotificationPreferences> = emptyFlow(),
 ) {
   /** The live settings client, or [HubTransportException] when not connected. */
   fun rpc(): HubSettingsRpcClient = rpcProvider() ?: throw HubTransportException("not connected")
+
+  /** `push.preferences.get`, cached for local notifications (unless superseded by a newer event). */
+  suspend fun notificationPreferences(): NotificationPreferences {
+    val sink = notificationPreferencesSink(true)
+    return rpc().pushPreferencesGet().preferences.also(sink)
+  }
+
+  /** `push.preferences.set`; the Hub's merged answer is cached for local notifications. */
+  suspend fun setNotificationPreferences(patch: NotificationPreferencesPatch): NotificationPreferences {
+    val sink = notificationPreferencesSink(false)
+    return rpc().pushPreferencesSet(patch).preferences.also(sink)
+  }
 
   /** [StepUpCoordinator.runWithStepUp] with this controller's coordinator. */
   fun <T> run(

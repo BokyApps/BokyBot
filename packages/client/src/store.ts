@@ -37,6 +37,7 @@ import type {
   HubSettings,
   HubUpdateStatus,
   Message,
+  NotificationPreferences,
   Run,
   RuntimeLogin,
   SecretQuarantine,
@@ -74,6 +75,12 @@ export interface HubState {
   readonly hubSettings?: HubSettings;
   /** Live Hub software update state; refreshed on connect and via `hub.update.changed`, never cached. */
   readonly hubUpdate?: HubUpdateStatus;
+  /**
+   * The user's notification categories as last announced live by `push.preferences.changed`
+   * (a change from this or another device). Undefined until one arrives: Settings reads
+   * `push.preferences.get` for the current value. In memory only, never cached.
+   */
+  readonly notificationPreferences?: NotificationPreferences;
   /** The last `seq` applied. 0 means nothing yet. Resume with this. */
   readonly lastSeq: number;
   readonly conversations: Readonly<Record<string, Conversation>>;
@@ -369,6 +376,9 @@ class Draft {
         break;
       case "hub.update.changed":
         this.s.hubUpdate = e.data.status;
+        break;
+      case "push.preferences.changed":
+        this.s.notificationPreferences = e.data.preferences;
         break;
       case "bot.changed":
         this.s.botsVersion += 1;
