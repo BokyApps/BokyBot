@@ -117,6 +117,7 @@ fun WikiScreen(
   val hubId = hub?.id
   val isLive = hub != null && connectionState == ConnectionState.Live
 
+  var hubSessionGeneration by remember { mutableIntStateOf(0) }
   var listGeneration by remember { mutableIntStateOf(0) }
   var paneGeneration by remember { mutableIntStateOf(0) }
 
@@ -292,13 +293,14 @@ fun WikiScreen(
       return
     }
     val input = current.draft.toWriteInput()
+    val sessionGen = hubSessionGeneration
     val gen = ++paneGeneration
     mutationBusy = true
     pane = current.copy(error = null)
     scope.launch {
       try {
         val result = settings.rpc().wikiWrite(input)
-        if (paneGeneration != gen) return@launch
+        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
         latestToast("Saved.")
         revealFolder(input.folder.orEmpty())
         refreshListAndPending()
@@ -307,7 +309,7 @@ fun WikiScreen(
       } catch (cancel: CancellationException) {
         throw cancel
       } catch (e: Exception) {
-        if (paneGeneration != gen) return@launch
+        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
         val message =
           if (e is RpcCallException && e.code == ErrorCode.CONFLICT) {
             if (current.draft.isNew) {
@@ -327,19 +329,22 @@ fun WikiScreen(
           refreshListAndPending()
         }
       } finally {
-        mutationBusy = false
+        if (hubSessionGeneration == sessionGen) {
+          mutationBusy = false
+        }
       }
     }
   }
 
   fun deletePage(slug: String, revision: String) {
     if (mutationBusy) return
+    val sessionGen = hubSessionGeneration
     val gen = ++paneGeneration
     mutationBusy = true
     scope.launch {
       try {
         settings.rpc().wikiDelete(slug, revision)
-        if (paneGeneration != gen) return@launch
+        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
         latestToast("Deleted.")
         val nextHistory = history.removeSlug(slug)
         history = nextHistory
@@ -353,7 +358,7 @@ fun WikiScreen(
       } catch (cancel: CancellationException) {
         throw cancel
       } catch (e: Exception) {
-        if (paneGeneration != gen) return@launch
+        if (hubSessionGeneration != sessionGen || paneGeneration != gen) return@launch
         val message =
           if (e is RpcCallException && e.code == ErrorCode.CONFLICT) {
             "This page changed on the Hub since you opened it, so it was not deleted. Refresh to see the latest version."
@@ -366,17 +371,21 @@ fun WikiScreen(
           WikiPane.Browse -> latestToast(message)
         }
       } finally {
-        mutationBusy = false
+        if (hubSessionGeneration == sessionGen) {
+          mutationBusy = false
+        }
       }
     }
   }
 
   fun renameFolder(from: String, to: String) {
     if (mutationBusy) return
+    val sessionGen = hubSessionGeneration
     mutationBusy = true
     scope.launch {
       try {
         val result = settings.rpc().wikiRenameFolder(from, to)
+        if (hubSessionGeneration != sessionGen) return@launch
         extraFolders = extraFolders.map { wikiRemapFolderPath(it, from, to) }.distinct()
         openFolders = openFolders.map { wikiRemapFolderPath(it, from, to) }.toSet() + wikiAncestorsOf(to)
         latestToast(
@@ -388,38 +397,48 @@ fun WikiScreen(
       } catch (cancel: CancellationException) {
         throw cancel
       } catch (e: Exception) {
+        if (hubSessionGeneration != sessionGen) return@launch
         latestToast(settingsErrorText(e))
       } finally {
-        mutationBusy = false
+        if (hubSessionGeneration == sessionGen) {
+          mutationBusy = false
+        }
       }
     }
   }
 
   fun readPendingFullText(write: WikiPendingWrite) {
     if (write.id in pendingFullTexts || write.id in pendingLoadingTextIds) return
+    val sessionGen = hubSessionGeneration
     pendingLoadingTextIds = pendingLoadingTextIds + write.id
     scope.launch {
       try {
         val result = settings.rpc().wikiPendingText(write.id)
+        if (hubSessionGeneration != sessionGen) return@launch
         pendingFullTexts = pendingFullTexts + (write.id to result.text)
       } catch (cancel: CancellationException) {
         throw cancel
       } catch (e: Exception) {
+        if (hubSessionGeneration != sessionGen) return@launch
         pendingError = write.id to settingsErrorText(e)
       } finally {
-        pendingLoadingTextIds = pendingLoadingTextIds - write.id
+        if (hubSessionGeneration == sessionGen) {
+          pendingLoadingTextIds = pendingLoadingTextIds - write.id
+        }
       }
     }
   }
 
   fun decidePendingWrite(write: WikiPendingWrite, approve: Boolean) {
     if (pendingBusyId != null) return
+    val sessionGen = hubSessionGeneration
     pendingBusyId = write.id
     pendingError = null
     scope.launch {
       try {
         if (approve) {
           settings.rpc().wikiApprove(write.id)
+          if (hubSessionGeneration != sessionGen) return@launch
           latestToast(if (write.kind == "write") "Approved and saved." else "Approved and kept.")
           pendingWrites = pendingWrites.filterNot { it.id == write.id }
           latestPendingCallback(pendingWrites.size)
@@ -430,6 +449,7 @@ fun WikiScreen(
           }
         } else {
           val result = settings.rpc().wikiDiscard(write.id)
+          if (hubSessionGeneration != sessionGen) return@launch
           latestToast(if (result.discarded) "Discarded." else "That change was already decided.")
           pendingWrites = pendingWrites.filterNot { it.id == write.id }
           latestPendingCallback(pendingWrites.size)
@@ -440,6 +460,7 @@ fun WikiScreen(
       } catch (cancel: CancellationException) {
         throw cancel
       } catch (e: Exception) {
+        if (hubSessionGeneration != sessionGen) return@launch
         if (e is RpcCallException && e.code == ErrorCode.NOT_FOUND) {
           pendingWrites = pendingWrites.filterNot { it.id == write.id }
           latestPendingCallback(pendingWrites.size)
@@ -452,12 +473,15 @@ fun WikiScreen(
           pendingError = write.id to settingsErrorText(e)
         }
       } finally {
-        pendingBusyId = null
+        if (hubSessionGeneration == sessionGen) {
+          pendingBusyId = null
+        }
       }
     }
   }
 
   LaunchedEffect(hubId) {
+    hubSessionGeneration += 1
     listGeneration += 1
     paneGeneration += 1
     pages = null
