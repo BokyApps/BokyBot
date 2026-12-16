@@ -371,4 +371,145 @@ class HubSettingsRpcClientTest {
       assertFalse(e.message!!.contains("SUPERSECRET"))
     }
   }
+
+  @Test
+  fun `all wiki rpc methods match protocol strict params and decode results`() = runTest {
+    val rev = "sha256:" + "a".repeat(64)
+    val rec =
+      Recorder { method, _ ->
+        when (method) {
+          "wiki.list" ->
+            buildJsonObject {
+              put(
+                "pages",
+                JsonArray(
+                  listOf(
+                    buildJsonObject {
+                      put("slug", "home")
+                      put("title", "Home")
+                      put("summary", "Start")
+                      put("updated", "2026-12-15")
+                      put("folder", "Projects")
+                      put("links", JsonArray(listOf(JsonPrimitive("notes"))))
+                    },
+                  ),
+                ),
+              )
+            }
+          "wiki.read" ->
+            buildJsonObject {
+              putJsonObject("page") {
+                put("slug", "home")
+                put("title", "Home")
+                put("summary", "Start")
+                put("updated", "2026-12-15")
+                put("folder", "Projects")
+                put("body", "See [[notes]]")
+                put("sources", JsonArray(listOf(JsonPrimitive("raw/src_1"))))
+              }
+              put("revision", rev)
+            }
+          "wiki.write" ->
+            buildJsonObject {
+              put("slug", "home")
+              put("revision", rev)
+              put("created", false)
+            }
+          "wiki.delete" -> ok
+          "wiki.folder.rename" -> buildJsonObject { put("moved", 3) }
+          "wiki.pending" ->
+            buildJsonObject {
+              put(
+                "writes",
+                JsonArray(
+                  listOf(
+                    buildJsonObject {
+                      put("id", "wkw_1")
+                      put("botId", "bot_1")
+                      put("kind", "write")
+                      put("reason", "tainted")
+                      put("slug", "home")
+                      put("title", "Home")
+                      put("preview", "Draft body")
+                      put("length", 42)
+                      put("createdAt", 1_700_000_000_000L)
+                    },
+                  ),
+                ),
+              )
+            }
+          "wiki.pendingText" -> buildJsonObject { put("text", "Full proposed body") }
+          "wiki.approve" -> buildJsonObject { put("approved", true) }
+          "wiki.discard" -> buildJsonObject { put("discarded", true) }
+          else -> JsonObject(emptyMap())
+        }
+      }
+    val client = HubSettingsRpcClient(rec)
+
+    val listed = client.wikiList()
+    assertEquals("wiki.list" to JsonObject(emptyMap()), rec.last)
+    assertEquals(1, listed.pages.size)
+    assertEquals(listOf("notes"), listed.pages.single().links)
+
+    val read = client.wikiRead("home")
+    assertEquals("wiki.read" to buildJsonObject { put("slug", "home") }, rec.last)
+    assertEquals(rev, read.revision)
+    assertEquals(listOf("raw/src_1"), read.page.sources)
+
+    // Create into a folder (no base).
+    client.wikiWrite(
+      WikiWriteInput(
+        slug = "home",
+        title = "Home",
+        summary = "Start",
+        body = "Hello",
+        base = null,
+        folder = "Projects",
+      ),
+    )
+    assertEquals("wiki.write", rec.last.first)
+    assertEquals(setOf("slug", "title", "summary", "body", "folder"), rec.last.second.keys)
+    assertEquals("Projects", rec.last.second["folder"]!!.jsonPrimitive.content)
+
+    // Edit and move page explicitly to top level (`folder = ""` must be sent, not omitted).
+    val updated =
+      client.wikiWrite(
+        WikiWriteInput(
+          slug = "home",
+          title = "Home",
+          summary = "Start",
+          body = "Updated",
+          base = rev,
+          folder = "",
+        ),
+      )
+    assertFalse(updated.created)
+    assertEquals(setOf("slug", "title", "summary", "body", "base", "folder"), rec.last.second.keys)
+    assertEquals("", rec.last.second["folder"]!!.jsonPrimitive.content)
+    assertEquals(rev, rec.last.second["base"]!!.jsonPrimitive.content)
+
+    assertTrue(client.wikiDelete("home", rev).ok)
+    assertEquals("wiki.delete", rec.last.first)
+    assertEquals(setOf("slug", "base"), rec.last.second.keys)
+
+    val renamed = client.wikiRenameFolder("Projects", "Work")
+    assertEquals("wiki.folder.rename", rec.last.first)
+    assertEquals(setOf("from", "to"), rec.last.second.keys)
+    assertEquals(3, renamed.moved)
+
+    val pending = client.wikiPending()
+    assertEquals("wiki.pending" to JsonObject(emptyMap()), rec.last)
+    assertEquals(1, pending.writes.size)
+    assertEquals("wkw_1", pending.writes.single().id)
+
+    val full = client.wikiPendingText("wkw_1")
+    assertEquals("wiki.pendingText" to buildJsonObject { put("id", "wkw_1") }, rec.last)
+    assertEquals("Full proposed body", full.text)
+
+    assertTrue(client.wikiApprove("wkw_1").approved)
+    assertEquals("wiki.approve" to buildJsonObject { put("id", "wkw_1") }, rec.last)
+
+    assertTrue(client.wikiDiscard("wkw_1").discarded)
+    assertEquals("wiki.discard" to buildJsonObject { put("id", "wkw_1") }, rec.last)
+  }
 }

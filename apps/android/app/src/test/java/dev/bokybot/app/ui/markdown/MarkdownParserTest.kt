@@ -92,4 +92,55 @@ class MarkdownParserTest {
     val refusedPara = MarkdownParser.parse("Bad https://user:pass@example.com/ and foohttps://not-boundary.example").single() as MdBlock.ParagraphBlock
     assertTrue(refusedPara.inlines.none { it is MdInline.LinkSpan })
   }
+
+  @Test
+  fun `parses wikilinks only when enabled and coalesces split CommonMark bracket nodes`() {
+    val chatPara = MarkdownParser.parse("See [[home]] and [[projects|My Projects]]").single() as MdBlock.ParagraphBlock
+    assertTrue("Chat mode must keep wikilinks literal", chatPara.inlines.none { it is MdInline.WikiLinkSpan })
+
+    val wikiPara =
+      MarkdownParser.parse(
+        "See [[home]], [[projects|My Projects]], [[Projects/Note]], and [[my-page|]].",
+        parseWikiLinks = true,
+      ).single() as MdBlock.ParagraphBlock
+    val links = wikiPara.inlines.filterIsInstance<MdInline.WikiLinkSpan>()
+    assertEquals(
+      listOf(
+        MdInline.WikiLinkSpan(slug = "home", label = "home"),
+        MdInline.WikiLinkSpan(slug = "projects", label = "My Projects"),
+        MdInline.WikiLinkSpan(slug = "projects-note", label = "Projects/Note"),
+        MdInline.WikiLinkSpan(slug = "my-page", label = "my-page"),
+      ),
+      links,
+    )
+  }
+
+  @Test
+  fun `keeps raw citations, code spans, unclosed brackets, and nested links literal for wikilinks`() {
+    val rawPara =
+      MarkdownParser.parse("Source [[raw/123]] and [[RAW/abc]] stay literal.", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    assertTrue(rawPara.inlines.none { it is MdInline.WikiLinkSpan })
+
+    val codePara =
+      MarkdownParser.parse("Use `[[home]]` in code and [[!!!]] invalid.", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    assertTrue(codePara.inlines.none { it is MdInline.WikiLinkSpan })
+    assertTrue(codePara.inlines.any { it is MdInline.CodeSpan && it.code == "[[home]]" })
+
+    val fenced =
+      MarkdownParser.parse("```\n[[home]]\n```", parseWikiLinks = true).single() as MdBlock.CodeBlock
+    assertEquals("[[home]]", fenced.code)
+
+    val unclosed =
+      MarkdownParser.parse("Broken [[unclosed and [[line\nbreak]]", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    assertTrue(unclosed.inlines.none { it is MdInline.WikiLinkSpan })
+
+    val nestedInExternal =
+      MarkdownParser.parse("[[[home]]](https://example.com)", parseWikiLinks = true)
+        .single() as MdBlock.ParagraphBlock
+    val ext = nestedInExternal.inlines.single() as MdInline.LinkSpan
+    assertTrue(ext.children.none { it is MdInline.WikiLinkSpan })
+  }
 }

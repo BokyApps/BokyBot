@@ -1,6 +1,7 @@
 package dev.bokybot.app.ui.markdown
 
 import dev.bokybot.app.core.SafeLinks
+import dev.bokybot.app.ui.wiki.wikiSlugOf
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
 import org.commonmark.ext.gfm.tables.TableBlock
@@ -67,6 +68,9 @@ sealed interface MdInline {
   /** Strictly validated external link (`http` or `https` only). */
   data class LinkSpan(val url: String, val children: List<MdInline>) : MdInline
 
+  /** Internal wiki link (`[[slug]]` or `[[slug|Label]]`), only emitted when `parseWikiLinks = true`. */
+  data class WikiLinkSpan(val slug: String, val label: String) : MdInline
+
   data object HardBreakSpan : MdInline
 
   data object SoftBreakSpan : MdInline
@@ -86,19 +90,22 @@ object MarkdownParser {
       .extensions(listOf(StrikethroughExtension.create(), TablesExtension.create()))
       .build()
 
-  fun parse(markdown: String): List<MdBlock> {
+  fun parse(
+    markdown: String,
+    parseWikiLinks: Boolean = false,
+  ): List<MdBlock> {
     if (markdown.isEmpty()) return emptyList()
     val doc = parser.parse(markdown) as? Document ?: return emptyList()
-    return collectBlocks(doc)
+    return collectBlocks(doc, parseWikiLinks)
   }
 
-  private fun collectBlocks(parent: Node): List<MdBlock> {
+  private fun collectBlocks(parent: Node, parseWikiLinks: Boolean): List<MdBlock> {
     val out = ArrayList<MdBlock>()
     var child = parent.firstChild
     while (child != null) {
       when (child) {
-        is Heading -> out.add(MdBlock.HeadingBlock(child.level, collectInlines(child)))
-        is Paragraph -> out.add(MdBlock.ParagraphBlock(collectInlines(child)))
+        is Heading -> out.add(MdBlock.HeadingBlock(child.level, collectInlines(child, parseWikiLinks = parseWikiLinks)))
+        is Paragraph -> out.add(MdBlock.ParagraphBlock(collectInlines(child, parseWikiLinks = parseWikiLinks)))
         is FencedCodeBlock -> {
           val lang = child.info?.trim()?.substringBefore(' ')?.takeIf { it.isNotEmpty() }
           out.add(MdBlock.CodeBlock(lang, child.literal.trimEnd('\n')))
@@ -106,17 +113,17 @@ object MarkdownParser {
         is IndentedCodeBlock -> {
           out.add(MdBlock.CodeBlock(null, child.literal.trimEnd('\n')))
         }
-        is BlockQuote -> out.add(MdBlock.QuoteBlock(collectBlocks(child)))
+        is BlockQuote -> out.add(MdBlock.QuoteBlock(collectBlocks(child, parseWikiLinks)))
         is BulletList -> {
-          val items = collectListItems(child)
+          val items = collectListItems(child, parseWikiLinks)
           if (items.isNotEmpty()) out.add(MdBlock.BulletListBlock(items))
         }
         is OrderedList -> {
-          val items = collectListItems(child)
+          val items = collectListItems(child, parseWikiLinks)
           val start = child.markerStartNumber ?: 1
           if (items.isNotEmpty()) out.add(MdBlock.OrderedListBlock(start, items))
         }
-        is TableBlock -> parseTable(child)?.let { out.add(it) }
+        is TableBlock -> parseTable(child, parseWikiLinks)?.let { out.add(it) }
         is ThematicBreak -> out.add(MdBlock.ThematicBreakBlock)
         is HtmlBlock -> {
           val raw = child.literal?.trimEnd('\n').orEmpty()
@@ -125,7 +132,7 @@ object MarkdownParser {
           }
         }
         else -> {
-          val nested = collectBlocks(child)
+          val nested = collectBlocks(child, parseWikiLinks)
           if (nested.isNotEmpty()) out.addAll(nested)
         }
       }
@@ -134,19 +141,19 @@ object MarkdownParser {
     return out
   }
 
-  private fun collectListItems(listNode: Node): List<List<MdBlock>> {
+  private fun collectListItems(listNode: Node, parseWikiLinks: Boolean): List<List<MdBlock>> {
     val items = ArrayList<List<MdBlock>>()
     var item = listNode.firstChild
     while (item != null) {
       if (item is ListItem) {
-        items.add(collectBlocks(item))
+        items.add(collectBlocks(item, parseWikiLinks))
       }
       item = item.next
     }
     return items
   }
 
-  private fun parseTable(table: TableBlock): MdBlock.Table? {
+  private fun parseTable(table: TableBlock, parseWikiLinks: Boolean): MdBlock.Table? {
     val headers = ArrayList<List<MdInline>>()
     val rows = ArrayList<List<List<MdInline>>>()
     var child = table.firstChild
@@ -156,7 +163,7 @@ object MarkdownParser {
           var row = child.firstChild
           while (row != null) {
             if (row is TableRow && headers.isEmpty()) {
-              headers.addAll(collectRowCells(row))
+              headers.addAll(collectRowCells(row, parseWikiLinks))
             }
             row = row.next
           }
@@ -165,7 +172,7 @@ object MarkdownParser {
           var row = child.firstChild
           while (row != null) {
             if (row is TableRow) {
-              rows.add(collectRowCells(row))
+              rows.add(collectRowCells(row, parseWikiLinks))
             }
             row = row.next
           }
@@ -177,36 +184,55 @@ object MarkdownParser {
     return MdBlock.Table(headers, rows)
   }
 
-  private fun collectRowCells(row: TableRow): List<List<MdInline>> {
+  private fun collectRowCells(row: TableRow, parseWikiLinks: Boolean): List<List<MdInline>> {
     val cells = ArrayList<List<MdInline>>()
     var cell = row.firstChild
     while (cell != null) {
       if (cell is TableCell) {
-        cells.add(collectInlines(cell))
+        cells.add(collectInlines(cell, parseWikiLinks = parseWikiLinks))
       }
       cell = cell.next
     }
     return cells
   }
 
-  private fun collectInlines(parent: Node, inLink: Boolean = false): List<MdInline> {
+  private fun collectInlines(
+    parent: Node,
+    inLink: Boolean = false,
+    parseWikiLinks: Boolean = false,
+  ): List<MdInline> {
     val out = ArrayList<MdInline>()
     var child = parent.firstChild
     while (child != null) {
       when (child) {
         is Text -> {
+          // CommonMark splits bracket sequences such as `[[slug]]` across adjacent Text siblings.
+          // Coalesce consecutive Text nodes before scanning for wikilinks and bare URLs.
+          val merged = StringBuilder(child.literal)
+          var cursor: Node = child
+          while (true) {
+            val nextNode = cursor.next
+            if (nextNode is Text) {
+              merged.append(nextNode.literal)
+              cursor = nextNode
+            } else {
+              break
+            }
+          }
+          child = cursor
+          val literal = merged.toString()
           if (inLink) {
-            out.add(MdInline.TextSpan(child.literal))
+            out.add(MdInline.TextSpan(literal))
           } else {
-            collectTextWithAutolinks(child.literal, out)
+            collectTextWithLinks(literal, parseWikiLinks, out)
           }
         }
-        is StrongEmphasis -> out.add(MdInline.StrongSpan(collectInlines(child, inLink)))
-        is Emphasis -> out.add(MdInline.EmphasisSpan(collectInlines(child, inLink)))
-        is Strikethrough -> out.add(MdInline.StrikethroughSpan(collectInlines(child, inLink)))
+        is StrongEmphasis -> out.add(MdInline.StrongSpan(collectInlines(child, inLink, parseWikiLinks)))
+        is Emphasis -> out.add(MdInline.EmphasisSpan(collectInlines(child, inLink, parseWikiLinks)))
+        is Strikethrough -> out.add(MdInline.StrikethroughSpan(collectInlines(child, inLink, parseWikiLinks)))
         is Code -> out.add(MdInline.CodeSpan(child.literal))
         is Link -> {
-          val children = collectInlines(child, inLink = true)
+          val children = collectInlines(child, inLink = true, parseWikiLinks = parseWikiLinks)
           val safe = SafeLinks.parseSafeExternalUrl(child.destination)
           if (safe != null) {
             out.add(MdInline.LinkSpan(safe, children))
@@ -215,7 +241,7 @@ object MarkdownParser {
           }
         }
         is Image -> {
-          val alt = collectInlines(child, inLink = true)
+          val alt = collectInlines(child, inLink = true, parseWikiLinks = parseWikiLinks)
           val safe = SafeLinks.parseSafeExternalUrl(child.destination)
           if (safe != null) {
             out.add(MdInline.LinkSpan(safe, alt.ifEmpty { listOf(MdInline.TextSpan(safe)) }))
@@ -226,21 +252,43 @@ object MarkdownParser {
         is HtmlInline -> out.add(MdInline.TextSpan(child.literal))
         is HardLineBreak -> out.add(MdInline.HardBreakSpan)
         is SoftLineBreak -> out.add(MdInline.SoftBreakSpan)
-        else -> out.addAll(collectInlines(child, inLink))
+        else -> out.addAll(collectInlines(child, inLink, parseWikiLinks))
       }
       child = child.next
     }
     return out
   }
 
-  private fun collectTextWithAutolinks(
+  private fun collectTextWithLinks(
     text: String,
+    parseWikiLinks: Boolean,
     out: MutableList<MdInline>,
   ) {
     if (text.isEmpty()) return
     val plain = StringBuilder()
     var i = 0
     while (i < text.length) {
+      if (parseWikiLinks && text.startsWith("[[", i)) {
+        val searchStart = i + 2
+        val windowEnd = minOf(text.length, searchStart + WIKI_LINK_WINDOW)
+        val close = findClosingWikiBrackets(text, searchStart, windowEnd)
+        if (close > searchStart) {
+          val rawBody = text.substring(searchStart, close)
+          val bar = rawBody.indexOf('|')
+          val target = (if (bar < 0) rawBody else rawBody.substring(0, bar)).trim()
+          val label = (if (bar < 0) rawBody else rawBody.substring(bar + 1)).trim().ifEmpty { target }
+          val slug = wikiSlugOf(target)
+          if (slug.isNotEmpty() && !target.startsWith("raw/", ignoreCase = true)) {
+            if (plain.isNotEmpty()) {
+              out.add(MdInline.TextSpan(plain.toString()))
+              plain.setLength(0)
+            }
+            out.add(MdInline.WikiLinkSpan(slug = slug, label = label))
+            i = close + 2
+            continue
+          }
+        }
+      }
       val startsScheme =
         (text.regionMatches(i, "https://", 0, 8, ignoreCase = true) ||
           text.regionMatches(i, "http://", 0, 7, ignoreCase = true)) &&
@@ -287,7 +335,23 @@ object MarkdownParser {
     }
   }
 
+  private fun findClosingWikiBrackets(
+    text: String,
+    start: Int,
+    endExclusive: Int,
+  ): Int {
+    var idx = start
+    while (idx + 1 < endExclusive) {
+      val ch = text[idx]
+      if (ch == '\n' || ch == '\r') return -1
+      if (ch == ']' && text[idx + 1] == ']') return idx
+      idx += 1
+    }
+    return -1
+  }
+
   private const val MAX_AUTOLINK_LENGTH = 2048
+  private const val WIKI_LINK_WINDOW = 300
   private const val AUTOLINK_STOP_CHARS = "<>\"'`[]"
   private const val TRAILING_PUNCTUATION = ".,;:!?"
 }
