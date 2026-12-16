@@ -5,6 +5,7 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,7 +14,6 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.View
-import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -21,18 +21,22 @@ import android.webkit.WebChromeClient
 import android.webkit.WebStorage
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +48,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -51,6 +58,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dev.bokybot.app.core.Bridge
 import dev.bokybot.app.core.DeepLink
 import dev.bokybot.app.core.Hub
@@ -70,10 +78,13 @@ import dev.bokybot.app.ui.phone.PhoneControlsScreen
 import dev.bokybot.app.ui.phone.PhoneControlsState
 import dev.bokybot.app.ui.settings.DeviceAccessActions
 import dev.bokybot.app.ui.theme.BokyBotTheme
+import dev.bokybot.app.ui.theme.ThemeMode
 import dev.bokybot.app.web.AndroidCookieJar
 import dev.bokybot.app.web.FileUploadNormalizerHelper
 import dev.bokybot.app.web.HubWebViewHost
+import dev.bokybot.app.web.MicPermissionPolicy
 import dev.bokybot.app.web.NormalizedUploadFiles
+import dev.bokybot.app.web.WebViewInsetContainer
 import dev.bokybot.app.web.WebViewSessionSync
 import dev.bokybot.app.widget.FavouriteBotWidget
 import dev.bokybot.app.widget.WidgetPinReceiver
@@ -114,6 +125,8 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     private const val PREF_NOTIFICATIONS_PROMPTED = "notifications.prompted"
     private const val PREF_DOWNLOAD_NOTIFICATIONS_ASKED = "downloads.notifications_asked"
     private const val PREF_PUSH_USER_DISABLED_PREFIX = "push.user_disabled."
+    private const val PREF_WEB_THEME_BG = "web.theme.bg"
+    private const val PREF_WEB_THEME_DARK = "web.theme.isDark"
     private const val PUSH_REGISTER_TIMEOUT_MS = 30_000L
   }
 
@@ -122,6 +135,8 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   private lateinit var host: HubWebViewHost
 
   private var showPhoneControls by mutableStateOf(false)
+  private var webThemeBg by mutableStateOf<androidx.compose.ui.graphics.Color?>(null)
+  private var webThemeIsDark by mutableStateOf<Boolean?>(null)
 
   /** A deep link for a Hub the WebView is not showing yet; the bind for that Hub uses it. */
   private var pendingFragment: Pair<String, String>? = null
@@ -135,7 +150,9 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   private val pinRequests = AtomicInteger(0xD0)
 
   private var fileCallback: ValueCallback<Array<Uri>>? = null
-  private var micRequest: PermissionRequest? = null
+  private val micRequests = MicPermissionPolicy.PendingSlot<PermissionRequest>()
+  private var micPromptInFlight = false
+  private var micAskedBeforeLaunch = false
   private var pendingDownload: PendingDownload? = null
   private var notificationPermissionWait: ((Boolean) -> Unit)? = null
 
@@ -167,14 +184,21 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
 
   private val micPermission =
     registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-      val request = micRequest
-      micRequest = null
-      if (request == null) return@registerForActivityResult
-      if (granted) {
-        request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
-      } else {
-        request.deny()
-        toast(getString(R.string.mic_denied))
+      micPromptInFlight = false
+      val request = micRequests.take() ?: return@registerForActivityResult
+      val rationale = shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+      if (!granted && rationale) markMicPermissionAsked()
+      when (MicPermissionPolicy.outcome(granted, rationale, askedBefore = micAskedBeforeLaunch)) {
+        MicPermissionPolicy.Outcome.GRANT ->
+          request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        MicPermissionPolicy.Outcome.DENY -> {
+          request.deny()
+          toast(getString(R.string.mic_denied))
+        }
+        MicPermissionPolicy.Outcome.DENY_OPEN_SETTINGS -> {
+          request.deny()
+          showMicSettingsDialog()
+        }
       }
     }
 
@@ -241,6 +265,7 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    applySavedWebTheme()
     container.notifier.ensureChannels()
     host = HubWebViewHost(this, container, this)
     onBackPressedDispatcher.addCallback(this, backCallback)
@@ -264,10 +289,24 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
       }
     }
 
-    setContent {
-      val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
-      BokyBotTheme(themeMode = themeMode) { ShellContent() }
-    }
+    val composeView =
+      ComposeView(this).apply {
+        // Keep Android View WindowInsets and WindowInsetsAnimationCompat flowing down to
+        // WebViewInsetContainer so the WebView resizes once per keyboard transition instead of
+        // thrashing at 60/120 fps through Compose's per-frame WindowInsets.ime updates.
+        consumeWindowInsets = false
+        setContent {
+          val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+          val darkTheme =
+            when (themeMode) {
+              ThemeMode.SYSTEM -> isSystemInDarkTheme()
+              ThemeMode.LIGHT -> false
+              ThemeMode.DARK -> true
+            }
+          BokyBotTheme(themeMode = themeMode) { ShellContent(darkTheme = darkTheme) }
+        }
+      }
+    setContentView(composeView)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -299,8 +338,8 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     pagePushCallback = null
     fileCallback?.onReceiveValue(null)
     fileCallback = null
-    micRequest?.deny()
-    micRequest = null
+    micPromptInFlight = false
+    micRequests.take()?.deny()
     notificationPermissionWait = null
     if (::host.isInitialized) host.destroy()
     downloaders.values.forEach { it.shutdown() }
@@ -311,13 +350,14 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
   // ── Compose ─────────────────────────────────────────────────────────────────────
 
   @Composable
-  private fun ShellContent() {
+  private fun ShellContent(darkTheme: Boolean) {
     val hubs by viewModel.hubs.collectAsStateWithLifecycle()
     val activeHub by viewModel.activeHub.collectAsStateWithLifecycle()
     val webView by host.webView.collectAsStateWithLifecycle()
     val page by host.pageState.collectAsStateWithLifecycle()
     val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
     val connection by viewModel.connectionState.collectAsStateWithLifecycle()
+    val webSurfaceArgb = webThemeBg?.toArgb() ?: HubWebViewHost.surfaceBackgroundColor(darkTheme)
 
     // First signed-in connection: ask for notifications once (API 33+), as the native app did.
     LaunchedEffect(activeHub?.id, signedIn, connection == ConnectionState.Live) {
@@ -343,28 +383,53 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
         if (showPhoneControls) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-      val hub = activeHub
+    val hub = activeHub
+    val showingWeb = hubs.isNotEmpty() && hub != null && !showPhoneControls && page.status != HubWebViewHost.PageStatus.ERROR
+    val systemBackground = MaterialTheme.colorScheme.background
+    val backdropColor = if (showingWeb && webThemeBg != null) webThemeBg!! else systemBackground
+
+    LaunchedEffect(showingWeb, webThemeIsDark, systemBackground) {
+      val dark = webThemeIsDark
+      if (showingWeb && dark != null) {
+        Insets.applyBarAppearance(this@MainActivity, window.decorView, dark)
+      } else {
+        Insets.applyBarAppearance(this@MainActivity, window.decorView)
+      }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(backdropColor)) {
       if (hubs.isEmpty() || hub == null) {
         OnboardingScreen(
           onConnect = { url, label -> viewModel.addHub(url, label) },
           onOpenPhoneControls = { showPhoneControls = true },
         )
       } else {
-        Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        Box(modifier = Modifier.fillMaxSize().background(ComposeColor(webSurfaceArgb))) {
           webView?.let { view ->
             key(view) {
               AndroidView(
-                factory = {
-                  (view.parent as? ViewGroup)?.removeView(view)
-                  view
+                factory = { context ->
+                  WebViewInsetContainer(context).apply {
+                    setSurfaceColor(webSurfaceArgb)
+                    attachWebView(view)
+                  }
+                },
+                update = { container ->
+                  container.setSurfaceColor(webSurfaceArgb)
+                  container.attachWebView(view)
                 },
                 modifier = Modifier.fillMaxSize(),
               )
             }
           }
           if (page.status == HubWebViewHost.PageStatus.LOADING) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter))
+            LinearProgressIndicator(
+              modifier =
+                Modifier
+                  .fillMaxWidth()
+                  .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
+                  .align(Alignment.TopCenter),
+            )
           }
         }
         if (page.status == HubWebViewHost.PageStatus.ERROR) {
@@ -607,14 +672,59 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
     }
   }
 
+  private fun wasMicPermissionAsked(): Boolean =
+    getSharedPreferences("boky_mic_prefs", MODE_PRIVATE).getBoolean("asked_record_audio", false)
+
+  private fun markMicPermissionAsked() {
+    getSharedPreferences("boky_mic_prefs", MODE_PRIVATE)
+      .edit()
+      .putBoolean("asked_record_audio", true)
+      .apply()
+  }
+
   override fun requestMicrophone(request: PermissionRequest) {
-    micRequest?.deny()
-    micRequest = request
+    micRequests.replace(request)?.deny()
+    if (micPromptInFlight) return
+    micAskedBeforeLaunch =
+      wasMicPermissionAsked() ||
+      shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+    markMicPermissionAsked()
+    micPromptInFlight = true
     try {
       micPermission.launch(Manifest.permission.RECORD_AUDIO)
     } catch (_: Exception) {
-      micRequest = null
+      micPromptInFlight = false
+      micRequests.cancel(request)
       request.deny()
+    }
+  }
+
+  override fun cancelMicrophone(request: PermissionRequest) {
+    micRequests.cancel(request)
+  }
+
+  /**
+   * Voice dictation: Android will not ask for the microphone again ("Don't allow" twice, or
+   * "Don't ask again"), so say how to turn it back on and open this app's system settings.
+   */
+  private fun showMicSettingsDialog() {
+    if (isFinishing || isDestroyed) return
+    MaterialAlertDialogBuilder(this)
+      .setTitle(R.string.mic_blocked_title)
+      .setMessage(R.string.mic_blocked_message)
+      .setPositiveButton(R.string.mic_open_settings) { _, _ -> openAppSettings() }
+      .setNegativeButton(R.string.mic_not_now, null)
+      .show()
+  }
+
+  private fun openAppSettings() {
+    val intent =
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+      startActivity(intent)
+    } catch (_: Exception) {
+      toast(getString(R.string.mic_denied))
     }
   }
 
@@ -702,6 +812,34 @@ class MainActivity : AppCompatActivity(), HubWebViewHost.Callbacks {
 
   override fun onSessionChanged() {
     viewModel.refreshSignedIn()
+  }
+
+  override fun onThemeChanged(bgHex: String, surfaceHex: String, isDark: Boolean) {
+    container.prefs.put(PREF_WEB_THEME_BG, bgHex)
+    container.prefs.put(PREF_WEB_THEME_DARK, if (isDark) "true" else "false")
+    applyWebTheme(bgHex, isDark)
+  }
+
+  private fun applySavedWebTheme() {
+    val bgHex = container.prefs.get(PREF_WEB_THEME_BG) ?: return
+    val isDark = container.prefs.get(PREF_WEB_THEME_DARK) == "true"
+    applyWebTheme(bgHex, isDark)
+  }
+
+  private fun applyWebTheme(bgHex: String, isDark: Boolean) {
+    if (isFinishing || isDestroyed) return
+    val argb =
+      try {
+        Color.parseColor(bgHex)
+      } catch (_: IllegalArgumentException) {
+        return
+      }
+    webThemeBg = androidx.compose.ui.graphics.Color(argb)
+    webThemeIsDark = isDark
+    window.decorView.setBackgroundColor(argb)
+    if (!showPhoneControls) {
+      Insets.applyBarAppearance(this, window.decorView, isDark)
+    }
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────────────

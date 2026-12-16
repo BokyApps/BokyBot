@@ -15,7 +15,9 @@
     "encoding": "multipart",
     "body": {
       "model": "{{model}}",
-      "file": "{{audio}}"
+      "file": "{{audio}}",
+      "language": "{{language}}",
+      "prompt": "{{vocabulary}}"
     }
   },
   "response": {

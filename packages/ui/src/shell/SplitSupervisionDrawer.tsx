@@ -20,6 +20,7 @@ import type {
   GitWorkspaceDiffEntry,
   Routine,
   Run,
+  SecretQuarantine,
   TaskId,
   TraceStep,
 } from "@bokybot/protocol";
@@ -61,6 +62,10 @@ export interface SplitSupervisionDrawerProps {
   now?: number | undefined;
   busyApprovalId?: Approval["id"] | undefined;
   approvalError?: { id: Approval["id"]; message: string } | undefined;
+  busyQuarantineId?: SecretQuarantine["id"] | undefined;
+  discardingAllQuarantines?: boolean | undefined;
+  quarantineError?: { id: SecretQuarantine["id"]; message: string } | undefined;
+  quarantineBulkError?: string | undefined;
   retryingRoutineId?: Routine["id"] | undefined;
   onRespondApproval?:
     | ((
@@ -69,6 +74,14 @@ export interface SplitSupervisionDrawerProps {
         scope: ApprovalScope,
       ) => void | Promise<void>)
     | undefined;
+  onSaveQuarantineToVault?:
+    | ((quarantine: SecretQuarantine) => void | Promise<void>)
+    | undefined;
+  onDiscardQuarantine?:
+    | ((quarantine: SecretQuarantine) => void | Promise<void>)
+    | undefined;
+  onDiscardAllQuarantines?: (() => void | Promise<void>) | undefined;
+  onOpenVault?: (() => void) | undefined;
   onJumpToConversation?:
     | ((conversationId: string, botId?: string) => void)
     | undefined;
@@ -94,8 +107,16 @@ export function SplitSupervisionDrawer({
   now,
   busyApprovalId,
   approvalError,
+  busyQuarantineId,
+  discardingAllQuarantines,
+  quarantineError,
+  quarantineBulkError,
   retryingRoutineId,
   onRespondApproval,
+  onSaveQuarantineToVault,
+  onDiscardQuarantine,
+  onDiscardAllQuarantines,
+  onOpenVault,
   onJumpToConversation,
   onJumpToTask,
   onOpenRoutines,
@@ -191,7 +212,7 @@ export function SplitSupervisionDrawer({
               >
                 <span>{item.label}</span>
                 {item.id === "needs_you" && needsYouItems.length > 0 ? (
-                  <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                  <span className="rounded-full bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-warning">
                     {needsYouItems.length}
                   </span>
                 ) : null}
@@ -217,8 +238,16 @@ export function SplitSupervisionDrawer({
             now={now}
             busyApprovalId={busyApprovalId}
             approvalError={approvalError}
+            busyQuarantineId={busyQuarantineId}
+            discardingAllQuarantines={discardingAllQuarantines}
+            quarantineError={quarantineError}
+            quarantineBulkError={quarantineBulkError}
             retryingRoutineId={retryingRoutineId}
             onRespondApproval={onRespondApproval}
+            onSaveQuarantineToVault={onSaveQuarantineToVault}
+            onDiscardQuarantine={onDiscardQuarantine}
+            onDiscardAllQuarantines={onDiscardAllQuarantines}
+            onOpenVault={onOpenVault}
             onJumpToConversation={onJumpToConversation}
             onJumpToTask={onJumpToTask}
             onOpenRoutines={onOpenRoutines}
@@ -294,7 +323,7 @@ export function SplitSupervisionDrawer({
                       <span
                         className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                           entry.dirty
-                            ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                            ? "bg-warning/15 text-warning"
                             : "bg-ok/15 text-ok"
                         }`}
                       >

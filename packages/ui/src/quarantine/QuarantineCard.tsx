@@ -47,6 +47,8 @@ export interface QuarantineCardProps {
   onKeep?:
     | ((quarantine: SecretQuarantine, label: string, use: SecretUse) => void)
     | undefined;
+  /** Saves it directly into the Secret Vault in one tap (auto-detects known services). */
+  onSaveToVault?: ((quarantine: SecretQuarantine) => void) | undefined;
   onDiscard?: ((quarantine: SecretQuarantine) => void) | undefined;
   /** Opens with the Keep form shown: the visual proof's static render can't click. */
   initialNaming?: boolean;
@@ -72,6 +74,7 @@ export function QuarantineCard({
   busy = false,
   error,
   onKeep,
+  onSaveToVault,
   onDiscard,
   initialNaming = false,
 }: QuarantineCardProps): ReactElement {
@@ -132,7 +135,7 @@ export function QuarantineCard({
         The bot sees a placeholder instead. You are shown what was found and
         where, never the value.
       </p>
-      {keepable ? null : (
+      {keepable || onSaveToVault ? null : (
         <p className="mt-1 text-xs text-muted">
           No bot found this one, so there is nothing to keep it for: it can only
           be discarded.
@@ -270,6 +273,18 @@ export function QuarantineCard({
       ) : null}
 
       <div className="mt-2 flex flex-wrap gap-2">
+        {onSaveToVault ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onSaveToVault(quarantine);
+            }}
+            className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+          >
+            Save to Vault
+          </button>
+        ) : null}
         <button
           type="button"
           disabled={busy || !onDiscard}
@@ -285,7 +300,11 @@ export function QuarantineCard({
             type="button"
             disabled={busy || !onKeep}
             onClick={naming ? keep : () => setNaming(true)}
-            className="min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+            className={
+              onSaveToVault
+                ? "min-h-11 rounded-card border border-border px-3 text-sm text-fg disabled:opacity-50"
+                : "min-h-11 rounded-card bg-accent px-3 text-sm font-medium text-accent-fg disabled:opacity-50"
+            }
           >
             {naming ? "Keep it" : "Keep…"}
           </button>

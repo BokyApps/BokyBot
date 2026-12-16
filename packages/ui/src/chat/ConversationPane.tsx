@@ -71,6 +71,7 @@ import { ImageLightbox } from "./ImageLightbox.tsx";
 import { LiveSupervisionBar } from "./LiveSupervisionBar.tsx";
 import { MessageRow } from "./MessageRow.tsx";
 import { visibleMessages } from "./messages.ts";
+import { shouldKeepScrollPinnedOnShrink } from "./scroll-pin.ts";
 import { isBubbleRun, ThoughtBubble } from "./ThoughtBubble.tsx";
 import { TracePanel, type TraceView } from "./TracePanel.tsx";
 import { messageDayLabels } from "./timestamp.ts";
@@ -706,6 +707,31 @@ export function ConversationPane({
     }
   }, [shown.length, bubble, asking, hasLiveText, liveLen]);
 
+  // Keep the latest message visible above the composer when the viewport shrinks (for example
+  // when the mobile soft keyboard opens or the composer expands vertically), without yanking
+  // readers who scrolled up into older history.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let prevHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextHeight = el.clientHeight;
+      if (
+        shouldKeepScrollPinnedOnShrink({
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+          prevClientHeight: prevHeight,
+          nextClientHeight: nextHeight,
+        })
+      ) {
+        el.scrollTop = el.scrollHeight;
+      }
+      prevHeight = nextHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <>
       {selected || starting || headerBot ? (
@@ -720,18 +746,19 @@ export function ConversationPane({
               onClick={onOpenChats}
               aria-label="Chats"
               title="This bot's main chat and topical chats"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           ) : (
             <button
               type="button"
               onClick={onBack}
               aria-label="Back to conversations"
-              className="min-h-11 rounded-card px-2 text-sm text-accent md:hidden"
+              title="Back to conversations"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card text-accent hover:bg-surface-2 md:hidden"
             >
-              ← Chats
+              <span aria-hidden="true" className="icon-mask icon-home size-5" />
             </button>
           )}
           <div className="min-w-0 flex-1 basis-32 md:basis-0">

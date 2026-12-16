@@ -21,36 +21,14 @@
  *   Their SHA-256 is computed once and served beside them, so the script can catch a
  *   damaged download.
  */
-import { createHash } from "node:crypto";
-import { createReadStream, lstatSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { createGunzip } from "node:zlib";
 import type { Context } from "hono";
 import { isLoopbackHost } from "../config.ts";
 import type { HubApp, HubEnv } from "../http.ts";
+import { createNodeCatalog, type NodeCatalog } from "./catalog.ts";
 import powershell from "./node.ps1" with { type: "text" };
 import script from "./node.sh" with { type: "text" };
 
-export interface NodeBinaryTarget {
-  readonly name: string;
-  readonly os: "linux" | "windows" | "darwin";
-  readonly arch: "x64" | "arm64";
-}
-
-/** The node builds the Hub hands to devices, by the name they are served under. */
-export const NODE_TARGETS: readonly NodeBinaryTarget[] = [
-  { name: "bokybot-node-linux-x64", os: "linux", arch: "x64" },
-  { name: "bokybot-node-linux-arm64", os: "linux", arch: "arm64" },
-  { name: "bokybot-node-windows-x64.exe", os: "windows", arch: "x64" },
-  { name: "bokybot-node-windows-arm64.exe", os: "windows", arch: "arm64" },
-  { name: "bokybot-node-darwin-arm64", os: "darwin", arch: "arm64" },
-  { name: "bokybot-node-darwin-x64", os: "darwin", arch: "x64" },
-] as const;
-
-const TARGET_NAMES = new Set(NODE_TARGETS.map((t) => t.name));
-const SHA256_HEX = /^[0-9a-f]{64}$/i;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of version/commit metadata
-const ASCII_CONTROL_RE = /[\u0000-\u001F\u007F]/g;
+export { NODE_TARGETS, type NodeBinaryTarget } from "./catalog.ts";
 
 /** What may stand in for the Hub address inside the script: no quotes, spaces or `$`. */
 const SAFE_ORIGIN =
@@ -69,50 +47,11 @@ export interface InstallRoutesOptions {
   version?: string | undefined;
   /** Hub commit metadata reported by `/install/node-version.json`. */
   commit?: string | undefined;
-}
-
-type ResolvedBinary =
-  | { kind: "raw"; path: string; file: Bun.BunFile }
-  | { kind: "gz"; path: string; file: Bun.BunFile };
-
-function regularFile(path: string): boolean {
-  try {
-    return lstatSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function sanitizeMeta(
-  raw: string | undefined,
-  max: number,
-  fallback: string,
-): string {
-  if (typeof raw !== "string") return fallback;
-  const cleaned = raw.replace(ASCII_CONTROL_RE, "").trim().slice(0, max).trim();
-  return cleaned || fallback;
-}
-
-function gunzipSha256(path: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    const src = createReadStream(path);
-    const gunzip = createGunzip();
-    const fail = (err: Error) => {
-      src.destroy();
-      gunzip.destroy();
-      reject(err);
-    };
-    src.on("error", fail);
-    gunzip.on("error", fail);
-    gunzip.on("data", (chunk: Buffer) => {
-      hash.update(chunk);
-    });
-    gunzip.on("end", () => {
-      resolve(hash.digest("hex"));
-    });
-    src.pipe(gunzip);
-  });
+  /**
+   * NU-01: the shared binary catalog, so remote updates sign the digests this serves. Built
+   * from `nodeDir`, `version` and `commit` when not given.
+   */
+  catalog?: NodeCatalog;
 }
 
 /** INV-18: `https` anywhere, plain `http` only on this machine. */
@@ -149,59 +88,15 @@ export function nodeInstallPowerShell(origin: string): string | null {
 }
 
 export function installRoutes(options: InstallRoutesOptions) {
-  const version = sanitizeMeta(options.version, 128, "dev");
-  const commit = sanitizeMeta(options.commit, 64, "");
-  const sums = new Map<string, string>();
+  const catalog =
+    options.catalog ??
+    createNodeCatalog({
+      nodeDir: options.nodeDir,
+      version: options.version,
+      commit: options.commit,
+    });
+  const { resolveBinary, sumOf } = catalog;
   const noStore = { "cache-control": "no-store" };
-
-  const resolveBinary = (name: string): ResolvedBinary | null => {
-    if (!options.nodeDir) return null;
-    if (!TARGET_NAMES.has(name)) return null;
-    const rawPath = join(options.nodeDir, name);
-    if (regularFile(rawPath)) {
-      return { kind: "raw", path: rawPath, file: Bun.file(rawPath) };
-    }
-    const gzPath = `${rawPath}.gz`;
-    if (regularFile(gzPath)) {
-      return { kind: "gz", path: gzPath, file: Bun.file(gzPath) };
-    }
-    return null;
-  };
-
-  const sumOf = async (
-    name: string,
-    resolved: ResolvedBinary,
-  ): Promise<string> => {
-    const cached = sums.get(name);
-    if (cached) return cached;
-
-    if (options.nodeDir) {
-      const sidecarPath = join(options.nodeDir, `${name}.sha256`);
-      if (regularFile(sidecarPath)) {
-        try {
-          const token = readFileSync(sidecarPath, "utf8")
-            .trim()
-            .split(/\s+/)[0];
-          if (token && SHA256_HEX.test(token)) {
-            const sum = token.toLowerCase();
-            sums.set(name, sum);
-            return sum;
-          }
-        } catch {
-          // Fall through to hashing the binary bytes if the sidecar cannot be read.
-        }
-      }
-    }
-
-    const sum =
-      resolved.kind === "raw"
-        ? createHash("sha256")
-            .update(new Uint8Array(await resolved.file.arrayBuffer()))
-            .digest("hex")
-        : await gunzipSha256(resolved.path);
-    sums.set(name, sum);
-    return sum;
-  };
 
   return (app: HubApp) => {
     const noOrigin = (c: Context<HubEnv>) => {
@@ -251,19 +146,9 @@ export function installRoutes(options: InstallRoutesOptions) {
     app.get("/install/node-version.json", async (c: Context<HubEnv>) => {
       return c.json(
         {
-          version,
-          commit,
-          targets: await Promise.all(
-            NODE_TARGETS.map(async (t) => {
-              const resolved = resolveBinary(t.name);
-              if (!resolved) return { ...t, available: false };
-              return {
-                ...t,
-                available: true,
-                sha256: await sumOf(t.name, resolved),
-              };
-            }),
-          ),
+          version: catalog.version,
+          commit: catalog.commit,
+          targets: await catalog.targets(),
         },
         200,
         noStore,

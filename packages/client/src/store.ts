@@ -33,6 +33,7 @@ import type {
   DesktopHelp,
   Device,
   DeviceId,
+  DeviceUpdateView,
   Event,
   HubSettings,
   HubUpdateStatus,
@@ -45,9 +46,10 @@ import type {
   Task,
   ToolResultStatus,
   TraceStep,
+  UiPreferences,
   VaultItem,
 } from "@bokybot/protocol";
-import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
+import { sameUiPreferences, TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
 
 // ── State ───────────────────────────────────────────────────────────────────────
 
@@ -81,6 +83,11 @@ export interface HubState {
    * `push.preferences.get` for the current value. In memory only, never cached.
    */
   readonly notificationPreferences?: NotificationPreferences;
+  /**
+   * The user's UI appearance preferences (color scheme + mode) as populated by bootstrap,
+   * `user.preferences.get/set`, or live `user.preferences.changed` events. In memory only.
+   */
+  readonly uiPreferences?: UiPreferences;
   /** The last `seq` applied. 0 means nothing yet. Resume with this. */
   readonly lastSeq: number;
   readonly conversations: Readonly<Record<string, Conversation>>;
@@ -125,6 +132,8 @@ export interface HubState {
    */
   readonly vaultItems: Readonly<Record<string, VaultItem>>;
   readonly devices: Readonly<Record<string, Device>>;
+  /** Live update eligibility and progress. Refreshed on reconnect, never persisted. */
+  readonly deviceUpdates: Readonly<Record<string, DeviceUpdateView>>;
   /**
    * RD-02: each device's desktop side, by device id, from `desktop.updated` and the first
    * `desktop.list`. In memory only: it is not part of the cached snapshot, because a stale
@@ -203,6 +212,7 @@ export const initialState: HubState = Object.freeze({
   quarantines: EMPTY_RECORD,
   vaultItems: EMPTY_RECORD,
   devices: EMPTY_RECORD,
+  deviceUpdates: EMPTY_RECORD,
   desktops: EMPTY_RECORD,
   tasks: EMPTY_RECORD,
   deleted: EMPTY_RECORD,
@@ -356,6 +366,12 @@ class Draft {
       case "device.updated":
         this.putDevice(e.data.device);
         break;
+      case "device.update":
+        this.s.deviceUpdates = this.#w(this.s.deviceUpdates);
+        (this.s.deviceUpdates as Record<string, DeviceUpdateView>)[
+          e.data.device.deviceId
+        ] = e.data.device;
+        break;
       case "device.deleted":
         this.removeDevice(e.data.deviceId);
         break;
@@ -379,6 +395,9 @@ class Draft {
         break;
       case "push.preferences.changed":
         this.s.notificationPreferences = e.data.preferences;
+        break;
+      case "user.preferences.changed":
+        this.s.uiPreferences = e.data.preferences;
         break;
       case "bot.changed":
         this.s.botsVersion += 1;
@@ -645,7 +664,14 @@ class Draft {
   removeDevice(deviceId: string): void {
     const hasDevice = own(this.s.devices, deviceId);
     const hasDesktop = own(this.s.desktops, deviceId);
-    if (!hasDevice && !hasDesktop) return;
+    const hasUpdate = own(this.s.deviceUpdates, deviceId);
+    if (!hasDevice && !hasDesktop && !hasUpdate) return;
+    if (hasUpdate) {
+      this.s.deviceUpdates = this.#w(this.s.deviceUpdates);
+      delete (this.s.deviceUpdates as Record<string, DeviceUpdateView>)[
+        deviceId
+      ];
+    }
     this.changed = true;
     if (hasDevice) {
       this.s.devices = this.#w(this.s.devices);
@@ -1838,6 +1864,11 @@ export interface HubStore {
    * values `vault.reveal` returns never reach the store.
    */
   setVaultItems(items: readonly VaultItem[]): void;
+  setDeviceUpdates(
+    items: readonly DeviceUpdateView[],
+    before?: HubState["deviceUpdates"],
+    partial?: boolean,
+  ): void;
   /** Puts tasks from an RPC answer (`task.list`, `task.get`, `task.create`, etc.), keeping newer stream versions. */
   putTasks(tasks: readonly Task[]): void;
   /** Puts trace steps fetched on demand via `run.traceSteps`. */
@@ -1850,6 +1881,8 @@ export interface HubStore {
   pruneDevices(validIds: ReadonlySet<string>): void;
   /** Replaces the state with a validated snapshot. */
   hydrate(snapshot: PersistedSnapshot): void;
+  /** Stores the user's current UI appearance preferences (bootstrap or RPC response). */
+  setUiPreferences(preferences: UiPreferences): void;
   /** Back to the empty state (a CursorExpired, a logout, another user). */
   reset(): void;
 }
@@ -1872,6 +1905,21 @@ export function createStore(initial: HubState = initialState): HubStore {
       };
     },
     applyEvents: (events) => set(applyEvents(state, events)),
+    setDeviceUpdates(items, before = state.deviceUpdates, partial = false) {
+      // A progress or deletion event can overtake a slow RPC, especially pushAll.
+      const current = state.deviceUpdates;
+      const next: Record<string, DeviceUpdateView> = partial
+        ? { ...current }
+        : {};
+      for (const item of items) {
+        if (before[item.deviceId] === current[item.deviceId])
+          next[item.deviceId] = item;
+      }
+      for (const [id, item] of Object.entries(current)) {
+        if (before[id] !== item) next[id] = item;
+      }
+      set({ ...state, deviceUpdates: next });
+    },
     setVaultItems(items) {
       const vaultItems: Record<string, VaultItem> = {};
       for (const item of items) vaultItems[item.id] = item;
@@ -1920,6 +1968,10 @@ export function createStore(initial: HubState = initialState): HubStore {
       set(draft.finish(state));
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
+    setUiPreferences: (preferences) => {
+      if (sameUiPreferences(state.uiPreferences, preferences)) return;
+      set({ ...state, uiPreferences: preferences });
+    },
     reset: () => set(initialState),
   };
 }

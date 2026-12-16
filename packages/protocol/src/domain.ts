@@ -37,6 +37,12 @@ import {
   WikiWriteId,
 } from "./ids.ts";
 import { ModelFilter } from "./model-filter.ts";
+import {
+  NodeBinaryName,
+  NodeUpdateErrorCode,
+  NodeUpdateId,
+  Sha256Hex,
+} from "./node-update.ts";
 import { CertSerial } from "./pairing.ts";
 import { BotProactive } from "./proactive.ts";
 import { ReasoningEffort } from "./reasoning.ts";
@@ -161,8 +167,129 @@ export const DeviceInfo = z.object({
       name: UntrustedLabel.optional(),
     })
     .optional(),
+  /** NU-01: the commit the node binary was built from, when its build said one. */
+  nodeCommit: UntrustedLabel.optional(),
+  /**
+   * NU-01: the SHA-256 of the running node binary (a compiled `bokybot-node` only). The Hub
+   * compares it with the binary it serves to tell an up-to-date node from an outdated one.
+   */
+  nodeBinarySha256: Sha256Hex.optional(),
+  /** NU-01: whether this node can replace its own binary when the Hub asks. */
+  selfUpdate: z
+    .object({
+      supported: z.boolean(),
+      writable: z.boolean(),
+      reason: z
+        .enum(["ok", "not_compiled", "not_writable", "unsupported_os"])
+        .optional(),
+    })
+    .optional(),
 });
 export type DeviceInfo = z.infer<typeof DeviceInfo>;
+
+// ── Remote node updates (NU-01) ─────────────────────────────────────────────────
+
+/**
+ * Where one device's remote update is. `idle`: nothing running (the view's
+ * `updateAvailable` says whether one is due); `queued`: waiting for an offline device to
+ * come back; `pushing`: the Hub asked the node and waits for its first progress; then the
+ * node's own stages; `updated` and `failed` are the outcome of the last attempt.
+ */
+export const DeviceUpdateStage = z.enum([
+  "idle",
+  "queued",
+  "pushing",
+  "downloading",
+  "verifying",
+  "installing",
+  "restarting",
+  "updated",
+  "failed",
+]);
+export type DeviceUpdateStage = z.infer<typeof DeviceUpdateStage>;
+
+/** Why the Hub can't push an update to a device. A fixed list the UI words itself. */
+export const DeviceUpdateUnsupportedReason = z.enum([
+  /** The Hub's own device: it updates with the Hub's container. */
+  "hub_managed",
+  /** A phone or tablet: it updates through its app. */
+  "mobile_app",
+  /** A token-only device with no pinned Hub key: it can't check a signed update. */
+  "not_joined",
+  /** The Hub has no binary for this OS and CPU. */
+  "no_binary",
+  /** The node predates remote updates: it needs one update by the install command. */
+  "node_too_old",
+  /** The node runs from source (`bun run`), not as the compiled binary. */
+  "not_compiled",
+  /** The node's install folder isn't writable by the user it runs as. */
+  "not_writable",
+  /** The node runs on an OS or CPU remote updates don't cover. */
+  "unsupported_os",
+  /** The device never reported what it runs. */
+  "offline_unknown",
+]);
+export type DeviceUpdateUnsupportedReason = z.infer<
+  typeof DeviceUpdateUnsupportedReason
+>;
+
+/** Why the last update failed: the node's own codes plus the Hub's. */
+export const DeviceUpdateErrorCode = z.enum([
+  ...NodeUpdateErrorCode.options,
+  /** The node refused the request (a check failed on its side). */
+  "rejected",
+  /** Another update was already running on the node. */
+  "busy",
+  /** The node never got as far as restarting in time. */
+  "timeout",
+  /** The node didn't come back after restarting. */
+  "restart_timeout",
+  /** The node came back still running the old binary. */
+  "still_old",
+  /** The device can't take a remote update any more (it reported so on reconnect). */
+  "unsupported",
+]);
+export type DeviceUpdateErrorCode = z.infer<typeof DeviceUpdateErrorCode>;
+
+/** One owned device's update status, as `device.update.*` and the `device.update` event carry it. */
+export const DeviceUpdateView = z.object({
+  deviceId: DeviceId,
+  online: z.boolean(),
+  /** What the node last reported; untrusted (source `node_info`). */
+  nodeVersion: UntrustedLabel.nullable(),
+  nodeCommit: UntrustedLabel.nullable(),
+  /** The binary this device would get, when the Hub builds one for it. */
+  targetName: NodeBinaryName.nullable(),
+  updateAvailable: z.boolean(),
+  pushSupported: z.boolean(),
+  unsupportedReason: DeviceUpdateUnsupportedReason.optional(),
+  stage: DeviceUpdateStage,
+  progressPct: z.number().int().min(0).max(100).optional(),
+  errorCode: DeviceUpdateErrorCode.optional(),
+  updateId: NodeUpdateId.optional(),
+  queuedAt: Timestamp.optional(),
+  /** When `stage` last changed. */
+  changedAt: Timestamp.optional(),
+});
+export type DeviceUpdateView = z.infer<typeof DeviceUpdateView>;
+
+/** One binary the Hub serves, with its digest when it has one. */
+export const NodeUpdateTarget = z.object({
+  name: NodeBinaryName,
+  os: z.enum(["linux", "darwin", "windows"]),
+  arch: z.enum(["x64", "arm64"]),
+  available: z.boolean(),
+  sha256: Sha256Hex.optional(),
+});
+export type NodeUpdateTarget = z.infer<typeof NodeUpdateTarget>;
+
+/** What the Hub has to hand out: its own version and the binaries it serves. */
+export const NodeUpdateCatalog = z.object({
+  hubVersion: UntrustedLabel.nullable(),
+  hubCommit: untrustedText(64).nullable(),
+  targets: z.array(NodeUpdateTarget).max(16),
+});
+export type NodeUpdateCatalog = z.infer<typeof NodeUpdateCatalog>;
 
 /**
  * Per-device policy (H-13): what happens to a call at each risk level. `autoWhenTainted`
@@ -281,6 +408,11 @@ export const Device = z.object({
   /** The device's owner. Only the owner and `sharedWith` users can target it. */
   userId: UserId,
   name: Name,
+  /**
+   * Original default name captured before the owner gave the device a custom name.
+   * Preserved so the device's prompt handle stays stable and the user can reset to default.
+   */
+  defaultName: Name.optional(),
   kind: DeviceKind,
   /** Last report from the node. Absent for a paired device that never connected. */
   info: DeviceInfo.optional(),

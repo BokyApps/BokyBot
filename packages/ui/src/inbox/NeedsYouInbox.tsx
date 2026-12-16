@@ -11,6 +11,7 @@ import type {
   Approval,
   ApprovalScope,
   Routine,
+  SecretQuarantine,
   TaskId,
 } from "@bokybot/protocol";
 import {
@@ -59,13 +60,11 @@ const KIND_BADGE: Readonly<
   },
   quarantine: {
     label: "Vault Hold",
-    className:
-      "border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400",
+    className: "border-warning/40 bg-warning/12 text-warning",
   },
   task: {
     label: "Blocked Task",
-    className:
-      "border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400",
+    className: "border-warning/40 bg-warning/12 text-warning",
   },
   external_app: {
     label: "External App",
@@ -94,6 +93,10 @@ export interface NeedsYouInboxProps {
   now?: number | undefined;
   busyApprovalId?: Approval["id"] | undefined;
   approvalError?: { id: Approval["id"]; message: string } | undefined;
+  busyQuarantineId?: SecretQuarantine["id"] | undefined;
+  discardingAllQuarantines?: boolean | undefined;
+  quarantineError?: { id: SecretQuarantine["id"]; message: string } | undefined;
+  quarantineBulkError?: string | undefined;
   retryingRoutineId?: Routine["id"] | undefined;
   onRespondApproval?:
     | ((
@@ -102,6 +105,14 @@ export interface NeedsYouInboxProps {
         scope: ApprovalScope,
       ) => void | Promise<void>)
     | undefined;
+  onSaveQuarantineToVault?:
+    | ((quarantine: SecretQuarantine) => void | Promise<void>)
+    | undefined;
+  onDiscardQuarantine?:
+    | ((quarantine: SecretQuarantine) => void | Promise<void>)
+    | undefined;
+  onDiscardAllQuarantines?: (() => void | Promise<void>) | undefined;
+  onOpenVault?: (() => void) | undefined;
   onJumpToConversation?:
     | ((conversationId: string, botId?: string) => void)
     | undefined;
@@ -115,8 +126,16 @@ export function NeedsYouInbox({
   now = Date.now(),
   busyApprovalId,
   approvalError,
+  busyQuarantineId,
+  discardingAllQuarantines = false,
+  quarantineError,
+  quarantineBulkError,
   retryingRoutineId,
   onRespondApproval,
+  onSaveQuarantineToVault,
+  onDiscardQuarantine,
+  onDiscardAllQuarantines,
+  onOpenVault,
   onJumpToConversation,
   onJumpToTask,
   onOpenRoutines,
@@ -155,6 +174,11 @@ export function NeedsYouInbox({
     [filter, items],
   );
 
+  const visibleQuarantineCount = useMemo(
+    () => visibleItems.filter((item) => item.kind === "quarantine").length,
+    [visibleItems],
+  );
+
   const clampedIndex =
     visibleItems.length === 0
       ? 0
@@ -167,6 +191,10 @@ export function NeedsYouInbox({
     }
     if (item.conversationId && onJumpToConversation) {
       onJumpToConversation(item.conversationId, item.botId);
+      return;
+    }
+    if (item.kind === "quarantine" && onOpenVault) {
+      onOpenVault();
       return;
     }
     if (item.kind === "routine" && onOpenRoutines) {
@@ -221,6 +249,21 @@ export function NeedsYouInbox({
         event.preventDefault();
         void onRespondApproval(current.approval, "deny", "once");
       }
+      return;
+    }
+
+    if (
+      current.quarantine &&
+      !discardingAllQuarantines &&
+      busyQuarantineId !== current.quarantine.id
+    ) {
+      if (key === "s" && onSaveQuarantineToVault) {
+        event.preventDefault();
+        void onSaveQuarantineToVault(current.quarantine);
+      } else if (key === "d" && onDiscardQuarantine) {
+        event.preventDefault();
+        void onDiscardQuarantine(current.quarantine);
+      }
     }
   };
 
@@ -274,11 +317,34 @@ export function NeedsYouInbox({
         </div>
       ) : (
         <>
+          {visibleQuarantineCount >= 2 && onDiscardAllQuarantines ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/35 bg-warning/10 px-3 py-2">
+              <span className="text-xs font-medium text-fg">
+                {visibleQuarantineCount} held secrets waiting
+              </span>
+              <button
+                type="button"
+                disabled={
+                  discardingAllQuarantines || busyQuarantineId !== undefined
+                }
+                onClick={() => void onDiscardAllQuarantines()}
+                className="min-h-9 rounded-card border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
+              >
+                {discardingAllQuarantines ? "Dismissing…" : "Dismiss all"}
+              </button>
+            </div>
+          ) : null}
+          {quarantineBulkError ? (
+            <p role="alert" className="text-xs text-danger">
+              {quarantineBulkError}
+            </p>
+          ) : null}
           <p className="text-[11px] text-muted">
             Shortcuts: <kbd className="font-mono">↑↓</kbd> select ·{" "}
             <kbd className="font-mono">Y</kbd> approve ·{" "}
             <kbd className="font-mono">A</kbd> always ·{" "}
-            <kbd className="font-mono">D</kbd> deny ·{" "}
+            <kbd className="font-mono">S</kbd> save ·{" "}
+            <kbd className="font-mono">D</kbd> deny/dismiss ·{" "}
             <kbd className="font-mono">↵</kbd> open
           </p>
           <div
@@ -292,12 +358,20 @@ export function NeedsYouInbox({
               const badge = KIND_BADGE[item.kind];
               const remaining = formatTimeRemaining(item.expiresAt, now);
               const approval = item.approval;
+              const quarantine = item.quarantine;
               const busy =
                 approval !== undefined && busyApprovalId === approval.id;
+              const qBusy =
+                quarantine !== undefined &&
+                (discardingAllQuarantines ||
+                  busyQuarantineId === quarantine.id);
               const err =
                 approval !== undefined && approvalError?.id === approval.id
                   ? approvalError.message
-                  : undefined;
+                  : quarantine !== undefined &&
+                      quarantineError?.id === quarantine.id
+                    ? quarantineError.message
+                    : undefined;
 
               return (
                 <div
@@ -416,6 +490,34 @@ export function NeedsYouInbox({
                       </>
                     ) : null}
 
+                    {quarantine &&
+                    (onSaveQuarantineToVault || onDiscardQuarantine) ? (
+                      <>
+                        {onSaveQuarantineToVault ? (
+                          <button
+                            type="button"
+                            disabled={qBusy}
+                            onClick={() =>
+                              void onSaveQuarantineToVault(quarantine)
+                            }
+                            className="min-h-9 rounded-card bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
+                          >
+                            Save to Vault
+                          </button>
+                        ) : null}
+                        {onDiscardQuarantine ? (
+                          <button
+                            type="button"
+                            disabled={qBusy}
+                            onClick={() => void onDiscardQuarantine(quarantine)}
+                            className="min-h-9 rounded-card border border-border bg-bg px-3 py-1.5 text-xs text-fg hover:bg-surface-2 disabled:opacity-50"
+                          >
+                            Dismiss
+                          </button>
+                        ) : null}
+                      </>
+                    ) : null}
+
                     {item.routine && onRetryRoutine ? (
                       <button
                         type="button"
@@ -433,17 +535,20 @@ export function NeedsYouInbox({
 
                     {(item.taskId && onJumpToTask) ||
                     (item.conversationId && onJumpToConversation) ||
+                    (item.kind === "quarantine" && onOpenVault) ||
                     (item.kind === "routine" && onOpenRoutines) ? (
                       <button
                         type="button"
                         onClick={() => jumpToItem(item)}
-                        className="rounded-card border border-border bg-surface-2 px-2.5 py-1 text-xs text-accent hover:bg-bg"
+                        className="min-h-9 rounded-card border border-border bg-surface-2 px-2.5 py-1 text-xs text-accent hover:bg-bg"
                       >
                         {item.taskId
                           ? "Jump to task →"
-                          : item.kind === "routine"
-                            ? "Open Routines →"
-                            : "Jump to thread →"}
+                          : item.conversationId
+                            ? "Jump to thread →"
+                            : item.kind === "quarantine"
+                              ? "Secret Vault →"
+                              : "Open Routines →"}
                       </button>
                     ) : null}
                   </div>

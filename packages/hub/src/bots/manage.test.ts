@@ -413,6 +413,55 @@ describe("SB-02 bot.update sandbox", () => {
     expect(picked.bot.sandbox).toEqual({ mode: "sandboxed" });
   });
 
+  test("saving Bot Settings fields without security fields preserves sandbox, allowedDevices, repos, and safetyPreset", async () => {
+    const h = setup();
+    const accountId = newId("gitAccount");
+    const scoped = {
+      mode: "scoped" as const,
+      paths: [
+        { device: h.alice.device.id, path: "/home/alice/code", ro: true },
+      ],
+    };
+    const repos = [
+      {
+        accountId,
+        provider: "github" as const,
+        baseUrl: "https://github.com",
+        owner: "acme",
+        name: "demo",
+        permission: "branch_pr" as const,
+      },
+    ];
+    h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+      sandbox: scoped,
+      allowedDevices: [h.alice.device.id],
+      repos,
+      safetyPreset: "balanced",
+    });
+    // Simulate saving from Bot Settings (which omits sandbox, allowedDevices, repos, safetyPreset).
+    const updated = await h.a("bot.update", {
+      botId: h.alice.bot.id,
+      name: "Boss Updated",
+      instructions: "Keep replies concise.",
+      personality: "Direct.",
+      capabilities: {},
+      tools: ["files_read"],
+      skills: [],
+    });
+    expect(updated.bot.name).toBe("Boss Updated");
+    expect(updated.bot.sandbox).toEqual(scoped);
+    expect(updated.bot.allowedDevices).toEqual([h.alice.device.id]);
+    expect(updated.bot.repos).toEqual([
+      expect.objectContaining({
+        accountId,
+        owner: "acme",
+        name: "demo",
+        permission: "branch_pr",
+      }),
+    ]);
+    expect(updated.bot.safetyPreset).toBe("balanced");
+  });
+
   test("widening sandbox no longer requires step-up when sandboxing is stripped", async () => {
     const h = setup();
     expect(

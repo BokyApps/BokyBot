@@ -23,6 +23,7 @@ import {
   requireRecentAuth,
   type StepUpState,
 } from "../accounts/index.ts";
+import { uiPreferencesHandler } from "../accounts/ui-preferences.ts";
 import { attachmentRoutes } from "../attachments/routes.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import { bridgeRoutes } from "../bridge/index.ts";
@@ -35,6 +36,7 @@ import { composeHandlers } from "../handler.ts";
 import type { HubApp } from "../http.ts";
 import type { createHubStatus } from "../hub-status.ts";
 import { androidRoutes, isAndroidInstallPath } from "../install/android.ts";
+import type { NodeCatalog } from "../install/catalog.ts";
 import { installRoutes } from "../install/routes.ts";
 import {
   deviceFactsClientHandler,
@@ -46,7 +48,10 @@ import type { ProviderService } from "../providers/index.ts";
 import { runtimeAccountHandler } from "../runtimes/accounts.ts";
 import { runtimeHandler } from "../runtimes/handler.ts";
 import { usageHandler } from "../runtimes/usage.ts";
-import type { HubUpdatesService } from "../updates/index.ts";
+import type {
+  HubUpdatesService,
+  NodeUpdatesService,
+} from "../updates/index.ts";
 import { voiceRoutes } from "../voice/routes.ts";
 import type { WireAgent } from "./agent.ts";
 import type { WireCapabilities } from "./capabilities.ts";
@@ -125,6 +130,8 @@ export interface WireHandlerDeps extends WireContext {
   sweeps: WireSweeps;
   hubStatus: ReturnType<typeof createHubStatus>;
   hubUpdates: HubUpdatesService;
+  /** NU-01: Hub → node binary updates (Settings → Devices and Boss). */
+  nodeUpdates: NodeUpdatesService;
 }
 
 export interface WireHandler {
@@ -165,6 +172,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     sweeps,
     hubStatus,
     hubUpdates,
+    nodeUpdates,
   } = deps;
   const clientHandler = composeHandlers(
     sessions.handler,
@@ -243,6 +251,17 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     agent.proactive.handler,
     agent.projects.handler,
     push.handler,
+    uiPreferencesHandler({
+      storage,
+      onChanged: (userId, preferences) => {
+        stream.commit((emit) =>
+          emit(userId, {
+            type: "user.preferences.changed",
+            data: { preferences },
+          }),
+        );
+      },
+    }),
     secrets.secrets.handler,
     quarantine.handler,
     secrets.vaultItems.handler,
@@ -258,6 +277,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
     sweeps.storedSweep.handler,
     hubStatus.handler,
     hubUpdates.handler,
+    nodeUpdates.handler,
     hubSettingsHandler({
       storage,
       stepUp: (conn, strict = true) =>
@@ -390,6 +410,8 @@ export interface WireRoutesDeps extends WireContext {
   projects: WireAgent["projects"];
   version?: string | undefined;
   commit?: string | undefined;
+  /** NU-01: the binary catalog shared with remote node updates. */
+  catalog?: NodeCatalog | undefined;
 }
 
 /** The HTTP routes `startHub` registers on the app: sign-in, uploads, installer, desktop. */
@@ -501,6 +523,7 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
       ],
       version: deps.version ?? process.env.BOKY_VERSION,
       commit: deps.commit ?? process.env.BOKY_COMMIT,
+      ...(deps.catalog ? { catalog: deps.catalog } : {}),
     })(app);
   };
 }

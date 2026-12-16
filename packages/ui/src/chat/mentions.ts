@@ -27,6 +27,17 @@ function mentionMatches(token: string, name: string): boolean {
     .some((word) => normalizeMention(word).startsWith(needle));
 }
 
+function deviceMentionMatches(token: string, device: Device): boolean {
+  if (mentionMatches(token, device.name)) return true;
+  if (
+    device.defaultName !== undefined &&
+    mentionMatches(token, device.defaultName)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** The `@token` mentions in `text`, in order, resolved to devices. */
 export function findMentions(
   text: string,
@@ -38,7 +49,7 @@ export function findMentions(
     const token = match[1] ?? "";
     if (normalizeMention(token) === "") continue;
     for (const device of devices) {
-      if (mentionMatches(token, device.name) && !seen.has(device.id)) {
+      if (deviceMentionMatches(token, device) && !seen.has(device.id)) {
         seen.add(device.id);
         found.push(device);
       }
@@ -67,16 +78,25 @@ export function mentionCandidates(
   query: string,
   devices: readonly Device[],
 ): Device[] {
-  return devices.filter((d) => query === "" || mentionMatches(query, d.name));
+  return devices.filter((d) => query === "" || deviceMentionMatches(query, d));
 }
 
-/** The slug a device is mentioned by: `@` + lowercase hyphenated name. */
-export function mentionSlug(device: Device): string {
-  const slug = device.name
+function slugOf(text: string): string {
+  return text
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return slug === "" ? "device" : slug;
+}
+
+/** The slug a device is mentioned by: `@` + lowercase hyphenated name (falling back to defaultName for non-ASCII names). */
+export function mentionSlug(device: Device): string {
+  const fromName = slugOf(device.name);
+  if (fromName !== "") return fromName;
+  if (device.defaultName !== undefined) {
+    const fromDefault = slugOf(device.defaultName);
+    if (fromDefault !== "") return fromDefault;
+  }
+  return "device";
 }
 
 /**

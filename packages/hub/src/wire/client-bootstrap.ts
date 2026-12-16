@@ -30,6 +30,7 @@ import {
   SecretQuarantine,
   type SecretRequest,
   type Task,
+  type UiPreferences,
   type User,
   type UserId,
 } from "@bokybot/protocol";
@@ -60,6 +61,7 @@ const MAX_BOOTSTRAP_CONVERSATIONS = 500;
 export interface ClientBootstrapPayload {
   headSeq: number;
   user: User;
+  uiPreferences: UiPreferences;
   bots: Bot[];
   primaryBotId?: BotId;
   devices: Device[];
@@ -159,6 +161,7 @@ export function buildClientBootstrap(
   return storage.db.transaction((): ClientBootstrapPayload | null => {
     const user = storage.users.get(userId);
     if (!user || user.disabled) return null;
+    const uiPreferences = storage.uiPreferences.get(userId);
 
     const headSeq = storage.events.headSeq(userId);
     const { bots, primaryBotId } = listOrderedBots(storage, userId);
@@ -249,6 +252,7 @@ export function buildClientBootstrap(
     return {
       headSeq,
       user,
+      uiPreferences,
       bots,
       ...(primaryBotId !== undefined ? { primaryBotId } : {}),
       devices,

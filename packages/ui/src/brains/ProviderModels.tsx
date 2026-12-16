@@ -8,7 +8,7 @@ import { useState } from "react";
 
 export function DisabledModelWarning() {
   return (
-    <p role="status" className="text-sm text-amber-500">
+    <p role="status" className="text-sm text-warning">
       model disabled in provider settings.{" "}
       <a
         href="#settings/brains"

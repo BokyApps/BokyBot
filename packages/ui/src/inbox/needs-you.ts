@@ -28,6 +28,7 @@ import type {
   UserId,
 } from "@bokybot/protocol";
 import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
+import { quarantineSourceText } from "../quarantine/quarantine.ts";
 
 export type NeedsYouKind =
   | "approval"
@@ -273,6 +274,12 @@ export function selectNeedsYouItems(
     const task = convId ? taskByConvId.get(convId) : undefined;
     const botId = run?.botId ?? q.botId;
     const bot = botId ? botById.get(botId) : undefined;
+    const device =
+      (q.source.kind === "file" || q.source.kind === "tool") &&
+      q.source.deviceId
+        ? deviceById.get(q.source.deviceId)
+        : undefined;
+    const sourceText = quarantineSourceText(q.source, device?.name);
 
     items.push({
       id: `quarantine:${q.id}`,
@@ -282,9 +289,10 @@ export function selectNeedsYouItems(
       timestamp: q.createdAt,
       expiresAt: q.expiresAt,
       title: `Held secret (${q.label})${bot ? ` · ${bot.name}` : ""}`,
-      summary: `${q.kind} held from ${q.source.kind} — review to keep in Vault or discard.`,
+      summary: `Found ${sourceText} — save to Secret Vault or dismiss.`,
       botId,
       botName: bot?.name,
+      ...(device?.name ? { deviceName: device.name } : {}),
       conversationId: convId,
       ...(task ? { taskId: task.id, task } : {}),
       quarantine: q,

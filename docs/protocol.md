@@ -1747,10 +1747,11 @@ live in `packages/hub/src/capabilities/recipes/builtin/` (OB-78b).
 
 A recipe has a `name`, the vault `service` its key belongs to (or `custom`), one
 capability `slot`, and the `hosts` it calls with the key. `auth` is `{kind: "bearer"}`,
-`{kind: "header", name}`, `{kind: "query", param}` or `{kind: "basic"}`. `request` is a
+`{kind: "header", name}`, `{kind: "query", param}`, `{kind: "basic"}` or `{kind: "token"}`
+(`Authorization: Token <key>`, Deepgram's convention). `request` is a
 `method` (`GET` or `POST`), a `path` (path and query only: no scheme, host, `..` or
 fragment; a placeholder may not be its first segment), an `encoding` (`json`, `multipart`,
-`form` or `none`), a JSON `body`, and at most 8 constant `headers` (never
+`form`, `binary` or `none`), a JSON `body`, and at most 8 constant `headers` (never
 `authorization`, `cookie`, `host` or a framing header). `models` is `{default?, static?}`
 or `{default?, list: {request, ids}}`; `capability.list` shows a keyed recipe's fixed
 models, and a live list is read by a Test or by Boss (it needs the key, so listing offers
@@ -1763,8 +1764,15 @@ runs.
 
 Only these placeholders are allowed, each with an optional literal default
 (`{{size|1024x1024}}`): `prompt`, `text`, `query`, `model`, `voice`, `size`, `duration`,
-`audio` (a multipart file part) and `job.id` (async polls only). A value is a JSON string
+`language` and `vocabulary` (speech-to-text hints), `audio` (a multipart file part, or the
+whole body of a `binary` request, which must be exactly `"{{audio}}"`; a models list request
+is never multipart or binary) and `job.id` (async polls only). A value is a JSON string
 in a body and URL-encoded in a path or query, so it can never splice into the document.
+`language` and `vocabulary` are optional: with no value and no default, the whole body
+field or query pair is left out rather than sent empty, so they may only be a whole query
+value or a whole body field (never a path segment, a query key, an array item, or spliced
+into other text). The engine re-validates them (`SttLanguage`, `SttPrompt`) and drops an
+invalid one.
 A JSON path is the subset `$.a.b[0].c` (keys, indexes, one `[*]` wildcard): no filters
 or scripts. The design's fixed limits apply: a 64 KiB body plus uploads, an 8 MiB answer,
 20 result rows, three HTTP calls per run plus polls, `max_seconds` at most 900.
@@ -1837,11 +1845,21 @@ DF-28 adds same-origin, session-cookie HTTP actions for chat voice controls:
 
 - `GET /api/chat/voice/<botId>` → `{stt, tts}` booleans, resolved against the
   visible bot's overrides and Hub defaults. Removed/disabled providers are unavailable.
-- `POST /api/chat/voice/<botId>/transcribe` takes raw audio bytes with an
-  allowlisted `audio/*` Content-Type (codec parameters accepted). Clips are at most
-  512 KiB and checked against their media signature. The effective STT adapter
-  returns `{text}` (cleaned, secret-scrubbed, nonempty, at most 64k). Recordings are
-  transient; neither audio nor transcript is persisted or sent as a message.
+- `POST /api/chat/voice/<botId>/transcribe[?language=xx&prompt=…]` takes raw audio
+  bytes with an allowlisted `audio/*` Content-Type (codec parameters accepted). Clips are
+  at most 6 MiB (`STT_AUDIO_MAX_BYTES`; a route-level body limit, and the server's body
+  cap is raised for this path only: JSON routes keep 1 MiB) and checked against their
+  media signature; the provider call may take 90 s. `language` (`SttLanguage`, e.g. `en`,
+  `pt-BR`; empty or `auto` means detect) and `prompt` (vocabulary, at most 1000
+  characters, control characters removed) are optional; when absent, the Hub uses the
+  caller's synced `dictationLanguage` and `dictationVocabulary`, so the web client sends
+  neither and vocabulary never travels in a URL. An invalid `language` is 400
+  `invalid_language`. The effective STT adapter receives them as `language`/`prompt` and
+  omits empty ones. It returns `{text}` (cleaned, secret-scrubbed, nonempty, at most
+  64k). An empty transcript, or a known Whisper silence hallucination ("you", "Thanks for
+  watching", subtitle credits) on a clip under 64 KiB, is 422 `no_speech`; a provider
+  rate limit is 502 `rate_limited`. Recordings are transient; neither audio nor
+  transcript is persisted or sent as a message.
 - `POST /api/chat/voice/messages/<messageId>/speak` reads the caller's stored,
   final assistant message (at most 16,000 characters), checks current bot access
   and the effective TTS slot, and returns `{attachment}`. Speech uses the existing
@@ -1851,9 +1869,12 @@ DF-28 adds same-origin, session-cookie HTTP actions for chat voice controls:
 All responses are `no-store`; foreign entities return 404, expired sessions 401,
 foreign browser origins 403, concurrent voice requests by the same user 429,
 unavailable slots 503, and provider failures a fixed error code with 502.
-The UI records only after a click and browser permission, stops tracks on cancel
-or navigation, and limits clips to 60 seconds. A transcript remains editable in
-the composer until Send. Typed image/audio/video attachments render inline;
+The UI records only after a click, a hold or the shortcut and browser permission, stops
+tracks on cancel, unmount or a hidden page (which finalizes the clip), and limits clips to
+300 seconds at 28 kbit/s. It skips the Hub for clips under 400 ms or near-silent audio. A
+transcript is inserted at the cursor and remains editable in the composer until Send,
+unless the user chose Auto-send (`dictationAutoSend`); a failed transcription keeps the
+clip in memory behind Retry. Typed image/audio/video attachments render inline;
 provider-only media URLs remain ordinary links and never autoplay remote media.
 
 ## Knowledge wiki and long-term memory on the Memory screen (OB-30)

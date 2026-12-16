@@ -108,6 +108,7 @@ export function SettingsOverlay({
       ).some((d) => d !== dialog.current);
       if (nested) return;
       if (event.key === "Escape") {
+        if (event.defaultPrevented) return;
         event.preventDefault();
         onCloseRef.current();
         return;

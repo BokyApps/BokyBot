@@ -13,9 +13,11 @@ import {
   folderSigningInput,
   HubToNode,
   LIMITS,
+  NODE_FEATURE_SELF_UPDATE,
   NODE_FEATURE_SHELL_SUDO,
   NODE_FEATURE_TERMINAL_SECRET,
   NodeToHub,
+  type NodeUpdateParams,
   newNonce,
   nodeAuthSigningInput,
   type ParamsIn,
@@ -59,6 +61,7 @@ import {
   type ToolHandler,
   ToolRegistry,
 } from "./registry.ts";
+import type { RestartMode, SelfUpdater } from "./self-update.ts";
 import { resolveHubUrl } from "./url.ts";
 
 /** What `node.auth` takes (today a bootstrap token; H-12 adds device signatures). */
@@ -133,7 +136,9 @@ export class NodeFatalError extends Error {
 
 export type NodeExit =
   | { reason: "stopped" }
-  | { reason: "fatal"; error: NodeFatalError };
+  | { reason: "fatal"; error: NodeFatalError }
+  /** NU-01: a new binary is in place; `mode` says who starts it. */
+  | { reason: "update_restart"; mode: RestartMode };
 
 export interface NodeEvents {
   state: NodeState;
@@ -188,6 +193,11 @@ export interface NodeOptions {
   folderPaths?: PathContext;
   /** The local append-only audit log (SEC-27, gap G1). */
   audit?: AuditSink;
+  /**
+   * NU-01: serves `node.update` (and advertises `NODE_FEATURE_SELF_UPDATE`) on a joined
+   * device. Without it the node answers MethodNotFound.
+   */
+  selfUpdater?: SelfUpdater;
 }
 
 interface Pending {
@@ -216,6 +226,8 @@ interface Conn {
   /** For a device-key connection: what the Hub's `tool.call` signatures are bound to. */
   sessionId?: string;
   folderNonces?: Set<string>;
+  /** NU-01: `node.update` nonces already used on this connection. */
+  updateNonces?: Set<string>;
   /** Aborts when this connection closes; a long-lived tunnel or request listens to it. */
   abort: AbortController;
 }
@@ -278,6 +290,9 @@ export class Node {
   private wake: (() => void) | undefined;
   private resolveFinished: (exit: NodeExit) => void = () => {};
   private readonly joined: DeviceIdentity | undefined;
+  private readonly selfUpdater: SelfUpdater | undefined;
+  /** NU-01: set when the node stops for a new binary. */
+  private updateRestart: RestartMode | undefined;
   private readonly folderBrowser;
   private readonly folderPolicy: NodePolicy;
 
@@ -290,6 +305,7 @@ export class Node {
       throw new TypeError("pass exactly one of `token`, `auth` and `device`");
     }
     this.joined = device;
+    this.selfUpdater = options.selfUpdater;
     this.folderPolicy = options.policy ?? DEFAULT_POLICY;
     this.folderBrowser = options.folderPaths
       ? createFolderBrowser(options.folderPaths)
@@ -435,7 +451,12 @@ export class Node {
   onHubRequest<
     M extends Exclude<
       RequestMethods<typeof HubToNode>,
-      "tool.call" | "tool.cancel" | "ping" | "fs.listDirs" | "fs.mkdir"
+      | "tool.call"
+      | "tool.cancel"
+      | "ping"
+      | "fs.listDirs"
+      | "fs.mkdir"
+      | "node.update"
     >,
   >(
     method: M,
@@ -514,9 +535,14 @@ export class Node {
     this.started = true;
     this.loop = this.run().then(() => {
       const fatal = this.fatal;
+      const update = this.updateRestart;
       this.setState(fatal ? "failed" : "stopped");
       this.resolveFinished(
-        fatal ? { reason: "fatal", error: fatal } : { reason: "stopped" },
+        fatal
+          ? { reason: "fatal", error: fatal }
+          : update
+            ? { reason: "update_restart", mode: update }
+            : { reason: "stopped" },
       );
     });
   }
@@ -542,6 +568,15 @@ export class Node {
     const conn = this.conn;
     if (conn) this.closeConn(conn, CLOSE_NORMAL, "node stopping");
     await this.loop;
+  }
+
+  /**
+   * NU-01: shuts down like `stop()`, but `finished` resolves with `update_restart` so the CLI
+   * exits in the way that starts the new binary.
+   */
+  async stopForUpdate(mode: RestartMode): Promise<void> {
+    if (!this.stopping) this.updateRestart = mode;
+    await this.stop();
   }
 
   // ── Connection loop ───────────────────────────────────────────────────────────
@@ -733,6 +768,8 @@ export class Node {
         ...[...this.extraFeatures].filter(
           (f) => f !== NODE_FEATURE_SHELL_SUDO || info.os === "linux",
         ),
+        // NU-01: only a joined device can check the Hub's signature on an update.
+        ...(this.selfUpdater && this.joined ? [NODE_FEATURE_SELF_UPDATE] : []),
       ];
       // Validates the hello now, so a bad device report is a clear local error.
       encodeRequest(NodeToHub, "node.hello", 0, {
@@ -1086,6 +1123,9 @@ export class Node {
       case "fs.mkdir":
         void this.onFolderRequest(conn, msg);
         return;
+      case "node.update":
+        void this.onNodeUpdate(conn, msg.id, msg.params);
+        return;
       case "ping":
         this.sendText(
           conn,
@@ -1315,6 +1355,77 @@ export class Node {
     } catch (error) {
       this.sendText(conn, encodeError(msg.id, folderError(error)));
     }
+  }
+
+  /**
+   * NU-01: a signed request to replace this node's binary. The updater checks everything
+   * before it answers; the work starts only after `accepted` has gone out, so the Hub always
+   * sees the answer before the first progress report.
+   */
+  private async onNodeUpdate(
+    conn: Conn,
+    id: RpcId,
+    params: NodeUpdateParams,
+  ): Promise<void> {
+    const updater = this.selfUpdater;
+    if (!updater) {
+      this.sendText(
+        conn,
+        encodeError(id, rpcError(ErrorCode.MethodNotFound, "unknown method")),
+      );
+      return;
+    }
+    conn.updateNonces ??= new Set();
+    let started: { start(): void; cancel(): void };
+    try {
+      started = await updater.accept(params, {
+        joined: this.joined
+          ? {
+              hubPublicKey: this.joined.hubPublicKey,
+              deviceId: this.joined.deviceId,
+            }
+          : undefined,
+        sessionId: conn.sessionId,
+        nonces: conn.updateNonces,
+        // Progress goes over whichever connection is live by then: a reconnect mid-download
+        // must not lose the report.
+        report: async (progress, timeoutMs) => {
+          const live = this.conn;
+          if (!live?.authed) throw rpcError(ErrorCode.Internal, "offline");
+          await this.request(live, "node.update.progress", progress, timeoutMs);
+        },
+        restart: (mode) => {
+          void this.stopForUpdate(mode);
+        },
+      });
+    } catch (error) {
+      if (conn.closed) return;
+      this.sendText(
+        conn,
+        encodeError(
+          id,
+          error instanceof RpcError
+            ? error
+            : rpcError(ErrorCode.Internal, "internal error"),
+        ),
+      );
+      return;
+    }
+    if (conn.closed) {
+      // The Hub never heard "accepted", so it treats the update as failed: don't start it.
+      started.cancel();
+      return;
+    }
+    if (
+      !this.sendText(
+        conn,
+        encodeResult(HubToNode, "node.update", id, { accepted: true }),
+      )
+    ) {
+      started.cancel();
+      return;
+    }
+    started.start();
   }
 
   /** A `tool.call` to a device-key node: only with the Hub's signature for this connection. */

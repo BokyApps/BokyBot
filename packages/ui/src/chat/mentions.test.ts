@@ -24,4 +24,28 @@ describe("U-15 @-mentions in the composer", () => {
       cursor: 7,
     });
   });
+
+  test("renamed devices match both custom display name and original defaultName", () => {
+    const devbox = {
+      ...f.vm,
+      name: "Devbox",
+      defaultName: "s39212.dartnode.com",
+    };
+    expect(findMentions("@devbox check status", [devbox])).toEqual([devbox]);
+    expect(findMentions("@s39212 check status", [devbox])).toEqual([devbox]);
+    expect(completeMention("@s39", 4, devbox)).toEqual({
+      draft: "@devbox ",
+      cursor: 8,
+    });
+
+    const nonAscii = {
+      ...f.vm,
+      name: "東京",
+      defaultName: "s39212.dartnode.com",
+    };
+    expect(completeMention("@s39", 4, nonAscii)).toEqual({
+      draft: "@s39212-dartnode-com ",
+      cursor: 21,
+    });
+  });
 });

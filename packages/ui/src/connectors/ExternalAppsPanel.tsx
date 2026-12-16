@@ -1150,7 +1150,7 @@ function AppForm({
           {problem}
         </p>
       ) : null}
-      <div className="sticky bottom-0 z-10 -mx-4 flex flex-wrap gap-2 border-t border-border bg-surface/95 px-4 py-3 backdrop-blur">
+      <div className="sticky bottom-0 z-10 -mx-4 flex flex-wrap gap-2 border-t border-border bg-surface px-4 py-3 md:bg-surface/95 md:backdrop-blur">
         <button type="submit" className={primaryClass} disabled={busy}>
           {busy
             ? mode === "create"

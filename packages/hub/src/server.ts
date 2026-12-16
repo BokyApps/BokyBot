@@ -3,6 +3,10 @@ import { ErrorCode, LIMITS, RpcError } from "@bokybot/protocol";
 import { readSessionCookie } from "./accounts/cookie.ts";
 import { type Authenticator, createTokenAuthenticator } from "./auth.ts";
 import {
+  MAX_TRANSCRIBE_BYTES,
+  TRANSCRIBE_PATH,
+} from "./capabilities/transcribe-limits.ts";
+import {
   effectiveAllowedOrigins,
   type HubConfig,
   hostForUrl,
@@ -247,7 +251,11 @@ export async function startHub(
     // larger of the two; each route still enforces its own, smaller cap. Every other route
     // is held to `maxBodyBytes`: from the declared length before it is read, and from the
     // stream itself below when a chunked body declares no length at all.
-    maxRequestBodySize: Math.max(config.maxBodyBytes, config.uploadMaxBytes),
+    maxRequestBodySize: Math.max(
+      config.maxBodyBytes,
+      config.uploadMaxBytes,
+      MAX_TRANSCRIBE_BYTES,
+    ),
     fetch: async (req, srv) => {
       // An empty or malformed Host can make `req.url` unparsable; the app's own Host check
       // answers 421 for it, so this check steps aside rather than throwing a 500 first.
@@ -258,12 +266,20 @@ export async function startHub(
         path = undefined;
       }
       const upload = path === "/api/uploads";
+      // Voice dictation: a recorded clip is the one other body allowed past the JSON cap,
+      // up to its own route's limit (which its `bodyLimit` enforces again).
+      const cap =
+        path !== undefined &&
+        req.method === "POST" &&
+        TRANSCRIBE_PATH.test(path)
+          ? Math.max(config.maxBodyBytes, MAX_TRANSCRIBE_BYTES)
+          : config.maxBodyBytes;
       const declared = Number(req.headers.get("content-length") ?? "0");
       if (
         path !== undefined &&
         !upload &&
         Number.isFinite(declared) &&
-        declared > config.maxBodyBytes
+        declared > cap
       ) {
         return tooLarge();
       }
@@ -278,7 +294,7 @@ export async function startHub(
         (!req.headers.has("content-length") ||
           req.headers.has("transfer-encoding"))
       ) {
-        const body = await cappedBody(req.body, config.maxBodyBytes);
+        const body = await cappedBody(req.body, cap);
         if (body === null) return tooLarge();
         // Drop the framing this Request no longer uses, and give Hono an exact length so the
         // new body reads as the one request the client meant.

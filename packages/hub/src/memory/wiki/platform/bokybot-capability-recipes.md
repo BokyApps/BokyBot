@@ -39,7 +39,7 @@ that key. A new address needs your OK on a first-use card.
   "service": "nanogpt",                   // the vault service id, or "custom"
   "slot": "image",                        // stt | tts | image | video | x_search | web_search
   "hosts": ["nano-gpt.com"],              // every host this recipe calls with the key
-  "auth": { "kind": "bearer" },           // bearer | header {name} | query {param} | basic
+  "auth": { "kind": "bearer" },           // bearer | header {name} | query {param} | basic | token
   "models": {                             // optional unless a request uses {{model}}
     "default": "flux-dev",
     "list": { "request": { "method": "GET", "path": "/api/v1/image-models" },
@@ -48,7 +48,7 @@ that key. A new address needs your OK on a first-use card.
   "request": {
     "method": "POST",                     // GET or POST
     "path": "/api/v1/images/generations",  // path and query only: no scheme, host, .. or fragment
-    "encoding": "json",                   // json | multipart | form | none
+    "encoding": "json",                   // json | multipart | form | binary | none
     "body": { "model": "{{model}}", "prompt": "{{prompt}}", "n": 1 },
     "headers": { "x-api-version": "2024-01-01" }  // optional, at most 8 constants
   },
@@ -72,13 +72,20 @@ The allowed values:
 
 - **`slot`** is one of `stt`, `tts`, `image`, `video`, `x_search`, `web_search`.
 - **`auth`** is `{"kind": "bearer"}`, `{"kind": "header", "name": "x-api-key"}`,
-  `{"kind": "query", "param": "api_key"}` or `{"kind": "basic"}`.
-- **`encoding`** is `json`, `multipart`, `form` or `none`. A `GET` takes `none`; a
+  `{"kind": "query", "param": "api_key"}`, `{"kind": "basic"}` or `{"kind": "token"}`
+  (sends `Authorization: Token <key>`, as Deepgram expects).
+- **`encoding`** is `json`, `multipart`, `form`, `binary` or `none`. A `GET` takes `none`; a
   multipart or form body is a flat object of values, and `{{audio}}` is one whole part.
+  A `binary` body is exactly `"{{audio}}"`: the raw recording, sent with its own
+  content type (Deepgram's `/v1/listen`); its options go in the query.
 - **Placeholders** are only these, each with an optional literal default such as
   `{{size|1024x1024}}`: `prompt`, `text`, `query`, `model`, `voice`, `size`, `duration`,
-  `audio` (a multipart file part) and `job.id` (async polls only). A value goes in as a
-  JSON string or a URL-encoded path segment, never spliced into raw text.
+  `language` and `vocabulary` (speech-to-text hints from the person's dictation settings),
+  `audio` (a multipart file part or a binary body) and `job.id` (async polls only). A
+  value goes in as a JSON string or a URL-encoded path segment, never spliced into raw
+  text. `language` and `vocabulary` are optional: without a value or a default the field
+  (or query pair) is left out, never sent empty, so write each as a whole body field
+  (`"language": "{{language}}"`) or a whole query value (`&language={{language|multi}}`).
 - **A JSON path** is `$.a.b[0].c` or `$.a[*].id`: keys, indexes and one wildcard. No
   filters and no scripts.
 - **`response`** is exactly one of `image_base64`, `image_url`, `audio_binary` (`true`),
@@ -195,7 +202,7 @@ transcript is read from a JSON field.
   "auth": { "kind": "bearer" },
   "models": {
     "default": "gpt-4o-transcribe",
-    "static": ["gpt-4o-transcribe", "whisper-1"]
+    "static": ["gpt-4o-transcribe", "gpt-transcribe", "whisper-1"]
   },
   "request": {
     "method": "POST",
@@ -203,7 +210,9 @@ transcript is read from a JSON field.
     "encoding": "multipart",
     "body": {
       "model": "{{model}}",
-      "file": "{{audio}}"
+      "file": "{{audio}}",
+      "language": "{{language}}",
+      "prompt": "{{vocabulary}}"
     }
   },
   "response": {
