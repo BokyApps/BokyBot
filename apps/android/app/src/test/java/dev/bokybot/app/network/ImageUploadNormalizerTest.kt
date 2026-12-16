@@ -143,8 +143,12 @@ class ImageUploadNormalizerTest {
     assertTrue(JpegInspector.needsRepair(missingEoi))
     assertArrayEquals(jpeg(), noReencode.normalizeIfNeeded(missingEoi))
 
+    // Legitimate trailing 0x00 Huffman entropy bytes (e.g. 40 00 00) must be preserved verbatim.
+    val trailingZeroEntropy = jpeg(scan = intArrayOf(0x40, 0x00, 0x00), tail = intArrayOf())
+    assertArrayEquals(jpeg(scan = intArrayOf(0x40, 0x00, 0x00)), noReencode.normalizeIfNeeded(trailingZeroEntropy))
+
     val zeroPadded = jpeg(tail = IntArray(256))
-    assertArrayEquals(jpeg(), noReencode.normalizeIfNeeded(zeroPadded))
+    assertArrayEquals(zeroPadded + bytesOf(0xFF, 0xD9), noReencode.normalizeIfNeeded(zeroPadded))
   }
 
   @Test
@@ -156,10 +160,11 @@ class ImageUploadNormalizerTest {
   }
 
   @Test
-  fun `lossless repair keeps a stuffed FF 00 and cuts a dangling FF or broken segment`() {
+  fun `lossless repair keeps stuffed FF 00 and trailing zeros and cuts a dangling FF or broken segment`() {
+    val stuffedWithZeros = jpeg(scan = intArrayOf(0x12, 0xFF, 0x00), tail = intArrayOf(0x00, 0x00))
     assertArrayEquals(
-      jpeg(scan = intArrayOf(0x12, 0xFF, 0x00)),
-      JpegInspector.repairLossless(jpeg(scan = intArrayOf(0x12, 0xFF, 0x00), tail = intArrayOf(0x00, 0x00))),
+      stuffedWithZeros + bytesOf(0xFF, 0xD9),
+      JpegInspector.repairLossless(stuffedWithZeros),
     )
     assertArrayEquals(jpeg(), JpegInspector.repairLossless(jpeg(tail = intArrayOf(0xFF))))
     assertArrayEquals(
@@ -179,9 +184,25 @@ class ImageUploadNormalizerTest {
   }
 
   @Test
-  fun `headers followed only by zeros are not repaired into a flat gray image`() {
-    assertEquals(null, JpegInspector.repairLossless(jpeg(scan = intArrayOf(), tail = IntArray(4096))))
+  fun `empty, restart-only, or malformed SOF or SOS scans are not repaired or passed to reencoder`() {
+    val headersPlusZeros = jpeg(scan = intArrayOf(), tail = IntArray(4096))
+    assertEquals(null, JpegInspector.repairLossless(headersPlusZeros))
+    assertSame(headersPlusZeros, noReencode.normalizeIfNeeded(headersPlusZeros))
     assertEquals(null, JpegInspector.repairLossless(jpeg(scan = intArrayOf(), tail = intArrayOf(0xFF, 0xD9))))
+    assertEquals(null, JpegInspector.repairLossless(jpeg(scan = intArrayOf(0x00, 0x00), tail = intArrayOf(0xFF))))
+    assertEquals(null, JpegInspector.repairLossless(jpeg(scan = intArrayOf(0xFF, 0xD0, 0xFF, 0xD1), tail = intArrayOf())))
+    val badSof =
+      bytesOf(
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x05, 0x08, 0x00, 0x01,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xAA, 0xBB,
+      )
+    assertEquals(null, JpegInspector.repairLossless(badSof))
+    val badSos =
+      bytesOf(
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x04, 0x01, 0x01, 0xAA, 0xBB,
+      )
+    assertEquals(null, JpegInspector.repairLossless(badSos))
     val emptySecond = jpeg(tail = intArrayOf(0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0, 0, 0))
     assertArrayEquals(jpeg(), JpegInspector.repairLossless(emptySecond))
   }

@@ -584,12 +584,21 @@ describe("client-side JPEG EOI repair", () => {
   test("repairJpegLossless appends FF D9 to a Xiaomi/HyperOS-style JPEG without touching its data", () => {
     const stops = jpeg(ENTROPY, []);
     expect(repairJpegLossless(stops)).toEqual(jpeg(ENTROPY));
-    // Zero padding after the scan is dropped before the marker.
+    // Trailing 0x00 bytes inside an entropy scan can be real Huffman bits (e.g. `40 00 00`)
+    // and MUST be preserved verbatim before appending FF D9.
+    const trailingZeroEntropy = jpeg([0x40, 0x00, 0x00], []);
+    expect(repairJpegLossless(trailingZeroEntropy)).toEqual(
+      jpeg([0x40, 0x00, 0x00]),
+    );
     const padded = jpeg(ENTROPY, new Array(64).fill(0));
-    expect(repairJpegLossless(padded)).toEqual(jpeg(ENTROPY));
-    // ...but a zero that completes a stuffed FF 00 is image data and is kept.
+    expect(repairJpegLossless(padded)).toEqual(
+      new Uint8Array([...padded, 0xff, 0xd9]),
+    );
+    // Stuffed FF 00 followed by trailing zero bytes is also preserved verbatim.
     const stuffedEnd = jpeg([0x12, 0xff, 0x00], [0x00, 0x00, 0x00]);
-    expect(repairJpegLossless(stuffedEnd)).toEqual(jpeg([0x12, 0xff, 0x00]));
+    expect(repairJpegLossless(stuffedEnd)).toEqual(
+      new Uint8Array([...stuffedEnd, 0xff, 0xd9]),
+    );
     // A dangling FF (half a marker) is cut.
     expect(repairJpegLossless(jpeg(ENTROPY, [0xff]))).toEqual(jpeg(ENTROPY));
   });
@@ -617,10 +626,41 @@ describe("client-side JPEG EOI repair", () => {
     expect(repairJpegLossless(PNG_BYTES)).toBeNull();
   });
 
-  test("repairJpegLossless refuses headers followed only by zeros (never a flat gray image)", () => {
+  test("repairJpegLossless refuses empty, restart-only, or malformed SOF/SOS JPEGs and skips re-encode fallback for known-empty scans", async () => {
     expect(repairJpegLossless(jpeg([], new Array(4096).fill(0)))).toBeNull();
     expect(repairJpegLossless(jpeg([], []))).toBeNull();
     expect(repairJpegLossless(jpeg([], [0xff, 0xd9]))).toBeNull();
+    // Zero-only scan ending in a dangling FF is still empty.
+    expect(repairJpegLossless(jpeg([0x00, 0x00, 0x00], [0xff]))).toBeNull();
+    // Restart-only scan (RST0..RST1 without any entropy data) is empty.
+    expect(repairJpegLossless(jpeg([0xff, 0xd0, 0xff, 0xd1], []))).toBeNull();
+    expect(
+      repairJpegLossless(jpeg([0xff, 0xd0, 0x00, 0x00], [0xff, 0xd9])),
+    ).toBeNull();
+    // Impossibly short SOF0 (length 5 instead of 8 + 3*Nf) and SOS (length 4 instead of 6 + 2*Ns).
+    const badSof = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x05, 0x08, 0x00, 0x01, 0xff, 0xda, 0x00,
+      0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xbb,
+    ]);
+    expect(repairJpegLossless(badSof)).toBeNull();
+    const badSos = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01,
+      0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x04, 0x01, 0x01, 0xaa, 0xbb,
+    ]);
+    expect(repairJpegLossless(badSos)).toBeNull();
+    // A known-empty scan must NOT fall through to tolerant browser re-encode (which could
+    // produce a flat gray image).
+    let reencodeCalls = 0;
+    const headersPlusZeros = jpeg([], new Array(128).fill(0));
+    const untouched = await normalizeJpegArrayBuffer(
+      headersPlusZeros.slice().buffer,
+      async () => {
+        reencodeCalls++;
+        return VALID_JPEG;
+      },
+    );
+    expect(reencodeCalls).toBe(0);
+    expect(new Uint8Array(untouched)).toEqual(headersPlusZeros);
     // A later empty scan after one with data is cut off; the first scan is kept.
     const emptySecond = jpeg(
       ENTROPY,
@@ -649,8 +689,28 @@ describe("client-side JPEG EOI repair", () => {
       new Uint8Array(
         await normalizeJpegArrayBuffer(zeroPadded.slice().buffer, reencode),
       ),
-    ).toEqual(VALID_JPEG);
+    ).toEqual(new Uint8Array([...zeroPadded, 0xff, 0xd9]));
     expect(reencodeCalls).toBe(0);
+  });
+
+  test("normalizeJpegArrayBuffer re-encodes from clean lossless bytes when appending EOI exceeds LIMITS.attachmentBytes", async () => {
+    const header = VALID_JPEG.slice(0, -2);
+    const padLen = 5 * 1024 * 1024 - header.byteLength;
+    const rightAtCap = new Uint8Array(header.byteLength + padLen);
+    rightAtCap.set(header);
+    rightAtCap.fill(0x55, header.byteLength);
+    let seenInput: Uint8Array | undefined;
+    const out = await normalizeJpegArrayBuffer(
+      rightAtCap.slice().buffer,
+      async (input) => {
+        seenInput = input;
+        return VALID_JPEG;
+      },
+    );
+    expect(seenInput?.byteLength).toBe(5 * 1024 * 1024 + 2);
+    expect(seenInput?.at(-2)).toBe(0xff);
+    expect(seenInput?.at(-1)).toBe(0xd9);
+    expect(new Uint8Array(out)).toEqual(VALID_JPEG);
   });
 
   test("normalizeJpegArrayBuffer re-encodes only an unfollowable JPEG, and falls back to the original on failure", async () => {

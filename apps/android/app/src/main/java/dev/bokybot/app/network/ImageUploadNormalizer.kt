@@ -41,21 +41,39 @@ object JpegInspector {
    */
   data class Extent(val end: Int, val complete: Boolean)
 
+  /** Internal walk result distinguishing an empty scan (headers + zeros/restarts) from unfollowable bytes. */
+  internal sealed interface WalkResult {
+    data class Usable(val extent: Extent) : WalkResult
+
+    data object Empty : WalkResult
+
+    data object Invalid : WalkResult
+  }
+
   /**
    * Walks marker segments and entropy-coded scans (`FF 00` stuffing, `FF D0..D7` restarts,
    * `FF` fill) to find where the image data ends. `null` when no `SOF` and no scan carrying
-   * data is reached before the data stops (headers and zero padding are not an image), or
-   * the structure is not JPEG.
+   * real non-zero/stuffed entropy data is reached before the data stops, or the structure is
+   * not JPEG.
    */
-  fun imageDataExtent(bytes: ByteArray): Extent? {
+  fun imageDataExtent(bytes: ByteArray): Extent? =
+    (walkStructure(bytes) as? WalkResult.Usable)?.extent
+
+  internal fun walkStructure(bytes: ByteArray): WalkResult {
     val n = bytes.size
-    if (n < 4 || u(bytes, 0) != 0xFF || u(bytes, 1) != 0xD8) return null
+    if (n < 4 || u(bytes, 0) != 0xFF || u(bytes, 1) != 0xD8) return WalkResult.Invalid
     var sawSof = false
-    // Scans that carried entropy data: a file of headers and zeros is not an image.
+    var sawSos = false
+    // Scans that carried real non-zero or stuffed entropy data (not just zeros or RST markers).
     var scansWithData = 0
 
-    // Data stopping at [at] is usable only once a scan carried data (all of it before [at]).
-    fun stop(at: Int): Extent? = if (sawSof && scansWithData > 0) Extent(at, complete = false) else null
+    // Data stopping at [at] is usable only once a scan carried real data (all of it before [at]).
+    fun stop(at: Int): WalkResult =
+      when {
+        sawSof && scansWithData > 0 -> WalkResult.Usable(Extent(at, complete = false))
+        sawSof && sawSos -> WalkResult.Empty
+        else -> WalkResult.Invalid
+      }
 
     var i = 2
     while (i < n) {
@@ -66,35 +84,69 @@ object JpegInspector {
       val marker = u(bytes, i++)
       if (marker == 0x00 || marker == 0xD8) return stop(segmentStart)
       if (marker == 0x01 || marker in 0xD0..0xD7) continue
-      if (marker == 0xD9) return if (sawSof && scansWithData > 0) Extent(i, complete = true) else null
-      if (isSof(marker)) sawSof = true
+      if (marker == 0xD9) {
+        return when {
+          sawSof && scansWithData > 0 -> WalkResult.Usable(Extent(i, complete = true))
+          sawSof && sawSos -> WalkResult.Empty
+          else -> WalkResult.Invalid
+        }
+      }
       if (i + 2 > n) return stop(segmentStart)
       val segLen = (u(bytes, i) shl 8) or u(bytes, i + 1)
       if (segLen < 2 || i + segLen > n) return stop(segmentStart)
+      if (isSof(marker)) {
+        if (segLen < 8) return stop(segmentStart)
+        val height = (u(bytes, i + 3) shl 8) or u(bytes, i + 4)
+        val width = (u(bytes, i + 5) shl 8) or u(bytes, i + 6)
+        val nf = u(bytes, i + 7)
+        if (height == 0 || width == 0 || nf == 0 || segLen != 8 + 3 * nf) {
+          return stop(segmentStart)
+        }
+        sawSof = true
+      }
+      if (marker == 0xDA) {
+        if (!sawSof) return WalkResult.Invalid
+        if (segLen < 6) return stop(segmentStart)
+        val ns = u(bytes, i + 2)
+        if (ns == 0 || segLen != 6 + 2 * ns) return stop(segmentStart)
+      }
       i += segLen
       if (marker != 0xDA) continue
-      if (!sawSof) return null
-      val scanStart = i
+      sawSos = true
+      // Trailing `0x00` bytes inside a scan can be real Huffman bits (e.g. `40 00 00`), so
+      // preserve every scan byte verbatim when appending `EOI`; only reject scans with zero
+      // non-zero/stuffed entropy bytes.
+      var scanHasData = false
       while (true) {
         if (i >= n) {
-          val end = trimScanPadding(bytes, scanStart, n)
-          return if (end > scanStart) Extent(end, complete = false) else stop(segmentStart)
+          return if (scanHasData) WalkResult.Usable(Extent(n, complete = false)) else stop(segmentStart)
         }
-        if (u(bytes, i) != 0xFF) {
+        val b = u(bytes, i)
+        if (b != 0xFF) {
+          if (b != 0x00) scanHasData = true
           i++
           continue
         }
         val ffStart = i
         var j = i + 1
         while (j < n && u(bytes, j) == 0xFF) j++
-        if (j >= n) return if (ffStart > scanStart) Extent(ffStart, complete = false) else stop(segmentStart)
+        if (j >= n) {
+          return if (scanHasData) WalkResult.Usable(Extent(ffStart, complete = false)) else stop(segmentStart)
+        }
         val next = u(bytes, j)
-        if (next == 0x00 || next in 0xD0..0xD7) {
+        if (next == 0x00) {
+          scanHasData = true
           i = j + 1
           continue
         }
-        if (ffStart > scanStart) scansWithData++
-        if (next == 0xD9) return if (scansWithData > 0) Extent(j + 1, complete = true) else null
+        if (next in 0xD0..0xD7) {
+          i = j + 1
+          continue
+        }
+        if (scanHasData) scansWithData++
+        if (next == 0xD9) {
+          return if (scansWithData > 0) WalkResult.Usable(Extent(j + 1, complete = true)) else WalkResult.Empty
+        }
         i = j - 1
         break
       }
@@ -105,11 +157,14 @@ object JpegInspector {
   /**
    * Repairs a JPEG's ending without touching its image data: cuts anything after `EOI`
    * (vendor/XMP/motion-photo trailers, `0x00` padding), or appends `FF D9` to a JPEG whose
-   * last scan simply stops (Xiaomi/HyperOS `*-edit.jpg` crops). `null` when the structure
-   * cannot be followed, which leaves the lossy [AndroidBitmapJpegReencoder] as last resort.
+   * last scan simply stops (Xiaomi/HyperOS `*-edit.jpg` crops) while preserving every scan
+   * byte verbatim. `null` when the structure cannot be followed, which leaves the lossy
+   * [AndroidBitmapJpegReencoder] as last resort.
    */
-  fun repairLossless(bytes: ByteArray): ByteArray? {
-    val extent = imageDataExtent(bytes) ?: return null
+  fun repairLossless(bytes: ByteArray): ByteArray? =
+    applyExtent(bytes, imageDataExtent(bytes) ?: return null)
+
+  internal fun applyExtent(bytes: ByteArray, extent: Extent): ByteArray {
     if (extent.complete) return bytes.copyOf(extent.end)
     val out = bytes.copyOf(extent.end + 2)
     out[extent.end] = MARKER_PREFIX
@@ -121,17 +176,6 @@ object JpegInspector {
 
   private fun isSof(marker: Int): Boolean =
     marker in 0xC0..0xC3 || marker in 0xC5..0xC7 || marker in 0xC9..0xCB || marker in 0xCD..0xCF
-
-  /**
-   * Drops `0x00` padding that ends a scan, keeping a zero that completes a stuffed `FF 00`.
-   * Lossless: a decoder meeting `EOI` feeds zero bits for whatever it still needs.
-   */
-  private fun trimScanPadding(bytes: ByteArray, start: Int, end: Int): Int {
-    var e = end
-    while (e > start && bytes[e - 1].toInt() == 0) e--
-    if (e < end && e > start && u(bytes, e - 1) == 0xFF) e++
-    return e
-  }
 }
 
 /**
@@ -218,9 +262,24 @@ class ImageUploadNormalizer(
     if (!JpegInspector.needsRepair(bytes)) {
       return bytes
     }
-    val lossless = JpegInspector.repairLossless(bytes)
-    if (lossless != null && JpegInspector.isJpeg(lossless) && JpegInspector.endsWithEoi(lossless)) {
-      return lossless
+    val walked = JpegInspector.walkStructure(bytes)
+    if (walked is JpegInspector.WalkResult.Empty) {
+      return bytes
+    }
+    if (walked is JpegInspector.WalkResult.Usable) {
+      val lossless =
+        try {
+          JpegInspector.applyExtent(bytes, walked.extent)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: OutOfMemoryError) {
+          return bytes
+        } catch (_: Exception) {
+          null
+        }
+      if (lossless != null && JpegInspector.isJpeg(lossless) && JpegInspector.endsWithEoi(lossless)) {
+        return lossless
+      }
     }
     val repaired =
       try {

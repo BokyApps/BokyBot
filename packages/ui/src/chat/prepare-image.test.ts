@@ -204,16 +204,36 @@ describe("the browser transcoder never uploads a blank canvas", () => {
     expect(fake.encodes).toBe(0);
   });
 
-  test("an oversized JPEG that decodes only partly is left as it is", async () => {
+  test("an oversized JPEG that decodes only partly is left as it is (even with missing, generic, or non-standard MIME)", async () => {
     fake = installFakeCanvas({
       width: 400,
       height: 300,
       pixel: (_x, y) => (y < 280 ? [9, 9, 9, 255] : [0, 0, 0, 0]),
     });
-    const input = hugeJpeg();
-    const out = await prepareImageUpload(input, input.name);
-    expect(out.converted).toBe(false);
-    expect(out.file).toBe(input);
+    const jpegHeader = new Uint8Array(LIMITS.attachmentBytes + 1);
+    jpegHeader[0] = 0xff;
+    jpegHeader[1] = 0xd8;
+    jpegHeader[2] = 0xff;
+    const cases = [
+      hugeJpeg(),
+      new File([new Uint8Array(LIMITS.attachmentBytes + 1)], "big.jpg", {
+        type: "",
+      }),
+      new File([new Uint8Array(LIMITS.attachmentBytes + 1)], "big.JPEG", {
+        type: "application/octet-stream",
+      }),
+      new File([new Uint8Array(LIMITS.attachmentBytes + 1)], "big.jpg", {
+        type: "image/jpg",
+      }),
+      new File([jpegHeader], "screenshot-no-ext", {
+        type: "image/heic",
+      }),
+    ];
+    for (const input of cases) {
+      const out = await prepareImageUpload(input, input.name);
+      expect(out.converted).toBe(false);
+      expect(out.file).toBe(input);
+    }
     expect(fake.encodes).toBe(0);
   });
 

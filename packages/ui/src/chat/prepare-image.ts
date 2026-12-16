@@ -11,11 +11,11 @@
  * browser could not decode is left as it was rather than replaced by a blank white JPEG.
  */
 import {
-  createPaintSurface,
   type DecodedImage,
   decodeImageBlob,
   type PaintCoverage,
   paintOverWhite,
+  paintSurfaceFactories,
 } from "@bokybot/client";
 import { LIMITS } from "@bokybot/protocol";
 
@@ -50,6 +50,7 @@ export type ImageTranscoder = (
     maxBytes: number;
     maxDimension: number;
     maxCanvasPixels: number;
+    name?: string | undefined;
     signal?: AbortSignal | undefined;
   },
 ) => Promise<Blob | null>;
@@ -131,12 +132,38 @@ export function fitDimensions(
   };
 }
 
+const JPEG_EXT_RE = /\.jpe?g$/i;
+
 /**
  * How much of the canvas a draw must cover: a JPEG is opaque, so all of it (a partial
  * decode is refused); any other source may be legitimately transparent, so some of it.
+ * Checks MIME (`image/jpeg` and non-standard `image/jpg`), JPEG magic bytes (`FF D8 FF`),
+ * and filename fallback when MIME is missing or generic (`application/octet-stream`).
  */
-function coverageFor(file: Blob): PaintCoverage {
-  return normalizeMime(file.type) === "image/jpeg" ? "full" : "any";
+async function coverageFor(
+  file: Blob,
+  name: string | undefined,
+): Promise<PaintCoverage> {
+  const mime = normalizeMime(file.type);
+  if (mime === "image/jpeg" || mime === "image/jpg") return "full";
+  if (file.size >= 3 && typeof file.slice === "function") {
+    try {
+      const head = new Uint8Array(await file.slice(0, 3).arrayBuffer());
+      if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+        return "full";
+      }
+    } catch {
+      // Fall back to filename inspection below.
+    }
+  }
+  if (
+    (mime === "" || mime === "application/octet-stream") &&
+    name !== undefined &&
+    JPEG_EXT_RE.test(name.trim())
+  ) {
+    return "full";
+  }
+  return "any";
 }
 
 async function browserTranscode(
@@ -145,6 +172,7 @@ async function browserTranscode(
     maxBytes: number;
     maxDimension: number;
     maxCanvasPixels: number;
+    name?: string | undefined;
     signal?: AbortSignal | undefined;
   },
 ): Promise<Blob | null> {
@@ -152,7 +180,8 @@ async function browserTranscode(
   try {
     decoded = await decodeImageBlob(file);
     if (options.signal?.aborted) return null;
-    const coverage = coverageFor(file);
+    const coverage = await coverageFor(file, options.name);
+    if (options.signal?.aborted) return null;
     const base = fitDimensions(
       decoded.width,
       decoded.height,
@@ -165,22 +194,32 @@ async function browserTranscode(
       const th = Math.max(1, Math.round(base.height * scale));
       if (scaleIndex > 0 && Math.max(tw, th) < 320) break;
 
-      const surface = createPaintSurface(tw, th);
-      if (!surface) return null;
-      try {
-        // Throws when the draw painted nothing: never encode a blank white canvas.
-        paintOverWhite(surface, decoded.source, coverage);
-        const qualities = scaleIndex === 0 ? FIRST_QUALITIES : SCALED_QUALITIES;
-        for (const quality of qualities) {
-          if (options.signal?.aborted) return null;
-          const blob = await surface.toBlob("image/jpeg", quality);
-          if (blob && blob.size > 0 && blob.size <= options.maxBytes) {
-            return blob;
+      const qualities = scaleIndex === 0 ? FIRST_QUALITIES : SCALED_QUALITIES;
+      let anySurface = false;
+      for (const makeSurface of paintSurfaceFactories(tw, th)) {
+        const surface = makeSurface();
+        if (!surface) continue;
+        anySurface = true;
+        try {
+          // Throws when the draw painted nothing (or only part for a JPEG): never encode a blank white canvas.
+          paintOverWhite(surface, decoded.source, coverage);
+          let encodedAny = false;
+          for (const quality of qualities) {
+            if (options.signal?.aborted) return null;
+            const blob = await surface.toBlob("image/jpeg", quality);
+            if (!blob || blob.size === 0) continue;
+            encodedAny = true;
+            if (blob.size <= options.maxBytes) {
+              return blob;
+            }
           }
+          // If this surface produced valid blobs (just over maxBytes), proceed to next scale rather than re-drawing.
+          if (encodedAny) break;
+        } finally {
+          surface.release();
         }
-      } finally {
-        surface.release();
       }
+      if (!anySurface) return null;
     }
     return null;
   } catch {
@@ -215,6 +254,7 @@ export async function prepareImageUpload(
       maxBytes,
       maxDimension,
       maxCanvasPixels,
+      name,
       signal: options.signal,
     });
   } catch {

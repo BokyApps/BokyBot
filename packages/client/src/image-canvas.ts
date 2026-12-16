@@ -121,6 +121,76 @@ export function paintOverWhite(
   }
 }
 
+function createDomPaintSurface(
+  width: number,
+  height: number,
+): PaintSurface | null {
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  let ctx: CanvasRenderingContext2D | null = null;
+  try {
+    ctx = canvas.getContext("2d", { willReadFrequently: true });
+  } catch {
+    ctx = null;
+  }
+  if (ctx) {
+    return {
+      ctx,
+      width,
+      height,
+      toBlob: (type, quality) =>
+        new Promise<Blob | null>((resolve) => {
+          try {
+            canvas.toBlob((b) => resolve(b), type, quality);
+          } catch {
+            resolve(null);
+          }
+        }),
+      release: () => {
+        canvas.width = 0;
+        canvas.height = 0;
+      },
+    };
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+  return null;
+}
+
+function createOffscreenPaintSurface(
+  width: number,
+  height: number,
+): PaintSurface | null {
+  if (typeof OffscreenCanvas !== "function") return null;
+  try {
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (ctx) {
+      return {
+        ctx,
+        width,
+        height,
+        toBlob: async (type, quality) => {
+          try {
+            return await canvas.convertToBlob({ type, quality });
+          } catch {
+            return null;
+          }
+        },
+        release: () => {
+          canvas.width = 0;
+          canvas.height = 0;
+        },
+      };
+    }
+  } catch {
+    // No usable OffscreenCanvas either.
+  }
+  return null;
+}
+
 /**
  * A surface of `width`×`height`: a DOM `<canvas>` where there is a document (the reliable
  * path in Android WebView), else an `OffscreenCanvas`. `null` when neither is available.
@@ -130,65 +200,28 @@ export function createPaintSurface(
   height: number,
 ): PaintSurface | null {
   if (width <= 0 || height <= 0) return null;
+  return (
+    createDomPaintSurface(width, height) ??
+    createOffscreenPaintSurface(width, height)
+  );
+}
+
+/**
+ * Lazily yields available surface kinds in preference order (DOM `<canvas>` first, then
+ * `OffscreenCanvas`) so a caller can retry on the alternate surface if the first encoder
+ * returns `null` without allocating both up front.
+ */
+export function* paintSurfaceFactories(
+  width: number,
+  height: number,
+): Generator<() => PaintSurface | null> {
+  if (width <= 0 || height <= 0) return;
   if (typeof document !== "undefined") {
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    let ctx: CanvasRenderingContext2D | null = null;
-    try {
-      ctx = canvas.getContext("2d", { willReadFrequently: true });
-    } catch {
-      ctx = null;
-    }
-    if (ctx) {
-      return {
-        ctx,
-        width,
-        height,
-        toBlob: (type, quality) =>
-          new Promise<Blob | null>((resolve) => {
-            try {
-              canvas.toBlob((b) => resolve(b), type, quality);
-            } catch {
-              resolve(null);
-            }
-          }),
-        release: () => {
-          canvas.width = 0;
-          canvas.height = 0;
-        },
-      };
-    }
-    canvas.width = 0;
-    canvas.height = 0;
+    yield () => createDomPaintSurface(width, height);
   }
   if (typeof OffscreenCanvas === "function") {
-    try {
-      const canvas = new OffscreenCanvas(width, height);
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (ctx) {
-        return {
-          ctx,
-          width,
-          height,
-          toBlob: async (type, quality) => {
-            try {
-              return await canvas.convertToBlob({ type, quality });
-            } catch {
-              return null;
-            }
-          },
-          release: () => {
-            canvas.width = 0;
-            canvas.height = 0;
-          },
-        };
-      }
-    } catch {
-      // No usable OffscreenCanvas either.
-    }
+    yield () => createOffscreenPaintSurface(width, height);
   }
-  return null;
 }
 
 /**

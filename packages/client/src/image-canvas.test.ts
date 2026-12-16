@@ -3,6 +3,7 @@ import {
   createFakeContext,
   type FakeCanvasInstall,
   type FakeImage,
+  fakeJpegOf,
   installFakeCanvas,
 } from "../testing/fake-canvas.ts";
 import { normalizeJpegArrayBuffer } from "./attachments.ts";
@@ -203,5 +204,52 @@ describe("the browser JPEG re-encode (last resort)", () => {
     expect(createPaintSurface(0, 2)).toBeNull();
     surface?.release();
     decoded.release();
+  });
+
+  test("falls back to OffscreenCanvas when DOM canvas toBlob returns null", async () => {
+    fake = installFakeCanvas({
+      width: 10,
+      height: 10,
+      pixel: solid(40, 80, 120),
+    });
+    const origCreate = document.createElement.bind(document);
+    document.createElement = ((tag: string) => {
+      const el = origCreate(tag) as HTMLCanvasElement;
+      if (tag === "canvas") {
+        el.toBlob = (cb) => cb(null);
+      }
+      return el;
+    }) as typeof document.createElement;
+    let offscreenEncodes = 0;
+    Object.defineProperty(globalThis, "OffscreenCanvas", {
+      configurable: true,
+      writable: true,
+      value: class FakeOffscreenCanvas {
+        private ctx: ReturnType<typeof createFakeContext> | null = null;
+        constructor(
+          public width: number,
+          public height: number,
+        ) {}
+        getContext(kind: string) {
+          if (kind !== "2d") return null;
+          this.ctx = createFakeContext(this.width, this.height);
+          return this.ctx;
+        }
+        async convertToBlob(opts: { type: string; quality: number }) {
+          offscreenEncodes++;
+          return this.ctx
+            ? new Blob([fakeJpegOf(this.ctx, opts.quality).slice().buffer], {
+                type: opts.type,
+              })
+            : null;
+        }
+      },
+    });
+    const out = new Uint8Array(
+      await normalizeJpegArrayBuffer(UNFOLLOWABLE.slice().buffer),
+    );
+    expect(offscreenEncodes).toBe(1);
+    expect([out[0], out[1], out[2]]).toEqual([0xff, 0xd8, 0xff]);
+    expect(Array.from(out.subarray(5, 9))).toEqual([40, 80, 120, 255]);
   });
 });

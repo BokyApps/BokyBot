@@ -75,6 +75,7 @@ export {
   type PaintCoverage,
   type PaintSurface,
   paintOverWhite,
+  paintSurfaceFactories,
   UnpaintedCanvasError,
 } from "./image-canvas.ts";
 export {
