@@ -31,6 +31,10 @@ import {
   type RecipePlaceholder,
   type RecipePlaceholderUse,
   type RecipeRequest,
+  recipeOptionalWholeValue,
+  STT_AUDIO_MAX_BYTES,
+  SttLanguage,
+  SttPrompt,
 } from "@bokybot/protocol";
 import { cleanUntrusted } from "../../agent/untrusted.ts";
 import {
@@ -224,6 +228,8 @@ interface RunState {
   key: string;
   values: Map<RecipePlaceholder, string>;
   attachment?: Blob;
+  /** The run's slot: an empty STT transcript means "no speech", not a result. */
+  slot?: CapabilitySlot;
   host: string;
   fetchFn: PinnedFetch;
   lookup: Lookup;
@@ -275,6 +281,41 @@ function fillTemplate(
   });
 }
 
+/**
+ * Voice dictation: whether a field whose whole value is an optional placeholder
+ * (`{{language}}`) has no value, so the engine leaves the field out instead of sending it
+ * empty. A placeholder with a literal default (`{{language|multi}}`) is never omitted.
+ */
+function omittedOptional(
+  value: unknown,
+  values: ReadonlyMap<RecipePlaceholder, string>,
+): boolean {
+  if (typeof value !== "string") return false;
+  const name = recipeOptionalWholeValue(value);
+  return name !== null && !values.has(name);
+}
+
+/**
+ * Fills a request path. Its query is filled pair by pair so a `key={{language}}` pair with no
+ * language is dropped rather than sent as `key=`. Every value is URL-encoded.
+ */
+function fillPath(
+  path: string,
+  values: ReadonlyMap<RecipePlaceholder, string>,
+): string {
+  const at = path.indexOf("?");
+  if (at === -1) return fillTemplate(path, values, true);
+  const base = fillTemplate(path.slice(0, at), values, true);
+  const pairs: string[] = [];
+  for (const pair of path.slice(at + 1).split("&")) {
+    const eq = pair.indexOf("=");
+    if (eq !== -1 && omittedOptional(pair.slice(eq + 1), values)) continue;
+    pairs.push(fillTemplate(pair, values, true));
+  }
+  const query = pairs.filter((pair) => pair !== "").join("&");
+  return query === "" ? base : `${base}?${query}`;
+}
+
 function parseUse(inner: string): RecipePlaceholderUse {
   const at = inner.indexOf("|");
   const name = at === -1 ? inner : inner.slice(0, at);
@@ -298,6 +339,8 @@ const PLACEHOLDER_NAMES: Readonly<Record<string, true>> = {
   duration: true,
   audio: true,
   "job.id": true,
+  language: true,
+  vocabulary: true,
 };
 
 /** A body or poll string with its placeholders filled (JSON-safe: the caller stringifies). */
@@ -309,10 +352,9 @@ function fillJson(
   if (Array.isArray(value)) return value.map((item) => fillJson(item, values));
   if (value !== null && typeof value === "object")
     return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
-        key,
-        fillJson(item, values),
-      ]),
+      Object.entries(value as Record<string, unknown>)
+        .filter(([, item]) => !omittedOptional(item, values))
+        .map(([key, item]) => [key, fillJson(item, values)]),
     );
   return value;
 }
@@ -348,9 +390,12 @@ function buildMultipart(
           "recipe_input",
           "This recipe needs an audio file for this request.",
         );
+      if (attachment.size > STT_AUDIO_MAX_BYTES)
+        throw new RecipeError("shape", "recipe_bad_body");
       form.set(key, attachment, audioFilenameForMime(attachment.type));
       continue;
     }
+    if (omittedOptional(value, values)) continue;
     const text = scalarText(value, values);
     textBytes +=
       encoder.encode(key).byteLength + encoder.encode(text).byteLength;
@@ -497,6 +542,7 @@ function recipeState(
     key: options.key,
     values,
     ...(options.attachment ? { attachment: options.attachment } : {}),
+    slot: options.slot,
     host: recipe.hosts[0] ?? "",
     fetchFn: options.fetch ?? pinnedFetch,
     lookup: options.lookup ?? defaultLookup,
@@ -554,7 +600,7 @@ async function sendRequest(
     if (ENGINE_HEADERS.has(lower) || lower === authHeader)
       throw new RecipeError("shape", "recipe_bad_header");
   }
-  const path = fillTemplate(request.path, state.values, true);
+  const path = fillPath(request.path, state.values);
   let url: URL;
   try {
     url = new URL(`https://${state.host}${path}`);
@@ -587,10 +633,25 @@ async function sendRequest(
       const form = new URLSearchParams();
       for (const [key, value] of Object.entries(
         request.body as Record<string, unknown>,
-      ))
+      )) {
+        if (omittedOptional(value, state.values)) continue;
         form.set(key, scalarText(value, state.values));
+      }
       body = form.toString();
     }
+  } else if (request.encoding === "binary") {
+    // The whole body is the person's own clip, sent with its own media type (Deepgram).
+    const attachment = state.attachment;
+    if (!attachment)
+      throw new RecipeError(
+        "bad_request",
+        "recipe_input",
+        "This recipe needs an audio file for this request.",
+      );
+    if (attachment.size > STT_AUDIO_MAX_BYTES)
+      throw new RecipeError("shape", "recipe_bad_body");
+    headers["content-type"] = attachment.type || "application/octet-stream";
+    body = new Uint8Array(await attachment.arrayBuffer());
   } else if (request.encoding === "multipart") {
     const form = buildMultipart(
       (request.body ?? {}) as Record<string, unknown>,
@@ -704,6 +765,9 @@ function applyAuth(
       return;
     case "basic":
       headers.authorization = `Basic ${Buffer.from(`${key}:`).toString("base64")}`;
+      return;
+    case "token":
+      headers.authorization = `Token ${key}`;
       return;
     case "header":
       headers[recipe.auth.name] = key;
@@ -943,6 +1007,12 @@ async function readAnswer(
     const value = valueAtPath(json, response.text);
     if (typeof value !== "string") throw new RecipeError("shape");
     const cleaned = cleanUntrusted(value);
+    if (cleaned.trim() === "" && state.slot === "stt")
+      throw new RecipeError(
+        "shape",
+        "no_speech",
+        "No speech was detected in the recording.",
+      );
     if (cleaned.trim() === "")
       return { status: "ok", output: "No text.", truncated: false };
     const clipped = clipOutput(cleaned, LIMITS.toolOutput);
@@ -981,6 +1051,7 @@ async function readAnswer(
 function valuesFor(
   options: RecipeRunOptions,
   text: string | undefined,
+  input: Record<string, unknown> = {},
 ): Map<RecipePlaceholder, string> {
   const values = new Map<RecipePlaceholder, string>();
   if (text !== undefined) {
@@ -989,6 +1060,12 @@ function valuesFor(
     values.set("query", text);
   }
   values.set("model", options.model);
+  // Voice dictation hints, already checked by the service; re-checked so a hand-built call
+  // can never put a malformed value in a provider field.
+  const language = SttLanguage.safeParse(input.language);
+  if (language.success) values.set("language", language.data);
+  const vocabulary = SttPrompt.safeParse(input.prompt);
+  if (vocabulary.success) values.set("vocabulary", vocabulary.data);
   if (options.voice !== undefined) values.set("voice", options.voice);
   if (options.size !== undefined) values.set("size", options.size);
   if (options.duration !== undefined) values.set("duration", options.duration);
@@ -1024,7 +1101,7 @@ export async function runRecipe(
     recipe,
     options,
     internal,
-    valuesFor(options, text),
+    valuesFor(options, text, input),
   );
   try {
     return await execute(state);

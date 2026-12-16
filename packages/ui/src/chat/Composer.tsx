@@ -21,11 +21,13 @@ import {
   type FormEvent,
   type ReactNode,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import { type ChatVoice, VoiceInput } from "./ChatVoice.tsx";
+import { useNav } from "../shell/nav-history.ts";
+import type { ChatVoice } from "./ChatVoice.tsx";
 import {
   ComposerAttachments,
   DRAFT_LIMIT,
@@ -46,8 +48,21 @@ import {
   composerSubmit,
   draftAfterSend,
   keyVerdict,
+  shouldEnterInsertNewline,
   textToSend,
 } from "./composer-helpers.ts";
+import {
+  DictationNotices,
+  DictationSetupPopover,
+  DictationStrip,
+  MicButton,
+  openCapabilitiesSettings,
+} from "./DictationControls.tsx";
+import { insertDictation } from "./dictation.ts";
+import {
+  dictationPreferences,
+  useDictationPreferences,
+} from "./dictation-preferences.ts";
 import { clearDraft, readDraft, writeDraft } from "./drafts.ts";
 import { useHistoryLightbox } from "./history-lightbox.ts";
 import { ImageLightbox } from "./ImageLightbox.tsx";
@@ -64,9 +79,33 @@ import {
   prepareImageUpload,
 } from "./prepare-image.ts";
 import type { ChatViewProps, ComposerSeed } from "./types.ts";
+import { type DictationEnv, useDictation } from "./useDictation.ts";
 
 const MAX_MATERIALIZE_BYTES = 30 * 1024 * 1024;
 const materializedBlobs = new WeakSet<Blob>();
+
+function useEnterInsertsNewline(): boolean {
+  const [enterInsertsNewline, setEnterInsertsNewline] = useState(() =>
+    shouldEnterInsertNewline(),
+  );
+  useEffect(() => {
+    setEnterInsertsNewline(shouldEnterInsertNewline());
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mq = window.matchMedia("(pointer: coarse)");
+    const onChange = () => setEnterInsertsNewline(shouldEnterInsertNewline());
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+  return enterInsertsNewline;
+}
 
 export function Composer({
   voice,
@@ -87,6 +126,7 @@ export function Composer({
   stopping = false,
   composerAccessory,
   brainSlot,
+  dictationEnv,
 }: {
   voice: ChatVoice | undefined;
   enabled: boolean;
@@ -115,9 +155,12 @@ export function Composer({
   composerAccessory?: ReactNode | undefined;
   /** Optional inline model/effort/brain switcher pill rendered in the composer bar. */
   brainSlot?: ReactNode | undefined;
+  /** Injectable microphone, recorder and fetch for the dictation tests. */
+  dictationEnv?: DictationEnv | undefined;
 }) {
   const getNow = clock ?? Date.now;
   const { size: chatFontSize } = useChatFontSize();
+  const enterInsertsNewline = useEnterInsertsNewline();
   const [draft, setDraft] = useState(() => {
     if (initial?.text !== undefined) return initial.text;
     if (draftKey === undefined) return "";
@@ -155,7 +198,6 @@ export function Composer({
   // AA-06: an Android share's own refusal (too many files), shown until the next share.
   const [fileError, setFileError] = useState<string>();
   const appliedShare = useRef<number | undefined>(undefined);
-  const [voiceBusy, setVoiceBusy] = useState(false);
 
   const typing = draft.trim() !== "";
   useEffect(() => {
@@ -467,11 +509,66 @@ export function Composer({
     );
   };
 
+  // Voice dictation (Phase 1): the mic sits in the bar whenever this view has a bot to
+  // dictate to. Configured, it records and puts the words at the cursor; not configured, it
+  // opens a short setup note instead of hiding.
+  const nav = useNav();
+  const dictationPrefs = useDictationPreferences();
+  const [setupOpen, setSetupOpen] = useState(false);
+  const setupId = useId();
+  const sttConfigured = voice?.stt === true;
+  // Where the cursor goes once the transcript is in and the box is back.
+  const dictatedCursor = useRef<number | undefined>(undefined);
+  const dictation = useDictation({
+    botId: voice?.botId,
+    available: sttConfigured && enabled,
+    shortcut: voice !== undefined ? dictationPrefs.dictationShortcut : "",
+    onUnavailableShortcut: () => {
+      if (!sttConfigured) setSetupOpen(true);
+    },
+    onTranscript: (text) => {
+      const current = draftNow.current;
+      const el = box.current;
+      const inserted = insertDictation(
+        current,
+        el?.selectionStart,
+        el?.selectionEnd,
+        text,
+        LIMITS.messageText,
+      );
+      if (!inserted) throw new Error("message too long");
+      shiftTokens(current, inserted.text);
+      setDraft(inserted.text);
+      draftNow.current = inserted.text;
+      setDismissed(undefined);
+      // Never sends on its own unless the person chose Auto-send in Settings.
+      if (dictationPreferences().dictationAutoSend) {
+        void submit(inserted.text);
+        return;
+      }
+      dictatedCursor.current = inserted.cursor;
+      setCursor(inserted.cursor);
+    },
+    env: dictationEnv,
+  });
+  const dictating = dictation.phase !== "idle";
+  // The box is visible again once dictation ends: focus it with the cursor after the words.
+  useEffect(() => {
+    if (dictating) return;
+    const at = dictatedCursor.current;
+    if (at === undefined) return;
+    dictatedCursor.current = undefined;
+    const el = box.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(at, at);
+  }, [dictating]);
+
   const uploading = items.some((one) => one.status === "uploading");
   const blocked = items.some((one) => one.status === "failed");
   const canSend =
     enabled &&
-    !voiceBusy &&
+    !dictating &&
     !sending &&
     !blocked &&
     (textToSend(draft) !== undefined || items.length > 0);
@@ -697,12 +794,25 @@ export function Composer({
           addFiles(picked, false);
         }}
       />
+      {voice !== undefined ? <DictationNotices dictation={dictation} /> : null}
+      {setupOpen && voice !== undefined && !sttConfigured ? (
+        <DictationSetupPopover
+          id={setupId}
+          onClose={() => setSetupOpen(false)}
+          onOpenSettings={() => {
+            setSetupOpen(false);
+            openCapabilitiesSettings(nav?.push);
+          }}
+        />
+      ) : null}
       {brainSlot ? (
         <div className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
           {brainSlot}
         </div>
       ) : null}
-      <div className="flex min-w-0 items-end gap-1.5 md:gap-2">
+      <div
+        className={`flex min-w-0 items-end gap-1.5 md:gap-2 ${dictating ? "flex-wrap" : ""}`}
+      >
         <button
           type="button"
           aria-label="Attach files"
@@ -716,7 +826,7 @@ export function Composer({
             input.value = "";
             input.click();
           }}
-          className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card border border-border bg-bg text-lg text-muted hover:text-fg disabled:opacity-40"
+          className={`flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-card border border-border bg-bg text-lg text-muted hover:text-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
         >
           {/* The house icons are inline SVG (HeaderButton), but the XSS corpus test rejects
               every `<svg>` in the chat view, so this one is a CSS mask (styles.css). */}
@@ -725,12 +835,23 @@ export function Composer({
             className="icon-mask icon-paperclip size-5"
           />
         </button>
-        <div className="min-w-0 flex-1">
+        {/* While dictating, the draft stays readable above the strip (or out of the way
+            when there is none yet). */}
+        <div
+          className={
+            dictating
+              ? draft === ""
+                ? "hidden"
+                : "order-first min-w-0 basis-full"
+              : "min-w-0 flex-1"
+          }
+        >
           <textarea
             ref={box}
             aria-label="Message"
             rows={1}
             maxLength={LIMITS.messageText}
+            enterKeyHint={enterInsertsNewline ? "enter" : "send"}
             disabled={!enabled}
             value={draft}
             onChange={(event) => {
@@ -765,6 +886,7 @@ export function Composer({
                 key: event.key,
                 shiftKey: event.shiftKey,
                 isComposing: event.nativeEvent.isComposing,
+                enterInsertsNewline,
               });
               if (verdict === "send") {
                 event.preventDefault();
@@ -775,7 +897,9 @@ export function Composer({
               enabled
                 ? steering
                   ? `Add to what ${steerTo ?? "the bot"} is doing…`
-                  : "Message (Enter sends, @device targets one)"
+                  : enterInsertsNewline
+                    ? "Message (@device targets one)"
+                    : "Message (Enter sends, @device targets one)"
                 : "Choose a conversation first"
             }
             className="chat-composer-input min-h-11 min-w-0 w-full resize-none rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted disabled:opacity-60"
@@ -792,18 +916,41 @@ export function Composer({
                     onClick={() => accept(device)}
                     className="min-h-11 rounded-card border border-border bg-bg px-2 text-xs text-fg"
                   >
-                    @{mentionSlug(device)} · {device.name}
+                    @{mentionSlug(device)} ·{" "}
+                    <span className="[unicode-bidi:isolate]" dir="auto">
+                      {device.name}
+                    </span>
                   </button>
                 </li>
               ))}
             </ul>
           ) : mentioned.length > 0 ? (
             <p className="mt-1 text-xs text-muted">
-              To: {mentioned.map((d) => d.name).join(", ")}
+              To:{" "}
+              {mentioned.map((d, i) => (
+                <span key={d.id}>
+                  {i > 0 ? ", " : ""}
+                  <span className="[unicode-bidi:isolate]" dir="auto">
+                    {d.name}
+                  </span>
+                </span>
+              ))}
             </p>
           ) : null}
         </div>
-        {steering && onStop ? (
+        {dictating ? <DictationStrip dictation={dictation} /> : null}
+        {voice !== undefined ? (
+          <MicButton
+            dictation={dictation}
+            configured={sttConfigured}
+            disabled={!enabled}
+            setupOpen={setupOpen}
+            onOpenSetup={() => setSetupOpen((open) => !open)}
+            setupId={setupId}
+            shortcut={dictationPrefs.dictationShortcut}
+          />
+        ) : null}
+        {steering && onStop && !dictating ? (
           <button
             type="button"
             data-testid="composer-stop"
@@ -824,7 +971,7 @@ export function Composer({
           type="submit"
           disabled={!canSend}
           title={steering ? `Send now to ${steerTo ?? "the bot"}` : undefined}
-          className="min-h-11 shrink-0 rounded-card bg-accent px-2 text-sm md:px-4 font-medium text-accent-fg disabled:opacity-40"
+          className={`min-h-11 shrink-0 rounded-card bg-accent px-2 text-sm md:px-4 font-medium text-accent-fg disabled:opacity-40 ${dictating ? "hidden" : ""}`}
         >
           {sending
             ? uploading
@@ -839,26 +986,6 @@ export function Composer({
         <div className="mt-1.5 flex flex-wrap items-center gap-2">
           {composerAccessory}
         </div>
-      ) : null}
-      {voice?.stt ? (
-        <VoiceInput
-          botId={voice.botId}
-          disabled={!enabled}
-          onBusy={setVoiceBusy}
-          onTranscript={(text, opts) => {
-            const next = draft ? `${draft}\n${text}` : text;
-            if (next.length > LIMITS.messageText)
-              throw new Error("message too long");
-            shiftTokens(draft, next);
-            setDraft(next);
-            draftNow.current = next;
-            if (opts?.autoSend) {
-              void submit(next);
-            } else {
-              box.current?.focus();
-            }
-          }}
-        />
       ) : null}
       {lightbox ? (
         <ImageLightbox

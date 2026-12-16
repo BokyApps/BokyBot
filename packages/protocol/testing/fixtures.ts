@@ -979,6 +979,10 @@ export const events: Event[] = [
       preferences: {
         themeScheme: "catppuccin",
         themeMode: "dark",
+        dictationAutoSend: false,
+        dictationLanguage: "af",
+        dictationVocabulary: "BokyBot, Hilda",
+        dictationShortcut: "Ctrl+Shift+Space",
       },
     },
   },

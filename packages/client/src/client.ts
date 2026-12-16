@@ -1882,6 +1882,17 @@ export class HubClient {
     return this.#request("device.deny", { userCode });
   }
 
+  /**
+   * Renames one of this user's active devices, or resets it back to its default name when
+   * `name` is `null`. Does not require recent sign-in.
+   */
+  deviceRename(
+    deviceId: DeviceId,
+    name: string | null,
+  ): Promise<ResultOf<typeof ClientToHub, "device.rename">> {
+    return this.#request("device.rename", { deviceId, name });
+  }
+
   /** Revokes one of this user's devices: its key stops working at once. Needs step-up. */
   deviceRevoke(
     deviceId: DeviceId,

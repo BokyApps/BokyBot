@@ -408,6 +408,11 @@ export const Device = z.object({
   /** The device's owner. Only the owner and `sharedWith` users can target it. */
   userId: UserId,
   name: Name,
+  /**
+   * Original default name captured before the owner gave the device a custom name.
+   * Preserved so the device's prompt handle stays stable and the user can reset to default.
+   */
+  defaultName: Name.optional(),
   kind: DeviceKind,
   /** Last report from the node. Absent for a paired device that never connected. */
   info: DeviceInfo.optional(),

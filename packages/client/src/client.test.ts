@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
+  DEFAULT_UI_PREFERENCES,
   decodeFrame,
   ErrorCode,
   type Event,
@@ -1408,10 +1409,7 @@ describe("the push calls the browser makes (H-31)", () => {
     await live(phone);
 
     const initial = await desktop.userPreferencesGet();
-    expect(initial.preferences).toEqual({
-      themeScheme: "default",
-      themeMode: "system",
-    });
+    expect(initial.preferences).toEqual({ ...DEFAULT_UI_PREFERENCES });
 
     await desktop.userPreferencesSet({
       themeScheme: "tokyo-night",
@@ -1421,6 +1419,7 @@ describe("the push calls the browser makes (H-31)", () => {
       () => phone.store.getState().uiPreferences?.themeScheme === "tokyo-night",
     );
     expect(phone.store.getState().uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
       themeScheme: "tokyo-night",
       themeMode: "dark",
     });
@@ -1430,9 +1429,46 @@ describe("the push calls the browser makes (H-31)", () => {
       () => desktop.store.getState().uiPreferences?.themeMode === "light",
     );
     expect(desktop.store.getState().uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
       themeScheme: "tokyo-night",
       themeMode: "light",
     });
+  });
+
+  test("voice dictation preferences sync live across clients without touching the theme", async () => {
+    const hub = await startHub();
+    const desktop = makeClient(hub);
+    const phone = makeClient(hub);
+    await desktop.connect();
+    await phone.connect();
+    await live(desktop);
+    await live(phone);
+
+    await desktop.userPreferencesSet({
+      dictationAutoSend: true,
+      dictationLanguage: "af",
+      dictationVocabulary: "BokyBot, Hilda",
+      dictationShortcut: "Ctrl+Alt+D",
+    });
+    await waitFor(
+      () => phone.store.getState().uiPreferences?.dictationLanguage === "af",
+    );
+    expect(phone.store.getState().uiPreferences).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
+      dictationAutoSend: true,
+      dictationLanguage: "af",
+      dictationVocabulary: "BokyBot, Hilda",
+      dictationShortcut: "Ctrl+Alt+D",
+    });
+
+    await phone.userPreferencesSet({ dictationShortcut: "" });
+    await waitFor(
+      () => desktop.store.getState().uiPreferences?.dictationShortcut === "",
+    );
+    expect(desktop.store.getState().uiPreferences?.themeScheme).toBe("default");
+    await expect(
+      desktop.userPreferencesSet({ dictationLanguage: "english" as "en" }),
+    ).rejects.toThrow();
   });
 });
 

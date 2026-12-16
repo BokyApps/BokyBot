@@ -49,7 +49,7 @@ import type {
   UiPreferences,
   VaultItem,
 } from "@bokybot/protocol";
-import { TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
+import { sameUiPreferences, TERMINAL_RUN_STATUSES } from "@bokybot/protocol";
 
 // ── State ───────────────────────────────────────────────────────────────────────
 
@@ -1969,12 +1969,7 @@ export function createStore(initial: HubState = initialState): HubStore {
     },
     hydrate: (snapshot) => set(fromSnapshot(snapshot)),
     setUiPreferences: (preferences) => {
-      if (
-        state.uiPreferences?.themeScheme === preferences.themeScheme &&
-        state.uiPreferences?.themeMode === preferences.themeMode
-      ) {
-        return;
-      }
+      if (sameUiPreferences(state.uiPreferences, preferences)) return;
       set({ ...state, uiPreferences: preferences });
     },
     reset: () => set(initialState),

@@ -107,7 +107,7 @@ export function resolveEffectiveApprovalMode(
   storage: ModeStorage,
   input: {
     userId: UserId;
-    bot: Pick<Bot, "id" | "sandbox">;
+    bot: Pick<Bot, "id" | "sandbox"> & Partial<Pick<Bot, "userId">>;
     deviceId: DeviceId | null;
     ownerRequest: boolean;
     /** The call's tool name: a Hub configuration change never gets the sandbox's Yolo. */
@@ -124,7 +124,13 @@ export function resolveEffectiveApprovalMode(
           input.deviceId,
         );
   if (!input.ownerRequest) {
-    return stricterMode(defaultMode, override ?? defaultMode);
+    let mode = stricterMode(defaultMode, override ?? defaultMode);
+    // A member running someone else's shared bot cannot run looser than the bot owner's
+    // account default mode.
+    if (input.bot.userId !== undefined && input.bot.userId !== input.userId) {
+      mode = stricterMode(mode, defaultModeOf(storage, input.bot.userId));
+    }
+    return mode;
   }
   const configChange =
     input.deviceId === null &&

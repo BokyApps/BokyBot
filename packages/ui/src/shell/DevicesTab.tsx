@@ -149,6 +149,31 @@ export function DevicesTab({
     }
   };
 
+  const rename = async (
+    device: Device,
+    name: string | null,
+  ): Promise<boolean> => {
+    if (running.current) return false;
+    running.current = true;
+    setInFlight(true);
+    setMessage(undefined);
+    try {
+      const r = await client.deviceRename(device.id, name);
+      setMessage(
+        name === null
+          ? `Reset device name to ${r.device.name}.`
+          : `Renamed to ${r.device.name}.`,
+      );
+      return true;
+    } catch {
+      setMessage(ACTION_FAILED);
+      return false;
+    } finally {
+      running.current = false;
+      setInFlight(false);
+    }
+  };
+
   const revoke = (device: Device) =>
     void run(async () => {
       const r = await client.deviceRevoke(device.id);
@@ -373,6 +398,7 @@ export function DevicesTab({
         // A device shared with us follows its owner's policy (H-13), so there is nothing to
         // open on it.
         canManage={(d) => d.userId === owner?.id}
+        onRename={rename}
         onManage={manage}
         editorFor={settingsFor}
         {...(auth
