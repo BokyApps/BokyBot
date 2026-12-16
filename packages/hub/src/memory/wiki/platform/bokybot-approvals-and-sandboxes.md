@@ -1,7 +1,7 @@
 ---
 title: "Approvals and sandboxes"
 summary: "Why bots ask before acting, the approval modes, the Approval brain, and the sandbox a run gets"
-updated: "2026-11-29"
+updated: "2026-12-16"
 sources: []
 ---
 # Approvals and sandboxes
@@ -55,24 +55,28 @@ The three modes:
 
 - **Paranoid** — Ask me before running actions (strict checks). Every write, command and
   destructive call asks you directly; Boss is never consulted.
-- **Auto** (the default) — Boss approves automatically, including destructive actions; only
-  asks you in plain English if Boss thinks it should be denied. Boss reviews writes, commands,
-  destructive actions (shell commands the Hub rates destructive included), root (`sudo`)
+- **Auto** (the default) — Routine actions run automatically. The Approval brain reviews high-risk
+  actions — destructive actions (shell commands the Hub rates destructive included), root (`sudo`)
   commands, calls on a run that read untrusted content, re-reading a place a secret was found,
-  and background task or routine calls. Boss's default is to allow; it says no only when an
-  action is clearly a bad idea, and then the approval card shows **Why Boss thinks you should
-  deny this** with Boss's one or two sentences, above Deny and Allow. A routine that runs
-  unattended can't show a card, so a call Boss won't approve there is refused with Boss's reason.
+  and background task or routine calls — and only asks you, in plain English, when something looks
+  wrong. Its default is to allow; it says no only when an action is clearly a bad idea, and then
+  the approval card shows **Why the Approval brain thinks you should deny this** with one or two
+  sentences, above Deny and Approve. A routine that runs unattended can't show a card, so a call
+  the Approval brain won't approve there is refused with its reason.
 - **Yolo** — No approvals at all. Every call runs at once with no card and no Boss review,
   root commands, screen control, email-started writes and always-ask tools included.
 
-Boss here is the **Approval brain**: pick it in **Settings → Brains** with **Use for
-approvals** (a ready Claude Code or Codex account, or an enabled API brain, which judges with
-the model picked on its card). When none is picked, or the picked one is unavailable, Boss's own
-brain reviews, then the requesting bot's brain. If no brain can review at all, an ordinary
-write or command is allowed and logged (fail open), but a destructive, root or secret-place
-action is not: it asks you, saying Boss couldn't review it (fail closed). Only one brain judges
-at a time, and its card shows a green **Approvals** badge even when closed.
+The **Approval brain** can be picked in **Settings → Brains** with **Use for approvals** (or
+viewed and opened from **Settings → Security and Approvals**): choose a ready Claude Code, Codex,
+or Grok account, or an enabled API brain. Antigravity is blocked for approvals because automated
+approval checks risk breaching Google's Terms of Service — pick Claude Code, Codex, Grok, or an
+API brain instead. When set to Automatic (or if the picked brain is unavailable), Auto tries
+Boss's brain, Boss's backup brain, the requesting bot's brain, the owner's ready eligible harness
+accounts (Claude Code, Codex, Grok), and finally the run user's own enabled API providers. Partial
+answers or safety refusals stop fallback immediately and ask you. If no brain can review at all,
+a high-risk or tainted action asks you with a clear note explaining the Approval brain wasn't
+available (fail closed). Only one brain judges at a time, and its card shows a green **Approvals**
+badge even when closed.
 The same Approval brain also runs the **progress check** on long runs, chats and project cards (every 10
 minutes: still moving, or stuck?); it only adds a line to the trace and never stops a run
 (see [[bokybot-chat]], "Long runs and the progress check").

@@ -322,7 +322,8 @@ export function createBrains(options: BrainHandlerOptions): {
           if (
             brain?.kind === "harness" &&
             brain.runtimeId !== "claude-code" &&
-            brain.runtimeId !== "codex" && brain.runtimeId !== "grok"
+            brain.runtimeId !== "codex" &&
+            brain.runtimeId !== "grok"
           ) {
             throw new RpcError(
               ErrorCode.InvalidParams,

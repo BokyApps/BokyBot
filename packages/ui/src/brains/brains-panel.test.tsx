@@ -1211,14 +1211,18 @@ test("only one brain judges approvals: picking another harness or an API brain m
   expect(approvalCards(q)).toEqual([]);
 });
 
-test("Antigravity explains the Terms of Service risk and never offers approval review",async()=>{
-    const h=hub();
-    const grok=h.state.harnesses.find(x=>x.id==="grok");
-    if(!grok)throw new Error("missing fixture");
-    h.state.harnesses.push({...grok,id:"antigravity"});
-    const card=await open(row(await h.open(),"Antigravity – default"));
-    expect(card.getByText("Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead.")).toBeTruthy();
-    expect(card.queryByRole("button",{name:"Use for approvals"})).toBeNull();
+test("Antigravity explains the Terms of Service risk and never offers approval review", async () => {
+  const h = hub();
+  const grok = h.state.harnesses.find((x) => x.id === "grok");
+  if (!grok) throw new Error("missing fixture");
+  h.state.harnesses.push({ ...grok, id: "antigravity" });
+  const card = await open(row(await h.open(), "Antigravity – default"));
+  expect(
+    card.getByText(
+      "Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead.",
+    ),
+  ).toBeTruthy();
+  expect(card.queryByRole("button", { name: "Use for approvals" })).toBeNull();
 });
 
 test("Use for approvals is offered only on ready Claude Code, Grok and Codex accounts and enabled API brains", async () => {
@@ -1239,7 +1243,11 @@ test("Use for approvals is offered only on ready Claude Code, Grok and Codex acc
       card.queryByRole("button", { name: "Use for approvals" }),
     ).toBeNull();
   }
-  for (const title of ["Grok – default","Claude Code – Personal", "DeepSeek"]) {
+  for (const title of [
+    "Grok – default",
+    "Claude Code – Personal",
+    "DeepSeek",
+  ]) {
     const card = await open(row(q, title));
     expect(approvalToggle(card)).toBeTruthy();
   }

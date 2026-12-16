@@ -33,7 +33,11 @@ import { join, sep } from "node:path";
 import { type AttachmentMediaType, LIMITS } from "@bokybot/protocol";
 import { attachmentMediaType } from "../attachments/store.ts";
 import { accountDirs } from "../runtimes/account-home.ts";
-import { GROK_ACTING_TOOLS as DENIED, GROK_NO_CREDITS, grokOutOfCredits } from "../runtimes/grok.ts";
+import {
+  GROK_ACTING_TOOLS as DENIED,
+  GROK_NO_CREDITS,
+  grokOutOfCredits,
+} from "../runtimes/grok.ts";
 import { harnessEnv, run } from "../runtimes/scan.ts";
 import type { RuntimeInstall } from "../runtimes/types.ts";
 import {

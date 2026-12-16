@@ -26,7 +26,15 @@
  * judge that failed or never ran.
  */
 import { randomUUID } from "node:crypto";
-import { APPROVAL_UNAVAILABLE_LEAD, APPROVAL_UNCLEAR_LEAD, approvalReviewKind, type Bot, type Risk, type TrustSource, type UserId } from "@bokybot/protocol";
+import {
+  APPROVAL_UNAVAILABLE_LEAD,
+  APPROVAL_UNCLEAR_LEAD,
+  approvalReviewKind,
+  type Bot,
+  type Risk,
+  type TrustSource,
+  type UserId,
+} from "@bokybot/protocol";
 import type { ResolvedModel } from "../agent/loop.ts";
 import type { LlmFinishReason } from "../providers/types.ts";
 import { stripInvisible } from "../tools/types.ts";
@@ -62,7 +70,7 @@ export interface JudgeInput {
    * or delegating bot (`task`) — then the request is the task's prompt, not a live message.
    */
   requestSource?: "user" | "task" | "delegated";
-  originRequest?: {text:string;source:"user"|"task"};
+  originRequest?: { text: string; source: "user" | "task" };
   /**
    * RA-23: what the request refers to ("it", "that VM"). Unlike the request and the action
    * this is never refused for being long or containing hidden characters: it is only shown
@@ -144,11 +152,15 @@ export function bossUnavailableVerdict(
 /** Cleans Boss's explanation for the card: visible text only, one paragraph, clipped. */
 export function cleanBossReason(raw: string): string | undefined {
   let text = stripInvisible(raw)
-    .replace(/(?:<<<|>>>)|\b(?:CONTEXT|ORIGIN|REQUEST|ACTION)-[0-9a-f]{12}\b/g, "")
+    .replace(
+      /(?:<<<|>>>)|\b(?:CONTEXT|ORIGIN|REQUEST|ACTION)-[0-9a-f]{12}\b/g,
+      "",
+    )
     .replace(/\s+/g, " ")
     .trim();
   if (text === "") return undefined;
-  if(approvalReviewKind(text)!=="deny") text=`Approval brain says: ${text}`;
+  if (approvalReviewKind(text) !== "deny")
+    text = `Approval brain says: ${text}`;
   return text.length > MAX_BOSS_REASON
     ? `${text.slice(0, MAX_BOSS_REASON - 1).trimEnd()}…`
     : text;
@@ -174,8 +186,7 @@ export function parseBossReply(reply: string): JudgeVerdict {
   }
   return {
     verdict: "escalate",
-    reason:
-      `${APPROVAL_UNCLEAR_LEAD}. Check it before allowing it.`,
+    reason: `${APPROVAL_UNCLEAR_LEAD}. Check it before allowing it.`,
   };
 }
 
@@ -299,14 +310,14 @@ export function createModelJudge(options: {
   onOutcome?: (
     outcome: JudgeOutcome,
     detail: { fallback: JudgeVerdict["verdict"] } | undefined,
-    action: {tool:string;botId:Bot["id"]},
+    action: { tool: string; botId: Bot["id"] },
   ) => void;
 }): Judge {
   return async (input) => {
-    const action={tool:input.tool,botId:input.bot.id};
+    const action = { tool: input.tool, botId: input.bot.id };
     const unavailable = (outcome: "failed" | "no-model"): JudgeVerdict => {
       const verdict = bossUnavailableVerdict(input);
-      options.onOutcome?.(outcome, { fallback: verdict.verdict },action);
+      options.onOutcome?.(outcome, { fallback: verdict.verdict }, action);
       return verdict;
     };
     const model = options.provider(input.bot, input.userId);
@@ -327,7 +338,11 @@ export function createModelJudge(options: {
             "This run is a background task: the request below is the task's prompt, not a message the user typed just now.",
           ]
         : []),
-      ...(input.requestSource==="delegated"?["This run was delegated by another bot. The request below is its delegation, not the user's own words."]:[]),
+      ...(input.requestSource === "delegated"
+        ? [
+            "This run was delegated by another bot. The request below is its delegation, not the user's own words.",
+          ]
+        : []),
       ...(input.secretPlaceAt !== undefined
         ? [
             `PLACE THAT HELD A SECRET: a password, key or token was found at a place this action reaches on ${isoDay(input.secretPlaceAt)}. Ordinary work there is fine; moving or revealing the secret is not.`,
@@ -338,12 +353,14 @@ export function createModelJudge(options: {
     const body = [
       ...notes,
       ...contextBlock(input.context, fence),
-      ...(input.originRequest?[
-        `The user's original request that led to this delegated run / background task (${input.originRequest.source==="task"?"task prompt":"user message"}):`,
-        `<<<ORIGIN-${fence}`,
-        showClipped(input.originRequest.text,MAX_REQUEST,fence),
-        `ORIGIN-${fence}>>>`,
-      ]:[]),
+      ...(input.originRequest
+        ? [
+            `The user's original request that led to this delegated run / background task (${input.originRequest.source === "task" ? "task prompt" : "user message"}):`,
+            `<<<ORIGIN-${fence}`,
+            showClipped(input.originRequest.text, MAX_REQUEST, fence),
+            `ORIGIN-${fence}>>>`,
+          ]
+        : []),
       `<<<REQUEST-${fence}`,
       input.request.trim() === ""
         ? "(no user request)"
@@ -356,11 +373,10 @@ export function createModelJudge(options: {
       `ACTION-${fence}>>>`,
     ].join("\n");
     const unclear = (): JudgeVerdict => {
-      options.onOutcome?.("failed", { fallback: "escalate" },action);
+      options.onOutcome?.("failed", { fallback: "escalate" }, action);
       return {
         verdict: "escalate",
-        reason:
-          "Boss gave an unclear or incomplete reply, so this wasn't approved automatically. Check it before allowing it.",
+        reason: `${APPROVAL_UNCLEAR_LEAD}, so this wasn't approved automatically. Check it before allowing it.`,
       };
     };
     let started = false;
@@ -380,7 +396,7 @@ export function createModelJudge(options: {
       })) {
         if (e.type === "text") {
           if (doneReason !== null) return unclear();
-          started=true;
+          started = true;
           text += e.text;
           if (text.length > MAX_REPLY) return unclear();
         } else if (e.type === "tool_call") {
@@ -401,9 +417,14 @@ export function createModelJudge(options: {
     if (doneReason === "length" || doneReason === "tool_calls") {
       return unclear();
     }
-    if (signal.aborted || doneReason !== "stop") return started ? unclear() : unavailable("failed");
+    if (signal.aborted || doneReason !== "stop")
+      return started ? unclear() : unavailable("failed");
     const verdict = parseBossReply(text);
-    options.onOutcome?.(verdict.verdict === "allow" ? "allowed" : "escalated",undefined,action);
+    options.onOutcome?.(
+      verdict.verdict === "allow" ? "allowed" : "escalated",
+      undefined,
+      action,
+    );
     return verdict;
   };
 }

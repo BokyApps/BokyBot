@@ -501,10 +501,17 @@ export function HarnessBrainCard({
             {state.detail}
           </p>
         ) : null}
-        {runtimeId==="antigravity" ? <p className="text-xs text-muted">{"Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead."}</p>:null}
+        {runtimeId === "antigravity" ? (
+          <p className="text-xs text-muted">
+            {
+              "Antigravity can't be used as the Approval brain because automated approval checks risk breaching Google's Terms of Service. Pick Claude Code, Codex, Grok, or an API brain instead."
+            }
+          </p>
+        ) : null}
         {approvalUnavailable ? (
           <p className="text-danger">
-            This Approval brain is unavailable. Auto will try your other eligible brains.
+            This Approval brain is unavailable. Auto will try your other
+            eligible brains.
           </p>
         ) : null}
         <BrainUsage

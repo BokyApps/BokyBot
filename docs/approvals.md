@@ -53,28 +53,34 @@ migration v126 rewrote stored ones.
 | Mode | Picker text | Device policy |
 | --- | --- | --- |
 | **Paranoid** | Ask me before running actions (strict checks). | read `auto`; write, exec, destructive `ask`; no Boss |
-| **Auto** (default) | Boss approves automatically, including destructive actions; only asks you in plain English if Boss thinks it should be denied. | read, write, exec `auto`; destructive `ask` with `judge: true` |
+| **Auto** (default) | Routine actions run automatically. The Approval brain reviews high-risk actions and only asks you, in plain English, when something looks wrong. | read, write, exec `auto`; destructive `ask` with `judge: true` |
 | **Yolo** | No approvals at all. | everything `auto`, tainted included |
 
 **Paranoid** asks you directly about every write, command, destructive, tainted, secret-place
 (H-66), root and always-ask call.
 
-**Auto** sends everything that would ask to **Boss** first (`packages/hub/src/approvals/judge.ts`):
+**Auto** lets routine reads, normal file edits, and normal non-destructive commands run automatically via deterministic Hub rules, and sends high-risk calls to the **Approval brain** (`packages/hub/src/approvals/judge.ts`):
 destructive calls (shell-risk promotions included), root commands, tainted runs, re-reading a place
-a secret was found, background task and routine calls. Boss's default is ALLOW; it replies
+a secret was found, background task and routine calls. The Approval brain's default is ALLOW; it replies
 `DENY: <one or two plain-English sentences>` only when the action is clearly a bad idea. That
 reason is stored on the approval as `bossReason` (migration v126, `approvals.boss_reason`) and the
-card shows it under **Why Boss thinks you should deny this**, above Deny and Allow. A long request
+card shows it under **Why the Approval brain thinks you should deny this**, above Deny and Allow. A long request
 or command is clipped with a note, never refused as unshowable. An unattended routine can't show
-a card, so a call Boss won't approve there is refused with Boss's reason.
+a card, so a call the Approval brain won't approve there is refused with its reason.
 
-Which brain is Boss: the configured Approval brain (`brain.approval.set`) if it resolves; else
-the user's primary bot's (Boss's) brain; else the requesting bot's brain; else, for the Hub owner,
-any enabled ready Claude Code or Codex account. An unclear reply from Boss always asks you. If
-Boss can't answer at all (no brain, an error, a timeout):
+Which brain reviews approvals (`packages/hub/src/wire/security.ts`, `packages/hub/src/approvals/judge-chain.ts`):
+1. The explicitly configured Approval brain (`brain.approval.set`, API or ready Claude Code / Codex / Grok account);
+2. The user's primary bot's (Boss's) brain, then Boss's `backupBrain`;
+3. The requesting bot's brain;
+4. For the Hub owner, all enabled ready accounts across Claude Code, Codex, and Grok (`grok-4.7`);
+5. As final fallback, the run user's own enabled API providers (never charging the owner for a member's run, and never running owner harnesses for member runs).
+
+**Antigravity** is never eligible as an Approval brain because automated approval checks risk breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead.
+
+Short infrastructure failures before any output (unready/missing accounts, expired OAuth, usage limits, transport errors) advance to the next eligible brain (with a cooldown on auth/quota failures). Partial answers, unclear replies, or upstream content/safety refusals (e.g. HTTP 403 `permission-denied`) stop fallback immediately and always escalate to you (never failing open). If no brain can answer at all:
 
 - **fail open** for an untainted routine call (not destructive, not root, not a secret place): allowed and logged;
-- **fail closed** for a destructive, root, secret-place, or tainted call (and any unclear, truncated, or tool-calling reply from Boss): it asks you, with a `bossReason` saying Boss couldn't review it.
+- **fail closed** for a destructive, root, secret-place, or tainted call (and any unclear, truncated, refused, or tool-calling reply): it asks you with a neutral informational callout explaining that the Approval brain couldn't check it or left it to you.
 
 Auto still asks you directly, without Boss, for: a mail-started run's writes, an external app
 call or a harness's own approval request, an always-ask tool (an MCP tool set to always ask,
@@ -100,6 +106,9 @@ Read/Write/Commands/Destructive policy grid in **Devices** are gone.
 
 - **Default approval mode**: Paranoid, Auto or Yolo (`users.approval_mode`, absent = Auto),
   set with `user.setApprovalMode`.
+- **Approval brain**: shows which brain reviews high-risk actions in Auto mode (or Automatic
+  fallback across your ready eligible brains, skipping Antigravity) with a 1-tap **Change in
+  Brains** link.
 - **Per-bot, per-device overrides**: for each bot with full system access
   (`sandbox.mode === "host"`) and each device it may use, `Default | Paranoid | Auto | Yolo`.
   Stored in `bot_device_approval_modes (user_id, bot_id, device_id, mode)` (migration v127),

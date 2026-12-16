@@ -76,7 +76,6 @@ export const GROK_ACTING_TOOLS = [
   "scheduler_list",
 ].join(",");
 
-
 /** What Grok must ask about: everything that changes or reaches outside the sandbox. */
 export const GROK_ASK_ALL = {
   permissions: { ask: ["Bash", "Edit", "Write", "WebFetch", "MCPTool"] },

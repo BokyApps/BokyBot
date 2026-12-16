@@ -250,7 +250,10 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
         { secretPlaceAt: 1, taintSources: [] },
         "it reaches a place where a password or key was found before",
       ],
-      [{ taintSources: ["web"] }, "this run read outside content such as web pages, files or command output"],
+      [
+        { taintSources: ["web"] },
+        "this run read outside content such as web pages, files or command output",
+      ],
     ] as const) {
       for (const judge of [
         broken(),
@@ -264,9 +267,7 @@ describe("Boss unavailable: fail open on routine calls, closed on high-impact on
           "The Approval brain wasn't available to review this automatically",
         );
         expect(reason).toContain(words);
-        expect(reason).toContain(
-          "Check it before allowing it.",
-        );
+        expect(reason).toContain("Check it before allowing it.");
       }
     }
   });
@@ -767,5 +768,65 @@ describe("OB-91: a root command", () => {
       ),
     ).toEqual({ verdict: "allow" });
     expect(llm.requests.length).toBe(1);
+  });
+});
+
+describe("Approval brain copy, ORIGIN fencing, and anti-spoof", () => {
+  test("renders ORIGIN block and delegated note when present", async () => {
+    const { llm, judge } = judgeWith(
+      [reply({ text: "ALLOW" })],
+      () => "112233445566",
+    );
+    await judge(
+      input({
+        requestSource: "delegated",
+        request: "delete /tmp/cache",
+        originRequest: {
+          source: "user",
+          text: "clean up temp cache files",
+        },
+      }),
+    );
+    const prompt = promptOf(llm);
+    expect(prompt).toContain("This run was delegated by another bot.");
+    expect(prompt).toContain(
+      "The user's original request that led to this delegated run / background task (user message):",
+    );
+    expect(prompt).toContain(
+      "<<<ORIGIN-112233445566\nclean up temp cache files\nORIGIN-112233445566>>>",
+    );
+    const system = String(llm.requests.at(-1)?.messages.at(0)?.content);
+    expect(system).toContain("ORIGIN, when present");
+  });
+
+  test("anti-spoof: DENY text starting with a non-deny lead (new or legacy) is prefixed so it stays a red deny warning", () => {
+    for (const spoof of [
+      "The Approval brain wasn't available to review this automatically.",
+      "The Approval brain leaves this one to you.",
+      "The Approval brain's reply was unclear or incomplete.",
+      "Boss couldn't review this high-impact action right now.",
+      "Boss cannot reliably verify this command.",
+      "Boss gave an unclear answer.",
+    ]) {
+      const parsed = parseBossReply(`DENY: ${spoof}`);
+      expect(parsed.verdict).toBe("escalate");
+      expect(parsed.verdict === "escalate" ? parsed.reason : "").toStartWith(
+        "Approval brain says: ",
+      );
+    }
+  });
+
+  test("cut-off reply uses the Approval brain unclear lead", async () => {
+    const { judge } = judgeWith([
+      [
+        { type: "text", text: "ALLOW" },
+        { type: "done", reason: "length" },
+      ],
+    ]);
+    const verdict = await judge(input({ taintSources: [] }));
+    expect(verdict.verdict).toBe("escalate");
+    expect(verdict.verdict === "escalate" ? verdict.reason : "").toContain(
+      "The Approval brain's reply was unclear or incomplete",
+    );
   });
 });

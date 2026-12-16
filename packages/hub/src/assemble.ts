@@ -148,8 +148,10 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     ...ctx,
     boot,
     modelFor,
-    resolveBrainApi: (userId,ref,botId)=>approvalModelUsable(boot.storage,userId,ref)
-      ? providersLater().resolveRef(userId,ref,botId,undefined,userId):null,
+    resolveBrainApi: (userId, ref, botId) =>
+      approvalModelUsable(boot.storage, userId, ref)
+        ? providersLater().resolveRef(userId, ref, botId, undefined, userId)
+        : null,
     resolveApprovalApi: (ref, requester) =>
       approvalModelUsable(boot.storage, BOOTSTRAP_USER_ID, ref)
         ? providersLater().resolveRef(

@@ -393,12 +393,24 @@ test("brain.approval.get and brain.approval.set manage the Hub-wide Approval Bra
     h.storage.audit.list(h.owner.user.id, { kind: "brain.approval" }),
   ).toHaveLength(1);
 
-  const grok={kind:"harness",runtimeId:"grok",accountId:"default"} as const;
-  expect(await h.call("brain.approval.set",{brain:grok})).toEqual({brain:grok});
+  const grok = {
+    kind: "harness",
+    runtimeId: "grok",
+    accountId: "default",
+  } as const;
+  expect(await h.call("brain.approval.set", { brain: grok })).toEqual({
+    brain: grok,
+  });
   expect(h.storage.runtimeSettings.enabled("grok")).toBe(true);
-  const error=await h.failure(()=>h.call("brain.approval.set",{brain:{...grok,runtimeId:"antigravity"}}));
+  const error = await h.failure(() =>
+    h.call("brain.approval.set", {
+      brain: { ...grok, runtimeId: "antigravity" },
+    }),
+  );
   expect(error.code).toBe(ErrorCode.InvalidParams);
-  expect(error.message).toContain("risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead");
+  expect(error.message).toContain(
+    "risks breaching Google's Terms of Service — choose Claude Code, Codex, Grok, or an API brain instead",
+  );
 
   // Setting a tested API model with reasoning works and replaces the harness.
   const api: BotBrain = {

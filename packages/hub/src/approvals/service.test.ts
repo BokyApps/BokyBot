@@ -1008,22 +1008,27 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
     });
 
     test("an unavailable Approval brain asks for destructive, root, tainted and secret-place calls", async () => {
-      const { judge } = judging(() => "throw");
-      const h = setup({
-        judge,
-        recordedSource: (call) =>
-          String(call.args.command ?? "").includes("secrets")
-            ? SECRET_AT
-            : null,
-      });
-      h.setMode(h.alice.user.id, h.alice.device.id, "auto");
       for (const [command, words] of [
-        ["make build","this run read outside content"],
+        ["make build", "this run read outside content"],
         ["rm -rf build", "it can delete or overwrite things"],
         ["sudo systemctl restart nginx", "it runs as root"],
-        ["cat secrets/notes.txt", "it reaches a place where a password or key was found before"],
+        [
+          "cat secrets/notes.txt",
+          "it reaches a place where a password or key was found before",
+        ],
       ] as const) {
-        const waiting = h.approvals.authorize(shellCall(h, command,{tainted:command==="make build"}));
+        const { judge } = judging(() => "throw");
+        const h = setup({
+          judge,
+          recordedSource: (call) =>
+            String(call.args.command ?? "").includes("secrets")
+              ? SECRET_AT
+              : null,
+        });
+        h.setMode(h.alice.user.id, h.alice.device.id, "auto");
+        const waiting = h.approvals.authorize(
+          shellCall(h, command, { tainted: command === "make build" }),
+        );
         const card = await h.pending(h.alice.user.id);
         expect(card.bossReason).toContain(
           "The Approval brain wasn't available to review this automatically",
@@ -1031,7 +1036,86 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
         expect(card.bossReason).toContain(words);
         await h.respond(h.alice.user.id, card, "deny");
         expect((await waiting).decision).toBe("deny");
+        h.approvals.close();
+        h.storage.close();
       }
+    });
+
+    test("delegated runs pass requestSource 'delegated' and walk parentRunId for originRequest (capped at 16 hops, user-scoped)", async () => {
+      const { seen, judge } = judging(() => ({ verdict: "allow" }));
+      const h = setup({ judge });
+      h.setMode(h.alice.user.id, h.alice.device.id, "auto");
+      const rootMsg = h.storage.messages.create(h.alice.user.id, {
+        id: newId("message"),
+        conversationId: h.alice.conversation.id,
+        role: "user",
+        text: "clean the build artifacts on my server",
+        final: true,
+        createdAt: T0 + 10,
+      });
+      const rootRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        trigger: "user",
+        triggerMessageId: rootMsg.id,
+        status: "running",
+        startedAt: T0 + 10,
+      });
+      const orderMsg = h.storage.messages.create(h.alice.user.id, {
+        id: newId("message"),
+        conversationId: h.alice.conversation.id,
+        role: "user",
+        requestedBy: { botId: h.alice.bot.id, name: h.alice.bot.name },
+        text: "please remove build/",
+        final: true,
+        createdAt: T0 + 11,
+      });
+      const delegatedRun = h.storage.runs.create(h.alice.user.id, {
+        id: newId("run"),
+        conversationId: h.alice.conversation.id,
+        botId: h.alice.bot.id,
+        parentRunId: rootRun.id,
+        trigger: "delegation",
+        triggerMessageId: orderMsg.id,
+        status: "running",
+        startedAt: T0 + 11,
+      });
+      expect(
+        await h.approvals.authorize(
+          shellCall(h, "rm -rf build", { runId: delegatedRun.id }),
+        ),
+      ).toEqual({ decision: "allow", via: "model" });
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.requestSource).toBe("delegated");
+      expect(seen[0]?.request).toBe("please remove build/");
+      expect(seen[0]?.originRequest).toEqual({
+        source: "user",
+        text: "clean the build artifacts on my server",
+      });
+
+      // Chain deeper than 16 hops stops walking and omits originRequest.
+      let parentId = rootRun.id;
+      for (let i = 0; i < 17; i++) {
+        const hop = h.storage.runs.create(h.alice.user.id, {
+          id: newId("run"),
+          conversationId: h.alice.conversation.id,
+          botId: h.alice.bot.id,
+          parentRunId: parentId,
+          trigger: "delegation",
+          triggerMessageId: orderMsg.id,
+          status: "running",
+          startedAt: T0 + 20 + i,
+        });
+        parentId = hop.id;
+      }
+      expect(
+        await h.approvals.authorize(
+          shellCall(h, "rm -rf build", { runId: parentId }),
+        ),
+      ).toEqual({ decision: "allow", via: "model" });
+      expect(seen[1]?.originRequest).toBeUndefined();
+
       h.approvals.close();
       h.storage.close();
     });

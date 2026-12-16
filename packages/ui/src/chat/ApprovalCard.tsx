@@ -25,7 +25,12 @@ import type {
   ClientToHub,
   ParamsIn,
 } from "@bokybot/protocol";
-import { approvalReviewKind, type ApprovalReviewKind, ErrorCode, SECRET_WRITE_FILE_TOOL } from "@bokybot/protocol";
+import {
+  type ApprovalReviewKind,
+  approvalReviewKind,
+  ErrorCode,
+  SECRET_WRITE_FILE_TOOL,
+} from "@bokybot/protocol";
 import type { ReactElement } from "react";
 import { visible } from "../shared/text.ts";
 
@@ -336,16 +341,20 @@ export function approvalOutcome(approval: Approval): string {
 }
 
 export const APPROVAL_REVIEW_HEADINGS = {
-  deny:"Why the Approval brain thinks you should deny this",
-  unavailable:"The Approval brain couldn't check this one",
-  "needs-check":"The Approval brain leaves this one to you",
-  unclear:"The Approval brain's answer was unclear",
-} satisfies Record<ApprovalReviewKind,string>;
-export const BOSS_REASON_HEADING=APPROVAL_REVIEW_HEADINGS.deny;
+  deny: "Why the Approval brain thinks you should deny this",
+  unavailable: "The Approval brain couldn't check this one",
+  "needs-check": "The Approval brain leaves this one to you",
+  unclear: "The Approval brain's answer was unclear",
+} satisfies Record<ApprovalReviewKind, string>;
+export const BOSS_REASON_HEADING = APPROVAL_REVIEW_HEADINGS.deny;
 
-export function bossWarning(approval: Approval): {kind:ApprovalReviewKind;text:string}|undefined {
-  const reason=approval.bossReason?.trim();
-  return reason?{kind:approvalReviewKind(reason),text:visible(reason)}:undefined;
+export function bossWarning(
+  approval: Approval,
+): { kind: ApprovalReviewKind; text: string } | undefined {
+  const reason = approval.bossReason?.trim();
+  return reason
+    ? { kind: approvalReviewKind(reason), text: visible(reason) }
+    : undefined;
 }
 
 export interface ApprovalCardProps {
@@ -406,8 +415,8 @@ export function ApprovalCard({
 
   const args = argLines(approval.args);
   const headline = approvalHeadline(approval);
-  const review=bossWarning(approval);
-  const deny=review?.kind==="deny";
+  const review = bossWarning(approval);
+  const deny = review?.kind === "deny";
 
   return (
     <section
@@ -487,10 +496,12 @@ export function ApprovalCard({
         <div
           role="note"
           aria-label={APPROVAL_REVIEW_HEADINGS[review.kind]}
-          className={`mt-2 rounded-card border-2 px-3 py-2 ${deny?"border-danger bg-danger/10":"border-accent bg-accent/10"}`}
+          className={`mt-2 rounded-card border-2 px-3 py-2 ${deny ? "border-danger bg-danger/10" : "border-accent bg-accent/10"}`}
         >
-          <p className={`text-sm font-semibold ${deny?"text-danger":"text-fg"}`}>
-            {deny?"⚠":"ℹ"} {APPROVAL_REVIEW_HEADINGS[review.kind]}
+          <p
+            className={`text-sm font-semibold ${deny ? "text-danger" : "text-fg"}`}
+          >
+            {deny ? "⚠" : "ℹ"} {APPROVAL_REVIEW_HEADINGS[review.kind]}
           </p>
           <p
             className="mt-1 whitespace-pre-wrap wrap-anywhere text-sm text-fg"

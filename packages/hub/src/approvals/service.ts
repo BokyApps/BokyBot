@@ -41,6 +41,7 @@
  *   reply, from that user's conversation only, clipped and fenced.
  */
 import {
+  APPROVAL_NEEDS_CHECK_LEAD,
   type Approval,
   type ApprovalId,
   type ApprovalMode,
@@ -54,7 +55,6 @@ import {
   ErrorCode,
   hashArgs,
   LIMITS,
-  APPROVAL_NEEDS_CHECK_LEAD,
   newId,
   RpcError,
   type Run,
@@ -63,7 +63,6 @@ import {
   type UserId,
 } from "@bokybot/protocol";
 import type { Authorization, CallToAuthorize } from "../agent/loop.ts";
-import {isUserAuthoredMessage,isTaskPrompt,originRequest} from "./judge-origin.ts";
 import { routineDescended } from "../agent/provenance.ts";
 import type { ClientIdentity } from "../auth.ts";
 import type { ClientConnection } from "../connection.ts";
@@ -91,6 +90,11 @@ import {
   type JudgeInput,
   type JudgeVerdict,
 } from "./judge.ts";
+import {
+  isTaskPrompt,
+  isUserAuthoredMessage,
+  originRequest,
+} from "./judge-origin.ts";
 import {
   approvalTier,
   decide,
@@ -1122,9 +1126,13 @@ export function createApprovals(options: ApprovalsOptions) {
       run.trigger === "user" &&
       triggerMessage !== null &&
       isUserAuthoredMessage(triggerMessage);
-    const delegated=run.trigger==="delegation"||run.trigger==="order";
-    const taskPrompt=triggerMessage && triggerMessage.email===undefined &&
-      (delegated || isTaskPrompt(run,triggerMessage)) ? triggerMessage.text : "";
+    const delegated = run.trigger === "delegation" || run.trigger === "order";
+    const taskPrompt =
+      triggerMessage &&
+      triggerMessage.email === undefined &&
+      (delegated || isTaskPrompt(run, triggerMessage))
+        ? triggerMessage.text
+        : "";
 
     let bossReason =
       verdict.judge && bossCannotReview
@@ -1134,13 +1142,19 @@ export function createApprovals(options: ApprovalsOptions) {
         : undefined;
     if (bossReviews && options.judge) {
       const context = judgeContext(userId, run);
-      const origin=!userTriggered && originRequest(storage,userId,run);
+      const origin = !userTriggered && originRequest(storage, userId, run);
       const judgeInput: JudgeInput = {
         userId,
         bot: call.bot,
         request: userTriggered ? triggerMessage.text : taskPrompt,
-        ...(userTriggered ? {} : { requestSource: delegated ? "delegated" as const : "task" as const }),
-        ...(origin?{originRequest:origin}:{}),
+        ...(userTriggered
+          ? {}
+          : {
+              requestSource: delegated
+                ? ("delegated" as const)
+                : ("task" as const),
+            }),
+        ...(origin ? { originRequest: origin } : {}),
         tool: call.tool.name,
         risk,
         deviceName,
@@ -1151,7 +1165,10 @@ export function createApprovals(options: ApprovalsOptions) {
             ? { ...call.args, line: terminal.submittedLine }
             : call.args,
         // A tainted call can precede persistence of its first source. Never fail open in that gap.
-        taintSources: call.tainted && !run.taintSources?.length ? ["unknown"] : run.taintSources ?? [],
+        taintSources:
+          call.tainted && !run.taintSources?.length
+            ? ["unknown"]
+            : (run.taintSources ?? []),
         ...(privileged ? { privileged: true } : {}),
         ...(sourceAt !== undefined ? { secretPlaceAt: sourceAt } : {}),
         ...(context ? { context } : {}),

@@ -340,7 +340,8 @@ export function ApiBrainCard({
         ) : null}
         {approvalUnavailable ? (
           <p className="text-danger">
-            This Approval brain is unavailable. Auto will try your other eligible brains.
+            This Approval brain is unavailable. Auto will try your other
+            eligible brains.
           </p>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">

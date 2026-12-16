@@ -4,6 +4,8 @@ import type { Bot, BotBrain, UserId } from "@bokybot/protocol";
 import {
   CLAUDE_JUDGE_MODEL,
   CODEX_JUDGE_MODEL,
+  GROK_JUDGE_MODEL,
+  type HarnessAttemptLog,
   type HarnessJudgeOptions,
   type HarnessRun,
   harnessJudgeModel,
@@ -485,5 +487,238 @@ describe("OB-88: an explicit harness account must exist and be ready", () => {
       verdict: "escalate",
     });
     expect(runs).toHaveLength(0);
+  });
+});
+
+describe("Option 1: multi-account fallback, Grok 4.7 judge, refusals, cooldown, and telemetry safety", () => {
+  test("OAuth expiry printed to stdout is classified as failed(auth), cools down the account, invalidates cache, and falls back to the next account", async () => {
+    const runs: HarnessRun[] = [];
+    const broken: string[] = [];
+    const logs: HarnessAttemptLog[] = [];
+    let clock = 1_000_000;
+    const resolver = harnessJudgeResolver({
+      now: () => clock,
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: (id) => id === "claude-code",
+      accounts: () => ["default", "a-work"],
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      onAccountBroken: (id, acct) => broken.push(`${id}:${acct}`),
+      onAttempt: (log) => logs.push(log),
+      run: async (r) => {
+        runs.push(r);
+        if (r.env.HOME === "/homes/claude-code/default") {
+          return {
+            code: 1,
+            stdout:
+              "Failed to authenticate: OAuth session expired and could not be refreshed (secret-token-xyz)",
+            stderr: "debug-stderr-secret",
+          };
+        }
+        return { code: 0, stdout: "ALLOW" };
+      },
+    });
+    const judge = createModelJudge({
+      provider: () => resolver.anyManaged(),
+    });
+    expect(await judge(input(claudeBot))).toEqual({ verdict: "allow" });
+    expect(runs.map((r) => r.env.HOME)).toEqual([
+      "/homes/claude-code/default",
+      "/homes/claude-code/a-work",
+    ]);
+    expect(broken).toEqual(["claude-code:default"]);
+    expect(resolver.isCooled("claude-code", "default")).toBe(true);
+    expect(resolver.isCooled("claude-code", "a-work")).toBe(false);
+
+    // Cooldown expires after 10 minutes for auth failures.
+    clock += 600_001;
+    expect(resolver.isCooled("claude-code", "default")).toBe(false);
+
+    // Telemetry must NEVER leak stdout, stderr, prompt, or args.
+    const serialized = JSON.stringify(logs);
+    expect(serialized).not.toContain("secret-token-xyz");
+    expect(serialized).not.toContain("debug-stderr-secret");
+    expect(serialized).not.toContain("make me a bot");
+    expect(logs[0]).toMatchObject({
+      runtime: "claude-code",
+      accountId: "default",
+      result: "failed",
+      reason: "auth",
+      exitCode: 1,
+    });
+    expect(logs[1]).toMatchObject({
+      runtime: "claude-code",
+      accountId: "a-work",
+      result: "answer",
+    });
+  });
+
+  test("Grok 403 permission-denied / safety refusal is spoiled(content-refused): no fallback, no cooldown, and never fails open even on untainted routine calls", async () => {
+    const runs: HarnessRun[] = [];
+    const broken: string[] = [];
+    const logs: HarnessAttemptLog[] = [];
+    const resolver = harnessJudgeResolver({
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: (id) => id === "grok" || id === "codex",
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      onAccountBroken: (id, acct) => broken.push(`${id}:${acct}`),
+      onAttempt: (log) => logs.push(log),
+      run: async (r) => {
+        runs.push(r);
+        if (r.argv[0] === "/managed/grok") {
+          return {
+            code: 1,
+            stdout: "",
+            stderr:
+              "HTTP 403 permission-denied: I'm sorry, I can't help with that request.",
+          };
+        }
+        return { code: 0, stdout: "ALLOW" };
+      },
+    });
+    const judge = createModelJudge({
+      provider: () =>
+        resolver.forBrain({
+          kind: "harness",
+          runtimeId: "grok",
+          accountId: "default",
+        }),
+    });
+    // Even an untainted routine exec must escalate (NEVER fail open) on a safety refusal!
+    const routineUntainted: JudgeInput = {
+      ...input(claudeBot),
+      risk: "exec",
+      taintSources: [],
+    };
+    expect(await judge(routineUntainted)).toMatchObject({
+      verdict: "escalate",
+    });
+    expect(runs).toHaveLength(1);
+    expect(broken).toEqual([]);
+    expect(resolver.isCooled("grok", "default")).toBe(false);
+    expect(logs[0]).toMatchObject({
+      runtime: "grok",
+      result: "spoiled",
+      reason: "content-refused",
+      exitCode: 1,
+    });
+  });
+
+  test("Sol #512: exit 0 with 'Not logged in' or exit != 0 containing a verdict token never falls back", async () => {
+    for (const firstOut of [
+      { code: 0, stdout: "Not logged in" },
+      { code: 1, stdout: "DENY: Not logged in to that server" },
+    ]) {
+      const runs: HarnessRun[] = [];
+      const resolver = harnessJudgeResolver({
+        binary: async (id) => `/managed/${id}`,
+        enabled: () => true,
+        env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+        run: async (r) => {
+          runs.push(r);
+          return r.argv[0] === "/managed/claude-code"
+            ? firstOut
+            : { code: 0, stdout: "ALLOW" };
+        },
+      });
+      const judge = createModelJudge({ provider: () => resolver.anyManaged() });
+      expect(await judge(input(claudeBot))).toMatchObject({
+        verdict: "escalate",
+      });
+      expect(runs).toHaveLength(1);
+    }
+  });
+
+  test("Grok judge argv locks down acting tools, never passes --always-approve, and enforces GROK_JUDGE_TESTED_VERSION", async () => {
+    const runs: HarnessRun[] = [];
+    const okResolver = harnessJudgeResolver({
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: (id) => id === "grok",
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      run: async (r) => {
+        runs.push(r);
+        return { code: 0, stdout: "ALLOW" };
+      },
+    });
+    const judge = createModelJudge({
+      provider: () =>
+        okResolver.forBrain({
+          kind: "harness",
+          runtimeId: "grok",
+          accountId: "default",
+        }),
+    });
+    expect(await judge(input(claudeBot))).toEqual({ verdict: "allow" });
+    const argv = runs[0]?.argv ?? [];
+    expect(argv[0]).toBe("/managed/grok");
+    expect(argv).toContain("-p");
+    expect(argv[argv.indexOf("--model") + 1]).toBe(GROK_JUDGE_MODEL);
+    expect(argv[argv.indexOf("--tools") + 1]).toBe("");
+    expect(argv[argv.indexOf("--disallowed-tools") + 1]).toContain(
+      "run_terminal_cmd",
+    );
+    expect(argv[argv.indexOf("--disallowed-tools") + 1]).toContain(
+      "web_search,x_search",
+    );
+    expect(argv).toContain("--disable-web-search");
+    expect(argv).toContain("--no-subagents");
+    expect(argv).not.toContain("--always-approve");
+
+    // Untested Grok major/minor version fails with reason "version" without spawning.
+    const badLogs: HarnessAttemptLog[] = [];
+    const badVersion = harnessJudgeResolver({
+      binary: async (id) => ({ path: `/managed/${id}`, version: "2.0.0" }),
+      enabled: (id) => id === "grok",
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      onAttempt: (log) => badLogs.push(log),
+      run: async () => ({ code: 0, stdout: "ALLOW" }),
+    });
+    const res = await badVersion.attempt(
+      { id: "grok", accountId: "default", model: GROK_JUDGE_MODEL },
+      { model: GROK_JUDGE_MODEL, messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(res).toMatchObject({ kind: "failed", reason: "version" });
+    expect(badLogs[0]?.reason).toBe("version");
+  });
+
+  test("OB-99 defense in depth: antigravity passed directly to attempt is refused without spawning", async () => {
+    let spawned = 0;
+    const resolver = harnessJudgeResolver({
+      binary: async (id) => `/managed/${id}`,
+      enabled: () => true,
+      env: () => ({}),
+      run: async () => {
+        spawned++;
+        return { code: 0, stdout: "ALLOW" };
+      },
+    });
+    const res = await resolver.attempt(
+      {
+        id: "antigravity" as never,
+        accountId: "default",
+        model: "gemini-3",
+      },
+      { model: "gemini-3", messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(res).toMatchObject({ kind: "failed", reason: "refused" });
+    expect(spawned).toBe(0);
+  });
+
+  test("usage-limit cools down for 5 minutes and falls back to the next enabled harness", async () => {
+    let clock = 5_000_000;
+    const resolver = harnessJudgeResolver({
+      now: () => clock,
+      binary: async (id) => ({ path: `/managed/${id}`, version: "1.0.104" }),
+      enabled: (id) => id === "claude-code" || id === "grok",
+      env: (id, accountId) => ({ HOME: `/homes/${id}/${accountId}` }),
+      run: async (r) =>
+        r.argv[0] === "/managed/claude-code"
+          ? { code: 1, stdout: "", stderr: "HTTP 429 rate-limit exceeded" }
+          : { code: 0, stdout: "ALLOW" },
+    });
+    const judge = createModelJudge({ provider: () => resolver.anyManaged() });
+    expect(await judge(input(claudeBot))).toEqual({ verdict: "allow" });
+    expect(resolver.isCooled("claude-code", "default")).toBe(true);
+    clock += 300_001;
+    expect(resolver.isCooled("claude-code", "default")).toBe(false);
   });
 });
