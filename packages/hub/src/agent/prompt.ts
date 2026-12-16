@@ -390,6 +390,51 @@ function proactiveSection(bot: Bot, tools: KnowledgeTools): string {
   return lines.join("\n");
 }
 
+const GOOGLE_WORKSPACE_TOOL_PREFIXES = [
+  "mcp_ggmail_",
+  "mcp_gcalendar_",
+  "mcp_gdrive_",
+  "mcp_gdocs_",
+  "mcp_gsheets_",
+  "mcp_gtasks_",
+  "mcp_gmailmcp",
+  "mcp_calendarmcp",
+  "mcp_drivemcp",
+  "mcp_docsmcp",
+  "mcp_sheetsmcp",
+  "mcp_tasksmcp",
+  "composio_gmail_",
+  "composio_google",
+] as const;
+
+function hasGoogleWorkspaceTools(toolNames: readonly string[]): boolean {
+  return toolNames.some((raw) => {
+    const lower = raw.toLowerCase();
+    // Strip harness bridge prefix (`mcp_hub_`) if present.
+    const normalized = lower.startsWith("mcp_hub_") ? lower.slice(8) : lower;
+    if (normalized === "gmail") return true;
+    return GOOGLE_WORKSPACE_TOOL_PREFIXES.some((prefix) =>
+      normalized.startsWith(prefix),
+    );
+  });
+}
+
+/**
+ * Concise bot rule for Google Workspace AI Tools Addendum compliance: 30-day cap on
+ * derived memory and removal when the task ends or Google is disconnected.
+ */
+function googleRetentionSection(
+  toolNames: readonly string[],
+  hasGoogleWorkspace?: boolean,
+): string {
+  if (!hasGoogleWorkspace && !hasGoogleWorkspaceTools(toolNames)) return "";
+  return [
+    "## Google Workspace retention",
+    "Do not store raw Google Workspace content or derived profiles/summaries from Gmail, Calendar, Drive, Docs, Sheets, or Tasks in long-term wiki pages beyond Google's 30-day derived-memory limit.",
+    "Only process Google Workspace data for active, user-authorized tasks; if you record temporary task notes derived from Google Workspace, mark their expiry (<= 30 days) and remove them when the task ends or when Google is disconnected.",
+  ].join("\n");
+}
+
 /** DF-34: keep rules stable for runtime caches, with changing context after them. */
 export function buildRuntimeInstructions(ctx: {
   bot: Bot;
@@ -422,11 +467,18 @@ export function buildRuntimeInstructions(ctx: {
   primaryBotName?: string;
   /** Background task execution context when running inside a task thread. */
   taskContext?: TaskExecutionContext;
+  /** True when the run has any connected Google Workspace source (e.g. Gmail IMAP or Consumer Mode Google app). */
+  hasGoogleWorkspace?: boolean;
 }): string {
   const runtimeTools = runtimeKnowledgeTools(ctx.tools ?? []);
+  const runtimeToolNames =
+    ctx.tools !== undefined
+      ? ctx.tools.flatMap((t) => [t.target, t.name])
+      : ctx.bot.tools;
   return [
     STYLE,
     SAFETY,
+    googleRetentionSection(runtimeToolNames, ctx.hasGoogleWorkspace),
     tasksSection(runtimeTools, ctx.taskContext),
     knowledgeSection(runtimeTools),
     proactiveSection(ctx.bot, runtimeTools),
@@ -485,6 +537,8 @@ export function buildSystemPrompt(ctx: {
   primaryBotName?: string;
   /** Background task execution context when running inside a task thread. */
   taskContext?: TaskExecutionContext;
+  /** True when the run has any connected Google Workspace source (e.g. Gmail IMAP or Consumer Mode Google app). */
+  hasGoogleWorkspace?: boolean;
   now?: () => number;
 }): string {
   const apiTools = apiKnowledgeTools(ctx.tools ?? []);
@@ -512,6 +566,11 @@ export function buildSystemPrompt(ctx: {
   const proactive = proactiveSection(ctx.bot, apiTools);
   if (proactive) sections.push(proactive);
   sections.push(settingsSection(ctx.bot, ctx.primaryBotName, apiTools));
+  const googleRetention = googleRetentionSection(
+    ctx.tools !== undefined ? ctx.tools : ctx.bot.tools,
+    ctx.hasGoogleWorkspace,
+  );
+  if (googleRetention) sections.push(googleRetention);
   sections.push(STYLE, SAFETY);
 
   if (ctx.now) {

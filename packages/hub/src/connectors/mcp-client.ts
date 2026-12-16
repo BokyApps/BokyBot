@@ -22,6 +22,7 @@
  *   matching the request id. Unknown protocol revisions and malformed JSON-RPC are refused
  *   rather than guessed at.
  */
+import type { McpCatalogueId } from "@bokybot/protocol";
 import { z } from "zod";
 import type { PinnedFetch } from "../net/egress.ts";
 import { egressPolicy, pinnedFetch } from "../net/egress.ts";
@@ -182,7 +183,7 @@ export function resourceMetadataOf(header: string | null): string | null {
 /** A server address as the Hub will call it: `https:` only, no credentials or query. */
 export function normalizeMcpUrl(
   raw: string,
-  _catalogue: "bokydo" | "custom",
+  _catalogue: McpCatalogueId,
 ): { url: string; host: string; origin: string } | { error: string } {
   let text = raw.trim();
   if (text === "" || text.length > 2048) {

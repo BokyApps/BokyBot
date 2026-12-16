@@ -53,6 +53,7 @@ import { v129DeviceDefaultName } from "./v129_device_default_name.ts";
 import { v130UserDictationPreferences } from "./v130_user_dictation_preferences.ts";
 import { v131TaskCancelTool } from "./v131_task_cancel_tool.ts";
 import { v132MessageReplies } from "./v132_message_replies.ts";
+import { v133McpOauthStaticClientAndGooglePresets } from "./v133_mcp_oauth_static_client_and_google_presets.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -95,6 +96,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v130UserDictationPreferences,
   v131TaskCancelTool,
   v132MessageReplies,
+  v133McpOauthStaticClientAndGooglePresets,
 ];
 
 /** Every migration the runner knows: the frozen v1..v99 block, then v100+ per-file. */

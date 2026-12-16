@@ -40,13 +40,28 @@ const MAX_URL = 2048;
 const MAX_TOKEN = 16 * 1024;
 /** A bearer or refresh token is one opaque word (RFC 6750 §2.1's b64token, generously). */
 const TOKEN = /^[A-Za-z0-9\-._~+/=]+$/;
-/** A scope name is an RFC 6749 `scope-token`: printable, space-free. */
-const SCOPE = /^[A-Za-z0-9._:-]{1,64}$/;
+/** A scope name is an RFC 6749 `scope-token` (including URL scopes like Google OAuth). */
+const SCOPE = /^[A-Za-z0-9._:/-]{1,160}$/;
 const CLIENT_ID = /^[A-Za-z0-9._~+/=-]{1,256}$/;
 /** Without `expires_in` an access token is assumed to last an hour and is refreshed early. */
 const DEFAULT_ACCESS_TTL_S = 60 * 60;
 const MAX_ACCESS_TTL_S = 30 * 24 * 60 * 60;
 const MAX_SCOPES = 50;
+
+/**
+ * Explicit cross-origin endpoint allowlist for well-known OIDC issuers whose discovery
+ * document legitimately hosts its token endpoint on a separate first-party origin
+ * (e.g. Google OIDC `accounts.google.com` -> `oauth2.googleapis.com`). Every other issuer
+ * stays strictly same-origin.
+ */
+const TRUSTED_ISSUER_ORIGINS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "https://accounts.google.com": new Set(["https://oauth2.googleapis.com"]),
+};
+
+export type McpConfidentialAuthMethod =
+  | "client_secret_post"
+  | "client_secret_basic";
+export type McpTokenAuthMethod = "none" | McpConfidentialAuthMethod;
 
 export type McpAuthFailure =
   | "no_metadata"
@@ -72,7 +87,7 @@ const MESSAGES: Record<McpAuthFailure, string> = {
   no_s256:
     "That server doesn't support the secure sign-in method BokyBot needs (PKCE S256).",
   no_public_client:
-    "That server only accepts clients with a secret, which BokyBot can't keep.",
+    "That server requires a confidential OAuth client ID and client secret.",
   unreachable: "The sign-in server couldn't be reached.",
   private: "The sign-in server is on a private or reserved network.",
   redirect: "The sign-in server redirected; the Hub doesn't follow redirects.",
@@ -112,6 +127,10 @@ export interface McpAuthDiscovery {
   registrationEndpoint?: string;
   /** The scopes to ask for, already cleaned; empty means "the server's default". */
   scopes: string[];
+  /** True when the server allows public PKCE clients (`token_endpoint_auth_method: "none"`). */
+  supportsPublicClient: boolean;
+  /** Confidential client auth methods the server accepts (`client_secret_post` / `client_secret_basic`). */
+  confidentialAuthMethods: McpConfidentialAuthMethod[];
 }
 
 export interface McpOAuthTokens {
@@ -125,7 +144,7 @@ export interface McpOAuthTokens {
 const ProtectedResource = z.object({
   resource: z.string().max(MAX_URL).optional(),
   authorization_servers: z.array(z.string().max(MAX_URL)).min(1).max(4),
-  scopes_supported: z.array(z.string().max(64)).max(100).optional(),
+  scopes_supported: z.array(z.string().max(160)).max(100).optional(),
   bearer_methods_supported: z.array(z.string().max(32)).max(8).optional(),
 });
 
@@ -134,7 +153,7 @@ const AuthServerMetadata = z.object({
   authorization_endpoint: z.string().max(MAX_URL),
   token_endpoint: z.string().max(MAX_URL),
   registration_endpoint: z.string().max(MAX_URL).optional(),
-  scopes_supported: z.array(z.string().max(64)).max(100).optional(),
+  scopes_supported: z.array(z.string().max(160)).max(100).optional(),
   response_types_supported: z.array(z.string().max(32)).max(16).optional(),
   grant_types_supported: z.array(z.string().max(32)).max(16).optional(),
   code_challenge_methods_supported: z
@@ -202,6 +221,7 @@ export function authorizationUrl(input: {
   challenge: string;
   resource: string;
   scopes: readonly string[];
+  offlineAccess?: boolean;
 }): string {
   const endpoint = httpsUrl(input.authorizationEndpoint);
   if (endpoint === null) throw new McpAuthError("bad_metadata");
@@ -215,6 +235,10 @@ export function authorizationUrl(input: {
   params.set("code_challenge_method", "S256");
   params.set("resource", input.resource);
   if (input.scopes.length > 0) params.set("scope", input.scopes.join(" "));
+  if (input.offlineAccess === true) {
+    params.set("access_type", "offline");
+    params.set("prompt", "consent");
+  }
   return url.href;
 }
 
@@ -232,6 +256,8 @@ export interface McpAuthClient {
   exchangeCode(request: {
     tokenEndpoint: string;
     clientId: string;
+    clientSecret?: string;
+    tokenAuthMethod?: McpTokenAuthMethod;
     code: string;
     verifier: string;
     redirectUri: string;
@@ -240,6 +266,8 @@ export interface McpAuthClient {
   refresh(request: {
     tokenEndpoint: string;
     clientId: string;
+    clientSecret?: string;
+    tokenAuthMethod?: McpTokenAuthMethod;
     refreshToken: string;
     resource: string;
   }): Promise<McpOAuthTokens>;
@@ -260,7 +288,12 @@ export function createMcpAuthClient(
    */
   async function sendJson(
     url: string,
-    init: { method: "GET" | "POST"; body?: string; contentType?: string },
+    init: {
+      method: "GET" | "POST";
+      body?: string;
+      contentType?: string;
+      authorization?: string;
+    },
   ): Promise<{ status: number; json: unknown }> {
     const target = httpsUrl(url);
     if (target === null) throw new McpAuthError("bad_metadata");
@@ -284,6 +317,9 @@ export function createMcpAuthClient(
         "user-agent": "BokyBot/0.1 (mcp-oauth)",
         ...(init.contentType !== undefined
           ? { "content-type": init.contentType }
+          : {}),
+        ...(init.authorization !== undefined
+          ? { authorization: init.authorization }
           : {}),
       };
       const pinned: PinnedInit = {
@@ -462,10 +498,16 @@ export function createMcpAuthClient(
     if (metadata.code_challenge_methods_supported?.includes("S256") !== true) {
       throw new McpAuthError("no_s256");
     }
-    if (
-      metadata.token_endpoint_auth_methods_supported !== undefined &&
-      !metadata.token_endpoint_auth_methods_supported.includes("none")
-    ) {
+    const methods = metadata.token_endpoint_auth_methods_supported;
+    const supportsPublicClient =
+      methods === undefined ? true : methods.includes("none");
+    const confidentialAuthMethods: McpConfidentialAuthMethod[] =
+      methods === undefined
+        ? ["client_secret_post", "client_secret_basic"]
+        : (["client_secret_post", "client_secret_basic"] as const).filter((m) =>
+            methods.includes(m),
+          );
+    if (!supportsPublicClient && confidentialAuthMethods.length === 0) {
       throw new McpAuthError("no_public_client");
     }
     const scopes = cleanScopes(
@@ -479,16 +521,23 @@ export function createMcpAuthClient(
       tokenEndpoint,
       ...(registrationEndpoint !== undefined ? { registrationEndpoint } : {}),
       scopes,
+      supportsPublicClient,
+      confidentialAuthMethods,
     };
   }
 
-  /** An endpoint on the issuer's own origin, https, without credentials, query or hash. */
+  /**
+   * An endpoint on the issuer's own origin (or an explicitly allowlisted first-party
+   * origin for that trusted issuer), https, without credentials, query or hash.
+   */
   function endpointOf(value: string, issuer: string): string {
     const url = httpsUrl(value);
     if (url === null || url.search !== "" || url.hash !== "") {
       throw new McpAuthError("bad_metadata");
     }
-    if (url.origin !== new URL(issuer).origin) {
+    const issuerOrigin = new URL(issuer).origin;
+    const allowed = TRUSTED_ISSUER_ORIGINS[identifier(issuer)];
+    if (url.origin !== issuerOrigin && !allowed?.has(url.origin)) {
       throw new McpAuthError("bad_metadata");
     }
     return url.href;
@@ -543,16 +592,31 @@ export function createMcpAuthClient(
   async function token(input: {
     tokenEndpoint: string;
     clientId: string;
+    clientSecret?: string;
+    tokenAuthMethod?: McpTokenAuthMethod;
     grant: Record<string, string>;
   }): Promise<McpOAuthTokens> {
-    const body = new URLSearchParams({
-      client_id: input.clientId,
-      ...input.grant,
-    }).toString();
+    const useBasic =
+      input.clientSecret !== undefined &&
+      input.tokenAuthMethod === "client_secret_basic";
+    const form: Record<string, string> = useBasic
+      ? { ...input.grant }
+      : {
+          client_id: input.clientId,
+          ...(input.clientSecret !== undefined
+            ? { client_secret: input.clientSecret }
+            : {}),
+          ...input.grant,
+        };
+    const authorization = useBasic
+      ? `Basic ${Buffer.from(`${encodeURIComponent(input.clientId)}:${encodeURIComponent(input.clientSecret as string)}`).toString("base64")}`
+      : undefined;
+    const body = new URLSearchParams(form).toString();
     const answer = await sendJson(input.tokenEndpoint, {
       method: "POST",
       contentType: "application/x-www-form-urlencoded",
       body,
+      ...(authorization !== undefined ? { authorization } : {}),
     });
     if (answer.status < 200 || answer.status >= 300) {
       const error =
@@ -597,6 +661,12 @@ export function createMcpAuthClient(
       return token({
         tokenEndpoint: input.tokenEndpoint,
         clientId: input.clientId,
+        ...(input.clientSecret !== undefined
+          ? { clientSecret: input.clientSecret }
+          : {}),
+        ...(input.tokenAuthMethod !== undefined
+          ? { tokenAuthMethod: input.tokenAuthMethod }
+          : {}),
         grant: {
           grant_type: "authorization_code",
           code: input.code,
@@ -610,6 +680,12 @@ export function createMcpAuthClient(
       return token({
         tokenEndpoint: input.tokenEndpoint,
         clientId: input.clientId,
+        ...(input.clientSecret !== undefined
+          ? { clientSecret: input.clientSecret }
+          : {}),
+        ...(input.tokenAuthMethod !== undefined
+          ? { tokenAuthMethod: input.tokenAuthMethod }
+          : {}),
         grant: {
           grant_type: "refresh_token",
           refresh_token: input.refreshToken,

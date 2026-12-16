@@ -1854,3 +1854,228 @@ test("CN-09: Cancel on a pending extra account unlinks only that pending slot an
     expect(tile.textContent).toContain("personal@gmail.com");
   });
 });
+
+test("Google Workspace official MCP preset renders setup steps, Redirect URI copy, scopes, retention note, and submits static OAuth client ID + secret", async () => {
+  let signInSent: Record<string, unknown> | undefined;
+  const capture = captureOpened();
+  const googleEntry: McpCatalogueEntry = {
+    id: "google_gmail",
+    name: "Google Gmail",
+    icon: "📧",
+    badge: "Official Google MCP",
+    blurb: "Search, read, draft, and send Gmail via official MCP.",
+    defaultAddress: "https://gmailmcp.googleapis.com/mcp/v1",
+    addressLabel: "Google Gmail MCP endpoint",
+    tokenLabel: "OAuth Client Secret",
+    tokenRequired: false,
+    signIn: true,
+    oauthOnly: true,
+    confidentialClient: true,
+    offlineAccess: true,
+    defaultScopes: [
+      "https://www.googleapis.com/auth/gmail.modify",
+      "https://www.googleapis.com/auth/gmail.compose",
+      "https://www.googleapis.com/auth/gmail.send",
+    ],
+    setupUrl: "https://console.cloud.google.com/apis/credentials",
+    setupSteps: [
+      'Enable "Use this client for an AI-powered agent" (Personal Mode on free Standard Tier).',
+      "Add BokyBot's Redirect URI under Authorized redirect URIs.",
+    ],
+    retentionNote:
+      "Google Workspace AI Tools rules cap derived memory at 30 days. Disconnecting purges cached Google tool outputs and vault secrets automatically.",
+  };
+  const c = {
+    ...client(),
+    mcpServerSignIn: async (input: Record<string, unknown>) => {
+      signInSent = input;
+      return {
+        authorizeUrl:
+          "https://accounts.google.com/o/oauth2/v2/auth?client_id=cid_g&access_type=offline",
+      };
+    },
+  };
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: [...MCP_CATALOGUE, googleEntry],
+          servers: [],
+          redirectUri: "https://hub.example.com/oauth/callback",
+        }}
+        initialMcpForm="google_gmail"
+      />,
+    );
+    const tile = q.getByRole("article", { name: "Google Gmail" });
+    expect(tile.textContent).toContain("Official Google MCP");
+    expect(tile.textContent).toContain("Personal Mode setup");
+    expect(tile.textContent).toContain(
+      "https://hub.example.com/oauth/callback",
+    );
+    expect(tile.textContent).toContain("Copy Redirect URI");
+    expect(tile.textContent).toContain("gmail.modify");
+    expect(tile.textContent).toContain("30 days");
+    expect(tile.textContent).not.toContain(
+      "Use a personal access token instead",
+    );
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("Client ID"), {
+        target: { value: "123.apps.googleusercontent.com" },
+      });
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("Client Secret"), {
+        target: { value: "GOCSPX-ui-test-secret" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(signInSent).toEqual({
+        catalogue: "google_gmail",
+        address: "https://gmailmcp.googleapis.com/mcp/v1",
+        clientId: "123.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-ui-test-secret",
+      });
+    });
+    expect(capture.opened).toHaveLength(1);
+  } finally {
+    capture.restore();
+  }
+});
+
+test("connected Google Workspace MCP tile allows Sign in again reusing saved secret and updating OAuth credentials", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const capture = captureOpened();
+  const googleEntry: McpCatalogueEntry = {
+    id: "google_gmail",
+    name: "Google Gmail",
+    icon: "📧",
+    badge: "Official Google MCP",
+    blurb: "Official Gmail MCP.",
+    defaultAddress: "https://gmailmcp.googleapis.com/mcp/v1",
+    addressLabel: "Google Gmail MCP endpoint",
+    tokenLabel: "OAuth Client Secret",
+    tokenRequired: false,
+    signIn: true,
+    oauthOnly: true,
+    confidentialClient: true,
+  };
+  const googleServer: McpConnectorView = {
+    id: "con_0123456789abcdefghjkmnpqrz" as ConnectorId,
+    catalogueId: "google_gmail",
+    name: "Google Gmail",
+    address: "https://gmailmcp.googleapis.com/mcp/v1",
+    toolCount: 1,
+    status: "needs_sign_in",
+    clientId: "123.apps.googleusercontent.com",
+    hasClientSecret: true,
+    lastError: "Sign in again to reconnect.",
+    tools: [],
+    createdAt: 1_791_000_000_000,
+    updatedAt: 1_791_000_000_000,
+  };
+  const c = {
+    ...client(),
+    mcpServerSignIn: async (input: Record<string, unknown>) => {
+      sent.push(input);
+      return {
+        authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=ok",
+      };
+    },
+  };
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: [...MCP_CATALOGUE, googleEntry],
+          servers: [googleServer],
+          redirectUri: "https://hub.example.com/oauth/callback",
+        }}
+      />,
+    );
+    const tile = q.getByRole("article", { name: "Google Gmail" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", { name: "Sign in again" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(sent[0]).toEqual({ id: googleServer.id });
+    });
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(tile).getByRole("button", {
+          name: "Update OAuth credentials",
+        }),
+      );
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("OAuth Client ID"), {
+        target: { value: "456.apps.googleusercontent.com" },
+      });
+      rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(sent[1]).toEqual({
+        id: googleServer.id,
+        clientId: "456.apps.googleusercontent.com",
+      });
+    });
+  } finally {
+    capture.restore();
+  }
+});
+
+test("Composio Google Workspace apps and Gmail IMAP preset show concise Feb 1, 2027 / official MCP heads-up notes", async () => {
+  const composioWithGmail: ComposioStatusView = {
+    connected: true,
+    mode: "consumer",
+    approvalPreset: "reads_auto",
+    status: "connected",
+    links: [
+      {
+        toolkit: "composio_mcp",
+        name: "Composio Connect",
+        status: "connected",
+        tools: [],
+      },
+      {
+        toolkit: "gmail",
+        name: "Gmail",
+        status: "connected",
+        accounts: [{ accountId: "ca_1", status: "connected" }],
+        tools: [],
+      },
+    ],
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={client()}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialForm="email"
+      initialEmail="alex@gmail.com"
+      initialComposio={composioWithGmail}
+    />,
+  );
+  const composioTile = q.getByRole("article", {
+    name: "Lots of apps (via Composio)",
+  });
+  expect(composioTile.textContent).toContain("February 1, 2027");
+  expect(composioTile.textContent).toContain("official Google Workspace MCP");
+
+  // Select the Gmail IMAP tile and verify the Gmail IMAP/SMTP heads-up note appears.
+  const emailTile = q.getByRole("article", { name: "Email account" });
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(emailTile).getByRole("button", { name: "Gmail" }),
+    );
+  });
+  expect(emailTile.textContent).toContain("Google Advanced Protection");
+  expect(emailTile.textContent).toContain("official Google Gmail MCP preset");
+});

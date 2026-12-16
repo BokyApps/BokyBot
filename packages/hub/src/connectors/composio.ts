@@ -62,6 +62,11 @@ import {
 } from "./composio-api.ts";
 import readsFile from "./composio-reads.json" with { type: "json" };
 import {
+  GOOGLE_WORKSPACE_COMPOSIO_SLUGS,
+  isGoogleComposioToolkit,
+  purgeGoogleComposioTraces,
+} from "./google-cleanup.ts";
+import {
   createMcpClient,
   type McpClient,
   McpClientError,
@@ -1617,6 +1622,28 @@ export function composioRepo(db: Database) {
     removeRisks(userId: UserId): void {
       db.query("DELETE FROM composio_tool_risk WHERE user_id = ?").run(userId);
     },
+    removeRisksForToolkit(
+      userId: UserId,
+      toolkit: string,
+      toolSlugs: readonly string[],
+    ): void {
+      const prefix = `${toolkit.trim().toUpperCase()}_`;
+      const exact = new Set(toolSlugs.map((s) => s.toUpperCase()));
+      const rows = db
+        .query<{ tool_slug: string }, [string]>(
+          "SELECT tool_slug FROM composio_tool_risk WHERE user_id = ?",
+        )
+        .all(userId);
+      for (const row of rows) {
+        if (row.tool_slug === PRESET_ASK_ALL_KEY) continue;
+        const upper = row.tool_slug.toUpperCase();
+        if (exact.has(upper) || upper.startsWith(prefix)) {
+          db.query(
+            "DELETE FROM composio_tool_risk WHERE user_id = ? AND tool_slug = ?",
+          ).run(userId, row.tool_slug);
+        }
+      }
+    },
   };
 }
 
@@ -2656,12 +2683,28 @@ export function createComposio(options: ComposioOptions): Composio {
   const disconnect = async (userId: UserId): Promise<boolean> => {
     const row = repo.account(userId);
     if (!row) return false;
+    const existingLinks = repo.links(userId);
     await forgetAtComposio(userId, row);
     const removed = repo.removeAccount(userId);
     if (removed) {
       repo.removeLinks(userId);
       repo.removeRisks(userId);
       options.items.removeOwned(userId, row.vault_ref);
+      const googleLinks = existingLinks.filter((l) =>
+        isGoogleComposioToolkit(l.toolkit_slug),
+      );
+      const googleSlugs = [
+        ...new Set([
+          ...GOOGLE_WORKSPACE_COMPOSIO_SLUGS,
+          ...googleLinks.map((l) => l.toolkit_slug),
+        ]),
+      ];
+      const extraTools = googleLinks.flatMap((l) =>
+        storedTools(l.tools)
+          .map((t) => composioToolName(t.slug))
+          .filter((n): n is string => n !== null),
+      );
+      purgeGoogleComposioTraces(options.db, userId, googleSlugs, extraTools);
     }
     return removed;
   };
@@ -3162,6 +3205,12 @@ export function createComposio(options: ComposioOptions): Composio {
             }
           }
         }
+        if (removed && isGoogleComposioToolkit(toolkit)) {
+          const extraTools = storedTools(row.tools)
+            .map((t) => composioToolName(t.slug))
+            .filter((n): n is string => n !== null);
+          purgeGoogleComposioTraces(options.db, userId, [toolkit], extraTools);
+        }
         return removed;
       }
 
@@ -3175,6 +3224,12 @@ export function createComposio(options: ComposioOptions): Composio {
         updated_at: now(),
       };
       repo.updateLink(updated);
+      if (isGoogleComposioToolkit(toolkit)) {
+        const extraTools = storedTools(row.tools)
+          .map((t) => composioToolName(t.slug))
+          .filter((n): n is string => n !== null);
+        purgeGoogleComposioTraces(options.db, userId, [toolkit], extraTools);
+      }
       if (
         row.status === "connected" &&
         summary.status !== "connected" &&
@@ -3257,7 +3312,22 @@ export function createComposio(options: ComposioOptions): Composio {
           release();
         }
       }
-      return repo.removeLink(userId, toolkit);
+      const removed = repo.removeLink(userId, toolkit);
+      if (removed) {
+        const linkedTools = storedTools(row.tools);
+        repo.removeRisksForToolkit(
+          userId,
+          toolkit,
+          linkedTools.map((t) => t.slug),
+        );
+        if (isGoogleComposioToolkit(toolkit)) {
+          const extraTools = linkedTools
+            .map((t) => composioToolName(t.slug))
+            .filter((n): n is string => n !== null);
+          purgeGoogleComposioTraces(options.db, userId, [toolkit], extraTools);
+        }
+      }
+      return removed;
     }
     if (account) {
       const key = ownerKey(userId, account);
@@ -3285,7 +3355,22 @@ export function createComposio(options: ComposioOptions): Composio {
         }
       }
     }
-    return repo.removeLink(userId, toolkit);
+    const removed = repo.removeLink(userId, toolkit);
+    if (removed) {
+      const linkedTools = storedTools(row.tools);
+      repo.removeRisksForToolkit(
+        userId,
+        toolkit,
+        linkedTools.map((t) => t.slug),
+      );
+      if (isGoogleComposioToolkit(toolkit)) {
+        const extraTools = linkedTools
+          .map((t) => composioToolName(t.slug))
+          .filter((n): n is string => n !== null);
+        purgeGoogleComposioTraces(options.db, userId, [toolkit], extraTools);
+      }
+    }
+    return removed;
   };
 
   const renameAccount = async (

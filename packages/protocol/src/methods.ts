@@ -2144,8 +2144,10 @@ export const ClientToHub = {
   "mcpServer.list": request(
     z.object({}),
     z.object({
-      servers: z.array(McpConnectorView).max(20),
-      catalogue: z.array(McpCatalogueEntry).max(8),
+      servers: z.array(McpConnectorView).max(32),
+      catalogue: z.array(McpCatalogueEntry).max(24),
+      /** Hub's OAuth callback URL (`<publicOrigin>/oauth/callback`), when configured. */
+      redirectUri: z.string().max(2048).optional(),
     }),
   ),
   /**
