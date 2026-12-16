@@ -366,6 +366,8 @@ export function createVaultCards(options: VaultCardsOptions) {
         deviceId,
         risk: "exec",
         tainted: ctx.tainted,
+        ...(ctx.emailRun ? { emailRun: true } : {}),
+        ...(ctx.externalApp ? { externalApp: true } : {}),
         callId,
         signal: ctx.signal,
         summary: `Pay on ${origin} with ${brand} •••• ${last4} on ${deviceName}${inTheBox(desktop)}`,

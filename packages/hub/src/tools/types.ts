@@ -42,6 +42,8 @@ export interface HubToolContext {
    * (no one is at a screen), so a tool must not treat the mail as a live conversation.
    */
   emailRun?: boolean;
+  /** External Bot Bridge: the run answers (or descends from) an external app message. */
+  externalApp?: boolean;
   /** The run has read untrusted content before this call (INV-10). */
   tainted: boolean;
   /**

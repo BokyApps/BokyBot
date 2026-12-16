@@ -415,6 +415,8 @@ export function createSecretUses(options: SecretUsesOptions) {
             deviceId: undefined,
             risk: "write",
             tainted: ctx.tainted,
+            ...(ctx.emailRun ? { emailRun: true } : {}),
+            ...(ctx.externalApp ? { externalApp: true } : {}),
             callId,
             signal: ctx.signal,
             summary: `Let "${first.item.name}" be sent to ${chosen}? BokyBot will remember this site for this key.`,
@@ -711,6 +713,8 @@ export function createSecretUses(options: SecretUsesOptions) {
         deviceId,
         risk: "write",
         tainted: ctx.tainted,
+        ...(ctx.emailRun ? { emailRun: true } : {}),
+        ...(ctx.externalApp ? { externalApp: true } : {}),
         callId,
         signal: ctx.signal,
       });

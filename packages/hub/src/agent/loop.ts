@@ -48,7 +48,7 @@ import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
 import { buildHarnessCallBridge, executeRuntime } from "./harness/runner.ts";
 import { LIST_BOTS_TOOL } from "./list-bots.ts";
 import { buildSystemPrompt } from "./prompt.ts";
-import { routineDescended } from "./provenance.ts";
+import { emailDescended, routineDescended } from "./provenance.ts";
 import { createChatCoordinator } from "./runs/chat.ts";
 import { executeApiConversation } from "./runs/converse.ts";
 import {
@@ -318,7 +318,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         : (delegation?.unattended ??
           fromHandoff?.unattended ??
           run.trigger !== "user");
-    const emailRun = isEmailRun(run);
+    const emailRun =
+      isEmailRun(run) ||
+      emailDescended(storage.runs, userId, run) ||
+      delegation?.emailRun === true ||
+      fromHandoff?.emailRun === true;
     // RA-24 review, RA-25: an `order` run is attended, but it still came from wherever its
     // parent did; the auto-granted device tools must not reach a routine's child by that
     // route, and neither may a screen-control grant (provenance.ts).

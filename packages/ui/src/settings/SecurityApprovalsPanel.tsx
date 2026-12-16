@@ -101,15 +101,28 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
   const [status, setStatus] = useState<string>();
   const [saving, setSaving] = useState<ReadonlySet<string>>(new Set());
   const alive = useRef(true);
+  const loadGen = useRef(0);
+  // Events received while a snapshot fetch is in flight are replayed on top of the
+  // resolved snapshot so a slow load never rolls back a newer live update.
+  const pendingEvents = useRef<
+    Array<Parameters<typeof applyApprovalSettingsEvent>[1]>
+  >([]);
 
   const load = useCallback(async () => {
+    const gen = ++loadGen.current;
+    pendingEvents.current = [];
     try {
-      const next = await client.getApprovalSettings();
-      if (!alive.current) return;
+      const fetched = await client.getApprovalSettings();
+      if (!alive.current || gen !== loadGen.current) return;
+      const next = pendingEvents.current.reduce(
+        (acc, ev) => applyApprovalSettingsEvent(acc, ev),
+        fetched,
+      );
+      pendingEvents.current = [];
       setSettings(next);
       setError(undefined);
     } catch {
-      if (alive.current) setError(LOAD_FAILED);
+      if (alive.current && gen === loadGen.current) setError(LOAD_FAILED);
     }
   }, [client]);
 
@@ -121,6 +134,7 @@ export function SecurityApprovalsPanel({ client }: { client: SecurityClient }) {
         void load();
         return;
       }
+      pendingEvents.current.push(event);
       setSettings((current) =>
         current ? applyApprovalSettingsEvent(current, event) : current,
       );
