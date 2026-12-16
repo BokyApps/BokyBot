@@ -3,15 +3,17 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId } from "@bokybot/protocol";
+import { newId, type RuntimeLogin } from "@bokybot/protocol";
 import { assembleHub } from "../assemble.ts";
 import type { ClientConnection } from "../connection.ts";
 import { createLogger } from "../log.ts";
 import { testConfig } from "../testing.ts";
 import { runtimeHandler } from "./handler.ts";
+import type { RuntimeLoginService } from "./login.ts";
 import {
   createRuntimeManager,
   type InstallOutcome,
+  type RuntimeManager,
   unlockTree,
 } from "./manager.ts";
 
@@ -79,4 +81,77 @@ test("an install that fails closes its audit row as failed with the reason, and 
       error: "Couldn't download Claude Code 2.1.299 (HTTP 403)",
     },
   });
+});
+
+/** The handler with a stub owner and a stub sign-in service: only the wiring is under test. */
+function wired(login: Partial<RuntimeLoginService>) {
+  const ownerId = newId("user");
+  const storage = {
+    users: {
+      get: (id: string) =>
+        id === ownerId ? { role: "owner", disabled: false } : undefined,
+    },
+  } as unknown as Parameters<typeof runtimeHandler>[1];
+  const handler = runtimeHandler(
+    {} as RuntimeManager,
+    storage,
+    async () => [],
+    Date.now,
+    login as RuntimeLoginService,
+  );
+  const methods = handler.client?.methods as Record<
+    string,
+    (conn: ClientConnection, params: unknown) => Promise<unknown>
+  >;
+  const conn = { identity: { userId: ownerId } } as ClientConnection;
+  return { ownerId, methods, conn };
+}
+
+test("runtime.scan reports the owner's running sign-in, so a reload or another device can show it", async () => {
+  const view: RuntimeLogin = {
+    runtimeId: "claude-code",
+    state: "waiting",
+    attemptId: "scan-attempt",
+    url: "https://claude.ai/oauth/authorize?x=1",
+    paste: true,
+  };
+  let running = true;
+  const seen: string[] = [];
+  const { ownerId, methods, conn } = wired({
+    active: (userId) => {
+      seen.push(userId);
+      return running ? view : undefined;
+    },
+  });
+  expect(await methods["runtime.scan"]?.(conn, { fresh: false })).toEqual({
+    harnesses: [],
+    activeLogin: view,
+  });
+  expect(seen).toEqual([ownerId]);
+  running = false;
+  expect(await methods["runtime.scan"]?.(conn, {})).toEqual({
+    harnesses: [],
+  });
+});
+
+test("runtime.login.start passes replace through, and leaves it off otherwise", async () => {
+  const calls: unknown[][] = [];
+  const { ownerId, methods, conn } = wired({
+    start: async (...args: unknown[]) => {
+      calls.push(args);
+      return "started-attempt";
+    },
+  });
+  expect(
+    await methods["runtime.login.start"]?.(conn, {
+      runtimeId: "claude-code",
+      accountId: "a-1",
+      replace: true,
+    }),
+  ).toEqual({ ok: true, attemptId: "started-attempt" });
+  await methods["runtime.login.start"]?.(conn, { runtimeId: "codex" });
+  expect(calls).toEqual([
+    [ownerId, "claude-code", "a-1", { replace: true }],
+    [ownerId, "codex", undefined, {}],
+  ]);
 });

@@ -228,6 +228,7 @@ import {
   HarnessView,
   ManagedRuntimeId,
   RuntimeAccountView,
+  RuntimeLogin,
   RuntimeView,
   SubscriptionId,
   SubscriptionUsage,
@@ -1413,6 +1414,8 @@ export const ClientToHub = {
     z.object({ fresh: z.boolean().optional() }),
     z.object({
       harnesses: z.array(HarnessView).max(8),
+      /** The owner's sign-in still running (another tab or device, or before a reload). */
+      activeLogin: RuntimeLogin.optional(),
     }),
   ),
   "runtime.check": request(z.object({}), z.object({ ok: z.boolean() })),
@@ -1492,8 +1495,13 @@ export const ClientToHub = {
     z.object({
       runtimeId: ManagedRuntimeId,
       accountId: BrainAccountId.optional(),
+      /** Stop the owner's sign-in already running (another tab, device or reload) first. */
+      replace: z.boolean().optional(),
     }),
-    z.object({ ok: z.boolean() }),
+    z.object({
+      ok: z.boolean(),
+      attemptId: RuntimeLogin.shape.attemptId,
+    }),
   ),
   /** The code the sign-in page shows, written to the CLI's stdin. Never a password. */
   "runtime.login.submit": request(

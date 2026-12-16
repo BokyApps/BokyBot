@@ -75,13 +75,18 @@ esac
     adapter: () => ({ models: async () => [] }),
     apiBrains: async () => [],
   });
-  const login = {
-    start: async () => {},
+  const login: RuntimeLoginService = {
+    active: () => undefined,
+    hasActive: () => false,
+    start: async (_user, _id, _account, options) => {
+      await options?.createAccount?.();
+      return "test-attempt";
+    },
     submit: () => {},
     cancel: () => {},
     signOut: async () => {},
     close: () => {},
-  } as unknown as RuntimeLoginService;
+  };
   const manager = {
     install: async () => ({ ok: true, version: "2.1.300" }),
     check: async () => {},
