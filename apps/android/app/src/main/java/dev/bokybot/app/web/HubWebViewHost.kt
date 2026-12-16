@@ -3,8 +3,8 @@ package dev.bokybot.app.web
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Handler
@@ -517,10 +517,15 @@ class HubWebViewHost(
     }
     CookieManager.getInstance().setAcceptCookie(true)
     CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
-    // Keep the theme's surface behind the page until it paints its first frame.
-    view.setBackgroundColor(Color.TRANSPARENT)
-    // Compose pads the container by the system bars and the keyboard; the WebView must not
-    // apply the same insets a second time.
+    // Keep the WebView opaque and matched to the Hub UI's `--bg` token so Chromium skips
+    // per-frame alpha compositing over the Compose layer and never flashes a mismatched
+    // wallpaper tint while resizing for the keyboard.
+    val night =
+      activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+        Configuration.UI_MODE_NIGHT_YES
+    view.setBackgroundColor(surfaceBackgroundColor(night))
+    // WebViewInsetContainer pads the host container by system bars, cutouts, and settled IME
+    // height; the WebView itself must not apply the same insets a second time.
     ViewCompat.setOnApplyWindowInsetsListener(view) { _, _ -> WindowInsetsCompat.CONSUMED }
     view.webViewClient = client
     view.webChromeClient = chrome
@@ -845,10 +850,17 @@ class HubWebViewHost(
       }
     }
 
-  private companion object {
-    const val SESSION_POLL_MS = 4_000L
+  companion object {
+    private const val SESSION_POLL_MS = 4_000L
 
     /** How long a loaded page has to say `hello` before a queued deep link uses the URL hash. */
-    const val HELLO_GRACE_MS = 3_000L
+    private const val HELLO_GRACE_MS = 3_000L
+
+    /** Matches `packages/ui/src/styles.css` `--bg` in light and dark themes (fully opaque). */
+    const val LIGHT_SURFACE_BG: Int = 0xFFFAFAF9.toInt()
+    const val DARK_SURFACE_BG: Int = 0xFF111110.toInt()
+
+    fun surfaceBackgroundColor(darkTheme: Boolean): Int =
+      if (darkTheme) DARK_SURFACE_BG else LIGHT_SURFACE_BG
   }
 }

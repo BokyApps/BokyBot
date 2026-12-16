@@ -1295,3 +1295,17 @@ dialog::backdrop {
     overflow-wrap: anywhere;
   }
 }
+
+/* Keep keyboard open/close viewport resizes O(1) in long chats: isolate layout/style per
+   message row, expand the inline-end paint box by 4px so .pixel-bubble-mine's 8px right drop
+   shadow never clips under content-visibility: auto, and skip layout+paint for off-screen
+   history above the latest 12 messages. */
+.chat-message-row {
+  contain: layout style;
+  padding-inline-end: 4px;
+  margin-inline-end: -4px;
+}
+.chat-message-row:not(:nth-last-child(-n + 12)) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 96px;
+}
