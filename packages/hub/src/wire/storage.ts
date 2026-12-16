@@ -216,6 +216,17 @@ export async function wireStorage(deps: WireStorageDeps): Promise<WireStorage> {
         now,
       }),
     held: deps.heldPush ?? (() => false),
+    // Live cross-device sync: the user's other open clients (Android's local notifications,
+    // another browser's Settings) pick up new categories without a reconnect. `stream` is
+    // built below; this only runs from an RPC, after boot.
+    onPreferencesChanged: (userId, preferences) => {
+      stream.commit((emit) =>
+        emit(userId, {
+          type: "push.preferences.changed",
+          data: { preferences },
+        }),
+      );
+    },
     logger,
     now,
   });

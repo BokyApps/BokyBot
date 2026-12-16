@@ -250,13 +250,14 @@ export function wireApprovals(deps: WireApprovalsDeps): WireApprovals {
     // still needs the owner's recent sign-in at dispatch (T1.02).
     alwaysAskTool: (tool) =>
       tool === SECRET_STORE_TOOL || tool === CHANGE_POWER_TOOL,
-    // OB-52: a step-up method reached through change_power moves its "confirm it's you" to
-    // the person's click (T1.02 kept). OB-94: bot-proposed power changes keep the 10-minute
-    // rule (no `trusted` fallback). `accounts` is built after this, like the config tools;
-    // both are only asked once the Hub is assembled.
+    // OB-52: a step-up method reached through change_power still needs the person's click
+    // on the approval card; the click's active signed-in session is the proof (the
+    // recent-sign-in wall was removed 2026-12-16). `accounts` is built after this, like the
+    // config tools; both are only asked once the Hub is assembled.
     stepUp: (conn) =>
       assertRecentAuth(conn, {
         recent: deps.accounts().recentAuth,
+        trusted: deps.accounts().trustedSession,
         claimed: deps.accounts().claimed,
       }),
     stepUpCall: deps.stepUpCall,

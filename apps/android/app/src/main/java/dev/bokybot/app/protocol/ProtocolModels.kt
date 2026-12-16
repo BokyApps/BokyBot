@@ -80,12 +80,22 @@ data class Conversation(
   val participantBotIds: List<String> = emptyList(),
   val kind: String = "topic",
   val expiryDays: Int? = null,
+  /** External Bot Bridge: set only on an app's dedicated thread with [botId]. */
+  val externalApp: ConversationExternalApp? = null,
 ) {
   val isMain: Boolean get() = kind == "main"
 
   val allBotIds: List<String>
     get() = if (participantBotIds.isNotEmpty()) participantBotIds else listOf(botId)
 }
+
+/** `ConversationExternalApp`: the app a bridge thread belongs to. */
+@Serializable
+data class ConversationExternalApp(
+  val id: String,
+  val name: String = "",
+  val slug: String = "",
+)
 
 @Serializable
 data class Attachment(
@@ -827,6 +837,15 @@ sealed interface HubEvent {
     override val type: String = "bot.deleted"
   }
 
+  /** The user's notification categories changed on the Hub (any device). Wakes nobody. */
+  data class PushPreferencesChanged(
+    override val seq: Long,
+    override val ts: Long,
+    val preferences: NotificationPreferences,
+  ) : HubEvent {
+    override val type: String = "push.preferences.changed"
+  }
+
   data class Unknown(
     override val seq: Long,
     override val ts: Long,
@@ -959,6 +978,11 @@ object HubEventParser {
           seq,
           ts,
           data.getValue("botId").jsonPrimitive.content,
+        )
+        "push.preferences.changed" -> HubEvent.PushPreferencesChanged(
+          seq,
+          ts,
+          json.decodeFromJsonElement(NotificationPreferences.serializer(), data.getValue("preferences")),
         )
         else -> HubEvent.Unknown(seq, ts, type)
       }

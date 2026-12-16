@@ -19,6 +19,7 @@ import dev.bokybot.app.protocol.ErrorCode
 import dev.bokybot.app.protocol.HelloResult
 import dev.bokybot.app.protocol.HubEvent
 import dev.bokybot.app.protocol.HubEventParser
+import dev.bokybot.app.protocol.NotificationPreferences
 import dev.bokybot.app.protocol.OkResult
 import dev.bokybot.app.protocol.ProtocolLimits
 import dev.bokybot.app.protocol.PushConfigResult
@@ -147,6 +148,12 @@ class HubRpcClient(
   private val bootstrapClient: HubBootstrapClient? = null,
   private val eventBatchWindowMs: Long = DEFAULT_EVENT_BATCH_WINDOW_MS,
   private val onLiveEvents: (List<HubEvent>, HubState) -> Unit = { _, _ -> },
+  /**
+   * The newest `push.preferences.changed` among freshly applied events, live or replayed
+   * after a reconnect. Called before those events are offered to [onLiveEvents], so local
+   * notifications are gated by the categories the user has now.
+   */
+  private val onNotificationPreferences: (NotificationPreferences) -> Unit = {},
 ) {
   companion object {
     private const val CLOSE_HEARTBEAT_TIMEOUT = 4000
@@ -1480,6 +1487,9 @@ class HubRpcClient(
         val prev = _hubState.value
         val reduced = HubStateReducer.applyBatch(prev, events)
         val fresh = events.filter { it.seq > prev.lastSeq }
+        fresh.lastOrNull { it is HubEvent.PushPreferencesChanged }?.let {
+          notifyNotificationPreferences((it as HubEvent.PushPreferencesChanged).preferences)
+        }
         val head = subscribeHeadSeq
         if (head == null) {
           pendingNotificationEvents.addAll(fresh.filter { it.isNotificationCandidate() })
@@ -1565,6 +1575,15 @@ class HubRpcClient(
     if (clockMs() - ts > WARM_RECONNECT_WINDOW_MS) return false
     warmReconnectNotifiedCount += 1
     return true
+  }
+
+  private fun notifyNotificationPreferences(preferences: NotificationPreferences) {
+    if (closed) return
+    try {
+      onNotificationPreferences(preferences)
+    } catch (_: Exception) {
+      // A preference cache write must never stop RPC sync.
+    }
   }
 
   private fun notifyLiveEvents(events: List<HubEvent>, state: HubState) {

@@ -441,12 +441,13 @@ test("Bearer auth on /api/auth/state, /api/auth/reauth, and /api/auth/logout obe
     ).toBe(401);
   }
 
-  // Advance clock past REAUTH_MS so recent becomes false, then reauth via Bearer without Origin or cookie.
+  // Past REAUTH_MS an active session still counts as recent (no recent-sign-in wall since
+  // 2026-12-16); the reauth route keeps working via Bearer without Origin or cookie.
   clock.t += REAUTH_MS + 1_000;
   const staleState = await fetch(`${h.origin}/api/auth/state`, {
     headers: { authorization: `Bearer ${ownerToken}` },
   });
-  expect(((await staleState.json()) as { recent: boolean }).recent).toBe(false);
+  expect(((await staleState.json()) as { recent: boolean }).recent).toBe(true);
 
   // Member Bearer token cannot reauth using owner's password.
   const crossReauth = await fetch(`${h.origin}/api/auth/reauth`, {

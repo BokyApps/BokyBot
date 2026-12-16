@@ -428,7 +428,7 @@ test("INV-03: only the device's owner sees or changes its servers, even on a dev
   ).toEqual([]);
 });
 
-test("approving a tool or changing a server both keep the 10-minute recent sign-in rule (OB-94)", async () => {
+test("approving a tool or changing a server needs only an active session, not a recent sign-in (OB-94)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sec41-stepup-"));
   const logger = createLogger({ level: "error", sink: () => {} });
   const clock = { t: Date.now() };
@@ -479,7 +479,10 @@ test("approving a tool or changing a server both keep the 10-minute recent sign-
     const r = (await peer.callRaw(method, params)) as {
       error?: { code?: number; message?: string };
     };
-    expect(r.error?.code).toBe(ErrorCode.ReauthRequired);
-    expect(r.error?.message ?? "").toMatch(/sign.?in|recent|step/i);
+    // Past the step-up gate: the Hub answers about the (unknown) device or tool itself.
+    expect([method, r.error?.code]).not.toEqual([
+      method,
+      ErrorCode.ReauthRequired,
+    ]);
   }
 });

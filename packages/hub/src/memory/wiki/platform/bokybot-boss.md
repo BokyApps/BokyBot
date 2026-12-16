@@ -42,8 +42,9 @@ Hub, not the name. Two bots may share a name, and a bot merely called "Boss" gai
 - It never widens power on its own. A change that narrows something (a brain off, a tool
   removed) follows your approval mode. A change that widens power or touches a protected
   setting (a brain on, a bot's devices or sandbox, a device policy, the approval mode, the
-  Approval brain) always shows you an approval card, never the approval model, and if you
-  haven't signed in recently, Allow asks you to confirm it's you first.
+  Approval brain) always shows you an approval card, never the approval model. Tapping
+  Allow while you are signed in is enough; you are only asked to sign in again if your
+  session has ended.
 - It can't approve staged memories or drafted skills: do those in Memory and Settings.
 - It never handles secrets or keys, sign-ins, device pairing, passkeys or the audit log
   through chat. Those stay in the screens and in your hands.

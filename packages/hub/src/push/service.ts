@@ -25,13 +25,16 @@ import {
   type ConversationId,
   ErrorCode,
   type Event,
+  type Message,
   type NotificationCategory,
+  type NotificationPreferences,
   type PushSubscriptionId,
   RpcError,
   type Run,
   type Task,
   type UserId,
 } from "@bokybot/protocol";
+import { bridgeStore } from "../bridge/store.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
@@ -71,6 +74,15 @@ export interface PushServiceOptions {
   send: PushSender;
   /** H-84: true for an event whose wake-up is held (a project's quiet hours). */
   held?: (event: Event) => boolean;
+  /**
+   * Called after `push.preferences.set` changed a user's categories, so the Hub can tell
+   * that user's other connected clients (`push.preferences.changed`). Best effort: a throw
+   * is logged and the RPC still answers with the saved preferences.
+   */
+  onPreferencesChanged?: (
+    userId: UserId,
+    preferences: NotificationPreferences,
+  ) => void;
   logger: Logger;
   now?: () => number;
   maxFailures?: number;
@@ -96,6 +108,7 @@ function wakeFor(
   answered: (run: Run) => boolean,
   parentSucceeded: (run: Run) => boolean,
   isTaskConversation: (run: Run) => boolean,
+  isHubNotice: (message: Message) => boolean,
 ): {
   urgency: "high" | "normal";
   topic: string;
@@ -128,7 +141,11 @@ function wakeFor(
     // H-51 review 90 #4: the Hub's "the next bot could not start" notice is a final
     // assistant message with no `runId` — a bot's own answer always carries one. When a
     // handoff hop can't start, that notice is the only news the user gets, so wake for it.
-    if (message.role === "assistant" && message.final && !message.runId) {
+    //
+    // Every other message stays quiet: a bot's answer (a task's report in the main chat
+    // included) carries its run's `runId` and is announced once at `run.finished`, under
+    // that run's category, so a disabled category (`tasks`) is never bypassed here.
+    if (isHubNotice(message)) {
       return { urgency: "normal", topic: "error", category: "errors" };
     }
     return null;
@@ -163,7 +180,7 @@ function wakeFor(
     if (run.status === "failed") {
       return { urgency: "normal", topic: "error", category: "errors" };
     }
-    if (isTaskConversation(run)) {
+    if (isTaskConversation(run) || run.trigger === "task") {
       return { urgency: "normal", topic: "task", category: "tasks" };
     }
     // A routine run is unattended, so its result is a routine wake-up.
@@ -202,6 +219,7 @@ export function createPush(options: PushServiceOptions): PushService {
   const conversations = conversationsRepo(db, now);
   const devices = devicesRepo(db);
   const tasks = tasksRepo(db);
+  const bridge = bridgeStore(db);
   const targetLookup: TaskTargetLookup = {
     getConversation: (u: UserId, id: ConversationId) =>
       conversations.get(u, id),
@@ -224,6 +242,17 @@ export function createPush(options: PushServiceOptions): PushService {
     run.parentRunId
       ? runs.get(run.userId, run.parentRunId)?.status === "succeeded"
       : false;
+  // A Hub-authored notice (H-51 "could not start") is a final assistant message with no
+  // `runId`. The External Bot Bridge's copy of a bot's outbound message to an app has the
+  // same shape, but it is written mid-run into the app's dedicated thread: it is neither an
+  // error nor news of its own (the run that sent it wakes the user under its own category,
+  // `tasks` and `routines` included), so it stays quiet.
+  const isHubNotice = (message: Message): boolean =>
+    message.role === "assistant" &&
+    message.final &&
+    !message.runId &&
+    message.boundary === undefined &&
+    bridge.threadOf(message.conversationId) === null;
 
   const sanitize = (text: string | undefined): string =>
     text ? cleanPreviewText(logger.scrub(cleanPreviewText(text))) : "";
@@ -402,11 +431,7 @@ export function createPush(options: PushServiceOptions): PushService {
       case "message.created": {
         const message = event.data.message;
         if (message.userId !== userId) return null;
-        if (
-          !(message.role === "assistant" && message.final && !message.runId)
-        ) {
-          return null;
-        }
+        if (!isHubNotice(message)) return null;
         const { conversation, task, botId, botName } = resolveChatContext(
           userId,
           message.conversationId,
@@ -888,6 +913,7 @@ export function createPush(options: PushServiceOptions): PushService {
         answered,
         parentSucceeded,
         isTaskConversation,
+        isHubNotice,
       );
       if (!wake) continue;
       // One push per kind of news in a commit: a burst collapses to one notification. The
@@ -984,9 +1010,24 @@ export function createPush(options: PushServiceOptions): PushService {
           "push.preferences.get": (conn) => ({
             preferences: repo.getPreferences(conn.identity.userId),
           }),
-          "push.preferences.set": (conn, params) => ({
-            preferences: repo.setPreferences(conn.identity.userId, params),
-          }),
+          "push.preferences.set": (conn, params) => {
+            const userId = conn.identity.userId;
+            const before = repo.getPreferences(userId);
+            const preferences = repo.setPreferences(userId, params);
+            const changed = (
+              Object.keys(preferences) as NotificationCategory[]
+            ).some((key) => preferences[key] !== before[key]);
+            if (changed && options.onPreferencesChanged) {
+              try {
+                options.onPreferencesChanged(userId, { ...preferences });
+              } catch (e) {
+                logger.warn("a notification preference change was not sent", {
+                  error: e instanceof Error ? e.name : "unknown",
+                });
+              }
+            }
+            return { preferences };
+          },
         },
       },
     },

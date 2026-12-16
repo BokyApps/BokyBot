@@ -25,6 +25,7 @@ import {
   loadConfig,
   REAUTH_MS,
   REDACTED_VALUE,
+  SESSION_IDLE_MS,
   STEP_UP_METHODS,
   startHub,
 } from "@bokybot/hub";
@@ -213,11 +214,11 @@ test("non-owner member cannot read diagnostics/provenance or mutate runtime conf
   ).toEqual([]);
 });
 
-test("INV-08: owner without recent step-up cannot mutate runtime config, while read-only diagnostics still work and redact all secrets", async () => {
+test("INV-08: an owner's active session mutates runtime config without a recent sign-in; a dead or missing session cannot; diagnostics redact all secrets", async () => {
   expect(STEP_UP_METHODS).toContain("hub.config.set");
   const h = await setupClaimedHub();
 
-  // Expire the owner's recent-auth window.
+  // Past the old 10-minute window: the session is old but still active.
   h.clock.t += REAUTH_MS + 1_000;
 
   // Read-only diagnostics still works for the owner and NEVER leaks any secret.
@@ -238,19 +239,7 @@ test("INV-08: owner without recent step-up cannot mutate runtime config, while r
   expect(byKey.get("hindsightApiKey")?.value).toBe(REDACTED_VALUE);
   expect(byKey.get("webSearchApiKey")?.value).toBe(REDACTED_VALUE);
 
-  // Mutating without recent step-up MUST fail with ReauthRequired (INV-08).
-  const staleRefusal = await h.refusal(
-    h.call(
-      h.ownerId,
-      "hub.config.set",
-      { key: "projectMaxWorkers", value: 5 },
-      h.ownerDigest,
-    ),
-  );
-  expect(staleRefusal.code).toBe(ErrorCode.ReauthRequired);
-  expect(h.assembled.storage.hubConfigSettings.list()).toEqual([]);
-
-  // A claimed Hub also refuses a sessionless (bootstrap token) call on hub.config.set.
+  // A claimed Hub refuses a sessionless (bootstrap token) call on hub.config.set.
   const noSessionRefusal = await h.refusal(
     h.call(h.ownerId, "hub.config.set", {
       key: "projectMaxWorkers",
@@ -258,6 +247,30 @@ test("INV-08: owner without recent step-up cannot mutate runtime config, while r
     }),
   );
   expect(noSessionRefusal.code).toBe(ErrorCode.ReauthRequired);
+  expect(h.assembled.storage.hubConfigSettings.list()).toEqual([]);
+
+  // An active session is enough: no recent sign-in needed (2026-12-16).
+  await h.call(
+    h.ownerId,
+    "hub.config.set",
+    { key: "projectMaxWorkers", value: 5 },
+    h.ownerDigest,
+  );
+  expect(h.assembled.storage.hubConfigSettings.list()).not.toEqual([]);
+
+  // An ended session (idle past its limit) is refused and changes nothing.
+  const before = h.assembled.storage.hubConfigSettings.list();
+  h.clock.t += SESSION_IDLE_MS + 1_000;
+  const deadRefusal = await h.refusal(
+    h.call(
+      h.ownerId,
+      "hub.config.set",
+      { key: "projectMaxWorkers", value: 7 },
+      h.ownerDigest,
+    ),
+  );
+  expect(deadRefusal.code).toBe(ErrorCode.ReauthRequired);
+  expect(h.assembled.storage.hubConfigSettings.list()).toEqual(before);
 });
 
 test("INV-08 + INV-20: owner with valid step-up can mutate and reset allowed runtime settings, writes audit log, and persists across restart", async () => {

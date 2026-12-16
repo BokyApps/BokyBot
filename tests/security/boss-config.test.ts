@@ -33,12 +33,12 @@ import {
   type HubToolContext,
   READ_SETTINGS_TOOL,
   REAUTH_MS,
+  SESSION_IDLE_MS,
   silentLogger,
 } from "@bokybot/hub";
 import { memoryStorage, seedTenant, testConfig } from "@bokybot/hub/testing";
 import {
   type BotId,
-  ErrorCode,
   type ModelPresetId,
   newId,
   type ProviderId,
@@ -731,8 +731,9 @@ describe("SEC OB-52: change_power asks a person, never Smart's judge", () => {
 
 describe("SEC OB-52: a step-up method is reached only through the person's click", () => {
   /**
-   * A claimed Hub with a clock the test moves: `accounts.setupAdmin` makes the owner's
-   * session `recentAuth`, and `REAUTH_MS` later it is stale, exactly as a left-open tab's.
+   * A claimed Hub with a clock the test moves: `accounts.setupAdmin` starts the owner's
+   * session. `REAUTH_MS` later it is old but still active (enough since 2026-12-16);
+   * `SESSION_IDLE_MS` later it has ended.
    */
   async function stepUpHub() {
     const dir = mkdtempSync(join(tmpdir(), "ob52-step-up-"));
@@ -867,10 +868,34 @@ describe("SEC OB-52: a step-up method is reached only through the person's click
     params: { runtimeId: "opencode", enabled: false },
   } as const;
 
-  test("an approval without a recent sign-in is reauth_required, and nothing is applied", async () => {
+  test("an active session signed in long ago approves change_power at once: no recent-sign-in wall", async () => {
     const h = await stepUpHub();
     h.assembled.storage.runtimeSettings.setEnabled("opencode", true);
+    // Days after sign-in, still active (inside the idle window, refreshed by use).
     h.clock.t += REAUTH_MS + 1_000;
+    const { runId, callId, pending } = h.raise(offOpenCode);
+    const approval = await h.approvalOf(runId, callId);
+    expect(h.respond(h.digest, approval, "approve").status).toBe("approved");
+    expect((await pending).decision).toBe("allow");
+    // The click's active session is handed to the handler for this call only.
+    const applied = await h.powerTool.run(
+      offOpenCode,
+      h.context(runId, callId),
+    );
+    if (applied.status !== "ok") throw new Error(applied.output);
+    expect(h.assembled.storage.runtimeSettings.enabled("opencode")).toBe(false);
+    // The proof is consumed once: replaying the call has nothing to stand on.
+    h.assembled.storage.runtimeSettings.setEnabled("opencode", true);
+    const replay = await h.powerTool.run(offOpenCode, h.context(runId, callId));
+    expect(replay.status).toBe("error");
+    expect(h.assembled.storage.runtimeSettings.enabled("opencode")).toBe(true);
+  });
+
+  test("an approval from an ended session is refused, and nothing is applied", async () => {
+    const h = await stepUpHub();
+    h.assembled.storage.runtimeSettings.setEnabled("opencode", true);
+    // Idle past the session's own limit: the session is dead, not merely old.
+    h.clock.t += SESSION_IDLE_MS + 1_000;
     const { runId, callId, pending } = h.raise(offOpenCode);
     const approval = await h.approvalOf(runId, callId);
     let error: unknown;
@@ -879,23 +904,22 @@ describe("SEC OB-52: a step-up method is reached only through the person's click
     } catch (e) {
       error = e;
     }
-    // The same error a direct call would get, so the UI's "Confirm it's you" modal opens.
-    expect((error as RpcError).code).toBe(ErrorCode.ReauthRequired);
+    expect(typeof (error as RpcError | undefined)?.code).toBe("number");
     expect(
       h.assembled.storage.approvals.get(h.owner, approval.id)?.status,
     ).toBe("pending");
     expect(h.assembled.storage.runtimeSettings.enabled("opencode")).toBe(true);
-    // The call is still waiting: a bot can neither supply the step-up nor skip it by
-    // running the tool itself with no proof.
+    // The call is still waiting: a bot can neither supply the proof nor skip it by
+    // running the tool itself with no click.
     const direct = await h.powerTool.run(offOpenCode, h.context(runId, callId));
     expect(direct.status).toBe("error");
     expect(h.assembled.storage.runtimeSettings.enabled("opencode")).toBe(true);
-    // End the waiting call so the run doesn't outlive the test.
+    // End the waiting call so the run doesn't outlive the test (deny is never gated).
     h.respond(h.digest, approval, "deny");
     expect((await pending).decision).toBe("deny");
   });
 
-  test("a fresh sign-in at the click lets the approved call run, and the handler's own step-up passes", async () => {
+  test("a fresh sign-in at the click lets the approved call run, and the handler's own session check passes", async () => {
     const h = await stepUpHub();
     h.assembled.storage.runtimeSettings.setEnabled("opencode", true);
     const { runId, callId, pending } = h.raise(offOpenCode);
