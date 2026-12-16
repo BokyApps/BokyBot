@@ -2,11 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { fixtures as f } from "../testing/index.ts";
 import {
   AttachmentPutParams,
+  CapabilityInput,
   ChatSendParams,
   ClientToHub,
   DEFAULT_NOTIFICATION_PREFERENCES,
   DEFAULT_UI_PREFERENCES,
   decodeFrame,
+  dictationPromptFromVocabulary,
   ErrorCode,
   EVENT_TYPES,
   Event,
@@ -18,6 +20,7 @@ import {
   LIMITS,
   MAX_GROUP_BOTS,
   type MethodTable,
+  mergeUiPreferences,
   NodeToHub,
   NotificationPreferences,
   NotificationPreferencesPatch,
@@ -26,6 +29,7 @@ import {
   parseInbound,
   parseResult,
   SubscriptionId,
+  sameUiPreferences,
   TOOL_CALL_SIGNED_FIELDS,
   ToolCallParams,
   ToolResultParams,
@@ -2607,11 +2611,14 @@ const samples: Record<
       params: {
         themeScheme: "catppuccin" as const,
         themeMode: "dark" as const,
+        dictationLanguage: "af",
       },
       result: {
         preferences: {
+          ...DEFAULT_UI_PREFERENCES,
           themeScheme: "catppuccin" as const,
           themeMode: "dark" as const,
+          dictationLanguage: "af",
         },
       },
     },
@@ -3577,6 +3584,80 @@ describe("notification preferences schemas and strict validation", () => {
         extra: "nope",
       }).success,
     ).toBe(false);
+  });
+
+  test("voice dictation preferences: defaults, older payloads, and strict validation", () => {
+    // A payload from before v129 still parses, with the dictation defaults filled in.
+    expect(
+      UiPreferences.parse({ themeScheme: "nord", themeMode: "dark" }),
+    ).toEqual({
+      ...DEFAULT_UI_PREFERENCES,
+      themeScheme: "nord",
+      themeMode: "dark",
+    });
+    for (const ok of [
+      { dictationAutoSend: true },
+      { dictationLanguage: "auto" },
+      { dictationLanguage: "af" },
+      { dictationVocabulary: "BokyBot, Hilda, Speaches" },
+      { dictationVocabulary: "" },
+      { dictationShortcut: "" },
+      { dictationShortcut: "Ctrl+Shift+Space" },
+      { dictationShortcut: "Alt+D" },
+      { dictationShortcut: "Ctrl+Alt+Shift+Meta+F12" },
+    ]) {
+      expect(UiPreferencesPatch.safeParse(ok).success).toBe(true);
+    }
+    for (const bad of [
+      { dictationAutoSend: "yes" },
+      { dictationLanguage: "EN" },
+      { dictationLanguage: "eng" },
+      { dictationLanguage: "" },
+      { dictationVocabulary: "x".repeat(501) },
+      { dictationVocabulary: "line\nbreak" },
+      { dictationShortcut: "Space" },
+      { dictationShortcut: "Ctrl+Ctrl+K" },
+      { dictationShortcut: "Ctrl+Shift+Enter" },
+      { dictationShortcut: "Hyper+K" },
+    ]) {
+      expect(UiPreferencesPatch.safeParse(bad).success).toBe(false);
+    }
+    expect(
+      mergeUiPreferences(DEFAULT_UI_PREFERENCES, { dictationLanguage: "af" }),
+    ).toEqual({ ...DEFAULT_UI_PREFERENCES, dictationLanguage: "af" });
+    expect(
+      sameUiPreferences(DEFAULT_UI_PREFERENCES, {
+        ...DEFAULT_UI_PREFERENCES,
+        dictationAutoSend: true,
+      }),
+    ).toBe(false);
+    expect(
+      dictationPromptFromVocabulary(" BokyBot ,hilda,, Hilda ,  Speaches  "),
+    ).toBe("BokyBot, hilda, Speaches");
+    expect(dictationPromptFromVocabulary(" , ")).toBe("");
+  });
+
+  test("STT capability input accepts an optional language and prompt and refuses malformed ones", () => {
+    const audio = { attachmentId: "att_media00000" };
+    expect(
+      CapabilityInput.safeParse({ ...audio, language: "af", prompt: "BokyBot" })
+        .success,
+    ).toBe(true);
+    expect(
+      CapabilityInput.safeParse({ ...audio, language: "pt-BR" }).success,
+    ).toBe(true);
+    for (const bad of [
+      { language: "auto" },
+      { language: "en&x=1" },
+      { language: "" },
+      { prompt: "" },
+      { prompt: "a\u0000b" },
+      { prompt: "x".repeat(1001) },
+    ]) {
+      expect(CapabilityInput.safeParse({ ...audio, ...bad }).success).toBe(
+        false,
+      );
+    }
   });
 
   test("parseInbound rejects unknown keys and non-boolean values on push.preferences.set with InvalidParams", () => {

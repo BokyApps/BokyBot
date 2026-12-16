@@ -248,3 +248,75 @@ test("bad credentials, invalid images, oversized responses and cancellation fail
     expect((await tts.run({ text: "hello" }, h.ctx())).status).toBe("error");
   }
 });
+
+test("local keyless OpenAI-compatible STT (Speaches, whisper.cpp, Parakeet) receives language and prompt, and nothing empty", async () => {
+  const forms: { path: string; auth: string | null; form: FormData }[] = [];
+  let transcript = "Hallo BokyBot";
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      forms.push({
+        path: new URL(req.url).pathname,
+        auth: req.headers.get("authorization"),
+        form: await req.formData(),
+      });
+      return Response.json({ text: transcript });
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  const [stt] = openAiCapabilityAdapters({
+    // A keyless local server: the transport adds no credential.
+    providerFetch: () => (url, init) => {
+      const original = new URL(url);
+      return fetch(`${server.url.origin}${original.pathname}`, init);
+    },
+  }).filter((adapter) => adapter.slot === "stt");
+  if (!stt) throw new Error("no stt adapter");
+  const local: Provider = {
+    ...fixtures.provider,
+    kind: "openai-compatible",
+    baseUrl: "http://127.0.0.1:8000/v1",
+    auth: "none",
+    models: ["Systran/faster-whisper-small.en", "parakeet-tdt-0.6b-v3"],
+  };
+  expect(stt.providerMatch(local)).toBe(true);
+  const ctx = (): CapabilityContext => ({
+    userId: local.userId,
+    provider: local,
+    selection: { providerId: local.id, model: "parakeet-tdt-0.6b-v3" },
+    signal: AbortSignal.timeout(2000),
+    tainted: false,
+    attachment: new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3])], {
+      type: "audio/webm",
+    }),
+  });
+
+  const hinted = await stt.run(
+    {
+      text: "Transcribe the recording.",
+      language: "af",
+      prompt: "BokyBot, Hilda",
+    },
+    ctx(),
+  );
+  expect(hinted.status).toBe("ok");
+  expect(hinted.output).toBe("Hallo BokyBot");
+  expect(forms[0]?.path).toBe("/v1/audio/transcriptions");
+  expect(forms[0]?.auth).toBeNull();
+  expect(forms[0]?.form.get("model")).toBe("parakeet-tdt-0.6b-v3");
+  expect(forms[0]?.form.get("language")).toBe("af");
+  expect(forms[0]?.form.get("prompt")).toBe("BokyBot, Hilda");
+  const file = forms[0]?.form.get("file");
+  expect(file instanceof File ? file.name : "").toBe("audio.webm");
+
+  await stt.run({ text: "Transcribe the recording." }, ctx());
+  expect(forms[1]?.form.has("language")).toBe(false);
+  expect(forms[1]?.form.has("prompt")).toBe(false);
+
+  // An empty transcript is "no speech", never an empty message.
+  transcript = "  ";
+  const silent = await stt.run({ text: "Transcribe the recording." }, ctx());
+  expect(silent.status).toBe("error");
+  expect(silent.error?.code).toBe("no_speech");
+});

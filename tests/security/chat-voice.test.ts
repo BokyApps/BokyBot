@@ -10,6 +10,10 @@ import {
   createAttachmentStore,
   createCapabilities,
   createLogger,
+  dictationHints,
+  isLikelySilenceHallucination,
+  MAX_TRANSCRIBE_BYTES,
+  openAiCapabilityAdapters,
   startHub,
 } from "@bokybot/hub";
 import { memoryStorage, seedTenant, testConfig } from "@bokybot/hub/testing";
@@ -256,7 +260,7 @@ test("cross-origin voice calls, false audio types, empty clips and oversized str
     );
   const stream = new ReadableStream({
     start(controller) {
-      controller.enqueue(new Uint8Array(512 * 1024 + 1));
+      controller.enqueue(new Uint8Array(MAX_TRANSCRIBE_BYTES + 1));
       controller.close();
     },
   });
@@ -287,10 +291,16 @@ test("speech is cached per message and selection, rechecked for access, and rege
 test("provider failures and empty or oversized transcripts never expose provider details", async () => {
   const h = await setup();
   const stt = adapterOf(h, "stt");
-  for (const output of ["", "x".repeat(65537)]) {
-    stt.run = async () => ({ status: "ok", output, truncated: false });
-    expect((await h.transcribe()).status).toBe(502);
-  }
+  stt.run = async () => ({ status: "ok", output: "", truncated: false });
+  const empty = await h.transcribe();
+  expect(empty.status).toBe(422);
+  expect(await empty.json()).toEqual({ error: "no_speech" });
+  stt.run = async () => ({
+    status: "ok",
+    output: "x".repeat(65537),
+    truncated: false,
+  });
+  expect((await h.transcribe()).status).toBe(502);
   stt.run = async () => {
     throw new Error("provider-canary-DF28");
   };
@@ -527,4 +537,239 @@ test("Bearer auth succeeds on GET/transcribe/speak without Origin or cookie, enf
     ).status,
   ).toBe(403);
   expect(h.seen).toHaveLength(2);
+});
+
+test("voice dictation: a clip up to 6 MiB is accepted on the transcribe route only; JSON routes keep 1 MiB", async () => {
+  const h = await setup();
+  expect(MAX_TRANSCRIBE_BYTES).toBe(6 * 1024 * 1024);
+  // A 5 MiB WAV (well past the 1 MiB JSON cap) reaches the adapter, held in memory only.
+  const big = Buffer.concat([AUDIO, Buffer.alloc(5 * 1024 * 1024)]);
+  const ok = await h.transcribe(big);
+  expect(ok.status).toBe(200);
+  expect(h.seen[0]?.ctx.attachment?.size).toBe(big.byteLength);
+  expect(h.storage.attachments.count(h.owner.user.id)).toBe(0);
+  // Declared length over the cap: refused before the body is read.
+  const over = Buffer.concat([AUDIO, Buffer.alloc(MAX_TRANSCRIBE_BYTES)]);
+  expect((await h.transcribe(over)).status).toBe(413);
+  // Any other route under the voice prefix still has the ordinary JSON cap.
+  const speakBig = await h.request(
+    `messages/${h.answer.id}/speak`,
+    "POST",
+    "owner",
+    Buffer.alloc(2 * 1024 * 1024),
+    { "content-type": "application/json" },
+  );
+  expect(speakBig.status).toBe(413);
+  expect(h.seen).toHaveLength(1);
+});
+
+test("voice dictation: language and prompt query params are validated, forwarded, and fall back to synced preferences", async () => {
+  const h = await setup();
+  const input = () => h.seen.at(-1)?.input ?? {};
+  // Nothing set anywhere: no hints are sent at all.
+  expect((await h.transcribe()).status).toBe(200);
+  expect(input()).toEqual({ text: "Transcribe the recording." });
+
+  // Explicit query params win and are sanitized.
+  const res = await h.request(
+    `${h.owner.bot.id}/transcribe?language=af&prompt=${encodeURIComponent("BokyBot,\u0007 Hilda\n")}`,
+    "POST",
+    "owner",
+    AUDIO,
+    { "content-type": "audio/wav" },
+  );
+  expect(res.status).toBe(200);
+  expect(input()).toEqual({
+    text: "Transcribe the recording.",
+    language: "af",
+    prompt: "BokyBot, Hilda",
+  });
+
+  // Synced preferences fill in when the params are absent.
+  h.storage.uiPreferences.set(h.owner.user.id, {
+    dictationLanguage: "nl",
+    dictationVocabulary: "Speaches, , Parakeet, speaches",
+  });
+  expect((await h.transcribe()).status).toBe(200);
+  expect(input()).toEqual({
+    text: "Transcribe the recording.",
+    language: "nl",
+    prompt: "Speaches, Parakeet",
+  });
+
+  // `auto` or an empty param means "no hint" and does not fall back.
+  expect(
+    (
+      await h.request(
+        `${h.owner.bot.id}/transcribe?language=auto&prompt=`,
+        "POST",
+        "owner",
+        AUDIO,
+        { "content-type": "audio/wav" },
+      )
+    ).status,
+  ).toBe(200);
+  expect(input()).toEqual({ text: "Transcribe the recording." });
+
+  // A malformed language is refused before any provider spend.
+  const before = h.seen.length;
+  for (const bad of ["english", "en%26x%3D1", "e"]) {
+    const refused = await h.request(
+      `${h.owner.bot.id}/transcribe?language=${bad}`,
+      "POST",
+      "owner",
+      AUDIO,
+      { "content-type": "audio/wav" },
+    );
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({ error: "invalid_language" });
+  }
+  expect(h.seen).toHaveLength(before);
+
+  // Other users' preferences never leak into this user's request.
+  h.storage.uiPreferences.set(h.member.user.id, { dictationLanguage: "fr" });
+  expect((await h.transcribe()).status).toBe(200);
+  expect(input().language).toBe("nl");
+});
+
+test("voice dictation: silence hallucinations from tiny clips become no_speech, real speech passes", async () => {
+  const h = await setup();
+  const stt = adapterOf(h, "stt");
+  for (const output of [
+    "Thanks for watching!",
+    "you",
+    "[Music]",
+    "(silence)",
+    "[BLANK_AUDIO]",
+    "♪ ♪",
+    "Subtitles by the Amara.org community",
+  ]) {
+    stt.run = async () => ({ status: "ok", output, truncated: false });
+    const res = await h.transcribe();
+    expect(res.status).toBe(422);
+    expect(await res.json()).toEqual({ error: "no_speech" });
+  }
+  for (const output of [
+    "Thank you.",
+    "You did it!",
+    "Please send the report",
+  ]) {
+    stt.run = async () => ({ status: "ok", output, truncated: false });
+    const res = await h.transcribe();
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { text: string }).text).toBe(output);
+  }
+  // An adapter's own "no speech" is passed through, a rate limit is named.
+  stt.run = async () => ({
+    status: "error",
+    output: "no speech",
+    truncated: false,
+    error: { code: "no_speech", message: "no speech" },
+  });
+  expect((await h.transcribe()).status).toBe(422);
+  stt.run = async () => ({
+    status: "error",
+    output: "slow down",
+    truncated: false,
+    error: { code: "rate_limited", message: "slow down" },
+  });
+  const limited = await h.transcribe();
+  expect(limited.status).toBe(502);
+  expect(await limited.json()).toEqual({ error: "rate_limited" });
+
+  expect(isLikelySilenceHallucination("Thanks for watching!", 1024)).toBe(true);
+  expect(isLikelySilenceHallucination("Thanks for watching!", 200_000)).toBe(
+    false,
+  );
+  expect(isLikelySilenceHallucination("[Music]", 200_000)).toBe(true);
+  expect(isLikelySilenceHallucination("Thank you.", 1024)).toBe(false);
+});
+
+test("voice dictation: dictationHints treats auto, blanks and invalid codes safely", () => {
+  const prefs = { dictationLanguage: "en", dictationVocabulary: "A, B" };
+  expect(dictationHints({}, prefs)).toEqual({ language: "en", prompt: "A, B" });
+  expect(dictationHints({ language: "AUTO" }, prefs)).toEqual({
+    prompt: "A, B",
+  });
+  expect(dictationHints({ language: "pt-BR", prompt: "" }, prefs)).toEqual({
+    language: "pt-BR",
+  });
+  expect(dictationHints({ language: "../x" }, prefs)).toEqual({
+    error: "invalid_language",
+  });
+  const long = dictationHints({ prompt: "x".repeat(5000) }, prefs);
+  expect("prompt" in long ? long.prompt?.length : undefined).toBe(1000);
+});
+
+test("voice dictation: a keyless local OpenAI-compatible STT server gets the forwarded hints end to end", async () => {
+  const forms: FormData[] = [];
+  const local = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      forms.push(await req.formData());
+      return Response.json({ text: "Lokale spraak werk" });
+    },
+  });
+  cleanups.push(() => local.stop(true));
+  const dir = mkdtempSync(join(tmpdir(), "dictation-local-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const storage = memoryStorage();
+  cleanups.push(() => storage.close());
+  const owner = seedTenant(storage, "owner", "owner");
+  storage.providers.update(owner.user.id, owner.provider.id, {
+    kind: "openai-compatible",
+    baseUrl: `${local.url.origin}/v1`,
+    auth: "none",
+    models: ["Systran/faster-whisper-small.en"],
+  });
+  const attachments = createAttachmentStore({
+    dir,
+    attachments: storage.attachments,
+  });
+  const capabilities = createCapabilities({
+    storage,
+    ownerId: owner.user.id,
+    adapters: openAiCapabilityAdapters({
+      providerFetch: () => (url, init) => fetch(url, init),
+    }),
+    attachments,
+  });
+  await capabilities.handler.client.methods?.["capability.set"]?.(
+    { identity: { userId: owner.user.id } } as ClientConnection,
+    {
+      slot: "stt",
+      selection: {
+        providerId: owner.provider.id,
+        model: "Systran/faster-whisper-small.en",
+      },
+    },
+  );
+  storage.uiPreferences.set(owner.user.id, {
+    dictationLanguage: "af",
+    dictationVocabulary: "BokyBot",
+  });
+  const server = await startHub(testConfig(), {
+    routes: chatVoiceRoutes({
+      storage,
+      capabilities,
+      attachments,
+      logger: createLogger({ level: "error", sink: () => {} }),
+      sessionUser: (token) => (token === "owner" ? owner.user.id : null),
+    }),
+  });
+  cleanups.push(() => server.stop());
+  const res = await fetch(
+    `${server.url}/api/chat/voice/${owner.bot.id}/transcribe`,
+    {
+      method: "POST",
+      headers: { authorization: "Bearer owner", "content-type": "audio/wav" },
+      body: AUDIO,
+    },
+  );
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ text: "Lokale spraak werk" });
+  expect(forms[0]?.get("model")).toBe("Systran/faster-whisper-small.en");
+  expect(forms[0]?.get("language")).toBe("af");
+  expect(forms[0]?.get("prompt")).toBe("BokyBot");
 });

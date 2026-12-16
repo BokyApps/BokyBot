@@ -17,6 +17,7 @@ describe("the provider catalog (H-46)", () => {
       "nanogpt",
       "openrouter",
       "ollama-local",
+      "speaches-local",
       "ollama-cloud",
       "anthropic",
       "google",
@@ -68,5 +69,26 @@ describe("the provider catalog (H-46)", () => {
     for (const p of subs) {
       expect(SubscriptionName.safeParse(p.subscription).success).toBe(true);
     }
+  });
+
+  test("the local speech-to-text preset is keyless, private and editable (voice dictation)", () => {
+    const local = PROVIDER_PRESETS.find((p) => p.id === "speaches-local");
+    expect(local).toMatchObject({
+      auth: "none",
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      baseUrlEditable: true,
+      privateHost: true,
+    });
+    expect(local?.label).toContain("Private");
+    expect(local?.note).toContain("unload");
+    expect(
+      ProviderAddParams.safeParse({
+        name: local?.label,
+        kind: local?.kind,
+        baseUrl: local?.baseUrl,
+        allowPrivateHost: true,
+      }).success,
+    ).toBe(true);
   });
 });

@@ -835,7 +835,11 @@ export function CapabilitiesPanel({
     }
   }
   return (
-    <section aria-label="Capabilities" className="flex min-w-0 flex-col gap-4">
+    <section
+      id="settings-capabilities"
+      aria-label="Capabilities"
+      className="flex min-w-0 scroll-mt-4 flex-col gap-4"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">Capabilities</h2>
         <button
