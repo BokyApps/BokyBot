@@ -21,10 +21,13 @@ import {
   type Device,
   ErrorCode,
   type Message,
+  type QuarantineStatus,
+  quarantinePlaceholder,
   RpcError,
   type Run,
   type RunId,
   type RunStatus,
+  SecretQuarantine,
   type SecretRequest,
   type Task,
   type User,
@@ -36,6 +39,7 @@ import type { HubApp, HubEnv } from "../http.ts";
 import type { ProjectService } from "../projects/index.ts";
 import { secretsRepo } from "../secrets/repo.ts";
 import type { Storage } from "../storage/repos.ts";
+import { compact, parseStored, readJson } from "../storage/util.ts";
 
 const NO_STORE = {
   "cache-control": "no-store",
@@ -64,9 +68,23 @@ export interface ClientBootstrapPayload {
   recentRuns: Run[];
   pendingApprovals: Approval[];
   pendingSecrets: SecretRequest[];
+  pendingQuarantines: SecretQuarantine[];
   conversations: Conversation[];
   recentMessages: Record<string, Message[]>;
   hasMoreMessages: Record<string, boolean>;
+}
+
+interface QuarantineBootstrapRow {
+  id: string;
+  user_id: string;
+  bot_id: string | null;
+  kind: string;
+  label: string;
+  source: string;
+  status: QuarantineStatus;
+  created_at: number;
+  expires_at: number;
+  resolved_at: number | null;
 }
 
 export interface ClientBootstrapRoutesOptions {
@@ -164,6 +182,35 @@ export function buildClientBootstrap(
       200,
     );
     const pendingSecrets = secrets.listPendingRequests(userId, 200);
+    const quarantineRows = storage.db
+      .query(
+        `SELECT id, user_id, bot_id, kind, label, source, status, created_at, expires_at, resolved_at
+         FROM secret_quarantines
+         WHERE user_id = ? AND status = 'pending'
+         ORDER BY created_at DESC
+         LIMIT 200`,
+      )
+      .all(userId) as QuarantineBootstrapRow[];
+    const pendingQuarantines = quarantineRows.map((r) =>
+      parseStored(
+        SecretQuarantine,
+        "secret quarantine",
+        r.id,
+        compact({
+          id: r.id,
+          userId: r.user_id,
+          botId: r.bot_id,
+          kind: r.kind,
+          label: r.label,
+          source: readJson(r.source, "secret quarantine", r.id, "source"),
+          placeholder: quarantinePlaceholder(r.label, r.id),
+          status: r.status,
+          createdAt: r.created_at,
+          expiresAt: r.expires_at,
+          resolvedAt: r.resolved_at,
+        }),
+      ),
+    );
     const conversations = storage.conversations.list(userId, {
       includeArchived: false,
       limit: MAX_BOOTSTRAP_CONVERSATIONS,
@@ -210,6 +257,7 @@ export function buildClientBootstrap(
       recentRuns,
       pendingApprovals,
       pendingSecrets,
+      pendingQuarantines,
       conversations,
       recentMessages,
       hasMoreMessages,

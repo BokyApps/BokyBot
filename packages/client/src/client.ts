@@ -53,6 +53,7 @@ import type {
   TakeoverFrame,
   TakeoverInput,
   TakeoverViewport,
+  TraceStep,
   User,
 } from "@bokybot/protocol";
 import {
@@ -72,7 +73,12 @@ import {
   parseResult,
   RpcError,
 } from "@bokybot/protocol";
-import { createIdbCache, type HubCache, noopCache } from "./cache.ts";
+import {
+  createIdbCache,
+  type HubCache,
+  noopCache,
+  parseSnapshot,
+} from "./cache.ts";
 import { ClientError, isTransient } from "./errors.ts";
 import {
   checkHubKey,
@@ -84,7 +90,12 @@ import {
   isPinnedFingerprint,
 } from "./hub-key.ts";
 import { createLiveTextStore, type LiveTextStore } from "./live-text.ts";
-import { createStore, type HubStore, toSnapshot } from "./store.ts";
+import {
+  createStore,
+  type HubStore,
+  type PersistedSnapshot,
+  toSnapshot,
+} from "./store.ts";
 import { normalizeHubUrl } from "./url.ts";
 
 // ── Public types ────────────────────────────────────────────────────────────────
@@ -216,6 +227,20 @@ export interface HubClientOptions {
   random?: () => number;
   /** Called with errors worth surfacing (a failed attempt, a protocol violation). Never gets the token. */
   onError?: (error: unknown) => void;
+  /**
+   * Filter for historical `trace.step` events on `client.subscribe`. Default `"live"`
+   * skips historical trace step replay while still streaming live steps for active runs;
+   * pass `"all"` for legacy full replay.
+   */
+  includeTraces?: "all" | "live" | "none";
+  /**
+   * Whether fresh connects (`lastSeq === 0` or after `CursorExpired`) attempt
+   * `GET /api/client/bootstrap` before `client.subscribe`. Defaults to true for session
+   * auth when using native sockets or custom `fetch`, falling back cleanly on error.
+   */
+  bootstrap?: boolean;
+  /** Optional `fetch` implementation (for bootstrap requests in tests). */
+  fetch?: typeof fetch;
 }
 
 export type ChatSendInput = Omit<
@@ -245,6 +270,70 @@ const DEFAULT_RECONNECT: ReconnectOptions = {
 const MAX_INVALID_FRAMES = 5;
 /** Events are applied in batches; a batch is flushed at this size even before the timer. */
 const MAX_BATCH = 512;
+const BOOTSTRAP_MESSAGES_PER_CONVERSATION = 100;
+
+function bootstrapUrlFromWs(wsUrl: string): string {
+  const url = new URL(wsUrl);
+  url.protocol =
+    url.protocol === "wss:"
+      ? "https:"
+      : url.protocol === "ws:"
+        ? "http:"
+        : url.protocol;
+  url.pathname = "/api/client/bootstrap";
+  url.search = `?messagesPerConversation=${BOOTSTRAP_MESSAGES_PER_CONVERSATION}`;
+  url.hash = "";
+  return url.toString();
+}
+
+function parseBootstrapSnapshot(raw: unknown): PersistedSnapshot | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.activeRuns) || !Array.isArray(r.recentRuns)) {
+    return undefined;
+  }
+  if (
+    typeof r.recentMessages !== "object" ||
+    r.recentMessages === null ||
+    Array.isArray(r.recentMessages)
+  ) {
+    return undefined;
+  }
+  const messages: unknown[] = [];
+  for (const list of Object.values(
+    r.recentMessages as Record<string, unknown>,
+  )) {
+    if (!Array.isArray(list)) return undefined;
+    for (const msg of list) messages.push(msg);
+  }
+  const runsById = new Map<string, unknown>();
+  for (const item of [...r.recentRuns, ...r.activeRuns]) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return undefined;
+    }
+    const id = (item as { id?: unknown }).id;
+    if (typeof id !== "string" || id.length === 0) return undefined;
+    runsById.set(id, item);
+  }
+  const parsed = parseSnapshot({
+    lastSeq: r.headSeq,
+    conversations: r.conversations,
+    messages,
+    runs: [...runsById.values()],
+    steps: [],
+    approvals: r.pendingApprovals,
+    secretRequests: r.pendingSecrets,
+    quarantines: r.pendingQuarantines ?? [],
+    devices: r.devices,
+    tasks: r.tasks,
+    deleted: [],
+  });
+  if (!parsed) return undefined;
+  const runs = [...parsed.runs].sort((a, b) => a.startedAt - b.startedAt);
+  return { ...parsed, runs };
+}
 
 const ID_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -346,6 +435,7 @@ class Session {
   headSeq = 0;
   authedAt = 0;
   lastSentAt = Date.now();
+  lastReceivedAt = Date.now();
   /**
    * Set synchronously when the Hub answers a handshake request with an error that retrying
    * can't fix, so the owner sees it even if the socket's `close` is delivered before the
@@ -442,14 +532,16 @@ class Session {
   }
 
   /**
-   * Pings when we've sent nothing for `intervalMs`, and drops the connection if a ping gets
-   * no answer: that is how a half-open connection is noticed.
+   * Pings when the connection has been quiet in both directions for `intervalMs`, and
+   * drops the connection if a ping gets no answer: that is how a half-open connection is
+   * noticed without falsely dropping an active initial replay.
    */
   startHeartbeat(intervalMs: number, pingTimeoutMs: number): void {
     this.#heartbeat = setInterval(
       () => {
         if (this.#closed || this.#pingOutstanding) return;
-        if (Date.now() - this.lastSentAt < intervalMs) return;
+        const lastActivityAt = Math.max(this.lastSentAt, this.lastReceivedAt);
+        if (Date.now() - lastActivityAt < intervalMs) return;
         this.#pingOutstanding = true;
         this.request("ping", { t: Date.now() }, pingTimeoutMs).then(
           () => {
@@ -534,6 +626,9 @@ class Session {
       data,
       this.authed ? LIMITS.frameBytes : LIMITS.preAuthFrameBytes,
     );
+    if (frame.kind !== "invalid") {
+      this.lastReceivedAt = Date.now();
+    }
     switch (frame.kind) {
       case "invalid":
         this.#strike();
@@ -616,6 +711,7 @@ class Session {
 // ── The client ──────────────────────────────────────────────────────────────────
 
 interface ResolvedOptions {
+  session: boolean;
   clientInfo: { name: string; version: string };
   requestTimeoutMs: number;
   reconnect: ReconnectOptions;
@@ -627,6 +723,9 @@ interface ResolvedOptions {
   clearCacheOnAuthFailure: boolean;
   hubKeyStore: HubKeyStore | undefined;
   hubKeyPinningEnforced: boolean;
+  includeTraces: "all" | "live" | "none";
+  bootstrap: boolean;
+  fetchImpl: typeof fetch | undefined;
   random: () => number;
   makeSocket: (url: string) => WebSocket;
   onError: ((error: unknown) => void) | undefined;
@@ -782,6 +881,7 @@ export class HubClient {
           : () => sessionToken;
     const reconnect = { ...DEFAULT_RECONNECT, ...options.reconnect };
     this.#o = {
+      session: options.session === true,
       clientInfo: options.clientInfo ?? {
         name: "bokybot-client",
         version: "0.0.0",
@@ -803,6 +903,14 @@ export class HubClient {
           : (options.hubKeyStore ?? defaultHubKeyStore()),
       hubKeyPinningEnforced:
         options.hubKeyPinningEnforced ?? HUB_KEY_PINNING_ENFORCED,
+      includeTraces: options.includeTraces ?? "live",
+      bootstrap:
+        options.bootstrap ??
+        ((options.session === true || sessionToken !== undefined) &&
+          (options.webSocket === undefined || options.fetch !== undefined)),
+      fetchImpl:
+        options.fetch ??
+        (typeof fetch === "function" ? fetch.bind(globalThis) : undefined),
       random: options.random ?? Math.random,
       makeSocket:
         options.webSocket ??
@@ -1037,6 +1145,22 @@ export class HubClient {
   /** Cancels a run. `cancelled` is false if it had already finished. */
   runCancel(runId: RunId): Promise<ResultOf<typeof ClientToHub, "run.cancel">> {
     return this.#request("run.cancel", { runId });
+  }
+
+  /** Fetches all trace steps for one run and stores them locally. */
+  async runTraceSteps(runId: RunId): Promise<readonly TraceStep[]> {
+    const r = await this.#request("run.traceSteps", { runId });
+    this.store.putTraceSteps(runId, r.steps);
+    return r.steps;
+  }
+
+  /** Fetches a page of messages for one conversation and stores them locally. */
+  async conversationMessages(
+    params: ParamsIn<typeof ClientToHub, "conversation.messages">,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.messages">> {
+    const r = await this.#request("conversation.messages", params);
+    this.store.putMessages(params.conversationId, r.messages);
+    return r;
   }
 
   /**
@@ -2501,9 +2625,13 @@ export class HubClient {
     await this.#bindUser(auth.user.id);
     if (!current()) return;
     this.#set({ state: "syncing", user: auth.user });
+    if (this.store.getState().lastSeq === 0) {
+      await this.#tryBootstrap(gen, s, timeout);
+      if (!current()) return;
+    }
     this.#releaseWaiters(s);
 
-    const sub = await this.#subscribe(s, timeout);
+    const sub = await this.#subscribe(gen, s, timeout);
     if (!current()) return;
     if (sub.deviceIds !== undefined) {
       this.store.pruneDevices(new Set(sub.deviceIds));
@@ -2516,6 +2644,59 @@ export class HubClient {
     this.#ready?.resolve();
     this.#flush();
     this.#checkLive();
+  }
+
+  async #tryBootstrap(
+    gen: number,
+    s: Session,
+    timeout: number,
+  ): Promise<boolean> {
+    const fetchImpl = this.#o.fetchImpl;
+    if (!this.#o.bootstrap || !fetchImpl) return false;
+    const current = () => gen === this.#gen && this.#session === s && !s.closed;
+    let url: string;
+    try {
+      url = bootstrapUrlFromWs(this.url);
+    } catch {
+      return false;
+    }
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (
+      !this.#o.session &&
+      this.#getSessionToken !== undefined &&
+      this.#lastToken !== ""
+    ) {
+      headers.Authorization = `Bearer ${this.#lastToken}`;
+    }
+    let signal: AbortSignal | undefined;
+    if (
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.timeout === "function"
+    ) {
+      signal = AbortSignal.timeout(timeout);
+    }
+    try {
+      const res = await fetchImpl(url, {
+        method: "GET",
+        headers,
+        credentials: this.#o.session ? "same-origin" : "omit",
+        redirect: "error",
+        cache: "no-store",
+        ...(signal ? { signal } : {}),
+      });
+      if (!current() || !res.ok) return false;
+      const body: unknown = await res.json();
+      if (!current()) return false;
+      const snapshot = parseBootstrapSnapshot(body);
+      if (!snapshot) return false;
+      this.store.hydrate(snapshot);
+      this.#persistSoon();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -2557,17 +2738,31 @@ export class HubClient {
     this.#set({ hubKeyMismatch: undefined });
   }
 
-  /** Subscribes from the last applied `seq`. On `CursorExpired`: reset everything and start from 0. */
+  /** Subscribes from the last applied `seq`. On `CursorExpired`: reset everything, bootstrap if available, and resubscribe. */
   async #subscribe(
+    gen: number,
     s: Session,
     timeout: number,
   ): Promise<{ headSeq: number; deviceIds: readonly string[] | undefined }> {
+    const current = () => gen === this.#gen && this.#session === s && !s.closed;
     let cursor = this.store.getState().lastSeq;
+    let includeTraces = this.#o.includeTraces;
+    let bootstrappedAfterExpired = false;
     for (;;) {
       try {
-        const r = await s.request("client.subscribe", { cursor }, timeout);
+        const params =
+          includeTraces === "all" ? { cursor } : { cursor, includeTraces };
+        const r = await s.request("client.subscribe", params, timeout);
         return { headSeq: r.headSeq, deviceIds: r.deviceIds };
       } catch (e) {
+        if (
+          e instanceof RpcError &&
+          e.code === ErrorCode.InvalidParams &&
+          includeTraces !== "all"
+        ) {
+          includeTraces = "all";
+          continue;
+        }
         // From 0 there is nothing left to reset: don't loop.
         if (
           e instanceof RpcError &&
@@ -2575,7 +2770,17 @@ export class HubClient {
           cursor > 0
         ) {
           await this.#resetLocal();
-          cursor = 0;
+          if (!current()) {
+            return { headSeq: 0, deviceIds: undefined };
+          }
+          if (!bootstrappedAfterExpired) {
+            bootstrappedAfterExpired = true;
+            await this.#tryBootstrap(gen, s, timeout);
+            if (!current()) {
+              return { headSeq: 0, deviceIds: undefined };
+            }
+          }
+          cursor = this.store.getState().lastSeq;
           continue;
         }
         throw e;

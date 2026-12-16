@@ -1840,6 +1840,10 @@ export interface HubStore {
   setVaultItems(items: readonly VaultItem[]): void;
   /** Puts tasks from an RPC answer (`task.list`, `task.get`, `task.create`, etc.), keeping newer stream versions. */
   putTasks(tasks: readonly Task[]): void;
+  /** Puts trace steps fetched on demand via `run.traceSteps`. */
+  putTraceSteps(runId: string, steps: readonly TraceStep[]): void;
+  /** Puts paginated messages fetched on demand via `conversation.messages`. */
+  putMessages(conversationId: string, messages: readonly Message[]): void;
   /** Drops tasks by id, as `task.deleted` would. */
   removeTasks(taskIds: readonly string[]): void;
   /** Drops cached devices absent from the Hub's current `deviceIds` list (reconciled on subscribe). */
@@ -1881,6 +1885,22 @@ export function createStore(initial: HubState = initialState): HubStore {
         const prev = own(state.tasks, t.id);
         if (prev && prev.updatedAt > t.updatedAt) continue;
         draft.putTask(t);
+      }
+      set(draft.finish(state));
+    },
+    putTraceSteps(runId, steps) {
+      if (steps.length === 0) return;
+      const draft = new Draft(state);
+      for (const step of steps) {
+        if (step.runId === runId) draft.putStep(step);
+      }
+      set(draft.finish(state));
+    },
+    putMessages(conversationId, messages) {
+      if (messages.length === 0) return;
+      const draft = new Draft(state);
+      for (const m of messages) {
+        if (m.conversationId === conversationId) draft.putMessage(m);
       }
       set(draft.finish(state));
     },

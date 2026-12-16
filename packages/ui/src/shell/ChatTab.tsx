@@ -217,6 +217,26 @@ export function ChatTab({
   // Every run's steps, so each reply can show the devices it touched (U-15).
   const stepsByRun = useHubSelector((s) => s.steps);
   const connection = useConnectionState();
+  const fetchedTracesRef = useRef<{ client: HubClient; ids: Set<string> }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live" || !traceRunId || traceSteps.length > 0) return;
+    if (typeof client.runTraceSteps !== "function") return;
+    const parsed = RunId.safeParse(traceRunId);
+    if (!parsed.success) return;
+    if (fetchedTracesRef.current.client !== client) {
+      fetchedTracesRef.current = { client, ids: new Set() };
+    }
+    if (fetchedTracesRef.current.ids.has(parsed.data)) return;
+    fetchedTracesRef.current.ids.add(parsed.data);
+    void client.runTraceSteps(parsed.data).catch(() => {
+      if (fetchedTracesRef.current.client === client) {
+        fetchedTracesRef.current.ids.delete(parsed.data);
+      }
+    });
+  }, [client, connection, traceRunId, traceSteps.length]);
   const fetchedTasksFor = useRef<HubClient | undefined>(undefined);
   useEffect(() => {
     if (connection !== "live" || !isOwner || !projectsOn) return;

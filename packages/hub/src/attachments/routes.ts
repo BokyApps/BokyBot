@@ -266,6 +266,8 @@ export function attachmentRoutes(options: AttachmentRoutesOptions) {
           options.logger.warn("an upload was refused as invalid", {
             audit: "upload.denied",
             reason: "invalid",
+            detail: e.message,
+            size: bytes.byteLength,
           });
           return c.json({ error: "invalid" }, 400, NO_STORE);
         }

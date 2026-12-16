@@ -224,8 +224,8 @@ describe("IndexedDB cache", () => {
     expect(parseSnapshot({ ...snapshot, deleted: [3] })).toBeUndefined();
   });
 
-  test("schema version is 4", () => {
-    expect(CACHE_SCHEMA_VERSION).toBe(4);
+  test("schema version is 5", () => {
+    expect(CACHE_SCHEMA_VERSION).toBe(5);
   });
 
   test("a database from a newer build is deleted and recreated", async () => {

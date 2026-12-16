@@ -145,7 +145,7 @@ describe("the cache and the client together", () => {
     await second.connect();
     await live(second);
     const subscribe = hub.received.find((c) => c.method === "client.subscribe");
-    expect(subscribe?.params).toEqual({ cursor: 17 });
+    expect(subscribe?.params).toEqual({ cursor: 17, includeTraces: "live" });
     expect(second.store.getState().lastSeq).toBe(18);
     expect(
       selectDevices(second.store.getState())
@@ -362,7 +362,7 @@ describe("the cache and the client together", () => {
     await live(second);
     expect(
       hub.received.find((c) => c.method === "client.subscribe")?.params,
-    ).toEqual({ cursor: 0 });
+    ).toEqual({ cursor: 0, includeTraces: "live" });
     expect(
       selectMessages(second.store.getState(), ids.conversation),
     ).toHaveLength(2);
@@ -464,7 +464,7 @@ describe("the cache and the client together", () => {
     await live(second);
     expect(
       hub2.received.find((c) => c.method === "client.subscribe")?.params,
-    ).toEqual({ cursor: 2 });
+    ).toEqual({ cursor: 2, includeTraces: "live" });
     expect(selectDevices(second.store.getState()).map((d) => d.id)).toEqual([
       ids.pc,
     ]);

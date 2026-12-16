@@ -1,4 +1,4 @@
-import { RpcError } from "@bokybot/client";
+import { type HubClient, RpcError } from "@bokybot/client";
 import {
   useActiveRun,
   useConnection,
@@ -29,7 +29,7 @@ import {
   type SecretRequest,
   type TaskId,
 } from "@bokybot/protocol";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { userAvatar } from "../bots/pixel-avatar.ts";
 import {
   useApprovalConfirm,
@@ -182,6 +182,26 @@ export function TasksTab({
   const activeRun = useActiveRun(activeConvId);
   const traceRun = useRun(traceRunId);
   const traceSteps = useTrace(traceRunId);
+  const fetchedTracesRef = useRef<{ client: HubClient; ids: Set<string> }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live" || !traceRunId || traceSteps.length > 0) return;
+    if (typeof client.runTraceSteps !== "function") return;
+    const parsed = RunId.safeParse(traceRunId);
+    if (!parsed.success) return;
+    if (fetchedTracesRef.current.client !== client) {
+      fetchedTracesRef.current = { client, ids: new Set() };
+    }
+    if (fetchedTracesRef.current.ids.has(parsed.data)) return;
+    fetchedTracesRef.current.ids.add(parsed.data);
+    void client.runTraceSteps(parsed.data).catch(() => {
+      if (fetchedTracesRef.current.client === client) {
+        fetchedTracesRef.current.ids.delete(parsed.data);
+      }
+    });
+  }, [client, connection, traceRunId, traceSteps.length]);
 
   const approvals = useConversationApprovals(activeConvId);
   const browserHelps = useConversationBrowserHelps(activeConvId);
