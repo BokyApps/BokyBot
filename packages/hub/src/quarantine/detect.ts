@@ -66,14 +66,14 @@ function pemRanges(text: string): { start: number; end: number }[] {
 /** The name part of `NAME=value` / `"name": "value"` / `name: value`, bounded. */
 const ASSIGN_NAME = "[A-Za-z_][A-Za-z0-9_.-]{0,63}";
 const ASSIGN_ENV = new RegExp(
-  `(?:^|[\\s;,])(${ASSIGN_NAME})\\s*=\\s*(["']?)([^\\s"&|;<>]{8,})\\2`,
+  `(?:^|[\\s;,])(${ASSIGN_NAME})[ \\t]*=[ \\t]*(["']?)([^\\s"&|;<>]{8,})\\2`,
   "g",
 );
 const ASSIGN_JSON = /"([A-Za-z0-9_.-]{1,64})"\s*:\s*"([^"\n]{8,})"/g;
 /** Python dicts use single quotes for both sides: `{'password': '…'}`. */
 const ASSIGN_PY = /'([A-Za-z0-9_.-]{1,64})'\s*:\s*'([^'\n]{8,})'/g;
 const ASSIGN_YAML = new RegExp(
-  `(?:^|[\\s,{])(?:-\\s+)?(${ASSIGN_NAME})\\s*:\\s*(["']?)([^\\s"#,}<>]{8,})\\2`,
+  `(?:^|[\\s,{])(?:-\\s+)?(${ASSIGN_NAME})[ \\t]*:[ \\t]*(["']?)([^\\s"#,}<>]{8,})\\2`,
   "g",
 );
 
@@ -136,6 +136,39 @@ function isPlaceholder(value: string): boolean {
   );
 }
 
+/**
+ * Unquoted source-code expressions and type annotations that appear next to a sensitive
+ * identifier in diffs, greps, or logs (`token: SecretQuarantine;`,
+ * `envSecret: Buffer.alloc(32).toString(`, `secret = options.secret`). Only applied to
+ * unquoted ENV/YAML values — quoted strings and well-known credential shapes are untouched.
+ */
+const CODE_METHOD_CALL =
+  /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\(/;
+const CODE_FUNC_CALL =
+  /^[A-Za-z_$][A-Za-z0-9_$]*\([A-Za-z0-9_$,\s"'.]*\)[;,]?$/;
+const CODE_MEMBER =
+  /^(?:process\.env|import\.meta|this|rawPatch|options|params|props|deps|storage)\.[A-Za-z_$][A-Za-z0-9_$.?()[\]]*[;,]?$/;
+const CODE_OPT_CHAIN =
+  /^[A-Za-z_$][A-Za-z0-9_$]*\?\.[A-Za-z_$][A-Za-z0-9_$.?()[\]]*[;,]?$/;
+const CODE_TYPE_SYNTAX =
+  /^(?:string|number|boolean|unknown|undefined|never|readonly|typeof|keyof|infer|function|interface|ReturnType|Promise|Record|Array|Partial|Pick|Omit|Readonly|Required|NonNullable)(?:[;<,[\]|?]|$)/;
+const CODE_PASCAL_TYPE_SEMI = /^[A-Z][a-z]+[A-Z][A-Za-z_]*(?:\[\])?;$/;
+const CODE_JSX_EXPR = /^\{[A-Za-z_$][A-Za-z0-9_$.?()[\]]*\}$/;
+const CODE_INDEXED_TYPE = /^[A-Z][A-Za-z0-9_]*\[$/;
+
+function isUnquotedCodeValue(value: string): boolean {
+  return (
+    CODE_METHOD_CALL.test(value) ||
+    CODE_FUNC_CALL.test(value) ||
+    CODE_MEMBER.test(value) ||
+    CODE_OPT_CHAIN.test(value) ||
+    CODE_TYPE_SYNTAX.test(value) ||
+    CODE_PASCAL_TYPE_SEMI.test(value) ||
+    CODE_JSX_EXPR.test(value) ||
+    CODE_INDEXED_TYPE.test(value)
+  );
+}
+
 /** The kind and label an assignment's name implies. */
 function assignmentKind(name: string): { kind: QuarantineKind; label: string } {
   if (/private[-_]?key/i.test(name))
@@ -186,8 +219,14 @@ export function detectSecrets(text: string): SecretHit[] {
     pattern.lastIndex = 0;
     for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
       const name = m[1] ?? "";
+      const quote = m[2] ?? "";
       const value = m[3] ?? "";
-      if (!isSensitiveName(name) || isPlaceholder(value) || /^\d+$/.test(value))
+      if (
+        !isSensitiveName(name) ||
+        isPlaceholder(value) ||
+        /^\d+$/.test(value) ||
+        (quote === "" && isUnquotedCodeValue(value))
+      )
         continue;
       pushAssignment(hits, m, name, value);
     }

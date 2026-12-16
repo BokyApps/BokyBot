@@ -6,7 +6,17 @@
  * they start uploading immediately without touching the canvas. Oversized or non-standard
  * images are downscaled and re-encoded as JPEG to fit under the Hub's 5 MiB image cap, with a
  * graceful fallback when browser canvas/image-decode APIs are unavailable.
+ *
+ * Every draw is proven to have painted before it is encoded (`paintOverWhite`): an image the
+ * browser could not decode is left as it was rather than replaced by a blank white JPEG.
  */
+import {
+  type DecodedImage,
+  decodeImageBlob,
+  type PaintCoverage,
+  paintOverWhite,
+  paintSurfaceFactories,
+} from "@bokybot/client";
 import { LIMITS } from "@bokybot/protocol";
 
 export const SUPPORTED_IMAGE_TYPES = new Set([
@@ -40,6 +50,7 @@ export type ImageTranscoder = (
     maxBytes: number;
     maxDimension: number;
     maxCanvasPixels: number;
+    name?: string | undefined;
     signal?: AbortSignal | undefined;
   },
 ) => Promise<Blob | null>;
@@ -121,65 +132,38 @@ export function fitDimensions(
   };
 }
 
-interface DecodedSource {
-  source: CanvasImageSource;
-  width: number;
-  height: number;
-  cleanup: () => void;
-}
+const JPEG_EXT_RE = /\.jpe?g$/i;
 
-async function decodeImage(file: Blob): Promise<DecodedSource> {
-  if (typeof createImageBitmap === "function") {
+/**
+ * How much of the canvas a draw must cover: a JPEG is opaque, so all of it (a partial
+ * decode is refused); any other source may be legitimately transparent, so some of it.
+ * Checks MIME (`image/jpeg` and non-standard `image/jpg`), JPEG magic bytes (`FF D8 FF`),
+ * and filename fallback when MIME is missing or generic (`application/octet-stream`).
+ */
+async function coverageFor(
+  file: Blob,
+  name: string | undefined,
+): Promise<PaintCoverage> {
+  const mime = normalizeMime(file.type);
+  if (mime === "image/jpeg" || mime === "image/jpg") return "full";
+  if (file.size >= 3 && typeof file.slice === "function") {
     try {
-      const bitmap = await createImageBitmap(file);
-      return {
-        source: bitmap,
-        width: bitmap.width,
-        height: bitmap.height,
-        cleanup: () => bitmap.close(),
-      };
+      const head = new Uint8Array(await file.slice(0, 3).arrayBuffer());
+      if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+        return "full";
+      }
     } catch {
-      // Fall back to HTMLImageElement below when createImageBitmap cannot decode.
+      // Fall back to filename inspection below.
     }
   }
   if (
-    typeof Image !== "function" ||
-    typeof URL.createObjectURL !== "function"
+    (mime === "" || mime === "application/octet-stream") &&
+    name !== undefined &&
+    JPEG_EXT_RE.test(name.trim())
   ) {
-    throw new Error("image decoding unavailable");
+    return "full";
   }
-  const url = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("image load failed"));
-      el.src = url;
-    });
-    return {
-      source: img,
-      width: img.naturalWidth || img.width,
-      height: img.naturalHeight || img.height,
-      cleanup: () => URL.revokeObjectURL(url),
-    };
-  } catch (err) {
-    URL.revokeObjectURL(url);
-    throw err;
-  }
-}
-
-function canvasToBlob(
-  canvas: HTMLCanvasElement,
-  type: string,
-  quality: number,
-): Promise<Blob | null> {
-  return new Promise((resolve) => {
-    try {
-      canvas.toBlob((blob) => resolve(blob), type, quality);
-    } catch {
-      resolve(null);
-    }
-  });
+  return "any";
 }
 
 async function browserTranscode(
@@ -188,22 +172,15 @@ async function browserTranscode(
     maxBytes: number;
     maxDimension: number;
     maxCanvasPixels: number;
+    name?: string | undefined;
     signal?: AbortSignal | undefined;
   },
 ): Promise<Blob | null> {
-  if (typeof document === "undefined") return null;
-  const canvas = document.createElement("canvas");
-  let ctx: CanvasRenderingContext2D | null = null;
+  let decoded: DecodedImage | undefined;
   try {
-    ctx = canvas.getContext("2d");
-  } catch {
-    ctx = null;
-  }
-  if (!ctx) return null;
-
-  let decoded: DecodedSource | undefined;
-  try {
-    decoded = await decodeImage(file);
+    decoded = await decodeImageBlob(file);
+    if (options.signal?.aborted) return null;
+    const coverage = await coverageFor(file, options.name);
     if (options.signal?.aborted) return null;
     const base = fitDimensions(
       decoded.width,
@@ -217,28 +194,38 @@ async function browserTranscode(
       const th = Math.max(1, Math.round(base.height * scale));
       if (scaleIndex > 0 && Math.max(tw, th) < 320) break;
 
-      canvas.width = tw;
-      canvas.height = th;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, tw, th);
-      ctx.drawImage(decoded.source, 0, 0, tw, th);
-
       const qualities = scaleIndex === 0 ? FIRST_QUALITIES : SCALED_QUALITIES;
-      for (const quality of qualities) {
-        if (options.signal?.aborted) return null;
-        const blob = await canvasToBlob(canvas, "image/jpeg", quality);
-        if (blob && blob.size > 0 && blob.size <= options.maxBytes) {
-          return blob;
+      let anySurface = false;
+      for (const makeSurface of paintSurfaceFactories(tw, th)) {
+        const surface = makeSurface();
+        if (!surface) continue;
+        anySurface = true;
+        try {
+          // Throws when the draw painted nothing (or only part for a JPEG): never encode a blank white canvas.
+          paintOverWhite(surface, decoded.source, coverage);
+          let encodedAny = false;
+          for (const quality of qualities) {
+            if (options.signal?.aborted) return null;
+            const blob = await surface.toBlob("image/jpeg", quality);
+            if (!blob || blob.size === 0) continue;
+            encodedAny = true;
+            if (blob.size <= options.maxBytes) {
+              return blob;
+            }
+          }
+          // If this surface produced valid blobs (just over maxBytes), proceed to next scale rather than re-drawing.
+          if (encodedAny) break;
+        } finally {
+          surface.release();
         }
       }
+      if (!anySurface) return null;
     }
     return null;
   } catch {
     return null;
   } finally {
-    decoded?.cleanup();
-    canvas.width = 0;
-    canvas.height = 0;
+    decoded?.release();
   }
 }
 
@@ -267,6 +254,7 @@ export async function prepareImageUpload(
       maxBytes,
       maxDimension,
       maxCanvasPixels,
+      name,
       signal: options.signal,
     });
   } catch {

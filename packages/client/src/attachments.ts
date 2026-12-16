@@ -17,6 +17,12 @@ import {
   LIMITS,
 } from "@bokybot/protocol";
 import { HubUrlError } from "./errors.ts";
+import {
+  type DecodedImage,
+  decodeImageBlob,
+  paintOverWhite,
+  paintSurfaceFactories,
+} from "./image-canvas.ts";
 
 /** The Hub's route for one attachment's bytes, relative to the Hub's own origin. */
 export function attachmentPath(id: Attachment["id"]): string {
@@ -137,187 +143,224 @@ export function needsJpegRepair(bytes: Uint8Array): boolean {
   return !(end >= 3 && bytes[end - 1] === 0xff && bytes[end] === 0xd9);
 }
 
-function trimJpegTrailingMetadata(bytes: Uint8Array): Uint8Array | null {
-  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-    return null;
+/**
+ * Where a JPEG's image data ends, from a walk of its marker segments and scans:
+ * - `complete`: a real `EOI`; `end` is just past it (anything after is a trailer);
+ * - `truncated`: at least one scan began and the data stops without `EOI`; `end` is where
+ *   the usable bytes stop, so `EOI` can be appended there;
+ * - `invalid`: no `SOF` and no scan carrying data before the data stops (a file of headers
+ *   and zero padding is not an image), or a structure that is not JPEG.
+ */
+export type JpegExtent =
+  | { kind: "complete"; end: number }
+  | { kind: "truncated"; end: number }
+  | { kind: "invalid" };
+
+function isSofMarker(marker: number): boolean {
+  return (
+    (marker >= 0xc0 && marker <= 0xc3) ||
+    (marker >= 0xc5 && marker <= 0xc7) ||
+    (marker >= 0xc9 && marker <= 0xcb) ||
+    (marker >= 0xcd && marker <= 0xcf)
+  );
+}
+
+type JpegWalkResult =
+  | { kind: "complete"; end: number }
+  | { kind: "truncated"; end: number }
+  | { kind: "empty" }
+  | { kind: "invalid" };
+
+function walkJpegStructure(bytes: Uint8Array): JpegWalkResult {
+  const n = bytes.byteLength;
+  if (n < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return { kind: "invalid" };
   }
-  let i = 2;
   let sawSof = false;
   let sawSos = false;
-  while (i < bytes.byteLength) {
-    if (bytes[i] !== 0xff) return null;
-    while (i < bytes.byteLength && bytes[i] === 0xff) i++;
-    if (i >= bytes.byteLength) return null;
+  // Scans that carried real non-zero/stuffed entropy data (not just zeros or RST markers).
+  let scansWithData = 0;
+  // Data stopping at `at` is usable only once a scan carried real data (all of it before `at`).
+  const stop = (at: number): JpegWalkResult =>
+    sawSof && scansWithData > 0
+      ? { kind: "truncated", end: at }
+      : sawSof && sawSos
+        ? { kind: "empty" }
+        : { kind: "invalid" };
+  let i = 2;
+  while (i < n) {
+    const segmentStart = i;
+    if (bytes[i] !== 0xff) return stop(segmentStart);
+    while (i < n && bytes[i] === 0xff) i++;
+    if (i >= n) return stop(segmentStart);
     const marker = bytes[i++] ?? 0;
-    if (marker === 0x00) return null;
+    if (marker === 0x00 || marker === 0xd8) return stop(segmentStart);
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-    if (marker === 0xd8) return null;
     if (marker === 0xd9) {
-      return sawSof && sawSos ? bytes.subarray(0, i) : null;
+      if (sawSof && scansWithData > 0) return { kind: "complete", end: i };
+      return sawSof && sawSos ? { kind: "empty" } : { kind: "invalid" };
     }
-    if (
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf)
-    ) {
+    if (i + 2 > n) return stop(segmentStart);
+    const segLen = ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0);
+    if (segLen < 2 || i + segLen > n) return stop(segmentStart);
+    if (isSofMarker(marker)) {
+      if (segLen < 8) return stop(segmentStart);
+      const height = ((bytes[i + 3] ?? 0) << 8) | (bytes[i + 4] ?? 0);
+      const width = ((bytes[i + 5] ?? 0) << 8) | (bytes[i + 6] ?? 0);
+      const nf = bytes[i + 7] ?? 0;
+      if (height === 0 || width === 0 || nf === 0 || segLen !== 8 + 3 * nf) {
+        return stop(segmentStart);
+      }
       sawSof = true;
     }
-    if (i + 2 > bytes.byteLength) return null;
-    const segLen = ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0);
-    if (segLen < 2 || i + segLen > bytes.byteLength) return null;
-    i += segLen;
     if (marker === 0xda) {
-      sawSos = true;
-      while (i < bytes.byteLength) {
-        if (bytes[i] !== 0xff) {
-          i++;
-          continue;
-        }
-        let j = i + 1;
-        while (j < bytes.byteLength && bytes[j] === 0xff) j++;
-        if (j >= bytes.byteLength) return null;
-        const next = bytes[j] ?? 0;
-        if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
-          i = j + 1;
-          continue;
-        }
-        if (next === 0xd9) {
-          return sawSof ? bytes.subarray(0, j + 1) : null;
-        }
-        i = j - 1;
-        break;
+      if (!sawSof) return { kind: "invalid" };
+      if (segLen < 6) return stop(segmentStart);
+      const ns = bytes[i + 2] ?? 0;
+      if (ns === 0 || segLen !== 6 + 2 * ns) return stop(segmentStart);
+    }
+    i += segLen;
+    if (marker !== 0xda) continue;
+    sawSos = true;
+    // Entropy-coded data: `FF 00` is a stuffed literal `0xFF`, `FF D0..D7` a restart, `FF` runs fill.
+    // Trailing `0x00` bytes inside a scan may be legitimate Huffman bits (e.g. `40 00 00`), so
+    // they are preserved verbatim when appending `EOI`; only scans with zero non-zero/stuffed
+    // entropy bytes are rejected as empty.
+    let scanHasData = false;
+    for (;;) {
+      if (i >= n) {
+        return scanHasData ? { kind: "truncated", end: n } : stop(segmentStart);
       }
+      const b = bytes[i] ?? 0;
+      if (b !== 0xff) {
+        if (b !== 0x00) scanHasData = true;
+        i++;
+        continue;
+      }
+      const ffStart = i;
+      let j = i + 1;
+      while (j < n && bytes[j] === 0xff) j++;
+      if (j >= n) {
+        return scanHasData
+          ? { kind: "truncated", end: ffStart }
+          : stop(segmentStart);
+      }
+      const next = bytes[j] ?? 0;
+      if (next === 0x00) {
+        scanHasData = true;
+        i = j + 1;
+        continue;
+      }
+      if (next >= 0xd0 && next <= 0xd7) {
+        i = j + 1;
+        continue;
+      }
+      if (scanHasData) scansWithData++;
+      if (next === 0xd9) {
+        return scansWithData > 0
+          ? { kind: "complete", end: j + 1 }
+          : { kind: "empty" };
+      }
+      i = j - 1;
+      break;
     }
   }
-  return null;
+  return stop(n);
 }
 
-async function encodeCanvasJpeg(
-  source: CanvasImageSource,
-  width: number,
-  height: number,
-): Promise<Uint8Array | null> {
-  if (width <= 0 || height <= 0) return null;
-  let fallback: Uint8Array | null = null;
-  if (typeof OffscreenCanvas === "function") {
-    try {
-      const offscreen = new OffscreenCanvas(width, height);
-      const ctx = offscreen.getContext("2d");
-      if (ctx) {
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(0, 0, width, height);
-        ctx.drawImage(source, 0, 0, width, height);
-        for (const quality of JPEG_REENCODE_QUALITIES) {
-          const outBlob = await offscreen.convertToBlob({
-            type: "image/jpeg",
-            quality,
-          });
-          if (outBlob.size === 0) continue;
-          const outBytes = new Uint8Array(await outBlob.arrayBuffer());
-          if (
-            outBytes.byteLength >= 4 &&
-            outBytes[0] === 0xff &&
-            outBytes[1] === 0xd8 &&
-            outBytes[2] === 0xff &&
-            !needsJpegRepair(outBytes)
-          ) {
-            if (outBytes.byteLength <= LIMITS.attachmentBytes) return outBytes;
-            fallback ??= outBytes;
-          }
-        }
-      }
-    } catch {
-      // Fall back to DOM canvas below.
-    }
-  }
-  if (typeof document === "undefined") return fallback;
-  const canvas = document.createElement("canvas");
-  try {
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return fallback;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(source, 0, 0, width, height);
-    for (const quality of JPEG_REENCODE_QUALITIES) {
-      const outBlob = await new Promise<Blob | null>((resolve) => {
-        try {
-          canvas.toBlob((b) => resolve(b), "image/jpeg", quality);
-        } catch {
-          resolve(null);
-        }
-      });
-      if (!outBlob || outBlob.size === 0) continue;
-      const outBytes = new Uint8Array(await outBlob.arrayBuffer());
-      if (
-        outBytes.byteLength >= 4 &&
-        outBytes[0] === 0xff &&
-        outBytes[1] === 0xd8 &&
-        outBytes[2] === 0xff &&
-        !needsJpegRepair(outBytes)
-      ) {
-        if (outBytes.byteLength <= LIMITS.attachmentBytes) return outBytes;
-        fallback ??= outBytes;
-      }
-    }
-    return fallback;
-  } catch {
-    return fallback;
-  } finally {
-    canvas.width = 0;
-    canvas.height = 0;
-  }
+/** Walks `bytes` as a JPEG to find where its image data ends (see `JpegExtent`). */
+export function jpegExtent(bytes: Uint8Array): JpegExtent {
+  const walked = walkJpegStructure(bytes);
+  return walked.kind === "empty" ? { kind: "invalid" } : walked;
 }
 
+/**
+ * Repairs a JPEG's ending without touching its image data: cuts anything after `EOI`
+ * (vendor, XMP or motion-photo trailers, `0x00` padding), or, for a JPEG whose last scan
+ * simply stops (Xiaomi/HyperOS `*-edit.jpg` screenshots omit `FF D9`), appends `FF D9` while
+ * preserving every byte of the entropy scan. `null` when the bytes are not a JPEG with at
+ * least one scan that carries real entropy data.
+ */
+export function repairJpegLossless(bytes: Uint8Array): Uint8Array | null {
+  const extent = jpegExtent(bytes);
+  if (extent.kind === "invalid") return null;
+  if (extent.kind === "complete") return bytes.slice(0, extent.end);
+  const out = new Uint8Array(extent.end + 2);
+  out.set(bytes.subarray(0, extent.end));
+  out[extent.end] = 0xff;
+  out[extent.end + 1] = 0xd9;
+  return out;
+}
+
+function isCleanJpeg(
+  bytes: Uint8Array | null | undefined,
+): bytes is Uint8Array {
+  return (
+    !!bytes &&
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff &&
+    !needsJpegRepair(bytes)
+  );
+}
+
+/**
+ * The last resort, for a JPEG whose structure `repairJpegLossless` could not follow (or a
+ * lossless-repaired JPEG that exceeded the Hub's image cap by a few bytes): decode it, draw
+ * it onto a transparent canvas, and re-encode only when the draw provably covered every
+ * pixel. A draw that painted nothing (or part) is refused, never encoded as a blank white
+ * image. Retries `OffscreenCanvas` if DOM `<canvas>` encoding returns `null`.
+ */
 async function reencodeJpegInBrowser(
   bytes: Uint8Array,
 ): Promise<Uint8Array | null> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const blob = new Blob([copy], { type: "image/jpeg" });
-  if (typeof createImageBitmap === "function") {
-    let bitmap: ImageBitmap | undefined;
-    try {
-      bitmap = await createImageBitmap(blob);
-      return await encodeCanvasJpeg(bitmap, bitmap.width, bitmap.height);
-    } catch {
-      // Fall back to HTMLImageElement below when createImageBitmap fails.
-    } finally {
-      bitmap?.close();
-    }
-  }
-  if (
-    typeof Image !== "function" ||
-    typeof URL.createObjectURL !== "function"
-  ) {
-    return null;
-  }
-  const objectUrl = URL.createObjectURL(blob);
+  let decoded: DecodedImage;
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("image load failed"));
-      el.src = objectUrl;
-    });
-    return await encodeCanvasJpeg(
-      img,
-      img.naturalWidth || img.width,
-      img.naturalHeight || img.height,
-    );
+    decoded = await decodeImageBlob(blob);
   } catch {
     return null;
+  }
+  let fallback: Uint8Array | null = null;
+  try {
+    for (const makeSurface of paintSurfaceFactories(
+      decoded.width,
+      decoded.height,
+    )) {
+      const surface = makeSurface();
+      if (!surface) continue;
+      try {
+        paintOverWhite(surface, decoded.source, "full");
+        for (const quality of JPEG_REENCODE_QUALITIES) {
+          const out = await surface.toBlob("image/jpeg", quality);
+          if (!out || out.size === 0) continue;
+          const outBytes = new Uint8Array(await out.arrayBuffer());
+          if (!isCleanJpeg(outBytes)) continue;
+          if (outBytes.byteLength <= LIMITS.attachmentBytes) return outBytes;
+          fallback ??= outBytes;
+        }
+      } catch {
+        // An unpainted draw or encoder failure on this surface must not emit a blank JPEG.
+      } finally {
+        surface.release();
+      }
+    }
+    return fallback;
   } finally {
-    URL.revokeObjectURL(objectUrl);
+    decoded.release();
   }
 }
 
 /**
- * Repairs JPEG uploads whose bytes have trailing post-EOI vendor metadata or lack a final
- * `FF D9` EOI marker: first tries lossless marker-walking trim, then falls back to browser
- * canvas re-encoding. Returns `buf` unchanged if valid, non-JPEG, or unrepairable.
+ * Makes a JPEG upload pass the Hub's end-marker check without changing its pixels when it
+ * can: trailers after `FF D9` are cut and a missing `FF D9` is appended (`repairJpegLossless`).
+ * Only a JPEG whose structure cannot be followed (or whose lossless repair slightly exceeds
+ * the Hub's image cap) is re-encoded, and only from a draw that provably painted. Known-empty
+ * scans (headers followed only by zeros/restarts) and unrepairable inputs return `buf`
+ * unchanged so the Hub refuses them rather than storing a blank or flat gray image.
  */
 export async function normalizeJpegArrayBuffer(
   buf: ArrayBuffer,
@@ -325,22 +368,39 @@ export async function normalizeJpegArrayBuffer(
 ): Promise<ArrayBuffer> {
   const bytes = new Uint8Array(buf);
   if (!needsJpegRepair(bytes)) return buf;
-  const trimmed = trimJpegTrailingMetadata(bytes);
-  if (trimmed && trimmed.byteLength >= 4 && !needsJpegRepair(trimmed)) {
-    return trimmed.slice().buffer;
+  const walked = walkJpegStructure(bytes);
+  if (walked.kind === "empty") return buf;
+  const lossless =
+    walked.kind === "complete"
+      ? bytes.slice(0, walked.end)
+      : walked.kind === "truncated"
+        ? (() => {
+            const out = new Uint8Array(walked.end + 2);
+            out.set(bytes.subarray(0, walked.end));
+            out[walked.end] = 0xff;
+            out[walked.end + 1] = 0xd9;
+            return out;
+          })()
+        : null;
+  if (isCleanJpeg(lossless)) {
+    if (lossless.byteLength <= LIMITS.attachmentBytes) {
+      return lossless.slice().buffer;
+    }
+    // Appending EOI pushed a right-at-the-cap JPEG over the Hub's image limit: re-encode
+    // from the clean EOI-terminated bytes so it fits under the cap.
+    try {
+      const shrunk = await (reencode ?? reencodeJpegInBrowser)(lossless);
+      if (isCleanJpeg(shrunk) && shrunk.byteLength <= LIMITS.attachmentBytes) {
+        return shrunk.slice().buffer;
+      }
+    } catch {
+      // Fall through to the lossless bytes below.
+    }
+    return lossless.slice().buffer;
   }
   try {
     const repaired = await (reencode ?? reencodeJpegInBrowser)(bytes);
-    if (
-      repaired &&
-      repaired.byteLength >= 4 &&
-      repaired[0] === 0xff &&
-      repaired[1] === 0xd8 &&
-      repaired[2] === 0xff &&
-      !needsJpegRepair(repaired)
-    ) {
-      return repaired.slice().buffer;
-    }
+    if (isCleanJpeg(repaired)) return repaired.slice().buffer;
   } catch {
     // Graceful fallback to original buffer.
   }

@@ -619,6 +619,22 @@ export const CONFIG_ACTIONS = {
       return `Remove the provider "${nameOf(current?.name ?? String(p.providerId ?? ""))}" and its key from the Hub`;
     },
   },
+  "device.update.push": {
+    method: "device.update.push",
+    level: "power",
+    stepUp: true,
+    describe: (p, state, userId) =>
+      `Update and restart the node on "${deviceNameOf(state, userId, p.deviceId)}"${p.queueIfOffline === true ? " when it connects if offline" : " if online"}`,
+  },
+  "device.update.pushAll": {
+    method: "device.update.pushAll",
+    level: "power",
+    stepUp: true,
+    describe: (p) =>
+      p.queueIfOffline === true
+        ? "Update and restart all eligible nodes you own, including offline nodes when they reconnect"
+        : "Update and restart all eligible online nodes you own",
+  },
   "device.setPolicy": {
     method: "device.setPolicy",
     level: "power",
@@ -1343,6 +1359,24 @@ async function snapshot(
   }
 
   if (want("devices")) {
+    const updates = new Map<DeviceId, unknown>();
+    try {
+      const status = ClientToHub["device.update.status"].result.parse(
+        await read(options, userId, "device.update.status"),
+      );
+      for (const d of status.devices) {
+        updates.set(d.deviceId, {
+          stage: d.stage,
+          available: d.updateAvailable,
+          pushSupported: d.pushSupported,
+          reason: d.unsupportedReason,
+          progressPct: d.progressPct,
+          errorCode: d.errorCode,
+        });
+      }
+    } catch {
+      // The Devices feature may be off. Keep the rest of the snapshot readable.
+    }
     out.devices = options
       .devices(userId)
       .slice(0, 64)
@@ -1354,6 +1388,7 @@ async function snapshot(
         sharedWith: d.sharedWith,
         policy: d.policy,
         botOnly: d.botOnly === true,
+        update: updates.get(d.id),
       }));
   }
 

@@ -213,7 +213,7 @@ export function CommandPalette({
         tabIndex={-1}
         aria-label="Close command palette"
         onClick={close}
-        className="fixed inset-0 bg-black/45 backdrop-blur-[1px]"
+        className="fixed inset-0 bg-black/45 md:backdrop-blur-[1px]"
       />
       <section
         role="dialog"

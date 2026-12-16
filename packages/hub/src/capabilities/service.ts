@@ -536,7 +536,8 @@ export function createCapabilities(options: {
           });
           // OB-78c: a bot's real call is what decides a recipe is broken; a Settings Test
           // has no bot and never counts. A reporting failure must not fail the call.
-          if (runCtx.bot !== undefined) {
+          // A silent dictation clip is the person's, not the recipe's, failure.
+          if (runCtx.bot !== undefined && result.error?.code !== "no_speech") {
             try {
               sources?.reportRecipeUse?.(resolved.entry.id, result);
             } catch {

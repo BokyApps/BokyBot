@@ -104,6 +104,11 @@ function hub(start: Partial<HarnessView> = {}) {
     /** `runtime.install` waits for this, then throws `installFail` if set. */
     installGate: undefined as Promise<void> | undefined,
     installFail: undefined as RpcError | undefined,
+    /** The owner's sign-in the scan says is running (another tab, a device, a reload). */
+    activeLogin: undefined as RuntimeLogin | undefined,
+    /** Events the Hub publishes while answering `runtime.login.start`, before its reply. */
+    startEvents: [] as RuntimeLogin[],
+    attemptId: undefined as string | undefined,
   };
   const store = createStore();
   let seq = 0;
@@ -113,10 +118,22 @@ function hub(start: Partial<HarnessView> = {}) {
       state.calls.push([method, params]);
       if (state.fail && (!state.failOnly || state.failOnly === method))
         throw state.fail;
+      if (method === "runtime.login.start")
+        store.applyEvents(
+          state.startEvents.splice(0).map((login) => ({
+            seq: ++seq,
+            ts: 1,
+            type: "runtime.login" as const,
+            data: { login },
+          })),
+        );
       switch (method) {
+        case "runtime.login.start":
+          return { ok: true, attemptId: state.attemptId };
         case "runtime.scan":
           return {
             harnesses: [state.claude, ...parked],
+            ...(state.activeLogin ? { activeLogin: state.activeLogin } : {}),
           };
         case "runtime.list":
           return {
@@ -1250,4 +1267,278 @@ test("OB-89: a reload after setup with Boss on an API model does not reopen the 
   expect(firstStep(facts)).toBeUndefined();
   // With no brain on Boss (and no Hub default brain), setup returns to Connect a brain.
   expect(firstStep({ ...facts, bossHasModel: false })).toBe("brain");
+});
+
+describe("a sign-in left running elsewhere, and a refused start", () => {
+  const AUTH =
+    "https://claude.ai/oauth/authorize?z-TESTnYczPMV9D_sIXIg55Oy-xsSFjeSNO8hf3A_c8Vj000";
+
+  for (const state of [
+    "signed-in",
+    "refused",
+    "cancelled",
+    "failed",
+    "timed-out",
+  ] as const) {
+    test(`a ${state} event before scan hydration prevents reopening that attempt`, async () => {
+      const h = hub({ signIn: "signed-out" });
+      await h.login({ state, attemptId: "finished" });
+      h.state.activeLogin = {
+        runtimeId: "claude-code",
+        state: "waiting",
+        attemptId: "finished",
+        url: AUTH,
+        paste: true,
+      };
+      const q = cards(h.client as unknown as BrainClient);
+      await settle();
+      const c = card(q, "Claude Code");
+      expect(c.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
+      expect(
+        c.getByRole("button", { name: "Sign in" }).hasAttribute("disabled"),
+      ).toBe(false);
+    });
+  }
+
+  test("an older attempt cannot close a scan's sign-in, even when its cancellation arrives later", async () => {
+    const h = hub({ signIn: "signed-out" });
+    await h.login({
+      state: "waiting",
+      attemptId: "old",
+      url: "https://claude.ai/old",
+    });
+    h.state.activeLogin = {
+      runtimeId: "claude-code",
+      state: "starting",
+      attemptId: "live",
+    };
+    const q = cards(h.client as unknown as BrainClient);
+    await settle();
+    const c = card(q, "Claude Code");
+    expect(c.queryByRole("link")).toBeNull();
+    await h.login({ state: "cancelled", attemptId: "old" });
+    expect(c.getByRole("status").textContent).toContain("Starting");
+    await h.login({ state: "waiting", attemptId: "live", url: AUTH });
+    expect(c.getByRole("link").getAttribute("href")).toBe(AUTH);
+    await h.login({ state: "cancelled", attemptId: "old" });
+    expect(c.getByRole("link").getAttribute("href")).toBe(AUTH);
+  });
+
+  for (const attemptId of ["ordinary", undefined]) {
+    test(`a cancellation during an ordinary start closes it ${attemptId ? "with" : "without"} an attempt id`, async () => {
+      const h = hub({ signIn: "signed-out" });
+      h.state.attemptId = attemptId;
+      h.state.startEvents = [
+        { runtimeId: "claude-code", state: "cancelled", attemptId },
+      ];
+      const q = cards(h.client as unknown as BrainClient);
+      await settle();
+      const c = card(q, "Claude Code");
+      await click(c.getByRole("button", { name: "Sign in" }));
+      expect(c.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
+      expect(
+        c.getByRole("button", { name: "Sign in" }).hasAttribute("disabled"),
+      ).toBe(false);
+    });
+  }
+
+  test("restart ignores the old cancellation but respects cancellation of the replacement before its reply", async () => {
+    const h = hub({ signIn: "signed-out" });
+    h.state.failOnly = "runtime.login.start";
+    const q = cards(h.client as unknown as BrainClient);
+    await settle();
+    const c = card(q, "Claude Code");
+    const restart = async (attemptId: string, cancelled: string) => {
+      h.state.fail = new RpcError(
+        ErrorCode.Conflict,
+        "a sign-in is already running",
+      );
+      await click(c.getByRole("button", { name: "Sign in" }));
+      h.state.fail = undefined;
+      h.state.attemptId = attemptId;
+      h.state.startEvents = [
+        { runtimeId: "claude-code", state: "cancelled", attemptId: cancelled },
+      ];
+      await click(q.getByRole("button", { name: "Restart sign-in" }));
+    };
+    await restart("replacement", "old");
+    expect(c.getByRole("status").textContent).toContain("Starting");
+    await h.login({ state: "cancelled", attemptId: "replacement" });
+    await restart("next", "next");
+    expect(c.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
+  test("the sign-in panel offers the link, a Copy link button and the paste box", async () => {
+    const prev = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writes: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async (text: string) => void writes.push(text) },
+      configurable: true,
+    });
+    try {
+      const h = hub({ signIn: "signed-out" });
+      delete h.state.claude.account;
+      const q = cards(h.client as unknown as BrainClient);
+      await settle();
+      const c = card(q, "Claude Code");
+      await click(c.getByRole("button", { name: "Sign in" }));
+      await h.login({ state: "waiting", url: AUTH, paste: true });
+      const link = c.getByRole("link", {
+        name: "Open the Claude Code sign-in page",
+      });
+      expect(link.getAttribute("href")).toBe(AUTH);
+      expect(link.getAttribute("target")).toBe("_blank");
+      expect(
+        c.getByText(
+          "Open the link (or copy it into the browser profile you want), sign in, and paste the code below.",
+        ),
+      ).toBeTruthy();
+      await click(c.getByRole("button", { name: "Copy link" }));
+      expect(writes).toEqual([AUTH]);
+      expect(c.getByRole("button", { name: "Copied" })).toBeTruthy();
+      expect(c.getByLabelText("Paste the code the page shows")).toBeTruthy();
+      expect(c.getByRole("button", { name: "Submit code" })).toBeTruthy();
+      expect(c.getByRole("button", { name: "Cancel sign-in" })).toBeTruthy();
+    } finally {
+      if (prev) Object.defineProperty(navigator, "clipboard", prev);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  test("Copy link without a clipboard says how to copy it instead of failing silently", async () => {
+    const prev = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      const h = hub({ signIn: "signed-out" });
+      delete h.state.claude.account;
+      h.state.activeLogin = {
+        runtimeId: "claude-code",
+        state: "waiting",
+        url: AUTH,
+        paste: true,
+      };
+      const q = cards(h.client as unknown as BrainClient);
+      await settle();
+      const c = card(q, "Claude Code");
+      await click(c.getByRole("button", { name: "Copy link" }));
+      expect(c.getByText(/Couldn.t copy/)).toBeTruthy();
+    } finally {
+      if (prev) Object.defineProperty(navigator, "clipboard", prev);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  test("a sign-in the scan reports running (another device, a reload) shows its link and paste box, newer events win, and an older stored one never does", async () => {
+    const h = hub({ signIn: "signed-out" });
+    delete h.state.claude.account;
+    // An event from an earlier sign-in, already in the store.
+    await h.login({ state: "cancelled" });
+    h.state.activeLogin = {
+      runtimeId: "claude-code",
+      state: "waiting",
+      url: AUTH,
+      paste: true,
+    };
+    const q = cards(h.client as unknown as BrainClient);
+    await settle();
+    const c = card(q, "Claude Code");
+    expect(
+      c
+        .getByRole("link", { name: "Open the Claude Code sign-in page" })
+        .getAttribute("href"),
+    ).toBe(AUTH);
+    expect(c.getByLabelText("Paste the code the page shows")).toBeTruthy();
+    expect(c.queryByRole("button", { name: "Sign in" })).toBeNull();
+    expect(h.called("runtime.login.start")).toHaveLength(0);
+
+    // A live event after the scan replaces what the scan said.
+    const next = "https://claude.ai/oauth/authorize?code=true&state=newer";
+    await h.login({ state: "waiting", url: next, paste: true });
+    expect(
+      c
+        .getByRole("link", { name: "Open the Claude Code sign-in page" })
+        .getAttribute("href"),
+    ).toBe(next);
+
+    // Cancel works on the adopted sign-in.
+    await click(c.getByRole("button", { name: "Cancel sign-in" }));
+    expect(h.called("runtime.login.cancel")).toEqual([
+      ["runtime.login.cancel", { runtimeId: "claude-code" }],
+    ]);
+  });
+
+  test("a start refused because another sign-in runs says so and offers Restart sign-in, which replaces it", async () => {
+    const h = hub({ signIn: "signed-out" });
+    delete h.state.claude.account;
+    h.state.fail = new RpcError(
+      ErrorCode.Conflict,
+      "a sign-in is already running",
+    );
+    h.state.failOnly = "runtime.login.start";
+    const q = cards(h.client as unknown as BrainClient);
+    await settle();
+    await click(
+      card(q, "Claude Code").getByRole("button", { name: "Sign in" }),
+    );
+    const alert = q.getByRole("alert").textContent ?? "";
+    expect(alert).toContain("Another sign-in is already in progress");
+    expect(alert).not.toContain("Couldn't start");
+    h.state.fail = undefined;
+    // The Hub stops the sign-in it replaces (its "cancelled" reaches every tab) first.
+    // Only the "cancelled" so far: a render between it and "starting" must not end this one.
+    h.state.startEvents = [{ runtimeId: "claude-code", state: "cancelled" }];
+    await click(q.getByRole("button", { name: "Restart sign-in" }));
+    expect(h.called("runtime.login.start")).toEqual([
+      ["runtime.login.start", { runtimeId: "claude-code" }],
+      ["runtime.login.start", { runtimeId: "claude-code", replace: true }],
+    ]);
+    expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+    expect(q.queryByRole("alert")).toBeNull();
+    // The replaced sign-in's "cancelled" was not this one's end.
+    expect(card(q, "Claude Code").getByRole("status").textContent).toContain(
+      "Starting",
+    );
+    await h.login({ state: "waiting", url: AUTH, paste: true });
+    expect(
+      card(q, "Claude Code").getByRole("link", {
+        name: "Open the Claude Code sign-in page",
+      }),
+    ).toBeTruthy();
+  });
+
+  test("other refused starts are worded plainly, never the generic line", async () => {
+    for (const [code, said, text] of [
+      [
+        ErrorCode.Conflict,
+        "runtime is not installed",
+        "Claude Code needs to be installed before you can sign in.",
+      ],
+      [
+        ErrorCode.NotFound,
+        "account not found",
+        "That account wasn't found. Refresh and try again.",
+      ],
+      [
+        ErrorCode.Internal,
+        "Error: boom at /srv/hub/login.ts:12",
+        "Couldn't start signing in to Claude Code. Check your connection and try again.",
+      ],
+    ] as const) {
+      const h = hub({ signIn: "signed-out" });
+      delete h.state.claude.account;
+      h.state.fail = new RpcError(code, said);
+      h.state.failOnly = "runtime.login.start";
+      const q = cards(h.client as unknown as BrainClient);
+      await settle();
+      await click(
+        card(q, "Claude Code").getByRole("button", { name: "Sign in" }),
+      );
+      expect(q.getByRole("alert").textContent).toBe(text);
+      expect(q.queryByRole("button", { name: "Restart sign-in" })).toBeNull();
+      await rtl.act(async () => rtl.cleanup());
+    }
+  });
 });

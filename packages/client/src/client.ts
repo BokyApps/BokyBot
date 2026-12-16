@@ -1327,6 +1327,20 @@ export class HubClient {
     return this.#request("secret.discard", { quarantineId });
   }
 
+  /** Deletes every pending held secret of the caller now; placeholders stay. */
+  secretDiscardAll(): Promise<
+    ResultOf<typeof ClientToHub, "secret.discardAll">
+  > {
+    return this.#request("secret.discardAll", {});
+  }
+
+  /** Moves a pending held secret into the caller's Secret Vault in one step. */
+  secretSaveToVault(
+    input: ParamsIn<typeof ClientToHub, "secret.saveToVault">,
+  ): Promise<ResultOf<typeof ClientToHub, "secret.saveToVault">> {
+    return this.#request("secret.saveToVault", input);
+  }
+
   /** The places a secret was found, newest first (H-66): reading there asks again. */
   secretSources(): Promise<ResultOf<typeof ClientToHub, "secret.sources">> {
     return this.#request("secret.sources", {});
@@ -1882,6 +1896,17 @@ export class HubClient {
     return this.#request("device.deny", { userCode });
   }
 
+  /**
+   * Renames one of this user's active devices, or resets it back to its default name when
+   * `name` is `null`. Does not require recent sign-in.
+   */
+  deviceRename(
+    deviceId: DeviceId,
+    name: string | null,
+  ): Promise<ResultOf<typeof ClientToHub, "device.rename">> {
+    return this.#request("device.rename", { deviceId, name });
+  }
+
   /** Revokes one of this user's devices: its key stops working at once. Needs step-up. */
   deviceRevoke(
     deviceId: DeviceId,
@@ -1975,6 +2000,41 @@ export class HubClient {
     deviceId: DeviceId,
   ): Promise<ResultOf<typeof ClientToHub, "device.revokeProxyTokens">> {
     return this.#request("device.revokeProxyTokens", { deviceId });
+  }
+
+  async deviceUpdateStatus() {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.status", {});
+    this.store.setDeviceUpdates(result.devices, before);
+    return result;
+  }
+
+  async deviceUpdatePush(
+    deviceId: DeviceId,
+    opts: { queueIfOffline?: boolean } = {},
+  ) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.push", {
+      ...opts,
+      deviceId,
+    });
+    this.store.setDeviceUpdates([result.device], before, true);
+    return result;
+  }
+
+  async deviceUpdatePushAll(opts: { queueIfOffline?: boolean } = {}) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.pushAll", opts);
+    this.store.setDeviceUpdates(result.devices, before);
+    return result;
+  }
+
+  async deviceUpdateCancel(deviceId: DeviceId) {
+    const before = this.store.getState().deviceUpdates;
+    const result = await this.#request("device.update.cancel", { deviceId });
+    if (result.device)
+      this.store.setDeviceUpdates([result.device], before, true);
+    return result;
   }
 
   /**

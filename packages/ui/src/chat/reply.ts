@@ -114,7 +114,6 @@ export function isInsideHorizontalScroller(
     const tag = node.tagName.toUpperCase();
     if (
       tag === "PRE" ||
-      tag === "CODE" ||
       tag === "TABLE" ||
       node.hasAttribute("data-no-swipe")
     ) {

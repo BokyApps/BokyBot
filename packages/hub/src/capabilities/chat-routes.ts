@@ -2,9 +2,13 @@
 import {
   type Attachment,
   BotId,
+  dictationPromptFromVocabulary,
   LIMITS,
   MessageId,
   newId,
+  STT_PROMPT_MAX,
+  SttLanguage,
+  type UiPreferences,
   type UserId,
 } from "@bokybot/protocol";
 import type { Context } from "hono";
@@ -18,14 +22,122 @@ import {
 import type { HubApp, HubEnv } from "../http.ts";
 import type { Logger } from "../log.ts";
 import type { Storage } from "../storage/index.ts";
-import { MAX_TRANSCRIBE_BYTES } from "../voice/routes.ts";
 import type { createCapabilities } from "./service.ts";
+import { MAX_TRANSCRIBE_BYTES } from "./transcribe-limits.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
 
+export { MAX_TRANSCRIBE_BYTES, TRANSCRIBE_PATH } from "./transcribe-limits.ts";
+
+/** How long a dictation may take at the provider (a five-minute clip on a slow server). */
+export const STT_TIMEOUT_MS = 90_000;
+
+/**
+ * A clip this small that comes back as one of Whisper's well-known silence phrases is
+ * almost certainly not speech (about 18 s of 28 kbit/s Opus, a few seconds of AAC).
+ */
+export const TINY_CLIP_BYTES = 64 * 1024;
+/** Tighter cap for single-word "you" so normal multi-second utterances aren't dropped. */
+const SINGLE_WORD_TINY_CLIP_BYTES = 16 * 1024;
+
+/**
+ * Whisper-family models invent these when a clip holds only silence or noise (from their
+ * subtitle training data). Compared lowercase without punctuation. Deliberately short and
+ * conservative: an everyday phrase a person might dictate ("thank you") is not here.
+ */
+const SILENCE_HALLUCINATIONS = new Set([
+  "thanks for watching",
+  "thank you for watching",
+  "thank you so much for watching",
+  "thank you very much for watching",
+  "thanks for watching and see you next time",
+  "please subscribe",
+  "please like and subscribe",
+  "like and subscribe",
+  "dont forget to like and subscribe",
+  "subscribe to my channel",
+  "subtitles by the amaraorg community",
+  "subtitles by the amara org community",
+  "transcription by castingwords",
+  "transcribed by",
+  "ご視聴ありがとうございました",
+  "字幕by索兰娅",
+  "продолжение следует",
+  "untertitel der amaraorg community",
+  "sous-titres réalisés par la communauté damaraorg",
+]);
+
+/**
+ * Whether a transcript is a model's silence hallucination rather than speech: a transcript
+ * of only annotations (`[Music]`, `(silence)`, `[BLANK_AUDIO]`, `♪`) at any size, or a known
+ * silence phrase from a tiny clip.
+ */
+export function isLikelySilenceHallucination(
+  text: string,
+  clipBytes: number,
+): boolean {
+  const stripped = text
+    .replace(/\[[^\]]{0,40}\]|\([^)]{0,40}\)|[♪♫♬*]/gu, " ")
+    .replace(/[\s.,!?;:…'"“”‘’-]+/gu, " ")
+    .trim();
+  if (stripped === "") return true;
+  if (clipBytes > TINY_CLIP_BYTES) return false;
+  const normalized = text
+    .toLowerCase()
+    .replace(/[.,!?;:…'"“”‘’]/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (normalized === "you") return clipBytes <= SINGLE_WORD_TINY_CLIP_BYTES;
+  return SILENCE_HALLUCINATIONS.has(normalized);
+}
+
+export interface DictationHints {
+  language?: string;
+  prompt?: string;
+}
+
+/** A free-text vocabulary hint made safe for a provider form field. */
+export function sanitizeSttPrompt(raw: string): string {
+  return raw
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .slice(0, STT_PROMPT_MAX)
+    .trim();
+}
+
+/**
+ * The language and vocabulary for one dictation. A query parameter wins when it is present
+ * (an empty value or `auto` means "no hint" and does not fall back); an absent one falls back
+ * to the person's synced dictation preferences. An invalid language is an error, not a guess.
+ */
+export function dictationHints(
+  query: { language?: string | undefined; prompt?: string | undefined },
+  preferences: Pick<UiPreferences, "dictationLanguage" | "dictationVocabulary">,
+): DictationHints | { error: "invalid_language" } {
+  const hints: DictationHints = {};
+  const rawLanguage =
+    query.language === undefined
+      ? preferences.dictationLanguage
+      : query.language.trim();
+  if (rawLanguage !== "" && rawLanguage.toLowerCase() !== "auto") {
+    const parsed = SttLanguage.safeParse(rawLanguage);
+    if (!parsed.success) return { error: "invalid_language" };
+    hints.language = parsed.data;
+  }
+  const prompt = sanitizeSttPrompt(
+    query.prompt === undefined
+      ? dictationPromptFromVocabulary(preferences.dictationVocabulary)
+      : query.prompt,
+  );
+  if (prompt !== "") hints.prompt = prompt;
+  return hints;
+}
+
 export function chatVoiceRoutes(options: {
   sessionUser(token: string | undefined): UserId | null;
-  storage: Pick<Storage, "bots" | "messages" | "conversations">;
+  storage: Pick<Storage, "bots" | "messages" | "conversations"> &
+    Partial<Pick<Storage, "uiPreferences">>;
   capabilities: ReturnType<typeof createCapabilities>;
   attachments: AttachmentStore;
   logger: Logger;
@@ -129,43 +241,76 @@ export function chatVoiceRoutes(options: {
         const baseType = rawContentType?.split(";")[0]?.trim().toLowerCase();
         if (!baseType?.startsWith("audio/"))
           return c.json({ error: "invalid_audio" }, 400, NO_STORE);
+        const preferences = storage.uiPreferences?.get(userId);
+        const hints = dictationHints(
+          {
+            language: c.req.query("language"),
+            prompt: c.req.query("prompt"),
+          },
+          preferences ?? { dictationLanguage: "auto", dictationVocabulary: "" },
+        );
+        if ("error" in hints)
+          return c.json({ error: hints.error }, 400, NO_STORE);
         try {
           const bytes = new Uint8Array(await c.req.arrayBuffer());
           const audioMime = validateVoiceAudioBytes(rawContentType, bytes);
           if (!audioMime)
             return c.json({ error: "invalid_audio" }, 400, NO_STORE);
           // OB-69: the same resolved source a bot uses: a provider, a brain or a vault key.
+          // The clip lives only in this request's memory; nothing is written to disk.
           const result = await capabilities.run(
             "stt",
-            { text: "Transcribe the recording." },
+            {
+              text: "Transcribe the recording.",
+              ...(hints.language ? { language: hints.language } : {}),
+              ...(hints.prompt ? { prompt: hints.prompt } : {}),
+            },
             {
               bot,
               userId,
               tainted: false,
               signal: AbortSignal.any([
                 c.req.raw.signal,
-                AbortSignal.timeout(30_000),
+                AbortSignal.timeout(STT_TIMEOUT_MS),
               ]),
               attachment: new Blob([bytes], { type: audioMime }),
             },
           );
-          if (result.status !== "ok")
+          if (result.status !== "ok") {
+            const code = result.error?.code;
+            if (code === "no_speech")
+              return c.json({ error: "no_speech" }, 422, NO_STORE);
             return c.json(
               {
                 error:
-                  result.error?.code === "xai_api_key_required"
+                  code === "xai_api_key_required"
                     ? "xai_api_key_required"
-                    : "transcription_failed",
+                    : code === "rate_limited" || code === "recipe_quota"
+                      ? "rate_limited"
+                      : code === "recipe_timeout"
+                        ? "timeout"
+                        : "transcription_failed",
               },
               502,
               NO_STORE,
             );
+          }
           const text = logger.scrub(cleanUntrusted(result.output)).trim();
-          if (!text || text.length > LIMITS.messageText || result.truncated)
+          if (!text || isLikelySilenceHallucination(text, bytes.byteLength))
+            return c.json({ error: "no_speech" }, 422, NO_STORE);
+          if (text.length > LIMITS.messageText || result.truncated)
             return c.json({ error: "invalid_transcript" }, 502, NO_STORE);
           return c.json({ text }, 200, NO_STORE);
         } catch {
-          return c.json({ error: "transcription_failed" }, 502, NO_STORE);
+          return c.json(
+            {
+              error: c.req.raw.signal.aborted
+                ? "cancelled"
+                : "transcription_failed",
+            },
+            502,
+            NO_STORE,
+          );
         }
       },
     );

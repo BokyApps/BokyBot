@@ -54,7 +54,10 @@ export function runtimeHandler(
         "runtime.scan": async (conn, params) => {
           owner(conn);
           // OB-58: "Check again" and default explicit scans ask the CLIs; passive mounts pass `fresh: false`.
-          return { harnesses: await scan({ fresh: params.fresh ?? true }) };
+          const harnesses = await scan({ fresh: params.fresh ?? true });
+          // A sign-in started in another tab, on another device or before a reload.
+          const activeLogin = login?.active(conn.identity.userId);
+          return { harnesses, ...(activeLogin ? { activeLogin } : {}) };
         },
         "runtime.check": async (conn) => {
           owner(conn);
@@ -120,9 +123,17 @@ export function runtimeHandler(
           invalidate?.();
           return { ok: true };
         },
-        "runtime.login.start": async (conn, { runtimeId, accountId }) => {
-          await signIn(conn).start(conn.identity.userId, runtimeId, accountId);
-          return { ok: true };
+        "runtime.login.start": async (
+          conn,
+          { runtimeId, accountId, replace },
+        ) => {
+          const attemptId = await signIn(conn).start(
+            conn.identity.userId,
+            runtimeId,
+            accountId,
+            replace ? { replace: true } : {},
+          );
+          return { ok: true, attemptId };
         },
         "runtime.login.submit": (conn, { runtimeId, code, accountId }) => {
           signIn(conn).submit(runtimeId, code, accountId);

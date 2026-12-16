@@ -181,6 +181,11 @@ reachable when a Hub page misbehaves.
 Picked JPEGs that lack their `FF D9` end marker are repaired before the page gets them
 (`web/FileUploadNormalizerHelper.kt`, at most 32 MiB read; repaired copies in
 `cacheDir/normalized-uploads/`, served through the app's FileProvider and deleted after an hour).
+The repair is lossless first (`JpegInspector.repairLossless`: trailers after `FF D9` are cut,
+a missing `FF D9` is appended); only a JPEG whose structure cannot be followed is decoded and
+re-encoded with `BitmapFactory`. The page repeats the same lossless repair
+(`packages/client` `repairJpegLossless`) and never uploads a canvas re-encode whose draw did
+not provably paint, so older app versions are covered by the Hub's web bundle alone.
 The native Compose build's Room/JSON chat caches are deleted on first start.
 
 ## Widget and shortcuts

@@ -1,4 +1,11 @@
 export {
+  createNodeUpdates,
+  type NodeUpdatesOptions,
+  type NodeUpdatesService,
+  PUSH_TIMEOUT_MS,
+  RESTART_TIMEOUT_MS,
+} from "./nodes.ts";
+export {
   createHubUpdates,
   DEFAULT_UPDATE_CHECK_INTERVAL_MS,
   HOST_POLL_INTERVAL_MS,

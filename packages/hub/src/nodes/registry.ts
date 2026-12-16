@@ -129,6 +129,8 @@ export function createNodeRegistry(options: NodeRegistryOptions) {
   const log = options.logger ?? silentLogger;
   const now = options.now ?? Date.now;
   const live = new Map<DeviceId, LiveNode>();
+  /** NU-01: told each time a connection becomes a device's live one. */
+  const liveListeners = new Set<(node: LiveNode, device: Device) => void>();
 
   const publish = (device: Device, make: (d: Device) => NewEvent): void => {
     const sink = options.events;
@@ -203,7 +205,7 @@ export function createNodeRegistry(options: NodeRegistryOptions) {
     }
 
     const previous = live.get(deviceId);
-    live.set(deviceId, {
+    const node: LiveNode = {
       deviceId,
       userId,
       conn,
@@ -213,7 +215,8 @@ export function createNodeRegistry(options: NodeRegistryOptions) {
       maxSandboxMode: conn.hello.maxSandboxMode,
       features: new Set(conn.hello.features ?? []),
       connectedAt: ts,
-    });
+    };
+    live.set(deviceId, node);
     if (previous && previous.conn !== conn && !previous.conn.closed) {
       // Registered first, so the old connection's onClose sees it is no longer live and
       // leaves the device online.
@@ -237,6 +240,14 @@ export function createNodeRegistry(options: NodeRegistryOptions) {
     }
     // A replaced connection isn't a status change: the device never went offline.
     if (!previous) publish(device, statusEvent(ts));
+
+    for (const listener of [...liveListeners]) {
+      try {
+        listener(node, device);
+      } catch (err) {
+        log.error("live-node listener failed", { deviceId, err });
+      }
+    }
   };
 
   return {
@@ -304,6 +315,17 @@ export function createNodeRegistry(options: NodeRegistryOptions) {
 
     /** The live connection for a device, if any. A connection still authenticating isn't one. */
     get,
+
+    /**
+     * NU-01: calls `listener` each time a connection becomes a device's live one (after the
+     * device row has the hello's info). Returns the unsubscribe.
+     */
+    onLive(listener: (node: LiveNode, device: Device) => void): () => void {
+      liveListeners.add(listener);
+      return () => {
+        liveListeners.delete(listener);
+      };
+    },
 
     isOnline(deviceId: DeviceId): boolean {
       return get(deviceId) !== undefined;

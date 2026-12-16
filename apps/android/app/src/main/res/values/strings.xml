@@ -130,4 +130,8 @@
     <string name="folder_picker_unavailable">No folder picker is available on this phone</string>
     <string name="notifications_blocked_hint">Allow notifications in Android notification settings</string>
     <string name="mic_denied">Microphone permission is needed for voice</string>
+    <string name="mic_blocked_title">Microphone is turned off for BokyBot</string>
+    <string name="mic_blocked_message">Voice dictation needs the microphone. Android won\'t ask again, so turn it on in App settings → Permissions → Microphone.</string>
+    <string name="mic_open_settings">Open App Settings</string>
+    <string name="mic_not_now">Not now</string>
 </resources>

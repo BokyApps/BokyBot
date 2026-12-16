@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
   type BotId,
   type ConversationId,
+  type ErrorInfo,
   type RoutineId,
   Run,
   type RunId,
@@ -12,6 +13,7 @@ import {
 import { StorageError } from "./errors.ts";
 import {
   applyPatch,
+  atomically,
   bit,
   compact,
   type Input,
@@ -258,6 +260,72 @@ export function runsRepo(db: Database) {
         userId,
       );
       return get(userId, id);
+    },
+
+    /**
+     * Every user's runs not yet finished (`queued`, `running`, `awaiting_approval`), oldest
+     * first. Cross-user, for the Hub's own startup sweep of runs the last process left.
+     */
+    listUnfinished(limit = 500): Run[] {
+      return db
+        .query<RunRow, [number]>(
+          `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
+                  trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
+                  taint_sources, usage, reasoning_effort, error, waiting, started_at,
+                  finished_at
+           FROM runs
+           WHERE status IN ('queued', 'running', 'awaiting_approval')
+           ORDER BY started_at ASC, rowid ASC LIMIT ?`,
+        )
+        .all(pageSize(limit, 500, 5000))
+        .map(fromRow);
+    },
+
+    /**
+     * Ends every unfinished run (`queued`, `running`, `awaiting_approval`) matching
+     * `shouldAbort` inside one transaction (a hard crash or OOM kill). Runs that already
+     * recorded explicit `user_stopped` intent are closed cleanly without `error` so an
+     * acknowledged Stop never turns into a restart recovery. Returns the runs it ended.
+     */
+    abortOrphaned(
+      at: number,
+      error: ErrorInfo,
+      shouldAbort?: (run: Run) => boolean,
+      userStoppedErrorCode = "user_stopped",
+    ): Run[] {
+      const errorJson = json(error);
+      const end = db.query(
+        `UPDATE runs SET status = 'cancelled', error = ?, finished_at = ?, waiting = NULL
+         WHERE id = ? AND user_id = ? AND status IN ('queued', 'running', 'awaiting_approval')`,
+      );
+      const ended: Run[] = [];
+      atomically(db, () => {
+        const rows = db
+          .query<RunRow, []>(
+            `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model,
+                    trigger_kind, parent_run_id, routine_id, origin_device_id, tainted,
+                    taint_sources, usage, reasoning_effort, error, waiting, started_at,
+                    finished_at
+             FROM runs
+             WHERE status IN ('queued', 'running', 'awaiting_approval')
+             ORDER BY started_at ASC, rowid ASC`,
+          )
+          .all();
+        for (const r of rows) {
+          const parsed = fromRow(r);
+          if (shouldAbort && !shouldAbort(parsed)) continue;
+          const nextErrorJson =
+            parsed.error?.code === userStoppedErrorCode ? null : errorJson;
+          if (
+            end.run(nextErrorJson, at, parsed.id, parsed.userId).changes === 0
+          ) {
+            continue;
+          }
+          const run = get(parsed.userId, parsed.id);
+          if (run) ended.push(run);
+        }
+      });
+      return ended;
     },
 
     delete(userId: UserId, id: RunId): boolean {

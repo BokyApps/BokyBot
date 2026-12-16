@@ -35,6 +35,31 @@ export const MESSAGE_TEXT = LIMITS.messageText;
 export const ERROR_MESSAGE_MAX = 4000;
 
 /**
+ * The error code a run carries when a Hub shutdown or restart (not a person's or a bot's
+ * Stop) ended it. Background task recovery resumes only runs that ended this way.
+ */
+export const HUB_RESTART_ERROR_CODE = "hub_restart";
+/** The error a run ended by a Hub shutdown, restart or crash carries. */
+export const HUB_RESTART_ERROR: ErrorInfo = {
+  code: HUB_RESTART_ERROR_CODE,
+  message: "interrupted by hub restart",
+};
+/**
+ * Persisted on a non-terminal run right before an explicit Stop aborts it, so a crash
+ * before the executor finishes cannot misclassify an acknowledged Stop as `hub_restart`.
+ * Cleared back to `undefined` when the run finishes cleanly as `cancelled`.
+ */
+export const USER_STOPPED_ERROR_CODE = "user_stopped";
+export const USER_STOPPED_ERROR: ErrorInfo = {
+  code: USER_STOPPED_ERROR_CODE,
+  message: "stopped by user",
+};
+/** Immutable AbortController reason recorded on first abort: explicit user/bot Stop. */
+export const ABORT_REASON_EXPLICIT = "explicit_stop";
+/** Immutable AbortController reason recorded on first abort: Hub shutdown/restart. */
+export const ABORT_REASON_SHUTDOWN = "hub_shutdown";
+
+/**
  * SV-04: Hub tools every conversation run is offered, whether or not the bot's own tool
  * list names them. Adding a secret is the user's own action on the card, and `vault_list`
  * shows only the metadata of the user's own items, so this widens no bot's reach; it is
@@ -317,8 +342,22 @@ export function createRunFinisher(deps: {
   scrubFit: (cap?: number) => (text: string) => string;
   cost: CostAccounting;
   orderedBy: Map<RunId, { botId: BotId; name: string }>;
+  /**
+   * True when a cancellation of `runId` comes from the Hub shutting down rather than an
+   * explicit Stop. Such a run is stored with `HUB_RESTART_ERROR`, so it can be told apart
+   * from a person's or a bot's Stop (which keeps no error) and its task resumed later.
+   */
+  isShutdownInterrupt?: (runId: RunId, parentRunId?: RunId) => boolean;
 }): FinishRunFn {
-  const { storage, stream, now, scrubFit, cost, orderedBy } = deps;
+  const {
+    storage,
+    stream,
+    now,
+    scrubFit,
+    cost,
+    orderedBy,
+    isShutdownInterrupt,
+  } = deps;
 
   return function finish(
     userId,
@@ -344,6 +383,16 @@ export function createRunFinisher(deps: {
       ) {
         return current;
       }
+      const endError =
+        status === "cancelled" &&
+        !error &&
+        current.error?.code !== USER_STOPPED_ERROR_CODE &&
+        isShutdownInterrupt?.(runId, current.parentRunId)
+          ? HUB_RESTART_ERROR
+          : error;
+      const clearStopMarker =
+        endError === undefined &&
+        current.error?.code === USER_STOPPED_ERROR_CODE;
       if (answer) {
         const answerAt = now();
         const requester = orderedBy.get(runId);
@@ -379,14 +428,16 @@ export function createRunFinisher(deps: {
         status,
         finishedAt: now(),
         // A provider's error text can quote what it was sent (SEC-23).
-        ...(error
+        ...(endError
           ? {
               error: {
-                ...error,
-                message: scrubFit(ERROR_MESSAGE_MAX)(error.message),
+                ...endError,
+                message: scrubFit(ERROR_MESSAGE_MAX)(endError.message),
               },
             }
-          : {}),
+          : clearStopMarker
+            ? { error: null }
+            : {}),
         ...(usage ? { usage } : {}),
         waiting: null,
       });

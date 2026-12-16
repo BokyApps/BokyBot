@@ -29,6 +29,11 @@ import {
   taskProse,
   type UserId,
 } from "@bokybot/protocol";
+import {
+  HUB_RESTART_ERROR,
+  HUB_RESTART_ERROR_CODE,
+  USER_STOPPED_ERROR_CODE,
+} from "../agent/runs/shared.ts";
 import type { AgentLoop, RunOrigin, SendParams } from "../agent/runs/types.ts";
 import { effectiveBrainId } from "../bots/brain.ts";
 import { turnedOff } from "../features.ts";
@@ -42,7 +47,7 @@ import type { Storage } from "../storage/repos.ts";
 import type { RuntimeSessionsRepo } from "../storage/runtime-sessions.ts";
 import type { UsersRepo } from "../storage/users.ts";
 import type { Clock } from "../storage/util.ts";
-import type { EventInput, EventStream } from "../stream/event-stream.ts";
+import type { Emit, EventInput, EventStream } from "../stream/event-stream.ts";
 import { tasksRepo } from "./repo.ts";
 import {
   ensureTaskTargetConversation,
@@ -64,6 +69,30 @@ export const MAX_CHECKIN_TRANSIENT_RETRIES = 2;
 export const CHECKIN_TRANSIENT_RETRY_PROMPT =
   "[BokyBot check-in retry] The previous check-in could not start a runtime session due to a temporary runtime error. Check current state, continue if ready, call task_checkin if still waiting on a background job, or call task_settle when done.";
 
+/**
+ * Delay after the Hub starts before the first restart-recovery check-in fires, so runtimes
+ * and nodes have a moment to come back.
+ */
+export const STARTUP_RECOVERY_BASE_DELAY_MS = 10_000;
+/** Spacing between restart-recovery check-ins of several tasks, so they don't stampede. */
+export const STARTUP_RECOVERY_STAGGER_MS = 8_000;
+/**
+ * How many times in a row a task interrupted by a Hub restart is resumed automatically.
+ * Counted in the task's persisted `stallRecoveries` (cleared by a succeeded turn), so even
+ * a crash-looping Hub stops resuming it.
+ */
+export const MAX_TASK_RESTART_RECOVERIES = 3;
+/** How many due check-ins (recoveries included) one scheduler tick dispatches at most. */
+export const MAX_CHECKINS_PER_TICK = 3;
+/**
+ * How long a working task may sit with no run going, no pending person and no check-in
+ * before the scheduler treats its last run as orphaned.
+ */
+export const ORPHAN_TASK_GRACE_MS = 60_000;
+/** Fixed Hub-authored resume prompt after a Hub restart interrupted a task. */
+export const RESTART_RECOVERY_PROMPT =
+  "[BokyBot restart recovery] The Hub restarted while this background task was running. Check current state and workspace progress first so you do not duplicate completed work, continue from where you left off, call task_checkin if waiting on a background job, or call task_settle when done.";
+
 /** How long a settled task is kept before automatic removal if not reopened (7 days). */
 export const SETTLED_TASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -71,6 +100,8 @@ export const SETTLED_TASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const SETTLED_TASK_SWEEP_MS = 60 * 60 * 1000;
 
 const PRUNE_BATCH_SIZE = 50;
+
+const TERMINAL = new Set<Run["status"]>(["succeeded", "failed", "cancelled"]);
 
 export interface SwarmBrainStorage {
   modelPresets?: Pick<Storage["modelPresets"], "getUsable">;
@@ -101,7 +132,21 @@ export interface TaskServiceOptions {
     "create" | "get" | "update" | "reassignLead" | "main" | "getOrCreateMain"
   >;
   messages: Pick<MessagesRepo, "create" | "finalForRun">;
-  runs?: Pick<Storage["runs"], "get">;
+  runs?: Pick<Storage["runs"], "get"> &
+    Partial<
+      Pick<Storage["runs"], "update" | "listUnfinished" | "abortOrphaned">
+    >;
+  /**
+   * Whether a run is going in this conversation in this process. Wired, it enables the
+   * orphaned-task watchdog; at startup a missing callback means nothing is going yet.
+   */
+  hasActiveRun?: (conversationId: ConversationId) => boolean;
+  /** Overrides `STARTUP_RECOVERY_BASE_DELAY_MS` (tests). */
+  startupRecoveryBaseDelayMs?: number | undefined;
+  /** Overrides `STARTUP_RECOVERY_STAGGER_MS` (tests). */
+  startupRecoveryStaggerMs?: number | undefined;
+  /** Overrides `ORPHAN_TASK_GRACE_MS` (tests). */
+  orphanGraceMs?: number | undefined;
   runtimeSessions: Pick<RuntimeSessionsRepo, "clear">;
   users: Pick<UsersRepo, "get">;
   runtimeSettings?: Pick<
@@ -364,6 +409,20 @@ function formatCheckinPrompt(attempt: number, note?: string): string {
   return `${header} ${body}\nVerify current state briefly: continue if ready, call task_checkin if still waiting on a background job, or call task_settle and finish with a brief, plain-English summary of the outcome when complete.`;
 }
 
+function formatRestartPausedNotice(opts: {
+  title: string;
+  botName?: string | undefined;
+  includeBotName: boolean;
+}): string {
+  const cleanBot =
+    opts.includeBotName && opts.botName
+      ? sanitizeSingleLine(opts.botName, 80)
+      : "";
+  const botSuffix = cleanBot ? ` (${cleanBot})` : "";
+  const cleanTitle = sanitizeSingleLine(opts.title, 200) || "Background task";
+  return `**Task paused${botSuffix}:** ${cleanTitle}\n\nThis background task was interrupted by a Hub restart again after it had already been resumed automatically, so BokyBot paused it here instead of looping. Nothing is lost: open the task and run it again when you want it to continue.`;
+}
+
 function clearCheckinFields(task: Task, clearCounters = true): void {
   delete task.checkinAt;
   delete task.checkinPrompt;
@@ -396,6 +455,11 @@ export function createProjectService(options: TaskServiceOptions) {
   const now = options.now ?? Date.now;
   const isFeatureEnabled = options.isFeatureEnabled ?? (() => true);
   const settledSweepMs = options.settledSweepMs ?? SETTLED_TASK_SWEEP_MS;
+  const startupBaseDelayMs =
+    options.startupRecoveryBaseDelayMs ?? STARTUP_RECOVERY_BASE_DELAY_MS;
+  const startupStaggerMs =
+    options.startupRecoveryStaggerMs ?? STARTUP_RECOVERY_STAGGER_MS;
+  const orphanGraceMs = options.orphanGraceMs ?? ORPHAN_TASK_GRACE_MS;
   const targetEnsurer: TaskTargetEnsurer = {
     getConversation: (u, id) => options.conversations.get(u, id),
     mainConversation: (u, botId) => options.conversations.main(u, botId),
@@ -420,10 +484,20 @@ export function createProjectService(options: TaskServiceOptions) {
   let timer: ReturnType<typeof setInterval> | undefined;
   let pruneTimer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
+  /** The cross-user sweep of runs a dead process left runs once per process. */
+  let orphanRunSweepDone = false;
 
   const track = (promise: Promise<void>) => {
     pending.add(promise);
     void promise.finally(() => pending.delete(promise));
+  };
+
+  const rememberReported = (runId: RunId): void => {
+    reportedRuns.add(runId);
+    if (reportedRuns.size > 1000) {
+      const oldest = reportedRuns.values().next().value;
+      if (oldest !== undefined) reportedRuns.delete(oldest);
+    }
   };
 
   const clearKeepOpenForTask = (taskId: TaskId): void => {
@@ -891,6 +965,9 @@ export function createProjectService(options: TaskServiceOptions) {
 
     if (!inTaskThread) {
       await stopAndAwaitConversation(userId, preCheck.conversationId);
+      if (closed) {
+        throw new RpcError(ErrorCode.Conflict, "hub is stopping");
+      }
     }
 
     const updated = options.stream.commit((emit) => {
@@ -1005,6 +1082,9 @@ export function createProjectService(options: TaskServiceOptions) {
     requireValidBot(userId, preCheck.botId);
 
     await stopAndAwaitConversation(userId, preCheck.conversationId);
+    if (closed) {
+      throw new RpcError(ErrorCode.Conflict, "hub is stopping");
+    }
 
     const updated = options.stream.commit((emit) => {
       const current = repo.get(userId, input.taskId);
@@ -1329,11 +1409,19 @@ export function createProjectService(options: TaskServiceOptions) {
       if (event.type === "run.finished") {
         if (run.status === "succeeded") {
           clearTransientRetries = true;
+          // Any succeeded turn breaks a streak of consecutive stalls/restarts, even when
+          // it scheduled the next check-in.
+          delete next.stallRecoveries;
           if (next.state === "settled") {
             clearCheckinFields(next);
-          } else if (latest.checkinAt === undefined) {
-            delete next.stallRecoveries;
           }
+        } else if (
+          run.status === "cancelled" &&
+          run.error?.code !== HUB_RESTART_ERROR_CODE
+        ) {
+          // Explicit Stop clears any check-in armed earlier in the cancelled turn so Stop
+          // isn't silently undone; Hub-restart cancellations preserve pending check-ins.
+          clearCheckinFields(next, false);
         } else if (
           run.status === "failed" &&
           run.error?.code === "stall_timeout" &&
@@ -1456,13 +1544,7 @@ export function createProjectService(options: TaskServiceOptions) {
         }
       }
     });
-    if (reportedRunId !== undefined) {
-      reportedRuns.add(reportedRunId);
-      if (reportedRuns.size > 1000) {
-        const oldest = reportedRuns.values().next().value;
-        if (oldest !== undefined) reportedRuns.delete(oldest);
-      }
-    }
+    if (reportedRunId !== undefined) rememberReported(reportedRunId);
   };
 
   const onRunEvent = (event: RunLifecycleEvent): void => {
@@ -1581,6 +1663,333 @@ export function createProjectService(options: TaskServiceOptions) {
     });
   };
 
+  const conversationBusy = (task: Task): boolean =>
+    (options.hasActiveRun?.(task.conversationId) ?? false) ||
+    repo.hasPendingInteractive(task.userId, task.conversationId);
+
+  /** The task's user is enabled and its bot is live, so a recovery may run at all. */
+  const canResume = (task: Task): boolean => {
+    const user = options.users.get(task.userId);
+    if (!user || user.disabled) return false;
+    const bot = options.bots.get(task.userId, task.botId);
+    return !!bot && bot.archivedAt === undefined;
+  };
+
+  const handoffPendingTasks = (): Set<TaskId> => {
+    const ids = new Set<TaskId>();
+    for (const entry of pendingHandoffStarts.values()) ids.add(entry.taskId);
+    return ids;
+  };
+
+  /**
+   * Points a task whose last run the Hub just ended (`ended`) at that run's terminal status.
+   * Leaves `updatedAt` alone, so recovery still takes the oldest task first.
+   */
+  const syncEndedRun = (emit: Emit, ended: Run): void => {
+    const task = repo.getByConversation(ended.userId, ended.conversationId);
+    if (
+      !task ||
+      task.lastRunId !== ended.id ||
+      task.lastRunStatus === ended.status
+    ) {
+      return;
+    }
+    const saved = repo.update(ended.userId, {
+      ...task,
+      lastRunStatus: ended.status,
+    });
+    if (saved) {
+      emit(ended.userId, { type: "task.updated", data: { task: saved } });
+    }
+  };
+
+  /**
+   * Startup only: ends every unfinished run the last process left behind (a crash, an OOM
+   * kill), except those in a conversation with a run going now or a person being asked,
+   * as `cancelled` with `HUB_RESTART_ERROR`. Returns how many it ended.
+   */
+  const sweepOrphanedRuns = (at: number): number => {
+    const runs = options.runs;
+    if (!runs?.abortOrphaned) return 0;
+    const abort = runs.abortOrphaned;
+    return options.stream.commit((emit) => {
+      const ended = abort(
+        at,
+        HUB_RESTART_ERROR,
+        (run) =>
+          !(options.hasActiveRun?.(run.conversationId) ?? false) &&
+          !repo.hasPendingInteractive(run.userId, run.conversationId),
+        USER_STOPPED_ERROR_CODE,
+      );
+      for (const run of ended) {
+        emit(run.userId, { type: "run.finished", data: { run } });
+        syncEndedRun(emit, run);
+      }
+      return ended.length;
+    });
+  };
+
+  /**
+   * Resumes a working task whose last run a Hub restart interrupted: a durable check-in
+   * at `checkinAt` with `RESTART_RECOVERY_PROMPT`, counted in `stallRecoveries`. Once the
+   * task has been resumed `MAX_TASK_RESTART_RECOVERIES` times in a row (or used its
+   * check-ins), it is left alone and its target chat gets one plain notice instead.
+   */
+  const applyRestartRecovery = (
+    task: Task,
+    at: number,
+    checkinAt: number,
+  ): "scheduled" | "paused" | "skipped" => {
+    // Assigned inside the commit callback, so TypeScript can't follow it.
+    let outcome = "skipped" as "scheduled" | "paused" | "skipped";
+    let noticeRunId: RunId | undefined;
+    /** True only when this call posted the notice: the first time the task is paused. */
+    let noticePosted = false as boolean;
+    options.stream.commit((emit) => {
+      const cur = repo.get(task.userId, task.id);
+      if (
+        cur?.state !== "working" ||
+        cur.scheduledAt !== undefined ||
+        cur.checkinAt !== undefined ||
+        cur.lastRunId !== task.lastRunId
+      ) {
+        return;
+      }
+      const recoveries = cur.stallRecoveries ?? 0;
+      if (
+        recoveries < MAX_TASK_RESTART_RECOVERIES &&
+        (cur.checkinCount ?? 0) < MAX_TASK_CHECKINS
+      ) {
+        const saved = repo.update(cur.userId, {
+          ...cur,
+          lastRunStatus: "cancelled",
+          checkinAt,
+          checkinPrompt: RESTART_RECOVERY_PROMPT,
+          stallRecoveries: recoveries + 1,
+          updatedAt: at,
+        });
+        if (saved) {
+          emit(cur.userId, { type: "task.updated", data: { task: saved } });
+          outcome = "scheduled";
+        }
+        return;
+      }
+      outcome = "paused";
+      let latest = cur;
+      if (cur.lastRunStatus !== "cancelled") {
+        const saved = repo.update(cur.userId, {
+          ...cur,
+          lastRunStatus: "cancelled",
+          updatedAt: at,
+        });
+        if (saved) {
+          latest = saved;
+          emit(cur.userId, { type: "task.updated", data: { task: saved } });
+        }
+      }
+      const runId = latest.lastRunId;
+      if (runId === undefined || reportedRuns.has(runId)) return;
+      const resolved = ensureTaskTargetConversation(
+        targetEnsurer,
+        emit,
+        latest.userId,
+        latest,
+        at,
+      );
+      const target = resolved?.conversation;
+      if (!target || target.id === latest.conversationId) return;
+      // Durable across restarts: the notice carries the interrupted run's id.
+      if (options.messages.finalForRun(latest.userId, target.id, runId)) {
+        noticeRunId = runId;
+        return;
+      }
+      const assignedBot = options.bots.get(latest.userId, latest.botId);
+      const notice = options.messages.create(latest.userId, {
+        id: newId("message"),
+        conversationId: target.id,
+        role: "assistant",
+        text: formatRestartPausedNotice({
+          title: latest.title,
+          botName: assignedBot?.name,
+          includeBotName: latest.botId !== target.botId,
+        }),
+        final: true,
+        runId,
+        createdAt: at,
+      });
+      emit(latest.userId, {
+        type: "message.created",
+        data: { message: notice },
+      });
+      const touched = options.conversations.update(latest.userId, target.id, {
+        updatedAt: at,
+      });
+      if (touched) {
+        emit(latest.userId, {
+          type: "conversation.updated",
+          data: { conversation: touched },
+        });
+      }
+      noticeRunId = runId;
+      noticePosted = true;
+    });
+    if (noticeRunId !== undefined) rememberReported(noticeRunId);
+    if (outcome === "scheduled") {
+      options.logger?.info("resuming a task a Hub restart interrupted", {
+        taskId: task.id,
+        runId: task.lastRunId,
+        checkinAt,
+      });
+    } else if (outcome === "paused" && noticePosted) {
+      // Once per pause: a task already paused is seen again on every tick and restart.
+      options.logger?.warn(
+        "not resuming a task again after repeated Hub restarts",
+        { taskId: task.id, runId: task.lastRunId },
+      );
+    }
+    return outcome;
+  };
+
+  /** Whether `task`'s last run is a stored run a Hub restart cancelled. */
+  const lastRunInterruptedByRestart = (task: Task): boolean => {
+    if (task.lastRunId === undefined || !options.runs) return false;
+    const run = options.runs.get(task.userId, task.lastRunId);
+    return (
+      run?.status === "cancelled" && run.error?.code === HUB_RESTART_ERROR_CODE
+    );
+  };
+
+  /**
+   * At startup: ends runs the last process left unfinished, then schedules a staggered,
+   * bounded recovery check-in for every working task a Hub restart interrupted. A task a
+   * person or bot stopped, one kept open after success, a failure, a task waiting on a
+   * person, and any task with a schedule or check-in of its own are left alone.
+   */
+  const recoverInterruptedTasks = (): {
+    sweptRuns: number;
+    scheduled: number;
+    paused: number;
+  } => {
+    const result = { sweptRuns: 0, scheduled: 0, paused: 0 };
+    if (closed || !isFeatureEnabled()) return result;
+    const at = now();
+    if (!orphanRunSweepDone) {
+      orphanRunSweepDone = true;
+      result.sweptRuns = sweepOrphanedRuns(at);
+    }
+    const handoffTasks = handoffPendingTasks();
+    let slot = 0;
+    for (const task of repo.workingUnscheduled()) {
+      if (
+        task.lastRunStatus !== "cancelled" ||
+        firing.has(task.id) ||
+        handoffTasks.has(task.id) ||
+        !canResume(task) ||
+        conversationBusy(task) ||
+        !lastRunInterruptedByRestart(task)
+      ) {
+        continue;
+      }
+      const outcome = applyRestartRecovery(
+        task,
+        at,
+        at + startupBaseDelayMs + slot * startupStaggerMs,
+      );
+      if (outcome === "scheduled") {
+        result.scheduled += 1;
+        slot += 1;
+      } else if (outcome === "paused") {
+        result.paused += 1;
+      }
+    }
+    if (result.sweptRuns > 0 || result.scheduled > 0 || result.paused > 0) {
+      options.logger?.info("recovered tasks after a Hub restart", result);
+    }
+    return result;
+  };
+
+  /**
+   * Stall prevention while the Hub runs: a working task with no schedule, no check-in, no
+   * run going and nobody being asked, untouched for `orphanGraceMs`, whose last run is
+   * still marked unfinished (its run was lost) or was cancelled by a Hub restart, gets the
+   * same bounded recovery as at startup. Stopped, kept-open and failed tasks are skipped.
+   */
+  const sweepOrphanedWorkingTasks = (at: number): number => {
+    const hasActiveRun = options.hasActiveRun;
+    const runs = options.runs;
+    if (!hasActiveRun || !runs) return 0;
+    const cutoff = at - orphanGraceMs;
+    const handoffTasks = handoffPendingTasks();
+    let slot = 0;
+    for (const task of repo.workingUnscheduled()) {
+      if (
+        task.updatedAt > cutoff ||
+        task.lastRunId === undefined ||
+        firing.has(task.id) ||
+        handoffTasks.has(task.id) ||
+        hasActiveRun(task.conversationId) ||
+        repo.hasPendingInteractive(task.userId, task.conversationId) ||
+        !canResume(task)
+      ) {
+        continue;
+      }
+      const lastRunId = task.lastRunId;
+      if (
+        task.lastRunStatus === "queued" ||
+        task.lastRunStatus === "running" ||
+        task.lastRunStatus === "awaiting_approval"
+      ) {
+        const run = runs.get(task.userId, lastRunId);
+        if (run && TERMINAL.has(run.status)) {
+          if (
+            !(
+              run.status === "cancelled" &&
+              run.error?.code === HUB_RESTART_ERROR_CODE
+            )
+          ) {
+            // The run ended and its event was missed: record the outcome, nothing more.
+            options.stream.commit((emit) => syncEndedRun(emit, run));
+            continue;
+          }
+        } else if (run) {
+          const update = runs.update;
+          if (!update) continue;
+          const wasUserStopped = run.error?.code === USER_STOPPED_ERROR_CODE;
+          options.stream.commit((emit) => {
+            const ended = update(task.userId, lastRunId, {
+              status: "cancelled",
+              error: wasUserStopped ? null : HUB_RESTART_ERROR,
+              finishedAt: at,
+              waiting: null,
+            });
+            if (!ended) return;
+            emit(task.userId, { type: "run.finished", data: { run: ended } });
+            syncEndedRun(emit, ended);
+          });
+          if (wasUserStopped) continue;
+          options.logger?.warn("ended an orphaned task run with no live turn", {
+            taskId: task.id,
+            runId: lastRunId,
+          });
+        }
+      } else if (
+        task.lastRunStatus !== "cancelled" ||
+        // Already paused and announced: nothing left to do for this run.
+        reportedRuns.has(lastRunId) ||
+        !lastRunInterruptedByRestart(task)
+      ) {
+        continue;
+      }
+      const outcome = applyRestartRecovery(
+        task,
+        at,
+        at + slot * startupStaggerMs,
+      );
+      if (outcome === "scheduled") slot += 1;
+    }
+    return slot;
+  };
+
   const tick = (): void => {
     if (closed || !isFeatureEnabled()) return;
     const at = now();
@@ -1600,8 +2009,21 @@ export function createProjectService(options: TaskServiceOptions) {
         });
       track(p);
     }
+    try {
+      sweepOrphanedWorkingTasks(at);
+    } catch (err) {
+      options.logger?.warn("orphaned task sweep failed", {
+        error: err instanceof Error ? err.name : "unknown",
+      });
+    }
+    let checkinsDispatched = 0;
     for (const task of repo.dueCheckins(at)) {
+      // Bounded per tick: the rest go on the next tick, so a burst of recoveries can't
+      // start every task at once.
+      if (checkinsDispatched >= MAX_CHECKINS_PER_TICK) break;
       if (firing.has(task.id)) continue;
+      if (repo.hasPendingInteractive(task.userId, task.conversationId))
+        continue;
       const user = options.users.get(task.userId);
       if (!user || user.disabled) continue;
       const bot = options.bots.get(task.userId, task.botId);
@@ -1617,7 +2039,8 @@ export function createProjectService(options: TaskServiceOptions) {
           cur.checkinAt > at ||
           cur.lastRunStatus === "queued" ||
           cur.lastRunStatus === "running" ||
-          cur.lastRunStatus === "awaiting_approval"
+          cur.lastRunStatus === "awaiting_approval" ||
+          repo.hasPendingInteractive(task.userId, cur.conversationId)
         ) {
           return null;
         }
@@ -1638,6 +2061,7 @@ export function createProjectService(options: TaskServiceOptions) {
         return saved;
       });
       if (!updatedTask || dispatchPrompt === undefined) continue;
+      checkinsDispatched += 1;
       firing.add(task.id);
       pendingCheckinStarts.set(task.id, {
         ...(checkinNote !== undefined ? { note: checkinNote } : {}),
@@ -1710,6 +2134,13 @@ export function createProjectService(options: TaskServiceOptions) {
     timer.unref?.();
     pruneTimer = setInterval(pruneSettled, settledSweepMs);
     pruneTimer.unref?.();
+    try {
+      recoverInterruptedTasks();
+    } catch (err) {
+      options.logger?.warn("task recovery after a Hub restart failed", {
+        error: err instanceof Error ? err.name : "unknown",
+      });
+    }
     tick();
     pruneSettled();
   };
@@ -1787,6 +2218,7 @@ export function createProjectService(options: TaskServiceOptions) {
     onInteractiveEvent,
     onRunSettled,
     tick,
+    recoverInterruptedTasks,
     pruneSettled,
     start,
     stop,

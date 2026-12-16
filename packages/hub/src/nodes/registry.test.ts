@@ -275,4 +275,51 @@ describe("M-03 device facts from the hello", () => {
     await b.connect(TOKENS.pc);
     expect(b.service.registry.isOnline(PC)).toBe(true);
   });
+
+  test("reconnecting a renamed node never overwrites its custom display name or defaultName", async () => {
+    const b = await bed();
+    const renamed = b.storage.devices.update(ALICE, PC, {
+      name: "Devbox",
+      defaultName: "s39212.dartnode.com",
+    });
+    expect(renamed?.name).toBe("Devbox");
+    expect(renamed?.defaultName).toBe("s39212.dartnode.com");
+
+    const conn = await b.connect(TOKENS.pc, {
+      device: {
+        os: "linux",
+        arch: "x64",
+        hostname: "s39212.dartnode.com",
+        username: "sarel",
+        homeDir: "/home/sarel",
+        shells: ["bash"],
+        tools: [],
+        nodeVersion: "0.1.0",
+      },
+    });
+    expect(b.service.registry.isOnline(PC)).toBe(true);
+    const afterConnect = b.storage.devices.get(ALICE, PC);
+    expect(afterConnect?.name).toBe("Devbox");
+    expect(afterConnect?.defaultName).toBe("s39212.dartnode.com");
+    expect(afterConnect?.info?.hostname).toBe("s39212.dartnode.com");
+
+    await conn.disconnect();
+    const conn2 = await b.connect(TOKENS.pc, {
+      device: {
+        os: "linux",
+        arch: "x64",
+        hostname: "new-os-hostname.example",
+        username: "sarel",
+        homeDir: "/home/sarel",
+        shells: ["bash"],
+        tools: [],
+        nodeVersion: "0.2.0",
+      },
+    });
+    const afterReconnect = b.storage.devices.get(ALICE, PC);
+    expect(afterReconnect?.name).toBe("Devbox");
+    expect(afterReconnect?.defaultName).toBe("s39212.dartnode.com");
+    expect(afterReconnect?.info?.hostname).toBe("new-os-hostname.example");
+    await conn2.disconnect();
+  });
 });

@@ -3,6 +3,7 @@ import {
   CapabilityOffer,
   LIMITS,
   type Provider,
+  STT_AUDIO_MAX_BYTES,
 } from "@bokybot/protocol";
 import {
   attachmentMediaType,
@@ -143,7 +144,7 @@ export function openAiCapabilityAdapters(options: {
           if (slot === "stt") {
             if (
               !ctx.attachment ||
-              ctx.attachment.size > LIMITS.attachmentBytes ||
+              ctx.attachment.size > STT_AUDIO_MAX_BYTES ||
               !ctx.attachment.type.startsWith("audio/")
             )
               return toolError(
@@ -157,6 +158,12 @@ export function openAiCapabilityAdapters(options: {
               ctx.attachment,
               audioFilenameForMime(ctx.attachment.type),
             );
+            // Voice dictation: optional hints for OpenAI, Groq and local OpenAI-compatible
+            // servers (Speaches, whisper.cpp, Parakeet). An absent hint is left out entirely,
+            // so a server never receives `language=""` or `prompt=""`.
+            const language = parsed.data.language ?? settings?.language?.trim();
+            if (language && language !== "auto") form.set("language", language);
+            if (parsed.data.prompt) form.set("prompt", parsed.data.prompt);
             const response = await withAbort(
               fetch(`${baseUrl}/audio/transcriptions`, {
                 method: "POST",
@@ -180,8 +187,13 @@ export function openAiCapabilityAdapters(options: {
                 await bytes(response, LIMITS.toolOutput * 4, signal),
               ),
             );
-            if (typeof json.text !== "string" || json.text.trim() === "")
+            if (typeof json.text !== "string")
               throw new Error("missing transcript");
+            if (stripInvisible(json.text).trim() === "")
+              return toolError(
+                "no_speech",
+                "no speech was detected in the recording",
+              );
             return {
               status: "ok",
               ...clipOutput(stripInvisible(json.text), LIMITS.toolOutput),
